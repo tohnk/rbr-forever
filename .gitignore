@@ -13,6 +13,8 @@ analysis/cache/
 *.sqlite-shm
 *.db
 
-# macOS / editor noise
+# macOS / editor / Python cache noise
 .DS_Store
 *.swp
+__pycache__/
+*.pyc

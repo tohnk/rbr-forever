@@ -715,6 +715,72 @@ def run_two_way_audit(ours_db: Path, report_json: Path | None) -> None:
         ).fetchone()[0]
         print(f"  {crate:14s} non_test_fns={tot:4d}  anchored_fns={anc:3d}")
 
+    # Schema v2 non-destructive core-engine & subsystem summary (joined downstream with ours.sqlite)
+    has_triage = rc.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='function_triage'"
+    ).fetchone() is not None
+    core_summary_list = []
+    subsys_summary_list = []
+    frontier_count = 0
+    if has_triage:
+        rust_by_art: dict[str, tuple[int, float]] = {}
+        for art_id, eva, bbytes in rc.execute(
+            "SELECT artifact_id, entry_va, body_bytes FROM function_triage WHERE triage_bucket = 'in_scope_game'"
+        ):
+            if (art_id, eva) in ours_anchors:
+                prev_c, prev_b = rust_by_art.get(art_id, (0, 0.0))
+                rust_by_art[art_id] = (prev_c + 1, prev_b + bbytes / 1024.0)
+
+        print("\n=== SCHEMA V2: CORE ENGINE COVERAGE (v_core_engine_summary + ours.sqlite) ===")
+        for art_id, cfns, ckb, sub_fns, sub_kb, l34_fns, l34_kb, l34_pct in rc.execute(
+            "SELECT artifact_id, core_fns, core_kb, substantive_fns_gt128, substantive_kb, l34_fns, l34_kb, l34_pct_kb "
+            "FROM v_core_engine_summary ORDER BY artifact_id"
+        ):
+            rfns, rkb = rust_by_art.get(art_id, (0, 0.0))
+            print(
+                f"  {art_id:20s} core={cfns:5d} ({ckb:6.1f} KB, >128B={sub_fns:4d})  "
+                f"L3/L4={l34_fns:3d} ({l34_kb:5.1f} KB / {l34_pct:4.1f}%)  "
+                f"Rust-anchored={rfns:3d} ({rkb:5.1f} KB)"
+            )
+            core_summary_list.append(
+                {
+                    "artifact_id": art_id,
+                    "core_fns": cfns,
+                    "core_kb": ckb,
+                    "substantive_fns_gt128": sub_fns,
+                    "substantive_kb": sub_kb,
+                    "l34_fns": l34_fns,
+                    "l34_kb": l34_kb,
+                    "l34_pct_kb": l34_pct,
+                    "rust_anchored_fns": rfns,
+                    "rust_anchored_kb": round(rkb, 1),
+                }
+            )
+
+        print("\n=== SCHEMA V2: SUBSYSTEM COVERAGE (v_subsystem_coverage) ===")
+        for sub_id, cfns, ckb, sub_fns, l34_fns, l34_kb, l34_pct in rc.execute(
+            "SELECT subsystem_id, core_fns, core_kb, substantive_fns, l34_fns, l34_kb, l34_pct_kb "
+            "FROM v_subsystem_coverage"
+        ):
+            print(
+                f"  {sub_id:22s} core={cfns:5d} ({ckb:6.1f} KB, >128B={sub_fns:4d})  "
+                f"L3/L4={l34_fns:3d} ({l34_kb:5.1f} KB / {l34_pct:4.1f}%)"
+            )
+            subsys_summary_list.append(
+                {
+                    "subsystem_id": sub_id,
+                    "core_fns": cfns,
+                    "core_kb": ckb,
+                    "substantive_fns": sub_fns,
+                    "l34_fns": l34_fns,
+                    "l34_kb": l34_kb,
+                    "l34_pct_kb": l34_pct,
+                }
+            )
+
+        frontier_count = rc.execute("SELECT COUNT(*) FROM v_l34_frontier").fetchone()[0]
+        print(f"\n=== SCHEMA V2: 1-HOP L3/L4 FRONTIER (v_l34_frontier) ===\n  Total >128B uncovered core callees: {frontier_count}")
+
     if report_json:
         report_json.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -727,6 +793,9 @@ def run_two_way_audit(ours_db: Path, report_json: Path | None) -> None:
             "ngp_lsp_keys_total": len(ngp_keys),
             "ngp_lsp_keys_present": len(present_ngp),
             "ngp_lsp_keys_missing": missing_ngp,
+            "schema_v2_core_engine": core_summary_list,
+            "schema_v2_subsystems": subsys_summary_list,
+            "schema_v2_l34_frontier_count": frontier_count,
         }
         report_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"\nWrote JSON audit report to {report_json}", flush=True)

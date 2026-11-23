@@ -1,10 +1,12 @@
--- RSF RBR Recovery Map — Schema v1
+-- RSF RBR Recovery Map — Schema v2
 -- Requires SQLite >= 3.38 (STRICT tables, generated columns, FTS5).
 -- Always enable PRAGMA foreign_keys = ON on every connection.
 -- Incorporates proven lessons from NBA 2K14 (F1-F6, F8-F9) and ATS (Schema 2):
 --   - Multi-binary artifact provenance with SHA-256 identity
 --   - Single canonical INTEGER virtual addresses across all layers (+ stored hex)
 --   - First-class cross-binary binary_hooks table for NGP/RSF patches into RBR
+--   - Full Ghidra 12.2 headless call graph, direct PE MSVC RTTI/vtable/ctor map,
+--     and non-destructive function_triage layer (Schema v2, zero row deletion)
 --   - Normalized link tables (no JSON link lists)
 --   - Built-in self-documenting ontology + FTS5 knowledge search
 --   - Rebuild-resilient claim_support / claim_dependencies
@@ -17,7 +19,7 @@ CREATE TABLE metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) STRICT;
-INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
+INSERT INTO metadata(key, value) VALUES ('schema_version', '2');
 
 -- Shipped binaries, archives, and reference artifacts.
 CREATE TABLE artifacts (
@@ -49,7 +51,7 @@ CREATE TABLE evidence (
     id TEXT PRIMARY KEY,
     artifact_id TEXT NOT NULL REFERENCES artifacts(id),
     revision_id TEXT,
-    origin TEXT NOT NULL CHECK (origin IN ('rea', 'static_probe', 'manual_analysis', 'sdk_header', 'rerbr_reference')),
+    origin TEXT NOT NULL CHECK (origin IN ('rea', 'ghidra_headless', 'static_probe', 'manual_analysis', 'sdk_header', 'rerbr_reference')),
     rea_evidence_id TEXT UNIQUE,
     operation TEXT NOT NULL,
     locator TEXT NOT NULL CHECK (length(trim(locator)) > 0),
@@ -156,16 +158,156 @@ CREATE TABLE strings (
     FOREIGN KEY (revision_id, artifact_id) REFERENCES analysis_revisions(id, artifact_id)
 ) STRICT;
 
--- Observed intra-binary call edges (direct / caller-callee records).
+-- Observed intra-binary call edges (REA + full Ghidra 12.2 headless CFG + RTTI ctor->vtable).
 CREATE TABLE call_edges (
     artifact_id TEXT NOT NULL REFERENCES artifacts(id),
     caller_va INTEGER NOT NULL CHECK (caller_va >= 0),
+    callee_space TEXT NOT NULL DEFAULT 'ram' CHECK (callee_space IN ('ram', 'external')),
     callee_va INTEGER NOT NULL CHECK (callee_va >= 0),
-    edge_kind TEXT NOT NULL CHECK (edge_kind IN ('direct', 'indirect', 'external', 'tail', 'vtable')),
+    callee_name TEXT NOT NULL DEFAULT '',
+    callee_ns TEXT NOT NULL DEFAULT '',
+    edge_kind TEXT NOT NULL CHECK (edge_kind IN ('direct', 'indirect', 'external', 'tail', 'vtable', 'fnptr', 'iat')),
     evidence_id TEXT REFERENCES evidence(id),
-    PRIMARY KEY (artifact_id, caller_va, callee_va, edge_kind)
+    PRIMARY KEY (artifact_id, caller_va, callee_space, callee_va, edge_kind)
 ) STRICT;
-CREATE INDEX call_edges_callee ON call_edges(artifact_id, callee_va);
+CREATE INDEX call_edges_callee ON call_edges(artifact_id, callee_space, callee_va);
+
+-- Contiguous statically-linked third-party library bands detected in .text (d3dx9, zlib, Lua, Boost, CRT).
+CREATE TABLE static_lib_bands (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    start_va INTEGER NOT NULL CHECK (start_va >= 0),
+    end_va INTEGER NOT NULL CHECK (end_va > start_va),
+    start_hex TEXT GENERATED ALWAYS AS (printf('0x%08x', start_va)) STORED,
+    end_hex TEXT GENERATED ALWAYS AS (printf('0x%08x', end_va)) STORED,
+    size_bytes INTEGER GENERATED ALWAYS AS (end_va - start_va) STORED,
+    lib_label TEXT NOT NULL,
+    PRIMARY KEY (artifact_id, start_va)
+) STRICT;
+
+-- Direct PE .rdata MSVC RTTI classes & vtable descriptors (plus x64 Ghidra vftables).
+CREATE TABLE rtti_classes (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    vtable_va INTEGER NOT NULL CHECK (vtable_va >= 0),
+    vtable_hex TEXT GENERATED ALWAYS AS (printf('0x%08x', vtable_va)) STORED,
+    col_va INTEGER NOT NULL DEFAULT 0 CHECK (col_va >= 0),
+    vtable_offset INTEGER NOT NULL DEFAULT 0 CHECK (vtable_offset >= 0),
+    demangled_name TEXT NOT NULL,
+    raw_mangled TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    bases_json TEXT NOT NULL DEFAULT '[]',
+    slot_count INTEGER NOT NULL CHECK (slot_count >= 0),
+    ctor_count INTEGER NOT NULL CHECK (ctor_count >= 0),
+    covered_fns INTEGER NOT NULL CHECK (covered_fns >= 0),
+    total_own_bytes INTEGER NOT NULL CHECK (total_own_bytes >= 0),
+    evidence_id TEXT REFERENCES evidence(id),
+    PRIMARY KEY (artifact_id, vtable_va)
+) STRICT;
+CREATE INDEX rtti_classes_domain ON rtti_classes(artifact_id, domain);
+
+-- Individual virtual method slots recovered from PE .rdata vtables.
+CREATE TABLE vtable_slots (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    class_name TEXT NOT NULL,
+    vtable_va INTEGER NOT NULL CHECK (vtable_va >= 0),
+    slot_idx INTEGER NOT NULL CHECK (slot_idx >= 0),
+    func_va INTEGER NOT NULL CHECK (func_va >= 0),
+    evidence_id TEXT REFERENCES evidence(id),
+    PRIMARY KEY (artifact_id, vtable_va, slot_idx)
+) STRICT;
+CREATE INDEX vtable_slots_func ON vtable_slots(artifact_id, func_va);
+
+-- Constructors/destructors referencing a class vtable pointer in .text.
+CREATE TABLE class_ctors (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    class_name TEXT NOT NULL,
+    vtable_va INTEGER NOT NULL CHECK (vtable_va >= 0),
+    func_va INTEGER NOT NULL CHECK (func_va >= 0),
+    evidence_id TEXT REFERENCES evidence(id),
+    PRIMARY KEY (artifact_id, vtable_va, func_va)
+) STRICT;
+CREATE INDEX class_ctors_func ON class_ctors(artifact_id, func_va);
+
+-- Function -> string literal xrefs exported by Ghidra 12.2 headless analysis.
+CREATE TABLE func_strings (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    func_va INTEGER NOT NULL CHECK (func_va >= 0),
+    str_va INTEGER NOT NULL CHECK (str_va >= 0),
+    value TEXT NOT NULL,
+    evidence_id TEXT REFERENCES evidence(id),
+    PRIMARY KEY (artifact_id, func_va, str_va)
+) STRICT;
+CREATE INDEX func_strings_func ON func_strings(artifact_id, func_va);
+
+-- Function -> imported DLL API calls (resolved directly and through import thunks).
+CREATE TABLE func_imports (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    func_va INTEGER NOT NULL CHECK (func_va >= 0),
+    dll_name TEXT NOT NULL,
+    api_name TEXT NOT NULL,
+    evidence_id TEXT REFERENCES evidence(id),
+    PRIMARY KEY (artifact_id, func_va, dll_name, api_name)
+) STRICT;
+CREATE INDEX func_imports_func ON func_imports(artifact_id, func_va);
+
+-- Non-destructive coverage triage overlay (1:1 with Ghidra RAM functions; zero raw rows deleted).
+-- Strictly one-way: depends ONLY on binary/Ghidra/PE facts and curated binary symbols.jsonl
+-- (never reads out/codeql/ours.sqlite).
+CREATE TABLE function_triage (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    entry_va INTEGER NOT NULL CHECK (entry_va >= 0),
+    entry_hex TEXT GENERATED ALWAYS AS (printf('0x%08x', entry_va)) STORED,
+    ghidra_name TEXT NOT NULL,
+    ghidra_ns TEXT NOT NULL DEFAULT '',
+    ghidra_source TEXT NOT NULL DEFAULT 'DEFAULT',
+    is_thunk INTEGER NOT NULL DEFAULT 0 CHECK (is_thunk IN (0, 1)),
+    is_eh INTEGER NOT NULL DEFAULT 0 CHECK (is_eh IN (0, 1)),
+    body_bytes INTEGER NOT NULL DEFAULT 0 CHECK (body_bytes >= 0),
+    body_ranges INTEGER NOT NULL DEFAULT 0 CHECK (body_ranges >= 0),
+    insn_count INTEGER NOT NULL DEFAULT 0 CHECK (insn_count >= 0),
+    indirect_calls INTEGER NOT NULL DEFAULT 0 CHECK (indirect_calls >= 0),
+    in_deg INTEGER NOT NULL DEFAULT 0 CHECK (in_deg >= 0),
+    out_deg INTEGER NOT NULL DEFAULT 0 CHECK (out_deg >= 0),
+    rtti_class TEXT NOT NULL DEFAULT '',
+    rtti_role TEXT NOT NULL DEFAULT '',
+    rtti_domain TEXT NOT NULL DEFAULT '',
+    string_derived_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL,
+    inferred_subsystem TEXT REFERENCES subsystems(id),
+    is_ngp_patched INTEGER NOT NULL DEFAULT 0 CHECK (is_ngp_patched IN (0, 1)),
+    ngp_patch_sites INTEGER NOT NULL DEFAULT 0 CHECK (ngp_patch_sites >= 0),
+    ngp_patch_modules TEXT NOT NULL DEFAULT '',
+    ngp_bypass_status TEXT NOT NULL DEFAULT '',
+    is_hook_handler INTEGER NOT NULL DEFAULT 0 CHECK (is_hook_handler IN (0, 1)),
+    ep_direct_reachable INTEGER NOT NULL DEFAULT 0 CHECK (ep_direct_reachable IN (0, 1)),
+    ep_vtable_reachable INTEGER NOT NULL DEFAULT 0 CHECK (ep_vtable_reachable IN (0, 1)),
+    duplicate_of TEXT NOT NULL DEFAULT '',
+    triage_bucket TEXT NOT NULL CHECK (triage_bucket IN (
+        'in_scope_game', 'unclassified_app', 'third_party_lib', 'compiler_eh_thunk',
+        'trivial_or_signal_glue', 'ui_menu_widget', 'plugin_infra_or_patcher',
+        'cross_binary_duplicate', 'platform_hal', 'replaced_by_ngp', 'out_of_scope'
+    )),
+    triage_reason TEXT NOT NULL,
+    island_id INTEGER,
+    PRIMARY KEY (artifact_id, entry_va)
+) STRICT;
+CREATE INDEX function_triage_bucket ON function_triage(artifact_id, triage_bucket);
+CREATE INDEX function_triage_sub ON function_triage(inferred_subsystem);
+CREATE INDEX function_triage_rtti ON function_triage(artifact_id, rtti_class);
+
+-- Connected call-graph components ("islands") over active engine & unclassified procedures.
+CREATE TABLE call_islands (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    island_id INTEGER NOT NULL CHECK (island_id >= 1),
+    fn_count INTEGER NOT NULL CHECK (fn_count >= 0),
+    total_bytes INTEGER NOT NULL CHECK (total_bytes >= 0),
+    l34_count INTEGER NOT NULL CHECK (l34_count >= 0),
+    ngp_patched_count INTEGER NOT NULL CHECK (ngp_patched_count >= 0),
+    dominant_bucket TEXT NOT NULL,
+    top_classes TEXT NOT NULL DEFAULT '',
+    top_subsystems TEXT NOT NULL DEFAULT '',
+    top_strings TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (artifact_id, island_id)
+) STRICT;
 
 -- First-class cross-binary hooks, runtime patches, and EXE variant diffs.
 -- Captures NGP.dll / rbr_rx.dll patching and calling into RichardBurnsRally_SSE.exe and HedgeHog3D.dll.
@@ -354,5 +496,166 @@ WHERE bh.source_artifact_id = 'ngp_dll'
   AND bh.target_func_va IS NOT NULL
 GROUP BY bh.target_artifact_id, bh.target_func_va, bh.target_func_hex, f.name, f.size_bytes
 ORDER BY hook_site_count DESC;
+
+-- Schema v2 non-destructive coverage & gap triage views.
+CREATE VIEW v_core_engine_summary AS
+SELECT
+    ft.artifact_id,
+    COUNT(*) AS core_fns,
+    ROUND(SUM(ft.body_bytes) / 1024.0, 1) AS core_kb,
+    SUM(CASE WHEN ft.body_bytes > 128 THEN 1 ELSE 0 END) AS substantive_fns_gt128,
+    ROUND(SUM(CASE WHEN ft.body_bytes > 128 THEN ft.body_bytes ELSE 0 END) / 1024.0, 1) AS substantive_kb,
+    SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN 1 ELSE 0 END) AS l34_fns,
+    ROUND(SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN ft.body_bytes ELSE 0 END) / 1024.0, 1) AS l34_kb,
+    ROUND(
+        100.0 * SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN ft.body_bytes ELSE 0 END)
+        / MAX(SUM(ft.body_bytes), 1),
+        1
+    ) AS l34_pct_kb
+FROM function_triage ft
+LEFT JOIN functions f
+    ON f.artifact_id = ft.artifact_id
+   AND f.address_space = 'ram'
+   AND f.entry_va = ft.entry_va
+WHERE ft.triage_bucket = 'in_scope_game'
+GROUP BY ft.artifact_id;
+
+CREATE VIEW v_subsystem_coverage AS
+SELECT
+    COALESCE(ft.inferred_subsystem, '(unassigned)') AS subsystem_id,
+    COUNT(*) AS core_fns,
+    ROUND(SUM(ft.body_bytes) / 1024.0, 1) AS core_kb,
+    SUM(CASE WHEN ft.body_bytes > 128 THEN 1 ELSE 0 END) AS substantive_fns,
+    SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN 1 ELSE 0 END) AS l34_fns,
+    ROUND(SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN ft.body_bytes ELSE 0 END) / 1024.0, 1) AS l34_kb,
+    ROUND(
+        100.0 * SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN ft.body_bytes ELSE 0 END)
+        / MAX(SUM(ft.body_bytes), 1),
+        1
+    ) AS l34_pct_kb
+FROM function_triage ft
+LEFT JOIN functions f
+    ON f.artifact_id = ft.artifact_id
+   AND f.address_space = 'ram'
+   AND f.entry_va = ft.entry_va
+WHERE ft.triage_bucket = 'in_scope_game'
+GROUP BY COALESCE(ft.inferred_subsystem, '(unassigned)')
+ORDER BY core_kb DESC;
+
+CREATE VIEW v_l34_frontier AS
+SELECT
+    ft2.artifact_id,
+    ft2.entry_hex,
+    ft2.body_bytes,
+    COALESCE(ft2.inferred_subsystem, '') AS inferred_subsystem,
+    ft2.display_name,
+    COUNT(DISTINCT ce.caller_va) AS called_by_l34_count,
+    GROUP_CONCAT(DISTINCT ft1.display_name) AS calling_l34_fns,
+    ft2.is_ngp_patched,
+    (SELECT GROUP_CONCAT(value, ' | ') FROM (
+        SELECT value FROM func_strings fs
+        WHERE fs.artifact_id = ft2.artifact_id AND fs.func_va = ft2.entry_va
+        ORDER BY fs.str_va LIMIT 2
+    )) AS sample_strings
+FROM call_edges ce
+JOIN function_triage ft1
+    ON ft1.artifact_id = ce.artifact_id AND ft1.entry_va = ce.caller_va
+JOIN functions f1
+    ON f1.artifact_id = ce.artifact_id AND f1.address_space = 'ram' AND f1.entry_va = ce.caller_va
+JOIN function_triage ft2
+    ON ft2.artifact_id = ce.artifact_id AND ft2.entry_va = ce.callee_va
+LEFT JOIN functions f2
+    ON f2.artifact_id = ce.artifact_id AND f2.address_space = 'ram' AND f2.entry_va = ce.callee_va
+WHERE ce.callee_space = 'ram'
+  AND ce.edge_kind IN ('direct', 'tail', 'vtable', 'fnptr')
+  AND f1.coverage_level IN ('L3', 'L4')
+  AND ft1.triage_bucket = 'in_scope_game'
+  AND COALESCE(f2.coverage_level, 'L0') NOT IN ('L3', 'L4')
+  AND ft2.triage_bucket = 'in_scope_game'
+  AND ft2.body_bytes > 128
+GROUP BY ft2.artifact_id, ft2.entry_va
+ORDER BY called_by_l34_count DESC, ft2.body_bytes DESC;
+
+CREATE VIEW v_unmapped_ngp_targets AS
+SELECT
+    ft.entry_hex,
+    ft.body_bytes,
+    ft.ngp_patch_sites,
+    ft.ngp_patch_modules,
+    ft.ngp_bypass_status,
+    ft.triage_bucket,
+    ft.rtti_domain,
+    ft.display_name,
+    ft.in_deg,
+    ft.out_deg,
+    (SELECT GROUP_CONCAT(value, ' | ') FROM (
+        SELECT value FROM func_strings fs
+        WHERE fs.artifact_id = ft.artifact_id AND fs.func_va = ft.entry_va
+        ORDER BY fs.str_va LIMIT 3
+    )) AS sample_strings
+FROM function_triage ft
+LEFT JOIN functions f
+    ON f.artifact_id = ft.artifact_id
+   AND f.address_space = 'ram'
+   AND f.entry_va = ft.entry_va
+WHERE ft.artifact_id = 'rbr_sse_non4gb'
+  AND ft.is_ngp_patched = 1
+  AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
+ORDER BY ft.body_bytes DESC;
+
+CREATE VIEW v_uncovered_rtti_classes AS
+SELECT
+    artifact_id,
+    domain,
+    demangled_name,
+    vtable_hex,
+    slot_count,
+    ctor_count,
+    ROUND(total_own_bytes / 1024.0, 2) AS own_kb,
+    bases_json
+FROM rtti_classes
+WHERE covered_fns = 0
+  AND domain NOT IN ('third_party_stl_boost', 'signal_slot_glue', 'out_of_scope_remnant', 'platform_hal', 'ui_menu_hud')
+ORDER BY total_own_bytes DESC;
+
+CREATE VIEW v_ngp_core_uncovered AS
+SELECT
+    ft.entry_hex,
+    ft.body_bytes,
+    ft.in_deg,
+    ft.out_deg,
+    ft.is_hook_handler,
+    ft.display_name,
+    (SELECT GROUP_CONCAT(value, ' | ') FROM (
+        SELECT value FROM func_strings fs
+        WHERE fs.artifact_id = ft.artifact_id AND fs.func_va = ft.entry_va
+        ORDER BY fs.str_va LIMIT 3
+    )) AS sample_strings
+FROM function_triage ft
+LEFT JOIN functions f
+    ON f.artifact_id = ft.artifact_id
+   AND f.address_space = 'ram'
+   AND f.entry_va = ft.entry_va
+WHERE ft.artifact_id = 'ngp_dll'
+  AND ft.triage_bucket = 'in_scope_game'
+  AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
+ORDER BY ft.body_bytes DESC;
+
+CREATE VIEW v_gray_zone_audit AS
+SELECT
+    ft.artifact_id,
+    ft.entry_hex,
+    ft.body_bytes,
+    ft.in_deg,
+    ft.out_deg,
+    ft.display_name,
+    (SELECT GROUP_CONCAT(value, ' | ') FROM (
+        SELECT value FROM func_strings fs
+        WHERE fs.artifact_id = ft.artifact_id AND fs.func_va = ft.entry_va
+        ORDER BY fs.str_va LIMIT 3
+    )) AS sample_strings
+FROM function_triage ft
+WHERE ft.triage_bucket = 'unclassified_app'
+ORDER BY ft.body_bytes DESC;
 
 COMMIT;

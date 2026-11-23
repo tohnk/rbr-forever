@@ -1,0 +1,1436 @@
+#!/usr/bin/env python3
+"""Schema v2 Ghidra 12.2 headless call-graph, direct PE MSVC RTTI/vtable/ctor scanner,
+and strictly one-way non-destructive coverage triage module for build_map.py.
+
+Design invariants:
+  1. Strictly one-way / anti-circular: NEVER reads out/codeql/ours.sqlite or out/ref/rerbr/.
+     All triage buckets and RTTI coverage depend ONLY on shipped binary facts (PE bytes,
+     out/ghidra_exports/*.json, binary_hooks) and curated binary knowledge (functions table).
+  2. Non-destructive: never deletes raw function or edge rows; records auditable
+     (triage_bucket, triage_reason) in function_triage.
+  3. True call-edge separation: exclusive-callee exclusion closures (ngp_infra_set,
+     ui_exclusive_set, hal_exclusive_set, replaced_by_ngp) traverse ONLY direct calls/tail
+     jumps—never fnptr_ref edges—so startup patchers referencing runtime hook callbacks by
+     function pointer cannot swallow real NGP runtime handlers into plugin_infra_or_patcher.
+"""
+
+from __future__ import annotations
+
+import bisect
+import hashlib
+import json
+import re
+import sqlite3
+import struct
+from collections import Counter, defaultdict, deque
+from pathlib import Path
+from typing import Callable
+
+GHIDRA_ARTIFACTS = [
+    ("rbr_sse_non4gb", "out/rbr_binaries/vanilla/RichardBurnsRally_SSE.exe", 32),
+    ("hedgehog3d_dll", "out/rbr_game/HedgeHog3D.dll", 32),
+    ("locomotion_dll", "out/rbr_game/LocoMotion.dll", 32),
+    ("ngp_dll", "out/rbr_game/Plugins/NGP.dll", 32),
+    ("rbr_rx_dll", "out/rbr_game/Plugins/rbr_rx.dll", 32),
+    ("ngpfmod_daemon_x64", "out/rbr_game/Plugins/NGP/bin/x64/NgpFmodDaemon.exe", 64),
+]
+
+# Known NGP.dll startup patch-installer & PE-patching infrastructure routines (strictly startup
+# patchers/infra, excluding real runtime physics/setup routines like 0x1003f640).
+NGP_PATCH_INSTALLERS = {
+    0x1008C7A0,
+    0x1008D6D0,
+    0x10090F10,
+    0x100D06C0,
+    0x100D07C0,
+    0x100E6F90,
+    0x100E73A0,
+    0x100E7D00,
+    0x100F1E90,
+    0x100F2790,
+    0x100F45A0,
+    0x100F49D0,
+    0x100FEA20,
+    0x1010D340,
+    0x1010E5F0,
+    0x1010EAC0,
+    0x100E8B10,
+    0x100E8D20,
+    0x10110B40,
+    0x10113770,
+}
+
+# Map ExportGraph.java edge kinds -> Schema v2 canonical (callee_space, edge_kind)
+EDGE_KIND_MAP: dict[str, tuple[str, str]] = {
+    "call": ("ram", "direct"),
+    "call_thunk": ("ram", "direct"),
+    "tail_jump": ("ram", "tail"),
+    "fnptr_ref": ("ram", "fnptr"),
+    "ctor_to_vtable": ("ram", "vtable"),
+    "external_call": ("external", "external"),
+    "external_tail": ("external", "external"),
+    "external_ref": ("external", "external"),
+    "iat_call": ("external", "iat"),
+    "iat_tail": ("external", "iat"),
+}
+
+
+def demangle_msvc_rtti(raw: str) -> str:
+    """Cleanly demangle MSVC RTTI type descriptors like .?AVCFoo@NBar@@ -> NBar::CFoo."""
+    s = raw
+    if s.startswith((".?AV", ".?AU")):
+        s = s[4:]
+    elif s.startswith("."):
+        s = s[1:]
+    if s.endswith("@@"):
+        s = s[:-2]
+
+    def simplify_templates(text: str) -> str:
+        out = []
+        i = 0
+        while i < len(text):
+            if text[i : i + 2] == "?$":
+                i += 2
+                at = text.find("@", i)
+                if at == -1:
+                    out.append(text[i:])
+                    break
+                tname = text[i:at]
+                depth = 1
+                j = at + 1
+                args_buf = []
+                while j < len(text) and depth > 0:
+                    if text[j : j + 2] == "?$":
+                        depth += 1
+                        args_buf.append("?$")
+                        j += 2
+                    elif text[j : j + 2] == "@@":
+                        depth -= 1
+                        if depth > 0:
+                            args_buf.append("@@")
+                        j += 2
+                    else:
+                        args_buf.append(text[j])
+                        j += 1
+                arg_str = "".join(args_buf)
+                inner_classes = re.findall(r"(?:[VUA]|PB|AB|Q)?([A-Z_][A-Za-z0-9_]{2,})@", arg_str)
+                if inner_classes:
+                    arg_disp = ", ".join(dict.fromkeys(inner_classes[:4]))
+                else:
+                    arg_disp = arg_str[:24]
+                out.append(f"{tname}<{arg_disp}>")
+                i = j
+            else:
+                out.append(text[i])
+                i += 1
+        return "".join(out)
+
+    s = simplify_templates(s)
+    parts = [p for p in s.split("@") if p]
+    if len(parts) > 1:
+        parts.reverse()
+    return "::".join(parts) if parts else raw
+
+
+def parse_pe_sections(pe_bytes: bytes) -> tuple[int, dict[str, tuple[int, int, int]]]:
+    pe_off = struct.unpack_from("<I", pe_bytes, 0x3C)[0]
+    nsec = struct.unpack_from("<H", pe_bytes, pe_off + 6)[0]
+    optsz = struct.unpack_from("<H", pe_bytes, pe_off + 20)[0]
+    magic = struct.unpack_from("<H", pe_bytes, pe_off + 24)[0]
+    if magic == 0x20B:
+        img_base = struct.unpack_from("<Q", pe_bytes, pe_off + 24 + 24)[0]
+    else:
+        img_base = struct.unpack_from("<I", pe_bytes, pe_off + 24 + 28)[0]
+    secoff = pe_off + 24 + optsz
+    secs: dict[str, tuple[int, int, int]] = {}
+    for s in range(nsec):
+        o = secoff + s * 40
+        nm = pe_bytes[o : o + 8].rstrip(b"\x00").decode("ascii", "ignore")
+        vsz, vaddr, rsz, rptr = struct.unpack_from("<IIII", pe_bytes, o + 8)
+        secs[nm] = (img_base + vaddr, rptr, min(vsz, rsz))
+    return img_base, secs
+
+
+def read_pe_va(pe_bytes: bytes, secs: dict[str, tuple[int, int, int]], va: int, n: int) -> bytes | None:
+    for sva, srp, ssz in secs.values():
+        if sva <= va and va + n <= sva + ssz:
+            return pe_bytes[srp + (va - sva) : srp + (va - sva) + n]
+    return None
+
+
+def normalized_x86_fingerprint(
+    pe_bytes: bytes, secs: dict[str, tuple[int, int, int]], va: int, body_bytes: int, insn_count: int
+) -> tuple[int, int, str] | None:
+    """Relocation-invariant x86 opcode fingerprint for exact cross-binary NLBLib2 deduplication."""
+    if body_bytes < 48:
+        return None
+    raw = read_pe_va(pe_bytes, secs, va, body_bytes)
+    if not raw or len(raw) < 48:
+        return None
+    arr = bytearray(raw)
+    i = 0
+    n = len(arr)
+    while i < n:
+        b = arr[i]
+        if b in (0xE8, 0xE9, 0x68, 0xA1, 0xA3) and i + 5 <= n:
+            arr[i + 1 : i + 5] = b"\x00\x00\x00\x00"
+            i += 5
+        elif 0xB8 <= b <= 0xBF and i + 5 <= n:
+            arr[i + 1 : i + 5] = b"\x00\x00\x00\x00"
+            i += 5
+        elif b == 0xFF and i + 6 <= n and arr[i + 1] in (0x15, 0x25):
+            arr[i + 2 : i + 6] = b"\x00\x00\x00\x00"
+            i += 6
+        elif b == 0x0F and i + 6 <= n and 0x80 <= arr[i + 1] <= 0x8F:
+            arr[i + 2 : i + 6] = b"\x00\x00\x00\x00"
+            i += 6
+        else:
+            i += 1
+    return (body_bytes, insn_count, hashlib.sha1(arr).hexdigest()[:16])
+
+
+def parse_msvc32_rtti_and_ctors(
+    pe_bytes: bytes,
+    ram_fn_set: set[int],
+    ram_fn_ranges: list[tuple[int, int]],
+) -> dict:
+    """Recover 32-bit MSVC RTTI TypeDescriptors, CompleteObjectLocators, ClassHierarchyDescriptors,
+    vtable slots, and constructor/destructor vtable-write references directly from the PE image."""
+    _img_base, secs = parse_pe_sections(pe_bytes)
+    rdata = secs.get(".rdata")
+    text = secs.get(".text")
+    if not rdata or not text:
+        return {"classes": [], "vtable_slots": [], "ctors": []}
+
+    r_va, r_rp, r_sz = rdata
+    t_va, t_rp, t_sz = text
+    rbytes = pe_bytes[r_rp : r_rp + r_sz]
+    tbytes = pe_bytes[t_rp : t_rp + t_sz]
+
+    td_vas: dict[int, tuple[str, str]] = {}
+    for m in re.finditer(rb"\.\?A[VU][A-Za-z0-9_@$<>?,` ]+@@\x00", pe_bytes):
+        fo = m.start()
+        for sva, srp, ssz in secs.values():
+            if srp <= fo < srp + ssz:
+                td_va = sva + (fo - srp) - 8
+                raw = m.group(0)[:-1].decode("ascii", "ignore")
+                td_vas[td_va] = (raw, demangle_msvc_rtti(raw))
+                break
+
+    cols: dict[int, tuple[int, int, str, str, list[str]]] = {}
+    for off in range(0, len(rbytes) - 20, 4):
+        sig, voff, _cdoff, ptd, pchd = struct.unpack_from("<IIIII", rbytes, off)
+        if sig == 0 and ptd in td_vas and r_va <= pchd < r_va + r_sz - 16:
+            chd_off = pchd - r_va
+            chd_sig, _chd_attr, num_bases, pbase_arr = struct.unpack_from("<IIII", rbytes, chd_off)
+            bases: list[str] = []
+            if chd_sig == 0 and 1 <= num_bases <= 64 and r_va <= pbase_arr < r_va + r_sz - num_bases * 4:
+                barr_off = pbase_arr - r_va
+                for b in range(num_bases):
+                    pbcd = struct.unpack_from("<I", rbytes, barr_off + b * 4)[0]
+                    if r_va <= pbcd < r_va + r_sz - 4:
+                        btd = struct.unpack_from("<I", rbytes, pbcd - r_va)[0]
+                        if btd in td_vas:
+                            bases.append(td_vas[btd][1])
+            raw, dem = td_vas[ptd]
+            cols[r_va + off] = (voff, ptd, raw, dem, bases)
+
+    classes = []
+    vtable_slots = []
+    vtable_to_class: dict[int, str] = {}
+    col_va_set = set(cols.keys())
+
+    meta_offsets = set()
+    for off in range(0, len(rbytes) - 8, 4):
+        ptr = struct.unpack_from("<I", rbytes, off)[0]
+        if ptr in col_va_set:
+            first_fn = struct.unpack_from("<I", rbytes, off + 4)[0]
+            if first_fn in ram_fn_set:
+                meta_offsets.add(off)
+
+    for off in sorted(meta_offsets):
+        col_va = struct.unpack_from("<I", rbytes, off)[0]
+        voff, _ptd, raw, dem, bases = cols[col_va]
+        vtable_va = r_va + off + 4
+        slots = []
+        k = off + 4
+        slot_idx = 0
+        while k + 4 <= len(rbytes):
+            if k in meta_offsets:
+                break
+            fp = struct.unpack_from("<I", rbytes, k)[0]
+            if fp in ram_fn_set:
+                slots.append((slot_idx, fp))
+                slot_idx += 1
+                k += 4
+            else:
+                break
+        if not slots:
+            continue
+        vtable_to_class[vtable_va] = dem
+        classes.append(
+            {
+                "raw_mangled": raw,
+                "demangled": dem,
+                "bases": bases[1:] if (bases and bases[0] == dem) else bases,
+                "vtable_offset": voff,
+                "col_va": col_va,
+                "vtable_va": vtable_va,
+                "slot_count": len(slots),
+            }
+        )
+        for sidx, fp in slots:
+            vtable_slots.append((dem, vtable_va, sidx, fp))
+
+    starts_sorted = sorted(ram_fn_ranges)
+    just_starts = [s for s, _ in starts_sorted]
+
+    def containing_fn(va: int) -> int | None:
+        idx = bisect.bisect_right(just_starts, va) - 1
+        if idx >= 0:
+            s, e = starts_sorted[idx]
+            if s <= va < e:
+                return s
+        return None
+
+    ctors = []
+    seen_ctor = set()
+    for vtable_va, dem in vtable_to_class.items():
+        pat = struct.pack("<I", vtable_va)
+        pos = tbytes.find(pat)
+        while pos != -1:
+            insn_va = t_va + pos
+            fva = containing_fn(insn_va)
+            if fva is not None and (vtable_va, fva) not in seen_ctor:
+                seen_ctor.add((vtable_va, fva))
+                ctors.append((dem, vtable_va, fva))
+            pos = tbytes.find(pat, pos + 1)
+
+    return {"classes": classes, "vtable_slots": vtable_slots, "ctors": ctors}
+
+
+def classify_rtti_domain(dem: str) -> str:
+    d = dem
+    if any(
+        k in d
+        for k in (
+            "std::",
+            "boost::",
+            "type_info",
+            "__non_rtti",
+            "bad_alloc",
+            "bad_cast",
+            "bad_exception",
+            "bad_array",
+            "exception",
+            "ios_base",
+            "ctype_base",
+            "facet",
+            "locale",
+        )
+    ):
+        return "third_party_stl_boost"
+    if any(
+        k in d
+        for k in (
+            "CConnection",
+            "CFuncConnection",
+            "CSignal",
+            "CMultiSignal",
+            "CLink<",
+            "CBinaryFunction",
+            "CUnaryFunction",
+            "CPlainBinaryFunction",
+            "CPlainUnaryFunction",
+        )
+    ):
+        return "signal_slot_glue"
+    if any(k in d for k in ("DualShock", "MemoryUnit", "Multiplayer", "DeveloperSettings", "PhysicsDebugSettings", "CDevEmitterStatsUI")):
+        return "out_of_scope_remnant"
+    if any(k in d for k in ("MyDirect3D", "IDirect3D", "IUnknown", "CDirectSound", "CDirectInput", "C3DMixer", "CD3DHandler", "CWin", "CPCKeyboard", "CPCMouse", "CPCJoystick")):
+        return "platform_hal"
+    if any(k in d for k in ("Car", "Tire", "Tyre", "Wheel", "Engine", "Brake", "Susp", "Diff", "Gear", "Physics", "Solid", "Rigid", "Vehicle", "Drivetrain", "Clutch", "Turbo", "Aero", "Damage", "Repair")):
+        return "physics_vehicle"
+    if any(k in d for k in ("Replay", "Ghost")):
+        return "replay_ghost"
+    if any(k in d for k in ("Menu", "GUI", "Font", "Text", "Hud", "HUD", "Dialog", "Screen", "Page", "Widget", "ButtonUI", "SliderUI", "HeadingUI", "ListUI", "UI")):
+        return "ui_menu_hud"
+    if any(k in d for k in ("Camera", "Render", "Light", "Shader", "Particle", "Sky", "Weather", "Rain", "Fog", "Shadow", "Texture", "CHH_", "NHedgehog", "Geom", "Mesh", "Water", "EnvMap", "Windscreen", "Wiper", "NFilter::", "NStickSystem::")):
+        return "rendering_fx"
+    if any(k in d for k in ("CLM_", "LocoMotion", "Anim", "Skeleton", "Character", "Driver")):
+        return "animation"
+    if any(k in d for k in ("Sound", "Audio", "Voice", "Music", "FMod", "FMOD", "Pacenote", "COgg")):
+        return "audio_pacenote"
+    if any(k in d for k in ("Input", "Controller", "Joystick", "Keyboard", "ForceFeed")):
+        return "input_ffb"
+    if any(k in d for k in ("Stage", "Track", "Season", "Rally", "School", "AI", "Spectator", "Marshal", "Animal", "GameMode", "Application", "World")):
+        return "gameplay_world"
+    return "app_other"
+
+
+def detect_static_lib_bands(
+    artifact_id: str,
+    text_start: int,
+    text_end: int,
+    funcs: list[dict],
+    func_strings: dict[int, list[str]],
+    rtti_func_domains: dict[int, set[str]],
+    curated_vas: set[int],
+    ngp_patched_vas: set[int],
+) -> list[tuple[int, int, str]]:
+    """Detect contiguous statically-linked library bands in .text via 16KB windows."""
+    win_sz = 0x4000
+    lib_kw = [
+        (
+            "d3dx9_lib",
+            re.compile(
+                r"D3DX|d3dx|Direct3DShaderValidator|ps_1_1|vs_1_1|Shader Assembler|d3dxof\.dll|"
+                r"DisableMMX|DisablePSGP|Width too large for libpng|PNG_WRITE_FILLER_SUPPORTED|"
+                r"Invalid number of colors in palette|internal error: unknown node|program too complex|"
+                r"cannot map this dependent|unexpected #elif|literal values outside range|"
+                r"array index out of bounds|intrinsic function '.*' is not|shader cannot compile to|"
+                r"exceeded maximum constant register|cannot match lerp",
+                re.I,
+            ),
+        ),
+        ("zlib_lib", re.compile(r"\bzlib\b|inflate 1\.|deflate 1\.|incorrect header check|invalid block type|unzip 1\.|unknown compression method|invalid window size|oversubscribed dynamic bit", re.I)),
+        ("lua_vm", re.compile(r"tolua_tbl_|tolua_tag_|LUA_|lua_Debug|escape sequence too large|unexpected `\$'|attempt to (call|index|concatenate|perform arithmetic)", re.I)),
+        ("boost_lib", re.compile(r"boost::|libs\\boost\\|asio::detail|property_tree", re.I)),
+        ("crt_static", re.compile(r"runtime error|R60\d\d|Microsoft Visual C\+\+ Runtime Library|pure virtual function call|TLOSS error|SING error|LC_COLLATE|Norwegian-Nynorsk|dbghelp\.dll|ImagehlpApiVersionEx", re.I)),
+    ]
+    game_kw = re.compile(
+        r"\.lsp\b|\.lbs\b|\.sgc\b|\.col\b|\.trk\b|\.dls\b|\.rpl\b|\.sga\b|\.sgs\b|\.fnc\b|"
+        r"TrackSettings|PhysicsEngine|AudioFMOD|Pacenote|WiperEngine|CarTire|CarRim|"
+        r"NHedgehog::|ForceFeedbackSensitivity_NGP|FixUp|Plugins/NGP|MenuGfx|Menusettings|"
+        r"RallySchool|Ghosts/|Maps/Tracks\.ini|g_debris_|START_CLOCK|DLS_ANIMATED_ITEMS|"
+        r"B_spine01|__world_root__|goodsepia\.hlsl",
+        re.I,
+    )
+
+    wins: dict[int, dict] = {}
+    for w in range(text_start // win_sz * win_sz, text_end, win_sz):
+        wins[w] = {"lib": Counter(), "game": 0, "fid_crt": 0, "curated": 0, "ngp_patched": 0, "app_rtti": 0, "fns": 0, "total_bytes": 0}
+
+    for fn in funcs:
+        if fn["is_external"]:
+            continue
+        va = fn["va"]
+        if not (text_start <= va < text_end):
+            continue
+        w = va // win_sz * win_sz
+        st = wins.get(w)
+        if st is None:
+            continue
+        if fn["name"].startswith(("Unwind@", "Catch@", "Catch_All@")) or fn["is_thunk"]:
+            continue
+        st["fns"] += 1
+        st["total_bytes"] += fn["body_bytes"]
+        if va in curated_vas:
+            st["curated"] += 1
+        if va in ngp_patched_vas:
+            st["ngp_patched"] += 1
+        doms = rtti_func_domains.get(va, set())
+        if fn["body_bytes"] > 64 and any(d not in ("third_party_stl_boost", "signal_slot_glue", "platform_hal") for d in doms):
+            st["app_rtti"] += 1
+        if fn["source"] == "ANALYSIS" and any(
+            k in (fn["namespace"] + "::" + fn["name"])
+            for k in ("std::", "__CRT", "__SEH", "___scrt", "_security", "malloc", "free", "memcpy", "memset", "strlen", "sprintf", "fopen", "FID_conflict:", "_atexit", "__onexit", "eh_vector", "_wmemchr", "report_failure")
+        ):
+            st["fid_crt"] += 1
+        for s in func_strings.get(va, ()):
+            for lname, pat in lib_kw:
+                if pat.search(s):
+                    st["lib"][lname] += 1
+            if game_kw.search(s):
+                st["game"] += 1
+
+    ordered = sorted(wins.keys())
+    win_label: dict[int, str | None] = {}
+    for w in ordered:
+        st = wins[w]
+        has_strong_game = st["curated"] > 0 or st["ngp_patched"] >= 2 or st["game"] >= 2 or st["app_rtti"] >= 3
+        if has_strong_game:
+            win_label[w] = None
+            continue
+        tot_lib_hits = sum(st["lib"].values())
+        if tot_lib_hits >= 2:
+            win_label[w] = st["lib"].most_common(1)[0][0]
+        elif st["fns"] >= 10 and st["fid_crt"] >= max(8, st["fns"] * 0.25):
+            win_label[w] = "crt_static"
+        else:
+            win_label[w] = None
+
+    last_game_idx = -1
+    for idx, w in enumerate(ordered):
+        st = wins[w]
+        is_tiny_init_tail = st["fns"] > 0 and st["total_bytes"] / st["fns"] < 70 and idx > len(ordered) * 0.85
+        if is_tiny_init_tail:
+            continue
+        if st["curated"] > 0 or st["ngp_patched"] >= 2 or st["game"] >= 2 or st["app_rtti"] >= 3:
+            last_game_idx = idx
+
+    tail_indices = list(range(last_game_idx + 1, len(ordered)))
+    tail_lib_hits = sum(1 for idx in tail_indices if win_label[ordered[idx]] is not None)
+    if last_game_idx >= 0 and tail_lib_hits >= 3 and artifact_id != "ngp_dll":
+        cur_lbl = None
+        for idx in tail_indices:
+            if win_label[ordered[idx]] is not None:
+                cur_lbl = win_label[ordered[idx]]
+                break
+        for idx in tail_indices:
+            w = ordered[idx]
+            st = wins[w]
+            if st["fns"] > 0 and st["total_bytes"] / st["fns"] < 70 and idx > len(ordered) * 0.92 and win_label[w] is None:
+                continue
+            if win_label[w] is not None:
+                cur_lbl = win_label[w]
+            elif cur_lbl is not None:
+                win_label[w] = cur_lbl
+
+    for idx in range(0, last_game_idx + 1):
+        w = ordered[idx]
+        if win_label[w] is not None:
+            st = wins[w]
+            if sum(st["lib"].values()) < 4 and st["fid_crt"] < 15:
+                win_label[w] = None
+
+    for idx in range(len(ordered)):
+        w = ordered[idx]
+        if win_label[w] is not None:
+            continue
+        st = wins[w]
+        if st["curated"] > 0 or st["ngp_patched"] > 0 or st["app_rtti"] >= 2 or st["game"] > 0:
+            continue
+        prev_lbl = None
+        for p in range(idx - 1, max(-1, idx - 4), -1):
+            if win_label[ordered[p]] is not None:
+                prev_lbl = win_label[ordered[p]]
+                break
+        next_lbl = None
+        for n in range(idx + 1, min(len(ordered), idx + 4)):
+            if win_label[ordered[n]] is not None:
+                next_lbl = win_label[ordered[n]]
+                break
+        if prev_lbl and prev_lbl == next_lbl:
+            win_label[w] = prev_lbl
+
+    bands: list[tuple[int, int, str]] = []
+    for w in ordered:
+        lbl = win_label[w]
+        if not lbl:
+            continue
+        s = max(text_start, w)
+        e = min(text_end, w + win_sz)
+        if bands and bands[-1][2] == lbl and bands[-1][1] == s:
+            bands[-1] = (bands[-1][0], e, lbl)
+        else:
+            bands.append((s, e, lbl))
+    return bands
+
+
+def ingest_ghidra_and_triage(
+    cur: sqlite3.Cursor,
+    root: Path,
+    exports_dir: Path,
+    ensure_revision: Callable[[str, str, str, str | None], str],
+) -> dict[str, int]:
+    """Ingest cached Ghidra 12.2 headless JSON exports + PE MSVC RTTI/vtable/ctor scanner
+    and populate Schema v2 tables strictly from binary + curated index facts."""
+    stats = {
+        "exports_loaded": 0,
+        "call_edges_added": 0,
+        "rtti_classes": 0,
+        "vtable_slots": 0,
+        "class_ctors": 0,
+        "triaged_fns": 0,
+    }
+    if not exports_dir.is_dir():
+        return stats
+
+    valid_subsystems = {r[0] for r in cur.execute("SELECT id FROM subsystems")}
+
+    curated_meta: dict[tuple[str, int], tuple[str, str, str, str]] = {}
+    for art, va, name, sub, cov, notes in cur.execute(
+        "SELECT artifact_id, entry_va, name, COALESCE(subsystem_id,''), coverage_level, COALESCE(notes,'') "
+        "FROM functions WHERE address_space='ram' AND (coverage_level != 'L0' OR subsystem_id IS NOT NULL)"
+    ):
+        curated_meta[(art, va)] = (name, sub, cov, notes)
+
+    ngp_patched_map: dict[tuple[str, int], tuple[int, str]] = {}
+    for target_art, tva, cnt, mods in cur.execute(
+        "SELECT target_artifact_id, target_func_va, hook_site_count, COALESCE(ngp_modules,'') "
+        "FROM v_ngp_patched_rbr_functions"
+    ):
+        ngp_patched_map[(target_art, tva)] = (cnt, mods)
+
+    ngp_exeref_targets: set[int] = {
+        r[0]
+        for r in cur.execute(
+            "SELECT DISTINCT target_func_va FROM binary_hooks "
+            "WHERE source_artifact_id='ngp_dll' AND target_artifact_id='rbr_sse_non4gb' "
+            "AND hook_kind='exe_ref' AND target_func_va IS NOT NULL"
+        )
+    }
+
+    ngp_rbr_code_patches = cur.execute(
+        """
+        SELECT target_va, target_func_va, hook_kind, patch_len
+        FROM binary_hooks
+        WHERE source_artifact_id='ngp_dll' AND target_artifact_id='rbr_sse_non4gb'
+          AND hook_kind IN ('call_patch','patch_site','code_patch','inline_jmp')
+          AND target_va IS NOT NULL AND target_func_va IS NOT NULL
+        """
+    ).fetchall()
+
+    hook_handlers: dict[tuple[str, int], str] = {}
+    for sart, hva, hk, mods in cur.execute(
+        "SELECT source_artifact_id, handler_va, GROUP_CONCAT(DISTINCT hook_kind), GROUP_CONCAT(DISTINCT NULLIF(source_module_label,'')) "
+        "FROM binary_hooks WHERE handler_va IS NOT NULL GROUP BY source_artifact_id, handler_va"
+    ):
+        hook_handlers[(sart, hva)] = f"{hk} [{mods or ''}]"
+
+    hal_dlls = {"D3D9.DLL", "DSOUND.DLL", "DINPUT8.DLL", "USER32.DLL", "GDI32.DLL", "WINMM.DLL", "WS2_32.DLL", "OLE32.DLL", "OLEAUT32.DLL"}
+    game_str_re = re.compile(
+        r"\.lsp\b|\.lbs\b|\.sgc\b|\.col\b|\.trk\b|\.dls\b|\.rpl\b|\.sga\b|\.sgs\b|\.fnc\b|\.mat\b|\.dds\b|\.tga\b|\.wav\b|\.ogg\b|\.bank\b|\.lua\b|\.ini\b|"
+        r"TrackSettings|PhysicsEngine|AudioFMOD|Pacenote|Wiper|CarTire|CarRim|Headlight|Windscreen|Suspension|Drivetrain|Clutch|Turbo|Diff|Brake|Damage|Weather|Rain|Snow|Fog|Spectator|Marshal|RallySchool|Stage|Replay|Ghost|NHedgehog|CLM_|_NGP\b|SetDrawCar|LuaRandom|RX_CONTENT|CollisionModel|MrCarCollision",
+        re.I,
+    )
+    lib_str_re = re.compile(
+        r"D3DX|d3dx|Direct3DShaderValidator|Shader Assembler|\bzlib\b|inflate 1\.|deflate 1\.|incorrect header check|boost::|libs\\boost\\|tolua_tbl_|LUA_|runtime error|R60\d\d",
+        re.I,
+    )
+    oos_str_re = re.compile(
+        r"DualShock|MemoryUnit|Multiplayer|PhysicsDebug|DeveloperSettings|rallysimfans\.hu|rsf_online|anticheat|DxDiag_DirectPlay|szNetworkNotes",
+        re.I,
+    )
+    ngp_infra_str_re = re.compile(
+        r"File Header\n|Machine:|boost::asio|boost::property_tree|Plugins/NGP/telemetry|/telemetry-|Fullscreen Window|Center Menu|Aspect Ratio|VirtualProtect|WriteProcessMemory",
+        re.I,
+    )
+    re_tolua_fn = re.compile(r"(?:#ferror|invalid 'self') in function '([^']+)'")
+    re_ngp_cpp = re.compile(r"\b(rbr::[A-Za-z0-9_]+(?:::[A-Za-z0-9_~]+)+)\b")
+    re_hh_cpp = re.compile(r"\b((?:NHedgehog::)?C?HH_[A-Za-z0-9_]+::[A-Za-z0-9_~]+)\b")
+    re_rx_cpp = re.compile(r"\b((?:DLS_[A-Za-z0-9_]+|C[A-Z][A-Za-z0-9_]+)::[A-Za-z0-9_~]+)\b")
+    tolua_debug_names = {
+        "SetDrawQuadTree",
+        "SetDrawDebugRL",
+        "SetDrawDiffuse",
+        "SetDrawWireframe",
+        "SetDrawSingleTexture",
+        "SetDrawDoubleTexture",
+        "SetDrawVertexColor",
+        "SetCameraDebug",
+        "SetDrawRenderChunkAABB",
+        "SetUseQuadTree",
+    }
+
+    rbr_fingerprints: dict[tuple[int, int, str], int] = {}
+
+    for art_id, rel_path, bits in GHIDRA_ARTIFACTS:
+        exp_path = exports_dir / f"{art_id}.json"
+        if not exp_path.is_file():
+            continue
+        stats["exports_loaded"] += 1
+        d = json.loads(exp_path.read_text(encoding="utf-8"))
+        prog = d["program"]
+        art_sha = cur.execute("SELECT sha256 FROM artifacts WHERE id = ?", (art_id,)).fetchone()[0]
+        if prog.get("sha256") and prog["sha256"].lower() != art_sha.lower():
+            raise RuntimeError(f"SHA-256 mismatch for {exp_path}: export={prog['sha256']} vs artifact={art_sha}")
+
+        ghidra_ver = str(prog.get("ghidra_version") or "12.2")
+        rev_id = ensure_revision(art_id, "ghidra_headless", ghidra_ver, prog.get("sha256"))
+        ev_id = f"ghidra_graph_{art_id}_v1"
+        rel_exp = exp_path.relative_to(root).as_posix()
+        cur.execute(
+            """INSERT OR IGNORE INTO evidence
+               (id, artifact_id, revision_id, origin, rea_evidence_id, operation, locator, basis, coverage, limitations)
+               VALUES (?, ?, ?, 'ghidra_headless', NULL, 'export_graph', ?, 'observed', 'full_binary_cfg_and_pe_rtti',
+                       'Static Ghidra 12.2 headless export + direct PE .rdata MSVC RTTI/vtable scan; indirect/dynamic dispatch beyond vtables is incomplete.')""",
+            (ev_id, art_id, rev_id, rel_exp),
+        )
+
+        pe_bytes = (root / rel_path).read_bytes()
+        _img_base, pe_secs = parse_pe_sections(pe_bytes)
+        text_seg = next((s for s in d["segments"] if s["name"] == ".text"), None)
+        t_start = text_seg["start"] if text_seg else 0
+        t_end = text_seg["end"] if text_seg else 0
+
+        ram_funcs = [f for f in d["functions"] if not f["is_external"]]
+        ram_funcs.sort(key=lambda f: f["va"])
+        ram_fn_set = {f["va"] for f in ram_funcs}
+        ram_fn_by_va = {f["va"]: f for f in ram_funcs}
+
+        # Populate exact functions.size_bytes (and fill end_va where NULL)
+        cur.executemany(
+            """UPDATE functions
+               SET size_bytes = ?, end_va = COALESCE(end_va, ?)
+               WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?""",
+            [(f["body_bytes"], f["va"] + max(f["body_bytes"], 1), art_id, f["va"]) for f in ram_funcs],
+        )
+
+        ram_fn_ranges = []
+        for i, f in enumerate(ram_funcs):
+            nxt = ram_funcs[i + 1]["va"] if i + 1 < len(ram_funcs) else t_end
+            end_approx = max(f["va"] + max(f["body_bytes"], 1), min(nxt, f["va"] + 0x10000))
+            ram_fn_ranges.append((f["va"], end_approx))
+
+        str_by_va = {s["va"]: s["value"] for s in d["strings"]}
+        func_str_map: dict[int, list[tuple[int, str]]] = defaultdict(list)
+        func_str_vals: dict[int, list[str]] = defaultdict(list)
+        for fs in d["func_strings"]:
+            val = str_by_va.get(fs["str_va"], "")
+            if val:
+                func_str_map[fs["func_va"]].append((fs["str_va"], val))
+                func_str_vals[fs["func_va"]].append(val)
+
+        if bits == 32:
+            rtti_data = parse_msvc32_rtti_and_ctors(pe_bytes, ram_fn_set, ram_fn_ranges)
+        else:
+            vfts = [s for s in d["symbols"] if s["name"] == "vftable"]
+            classes64 = [
+                {
+                    "raw_mangled": s["namespace"],
+                    "demangled": s["namespace"],
+                    "bases": [],
+                    "vtable_offset": 0,
+                    "col_va": 0,
+                    "vtable_va": s["va"],
+                    "slot_count": 0,
+                }
+                for s in vfts
+            ]
+            ctors64 = [(sr["sym_ns"], sr["sym_va"], sr["func_va"]) for sr in d["func_sym_refs"] if sr["sym_name"] == "vftable"]
+            rtti_data = {"classes": classes64, "vtable_slots": [], "ctors": ctors64}
+
+        fn_vtable_classes: dict[int, list[tuple[str, int]]] = defaultdict(list)
+        for cls_name, _vva, sidx, fva in rtti_data["vtable_slots"]:
+            fn_vtable_classes[fva].append((cls_name, sidx))
+
+        fn_ctor_classes: dict[int, list[str]] = defaultdict(list)
+        vtable_to_ctors: dict[int, set[int]] = defaultdict(set)
+        for cls_name, vva, fva in rtti_data["ctors"]:
+            fn_ctor_classes[fva].append(cls_name)
+            vtable_to_ctors[vva].add(fva)
+
+        vtable_to_slots: dict[int, list[int]] = defaultdict(list)
+        for _cls_name, vva, _sidx, fva in rtti_data["vtable_slots"]:
+            vtable_to_slots[vva].append(fva)
+
+        fn_rtti_domains: dict[int, set[str]] = defaultdict(set)
+        fn_primary_rtti: dict[int, tuple[str, str, str]] = {}
+        for fva in ram_fn_set:
+            if fva in fn_ctor_classes:
+                clss = fn_ctor_classes[fva]
+                for c in clss:
+                    fn_rtti_domains[fva].add(classify_rtti_domain(c))
+                chosen = clss[-1]
+                fn_primary_rtti[fva] = (chosen, "ctor_dtor", classify_rtti_domain(chosen))
+            if fva in fn_vtable_classes:
+                vlist = fn_vtable_classes[fva]
+                for c, _ in vlist:
+                    fn_rtti_domains[fva].add(classify_rtti_domain(c))
+                if fva not in fn_primary_rtti:
+                    vlist_sorted = sorted(vlist, key=lambda x: (len(x[0]), x[1]))
+                    chosen, sidx = vlist_sorted[0]
+                    role = f"vfn_{sidx:02d}" + (f"_shared_x{len(vlist)}" if len(vlist) > 1 else "")
+                    fn_primary_rtti[fva] = (chosen, role, classify_rtti_domain(chosen))
+
+        # Separate true call/tail graph (`direct_call_adj`) from full reference graph (`direct_ref_adj`)
+        # so exclusive-callee exclusion closures never follow `fnptr_ref` from patch installers!
+        direct_call_adj: dict[int, set[int]] = defaultdict(set)
+        rev_direct_call: dict[int, set[int]] = defaultdict(set)
+        direct_ref_adj: dict[int, set[int]] = defaultdict(set)
+        rev_direct_ref: dict[int, set[int]] = defaultdict(set)
+        in_deg: Counter[int] = Counter()
+        out_deg: Counter[int] = Counter()
+        func_imports_map: dict[int, set[tuple[str, str]]] = defaultdict(set)
+        call_edge_rows = []
+
+        thunk_to_ext: dict[int, tuple[str, str]] = {}
+        for f in ram_funcs:
+            if f["is_thunk"] and f["thunk_target_ext"]:
+                dll = (f["thunk_target_ns"] or "").split("::")[0].upper()
+                thunk_to_ext[f["va"]] = (dll, f["thunk_target_name"] or "")
+
+        for ce in d["call_edges"]:
+            caller = ce["caller"]
+            callee = ce["callee"]
+            cext = ce["callee_ext"]
+            cname = ce.get("callee_name") or ""
+            cns = ce.get("callee_ns") or ""
+            raw_kind = ce["kind"]
+            cspace, schema_kind = EDGE_KIND_MAP.get(raw_kind, ("external" if cext else "ram", "external" if cext else "direct"))
+            call_edge_rows.append((art_id, caller, cspace, callee, cname, cns, schema_kind, ev_id))
+            if cext:
+                dll = cns.split("::")[0].upper() if cns else ""
+                if dll:
+                    func_imports_map[caller].add((dll, cname))
+            elif callee in ram_fn_set:
+                if callee in thunk_to_ext:
+                    func_imports_map[caller].add(thunk_to_ext[callee])
+                direct_ref_adj[caller].add(callee)
+                rev_direct_ref[callee].add(caller)
+                if raw_kind in ("call", "call_thunk", "tail_jump"):
+                    direct_call_adj[caller].add(callee)
+                    rev_direct_call[callee].add(caller)
+                out_deg[caller] += 1
+                in_deg[callee] += 1
+
+        vtable_adj: dict[int, set[int]] = defaultdict(set)
+        for u, vs in direct_ref_adj.items():
+            vtable_adj[u].update(vs)
+        for vva, ctor_vas in vtable_to_ctors.items():
+            for cva in ctor_vas:
+                for sva in vtable_to_slots.get(vva, ()):
+                    if sva != cva:
+                        vtable_adj[cva].add(sva)
+                        call_edge_rows.append((art_id, cva, "ram", sva, "", "", "vtable", ev_id))
+
+        eps = [ep["va"] for ep in d.get("entry_points", []) if ep["va"] in ram_fn_set]
+
+        def bfs(adj: dict[int, set[int]], seeds: list[int]) -> set[int]:
+            vis: set[int] = set()
+            q = deque(seeds)
+            while q:
+                u = q.popleft()
+                if u in vis:
+                    continue
+                vis.add(u)
+                for v in adj.get(u, ()):
+                    if v not in vis:
+                        q.append(v)
+            return vis
+
+        ep_direct = bfs(direct_ref_adj, eps)
+        ep_vtable = bfs(vtable_adj, eps)
+
+        # Layer A: Cross-binary exact duplicate detection (Warthog NLBLib2 in HedgeHog3D & LocoMotion vs RBR.exe)
+        duplicate_of: dict[int, str] = {}
+        if art_id == "rbr_sse_non4gb":
+            for f in ram_funcs:
+                if f["is_thunk"] or f["name"].startswith(("Unwind@", "Catch@", "Catch_All@")):
+                    continue
+                fp = normalized_x86_fingerprint(pe_bytes, pe_secs, f["va"], f["body_bytes"], f["insn_count"])
+                if fp and fp not in rbr_fingerprints:
+                    rbr_fingerprints[fp] = f["va"]
+        elif art_id in ("hedgehog3d_dll", "locomotion_dll"):
+            for f in ram_funcs:
+                if f["is_thunk"] or f["name"].startswith(("Unwind@", "Catch@", "Catch_All@")):
+                    continue
+                if curated_meta.get((art_id, f["va"]), ("", "", "L0", ""))[2] in ("L3", "L4"):
+                    continue
+                fp = normalized_x86_fingerprint(pe_bytes, pe_secs, f["va"], f["body_bytes"], f["insn_count"])
+                if fp and fp in rbr_fingerprints:
+                    duplicate_of[f["va"]] = f"rbr_sse_non4gb:0x{rbr_fingerprints[fp]:08x}"
+
+        # Layer B: NGP call_patch bypassed vanilla RBR callees
+        ngp_bypass_status: dict[int, str] = {}
+        if art_id == "rbr_sse_non4gb":
+            bypassed_by_callers: dict[int, set[int]] = defaultdict(set)
+            for tva, tfunc, _hk, _plen in ngp_rbr_code_patches:
+                for delta in (-1, 0):
+                    b = read_pe_va(pe_bytes, pe_secs, tva + delta, 5)
+                    if b and b[0] in (0xE8, 0xE9):
+                        rel = struct.unpack_from("<i", b, 1)[0]
+                        tgt = (tva + delta) + 5 + rel
+                        if tgt in ram_fn_set and tgt != tfunc:
+                            bypassed_by_callers[tgt].add(tfunc)
+            for vva, pcallers in bypassed_by_callers.items():
+                all_c = rev_direct_call.get(vva, set())
+                rem = all_c - pcallers
+                is_called_back = (vva in ngp_exeref_targets) or ((art_id, vva) in ngp_patched_map)
+                if len(rem) == 0 and len(all_c) > 0:
+                    ngp_bypass_status[vva] = "ngp_wrapped_live" if is_called_back else "ngp_replaced_dead"
+                else:
+                    ngp_bypass_status[vva] = "ngp_partially_bypassed"
+
+        curated_vas = {va for (a, va), (_, _, cov, _) in curated_meta.items() if a == art_id and cov in ("L2", "L3", "L4")}
+        ngp_patched_vas = {va for (a, va) in ngp_patched_map if a == art_id}
+        lib_bands = detect_static_lib_bands(
+            art_id, t_start, t_end, ram_funcs, func_str_vals, fn_rtti_domains, curated_vas, ngp_patched_vas
+        )
+
+        def in_lib_band(va: int) -> str | None:
+            for s, e, lbl in lib_bands:
+                if s <= va < e:
+                    return lbl
+            return None
+
+        # 1-hop exclusive private helper RTTI propagation (true call edges only)
+        fn_inferred_rtti: dict[int, tuple[str, str, str]] = {}
+        for f in ram_funcs:
+            va = f["va"]
+            if va in fn_primary_rtti:
+                continue
+            callers = rev_direct_call.get(va, set())
+            if not callers:
+                continue
+            caller_classes = {fn_primary_rtti[c][0] for c in callers if c in fn_primary_rtti}
+            if len(caller_classes) == 1 and len([c for c in callers if c in fn_primary_rtti]) == len(callers):
+                cls = next(iter(caller_classes))
+                fn_inferred_rtti[va] = (cls, "private_helper", classify_rtti_domain(cls))
+
+        # Layer C: Exclusive UI widget closure in rbr_sse_non4gb (true call edges only)
+        ui_exclusive_set: set[int] = set()
+        if art_id == "rbr_sse_non4gb":
+            for f in ram_funcs:
+                va = f["va"]
+                _r_cls, _, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
+                if r_dom == "ui_menu_hud":
+                    ui_exclusive_set.add(va)
+                elif any(s.startswith(("#ferror in function", "invalid 'self' in function")) for s in func_str_vals.get(va, ())):
+                    ui_exclusive_set.add(va)
+            while True:
+                added = 0
+                for u in list(ui_exclusive_set):
+                    for v in direct_call_adj.get(u, ()):
+                        if v in ui_exclusive_set or (art_id, v) in ngp_patched_map:
+                            continue
+                        if curated_meta.get((art_id, v), ("", "", "L0", ""))[2] in ("L3", "L4"):
+                            continue
+                        if any(game_str_re.search(s) for s in func_str_vals.get(v, ())):
+                            continue
+                        callers = rev_direct_call.get(v, set())
+                        if callers and callers.issubset(ui_exclusive_set):
+                            ui_exclusive_set.add(v)
+                            added += 1
+                if not added:
+                    break
+
+        # Exact string-derived function names
+        str_derived_name: dict[int, str] = {}
+        tolua_fn_names: dict[int, str] = {}
+        for f in ram_funcs:
+            va = f["va"]
+            strs = func_str_vals.get(va, [])
+            if not strs:
+                continue
+            if art_id == "rbr_sse_non4gb":
+                for s in strs:
+                    m = re_tolua_fn.search(s)
+                    if m:
+                        tname = m.group(1)
+                        tolua_fn_names[va] = tname
+                        str_derived_name[va] = f"tolua::{tname}"
+                        break
+            elif art_id == "ngp_dll":
+                for s in strs:
+                    m = re_ngp_cpp.search(s)
+                    if m:
+                        str_derived_name[va] = m.group(1)
+                        break
+            elif art_id == "hedgehog3d_dll":
+                for s in strs:
+                    m = re_hh_cpp.search(s)
+                    if m:
+                        str_derived_name[va] = m.group(1)
+                        break
+            elif art_id == "rbr_rx_dll":
+                for s in strs:
+                    m = re_rx_cpp.search(s)
+                    if m:
+                        str_derived_name[va] = m.group(1)
+                        break
+
+        # Layer D: NGP.dll startup patcher / PE-dumper / status overlay / Boost infra closure
+        # Fixed: strictly traverses direct_call_adj (NOT fnptr_ref!) and never swallows runtime
+        # binary_hooks handler_vas unless explicitly tagged non-native/subsumed/async_signal!
+        ngp_infra_set: set[int] = set()
+        if art_id == "ngp_dll":
+            for f in ram_funcs:
+                va = f["va"]
+                c_name, _c_sub, c_cov, c_notes = curated_meta.get((art_id, va), ("", "", "L0", ""))
+                nlow = c_notes.lower()
+                strs = func_str_vals.get(va, [])
+                str_set = set(strs)
+                is_ngp_status_menu = "Next Generation Physics" in str_set and "Patch" in str_set and "Status" in str_set
+                is_explicit_non_native = c_cov in ("L3", "L4") and any(
+                    k in nlow for k in ("non-native:", "subsumed:", "async signal", "memory patch installer")
+                )
+                is_runtime_handler = (art_id, va) in hook_handlers
+                if va in NGP_PATCH_INSTALLERS or is_ngp_status_menu:
+                    ngp_infra_set.add(va)
+                elif is_explicit_non_native or c_name.startswith(
+                    ("ngp_install_", "ngp_async_signal_emit", "ngp_memory_patch", "ngp_resolve_")
+                ):
+                    ngp_infra_set.add(va)
+                elif (
+                    not is_runtime_handler
+                    and any(ngp_infra_str_re.search(s) for s in strs)
+                    and not any(k in s for s in strs for k in ("_NGP", "AudioFMOD", "CAR_WHEEL", "SpringStiffness", "Tire", "Tyre"))
+                ):
+                    ngp_infra_set.add(va)
+
+            while True:
+                added = 0
+                for u in list(ngp_infra_set):
+                    for v in direct_call_adj.get(u, ()):
+                        if v in ngp_infra_set:
+                            continue
+                        if (art_id, v) in hook_handlers:
+                            continue
+                        _, _, vc, vn = curated_meta.get((art_id, v), ("", "", "L0", ""))
+                        if vc in ("L3", "L4") and "non-native:" not in vn.lower() and "subsumed:" not in vn.lower():
+                            continue
+                        if any(game_str_re.search(s) or "object block" in s.lower() or "geom block" in s.lower() for s in func_str_vals.get(v, ())):
+                            continue
+                        callers = rev_direct_call.get(v, set())
+                        if callers and callers.issubset(ngp_infra_set):
+                            ngp_infra_set.add(v)
+                            added += 1
+                if not added:
+                    break
+
+        # Layer E: Exclusive COM HAL subtrees (true call edges only)
+        hal_exclusive_set: set[int] = set()
+        for f in ram_funcs:
+            va = f["va"]
+            r_cls, _, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
+            if r_dom == "platform_hal":
+                if art_id == "rbr_rx_dll" and r_cls.startswith("MyDirect3D") and f["body_bytes"] > 48:
+                    continue
+                hal_exclusive_set.add(va)
+        while True:
+            added = 0
+            for u in list(hal_exclusive_set):
+                for v in direct_call_adj.get(u, ()):
+                    if v in hal_exclusive_set or (art_id, v) in ngp_patched_map:
+                        continue
+                    if curated_meta.get((art_id, v), ("", "", "L0", ""))[2] in ("L3", "L4"):
+                        continue
+                    callers = rev_direct_call.get(v, set())
+                    if callers and callers.issubset(hal_exclusive_set):
+                        hal_exclusive_set.add(v)
+                        added += 1
+            if not added:
+                break
+
+        # First-pass direct classification for every RAM function (purely binary + curated symbols!)
+        fn_bucket: dict[int, tuple[str, str]] = {}
+        for f in ram_funcs:
+            va = f["va"]
+            gname = f["name"]
+            gns = f["namespace"]
+            gsrc = f["source"]
+            is_eh = 1 if gname.startswith(("Unwind@", "Catch@", "Catch_All@")) else 0
+            is_thunk = f["is_thunk"] or (1 if gname.startswith("thunk_") else 0)
+            body_b = f["body_bytes"]
+
+            _c_name, _c_sub, c_cov, c_notes = curated_meta.get((art_id, va), ("", "", "L0", ""))
+            notes_low = c_notes.lower()
+            c_non_native = 1 if (c_cov in ("L3", "L4") and any(k in notes_low for k in ("non-native:", "subsumed:", "win32-only", "d3d9-only", "dsound-only"))) else 0
+            is_patched = 1 if (art_id, va) in ngp_patched_map else 0
+            is_handler = 1 if (art_id, va) in hook_handlers else 0
+            bypass = ngp_bypass_status.get(va, "")
+
+            r_cls, _r_role, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
+            strs = func_str_vals.get(va, [])
+            imps = func_imports_map.get(va, set())
+            imp_dlls = {dll for dll, _ in imps}
+            band = in_lib_band(va)
+
+            has_game_str = any(game_str_re.search(s) for s in strs)
+            has_lib_str = any(lib_str_re.search(s) for s in strs)
+            has_oos_str = any(oos_str_re.search(s) for s in strs)
+
+            if is_eh:
+                bucket, reason = "compiler_eh_thunk", "msvc_eh_funclet"
+            elif is_thunk:
+                bucket, reason = "compiler_eh_thunk", "jmp_thunk"
+            elif gsrc == "ANALYSIS" and any(
+                k in gname
+                for k in ("__SEH_", "__security_", "__CRT_INIT", "_atexit", "__onexit", "__ArrayUnwind", "eh_vector_", "report_failure", "___report_", "__chkstk", "_alloca_probe", "_ftol")
+            ):
+                bucket, reason = "compiler_eh_thunk", "crt_compiler_helper"
+            elif r_dom == "third_party_stl_boost":
+                bucket, reason = "third_party_lib", f"rtti_stl_boost:{r_cls}"
+            elif band is not None and not (r_dom and r_dom not in ("third_party_stl_boost", "signal_slot_glue")) and c_cov not in ("L3", "L4"):
+                bucket, reason = "third_party_lib", f"static_lib_band:{band}"
+            elif va in duplicate_of:
+                bucket, reason = "cross_binary_duplicate", f"dup_of:{duplicate_of[va]}"
+            elif va in ngp_infra_set:
+                bucket, reason = "plugin_infra_or_patcher", ("ngp_patch_installer" if va in NGP_PATCH_INSTALLERS else "ngp_infra_telemetry_or_async")
+            elif bypass == "ngp_replaced_dead" and not is_patched:
+                bucket, reason = "replaced_by_ngp", "all_static_callers_patched_no_exeref"
+            elif c_cov in ("L2", "L3", "L4") and not c_non_native:
+                bucket, reason = "in_scope_game", f"curated_{c_cov}"
+            elif c_non_native:
+                bucket, reason = "platform_hal", "curated_non_native_or_subsumed"
+            elif tolua_fn_names.get(va) in tolua_debug_names:
+                bucket, reason = "out_of_scope", f"tolua_debug_toggle:{tolua_fn_names[va]}"
+            elif va in ui_exclusive_set:
+                bucket, reason = "ui_menu_widget", (f"ui_rtti:{r_cls}" if r_cls else "ui_exclusive_helper_or_tolua")
+            elif is_patched:
+                bucket, reason = "in_scope_game", "ngp_patched_target"
+            elif r_dom == "out_of_scope_remnant" or (has_oos_str and not has_game_str):
+                bucket, reason = "out_of_scope", f"remnant_or_oos:{r_cls or 'string'}"
+            elif has_lib_str and not has_game_str and not r_cls:
+                bucket, reason = "third_party_lib", "lib_string_ref"
+            elif gsrc == "ANALYSIS" and not r_cls and not has_game_str and (
+                gns.startswith(("std::", "boost::"))
+                or gname.startswith(("FID_conflict:", "??", "_malloc", "_free", "_memcpy", "_memset", "_memmove", "_strlen", "_strcmp", "_strcpy", "_sprintf", "_fopen", "_fclose"))
+                or "std::" in gns
+            ):
+                bucket, reason = "third_party_lib", f"ghidra_fid:{gns or gname}"
+            elif r_dom == "signal_slot_glue":
+                bucket, reason = "trivial_or_signal_glue", f"signal_slot_rtti:{r_cls}"
+            elif va in hal_exclusive_set:
+                bucket, reason = "platform_hal", f"hal_rtti_or_subtree:{r_cls or 'callee'}"
+            elif r_cls:
+                bucket, reason = "in_scope_game", f"app_rtti:{r_dom}"
+            elif has_game_str:
+                bucket, reason = "in_scope_game", "game_string_ref"
+            elif is_handler:
+                bucket, reason = "in_scope_game", "plugin_hook_handler"
+            elif (imp_dlls & hal_dlls) and not has_game_str:
+                reason = "hal_import_large_spotcheck" if body_b > 256 else "hal_import_direct"
+                bucket = "platform_hal"
+            elif body_b <= 24 and out_deg[va] == 0:
+                bucket, reason = "trivial_or_signal_glue", "tiny_leaf_<=24B"
+            else:
+                bucket, reason = "unclassified_app", "no_direct_anchor"
+
+            fn_bucket[va] = (bucket, reason)
+
+        # Call-graph propagation for unclassified_app
+        in_scope_seeds = [va for va, (b, _) in fn_bucket.items() if b == "in_scope_game"]
+        q = deque(in_scope_seeds)
+        seen_prop = set(in_scope_seeds)
+        while q:
+            u = q.popleft()
+            for v in vtable_adj.get(u, ()):
+                if v in seen_prop or v not in fn_bucket:
+                    continue
+                if fn_bucket[v][0] == "unclassified_app":
+                    fn_bucket[v] = ("in_scope_game", "callee_of_in_scope")
+                    seen_prop.add(v)
+                    q.append(v)
+
+        for _ in range(3):
+            changed = 0
+            for va, (b, _) in list(fn_bucket.items()):
+                if b != "unclassified_app":
+                    continue
+                if any(fn_bucket.get(c, ("", ""))[0] == "in_scope_game" for c in direct_ref_adj.get(va, set())):
+                    fn_bucket[va] = ("in_scope_game", "caller_of_in_scope")
+                    changed += 1
+            if not changed:
+                break
+
+        # Propagate replaced_by_ngp to exclusive private callees of dead replaced functions
+        if art_id == "rbr_sse_non4gb":
+            dead_set = {va for va, (b, _) in fn_bucket.items() if b == "replaced_by_ngp"}
+            while True:
+                added = 0
+                for u in list(dead_set):
+                    for v in direct_call_adj.get(u, ()):
+                        if v in dead_set or v not in fn_bucket:
+                            continue
+                        if fn_bucket[v][0] not in ("in_scope_game", "unclassified_app"):
+                            continue
+                        if (art_id, v) in ngp_patched_map or v in ngp_exeref_targets:
+                            continue
+                        if curated_meta.get((art_id, v), ("", "", "L0", ""))[2] in ("L3", "L4"):
+                            continue
+                        callers = rev_direct_call.get(v, set())
+                        if callers and callers.issubset(dead_set):
+                            fn_bucket[v] = ("replaced_by_ngp", "exclusive_callee_of_replaced")
+                            dead_set.add(v)
+                            added += 1
+                if not added:
+                    break
+
+        # Connected components ("islands") over active engine + unclassified graph
+        excluded_for_islands = {"compiler_eh_thunk", "third_party_lib", "cross_binary_duplicate", "plugin_infra_or_patcher"}
+        active_nodes = {va for va, (b, _) in fn_bucket.items() if b not in excluded_for_islands}
+        undir: dict[int, set[int]] = defaultdict(set)
+        for u in active_nodes:
+            for v in vtable_adj.get(u, ()):
+                if v in active_nodes:
+                    undir[u].add(v)
+                    undir[v].add(u)
+
+        fn_island: dict[int, int] = {}
+        islands_rows = []
+        iid = 0
+        for u in sorted(active_nodes):
+            if u in fn_island:
+                continue
+            iid += 1
+            comp = []
+            dq = deque([u])
+            fn_island[u] = iid
+            while dq:
+                x = dq.popleft()
+                comp.append(x)
+                for y in undir.get(x, ()):
+                    if y not in fn_island:
+                        fn_island[y] = iid
+                        dq.append(y)
+            tot_b = sum(ram_fn_by_va[x]["body_bytes"] for x in comp)
+            l34_c = sum(1 for x in comp if curated_meta.get((art_id, x), ("", "", "L0", ""))[2] in ("L3", "L4"))
+            pat_c = sum(1 for x in comp if (art_id, x) in ngp_patched_map)
+            dom_b = Counter(fn_bucket[x][0] for x in comp).most_common(1)[0][0]
+            cls_cnt: Counter[str] = Counter()
+            sub_cnt: Counter[str] = Counter()
+            str_list: list[str] = []
+            for x in comp:
+                rc = (fn_primary_rtti.get(x) or fn_inferred_rtti.get(x) or ("", "", ""))[0]
+                if rc:
+                    cls_cnt[rc] += 1
+                cs = curated_meta.get((art_id, x), ("", "", "L0", ""))[1]
+                if cs:
+                    sub_cnt[cs] += 1
+                for s in func_str_vals.get(x, ())[:2]:
+                    if len(str_list) < 8 and len(s) >= 4:
+                        str_list.append(s[:50])
+            islands_rows.append(
+                (
+                    art_id,
+                    iid,
+                    len(comp),
+                    tot_b,
+                    l34_c,
+                    pat_c,
+                    dom_b,
+                    ", ".join(f"{k}({v})" for k, v in cls_cnt.most_common(6)),
+                    ", ".join(f"{k}({v})" for k, v in sub_cnt.most_common(4)),
+                    " | ".join(dict.fromkeys(str_list[:5])),
+                )
+            )
+
+        # Infer canonical subsystem (mapped strictly onto subsystems.id)
+        inferred_sub: dict[int, str] = {}
+        rtti_dom_to_sub = {
+            "physics_vehicle": "physics_ngp",
+            "rendering_fx": "rendering",
+            "animation": "animation_locomotion",
+            "audio_pacenote": "audio_fmod",
+            "input_ffb": "input_ffb_plugins",
+            "replay_ghost": "race_loop_ui",
+            "gameplay_world": "race_loop_ui",
+            "ui_menu_hud": "race_loop_ui",
+        }
+        for f in ram_funcs:
+            va = f["va"]
+            _, c_sub, _, _ = curated_meta.get((art_id, va), ("", "", "L0", ""))
+            if c_sub and c_sub in valid_subsystems:
+                inferred_sub[va] = c_sub
+                continue
+            r_cls, _, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
+            strs_joined = " ".join(func_str_vals.get(va, []))
+            p_mods = ngp_patched_map.get((art_id, va), (0, ""))[1]
+
+            if art_id == "rbr_rx_dll":
+                inferred_sub[va] = "btb_rx_stages"
+            elif art_id == "locomotion_dll":
+                inferred_sub[va] = "animation_locomotion"
+            elif art_id == "ngpfmod_daemon_x64":
+                inferred_sub[va] = "audio_fmod"
+            elif art_id == "hedgehog3d_dll":
+                if any(k in (r_cls + " " + strs_joined) for k in ("Collision", "AABB")):
+                    inferred_sub[va] = "collision_stage"
+                elif any(k in r_cls for k in ("DiskLoader", "File")):
+                    inferred_sub[va] = "assets_vfs"
+                elif "Animation" in r_cls:
+                    inferred_sub[va] = "animation_locomotion"
+                else:
+                    inferred_sub[va] = "rendering"
+            elif r_cls.startswith("CCarSound"):
+                inferred_sub[va] = "audio_fmod"
+            elif "Pacenote" in r_cls or "Pacenote" in strs_joined or "PACENOTES" in strs_joined:
+                inferred_sub[va] = "input_ffb_plugins"
+            elif r_dom in rtti_dom_to_sub:
+                inferred_sub[va] = rtti_dom_to_sub[r_dom]
+            elif "Sound" in p_mods or any(k in strs_joined for k in ("AudioFMOD", ".bank", ".ogg", "audio\\cars", "MUSICPC")):
+                inferred_sub[va] = "audio_fmod"
+            elif "Next Generation Physics" in p_mods or any(k in strs_joined for k in ("_NGP", "SpringStiffness", "CenterDiff", "Rebound", "FastBump", "MaxSteeringLock", "WheelInertia")):
+                inferred_sub[va] = "physics_ngp"
+            elif any(k in strs_joined for k in (".dls", ".trk", ".col", ".mat", "TrackWeather", "TrackSettings", "object block", "geom block")):
+                inferred_sub[va] = "collision_stage"
+            elif any(k in strs_joined for k in ("DIGIDASH", "FRCFEEDBK", "I_STEER", "ForceFeedback")):
+                inferred_sub[va] = "input_ffb_plugins"
+            elif any(k in strs_joined for k in (".lbs", ".sgc", ".dds", ".hlsl", "Wiper", "Splash", "g_debris_", "flare", "START_CLOCK")):
+                inferred_sub[va] = "rendering"
+            elif any(k in strs_joined for k in ("Rally", "Stage", "Season", "Replay", "Ghost", "S_YARD_TRIAL", "RS_RVWL", "CApplication::Tic", "Menu")):
+                inferred_sub[va] = "race_loop_ui"
+            elif any(k in strs_joined for k in (".ini", ".rbz", ".dat", "Cars.ini", "Tracks.ini")):
+                inferred_sub[va] = "assets_vfs"
+
+        for _ in range(2):
+            updates: dict[int, str] = {}
+            for f in ram_funcs:
+                va = f["va"]
+                if va in inferred_sub:
+                    continue
+                if fn_bucket[va][0] not in ("in_scope_game", "unclassified_app"):
+                    continue
+                nbrs = list(direct_ref_adj.get(va, ())) + list(rev_direct_ref.get(va, ()))
+                votes = Counter(inferred_sub[n] for n in nbrs if n in inferred_sub)
+                if votes:
+                    top_sub, top_cnt = votes.most_common(1)[0]
+                    if top_cnt / sum(votes.values()) >= 0.6:
+                        updates[va] = top_sub
+            inferred_sub.update(updates)
+            if not updates:
+                break
+
+        # Insert mechanical & triage tables
+        cur.executemany(
+            """INSERT OR IGNORE INTO call_edges
+               (artifact_id, caller_va, callee_space, callee_va, callee_name, callee_ns, edge_kind, evidence_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            call_edge_rows,
+        )
+        stats["call_edges_added"] += len(call_edge_rows)
+
+        cur.executemany(
+            "INSERT OR IGNORE INTO static_lib_bands(artifact_id, start_va, end_va, lib_label) VALUES (?, ?, ?, ?)",
+            [(art_id, s, e, lbl) for s, e, lbl in lib_bands],
+        )
+
+        rtti_cls_rows = []
+        for c in rtti_data["classes"]:
+            vva = c["vtable_va"]
+            ctors_set = vtable_to_ctors.get(vva, set())
+            slots_set = set(vtable_to_slots.get(vva, ()))
+            own_fns = ctors_set | slots_set
+            cov_c = sum(1 for x in own_fns if curated_meta.get((art_id, x), ("", "", "L0", ""))[2] in ("L3", "L4"))
+            own_b = sum(ram_fn_by_va[x]["body_bytes"] for x in own_fns if x in ram_fn_by_va)
+            rtti_cls_rows.append(
+                (
+                    art_id,
+                    vva,
+                    c["col_va"],
+                    c["vtable_offset"],
+                    c["demangled"],
+                    c["raw_mangled"],
+                    classify_rtti_domain(c["demangled"]),
+                    json.dumps(c["bases"]),
+                    c["slot_count"],
+                    len(ctors_set),
+                    cov_c,
+                    own_b,
+                    ev_id,
+                )
+            )
+        cur.executemany(
+            """INSERT OR IGNORE INTO rtti_classes
+               (artifact_id, vtable_va, col_va, vtable_offset, demangled_name, raw_mangled, domain,
+                bases_json, slot_count, ctor_count, covered_fns, total_own_bytes, evidence_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            rtti_cls_rows,
+        )
+        stats["rtti_classes"] += len(rtti_cls_rows)
+
+        cur.executemany(
+            "INSERT OR IGNORE INTO vtable_slots(artifact_id, class_name, vtable_va, slot_idx, func_va, evidence_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [(art_id, cn, vva, sidx, fva, ev_id) for cn, vva, sidx, fva in rtti_data["vtable_slots"]],
+        )
+        stats["vtable_slots"] += len(rtti_data["vtable_slots"])
+
+        cur.executemany(
+            "INSERT OR IGNORE INTO class_ctors(artifact_id, class_name, vtable_va, func_va, evidence_id) VALUES (?, ?, ?, ?, ?)",
+            [(art_id, cn, vva, fva, ev_id) for cn, vva, fva in rtti_data["ctors"]],
+        )
+        stats["class_ctors"] += len(rtti_data["ctors"])
+
+        cur.executemany(
+            "INSERT OR IGNORE INTO func_strings(artifact_id, func_va, str_va, value, evidence_id) VALUES (?, ?, ?, ?, ?)",
+            [(art_id, fva, sva, val, ev_id) for fva, pairs in func_str_map.items() for sva, val in pairs],
+        )
+
+        cur.executemany(
+            "INSERT OR IGNORE INTO func_imports(artifact_id, func_va, dll_name, api_name, evidence_id) VALUES (?, ?, ?, ?, ?)",
+            [(art_id, fva, dll, api, ev_id) for fva, pairs in func_imports_map.items() for dll, api in pairs],
+        )
+
+        triage_rows = []
+        for f in ram_funcs:
+            va = f["va"]
+            gname = f["name"]
+            gns = f["namespace"]
+            gsrc = f["source"]
+            is_eh = 1 if gname.startswith(("Unwind@", "Catch@", "Catch_All@")) else 0
+            is_thunk = f["is_thunk"] or (1 if gname.startswith("thunk_") else 0)
+            c_name, _c_sub, _c_cov, _c_notes = curated_meta.get((art_id, va), ("", "", "L0", ""))
+            p_info = ngp_patched_map.get((art_id, va))
+            is_patched = 1 if p_info else 0
+            p_sites = p_info[0] if p_info else 0
+            p_mods = p_info[1] if p_info else ""
+            is_handler = 1 if (art_id, va) in hook_handlers else 0
+            r_cls, r_role, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
+            s_name = str_derived_name.get(va, "")
+            bucket, reason = fn_bucket[va]
+
+            if c_name and not c_name.startswith("FUN_"):
+                disp = c_name
+            elif s_name:
+                disp = s_name
+            elif r_cls:
+                disp = f"{r_cls}::{r_role}"
+            elif gsrc != "DEFAULT" and not gname.startswith("FUN_"):
+                disp = f"{gns}::{gname}" if (gns and gns != "Global") else gname
+            else:
+                disp = gname
+
+            sub_val = inferred_sub.get(va)
+            if sub_val not in valid_subsystems:
+                sub_val = None
+
+            triage_rows.append(
+                (
+                    art_id,
+                    va,
+                    gname,
+                    gns,
+                    gsrc,
+                    is_thunk,
+                    is_eh,
+                    f["body_bytes"],
+                    f["body_ranges"],
+                    f["insn_count"],
+                    f["indirect_calls"],
+                    in_deg[va],
+                    out_deg[va],
+                    r_cls,
+                    r_role,
+                    r_dom,
+                    s_name,
+                    disp,
+                    sub_val,
+                    is_patched,
+                    p_sites,
+                    p_mods,
+                    ngp_bypass_status.get(va, ""),
+                    is_handler,
+                    1 if va in ep_direct else 0,
+                    1 if va in ep_vtable else 0,
+                    duplicate_of.get(va, ""),
+                    bucket,
+                    reason,
+                    fn_island.get(va),
+                )
+            )
+        cur.executemany(
+            """INSERT OR IGNORE INTO function_triage
+               (artifact_id, entry_va, ghidra_name, ghidra_ns, ghidra_source, is_thunk, is_eh,
+                body_bytes, body_ranges, insn_count, indirect_calls, in_deg, out_deg,
+                rtti_class, rtti_role, rtti_domain, string_derived_name, display_name,
+                inferred_subsystem, is_ngp_patched, ngp_patch_sites, ngp_patch_modules,
+                ngp_bypass_status, is_hook_handler, ep_direct_reachable, ep_vtable_reachable,
+                duplicate_of, triage_bucket, triage_reason, island_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            triage_rows,
+        )
+        stats["triaged_fns"] += len(triage_rows)
+
+        cur.executemany(
+            """INSERT OR IGNORE INTO call_islands
+               (artifact_id, island_id, fn_count, total_bytes, l34_count, ngp_patched_count,
+                dominant_bucket, top_classes, top_subsystems, top_strings)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            islands_rows,
+        )
+
+    return stats

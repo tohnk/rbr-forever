@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Build the Stage 1 RSF RBR SQLite recovery map (analysis/recovery/index.sqlite).
+"""Build the RSF RBR SQLite recovery map (analysis/recovery/index.sqlite, Schema v2).
 
 Reads:
   - out/rea_bundles/*.json (REA Ghidra + PE evidence bundles)
-  - out/rbr_game/ and out/rbr_binaries/ (read-only static probes & asset census)
+  - out/ghidra_exports/*.json (Ghidra 12.2 headless full CFG + string/symbol exports)
+  - out/rbr_game/ and out/rbr_binaries/ (read-only static probes, PE RTTI/vtable scan & asset census)
   - analysis/knowledge/*.jsonl (git-tracked curated knowledge & ontology)
-  - analysis/recovery/schema.sql (Schema v1 DDL)
+  - analysis/recovery/schema.sql (Schema v2 DDL)
 
 Writes atomically to analysis/recovery/index.sqlite and runs PRAGMA checks + ANALYZE.
+Strictly one-way: NEVER reads out/codeql/ours.sqlite or out/ref/rerbr/.
 """
 
 from __future__ import annotations
@@ -25,16 +27,20 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import graph_triage
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCHEMA_PATH = ROOT / "analysis" / "recovery" / "schema.sql"
 KNOWLEDGE_DIR = ROOT / "analysis" / "knowledge"
 BUNDLES_DIR = ROOT / "out" / "rea_bundles"
+GHIDRA_EXPORTS_DIR = ROOT / "out" / "ghidra_exports"
 GAME_DIR = ROOT / "out" / "rbr_game"
 BINS_DIR = ROOT / "out" / "rbr_binaries"
 DB_PATH = ROOT / "analysis" / "recovery" / "index.sqlite"
 TMP_DB_PATH = ROOT / "analysis" / "recovery" / "index.sqlite.tmp"
 
-BUILDER_VERSION = "0.2.0"
+BUILDER_VERSION = "0.3.0"
 
 ARTIFACTS_SPEC = [
     ("rbr_sse_non4gb", "executable", "out/rbr_binaries/vanilla/RichardBurnsRally_SSE.exe", "x86", 32, 0x00400000, "Rally7App.pdb", "Base RBR 1.02 SSE executable (identical to Non4GB)"),
@@ -1019,6 +1025,9 @@ def main() -> int:
                     (ga["artifact_id"], va),
                 )
 
+    # 8b. Schema v2: Ingest Ghidra 12.2 headless exports, PE MSVC RTTI/vtables, and non-destructive triage
+    ghidra_stats = graph_triage.ingest_ghidra_and_triage(cur, ROOT, GHIDRA_EXPORTS_DIR, ensure_revision)
+
     # 9. Load ontology + enforce completeness (F4)
     ont = load_jsonl(KNOWLEDGE_DIR / "ontology.jsonl")
     for row in ont:
@@ -1096,9 +1105,23 @@ def main() -> int:
     # Print verification report
     vconn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     print(f"Built {DB_PATH} ({DB_PATH.stat().st_size / 1e6:.2f} MB)")
-    for tbl in ["artifacts", "analysis_revisions", "evidence", "segments", "functions", "pe_imports", "pe_exports", "strings", "call_edges", "binary_hooks", "asset_formats", "claims", "claim_support", "gaps", "ontology_tables", "ontology_edge_kinds"]:
+    for tbl in [
+        "artifacts", "analysis_revisions", "evidence", "segments", "functions", "pe_imports",
+        "pe_exports", "strings", "call_edges", "binary_hooks", "static_lib_bands",
+        "rtti_classes", "vtable_slots", "class_ctors", "func_strings", "func_imports",
+        "function_triage", "call_islands", "asset_formats", "claims", "claim_support",
+        "gaps", "ontology_tables", "ontology_edge_kinds",
+    ]:
         cnt = vconn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
         print(f"  {tbl:22} {cnt:>7}")
+    if ghidra_stats["exports_loaded"] > 0:
+        print("\nCore engine summary (v_core_engine_summary, in_scope_game):")
+        for row in vconn.execute("SELECT artifact_id, core_fns, core_kb, substantive_fns_gt128, l34_fns, l34_kb, l34_pct_kb FROM v_core_engine_summary ORDER BY artifact_id"):
+            print(f"  {row[0]:20} fns={row[1]:>5}  kb={row[2]:>6.1f}  >128B={row[3]:>4}  L3/L4={row[4]:>3} ({row[5]:>5.1f} KB / {row[6]:>4.1f}%)")
+        frontier_cnt = vconn.execute("SELECT COUNT(*) FROM v_l34_frontier").fetchone()[0]
+        ngp_unmapped_cnt = vconn.execute("SELECT COUNT(*) FROM v_unmapped_ngp_targets WHERE triage_bucket = 'in_scope_game'").fetchone()[0]
+        rtti_uncov_cnt = vconn.execute("SELECT COUNT(*) FROM v_uncovered_rtti_classes").fetchone()[0]
+        print(f"  Gap queues: v_l34_frontier={frontier_cnt}, v_unmapped_ngp_targets(core)={ngp_unmapped_cnt}, v_uncovered_rtti_classes={rtti_uncov_cnt}")
     print("\nFunctions per binary (ram vs external):")
     for row in vconn.execute("SELECT artifact_id, address_space, COUNT(*) FROM functions GROUP BY artifact_id, address_space ORDER BY artifact_id, address_space"):
         print(f"  {row[0]:20} {row[1]:10} {row[2]:>7}")
