@@ -1,0 +1,17 @@
+[package]
+name = "rbr-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.29"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+png = "0.17"
+pollster = "0.4"
+rbr-formats = { path = "../rbr-formats" }
+wgpu = "24"
+
+[lints]
+workspace = true

@@ -1,0 +1,194 @@
+use std::path::PathBuf;
+
+use glam::{Quat, Vec3};
+use rbr_gameplay::{
+    DrivelineSample, DrivelineTrack, StageEvent, StagePhase, StageSession, format_stage_time,
+};
+use rbr_physics::{CarInputs, VehicleState, WheelState};
+
+fn make_vehicle_at(pos: Vec3, speed_mps: f32, gear_idx: usize, rpm: f32) -> VehicleState {
+    VehicleState {
+        cog_pos_phys: pos,
+        car_origin_phys: pos,
+        orientation_phys: Quat::IDENTITY,
+        linear_vel_phys: Vec3::new(0.0, -speed_mps, 0.0),
+        angular_vel_phys: Vec3::ZERO,
+        forward_speed_mps: speed_mps,
+        speed_kmh: speed_mps * 3.6,
+        engine_rpm: rpm,
+        engine_torque_nm: 200.0,
+        gear_idx,
+        shift_cooldown_s: 0.0,
+        sim_time_s: 0.0,
+        wheels: std::array::from_fn(|_| WheelState::default()),
+        ..VehicleState::default()
+    }
+}
+
+#[test]
+fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
+    let samples: Vec<DrivelineSample> = (0..=100)
+        .map(|i| DrivelineSample {
+            position: Vec3::new(0.0, -(i as f32) * 10.0, 0.0),
+            tangent: Vec3::NEG_Y,
+            distance_m: (i as f32) * 10.0,
+        })
+        .collect();
+    let track = DrivelineTrack::from_samples(samples);
+    let markers = rbr_formats::dls::DlsStageMarkers {
+        start_m: 0.0,
+        split1_m: Some(300.0),
+        split2_m: Some(650.0),
+        finish_m: 950.0,
+        stop_control_m: Some(990.0),
+    };
+    let catalog = rbr_formats::pacenote::PaceNoteCatalog::load_from_game_root(
+        std::path::Path::new("/nonexistent"),
+    );
+    let notes = vec![
+        rbr_formats::dls::DlsCalloutNote {
+            note_id: 8, // FOUR_RIGHT
+            flags: rbr_formats::pacenote::flags::DONT_CUT,
+            distance_m: 120.0,
+        },
+        rbr_formats::dls::DlsCalloutNote {
+            note_id: 2, // THREE_LEFT
+            flags: rbr_formats::pacenote::flags::LONG | rbr_formats::pacenote::flags::TIGHTENS_BAD,
+            distance_m: 260.0,
+        },
+    ];
+    let scheduler = rbr_gameplay::PaceNoteScheduler::new(notes, catalog);
+    let mut session = StageSession::from_parts(
+        "test-stage".to_string(),
+        42,
+        track,
+        markers,
+        scheduler,
+        Vec3::ZERO,
+        false,
+    );
+
+    let inputs = CarInputs::default();
+
+    // 1. Countdown: creep early -> false start (+10s), then tick through 3..2..1..GO!
+    let mut saw_beeps = Vec::new();
+    let mut saw_false_start = false;
+    for step in 0..40 {
+        let pos = if (5..10).contains(&step) {
+            Vec3::new(0.0, -1.5, 0.0)
+        } else {
+            Vec3::ZERO
+        };
+        let v = make_vehicle_at(pos, 0.0, 2, 1200.0);
+        for ev in session.update(&v, &inputs, 0.1) {
+            match ev {
+                StageEvent::CountdownBeep(d) => saw_beeps.push(d),
+                StageEvent::FalseStart { penalty_s } => {
+                    assert!((penalty_s - 10.0).abs() < 1e-4);
+                    saw_false_start = true;
+                }
+                _ => {}
+            }
+        }
+        if matches!(session.phase, StagePhase::Running) {
+            break;
+        }
+    }
+    assert!(saw_false_start, "expected false start penalty");
+    assert_eq!(saw_beeps, vec![3, 2, 1, 0]);
+    assert!(matches!(session.phase, StagePhase::Running));
+
+    // 2. Drive through pacenotes, splits, Call-for-Help, and finish.
+    let mut fired_notes = Vec::new();
+    let mut splits = Vec::new();
+    let mut finished = false;
+    let mut called_help = false;
+
+    for i in 0..100 {
+        let dist = i as f32 * 10.0;
+        let lat = if i == 40 { 20.0 } else { 0.0 };
+        let v = make_vehicle_at(Vec3::new(lat, -dist, 0.0), 25.0, 3, 5500.0);
+        for ev in session.update(&v, &inputs, 0.4) {
+            match ev {
+                StageEvent::PaceNoteAudio { label, .. } => fired_notes.push(label),
+                StageEvent::SplitCrossed { split_index, .. } => splits.push(split_index),
+                StageEvent::StageFinished { .. } => finished = true,
+                _ => {}
+            }
+        }
+        if i == 40 && !called_help {
+            assert!(session.is_off_track());
+            let (respawn_pos, respawn_fwd, ev) = session.trigger_call_for_help();
+            assert!((respawn_pos.x).abs() < 1e-3);
+            assert!(respawn_fwd.y < -0.9);
+            assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if (penalty_s - 5.0).abs() < 1e-4));
+            called_help = true;
+        }
+    }
+
+    assert_eq!(fired_notes.len(), 2);
+    assert!(fired_notes[0].contains("RIGHT 4"));
+    assert!(fired_notes[0].contains("DON'T CUT"));
+    assert!(fired_notes[1].contains("LONG"));
+    assert!(fired_notes[1].contains("TIGHTENS BAD"));
+    assert_eq!(splits, vec![1, 2]);
+    assert!(finished);
+    let StagePhase::Finished(res) = &session.phase else {
+        panic!("expected StagePhase::Finished");
+    };
+    assert!((res.penalties_s - 15.0).abs() < 1e-4); // 10s false start + 5s call for help
+    assert_eq!(res.resets_count, 1);
+    assert_eq!(format_stage_time(65.43), "01:05.43");
+}
+
+#[test]
+fn real_rsf_loch_ard_and_kaihuavaara_stage_sessions_load_and_fire_voice_clips() {
+    let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("out/rbr_game");
+    if !game_root.is_dir() {
+        eprintln!("skipping real stage session test: out/rbr_game missing");
+        return;
+    }
+
+    for stem in ["Maps/127-Loch Ard/track-127_N", "Maps/track-10_O"] {
+        let base = game_root.join(stem);
+        let dl = DrivelineTrack::load_for_stage(&base);
+        assert!(dl.len() > 200, "expected driveline for {stem}");
+        let (start_pos, _) = dl.sample_at_distance(80.0).unwrap();
+        let mut session = StageSession::load_for_stage(&game_root, &base, start_pos, true);
+        assert!(
+            session.pacenotes.note_count() >= 50,
+            "{stem} should have >=50 pacenotes, got {}",
+            session.pacenotes.note_count()
+        );
+        assert!(
+            session.stage_length_m() > 3000.0,
+            "{stem} stage length too short: {}",
+            session.stage_length_m()
+        );
+
+        // Simulate gliding along the first 1,000m of the real driveline and verify real .ogg voice clips fire!
+        let mut clips_fired = 0usize;
+        let mut notes_fired = 0usize;
+        let inputs = CarInputs::default();
+        for step in 0..100 {
+            let d = 80.0 + step as f32 * 10.0;
+            let (pos, _) = session.driveline.sample_at_distance(d).unwrap();
+            let v = make_vehicle_at(pos, 22.0, 3, 5000.0);
+            for ev in session.update(&v, &inputs, 0.45) {
+                if let StageEvent::PaceNoteAudio { clips, .. } = ev {
+                    notes_fired += 1;
+                    for p in &clips {
+                        assert!(p.is_file(), "missing pacenote ogg: {}", p.display());
+                    }
+                    clips_fired += clips.len();
+                }
+            }
+        }
+        assert!(
+            notes_fired >= 5 && clips_fired >= 5,
+            "{stem}: expected >=5 pacenote audio calls & clips, got {notes_fired} notes / {clips_fired} clips"
+        );
+    }
+}

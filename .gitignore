@@ -1,0 +1,18 @@
+# Large proprietary game installer archives and unpacked game files
+rsf_installer_files/
+out/
+
+# Rust build artifacts
+target/
+
+# Local analysis caches, Ghidra projects, and generated DB snapshots
+analysis/ghidra/
+analysis/cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# macOS / editor noise
+.DS_Store
+*.swp

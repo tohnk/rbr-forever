@@ -1,0 +1,14 @@
+[package]
+name = "rbr-gameplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam = "0.29"
+rbr-formats = { path = "../rbr-formats" }
+rbr-physics = { path = "../rbr-physics" }
+thiserror = "2"
+
+[lints]
+workspace = true

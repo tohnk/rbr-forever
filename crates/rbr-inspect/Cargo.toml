@@ -1,0 +1,12 @@
+[package]
+name = "rbr-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI asset inspector for RSF RBR game directories and binary formats"
+
+[dependencies]
+rbr-formats = { path = "../rbr-formats" }
+
+[lints]
+workspace = true

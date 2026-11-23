@@ -1,0 +1,816 @@
+//! Headless GPU integration test verifying real RBR stage + car loading and rasterization.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use glam::Vec3;
+use rbr_render::scene::{LodClass, TextureAsset};
+use rbr_render::{
+    BtbShaderMode, Camera, CameraPreset, CarLoadOptions, DrawSurface, EffectSurfaceKind, GpuVertex,
+    RenderLayer, Renderer, SceneData, StageLoadOptions, TyreKind, WheelEffectInput,
+    load_car_into_scene, load_stage,
+};
+
+fn game_root() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()?
+        .parent()?
+        .join("out")
+        .join("rbr_game");
+    root.is_dir().then_some(root)
+}
+
+#[test]
+fn headless_renders_vanilla_stage_and_car_with_non_trivial_pixels() {
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    let mut scene = load_stage(&root, &StageLoadOptions::new("Maps/track-10_O"))
+        .expect("load vanilla track-10_O");
+    assert_eq!(scene.stage_textures_resolved, scene.stage_textures_total);
+    assert!(scene.stage_textures_total >= 40);
+
+    let mut car_opts = CarLoadOptions::new("Cars/xsara/xsara.sgc");
+    car_opts.tyre = TyreKind::Snow;
+    load_car_into_scene(&root, &car_opts, &mut scene).expect("load xsara car");
+    assert_eq!(scene.car_textures_resolved, scene.car_textures_total);
+    assert!(scene.car_textures_total >= 15);
+
+    let mut renderer = Renderer::new_headless(&scene).expect("create headless wgpu renderer");
+    let cam = Camera::from_preset(CameraPreset::Start, scene.start_pose);
+    let rgba = renderer
+        .render_to_rgba8(320, 180, &cam)
+        .expect("render offscreen frame");
+    assert_eq!(rgba.len(), 320 * 180 * 4);
+
+    // Ensure the rendered frame is neither blank nor flat sky: verify strong luminance & RGB diversity.
+    let mut distinct_quantized: HashSet<[u8; 3]> = HashSet::new();
+    let mut non_zero_pixels = 0usize;
+    for px in rgba.as_chunks::<4>().0 {
+        if px[0] > 0 || px[1] > 0 || px[2] > 0 {
+            non_zero_pixels += 1;
+        }
+        distinct_quantized.insert([px[0] >> 3, px[1] >> 3, px[2] >> 3]);
+    }
+    assert!(
+        non_zero_pixels > (320 * 180) / 2,
+        "frame mostly black: {non_zero_pixels} non-zero pixels"
+    );
+    assert!(
+        distinct_quantized.len() > 80,
+        "frame too uniform (only {} quantized colors — geometry likely missing)",
+        distinct_quantized.len()
+    );
+}
+
+#[test]
+fn shaders_ini_resolves_c2_s1600_and_all_rsf_cars_textures() {
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // 1. Citroen C2 S1600 omits embedded .dds material chunks from C2s1600.sgc and defines
+    //    its livery exclusively in C2s1600_shaders.ini + [TSDefault].
+    let mut scene = load_stage(&root, &StageLoadOptions::new("Maps/127-Loch Ard/track-127_N"))
+        .expect("load Loch Ard");
+    let mut c2_opts = CarLoadOptions::new("Cars/CITROEN_C2_s1600/C2s1600.sgc");
+    c2_opts.tyre = TyreKind::Gravel;
+    load_car_into_scene(&root, &c2_opts, &mut scene).expect("load C2s1600 car");
+    assert_eq!(
+        scene.car_textures_resolved, scene.car_textures_total,
+        "C2s1600 must resolve 100% of its shaders.ini textures"
+    );
+    assert!(
+        scene.car_textures_total >= 15,
+        "expected >= 15 C2s1600 car material textures, got {}",
+        scene.car_textures_total
+    );
+
+    let mut renderer = Renderer::new_headless(&scene).expect("create headless wgpu renderer");
+    let cam = Camera::from_preset(CameraPreset::Car, scene.start_pose);
+    let rgba = renderer
+        .render_to_rgba8(320, 180, &cam)
+        .expect("render C2s1600 hero frame");
+    // Verify red/yellow livery pixels are actually rendered on screen (not untextured grey).
+    let saturated_pixels = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| {
+            let max_c = px[0].max(px[1]).max(px[2]);
+            let min_c = px[0].min(px[1]).min(px[2]);
+            px[0] > 120 && max_c.saturating_sub(min_c) > 60
+        })
+        .count();
+    assert!(
+        saturated_pixels > 500,
+        "C2s1600 hero render lacks red/yellow livery saturation (only {saturated_pixels} saturated pixels)"
+    );
+
+    // 2. Verify every RSF car under Cars/*/*.sgc resolves exterior textures cleanly via
+    //    .sgc + <car>_shaders.ini without error.
+    let cars_dir = root.join("Cars");
+    let mut car_count = 0usize;
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&cars_dir)
+        .expect("read Cars/")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sgc"))
+            {
+                let rel = p.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
+                let mut car_scene = rbr_render::SceneData::new();
+                let mut opts = CarLoadOptions::new(&rel);
+                opts.tyre = TyreKind::Gravel;
+                load_car_into_scene(&root, &opts, &mut car_scene)
+                    .unwrap_or_else(|e| panic!("failed to load {rel}: {e}"));
+                let textured_draws = car_scene.draws.iter().filter(|d| d.tex0 != 0).count();
+                assert!(
+                    car_scene.car_textures_resolved >= 4 && textured_draws >= 5,
+                    "{rel}: expected >= 4 resolved car textures and >= 5 textured draws, got {}/{} textures, {} textured draws",
+                    car_scene.car_textures_resolved,
+                    car_scene.car_textures_total,
+                    textured_draws
+                );
+                car_count += 1;
+            }
+        }
+    }
+    assert!(car_count >= 100, "expected >= 100 RSF cars checked, got {car_count}");
+}
+
+fn push_cw_horizontal_quad(
+    scene: &mut SceneData,
+    half_x: f32,
+    half_z: f32,
+    y: f32,
+    color: [f32; 4],
+) -> (u32, u32) {
+    let v_off = scene.vertices.len() as u32;
+    let i_off = scene.indices.len() as u32;
+    let corners = [
+        ([-half_x, y, -half_z], [0.0, 0.0]),
+        ([-half_x, y, half_z], [0.0, 1.0]),
+        ([half_x, y, half_z], [1.0, 1.0]),
+        ([half_x, y, -half_z], [1.0, 0.0]),
+    ];
+    for (pos, uv) in corners {
+        scene.vertices.push(GpuVertex {
+            position: pos,
+            normal: [0.0, 1.0, 0.0],
+            color,
+            uv0: uv,
+            uv1: uv,
+        });
+    }
+    scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    (v_off, i_off)
+}
+
+fn mean_center_rgb(rgba: &[u8], width: u32, height: u32, half_box: u32) -> [f32; 3] {
+    let cx = width / 2;
+    let cy = height / 2;
+    let mut sum = [0.0f64; 3];
+    let mut n = 0u32;
+    for y in (cy - half_box)..=(cy + half_box) {
+        for x in (cx - half_box)..=(cx + half_box) {
+            let idx = ((y * width + x) * 4) as usize;
+            sum[0] += f64::from(rgba[idx]);
+            sum[1] += f64::from(rgba[idx + 1]);
+            sum[2] += f64::from(rgba[idx + 2]);
+            n += 1;
+        }
+    }
+    let inv = 1.0 / f64::from(n.max(1));
+    [
+        (sum[0] * inv) as f32,
+        (sum[1] * inv) as f32,
+        (sum[2] * inv) as f32,
+    ]
+}
+
+#[test]
+fn directional_shadow_map_darkens_occluded_ground_pixels() {
+    let mut scene = SceneData::new();
+    // Sun nearly straight overhead so an elevated occluder casts its shadow squarely on (0, 0, 0).
+    scene.atmosphere.sun_to_dir = Vec3::new(0.0, 0.99, 0.14).normalize();
+    scene.atmosphere.fog_start = 500.0;
+    scene.atmosphere.fog_end = 2000.0;
+
+    let (g_v, g_i) = push_cw_horizontal_quad(&mut scene, 12.0, 12.0, 0.0, [1.0, 1.0, 1.0, 1.0]);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::ZERO,
+        vertex_offset: g_v,
+        first_index: g_i,
+        index_count: 6,
+        tex0: 0,
+        tex1: None,
+        tex2: None,
+        tex3: None,
+        has_second_tex: false,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [0.5, 0.5, 0.5],
+        alpha_cutout: false,
+        alpha_ref: 0.5,
+        lit: false,
+        is_sky: false,
+        emissive_boost: 0.0,
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        shininess: 8.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+    });
+
+    // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
+    let (o_v, o_i) = push_cw_horizontal_quad(&mut scene, 3.0, 3.0, 5.5, [1.0, 1.0, 1.0, 1.0]);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::new(0.0, 5.5, 0.0),
+        vertex_offset: o_v,
+        first_index: o_i,
+        index_count: 6,
+        tex0: 0,
+        tex1: None,
+        tex2: None,
+        tex3: None,
+        has_second_tex: false,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [0.5, 0.5, 0.5],
+        alpha_cutout: false,
+        alpha_ref: 0.5,
+        lit: false,
+        is_sky: false,
+        emissive_boost: 0.0,
+        base_color: [0.2, 0.2, 0.2, 1.0],
+        shininess: 8.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+    });
+
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let cam = Camera::look_at(Vec3::new(0.0, 2.4, -6.5), Vec3::new(0.0, 0.0, 0.0), 55.0);
+
+    renderer.set_shadows_enabled(false);
+    let unshadowed = renderer.render_to_rgba8(160, 120, &cam).expect("render unshadowed");
+    renderer.set_shadows_enabled(true);
+    let shadowed = renderer.render_to_rgba8(160, 120, &cam).expect("render shadowed");
+
+    let rgb_off = mean_center_rgb(&unshadowed, 160, 120, 8);
+    let rgb_on = mean_center_rgb(&shadowed, 160, 120, 8);
+    let lum_off = (rgb_off[0] + rgb_off[1] + rgb_off[2]) / 3.0;
+    let lum_on = (rgb_on[0] + rgb_on[1] + rgb_on[2]) / 3.0;
+    assert!(
+        lum_off > 190.0 && lum_on < lum_off * 0.80,
+        "directional shadow map failed to darken occluded ground: off={lum_off:.1}, on={lum_on:.1}"
+    );
+}
+
+#[test]
+fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output() {
+    let render_variant = |mode: BtbShaderMode,
+                          tex2_rgba: Option<[u8; 4]>,
+                          tex3_rgba: Option<[u8; 4]>,
+                          spec_color: [f32; 3],
+                          shininess: f32|
+     -> [f32; 3] {
+        let mut scene = SceneData::new();
+        // Sun opposite the camera in Z and tilted toward +X so tilted normals & Blinn-Phong
+        // specular half-vector strongly discriminate Bump, Specular, and BumpSpecular.
+        scene.atmosphere.sun_to_dir = Vec3::new(0.65, 0.55, 0.52).normalize();
+        scene.atmosphere.ambient_color = [0.30, 0.30, 0.30];
+        scene.atmosphere.diffuse_color = [1.0, 1.0, 1.0];
+        scene.atmosphere.car_ambient_scale = 1.0;
+        scene.atmosphere.car_diffuse_scale = 1.0;
+        scene.atmosphere.fog_start = 500.0;
+        scene.atmosphere.fog_end = 2000.0;
+
+        let base_tex = scene.textures.len();
+        scene
+            .textures
+            .push(TextureAsset::solid_rgba("grey_diffuse", [165, 165, 165, 255]));
+        let tex2 = tex2_rgba.map(|rgba| {
+            let idx = scene.textures.len();
+            scene.textures.push(TextureAsset::solid_rgba("aux2", rgba));
+            idx
+        });
+        let tex3 = tex3_rgba.map(|rgba| {
+            let idx = scene.textures.len();
+            scene.textures.push(TextureAsset::solid_rgba("aux3", rgba));
+            idx
+        });
+
+        let (v_off, i_off) = push_cw_horizontal_quad(&mut scene, 6.0, 6.0, 0.0, [1.0, 1.0, 1.0, 1.0]);
+        scene.draws.push(DrawSurface {
+            layer: RenderLayer::Opaque,
+            lod: LodClass::Always,
+            bounds_center: Vec3::ZERO,
+            vertex_offset: v_off,
+            first_index: i_off,
+            index_count: 6,
+            tex0: base_tex,
+            tex1: None,
+            tex2,
+            tex3,
+            has_second_tex: false,
+            vert_lerp_blend: false,
+            btb_shader_mode: mode,
+            specular_color: spec_color,
+            alpha_cutout: false,
+            alpha_ref: 0.5,
+            lit: false,
+            is_sky: false,
+            emissive_boost: 0.0,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            shininess,
+            transform_slot: 0,
+            light_switch: None,
+            detachable_panel: None,
+        });
+
+        let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+        renderer.set_shadows_enabled(false);
+        let cam = Camera::look_at(Vec3::new(0.0, 5.2, -5.0), Vec3::ZERO, 50.0);
+        let rgba = renderer.render_to_rgba8(128, 128, &cam).expect("render btb variant");
+        mean_center_rgb(&rgba, 128, 128, 10)
+    };
+
+    // 1. BTB_DiffuseBump: normal tilted toward sun (+X) > flat normal > normal tilted away (-X).
+    let bump_flat = render_variant(
+        BtbShaderMode::Bump,
+        Some([128, 128, 255, 255]),
+        None,
+        [0.5, 0.5, 0.5],
+        8.0,
+    );
+    let bump_toward_sun = render_variant(
+        BtbShaderMode::Bump,
+        Some([250, 128, 140, 255]),
+        None,
+        [0.5, 0.5, 0.5],
+        8.0,
+    );
+    let bump_away_sun = render_variant(
+        BtbShaderMode::Bump,
+        Some([5, 128, 140, 255]),
+        None,
+        [0.5, 0.5, 0.5],
+        8.0,
+    );
+    let lum = |rgb: [f32; 3]| (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+    assert!(
+        lum(bump_toward_sun) > lum(bump_flat) + 8.0 && lum(bump_flat) > lum(bump_away_sun) + 12.0,
+        "BTB_DiffuseBump normal perturbation ordering failed: toward={:.1} flat={:.1} away={:.1}",
+        lum(bump_toward_sun),
+        lum(bump_flat),
+        lum(bump_away_sun)
+    );
+
+    // 2. BTB_DiffuseSpecular: adds bright Blinn-Phong highlight over flat diffuse.
+    let spec = render_variant(
+        BtbShaderMode::Specular,
+        None,
+        Some([255, 255, 255, 255]),
+        [1.0, 1.0, 1.0],
+        10.0,
+    );
+    assert!(
+        lum(spec) > lum(bump_flat) + 18.0,
+        "BTB_DiffuseSpecular should brighten over flat lit surface: spec={:.1} vs flat={:.1}",
+        lum(spec),
+        lum(bump_flat)
+    );
+
+    // 3. BTB_DiffuseBumpSpecular: combines tilted normal modulation + specular map.
+    let bump_spec = render_variant(
+        BtbShaderMode::BumpSpecular,
+        Some([250, 128, 140, 255]),
+        Some([255, 255, 255, 255]),
+        [1.0, 1.0, 1.0],
+        10.0,
+    );
+    assert!(
+        (lum(bump_spec) - lum(bump_toward_sun)).abs() > 10.0,
+        "BTB_DiffuseBumpSpecular ({:.1}) should differ from pure Bump ({:.1})",
+        lum(bump_spec),
+        lum(bump_toward_sun)
+    );
+
+    // 4. BTB_DiffuseMultiplyAdd: darkens grey by multiplierTexture and injects blue additiveTexture.
+    let std_grey = render_variant(BtbShaderMode::Standard, None, None, [0.5, 0.5, 0.5], 8.0);
+    let mult_add = render_variant(
+        BtbShaderMode::MultiplyAdd,
+        Some([128, 128, 128, 255]),
+        Some([0, 0, 200, 255]),
+        [0.5, 0.5, 0.5],
+        8.0,
+    );
+    assert!(
+        (std_grey[0] - std_grey[2]).abs() < 4.0
+            && mult_add[0] < std_grey[0] - 40.0
+            && mult_add[2] > mult_add[0] + 80.0,
+        "BTB_DiffuseMultiplyAdd color equation failed: std={std_grey:?}, mult_add={mult_add:?}"
+    );
+}
+
+#[test]
+fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
+    let mut scene = SceneData::new();
+    scene.atmosphere.fog_start = 500.0;
+    scene.atmosphere.fog_end = 2000.0;
+    let (g_v, g_i) = push_cw_horizontal_quad(&mut scene, 18.0, 24.0, 0.0, [1.0, 1.0, 1.0, 1.0]);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::ZERO,
+        vertex_offset: g_v,
+        first_index: g_i,
+        index_count: 6,
+        tex0: 0,
+        tex1: None,
+        tex2: None,
+        tex3: None,
+        has_second_tex: false,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [0.5, 0.5, 0.5],
+        alpha_cutout: false,
+        alpha_ref: 0.5,
+        lit: false,
+        is_sky: false,
+        emissive_boost: 0.0,
+        base_color: [0.68, 0.68, 0.68, 1.0],
+        shininess: 8.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+    });
+
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    renderer.set_shadows_enabled(false);
+    let cam = Camera::look_at(Vec3::new(0.0, 3.2, -4.0), Vec3::new(0.0, 0.4, 5.5), 60.0);
+
+    // Simulate 45 frames of hard gravel sliding across the visible ground plane.
+    for step in 0..45 {
+        let z = 0.5 + step as f32 * 0.22;
+        let wheel_l = WheelEffectInput {
+            grounded: true,
+            contact_pos: Vec3::new(-0.75, 0.0, z),
+            contact_normal: Vec3::Y,
+            spray_origin: Vec3::new(-0.75, 0.22, z),
+            velocity: Vec3::new(1.5, 0.0, 13.0),
+            slip_ratio: 0.55,
+            slip_angle: 0.26,
+            normal_load: 4200.0,
+            tyre_width: 0.23,
+            surface: EffectSurfaceKind::Gravel,
+            water_depth_m: 0.0,
+        };
+        let wheel_r = WheelEffectInput {
+            contact_pos: Vec3::new(0.75, 0.0, z),
+            spray_origin: Vec3::new(0.75, 0.22, z),
+            ..wheel_l
+        };
+        renderer.update_effects(&[wheel_l, wheel_r, wheel_l, wheel_r], 1.0 / 60.0);
+    }
+
+    let (skids, particles) = renderer.effect_counts();
+    assert!(
+        skids >= 20 && particles >= 30,
+        "expected active skidmarks & gravel dust particles, got skids={skids} particles={particles}"
+    );
+    let with_fx = renderer.render_to_rgba8(240, 160, &cam).expect("render with effects");
+
+    renderer.clear_effects();
+    assert_eq!(renderer.effect_counts(), (0, 0));
+    let clear_fx = renderer.render_to_rgba8(240, 160, &cam).expect("render cleared");
+
+    let changed_pixels = with_fx
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(clear_fx.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0])
+                .max(a[1].abs_diff(b[1]))
+                .max(a[2].abs_diff(b[2]))
+                > 10
+        })
+        .count();
+    assert!(
+        changed_pixels > 500,
+        "skidmarks + gravel particles should visibly modify > 500 pixels on GPU, got {changed_pixels}"
+    );
+}
+
+fn count_diff_pixels(a: &[u8], b: &[u8], threshold: u8) -> usize {
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(p, q)| {
+            p[0].abs_diff(q[0])
+                .max(p[1].abs_diff(q[1]))
+                .max(p[2].abs_diff(q[2]))
+                > threshold
+        })
+        .count()
+}
+
+#[test]
+fn live_rally_world_lights_steering_deform_props_and_sga_characters_render_on_gpu() {
+    use glam::Mat4;
+    use rbr_render::{
+        DetachedPanelPose, DynamicPropRenderItem, VehicleLightState,
+        load_animated_character_into_scene,
+    };
+
+    let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    let accent_sgc = game_root.join("Cars/ACCENT/ACCENT.sgc");
+    let marshal_sgs = game_root.join("SGS/ar_marshal_00.sgs");
+    let countdown_sga = game_root.join("SGA/anim_countdown.sga");
+    if !accent_sgc.exists() || !marshal_sgs.exists() || !countdown_sga.exists() {
+        return;
+    }
+
+    // Load real ACCENT car (dynamic + deformable + steering wheel + lights) plus real
+    // `ar_marshal_00.sgs` animated by `anim_countdown.sga` standing beside the car.
+    let mut scene = SceneData::new();
+    scene.atmosphere.fog_start = 500.0;
+    scene.atmosphere.fog_end = 2000.0;
+    let mut car_opts = CarLoadOptions::new("Cars/ACCENT/ACCENT.sgc");
+    car_opts.dynamic_car = true;
+    load_car_into_scene(&game_root, &car_opts, &mut scene).expect("load ACCENT.sgc");
+
+    let marshal_world = Mat4::from_translation(Vec3::new(3.2, 0.0, 0.0));
+    load_animated_character_into_scene(
+        &game_root,
+        "SGS/ar_marshal_00.sgs",
+        Some("SGA/anim_countdown.sga"),
+        marshal_world,
+        0.0,
+        &mut scene,
+    )
+    .expect("load animated marshal");
+
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    renderer.set_shadows_enabled(false);
+    let body_mat = scene.car_initial_body_matrix;
+    renderer.set_vehicle_pose(body_mat, [0.0; 4], [0.0; 4], [0.0; 4]);
+
+    let (deform_cnt, char_cnt, _, _) = renderer.live_world_stats();
+    assert!(deform_cnt >= 4, "expected >=4 deformable ACCENT meshes, got {deform_cnt}");
+    assert_eq!(char_cnt, 1, "expected 1 animated marshal");
+
+    // 1. Live car body vertex deformation (`HedgeHog3D.dll!0x10003b80`) + front bumper detachment:
+    // Car forward in world is +Z (because car_initial_body_matrix maps car -Z -> +Z).
+    let front_cam = Camera::look_at(Vec3::new(1.8, 1.15, 4.6), Vec3::new(0.0, 0.65, 1.3), 50.0);
+    let intact_front = renderer
+        .render_to_rgba8(240, 160, &front_cam)
+        .expect("render intact front");
+
+    let mut zones = [0.0f32; 64];
+    for z in [1, 5, 6, 7, 8, 9, 10] {
+        zones[z] = 1.0;
+    }
+    let max_disp = renderer.update_car_deformation(&zones, 1);
+    assert!(
+        max_disp > 0.15,
+        "expected ACCENT front crumple > 0.15 m, got {max_disp:.4} m"
+    );
+    let crumpled_front = renderer
+        .render_to_rgba8(240, 160, &front_cam)
+        .expect("render crumpled front");
+    let deform_px = count_diff_pixels(&intact_front, &crumpled_front, 12);
+    assert!(
+        deform_px > 120,
+        "car body vertex deformation should visibly change >120 pixels, got {deform_px}"
+    );
+
+    // Detach front bumper and launch a tumbling wooden fence post into the frame.
+    let mut panels = [DetachedPanelPose::default(); 7];
+    panels[0] = DetachedPanelPose {
+        detached: true,
+        world_matrix: Some(
+            Mat4::from_translation(Vec3::new(0.8, 1.1, 3.0)) * Mat4::from_rotation_x(0.75),
+        ),
+    };
+    renderer.set_detached_panels(panels);
+    renderer.update_dynamic_props(&[DynamicPropRenderItem {
+        model_matrix: Mat4::from_translation(Vec3::new(-0.9, 1.0, 2.8))
+            * Mat4::from_rotation_z(0.55),
+        half_extents: Vec3::new(0.12, 0.55, 0.12),
+        color_rgb: [0.85, 0.35, 0.15],
+    }]);
+    let detached_front = renderer
+        .render_to_rgba8(240, 160, &front_cam)
+        .expect("render detached bumper + tumbling prop");
+    let detach_px = count_diff_pixels(&crumpled_front, &detached_front, 12);
+    assert!(
+        detach_px > 300,
+        "detached front bumper + tumbling fence post should visibly change >300 pixels, got {detach_px}"
+    );
+
+    // 2. Authentic brake + reverse lights (`SwitchBox` `_lit` + additive flares):
+    let rear_cam = Camera::look_at(Vec3::new(0.0, 1.1, -4.5), Vec3::new(0.0, 0.75, -1.0), 50.0);
+    renderer.set_vehicle_lights(VehicleLightState::default());
+    let rear_off = renderer
+        .render_to_rgba8(240, 160, &rear_cam)
+        .expect("render rear lights off");
+    renderer.set_vehicle_lights(VehicleLightState {
+        brake: true,
+        reverse: true,
+        headlights: true,
+    });
+    let rear_on = renderer
+        .render_to_rgba8(240, 160, &rear_cam)
+        .expect("render rear lights on");
+    let lights_px = count_diff_pixels(&rear_off, &rear_on, 15);
+    assert!(
+        lights_px > 100,
+        "brake + reverse + tail lights should visibly illuminate >100 pixels, got {lights_px}"
+    );
+
+    // 3. Cockpit steering wheel rotation (`±270°` around hub Z-axis):
+    let cockpit_cam = Camera::look_at(
+        body_mat.transform_point3(Vec3::new(0.36, 0.85, -0.75)),
+        body_mat.transform_point3(Vec3::new(0.36, 0.65, -1.55)),
+        55.0,
+    );
+    renderer.set_steering_wheel_angle(0.0);
+    let wheel_0 = renderer
+        .render_to_rgba8(200, 160, &cockpit_cam)
+        .expect("render wheel centered");
+    renderer.set_steering_wheel_angle(2.4);
+    let wheel_turned = renderer
+        .render_to_rgba8(200, 160, &cockpit_cam)
+        .expect("render wheel turned");
+    let wheel_px = count_diff_pixels(&wheel_0, &wheel_turned, 12);
+    assert!(
+        wheel_px > 80,
+        "rotating steering wheel should visibly change >80 cockpit pixels, got {wheel_px}"
+    );
+
+    // 4. `.sgs` + `.sga` skinned marshal animation (`ar_marshal_00.sgs` + `anim_countdown.sga`):
+    let marshal_cam = Camera::look_at(Vec3::new(3.2, 1.15, -3.2), Vec3::new(3.2, 0.95, 0.0), 50.0);
+    renderer.update_animated_characters(0.0);
+    let char_t0 = renderer
+        .render_to_rgba8(200, 160, &marshal_cam)
+        .expect("render marshal t=0");
+    renderer.update_animated_characters(4.0);
+    let char_t4 = renderer
+        .render_to_rgba8(200, 160, &marshal_cam)
+        .expect("render marshal t=4");
+    let char_px = count_diff_pixels(&char_t0, &char_t4, 12);
+    assert!(
+        char_px > 120,
+        "skinned marshal countdown animation should visibly move >120 pixels between t=0s and t=4s, got {char_px}"
+    );
+}
+
+#[test]
+fn weather_presets_wet_specular_precipitation_and_wipers_render_on_gpu() {
+    use rbr_formats::ini::{WeatherPresetKind, load_track_weather_preset};
+    use rbr_render::save_png;
+
+    let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    let stage_stem = "Maps/127-Loch Ard/track-127_N";
+    let accent_sgc = game_root.join("Cars/ACCENT/ACCENT.sgc");
+    if !game_root.join(format!("{stage_stem}.lbs")).exists() || !accent_sgc.exists() {
+        return;
+    }
+
+    let mut stage_opts = StageLoadOptions::new(stage_stem);
+    stage_opts.condition = "wet".to_string();
+    let mut scene = load_stage(&game_root, &stage_opts).expect("load Loch Ard");
+    let mut car_opts = CarLoadOptions::new("Cars/ACCENT/ACCENT.sgc");
+    car_opts.dynamic_car = true;
+    load_car_into_scene(&game_root, &car_opts, &mut scene).expect("load ACCENT.sgc");
+    assert!(
+        scene.car_wiper_left_node.is_some() && scene.car_wiper_right_node.is_some(),
+        "expected left and right animated wiper nodes on ACCENT.sgc"
+    );
+
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    assert!(renderer.has_wipers());
+    let body_mat = scene.car_initial_body_matrix;
+    renderer.set_vehicle_pose(body_mat, [0.0; 4], [0.0; 4], [0.0; 4]);
+    renderer.set_vehicle_lights(rbr_render::VehicleLightState {
+        brake: false,
+        reverse: false,
+        headlights: true,
+    });
+
+    let chase_cam = Camera::from_preset(CameraPreset::Chase, scene.start_pose);
+
+    // 1. Clear vs HeavyFog (`TrackSettings127.ini` dense fog visibility):
+    let clear_preset = load_track_weather_preset(&game_root, stage_stem, WeatherPresetKind::Clear, 0.0);
+    let fog_preset = load_track_weather_preset(&game_root, stage_stem, WeatherPresetKind::HeavyFog, 0.4);
+    let rain_preset = load_track_weather_preset(&game_root, stage_stem, WeatherPresetKind::HeavyRain, 1.0);
+    let snow_preset = load_track_weather_preset(&game_root, stage_stem, WeatherPresetKind::HeavySnow, 0.35);
+
+    renderer.set_weather_preset(&clear_preset);
+    let rgba_clear = renderer.render_to_rgba8(480, 270, &chase_cam).expect("render clear");
+    assert_eq!(renderer.active_precip_count(), 0);
+
+    renderer.set_weather_preset(&fog_preset);
+    let rgba_fog = renderer.render_to_rgba8(480, 270, &chase_cam).expect("render heavy fog");
+    let fog_diff = count_diff_pixels(&rgba_clear, &rgba_fog, 14);
+    assert!(
+        fog_diff > 4_000,
+        "HeavyFog preset should visibly transform >4000 pixels vs Clear, got {fog_diff}"
+    );
+
+    // 2. HeavyRain: wet-road puddle Fresnel sheen + falling 3D rain streaks:
+    renderer.set_weather_preset(&rain_preset);
+    renderer.update_precipitation(0.35, Vec3::new(0.0, 0.0, 14.0));
+    let rgba_rain = renderer.render_to_rgba8(480, 270, &chase_cam).expect("render heavy rain");
+    let rain_precip = renderer.active_precip_count();
+    let rain_diff = count_diff_pixels(&rgba_clear, &rgba_rain, 14);
+    assert!(
+        rain_precip > 150,
+        "HeavyRain should submit >150 visible 3D rain streaks, got {rain_precip}"
+    );
+    assert!(
+        rain_diff > 6_000,
+        "HeavyRain (wet road + overcast + rain streaks) should change >6000 pixels, got {rain_diff}"
+    );
+
+    // 3. HeavySnow: swirling 3D snowflakes:
+    renderer.set_weather_preset(&snow_preset);
+    renderer.update_precipitation(0.75, Vec3::ZERO);
+    let rgba_snow = renderer.render_to_rgba8(480, 270, &chase_cam).expect("render heavy snow");
+    let snow_precip = renderer.active_precip_count();
+    let snow_diff = count_diff_pixels(&rgba_clear, &rgba_snow, 14);
+    assert!(
+        snow_precip > 150,
+        "HeavySnow should submit >150 visible 3D snowflakes, got {snow_precip}"
+    );
+    assert!(
+        snow_diff > 6_000,
+        "HeavySnow should change >6000 pixels vs Clear, got {snow_diff}"
+    );
+
+    // 4. Windshield wipers sweep visibly across windscreen from parked (0.0) to mid-sweep (0.95 rad):
+    renderer.set_weather_preset(&rain_preset);
+    // Front-quarter windshield inspection camera looking right at the windscreen wipers!
+    let wiper_cam = Camera::look_at(
+        body_mat.transform_point3(Vec3::new(0.25, 1.38, -3.15)),
+        body_mat.transform_point3(Vec3::new(0.0, 0.95, -1.65)),
+        48.0,
+    );
+    renderer.set_wiper_angle(0.0);
+    let wipers_0 = renderer.render_to_rgba8(480, 270, &wiper_cam).expect("render wipers parked");
+    renderer.set_wiper_angle(0.95);
+    let wipers_mid = renderer.render_to_rgba8(480, 270, &wiper_cam).expect("render wipers swept");
+    let wiper_diff = count_diff_pixels(&wipers_0, &wipers_mid, 14);
+    assert!(
+        wiper_diff > 180,
+        "sweeping windshield wipers should visibly move >180 windscreen pixels, got {wiper_diff}"
+    );
+
+    // Also render cockpit driver view with wipers mid-sweep in heavy rain + save visual inspection PNGs under out/renders/.
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let _ = save_png(out_dir.join("p3p3_loch_ard_heavyrain.png"), 480, 270, &rgba_rain);
+    let _ = save_png(out_dir.join("p3p3_loch_ard_heavysnow.png"), 480, 270, &rgba_snow);
+    let _ = save_png(out_dir.join("p3p3_loch_ard_heavyfog.png"), 480, 270, &rgba_fog);
+    let _ = save_png(out_dir.join("p3p3_loch_ard_wipers_swept.png"), 480, 270, &wipers_mid);
+
+    let cockpit_cam = Camera::look_at(
+        body_mat.transform_point3(Vec3::new(0.32, 1.04, -0.82)),
+        body_mat.transform_point3(Vec3::new(0.25, 0.98, -4.5)),
+        60.0,
+    );
+    let rgba_cockpit = renderer
+        .render_to_rgba8(480, 270, &cockpit_cam)
+        .expect("render cockpit rain wipers");
+    let _ = save_png(
+        out_dir.join("p3p3_loch_ard_cockpit_rain_wipers.png"),
+        480,
+        270,
+        &rgba_cockpit,
+    );
+
+    eprintln!(
+        "  [P3P3 GPU]: fog_diff={fog_diff}px | rain_diff={rain_diff}px (precip={rain_precip}) | snow_diff={snow_diff}px (precip={snow_precip}) | wiper_diff={wiper_diff}px"
+    );
+}

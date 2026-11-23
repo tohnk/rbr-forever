@@ -1,0 +1,90 @@
+//! Native `wgpu` renderer (Metal / Vulkan / DX12) for Richard Burns Rally 1.02 + NGP + RSF
+//! stages (`.lbs`/`.lb2` + `_textures.rbz`) and cars (`.sgc` + `.dds`).
+
+pub mod btb_loader;
+pub mod camera;
+pub mod car_loader;
+pub mod effects;
+pub mod hud;
+pub mod live_world;
+pub mod renderer;
+pub mod scene;
+pub mod stage_loader;
+
+use std::fmt;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::Path;
+
+pub use camera::{Camera, CameraPreset};
+pub use car_loader::{CarLoadOptions, TyreKind, load_car_into_scene};
+pub use effects::{EffectSurfaceKind, WheelEffectInput};
+pub use hud::{
+    HudBannerDisplay, HudBannerKind, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
+    HudState, MenuCarItem, MenuFocusPane, MenuOverlayState, MenuStageItem,
+};
+pub use live_world::{load_animated_character_into_scene, spawn_stage_start_marshals};
+pub use renderer::{Renderer, RendererConfig};
+pub use scene::{
+    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, DetachedPanelPose, DrawSurface,
+    DynamicPropRenderItem, GpuVertex, RenderLayer, SceneData, StageStartPose, VehicleLightState,
+};
+pub use stage_loader::{StageLoadOptions, load_stage};
+
+/// Unified error type for `rbr-render`.
+#[derive(Debug)]
+pub enum RenderError {
+    Format(rbr_formats::FormatError),
+    Io(std::io::Error),
+    Gpu(String),
+    Png(String),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Format(e) => write!(f, "asset format error: {e}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Gpu(msg) => write!(f, "GPU error: {msg}"),
+            Self::Png(msg) => write!(f, "PNG encode error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+impl From<rbr_formats::FormatError> for RenderError {
+    fn from(e: rbr_formats::FormatError) -> Self {
+        Self::Format(e)
+    }
+}
+
+impl From<std::io::Error> for RenderError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, RenderError>;
+
+/// Writes tightly-packed `RGBA8` pixel data (`width * height * 4` bytes) to a PNG file.
+pub fn save_png(path: impl AsRef<Path>, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = File::create(path)?;
+    let w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| RenderError::Png(e.to_string()))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|e| RenderError::Png(e.to_string()))?;
+    Ok(())
+}

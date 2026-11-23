@@ -1,0 +1,19 @@
+[package]
+name = "rbr-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal = "0.15"
+lewton = "0.10"
+rbr-formats = { path = "../rbr-formats" }
+rbr-gameplay = { path = "../rbr-gameplay" }
+rbr-physics = { path = "../rbr-physics" }
+thiserror = "2"
+
+[dev-dependencies]
+glam = "0.29"
+
+[lints]
+workspace = true

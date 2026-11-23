@@ -1,0 +1,1756 @@
+//! Case-insensitive INI and RSF texture remap parsers.
+//!
+//! Covers:
+//! - `Cars/Cars.ini` (`[Car00]`..`[Car07]`)
+//! - `Maps/Tracks*.ini` (`[Map127]`, `TrackName`, `Particles`, `StageName`)
+//! - `Maps/TrackSettings*.ini` (`[127N_crisp_clear]`, weather/lighting keys)
+//! - `Maps/**/track-*_*.ini` (`[TextureInfo]`, `NumTextures`, `Texture0`, `ShadowTexture0`)
+//! - `Cars/*/*.ini` (including decorative separator lines like `----extralight----`)
+//! - `Maps/**/TextureFilenameMap*.ini` (tab-separated RSF texture deduplication maps)
+//! - `RichardBurnsRally.ini` (including `[NGP]` section documented in `ReadMe.NGP.txt`)
+
+use std::collections::BTreeMap;
+
+use crate::reader::decode_latin1;
+
+/// Case-insensitive INI document preserving original section and key names.
+#[derive(Debug, Clone, Default)]
+pub struct IniDoc {
+    /// Lowercased section name -> section data. Global (pre-section) keys live under `""`.
+    sections: BTreeMap<String, IniSection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IniSection {
+    pub name: String,
+    /// Lowercased key -> (original key, value).
+    entries: BTreeMap<String, (String, String)>,
+}
+
+impl IniSection {
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .get(&key.to_ascii_lowercase())
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Returns a value with surrounding double quotes stripped if present.
+    #[must_use]
+    pub fn get_unquoted(&self, key: &str) -> Option<&str> {
+        self.get(key).map(strip_quotes)
+    }
+
+    #[must_use]
+    pub fn get_u32(&self, key: &str) -> Option<u32> {
+        self.get_unquoted(key)?.trim().parse().ok()
+    }
+
+    #[must_use]
+    pub fn get_f32(&self, key: &str) -> Option<f32> {
+        self.get_unquoted(key)?
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .ok()
+    }
+
+    /// Parses a whitespace-separated 3D vector (`x y z`), handling comma-decimal locales.
+    #[must_use]
+    pub fn get_vec3(&self, key: &str) -> Option<[f32; 3]> {
+        let raw = self.get_unquoted(key)?;
+        let mut parts = raw.split_whitespace();
+        let x: f32 = parts.next()?.replace(',', ".").parse().ok()?;
+        let y: f32 = parts.next()?.replace(',', ".").parse().ok()?;
+        let z: f32 = parts.next()?.replace(',', ".").parse().ok()?;
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            Some([x, y, z])
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        let v = self.get_unquoted(key)?.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
+            .values()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl IniDoc {
+    /// Parses raw bytes (Latin-1 / Windows-1252 safe, handles UTF-8 BOM and CRLF).
+    #[must_use]
+    pub fn parse_bytes(bytes: &[u8]) -> Self {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let text = decode_latin1(bytes);
+        Self::parse_str(&text)
+    }
+
+    /// Parses an INI string following RBR / Windows `GetPrivateProfileString` conventions.
+    #[must_use]
+    pub fn parse_str(input: &str) -> Self {
+        let mut doc = Self::default();
+        let mut current_key = String::new();
+
+        for raw_line in input.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with(';')
+                || line.starts_with('#')
+                || line.starts_with("//")
+            {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('[')
+                && let Some(end) = rest.find(']')
+            {
+                let sec_name = rest[..end].trim();
+                current_key = sec_name.to_ascii_lowercase();
+                doc.sections
+                    .entry(current_key.clone())
+                    .or_insert_with(|| IniSection {
+                        name: sec_name.to_string(),
+                        entries: BTreeMap::new(),
+                    });
+                continue;
+            }
+            if let Some(eq) = line.find('=') {
+                let k = line[..eq].trim();
+                if k.is_empty() {
+                    continue;
+                }
+                let raw_val = line[eq + 1..].trim();
+                let val = strip_inline_comment(raw_val).trim();
+                let section = doc
+                    .sections
+                    .entry(current_key.clone())
+                    .or_insert_with(|| IniSection {
+                        name: current_key.clone(),
+                        entries: BTreeMap::new(),
+                    });
+                section
+                    .entries
+                    .insert(k.to_ascii_lowercase(), (k.to_string(), val.to_string()));
+            }
+        }
+
+        doc
+    }
+
+    #[must_use]
+    pub fn section(&self, name: &str) -> Option<&IniSection> {
+        self.sections.get(&name.to_ascii_lowercase())
+    }
+
+    #[must_use]
+    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+        self.section(section)?.get(key)
+    }
+
+    #[must_use]
+    pub fn get_unquoted(&self, section: &str, key: &str) -> Option<&str> {
+        self.section(section)?.get_unquoted(key)
+    }
+
+    pub fn sections(&self) -> impl Iterator<Item = &IniSection> {
+        self.sections.values()
+    }
+
+    #[must_use]
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
+    }
+}
+
+/// Typed entry from `Cars/Cars.ini` (`[Car00]`..`[Car07]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarSlotEntry {
+    pub slot: u32,
+    pub section: String,
+    pub model_file: String,
+    pub ini_file: String,
+    pub shader_file: Option<String>,
+    pub shader_settings: Option<String>,
+    pub texture_path: Option<String>,
+}
+
+/// Extracts `[CarNN]` slots from a parsed `Cars.ini`.
+#[must_use]
+pub fn parse_cars_ini(doc: &IniDoc) -> Vec<CarSlotEntry> {
+    let mut out = Vec::new();
+    for sec in doc.sections() {
+        let lower = sec.name.to_ascii_lowercase();
+        let Some(num_str) = lower.strip_prefix("car") else {
+            continue;
+        };
+        let Ok(slot) = num_str.parse::<u32>() else {
+            continue;
+        };
+        let Some(model_file) = sec.get_unquoted("FileName") else {
+            continue;
+        };
+        let ini_file = sec.get_unquoted("IniFile").unwrap_or("").to_string();
+        out.push(CarSlotEntry {
+            slot,
+            section: sec.name.clone(),
+            model_file: model_file.to_string(),
+            ini_file,
+            shader_file: sec.get_unquoted("ShaderFile").map(str::to_string),
+            shader_settings: sec.get_unquoted("ShaderSettings").map(str::to_string),
+            texture_path: sec.get_unquoted("TexturePath").map(str::to_string),
+        });
+    }
+    out.sort_by_key(|c| c.slot);
+    out
+}
+
+/// Typed entry from `Maps/Tracks*.ini` (`[MapNNN]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackCatalogEntry {
+    pub map_id: u32,
+    pub track_name: String,
+    pub stage_name: Option<String>,
+    pub particles: Option<String>,
+}
+
+/// Extracts `[MapNNN]` entries from a `Tracks*.ini` file.
+#[must_use]
+pub fn parse_tracks_ini(doc: &IniDoc) -> Vec<TrackCatalogEntry> {
+    let mut out = Vec::new();
+    for sec in doc.sections() {
+        let lower = sec.name.to_ascii_lowercase();
+        let Some(num_str) = lower.strip_prefix("map") else {
+            continue;
+        };
+        let Ok(map_id) = num_str.parse::<u32>() else {
+            continue;
+        };
+        let Some(track_name) = sec.get_unquoted("TrackName") else {
+            continue;
+        };
+        out.push(TrackCatalogEntry {
+            map_id,
+            track_name: track_name.to_string(),
+            stage_name: sec.get_unquoted("StageName").map(str::to_string),
+            particles: sec.get_unquoted("Particles").map(str::to_string),
+        });
+    }
+    out.sort_by_key(|t| t.map_id);
+    out
+}
+
+/// Typed `[TextureInfo]` table from a stage's `track-<id>_<surf>.ini`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageTextureInfo {
+    pub textures: Vec<String>,
+    pub shadow_textures: Vec<String>,
+}
+
+/// One car camera definition from `<car>.ini` (`[Cam_external]`, `[Cam_bonnet]`, `[Cam_bonnet2]`,
+/// `[Cam_internal]`, `[Cam_backseat]`).
+///
+/// Coordinates `pos` and `target` are in car-local `.sgc` LH Y-up space (`+X` left, `+Y` up,
+/// `-Z` forward); `fov_rad` is the vertical field of view in radians (`1.047198` = 60°).
+///
+/// Provenance: rbr_sse_non4gb:0x00469210
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarCameraDef {
+    pub fov_rad: f32,
+    pub near: f32,
+    pub pos: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub show_exterior: bool,
+}
+
+impl CarCameraDef {
+    /// Returns the raw camera FOV in degrees (4:3 horizontal FOV in stock RBR), clamped to `[25.0, 110.0]`.
+    #[must_use]
+    pub fn fov_deg(&self) -> f32 {
+        let deg = if self.fov_rad > 3.5 {
+            // Some community mods accidentally author FOV in degrees rather than radians.
+            self.fov_rad
+        } else {
+            self.fov_rad.to_degrees()
+        };
+        deg.clamp(25.0, 110.0)
+    }
+
+    /// Converts RBR's 4:3 horizontal FOV to Hor+ widescreen horizontal FOV for viewport `aspect`
+    /// (`width / height`), preserving vertical FOV across 16:9 / ultrawide monitors.
+    #[must_use]
+    pub fn widescreen_fov_x_deg(&self, aspect: f32) -> f32 {
+        let fov_4_3_rad = self.fov_deg().to_radians();
+        let half_tan_y = (fov_4_3_rad * 0.5).tan() / (4.0 / 3.0);
+        let fov_x = 2.0 * (half_tan_y * aspect.clamp(1.0, 3.5)).atan();
+        fov_x.to_degrees().clamp(45.0, 105.0)
+    }
+}
+
+/// One car-local attachment point (`[Point_dirtspray_*]`, `[Point_exhaust*]`, etc.) in `.sgc` space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarPointDef {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+/// Light category matching `HedgeHog3D.dll!0x10068e30` (`PTR_DAT_101da280` / `PTR_DAT_101da26c`)
+/// and `<car>_settings.ini` `[LightN]` (`HedgeHog3D.dll!0x10016fd0`).
+///
+/// Provenance: hedgehog3d_dll:0x10068e30, hedgehog3d_dll:0x10016fd0
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CarLightKind {
+    /// Front headlights (`light_lf`, `light_rf`, `light`).
+    Headlight,
+    /// Rear running / tail lights (`light_lb`, `light_rb`).
+    Taillight,
+    /// Brake lights (`brake_lb`, `brake_rb`, `brake_m`).
+    Brake,
+    /// Reverse lights (`reverse_lb`, `reverse_rb`, `reverse_m`).
+    Reverse,
+    /// Light glass cover (`lightglass_lf`, `lightglass_rf`, `lightglass_lb`, `lightglass_rb`).
+    LightGlass,
+}
+
+/// Mesh visibility switch rule parsed from `<car>.ini` (`Switch = true`, `SwitchBox = ...`,
+/// `Predicate = on|off`) per `HedgeHog3D.dll!0x10068e30`.
+///
+/// Provenance: hedgehog3d_dll:0x10068e30
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarLightSwitchRule {
+    pub switch_box: String,
+    pub kind: CarLightKind,
+    /// `true` when mesh is visible while the light is ON (`Predicate = on`), `false` when OFF.
+    pub predicate_on: bool,
+}
+
+/// One emissive light flare anchor parsed from `<car>_settings.ini` (`[Light0..N]`) + `<car>.ini`
+/// (`[Point_light_*]`) per `HedgeHog3D.dll!0x10016fd0`.
+///
+/// Provenance: hedgehog3d_dll:0x10016fd0
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarLightFlareDef {
+    pub id: u32,
+    pub car_part: String,
+    pub kind: CarLightKind,
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color_rgb: [f32; 3],
+    pub size: f32,
+}
+
+/// Typed camera, lighting, exhaust, and wheel-spray attachment definitions extracted from `<car>.ini`.
+///
+/// Provenance: rbr_sse_non4gb:0x00469210, hedgehog3d_dll:0x10068e30, hedgehog3d_dll:0x10016fd0
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CarIniData {
+    /// `[Cam_external]` — authentic chase camera behind and above the car.
+    pub external: Option<CarCameraDef>,
+    /// `[Cam_bonnet2]` — hood/bonnet camera from windscreen base looking over the bonnet.
+    pub bonnet2: Option<CarCameraDef>,
+    /// `[Cam_bonnet]` — front nose/bumper camera.
+    pub bonnet: Option<CarCameraDef>,
+    /// `[Cam_internal]` — driver-seat cockpit camera.
+    pub internal: Option<CarCameraDef>,
+    /// `[Cam_backseat]` — center cabin camera.
+    pub backseat: Option<CarCameraDef>,
+    /// `[Point_dirtspray_{lf,rf,lb,rb}]` wheel spray emitters in `[LF, RF, LB, RB]` order.
+    pub dirtspray: [Option<CarPointDef>; 4],
+    /// Lowercased `.sgc` mesh name -> SwitchBox rule (`HedgeHog3D.dll!0x10068e30`).
+    pub light_switches: BTreeMap<String, CarLightSwitchRule>,
+    /// Lowercased `[Point_light_*]` anchor name -> car-local position/normal.
+    pub light_points: BTreeMap<String, CarPointDef>,
+    /// `[Point_exhaust1]` / `[Point_exhaust2]` exhaust tips.
+    pub exhaust_points: Vec<CarPointDef>,
+}
+
+impl CarIniData {
+    /// Resolves light flares by pairing an optional `<car>_settings.ini` (`[Light0..N]`) with
+    /// `self.light_points`. When no settings file exists (or omits a light group), synthesizes
+    /// authentic default flares from `[Point_light_brake_*]`, `[Point_light_reverse_*]`, and
+    /// `[Point_light_{lf,rf,lb,rb}]` anchors (`HedgeHog3D.dll!0x10016fd0`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x10016fd0
+    #[must_use]
+    pub fn resolve_light_flares(&self, settings: Option<&IniDoc>) -> Vec<CarLightFlareDef> {
+        let mut flares = Vec::new();
+        if let Some(doc) = settings {
+            for idx in 0..64u32 {
+                let Some(sec) = doc.section(&format!("Light{idx}")) else {
+                    break;
+                };
+                let id = sec.get_u32("Id").unwrap_or(idx);
+                let Some(part) = sec.get_unquoted("Car Part") else {
+                    continue;
+                };
+                let part_lower = part.to_ascii_lowercase();
+                let Some(&pt) = self.light_points.get(&part_lower) else {
+                    continue;
+                };
+                let Some(kind) = classify_light_point_name(&part_lower) else {
+                    continue;
+                };
+                let r = sec.get_f32("Red").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
+                let g = sec.get_f32("Green").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
+                let b = sec.get_f32("Blue").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
+                let size = sec.get_f32("Size").unwrap_or(0.22).clamp(0.05, 0.8);
+                flares.push(CarLightFlareDef {
+                    id,
+                    car_part: part.to_string(),
+                    kind,
+                    pos: pt.pos,
+                    normal: pt.normal,
+                    color_rgb: [r, g, b],
+                    size,
+                });
+            }
+        }
+
+        if flares.is_empty() {
+            // Synthesize authentic defaults from `<car>.ini` `[Point_light_*]` anchors.
+            let mut next_id = 0u32;
+            for (name, &pt) in &self.light_points {
+                let Some(kind) = classify_light_point_name(name) else {
+                    continue;
+                };
+                let (color_rgb, size) = match kind {
+                    CarLightKind::Brake => ([1.0, 0.08, 0.04], 0.24),
+                    CarLightKind::Reverse => ([1.0, 0.98, 0.92], 0.16),
+                    CarLightKind::Headlight => ([1.0, 0.97, 0.88], 0.28),
+                    CarLightKind::Taillight => ([0.95, 0.12, 0.06], 0.17),
+                    CarLightKind::LightGlass => continue,
+                };
+                flares.push(CarLightFlareDef {
+                    id: next_id,
+                    car_part: name.clone(),
+                    kind,
+                    pos: pt.pos,
+                    normal: pt.normal,
+                    color_rgb,
+                    size,
+                });
+                next_id += 1;
+            }
+        }
+        flares
+    }
+}
+
+fn classify_switch_box(box_name: &str) -> Option<CarLightKind> {
+    let lower = box_name.trim().to_ascii_lowercase();
+    if lower.starts_with("brake_") || lower == "brake" {
+        Some(CarLightKind::Brake)
+    } else if lower.starts_with("reverse_") || lower == "reverse" {
+        Some(CarLightKind::Reverse)
+    } else if lower.starts_with("lightglass") {
+        Some(CarLightKind::LightGlass)
+    } else if lower == "light_lb" || lower == "light_rb" || lower == "light_b" {
+        Some(CarLightKind::Taillight)
+    } else if lower == "light_lf" || lower == "light_rf" || lower == "light_f" || lower == "light" {
+        Some(CarLightKind::Headlight)
+    } else {
+        None
+    }
+}
+
+fn classify_light_point_name(name_lower: &str) -> Option<CarLightKind> {
+    if name_lower.contains("brake") {
+        Some(CarLightKind::Brake)
+    } else if name_lower.contains("reverse") {
+        Some(CarLightKind::Reverse)
+    } else if name_lower.ends_with("_lb")
+        || name_lower.ends_with("_rb")
+        || name_lower.contains("tail")
+    {
+        Some(CarLightKind::Taillight)
+    } else if name_lower.ends_with("_lf")
+        || name_lower.ends_with("_rf")
+        || name_lower.contains("light_bon")
+    {
+        Some(CarLightKind::Headlight)
+    } else {
+        None
+    }
+}
+
+fn parse_car_camera_section(doc: &IniDoc, section: &str) -> Option<CarCameraDef> {
+    let sec = doc.section(section)?;
+    let pos = sec.get_vec3("Pos")?;
+    let target = sec.get_vec3("Target")?;
+    let up = sec.get_vec3("Up").unwrap_or([0.0, 0.0, 1.0]);
+    let fov_rad = sec.get_f32("FOV").unwrap_or(std::f32::consts::FRAC_PI_3);
+    let near = sec.get_f32("Near").unwrap_or(0.1).clamp(0.02, 2.0);
+    let show_exterior = sec.get_bool("showExterior").unwrap_or(true);
+    Some(CarCameraDef {
+        fov_rad,
+        near,
+        pos,
+        target,
+        up,
+        show_exterior,
+    })
+}
+
+fn parse_car_point_section(doc: &IniDoc, section: &str) -> Option<CarPointDef> {
+    let sec = doc.section(section)?;
+    let pos = sec.get_vec3("Pos")?;
+    let normal = sec.get_vec3("Normal").unwrap_or([0.0, 0.0, 1.0]);
+    Some(CarPointDef { pos, normal })
+}
+
+/// Parses authentic camera presets (`[Cam_*]`), wheel spray attachment points
+/// (`[Point_dirtspray_*]`), light points (`[Point_light_*]`), exhaust points, and mesh
+/// `Switch`/`SwitchBox`/`Predicate` light rules from a car's `<car>.ini` document.
+///
+/// Provenance: rbr_sse_non4gb:0x00469210, hedgehog3d_dll:0x10068e30
+#[must_use]
+pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
+    let mut light_switches = BTreeMap::new();
+    let mut light_points = BTreeMap::new();
+    let mut exhaust_points = Vec::new();
+
+    for sec in doc.sections() {
+        let lower = sec.name.to_ascii_lowercase();
+        if lower.starts_with("point_light") {
+            if let Some(pos) = sec.get_vec3("Pos") {
+                let normal = sec.get_vec3("Normal").unwrap_or([0.0, 0.0, 1.0]);
+                light_points.insert(lower, CarPointDef { pos, normal });
+            }
+            continue;
+        }
+        if lower.starts_with("point_exhaust") {
+            if let Some(pos) = sec.get_vec3("Pos") {
+                let normal = sec.get_vec3("Normal").unwrap_or([0.0, 0.0, 1.0]);
+                exhaust_points.push(CarPointDef { pos, normal });
+            }
+            continue;
+        }
+        if sec.get_bool("Switch").unwrap_or(false)
+            && let Some(pred_raw) = sec.get_unquoted("Predicate")
+            && let Some(sb_raw) = sec.get_unquoted("SwitchBox")
+        {
+            let pred_lower = pred_raw.trim().to_ascii_lowercase();
+            let predicate_on = match pred_lower.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => continue,
+            };
+            if let Some(kind) = classify_switch_box(sb_raw) {
+                light_switches.insert(
+                    lower,
+                    CarLightSwitchRule {
+                        switch_box: sb_raw.trim().to_ascii_lowercase(),
+                        kind,
+                        predicate_on,
+                    },
+                );
+            }
+        }
+    }
+
+    CarIniData {
+        external: parse_car_camera_section(doc, "Cam_external"),
+        bonnet2: parse_car_camera_section(doc, "Cam_bonnet2"),
+        bonnet: parse_car_camera_section(doc, "Cam_bonnet"),
+        internal: parse_car_camera_section(doc, "Cam_internal"),
+        backseat: parse_car_camera_section(doc, "Cam_backseat"),
+        dirtspray: [
+            parse_car_point_section(doc, "Point_dirtspray_lf"),
+            parse_car_point_section(doc, "Point_dirtspray_rf"),
+            parse_car_point_section(doc, "Point_dirtspray_lb"),
+            parse_car_point_section(doc, "Point_dirtspray_rb"),
+        ],
+        light_switches,
+        light_points,
+        exhaust_points,
+    }
+}
+
+/// One steering/pedal filter channel from `PC_InputFilter.ini` (`[STEER::BUTTON_DIGITAL]`,
+/// `[STEER::STICK]`, `[STEER::AXIS]`).
+///
+/// Provenance: rbr_sse_non4gb:0x0048b310, rbr_sse_non4gb:0x0048af90, rbr_sse_non4gb:0x0048a4e0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputFilterChannelConfig {
+    pub active: bool,
+    pub parabolic: bool,
+    /// Polynomial curvature coefficients `(c1, c2, c3)` evaluated as
+    /// `((c3 * x^2 + c2) * x^2 + c1 * |x|) * sign(x)` (`RBR!0x0048af90` line 251).
+    pub curve_c1: f32,
+    pub curve_c2: f32,
+    pub curve_c3: f32,
+    /// Rate at which output moves away from zero (units/s; `0.0` = instant).
+    pub rise_rate: f32,
+    /// Rate at which output returns toward zero / reverses sign (units/s; `0.0` = instant).
+    pub fall_rate: f32,
+    /// Maximum high-speed steering reduction fraction (`0.0..=0.95`, e.g. `0.5`).
+    pub max_speed_fade: f32,
+    /// Vehicle speed (m/s) at which `max_speed_fade` reaches saturation (e.g. `27.0` m/s).
+    pub max_speed_fade_speed: f32,
+}
+
+impl InputFilterChannelConfig {
+    /// Exact RBR speed-fade scale factor (`RBR!0x0048a4e0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048a4e0
+    #[must_use]
+    pub fn speed_scale(&self, speed_mps: f32) -> f32 {
+        if self.max_speed_fade <= 0.0 || self.max_speed_fade_speed <= 0.0 {
+            return 1.0;
+        }
+        let fade = self.max_speed_fade.clamp(0.0, 0.95);
+        let speed = speed_mps.abs();
+        if speed < self.max_speed_fade_speed {
+            1.0 - (speed / self.max_speed_fade_speed) * fade
+        } else {
+            1.0 - fade
+        }
+    }
+
+    /// Evaluates one frame of RBR's `CCarControlInputFilter::FilterChannel` (`RBR!0x0048af90`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048af90, rbr_sse_non4gb:0x0048a4e0
+    #[must_use]
+    pub fn step(&self, raw: f32, prev: f32, speed_mps: f32, dt: f32) -> f32 {
+        let raw = raw.clamp(-1.0, 1.0);
+        if !self.active {
+            return raw;
+        }
+        let dt = dt.clamp(0.0, 0.2);
+
+        // 1. Parabolic / polynomial curvature (`RBR!0x0048af90` lines 238-253).
+        let sign = if raw < 0.0 { -1.0f32 } else { 1.0f32 };
+        let abs_in = raw.abs();
+        let mut target = if self.parabolic {
+            ((self.curve_c3 * abs_in * abs_in + self.curve_c2) * abs_in * abs_in
+                + self.curve_c1 * abs_in)
+                * sign
+        } else {
+            raw
+        };
+
+        // 2. Speed-dependent fade (`RBR!0x0048a4e0`, lines 254-265).
+        let speed_scale = self.speed_scale(speed_mps);
+        target = (target * speed_scale).clamp(-1.0, 1.0);
+
+        if (target - prev).abs() < 1e-7 || (self.rise_rate <= 0.0 && self.fall_rate <= 0.0) {
+            return target;
+        }
+
+        // 3. Asymmetric RiseRate / FallRate slew-rate limiting in target's sign frame
+        //    (`RBR!0x0048af90` lines 271-309).
+        let mut tgt = if sign < 0.0 { -target } else { target };
+        let mut cur = if sign < 0.0 { -prev } else { prev };
+
+        if cur <= tgt {
+            if cur >= 0.0 {
+                if cur < tgt && self.rise_rate > 0.0 {
+                    let next = cur + self.rise_rate * speed_scale * dt;
+                    if next < tgt {
+                        tgt = next;
+                    }
+                }
+            } else if self.fall_rate > 0.0 {
+                // Reversing direction across zero: unwind at `FallRate * speed_scale` stopping at 0.0.
+                let next = cur + self.fall_rate * speed_scale * dt;
+                tgt = next.min(0.0);
+            }
+        } else if self.fall_rate > 0.0 {
+            cur -= self.fall_rate * speed_scale * dt;
+            if tgt < cur {
+                tgt = cur;
+            }
+        }
+
+        if sign < 0.0 { -tgt } else { tgt }
+    }
+}
+
+/// Complete steering input filter configuration from `PC_InputFilter.ini` (`RBR!0x0048b310`).
+///
+/// Provenance: rbr_sse_non4gb:0x0048b310
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputFilterConfig {
+    pub steer_digital: InputFilterChannelConfig,
+    pub steer_stick: InputFilterChannelConfig,
+    pub steer_axis: InputFilterChannelConfig,
+}
+
+impl Default for InputFilterConfig {
+    fn default() -> Self {
+        Self {
+            // Shipped `PC_InputFilter.ini.bak` defaults (`RiseRate=3.0`, `FallRate=5.0`,
+            // `maxSpeedFade=0.5`, `MaxSpeedFadeSpeed=27.0`).
+            steer_digital: InputFilterChannelConfig {
+                active: true,
+                parabolic: false,
+                curve_c1: 1.0,
+                curve_c2: 0.0,
+                curve_c3: 0.0,
+                rise_rate: 3.0,
+                fall_rate: 5.0,
+                max_speed_fade: 0.5,
+                max_speed_fade_speed: 27.0,
+            },
+            steer_stick: InputFilterChannelConfig {
+                active: true,
+                parabolic: true,
+                curve_c1: 0.0,
+                curve_c2: 1.0,
+                curve_c3: 0.0,
+                rise_rate: 0.0,
+                fall_rate: 0.0,
+                max_speed_fade: 0.5,
+                max_speed_fade_speed: 27.0,
+            },
+            steer_axis: InputFilterChannelConfig {
+                active: false,
+                parabolic: false,
+                curve_c1: 1.0,
+                curve_c2: 0.0,
+                curve_c3: 0.0,
+                rise_rate: 0.0,
+                fall_rate: 0.0,
+                max_speed_fade: 0.3,
+                max_speed_fade_speed: 35.0,
+            },
+        }
+    }
+}
+
+/// Parses `PC_InputFilter.ini` (or `PC_InputFilter.ini.bak`) per `RBR!0x0048b310`.
+///
+/// Provenance: rbr_sse_non4gb:0x0048b310
+#[must_use]
+pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
+    let mut cfg = InputFilterConfig::default();
+
+    if let Some(sec) = doc.section("STEER::BUTTON_DIGITAL") {
+        cfg.steer_digital.active = sec.get_bool("Active").unwrap_or(cfg.steer_digital.active);
+        cfg.steer_digital.rise_rate = sec
+            .get_f32("RiseRate")
+            .unwrap_or(cfg.steer_digital.rise_rate)
+            .clamp(0.0, 30.0);
+        cfg.steer_digital.fall_rate = sec
+            .get_f32("FallRate")
+            .unwrap_or(cfg.steer_digital.fall_rate)
+            .clamp(0.0, 30.0);
+        cfg.steer_digital.max_speed_fade = sec
+            .get_f32("MaxSpeedFade")
+            .unwrap_or(cfg.steer_digital.max_speed_fade)
+            .clamp(0.0, 0.95);
+        cfg.steer_digital.max_speed_fade_speed = sec
+            .get_f32("MaxSpeedFadeSpeed")
+            .unwrap_or(cfg.steer_digital.max_speed_fade_speed)
+            .clamp(0.0, 120.0);
+    }
+
+    if let Some(sec) = doc.section("STEER::STICK") {
+        cfg.steer_stick.active = sec.get_bool("Active").unwrap_or(cfg.steer_stick.active);
+        cfg.steer_stick.parabolic = sec
+            .get_bool("Parabolic")
+            .unwrap_or(cfg.steer_stick.parabolic);
+        if cfg.steer_stick.parabolic {
+            cfg.steer_stick.curve_c1 = 0.0;
+            cfg.steer_stick.curve_c2 = 1.0;
+            cfg.steer_stick.curve_c3 = 0.0;
+        }
+        cfg.steer_stick.rise_rate = sec
+            .get_f32("RiseRate")
+            .unwrap_or(cfg.steer_stick.rise_rate)
+            .clamp(0.0, 30.0);
+        cfg.steer_stick.fall_rate = sec
+            .get_f32("FallRate")
+            .unwrap_or(cfg.steer_stick.fall_rate)
+            .clamp(0.0, 30.0);
+        cfg.steer_stick.max_speed_fade = sec
+            .get_f32("MaxSpeedFade")
+            .unwrap_or(cfg.steer_stick.max_speed_fade)
+            .clamp(0.0, 0.95);
+        cfg.steer_stick.max_speed_fade_speed = sec
+            .get_f32("MaxSpeedFadeSpeed")
+            .unwrap_or(cfg.steer_stick.max_speed_fade_speed)
+            .clamp(0.0, 120.0);
+    }
+
+    if let Some(sec) = doc.section("STEER::AXIS") {
+        cfg.steer_axis.active = sec.get_bool("Active").unwrap_or(cfg.steer_axis.active);
+        cfg.steer_axis.parabolic = sec
+            .get_bool("Parabolic")
+            .unwrap_or(cfg.steer_axis.parabolic);
+        if cfg.steer_axis.parabolic {
+            cfg.steer_axis.curve_c1 = 0.0;
+            cfg.steer_axis.curve_c2 = 1.0;
+            cfg.steer_axis.curve_c3 = 0.0;
+        }
+        cfg.steer_axis.rise_rate = sec
+            .get_f32("RiseRate")
+            .unwrap_or(cfg.steer_axis.rise_rate)
+            .clamp(0.0, 30.0);
+        cfg.steer_axis.fall_rate = sec
+            .get_f32("FallRate")
+            .unwrap_or(cfg.steer_axis.fall_rate)
+            .clamp(0.0, 30.0);
+        cfg.steer_axis.max_speed_fade = sec
+            .get_f32("MaxSpeedFade")
+            .unwrap_or(cfg.steer_axis.max_speed_fade)
+            .clamp(0.0, 0.95);
+        cfg.steer_axis.max_speed_fade_speed = sec
+            .get_f32("MaxSpeedFadeSpeed")
+            .unwrap_or(cfg.steer_axis.max_speed_fade_speed)
+            .clamp(0.0, 120.0);
+    }
+
+    cfg
+}
+
+/// Axis inversion flags parsed from `<game_root>/input.ini` (`[Settings]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputSettings {
+    pub invert_steering: bool,
+    pub invert_throttle: bool,
+    pub invert_brake: bool,
+    pub invert_combined: bool,
+    pub invert_handbrake: bool,
+    pub invert_clutch: bool,
+}
+
+/// Parses `<game_root>/input.ini` `[Settings]` axis inversion flags.
+#[must_use]
+pub fn parse_input_ini(doc: &IniDoc) -> InputSettings {
+    let Some(sec) = doc.section("Settings") else {
+        return InputSettings::default();
+    };
+    InputSettings {
+        invert_steering: sec.get_bool("InvertSteeringAxis").unwrap_or(false),
+        invert_throttle: sec.get_bool("InvertThrottleAxis").unwrap_or(false),
+        invert_brake: sec.get_bool("InvertBrakeAxis").unwrap_or(false),
+        invert_combined: sec.get_bool("InvertCombinedAxis").unwrap_or(false),
+        invert_handbrake: sec.get_bool("InvertHandbrakeAxis").unwrap_or(false),
+        invert_clutch: sec.get_bool("InvertClutchAxis").unwrap_or(false),
+    }
+}
+
+/// Extracts `[TextureInfo]` texture and shadow-texture arrays from a stage INI.
+#[must_use]
+pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
+    let Some(sec) = doc.section("TextureInfo") else {
+        return StageTextureInfo::default();
+    };
+    let num_tex = sec.get_u32("NumTextures").unwrap_or(0);
+    let mut textures = Vec::with_capacity(num_tex as usize);
+    for i in 0..num_tex {
+        if let Some(name) = sec.get_unquoted(&format!("Texture{i}")) {
+            textures.push(name.to_string());
+        }
+    }
+    let num_shadow = sec.get_u32("NumShadowTextures").unwrap_or(0);
+    let mut shadow_textures = Vec::with_capacity(num_shadow as usize);
+    for i in 0..num_shadow {
+        if let Some(name) = sec.get_unquoted(&format!("ShadowTexture{i}")) {
+            shadow_textures.push(name.to_string());
+        }
+    }
+    StageTextureInfo {
+        textures,
+        shadow_textures,
+    }
+}
+
+/// RSF `TextureFilenameMap*.ini` tab-separated texture deduplication table.
+#[derive(Debug, Clone, Default)]
+pub struct TextureFilenameMap {
+    /// Normalized lowercase relative path (`/`-separated) -> remapped target path.
+    mappings: BTreeMap<String, String>,
+}
+
+impl TextureFilenameMap {
+    #[must_use]
+    pub fn parse_bytes(bytes: &[u8]) -> Self {
+        let text = decode_latin1(bytes);
+        Self::parse_str(&text)
+    }
+
+    #[must_use]
+    pub fn parse_str(input: &str) -> Self {
+        let mut mappings = BTreeMap::new();
+        for raw_line in input.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+                continue;
+            }
+            if let Some((orig, target)) = line.split_once('\t') {
+                let key = normalize_rel_path(orig.trim());
+                let val = normalize_rel_path(target.trim());
+                if !key.is_empty() && !val.is_empty() {
+                    mappings.insert(key, val);
+                }
+            }
+        }
+        Self { mappings }
+    }
+
+    #[must_use]
+    pub fn resolve(&self, path: &str) -> Option<&str> {
+        self.mappings
+            .get(&normalize_rel_path(path))
+            .map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.mappings.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.mappings.is_empty()
+    }
+}
+
+/// Canonical RBR weather / sky preset kinds matching `Maps/TrackSettings*.ini` section tags
+/// (`crisp_clear`, `partcloud`, `overcast`, `lightfog`, `heavyfog`, `lightrain`, `heavyrain`,
+/// `lightsnow`, `heavysnow`) and `RBR!0x004a9250` / `0x004a9b80`.
+///
+/// Provenance: hedgehog3d_dll:0x100526f0, rbr_sse_non4gb:0x004a9250, rbr_sse_non4gb:0x004a9b80
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WeatherPresetKind {
+    Clear,
+    PartlyCloudy,
+    Overcast,
+    LightFog,
+    HeavyFog,
+    LightRain,
+    HeavyRain,
+    LightSnow,
+    HeavySnow,
+}
+
+impl WeatherPresetKind {
+    /// Parses a CLI/UI weather name (e.g. `"clear"`, `"cloudy"`, `"overcast"`, `"fog"`,
+    /// `"heavyfog"`, `"rain"`, `"heavyrain"`, `"snow"`, `"heavysnow"`).
+    #[must_use]
+    pub fn parse_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "clear" | "crisp" | "sunny" | "dry" => Some(Self::Clear),
+            "cloudy" | "partcloud" | "partlycloudy" | "hazy" => Some(Self::PartlyCloudy),
+            "overcast" | "heavycloud" | "damp" => Some(Self::Overcast),
+            "fog" | "lightfog" | "mist" => Some(Self::LightFog),
+            "heavyfog" | "densefog" => Some(Self::HeavyFog),
+            "rain" | "lightrain" | "wet" => Some(Self::LightRain),
+            "heavyrain" | "storm" => Some(Self::HeavyRain),
+            "snow" | "lightsnow" => Some(Self::LightSnow),
+            "heavysnow" | "blizzard" => Some(Self::HeavySnow),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_rain(self) -> bool {
+        matches!(self, Self::LightRain | Self::HeavyRain)
+    }
+
+    #[must_use]
+    pub const fn is_snow(self) -> bool {
+        matches!(self, Self::LightSnow | Self::HeavySnow)
+    }
+
+    /// Normalized precipitation intensity in `[0.0, 1.0]` matching `RBR!0x004a9b80 * 0.01`.
+    #[must_use]
+    pub const fn default_precipitation(self) -> f32 {
+        match self {
+            Self::Clear | Self::PartlyCloudy | Self::Overcast | Self::LightFog | Self::HeavyFog => {
+                0.0
+            }
+            Self::LightRain | Self::LightSnow => 0.45,
+            Self::HeavyRain | Self::HeavySnow => 0.95,
+        }
+    }
+
+    /// Default road/surface wetness in `[0.0, 1.0]` implied by this weather preset.
+    #[must_use]
+    pub const fn default_wetness(self) -> f32 {
+        match self {
+            Self::Clear | Self::PartlyCloudy => 0.0,
+            Self::Overcast | Self::LightFog => 0.25,
+            Self::HeavyFog => 0.40,
+            Self::LightRain => 0.72,
+            Self::HeavyRain => 1.0,
+            Self::LightSnow | Self::HeavySnow => 0.30,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "CLEAR",
+            Self::PartlyCloudy => "CLOUDY",
+            Self::Overcast => "OVERCAST",
+            Self::LightFog => "FOG",
+            Self::HeavyFog => "HEAVY FOG",
+            Self::LightRain => "RAIN",
+            Self::HeavyRain => "HEAVY RAIN",
+            Self::LightSnow => "SNOW",
+            Self::HeavySnow => "HEAVY SNOW",
+        }
+    }
+
+    /// Infers `WeatherPresetKind` from a `TrackSettings*.ini` section name such as
+    /// `"127N_heavyrain_heavycloud"`, `"127O_N_lightfog_heavycloud"`, or `"10O_N_heavysnow_heavycloud"`.
+    #[must_use]
+    pub fn from_track_settings_section(section_name: &str) -> Self {
+        let low = section_name.to_ascii_lowercase();
+        if low.contains("heavyrain") {
+            Self::HeavyRain
+        } else if low.contains("lightrain") || (low.contains("rain") && !low.contains("norain")) {
+            Self::LightRain
+        } else if low.contains("heavysnow") {
+            Self::HeavySnow
+        } else if low.contains("lightsnow") || (low.contains("snow") && !low.contains("nosnow")) {
+            Self::LightSnow
+        } else if low.contains("heavyfog") {
+            Self::HeavyFog
+        } else if low.contains("lightfog") || low.contains("fog") {
+            Self::LightFog
+        } else if low.contains("heavycloud") || low.contains("overcast") || low.contains("norain") {
+            Self::Overcast
+        } else if low.contains("partcloud") || low.contains("lightcloud") || low.contains("hazy") {
+            Self::PartlyCloudy
+        } else {
+            Self::Clear
+        }
+    }
+}
+
+/// Complete weather, atmospheric fog, lighting, and wet-surface specular preset parsed from
+/// `Maps/TrackSettings*.ini` (`HedgeHog3D.dll!0x100526f0`, `0x10067930`).
+///
+/// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackWeatherPreset {
+    pub section_name: String,
+    pub kind: WeatherPresetKind,
+    pub sun_dir: [f32; 3],
+    pub sun_intensity: f32,
+    pub sun_offset: f32,
+    pub ambient_rgb: [f32; 3],
+    pub diffuse_rgb: [f32; 3],
+    pub car_ambient_lighting: f32,
+    pub car_diffuse_lighting: f32,
+    pub car_shadow_alpha: f32,
+    pub car_deep_shadow_alpha: f32,
+    pub character_lighting: f32,
+    pub particle_lighting: f32,
+    pub use_fog: bool,
+    pub fog_rgb: [f32; 3],
+    pub fog_start: f32,
+    pub fog_end: f32,
+    pub superbowl_fog_start: f32,
+    pub superbowl_fog_end: f32,
+    pub specular_alpha: f32,
+    pub specular_glossiness: f32,
+    pub terrain_reflectance: f32,
+    pub terrain_reflectance_rgb: [f32; 3],
+    pub skybox_name: String,
+    pub skybox_saturation: f32,
+    pub skybox_scale: f32,
+    pub cloud_name: String,
+    pub cloud_scale: f32,
+    pub rayleigh_multiplier: f32,
+    pub mie_multiplier: f32,
+    pub extinction: f32,
+    pub inscattering: f32,
+    pub turbidity: f32,
+    pub greenstein_value: f32,
+    /// Derived precipitation intensity (`0.0..=1.0`, matching `RBR!0x004a9b80 * 0.01`).
+    pub precipitation_intensity: f32,
+    /// Derived surface wetness (`0.0..=1.0`, combining weather preset + stage condition).
+    pub wetness: f32,
+}
+
+impl TrackWeatherPreset {
+    /// Returns an authentic baseline preset for `kind` when no stage-specific `TrackSettings*.ini`
+    /// section is present (for example on community BTB stages).
+    #[must_use]
+    pub fn default_for(kind: WeatherPresetKind, condition_wetness: f32) -> Self {
+        let wetness = kind.default_wetness().max(condition_wetness).clamp(0.0, 1.0);
+        let (use_fog, fog_rgb, fog_start, fog_end, sky_sat, sun_int, spec_alpha, terr_refl, diffuse) =
+            match kind {
+                WeatherPresetKind::Clear => (
+                    false,
+                    [0.54, 0.68, 0.86],
+                    260.0,
+                    1200.0,
+                    0.50,
+                    110.0,
+                    0.22,
+                    0.06,
+                    [0.50, 0.50, 0.49],
+                ),
+                WeatherPresetKind::PartlyCloudy => (
+                    false,
+                    [0.58, 0.68, 0.80],
+                    220.0,
+                    950.0,
+                    0.42,
+                    95.0,
+                    0.24,
+                    0.08,
+                    [0.49, 0.50, 0.49],
+                ),
+                WeatherPresetKind::Overcast => (
+                    true,
+                    [0.62, 0.65, 0.70],
+                    90.0,
+                    580.0,
+                    0.18,
+                    72.0,
+                    0.28,
+                    0.10,
+                    [0.46, 0.47, 0.48],
+                ),
+                WeatherPresetKind::LightFog => (
+                    true,
+                    [0.72, 0.75, 0.78],
+                    15.0,
+                    240.0,
+                    0.12,
+                    68.0,
+                    0.30,
+                    0.10,
+                    [0.45, 0.46, 0.47],
+                ),
+                WeatherPresetKind::HeavyFog => (
+                    true,
+                    [0.78, 0.79, 0.81],
+                    -20.0,
+                    110.0,
+                    0.08,
+                    58.0,
+                    0.34,
+                    0.10,
+                    [0.42, 0.43, 0.45],
+                ),
+                WeatherPresetKind::LightRain => (
+                    true,
+                    [0.64, 0.67, 0.71],
+                    10.0,
+                    300.0,
+                    0.12,
+                    70.0,
+                    0.42,
+                    0.14,
+                    [0.45, 0.46, 0.48],
+                ),
+                WeatherPresetKind::HeavyRain => (
+                    true,
+                    [0.51, 0.53, 0.58],
+                    -40.0,
+                    220.0,
+                    0.08,
+                    60.0,
+                    0.50,
+                    0.18,
+                    [0.40, 0.42, 0.46],
+                ),
+                WeatherPresetKind::LightSnow => (
+                    true,
+                    [0.72, 0.74, 0.78],
+                    20.0,
+                    320.0,
+                    0.10,
+                    75.0,
+                    0.20,
+                    0.10,
+                    [0.46, 0.47, 0.50],
+                ),
+                WeatherPresetKind::HeavySnow => (
+                    true,
+                    [0.74, 0.76, 0.80],
+                    -10.0,
+                    170.0,
+                    0.04,
+                    62.0,
+                    0.18,
+                    0.09,
+                    [0.40, 0.42, 0.46],
+                ),
+            };
+        Self {
+            section_name: format!("default_{}", kind.label().to_ascii_lowercase().replace(' ', "_")),
+            kind,
+            sun_dir: [-0.55, -0.68, 0.48],
+            sun_intensity: sun_int,
+            sun_offset: 0.0,
+            ambient_rgb: [0.50, 0.50, 0.52],
+            diffuse_rgb: diffuse,
+            car_ambient_lighting: 1.50,
+            car_diffuse_lighting: 1.40,
+            car_shadow_alpha: if kind.is_rain() || kind.is_snow() || matches!(kind, WeatherPresetKind::HeavyFog) {
+                0.0
+            } else {
+                0.24
+            },
+            car_deep_shadow_alpha: 1.0,
+            character_lighting: 1.0,
+            particle_lighting: 1.0,
+            use_fog,
+            fog_rgb,
+            fog_start,
+            fog_end,
+            superbowl_fog_start: fog_start,
+            superbowl_fog_end: fog_end,
+            specular_alpha: spec_alpha,
+            specular_glossiness: if wetness > 0.4 { 4.5 } else { 3.2 },
+            terrain_reflectance: terr_refl,
+            terrain_reflectance_rgb: [0.46, 0.46, 0.48],
+            skybox_name: "Evening_clear".to_string(),
+            skybox_saturation: sky_sat,
+            skybox_scale: 90.0,
+            cloud_name: String::new(),
+            cloud_scale: 8.0,
+            rayleigh_multiplier: 0.25,
+            mie_multiplier: 0.001,
+            extinction: 0.45,
+            inscattering: 0.20,
+            turbidity: 0.0,
+            greenstein_value: 0.8,
+            precipitation_intensity: kind.default_precipitation(),
+            wetness,
+        }
+    }
+}
+
+/// Parses all weather preset sections in a `TrackSettings*.ini` document (`HedgeHog3D.dll!0x100526f0`).
+///
+/// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930
+#[must_use]
+pub fn parse_track_settings_ini(doc: &IniDoc) -> Vec<TrackWeatherPreset> {
+    let mut out = Vec::new();
+    for sec in doc.sections() {
+        if sec.name.is_empty() {
+            continue;
+        }
+        // Only include genuine TrackSettings weather sections (skipping any stray metadata sections).
+        if sec.get("SunDir").is_none()
+            && sec.get("FogEnd").is_none()
+            && sec.get("AmbientRed").is_none()
+        {
+            continue;
+        }
+        let kind = WeatherPresetKind::from_track_settings_section(&sec.name);
+        let base = TrackWeatherPreset::default_for(kind, kind.default_wetness());
+        let preset = TrackWeatherPreset {
+            section_name: sec.name.clone(),
+            kind,
+            sun_dir: sec.get_vec3("SunDir").unwrap_or(base.sun_dir),
+            sun_intensity: sec.get_f32("Sun_Intensity").unwrap_or(base.sun_intensity),
+            sun_offset: sec.get_f32("SunOffset").unwrap_or(base.sun_offset),
+            ambient_rgb: [
+                sec.get_f32("AmbientRed").unwrap_or(base.ambient_rgb[0]),
+                sec.get_f32("AmbientGreen").unwrap_or(base.ambient_rgb[1]),
+                sec.get_f32("AmbientBlue").unwrap_or(base.ambient_rgb[2]),
+            ],
+            diffuse_rgb: [
+                sec.get_f32("DiffuseRed").unwrap_or(base.diffuse_rgb[0]),
+                sec.get_f32("DiffuseGreen").unwrap_or(base.diffuse_rgb[1]),
+                sec.get_f32("DiffuseBlue").unwrap_or(base.diffuse_rgb[2]),
+            ],
+            car_ambient_lighting: sec
+                .get_f32("Car_Ambient_Lighting")
+                .unwrap_or(base.car_ambient_lighting),
+            car_diffuse_lighting: sec
+                .get_f32("Car_Diffuse_Lighting")
+                .unwrap_or(base.car_diffuse_lighting),
+            car_shadow_alpha: sec
+                .get_f32("Car_Shadow_Alpha")
+                .unwrap_or(base.car_shadow_alpha),
+            car_deep_shadow_alpha: sec
+                .get_f32("Car_Deep_Shadow_Alpha")
+                .unwrap_or(base.car_deep_shadow_alpha),
+            character_lighting: sec
+                .get_f32("Character_Lighting")
+                .unwrap_or(base.character_lighting),
+            particle_lighting: sec
+                .get_f32("Particle_Lighting")
+                .unwrap_or(base.particle_lighting),
+            use_fog: sec.get_bool("UseFog").unwrap_or(base.use_fog),
+            fog_rgb: [
+                sec.get_f32("FogRed").unwrap_or(base.fog_rgb[0]),
+                sec.get_f32("FogGreen").unwrap_or(base.fog_rgb[1]),
+                sec.get_f32("FogBlue").unwrap_or(base.fog_rgb[2]),
+            ],
+            fog_start: sec.get_f32("FogStart").unwrap_or(base.fog_start),
+            fog_end: sec.get_f32("FogEnd").unwrap_or(base.fog_end),
+            superbowl_fog_start: sec
+                .get_f32("SuperbowlFogStart")
+                .unwrap_or(base.superbowl_fog_start),
+            superbowl_fog_end: sec
+                .get_f32("SuperbowlFogEnd")
+                .unwrap_or(base.superbowl_fog_end),
+            specular_alpha: sec.get_f32("Specular_Alpha").unwrap_or(base.specular_alpha),
+            specular_glossiness: sec
+                .get_f32("Specular_Glossiness")
+                .unwrap_or(base.specular_glossiness),
+            terrain_reflectance: sec
+                .get_f32("Terrain_Reflectance")
+                .unwrap_or(base.terrain_reflectance),
+            terrain_reflectance_rgb: [
+                sec.get_f32("Terrain_Reflectance_Red")
+                    .unwrap_or(base.terrain_reflectance_rgb[0]),
+                sec.get_f32("Terrain_Reflectance_Green")
+                    .unwrap_or(base.terrain_reflectance_rgb[1]),
+                sec.get_f32("Terrain_Reflectance_Blue")
+                    .unwrap_or(base.terrain_reflectance_rgb[2]),
+            ],
+            skybox_name: sec
+                .get_unquoted("SkyboxName")
+                .unwrap_or(&base.skybox_name)
+                .to_string(),
+            skybox_saturation: sec
+                .get_f32("SkyboxSaturation")
+                .unwrap_or(base.skybox_saturation),
+            skybox_scale: sec.get_f32("Skybox_Scale").unwrap_or(base.skybox_scale),
+            cloud_name: sec
+                .get_unquoted("CloudName")
+                .unwrap_or(&base.cloud_name)
+                .to_string(),
+            cloud_scale: sec.get_f32("Cloud_Scale").unwrap_or(base.cloud_scale),
+            rayleigh_multiplier: sec
+                .get_f32("Rayleigh_Multiplier")
+                .unwrap_or(base.rayleigh_multiplier),
+            mie_multiplier: sec.get_f32("Mie_Multiplier").unwrap_or(base.mie_multiplier),
+            extinction: sec.get_f32("Extinction").unwrap_or(base.extinction),
+            inscattering: sec.get_f32("Inscattering").unwrap_or(base.inscattering),
+            turbidity: sec.get_f32("Turbidity").unwrap_or(base.turbidity),
+            greenstein_value: sec
+                .get_f32("Greenstein_Value")
+                .unwrap_or(base.greenstein_value),
+            precipitation_intensity: kind.default_precipitation(),
+            wetness: kind.default_wetness(),
+        };
+        out.push(preset);
+    }
+    out
+}
+
+/// Resolves the best-matching `TrackWeatherPreset` for a stage stem (e.g. `"Maps/127-Loch Ard/track-127_N"`
+/// or `"Maps/track-10_O"`) and desired `WeatherPresetKind` + surface condition wetness (`0.0..=1.0`).
+///
+/// Checks sibling `TrackSettings<id>.ini`, `Maps/TrackSettings<id>.ini`, and `Maps/TrackSettings.ini`
+/// per `HedgeHog3D.dll!0x10067930`.
+///
+/// Provenance: hedgehog3d_dll:0x10067930, hedgehog3d_dll:0x100526f0
+#[must_use]
+pub fn load_track_weather_preset(
+    game_root: &std::path::Path,
+    stage_stem: &str,
+    desired_weather: WeatherPresetKind,
+    condition_wetness: f32,
+) -> TrackWeatherPreset {
+    let norm = stage_stem.replace('\\', "/");
+    let stem_name = norm.rsplit('/').next().unwrap_or(&norm);
+    // Extract numeric track ID (e.g. `track-127_N` -> `"127"`, `track-10_O` -> `"10"`) and TOD suffix (`N`, `O`, `M`, `E`).
+    let mut track_id: Option<String> = None;
+    let mut tod_tag: Option<String> = None;
+    let low_stem = stem_name.to_ascii_lowercase();
+    if let Some(rest) = low_stem.strip_prefix("track-") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            track_id = Some(digits);
+        }
+        if let Some((_, after_us)) = rest.split_once('_')
+            && let Some(ch) = after_us.chars().next()
+        {
+            tod_tag = Some(ch.to_ascii_lowercase().to_string());
+        }
+    }
+
+    let mut candidate_files: Vec<std::path::PathBuf> = Vec::new();
+    let stage_path = game_root.join(&norm);
+    if let Some(parent) = stage_path.parent() {
+        if let Some(ref id) = track_id {
+            candidate_files.push(parent.join(format!("TrackSettings{id}.ini")));
+        }
+        candidate_files.push(parent.join("TrackSettings.ini"));
+    }
+    if let Some(ref id) = track_id {
+        candidate_files.push(game_root.join("Maps").join(format!("TrackSettings{id}.ini")));
+    }
+    candidate_files.push(game_root.join("Maps").join("TrackSettings.ini"));
+
+    let mut all_presets = Vec::new();
+    for path in candidate_files {
+        if path.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            let doc = IniDoc::parse_bytes(&bytes);
+            let parsed = parse_track_settings_ini(&doc);
+            if !parsed.is_empty() {
+                all_presets = parsed;
+                break;
+            }
+        }
+    }
+
+    let best = all_presets
+        .into_iter()
+        .max_by_key(|p| {
+            let low = p.section_name.to_ascii_lowercase();
+            let mut score = 0i32;
+            if p.kind == desired_weather {
+                score += 100;
+            } else if (p.kind.is_rain() && desired_weather.is_rain())
+                || (p.kind.is_snow() && desired_weather.is_snow())
+                || (matches!(p.kind, WeatherPresetKind::LightFog | WeatherPresetKind::HeavyFog)
+                    && matches!(
+                        desired_weather,
+                        WeatherPresetKind::LightFog | WeatherPresetKind::HeavyFog
+                    ))
+            {
+                score += 75;
+            }
+            if let Some(ref id) = track_id
+                && low.starts_with(id)
+            {
+                score += 30;
+            }
+            if let Some(ref tod) = tod_tag
+                && (low.contains(&format!("{tod}_")) || low.contains(&format!("_{tod}_")))
+            {
+                score += 15;
+            }
+            score
+        });
+
+    let mut preset = match best {
+        Some(p) if p.kind == desired_weather
+            || (p.kind.is_rain() && desired_weather.is_rain())
+            || (p.kind.is_snow() && desired_weather.is_snow()) =>
+        {
+            p
+        }
+        Some(mut p) => {
+            // Preserve the stage's authentic sun direction and ambient balance, but apply the
+            // requested weather preset's fog, sky saturation, specular sheen, and precipitation.
+            let target = TrackWeatherPreset::default_for(desired_weather, condition_wetness);
+            p.kind = desired_weather;
+            p.use_fog = target.use_fog;
+            p.fog_rgb = target.fog_rgb;
+            p.fog_start = target.fog_start;
+            p.fog_end = target.fog_end;
+            p.skybox_saturation = target.skybox_saturation;
+            p.specular_alpha = p.specular_alpha.max(target.specular_alpha);
+            p.terrain_reflectance = p.terrain_reflectance.max(target.terrain_reflectance);
+            p.precipitation_intensity = target.precipitation_intensity;
+            p
+        }
+        None => TrackWeatherPreset::default_for(desired_weather, condition_wetness),
+    };
+
+    preset.kind = desired_weather;
+    preset.precipitation_intensity = desired_weather.default_precipitation();
+    preset.wetness = desired_weather
+        .default_wetness()
+        .max(condition_wetness)
+        .clamp(0.0, 1.0);
+    preset
+}
+
+pub(crate) fn normalize_rel_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn strip_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn strip_inline_comment(s: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => return &s[..idx],
+            _ => {}
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cars_and_tracks_and_texture_map() {
+        let cars = IniDoc::parse_str(
+            "; comment\n[Car00]\nFileName = \"Cars\\xsara\\xsara.sgc\" ; inline\nIniFile = \"Cars\\xsara\\xsara.ini\"\n",
+        );
+        let slots = parse_cars_ini(&cars);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].slot, 0);
+        assert_eq!(slots[0].model_file, r"Cars\xsara\xsara.sgc");
+
+        let tracks = IniDoc::parse_str(
+            "[Map127]\nTrackName=\"Maps\\127-Loch Ard\\track-127\"\nStageName=\"Loch Ard\"\n",
+        );
+        let list = parse_tracks_ini(&tracks);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].map_id, 127);
+        assert_eq!(list[0].stage_name.as_deref(), Some("Loch Ard"));
+
+        let tmap = TextureFilenameMap::parse_str(
+            "; header\ntrack-127_n_textures\\dry\\bark.dds\tdamp\\bark.dds\n",
+        );
+        assert_eq!(
+            tmap.resolve(r"TRACK-127_N_TEXTURES/DRY/BARK.DDS"),
+            Some("damp/bark.dds")
+        );
+    }
+
+    #[test]
+    fn parses_car_ini_cameras_and_dirtspray_points() {
+        let doc = IniDoc::parse_str(
+            r#"
+[Cam_external]
+FOV = 1.047198
+Near = 0.2
+Pos = 0.000000 1.350000 2.900000
+Target = 0.000000 0.700000 -2.000000
+Up = 0.0 1.0 0.0
+showExterior = true
+
+[Cam_bonnet2]
+FOV = 1.047198
+Near = 0.1
+Pos = 0,0 1,18 -0,42
+Target = 0,0 1,05 -4,50
+showExterior = true
+
+[Cam_bonnet]
+FOV = 1.047198
+Near = 0.1
+Pos = 0.0 0.72 -1.95
+Target = 0.0 0.68 -6.00
+showExterior = false
+
+[Cam_internal]
+FOV = 65.0
+Near = 0.08
+Pos = 0.34 1.08 0.12
+Target = 0.34 1.02 -4.00
+showExterior = true
+
+[Cam_backseat]
+FOV = 1.047198
+Near = 0.1
+Pos = 0.0 1.12 0.55
+Target = 0.0 1.05 -3.50
+
+[Point_dirtspray_lf]
+Pos = 0.74 0.18 -1.25
+Normal = 0.0 0.2 1.0
+
+[Point_dirtspray_rb]
+Pos = -0.74 0.18 1.25
+Normal = 0.0 0.2 1.0
+"#,
+        );
+        let car = parse_car_ini(&doc);
+        let ext = car.external.expect("Cam_external");
+        assert!((ext.fov_deg() - 60.0).abs() < 0.02);
+        assert!((ext.widescreen_fov_x_deg(4.0 / 3.0) - 60.0).abs() < 0.05);
+        assert!(
+            ext.widescreen_fov_x_deg(16.0 / 9.0) > 74.0
+                && ext.widescreen_fov_x_deg(16.0 / 9.0) < 77.0,
+            "Hor+ 16:9 FOV should expand ~60deg -> ~75deg, got {}",
+            ext.widescreen_fov_x_deg(16.0 / 9.0)
+        );
+        assert_eq!(ext.pos, [0.0, 1.35, 2.9]);
+        assert!(ext.show_exterior);
+
+        let bonnet2 = car.bonnet2.expect("Cam_bonnet2");
+        assert!((bonnet2.pos[1] - 1.18).abs() < 1e-5);
+        assert!((bonnet2.pos[2] + 0.42).abs() < 1e-5);
+
+        let bumper = car.bonnet.expect("Cam_bonnet");
+        assert!(!bumper.show_exterior);
+
+        let internal = car.internal.expect("Cam_internal");
+        assert!(
+            (internal.fov_deg() - 65.0).abs() < 1e-4,
+            "degree-authored FOV fallback failed: {}",
+            internal.fov_deg()
+        );
+        assert!(car.backseat.is_some());
+        assert!(car.dirtspray[0].is_some());
+        assert!(car.dirtspray[1].is_none());
+        assert!(car.dirtspray[2].is_none());
+        assert!(car.dirtspray[3].is_some());
+    }
+
+    #[test]
+    fn parses_pc_input_filter_and_evaluates_speed_fade_and_slew_rates() {
+        let doc = IniDoc::parse_str(
+            r#"
+[STEER::BUTTON_DIGITAL]
+Active = true
+RiseRate = 3.0
+FallRate = 5.0
+maxSpeedFade = 0.5
+MaxSpeedFadeSpeed = 27.0
+
+[STEER::STICK]
+Active = true
+Parabolic = true
+RiseRate = 0.0
+FallRate = 0.0
+maxSpeedFade = 0.5
+MaxSpeedFadeSpeed = 27.0
+
+[STEER::AXIS]
+Active = false
+"#,
+        );
+        let cfg = parse_input_filter_ini(&doc);
+        assert!(cfg.steer_digital.active);
+        assert!((cfg.steer_digital.rise_rate - 3.0).abs() < 1e-5);
+        assert!((cfg.steer_digital.fall_rate - 5.0).abs() < 1e-5);
+        assert!((cfg.steer_digital.speed_scale(0.0) - 1.0).abs() < 1e-5);
+        assert!((cfg.steer_digital.speed_scale(13.5) - 0.75).abs() < 1e-5);
+        assert!((cfg.steer_digital.speed_scale(27.0) - 0.5).abs() < 1e-5);
+        assert!((cfg.steer_digital.speed_scale(50.0) - 0.5).abs() < 1e-5);
+
+        // Digital rise at 0 m/s: 0.0 -> 3.0 * 1.0 * 0.1 = 0.30.
+        let r1 = cfg.steer_digital.step(1.0, 0.0, 0.0, 0.1);
+        assert!((r1 - 0.30).abs() < 1e-5, "expected 0.30, got {r1}");
+
+        // Digital fall (release) is faster than rise: 0.60 -> 0.60 - 5.0 * 0.1 = 0.10.
+        let f1 = cfg.steer_digital.step(0.0, 0.60, 0.0, 0.1);
+        assert!((f1 - 0.10).abs() < 1e-5, "expected 0.10, got {f1}");
+
+        // Opposite-sign reversal unwinds at FallRate and clamps cleanly at 0.0 on crossing step.
+        let rev = cfg.steer_digital.step(-1.0, 0.20, 0.0, 0.1);
+        assert!(rev.abs() < 1e-6, "crossing reversal should stop at 0.0, got {rev}");
+
+        // Speed fade caps target at 0.5 even when raw == prev == 1.0 (rising speed decay).
+        let hi_decay = cfg.steer_digital.step(1.0, 1.0, 27.0, 0.1);
+        assert!(
+            (hi_decay - 0.75).abs() < 1e-5,
+            "holding full lock at 27 m/s should decay via FallRate*0.5 toward 0.5, got {hi_decay}"
+        );
+
+        // Parabolic stick (`sign(x) * x^2`) with speed fade: raw=0.5 at 0 m/s -> 0.25 even if prev=0.5.
+        let stick_low = cfg.steer_stick.step(0.5, 0.5, 0.0, 0.016);
+        assert!((stick_low - 0.25).abs() < 1e-5, "expected 0.25, got {stick_low}");
+        let stick_hi = cfg.steer_stick.step(-0.5, 0.0, 27.0, 0.016);
+        assert!((stick_hi + 0.125).abs() < 1e-5, "expected -0.125, got {stick_hi}");
+
+        // Inactive axis passes through untouched.
+        assert!((cfg.steer_axis.step(0.73, 0.0, 40.0, 0.016) - 0.73).abs() < 1e-6);
+
+        let inp_doc = IniDoc::parse_str(
+            "[Settings]\nInvertSteeringAxis = true\nInvertThrottleAxis = false\nInvertBrakeAxis = true\n",
+        );
+        let inp = parse_input_ini(&inp_doc);
+        assert!(inp.invert_steering);
+        assert!(!inp.invert_throttle);
+        assert!(inp.invert_brake);
+    }
+
+    #[test]
+    fn parses_car_light_switches_points_and_settings_flares() {
+        let car_doc = IniDoc::parse_str(
+            r#"
+[Point_light_brake_lb]
+Pos = 0.62 0.78 0.35
+Normal = 0.0 0.0 1.0
+
+[Point_light_reverse_rb]
+Pos = -0.58 0.72 0.34
+Normal = 0.0 0.0 1.0
+
+[Point_light_lf]
+Pos = 0.60 0.66 -3.10
+Normal = 0.0 0.0 -1.0
+
+[e_light_brake_lb]
+Switch = true
+SwitchBox = brake_lb
+Predicate = off
+
+[e_light_brake_lb_lit]
+Switch = true
+SwitchBox = brake_lb
+Predicate = on
+"#,
+        );
+        let car = parse_car_ini(&car_doc);
+        assert_eq!(car.light_points.len(), 3);
+        let lit = car
+            .light_switches
+            .get("e_light_brake_lb_lit")
+            .expect("lit switch");
+        assert_eq!(lit.kind, CarLightKind::Brake);
+        assert!(lit.predicate_on);
+        let unlit = car
+            .light_switches
+            .get("e_light_brake_lb")
+            .expect("unlit switch");
+        assert!(!unlit.predicate_on);
+
+        // Fallback flare synthesis without _settings.ini
+        let synth = car.resolve_light_flares(None);
+        assert_eq!(synth.len(), 3);
+        assert!(synth.iter().any(|f| f.kind == CarLightKind::Brake && f.color_rgb[0] > 0.9));
+        assert!(synth.iter().any(|f| f.kind == CarLightKind::Reverse));
+        assert!(synth.iter().any(|f| f.kind == CarLightKind::Headlight));
+
+        // Explicit _settings.ini overrides flare color & size
+        let settings = IniDoc::parse_str(
+            r#"
+[Light0]
+Id = 16
+Car Part = Point_light_brake_lb
+Red = 255
+Green = 0
+Blue = 0
+Size = 0.30
+"#,
+        );
+        let explicit = car.resolve_light_flares(Some(&settings));
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].id, 16);
+        assert!((explicit[0].size - 0.30).abs() < 1e-5);
+        assert_eq!(explicit[0].kind, CarLightKind::Brake);
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "rbr-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gilrs = "0.11"
+glam = "0.29"
+pollster = "0.4"
+rbr-audio = { path = "../rbr-audio" }
+rbr-formats = { path = "../rbr-formats" }
+rbr-gameplay = { path = "../rbr-gameplay" }
+rbr-physics = { path = "../rbr-physics" }
+rbr-render = { path = "../rbr-render" }
+wgpu = "24"
+winit = "0.30"
+
+[lints]
+workspace = true

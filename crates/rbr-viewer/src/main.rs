@@ -1,0 +1,2368 @@
+//! Interactive native `wgpu` stage & car viewer + NGP 7.5 driving simulator + BTB/RX stages,
+//! rally stage loop, co-driver pacenotes, native `cpal` audio, 2D GPU HUD, replay recorder/player,
+//! translucent ghost car, personal-best records, native Stage & Car Launcher UI, gamepad/wheel
+//! input, and NGP 7.5 UDP telemetry.
+//!
+//! Usage:
+//!   rbr-viewer <game_root> [--menu] [--stage <classic_or_btb>] [--car <sgc_or_folder>]
+//!              [--physics <pack_or_dir>] [--tyre tarmac|gravel|snow] [--condition dry|damp|wet]
+//!              [--camera start|chase|overview|car] [--drive] [--free-cam]
+//!              [--drive-test <seconds>] [--record-replay <path>] [--replay <path>] [--ghost <path>]
+//!              [--saves <dir>] [--no-audio] [--no-hud] [--no-countdown]
+//!              [--telemetry-udp <addr:port>] [--list-inputs]
+//!              [--width 1280] [--height 720] [--screenshot out/renders/shot.png]
+
+mod input;
+mod menu;
+
+use std::collections::HashSet;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::{Mat4, Vec3};
+use rbr_audio::{AudioEngine, ImpactAudioKind};
+use rbr_formats::ini::{
+    CarCameraDef, CarIniData, TrackWeatherPreset, WeatherPresetKind, load_track_weather_preset,
+};
+use rbr_formats::lbs::LbsFile;
+use rbr_formats::pacenote::{NoteDirection, NoteSeverity};
+use rbr_formats::replay::ReplayRecording;
+use rbr_formats::vfs::RbrVfs;
+use rbr_gameplay::{
+    BannerKind, ReplayPlayer, ReplayPose, ReplayRecorder, StageEvent, StagePhase, StageSession,
+    UdpTelemetryBroadcaster, format_stage_time,
+};
+use rbr_physics::{
+    CarInputs, CarPhysicsConfig, DynamicPropKind, StageCollision, StageSurface, SurfaceDatabase,
+    SurfaceType, VehicleSim, phys_to_render, render_to_phys, resolve_physics_for_car,
+};
+use rbr_render::renderer::request_device;
+use rbr_render::{
+    Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DynamicPropRenderItem,
+    EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudNoteDirection, HudNoteSeverity,
+    HudPacenoteDisplay, HudState, Renderer, RendererConfig, SceneData, StageLoadOptions, TyreKind,
+    VehicleLightState, WheelEffectInput, load_car_into_scene, load_stage, save_png,
+    spawn_stage_start_marshals,
+};
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+use crate::input::InputManager;
+use crate::menu::{LauncherMenu, MenuCommand};
+
+#[derive(Clone)]
+struct CliArgs {
+    game_root: PathBuf,
+    stage: Option<String>,
+    car: Option<String>,
+    physics: Option<String>,
+    tyre: Option<TyreKind>,
+    condition: String,
+    weather: Option<WeatherPresetKind>,
+    camera: CameraPreset,
+    drive: bool,
+    free_cam: bool,
+    open_menu: bool,
+    drive_test_secs: Option<f32>,
+    record_replay: Option<PathBuf>,
+    replay_path: Option<PathBuf>,
+    ghost_path: Option<PathBuf>,
+    saves_dir: PathBuf,
+    no_audio: bool,
+    no_hud: bool,
+    no_countdown: bool,
+    telemetry_udp: Option<SocketAddr>,
+    list_inputs: bool,
+    width: u32,
+    height: u32,
+    screenshot: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut args = std::env::args().skip(1);
+    let Some(first) = args.next() else {
+        return Err(usage());
+    };
+    if first == "-h" || first == "--help" {
+        return Err(usage());
+    }
+    if first == "--list-inputs" {
+        return Ok(CliArgs {
+            game_root: PathBuf::new(),
+            stage: None,
+            car: None,
+            physics: None,
+            tyre: None,
+            condition: "dry".to_string(),
+            weather: None,
+            camera: CameraPreset::Start,
+            drive: false,
+            free_cam: false,
+            open_menu: false,
+            drive_test_secs: None,
+            record_replay: None,
+            replay_path: None,
+            ghost_path: None,
+            saves_dir: PathBuf::from("out/saves"),
+            no_audio: true,
+            no_hud: true,
+            no_countdown: true,
+            telemetry_udp: None,
+            list_inputs: true,
+            width: 1280,
+            height: 720,
+            screenshot: None,
+        });
+    }
+
+    let game_root = PathBuf::from(first);
+    let mut stage = None;
+    let mut car = None;
+    let mut physics = None;
+    let mut tyre = None;
+    let mut condition = "dry".to_string();
+    let mut weather = None;
+    let mut camera = CameraPreset::Start;
+    let mut drive = false;
+    let mut free_cam = false;
+    let mut open_menu = false;
+    let mut drive_test_secs = None;
+    let mut record_replay = None;
+    let mut replay_path = None;
+    let mut ghost_path = None;
+    let mut saves_dir = PathBuf::from("out/saves");
+    let mut no_audio = false;
+    let mut no_hud = false;
+    let mut no_countdown = false;
+    let mut telemetry_udp = None;
+    let mut list_inputs = false;
+    let mut width = 1280u32;
+    let mut height = 720u32;
+    let mut screenshot = None;
+
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--stage" => stage = Some(args.next().ok_or("--stage requires a value")?),
+            "--car" => car = Some(args.next().ok_or("--car requires a value")?),
+            "--physics" => physics = Some(args.next().ok_or("--physics requires a value")?),
+            "--condition" => condition = args.next().ok_or("--condition requires a value")?,
+            "--weather" => {
+                let v = args.next().ok_or("--weather requires a value")?;
+                let parsed = WeatherPresetKind::parse_name(&v).ok_or_else(|| {
+                    format!(
+                        "unknown --weather '{v}' (expected clear|cloudy|overcast|fog|heavyfog|rain|heavyrain|snow|heavysnow)"
+                    )
+                })?;
+                weather = Some(parsed);
+            }
+            "--drive" => drive = true,
+            "--free-cam" => free_cam = true,
+            "--menu" => open_menu = true,
+            "--no-audio" => no_audio = true,
+            "--no-hud" => no_hud = true,
+            "--no-countdown" => no_countdown = true,
+            "--list-inputs" => list_inputs = true,
+            "--record-replay" => {
+                record_replay = Some(PathBuf::from(
+                    args.next().ok_or("--record-replay requires a file path")?,
+                ));
+            }
+            "--replay" => {
+                replay_path = Some(PathBuf::from(
+                    args.next().ok_or("--replay requires a replay file path")?,
+                ));
+            }
+            "--ghost" => {
+                ghost_path = Some(PathBuf::from(
+                    args.next().ok_or("--ghost requires a replay file path")?,
+                ));
+            }
+            "--saves" => {
+                saves_dir = PathBuf::from(args.next().ok_or("--saves requires a directory")?);
+            }
+            "--telemetry-udp" => {
+                let v = args
+                    .next()
+                    .ok_or("--telemetry-udp requires <ip:port>, e.g. 127.0.0.1:6776")?;
+                let addr: SocketAddr = v
+                    .parse()
+                    .map_err(|_| format!("invalid --telemetry-udp address '{v}'"))?;
+                telemetry_udp = Some(addr);
+            }
+            "--drive-test" => {
+                let v = args.next().ok_or("--drive-test requires seconds")?;
+                let secs: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --drive-test '{v}'"))?;
+                drive_test_secs = Some(secs.clamp(0.1, 60.0));
+                drive = true;
+                no_countdown = true;
+            }
+            "--tyre" => {
+                let v = args.next().ok_or("--tyre requires a value")?;
+                tyre = Some(match v.to_ascii_lowercase().as_str() {
+                    "tarmac" => TyreKind::Tarmac,
+                    "gravel" => TyreKind::Gravel,
+                    "snow" => TyreKind::Snow,
+                    _ => return Err(format!("unknown --tyre '{v}' (expected tarmac|gravel|snow)")),
+                });
+            }
+            "--camera" => {
+                let v = args.next().ok_or("--camera requires a value")?;
+                camera = CameraPreset::from_str_opt(&v).ok_or_else(|| {
+                    format!("unknown --camera '{v}' (expected start|chase|overview|car)")
+                })?;
+            }
+            "--width" => {
+                let v = args.next().ok_or("--width requires a value")?;
+                width = v.parse().map_err(|_| format!("invalid --width '{v}'"))?;
+            }
+            "--height" => {
+                let v = args.next().ok_or("--height requires a value")?;
+                height = v.parse().map_err(|_| format!("invalid --height '{v}'"))?;
+            }
+            "--screenshot" => {
+                screenshot = Some(PathBuf::from(
+                    args.next().ok_or("--screenshot requires a path")?,
+                ));
+            }
+            "-h" | "--help" => return Err(usage()),
+            other => return Err(format!("unrecognized argument '{other}'\n\n{}", usage())),
+        }
+    }
+
+    // If invoked with only `<game_root>` (no stage/car/replay), open the native Stage & Car Launcher!
+    if !list_inputs && stage.is_none() && car.is_none() && replay_path.is_none() {
+        open_menu = true;
+    }
+
+    Ok(CliArgs {
+        game_root,
+        stage,
+        car,
+        physics,
+        tyre,
+        condition,
+        weather,
+        camera,
+        drive,
+        free_cam,
+        open_menu,
+        drive_test_secs,
+        record_replay,
+        replay_path,
+        ghost_path,
+        saves_dir,
+        no_audio,
+        no_hud,
+        no_countdown,
+        telemetry_udp,
+        list_inputs,
+        width: width.clamp(64, 7680),
+        height: height.clamp(64, 4320),
+        screenshot,
+    })
+}
+
+fn usage() -> String {
+    "Usage: rbr-viewer <game_root> [--menu] [--stage Maps/track-10_O | Bareyo] \
+     [--car Cars/124_Abarth_RGT/124_Abarth_RGT.sgc] [--physics <pack_or_dir>] \
+     [--tyre tarmac|gravel|snow] [--condition dry|damp|wet] \
+     [--weather clear|cloudy|overcast|fog|heavyfog|rain|heavyrain|snow|heavysnow] \
+     [--camera start|chase|overview|car] [--drive] [--free-cam] [--drive-test <seconds>] \
+     [--record-replay out/saves/run.rbrrpl] [--replay out/saves/run.rbrrpl] \
+     [--ghost out/saves/pb.rbrrpl] [--saves out/saves] \
+     [--no-audio] [--no-hud] [--no-countdown] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
+     [--width 1280] [--height 720] [--screenshot out/renders/shot.png]"
+        .to_string()
+}
+
+struct DrivingRig {
+    stage_spec: String,
+    stage_collision: StageCollision,
+    sim: VehicleSim,
+    session: StageSession,
+    audio: Option<AudioEngine>,
+    telemetry: Option<UdpTelemetryBroadcaster>,
+    recorder: ReplayRecorder,
+    record_out_path: Option<PathBuf>,
+    ghost: Option<ReplayPlayer>,
+    pb_submitted: bool,
+    driveline_phys: Vec<Vec3>,
+    auto_shift: bool,
+    show_hud: bool,
+    audio_muted: bool,
+    input_label: String,
+    last_inputs: CarInputs,
+    cam_mode: DriveCameraMode,
+    smooth_cam_eye: Vec3,
+    smooth_cam_target: Vec3,
+    weather_preset: TrackWeatherPreset,
+    prev_detached_panels: [bool; 7],
+}
+
+struct ReplayRig {
+    stage_name: String,
+    player: ReplayPlayer,
+    audio: Option<AudioEngine>,
+    show_hud: bool,
+    audio_muted: bool,
+    cam_mode: DriveCameraMode,
+    smooth_cam_eye: Vec3,
+    smooth_cam_target: Vec3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveCameraMode {
+    Chase,
+    Bonnet,
+    Bumper,
+    Cockpit,
+    Backseat,
+    TracksideHero,
+    FreeFly,
+}
+
+impl DriveCameraMode {
+    const fn next(self) -> Self {
+        match self {
+            Self::Chase => Self::Bonnet,
+            Self::Bonnet => Self::Bumper,
+            Self::Bumper => Self::Cockpit,
+            Self::Cockpit => Self::Backseat,
+            Self::Backseat => Self::TracksideHero,
+            Self::TracksideHero => Self::FreeFly,
+            Self::FreeFly => Self::Chase,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Chase => "CHASE",
+            Self::Bonnet => "BONNET",
+            Self::Bumper => "BUMPER",
+            Self::Cockpit => "COCKPIT",
+            Self::Backseat => "CABIN",
+            Self::TracksideHero => "HERO",
+            Self::FreeFly => "FREE",
+        }
+    }
+
+    const fn is_interior(self) -> bool {
+        matches!(self, Self::Bonnet | Self::Cockpit | Self::Backseat)
+    }
+}
+
+fn stage_surface_to_tyre(s: StageSurface) -> TyreKind {
+    match s {
+        StageSurface::Tarmac => TyreKind::Tarmac,
+        StageSurface::Gravel => TyreKind::Gravel,
+        StageSurface::Snow => TyreKind::Snow,
+    }
+}
+
+fn current_surface_type(rig: &DrivingRig) -> SurfaceType {
+    for w in &rig.sim.state.wheels {
+        if w.grounded {
+            return rig
+                .stage_collision
+                .surfaces()
+                .material(w.surface_id)
+                .surface_type;
+        }
+    }
+    match rig.stage_collision.dominant_surface() {
+        StageSurface::Tarmac => SurfaceType::Tarmac,
+        StageSurface::Gravel => SurfaceType::Gravel,
+        StageSurface::Snow => SurfaceType::Snow,
+    }
+}
+
+fn build_driving_rig(
+    cli: &CliArgs,
+    stage_stem: &str,
+    car_sgc: &str,
+    start_pos_render: Vec3,
+    start_fwd_render: Vec3,
+) -> Result<(DrivingRig, TyreKind, Option<String>), Box<dyn std::error::Error>> {
+    let stage_base = resolve_stage_base(&cli.game_root, stage_stem);
+    let vfs = RbrVfs::open_game_root(&cli.game_root)?;
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
+    let stage_collision =
+        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.clone())?;
+    let dominant = stage_collision.dominant_surface();
+    let tyre_kind = cli.tyre.unwrap_or_else(|| stage_surface_to_tyre(dominant));
+
+    let (pack_name, pack_source) =
+        resolve_physics_for_car(&cli.game_root, Some(car_sgc), cli.physics.as_deref())?;
+    let car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
+    let tyre_compound = surfaces.tyre_for_surface(dominant);
+
+    let start_pos_phys = render_to_phys(start_pos_render);
+    let start_fwd_phys = render_to_phys(start_fwd_render);
+
+    let driveline_phys = if rbr_formats::btb::is_btb_stage_dir(&stage_base) {
+        rbr_formats::btb::BtbStage::load_metadata(&stage_base)
+            .ok()
+            .map(|b| {
+                b.driveline
+                    .iter()
+                    .map(|p| Vec3::from(p.position))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        fs::read(stage_base.with_extension("lbs"))
+            .ok()
+            .and_then(|b| LbsFile::parse(&b).ok())
+            .map(|lbs| {
+                lbs.driveline
+                    .iter()
+                    .map(|p| Vec3::from(p.position))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    let sim = VehicleSim::new(
+        car_cfg,
+        tyre_compound,
+        &stage_collision,
+        start_pos_phys,
+        start_fwd_phys,
+    );
+
+    let session = StageSession::load_for_stage(
+        &cli.game_root,
+        &stage_base,
+        sim.state.cog_pos_phys,
+        cli.no_countdown,
+    );
+
+    let headless_audio = cli.no_audio || cli.screenshot.is_some() || cli.drive_test_secs.is_some();
+    let audio = if cli.no_audio && cli.drive_test_secs.is_none() {
+        None
+    } else {
+        let eng = AudioEngine::new(&cli.game_root, &sim.config.name, headless_audio);
+        eprintln!(
+            "Audio initialized: eng={} ({} Hz, live={}), fmod_bank={:?}",
+            eng.engine_bank_label,
+            eng.sample_rate,
+            eng.output_active,
+            eng.fmod_bank.as_ref().map(|b| (&b.bank_name, b.total_samples)),
+        );
+        Some(eng)
+    };
+
+    let telemetry = match cli.telemetry_udp {
+        Some(addr) => match UdpTelemetryBroadcaster::bind(addr) {
+            Ok(b) => {
+                eprintln!("NGP 7.5 UDP telemetry broadcasting 664B packets to {addr}");
+                Some(b)
+            }
+            Err(err) => {
+                eprintln!("Warning: could not bind UDP telemetry socket ({err})");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let (ghost, ghost_car_sgc) = if let Some(gp) = &cli.ghost_path {
+        match ReplayRecording::load_from_file(gp) {
+            Ok(rec) => {
+                let gcar = rec.header.car_path.clone();
+                eprintln!(
+                    "Loaded ghost replay {}: {:.2}s ({} frames, car={})",
+                    gp.display(),
+                    rec.duration_s(),
+                    rec.frames.len(),
+                    gcar
+                );
+                (Some(ReplayPlayer::new(rec, false)), Some(gcar))
+            }
+            Err(err) => {
+                eprintln!("Warning: could not load ghost replay {}: {err}", gp.display());
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let recorder = ReplayRecorder::new(
+        stage_stem.to_string(),
+        car_sgc.to_string(),
+        pack_name.clone(),
+    );
+
+    eprintln!(
+        "Physics initialized: '{}' ({:?}, {:.0} kg, {:.0} N·m, {} gears) on {:?} | Stage '{}' ({:.2} km, {} pacenotes)",
+        sim.config.name,
+        sim.config.drive.drivetrain,
+        sim.config.mass,
+        sim.config.engine.max_torque_nm,
+        sim.config.drive.forward_gear_count(),
+        dominant,
+        session.stage_name,
+        session.stage_length_m() / 1000.0,
+        session.pacenotes.note_count(),
+    );
+
+    let eye = start_pos_render - start_fwd_render * 5.8 + Vec3::Y * 2.1;
+    let target = start_pos_render + start_fwd_render * 8.0 + Vec3::Y * 0.9;
+
+    Ok((
+        DrivingRig {
+            stage_spec: stage_stem.to_string(),
+            stage_collision,
+            sim,
+            session,
+            audio,
+            telemetry,
+            recorder,
+            record_out_path: cli.record_replay.clone(),
+            ghost,
+            pb_submitted: false,
+            driveline_phys,
+            auto_shift: true,
+            show_hud: !cli.no_hud,
+            audio_muted: cli.no_audio,
+            input_label: "KB".to_string(),
+            last_inputs: CarInputs::default(),
+            cam_mode: DriveCameraMode::Chase,
+            smooth_cam_eye: eye,
+            smooth_cam_target: target,
+            weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
+            prev_detached_panels: [false; 7],
+        },
+        tyre_kind,
+        ghost_car_sgc,
+    ))
+}
+
+fn build_replay_scene_and_rig(
+    cli: &CliArgs,
+    replay_path: &Path,
+) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
+    let rec = ReplayRecording::load_from_file(replay_path)?;
+    eprintln!(
+        "Loaded replay '{}': stage='{}', car='{}', duration={:.2}s ({} frames)",
+        replay_path.display(),
+        rec.header.stage_spec,
+        rec.header.car_path,
+        rec.duration_s(),
+        rec.frames.len()
+    );
+
+    let mut stage_opts = StageLoadOptions::new(&rec.header.stage_spec);
+    stage_opts.condition.clone_from(&cli.condition);
+    let mut scene = load_stage(&cli.game_root, &stage_opts)?;
+
+    let mut car_opts = CarLoadOptions::new(&rec.header.car_path);
+    car_opts.tyre = cli.tyre.unwrap_or(TyreKind::Tarmac);
+    car_opts.dynamic_car = true;
+    load_car_into_scene(&cli.game_root, &car_opts, &mut scene)?;
+
+    let headless_audio = cli.no_audio || cli.screenshot.is_some();
+    let audio = if cli.no_audio {
+        None
+    } else {
+        Some(AudioEngine::new(
+            &cli.game_root,
+            &rec.header.physics_pack,
+            headless_audio,
+        ))
+    };
+
+    let stage_name = rec
+        .header
+        .stage_spec
+        .rsplit('/')
+        .next()
+        .unwrap_or(&rec.header.stage_spec)
+        .to_string();
+
+    let eye = scene.start_pose.position - scene.start_pose.forward * 6.0 + Vec3::Y * 2.2;
+    let target = scene.start_pose.position + scene.start_pose.forward * 6.0 + Vec3::Y * 0.9;
+
+    Ok((
+        scene,
+        ReplayRig {
+            stage_name,
+            player: ReplayPlayer::new(rec, true),
+            audio,
+            show_hud: !cli.no_hud,
+            audio_muted: cli.no_audio,
+            cam_mode: DriveCameraMode::Chase,
+            smooth_cam_eye: eye,
+            smooth_cam_target: target,
+        },
+    ))
+}
+
+fn build_hud_state(rig: &DrivingRig) -> HudState {
+    let st = &rig.sim.state;
+    let sess = &rig.session;
+
+    let pacenote = sess.display_pacenote().map(|pn| HudPacenoteDisplay {
+        short_code: pn.short_code,
+        label: pn.label,
+        distance_ahead_m: pn.distance_ahead_m,
+        next_gap_m: pn.next_gap_m,
+        severity: match pn.severity {
+            NoteSeverity::HairpinOrTight => HudNoteSeverity::HairpinOrTight,
+            NoteSeverity::Medium => HudNoteSeverity::Medium,
+            NoteSeverity::Fast => HudNoteSeverity::Fast,
+            NoteSeverity::Hazard => HudNoteSeverity::Hazard,
+            NoteSeverity::Info => HudNoteSeverity::Info,
+        },
+        direction: match pn.direction {
+            NoteDirection::Left => HudNoteDirection::Left,
+            NoteDirection::Right => HudNoteDirection::Right,
+            NoteDirection::Straight => HudNoteDirection::Straight,
+            NoteDirection::None => HudNoteDirection::None,
+        },
+    });
+
+    let banner = sess.banner.as_ref().map(|b| HudBannerDisplay {
+        title: b.title.clone(),
+        subtitle: b.subtitle.clone(),
+        kind: match b.kind {
+            BannerKind::Countdown => HudBannerKind::Countdown,
+            BannerKind::Go => HudBannerKind::Go,
+            BannerKind::Split => HudBannerKind::Split,
+            BannerKind::Finish => HudBannerKind::Finish,
+            BannerKind::Warning => HudBannerKind::Warning,
+        },
+    });
+
+    let penalty_text = if sess.penalties_s > 0.0 {
+        Some(format!("+{:.0}S PEN", sess.penalties_s))
+    } else {
+        None
+    };
+
+    let audio_label = if rig.audio_muted {
+        "MUTE".to_string()
+    } else if rig
+        .audio
+        .as_ref()
+        .is_some_and(|a| a.output_active && a.fmod_bank.is_some())
+    {
+        "FMOD".to_string()
+    } else if rig.audio.as_ref().is_some_and(|a| a.output_active) {
+        "LIVE".to_string()
+    } else {
+        "OFF".to_string()
+    };
+
+    HudState {
+        stage_name: sess.stage_name.clone(),
+        surface_name: friendly_surface_label(st.current_surface_name()),
+        race_time_text: format_stage_time(sess.total_time_s()),
+        penalty_text,
+        progress_01: sess.progress_01(),
+        distance_remaining_m: sess.distance_to_finish_m(),
+        speed_kmh: st.speed_kmh,
+        engine_rpm: st.engine_rpm,
+        redline_rpm: rig.sim.config.engine.rpm_limit.max(6000.0),
+        gear_label: st.gear_label(),
+        auto_shift: rig.auto_shift,
+        throttle: rig.last_inputs.throttle,
+        brake: rig.last_inputs.brake,
+        handbrake: rig.last_inputs.handbrake,
+        steer: rig.last_inputs.steer,
+        ffb_output: st.ffb_output,
+        off_track: sess.is_off_track(),
+        camera_label: rig.cam_mode.label().to_string(),
+        input_label: rig.input_label.clone(),
+        audio_label,
+        pacenote,
+        banner,
+    }
+}
+
+fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
+    let f = &pose.frame;
+    let gear_label = match f.gear_idx {
+        0 => "R".to_string(),
+        1 => "N".to_string(),
+        g => (g - 1).to_string(),
+    };
+    let dur = rig.player.duration_s().max(0.01);
+    let progress = (rig.player.time_s / dur).clamp(0.0, 1.0);
+    let banner = if rig.player.paused {
+        Some(HudBannerDisplay {
+            title: "REPLAY PAUSED".to_string(),
+            subtitle: "[SPACE] RESUME   [LEFT/RIGHT] SCRUB   [TAB] MENU".to_string(),
+            kind: HudBannerKind::Split,
+        })
+    } else {
+        None
+    };
+
+    HudState {
+        stage_name: format!("REPLAY: {}", rig.stage_name),
+        surface_name: "REPLAY".to_string(),
+        race_time_text: format_stage_time(rig.player.time_s),
+        penalty_text: Some(format!("{:.1}X", rig.player.speed_scale)),
+        progress_01: progress,
+        distance_remaining_m: (dur - rig.player.time_s).max(0.0) * 20.0,
+        speed_kmh: f.speed_kmh,
+        engine_rpm: f.engine_rpm,
+        redline_rpm: 7800.0,
+        gear_label,
+        auto_shift: true,
+        throttle: f.throttle,
+        brake: f.brake,
+        handbrake: f.handbrake,
+        steer: f.steer,
+        ffb_output: 0.0,
+        off_track: false,
+        camera_label: rig.cam_mode.label().to_string(),
+        input_label: "RPL".to_string(),
+        audio_label: if rig.audio_muted { "MUTE" } else { "LIVE" }.to_string(),
+        pacenote: None,
+        banner,
+    }
+}
+
+fn friendly_surface_label(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if low == "air" {
+        "AIRBORNE".to_string()
+    } else if low.contains("snowwall") || low.contains("snowbank") {
+        "SNOWBANK".to_string()
+    } else if low.contains("ice") {
+        "ICE".to_string()
+    } else if low.contains("snow") {
+        "SNOW".to_string()
+    } else if low.contains("tarmac") || low.contains("asphalt") || low.contains("concrete") {
+        "TARMAC".to_string()
+    } else if low.contains("gravel") || low.contains("dirt") || low.contains("mud") {
+        "GRAVEL".to_string()
+    } else if low.contains("grass") {
+        "GRASS".to_string()
+    } else if low.contains("water") {
+        "WATER".to_string()
+    } else {
+        raw.split(['_', ' ']).next().unwrap_or(raw).to_ascii_uppercase()
+    }
+}
+
+fn resolve_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
+    if let Some(btb) = rbr_formats::btb::resolve_btb_stage_dir(game_root, stage_stem) {
+        return btb;
+    }
+    let p = PathBuf::from(stage_stem);
+    if p.is_absolute() {
+        return p.with_extension("");
+    }
+    let direct = game_root.join(stage_stem).with_extension("");
+    if direct.with_extension("col").is_file() {
+        return direct;
+    }
+    game_root.join("Maps").join(stage_stem).with_extension("")
+}
+
+fn surface_to_effect_kind(st: SurfaceType, surface_name: &str) -> EffectSurfaceKind {
+    let low = surface_name.to_ascii_lowercase();
+    if low.contains("water") || low.contains("puddle") || low.contains("ford") {
+        return EffectSurfaceKind::Water;
+    }
+    match st {
+        SurfaceType::Tarmac => EffectSurfaceKind::Tarmac,
+        SurfaceType::Gravel => EffectSurfaceKind::Gravel,
+        SurfaceType::Dirt | SurfaceType::RoughOrUndefined => EffectSurfaceKind::Dirt,
+        SurfaceType::Snow => EffectSurfaceKind::Snow,
+        SurfaceType::Grass => EffectSurfaceKind::Grass,
+    }
+}
+
+fn build_wheel_effect_inputs(
+    sim: &VehicleSim,
+    car_ini: Option<&CarIniData>,
+    ground_offset_y: f32,
+) -> [WheelEffectInput; 4] {
+    let st = &sim.state;
+    let body_mat = st.render_body_matrix();
+    let vel_render = phys_to_render(st.linear_vel_phys);
+    let shift = Vec3::Y * ground_offset_y;
+    std::array::from_fn(|i| {
+        let w = &st.wheels[i];
+        let contact_pos = phys_to_render(w.contact_point_phys);
+        let contact_normal = phys_to_render(w.contact_normal_phys).normalize_or(Vec3::Y);
+        let spray_origin = car_ini
+            .and_then(|c| c.dirtspray[i])
+            .map_or(contact_pos + Vec3::Y * 0.16, |pt| {
+                body_mat.transform_point3(Vec3::from(pt.pos) + shift)
+            });
+        WheelEffectInput {
+            grounded: w.grounded,
+            contact_pos,
+            contact_normal,
+            spray_origin,
+            velocity: vel_render,
+            slip_ratio: w.slip_ratio,
+            slip_angle: w.slip_angle,
+            normal_load: w.normal_load,
+            tyre_width: sim.config.wheels[i]
+                .tyre_override
+                .tread_width
+                .unwrap_or(0.22)
+                .clamp(0.15, 0.30),
+            surface: surface_to_effect_kind(w.surface_type, &w.surface_name),
+            water_depth_m: st.water_depth_m,
+        }
+    })
+}
+
+fn sync_renderer_to_sim(renderer: &mut Renderer, rig: &DrivingRig) {
+    let st = &rig.sim.state;
+    let body = st.render_body_matrix();
+    let steer = std::array::from_fn(|i| st.wheels[i].steer_angle);
+    let spin = std::array::from_fn(|i| st.wheels[i].spin_angle);
+    let jounce = std::array::from_fn(|i| st.wheels[i].visual_jounce_z);
+    renderer.set_vehicle_pose(body, steer, spin, jounce);
+    renderer.set_steering_wheel_angle(st.steer_wheel_angle_rad);
+    renderer.set_wiper_angle(st.wiper_angle_rad);
+    renderer.set_vehicle_lights(VehicleLightState {
+        brake: st.brake_lights_on,
+        reverse: st.reverse_lights_on,
+        headlights: st.headlights_on,
+    });
+
+    // Split active 6-DOF tumbling bodies into detached car panels (slots 12..=18) vs breakable props.
+    let mut detached_panels = std::array::from_fn(|pi| DetachedPanelPose {
+        detached: st.damage.panel_detached[pi],
+        world_matrix: None,
+    });
+    let mut prop_items = Vec::new();
+    for dp in &rig.sim.dynamic_props {
+        match dp.kind {
+            DynamicPropKind::DetachedCarPanel(panel) => {
+                detached_panels[panel.index()].detached = true;
+                detached_panels[panel.index()].world_matrix = Some(dp.render_model_matrix());
+            }
+            DynamicPropKind::FencePost | DynamicPropKind::BreakableProp => {
+                prop_items.push(DynamicPropRenderItem {
+                    model_matrix: dp.render_model_matrix(),
+                    // Swap Y/Z half-extents to match LH Y-up render axes.
+                    half_extents: Vec3::new(dp.half_extents.x, dp.half_extents.z, dp.half_extents.y),
+                    color_rgb: dp.color_rgb,
+                });
+            }
+        }
+    }
+    renderer.set_detached_panels(detached_panels);
+    renderer.update_dynamic_props(&prop_items);
+    renderer.update_car_deformation(&st.damage.deform_zones, st.damage.deform_revision);
+    renderer.update_animated_characters(st.sim_time_s as f32);
+
+    // Update ghost car pose synchronized to stage race clock.
+    if let Some(ghost) = &rig.ghost
+        && matches!(rig.session.phase, StagePhase::Running | StagePhase::Finished(_))
+        && let Some(gp) = ghost.sample_at(rig.session.race_time_s)
+    {
+        renderer.set_ghost_pose(
+            true,
+            gp.body_render_mat,
+            gp.frame.wheel_steer,
+            gp.frame.wheel_spin,
+            gp.frame.wheel_jounce,
+        );
+    } else {
+        renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
+    }
+
+    if rig.show_hud {
+        renderer.set_hud(Some(build_hud_state(rig)));
+    } else {
+        renderer.set_hud(None);
+    }
+}
+
+fn transform_car_cam_def(
+    def: &CarCameraDef,
+    body_mat: Mat4,
+    ground_offset_y: f32,
+    aspect: f32,
+) -> (Vec3, Vec3, f32) {
+    let shift = Vec3::Y * ground_offset_y;
+    let eye = body_mat.transform_point3(Vec3::from(def.pos) + shift);
+    let target = body_mat.transform_point3(Vec3::from(def.target) + shift);
+    (eye, target, def.widescreen_fov_x_deg(aspect))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_chase_camera_from_pose(
+    body_mat: Mat4,
+    cog: Vec3,
+    fwd: Vec3,
+    car_ini: Option<&CarIniData>,
+    ground_offset_y: f32,
+    aspect: f32,
+    mode: DriveCameraMode,
+    prev_eye: &mut Vec3,
+    prev_target: &mut Vec3,
+    dt: f32,
+) -> Camera {
+    let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::Z);
+    let right = Vec3::Y.cross(fwd_flat).normalize_or(Vec3::X);
+
+    match mode {
+        DriveCameraMode::Chase => {
+            // Use authentic `<car>.ini` `[Cam_external]` geometry & Hor+ FOV scaled cleanly so the
+            // full car body, rear tyres, ground shadow, skidmarks, and dust plumes stay in frame.
+            let (desired_eye, desired_target, fov_x) = if let Some(ext) = car_ini.and_then(|c| c.external) {
+                let back_dist = (ext.pos[2] + 3.5).clamp(5.6, 8.2);
+                let up_h = ((ext.pos[1] + ground_offset_y) * 0.82).clamp(1.85, 2.55);
+                let tgt_fwd = (-ext.target[2] + 3.2).clamp(4.0, 7.5);
+                let tgt_h = (ext.target[1] + ground_offset_y * 0.6).clamp(0.70, 1.15);
+                (
+                    cog - fwd_flat * back_dist + Vec3::Y * up_h,
+                    cog + fwd_flat * tgt_fwd + Vec3::Y * tgt_h,
+                    ext.widescreen_fov_x_deg(aspect).clamp(62.0, 78.0),
+                )
+            } else {
+                (
+                    cog - fwd_flat * 6.4 + Vec3::Y * 2.15,
+                    cog + fwd_flat * 4.8 + Vec3::Y * 0.85,
+                    68.0,
+                )
+            };
+            let alpha = 1.0 - (-8.0 * dt).exp();
+            *prev_eye = prev_eye.lerp(desired_eye, alpha);
+            *prev_target = prev_target.lerp(desired_target, alpha);
+            Camera::look_at(*prev_eye, *prev_target, fov_x)
+        }
+        DriveCameraMode::Bonnet => {
+            if let Some(def) = car_ini.and_then(|c| c.bonnet2.or(c.bonnet)) {
+                let (eye, target, fov_x) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
+                *prev_eye = eye;
+                *prev_target = target;
+                Camera::look_at(eye, target, fov_x)
+            } else {
+                let eye = cog + fwd * 0.45 + Vec3::Y * 0.92;
+                let target = eye + fwd * 25.0 - Vec3::Y * 0.5;
+                *prev_eye = eye;
+                *prev_target = target;
+                Camera::look_at(eye, target, 72.0)
+            }
+        }
+        DriveCameraMode::Bumper => {
+            if let Some(def) = car_ini.and_then(|c| c.bonnet.or(c.bonnet2)) {
+                let (eye, target, fov_x) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
+                *prev_eye = eye;
+                *prev_target = target;
+                Camera::look_at(eye, target, fov_x)
+            } else {
+                let eye = cog + fwd * 1.45 + Vec3::Y * 0.55;
+                let target = eye + fwd * 25.0 - Vec3::Y * 0.3;
+                *prev_eye = eye;
+                *prev_target = target;
+                Camera::look_at(eye, target, 74.0)
+            }
+        }
+        DriveCameraMode::Cockpit => {
+            if let Some(def) = car_ini.and_then(|c| c.internal) {
+                let (eye, target, fov_x) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
+                *prev_eye = eye;
+                *prev_target = target;
+                Camera::look_at(eye, target, fov_x)
+            } else {
+                let eye = cog - right * 0.32 - fwd * 0.25 + Vec3::Y * 0.85;
+                let target = eye + fwd * 20.0 - Vec3::Y * 0.6;
+                *prev_eye = eye;
+                *prev_target = target;
+                Camera::look_at(eye, target, 72.0)
+            }
+        }
+        DriveCameraMode::Backseat => {
+            if let Some(def) = car_ini.and_then(|c| c.backseat.or(c.internal)) {
+                let (eye, target, fov_x) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
+                *prev_eye = eye;
+                *prev_target = target;
+                Camera::look_at(eye, target, fov_x)
+            } else {
+                let eye = cog - fwd * 0.40 + Vec3::Y * 0.88;
+                let target = eye + fwd * 20.0 - Vec3::Y * 0.5;
+                *prev_eye = eye;
+                *prev_target = target;
+                Camera::look_at(eye, target, 74.0)
+            }
+        }
+        DriveCameraMode::TracksideHero => {
+            let desired_eye = cog + fwd_flat * 5.2 - right * 3.4 + Vec3::Y * 1.45;
+            let desired_target = cog + Vec3::Y * 0.35;
+            let alpha = 1.0 - (-12.0 * dt).exp();
+            *prev_eye = prev_eye.lerp(desired_eye, alpha);
+            *prev_target = prev_target.lerp(desired_target, alpha);
+            Camera::look_at(*prev_eye, *prev_target, 54.0)
+        }
+        DriveCameraMode::FreeFly => Camera::look_at(*prev_eye, *prev_target, 62.0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_chase_camera(
+    sim: &VehicleSim,
+    car_ini: Option<&CarIniData>,
+    ground_offset_y: f32,
+    aspect: f32,
+    mode: DriveCameraMode,
+    prev_eye: &mut Vec3,
+    prev_target: &mut Vec3,
+    dt: f32,
+) -> Camera {
+    compute_chase_camera_from_pose(
+        sim.state.render_body_matrix(),
+        sim.state.render_cog_pos(),
+        sim.state.render_forward(),
+        car_ini,
+        ground_offset_y,
+        aspect,
+        mode,
+        prev_eye,
+        prev_target,
+        dt,
+    )
+}
+
+/// Simple pure-pursuit driveline follower used by `--drive-test`.
+fn driveline_autopilot(rig: &DrivingRig) -> CarInputs {
+    if rig.driveline_phys.len() < 4 {
+        return CarInputs {
+            throttle: 0.95,
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+    }
+
+    let pos = rig.sim.state.cog_pos_phys;
+    let rot = rig.sim.state.orientation_phys;
+    let fwd = rot * Vec3::NEG_Y;
+    let left = rot * Vec3::X;
+
+    let mut best_i = 0usize;
+    let mut best_d = f32::INFINITY;
+    for (i, &p) in rig.driveline_phys.iter().enumerate() {
+        let d = (p - pos).length_squared();
+        if d < best_d {
+            best_d = d;
+            best_i = i;
+        }
+    }
+
+    let lookahead_m = (9.0 + rig.sim.state.speed_kmh * 0.12).clamp(9.0, 18.0);
+    let mut target_i = best_i;
+    let mut accum = 0.0f32;
+    while target_i + 1 < rig.driveline_phys.len() && accum < lookahead_m {
+        accum += (rig.driveline_phys[target_i + 1] - rig.driveline_phys[target_i]).length();
+        target_i += 1;
+    }
+
+    let to_target = rig.driveline_phys[target_i] - pos;
+    let local_fwd = to_target.dot(fwd);
+    let local_left = to_target.dot(left);
+    let heading_err = local_left.atan2(local_fwd.max(2.0));
+    let steer = (heading_err * 2.4).clamp(-1.0, 1.0);
+
+    let throttle = if heading_err.abs() > 0.25 && rig.sim.state.speed_kmh > 32.0 {
+        0.35
+    } else if heading_err.abs() > 0.12 {
+        0.72
+    } else {
+        1.0
+    };
+    let brake = if heading_err.abs() > 0.40 && rig.sim.state.speed_kmh > 45.0 {
+        0.45
+    } else {
+        0.0
+    };
+
+    CarInputs {
+        throttle,
+        brake,
+        steer,
+        handbrake: 0.0,
+        clutch: 0.0,
+        auto_shift: true,
+    }
+}
+
+fn condition_wetness_factor(condition: &str) -> f32 {
+    let low = condition.to_ascii_lowercase();
+    if low.contains("wet") {
+        0.95
+    } else if low.contains("damp") {
+        0.45
+    } else {
+        0.0
+    }
+}
+
+fn next_weather_preset_kind(kind: WeatherPresetKind) -> WeatherPresetKind {
+    match kind {
+        WeatherPresetKind::Clear => WeatherPresetKind::PartlyCloudy,
+        WeatherPresetKind::PartlyCloudy => WeatherPresetKind::Overcast,
+        WeatherPresetKind::Overcast => WeatherPresetKind::LightFog,
+        WeatherPresetKind::LightFog => WeatherPresetKind::HeavyFog,
+        WeatherPresetKind::HeavyFog => WeatherPresetKind::LightRain,
+        WeatherPresetKind::LightRain => WeatherPresetKind::HeavyRain,
+        WeatherPresetKind::HeavyRain => WeatherPresetKind::LightSnow,
+        WeatherPresetKind::LightSnow => WeatherPresetKind::HeavySnow,
+        WeatherPresetKind::HeavySnow => WeatherPresetKind::Clear,
+    }
+}
+
+fn resolve_stage_weather_preset(
+    game_root: &Path,
+    stage_stem: &str,
+    cli_weather: Option<WeatherPresetKind>,
+    condition: &str,
+    is_snow_stage: bool,
+) -> TrackWeatherPreset {
+    let cond_wet = condition_wetness_factor(condition);
+    let kind = cli_weather.unwrap_or(if cond_wet >= 0.8 {
+        if is_snow_stage {
+            WeatherPresetKind::HeavySnow
+        } else {
+            WeatherPresetKind::HeavyRain
+        }
+    } else if cond_wet >= 0.3 {
+        WeatherPresetKind::Overcast
+    } else {
+        WeatherPresetKind::Clear
+    });
+    load_track_weather_preset(game_root, stage_stem, kind, cond_wet)
+}
+
+fn build_scene_and_rig(
+    cli: &CliArgs,
+) -> Result<(SceneData, Option<DrivingRig>), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let mut scene = if let Some(stem) = &cli.stage {
+        let mut opts = StageLoadOptions::new(stem);
+        opts.condition.clone_from(&cli.condition);
+        load_stage(&cli.game_root, &opts)?
+    } else {
+        SceneData::new()
+    };
+
+    let wants_drive = (cli.drive || (cli.screenshot.is_none() && !cli.free_cam))
+        && cli.stage.is_some()
+        && cli.car.is_some();
+
+    let mut rig = None;
+    let mut chosen_tyre = cli.tyre.unwrap_or(TyreKind::Tarmac);
+    let mut ghost_car_sgc = None;
+    if wants_drive
+        && let (Some(stem), Some(car_sgc)) = (&cli.stage, &cli.car)
+    {
+        let (mut built_rig, auto_tyre, gcar) = build_driving_rig(
+            cli,
+            stem,
+            car_sgc,
+            scene.start_pose.position,
+            scene.start_pose.forward,
+        )?;
+        let is_snow = auto_tyre == TyreKind::Snow;
+        let weather_preset = resolve_stage_weather_preset(
+            &cli.game_root,
+            stem,
+            cli.weather,
+            &cli.condition,
+            is_snow,
+        );
+        scene.atmosphere = Atmosphere::from_weather_preset(&weather_preset);
+        if cli.condition.eq_ignore_ascii_case("wet")
+            || matches!(
+                weather_preset.kind,
+                WeatherPresetKind::HeavyRain
+                    | WeatherPresetKind::HeavyFog
+                    | WeatherPresetKind::HeavySnow
+            )
+        {
+            built_rig.sim.set_headlights(true);
+        }
+        if weather_preset.kind.is_rain() || weather_preset.kind.is_snow() {
+            built_rig.sim.set_wipers(true);
+        }
+        if let Some(audio) = built_rig.audio.as_mut() {
+            let rain_lvl = if weather_preset.kind.is_rain() {
+                weather_preset.precipitation_intensity
+            } else {
+                0.0
+            };
+            let wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
+            audio.set_environment_audio(rain_lvl, wind_lvl, 0.55);
+        }
+        built_rig.weather_preset = weather_preset;
+        chosen_tyre = auto_tyre;
+        ghost_car_sgc = gcar;
+        rig = Some(built_rig);
+    } else if let Some(stem) = &cli.stage {
+        let is_snow = cli.tyre == Some(TyreKind::Snow);
+        let weather_preset = resolve_stage_weather_preset(
+            &cli.game_root,
+            stem,
+            cli.weather,
+            &cli.condition,
+            is_snow,
+        );
+        scene.atmosphere = Atmosphere::from_weather_preset(&weather_preset);
+    }
+
+    if let Some(car_path) = &cli.car {
+        let mut opts = CarLoadOptions::new(car_path);
+        opts.tyre = chosen_tyre;
+        opts.dynamic_car = rig.is_some();
+        load_car_into_scene(&cli.game_root, &opts, &mut scene)?;
+    }
+
+    if let Some(gcar) = ghost_car_sgc {
+        let mut gopts = CarLoadOptions::new(gcar);
+        gopts.tyre = chosen_tyre;
+        gopts.as_ghost = true;
+        if let Err(err) = load_car_into_scene(&cli.game_root, &gopts, &mut scene) {
+            eprintln!("Warning: could not load ghost car mesh ({err})");
+        }
+    }
+
+    // Spawn authentic `.sgs`/`.sga` start-line countdown marshal & trackside spectators snapped to terrain.
+    let marshals = spawn_stage_start_marshals(&cli.game_root, &mut scene, |x, z, fallback_y| {
+        if let Some(ref r) = rig
+            && let Some(hit) = r.stage_collision.ground_below(x, z, fallback_y + 4.0)
+        {
+            hit.position.z
+        } else {
+            fallback_y
+        }
+    });
+
+    eprintln!(
+        "Loaded scene in {:.2}s: {} verts, {} tris, {} draws, {} GPU textures (stage {}/{}, car {}/{}, deform_meshes {}, animated_chars {})",
+        t0.elapsed().as_secs_f32(),
+        scene.vertices.len(),
+        scene.indices.len() / 3,
+        scene.draws.len(),
+        scene.textures.len(),
+        scene.stage_textures_resolved,
+        scene.stage_textures_total,
+        scene.car_textures_resolved,
+        scene.car_textures_total,
+        scene.deformable_car_meshes.len(),
+        marshals,
+    );
+    Ok((scene, rig))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+
+    if cli.list_inputs {
+        let mgr = InputManager::new(true);
+        mgr.print_connected_devices();
+        return Ok(());
+    }
+
+    // Standalone Replay Playback mode (`--replay <file>`)
+    if let Some(rpl_path) = cli.replay_path.clone() {
+        let (scene, mut rrig) = build_replay_scene_and_rig(&cli, &rpl_path)?;
+        if let Some(out_path) = &cli.screenshot {
+            let mut renderer = Renderer::new_headless(&scene)?;
+            let mid_t = rrig.player.duration_s() * 0.75;
+            rrig.player.time_s = mid_t;
+            let pose = rrig
+                .player
+                .sample_at(mid_t)
+                .ok_or("empty replay recording")?;
+            renderer.set_vehicle_pose(
+                pose.body_render_mat,
+                pose.frame.wheel_steer,
+                pose.frame.wheel_spin,
+                pose.frame.wheel_jounce,
+            );
+            if rrig.show_hud {
+                renderer.set_hud(Some(build_replay_hud_state(&rrig, &pose)));
+            }
+            let mut eye = pose.render_cog_pos;
+            let mut target = eye;
+            let aspect = cli.width as f32 / cli.height.max(1) as f32;
+            let cam = compute_chase_camera_from_pose(
+                pose.body_render_mat,
+                pose.render_cog_pos,
+                pose.render_forward,
+                scene.car_ini.as_ref(),
+                scene.car_ground_offset_y,
+                aspect,
+                DriveCameraMode::Chase,
+                &mut eye,
+                &mut target,
+                10.0,
+            );
+            let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
+            save_png(out_path, cli.width, cli.height, &rgba)?;
+            eprintln!("Saved replay screenshot {} (t={mid_t:.2}s)", out_path.display());
+            return Ok(());
+        }
+
+        let menu = LauncherMenu::new(
+            &cli.game_root,
+            cli.saves_dir.clone(),
+            Some(&rrig.player.recording.header.stage_spec),
+            Some(&rrig.player.recording.header.car_path),
+            &cli.condition,
+            !cli.no_countdown,
+            cli.open_menu,
+        );
+        let initial_cam = Camera::from_preset(cli.camera, scene.start_pose);
+        return run_window_app(cli, scene, None, Some(rrig), menu, initial_cam);
+    }
+
+    let menu = LauncherMenu::new(
+        &cli.game_root,
+        cli.saves_dir.clone(),
+        cli.stage.as_deref(),
+        cli.car.as_deref(),
+        &cli.condition,
+        !cli.no_countdown,
+        cli.open_menu,
+    );
+
+    let (scene, mut rig) = if cli.stage.is_some() || cli.car.is_some() {
+        build_scene_and_rig(&cli)?
+    } else {
+        (SceneData::new(), None)
+    };
+
+    // Headless drive-test mode (supports `--record-replay` & `--ghost` too!)
+    if let Some(duration_s) = cli.drive_test_secs {
+        let rig = rig
+            .as_mut()
+            .ok_or("--drive-test requires both --stage and --car")?;
+        let start_pos = rig.sim.state.cog_pos_phys;
+
+        let settle_in = CarInputs {
+            brake: 0.8,
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+        for _ in 0..120 {
+            rig.sim
+                .step_fixed(&rig.stage_collision, settle_in, rbr_physics::vehicle::FIXED_DT);
+        }
+        let settled_pos = rig.sim.state.cog_pos_phys;
+
+        let total_steps = (duration_s / rbr_physics::vehicle::FIXED_DT).round() as usize;
+        let mut peak_kmh = 0.0f32;
+        let mut surfaces_seen = Vec::<String>::new();
+        let mut pacenotes_called = Vec::<String>::new();
+        let mut drive_test_effect_frames: Vec<([WheelEffectInput; 4], f32)> = Vec::new();
+        let capture_effects = cli.screenshot.is_some();
+
+        for step in 0..total_steps {
+            let inp = driveline_autopilot(rig);
+            rig.last_inputs = inp;
+            rig.sim
+                .step_fixed(&rig.stage_collision, inp, rbr_physics::vehicle::FIXED_DT);
+
+            if step % 5 == 0 {
+                let dt_60 = rbr_physics::vehicle::FIXED_DT * 5.0;
+                if capture_effects && total_steps.saturating_sub(step) <= 1200 {
+                    drive_test_effect_frames.push((
+                        build_wheel_effect_inputs(
+                            &rig.sim,
+                            scene.car_ini.as_ref(),
+                            scene.car_ground_offset_y,
+                        ),
+                        dt_60,
+                    ));
+                }
+                let events = rig.session.update(&rig.sim.state, &inp, dt_60);
+                rig.recorder
+                    .record_step(rig.session.race_time_s, &rig.sim.state, &inp, dt_60);
+                for ev in &events {
+                    if let StageEvent::PaceNoteAudio { label, clips } = ev {
+                        pacenotes_called.push(format!("{label} ({} clips)", clips.len()));
+                    }
+                }
+                let stype = current_surface_type(rig);
+                if let Some(audio) = rig.audio.as_mut() {
+                    audio.update_vehicle(&rig.sim.state, &inp, stype, false);
+                    audio.handle_stage_events(&events);
+                }
+                if let Some(telem) = rig.telemetry.as_mut() {
+                    telem.send_live(&rig.session, &rig.sim.state, &inp, dt_60);
+                }
+            }
+
+            peak_kmh = peak_kmh.max(rig.sim.state.speed_kmh);
+            let sname = rig.sim.state.current_surface_name();
+            if sname != "Air" && !surfaces_seen.iter().any(|s| s == sname) {
+                surfaces_seen.push(sname.to_string());
+            }
+            if step % 300 == 0 || step + 1 == total_steps {
+                let grounded = rig.sim.state.wheels.iter().filter(|w| w.grounded).count();
+                let active_pn = rig.session.display_pacenote().map_or_else(
+                    || "-".to_string(),
+                    |p| format!("{} ({:.0}m)", p.label, p.distance_ahead_m),
+                );
+                eprintln!(
+                    "  [drive-test t={:4.1}s] speed={:5.1} km/h | G{} | {:4.0} RPM | grounded={}/4 | dist={:5.1} m | surf={} | note={}",
+                    step as f32 * rbr_physics::vehicle::FIXED_DT,
+                    rig.sim.state.speed_kmh,
+                    rig.sim.state.gear_label(),
+                    rig.sim.state.engine_rpm,
+                    grounded,
+                    (rig.sim.state.cog_pos_phys - settled_pos).length(),
+                    sname,
+                    active_pn,
+                );
+            }
+        }
+
+        if let Some(rpl_out) = &rig.record_out_path {
+            let rec = rig
+                .recorder
+                .finish(rig.session.race_time_s, rig.session.penalties_s);
+            rec.save_to_file(rpl_out)?;
+            eprintln!(
+                "Saved replay {} ({} frames, {:.2}s)",
+                rpl_out.display(),
+                rec.frames.len(),
+                rec.duration_s()
+            );
+        }
+
+        let end_dist = (rig.sim.state.cog_pos_phys - start_pos).length();
+        let cog_end = rig.sim.state.render_cog_pos();
+        eprintln!(
+            "Drive-test complete ({duration_s:.1}s): distance={end_dist:.1} m, peak={peak_kmh:.1} km/h, final={:.1} km/h (G{}, {:.0} RPM), pos=({:.1},{:.1},{:.1}), surfaces={:?}, pacenotes={:?}",
+            rig.sim.state.speed_kmh,
+            rig.sim.state.gear_label(),
+            rig.sim.state.engine_rpm,
+            cog_end.x,
+            cog_end.y,
+            cog_end.z,
+            surfaces_seen,
+            pacenotes_called,
+        );
+
+        if let Some(out_path) = &cli.screenshot {
+            let mut renderer = Renderer::new_headless(&scene)?;
+            for (wheels_fx, dt_fx) in &drive_test_effect_frames {
+                renderer.update_effects(wheels_fx, *dt_fx);
+            }
+            let cam_mode = match cli.camera {
+                CameraPreset::Car => DriveCameraMode::TracksideHero,
+                _ => DriveCameraMode::Chase,
+            };
+            rig.cam_mode = cam_mode;
+            sync_renderer_to_sim(&mut renderer, rig);
+            let mut eye = rig.sim.state.render_cog_pos();
+            let mut target = eye;
+            let aspect = cli.width as f32 / cli.height.max(1) as f32;
+            let cam = compute_chase_camera(
+                &rig.sim,
+                scene.car_ini.as_ref(),
+                scene.car_ground_offset_y,
+                aspect,
+                cam_mode,
+                &mut eye,
+                &mut target,
+                10.0,
+            );
+            let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
+            save_png(out_path, cli.width, cli.height, &rgba)?;
+            eprintln!(
+                "Saved drive-test screenshot {} ({}x{})",
+                out_path.display(),
+                cli.width,
+                cli.height
+            );
+        }
+        return Ok(());
+    }
+
+    let initial_cam = Camera::from_preset(cli.camera, scene.start_pose);
+
+    if let Some(out_path) = &cli.screenshot {
+        let t0 = Instant::now();
+        let mut renderer = Renderer::new_headless(&scene)?;
+        if let Some(r) = &rig {
+            sync_renderer_to_sim(&mut renderer, r);
+        }
+        if menu.open {
+            renderer.set_menu(Some(menu.to_overlay_state()));
+        }
+        eprintln!(
+            "GPU: {} | hardware BC compression: {}",
+            renderer.adapter_name(),
+            renderer.supports_bc()
+        );
+        let rgba = renderer.render_to_rgba8(cli.width, cli.height, &initial_cam)?;
+        save_png(out_path, cli.width, cli.height, &rgba)?;
+        eprintln!(
+            "Saved {} ({}x{}) in {:.2}s",
+            out_path.display(),
+            cli.width,
+            cli.height,
+            t0.elapsed().as_secs_f32()
+        );
+        return Ok(());
+    }
+
+    run_window_app(cli, scene, rig, None, menu, initial_cam)
+}
+
+fn run_window_app(
+    cli: CliArgs,
+    scene: SceneData,
+    rig: Option<DrivingRig>,
+    replay_rig: Option<ReplayRig>,
+    menu: LauncherMenu,
+    initial_cam: Camera,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let input_mgr = InputManager::new_with_game_root(true, Some(&cli.game_root));
+    let event_loop = EventLoop::new()?;
+    let width = cli.width;
+    let height = cli.height;
+    let mut app = ViewerApp {
+        cli,
+        scene,
+        rig,
+        replay_rig,
+        menu,
+        input_mgr,
+        camera: initial_cam,
+        width,
+        height,
+        window: None,
+        surface: None,
+        surface_config: None,
+        renderer: None,
+        keys_down: HashSet::new(),
+        mouse_dragging: false,
+        last_cursor: None,
+        last_frame: Instant::now(),
+        last_title_update: Instant::now(),
+    };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+struct ViewerApp {
+    cli: CliArgs,
+    scene: SceneData,
+    rig: Option<DrivingRig>,
+    replay_rig: Option<ReplayRig>,
+    menu: LauncherMenu,
+    input_mgr: InputManager,
+    camera: Camera,
+    width: u32,
+    height: u32,
+    window: Option<Arc<Window>>,
+    surface: Option<wgpu::Surface<'static>>,
+    surface_config: Option<wgpu::SurfaceConfiguration>,
+    renderer: Option<Renderer>,
+    keys_down: HashSet<KeyCode>,
+    mouse_dragging: bool,
+    last_cursor: Option<(f64, f64)>,
+    last_frame: Instant,
+    last_title_update: Instant,
+}
+
+impl ViewerApp {
+    fn is_driving_controls_active(&self) -> bool {
+        !self.menu.open
+            && self
+                .rig
+                .as_ref()
+                .is_some_and(|r| r.cam_mode != DriveCameraMode::FreeFly)
+    }
+
+    fn reload_gpu_scene(&mut self, new_scene: SceneData) {
+        self.scene = new_scene;
+        if let (Some(old), Some(cfg)) = (self.renderer.as_ref(), self.surface_config.as_ref()) {
+            match Renderer::from_device(
+                old.device().clone(),
+                old.queue().clone(),
+                old.supports_bc(),
+                old.adapter_name().to_string(),
+                RendererConfig {
+                    color_format: cfg.format,
+                },
+                &self.scene,
+            ) {
+                Ok(mut new_r) => {
+                    if let Some(rig) = &self.rig {
+                        sync_renderer_to_sim(&mut new_r, rig);
+                    }
+                    self.renderer = Some(new_r);
+                }
+                Err(err) => {
+                    eprintln!("Error reloading GPU scene: {err}");
+                }
+            }
+        }
+    }
+
+    fn execute_menu_command(&mut self, cmd: MenuCommand, event_loop: &ActiveEventLoop) {
+        match cmd {
+            MenuCommand::None | MenuCommand::CloseResume => {}
+            MenuCommand::Quit => event_loop.exit(),
+            MenuCommand::LaunchDrive {
+                stage_spec,
+                car_sgc,
+                condition,
+                countdown,
+                ghost_replay,
+            } => {
+                let mut next_cli = self.cli.clone();
+                next_cli.stage = Some(stage_spec);
+                next_cli.car = Some(car_sgc);
+                next_cli.condition = condition;
+                next_cli.no_countdown = !countdown;
+                next_cli.drive = true;
+                next_cli.ghost_path = ghost_replay;
+                match build_scene_and_rig(&next_cli) {
+                    Ok((new_scene, new_rig)) => {
+                        self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
+                        self.replay_rig = None;
+                        self.rig = new_rig;
+                        self.reload_gpu_scene(new_scene);
+                        self.keys_down.clear();
+                    }
+                    Err(err) => {
+                        self.menu.open = true;
+                        self.menu.status_message = Some(format!("LOAD FAILED: {err}"));
+                    }
+                }
+            }
+            MenuCommand::LaunchReplay { replay_path } => {
+                match build_replay_scene_and_rig(&self.cli, &replay_path) {
+                    Ok((new_scene, new_rrig)) => {
+                        self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
+                        self.rig = None;
+                        self.replay_rig = Some(new_rrig);
+                        self.reload_gpu_scene(new_scene);
+                        self.keys_down.clear();
+                    }
+                    Err(err) => {
+                        self.menu.open = true;
+                        self.menu.status_message = Some(format!("REPLAY FAILED: {err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn trigger_call_for_help(&mut self) {
+        if let Some(rig) = self.rig.as_mut() {
+            let (pos, fwd, ev) = rig.session.trigger_call_for_help();
+            rig.sim
+                .reset_to_pose(&rig.stage_collision, pos, fwd, false);
+            if let Some(audio) = rig.audio.as_mut()
+                && !rig.audio_muted
+            {
+                audio.handle_stage_events(&[ev]);
+            }
+        }
+    }
+
+    fn trigger_full_restart(&mut self) {
+        if let Some(rig) = self.rig.as_mut() {
+            rig.sim.reset(&rig.stage_collision);
+            rig.session.reset();
+            rig.recorder.reset();
+            rig.pb_submitted = false;
+            rig.prev_detached_panels = [false; 7];
+            if let Some(audio) = rig.audio.as_mut() {
+                audio.reset_stage_audio();
+            }
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.clear_effects();
+            }
+        } else if let Some(rrig) = self.replay_rig.as_mut() {
+            rrig.player.time_s = 0.0;
+            rrig.player.paused = false;
+        }
+    }
+
+    fn update_frame(&mut self, dt: f32) {
+        if self.menu.open {
+            if let Some(rig) = self.rig.as_mut()
+                && let Some(audio) = rig.audio.as_mut()
+            {
+                audio.set_muted(true);
+            }
+            if let Some(rrig) = self.replay_rig.as_mut()
+                && let Some(audio) = rrig.audio.as_mut()
+            {
+                audio.set_muted(true);
+            }
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_menu(Some(self.menu.to_overlay_state()));
+            }
+            return;
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_menu(None);
+        }
+
+        // Replay Playback mode
+        if let Some(rrig) = self.replay_rig.as_mut() {
+            if let Some(pose) = rrig.player.advance(dt) {
+                if let Some(audio) = rrig.audio.as_mut()
+                    && !rrig.audio_muted
+                {
+                    audio.update_replay(
+                        pose.frame.engine_rpm,
+                        pose.frame.throttle,
+                        pose.frame.speed_kmh / 3.6,
+                        rrig.cam_mode.is_interior(),
+                        rrig.player.paused,
+                    );
+                }
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_vehicle_pose(
+                        pose.body_render_mat,
+                        pose.frame.wheel_steer,
+                        pose.frame.wheel_spin,
+                        pose.frame.wheel_jounce,
+                    );
+                    renderer.set_steering_wheel_angle(
+                        (pose.frame.wheel_steer[0] * 8.5).clamp(-4.71, 4.71),
+                    );
+                    renderer.set_vehicle_lights(VehicleLightState {
+                        brake: pose.frame.brake > 0.05,
+                        reverse: pose.frame.gear_idx == 0,
+                        headlights: false,
+                    });
+                    renderer.update_animated_characters(rrig.player.time_s);
+                    renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
+                    if rrig.show_hud {
+                        renderer.set_hud(Some(build_replay_hud_state(rrig, &pose)));
+                    } else {
+                        renderer.set_hud(None);
+                    }
+                }
+                if rrig.cam_mode != DriveCameraMode::FreeFly {
+                    let aspect = self.width as f32 / self.height.max(1) as f32;
+                    self.camera = compute_chase_camera_from_pose(
+                        pose.body_render_mat,
+                        pose.render_cog_pos,
+                        pose.render_forward,
+                        self.scene.car_ini.as_ref(),
+                        self.scene.car_ground_offset_y,
+                        aspect,
+                        rrig.cam_mode,
+                        &mut rrig.smooth_cam_eye,
+                        &mut rrig.smooth_cam_target,
+                        dt,
+                    );
+                } else {
+                    self.update_free_camera(dt);
+                }
+            }
+            return;
+        }
+
+        let driving_keys = self.is_driving_controls_active();
+        let auto_shift = self.rig.as_ref().is_none_or(|r| r.auto_shift);
+        let cur_speed_mps = self
+            .rig
+            .as_ref()
+            .map_or(0.0, |r| r.sim.state.forward_speed_mps.abs());
+        let (inputs, pad_actions, pad_used) =
+            self.input_mgr
+                .poll(&self.keys_down, driving_keys, auto_shift, cur_speed_mps, dt);
+
+        if pad_actions.call_for_help {
+            self.trigger_call_for_help();
+        }
+        if pad_actions.restart {
+            self.trigger_full_restart();
+        }
+
+        if let Some(rig) = self.rig.as_mut() {
+            if pad_actions.cycle_cam {
+                rig.cam_mode = rig.cam_mode.next();
+            }
+            if pad_actions.toggle_auto_shift {
+                rig.auto_shift = !rig.auto_shift;
+            }
+            if pad_actions.shift_up && rig.cam_mode != DriveCameraMode::FreeFly {
+                rig.sim.shift_up();
+            }
+            if pad_actions.shift_down && rig.cam_mode != DriveCameraMode::FreeFly {
+                rig.sim.shift_down();
+            }
+
+            if pad_used {
+                rig.input_label = "PAD".to_string();
+            } else if inputs.throttle > 0.0 || inputs.brake > 0.0 || inputs.steer.abs() > 0.0 {
+                rig.input_label = "KB".to_string();
+            }
+
+            rig.last_inputs = inputs;
+            rig.sim.update(&rig.stage_collision, inputs, dt);
+
+            let events = rig.session.update(&rig.sim.state, &inputs, dt);
+            if matches!(rig.session.phase, StagePhase::Running) {
+                rig.recorder
+                    .record_step(rig.session.race_time_s, &rig.sim.state, &inputs, dt);
+            }
+
+            // Persist personal best + replay on stage finish!
+            if !rig.pb_submitted
+                && let StagePhase::Finished(res) = &rig.session.phase
+            {
+                rig.pb_submitted = true;
+                let rec = rig.recorder.finish(res.raw_time_s, res.penalties_s);
+                if let Some(explicit) = &rig.record_out_path {
+                    let _ = rec.save_to_file(explicit);
+                }
+                let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
+                let is_pb = self.menu.submit_finish(
+                    &rig.stage_spec,
+                    res.total_time_s,
+                    res.split1_s,
+                    res.split2_s,
+                    &rig.sim.config.name,
+                    Some(pb_rpl_path.to_string_lossy().to_string()),
+                );
+                if is_pb {
+                    let _ = rec.save_to_file(&pb_rpl_path);
+                    if let Some(b) = rig.session.banner.as_mut() {
+                        b.title = "NEW PERSONAL BEST!".to_string();
+                    }
+                }
+            }
+
+            let stype = current_surface_type(rig);
+            let interior = rig.cam_mode.is_interior();
+            let wheel_fx = build_wheel_effect_inputs(
+                &rig.sim,
+                self.scene.car_ini.as_ref(),
+                self.scene.car_ground_offset_y,
+            );
+            if let Some(renderer) = self.renderer.as_mut() {
+                sync_renderer_to_sim(renderer, rig);
+                renderer.update_effects(&wheel_fx, dt);
+                renderer.update_precipitation(dt, phys_to_render(rig.sim.state.linear_vel_phys));
+            }
+
+            let mut needs_free_cam = false;
+            if rig.cam_mode != DriveCameraMode::FreeFly {
+                let aspect = self.width as f32 / self.height.max(1) as f32;
+                self.camera = compute_chase_camera(
+                    &rig.sim,
+                    self.scene.car_ini.as_ref(),
+                    self.scene.car_ground_offset_y,
+                    aspect,
+                    rig.cam_mode,
+                    &mut rig.smooth_cam_eye,
+                    &mut rig.smooth_cam_target,
+                    dt,
+                );
+            } else {
+                needs_free_cam = true;
+            }
+            self.input_mgr.update_ffb(
+                rig.sim.state.ffb_output,
+                rig.sim.state.last_impact_impulse_ns,
+            );
+            let wiper_stroke = rig.sim.take_wiper_stroke();
+            let mut newly_detached_panel: Option<usize> = None;
+            for (pi, (&now_det, prev_det)) in rig
+                .sim
+                .state
+                .damage
+                .panel_detached
+                .iter()
+                .zip(rig.prev_detached_panels.iter_mut())
+                .enumerate()
+            {
+                if now_det && !*prev_det {
+                    newly_detached_panel = Some(pi);
+                }
+                *prev_det = now_det;
+            }
+            if let Some(audio) = rig.audio.as_mut()
+                && !rig.audio_muted
+            {
+                let to_cam = self.camera.eye - rig.sim.state.render_cog_pos();
+                let cam_dist_m = if interior { 0.5 } else { to_cam.length() };
+                let cam_cone_deg = if interior || cam_dist_m <= 1e-3 {
+                    0.0
+                } else {
+                    (to_cam / cam_dist_m)
+                        .dot(rig.sim.state.render_forward().normalize_or(Vec3::Z))
+                        .clamp(-1.0, 1.0)
+                        .acos()
+                        .to_degrees()
+                };
+                // Crowd ambience swells near the start arch and finish gantry.
+                let frac = rig.session.progress_01();
+                let rem_m = rig.session.distance_to_finish_m();
+                let crowd_lvl = if frac < 0.03 {
+                    (1.0 - frac / 0.03) * 0.65
+                } else if rem_m < 140.0 {
+                    (1.0 - rem_m / 140.0) * 0.80
+                } else {
+                    0.08
+                };
+                let rain_lvl = if rig.weather_preset.kind.is_rain() {
+                    rig.weather_preset.precipitation_intensity
+                } else {
+                    0.0
+                };
+                let wind_lvl = 0.22 + 0.50 * rig.weather_preset.precipitation_intensity;
+                audio.set_environment_audio(rain_lvl, wind_lvl, crowd_lvl);
+                if let Some(moving_up) = wiper_stroke {
+                    audio.trigger_wiper_stroke(moving_up);
+                }
+                if let Some(pi) = newly_detached_panel {
+                    let pan = if pi.is_multiple_of(2) { -0.45 } else { 0.45 };
+                    audio.trigger_impact(0.92, ImpactAudioKind::PanelDetach, pan);
+                }
+                audio.update_vehicle_with_camera(
+                    &rig.sim.state,
+                    &inputs,
+                    stype,
+                    interior,
+                    cam_dist_m,
+                    cam_cone_deg,
+                );
+                audio.handle_stage_events(&events);
+            }
+            if let Some(telem) = rig.telemetry.as_mut() {
+                telem.send_live(&rig.session, &rig.sim.state, &inputs, dt);
+            }
+
+            if self.last_title_update.elapsed().as_millis() >= 100
+                && let Some(w) = &self.window
+            {
+                let st = &rig.sim.state;
+                let wiper_tag = if st.wiper_active { " | WIPERS" } else { "" };
+                w.set_title(&format!(
+                    "RBR Native | {} | {} | {:3.0} km/h | G{} | {:4.0} RPM | [{}] | {}{} (B=Weather V=Wipers L=Lights)",
+                    rig.sim.config.name,
+                    format_stage_time(rig.session.total_time_s()),
+                    st.speed_kmh,
+                    st.gear_label(),
+                    st.engine_rpm,
+                    rig.cam_mode.label(),
+                    rig.weather_preset.kind.label(),
+                    wiper_tag,
+                ));
+                self.last_title_update = Instant::now();
+            }
+            if needs_free_cam {
+                self.update_free_camera(dt);
+            }
+        } else {
+            self.update_free_camera(dt);
+        }
+    }
+
+    fn update_free_camera(&mut self, dt: f32) {
+        let speed = if self.keys_down.contains(&KeyCode::ShiftLeft)
+            || self.keys_down.contains(&KeyCode::ShiftRight)
+        {
+            45.0
+        } else {
+            14.0
+        };
+        let fwd = self.camera.forward();
+        let right = self.camera.right();
+        let mut delta = Vec3::ZERO;
+        if self.keys_down.contains(&KeyCode::KeyW) {
+            delta += fwd;
+        }
+        if self.keys_down.contains(&KeyCode::KeyS) {
+            delta -= fwd;
+        }
+        if self.keys_down.contains(&KeyCode::KeyD) {
+            delta += right;
+        }
+        if self.keys_down.contains(&KeyCode::KeyA) {
+            delta -= right;
+        }
+        if self.keys_down.contains(&KeyCode::KeyE) {
+            delta += Vec3::Y;
+        }
+        if self.keys_down.contains(&KeyCode::KeyQ) {
+            delta -= Vec3::Y;
+        }
+        if delta.length_squared() > 0.0 {
+            self.camera.eye += delta.normalize() * speed * dt;
+        }
+    }
+}
+
+impl ApplicationHandler for ViewerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let title =
+            "RBR Native Rally Simulator (Tab: Stage/Car Launcher, WASD/Pad drive, F recover, R restart, C cam)";
+        let attrs = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(PhysicalSize::new(self.width, self.height));
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("create viewer window"),
+        );
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .expect("create wgpu surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("request GPU adapter");
+
+        let (device, queue, supports_bc) = request_device(&adapter).expect("request GPU device");
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .unwrap_or(caps.formats[0]);
+
+        let size = window.inner_size();
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &surface_config);
+
+        let adapter_name = format!(
+            "{} ({:?})",
+            adapter.get_info().name,
+            adapter.get_info().backend
+        );
+        let mut renderer = Renderer::from_device(
+            device,
+            queue,
+            supports_bc,
+            adapter_name,
+            RendererConfig {
+                color_format: format,
+            },
+            &self.scene,
+        )
+        .expect("init renderer");
+
+        if let Some(rig) = &self.rig {
+            sync_renderer_to_sim(&mut renderer, rig);
+        }
+        if self.menu.open {
+            renderer.set_menu(Some(self.menu.to_overlay_state()));
+        }
+
+        self.window = Some(window);
+        self.surface = Some(surface);
+        self.surface_config = Some(surface_config);
+        self.renderer = Some(renderer);
+        self.last_frame = Instant::now();
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.keys_down.clear();
+                self.mouse_dragging = false;
+                self.last_cursor = None;
+            }
+            WindowEvent::Resized(new_size) => {
+                if let (Some(surface), Some(cfg), Some(renderer)) = (
+                    self.surface.as_ref(),
+                    self.surface_config.as_mut(),
+                    self.renderer.as_ref(),
+                ) {
+                    cfg.width = new_size.width.max(1);
+                    cfg.height = new_size.height.max(1);
+                    surface.configure(renderer.device(), cfg);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match event.state {
+                        ElementState::Pressed => {
+                            if self.menu.open {
+                                let can_resume =
+                                    self.rig.is_some() || self.replay_rig.is_some();
+                                let cmd = self.menu.handle_key(code, can_resume);
+                                self.execute_menu_command(cmd, event_loop);
+                                return;
+                            }
+
+                            if code == KeyCode::Escape {
+                                event_loop.exit();
+                                return;
+                            }
+                            if !event.repeat && code == KeyCode::Tab {
+                                self.menu.open = true;
+                                self.keys_down.clear();
+                                return;
+                            }
+
+                            // Replay playback keyboard controls
+                            if !event.repeat
+                                && let Some(rrig) = self.replay_rig.as_mut()
+                            {
+                                match code {
+                                    KeyCode::Space => {
+                                        rrig.player.paused = !rrig.player.paused;
+                                        return;
+                                    }
+                                    KeyCode::ArrowRight => {
+                                        rrig.player.time_s = (rrig.player.time_s + 5.0)
+                                            .min(rrig.player.duration_s());
+                                        return;
+                                    }
+                                    KeyCode::ArrowLeft => {
+                                        rrig.player.time_s = (rrig.player.time_s - 5.0).max(0.0);
+                                        return;
+                                    }
+                                    KeyCode::KeyC => {
+                                        rrig.cam_mode = rrig.cam_mode.next();
+                                        return;
+                                    }
+                                    KeyCode::KeyR => {
+                                        rrig.player.time_s = 0.0;
+                                        rrig.player.paused = false;
+                                        return;
+                                    }
+                                    KeyCode::KeyH => {
+                                        rrig.show_hud = !rrig.show_hud;
+                                        return;
+                                    }
+                                    KeyCode::KeyN => {
+                                        rrig.audio_muted = !rrig.audio_muted;
+                                        if let Some(audio) = rrig.audio.as_mut() {
+                                            audio.set_muted(rrig.audio_muted);
+                                        }
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            if !event.repeat && self.rig.is_some() {
+                                match code {
+                                    KeyCode::KeyF | KeyCode::Backspace => {
+                                        self.trigger_call_for_help();
+                                        return;
+                                    }
+                                    KeyCode::KeyR => {
+                                        self.trigger_full_restart();
+                                        return;
+                                    }
+                                    KeyCode::KeyC => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            rig.cam_mode = rig.cam_mode.next();
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyM => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            rig.auto_shift = !rig.auto_shift;
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyH => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            rig.show_hud = !rig.show_hud;
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyL => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            rig.sim.toggle_headlights();
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyV => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            rig.sim.toggle_wipers();
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyB => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            let next_kind =
+                                                next_weather_preset_kind(rig.weather_preset.kind);
+                                            let cond_wet =
+                                                condition_wetness_factor(&self.cli.condition);
+                                            let preset = load_track_weather_preset(
+                                                &self.cli.game_root,
+                                                &rig.stage_spec,
+                                                next_kind,
+                                                cond_wet,
+                                            );
+                                            if let Some(renderer) = self.renderer.as_mut() {
+                                                renderer.set_weather_preset(&preset);
+                                            }
+                                            if preset.kind.is_rain() || preset.kind.is_snow() {
+                                                rig.sim.set_wipers(true);
+                                            }
+                                            rig.weather_preset = preset;
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyN => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            rig.audio_muted = !rig.audio_muted;
+                                            if let Some(audio) = rig.audio.as_mut() {
+                                                audio.set_muted(rig.audio_muted);
+                                            }
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyE | KeyCode::PageUp => {
+                                        if let Some(rig) = self.rig.as_mut()
+                                            && rig.cam_mode != DriveCameraMode::FreeFly
+                                        {
+                                            rig.sim.shift_up();
+                                            return;
+                                        }
+                                    }
+                                    KeyCode::KeyQ | KeyCode::PageDown => {
+                                        if let Some(rig) = self.rig.as_mut()
+                                            && rig.cam_mode != DriveCameraMode::FreeFly
+                                        {
+                                            rig.sim.shift_down();
+                                            return;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            match code {
+                                KeyCode::Digit1 => {
+                                    self.camera = Camera::from_preset(
+                                        CameraPreset::Start,
+                                        self.scene.start_pose,
+                                    );
+                                }
+                                KeyCode::Digit2 => {
+                                    self.camera = Camera::from_preset(
+                                        CameraPreset::Chase,
+                                        self.scene.start_pose,
+                                    );
+                                }
+                                KeyCode::Digit3 => {
+                                    self.camera = Camera::from_preset(
+                                        CameraPreset::Overview,
+                                        self.scene.start_pose,
+                                    );
+                                }
+                                KeyCode::Digit4 => {
+                                    self.camera = Camera::from_preset(
+                                        CameraPreset::Car,
+                                        self.scene.start_pose,
+                                    );
+                                }
+                                _ => {
+                                    self.keys_down.insert(code);
+                                }
+                            }
+                        }
+                        ElementState::Released => {
+                            self.keys_down.remove(&code);
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.mouse_dragging = state == ElementState::Pressed;
+                if !self.mouse_dragging {
+                    self.last_cursor = None;
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.mouse_dragging && !self.is_driving_controls_active() && !self.menu.open {
+                    if let Some((lx, ly)) = self.last_cursor {
+                        let dx = (position.x - lx) as f32;
+                        let dy = (position.y - ly) as f32;
+                        self.camera.yaw += dx * 0.004;
+                        self.camera.pitch = (self.camera.pitch - dy * 0.004).clamp(-1.45, 1.45);
+                    }
+                    self.last_cursor = Some((position.x, position.y));
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.1);
+                self.last_frame = now;
+                self.update_frame(dt);
+
+                if let (Some(surface), Some(cfg), Some(renderer)) = (
+                    self.surface.as_ref(),
+                    self.surface_config.as_ref(),
+                    self.renderer.as_mut(),
+                ) {
+                    match surface.get_current_texture() {
+                        Ok(frame) => {
+                            let view = frame
+                                .texture
+                                .create_view(&wgpu::TextureViewDescriptor::default());
+                            renderer.render_to_view(&view, cfg.width, cfg.height, &self.camera);
+                            frame.present();
+                        }
+                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                            surface.configure(renderer.device(), cfg);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+}

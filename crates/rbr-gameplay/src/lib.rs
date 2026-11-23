@@ -1,0 +1,35 @@
+//! Rally stage loop, driveline progress/respawn, co-driver pacenote scheduler, and NGP 7.5 UDP
+//! telemetry packet encoder (`rbr.telemetry.data.TelemetryData.h`).
+//!
+//! Coordinates operate in RBR Physics RH Z-up world space, matching `.lbs`/`.trk` drivelines and
+//! `rbr_physics::VehicleState`.
+
+pub mod driveline;
+pub mod pacenotes;
+pub mod replay_session;
+pub mod stage_loop;
+pub mod telemetry;
+
+use thiserror::Error;
+
+pub use driveline::{DrivelineProjection, DrivelineSample, DrivelineTrack};
+pub use pacenotes::{HudPaceNote, PaceNoteScheduler, PaceNoteTrigger};
+pub use replay_session::{ReplayPlayer, ReplayPose, ReplayRecorder};
+pub use stage_loop::{
+    BannerKind, StageBanner, StageEvent, StagePhase, StageResult, StageSession, format_stage_time,
+};
+pub use telemetry::{
+    NGP_DEFAULT_UDP_ADDR, NGP_TELEMETRY_PACKET_SIZE, NgpTelemetryPacket, UdpTelemetryBroadcaster,
+};
+
+#[derive(Debug, Error)]
+pub enum GameplayError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("format parse error: {0}")]
+    Format(#[from] rbr_formats::FormatError),
+    #[error("invalid stage gameplay data: {0}")]
+    InvalidData(String),
+}
+
+pub type Result<T> = std::result::Result<T, GameplayError>;

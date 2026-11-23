@@ -1,0 +1,1139 @@
+//! 2D GPU-accelerated rally HUD overlay (speedometer, LED tachometer, gear badge, pedal/steer
+//! gauges, stage timer & progress bar, color-coded co-driver pacenote card, and center banners).
+//!
+//! Uses a single batched `wgpu` draw call backed by a deterministic built-in 5×7 bitmap font
+//! atlas (`128 × 40` `R8Unorm`) so both interactive windows and headless offscreen PNGs render
+//! identically with zero external font dependencies.
+
+use bytemuck::{Pod, Zeroable};
+
+const ATLAS_W: u32 = 128;
+const ATLAS_H: u32 = 40;
+const CELL_W: u32 = 8;
+const CELL_H: u32 = 8;
+const MAX_HUD_QUADS: usize = 2048;
+
+/// Visual severity color class for the co-driver pacenote badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudNoteSeverity {
+    HairpinOrTight,
+    Medium,
+    Fast,
+    Hazard,
+    Info,
+}
+
+/// Corner arrow direction for the pacenote badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudNoteDirection {
+    Left,
+    Right,
+    Straight,
+    None,
+}
+
+/// Active co-driver pacenote callout displayed at top-center.
+#[derive(Debug, Clone)]
+pub struct HudPacenoteDisplay {
+    pub short_code: String,
+    pub label: String,
+    pub distance_ahead_m: f32,
+    pub next_gap_m: Option<u32>,
+    pub severity: HudNoteSeverity,
+    pub direction: HudNoteDirection,
+}
+
+/// Center-screen banner tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudBannerKind {
+    Countdown,
+    Go,
+    Split,
+    Finish,
+    Warning,
+}
+
+/// Center-screen banner (countdown `3-2-1-GO!`, split times, penalties, stage finish).
+#[derive(Debug, Clone)]
+pub struct HudBannerDisplay {
+    pub title: String,
+    pub subtitle: String,
+    pub kind: HudBannerKind,
+}
+
+/// One selectable stage row shown in the native Stage & Car Launcher overlay.
+#[derive(Debug, Clone)]
+pub struct MenuStageItem {
+    pub name: String,
+    pub surface: String,
+    pub length_text: String,
+    pub is_btb: bool,
+    pub pb_text: Option<String>,
+}
+
+/// One selectable car row shown in the native Stage & Car Launcher overlay.
+#[derive(Debug, Clone)]
+pub struct MenuCarItem {
+    pub name: String,
+    pub tag: String,
+}
+
+/// Active focus column in the native Stage & Car Launcher UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuFocusPane {
+    Stages,
+    Cars,
+}
+
+/// Complete state snapshot rendered by the native GPU Stage & Car Launcher overlay.
+#[derive(Debug, Clone)]
+pub struct MenuOverlayState {
+    pub stages: Vec<MenuStageItem>,
+    pub cars: Vec<MenuCarItem>,
+    pub selected_stage: usize,
+    pub selected_car: usize,
+    pub focus: MenuFocusPane,
+    pub condition_label: String,
+    pub countdown_enabled: bool,
+    pub ghost_enabled: bool,
+    pub has_pb_replay: bool,
+    pub status_message: Option<String>,
+}
+
+/// Complete per-frame rally HUD data snapshot passed to [`crate::Renderer::set_hud`].
+#[derive(Debug, Clone)]
+pub struct HudState {
+    pub stage_name: String,
+    pub surface_name: String,
+    pub race_time_text: String,
+    pub penalty_text: Option<String>,
+    pub progress_01: f32,
+    pub distance_remaining_m: f32,
+    pub speed_kmh: f32,
+    pub engine_rpm: f32,
+    pub redline_rpm: f32,
+    pub gear_label: String,
+    pub auto_shift: bool,
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: f32,
+    pub steer: f32,
+    /// Normalized NGP 7.5 steering force-feedback output in `-1.0..=1.0`.
+    pub ffb_output: f32,
+    pub off_track: bool,
+    pub camera_label: String,
+    pub input_label: String,
+    pub audio_label: String,
+    pub pacenote: Option<HudPacenoteDisplay>,
+    pub banner: Option<HudBannerDisplay>,
+}
+
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct HudVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+/// GPU pipeline & dynamic vertex/index buffers for the 2D rally HUD overlay.
+pub(crate) struct HudRenderer {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    vertices: Vec<HudVertex>,
+    indices: Vec<u32>,
+}
+
+impl HudRenderer {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_format: wgpu::TextureFormat,
+    ) -> Self {
+        let atlas_pixels = build_font_atlas();
+        let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud_font_atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_W,
+                height: ATLAS_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &atlas_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_W),
+                rows_per_image: Some(ATLAS_H),
+            },
+            wgpu::Extent3d {
+                width: ATLAS_W,
+                height: ATLAS_H,
+                depth_or_array_layers: 1,
+            },
+        );
+        let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hud_font_sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hud_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hud_bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hud_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("hud.wgsl").into()),
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hud_pipe_layout"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hud_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_hud"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<HudVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_hud"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud_vb"),
+            size: (MAX_HUD_QUADS * 4 * std::mem::size_of::<HudVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud_ib"),
+            size: (MAX_HUD_QUADS * 6 * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            pipeline,
+            bind_group,
+            vertex_buffer,
+            index_buffer,
+            vertices: Vec::with_capacity(1024),
+            indices: Vec::with_capacity(1536),
+        }
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        viewport: (u32, u32),
+        hud: Option<&HudState>,
+        menu: Option<&MenuOverlayState>,
+    ) {
+        self.vertices.clear();
+        self.indices.clear();
+
+        let sw = viewport.0.max(1) as f32;
+        let sh = viewport.1.max(1) as f32;
+        // Uniform UI scale anchored to 720p so HUD proportions stay crisp across 720p..4K Retina.
+        let s = (sh / 720.0).clamp(0.75, 2.25);
+
+        let mut b = HudBatch {
+            sw,
+            sh,
+            verts: &mut self.vertices,
+            inds: &mut self.indices,
+        };
+
+        if let Some(hud) = hud {
+            draw_stage_timer_panel(&mut b, hud, s);
+            if let Some(pn) = &hud.pacenote {
+                draw_pacenote_card(&mut b, pn, sw, s);
+            }
+            draw_tach_cluster(&mut b, hud, sw, sh, s);
+            draw_bottom_left_status(&mut b, hud, sh, s);
+            if let Some(banner) = &hud.banner {
+                draw_center_banner(&mut b, banner, sw, sh, s);
+            }
+        }
+        if let Some(menu) = menu {
+            draw_launcher_menu(&mut b, menu, sw, sh, s);
+        }
+
+        if self.indices.is_empty() {
+            return;
+        }
+
+        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
+        queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&self.indices));
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rbr_hud_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.indices.len() as u32, 0, 0..1);
+    }
+}
+
+fn srgb(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
+    let to_lin = |c: u8| (f32::from(c) / 255.0).powf(2.2);
+    [to_lin(r), to_lin(g), to_lin(b), a]
+}
+
+struct HudBatch<'a> {
+    sw: f32,
+    sh: f32,
+    verts: &'a mut Vec<HudVertex>,
+    inds: &'a mut Vec<u32>,
+}
+
+impl HudBatch<'_> {
+    fn to_ndc(&self, x: f32, y: f32) -> [f32; 2] {
+        [(x / self.sw) * 2.0 - 1.0, 1.0 - (y / self.sh) * 2.0]
+    }
+
+    fn push_quad(&mut self, rect: [f32; 4], uv0: [f32; 2], uv1: [f32; 2], color: [f32; 4]) {
+        let [x, y, w, h] = rect;
+        if self.verts.len() / 4 >= MAX_HUD_QUADS || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let base = self.verts.len() as u32;
+        let p0 = self.to_ndc(x, y);
+        let p1 = self.to_ndc(x + w, y);
+        let p2 = self.to_ndc(x + w, y + h);
+        let p3 = self.to_ndc(x, y + h);
+        self.verts.push(HudVertex { pos: p0, uv: [uv0[0], uv0[1]], color });
+        self.verts.push(HudVertex { pos: p1, uv: [uv1[0], uv0[1]], color });
+        self.verts.push(HudVertex { pos: p2, uv: [uv1[0], uv1[1]], color });
+        self.verts.push(HudVertex { pos: p3, uv: [uv0[0], uv1[1]], color });
+        self.inds.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        // Center of the solid white cell at row 4, col 0 of the 128x40 font atlas.
+        let uv = [4.0 / ATLAS_W as f32, 36.0 / ATLAS_H as f32];
+        self.push_quad([x, y, w, h], uv, uv, color);
+    }
+
+    fn rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
+        self.rect(x, y, w, t, color);
+        self.rect(x, y + h - t, w, t, color);
+        self.rect(x, y + t, t, (h - 2.0 * t).max(0.0), color);
+        self.rect(x + w - t, y + t, t, (h - 2.0 * t).max(0.0), color);
+    }
+
+    fn text_width(&self, text: &str, px_scale: f32) -> f32 {
+        let adv = 6.0 * px_scale;
+        text.chars().count() as f32 * adv
+    }
+
+    fn text(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        let mut cx = x;
+        let adv = 6.0 * px_scale;
+        let gw = 8.0 * px_scale;
+        let gh = 8.0 * px_scale;
+        for ch in text.chars() {
+            let up = ch.to_ascii_uppercase();
+            let code = up as u32;
+            if (32..=95).contains(&code) && code != 32 {
+                let idx = code - 32;
+                let col = idx % 16;
+                let row = idx / 16;
+                let u0 = (col * CELL_W) as f32 / ATLAS_W as f32;
+                let v0 = (row * CELL_H) as f32 / ATLAS_H as f32;
+                let u1 = ((col + 1) * CELL_W) as f32 / ATLAS_W as f32;
+                let v1 = ((row + 1) * CELL_H) as f32 / ATLAS_H as f32;
+                self.push_quad([cx, y, gw, gh], [u0, v0], [u1, v1], color);
+            }
+            cx += adv;
+        }
+    }
+
+    fn text_shadow(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        let off = (px_scale * 0.75).max(1.0);
+        self.text(x + off, y + off, text, px_scale, srgb(0, 0, 0, 0.75));
+        self.text(x, y, text, px_scale, color);
+    }
+
+    fn text_centered(&mut self, cx: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        let w = self.text_width(text, px_scale);
+        self.text_shadow(cx - w * 0.5, y, text, px_scale, color);
+    }
+}
+
+fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, s: f32) {
+    let x = 18.0 * s;
+    let y = 16.0 * s;
+    let w = 286.0 * s;
+    let h = 92.0 * s;
+
+    let bg = srgb(10, 14, 22, 0.88);
+    let accent = srgb(232, 62, 38, 0.96);
+    let text_hi = srgb(245, 248, 252, 0.98);
+    let text_dim = srgb(175, 188, 205, 0.92);
+
+    b.rect(x, y, w, h, bg);
+    b.rect(x, y, 4.0 * s, h, accent);
+    b.rect_outline(x, y, w, h, 1.0 * s, srgb(255, 255, 255, 0.12));
+
+    // Stage name + surface pill
+    let short_stage: String = hud.stage_name.chars().take(18).collect();
+    b.text_shadow(x + 12.0 * s, y + 9.0 * s, &short_stage, 1.45 * s, text_dim);
+
+    let surf_txt: String = hud.surface_name.chars().take(10).collect();
+    let surf_w = b.text_width(&surf_txt, 1.2 * s) + 10.0 * s;
+    let surf_x = x + w - surf_w - 8.0 * s;
+    b.rect(surf_x, y + 7.0 * s, surf_w, 16.0 * s, srgb(34, 48, 68, 0.90));
+    b.text(surf_x + 5.0 * s, y + 10.0 * s, &surf_txt, 1.2 * s, srgb(130, 210, 255, 0.98));
+
+    // Main digital rally clock
+    b.text_shadow(x + 12.0 * s, y + 29.0 * s, &hud.race_time_text, 3.1 * s, text_hi);
+    if let Some(pen) = &hud.penalty_text {
+        b.text_shadow(x + 178.0 * s, y + 36.0 * s, pen, 1.6 * s, srgb(255, 90, 70, 1.0));
+    }
+
+    // Stage progress track + distance remaining
+    let bar_x = x + 12.0 * s;
+    let bar_y = y + 63.0 * s;
+    let bar_w = w - 24.0 * s;
+    let bar_h = 7.0 * s;
+    b.rect(bar_x, bar_y, bar_w, bar_h, srgb(255, 255, 255, 0.14));
+    let fill = hud.progress_01.clamp(0.0, 1.0);
+    b.rect(bar_x, bar_y, bar_w * fill, bar_h, srgb(245, 166, 35, 0.95));
+    // Car marker pip on progress bar
+    let pip_x = (bar_x + bar_w * fill - 2.0 * s).clamp(bar_x, bar_x + bar_w - 4.0 * s);
+    b.rect(pip_x, bar_y - 2.0 * s, 4.0 * s, bar_h + 4.0 * s, srgb(255, 255, 255, 1.0));
+
+    let rem_txt = if hud.distance_remaining_m >= 1000.0 {
+        format!("{:.2} KM LEFT", hud.distance_remaining_m / 1000.0)
+    } else {
+        format!("{:.0} M LEFT", hud.distance_remaining_m)
+    };
+    let pct_txt = format!("{:3.0}%", fill * 100.0);
+    b.text(bar_x, y + 75.0 * s, &rem_txt, 1.3 * s, text_dim);
+    let pw = b.text_width(&pct_txt, 1.3 * s);
+    b.text(x + w - 12.0 * s - pw, y + 75.0 * s, &pct_txt, 1.3 * s, text_hi);
+}
+
+fn draw_pacenote_card(b: &mut HudBatch<'_>, pn: &HudPacenoteDisplay, sw: f32, s: f32) {
+    let w = 408.0 * s;
+    let h = 76.0 * s;
+    let x = (sw - w) * 0.5;
+    let y = 16.0 * s;
+
+    let (badge_bg, badge_fg) = match pn.severity {
+        HudNoteSeverity::HairpinOrTight => (srgb(224, 38, 34, 0.96), srgb(255, 255, 255, 1.0)),
+        HudNoteSeverity::Medium => (srgb(242, 128, 22, 0.96), srgb(18, 18, 20, 1.0)),
+        HudNoteSeverity::Fast => (srgb(68, 198, 72, 0.96), srgb(14, 20, 14, 1.0)),
+        HudNoteSeverity::Hazard => (srgb(255, 214, 10, 0.98), srgb(18, 18, 20, 1.0)),
+        HudNoteSeverity::Info => (srgb(42, 138, 232, 0.96), srgb(255, 255, 255, 1.0)),
+    };
+
+    b.rect(x, y, w, h, srgb(10, 14, 22, 0.88));
+    b.rect_outline(x, y, w, h, 1.5 * s, badge_bg);
+
+    // Color-coded corner badge on left
+    let bx = x + 7.0 * s;
+    let by = y + 7.0 * s;
+    let bw = 74.0 * s;
+    let bh = h - 14.0 * s;
+    b.rect(bx, by, bw, bh, badge_bg);
+
+    let dir_glyph = match pn.direction {
+        HudNoteDirection::Left => "<<<",
+        HudNoteDirection::Right => ">>>",
+        HudNoteDirection::Straight => "^^^",
+        HudNoteDirection::None => "!!!",
+    };
+    let code_scale = if pn.short_code.len() <= 2 { 3.1 * s } else { 2.2 * s };
+    let cw = b.text_width(&pn.short_code, code_scale);
+    b.text(bx + (bw - cw) * 0.5, by + 8.0 * s, &pn.short_code, code_scale, badge_fg);
+    let dw = b.text_width(dir_glyph, 1.5 * s);
+    b.text(bx + (bw - dw) * 0.5, by + bh - 16.0 * s, dir_glyph, 1.5 * s, badge_fg);
+
+    // Callout text & distance countdown
+    let tx = bx + bw + 12.0 * s;
+    let label: String = pn.label.chars().take(24).collect();
+    b.text_shadow(tx, y + 14.0 * s, &label, 2.15 * s, srgb(250, 252, 255, 1.0));
+
+    let dist_line = match pn.next_gap_m {
+        Some(gap) => format!("IN {:3.0}M   NEXT {gap}M", pn.distance_ahead_m),
+        None => format!("IN {:3.0}M", pn.distance_ahead_m),
+    };
+    b.text(tx, y + 46.0 * s, &dist_line, 1.65 * s, srgb(255, 212, 96, 0.98));
+}
+
+fn draw_tach_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32, s: f32) {
+    let w = 316.0 * s;
+    let h = 148.0 * s;
+    let x = sw - w - 18.0 * s;
+    let y = sh - h - 18.0 * s;
+
+    b.rect(x, y, w, h, srgb(10, 14, 22, 0.84));
+    b.rect_outline(x, y, w, h, 1.2 * s, srgb(255, 255, 255, 0.14));
+
+    // 24-segment rally LED RPM bar
+    let rpm_ratio = (hud.engine_rpm / hud.redline_rpm.max(1000.0)).clamp(0.0, 1.05);
+    let segs = 24usize;
+    let bar_x = x + 12.0 * s;
+    let bar_y = y + 11.0 * s;
+    let bar_w = w - 24.0 * s;
+    let gap = 2.0 * s;
+    let seg_w = (bar_w - gap * (segs as f32 - 1.0)) / segs as f32;
+    let seg_h = 14.0 * s;
+    for i in 0..segs {
+        let frac = (i as f32 + 0.5) / segs as f32;
+        let lit = rpm_ratio >= frac;
+        let color = if !lit {
+            srgb(42, 48, 58, 0.65)
+        } else if frac < 0.65 {
+            srgb(46, 210, 88, 0.98)
+        } else if frac < 0.85 {
+            srgb(245, 178, 22, 0.98)
+        } else {
+            srgb(242, 42, 34, 1.0)
+        };
+        let sx = bar_x + i as f32 * (seg_w + gap);
+        b.rect(sx, bar_y, seg_w, seg_h, color);
+    }
+
+    // Shift-light highlight when near redline
+    if rpm_ratio >= 0.90 {
+        b.rect(x + 2.0 * s, y + 2.0 * s, w - 4.0 * s, 4.0 * s, srgb(255, 45, 35, 1.0));
+    }
+
+    // Gear badge box
+    let gx = x + 12.0 * s;
+    let gy = y + 34.0 * s;
+    let gw = 64.0 * s;
+    let gh = 78.0 * s;
+    b.rect(gx, gy, gw, gh, srgb(20, 26, 38, 0.95));
+    b.rect_outline(gx, gy, gw, gh, 1.5 * s, srgb(245, 166, 35, 0.88));
+    let gl_w = b.text_width(&hud.gear_label, 5.2 * s);
+    b.text_shadow(
+        gx + (gw - gl_w) * 0.5,
+        gy + 12.0 * s,
+        &hud.gear_label,
+        5.2 * s,
+        srgb(255, 222, 92, 1.0),
+    );
+    let shift_mode = if hud.auto_shift { "AUTO" } else { "SEQ" };
+    let sm_w = b.text_width(shift_mode, 1.2 * s);
+    b.text(gx + (gw - sm_w) * 0.5, gy + gh - 14.0 * s, shift_mode, 1.2 * s, srgb(160, 176, 198, 0.9));
+
+    // Digital speedometer + numeric RPM
+    let sx = gx + gw + 14.0 * s;
+    let spd_txt = format!("{:3.0}", hud.speed_kmh.max(0.0));
+    b.text_shadow(sx, gy + 4.0 * s, &spd_txt, 4.8 * s, srgb(248, 250, 255, 1.0));
+    b.text(sx + 4.0 * s, gy + 48.0 * s, "KM/H", 1.5 * s, srgb(165, 180, 200, 0.92));
+    let rpm_txt = format!("{:4.0} RPM", hud.engine_rpm.max(0.0));
+    b.text(sx + 4.0 * s, gy + 66.0 * s, &rpm_txt, 1.45 * s, srgb(130, 215, 255, 0.95));
+
+    // Vertical pedal bars on right: Throttle (T), Brake (B), Handbrake (H)
+    let px = x + w - 76.0 * s;
+    let py = gy + 2.0 * s;
+    let ph = 64.0 * s;
+    let pw = 16.0 * s;
+    let pgap = 8.0 * s;
+    let pedals = [
+        ("T", hud.throttle.clamp(0.0, 1.0), srgb(48, 218, 92, 0.96)),
+        ("B", hud.brake.clamp(0.0, 1.0), srgb(240, 52, 42, 0.96)),
+        ("H", hud.handbrake.clamp(0.0, 1.0), srgb(248, 178, 24, 0.96)),
+    ];
+    for (idx, (lbl, val, col)) in pedals.iter().enumerate() {
+        let bx = px + idx as f32 * (pw + pgap);
+        b.rect(bx, py, pw, ph, srgb(255, 255, 255, 0.12));
+        let fh = ph * *val;
+        b.rect(bx, py + ph - fh, pw, fh, *col);
+        b.text(bx + 4.0 * s, py + ph + 4.0 * s, lbl, 1.2 * s, srgb(210, 220, 232, 0.92));
+    }
+
+    // Horizontal steering deflection + NGP 7.5 FFB load bar along cluster bottom
+    let st_x = x + 12.0 * s;
+    let st_y = y + h - 25.0 * s;
+    let st_w = w - 24.0 * s;
+    let st_h = 7.0 * s;
+    b.rect(st_x, st_y, st_w, st_h, srgb(255, 255, 255, 0.12));
+    let mid = st_x + st_w * 0.5;
+    b.rect(mid - 1.0 * s, st_y - 2.0 * s, 2.0 * s, st_h + 10.0 * s, srgb(255, 255, 255, 0.45));
+    // Note: positive steer in CarInputs = left, so negate for screen-X left/right motion!
+    let defl = (-hud.steer).clamp(-1.0, 1.0) * (st_w * 0.48);
+    if defl >= 0.0 {
+        b.rect(mid, st_y, defl, st_h, srgb(85, 195, 255, 0.95));
+    } else {
+        b.rect(mid + defl, st_y, -defl, st_h, srgb(85, 195, 255, 0.95));
+    }
+
+    // Thin bidirectional NGP FFB torque gauge directly below steering bar (turns red near clipping).
+    let ffb_y = st_y + st_h + 3.0 * s;
+    let ffb_h = 4.0 * s;
+    b.rect(st_x, ffb_y, st_w, ffb_h, srgb(255, 255, 255, 0.08));
+    let ffb_val = hud.ffb_output.clamp(-1.0, 1.0);
+    let ffb_col = if ffb_val.abs() >= 0.92 {
+        srgb(245, 56, 46, 0.98)
+    } else {
+        srgb(248, 188, 52, 0.95)
+    };
+    let ffb_w = (-ffb_val) * (st_w * 0.48);
+    if ffb_w >= 0.0 {
+        b.rect(mid, ffb_y, ffb_w, ffb_h, ffb_col);
+    } else {
+        b.rect(mid + ffb_w, ffb_y, -ffb_w, ffb_h, ffb_col);
+    }
+}
+
+fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sh: f32, s: f32) {
+    let x = 18.0 * s;
+    let y = sh - 36.0 * s;
+
+    if hud.off_track {
+        let warn = "OFF TRACK - PRESS [F] CALL FOR HELP (+5S)";
+        let ww = b.text_width(warn, 1.5 * s) + 20.0 * s;
+        b.rect(x, y - 30.0 * s, ww, 24.0 * s, srgb(210, 48, 32, 0.92));
+        b.text_shadow(x + 10.0 * s, y - 24.0 * s, warn, 1.5 * s, srgb(255, 255, 255, 1.0));
+    }
+
+    let status = if hud.input_label == "RPL" {
+        format!(
+            "CAM:{}  AUD:{}  [SPACE] PAUSE  [</>] SCRUB  [+/-] SPEED  [C] CAM  [TAB] MENU",
+            hud.camera_label, hud.audio_label
+        )
+    } else {
+        format!(
+            "CAM:{}  IN:{}  AUD:{}  [F] RECOVER  [R] RESTART  [C] CAM  [TAB] MENU",
+            hud.camera_label, hud.input_label, hud.audio_label
+        )
+    };
+    let sw = b.text_width(&status, 1.2 * s) + 16.0 * s;
+    b.rect(x, y, sw, 20.0 * s, srgb(10, 14, 22, 0.72));
+    b.text(x + 8.0 * s, y + 5.0 * s, &status, 1.2 * s, srgb(185, 198, 215, 0.92));
+}
+
+fn draw_center_banner(b: &mut HudBatch<'_>, banner: &HudBannerDisplay, sw: f32, sh: f32, s: f32) {
+    let accent = match banner.kind {
+        HudBannerKind::Countdown => srgb(245, 166, 35, 0.98),
+        HudBannerKind::Go => srgb(48, 218, 92, 0.98),
+        HudBannerKind::Split => srgb(58, 168, 248, 0.98),
+        HudBannerKind::Finish => srgb(255, 214, 24, 0.98),
+        HudBannerKind::Warning => srgb(236, 46, 38, 0.98),
+    };
+
+    let title_scale = if banner.title.len() <= 3 { 6.0 * s } else { 3.6 * s };
+    let sub_scale = 1.85 * s;
+    let tw = b.text_width(&banner.title, title_scale);
+    let subw = b.text_width(&banner.subtitle, sub_scale);
+    let bw = tw.max(subw).max(220.0 * s) + 56.0 * s;
+    let bh = (title_scale * 8.0 + 46.0 * s).max(88.0 * s);
+    let bx = (sw - bw) * 0.5;
+    let by = sh * 0.28 - bh * 0.5;
+
+    b.rect(bx, by, bw, bh, srgb(8, 12, 20, 0.86));
+    b.rect(bx, by, bw, 4.0 * s, accent);
+    b.rect(bx, by + bh - 4.0 * s, bw, 4.0 * s, accent);
+
+    b.text_centered(sw * 0.5, by + 14.0 * s, &banner.title, title_scale, accent);
+    if !banner.subtitle.is_empty() {
+        b.text_centered(
+            sw * 0.5,
+            by + bh - 24.0 * s,
+            &banner.subtitle,
+            sub_scale,
+            srgb(242, 246, 252, 0.96),
+        );
+    }
+}
+
+fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh: f32, s: f32) {
+    // Full-screen translucent carbon scrim
+    b.rect(0.0, 0.0, sw, sh, srgb(6, 10, 18, 0.90));
+
+    let pad = 28.0 * s;
+    let pw = (sw - pad * 2.0).max(400.0 * s);
+    let ph = (sh - pad * 2.0).max(320.0 * s);
+    let px = pad;
+    let py = pad;
+
+    // Outer frame + rally red header strip
+    b.rect(px, py, pw, ph, srgb(12, 17, 27, 0.96));
+    b.rect(px, py, pw, 46.0 * s, srgb(208, 42, 32, 0.96));
+    b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(255, 255, 255, 0.16));
+
+    b.text_shadow(
+        px + 18.0 * s,
+        py + 13.0 * s,
+        "RBR NATIVE // STAGE & CAR LAUNCHER",
+        2.35 * s,
+        srgb(255, 255, 255, 1.0),
+    );
+    let counts = format!(
+        "{} STAGES  |  {} CARS",
+        menu.stages.len(),
+        menu.cars.len()
+    );
+    let cw = b.text_width(&counts, 1.55 * s);
+    b.text_shadow(
+        px + pw - cw - 18.0 * s,
+        py + 16.0 * s,
+        &counts,
+        1.55 * s,
+        srgb(255, 232, 180, 1.0),
+    );
+
+    // Split two-column stage/car browser
+    let col_gap = 18.0 * s;
+    let col_y = py + 60.0 * s;
+    let footer_h = 98.0 * s;
+    let col_h = (ph - 60.0 * s - footer_h - 14.0 * s).max(160.0 * s);
+    let col_w = (pw - 36.0 * s - col_gap) * 0.5;
+    let left_x = px + 18.0 * s;
+    let right_x = left_x + col_w + col_gap;
+
+    let stages_focused = menu.focus == MenuFocusPane::Stages;
+    let cars_focused = menu.focus == MenuFocusPane::Cars;
+
+    draw_menu_column_box(
+        b,
+        [left_x, col_y, col_w, col_h],
+        "STAGES (CLASSIC + BTB)",
+        stages_focused,
+        s,
+    );
+    draw_menu_column_box(
+        b,
+        [right_x, col_y, col_w, col_h],
+        "CARS (NGP 7.5)",
+        cars_focused,
+        s,
+    );
+
+    // Visible list geometry
+    let list_top = col_y + 34.0 * s;
+    let row_h = 31.0 * s;
+    let visible_rows = (((col_h - 42.0 * s) / row_h).floor() as usize).clamp(4, 15);
+
+    // Render Stages rows
+    let stage_start = scroll_window_start(menu.selected_stage, menu.stages.len(), visible_rows);
+    for (slot, idx) in (stage_start..(stage_start + visible_rows).min(menu.stages.len())).enumerate()
+    {
+        let item = &menu.stages[idx];
+        let ry = list_top + slot as f32 * row_h;
+        let selected = idx == menu.selected_stage;
+        if selected {
+            let hl = if stages_focused {
+                srgb(232, 72, 38, 0.92)
+            } else {
+                srgb(48, 72, 108, 0.85)
+            };
+            b.rect(left_x + 6.0 * s, ry, col_w - 12.0 * s, row_h - 3.0 * s, hl);
+        } else if slot % 2 == 1 {
+            b.rect(
+                left_x + 6.0 * s,
+                ry,
+                col_w - 12.0 * s,
+                row_h - 3.0 * s,
+                srgb(255, 255, 255, 0.03),
+            );
+        }
+
+        let name: String = item.name.chars().take(26).collect();
+        b.text_shadow(
+            left_x + 14.0 * s,
+            ry + 8.0 * s,
+            &name,
+            1.55 * s,
+            srgb(248, 250, 255, 1.0),
+        );
+
+        // Surface badge
+        let surf_col = match item.surface.as_str() {
+            "TARMAC" => srgb(44, 132, 224, 0.92),
+            "SNOW" => srgb(100, 198, 238, 0.92),
+            _ => srgb(212, 132, 38, 0.92),
+        };
+        let sx = left_x + col_w - 165.0 * s;
+        b.rect(sx, ry + 5.0 * s, 60.0 * s, 18.0 * s, surf_col);
+        b.text(
+            sx + 5.0 * s,
+            ry + 9.0 * s,
+            &item.surface.chars().take(6).collect::<String>(),
+            1.15 * s,
+            srgb(12, 16, 22, 1.0),
+        );
+
+        let right_meta = item
+            .pb_text
+            .as_deref()
+            .unwrap_or(item.length_text.as_str());
+        let mw = b.text_width(right_meta, 1.3 * s);
+        b.text(
+            left_x + col_w - 14.0 * s - mw,
+            ry + 9.0 * s,
+            right_meta,
+            1.3 * s,
+            if item.pb_text.is_some() {
+                srgb(255, 224, 92, 1.0)
+            } else {
+                srgb(190, 204, 220, 0.95)
+            },
+        );
+    }
+
+    // Render Cars rows
+    let car_start = scroll_window_start(menu.selected_car, menu.cars.len(), visible_rows);
+    for (slot, idx) in (car_start..(car_start + visible_rows).min(menu.cars.len())).enumerate() {
+        let item = &menu.cars[idx];
+        let ry = list_top + slot as f32 * row_h;
+        let selected = idx == menu.selected_car;
+        if selected {
+            let hl = if cars_focused {
+                srgb(232, 72, 38, 0.92)
+            } else {
+                srgb(48, 72, 108, 0.85)
+            };
+            b.rect(right_x + 6.0 * s, ry, col_w - 12.0 * s, row_h - 3.0 * s, hl);
+        } else if slot % 2 == 1 {
+            b.rect(
+                right_x + 6.0 * s,
+                ry,
+                col_w - 12.0 * s,
+                row_h - 3.0 * s,
+                srgb(255, 255, 255, 0.03),
+            );
+        }
+
+        let name: String = item.name.chars().take(30).collect();
+        b.text_shadow(
+            right_x + 14.0 * s,
+            ry + 8.0 * s,
+            &name,
+            1.55 * s,
+            srgb(248, 250, 255, 1.0),
+        );
+        let tw = b.text_width(&item.tag, 1.2 * s);
+        b.text(
+            right_x + col_w - 14.0 * s - tw,
+            ry + 9.0 * s,
+            &item.tag,
+            1.2 * s,
+            srgb(168, 186, 208, 0.92),
+        );
+    }
+
+    // Bottom launch summary & keybinding strip
+    let fy = py + ph - footer_h;
+    b.rect(px + 18.0 * s, fy, pw - 36.0 * s, footer_h - 12.0 * s, srgb(18, 25, 38, 0.96));
+    b.rect_outline(
+        px + 18.0 * s,
+        fy,
+        pw - 36.0 * s,
+        footer_h - 12.0 * s,
+        1.2 * s,
+        srgb(255, 255, 255, 0.14),
+    );
+
+    let sel_stage = menu
+        .stages
+        .get(menu.selected_stage)
+        .map_or("-", |st| st.name.as_str());
+    let sel_car = menu
+        .cars
+        .get(menu.selected_car)
+        .map_or("-", |c| c.name.as_str());
+    let summary = format!(
+        "STAGE: {}   |   CAR: {}   |   COND: {}   |   GHOST: {}",
+        sel_stage.chars().take(24).collect::<String>(),
+        sel_car.chars().take(24).collect::<String>(),
+        menu.condition_label,
+        if menu.ghost_enabled { "ON" } else { "OFF" },
+    );
+    b.text_shadow(
+        px + 30.0 * s,
+        fy + 12.0 * s,
+        &summary,
+        1.55 * s,
+        srgb(255, 224, 108, 1.0),
+    );
+
+    if let Some(msg) = &menu.status_message {
+        b.text(
+            px + 30.0 * s,
+            fy + 36.0 * s,
+            msg,
+            1.4 * s,
+            srgb(120, 224, 150, 1.0),
+        );
+    } else {
+        let replay_hint = if menu.has_pb_replay {
+            "  [P] WATCH PB REPLAY"
+        } else {
+            ""
+        };
+        let action_line = format!(
+            "[ENTER] DRIVE STAGE{replay_hint}   [V] WEATHER   [G] TOGGLE GHOST   [T] COUNTDOWN:{}",
+            if menu.countdown_enabled { "ON" } else { "OFF" }
+        );
+        b.text(
+            px + 30.0 * s,
+            fy + 36.0 * s,
+            &action_line,
+            1.4 * s,
+            srgb(130, 212, 255, 0.98),
+        );
+    }
+
+    let nav_line = "[UP/DN] SELECT  [PGUP/PGDN] PAGE  [LEFT/RIGHT] SWITCH LIST  [TAB] RESUME  [ESC] QUIT";
+    b.text(
+        px + 30.0 * s,
+        fy + 60.0 * s,
+        nav_line,
+        1.3 * s,
+        srgb(175, 190, 210, 0.92),
+    );
+}
+
+fn draw_menu_column_box(
+    b: &mut HudBatch<'_>,
+    bounds: [f32; 4],
+    title: &str,
+    focused: bool,
+    s: f32,
+) {
+    let [x, y, w, h] = bounds;
+    let border = if focused {
+        srgb(245, 166, 35, 0.96)
+    } else {
+        srgb(255, 255, 255, 0.14)
+    };
+    b.rect(x, y, w, h, srgb(16, 22, 34, 0.94));
+    b.rect(x, y, w, 28.0 * s, srgb(24, 34, 52, 0.98));
+    b.rect_outline(x, y, w, h, if focused { 2.0 * s } else { 1.0 * s }, border);
+    b.text_shadow(
+        x + 12.0 * s,
+        y + 8.0 * s,
+        title,
+        1.55 * s,
+        if focused {
+            srgb(255, 224, 96, 1.0)
+        } else {
+            srgb(190, 202, 218, 0.92)
+        },
+    );
+}
+
+fn scroll_window_start(selected: usize, total: usize, visible: usize) -> usize {
+    if total <= visible {
+        return 0;
+    }
+    let half = visible / 2;
+    selected.saturating_sub(half).min(total - visible)
+}
+
+/// Builds the 128×40 `R8Unorm` 5×7 bitmap font atlas (ASCII `32..=95` + solid white cell at row 4).
+fn build_font_atlas() -> Vec<u8> {
+    let mut pixels = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
+
+    for code in 32u32..=95 {
+        let rows = glyph_5x7(code as u8);
+        let idx = code - 32;
+        let cell_x = (idx % 16) * CELL_W;
+        let cell_y = (idx / 16) * CELL_H;
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    let px = cell_x + rx + 1;
+                    let py = cell_y + ry as u32;
+                    pixels[(py * ATLAS_W + px) as usize] = 255;
+                }
+            }
+        }
+    }
+
+    // Solid white 8x8 cell at row 4, col 0 for filled HUD rectangles.
+    for dy in 0..CELL_H {
+        for dx in 0..CELL_W {
+            let py = 4 * CELL_H + dy;
+            pixels[(py * ATLAS_W + dx) as usize] = 255;
+        }
+    }
+
+    pixels
+}
+
+/// Crisp 5×7 bitmap glyphs for ASCII `32..=95` (5 LSBs per row, MSB on the left).
+const fn glyph_5x7(ch: u8) -> [u8; 7] {
+    match ch {
+        b' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'"' => [0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00],
+        b'#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        b'$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        b'%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        b'&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        b'\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        b'*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00],
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b'/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        b'3' => [0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        b';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
+        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        b'?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        b'@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        b'\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
+        b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        b'^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}

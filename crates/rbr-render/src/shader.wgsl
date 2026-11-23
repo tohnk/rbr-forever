@@ -1,0 +1,385 @@
+struct FrameUniform {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    eye_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    ambient_color: vec4<f32>,
+    diffuse_color: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    sky_horizon: vec4<f32>,
+    // x: shadow_enabled (0/1), y: inv_shadow_res (1/2048), z: stage_shadow_strength, w: normal_bias
+    shadow_params: vec4<f32>,
+    // x: wetness (0..1), y: specular_alpha, z: specular_glossiness, w: terrain_reflectance
+    weather_params: vec4<f32>,
+    // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=steering wheel,
+    // 12..18=detachable panels, 19=reserved, 20=wiper_l, 21=wiper_r
+    models: array<mat4x4<f32>, 22>,
+};
+
+struct DrawUniform {
+    base_color: vec4<f32>,
+    // x: second_tex_mode (0=none, 1=RLDoubleTexture, 2=BTB_VertLerp), y: alpha_cutout, z: alpha_ref, w: lit
+    flags: vec4<f32>,
+    // x: is_sky (0/1), y: shininess / SpecularPower, z: transform_slot (0..19), w: btb_shader_mode (0..4)
+    extra: vec4<f32>,
+    // rgb: SpecularColor (BTB materials.ini), w: emissive_boost (>= 0.0 for active `_lit` car light meshes)
+    spec_color: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> frame: FrameUniform;
+@group(0) @binding(1)
+var shadow_map: texture_depth_2d;
+@group(0) @binding(2)
+var shadow_sampler: sampler_comparison;
+
+@group(1) @binding(0)
+var tex0: texture_2d<f32>;
+@group(1) @binding(1)
+var tex1: texture_2d<f32>;
+@group(1) @binding(2)
+var tex2: texture_2d<f32>;
+@group(1) @binding(3)
+var tex3: texture_2d<f32>;
+@group(1) @binding(4)
+var tex_sampler: sampler;
+
+@group(2) @binding(0)
+var<uniform> draw: DrawUniform;
+
+// ---- Directional Shadow Map Depth Pass ----
+
+struct VsIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+};
+
+struct ShadowCutoutOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv0: vec2<f32>,
+};
+
+@vertex
+fn vs_shadow(in: VsIn) -> @builtin(position) vec4<f32> {
+    let slot = min(u32(draw.extra.z + 0.5), 21u);
+    let model = frame.models[slot];
+    let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
+    return frame.light_view_proj * vec4<f32>(world_p, 1.0);
+}
+
+@vertex
+fn vs_shadow_cutout(in: VsIn) -> ShadowCutoutOut {
+    let slot = min(u32(draw.extra.z + 0.5), 21u);
+    let model = frame.models[slot];
+    let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
+    var out: ShadowCutoutOut;
+    out.clip_pos = frame.light_view_proj * vec4<f32>(world_p, 1.0);
+    out.uv0 = in.uv0;
+    return out;
+}
+
+@fragment
+fn fs_shadow_cutout(in: ShadowCutoutOut) {
+    let a = textureSample(tex0, tex_sampler, in.uv0).a * draw.base_color.a;
+    if (draw.flags.y > 0.5 && a < draw.flags.z) {
+        discard;
+    }
+}
+
+// ---- Procedural Sky Pass (fullscreen triangle) ----
+
+struct SkyOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    var out: SkyOut;
+    let p = pos[vid];
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    // Reconstruct world-space view ray from reversed-Z NDC (z=0.9 near -> z=0.1 far).
+    let near_w = frame.inv_view_proj * vec4<f32>(in.ndc, 0.9, 1.0);
+    let far_w = frame.inv_view_proj * vec4<f32>(in.ndc, 0.1, 1.0);
+    let dir = normalize((far_w.xyz / far_w.w) - (near_w.xyz / near_w.w));
+
+    let elev = clamp(dir.y, 0.0, 1.0);
+    let t = pow(elev, 0.55);
+    let horiz = pow(frame.sky_horizon.rgb, vec3<f32>(2.2));
+    let zenith = pow(frame.sky_zenith.rgb, vec3<f32>(2.2));
+    var col = mix(horiz, zenith, t);
+
+    // Subtle warm sun halo + crisp disc attenuated under overcast/rain/fog cloud cover.
+    let sun = normalize(frame.sun_dir.xyz);
+    let sun_dot = max(dot(dir, sun), 0.0);
+    let sun_vis = max(1.0 - frame.fog_params.z * 0.88, 0.06) * clamp(frame.fog_params.w, 0.25, 1.35);
+    col += vec3<f32>(1.0, 0.92, 0.78) * sun_vis * (pow(sun_dot, 24.0) * 0.25 + pow(sun_dot, 512.0) * 1.4);
+
+    return vec4<f32>(col, 1.0);
+}
+
+// ---- Main Stage & Car Geometry Pass ----
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    let slot = min(u32(draw.extra.z + 0.5), 21u);
+    let model = frame.models[slot];
+    let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
+    let model3 = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
+    let world_n = normalize(model3 * in.normal);
+
+    var out: VsOut;
+    out.clip_pos = frame.view_proj * vec4<f32>(world_p, 1.0);
+    out.world_pos = world_p;
+    out.world_normal = world_n;
+    out.color = in.color;
+    out.uv0 = in.uv0;
+    out.uv1 = in.uv1;
+    return out;
+}
+
+// 3x3 hardware-PCF directional shadow map lookup (must be invoked in uniform control flow).
+fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    let ndl = max(dot(world_n, sun_dir), 0.0);
+    let bias = frame.shadow_params.w * (1.0 - 0.5 * ndl);
+    let biased_p = world_pos + world_n * bias + sun_dir * 0.03;
+    let light_clip = frame.light_view_proj * vec4<f32>(biased_p, 1.0);
+    let ndc = light_clip.xyz / max(light_clip.w, 1e-5);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let texel = frame.shadow_params.y;
+    let z_ref = clamp(ndc.z - 0.00045, 0.0, 1.0);
+    let uv_c = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
+
+    var sum = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let off = vec2<f32>(f32(dx), f32(dy)) * texel;
+            sum += textureSampleCompare(shadow_map, shadow_sampler, uv_c + off, z_ref);
+        }
+    }
+    let pcf = sum * (1.0 / 9.0);
+
+    let in_bounds = step(0.0, uv.x) * step(uv.x, 1.0)
+        * step(0.0, uv.y) * step(uv.y, 1.0)
+        * step(0.0005, ndc.z) * step(ndc.z, 0.9995);
+    let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+    let fade = 1.0 - smoothstep(0.42, 0.495, edge);
+    let shadow_weight = frame.shadow_params.x * in_bounds * fade;
+    return mix(1.0, pcf, shadow_weight);
+}
+
+// Cotangent-frame tangent-space normal perturbation (`BTB_DiffuseBump.fx` / `BTB_DiffuseBumpSpecular.fx`).
+fn perturb_normal_tbn(
+    n_geom: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    map_rgb: vec3<f32>,
+) -> vec3<f32> {
+    let dp2perp = cross(dp2, n_geom);
+    let dp1perp = cross(n_geom, dp1);
+    let t_raw = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b_raw = dp2perp * duv1.y + dp1perp * duv2.y;
+    let max_len2 = max(dot(t_raw, t_raw), dot(b_raw, b_raw));
+    if (max_len2 < 1e-8) {
+        return n_geom;
+    }
+    let inv_max = inverseSqrt(max_len2);
+    let t = t_raw * inv_max;
+    let b = b_raw * inv_max;
+    // Textures are uploaded as sRGB; convert sampled normal map back to linear [0..1] byte space.
+    let n_raw = pow(clamp(map_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    let ts_n = normalize(vec3<f32>(n_raw.xy * 2.0 - vec2<f32>(1.0), max(n_raw.z, 0.15)));
+    return normalize(t * ts_n.x + b * ts_n.y + n_geom * ts_n.z);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Perform all texture lookups, screen-space derivatives, and shadow PCF in uniform control
+    // flow BEFORE any conditional `discard` (strict WGSL uniformity compliance).
+    let s0 = textureSample(tex0, tex_sampler, in.uv0);
+    let s1 = textureSample(tex1, tex_sampler, in.uv1);
+    let s2 = textureSample(tex2, tex_sampler, in.uv1);
+    let s3 = textureSample(tex3, tex_sampler, in.uv1);
+
+    let n_geom = normalize(in.world_normal);
+    let sun_l = normalize(frame.sun_dir.xyz);
+    let dpx = dpdx(in.world_pos);
+    let dpy = dpdy(in.world_pos);
+    let duvx = dpdx(in.uv1);
+    let duvy = dpdy(in.uv1);
+    let shadow_vis = sample_shadow_pcf(in.world_pos, n_geom, sun_l);
+
+    var surface = s0.rgb * draw.base_color.rgb;
+    var alpha = s0.a * draw.base_color.a;
+
+    if (draw.flags.x > 1.5) {
+        // BTB_Diffuse*VertLerp.fx: mix(tex0, tex1, blend) preserving tex0.a.
+        let w = clamp(in.color.a, 0.0, 1.0);
+        surface = mix(surface, s1.rgb * draw.base_color.rgb, w);
+    } else if (draw.flags.x > 0.5) {
+        // Classic RLDoubleTexture (`HedgeHog3D.dll`): second texture weighted by (tex1.a * vertex.a).
+        let w = clamp(s1.a * in.color.a, 0.0, 1.0);
+        surface = mix(surface, s1.rgb, w);
+        alpha = 1.0;
+    }
+
+    if (draw.flags.y > 0.5 && alpha < draw.flags.z) {
+        discard;
+    }
+
+    let btb_mode = u32(draw.extra.w + 0.5);
+    if (btb_mode == 4u) {
+        // BTB_DiffuseMultiplyAdd.fx / BTB_DiffuseMultiplyAddVertLerp.fx:
+        // color *= multiplierTexture; color += additiveTexture.
+        surface = surface * s2.rgb + s3.rgb;
+    }
+
+    let v = normalize(frame.eye_pos.xyz - in.world_pos);
+    let h = normalize(sun_l + v);
+    let wetness = clamp(frame.weather_params.x, 0.0, 1.0);
+    let spec_alpha = clamp(frame.weather_params.y, 0.05, 1.0);
+    let spec_gloss = clamp(frame.weather_params.z, 8.0, 180.0);
+    let terr_refl = clamp(frame.weather_params.w, 0.0, 1.0);
+    let sky_horiz_lin = pow(frame.sky_horizon.rgb, vec3<f32>(2.2));
+    let sky_zenith_lin = pow(frame.sky_zenith.rgb, vec3<f32>(2.2));
+    var lit_rgb: vec3<f32>;
+
+    if (draw.flags.w > 0.5) {
+        // Lit car / character / dynamic prop surface: directional sun (shadow-modulated) + hemisphere ambient + Blinn-Phong + Fresnel + emissive.
+        let lit_surface = surface * in.color.rgb;
+        let ndl = max(dot(n_geom, sun_l), 0.0);
+        let hemi = n_geom.y * 0.5 + 0.5;
+        let sky_amb = sky_horiz_lin * 0.28
+            + pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.25;
+        let ground_amb = vec3<f32>(0.08, 0.08, 0.07);
+        let ambient = mix(ground_amb, sky_amb, hemi);
+
+        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * ndl * 0.90 * shadow_vis;
+        let shininess = max(draw.extra.y, 8.0) * (1.0 + wetness * 0.8);
+        let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis;
+        let fresnel_base = 0.02 + 0.14 * pow(1.0 - max(dot(n_geom, v), 0.0), 4.0);
+        let fresnel = fresnel_base * (1.0 + wetness * 0.65);
+        let refl_col = mix(
+            sky_horiz_lin,
+            sky_zenith_lin,
+            clamp(reflect(-v, n_geom).y, 0.0, 1.0),
+        );
+
+        lit_rgb = lit_surface * (ambient + diff)
+            + vec3<f32>(1.0, 0.97, 0.92) * (spec_pow * (0.25 + wetness * 0.22))
+            + refl_col * fresnel
+            + lit_surface * max(draw.spec_color.w, 0.0);
+    } else if (btb_mode == 1u || btb_mode == 2u || btb_mode == 3u) {
+        // BTB secondary lit FX passes:
+        // 1 = BTB_DiffuseBump[*], 2 = BTB_DiffuseSpecular[*], 3 = BTB_DiffuseBumpSpecular[*].
+        let use_bump = (btb_mode == 1u || btb_mode == 3u);
+        let use_spec = (btb_mode == 2u || btb_mode == 3u);
+        let n_eff = select(
+            n_geom,
+            perturb_normal_tbn(n_geom, dpx, dpy, duvx, duvy, s2.rgb),
+            use_bump,
+        );
+        let ndl = max(dot(n_eff, sun_l), 0.0);
+        let hemi = n_eff.y * 0.5 + 0.5;
+        let amb = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * (0.48 + 0.22 * hemi);
+        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * ndl * 0.72 * shadow_vis;
+        var spec_term = vec3<f32>(0.0);
+        if (use_spec) {
+            let sp = pow(max(dot(n_eff, h), 0.0), max(draw.extra.y, 1.0));
+            // `BTB_DiffuseSpecular.fx` / `BTB_DiffuseBumpSpecular.fx` uses `specularLevel = 0.5`.
+            spec_term = s3.rgb * draw.spec_color.rgb * sp * 0.5 * shadow_vis;
+        }
+        var btb_surf = surface;
+        var wet_sheen = vec3<f32>(0.0);
+        if (wetness > 0.01 && draw.extra.x < 0.5 && draw.flags.y < 0.5) {
+            let up_facing = smoothstep(0.62, 0.95, n_eff.y);
+            let p_noise = 0.5
+                + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
+                + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
+            let puddle = smoothstep(0.20, 0.85, p_noise);
+            btb_surf *= 1.0 - wetness * up_facing * (0.14 + 0.12 * puddle);
+            let ndv = max(dot(n_eff, v), 0.0);
+            let wet_fresnel = (0.04 + 0.42 * pow(1.0 - ndv, 3.5)) * wetness * up_facing * (0.45 + 0.55 * puddle);
+            let wet_spec = pow(max(dot(n_eff, h), 0.0), spec_gloss * 0.75) * spec_alpha * wetness * up_facing * (0.6 + 0.8 * puddle);
+            wet_sheen = sky_horiz_lin * (wet_fresnel * (0.45 + terr_refl * 1.8))
+                + vec3<f32>(0.92, 0.95, 1.0) * (wet_spec * 0.65);
+        }
+        lit_rgb = btb_surf * (amb + diff) + spec_term + wet_sheen;
+    } else {
+        // Pre-lit stage geometry (classic `.lbs` + `BTB_Diffuse` / `BTB_DiffuseMultiplyAdd`):
+        // D3D9 baked vertex colour modulation linearized for sRGB target + directional shadow darkening
+        // + rain-soaked wet-road specular & puddle Fresnel sheen (`HedgeHog3D.dll!0x100526f0`).
+        let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        let is_sky_surf = draw.extra.x > 0.5;
+        let shadow_mod = select(
+            mix(1.0 - frame.shadow_params.z, 1.0, shadow_vis),
+            1.0,
+            is_sky_surf,
+        );
+        // Slightly dim pre-lit terrain under overcast/storm skies so weather changes atmosphere naturally.
+        let overcast_dim = select(1.0 - frame.fog_params.z * 0.18, 1.0 - frame.fog_params.z * 0.22, is_sky_surf);
+        var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
+        if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
+            let up_facing = smoothstep(0.62, 0.95, n_geom.y);
+            let p_noise = 0.5
+                + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
+                + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
+            let puddle = smoothstep(0.20, 0.85, p_noise);
+            // Rain-soaked asphalt & gravel darkens porous diffuse albedo while gaining mirror-like puddle sheen.
+            stage_rgb *= 1.0 - wetness * up_facing * (0.15 + 0.13 * puddle);
+            let ndv = max(dot(n_geom, v), 0.0);
+            let wet_fresnel = (0.04 + 0.45 * pow(1.0 - ndv, 3.2)) * wetness * up_facing * (0.40 + 0.60 * puddle);
+            let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss * 0.65)
+                * spec_alpha
+                * wetness
+                * up_facing
+                * (0.55 + 0.85 * puddle);
+            let sky_refl = mix(sky_horiz_lin, sky_zenith_lin, clamp(reflect(-v, n_geom).y, 0.0, 1.0));
+            stage_rgb += sky_refl * (wet_fresnel * (0.52 + terr_refl * 1.9))
+                + vec3<f32>(0.90, 0.94, 1.0) * (wet_spec * 0.65);
+        }
+        lit_rgb = stage_rgb;
+    }
+
+    // Distance atmospheric fog (`Maps/TrackSettings*.ini`: FogStart/FogEnd/FogRed/Green/Blue).
+    let dist = length(in.world_pos - frame.eye_pos.xyz);
+    let fog_start = frame.fog_color.w;
+    let fog_end = frame.fog_params.x;
+    let fog_max = clamp(frame.fog_params.y, 0.25, 0.96);
+    let raw_fog = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
+    let fog_factor = select(raw_fog * fog_max, raw_fog * (fog_max * 0.55), draw.extra.x > 0.5);
+    let fog_lin = mix(sky_horiz_lin, pow(frame.fog_color.rgb, vec3<f32>(2.2)), clamp(frame.fog_params.z + 0.25, 0.0, 1.0));
+    let final_rgb = mix(lit_rgb, fog_lin, fog_factor);
+
+    // Gentle highlight compression without lifting shadows or midtones.
+    let mapped = final_rgb / (vec3<f32>(1.0) + final_rgb * 0.22) * 1.05;
+    return vec4<f32>(mapped, alpha);
+}

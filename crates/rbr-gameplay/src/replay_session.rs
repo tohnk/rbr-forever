@@ -1,0 +1,171 @@
+//! Live replay recording (30 Hz), smooth replay playback, and ghost car pose sampling.
+
+use glam::{Mat4, Quat, Vec3};
+use rbr_formats::replay::{ReplayFrame, ReplayHeader, ReplayRecording};
+use rbr_physics::{CarInputs, VehicleState, body_to_render_mat4};
+
+const DEFAULT_SAMPLE_HZ: f32 = 30.0;
+
+/// Captures compact vehicle pose & telemetry frames while a stage run is active.
+#[derive(Debug, Clone)]
+pub struct ReplayRecorder {
+    header: ReplayHeader,
+    frames: Vec<ReplayFrame>,
+    accum_s: f32,
+    sample_interval_s: f32,
+}
+
+impl ReplayRecorder {
+    #[must_use]
+    pub fn new(stage_spec: String, car_path: String, physics_pack: String) -> Self {
+        Self {
+            header: ReplayHeader {
+                stage_spec,
+                car_path,
+                physics_pack,
+                stage_time_s: 0.0,
+                penalties_s: 0.0,
+                sample_hz: DEFAULT_SAMPLE_HZ,
+            },
+            frames: Vec::with_capacity(1800),
+            accum_s: 0.0,
+            sample_interval_s: 1.0 / DEFAULT_SAMPLE_HZ,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.accum_s = 0.0;
+        self.header.stage_time_s = 0.0;
+        self.header.penalties_s = 0.0;
+    }
+
+    /// Samples a frame whenever `sample_interval_s` elapses (or immediately for frame 0).
+    pub fn record_step(
+        &mut self,
+        race_time_s: f32,
+        vehicle: &VehicleState,
+        inputs: &CarInputs,
+        dt: f32,
+    ) {
+        self.accum_s += dt.max(0.0);
+        if !self.frames.is_empty() && self.accum_s < self.sample_interval_s {
+            return;
+        }
+        self.accum_s = 0.0;
+        let surface_id = vehicle
+            .wheels
+            .iter()
+            .find(|w| w.grounded)
+            .map_or(0, |w| w.surface_id);
+        self.frames.push(ReplayFrame {
+            time_s: race_time_s,
+            car_origin_phys: vehicle.car_origin_phys.to_array(),
+            orientation_xyzw: vehicle.orientation_phys.to_array(),
+            speed_kmh: vehicle.speed_kmh,
+            engine_rpm: vehicle.engine_rpm,
+            gear_idx: vehicle.gear_idx.min(255) as u8,
+            surface_id,
+            throttle: inputs.throttle,
+            brake: inputs.brake,
+            steer: inputs.steer,
+            handbrake: inputs.handbrake,
+            wheel_steer: std::array::from_fn(|i| vehicle.wheels[i].steer_angle),
+            wheel_spin: std::array::from_fn(|i| vehicle.wheels[i].spin_angle),
+            wheel_jounce: std::array::from_fn(|i| vehicle.wheels[i].visual_jounce_z),
+        });
+    }
+
+    /// Produces a finalized [`ReplayRecording`] snapshot with the given total stage time & penalties.
+    #[must_use]
+    pub fn finish(&self, stage_time_s: f32, penalties_s: f32) -> ReplayRecording {
+        let mut header = self.header.clone();
+        header.stage_time_s = stage_time_s;
+        header.penalties_s = penalties_s;
+        ReplayRecording {
+            header,
+            frames: self.frames.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+}
+
+/// Interpolated render pose & telemetry sampled from a [`ReplayRecording`].
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayPose {
+    pub frame: ReplayFrame,
+    pub body_render_mat: Mat4,
+    pub render_cog_pos: Vec3,
+    pub render_forward: Vec3,
+}
+
+impl ReplayPose {
+    #[must_use]
+    pub fn from_frame(frame: ReplayFrame) -> Self {
+        let origin_phys = Vec3::from(frame.car_origin_phys);
+        let rot_phys = Quat::from_array(frame.orientation_xyzw).normalize();
+        let body_render_mat = body_to_render_mat4(origin_phys, rot_phys);
+        let render_cog_pos = rbr_physics::phys_to_render(origin_phys + rot_phys * Vec3::new(0.0, 0.0, 0.45));
+        let render_forward =
+            rbr_physics::phys_to_render(rot_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Z);
+        Self {
+            frame,
+            body_render_mat,
+            render_cog_pos,
+            render_forward,
+        }
+    }
+}
+
+/// Interactive replay/ghost playback cursor.
+#[derive(Debug, Clone)]
+pub struct ReplayPlayer {
+    pub recording: ReplayRecording,
+    pub time_s: f32,
+    pub speed_scale: f32,
+    pub paused: bool,
+    pub looping: bool,
+}
+
+impl ReplayPlayer {
+    #[must_use]
+    pub fn new(recording: ReplayRecording, looping: bool) -> Self {
+        Self {
+            recording,
+            time_s: 0.0,
+            speed_scale: 1.0,
+            paused: false,
+            looping,
+        }
+    }
+
+    #[must_use]
+    pub fn duration_s(&self) -> f32 {
+        self.recording.duration_s()
+    }
+
+    pub fn advance(&mut self, dt: f32) -> Option<ReplayPose> {
+        if !self.paused {
+            self.time_s += dt.max(0.0) * self.speed_scale;
+            let dur = self.duration_s();
+            if dur > 0.0 && self.time_s > dur {
+                if self.looping {
+                    self.time_s = 0.0;
+                } else {
+                    self.time_s = dur;
+                }
+            }
+        }
+        self.sample_at(self.time_s)
+    }
+
+    #[must_use]
+    pub fn sample_at(&self, t_s: f32) -> Option<ReplayPose> {
+        let frame = self.recording.sample_at(t_s)?;
+        Some(ReplayPose::from_frame(frame))
+    }
+}

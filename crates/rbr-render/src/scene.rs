@@ -1,0 +1,539 @@
+//! Unified GPU-ready scene representation shared by stage and car loaders.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use rbr_formats::dds::DdsImage;
+use rbr_formats::ini::{
+    CarIniData, CarLightFlareDef, CarLightKind, TrackWeatherPreset, WeatherPresetKind,
+};
+use rbr_formats::sga::SgaAnimation;
+use rbr_formats::sgc::{SgcDeformData, SgcDetachablePanelKind};
+use rbr_formats::sgs::SgsCharacter;
+
+/// Total dynamic model matrix slots in `FrameUniform::models`:
+/// - `0`: static world (`Identity`)
+/// - `1`: car body
+/// - `2..=5`: car wheels `[LF, RF, LB, RB]`
+/// - `6`: ghost car body
+/// - `7..=10`: ghost wheels `[LF, RF, LB, RB]`
+/// - `11`: animated steering wheel (`e_steeringwheel` / `i_steeringwheel`)
+/// - `12..=18`: 7 detachable car body panels (`SgcDetachablePanelKind::ALL`)
+/// - `19`: reserved
+/// - `20`: animated left windshield wiper (`e_wiper_l` / `i_wiper_l`)
+/// - `21`: animated right windshield wiper (`e_wiper_r` / `i_wiper_r`)
+pub const MAX_MODEL_SLOTS: usize = 22;
+/// Dynamic model slot for `e_steeringwheel` / `i_steeringwheel`.
+pub const STEERING_WHEEL_SLOT: u32 = 11;
+/// First dynamic model slot for detachable car panels (`12 + panel.index()`).
+pub const DETACHABLE_PANEL_SLOT_BASE: u32 = 12;
+/// Dynamic model slot for left windshield wiper (`e_wiper_l` / `i_wiper_l`).
+pub const WIPER_LEFT_SLOT: u32 = 20;
+/// Dynamic model slot for right windshield wiper (`e_wiper_r` / `i_wiper_r`).
+pub const WIPER_RIGHT_SLOT: u32 = 21;
+
+/// Live vehicle lighting state driving `SwitchBox` mesh visibility and emissive light flares
+/// (`HedgeHog3D.dll!0x10068e30`, `0x10016fd0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VehicleLightState {
+    pub brake: bool,
+    pub reverse: bool,
+    pub headlights: bool,
+}
+
+impl VehicleLightState {
+    /// Returns whether a light of category `kind` is currently illuminated.
+    #[must_use]
+    pub const fn is_kind_on(self, kind: CarLightKind) -> bool {
+        match kind {
+            CarLightKind::Brake => self.brake,
+            CarLightKind::Reverse => self.reverse,
+            CarLightKind::Headlight | CarLightKind::Taillight => self.headlights,
+            CarLightKind::LightGlass => true,
+        }
+    }
+}
+
+/// CPU-retained data needed to re-evaluate `HedgeHog3D.dll!0x10003b80` live vertex deformation
+/// for one deformable `.sgc` car mesh and stream updated vertices into the GPU vertex buffer.
+#[derive(Debug, Clone)]
+pub struct DeformableCarMesh {
+    /// Starting vertex index in `SceneData::vertices` / `Renderer::vertex_buffer`.
+    pub vertex_start: u32,
+    /// Original un-deformed GPU vertices (retaining base normals, UVs, and colors).
+    pub base_vertices: Vec<GpuVertex>,
+    /// Original mesh-local un-deformed vertex positions (in `.sgc` space prior to `mesh_mat`).
+    pub local_base_positions: Vec<[f32; 3]>,
+    /// Static transform mapping `.sgc` local vertex positions into car-local vertex buffer space.
+    pub mesh_mat: Mat4,
+    /// Pre-authored `.sgc` morph vectors + 64-zone vertex-weight lists (`HedgeHog3D.dll!0x1000acf0`).
+    pub deform: SgcDeformData,
+}
+
+/// CPU-retained `.sgs` skinned character + `.sga` animation clip placed in the scene so
+/// `Renderer::update_animated_characters` can stream live posed vertices into VRAM each frame.
+#[derive(Debug, Clone)]
+pub struct AnimatedCharacterInstance {
+    pub name: String,
+    pub character: SgsCharacter,
+    pub animation: Option<SgaAnimation>,
+    /// World placement matrix in `rbr-render` LH Y-up space.
+    pub world_matrix: Mat4,
+    /// Coordinate scale from `.sgs` raw units (millimeters) to meters (`0.001`).
+    pub unit_scale: f32,
+    /// Phase offset (seconds) so multiple spectators/marshals do not move in lockstep.
+    pub time_offset_s: f32,
+    /// Per-mesh `(vertex_start, vertex_count, base_vertices)` slices in `SceneData::vertices`.
+    pub mesh_slices: Vec<(u32, Vec<GpuVertex>)>,
+}
+
+/// One live 6-DOF tumbling non-car breakable prop submitted to `Renderer::update_dynamic_props`.
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicPropRenderItem {
+    /// LH Y-up world transform (`det = +1`) centered on the prop.
+    pub model_matrix: Mat4,
+    /// Half-extents in LH Y-up local axes `(half_x, half_y_up, half_z_horiz)` in meters.
+    pub half_extents: Vec3,
+    /// Linear RGB tint.
+    pub color_rgb: [f32; 3],
+}
+
+/// Optional per-panel detached world transform submitted to `Renderer::set_detached_panels`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DetachedPanelPose {
+    pub detached: bool,
+    /// Active tumbling rigid-body transform in LH Y-up render space (`None` if evicted).
+    pub world_matrix: Option<Mat4>,
+}
+
+/// Interleaved GPU vertex used for both stage geometry (unlit/pre-lit) and car geometry (lit).
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+}
+
+impl GpuVertex {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x4,
+            3 => Float32x2,
+            4 => Float32x2,
+        ],
+    };
+}
+
+/// Draw pass ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RenderLayer {
+    /// Horizon / superbowl distant scenery (drawn before stage opaque, gentler fog).
+    Sky,
+    /// Solid opaque terrain, road, buildings, props, and opaque car panels.
+    Opaque,
+    /// Alpha-tested double-sided foliage, fences, rally tape, and transparent track plates.
+    Cutout,
+    /// Alpha-blended surfaces (car glass, headlight lenses, translucent overlays).
+    Transparent,
+}
+
+/// Level-of-detail filter for `.lbs` `GeomBlocks` RenderChunks (`list` byte `0x6c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LodClass {
+    Always,
+    Near,
+    Far,
+}
+
+impl LodClass {
+    /// Matches `HedgeHog3D.dll!0x10027590`: near `< 600m`, far `> 550m`, always at all distances.
+    #[must_use]
+    pub fn visible_at(self, distance_m: f32) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Near => distance_m < 600.0,
+            Self::Far => distance_m > 550.0,
+        }
+    }
+}
+
+/// Secondary material shading mode matching `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum BtbShaderMode {
+    /// Standard classic RBR / `BTB_Diffuse` / `BTB_DiffuseVertLerp`.
+    #[default]
+    Standard = 0,
+    /// `BTB_DiffuseBump` / `BTB_DiffuseBumpVertLerp`: tangent-space normal map in `tex2`.
+    Bump = 1,
+    /// `BTB_DiffuseSpecular` / `BTB_DiffuseSpecularVertLerp`: Blinn-Phong specular map in `tex3`.
+    Specular = 2,
+    /// `BTB_DiffuseBumpSpecular` / `BTB_DiffuseBumpSpecularVertLerp`: normal in `tex2` + specular in `tex3`.
+    BumpSpecular = 3,
+    /// `BTB_DiffuseMultiplyAdd` / `BTB_DiffuseMultiplyAddVertLerp`: `surface * tex2 + tex3`.
+    MultiplyAdd = 4,
+}
+
+/// One draw call over a slice of a scene's vertex/index buffers.
+#[derive(Debug, Clone)]
+pub struct DrawSurface {
+    pub layer: RenderLayer,
+    pub lod: LodClass,
+    pub bounds_center: Vec3,
+    pub vertex_offset: u32,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub tex0: usize,
+    pub tex1: Option<usize>,
+    /// Optional auxiliary map slot 2 (`normalTexture` for Bump/BumpSpecular, `multiplierTexture` for MultiplyAdd).
+    pub tex2: Option<usize>,
+    /// Optional auxiliary map slot 3 (`specularTexture` for Specular/BumpSpecular, `additiveTexture` for MultiplyAdd).
+    pub tex3: Option<usize>,
+    pub has_second_tex: bool,
+    /// When `true` alongside `has_second_tex`, uses pure vertex-alpha lerp (`BTB_DiffuseVertLerp.fx`:
+    /// `mix(tex0, tex1, color.a)`, keeping `tex0.a`) instead of classic `RLDoubleTexture` (`tex1.a * color.a`).
+    pub vert_lerp_blend: bool,
+    /// Secondary BTB `.fx` pass mode (`Bump`, `Specular`, `BumpSpecular`, `MultiplyAdd`).
+    pub btb_shader_mode: BtbShaderMode,
+    /// Specular RGB tint (`SpecularColor` in BTB `materials.ini`).
+    pub specular_color: [f32; 3],
+    pub alpha_cutout: bool,
+    pub alpha_ref: f32,
+    pub lit: bool,
+    pub is_sky: bool,
+    /// Optional self-illumination boost (`> 0.0` for active `_lit` brake/reverse/headlight meshes).
+    pub emissive_boost: f32,
+    pub base_color: [f32; 4],
+    pub shininess: f32,
+    /// Dynamic model transform slot in `FrameUniform::models`:
+    /// `0` = static world, `1` = car body, `2..=5` = wheels, `6..=10` = ghost,
+    /// `11` = steering wheel, `12..=18` = detachable panels.
+    pub transform_slot: u32,
+    /// Optional RBR `SwitchBox` light visibility predicate `(kind, predicate_on)` (`HedgeHog3D.dll!0x10068e30`).
+    pub light_switch: Option<(CarLightKind, bool)>,
+    /// Optional detachable panel association (for hiding or decoupling light flares on detached panels).
+    pub detachable_panel: Option<SgcDetachablePanelKind>,
+}
+
+/// Loaded texture ready for GPU upload (either parsed DDS or fallback RGBA8).
+#[derive(Debug, Clone)]
+pub enum TextureAsset {
+    Dds {
+        name: String,
+        image: DdsImage,
+    },
+    Rgba8 {
+        name: String,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+}
+
+impl TextureAsset {
+    #[must_use]
+    pub fn solid_rgba(name: impl Into<String>, rgba: [u8; 4]) -> Self {
+        Self::Rgba8 {
+            name: name.into(),
+            width: 1,
+            height: 1,
+            data: rgba.to_vec(),
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Dds { name, .. } | Self::Rgba8 { name, .. } => name,
+        }
+    }
+}
+
+/// Lighting, sky gradient, fog, and wet-surface specular parameters extracted from `TrackSettings*.ini`
+/// (`HedgeHog3D.dll!0x100526f0`, `0x10067930`).
+///
+/// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930
+#[derive(Debug, Clone, Copy)]
+pub struct Atmosphere {
+    pub weather_kind: WeatherPresetKind,
+    /// Unit vector pointing **toward** the sun.
+    pub sun_to_dir: Vec3,
+    pub sun_intensity: f32,
+    pub ambient_color: [f32; 3],
+    pub diffuse_color: [f32; 3],
+    pub car_ambient_scale: f32,
+    pub car_diffuse_scale: f32,
+    pub car_shadow_alpha: f32,
+    pub use_fog: bool,
+    pub fog_color: [f32; 3],
+    pub fog_start: f32,
+    pub fog_end: f32,
+    /// Peak distance fog blend strength (`0.50` clear atmospheric haze .. `0.95` dense fog).
+    pub fog_density: f32,
+    /// Overcast sky cloudiness factor (`0.0` clear .. `0.95` heavy rain/snow/fog).
+    pub overcast_factor: f32,
+    pub skybox_saturation: f32,
+    pub sky_zenith: [f32; 3],
+    pub sky_horizon: [f32; 3],
+    /// Surface wetness (`0.0` dry .. `1.0` heavy rain puddles) driving road/car wet specular response.
+    pub wetness: f32,
+    pub specular_alpha: f32,
+    pub specular_glossiness: f32,
+    pub terrain_reflectance: f32,
+    /// Falling precipitation density (`0.0` none .. `1.0` heavy rain/snow; `RBR!0x004a9b80 * 0.01`).
+    pub precipitation_intensity: f32,
+}
+
+impl Default for Atmosphere {
+    fn default() -> Self {
+        Self {
+            weather_kind: WeatherPresetKind::Clear,
+            sun_to_dir: Vec3::new(0.55, 0.65, -0.52).normalize(),
+            sun_intensity: 1.0,
+            ambient_color: [0.46, 0.48, 0.52],
+            diffuse_color: [1.0, 0.96, 0.88],
+            car_ambient_scale: 1.1,
+            car_diffuse_scale: 1.3,
+            car_shadow_alpha: 0.52,
+            use_fog: false,
+            fog_color: [0.68, 0.76, 0.86],
+            fog_start: 160.0,
+            fog_end: 1400.0,
+            fog_density: 0.52,
+            overcast_factor: 0.0,
+            skybox_saturation: 0.55,
+            sky_zenith: [0.22, 0.44, 0.78],
+            sky_horizon: [0.72, 0.81, 0.90],
+            wetness: 0.0,
+            specular_alpha: 0.22,
+            specular_glossiness: 64.0,
+            terrain_reflectance: 0.06,
+            precipitation_intensity: 0.0,
+        }
+    }
+}
+
+impl Atmosphere {
+    /// Converts a parsed `Maps/TrackSettings*.ini` [`TrackWeatherPreset`] into GPU-ready lighting,
+    /// sky, fog, wetness specular, and precipitation parameters (`HedgeHog3D.dll!0x100526f0`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930
+    #[must_use]
+    pub fn from_weather_preset(preset: &TrackWeatherPreset) -> Self {
+        let mut atmo = Self {
+            weather_kind: preset.kind,
+            ..Self::default()
+        };
+
+        let raw_sun = Vec3::from(preset.sun_dir);
+        let toward_sun = if raw_sun.y < 0.0 { -raw_sun } else { raw_sun };
+        if toward_sun.length_squared() > 1e-4 {
+            atmo.sun_to_dir = toward_sun.normalize();
+        }
+
+        let overcast = match preset.kind {
+            WeatherPresetKind::Clear => 0.0,
+            WeatherPresetKind::PartlyCloudy => 0.25,
+            WeatherPresetKind::Overcast => 0.72,
+            WeatherPresetKind::LightFog => 0.68,
+            WeatherPresetKind::HeavyFog => 0.90,
+            WeatherPresetKind::LightRain => 0.82,
+            WeatherPresetKind::HeavyRain => 0.95,
+            WeatherPresetKind::LightSnow => 0.80,
+            WeatherPresetKind::HeavySnow => 0.94,
+        };
+        atmo.overcast_factor = overcast;
+        atmo.skybox_saturation = preset.skybox_saturation.clamp(0.0, 1.0);
+        atmo.sun_intensity = (preset.sun_intensity / 100.0).clamp(0.35, 1.35);
+
+        atmo.ambient_color = [
+            preset.ambient_rgb[0].clamp(0.16, 1.5),
+            preset.ambient_rgb[1].clamp(0.16, 1.5),
+            preset.ambient_rgb[2].clamp(0.16, 1.5),
+        ];
+        // Scale diffuse light smoothly under overcast/storm skies while keeping clear days vibrant.
+        let diff_scale = (0.65 + 0.35 * atmo.sun_intensity) * (1.0 - overcast * 0.28);
+        atmo.diffuse_color = [
+            (preset.diffuse_rgb[0] * 1.45 * diff_scale).clamp(0.25, 1.6),
+            (preset.diffuse_rgb[1] * 1.45 * diff_scale).clamp(0.25, 1.6),
+            (preset.diffuse_rgb[2] * 1.45 * diff_scale).clamp(0.25, 1.6),
+        ];
+        atmo.car_ambient_scale = preset.car_ambient_lighting.clamp(0.4, 2.2);
+        atmo.car_diffuse_scale = preset.car_diffuse_lighting.clamp(0.4, 2.2);
+        atmo.car_shadow_alpha =
+            (preset.car_shadow_alpha.clamp(0.20, 0.85) * (1.0 - overcast * 0.55)).clamp(0.12, 0.65);
+
+        let fog = [
+            preset.fog_rgb[0].clamp(0.12, 0.98),
+            preset.fog_rgb[1].clamp(0.12, 0.98),
+            preset.fog_rgb[2].clamp(0.12, 0.98),
+        ];
+        atmo.fog_color = fog;
+
+        let clear_horiz = [
+            (fog[0] * 1.05 + 0.08).clamp(0.20, 0.95),
+            (fog[1] * 1.05 + 0.08).clamp(0.20, 0.95),
+            (fog[2] * 1.05 + 0.10).clamp(0.25, 0.98),
+        ];
+        let clear_zenith = [
+            (fog[0] * 0.45).clamp(0.10, 0.55),
+            (fog[1] * 0.65).clamp(0.22, 0.72),
+            (fog[2] * 0.95 + 0.12).clamp(0.45, 0.92),
+        ];
+        let cloud_zenith = [
+            (fog[0] * 0.82).clamp(0.18, 0.92),
+            (fog[1] * 0.84).clamp(0.19, 0.92),
+            (fog[2] * 0.88).clamp(0.22, 0.95),
+        ];
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        atmo.sky_horizon = lerp3(clear_horiz, fog, overcast);
+        atmo.sky_zenith = lerp3(clear_zenith, cloud_zenith, overcast.max(1.0 - atmo.skybox_saturation * 1.4).clamp(0.0, 1.0));
+
+        let heavy_weather_fog = preset.use_fog
+            || matches!(
+                preset.kind,
+                WeatherPresetKind::Overcast
+                    | WeatherPresetKind::LightFog
+                    | WeatherPresetKind::HeavyFog
+                    | WeatherPresetKind::LightRain
+                    | WeatherPresetKind::HeavyRain
+                    | WeatherPresetKind::LightSnow
+                    | WeatherPresetKind::HeavySnow
+            );
+        atmo.use_fog = heavy_weather_fog;
+        if heavy_weather_fog {
+            atmo.fog_start = preset.fog_start.max(12.0);
+            atmo.fog_end = preset.fog_end.max(atmo.fog_start + 75.0);
+            atmo.fog_density = match preset.kind {
+                WeatherPresetKind::HeavyFog => 0.95,
+                WeatherPresetKind::HeavyRain | WeatherPresetKind::HeavySnow => 0.88,
+                WeatherPresetKind::LightFog
+                | WeatherPresetKind::LightRain
+                | WeatherPresetKind::LightSnow => 0.76,
+                _ => 0.64,
+            };
+        } else {
+            atmo.fog_start = preset.fog_start.max(140.0);
+            atmo.fog_end = preset.fog_end.max(atmo.fog_start + 550.0);
+            atmo.fog_density = 0.50;
+        }
+
+        atmo.wetness = preset.wetness.clamp(0.0, 1.0);
+        atmo.specular_alpha = preset.specular_alpha.clamp(0.05, 1.0);
+        atmo.specular_glossiness = preset.specular_glossiness.clamp(8.0, 180.0);
+        atmo.terrain_reflectance = preset.terrain_reflectance.clamp(0.0, 1.0);
+        atmo.precipitation_intensity = preset.precipitation_intensity.clamp(0.0, 1.0);
+        atmo
+    }
+}
+
+/// Stage start line world position and forward direction (from `.lbs`/`.trk` driveline).
+#[derive(Debug, Clone, Copy)]
+pub struct StageStartPose {
+    pub position: Vec3,
+    pub forward: Vec3,
+}
+
+impl Default for StageStartPose {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            forward: Vec3::Z,
+        }
+    }
+}
+
+/// Complete CPU-side renderable scene (stage + optional car) ready for GPU upload.
+#[derive(Debug, Clone)]
+pub struct SceneData {
+    pub vertices: Vec<GpuVertex>,
+    pub indices: Vec<u32>,
+    pub draws: Vec<DrawSurface>,
+    pub textures: Vec<TextureAsset>,
+    pub atmosphere: Atmosphere,
+    pub start_pose: StageStartPose,
+    /// Initial world transform for dynamic car meshes (`transform_slot == 1..=5`).
+    pub car_initial_body_matrix: Mat4,
+    /// Vertical lift applied to car `.sgc` vertices so tyres sit flush at local `y = 0`.
+    pub car_ground_offset_y: f32,
+    /// Parsed `<car>.ini` camera presets (`[Cam_*]`) and wheel spray points (`[Point_dirtspray_*]`).
+    pub car_ini: Option<CarIniData>,
+    /// Resolved car light flares (`<car>_settings.ini` + `[Point_light_*]`) shifted into car-local space.
+    pub car_light_flares: Vec<CarLightFlareDef>,
+    /// Wheel hub pivot centers `[LF, RF, LB, RB]` in car-local `.sgc` Y-up space (after ground-flush shift).
+    pub car_wheel_pivots: [Vec3; 4],
+    /// Steering wheel hub `NodeTM` (shifted by `car_ground_offset_y`) in car-local `.sgc` Y-up space.
+    pub car_steering_node_matrix: Option<Mat4>,
+    /// Left windshield wiper spindle `(node_mat, sweep_sign)` (`+1.0`/`-1.0` around local `+Z` to sweep upward).
+    pub car_wiper_left_node: Option<(Mat4, f32)>,
+    /// Right windshield wiper spindle `(node_mat, sweep_sign)` (`+1.0`/`-1.0` around local `+Z` to sweep upward).
+    pub car_wiper_right_node: Option<(Mat4, f32)>,
+    /// Centroid of each detachable panel (`SgcDetachablePanelKind::ALL`) in car-local `.sgc` Y-up space.
+    pub car_panel_pivots: [Vec3; 7],
+    /// Deformable `.sgc` car meshes retaining CPU base vertices & 64-zone weights for live crumple updates.
+    pub deformable_car_meshes: Vec<DeformableCarMesh>,
+    /// Live `.sgs` skinned characters animated by `.sga` clips (marshals, spectators, driver).
+    pub animated_characters: Vec<AnimatedCharacterInstance>,
+    /// Ghost car wheel hub pivot centers `[LF, RF, LB, RB]` (`CarLoadOptions::as_ghost`).
+    pub ghost_wheel_pivots: [Vec3; 4],
+    pub stage_textures_resolved: usize,
+    pub stage_textures_total: usize,
+    pub car_textures_resolved: usize,
+    pub car_textures_total: usize,
+}
+
+impl SceneData {
+    /// Creates an empty scene with index 0 reserved for a 1×1 white fallback texture.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            draws: Vec::new(),
+            textures: vec![TextureAsset::solid_rgba("<white>", [255, 255, 255, 255])],
+            atmosphere: Atmosphere::default(),
+            start_pose: StageStartPose::default(),
+            car_initial_body_matrix: Mat4::IDENTITY,
+            car_ground_offset_y: 0.0,
+            car_ini: None,
+            car_light_flares: Vec::new(),
+            car_wheel_pivots: [Vec3::ZERO; 4],
+            car_steering_node_matrix: None,
+            car_wiper_left_node: None,
+            car_wiper_right_node: None,
+            car_panel_pivots: [Vec3::ZERO; 7],
+            deformable_car_meshes: Vec::new(),
+            animated_characters: Vec::new(),
+            ghost_wheel_pivots: [Vec3::ZERO; 4],
+            stage_textures_resolved: 0,
+            stage_textures_total: 0,
+            car_textures_resolved: 0,
+            car_textures_total: 0,
+        }
+    }
+
+    /// Appends a texture asset and returns its texture table index.
+    pub fn push_texture(&mut self, tex: TextureAsset) -> usize {
+        let idx = self.textures.len();
+        self.textures.push(tex);
+        idx
+    }
+}
+
+impl Default for SceneData {
+    fn default() -> Self {
+        Self::new()
+    }
+}

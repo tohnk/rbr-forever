@@ -1,0 +1,1092 @@
+//! Loads RBR 1.02 and RSF custom cars (`.sgc` + `<car>.ini` + `Textures/*.dds`) into [`SceneData`].
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use glam::{Mat3, Mat4, Vec3};
+use rbr_formats::dds::DdsImage;
+use rbr_formats::ini::{CarIniData, CarLightKind, IniDoc, parse_car_ini};
+use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperSide};
+
+use crate::scene::{
+    BtbShaderMode, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex, LodClass,
+    RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
+    WIPER_RIGHT_SLOT,
+};
+use crate::{RenderError, Result};
+
+/// Active tyre compound mesh set to display on the car.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TyreKind {
+    Tarmac,
+    Gravel,
+    Snow,
+}
+
+/// Options controlling car loading and placement.
+#[derive(Debug, Clone)]
+pub struct CarLoadOptions {
+    /// Relative path to `.sgc` under `game_root` (e.g. `"Cars/xsara/xsara.sgc"` or
+    /// `"Cars/124_Abarth_RGT/124_Abarth_RGT.sgc"`).
+    pub sgc_path: String,
+    pub tyre: TyreKind,
+    /// Optional explicit placement pose; defaults to `scene.start_pose`.
+    pub pose_override: Option<StageStartPose>,
+    /// When `true`, keeps car vertices in car-local `.sgc` space and tags body/wheel draws with
+    /// dynamic transform slots (`1` = body, `2..=5` = LF/RF/LB/RB wheels) so `Renderer::set_vehicle_pose`
+    /// can animate the car and wheels at zero geometry rebuild cost.
+    pub dynamic_car: bool,
+    /// When `true`, loads the car as a translucent cyan ghost into dynamic slots `6..=10`.
+    pub as_ghost: bool,
+}
+
+impl CarLoadOptions {
+    #[must_use]
+    pub fn new(sgc_path: impl Into<String>) -> Self {
+        Self {
+            sgc_path: sgc_path.into(),
+            tyre: TyreKind::Tarmac,
+            pose_override: None,
+            dynamic_car: false,
+            as_ghost: false,
+        }
+    }
+}
+
+/// Loads a car `.sgc` model + its `.dds` textures and appends its geometry onto `scene`
+/// resting flush on the road at `pose_override.unwrap_or(scene.start_pose)`.
+pub fn load_car_into_scene(
+    game_root: &Path,
+    opts: &CarLoadOptions,
+    scene: &mut SceneData,
+) -> Result<()> {
+    let sgc_path = resolve_car_sgc(game_root, &opts.sgc_path)?;
+    let car_dir = sgc_path.parent().unwrap_or(game_root);
+    let sgc_bytes = fs::read(&sgc_path)?;
+    let car_scene = SgcScene::parse(&sgc_bytes)?;
+    let mesh_nodes = car_scene.compute_mesh_node_matrices();
+    let mesh_worlds = car_scene.compute_mesh_world_matrices();
+
+    // Optional sibling `<car>.ini` (FaceBlock overrides, cameras, SwitchBox light rules),
+    // `<car>_settings.ini` (`[Light0..N]` flares per `HedgeHog3D.dll!0x10016fd0`), and
+    // `<car>_shaders.ini` (authoritative RBR/RSF material definitions & `[TSDefault]` livery paths).
+    let stem_lower = sgc_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let car_ini = find_sibling_file(car_dir, &format!("{stem_lower}.ini"))
+        .and_then(|p| fs::read(p).ok())
+        .map(|b| IniDoc::parse_bytes(&b));
+    let settings_ini = find_sibling_file(car_dir, &format!("{stem_lower}_settings.ini"))
+        .and_then(|p| fs::read(p).ok())
+        .map(|b| IniDoc::parse_bytes(&b));
+    let shaders_ini = find_sibling_file(car_dir, &format!("{stem_lower}_shaders.ini"))
+        .or_else(|| find_any_shaders_ini(car_dir))
+        .and_then(|p| fs::read(p).ok())
+        .map(|b| IniDoc::parse_bytes(&b));
+    let parsed_car_ini = car_ini.as_ref().map(parse_car_ini);
+    let ext_parts = ExteriorPartPresence {
+        steering_wheel: car_scene
+            .meshes
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case("e_steeringwheel")),
+        wiper_l: car_scene
+            .meshes
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case("e_wiper_l")),
+        wiper_r: car_scene
+            .meshes
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case("e_wiper_r")),
+    };
+
+    // Index car textures (`[TSDefault]` livery aliases, `Cars/<car>/Textures/`, `Cars/Textures/`, `Textures/`).
+    let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_ref());
+
+    // Build merged material specs: seed from `.sgc` embedded materials, then overlay authoritative
+    // `<car>_shaders.ini` material definitions (required by 36+ RSF custom cars such as C2 S1600
+    // whose `.sgc` omits embedded `.dds` material chunks).
+    let mut mat_specs: BTreeMap<String, CarMaterialSpec> = BTreeMap::new();
+    for mat in &car_scene.materials {
+        let key = mat.name.to_ascii_lowercase();
+        mat_specs.insert(key, CarMaterialSpec::from_sgc(mat));
+    }
+    if let Some(sh) = shaders_ini.as_ref() {
+        merge_shaders_ini_materials(sh, &mut mat_specs);
+    }
+
+    // Resolve every merged material into GPU texture indices (sharing uploaded DDS via cache).
+    let mut mat_map: BTreeMap<String, ResolvedCarMaterial> = BTreeMap::new();
+    let mut loaded_tex_cache: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, spec) in &mat_specs {
+        let resolved = resolve_material_spec(spec, &tex_index, &mut loaded_tex_cache, scene);
+        mat_map.insert(key.clone(), resolved);
+    }
+
+    // Compute minimum Y of the active tarmac/gravel/snow wheels (or all exterior meshes)
+    // in car-local space so tyres sit flush on the stage road surface.
+    let mut min_y = f32::INFINITY;
+    let mut wheel_min_y = f32::INFINITY;
+    for (mesh, world_arr) in car_scene.meshes.iter().zip(&mesh_worlds) {
+        if !should_draw_exterior_mesh(
+            mesh,
+            opts.tyre,
+            car_ini.as_ref(),
+            parsed_car_ini.as_ref(),
+            opts.as_ghost,
+            ext_parts,
+        ) {
+            continue;
+        }
+        let m = Mat4::from_cols_array_2d(world_arr);
+        let is_wheel = mesh.name.to_ascii_lowercase().starts_with("e_wheel_");
+        for p in &mesh.positions {
+            let wp = m.transform_point3(Vec3::from(*p));
+            if wp.is_finite() {
+                min_y = min_y.min(wp.y);
+                if is_wheel {
+                    wheel_min_y = wheel_min_y.min(wp.y);
+                }
+            }
+        }
+    }
+    let ground_offset_y = if wheel_min_y.is_finite() {
+        -wheel_min_y
+    } else if min_y.is_finite() {
+        -min_y
+    } else {
+        0.0
+    };
+
+    // Build car-to-world placement matrix:
+    // In RBR .sgc car space: forward = -Z, up = +Y, left = +X, right = -X (LH Y-up).
+    // Stage frame: `fwd` = road tangent, `up` = +Y, `right = up × fwd` (LH Y-up).
+    // Mapping: car +X -> -right, car +Y -> +up, car +Z -> -fwd.
+    // Determinant = det([-right, +up, -fwd]) = +det([right, up, fwd]) = +1 (proper rotation!).
+    let pose = opts.pose_override.unwrap_or(scene.start_pose);
+    let fwd = Vec3::new(pose.forward.x, 0.0, pose.forward.z).normalize_or(Vec3::Z);
+    let right = Vec3::Y.cross(fwd).normalize_or(Vec3::X);
+    let car_origin_static = pose.position + Vec3::Y * (ground_offset_y + 0.02);
+    let car_to_world_static = Mat4::from_cols(
+        (-right).extend(0.0),
+        Vec3::Y.extend(0.0),
+        (-fwd).extend(0.0),
+        car_origin_static.extend(1.0),
+    );
+    let local_shift = Mat4::from_translation(Vec3::Y * ground_offset_y);
+    if !opts.as_ghost {
+        scene.car_ground_offset_y = ground_offset_y;
+        if let Some(ref cini) = parsed_car_ini {
+            let mut flares = cini.resolve_light_flares(settings_ini.as_ref());
+            for f in &mut flares {
+                f.pos[1] += ground_offset_y;
+            }
+            scene.car_light_flares = flares;
+        } else {
+            scene.car_light_flares.clear();
+        }
+        scene.car_ini = parsed_car_ini.clone();
+    }
+    let base_transform = if opts.as_ghost {
+        local_shift
+    } else if opts.dynamic_car {
+        scene.car_initial_body_matrix = Mat4::from_cols(
+            (-right).extend(0.0),
+            Vec3::Y.extend(0.0),
+            (-fwd).extend(0.0),
+            pose.position.extend(1.0),
+        );
+        local_shift
+    } else {
+        car_to_world_static
+    };
+
+    // Track wheel & detachable panel mesh bounds in car-local Y-up space for exact dynamic pivots.
+    let mut wheel_mins = [Vec3::splat(f32::INFINITY); 4];
+    let mut wheel_maxs = [Vec3::splat(f32::NEG_INFINITY); 4];
+    let mut panel_mins = [Vec3::splat(f32::INFINITY); 7];
+    let mut panel_maxs = [Vec3::splat(f32::NEG_INFINITY); 7];
+
+    // Emit GPU draws for every visible exterior mesh & face block.
+    for ((mesh, node_arr), world_arr) in car_scene
+        .meshes
+        .iter()
+        .zip(&mesh_nodes)
+        .zip(&mesh_worlds)
+    {
+        if !should_draw_exterior_mesh(
+            mesh,
+            opts.tyre,
+            car_ini.as_ref(),
+            parsed_car_ini.as_ref(),
+            opts.as_ghost,
+            ext_parts,
+        ) {
+            continue;
+        }
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            continue;
+        }
+
+        let wheel_slot = classify_wheel_slot(&mesh.name);
+        let car_part = if opts.dynamic_car && !opts.as_ghost {
+            mesh.classify_car_part()
+        } else {
+            SgcCarPartKind::Chassis
+        };
+        let detachable_panel = match car_part {
+            SgcCarPartKind::Detachable(p) => Some(p),
+            _ => None,
+        };
+        let wiper_side = match car_part {
+            SgcCarPartKind::Wiper(side) => Some(side),
+            _ => None,
+        };
+        let is_steering_wheel = car_part == SgcCarPartKind::SteeringWheel;
+
+        let is_dynamic = opts.dynamic_car || opts.as_ghost;
+        let slot_offset = if opts.as_ghost { 5 } else { 0 };
+        let transform_slot = if is_dynamic {
+            if let Some(w) = wheel_slot {
+                2 + w as u32 + slot_offset
+            } else if is_steering_wheel {
+                STEERING_WHEEL_SLOT
+            } else if let Some(side) = wiper_side {
+                match side {
+                    SgcWiperSide::Left => WIPER_LEFT_SLOT,
+                    SgcWiperSide::Right => WIPER_RIGHT_SLOT,
+                }
+            } else if let Some(panel) = detachable_panel {
+                DETACHABLE_PANEL_SLOT_BASE + panel.index() as u32
+            } else {
+                1 + slot_offset
+            }
+        } else {
+            0
+        };
+
+        // Steering wheel & windshield wiper vertices live in spindle-local `object_offset` space
+        // while `models[11|20|21]` carry `body_mat * node_matrix * R_z(angle)`.
+        let mesh_mat = if is_steering_wheel {
+            let node_m = local_shift * Mat4::from_cols_array_2d(node_arr);
+            scene.car_steering_node_matrix = Some(node_m);
+            Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4())
+        } else if let Some(side) = wiper_side {
+            let node_m = local_shift * Mat4::from_cols_array_2d(node_arr);
+            let obj_m = Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4());
+            let mut centroid = Vec3::ZERO;
+            let mut count = 0u32;
+            for p in &mesh.positions {
+                let lp = obj_m.transform_point3(Vec3::from(*p));
+                if lp.is_finite() {
+                    centroid += lp;
+                    count += 1;
+                }
+            }
+            let c_local = if count > 0 {
+                centroid / count as f32
+            } else {
+                Vec3::X * 0.25
+            };
+            // Auto-detect rotation sign around wiper spindle local +Z so `angle > 0` always
+            // sweeps the blade UPWARD across the windscreen (`+Y` in car space) on all 110 cars.
+            let y_plus = node_m
+                .transform_point3(Mat4::from_rotation_z(0.55).transform_point3(c_local))
+                .y;
+            let y_minus = node_m
+                .transform_point3(Mat4::from_rotation_z(-0.55).transform_point3(c_local))
+                .y;
+            let sweep_sign = if y_plus >= y_minus { 1.0 } else { -1.0 };
+            match side {
+                SgcWiperSide::Left => scene.car_wiper_left_node = Some((node_m, sweep_sign)),
+                SgcWiperSide::Right => scene.car_wiper_right_node = Some((node_m, sweep_sign)),
+            }
+            obj_m
+        } else {
+            base_transform * Mat4::from_cols_array_2d(world_arr)
+        };
+        let det = mesh_mat.determinant();
+        let flip_winding = det < 0.0;
+        let normal_mat = Mat3::from_mat4(mesh_mat).inverse().transpose();
+        let vbase = scene.vertices.len() as u32;
+
+        scene.vertices.reserve(mesh.positions.len());
+        for i in 0..mesh.positions.len() {
+            let pos = mesh_mat.transform_point3(Vec3::from(mesh.positions[i]));
+            if is_dynamic && pos.is_finite() {
+                if let Some(wi) = wheel_slot {
+                    wheel_mins[wi] = wheel_mins[wi].min(pos);
+                    wheel_maxs[wi] = wheel_maxs[wi].max(pos);
+                } else if let Some(panel) = detachable_panel {
+                    let pi = panel.index();
+                    panel_mins[pi] = panel_mins[pi].min(pos);
+                    panel_maxs[pi] = panel_maxs[pi].max(pos);
+                }
+            }
+            let raw_n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let mut n = normal_mat.mul_vec3(Vec3::from(raw_n));
+            if flip_winding {
+                n = -n;
+            }
+            let normal = n.normalize_or(Vec3::Y).to_array();
+            let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            scene.vertices.push(GpuVertex {
+                position: pos.to_array(),
+                normal,
+                color: [1.0, 1.0, 1.0, 1.0],
+                uv0: uv,
+                uv1: uv,
+            });
+        }
+
+        // Retain CPU deformation data for deformable non-ghost dynamic car meshes
+        // (`HedgeHog3D.dll!0x1000acf0` + `0x10003b80`).
+        if opts.dynamic_car
+            && !opts.as_ghost
+            && !is_steering_wheel
+            && wiper_side.is_none()
+            && wheel_slot.is_none()
+            && let Some(ref deform) = mesh.deform
+            && !deform.displacements.is_empty()
+            && !deform.zone_weights.is_empty()
+        {
+            scene.deformable_car_meshes.push(DeformableCarMesh {
+                vertex_start: vbase,
+                base_vertices: scene.vertices[vbase as usize..].to_vec(),
+                local_base_positions: mesh.positions.clone(),
+                mesh_mat,
+                deform: deform.clone(),
+            });
+        }
+
+        let mesh_low = mesh.name.to_ascii_lowercase();
+        let light_switch = if opts.as_ghost {
+            None
+        } else {
+            resolve_mesh_light_switch(&mesh_low, parsed_car_ini.as_ref())
+        };
+        let emissive_boost = if matches!(light_switch, Some((_, true))) {
+            1.65
+        } else {
+            0.0
+        };
+        let is_window_mesh = mesh_low.contains("window")
+            || mesh_low.contains("windscreen")
+            || mesh_low.contains("glass");
+
+        if mesh.face_blocks.is_empty() {
+            let ibase = scene.indices.len() as u32;
+            push_indices(&mut scene.indices, &mesh.indices, flip_winding);
+            scene.draws.push(DrawSurface {
+                layer: if is_window_mesh {
+                    RenderLayer::Transparent
+                } else {
+                    RenderLayer::Opaque
+                },
+                lod: LodClass::Always,
+                bounds_center: pose.position,
+                vertex_offset: vbase,
+                first_index: ibase,
+                index_count: (mesh.indices.len() / 3 * 3) as u32,
+                tex0: 0,
+                tex1: None,
+                tex2: None,
+                tex3: None,
+                has_second_tex: false,
+                vert_lerp_blend: false,
+                btb_shader_mode: BtbShaderMode::Standard,
+                specular_color: [1.0, 1.0, 1.0],
+                alpha_cutout: false,
+                alpha_ref: 0.0,
+                lit: true,
+                is_sky: false,
+                emissive_boost,
+                base_color: [0.7, 0.7, 0.72, if is_window_mesh { 0.4 } else { 1.0 }],
+                shininess: 32.0,
+                transform_slot,
+                light_switch,
+                detachable_panel,
+            });
+            continue;
+        }
+
+        for (fb_idx, fb) in mesh.face_blocks.iter().enumerate() {
+            if fb.prim_count == 0 {
+                continue;
+            }
+            let start = fb.start_index as usize;
+            let count = (fb.prim_count as usize) * 3;
+            if start + count > mesh.indices.len() {
+                continue;
+            }
+
+            // Look up optional INI material override (e.g. `FaceBlock0_Material`)
+            let ini_mat_name = car_ini
+                .as_ref()
+                .and_then(|ini| ini.section(&mesh.name))
+                .and_then(|sec| sec.get_unquoted(&format!("FaceBlock{fb_idx}_Material")));
+            let ini_shader = car_ini
+                .as_ref()
+                .and_then(|ini| ini.section(&mesh.name))
+                .and_then(|sec| sec.get_unquoted(&format!("FaceBlock{fb_idx}_Shader")))
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if ini_mat_name.is_some_and(|m| m.eq_ignore_ascii_case("null")) {
+                continue;
+            }
+
+            let mat_name_low = ini_mat_name
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| fb.material_name.to_ascii_lowercase());
+            let resolved = ini_mat_name
+                .and_then(|n| mat_map.get(&n.to_ascii_lowercase()))
+                .filter(|m| m.tex0 != 0)
+                .or_else(|| mat_map.get(&fb.material_name.to_ascii_lowercase()).filter(|m| m.tex0 != 0))
+                .or_else(|| ini_mat_name.and_then(|n| mat_map.get(&n.to_ascii_lowercase())))
+                .or_else(|| mat_map.get(&fb.material_name.to_ascii_lowercase()))
+                .copied()
+                .unwrap_or(ResolvedCarMaterial {
+                    tex0: 0,
+                    diffuse: [0.75, 0.75, 0.78],
+                    opacity: 1.0,
+                    transparent: false,
+                    shininess: 24.0,
+                });
+
+            let is_glass = is_window_mesh
+                || ini_shader.contains("glass")
+                || mat_name_low.contains("glass")
+                || resolved.transparent;
+            let is_cutout = resolved.transparent
+                && !is_window_mesh
+                && !ini_shader.contains("glass")
+                && !mat_name_low.contains("glass");
+
+            let layer = if is_cutout {
+                RenderLayer::Cutout
+            } else if is_glass {
+                RenderLayer::Transparent
+            } else {
+                RenderLayer::Opaque
+            };
+
+            let alpha = if resolved.tex0 == 0 && (is_window_mesh || ini_shader.contains("glass")) {
+                resolved.opacity.min(0.42)
+            } else {
+                1.0
+            };
+
+            let ibase = scene.indices.len() as u32;
+            push_indices(
+                &mut scene.indices,
+                &mesh.indices[start..start + count],
+                flip_winding,
+            );
+
+            scene.draws.push(DrawSurface {
+                layer: if opts.as_ghost {
+                    RenderLayer::Transparent
+                } else {
+                    layer
+                },
+                lod: LodClass::Always,
+                bounds_center: pose.position,
+                vertex_offset: vbase,
+                first_index: ibase,
+                index_count: count as u32,
+                tex0: if opts.as_ghost { 0 } else { resolved.tex0 },
+                tex1: None,
+                tex2: None,
+                tex3: None,
+                has_second_tex: false,
+                vert_lerp_blend: false,
+                btb_shader_mode: BtbShaderMode::Standard,
+                specular_color: [1.0, 1.0, 1.0],
+                alpha_cutout: if opts.as_ghost { false } else { is_cutout },
+                alpha_ref: 0.35,
+                lit: true,
+                is_sky: false,
+                emissive_boost,
+                base_color: if opts.as_ghost {
+                    [0.36, 0.86, 1.0, 0.34]
+                } else if resolved.tex0 != 0 {
+                    [1.0, 1.0, 1.0, alpha]
+                } else {
+                    [
+                        resolved.diffuse[0],
+                        resolved.diffuse[1],
+                        resolved.diffuse[2],
+                        alpha,
+                    ]
+                },
+                shininess: if ini_shader.contains("paint") || ini_shader.contains("glass") {
+                    64.0
+                } else {
+                    resolved.shininess.clamp(8.0, 48.0)
+                },
+                transform_slot,
+                light_switch,
+                detachable_panel,
+            });
+        }
+    }
+
+    if opts.as_ghost {
+        for wi in 0..4 {
+            if wheel_mins[wi].x.is_finite() && wheel_maxs[wi].x.is_finite() {
+                scene.ghost_wheel_pivots[wi] = (wheel_mins[wi] + wheel_maxs[wi]) * 0.5;
+            }
+        }
+    } else if opts.dynamic_car {
+        for wi in 0..4 {
+            if wheel_mins[wi].x.is_finite() && wheel_maxs[wi].x.is_finite() {
+                scene.car_wheel_pivots[wi] = (wheel_mins[wi] + wheel_maxs[wi]) * 0.5;
+            }
+        }
+        for pi in 0..7 {
+            if panel_mins[pi].x.is_finite() && panel_maxs[pi].x.is_finite() {
+                scene.car_panel_pivots[pi] = (panel_mins[pi] + panel_maxs[pi]) * 0.5;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Classifies an `.sgc` exterior spinning wheel mesh name into `[LF=0, RF=1, LB=2, RB=3]`.
+///
+/// Requires the `"e_wheel_"` prefix (with underscore) so stationary knuckle/arch meshes like
+/// `e_wheelgrunk_lf` are excluded from the wheel pivot and spin transform.
+fn classify_wheel_slot(name: &str) -> Option<usize> {
+    let low = name.to_ascii_lowercase();
+    if !low.starts_with("e_wheel_") {
+        return None;
+    }
+    if low.ends_with("_lf") {
+        Some(0)
+    } else if low.ends_with("_rf") {
+        Some(1)
+    } else if low.ends_with("_lb") || low.ends_with("_lr") {
+        Some(2)
+    } else if low.ends_with("_rb") || low.ends_with("_rr") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn push_indices(dst: &mut Vec<u32>, src: &[u16], flip_winding: bool) {
+    dst.reserve(src.len());
+    for tri in src.as_chunks::<3>().0 {
+        if flip_winding {
+            dst.push(u32::from(tri[0]));
+            dst.push(u32::from(tri[2]));
+            dst.push(u32::from(tri[1]));
+        } else {
+            dst.push(u32::from(tri[0]));
+            dst.push(u32::from(tri[1]));
+            dst.push(u32::from(tri[2]));
+        }
+    }
+}
+
+/// Resolves a car mesh's `SwitchBox` visibility rule `(CarLightKind, predicate_on)` from
+/// `<car>.ini` (`HedgeHog3D.dll!0x10068e30`) with safe fallback for `*_lit` lamp meshes.
+fn resolve_mesh_light_switch(
+    mesh_low: &str,
+    car_ini: Option<&CarIniData>,
+) -> Option<(CarLightKind, bool)> {
+    // Exclude hot brake discs (`e_brakedisc_*`) so pedal brake lights only toggle rear tail/brake lamps.
+    if mesh_low.contains("brakedisc") || mesh_low.contains("extralight") {
+        return None;
+    }
+    if let Some(ini) = car_ini
+        && let Some(rule) = ini.light_switches.get(mesh_low)
+    {
+        return Some((rule.kind, rule.predicate_on));
+    }
+    if mesh_low.ends_with("_lit") {
+        if mesh_low.contains("brake") {
+            return Some((CarLightKind::Brake, true));
+        }
+        if mesh_low.contains("reverse") {
+            return Some((CarLightKind::Reverse, true));
+        }
+        if mesh_low.contains("_lb") || mesh_low.contains("_rb") {
+            return Some((CarLightKind::Taillight, true));
+        }
+        if mesh_low.contains("light") {
+            return Some((CarLightKind::Headlight, true));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExteriorPartPresence {
+    steering_wheel: bool,
+    wiper_l: bool,
+    wiper_r: bool,
+}
+
+fn should_draw_exterior_mesh(
+    mesh: &SgcMesh,
+    tyre: TyreKind,
+    car_ini: Option<&IniDoc>,
+    parsed_car_ini: Option<&CarIniData>,
+    as_ghost: bool,
+    ext_parts: ExteriorPartPresence,
+) -> bool {
+    let low = mesh.name.to_ascii_lowercase();
+    // Allow interior fallbacks when a car lacks exterior steering wheel or wiper meshes.
+    if !as_ghost
+        && ((low == "i_steeringwheel" && !ext_parts.steering_wheel)
+            || (low == "i_wiper_l" && !ext_parts.wiper_l)
+            || (low == "i_wiper_r" && !ext_parts.wiper_r))
+    {
+        return true;
+    }
+    // Exterior car parts in RBR consistently use the `e_` prefix.
+    if !low.starts_with("e_") {
+        return false;
+    }
+    // Skip shadow planes, lightcones, spare wheels, and premove helpers.
+    if low.contains("shadow")
+        || low.contains("lightcone")
+        || low.contains("sparewheel")
+        || low.contains("premove")
+    {
+        return false;
+    }
+    // Keep `_lit` light meshes for live SwitchBox lighting (skip on ghost & hot brakedisc overlays).
+    if low.ends_with("_lit") {
+        if as_ghost || low.contains("brakedisc") {
+            return false;
+        }
+        return resolve_mesh_light_switch(&low, parsed_car_ini).is_some();
+    }
+    // Keep only the active tyre compound wheels.
+    if low.contains("wheel_tarmac") && tyre != TyreKind::Tarmac {
+        return false;
+    }
+    if low.contains("wheel_gravel") && tyre != TyreKind::Gravel {
+        return false;
+    }
+    if low.contains("wheel_snow") && tyre != TyreKind::Snow {
+        return false;
+    }
+    // Skip night-stage optional extra lightpods `e_extralight*`.
+    if let Some(ini) = car_ini
+        && let Some(sec) = ini.section(&mesh.name)
+        && sec.get_bool("Switch") == Some(true)
+        && low.contains("extralight")
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+struct CarMaterialSpec {
+    diffuse_tex: Option<String>,
+    diffuse: [f32; 3],
+    opacity: f32,
+    transparent: bool,
+    shininess: f32,
+}
+
+impl CarMaterialSpec {
+    fn from_sgc(mat: &SgcMaterial) -> Self {
+        Self {
+            diffuse_tex: mat.diffuse_texture().map(str::to_string),
+            diffuse: mat.diffuse,
+            opacity: if mat.opacity > 0.01 && mat.opacity <= 1.0 {
+                mat.opacity
+            } else {
+                1.0
+            },
+            transparent: mat.is_transparent(),
+            shininess: if mat.shininess > 1.0 {
+                mat.shininess
+            } else {
+                32.0
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedCarMaterial {
+    tex0: usize,
+    diffuse: [f32; 3],
+    opacity: f32,
+    transparent: bool,
+    shininess: f32,
+}
+
+fn find_sibling_file(dir: &Path, target_lower: &str) -> Option<PathBuf> {
+    let direct = dir.join(target_lower);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase() == target_lower)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_any_shaders_ini(dir: &Path) -> Option<PathBuf> {
+    let mut matches: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with("_shaders.ini"))
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn parse_rgb_triplet(raw: &str) -> Option<[f32; 3]> {
+    let mut it = raw.split_whitespace();
+    let r = it.next()?.parse::<f32>().ok()?;
+    let g = it.next()?.parse::<f32>().ok()?;
+    let b = it.next()?.parse::<f32>().ok()?;
+    if r.is_finite() && g.is_finite() && b.is_finite() {
+        Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)])
+    } else {
+        None
+    }
+}
+
+/// Parses RBR `<car>_shaders.ini` material definitions and overlays them onto `specs`.
+fn merge_shaders_ini_materials(
+    shaders_ini: &IniDoc,
+    specs: &mut BTreeMap<String, CarMaterialSpec>,
+) {
+    let mut diffuse_bitmaps: BTreeMap<String, String> = BTreeMap::new();
+    let mut opacity_bitmaps: BTreeMap<String, String> = BTreeMap::new();
+    let mut material_keys: Vec<String> = Vec::new();
+
+    for sec in shaders_ini.sections() {
+        let low = sec.name.to_ascii_lowercase();
+        if let Some(mat) = low.strip_suffix("_diffuse_bitmap") {
+            if let Some(fname) = sec.get_unquoted("Filename").map(str::trim)
+                && !fname.is_empty()
+            {
+                diffuse_bitmaps.insert(mat.to_string(), fname.to_string());
+                material_keys.push(mat.to_string());
+            }
+        } else if let Some(mat) = low.strip_suffix("_opacity_bitmap") {
+            if let Some(fname) = sec.get_unquoted("Filename").map(str::trim)
+                && !fname.is_empty()
+            {
+                opacity_bitmaps.insert(mat.to_string(), fname.to_string());
+                material_keys.push(mat.to_string());
+            }
+        } else if !low.is_empty()
+            && !matches!(
+                low.as_str(),
+                "texturesets" | "textures" | "tsdefault" | "default material"
+            )
+            && !low.ends_with("_bitmap")
+            && (sec.get("DiffuseChannel").is_some()
+                || sec.get("Diffuse").is_some()
+                || sec.get("OpacityChannel").is_some())
+        {
+            material_keys.push(low);
+        }
+    }
+    material_keys.sort();
+    material_keys.dedup();
+
+    for mat_key in material_keys {
+        let sec = shaders_ini.section(&mat_key);
+        let diffuse_channel = sec.and_then(|s| s.get_bool("DiffuseChannel"));
+        let opacity_channel = sec.and_then(|s| s.get_bool("OpacityChannel")).unwrap_or(false);
+        let transparency = sec
+            .and_then(|s| s.get_f32("Transparency"))
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let diffuse = sec
+            .and_then(|s| s.get_unquoted("Diffuse"))
+            .and_then(parse_rgb_triplet)
+            .unwrap_or([0.75, 0.75, 0.78]);
+        let raw_shine = sec.and_then(|s| s.get_f32("Shininess")).unwrap_or(0.15);
+        let shininess = if raw_shine > 1.0 {
+            raw_shine.clamp(8.0, 64.0)
+        } else if raw_shine > 0.01 {
+            (raw_shine * 128.0).clamp(8.0, 64.0)
+        } else {
+            24.0
+        };
+
+        let shader_tex = if diffuse_channel == Some(false) {
+            None
+        } else {
+            diffuse_bitmaps
+                .get(&mat_key)
+                .or_else(|| opacity_bitmaps.get(&mat_key))
+                .cloned()
+        };
+
+        let has_opacity_map = opacity_bitmaps.contains_key(&mat_key);
+        let transparent = opacity_channel
+            || has_opacity_map
+            || transparency > 0.01
+            || mat_key.contains("transparent")
+            || mat_key.contains("window")
+            || mat_key.contains("windscreen")
+            || mat_key.contains("glass");
+        let opacity = if transparency > 0.01 {
+            (1.0 - transparency).clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+
+        if let Some(existing) = specs.get_mut(&mat_key) {
+            if let Some(tex) = shader_tex {
+                existing.diffuse_tex = Some(tex);
+            }
+            existing.diffuse = diffuse;
+            existing.opacity = opacity;
+            existing.transparent |= transparent;
+            existing.shininess = shininess;
+        } else {
+            specs.insert(
+                mat_key,
+                CarMaterialSpec {
+                    diffuse_tex: shader_tex,
+                    diffuse,
+                    opacity,
+                    transparent,
+                    shininess,
+                },
+            );
+        }
+    }
+}
+
+fn resolve_material_spec(
+    spec: &CarMaterialSpec,
+    tex_index: &CarTextureIndex,
+    cache: &mut BTreeMap<String, usize>,
+    scene: &mut SceneData,
+) -> ResolvedCarMaterial {
+    let mut tex0 = 0usize;
+    if let Some(fname) = spec.diffuse_tex.as_deref() {
+        scene.car_textures_total += 1;
+        let key = fname.to_ascii_lowercase();
+        if let Some(&cached) = cache.get(&key) {
+            tex0 = cached;
+            if cached != 0 {
+                scene.car_textures_resolved += 1;
+            }
+        } else if let Some(asset) = tex_index.load_texture(fname) {
+            let idx = scene.push_texture(asset);
+            cache.insert(key, idx);
+            tex0 = idx;
+            scene.car_textures_resolved += 1;
+        } else {
+            cache.insert(key, 0);
+        }
+    }
+
+    ResolvedCarMaterial {
+        tex0,
+        diffuse: spec.diffuse,
+        opacity: spec.opacity,
+        transparent: spec.transparent,
+        shininess: spec.shininess,
+    }
+}
+
+fn resolve_case_insensitive_rel(base: &Path, rel: &str) -> Option<PathBuf> {
+    let direct = base.join(rel);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mut cur = base.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        let next_direct = cur.join(seg);
+        if next_direct.exists() {
+            cur = next_direct;
+            continue;
+        }
+        let seg_low = seg.to_ascii_lowercase();
+        let mut found = None;
+        if let Ok(rd) = fs::read_dir(&cur) {
+            for entry in rd.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.to_ascii_lowercase() == seg_low)
+                {
+                    found = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        cur = found?;
+    }
+    cur.is_file().then_some(cur)
+}
+
+fn resolve_car_sgc(game_root: &Path, sgc_rel: &str) -> Result<PathBuf> {
+    let cleaned = sgc_rel.trim().replace('\\', "/");
+    let direct = game_root.join(&cleaned);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let abs = PathBuf::from(&cleaned);
+    if abs.is_file() {
+        return Ok(abs);
+    }
+    // Convenience: allow passing just the car folder name (e.g. `"xsara"` or `"124_Abarth_RGT"`).
+    let folder = game_root.join("Cars").join(&cleaned);
+    if folder.is_dir()
+        && let Ok(rd) = fs::read_dir(&folder)
+    {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sgc"))
+            {
+                return Ok(p);
+            }
+        }
+    }
+    Err(RenderError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("car .sgc not found for '{sgc_rel}' under {}", game_root.display()),
+    )))
+}
+
+struct CarTextureIndex {
+    game_root: PathBuf,
+    ts_aliases: BTreeMap<String, String>,
+    by_basename: BTreeMap<String, PathBuf>,
+    by_stem: BTreeMap<String, PathBuf>,
+}
+
+impl CarTextureIndex {
+    fn build(game_root: &Path, car_dir: &Path, shaders_ini: Option<&IniDoc>) -> Self {
+        let mut ts_aliases = BTreeMap::new();
+        if let Some(sh) = shaders_ini {
+            let ts_name = sh
+                .section("TextureSets")
+                .and_then(|s| s.get_unquoted("TextureSet0"))
+                .unwrap_or("TSDefault");
+            if let Some(ts_sec) = sh.section(ts_name).or_else(|| sh.section("TSDefault")) {
+                for (k, v) in ts_sec.iter() {
+                    let norm_val = v.trim().trim_matches('"').replace('\\', "/");
+                    if !norm_val.is_empty() {
+                        ts_aliases.insert(k.trim().to_ascii_lowercase(), norm_val);
+                    }
+                }
+            }
+        }
+
+        let mut idx = Self {
+            game_root: game_root.to_path_buf(),
+            ts_aliases,
+            by_basename: BTreeMap::new(),
+            by_stem: BTreeMap::new(),
+        };
+        // Car-local directory first (highest precedence), then global Cars/Textures & Textures.
+        idx.index_dir(car_dir);
+        let cars_tex = game_root.join("Cars").join("Textures");
+        if cars_tex.is_dir() {
+            idx.index_dir(&cars_tex);
+        }
+        let global_tex = game_root.join("Textures");
+        if global_tex.is_dir() {
+            idx.index_dir(&global_tex);
+        }
+        idx
+    }
+
+    fn index_dir(&mut self, dir: &Path) {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dds"))
+                    && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                {
+                    let low = fname.to_ascii_lowercase();
+                    self.by_basename.entry(low.clone()).or_insert_with(|| p.clone());
+                    if let Some(stem) = low.strip_suffix(".dds") {
+                        self.by_stem.entry(stem.to_string()).or_insert_with(|| p.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_texture(&self, raw_name: &str) -> Option<TextureAsset> {
+        let norm = raw_name.trim().replace('\\', "/").to_ascii_lowercase();
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+
+        // 1. Honor `[TSDefault]` livery path aliases relative to `game_root` first.
+        let alias_path = self
+            .ts_aliases
+            .get(&norm)
+            .or_else(|| self.ts_aliases.get(base))
+            .and_then(|rel| resolve_case_insensitive_rel(&self.game_root, rel));
+
+        // 2. Fallback to direct `game_root`-relative path or local/global basename/stem index.
+        let path_owned = alias_path.or_else(|| {
+            if norm.contains('/') {
+                resolve_case_insensitive_rel(&self.game_root, &norm)
+            } else {
+                None
+            }
+        });
+        let path: &Path = if let Some(p) = path_owned.as_deref() {
+            p
+        } else {
+            self.by_basename
+                .get(base)
+                .or_else(|| {
+                    base.strip_suffix(".tga")
+                        .and_then(|s| self.by_basename.get(&format!("{s}.dds")))
+                })
+                .or_else(|| {
+                    base.rsplit_once('.')
+                        .and_then(|(s, _)| self.by_stem.get(s))
+                })?
+                .as_path()
+        };
+        let bytes = fs::read(path).ok()?;
+        let image = DdsImage::parse(&bytes).ok()?;
+        Some(TextureAsset::Dds {
+            name: raw_name.to_string(),
+            image,
+        })
+    }
+}

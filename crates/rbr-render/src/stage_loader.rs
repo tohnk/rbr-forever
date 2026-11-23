@@ -1,0 +1,748 @@
+//! Loads RBR 1.02 + RSF stages (`.lbs`/`.lb2`, `.ini`, `_textures.rbz`, `TextureFilenameMap*.ini`,
+//! `TrackSettings*.ini`, `.dls`) into a GPU-ready [`SceneData`].
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use glam::{Mat4, Vec3};
+use rbr_formats::dds::DdsImage;
+use rbr_formats::dls::DlsFile;
+use rbr_formats::ini::TextureFilenameMap;
+use rbr_formats::lbs::{LbsStageGeometry, LbsTextureRef, LbsVertex};
+use rbr_formats::trk::TrkFile;
+use rbr_formats::vfs::{list_rbz_entries, read_rbz_entry};
+
+use crate::scene::{
+    Atmosphere, BtbShaderMode, DrawSurface, GpuVertex, LodClass, RenderLayer, SceneData,
+    StageStartPose, TextureAsset,
+};
+use crate::{RenderError, Result};
+
+/// Guard against stray corrupted vertices in some community stages (e.g. `f32::MAX`).
+const STAGE_COORD_LIMIT: f32 = 50_000.0;
+
+/// Options controlling stage loading.
+#[derive(Debug, Clone)]
+pub struct StageLoadOptions {
+    /// Relative stage stem under `game_root` without extension (e.g. `"Maps/track-10_O"` or
+    /// `"Maps/127-Loch Ard/track-127_N"`).
+    pub stage_stem: String,
+    /// Preferred moisture / condition subfolder inside `*_textures.rbz` (e.g. `"dry"`, `"damp"`, `"wet"`).
+    pub condition: String,
+}
+
+impl StageLoadOptions {
+    #[must_use]
+    pub fn new(stage_stem: impl Into<String>) -> Self {
+        Self {
+            stage_stem: stage_stem.into(),
+            condition: "dry".to_string(),
+        }
+    }
+}
+
+/// Loads a classic `.lbs` or BTB/RX (`RX_CONTENT/Tracks/...`) stage from `game_root` into a
+/// fresh [`SceneData`].
+pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData> {
+    if let Some(btb_dir) = rbr_formats::btb::resolve_btb_stage_dir(game_root, &opts.stage_stem) {
+        return crate::btb_loader::load_btb_stage(&btb_dir);
+    }
+
+    let stem_path = resolve_stage_stem(game_root, &opts.stage_stem)?;
+    let lbs_path = stem_path.with_extension("lbs");
+    let lb2_path = stem_path.with_extension("lb2");
+    let lbs_bytes = fs::read(&lbs_path)?;
+
+    let stage = if lb2_path.is_file() {
+        let lb2_bytes = fs::read(&lb2_path)?;
+        LbsStageGeometry::parse_split(&lbs_bytes, &lb2_bytes)?
+    } else {
+        LbsStageGeometry::parse(&lbs_bytes)?
+    };
+
+    let mut scene = SceneData::new();
+    scene.atmosphere = load_stage_atmosphere(game_root, &stem_path);
+    scene.start_pose = compute_start_pose(&stem_path, &stage);
+
+    // Build texture lookup index from stage `_textures.rbz`, sibling `*_textures.rbz`,
+    // `TextureFilenameMap*.ini`, and loose textures.
+    let tex_index = StageTextureIndex::build(game_root, &stem_path, &opts.condition);
+    let mut lbs_tex_map: Vec<(usize, bool)> = Vec::with_capacity(stage.header.textures.len());
+    scene.stage_textures_total = stage.header.textures.len();
+
+    for tex_ref in &stage.header.textures {
+        let is_trans = is_texture_transparent(tex_ref);
+        if let Some(asset) = tex_index.load_texture(&tex_ref.filename) {
+            let idx = scene.push_texture(asset);
+            scene.stage_textures_resolved += 1;
+            lbs_tex_map.push((idx, is_trans));
+        } else {
+            lbs_tex_map.push((0, is_trans));
+        }
+    }
+
+    // 1. VisibleObjects (distant horizon / superbowl)
+    if let Some(vo) = &stage.visible_objects {
+        for mesh in &vo.meshes {
+            let (tex0, t0_trans) = resolve_tex_slot(&lbs_tex_map, mesh.tex_idx0);
+            let (tex1, has_second) = match mesh.tex_idx1 {
+                Some(i) if i >= 0 => {
+                    let (idx, _) = resolve_tex_slot(&lbs_tex_map, Some(i));
+                    (Some(idx), true)
+                }
+                _ => (None, false),
+            };
+            push_simple_mesh(
+                &mut scene,
+                &mesh.vertices,
+                &mesh.indices,
+                None,
+                DrawSpec {
+                    layer: RenderLayer::Sky,
+                    lod: LodClass::Always,
+                    bounds_center: Vec3::from(mesh.center_pos),
+                    tex0,
+                    tex1,
+                    has_second_tex: has_second,
+                    alpha_cutout: t0_trans,
+                    alpha_ref: 0.35,
+                    is_sky: true,
+                },
+            );
+        }
+    }
+
+    // 2. GeomBlocks (terrain & road with 9 vertex stream types + LOD buckets)
+    for block in &stage.geom_blocks {
+        let block_center = Vec3::from(block.center);
+        // Upload each populated stream once per GeomBlock so RenderChunks share vertex/index ranges.
+        let mut stream_bases: [Option<(u32, u32)>; 9] = [None; 9];
+        for (s_idx, stream_opt) in block.streams.iter().enumerate() {
+            let Some(stream) = stream_opt else {
+                continue;
+            };
+            let vbase = scene.vertices.len() as u32;
+            let ibase = scene.indices.len() as u32;
+            scene.vertices.reserve(stream.vertices.len());
+            for v in &stream.vertices {
+                scene.vertices.push(convert_lbs_vertex(v));
+            }
+            scene.indices.reserve(stream.indices.len());
+            for &idx in &stream.indices {
+                scene.indices.push(u32::from(idx));
+            }
+            stream_bases[s_idx] = Some((vbase, ibase));
+        }
+
+        for rc in &block.render_chunks {
+            if rc.prim_count == 0 {
+                continue;
+            }
+            let Some((vbase, ibase)) = stream_bases[usize::from(rc.buffer_type)] else {
+                continue;
+            };
+            let Some(stream) = &block.streams[usize::from(rc.buffer_type)] else {
+                continue;
+            };
+            // Skip chunks with corrupted out-of-stage bounding centers.
+            let rc_center = Vec3::from(rc.center);
+            if !is_valid_stage_pos(rc_center) || !is_valid_stage_pos(block_center) {
+                continue;
+            }
+            // Verify first few vertices aren't garbage.
+            let start = rc.start_index as usize;
+            let count = (rc.prim_count as usize) * 3;
+            if start + count > stream.indices.len() {
+                continue;
+            }
+            if let Some(&first_vi) = stream.indices.get(start)
+                && let Some(fv) = stream.vertices.get(usize::from(first_vi))
+                && !is_valid_stage_pos(Vec3::from(fv.position))
+            {
+                continue;
+            }
+
+            let (tex0, t0_trans) = if rc.num_textures >= 1 {
+                resolve_tex_slot(&lbs_tex_map, Some(rc.tex_idx0))
+            } else {
+                (0, false)
+            };
+            let (tex1, has_second) = if rc.num_textures >= 2 {
+                let (idx, _) = resolve_tex_slot(&lbs_tex_map, Some(rc.tex_idx1));
+                (Some(idx), true)
+            } else {
+                (None, false)
+            };
+
+            let lod = match rc.lod_group {
+                1 => LodClass::Near,
+                3 => LodClass::Far,
+                _ => LodClass::Always,
+            };
+            let is_cutout = t0_trans && !has_second;
+            let layer = if is_cutout {
+                RenderLayer::Cutout
+            } else {
+                RenderLayer::Opaque
+            };
+
+            scene.draws.push(DrawSurface {
+                layer,
+                lod,
+                bounds_center: block_center,
+                vertex_offset: vbase,
+                first_index: ibase + rc.start_index,
+                index_count: rc.prim_count * 3,
+                tex0,
+                tex1,
+                tex2: None,
+                tex3: None,
+                has_second_tex: has_second,
+                vert_lerp_blend: false,
+                btb_shader_mode: BtbShaderMode::Standard,
+                specular_color: [1.0, 1.0, 1.0],
+                alpha_cutout: is_cutout,
+                alpha_ref: 0.35,
+                lit: false,
+                is_sky: false,
+                emissive_boost: 0.0,
+                base_color: [1.0; 4],
+                shininess: 0.0,
+                transform_slot: 0,
+                light_switch: None,
+                detachable_panel: None,
+            });
+        }
+    }
+
+    // 3. ObjectBlocks (trees, bushes, fences, trackside buildings/walls)
+    for mesh in &stage.object_meshes {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            continue;
+        }
+        let center = Vec3::from(mesh.center);
+        if !is_valid_stage_pos(center) {
+            continue;
+        }
+        let (tex0, t0_trans) = resolve_tex_slot(&lbs_tex_map, mesh.tex_idx0);
+        let (tex1, has_second) = match mesh.tex_idx1 {
+            Some(i) if i >= 0 => {
+                let (idx, _) = resolve_tex_slot(&lbs_tex_map, Some(i));
+                (Some(idx), true)
+            }
+            _ => (None, false),
+        };
+        let is_cutout = mesh.is_alpha_tested() || mesh.list_index == 1 || t0_trans;
+        push_simple_mesh(
+            &mut scene,
+            &mesh.vertices,
+            &mesh.indices,
+            None,
+            DrawSpec {
+                layer: if is_cutout {
+                    RenderLayer::Cutout
+                } else {
+                    RenderLayer::Opaque
+                },
+                lod: LodClass::Always,
+                bounds_center: center,
+                tex0,
+                tex1,
+                has_second_tex: has_second,
+                alpha_cutout: is_cutout,
+                alpha_ref: 0.42,
+                is_sky: false,
+            },
+        );
+    }
+
+    // 4. InteractiveObjects (start clock, rally triangles, signs, barriers, gantries)
+    for io in &stage.interactive_objects {
+        for inst in &io.instances {
+            let mat = Mat4::from_cols_array_2d(&inst.to_col_major_mat4());
+            let pos = mat.w_axis.truncate();
+            if !is_valid_stage_pos(pos) {
+                continue;
+            }
+            for mesh in &io.meshes {
+                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                    continue;
+                }
+                let (tex0, t0_trans) = resolve_tex_slot(&lbs_tex_map, mesh.tex_idx0);
+                let (tex1, has_second) = match mesh.tex_idx1 {
+                    Some(i) if i >= 0 => {
+                        let (idx, _) = resolve_tex_slot(&lbs_tex_map, Some(i));
+                        (Some(idx), true)
+                    }
+                    _ => (None, false),
+                };
+                push_simple_mesh(
+                    &mut scene,
+                    &mesh.vertices,
+                    &mesh.indices,
+                    Some(mat),
+                    DrawSpec {
+                        layer: if t0_trans {
+                            RenderLayer::Cutout
+                        } else {
+                            RenderLayer::Opaque
+                        },
+                        lod: LodClass::Always,
+                        bounds_center: pos,
+                        tex0,
+                        tex1,
+                        has_second_tex: has_second,
+                        alpha_cutout: t0_trans,
+                        alpha_ref: 0.4,
+                        is_sky: false,
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(scene)
+}
+
+struct DrawSpec {
+    layer: RenderLayer,
+    lod: LodClass,
+    bounds_center: Vec3,
+    tex0: usize,
+    tex1: Option<usize>,
+    has_second_tex: bool,
+    alpha_cutout: bool,
+    alpha_ref: f32,
+    is_sky: bool,
+}
+
+fn push_simple_mesh(
+    scene: &mut SceneData,
+    vertices: &[LbsVertex],
+    indices: &[u16],
+    transform: Option<Mat4>,
+    spec: DrawSpec,
+) {
+    if vertices.is_empty() || indices.len() < 3 {
+        return;
+    }
+    let flip_winding = transform.is_some_and(|m| m.determinant() < 0.0);
+    let vbase = scene.vertices.len() as u32;
+    let ibase = scene.indices.len() as u32;
+
+    scene.vertices.reserve(vertices.len());
+    for v in vertices {
+        let mut gv = convert_lbs_vertex(v);
+        if let Some(m) = transform {
+            let p = m.transform_point3(Vec3::from(gv.position));
+            gv.position = p.to_array();
+        }
+        if !is_valid_stage_pos(Vec3::from(gv.position)) {
+            gv.position = spec.bounds_center.to_array();
+        }
+        scene.vertices.push(gv);
+    }
+
+    let tri_count = indices.len() / 3;
+    scene.indices.reserve(tri_count * 3);
+    for tri in indices.as_chunks::<3>().0 {
+        if flip_winding {
+            scene.indices.push(u32::from(tri[0]));
+            scene.indices.push(u32::from(tri[2]));
+            scene.indices.push(u32::from(tri[1]));
+        } else {
+            scene.indices.push(u32::from(tri[0]));
+            scene.indices.push(u32::from(tri[1]));
+            scene.indices.push(u32::from(tri[2]));
+        }
+    }
+
+    scene.draws.push(DrawSurface {
+        layer: spec.layer,
+        lod: spec.lod,
+        bounds_center: spec.bounds_center,
+        vertex_offset: vbase,
+        first_index: ibase,
+        index_count: (tri_count * 3) as u32,
+        tex0: spec.tex0,
+        tex1: spec.tex1,
+        tex2: None,
+        tex3: None,
+        has_second_tex: spec.has_second_tex,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [1.0, 1.0, 1.0],
+        alpha_cutout: spec.alpha_cutout,
+        alpha_ref: spec.alpha_ref,
+        lit: false,
+        is_sky: spec.is_sky,
+        emissive_boost: 0.0,
+        base_color: [1.0; 4],
+        shininess: 0.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+    });
+}
+
+fn convert_lbs_vertex(v: &LbsVertex) -> GpuVertex {
+    GpuVertex {
+        position: v.position,
+        normal: if v.has_normal {
+            v.normal
+        } else {
+            [0.0, 1.0, 0.0]
+        },
+        color: v.color_rgba_f32(),
+        uv0: v.uv0,
+        uv1: if v.has_uv1 { v.uv1 } else { v.uv0 },
+    }
+}
+
+fn is_valid_stage_pos(p: Vec3) -> bool {
+    p.is_finite() && p.abs().max_element() <= STAGE_COORD_LIMIT
+}
+
+fn resolve_tex_slot(map: &[(usize, bool)], idx: Option<i32>) -> (usize, bool) {
+    let Some(i) = idx else {
+        return (0, false);
+    };
+    if i < 0 {
+        return (0, false);
+    }
+    map.get(i as usize).copied().unwrap_or((0, false))
+}
+
+fn is_texture_transparent(tex: &LbsTextureRef) -> bool {
+    if tex.is_transparent() {
+        return true;
+    }
+    let lower = tex.filename.to_ascii_lowercase();
+    lower.contains("transparent")
+        || lower.contains("foliage")
+        || lower.contains("fence")
+        || lower.contains("tree")
+        || lower.contains("bush")
+        || lower.contains("leaf")
+        || lower.contains("branch")
+}
+
+fn resolve_stage_stem(game_root: &Path, stage_stem: &str) -> Result<PathBuf> {
+    let cleaned = stage_stem
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches(".lbs")
+        .trim_end_matches(".LBS")
+        .to_string();
+    let direct = game_root.join(&cleaned);
+    if direct.with_extension("lbs").is_file() {
+        return Ok(direct);
+    }
+    let direct_abs = PathBuf::from(&cleaned);
+    if direct_abs.with_extension("lbs").is_file() {
+        return Ok(direct_abs);
+    }
+    Err(RenderError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("stage .lbs not found for stem '{stage_stem}' under {}", game_root.display()),
+    )))
+}
+
+fn compute_start_pose(stem_path: &Path, stage: &LbsStageGeometry) -> StageStartPose {
+    // 1. Primary source: `.lbs` StartLocation chunk `(2, 0x0b)` — exact Y-up start line
+    //    position and yaw heading used by both vanilla 1.02 and RSF Wallaby stages.
+    if let Some(sl) = stage.header.start_location {
+        let pos = Vec3::from(sl.position);
+        let fwd = Vec3::new(sl.yaw_rad.sin(), 0.0, sl.yaw_rad.cos()).normalize_or(Vec3::Z);
+        if is_valid_stage_pos(pos) {
+            return StageStartPose {
+                position: pos,
+                forward: fwd,
+            };
+        }
+    }
+
+    // 2. Fallback: .lbs driveline or sibling .trk driveline (physics Z-up -> render Y-up).
+    let mut pts: Vec<([f32; 3], [f32; 3], f32)> = stage
+        .header
+        .driveline
+        .iter()
+        .map(|p| (p.position, p.tangent, p.distance))
+        .collect();
+
+    if pts.is_empty()
+        && let Ok(trk_bytes) = fs::read(stem_path.with_extension("trk"))
+        && let Ok(trk) = TrkFile::parse(&trk_bytes)
+    {
+        pts = trk
+            .driveline
+            .iter()
+            .map(|p| (p.position, p.tangent, p.distance))
+            .collect();
+    }
+
+    if pts.is_empty() {
+        return StageStartPose::default();
+    }
+
+    // Look for Start marker in sibling .dls driveline set (note_id 21 = Stage Start in triggers,
+    // otherwise pick a point ~25m down the driveline on the main road).
+    let mut target_dist: Option<f32> = None;
+    if let Ok(dls_bytes) = fs::read(stem_path.with_extension("dls"))
+        && let Ok(dls) = DlsFile::parse(&dls_bytes)
+        && let Some(markers) = dls.stage_markers()
+    {
+        target_dist = Some(markers.start_m);
+    }
+
+    let chosen = if let Some(d) = target_dist {
+        pts.iter()
+            .min_by(|a, b| (a.2 - d).abs().total_cmp(&(b.2 - d).abs()))
+            .copied()
+            .unwrap_or(pts[0])
+    } else {
+        // Pick ~25m into the driveline so the car sits cleanly on the road past any dead end.
+        let idx = pts.iter().position(|p| p.2 >= 25.0).unwrap_or(0);
+        pts[idx]
+    };
+
+    // .lbs/.trk driveline points are stored in physics Z-up coordinates (x, y_horiz, z_up);
+    // convert to HedgeHog3D Y-up render space: (x, z, y).
+    let pos = Vec3::new(chosen.0[0], chosen.0[2], chosen.0[1]);
+    let mut fwd = Vec3::new(chosen.1[0], 0.0, chosen.1[1]);
+    if fwd.length_squared() < 1e-6 && pts.len() >= 2 {
+        fwd = Vec3::new(pts[1].0[0] - pts[0].0[0], 0.0, pts[1].0[1] - pts[0].0[1]);
+    }
+    let forward = fwd.normalize_or(Vec3::Z);
+
+    StageStartPose {
+        position: pos,
+        forward,
+    }
+}
+
+fn load_stage_atmosphere(game_root: &Path, stem_path: &Path) -> Atmosphere {
+    let rel_stem = stem_path
+        .strip_prefix(game_root)
+        .unwrap_or(stem_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let preset = rbr_formats::ini::load_track_weather_preset(
+        game_root,
+        &rel_stem,
+        rbr_formats::ini::WeatherPresetKind::Clear,
+        0.0,
+    );
+    Atmosphere::from_weather_preset(&preset)
+}
+
+/// Multi-source case-insensitive texture index for a stage (`_textures.rbz`, RSF deduplicated
+/// sibling archives via `TextureFilenameMap*.ini`, and loose `.dds` files).
+struct StageTextureIndex {
+    /// Lowercased basename (e.g. `"ar_superbowl_1.dds"`) -> `(priority, source)`.
+    by_basename: BTreeMap<String, (u8, TexSource)>,
+    /// Lowercased stem without final extension -> `(priority, source)`.
+    by_stem: BTreeMap<String, (u8, TexSource)>,
+    /// Full normalized entry path -> `TexSource` (for `TextureFilenameMap` remaps).
+    by_path: BTreeMap<String, TexSource>,
+    remap: TextureFilenameMap,
+}
+
+#[derive(Debug, Clone)]
+enum TexSource {
+    Loose(PathBuf),
+    Rbz { archive: PathBuf, entry: String },
+}
+
+impl StageTextureIndex {
+    fn build(game_root: &Path, stem_path: &Path, preferred_condition: &str) -> Self {
+        let mut idx = Self {
+            by_basename: BTreeMap::new(),
+            by_stem: BTreeMap::new(),
+            by_path: BTreeMap::new(),
+            remap: TextureFilenameMap::default(),
+        };
+        let cond = preferred_condition.to_ascii_lowercase();
+
+        // Load RSF TextureFilenameMap*.ini if present in stage folder.
+        if let Some(dir) = stem_path.parent()
+            && let Ok(rd) = fs::read_dir(dir)
+        {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let low = name.to_ascii_lowercase();
+                    if low.starts_with("texturefilenamemap")
+                        && low.ends_with(".ini")
+                        && let Ok(bytes) = fs::read(&p)
+                    {
+                        idx.remap = TextureFilenameMap::parse_bytes(&bytes);
+                    }
+                }
+            }
+        }
+
+        // Primary `_textures.rbz` for this exact stem.
+        let primary_rbz = PathBuf::from(format!("{}_textures.rbz", stem_path.display()));
+        if primary_rbz.is_file() {
+            idx.index_rbz(&primary_rbz, &cond, 0);
+        }
+
+        // Sibling `*_textures.rbz` in the same stage folder (for RSF deduplicated weather variants).
+        if let Some(dir) = stem_path.parent() {
+            let mut siblings = Vec::new();
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p != primary_rbz
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        && name.to_ascii_lowercase().ends_with("_textures.rbz")
+                    {
+                        siblings.push(p);
+                    }
+                }
+            }
+            siblings.sort();
+            for sib in siblings {
+                // Only index sibling archives inside a dedicated stage subfolder (e.g. Maps/127-Loch Ard/),
+                // not all 90 stages inside Maps/!
+                if dir != game_root.join("Maps") {
+                    idx.index_rbz(&sib, &cond, 10);
+                }
+            }
+            // Loose .dds files inside stage subfolder (or Textures/)
+            if dir != game_root.join("Maps") {
+                idx.index_loose_dir(dir, 2);
+            }
+        }
+
+        let global_tex = game_root.join("Textures");
+        if global_tex.is_dir() {
+            idx.index_loose_dir(&global_tex, 20);
+        }
+
+        idx
+    }
+
+    fn index_rbz(&mut self, archive: &Path, cond: &str, base_prio: u8) {
+        let Ok(entries) = list_rbz_entries(archive) else {
+            return;
+        };
+        for entry in entries {
+            let norm = entry.replace('\\', "/").to_ascii_lowercase();
+            if !norm.ends_with(".dds") {
+                continue;
+            }
+            let cond_penalty: u8 = if norm.contains(&format!("/{cond}/")) || norm.starts_with(&format!("{cond}/")) {
+                0
+            } else if norm.contains("/dry/") || norm.contains("/normal/") {
+                1
+            } else if norm.contains("/new/") {
+                2
+            } else {
+                3
+            };
+            let prio = base_prio.saturating_add(cond_penalty);
+            let src = TexSource::Rbz {
+                archive: archive.to_path_buf(),
+                entry,
+            };
+            self.insert(norm, prio, src);
+        }
+    }
+
+    fn index_loose_dir(&mut self, dir: &Path, base_prio: u8) {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dds"))
+                {
+                    let norm = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                    self.insert(norm, base_prio, TexSource::Loose(p));
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, norm_path: String, prio: u8, src: TexSource) {
+        self.by_path
+            .entry(norm_path.clone())
+            .or_insert_with(|| src.clone());
+        let base = norm_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&norm_path)
+            .to_string();
+        let should_replace = self
+            .by_basename
+            .get(&base)
+            .is_none_or(|(old_p, _)| prio < *old_p);
+        if should_replace {
+            self.by_basename.insert(base.clone(), (prio, src.clone()));
+        }
+        if let Some(stem) = base.strip_suffix(".dds") {
+            let should_replace_stem = self
+                .by_stem
+                .get(stem)
+                .is_none_or(|(old_p, _)| prio < *old_p);
+            if should_replace_stem {
+                self.by_stem.insert(stem.to_string(), (prio, src));
+            }
+        }
+    }
+
+    fn load_texture(&self, raw_name: &str) -> Option<TextureAsset> {
+        let norm = raw_name.trim().replace('\\', "/").to_ascii_lowercase();
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+
+        let mut candidates = Vec::with_capacity(4);
+        candidates.push(base.to_string());
+        if let Some(s) = base.strip_suffix(".tga") {
+            candidates.push(format!("{s}.dds"));
+        }
+        if let Some(s) = base.strip_suffix(".bmp") {
+            candidates.push(format!("{s}.dds"));
+        }
+
+        let mut found: Option<&TexSource> = None;
+        for cand in &candidates {
+            if let Some((_, src)) = self.by_basename.get(cand) {
+                found = Some(src);
+                break;
+            }
+        }
+        if found.is_none()
+            && let Some(stem) = base.rsplit_once('.').map(|(s, _)| s)
+            && let Some((_, src)) = self.by_stem.get(stem)
+        {
+            found = Some(src);
+        }
+        if found.is_none()
+            && let Some(remapped) = self.remap.resolve(&norm)
+            && let Some(src) = self.by_path.get(remapped)
+        {
+            found = Some(src);
+        }
+
+        let src = found?;
+        let bytes = match src {
+            TexSource::Loose(p) => fs::read(p).ok()?,
+            TexSource::Rbz { archive, entry } => read_rbz_entry(archive, entry).ok()?,
+        };
+        let image = DdsImage::parse(&bytes).ok()?;
+        Some(TextureAsset::Dds {
+            name: raw_name.to_string(),
+            image,
+        })
+    }
+}

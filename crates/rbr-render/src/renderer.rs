@@ -1,0 +1,1781 @@
+//! Native `wgpu` Metal/Vulkan/DX12 renderer with hardware BC1/BC2/BC3 texture compression
+//! (plus automatic CPU RGBA8 fallback) and both headless offscreen & interactive surface output.
+
+use std::collections::BTreeMap;
+
+use bytemuck::{Pod, Zeroable};
+use rbr_formats::dds::{DdsFormat, DdsImage};
+use rbr_formats::ini::{CarLightFlareDef, CarLightKind, TrackWeatherPreset};
+use wgpu::util::DeviceExt;
+
+use crate::camera::{Camera, DEPTH_CLEAR};
+use crate::effects::{EffectsRenderer, WheelEffectInput};
+use crate::hud::{HudRenderer, HudState, MenuOverlayState};
+use crate::live_world::LiveWorldRenderer;
+use crate::scene::{
+    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, DETACHABLE_PANEL_SLOT_BASE,
+    DeformableCarMesh, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, GpuVertex, LodClass,
+    MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT, SceneData, TextureAsset, VehicleLightState,
+    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+};
+use crate::{RenderError, Result};
+
+/// Resolution of the real-time directional sunlight shadow map (`2048 × 2048` `Depth32Float`).
+const SHADOW_MAP_SIZE: u32 = 2048;
+/// Orthographic half-extent around the active car / camera focus in meters (`96 × 96 m` window).
+const SHADOW_HALF_EXTENT: f32 = 48.0;
+
+/// Renderer initialization configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct RendererConfig {
+    /// Target color texture format (e.g. `Rgba8UnormSrgb` for headless PNG, or surface format for window).
+    pub color_format: wgpu::TextureFormat,
+}
+
+impl Default for RendererConfig {
+    fn default() -> Self {
+        Self {
+            color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct FrameUniform {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
+    eye_pos: [f32; 4],
+    sun_dir: [f32; 4],
+    ambient_color: [f32; 4],
+    diffuse_color: [f32; 4],
+    fog_color: [f32; 4],
+    fog_params: [f32; 4],
+    sky_zenith: [f32; 4],
+    sky_horizon: [f32; 4],
+    shadow_params: [f32; 4],
+    weather_params: [f32; 4],
+    models: [[[f32; 4]; 4]; MAX_MODEL_SLOTS],
+}
+
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct DrawUniform {
+    base_color: [f32; 4],
+    flags: [f32; 4],
+    extra: [f32; 4],
+    spec_color: [f32; 4],
+}
+
+struct GpuDraw {
+    layer: RenderLayer,
+    lod: LodClass,
+    bounds_center: glam::Vec3,
+    vertex_offset: i32,
+    first_index: u32,
+    index_count: u32,
+    tex_set_idx: usize,
+    uniform_offset: u32,
+    transform_slot: u32,
+    alpha_cutout: bool,
+    light_switch: Option<(CarLightKind, bool)>,
+}
+
+/// GPU-resident scene and render pipelines backed by `wgpu`.
+pub struct Renderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    color_format: wgpu::TextureFormat,
+    supports_bc: bool,
+    adapter_name: String,
+
+    shadow_opaque_pipeline: wgpu::RenderPipeline,
+    shadow_cutout_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    opaque_pipeline: wgpu::RenderPipeline,
+    cutout_pipeline: wgpu::RenderPipeline,
+    transparent_pipeline: wgpu::RenderPipeline,
+
+    frame_buffer: wgpu::Buffer,
+    frame_bind_group: wgpu::BindGroup,
+    shadow_frame_bind_group: wgpu::BindGroup,
+    shadow_depth_view: wgpu::TextureView,
+    shadows_enabled: bool,
+
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    draw_uniform_bind_group: wgpu::BindGroup,
+    tex_set_bind_groups: Vec<wgpu::BindGroup>,
+    white_tex_set_idx: usize,
+    draws: Vec<GpuDraw>,
+
+    atmosphere: Atmosphere,
+    models: [glam::Mat4; MAX_MODEL_SLOTS],
+    car_wheel_pivots: [glam::Vec3; 4],
+    car_steering_node_matrix: Option<glam::Mat4>,
+    steer_wheel_angle_rad: f32,
+    car_wiper_left_node: Option<(glam::Mat4, f32)>,
+    car_wiper_right_node: Option<(glam::Mat4, f32)>,
+    wiper_angle_rad: f32,
+    car_panel_pivots: [glam::Vec3; 7],
+    detached_panels: [DetachedPanelPose; 7],
+    car_light_flares: Vec<CarLightFlareDef>,
+    car_lights: VehicleLightState,
+    deformable_car_meshes: Vec<DeformableCarMesh>,
+    applied_deform_revision: u32,
+    animated_characters: Vec<AnimatedCharacterInstance>,
+    ghost_wheel_pivots: [glam::Vec3; 4],
+    depth_size: (u32, u32),
+    depth_view: Option<wgpu::TextureView>,
+    live_world_renderer: LiveWorldRenderer,
+    effects_renderer: EffectsRenderer,
+    hud_renderer: HudRenderer,
+    hud_state: Option<HudState>,
+    menu_state: Option<MenuOverlayState>,
+}
+
+impl Renderer {
+    /// Creates a headless GPU device + renderer and uploads `scene` to VRAM.
+    pub fn new_headless(scene: &SceneData) -> Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .ok_or_else(|| RenderError::Gpu("no compatible GPU adapter found".to_string()))?;
+
+        let (device, queue, supports_bc) = request_device(&adapter)?;
+        let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
+        Self::from_device(
+            device,
+            queue,
+            supports_bc,
+            adapter_name,
+            RendererConfig::default(),
+            scene,
+        )
+    }
+
+    /// Creates a renderer using an externally created device/queue (for interactive `winit` surfaces).
+    pub fn from_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        supports_bc: bool,
+        adapter_name: String,
+        config: RendererConfig,
+        scene: &SceneData,
+    ) -> Result<Self> {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rbr_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let shadow_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow_frame_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+
+        let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tex_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("draw_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<DrawUniform>() as u64
+                    ),
+                },
+                count: None,
+            }],
+        });
+
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky_layout"),
+            bind_group_layouts: &[&frame_bgl],
+            push_constant_ranges: &[],
+        });
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_layout"),
+            bind_group_layouts: &[&shadow_frame_bgl, &tex_bgl, &draw_bgl],
+            push_constant_ranges: &[],
+        });
+        let geom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("geom_layout"),
+            bind_group_layouts: &[&frame_bgl, &tex_bgl, &draw_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let shadow_depth_state = Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            },
+        });
+        let shadow_opaque_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shadow_opaque_pipeline"),
+                layout: Some(&shadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_shadow"),
+                    buffers: &[GpuVertex::LAYOUT],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: shadow_depth_state.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+        let shadow_cutout_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shadow_cutout_pipeline"),
+                layout: Some(&shadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_shadow_cutout"),
+                    buffers: &[GpuVertex::LAYOUT],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_shadow_cutout"),
+                    targets: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: shadow_depth_state,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky_pipeline"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sky"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let make_geom_pipeline = |label: &str,
+                                  cull_mode: Option<wgpu::Face>,
+                                  depth_write: bool,
+                                  blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&geom_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[GpuVertex::LAYOUT],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.color_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: depth_write,
+                    depth_compare: wgpu::CompareFunction::Greater,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let opaque_pipeline = make_geom_pipeline("opaque_pipeline", Some(wgpu::Face::Back), true, None);
+        let cutout_pipeline = make_geom_pipeline("cutout_pipeline", None, true, None);
+        let transparent_pipeline = make_geom_pipeline(
+            "transparent_pipeline",
+            None,
+            false,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
+
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow_map_tex"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_depth_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow_cmp_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame_uniform_buf"),
+            size: std::mem::size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_frame_bg"),
+            layout: &shadow_frame_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_buffer.as_entire_binding(),
+            }],
+        });
+        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame_bg"),
+            layout: &frame_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rbr_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+
+        // Upload all scene textures plus neutral internal fallbacks (flat tangent normal & black).
+        let mut tex_views: Vec<wgpu::TextureView> = Vec::with_capacity(scene.textures.len() + 2);
+        for asset in &scene.textures {
+            tex_views.push(upload_texture(&device, &queue, asset, supports_bc));
+        }
+        if tex_views.is_empty() {
+            tex_views.push(upload_rgba8(&device, &queue, "<white>", 1, 1, &[255, 255, 255, 255]));
+        }
+        let scene_tex_max = tex_views.len().saturating_sub(1);
+        let default_normal_idx = tex_views.len();
+        tex_views.push(upload_rgba8(
+            &device,
+            &queue,
+            "<flat_normal>",
+            1,
+            1,
+            &[128, 128, 255, 255],
+        ));
+        let default_black_idx = tex_views.len();
+        tex_views.push(upload_rgba8(
+            &device,
+            &queue,
+            "<black>",
+            1,
+            1,
+            &[0, 0, 0, 255],
+        ));
+
+        // Upload scene vertex & index buffers (provide non-empty 1-element dummy if scene is empty).
+        let dummy_v = [GpuVertex {
+            position: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            color: [1.0; 4],
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+        }];
+        let vbytes: &[u8] = if scene.vertices.is_empty() {
+            bytemuck::cast_slice(&dummy_v)
+        } else {
+            bytemuck::cast_slice(&scene.vertices)
+        };
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene_vb"),
+            contents: vbytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let dummy_i = [0u32; 3];
+        let ibytes: &[u8] = if scene.indices.is_empty() {
+            bytemuck::cast_slice(&dummy_i)
+        } else {
+            bytemuck::cast_slice(&scene.indices)
+        };
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene_ib"),
+            contents: ibytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        // Sort draws by (layer, tex0, tex1, tex2, tex3) to minimize pipeline and bind-group switches.
+        let mut sorted_draws: Vec<&DrawSurface> = scene.draws.iter().collect();
+        sorted_draws.sort_by_key(|d| {
+            (
+                d.layer,
+                d.tex0,
+                d.tex1.unwrap_or(0),
+                d.tex2.unwrap_or(0),
+                d.tex3.unwrap_or(0),
+            )
+        });
+
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
+        let draw_stride = align.max(std::mem::size_of::<DrawUniform>().next_multiple_of(align));
+        let total_uniform_bytes = (sorted_draws.len().max(1)) * draw_stride;
+        let mut uniform_blob = vec![0u8; total_uniform_bytes];
+
+        let mut tex_set_cache: BTreeMap<(usize, usize, usize, usize), usize> = BTreeMap::new();
+        let mut tex_set_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
+        let mut gpu_draws: Vec<GpuDraw> = Vec::with_capacity(sorted_draws.len());
+
+        for (i, d) in sorted_draws.iter().enumerate() {
+            let t0 = d.tex0.min(scene_tex_max);
+            let t1 = d.tex1.unwrap_or(0).min(scene_tex_max);
+            let t2 = match d.tex2 {
+                Some(idx) => idx.min(scene_tex_max),
+                None if d.btb_shader_mode == BtbShaderMode::MultiplyAdd => 0,
+                None => default_normal_idx,
+            };
+            let t3 = match d.tex3 {
+                Some(idx) => idx.min(scene_tex_max),
+                None if d.btb_shader_mode == BtbShaderMode::MultiplyAdd => default_black_idx,
+                None => 0,
+            };
+            let set_idx = *tex_set_cache.entry((t0, t1, t2, t3)).or_insert_with(|| {
+                let idx = tex_set_bind_groups.len();
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tex_set_bg"),
+                    layout: &tex_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&tex_views[t0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&tex_views[t1]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&tex_views[t2]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&tex_views[t3]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
+                tex_set_bind_groups.push(bg);
+                idx
+            });
+
+            let second_tex_flag = if !d.has_second_tex {
+                0.0
+            } else if d.vert_lerp_blend {
+                2.0
+            } else {
+                1.0
+            };
+            let u = DrawUniform {
+                base_color: d.base_color,
+                flags: [
+                    second_tex_flag,
+                    if d.alpha_cutout { 1.0 } else { 0.0 },
+                    d.alpha_ref,
+                    if d.lit { 1.0 } else { 0.0 },
+                ],
+                extra: [
+                    if d.is_sky { 1.0 } else { 0.0 },
+                    d.shininess,
+                    d.transform_slot as f32,
+                    d.btb_shader_mode as u32 as f32,
+                ],
+                spec_color: [
+                    d.specular_color[0],
+                    d.specular_color[1],
+                    d.specular_color[2],
+                    d.emissive_boost,
+                ],
+            };
+            let off = i * draw_stride;
+            let raw = bytemuck::bytes_of(&u);
+            uniform_blob[off..off + raw.len()].copy_from_slice(raw);
+
+            gpu_draws.push(GpuDraw {
+                layer: d.layer,
+                lod: d.lod,
+                bounds_center: d.bounds_center,
+                vertex_offset: d.vertex_offset as i32,
+                first_index: d.first_index,
+                index_count: d.index_count,
+                tex_set_idx: set_idx,
+                uniform_offset: off as u32,
+                transform_slot: d.transform_slot,
+                alpha_cutout: d.alpha_cutout,
+                light_switch: d.light_switch,
+            });
+        }
+
+        // Ensure a pure white `(0, 0, default_normal, 0)` texture set exists for dynamic prop boxes.
+        let white_tex_set_idx = *tex_set_cache
+            .entry((0, 0, default_normal_idx, 0))
+            .or_insert_with(|| {
+                let idx = tex_set_bind_groups.len();
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("white_tex_set_bg"),
+                    layout: &tex_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&tex_views[0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&tex_views[0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(
+                                &tex_views[default_normal_idx],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&tex_views[0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
+                tex_set_bind_groups.push(bg);
+                idx
+            });
+
+        let draw_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("draw_uniform_buf"),
+            contents: &uniform_blob,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let draw_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("draw_uniform_bg"),
+            layout: &draw_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &draw_uniform_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<DrawUniform>() as u64),
+                }),
+            }],
+        });
+
+        let prop_draw_uniform = DrawUniform {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            flags: [0.0, 0.0, 0.0, 1.0], // lit = 1.0 (uses per-vertex RGB color)
+            extra: [0.0, 12.0, 0.0, 0.0], // slot 0 = world space
+            spec_color: [0.4, 0.4, 0.4, 0.0],
+        };
+        let live_world_renderer = LiveWorldRenderer::new(
+            &device,
+            &shadow_frame_bgl,
+            &draw_bgl,
+            config.color_format,
+            bytemuck::bytes_of(&prop_draw_uniform),
+        );
+
+        let initial_body = scene.car_initial_body_matrix;
+        let mut models = [glam::Mat4::IDENTITY; MAX_MODEL_SLOTS];
+        models[0] = glam::Mat4::IDENTITY;
+        for m in &mut models[1..=5] {
+            *m = initial_body;
+        }
+        for m in &mut models[6..=10] {
+            *m = glam::Mat4::ZERO;
+        }
+        models[STEERING_WHEEL_SLOT as usize] = scene
+            .car_steering_node_matrix
+            .map_or(initial_body, |n| initial_body * n);
+        for pi in 0..7 {
+            models[DETACHABLE_PANEL_SLOT_BASE as usize + pi] = initial_body;
+        }
+        models[WIPER_LEFT_SLOT as usize] = scene
+            .car_wiper_left_node
+            .map_or(initial_body, |(n, _)| initial_body * n);
+        models[WIPER_RIGHT_SLOT as usize] = scene
+            .car_wiper_right_node
+            .map_or(initial_body, |(n, _)| initial_body * n);
+
+        let mut effects_renderer =
+            EffectsRenderer::new(&device, &shadow_frame_bgl, config.color_format);
+        effects_renderer.set_precipitation(
+            scene.atmosphere.weather_kind.is_snow(),
+            scene.atmosphere.precipitation_intensity,
+        );
+        let hud_renderer = HudRenderer::new(&device, &queue, config.color_format);
+
+        Ok(Self {
+            device,
+            queue,
+            color_format: config.color_format,
+            supports_bc,
+            adapter_name,
+            shadow_opaque_pipeline,
+            shadow_cutout_pipeline,
+            sky_pipeline,
+            opaque_pipeline,
+            cutout_pipeline,
+            transparent_pipeline,
+            frame_buffer,
+            frame_bind_group,
+            shadow_frame_bind_group,
+            shadow_depth_view,
+            shadows_enabled: true,
+            vertex_buffer,
+            index_buffer,
+            draw_uniform_bind_group,
+            tex_set_bind_groups,
+            white_tex_set_idx,
+            draws: gpu_draws,
+            atmosphere: scene.atmosphere,
+            models,
+            car_wheel_pivots: scene.car_wheel_pivots,
+            car_steering_node_matrix: scene.car_steering_node_matrix,
+            steer_wheel_angle_rad: 0.0,
+            car_wiper_left_node: scene.car_wiper_left_node,
+            car_wiper_right_node: scene.car_wiper_right_node,
+            wiper_angle_rad: 0.0,
+            car_panel_pivots: scene.car_panel_pivots,
+            detached_panels: [DetachedPanelPose::default(); 7],
+            car_light_flares: scene.car_light_flares.clone(),
+            car_lights: VehicleLightState::default(),
+            deformable_car_meshes: scene.deformable_car_meshes.clone(),
+            applied_deform_revision: 0,
+            animated_characters: scene.animated_characters.clone(),
+            ghost_wheel_pivots: scene.ghost_wheel_pivots,
+            depth_size: (0, 0),
+            depth_view: None,
+            live_world_renderer,
+            effects_renderer,
+            hud_renderer,
+            hud_state: None,
+            menu_state: None,
+        })
+    }
+
+    /// Enables or disables real-time directional sunlight shadow maps.
+    pub fn set_shadows_enabled(&mut self, enabled: bool) {
+        self.shadows_enabled = enabled;
+    }
+
+    /// Updates dynamic tyre skidmark ribbons and surface-aware dust/gravel/snow/water/smoke
+    /// wheel-spray particles for the latest simulation step.
+    pub fn update_effects(&mut self, wheels: &[WheelEffectInput; 4], dt: f32) {
+        self.effects_renderer.update(wheels, dt);
+    }
+
+    /// Clears all persistent skidmarks and live particle trails (e.g. on stage restart).
+    pub fn clear_effects(&mut self) {
+        self.effects_renderer.clear();
+    }
+
+    /// Returns `(skid_segment_count, active_particle_count)` for diagnostics and verification.
+    #[must_use]
+    pub fn effect_counts(&self) -> (usize, usize) {
+        self.effects_renderer.counts()
+    }
+
+    /// Sets or clears the 2D GPU rally HUD overlay drawn on top of subsequent frames.
+    pub fn set_hud(&mut self, hud: Option<HudState>) {
+        self.hud_state = hud;
+    }
+
+    /// Sets or clears the interactive native GPU Stage & Car Launcher menu overlay.
+    pub fn set_menu(&mut self, menu: Option<MenuOverlayState>) {
+        self.menu_state = menu;
+    }
+
+    /// Updates dynamic vehicle body and 4-wheel (`[LF, RF, LB, RB]`) transforms for the next frame.
+    ///
+    /// - `body_mat`: car-to-world transform in LH Y-up render space (`det = +1`)
+    /// - `wheel_steer`: road-wheel steer angle in radians (positive turns left)
+    /// - `wheel_spin`: accumulated wheel rotation in radians (positive rolls forward)
+    /// - `wheel_jounce`: suspension vertical offset from static ride height in meters (positive moves wheel up)
+    pub fn set_vehicle_pose(
+        &mut self,
+        body_mat: glam::Mat4,
+        wheel_steer: [f32; 4],
+        wheel_spin: [f32; 4],
+        wheel_jounce: [f32; 4],
+    ) {
+        self.models[0] = glam::Mat4::IDENTITY;
+        self.models[1] = body_mat;
+        for i in 0..4 {
+            let pivot = self.car_wheel_pivots[i];
+            let local_wheel = glam::Mat4::from_translation(pivot + glam::Vec3::Y * wheel_jounce[i])
+                * glam::Mat4::from_rotation_y(-wheel_steer[i])
+                * glam::Mat4::from_rotation_x(-wheel_spin[i])
+                * glam::Mat4::from_translation(-pivot);
+            self.models[2 + i] = body_mat * local_wheel;
+        }
+        self.refresh_steering_and_panel_models();
+    }
+
+    /// Updates cockpit/exterior steering wheel rotation (`±270°` per `Misc/LM_Driver.ini.sample`).
+    /// Positive `steer_wheel_angle_rad` turns the top of the wheel left (`+X` in `.sgc` LH space).
+    pub fn set_steering_wheel_angle(&mut self, steer_wheel_angle_rad: f32) {
+        self.steer_wheel_angle_rad = steer_wheel_angle_rad;
+        self.refresh_steering_and_panel_models();
+    }
+
+    /// Updates animated left/right windshield wiper sweep angle (`0.0..=1.38 rad`, `RBR!0x005f4840`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005f4840, rbr_sse_non4gb:0x005f4a30
+    pub fn set_wiper_angle(&mut self, angle_rad: f32) {
+        self.wiper_angle_rad = angle_rad.clamp(0.0, 1.65);
+        self.refresh_steering_and_panel_models();
+    }
+
+    /// Applies a `Maps/TrackSettings*.ini` weather, fog, wet-surface specular, and precipitation
+    /// preset live (`HedgeHog3D.dll!0x100526f0`, `RBR!0x005e2850`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930, rbr_sse_non4gb:0x005e2850
+    pub fn set_weather_preset(&mut self, preset: &TrackWeatherPreset) {
+        let atmo = Atmosphere::from_weather_preset(preset);
+        self.atmosphere = atmo;
+        self.effects_renderer
+            .set_precipitation(preset.kind.is_snow(), atmo.precipitation_intensity);
+    }
+
+    /// Advances falling 3D rain streaks or swirling snowflakes (`RBR!0x005e2850`).
+    pub fn update_precipitation(&mut self, dt: f32, vehicle_vel_render: glam::Vec3) {
+        self.effects_renderer
+            .step_precipitation(dt, vehicle_vel_render);
+    }
+
+    /// Returns whether left/right animated `.sgc` windshield wiper nodes were bound on the active car.
+    #[must_use]
+    pub fn has_wipers(&self) -> bool {
+        self.car_wiper_left_node.is_some() || self.car_wiper_right_node.is_some()
+    }
+
+    /// Returns the number of active falling precipitation billboards submitted on the last frame.
+    #[must_use]
+    pub fn active_precip_count(&self) -> usize {
+        self.effects_renderer.active_precip_count()
+    }
+
+    /// Updates active brake, reverse, and headlight illumination states (`HedgeHog3D.dll!0x10068e30`).
+    pub fn set_vehicle_lights(&mut self, lights: VehicleLightState) {
+        self.car_lights = lights;
+    }
+
+    /// Updates the 7 detachable car body panel transforms (`RBR!0x0046b160`, `0x0051fd00`).
+    /// Attached panels move with the car body; detached panels render their actual `.sgc` panel
+    /// geometry at their live 6-DOF tumbling rigid-body pose!
+    pub fn set_detached_panels(&mut self, panels: [DetachedPanelPose; 7]) {
+        self.detached_panels = panels;
+        self.refresh_steering_and_panel_models();
+    }
+
+    fn refresh_steering_and_panel_models(&mut self) {
+        let body_mat = self.models[1];
+        if let Some(node_m) = self.car_steering_node_matrix {
+            // In LH `.sgc` space (+X left, +Y up, -Z forward), rotating around +Z by `-angle`
+            // moves the top of the steering wheel (+Y) toward +X (left).
+            self.models[STEERING_WHEEL_SLOT as usize] =
+                body_mat * node_m * glam::Mat4::from_rotation_z(-self.steer_wheel_angle_rad);
+        } else {
+            self.models[STEERING_WHEEL_SLOT as usize] = body_mat;
+        }
+        for pi in 0..7 {
+            let slot = DETACHABLE_PANEL_SLOT_BASE as usize + pi;
+            let state = self.detached_panels[pi];
+            if state.detached {
+                self.models[slot] = match state.world_matrix {
+                    Some(prop_world) => {
+                        prop_world * glam::Mat4::from_translation(-self.car_panel_pivots[pi])
+                    }
+                    None => glam::Mat4::ZERO,
+                };
+            } else {
+                self.models[slot] = body_mat;
+            }
+        }
+        if let Some((node_m, sign)) = self.car_wiper_left_node {
+            self.models[WIPER_LEFT_SLOT as usize] =
+                body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
+        } else {
+            self.models[WIPER_LEFT_SLOT as usize] = body_mat;
+        }
+        if let Some((node_m, sign)) = self.car_wiper_right_node {
+            self.models[WIPER_RIGHT_SLOT as usize] =
+                body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
+        } else {
+            self.models[WIPER_RIGHT_SLOT as usize] = body_mat;
+        }
+    }
+
+    /// Re-evaluates live `.sgc` car body vertex deformation (`HedgeHog3D.dll!0x10003b80`) whenever
+    /// `revision` changes and streams updated vertices directly into the GPU vertex buffer.
+    ///
+    /// Returns the maximum vertex displacement applied (in meters), or `0.0` if unchanged.
+    ///
+    /// Provenance: hedgehog3d_dll:0x10003b80, hedgehog3d_dll:0x1000acf0
+    pub fn update_car_deformation(&mut self, zone_damage: &[f32; 64], revision: u32) -> f32 {
+        if revision == self.applied_deform_revision || self.deformable_car_meshes.is_empty() {
+            return 0.0;
+        }
+        self.applied_deform_revision = revision;
+
+        let mut max_disp = 0.0f32;
+        let vstride = std::mem::size_of::<GpuVertex>() as u64;
+        let mut local_scratch: Vec<[f32; 3]> = Vec::new();
+        let mut gpu_scratch: Vec<GpuVertex> = Vec::new();
+
+        for mesh in &self.deformable_car_meshes {
+            let n = mesh.base_vertices.len().min(mesh.local_base_positions.len());
+            if n == 0 {
+                continue;
+            }
+            local_scratch.resize(n, [0.0; 3]);
+            let disp = mesh
+                .deform
+                .evaluate(&mesh.local_base_positions[..n], zone_damage, &mut local_scratch);
+            max_disp = max_disp.max(disp);
+
+            gpu_scratch.clear();
+            gpu_scratch.reserve(n);
+            for ((&base_v, &local_p), &base_local_p) in mesh
+                .base_vertices
+                .iter()
+                .zip(local_scratch.iter())
+                .zip(mesh.local_base_positions.iter())
+                .take(n)
+            {
+                let mut v = base_v;
+                let lp = glam::Vec3::from(local_p);
+                let base_lp = glam::Vec3::from(base_local_p);
+                let delta = (lp - base_lp).length();
+                v.position = mesh.mesh_mat.transform_point3(lp).to_array();
+                if delta > 0.002 {
+                    // Subtle crease darkening proportional to local metal crumple (`<= 28%`).
+                    let shade = (1.0 - (delta * 2.2).min(0.28)).clamp(0.72, 1.0);
+                    v.color = [shade, shade, shade, v.color[3]];
+                }
+                gpu_scratch.push(v);
+            }
+
+            let byte_offset = u64::from(mesh.vertex_start) * vstride;
+            self.queue.write_buffer(
+                &self.vertex_buffer,
+                byte_offset,
+                bytemuck::cast_slice(&gpu_scratch),
+            );
+        }
+        max_disp
+    }
+
+    /// Uploads live 6-DOF tumbling non-car breakable prop boxes (knocked fence posts & props).
+    pub fn update_dynamic_props(&mut self, items: &[DynamicPropRenderItem]) {
+        self.live_world_renderer
+            .update_dynamic_props(&self.queue, items);
+    }
+
+    /// Evaluates `.sga`-driven linear-blend skinning (`HedgeHog3D.dll!0x1007f4c0`) for all loaded
+    /// `.sgs` characters at `elapsed_s` and streams updated vertex poses directly into VRAM.
+    ///
+    /// Provenance: hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x1007f4c0, locomotion_dll:0x10018130
+    pub fn update_animated_characters(&mut self, elapsed_s: f32) {
+        if self.animated_characters.is_empty() {
+            return;
+        }
+        let vstride = std::mem::size_of::<GpuVertex>() as u64;
+        let mut gpu_scratch: Vec<GpuVertex> = Vec::new();
+
+        for ch in &self.animated_characters {
+            let posed_meshes = ch.character.evaluate_pose(
+                ch.animation.as_ref(),
+                elapsed_s + ch.time_offset_s,
+                true,
+                ch.unit_scale,
+            );
+            let normal_mat = glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose();
+            let flip_winding = ch.world_matrix.determinant() < 0.0;
+
+            for (posed, (vstart, base_verts)) in posed_meshes.iter().zip(ch.mesh_slices.iter()) {
+                let n = posed.positions.len().min(base_verts.len());
+                if n == 0 {
+                    continue;
+                }
+                gpu_scratch.clear();
+                gpu_scratch.reserve(n);
+                for ((&base_v, &pos), &norm) in base_verts
+                    .iter()
+                    .zip(posed.positions.iter())
+                    .zip(posed.normals.iter())
+                    .take(n)
+                {
+                    let mut v = base_v;
+                    let wp = ch.world_matrix.transform_point3(glam::Vec3::from(pos));
+                    let mut wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
+                    if flip_winding {
+                        wn = -wn;
+                    }
+                    v.position = wp.to_array();
+                    v.normal = wn.normalize_or(glam::Vec3::Y).to_array();
+                    gpu_scratch.push(v);
+                }
+                let byte_offset = u64::from(*vstart) * vstride;
+                self.queue.write_buffer(
+                    &self.vertex_buffer,
+                    byte_offset,
+                    bytemuck::cast_slice(&gpu_scratch),
+                );
+            }
+        }
+    }
+
+    /// Returns `(deformable_car_meshes, animated_characters, active_dynamic_props, active_light_flares)`
+    /// for telemetry and verification tests.
+    #[must_use]
+    pub fn live_world_stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.deformable_car_meshes.len(),
+            self.animated_characters.len(),
+            self.live_world_renderer.active_prop_count(),
+            self.live_world_renderer.active_flare_count(),
+        )
+    }
+
+    /// Updates or hides the translucent ghost car transforms (slots `6..=10`).
+    pub fn set_ghost_pose(
+        &mut self,
+        visible: bool,
+        body_mat: glam::Mat4,
+        wheel_steer: [f32; 4],
+        wheel_spin: [f32; 4],
+        wheel_jounce: [f32; 4],
+    ) {
+        if !visible {
+            for m in &mut self.models[6..11] {
+                *m = glam::Mat4::ZERO;
+            }
+            return;
+        }
+        self.models[6] = body_mat;
+        for i in 0..4 {
+            let pivot = self.ghost_wheel_pivots[i];
+            let local_wheel = glam::Mat4::from_translation(pivot + glam::Vec3::Y * wheel_jounce[i])
+                * glam::Mat4::from_rotation_y(-wheel_steer[i])
+                * glam::Mat4::from_rotation_x(-wheel_spin[i])
+                * glam::Mat4::from_translation(-pivot);
+            self.models[7 + i] = body_mat * local_wheel;
+        }
+    }
+
+    #[must_use]
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    #[must_use]
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    #[must_use]
+    pub fn supports_bc(&self) -> bool {
+        self.supports_bc
+    }
+
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    fn ensure_depth(&mut self, width: u32, height: u32) {
+        if self.depth_size == (width, height) && self.depth_view.is_some() {
+            return;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth_tex"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        self.depth_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.depth_size = (width, height);
+    }
+
+    /// Renders one frame into `target_view` of dimensions `width × height`.
+    pub fn render_to_view(
+        &mut self,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+    ) {
+        self.ensure_depth(width, height);
+        let aspect = width as f32 / height.max(1) as f32;
+        let vp = camera.view_projection(aspect);
+        let inv_vp = vp.inverse();
+
+        let atmo = self.atmosphere;
+        let sun_dir = atmo
+            .sun_to_dir
+            .normalize_or(glam::Vec3::new(0.55, 0.72, -0.42).normalize());
+        // Ensure sun has reasonable elevation so shadows project cleanly onto roads & terrain.
+        let shadow_sun_dir = if sun_dir.y < 0.25 {
+            glam::Vec3::new(sun_dir.x, 0.45, sun_dir.z).normalize_or(glam::Vec3::Y)
+        } else {
+            sun_dir
+        };
+
+        // Center the texel-snapped directional shadow frustum around the dynamic car if present
+        // and near the camera; otherwise center ahead of the camera eye.
+        let car_pos = self.models[1].w_axis.truncate();
+        let has_car = self.models[1].w_axis.w > 0.5
+            && (self.models[1] != glam::Mat4::IDENTITY || car_pos.length_squared() > 1e-4);
+        let cam_fwd = camera.forward();
+        let cam_fwd_flat = glam::Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or(glam::Vec3::Z);
+        let shadow_focus = if has_car && car_pos.distance(camera.eye) < 90.0 {
+            car_pos + cam_fwd_flat * 10.0
+        } else {
+            camera.eye + cam_fwd * 20.0
+        };
+        let light_vp = compute_shadow_view_proj(shadow_focus, shadow_sun_dir, SHADOW_HALF_EXTENT);
+
+        let frame_u = FrameUniform {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: inv_vp.to_cols_array_2d(),
+            light_view_proj: light_vp.to_cols_array_2d(),
+            eye_pos: camera.eye.extend(1.0).to_array(),
+            sun_dir: sun_dir.extend(0.0).to_array(),
+            ambient_color: [
+                atmo.ambient_color[0] * atmo.car_ambient_scale,
+                atmo.ambient_color[1] * atmo.car_ambient_scale,
+                atmo.ambient_color[2] * atmo.car_ambient_scale,
+                1.0,
+            ],
+            diffuse_color: [
+                atmo.diffuse_color[0] * atmo.car_diffuse_scale,
+                atmo.diffuse_color[1] * atmo.car_diffuse_scale,
+                atmo.diffuse_color[2] * atmo.car_diffuse_scale,
+                1.0,
+            ],
+            fog_color: [
+                atmo.fog_color[0],
+                atmo.fog_color[1],
+                atmo.fog_color[2],
+                atmo.fog_start,
+            ],
+            fog_params: [
+                atmo.fog_end,
+                atmo.fog_density,
+                atmo.overcast_factor,
+                atmo.sun_intensity,
+            ],
+            sky_zenith: [atmo.sky_zenith[0], atmo.sky_zenith[1], atmo.sky_zenith[2], 1.0],
+            sky_horizon: [
+                atmo.sky_horizon[0],
+                atmo.sky_horizon[1],
+                atmo.sky_horizon[2],
+                1.0,
+            ],
+            shadow_params: [
+                if self.shadows_enabled { 1.0 } else { 0.0 },
+                1.0 / SHADOW_MAP_SIZE as f32,
+                atmo.car_shadow_alpha,
+                0.045,
+            ],
+            weather_params: [
+                atmo.wetness,
+                atmo.specular_alpha,
+                atmo.specular_glossiness,
+                atmo.terrain_reflectance,
+            ],
+            models: self.models.map(|m| m.to_cols_array_2d()),
+        };
+        self.queue
+            .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
+        self.effects_renderer.upload(&self.queue, camera);
+        let detached_flags = self.detached_panels.map(|p| p.detached);
+        self.live_world_renderer.update_light_flares(
+            &self.queue,
+            camera,
+            self.models[1],
+            &self.car_light_flares,
+            self.car_lights,
+            detached_flags,
+        );
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rbr_frame_encoder"),
+            });
+
+        // 0. Real-time directional sunlight shadow map depth pass (2048x2048 Depth32Float).
+        if self.shadows_enabled {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rbr_shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            spass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            spass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            let mut cur_cutout: Option<bool> = None;
+            let mut cur_tex_set: Option<usize> = None;
+            let cull_radius = SHADOW_HALF_EXTENT + 140.0;
+            for d in &self.draws {
+                // Skip empty, sky, transparent, ghost slots (6..=10), inactive light switches,
+                // or evicted detached panel slots whose matrix was zeroed.
+                if d.index_count == 0
+                    || d.layer == RenderLayer::Sky
+                    || d.layer == RenderLayer::Transparent
+                    || (6..=10).contains(&d.transform_slot)
+                {
+                    continue;
+                }
+                if let Some((kind, pred_on)) = d.light_switch
+                    && self.car_lights.is_kind_on(kind) != pred_on
+                {
+                    continue;
+                }
+                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
+                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                {
+                    continue;
+                }
+                // Static stage chunks far outside the shadow frustum are skipped.
+                if d.transform_slot == 0 && d.bounds_center.distance(shadow_focus) > cull_radius {
+                    continue;
+                }
+                let use_cutout = d.alpha_cutout;
+                if cur_cutout != Some(use_cutout) {
+                    let pipe = if use_cutout {
+                        &self.shadow_cutout_pipeline
+                    } else {
+                        &self.shadow_opaque_pipeline
+                    };
+                    spass.set_pipeline(pipe);
+                    spass.set_bind_group(0, &self.shadow_frame_bind_group, &[]);
+                    cur_cutout = Some(use_cutout);
+                }
+                if cur_tex_set != Some(d.tex_set_idx) {
+                    spass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
+                    cur_tex_set = Some(d.tex_set_idx);
+                }
+                spass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
+                spass.draw_indexed(
+                    d.first_index..d.first_index + d.index_count,
+                    d.vertex_offset,
+                    0..1,
+                );
+            }
+        }
+
+        {
+            let depth_view = self.depth_view.as_ref().expect("depth view initialized");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rbr_main_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: f64::from(atmo.sky_horizon[0]),
+                            g: f64::from(atmo.sky_horizon[1]),
+                            b: f64::from(atmo.sky_horizon[2]),
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            // 1. Procedural sky gradient background
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+
+            // 2. Scene geometry passes (Sky -> Opaque -> Cutout -> Transparent)
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+
+            let mut cur_layer: Option<RenderLayer> = None;
+            let mut cur_tex_set: Option<usize> = None;
+
+            for d in &self.draws {
+                if d.index_count == 0 {
+                    continue;
+                }
+                if let Some((kind, pred_on)) = d.light_switch
+                    && self.car_lights.is_kind_on(kind) != pred_on
+                {
+                    continue;
+                }
+                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
+                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                {
+                    continue;
+                }
+                if d.lod != LodClass::Always {
+                    let dist = d.bounds_center.distance(camera.eye);
+                    if !d.lod.visible_at(dist) {
+                        continue;
+                    }
+                }
+                if cur_layer != Some(d.layer) {
+                    let pipe = match d.layer {
+                        RenderLayer::Sky | RenderLayer::Opaque => &self.opaque_pipeline,
+                        RenderLayer::Cutout => &self.cutout_pipeline,
+                        RenderLayer::Transparent => &self.transparent_pipeline,
+                    };
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    cur_layer = Some(d.layer);
+                }
+                if cur_tex_set != Some(d.tex_set_idx) {
+                    pass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
+                    cur_tex_set = Some(d.tex_set_idx);
+                }
+                pass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
+                pass.draw_indexed(
+                    d.first_index..d.first_index + d.index_count,
+                    d.vertex_offset,
+                    0..1,
+                );
+            }
+
+            // 2b. Live 6-DOF tumbling breakable trackside props (fences, poles, markers).
+            self.live_world_renderer.draw_dynamic_props(
+                &mut pass,
+                &self.opaque_pipeline,
+                &self.frame_bind_group,
+                &self.tex_set_bind_groups[self.white_tex_set_idx],
+            );
+
+            // 3. Dynamic tyre skidmarks, wheel-spray particles, 3D precipitation, and car light flares.
+            self.effects_renderer
+                .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
+            self.effects_renderer
+                .draw_particles(&mut pass, &self.shadow_frame_bind_group);
+            self.effects_renderer
+                .draw_precipitation(&mut pass, &self.shadow_frame_bind_group);
+            self.live_world_renderer
+                .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
+        }
+
+        if self.hud_state.is_some() || self.menu_state.is_some() {
+            self.hud_renderer.render(
+                &self.queue,
+                &mut encoder,
+                target_view,
+                (width, height),
+                self.hud_state.as_ref(),
+                self.menu_state.as_ref(),
+            );
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Renders a frame headlessly into an offscreen texture and returns tightly-packed `RGBA8` bytes.
+    pub fn render_to_rgba8(&mut self, width: u32, height: u32, camera: &Camera) -> Result<Vec<u8>> {
+        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen_color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render_to_view(&color_view, width, height, camera);
+
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let readback_size = u64::from(padded_bpr) * u64::from(height);
+
+        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen_readback"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback_encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| RenderError::Gpu(format!("readback channel error: {e}")))?
+            .map_err(|e| RenderError::Gpu(format!("buffer map failed: {e}")))?;
+
+        let mapped = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        let is_bgra = matches!(
+            self.color_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        for row in 0..height as usize {
+            let start = row * padded_bpr as usize;
+            let row_bytes = &mapped[start..start + unpadded_bpr as usize];
+            if is_bgra {
+                for px in row_bytes.as_chunks::<4>().0 {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            } else {
+                rgba.extend_from_slice(row_bytes);
+            }
+        }
+        drop(mapped);
+        readback_buf.unmap();
+        Ok(rgba)
+    }
+}
+
+/// Builds a texel-snapped directional sunlight orthographic view-projection matrix in LH Y-up
+/// space centered on `focus` with half-extent `half_ext` (meters).
+fn compute_shadow_view_proj(
+    focus: glam::Vec3,
+    sun_to_dir: glam::Vec3,
+    half_ext: f32,
+) -> glam::Mat4 {
+    let sun_dir = sun_to_dir.normalize_or(glam::Vec3::Y);
+    let up = if sun_dir.y.abs() > 0.96 {
+        glam::Vec3::Z
+    } else {
+        glam::Vec3::Y
+    };
+    let light_eye = focus + sun_dir * 140.0;
+    let view = glam::Mat4::look_at_lh(light_eye, focus, up);
+    // Snap shadow frustum center to shadow-map texel grid in light space to eliminate edge crawl.
+    let origin_ls = view.transform_point3(focus);
+    let texel_world = (2.0 * half_ext) / SHADOW_MAP_SIZE as f32;
+    let snapped_x = (origin_ls.x / texel_world).floor() * texel_world;
+    let snapped_y = (origin_ls.y / texel_world).floor() * texel_world;
+    let proj = glam::Mat4::orthographic_lh(
+        snapped_x - half_ext,
+        snapped_x + half_ext,
+        snapped_y - half_ext,
+        snapped_y + half_ext,
+        1.0,
+        320.0,
+    );
+    proj * view
+}
+
+/// Requests a `wgpu::Device` enabling `TEXTURE_COMPRESSION_BC` whenever the adapter supports it.
+pub fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue, bool)> {
+    let supports_bc = adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    let required_features = if supports_bc {
+        wgpu::Features::TEXTURE_COMPRESSION_BC
+    } else {
+        wgpu::Features::empty()
+    };
+
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("rbr_device"),
+            required_features,
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+        },
+        None,
+    ))
+    .map_err(|e| RenderError::Gpu(format!("request_device failed: {e}")))?;
+    Ok((device, queue, supports_bc))
+}
+
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    asset: &TextureAsset,
+    supports_bc: bool,
+) -> wgpu::TextureView {
+    match asset {
+        TextureAsset::Rgba8 {
+            name,
+            width,
+            height,
+            data,
+        } => upload_rgba8(device, queue, name, *width, *height, data),
+        TextureAsset::Dds { name, image } => upload_dds(device, queue, name, image, supports_bc),
+    }
+}
+
+fn upload_dds(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    name: &str,
+    image: &DdsImage,
+    supports_bc: bool,
+) -> wgpu::TextureView {
+    let can_hw_bc = supports_bc
+        && image.format.is_block_compressed()
+        && image.width.is_multiple_of(4)
+        && image.height.is_multiple_of(4);
+
+    if can_hw_bc {
+        let wgpu_fmt = match image.format {
+            DdsFormat::Bc1 => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+            DdsFormat::Bc2 => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+            DdsFormat::Bc3 => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+            _ => unreachable!(),
+        };
+        // Only upload mip levels whose physical size matches standard halving.
+        let mut valid_mips = Vec::new();
+        let mut ew = image.width;
+        let mut eh = image.height;
+        for m in &image.mips {
+            if m.width != ew || m.height != eh {
+                break;
+            }
+            valid_mips.push(m);
+            if ew == 1 && eh == 1 {
+                break;
+            }
+            ew = (ew / 2).max(1);
+            eh = (eh / 2).max(1);
+        }
+        let mip_count = valid_mips.len().max(1) as u32;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(name),
+            size: wgpu::Extent3d {
+                width: image.width,
+                height: image.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu_fmt,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        for (level, mip) in valid_mips.iter().enumerate() {
+            // wgpu requires block-aligned physical copy extents for BC textures (multiples of 4).
+            let copy_w = mip.width.div_ceil(4) * 4;
+            let copy_h = mip.height.div_ceil(4) * 4;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &mip.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(image.format.bytes_per_row(mip.width)),
+                    rows_per_image: Some(mip.height.div_ceil(4)),
+                },
+                wgpu::Extent3d {
+                    width: copy_w,
+                    height: copy_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        return tex.create_view(&wgpu::TextureViewDescriptor::default());
+    }
+
+    // Fallback: CPU-decode all valid mip levels to RGBA8UnormSrgb (handles uncompressed, A8, non-4x4, or non-BC GPU).
+    if let Ok(rgba) = image.decode_rgba8(0) {
+        return upload_rgba8(device, queue, name, image.width, image.height, &rgba);
+    }
+    upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255])
+}
+
+fn upload_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    name: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(name),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width.max(1) * 4),
+            rows_per_image: Some(height.max(1)),
+        },
+        wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+    );
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}

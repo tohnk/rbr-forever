@@ -1,0 +1,621 @@
+//! Stage session state machine: countdown, false-start penalty, split/finish timing, off-track
+//! Call-for-Help recovery, pacenote coordination, and discrete vehicle audio events.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use glam::Vec3;
+use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
+use rbr_formats::dls::{DlsFile, DlsStageMarkers};
+use rbr_formats::pacenote::PaceNoteCatalog;
+use rbr_physics::{CarInputs, VehicleState};
+
+use crate::driveline::{DrivelineProjection, DrivelineTrack};
+use crate::pacenotes::{HudPaceNote, PaceNoteScheduler};
+
+/// Penalty seconds for rolling past the start threshold during countdown.
+pub const FALSE_START_PENALTY_S: f32 = 10.0;
+/// Penalty seconds for invoking Call-for-Help recovery back to the driveline.
+pub const CALL_FOR_HELP_PENALTY_S: f32 = 5.0;
+/// Default rally start countdown duration (seconds; emits `3`, `2`, `1`, `GO!`).
+pub const DEFAULT_COUNTDOWN_S: f32 = 3.2;
+
+/// Finalized stage timing summary once the car crosses the `.dls` Finish marker (`note_id = 22`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageResult {
+    pub raw_time_s: f32,
+    pub penalties_s: f32,
+    pub total_time_s: f32,
+    pub split1_s: Option<f32>,
+    pub split2_s: Option<f32>,
+    pub false_start: bool,
+    pub resets_count: u32,
+    pub impact_count: u32,
+}
+
+/// Lifecycle phase of a stage run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StagePhase {
+    Countdown { remaining_s: f32 },
+    Running,
+    Finished(StageResult),
+}
+
+/// Visual emphasis class for center-screen HUD banners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerKind {
+    Countdown,
+    Go,
+    Split,
+    Finish,
+    Warning,
+}
+
+/// Timed center-screen notification banner rendered by the HUD.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageBanner {
+    pub title: String,
+    pub subtitle: String,
+    pub kind: BannerKind,
+    pub remaining_s: f32,
+}
+
+/// Discrete gameplay and mechanical events emitted each update step for audio & logging.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StageEvent {
+    /// Start beep: `3`, `2`, `1`, or `0` (`GO!`).
+    CountdownBeep(u8),
+    FalseStart {
+        penalty_s: f32,
+    },
+    SplitCrossed {
+        split_index: u8,
+        time_s: f32,
+    },
+    StageFinished {
+        total_time_s: f32,
+    },
+    CallForHelpReset {
+        penalty_s: f32,
+    },
+    PaceNoteAudio {
+        label: String,
+        clips: Vec<PathBuf>,
+    },
+    GearChanged {
+        old_gear: usize,
+        new_gear: usize,
+    },
+    TurboBlowOff {
+        intensity: f32,
+    },
+    ExhaustBackfire {
+        intensity: f32,
+    },
+    ChassisImpact {
+        intensity: f32,
+    },
+}
+
+/// Complete live stage gameplay state for a single rally run.
+#[derive(Debug, Clone)]
+pub struct StageSession {
+    pub stage_name: String,
+    pub stage_index: i32,
+    pub driveline: DrivelineTrack,
+    pub markers: DlsStageMarkers,
+    pub pacenotes: PaceNoteScheduler,
+    pub phase: StagePhase,
+    pub race_time_s: f32,
+    pub penalties_s: f32,
+    pub false_start: bool,
+    pub split1_s: Option<f32>,
+    pub split2_s: Option<f32>,
+    pub resets_count: u32,
+    pub impact_count: u32,
+    pub banner: Option<StageBanner>,
+    pub projection: DrivelineProjection,
+    pub total_steps: u32,
+    start_pos_phys: Vec3,
+    start_dist_m: f32,
+    last_beep_sent: Option<u8>,
+    prev_gear_idx: usize,
+    prev_throttle: f32,
+    prev_vel_phys: Vec3,
+    bov_cooldown_s: f32,
+    backfire_cooldown_s: f32,
+    impact_cooldown_s: f32,
+    skip_countdown: bool,
+}
+
+impl StageSession {
+    /// Loads driveline, `.dls` / `pacenotes.ini` stage markers & callout notes, and `Plugins/PaceNote/`
+    /// voice catalog for either a classic stage stem or a BTB/RX stage directory.
+    #[must_use]
+    pub fn load_for_stage(
+        game_root: &Path,
+        stage_base: &Path,
+        start_pos_phys: Vec3,
+        skip_countdown: bool,
+    ) -> Self {
+        if is_btb_stage_dir(stage_base)
+            && let Ok(btb) = BtbStage::load_metadata(stage_base)
+        {
+            let driveline = DrivelineTrack::load_for_stage(stage_base);
+            let initial_proj = driveline.project(start_pos_phys, None);
+            let markers = btb
+                .stage_markers
+                .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
+            let catalog = PaceNoteCatalog::load_from_game_root(game_root);
+            let pacenotes = PaceNoteScheduler::new(btb.callout_notes, catalog);
+            return Self::from_parts(
+                btb.info.name,
+                41, // Classic rbr_rx BTB map slot
+                driveline,
+                markers,
+                pacenotes,
+                start_pos_phys,
+                skip_countdown,
+            );
+        }
+
+        let stage_name = stage_base
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("stage")
+            .to_string();
+        let stage_index = parse_stage_index(&stage_name);
+
+        let driveline = DrivelineTrack::load_for_stage(stage_base);
+        let initial_proj = driveline.project(start_pos_phys, None);
+
+        let dls_opt = fs::read(stage_base.with_extension("dls"))
+            .ok()
+            .and_then(|b| DlsFile::parse(&b).ok());
+
+        let (markers, callout_notes) = if let Some(dls) = &dls_opt {
+            let m = dls
+                .stage_markers()
+                .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
+            (m, dls.callout_notes())
+        } else {
+            (
+                synth_markers(&driveline, initial_proj.distance_m),
+                Vec::new(),
+            )
+        };
+
+        let catalog = PaceNoteCatalog::load_from_game_root(game_root);
+        let pacenotes = PaceNoteScheduler::new(callout_notes, catalog);
+
+        Self::from_parts(
+            stage_name,
+            stage_index,
+            driveline,
+            markers,
+            pacenotes,
+            start_pos_phys,
+            skip_countdown,
+        )
+    }
+
+    /// Constructs a `StageSession` directly from parsed components (also convenient for unit tests).
+    #[must_use]
+    pub fn from_parts(
+        stage_name: String,
+        stage_index: i32,
+        driveline: DrivelineTrack,
+        markers: DlsStageMarkers,
+        mut pacenotes: PaceNoteScheduler,
+        start_pos_phys: Vec3,
+        skip_countdown: bool,
+    ) -> Self {
+        let projection = driveline.project(start_pos_phys, None);
+        let start_dist_m = if (projection.distance_m - markers.start_m).abs() < 150.0 {
+            projection.distance_m
+        } else {
+            markers.start_m
+        };
+        pacenotes.seek_to_distance(start_dist_m);
+
+        let (phase, banner) = if skip_countdown {
+            (StagePhase::Running, None)
+        } else {
+            (
+                StagePhase::Countdown {
+                    remaining_s: DEFAULT_COUNTDOWN_S,
+                },
+                Some(StageBanner {
+                    title: "3".to_string(),
+                    subtitle: "GET READY".to_string(),
+                    kind: BannerKind::Countdown,
+                    remaining_s: 1.0,
+                }),
+            )
+        };
+
+        Self {
+            stage_name,
+            stage_index,
+            driveline,
+            markers,
+            pacenotes,
+            phase,
+            race_time_s: 0.0,
+            penalties_s: 0.0,
+            false_start: false,
+            split1_s: None,
+            split2_s: None,
+            resets_count: 0,
+            impact_count: 0,
+            banner,
+            projection,
+            total_steps: 0,
+            start_pos_phys,
+            start_dist_m,
+            last_beep_sent: None,
+            prev_gear_idx: 2,
+            prev_throttle: 0.0,
+            prev_vel_phys: Vec3::ZERO,
+            bov_cooldown_s: 0.0,
+            backfire_cooldown_s: 0.0,
+            impact_cooldown_s: 0.0,
+            skip_countdown,
+        }
+    }
+
+    /// Resets the stage run cleanly back to the start line (used on `R` full restart).
+    pub fn reset(&mut self) {
+        self.projection = self.driveline.project(self.start_pos_phys, None);
+        self.pacenotes.seek_to_distance(self.start_dist_m);
+        self.race_time_s = 0.0;
+        self.penalties_s = 0.0;
+        self.false_start = false;
+        self.split1_s = None;
+        self.split2_s = None;
+        self.resets_count = 0;
+        self.impact_count = 0;
+        self.last_beep_sent = None;
+        self.prev_gear_idx = 2;
+        self.prev_throttle = 0.0;
+        self.prev_vel_phys = Vec3::ZERO;
+        self.bov_cooldown_s = 0.0;
+        self.backfire_cooldown_s = 0.0;
+        self.impact_cooldown_s = 0.0;
+
+        if self.skip_countdown {
+            self.phase = StagePhase::Running;
+            self.banner = None;
+        } else {
+            self.phase = StagePhase::Countdown {
+                remaining_s: DEFAULT_COUNTDOWN_S,
+            };
+            self.banner = Some(StageBanner {
+                title: "3".to_string(),
+                subtitle: "GET READY".to_string(),
+                kind: BannerKind::Countdown,
+                remaining_s: 1.0,
+            });
+        }
+    }
+
+    /// Total elapsed stage length in meters (`finish_m - start_dist_m`).
+    #[must_use]
+    pub fn stage_length_m(&self) -> f32 {
+        (self.markers.finish_m - self.start_dist_m).max(1.0)
+    }
+
+    /// Normalized stage completion in `0.0..=1.0`.
+    #[must_use]
+    pub fn progress_01(&self) -> f32 {
+        ((self.projection.distance_m - self.start_dist_m) / self.stage_length_m()).clamp(0.0, 1.0)
+    }
+
+    /// Remaining distance to the finish line in meters.
+    #[must_use]
+    pub fn distance_to_finish_m(&self) -> f32 {
+        (self.markers.finish_m - self.projection.distance_m).max(0.0)
+    }
+
+    /// Total time including penalties (`race_time_s + penalties_s`).
+    #[must_use]
+    pub fn total_time_s(&self) -> f32 {
+        self.race_time_s + self.penalties_s
+    }
+
+    /// Active pacenote for HUD display (falls back to peeking the very first upcoming note while
+    /// sitting on the start line so the co-driver card is immediately informative).
+    #[must_use]
+    pub fn display_pacenote(&self) -> Option<HudPaceNote> {
+        if let Some(active) = self.pacenotes.active_note() {
+            return Some(active.clone());
+        }
+        let peek = self.pacenotes.peek_next(self.projection.distance_m)?;
+        if peek.distance_ahead_m <= 160.0 {
+            Some(peek)
+        } else {
+            None
+        }
+    }
+
+    /// True when the car has drifted significantly off the road centerline (`> 14 m`).
+    #[must_use]
+    pub fn is_off_track(&self) -> bool {
+        self.projection.lateral_offset_m > 14.0
+    }
+
+    /// Computes a Call-for-Help recovery respawn pose `(pos_phys, fwd_phys)` on the nearest
+    /// driveline centerline point, applying the standard `+5s` penalty while the stage is running.
+    pub fn trigger_call_for_help(&mut self) -> (Vec3, Vec3, StageEvent) {
+        let penalty_s = if matches!(self.phase, StagePhase::Running) {
+            self.penalties_s += CALL_FOR_HELP_PENALTY_S;
+            self.resets_count += 1;
+            CALL_FOR_HELP_PENALTY_S
+        } else {
+            0.0
+        };
+
+        let (pos, fwd) = self
+            .driveline
+            .sample_at_distance(self.projection.distance_m)
+            .unwrap_or((self.projection.nearest_point, self.projection.forward_tangent));
+
+        self.pacenotes.seek_to_distance(self.projection.distance_m);
+        self.prev_vel_phys = Vec3::ZERO;
+        if penalty_s > 0.0 {
+            self.banner = Some(StageBanner {
+                title: "CALL FOR HELP".to_string(),
+                subtitle: format!("+{penalty_s:.0}s PENALTY"),
+                kind: BannerKind::Warning,
+                remaining_s: 2.5,
+            });
+        }
+        (pos, fwd, StageEvent::CallForHelpReset { penalty_s })
+    }
+
+    /// Advances the stage loop by `dt` seconds given the latest vehicle state and driver inputs.
+    pub fn update(
+        &mut self,
+        vehicle: &VehicleState,
+        inputs: &CarInputs,
+        dt: f32,
+    ) -> Vec<StageEvent> {
+        let dt = dt.clamp(0.0, 0.1);
+        self.total_steps = self.total_steps.wrapping_add(1);
+        self.bov_cooldown_s = (self.bov_cooldown_s - dt).max(0.0);
+        self.backfire_cooldown_s = (self.backfire_cooldown_s - dt).max(0.0);
+        self.impact_cooldown_s = (self.impact_cooldown_s - dt).max(0.0);
+
+        // Decay timed HUD banners (except persistent Finish summary).
+        if let Some(b) = &mut self.banner
+            && b.kind != BannerKind::Finish
+        {
+            b.remaining_s -= dt;
+            if b.remaining_s <= 0.0 {
+                self.banner = None;
+            }
+        }
+
+        let mut events = Vec::new();
+
+        // Update driveline projection.
+        self.projection = self
+            .driveline
+            .project(vehicle.cog_pos_phys, Some(self.projection.segment_index));
+
+        // 1. Mechanical & chassis audio triggers (active in all phases so revving at the start line works!).
+        if vehicle.gear_idx != self.prev_gear_idx {
+            events.push(StageEvent::GearChanged {
+                old_gear: self.prev_gear_idx,
+                new_gear: vehicle.gear_idx,
+            });
+            self.prev_gear_idx = vehicle.gear_idx;
+        }
+
+        if self.prev_throttle > 0.55
+            && inputs.throttle < 0.15
+            && vehicle.engine_rpm > 4500.0
+            && self.bov_cooldown_s <= 0.0
+        {
+            let intensity = ((vehicle.engine_rpm - 4000.0) / 3500.0).clamp(0.25, 1.0);
+            events.push(StageEvent::TurboBlowOff { intensity });
+            self.bov_cooldown_s = 0.65;
+            if vehicle.engine_rpm > 5400.0 && self.backfire_cooldown_s <= 0.0 {
+                events.push(StageEvent::ExhaustBackfire { intensity });
+                self.backfire_cooldown_s = 1.1;
+            }
+        }
+        self.prev_throttle = inputs.throttle;
+
+        let dv = (vehicle.linear_vel_phys - self.prev_vel_phys).length();
+        self.prev_vel_phys = vehicle.linear_vel_phys;
+        // Fire ChassisImpact from real rigid-body collision impulse (> 500 N·s threshold from
+        // `RBR!0x004f12a0` / `NGP!0x1018544c`) or fallback sudden delta-V (> 6.5 m/s).
+        let impulse_hit = vehicle.last_impact_impulse_ns > 500.0;
+        if (impulse_hit || dv > 6.5) && self.impact_cooldown_s <= 0.0 && self.total_steps > 5 {
+            let intensity = if impulse_hit {
+                ((vehicle.last_impact_impulse_ns - 500.0) / 10_500.0).clamp(0.15, 1.0)
+            } else {
+                ((dv - 6.0) / 14.0).clamp(0.2, 1.0)
+            };
+            self.impact_count += 1;
+            self.impact_cooldown_s = 0.45;
+            events.push(StageEvent::ChassisImpact { intensity });
+        }
+
+        // 2. Stage lifecycle state machine.
+        match &mut self.phase {
+            StagePhase::Countdown { remaining_s } => {
+                *remaining_s -= dt;
+
+                // False-start detection if car creeps > 0.75 m horizontally before GO!
+                let creep_m = (vehicle.cog_pos_phys - self.start_pos_phys)
+                    .truncate()
+                    .length();
+                if !self.false_start && creep_m > 0.75 && *remaining_s > 0.05 {
+                    self.false_start = true;
+                    self.penalties_s += FALSE_START_PENALTY_S;
+                    self.banner = Some(StageBanner {
+                        title: "FALSE START!".to_string(),
+                        subtitle: format!("+{FALSE_START_PENALTY_S:.0}s PENALTY"),
+                        kind: BannerKind::Warning,
+                        remaining_s: 2.2,
+                    });
+                    events.push(StageEvent::FalseStart {
+                        penalty_s: FALSE_START_PENALTY_S,
+                    });
+                }
+
+                if *remaining_s > 0.0 {
+                    let count_digit = remaining_s.ceil().clamp(1.0, 3.0) as u8;
+                    if self.last_beep_sent != Some(count_digit) {
+                        self.last_beep_sent = Some(count_digit);
+                        events.push(StageEvent::CountdownBeep(count_digit));
+                        if !self.false_start {
+                            self.banner = Some(StageBanner {
+                                title: count_digit.to_string(),
+                                subtitle: "HOLD BRAKE / HANDBRAKE".to_string(),
+                                kind: BannerKind::Countdown,
+                                remaining_s: 0.95,
+                            });
+                        }
+                    }
+                } else {
+                    self.phase = StagePhase::Running;
+                    self.last_beep_sent = Some(0);
+                    events.push(StageEvent::CountdownBeep(0));
+                    self.banner = Some(StageBanner {
+                        title: "GO!".to_string(),
+                        subtitle: if self.false_start {
+                            format!("FALSE START +{FALSE_START_PENALTY_S:.0}s")
+                        } else {
+                            self.stage_name.clone()
+                        },
+                        kind: BannerKind::Go,
+                        remaining_s: 1.4,
+                    });
+                }
+            }
+            StagePhase::Running => {
+                self.race_time_s += dt;
+                let dist = self.projection.distance_m;
+
+                // Check Split 1 & Split 2 crossings.
+                if self.split1_s.is_none()
+                    && let Some(s1_m) = self.markers.split1_m
+                    && dist >= s1_m
+                {
+                    let t = self.total_time_s();
+                    self.split1_s = Some(t);
+                    self.banner = Some(StageBanner {
+                        title: "SPLIT 1".to_string(),
+                        subtitle: format_stage_time(t),
+                        kind: BannerKind::Split,
+                        remaining_s: 3.0,
+                    });
+                    events.push(StageEvent::SplitCrossed {
+                        split_index: 1,
+                        time_s: t,
+                    });
+                }
+
+                if self.split2_s.is_none()
+                    && let Some(s2_m) = self.markers.split2_m
+                    && dist >= s2_m
+                {
+                    let t = self.total_time_s();
+                    self.split2_s = Some(t);
+                    self.banner = Some(StageBanner {
+                        title: "SPLIT 2".to_string(),
+                        subtitle: format_stage_time(t),
+                        kind: BannerKind::Split,
+                        remaining_s: 3.0,
+                    });
+                    events.push(StageEvent::SplitCrossed {
+                        split_index: 2,
+                        time_s: t,
+                    });
+                }
+
+                // Update co-driver pacenotes along the driveline.
+                for trig in self.pacenotes.update(dist, vehicle.forward_speed_mps, dt) {
+                    events.push(StageEvent::PaceNoteAudio {
+                        label: trig.hud_note.label,
+                        clips: trig.voice_clips,
+                    });
+                }
+
+                // Check Finish crossing.
+                if dist >= self.markers.finish_m {
+                    let result = StageResult {
+                        raw_time_s: self.race_time_s,
+                        penalties_s: self.penalties_s,
+                        total_time_s: self.total_time_s(),
+                        split1_s: self.split1_s,
+                        split2_s: self.split2_s,
+                        false_start: self.false_start,
+                        resets_count: self.resets_count,
+                        impact_count: self.impact_count,
+                    };
+                    let subtitle = if result.penalties_s > 0.0 {
+                        format!(
+                            "{} (INCL +{:.0}s PEN)",
+                            format_stage_time(result.total_time_s),
+                            result.penalties_s
+                        )
+                    } else {
+                        format_stage_time(result.total_time_s)
+                    };
+                    self.banner = Some(StageBanner {
+                        title: "STAGE FINISH!".to_string(),
+                        subtitle,
+                        kind: BannerKind::Finish,
+                        remaining_s: f32::INFINITY,
+                    });
+                    events.push(StageEvent::StageFinished {
+                        total_time_s: result.total_time_s,
+                    });
+                    self.phase = StagePhase::Finished(result);
+                }
+            }
+            StagePhase::Finished(_) => {}
+        }
+
+        events
+    }
+}
+
+/// Formats seconds as rally `MM:SS.cc` (e.g. `01:42.38`).
+#[must_use]
+pub fn format_stage_time(seconds: f32) -> String {
+    let clamped = seconds.max(0.0);
+    let total_cs = (clamped * 100.0).floor() as u64;
+    let cs = total_cs % 100;
+    let total_s = total_cs / 100;
+    let s = total_s % 60;
+    let m = total_s / 60;
+    format!("{m:02}:{s:02}.{cs:02}")
+}
+
+fn synth_markers(driveline: &DrivelineTrack, start_m: f32) -> DlsStageMarkers {
+    let total = driveline.total_length_m().max(start_m + 500.0);
+    let span = (total - start_m).max(100.0);
+    DlsStageMarkers {
+        start_m,
+        split1_m: Some(start_m + span / 3.0),
+        split2_m: Some(start_m + 2.0 * span / 3.0),
+        finish_m: total,
+        stop_control_m: Some(total + 50.0),
+    }
+}
+
+fn parse_stage_index(stage_name: &str) -> i32 {
+    let lower = stage_name.to_ascii_lowercase();
+    let digits: String = lower
+        .strip_prefix("track-")
+        .unwrap_or(&lower)
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<i32>().unwrap_or(0)
+}

@@ -1,0 +1,453 @@
+//! NGP 7.5 binary UDP telemetry broadcaster matching `Plugins/NGP/sdk/rbr.telemetry.data.TelemetryData.h`.
+//!
+//! Exact `#pragma pack(push, 1)` wire layout: **664 bytes**, little-endian:
+//! - `totalSteps_: u32` (4 B)
+//! - `stage_: Stage` (20 B)
+//! - `control_: Control` (32 B)
+//! - `car_: Car` (608 B = 32 B header + 2×24 B `Motion` + 16 B `Engine` + 4×128 B `Suspension`)
+
+use std::net::{SocketAddr, UdpSocket};
+
+use glam::{EulerRot, Vec3};
+use rbr_physics::{CarInputs, VehicleState};
+
+use crate::stage_loop::StageSession;
+
+/// Exact byte length of `rbr::telemetry::data::TelemetryData` (`#pragma pack(push, 1)`).
+pub const NGP_TELEMETRY_PACKET_SIZE: usize = 664;
+
+/// Default NGP UDP telemetry target (`127.0.0.1:6776`, compatible with SimHub / Rallysimfans tools).
+pub const NGP_DEFAULT_UDP_ADDR: &str = "127.0.0.1:6776";
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TireSegmentTelemetry {
+    pub temperature: f32,
+    pub wear: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WheelTelemetry {
+    pub spring_deflection: f32,
+    pub rollbar_force: f32,
+    pub spring_force: f32,
+    pub damper_force: f32,
+    pub strut_force: f32,
+    pub helper_spring_active: i32,
+    pub damper_damage: f32,
+    pub damper_piston_vel: f32,
+    pub brake_layer_temp: f32,
+    pub brake_temp: f32,
+    pub brake_wear: f32,
+    pub tire_pressure: f32,
+    pub tire_temp: f32,
+    pub tire_carcass_temp: f32,
+    pub tire_tread_temp: f32,
+    pub tire_current_segment: u32,
+    pub tire_segments: [TireSegmentTelemetry; 8],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MotionTelemetry {
+    pub surge: f32,
+    pub sway: f32,
+    pub heave: f32,
+    pub roll: f32,
+    pub pitch: f32,
+    pub yaw: f32,
+}
+
+/// Complete NGP 7.5 telemetry frame matching `rbr::telemetry::data::TelemetryData`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NgpTelemetryPacket {
+    pub total_steps: u32,
+    // Stage (20 bytes)
+    pub stage_index: i32,
+    pub stage_progress: f32,
+    pub stage_race_time: f32,
+    pub stage_driveline_location: f32,
+    pub stage_distance_to_end: f32,
+    // Control (32 bytes)
+    pub steering: f32,
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: f32,
+    pub clutch: f32,
+    pub gear: i32,
+    pub footbrake_pressure: f32,
+    pub handbrake_pressure: f32,
+    // Car (608 bytes)
+    pub car_index: i32,
+    pub speed_kph: f32,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub pos_z: f32,
+    pub roll_deg: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
+    pub velocities: MotionTelemetry,
+    pub accelerations: MotionTelemetry,
+    pub engine_rpm: f32,
+    pub radiator_coolant_temp: f32,
+    pub engine_coolant_temp: f32,
+    pub engine_temp: f32,
+    /// `[LF, RF, LB, RB]`.
+    pub suspensions: [WheelTelemetry; 4],
+}
+
+impl NgpTelemetryPacket {
+    /// Builds a telemetry packet from the current stage session & vehicle simulation state.
+    #[must_use]
+    pub fn from_live(
+        session: &StageSession,
+        vehicle: &VehicleState,
+        inputs: &CarInputs,
+        prev_local_vel: Vec3,
+        dt: f32,
+    ) -> Self {
+        let inv_rot = vehicle.orientation_phys.inverse();
+        let local_vel = inv_rot * vehicle.linear_vel_phys;
+        let local_ang = inv_rot * vehicle.angular_vel_phys;
+        let inv_dt = if dt > 1e-4 { 1.0 / dt } else { 0.0 };
+        let local_acc = (local_vel - prev_local_vel) * inv_dt;
+        let (yaw_rad, pitch_rad, roll_rad) = vehicle.orientation_phys.to_euler(EulerRot::ZXY);
+
+        // NGP TelemetryData uses RBR gear numbering: 0=R, 1=N, 2=1st, 3=2nd, ... (exact match!).
+        let suspensions = std::array::from_fn(|i| {
+            let w = &vehicle.wheels[i];
+            let tire_segments = std::array::from_fn(|s| TireSegmentTelemetry {
+                temperature: w.tyre_sector_temps_k[s],
+                wear: w.tyre_sector_wear[s],
+            });
+            WheelTelemetry {
+                spring_deflection: w.compression,
+                rollbar_force: w.rollbar_force_n,
+                spring_force: w.spring_force_n,
+                damper_force: w.damper_force_n,
+                strut_force: w.normal_load,
+                helper_spring_active: i32::from(w.helper_spring_active),
+                damper_damage: w.damper_fade,
+                damper_piston_vel: w.compression_vel,
+                brake_layer_temp: w.brake_surf_temp_k,
+                brake_temp: w.brake_core_temp_k,
+                // Exact NGP SDK scaling: `brake_wear_counter * 6.6666665e-8` maps `0..1.5e9` -> `0..100%`.
+                brake_wear: w.brake_wear * 6.666_666_5e-8,
+                tire_pressure: w.tyre_pressure_pa,
+                tire_temp: w.tyre_surface_temp_k,
+                tire_carcass_temp: w.tyre_carcass_temp_k,
+                tire_tread_temp: w.tyre_tread_temp_k,
+                tire_current_segment: w.tyre_current_sector,
+                tire_segments,
+            }
+        });
+
+        Self {
+            total_steps: session.total_steps,
+            stage_index: session.stage_index,
+            stage_progress: session.progress_01(),
+            stage_race_time: session.race_time_s,
+            stage_driveline_location: session.projection.distance_m,
+            stage_distance_to_end: session.distance_to_finish_m(),
+            steering: inputs.steer,
+            throttle: inputs.throttle,
+            brake: inputs.brake,
+            handbrake: inputs.handbrake,
+            clutch: 1.0 - vehicle.clutch_engagement,
+            gear: vehicle.gear_idx as i32,
+            footbrake_pressure: vehicle.footbrake_pressure_pa,
+            handbrake_pressure: vehicle.handbrake_pressure_pa,
+            car_index: 0,
+            speed_kph: vehicle.speed_kmh,
+            pos_x: vehicle.cog_pos_phys.x,
+            pos_y: vehicle.cog_pos_phys.y,
+            pos_z: vehicle.cog_pos_phys.z,
+            roll_deg: roll_rad.to_degrees(),
+            pitch_deg: pitch_rad.to_degrees(),
+            yaw_deg: yaw_rad.to_degrees(),
+            velocities: MotionTelemetry {
+                surge: -local_vel.y,
+                sway: local_vel.x,
+                heave: local_vel.z,
+                roll: local_ang.y,
+                pitch: local_ang.x,
+                yaw: local_ang.z,
+            },
+            accelerations: MotionTelemetry {
+                surge: -local_acc.y,
+                sway: local_acc.x,
+                heave: local_acc.z,
+                roll: 0.0,
+                pitch: 0.0,
+                yaw: 0.0,
+            },
+            engine_rpm: vehicle.engine_rpm,
+            radiator_coolant_temp: vehicle.radiator_coolant_temp_k,
+            engine_coolant_temp: vehicle.engine_coolant_temp_k,
+            engine_temp: vehicle.engine_temp_k,
+            suspensions,
+        }
+    }
+
+    /// Encodes the packet into the exact 664-byte little-endian `#pragma pack(1)` NGP 7.5 payload.
+    #[must_use]
+    pub fn encode_le(&self) -> [u8; NGP_TELEMETRY_PACKET_SIZE] {
+        struct Writer {
+            buf: [u8; NGP_TELEMETRY_PACKET_SIZE],
+            off: usize,
+        }
+        impl Writer {
+            fn push_u32(&mut self, v: u32) {
+                self.buf[self.off..self.off + 4].copy_from_slice(&v.to_le_bytes());
+                self.off += 4;
+            }
+            fn push_i32(&mut self, v: i32) {
+                self.buf[self.off..self.off + 4].copy_from_slice(&v.to_le_bytes());
+                self.off += 4;
+            }
+            fn push_f32(&mut self, v: f32) {
+                self.buf[self.off..self.off + 4].copy_from_slice(&v.to_le_bytes());
+                self.off += 4;
+            }
+        }
+
+        let mut w = Writer {
+            buf: [0u8; NGP_TELEMETRY_PACKET_SIZE],
+            off: 0,
+        };
+
+        // TelemetryData::totalSteps_ (0..4)
+        w.push_u32(self.total_steps);
+
+        // Stage (4..24)
+        w.push_i32(self.stage_index);
+        w.push_f32(self.stage_progress);
+        w.push_f32(self.stage_race_time);
+        w.push_f32(self.stage_driveline_location);
+        w.push_f32(self.stage_distance_to_end);
+
+        // Control (24..56)
+        w.push_f32(self.steering);
+        w.push_f32(self.throttle);
+        w.push_f32(self.brake);
+        w.push_f32(self.handbrake);
+        w.push_f32(self.clutch);
+        w.push_i32(self.gear);
+        w.push_f32(self.footbrake_pressure);
+        w.push_f32(self.handbrake_pressure);
+
+        // Car header (56..88)
+        w.push_i32(self.car_index);
+        w.push_f32(self.speed_kph);
+        w.push_f32(self.pos_x);
+        w.push_f32(self.pos_y);
+        w.push_f32(self.pos_z);
+        w.push_f32(self.roll_deg);
+        w.push_f32(self.pitch_deg);
+        w.push_f32(self.yaw_deg);
+
+        // Car::velocities_ (88..112) & accelerations_ (112..136)
+        for m in [self.velocities, self.accelerations] {
+            w.push_f32(m.surge);
+            w.push_f32(m.sway);
+            w.push_f32(m.heave);
+            w.push_f32(m.roll);
+            w.push_f32(m.pitch);
+            w.push_f32(m.yaw);
+        }
+
+        // Car::engine_ (136..152)
+        w.push_f32(self.engine_rpm);
+        w.push_f32(self.radiator_coolant_temp);
+        w.push_f32(self.engine_coolant_temp);
+        w.push_f32(self.engine_temp);
+
+        // Car::suspension{LF,RF,LB,RB}_ (152..664 = 4 * 128 bytes)
+        for s in self.suspensions {
+            w.push_f32(s.spring_deflection);
+            w.push_f32(s.rollbar_force);
+            w.push_f32(s.spring_force);
+            w.push_f32(s.damper_force);
+            w.push_f32(s.strut_force);
+            w.push_i32(s.helper_spring_active);
+            w.push_f32(s.damper_damage);
+            w.push_f32(s.damper_piston_vel);
+            w.push_f32(s.brake_layer_temp);
+            w.push_f32(s.brake_temp);
+            w.push_f32(s.brake_wear);
+            w.push_f32(s.tire_pressure);
+            w.push_f32(s.tire_temp);
+            w.push_f32(s.tire_carcass_temp);
+            w.push_f32(s.tire_tread_temp);
+            w.push_u32(s.tire_current_segment);
+            for seg in s.tire_segments {
+                w.push_f32(seg.temperature);
+                w.push_f32(seg.wear);
+            }
+        }
+
+        debug_assert_eq!(w.off, NGP_TELEMETRY_PACKET_SIZE);
+        w.buf
+    }
+}
+
+/// Non-blocking UDP broadcaster sending 664-byte NGP 7.5 telemetry packets to external apps.
+pub struct UdpTelemetryBroadcaster {
+    socket: UdpSocket,
+    target: SocketAddr,
+    prev_local_vel: Vec3,
+}
+
+impl UdpTelemetryBroadcaster {
+    pub fn bind(target: SocketAddr) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            target,
+            prev_local_vel: Vec3::ZERO,
+        })
+    }
+
+    pub fn send_live(
+        &mut self,
+        session: &StageSession,
+        vehicle: &VehicleState,
+        inputs: &CarInputs,
+        dt: f32,
+    ) {
+        let pkt = NgpTelemetryPacket::from_live(session, vehicle, inputs, self.prev_local_vel, dt);
+        self.prev_local_vel = vehicle.orientation_phys.inverse() * vehicle.linear_vel_phys;
+        let bytes = pkt.encode_le();
+        let _ = self.socket.send_to(&bytes, self.target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_exact_664_byte_ngp_packet_layout() {
+        let mut pkt = NgpTelemetryPacket {
+            total_steps: 42,
+            stage_index: 127,
+            stage_progress: 0.5,
+            stage_race_time: 123.45,
+            stage_driveline_location: 4200.0,
+            stage_distance_to_end: 4315.0,
+            steering: -0.25,
+            throttle: 0.9,
+            gear: 4,
+            speed_kph: 118.5,
+            engine_rpm: 6750.0,
+            ..Default::default()
+        };
+        pkt.suspensions[3].tire_current_segment = 7;
+
+        let buf = pkt.encode_le();
+        assert_eq!(buf.len(), 664);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 42);
+        assert_eq!(i32::from_le_bytes(buf[4..8].try_into().unwrap()), 127);
+        assert!((f32::from_le_bytes(buf[8..12].try_into().unwrap()) - 0.5).abs() < 1e-6);
+        assert_eq!(i32::from_le_bytes(buf[44..48].try_into().unwrap()), 4);
+        assert!((f32::from_le_bytes(buf[60..64].try_into().unwrap()) - 118.5).abs() < 1e-5);
+        assert!((f32::from_le_bytes(buf[136..140].try_into().unwrap()) - 6750.0).abs() < 1e-4);
+        // Last wheel (RB) tire_current_segment is at 152 + 3*128 + 60 = 596..600.
+        assert_eq!(u32::from_le_bytes(buf[596..600].try_into().unwrap()), 7);
+    }
+
+    #[test]
+    fn from_live_populates_real_thermal_brake_damper_and_8sector_tyre_fields() {
+        use crate::{DrivelineSample, DrivelineTrack};
+        use rbr_physics::WheelState;
+
+        let track = DrivelineTrack::from_samples(vec![
+            DrivelineSample {
+                position: Vec3::ZERO,
+                tangent: Vec3::NEG_Y,
+                distance_m: 0.0,
+            },
+            DrivelineSample {
+                position: Vec3::new(0.0, -500.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: 500.0,
+            },
+        ]);
+        let session = StageSession::from_parts(
+            "Test Stage".to_string(),
+            12,
+            track,
+            rbr_formats::dls::DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: None,
+                split2_m: None,
+                finish_m: 500.0,
+                stop_control_m: None,
+            },
+            crate::PaceNoteScheduler::new(
+                Vec::new(),
+                rbr_formats::pacenote::PaceNoteCatalog::load_from_game_root(
+                    std::path::Path::new("/nonexistent"),
+                ),
+            ),
+            Vec3::ZERO,
+            true,
+        );
+
+        let mut vehicle = VehicleState {
+            engine_rpm: 6200.0,
+            engine_temp_k: 382.5,
+            engine_coolant_temp_k: 368.0,
+            radiator_coolant_temp_k: 351.2,
+            footbrake_pressure_pa: 6_400_000.0,
+            handbrake_pressure_pa: 3_100_000.0,
+            clutch_engagement: 0.75,
+            gear_idx: 4,
+            ..VehicleState::default()
+        };
+        vehicle.wheels[0] = WheelState {
+            spring_force_n: 4_850.0,
+            damper_force_n: -620.0,
+            rollbar_force_n: 410.0,
+            helper_spring_active: true,
+            damper_fade: 0.25,
+            brake_surf_temp_k: 790.0,
+            brake_core_temp_k: 640.0,
+            brake_wear: 150_000_000.0, // 10% of 1.5e9 NGP wear limit
+            tyre_pressure_pa: 224_500.0,
+            tyre_surface_temp_k: 356.0,
+            tyre_tread_temp_k: 349.5,
+            tyre_carcass_temp_k: 341.0,
+            tyre_current_sector: 5,
+            tyre_sector_temps_k: [350.0, 351.0, 352.0, 353.0, 354.0, 356.0, 355.0, 352.0],
+            tyre_sector_wear: [0.01, 0.02, 0.01, 0.01, 0.02, 0.03, 0.01, 0.01],
+            ..WheelState::default()
+        };
+
+        let pkt = NgpTelemetryPacket::from_live(
+            &session,
+            &vehicle,
+            &CarInputs::default(),
+            Vec3::ZERO,
+            1.0 / 60.0,
+        );
+        assert!((pkt.engine_temp - 382.5).abs() < 1e-4);
+        assert!((pkt.engine_coolant_temp - 368.0).abs() < 1e-4);
+        assert!((pkt.radiator_coolant_temp - 351.2).abs() < 1e-4);
+        assert!((pkt.clutch - 0.25).abs() < 1e-4);
+        assert!((pkt.footbrake_pressure - 6_400_000.0).abs() < 1.0);
+        assert!((pkt.handbrake_pressure - 3_100_000.0).abs() < 1.0);
+        let fl = pkt.suspensions[0];
+        assert!((fl.spring_force - 4_850.0).abs() < 1e-2);
+        assert!((fl.damper_force - (-620.0)).abs() < 1e-2);
+        assert!((fl.rollbar_force - 410.0).abs() < 1e-2);
+        assert_eq!(fl.helper_spring_active, 1);
+        assert!((fl.damper_damage - 0.25).abs() < 1e-4);
+        assert!((fl.brake_layer_temp - 790.0).abs() < 1e-2);
+        assert!((fl.brake_temp - 640.0).abs() < 1e-2);
+        assert!((fl.brake_wear - 10.0).abs() < 1e-3);
+        assert!((fl.tire_pressure - 224_500.0).abs() < 1.0);
+        assert_eq!(fl.tire_current_segment, 5);
+        assert!((fl.tire_segments[5].temperature - 356.0).abs() < 1e-2);
+        assert!((fl.tire_segments[5].wear - 0.03).abs() < 1e-4);
+    }
+}

@@ -1,0 +1,288 @@
+//! `.trk` chunked track driveline and shape collision mesh parser.
+//!
+//! Independently derived from `RichardBurnsRally_SSE.exe`:
+//! - `FUN_0046ed20`: chunk loop (`header_size: u32`, `chunk_type: u32`, `chunk_id: u32`, `payload_size: u32`)
+//! - `FUN_0046a530`: chunk `(3, 0x14)` driveline points (`32` bytes each)
+//! - `FUN_0046e300`: chunk `(3, 0x16)` shape collision meshes + object instances
+
+use crate::reader::Reader;
+use crate::{FormatError, Result};
+
+/// One sample point along a `.trk` driveline (`FUN_0046a530`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrkDrivelinePoint {
+    pub position: [f32; 3],
+    pub tangent: [f32; 3],
+    pub distance: f32,
+    pub attr_a: u16,
+    pub attr_b: u16,
+}
+
+/// Optional bounding volume stored per shape collision mesh (`FUN_0046e300`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShapeBounds {
+    None,
+    Aabb { min: [f32; 3], max: [f32; 3] },
+    Sphere { center: [f32; 3], radius: f32 },
+}
+
+/// One triangle in a `.trk` shape collision mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeTriangle {
+    pub material: u8,
+    pub indices: [u32; 3],
+}
+
+/// One placed instance of a `.trk` shape collision mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeInstance {
+    pub object_id: u32,
+    pub position: [f32; 3],
+    pub scale: [f32; 3],
+    pub rotation_quat: [f32; 4],
+}
+
+/// One shape collision mesh definition from chunk `(3, 0x16)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeCollisionMesh {
+    pub name: String,
+    pub object_kind: u32,
+    pub surface_flag: u8,
+    pub is_special: bool,
+    pub bounds: ShapeBounds,
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<ShapeTriangle>,
+    pub instances: Vec<ShapeInstance>,
+}
+
+/// Raw chunk descriptor retained for any additional or unknown `.trk` chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrkChunkHeader {
+    pub chunk_type: u32,
+    pub chunk_id: u32,
+    pub payload_offset: usize,
+    pub payload_size: usize,
+}
+
+/// Complete parsed `.trk` file.
+#[derive(Debug, Clone, Default)]
+pub struct TrkFile {
+    pub chunks: Vec<TrkChunkHeader>,
+    pub driveline: Vec<TrkDrivelinePoint>,
+    pub shape_meshes: Vec<ShapeCollisionMesh>,
+}
+
+impl TrkFile {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let mut out = Self::default();
+
+        while !r.is_eof() {
+            let hdr_size = r.read_u32()? as usize;
+            if hdr_size < 8 || hdr_size > r.remaining() {
+                return Err(FormatError::InvalidData {
+                    context: "trk",
+                    detail: format!(
+                        "invalid chunk header size {hdr_size} at offset {:#x}",
+                        r.pos() - 4
+                    ),
+                });
+            }
+            let hdr_bytes = r.read_bytes(hdr_size)?;
+            let mut hr = Reader::new(hdr_bytes);
+            let chunk_type = hr.read_u32()?;
+            let chunk_id = hr.read_u32()?;
+            let payload_size = r.read_u32()? as usize;
+            let payload_offset = r.pos();
+            let payload = r.read_bytes(payload_size)?;
+
+            out.chunks.push(TrkChunkHeader {
+                chunk_type,
+                chunk_id,
+                payload_offset,
+                payload_size,
+            });
+
+            if chunk_type == 3 && chunk_id == 0x14 {
+                out.driveline = parse_driveline_chunk(payload)?;
+            } else if chunk_type == 3 && chunk_id == 0x16 {
+                out.shape_meshes = parse_shape_meshes_chunk(payload)?;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Returns total stage driveline length (distance of last driveline point).
+    #[must_use]
+    pub fn total_length(&self) -> f32 {
+        self.driveline.last().map_or(0.0, |p| p.distance)
+    }
+}
+
+fn parse_driveline_chunk(payload: &[u8]) -> Result<Vec<TrkDrivelinePoint>> {
+    let mut r = Reader::new(payload);
+    let count = r.read_u32()? as usize;
+    let needed = count.checked_mul(32).ok_or_else(|| FormatError::InvalidData {
+        context: "trk.driveline",
+        detail: format!("overflowing driveline count {count}"),
+    })?;
+    if needed > r.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: r.pos(),
+            needed,
+            available: r.remaining(),
+        });
+    }
+    let mut pts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let position = r.read_vec3()?;
+        let tangent = r.read_vec3()?;
+        let distance = r.read_f32()?;
+        let attr_a = r.read_u16()?;
+        let attr_b = r.read_u16()?;
+        pts.push(TrkDrivelinePoint {
+            position,
+            tangent,
+            distance,
+            attr_a,
+            attr_b,
+        });
+    }
+    Ok(pts)
+}
+
+fn parse_shape_meshes_chunk(payload: &[u8]) -> Result<Vec<ShapeCollisionMesh>> {
+    let mut r = Reader::new(payload);
+    let mesh_count = r.read_u32()? as usize;
+    if mesh_count > 65_536 {
+        return Err(FormatError::InvalidData {
+            context: "trk.shape_meshes",
+            detail: format!("implausible collision mesh count: {mesh_count}"),
+        });
+    }
+
+    let mut meshes = Vec::with_capacity(mesh_count);
+    for _ in 0..mesh_count {
+        let name = r.read_cstr()?;
+        let object_kind = r.read_u32()?;
+        let surface_flag = r.read_u8()?;
+        let is_special = r.read_u8()? != 0;
+        let bounds = match r.read_u32()? {
+            0 => ShapeBounds::None,
+            1 => ShapeBounds::Aabb {
+                min: r.read_vec3()?,
+                max: r.read_vec3()?,
+            },
+            2 => ShapeBounds::Sphere {
+                center: r.read_vec3()?,
+                radius: r.read_f32()?,
+            },
+            other => {
+                return Err(FormatError::InvalidData {
+                    context: "trk.shape_meshes",
+                    detail: format!("unknown bounding volume kind {other} in mesh '{name}'"),
+                });
+            }
+        };
+
+        let vert_count = r.read_u32()? as usize;
+        if vert_count.saturating_mul(12) > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: vert_count.saturating_mul(12),
+                available: r.remaining(),
+            });
+        }
+        let mut vertices = Vec::with_capacity(vert_count);
+        for _ in 0..vert_count {
+            vertices.push(r.read_vec3()?);
+        }
+
+        let tri_count = r.read_u32()? as usize;
+        if tri_count.saturating_mul(13) > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: tri_count.saturating_mul(13),
+                available: r.remaining(),
+            });
+        }
+        let mut triangles = Vec::with_capacity(tri_count);
+        for _ in 0..tri_count {
+            let material = r.read_u8()?;
+            let i0 = r.read_u32()?;
+            let i1 = r.read_u32()?;
+            let i2 = r.read_u32()?;
+            triangles.push(ShapeTriangle {
+                material,
+                indices: [i0, i1, i2],
+            });
+        }
+
+        let inst_count = r.read_u32()? as usize;
+        if inst_count.saturating_mul(44) > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: inst_count.saturating_mul(44),
+                available: r.remaining(),
+            });
+        }
+        let mut instances = Vec::with_capacity(inst_count);
+        for _ in 0..inst_count {
+            let object_id = r.read_u32()?;
+            let position = r.read_vec3()?;
+            let scale = r.read_vec3()?;
+            let rotation_quat = r.read_vec4()?;
+            instances.push(ShapeInstance {
+                object_id,
+                position,
+                scale,
+                rotation_quat,
+            });
+        }
+
+        meshes.push(ShapeCollisionMesh {
+            name,
+            object_kind,
+            surface_flag,
+            is_special,
+            bounds,
+            vertices,
+            triangles,
+            instances,
+        });
+    }
+
+    Ok(meshes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_empty_and_synthetic_trk_driveline() {
+        assert!(TrkFile::parse(&[]).unwrap().driveline.is_empty());
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        for f in [1.0f32, 2.0, 3.0, 0.0, 1.0, 0.0, 42.5] {
+            payload.extend_from_slice(&f.to_le_bytes());
+        }
+        payload.extend_from_slice(&7u16.to_le_bytes());
+        payload.extend_from_slice(&9u16.to_le_bytes());
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&8u32.to_le_bytes());
+        file.extend_from_slice(&3u32.to_le_bytes());
+        file.extend_from_slice(&0x14u32.to_le_bytes());
+        file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        file.extend_from_slice(&payload);
+
+        let trk = TrkFile::parse(&file).unwrap();
+        assert_eq!(trk.driveline.len(), 1);
+        assert_eq!(trk.total_length(), 42.5);
+        assert_eq!(trk.driveline[0].attr_a, 7);
+        assert_eq!(trk.driveline[0].attr_b, 9);
+    }
+}

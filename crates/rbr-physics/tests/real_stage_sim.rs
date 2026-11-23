@@ -1,0 +1,2462 @@
+//! Real-asset integration tests for `rbr-physics` against unpacked RSF stages and 102 NGP 7 cars.
+
+use std::fs;
+use std::path::PathBuf;
+
+use glam::Vec3;
+use rbr_formats::lbs::LbsFile;
+use rbr_formats::vfs::RbrVfs;
+use rbr_physics::{
+    CarInputs, CarPhysicsConfig, DrivetrainType, StageCollision, StageSurface, SurfaceDatabase,
+    SurfaceType, VehicleSim, list_physics_packs, render_to_phys, resolve_physics_for_car,
+};
+
+fn game_root() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()?
+        .parent()?
+        .join("out")
+        .join("rbr_game");
+    root.is_dir().then_some(root)
+}
+
+#[test]
+fn load_all_102_custom_and_8_stock_car_physics_packs() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+    let packs = list_physics_packs(&root);
+    assert!(
+        packs.len() >= 108,
+        "expected >= 108 physics packs (102 custom + 8 stock), got {}",
+        packs.len()
+    );
+
+    let mut rwd_count = 0usize;
+    let mut fwd_count = 0usize;
+    let mut awd_count = 0usize;
+
+    for pack in &packs {
+        for surface in [StageSurface::Tarmac, StageSurface::Gravel, StageSurface::Snow] {
+            let cfg = CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, surface)
+                .unwrap_or_else(|e| panic!("failed to load {} ({surface:?}): {e}", pack.name));
+
+            assert!(
+                (600.0..=2600.0).contains(&cfg.mass),
+                "implausible mass {} kg for {}",
+                cfg.mass,
+                pack.name
+            );
+            assert!(
+                cfg.inertia_diag.min_element() > 100.0 && cfg.inertia_diag.is_finite(),
+                "invalid inertia {:?} for {}",
+                cfg.inertia_diag,
+                pack.name
+            );
+            let wheelbase = (cfg.wheels[2].hub_xy_vf[1] - cfg.wheels[0].hub_xy_vf[1]).abs();
+            assert!(
+                (1.5..=3.6).contains(&wheelbase),
+                "implausible wheelbase {wheelbase:.3} m for {}",
+                pack.name
+            );
+            let g1 = cfg.drive.total_ratio(2);
+            let g_top = cfg
+                .drive
+                .gear_ratios
+                .iter()
+                .copied()
+                .filter(|&r| r > 0.5)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                (5.0..=30.0).contains(&g1),
+                "implausible 1st gear total ratio {g1:.2} for {} ({surface:?})",
+                pack.name
+            );
+            assert!(
+                (1.8..=12.0).contains(&g_top),
+                "implausible top gear total ratio {g_top:.2} for {} ({surface:?})",
+                pack.name
+            );
+            assert!(
+                cfg.engine.max_torque_nm >= 100.0 && cfg.engine.rpm_limit >= 4500.0,
+                "invalid engine for {}",
+                pack.name
+            );
+        }
+        let cfg = CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, StageSurface::Tarmac)
+            .unwrap();
+        match cfg.drive.drivetrain {
+            DrivetrainType::Fwd => fwd_count += 1,
+            DrivetrainType::Rwd => rwd_count += 1,
+            DrivetrainType::Awd => awd_count += 1,
+        }
+    }
+
+    assert!(rwd_count >= 15, "expected >= 15 RWD packs, got {rwd_count}");
+    assert!(fwd_count >= 15, "expected >= 15 FWD packs, got {fwd_count}");
+    assert!(awd_count >= 50, "expected >= 50 AWD packs, got {awd_count}");
+
+    // Verify car-to-physics resolver matches both custom RSF cars and stock cars.
+    let (abarth_name, _) = resolve_physics_for_car(
+        &root,
+        Some("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc"),
+        None,
+    )
+    .expect("resolve Abarth 124");
+    assert!(
+        abarth_name.to_ascii_lowercase().contains("abarth")
+            && abarth_name.contains("124"),
+        "expected Fiat 124 Abarth physics pack, got {abarth_name}"
+    );
+}
+
+fn start_pose_phys_from_lbs(stage_base: &std::path::Path) -> (Vec3, Vec3) {
+    let lbs = LbsFile::parse(&fs::read(stage_base.with_extension("lbs")).unwrap()).unwrap();
+    if let Some(start) = lbs.start_location {
+        // StartLocation is Y-up `(x, y_up, z_horiz)`; convert to physics RH Z-up `(x, z_horiz, y_up)`.
+        let pos_phys = render_to_phys(Vec3::from(start.position));
+        // Compute forward from driveline near start_location (same as StageLoader).
+        let fwd_phys = if lbs.driveline.len() >= 2 {
+            let p0 = Vec3::from(lbs.driveline[0].position);
+            let mut best_i = 0usize;
+            let mut best_d = f32::INFINITY;
+            for (i, pt) in lbs.driveline.iter().enumerate() {
+                let d = (Vec3::from(pt.position) - pos_phys).length_squared();
+                if d < best_d {
+                    best_d = d;
+                    best_i = i;
+                }
+            }
+            let next_i = (best_i + 1).min(lbs.driveline.len() - 1);
+            let prev_i = best_i.saturating_sub(1);
+            let tan = Vec3::from(lbs.driveline[next_i].position)
+                - Vec3::from(lbs.driveline[prev_i].position);
+            if tan.length_squared() > 1e-4 {
+                tan.normalize()
+            } else {
+                (Vec3::from(lbs.driveline[1].position) - p0).normalize_or(Vec3::NEG_Y)
+            }
+        } else {
+            Vec3::NEG_Y
+        };
+        (pos_phys, fwd_phys)
+    } else {
+        let p0 = Vec3::from(lbs.driveline[0].position);
+        let p1 = Vec3::from(lbs.driveline[1].position);
+        (p0, (p1 - p0).normalize_or(Vec3::NEG_Y))
+    }
+}
+
+#[test]
+fn stage_collision_and_vehicle_drive_on_loch_ard_and_kaihuavaara() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).expect("load SurfaceDatabase");
+    assert!(
+        surfaces.material_count() >= 140,
+        "expected >= 140 surface materials from physics.lsp, got {}",
+        surfaces.material_count()
+    );
+    assert!(
+        surfaces.tyres.len() >= 7,
+        "expected 7 tyre compounds from michelin/tyres.lsp, got {}",
+        surfaces.tyres.len()
+    );
+
+    // 1. Test Loch Ard (RSF gravel stage) + Fiat 124 Abarth Rally RGT (RWD custom NGP 7 pack).
+    let loch_base = root.join("Maps/127-Loch Ard/track-127_N");
+    let loch_col = StageCollision::load_stage(&loch_base, "dry", "new", surfaces.clone())
+        .expect("load Loch Ard collision");
+    assert_eq!(loch_col.dominant_surface(), StageSurface::Gravel);
+
+    let (loch_start, loch_fwd) = start_pose_phys_from_lbs(&loch_base);
+    let loch_hit = loch_col
+        .ground_below(loch_start.x, loch_start.y, loch_start.z)
+        .expect("ground hit under Loch Ard start");
+    assert!(
+        matches!(
+            loch_hit.material.surface_type,
+            SurfaceType::Gravel | SurfaceType::Dirt | SurfaceType::Tarmac
+        ),
+        "unexpected road surface at Loch Ard start: {:?}",
+        loch_hit.material
+    );
+
+    let (abarth_name, abarth_src) =
+        resolve_physics_for_car(&root, None, Some("Fiat 124 Abarth Rally RGT (b)")).unwrap();
+    let abarth_cfg = CarPhysicsConfig::load(&vfs, abarth_name, &abarth_src, StageSurface::Gravel)
+        .expect("load Abarth gravel physics");
+    assert_eq!(abarth_cfg.drive.drivetrain, DrivetrainType::Rwd);
+    let gravel_tyre = surfaces.tyre_for_surface(StageSurface::Gravel);
+
+    let mut sim = VehicleSim::new(abarth_cfg, gravel_tyre, &loch_col, loch_start, loch_fwd);
+
+    // Phase A: 1.5s static settling with foot brake held.
+    let brake_hold = CarInputs {
+        brake: 0.8,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..450 {
+        sim.step_fixed(&loch_col, brake_hold, rbr_physics::vehicle::FIXED_DT);
+    }
+    assert!(sim.state.cog_pos_phys.is_finite());
+    assert!(
+        sim.state.wheels.iter().all(|w| w.grounded),
+        "all 4 wheels should be grounded after settling: {:?}",
+        sim.state.wheels.iter().map(|w| w.grounded).collect::<Vec<_>>()
+    );
+    let total_load: f32 = sim.state.wheels.iter().map(|w| w.normal_load).sum();
+    let expected_weight = sim.config.mass * 9.81;
+    assert!(
+        (total_load - expected_weight).abs() < expected_weight * 0.20,
+        "total normal load {total_load:.1} N diverged from weight {expected_weight:.1} N"
+    );
+    let settled_pos = sim.state.cog_pos_phys;
+
+    // Phase B: 3.5s full-throttle acceleration launch on Loch Ard gravel (RWD traction-limited,
+    // staying squarely on the gravel straight before the first embankment bend).
+    let accel = CarInputs {
+        throttle: 1.0,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    let mut peak_speed_kmh = 0.0f32;
+    let mut max_gear = 0usize;
+    for _ in 0..1050 {
+        sim.step_fixed(&loch_col, accel, rbr_physics::vehicle::FIXED_DT);
+        peak_speed_kmh = peak_speed_kmh.max(sim.state.speed_kmh);
+        max_gear = max_gear.max(sim.state.gear_idx);
+    }
+    let dist_moved = (sim.state.cog_pos_phys - settled_pos).length();
+    assert!(
+        peak_speed_kmh > 42.0 && peak_speed_kmh < 140.0,
+        "expected realistic RWD gravel launch speed (42..140 km/h), got {peak_speed_kmh:.1} km/h"
+    );
+    assert!(
+        dist_moved > 20.0,
+        "expected > 20 m forward travel in 3.5 s, got {dist_moved:.1} m"
+    );
+    assert!(
+        max_gear >= 3,
+        "expected auto-shift into 2nd gear during launch, stayed in gear_idx={max_gear}"
+    );
+    assert!(sim.state.cog_pos_phys.is_finite());
+
+    // Phase C: 2.0s hard braking brings speed cleanly down on Loch Ard loose gravel / verge.
+    let speed_before_brake = sim.state.speed_kmh;
+    for _ in 0..600 {
+        sim.step_fixed(&loch_col, brake_hold, rbr_physics::vehicle::FIXED_DT);
+    }
+    assert!(
+        sim.state.speed_kmh < speed_before_brake * 0.45,
+        "braking failed to decelerate: before={speed_before_brake:.1} after={:.1} fwd={:.2} grounded={:?}",
+        sim.state.speed_kmh,
+        sim.state.forward_speed_mps,
+        sim.state.wheels.iter().map(|w| w.grounded).collect::<Vec<_>>(),
+    );
+
+    // Phase D: AWD rally car (Citroen C3 R5) launches significantly harder than RWD on same gravel.
+    let (c3_name, c3_src) =
+        resolve_physics_for_car(&root, None, Some("Citroen C3 R5")).unwrap();
+    let c3_cfg = CarPhysicsConfig::load(&vfs, c3_name, &c3_src, StageSurface::Gravel)
+        .expect("load C3 R5 gravel physics");
+    assert_eq!(c3_cfg.drive.drivetrain, DrivetrainType::Awd);
+    let mut sim_awd = VehicleSim::new(
+        c3_cfg,
+        surfaces.tyre_for_surface(StageSurface::Gravel),
+        &loch_col,
+        loch_start,
+        loch_fwd,
+    );
+    let mut awd_peak_kmh = 0.0f32;
+    for _ in 0..1050 {
+        sim_awd.step_fixed(&loch_col, accel, rbr_physics::vehicle::FIXED_DT);
+        awd_peak_kmh = awd_peak_kmh.max(sim_awd.state.speed_kmh);
+    }
+    assert!(
+        awd_peak_kmh > peak_speed_kmh * 1.25 && awd_peak_kmh > 60.0,
+        "expected AWD C3 R5 ({awd_peak_kmh:.1} km/h in 3.5s) to out-accelerate RWD Abarth ({peak_speed_kmh:.1} km/h in 4.5s)"
+    );
+
+    // Verify NGP aero downforce loads cleanly on WRC aero cars (`Citroen C3 WRC 2017`).
+    let (wrc_name, wrc_src) =
+        resolve_physics_for_car(&root, None, Some("Citroen C3 WRC 2017")).unwrap();
+    let wrc_cfg = CarPhysicsConfig::load(&vfs, wrc_name, &wrc_src, StageSurface::Tarmac).unwrap();
+    assert!(
+        wrc_cfg.front_downforce_150kmh >= 1000.0 && wrc_cfg.rear_downforce_150kmh >= 1000.0,
+        "expected WRC aero downforce, got ({}, {})",
+        wrc_cfg.front_downforce_150kmh,
+        wrc_cfg.rear_downforce_150kmh
+    );
+
+    // 2. Test Kaihuavaara (vanilla Snow stage) + Citroen Xsara WRC (AWD) + Steering direction check.
+    let kai_base = root.join("Maps/track-10_O");
+    let kai_col = StageCollision::load_stage(&kai_base, "dry", "new", surfaces.clone())
+        .expect("load track-10_O collision");
+    assert_eq!(kai_col.dominant_surface(), StageSurface::Snow);
+    let (kai_start, kai_fwd) = start_pose_phys_from_lbs(&kai_base);
+    let kai_hit = kai_col
+        .ground_below(kai_start.x, kai_start.y, kai_start.z)
+        .expect("ground hit under Kaihuavaara start");
+    assert_eq!(kai_hit.material.surface_type, SurfaceType::Snow);
+
+    let (xsara_name, xsara_src) =
+        resolve_physics_for_car(&root, None, Some("Citroen Xsara WRC 2006")).unwrap();
+    let xsara_cfg = CarPhysicsConfig::load(&vfs, xsara_name, &xsara_src, StageSurface::Snow)
+        .expect("load Xsara snow physics");
+    assert_eq!(xsara_cfg.drive.drivetrain, DrivetrainType::Awd);
+    let snow_tyre = surfaces.tyre_for_surface(StageSurface::Snow);
+
+    let mut sim_left = VehicleSim::new(
+        xsara_cfg.clone(),
+        snow_tyre.clone(),
+        &kai_col,
+        kai_start,
+        kai_fwd,
+    );
+    let mut sim_right = VehicleSim::new(xsara_cfg, snow_tyre, &kai_col, kai_start, kai_fwd);
+
+    // Roll straight for 0.6 s to clear the real `STARTFENCE_COL.KSH` start-gate barrier on the
+    // left edge of Kaihuavaara, then steer left (+0.45) vs right (-0.45) under moderate throttle.
+    let launch_straight = CarInputs {
+        throttle: 0.55,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    let drive_left = CarInputs {
+        throttle: 0.55,
+        steer: 0.45,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    let drive_right = CarInputs {
+        throttle: 0.55,
+        steer: -0.45,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..180 {
+        sim_left.step_fixed(&kai_col, launch_straight, rbr_physics::vehicle::FIXED_DT);
+        sim_right.step_fixed(&kai_col, launch_straight, rbr_physics::vehicle::FIXED_DT);
+    }
+    let gate_clear_pos = sim_left.state.cog_pos_phys;
+    for _ in 0..540 {
+        sim_left.step_fixed(&kai_col, drive_left, rbr_physics::vehicle::FIXED_DT);
+        sim_right.step_fixed(&kai_col, drive_right, rbr_physics::vehicle::FIXED_DT);
+    }
+    let init_left = Vec3::Z.cross(kai_fwd).normalize();
+    let lateral_left = (sim_left.state.cog_pos_phys - gate_clear_pos).dot(init_left);
+    let lateral_right = (sim_right.state.cog_pos_phys - gate_clear_pos).dot(init_left);
+    assert!(
+        lateral_left > 1.5 && lateral_right < -1.5,
+        "steering direction check failed: lateral_left={lateral_left:.2} m (imp={:.0}, contacts={}, bw={}, broken={}, speed={:.1}), lateral_right={lateral_right:.2} m (imp={:.0}, contacts={}, bw={}, broken={}, speed={:.1})",
+        sim_left.state.total_impact_impulse_ns,
+        sim_left.state.body_contact_count,
+        sim_left.state.brake_wall_active,
+        sim_left.state.broken_props_count,
+        sim_left.state.speed_kmh,
+        sim_right.state.total_impact_impulse_ns,
+        sim_right.state.body_contact_count,
+        sim_right.state.brake_wall_active,
+        sim_right.state.broken_props_count,
+        sim_right.state.speed_kmh,
+    );
+}
+
+#[test]
+fn btb_stage_collision_and_drive_on_bareyo() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let bareyo_dir = root.join("RX_CONTENT/Tracks/Bareyo");
+    if !rbr_formats::btb::is_btb_stage_dir(&bareyo_dir) {
+        return;
+    }
+
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+    let col = StageCollision::load_stage(&bareyo_dir, "dry", "new", surfaces.clone())
+        .expect("load Bareyo BTB collision");
+    assert_eq!(col.dominant_surface(), StageSurface::Tarmac);
+    assert!(col.total_triangles() > 50_000);
+
+    let btb = rbr_formats::btb::BtbStage::load_metadata(&bareyo_dir).unwrap();
+    let start_pos = render_to_phys(Vec3::from(btb.spawn.position_render));
+    let start_fwd = render_to_phys(Vec3::new(
+        btb.spawn.yaw_rad.sin(),
+        0.0,
+        btb.spawn.yaw_rad.cos(),
+    ));
+
+    let (pack_name, pack_src) =
+        resolve_physics_for_car(&root, Some("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc"), None)
+            .unwrap();
+    let car_cfg =
+        CarPhysicsConfig::load(&vfs, &pack_name, &pack_src, StageSurface::Tarmac).unwrap();
+    let tyre = surfaces.tyre_for_surface(StageSurface::Tarmac);
+    let mut sim = VehicleSim::new(car_cfg, tyre, &col, start_pos, start_fwd);
+
+    // Settle then accelerate for 3 seconds on Bareyo tarmac.
+    for _ in 0..120 {
+        sim.step_fixed(
+            &col,
+            CarInputs {
+                brake: 0.8,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+            rbr_physics::vehicle::FIXED_DT,
+        );
+    }
+    let settled = sim.state.cog_pos_phys;
+    for _ in 0..900 {
+        sim.step_fixed(
+            &col,
+            CarInputs {
+                throttle: 0.85,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+            rbr_physics::vehicle::FIXED_DT,
+        );
+    }
+    let dist = (sim.state.cog_pos_phys - settled).length();
+    let grounded = sim.state.wheels.iter().filter(|w| w.grounded).count();
+    assert!(
+        dist > 15.0 && sim.state.speed_kmh > 30.0 && grounded >= 3,
+        "Bareyo drive check failed: dist={dist:.1}m speed={:.1} km/h grounded={grounded}/4",
+        sim.state.speed_kmh
+    );
+}
+
+#[test]
+fn ngp75_dll_materials_exact_rev779_values() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).expect("load SurfaceDatabase");
+    assert_eq!(
+        surfaces.ngp_material_count(),
+        144,
+        "expected exact 144 NGP 7.5 rev 779 surface materials extracted from Plugins/NGP.dll"
+    );
+
+    let tarmac_dry = surfaces.material(37);
+    assert!(tarmac_dry.from_ngp_dll);
+    assert!((tarmac_dry.grip_static - 1.30).abs() < 1e-4, "id 37 myStatic={}", tarmac_dry.grip_static);
+    assert!((tarmac_dry.grip_kinetic - 1.04).abs() < 1e-4, "id 37 myKinetic={}", tarmac_dry.grip_kinetic);
+    assert!((tarmac_dry.rolling_resistance - 0.04).abs() < 1e-4);
+    assert_eq!(tarmac_dry.soil_thickness, 0.0);
+
+    let tarmac_wet = surfaces.material(39);
+    assert!(tarmac_wet.from_ngp_dll);
+    assert!((tarmac_wet.grip_static - 1.105).abs() < 1e-3);
+    assert!((tarmac_wet.wetness - 1.0).abs() < 1e-4);
+
+    let gravel = surfaces.material(17);
+    assert!(gravel.from_ngp_dll);
+    assert!((gravel.grip_static - 0.90).abs() < 1e-4);
+    assert!((gravel.grip_kinetic - 0.756).abs() < 1e-4);
+    assert!((gravel.grip_static_soil - 0.855).abs() < 1e-4);
+    assert!((gravel.sink_factor - 2.0e-7).abs() < 1e-9);
+    assert!((gravel.soil_thickness - 0.009).abs() < 1e-4);
+    assert!((gravel.soil_density - 1300.0).abs() < 1.0);
+
+    let snow = surfaces.material(101);
+    assert!(snow.from_ngp_dll);
+    assert!((snow.grip_static - 0.86).abs() < 1e-4);
+    assert!((snow.grip_kinetic - 0.7525).abs() < 1e-4);
+    assert!((snow.soil_thickness - 0.013).abs() < 1e-4);
+    assert!((snow.soil_density - 1100.0).abs() < 1.0);
+}
+
+#[test]
+fn strut_3d_kinematics_symmetric_and_ackermann_across_all_cars() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+    let packs = list_physics_packs(&root);
+    let mut checked = 0usize;
+    let mut symmetric_failures = Vec::new();
+    for pack in &packs {
+        let Ok(cfg) = CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, StageSurface::Gravel) else {
+            continue;
+        };
+        if !cfg.wheels.iter().all(|w| w.strut.valid) {
+            continue;
+        }
+        checked += 1;
+        let t_f = 0.5 * (cfg.wheels[0].inner_bump_pos + cfg.wheels[0].outer_droop_pos);
+        let t_r = 0.5 * (cfg.wheels[2].inner_bump_pos + cfg.wheels[2].outer_droop_pos);
+        let lf0 = cfg.wheels[0].strut.solve(t_f, 0.0);
+        let rf0 = cfg.wheels[1].strut.solve(t_f, 0.0);
+        let lb0 = cfg.wheels[2].strut.solve(t_r, 0.0);
+        let rb0 = cfg.wheels[3].strut.solve(t_r, 0.0);
+
+        let f_toe_asym = (lf0.steer_angle_rad + rf0.steer_angle_rad).to_degrees().abs();
+        let r_toe_asym = (lb0.steer_angle_rad + rb0.steer_angle_rad).to_degrees().abs();
+        let f_cam_asym = (lf0.camber_rad - rf0.camber_rad).to_degrees().abs();
+        let r_cam_asym = (lb0.camber_rad - rb0.camber_rad).to_degrees().abs();
+
+        let rack_left = cfg.rack_sign_for_left * cfg.max_steering_lock * cfg.steering_rack_ratio.abs();
+        let lf_l = cfg.wheels[0].strut.solve(t_f, rack_left);
+        let rf_l = cfg.wheels[1].strut.solve(t_f, rack_left);
+
+        if f_toe_asym > 1.5
+            || r_toe_asym > 1.5
+            || f_cam_asym > 1.0
+            || r_cam_asym > 1.0
+            || lf_l.steer_angle_rad.to_degrees() < 12.0
+            || rf_l.steer_angle_rad.to_degrees() < 12.0
+        {
+            symmetric_failures.push(format!(
+                "{}: f_toe_asym={:.2}deg r_toe_asym={:.2}deg f_cam=({:.2},{:.2}) r_cam=({:.2},{:.2}) full_left=({:.2},{:.2})deg",
+                pack.name,
+                f_toe_asym,
+                r_toe_asym,
+                lf0.camber_rad.to_degrees(),
+                rf0.camber_rad.to_degrees(),
+                lb0.camber_rad.to_degrees(),
+                rb0.camber_rad.to_degrees(),
+                lf_l.steer_angle_rad.to_degrees(),
+                rf_l.steer_angle_rad.to_degrees(),
+            ));
+        }
+    }
+    assert!(checked >= 90, "expected >= 90 cars with full 3D strut kinematics, got {checked}");
+    assert!(
+        symmetric_failures.is_empty(),
+        "3D strut kinematics symmetry/steering failures ({}/{}):\n{}",
+        symmetric_failures.len(),
+        checked,
+        symmetric_failures.iter().take(15).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+#[test]
+fn discriminating_ngp_tyre_braking_cornering_and_sat_across_surfaces() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).expect("load SurfaceDatabase");
+    let (car_name, car_src) =
+        resolve_physics_for_car(&root, None, Some("Abarth Grande Punto S2000")).unwrap();
+
+    let run_surface_suite = |surface_id: u8, stage_surf: StageSurface| -> (f32, f32, f32, f32, f32) {
+        let cfg = CarPhysicsConfig::load(&vfs, &car_name, &car_src, stage_surf).unwrap();
+        let tyre = surfaces.tyre_for_surface(stage_surf);
+        let stage = rbr_physics::flat_test_stage_with_surfaces(surface_id, surfaces.clone());
+
+        // 1. Static settling stability check (zero low-speed chatter).
+        let mut sim = VehicleSim::new(cfg.clone(), tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+        let hold = CarInputs {
+            brake: 0.5,
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+        for _ in 0..600 {
+            sim.step_fixed(&stage, hold, rbr_physics::vehicle::FIXED_DT);
+        }
+        let settled_speed = sim.state.linear_vel_phys.length();
+        assert!(
+            settled_speed < 0.05,
+            "{stage_surf:?} parked car drifted/jittered at {settled_speed:.4} m/s"
+        );
+
+        // 2. Hard braking from 25 m/s (90 km/h) -> measure average deceleration (g) & stopping distance (m).
+        sim.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+        for (i, w) in sim.state.wheels.iter_mut().enumerate() {
+            w.angular_velocity = 25.0 / sim.config.wheels[i].radius;
+        }
+        let start_y = sim.state.cog_pos_phys.y;
+        let brake_in = CarInputs {
+            brake: 1.0,
+            clutch: 1.0,
+            auto_shift: false,
+            ..CarInputs::default()
+        };
+        let mut t_stop = 0.0f32;
+        for step in 1..=2400 {
+            sim.step_fixed(&stage, brake_in, rbr_physics::vehicle::FIXED_DT);
+            if sim.state.forward_speed_mps <= 0.5 {
+                t_stop = step as f32 * rbr_physics::vehicle::FIXED_DT;
+                break;
+            }
+        }
+        let stop_dist = (start_y - sim.state.cog_pos_phys.y).abs();
+        let avg_decel_g = if t_stop > 0.1 {
+            (24.5 / t_stop) / 9.81
+        } else {
+            0.0
+        };
+
+        // 3. Steady-state cornering skidpad at ~20 m/s -> measure peak lateral g, self-aligning torque M_z, and soil sinkage.
+        let mut sim_turn = VehicleSim::new(cfg, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+        for _ in 0..180 {
+            sim_turn.step_fixed(&stage, hold, rbr_physics::vehicle::FIXED_DT);
+        }
+        sim_turn.state.linear_vel_phys = Vec3::new(0.0, -22.0, 0.0);
+        for (i, w) in sim_turn.state.wheels.iter_mut().enumerate() {
+            w.angular_velocity = 22.0 / sim_turn.config.wheels[i].radius;
+        }
+        let turn_in = CarInputs {
+            throttle: 0.45,
+            steer: 0.55, // turn left
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+        let mut peak_lat_g = 0.0f32;
+        let mut peak_sat_mz = 0.0f32;
+        let mut max_sink = 0.0f32;
+        let mut prev_v = sim_turn.state.linear_vel_phys;
+        for step in 0..450 {
+            sim_turn.step_fixed(&stage, turn_in, rbr_physics::vehicle::FIXED_DT);
+            if step > 40 {
+                let dv = (sim_turn.state.linear_vel_phys - prev_v) / rbr_physics::vehicle::FIXED_DT;
+                let left_vec = sim_turn.state.orientation_phys * Vec3::X;
+                let lat_g = dv.dot(left_vec).abs() / 9.81;
+                if lat_g < 3.0 {
+                    peak_lat_g = peak_lat_g.max(lat_g);
+                }
+                peak_sat_mz = peak_sat_mz.max(sim_turn.state.front_aligning_torque_mz().abs());
+                for w in &sim_turn.state.wheels {
+                    max_sink = max_sink.max(w.sink_depth_m);
+                }
+            }
+            prev_v = sim_turn.state.linear_vel_phys;
+        }
+        eprintln!(
+            "NGP 7.5 [{stage_surf:?} id={surface_id}]: 90->0 stop={stop_dist:.1}m ({avg_decel_g:.2}g), peak_lat={peak_lat_g:.2}g, SAT_Mz={peak_sat_mz:.1} Nm, sink={:.1} mm",
+            max_sink * 1000.0
+        );
+        (avg_decel_g, stop_dist, peak_lat_g, peak_sat_mz, max_sink)
+    };
+
+    let (tarmac_g_brk, tarmac_dist, tarmac_lat, tarmac_mz, tarmac_sink) =
+        run_surface_suite(37, StageSurface::Tarmac);
+    let (gravel_g_brk, gravel_dist, gravel_lat, gravel_mz, gravel_sink) =
+        run_surface_suite(17, StageSurface::Gravel);
+    let (snow_g_brk, snow_dist, snow_lat, snow_mz, snow_sink) =
+        run_surface_suite(101, StageSurface::Snow);
+    let (wet_gravel_g_brk, wet_gravel_dist, wet_gravel_lat, wet_gravel_mz, wet_gravel_sink) =
+        run_surface_suite(19, StageSurface::Gravel);
+
+    // Discriminating physical ordering across NGP 7.5 rev 779 surfaces:
+    // Dry Tarmac (37) > Dry Gravel (17) > Compacted Snow (101) > Wet Gravel (19) in braking & stopping distance,
+    // and Dry Tarmac > Dry Gravel > Compacted Snow & Wet Gravel in lateral cornering g!
+    assert!(
+        tarmac_g_brk > gravel_g_brk && gravel_g_brk > snow_g_brk && snow_g_brk > wet_gravel_g_brk,
+        "expected braking decel tarmac ({tarmac_g_brk:.2}g) > gravel ({gravel_g_brk:.2}g) > snow ({snow_g_brk:.2}g) > wet gravel ({wet_gravel_g_brk:.2}g)"
+    );
+    assert!(
+        tarmac_dist < gravel_dist && gravel_dist < snow_dist && snow_dist < wet_gravel_dist,
+        "expected stopping dist tarmac ({tarmac_dist:.1}m) < gravel ({gravel_dist:.1}m) < snow ({snow_dist:.1}m) < wet gravel ({wet_gravel_dist:.1}m)"
+    );
+    assert!(
+        tarmac_lat > gravel_lat && gravel_lat > snow_lat && gravel_lat > wet_gravel_lat,
+        "expected lateral g tarmac ({tarmac_lat:.2}g) > gravel ({gravel_lat:.2}g) > snow ({snow_lat:.2}g) & wet gravel ({wet_gravel_lat:.2}g)"
+    );
+    assert!(tarmac_g_brk > 0.95 && tarmac_g_brk < 1.60, "tarmac decel out of rally range: {tarmac_g_brk:.2}g");
+    assert!(gravel_g_brk > 0.55 && gravel_g_brk < 1.05, "gravel decel out of rally range: {gravel_g_brk:.2}g");
+    assert!(snow_g_brk > 0.50 && snow_g_brk < 1.00, "studded snow decel out of rally range: {snow_g_brk:.2}g");
+    assert!(wet_gravel_g_brk > 0.35 && wet_gravel_g_brk < 0.75, "wet gravel decel out of rally range: {wet_gravel_g_brk:.2}g");
+    assert!(
+        tarmac_mz > 15.0 && gravel_mz > 8.0 && snow_mz > 5.0 && wet_gravel_mz > 5.0,
+        "expected nonzero self-aligning torque Mz across all surfaces"
+    );
+    assert_eq!(tarmac_sink, 0.0, "solid tarmac should have zero soil sinkage");
+    assert!(
+        gravel_sink > 0.002 && snow_sink > 0.002 && wet_gravel_sink > 0.002,
+        "gravel ({gravel_sink}), snow ({snow_sink}), and wet gravel ({wet_gravel_sink}) should sink into loose soil"
+    );
+}
+
+#[test]
+fn ngp_camber_soil_blend_rolling_resistance_and_trail_braking_sat_invariants() {
+    use rbr_physics::{
+        SurfaceMaterial, TyreCompound, TyreDynamicState, TyreStepInput, ngp_inclination_grip_scale,
+        step_tyre_forces,
+    };
+
+    // 1. NGP inclination grip curve exact knots (`-10..+10 deg`).
+    assert!((ngp_inclination_grip_scale(0.0).0 - 1.0).abs() < 1e-6);
+    assert!((ngp_inclination_grip_scale(-5.0).0 - 1.05).abs() < 1e-6);
+    assert!((ngp_inclination_grip_scale(-10.0).0 - 1.05).abs() < 1e-6);
+    assert!((ngp_inclination_grip_scale(5.0).0 - 0.95).abs() < 1e-6);
+    assert!((ngp_inclination_grip_scale(10.0).0 - 0.8875).abs() < 1e-5);
+
+    let tarmac = SurfaceMaterial::synthetic_tarmac();
+    let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+    let r = tyre.outer_radius();
+
+    // 2. Negative camber (-4 deg) beats positive camber (+4 deg) in steady cornering lateral force.
+    let eval_corner = |inc_deg: f32, v_lat: f32, brake_nm: f32| {
+        let mut st = TyreDynamicState::new(tyre.optimal_temp_k);
+        let inc_sin = inc_deg.to_radians().sin();
+        let mut omega = 20.0 / r;
+        let mut out = rbr_physics::TyreForces::default();
+        for _ in 0..120 {
+            out = step_tyre_forces(
+                &TyreStepInput {
+                    tyre: &tyre,
+                    surface: &tarmac,
+                    normal_load_n: 4_000.0,
+                    v_long: 20.0,
+                    v_lat,
+                    wheel_omega: omega,
+                    spin_angle: 0.0,
+                    spin_inertia: 1.5,
+                    drive_torque_nm: 0.0,
+                    brake_torque_max_nm: brake_nm,
+                    radius: r,
+                    pressure_pa: 200_000.0,
+                    ambient_temp_k: 293.15,
+                    tyre_heat_scale: 1.0,
+                    camber_sin_left: 0.0,
+                    inclination_sin_outward: inc_sin,
+                    dt: rbr_physics::vehicle::FIXED_DT,
+                },
+                &mut st,
+            );
+            omega = out.next_wheel_omega;
+        }
+        out
+    };
+    let lat_neg_cam = eval_corner(-4.0, -3.5, 0.0).force_lat;
+    let lat_pos_cam = eval_corner(4.0, -3.5, 0.0).force_lat;
+    assert!(
+        lat_neg_cam > lat_pos_cam * 1.05,
+        "NGP negative camber (-4deg: {lat_neg_cam:.1} N) should significantly beat positive (+4deg: {lat_pos_cam:.1} N)"
+    );
+
+    // 3. Mechanical rolling resistance must NOT jump during a 10° drift (`0x1005bcd0` is thermal-only).
+    let rr_straight = eval_corner(0.0, 0.0, 0.0).rolling_resistance.abs();
+    let rr_drift = eval_corner(0.0, -3.5, 0.0).rolling_resistance.abs();
+    assert!(
+        rr_straight > 15.0 && rr_straight < 65.0 && (rr_drift - rr_straight).abs() < 3.0,
+        "rolling resistance must stay physical during drift: straight={rr_straight:.1} N, drift={rr_drift:.1} N"
+    );
+
+    // 4. Trail-braking SAT sign: when steering left (F_lat > 0, Mz < 0 centering), braking (F_long < 0)
+    // shifts the contact-patch deflection moment in the +normal direction, reducing centering |Mz|.
+    let free_roll = eval_corner(0.0, -1.6, 0.0);
+    let trail_brake = eval_corner(0.0, -1.6, 650.0);
+    assert!(
+        free_roll.force_lat > 1000.0 && free_roll.aligning_torque_mz < -5.0,
+        "free-rolling left steer should produce negative centering Mz: {:?}",
+        free_roll
+    );
+    assert!(
+        trail_brake.force_long < -1000.0 && trail_brake.aligning_torque_mz > free_roll.aligning_torque_mz,
+        "trail-braking should reduce centering |Mz| (more positive Mz): free={:.2} Nm, brake={:.2} Nm",
+        free_roll.aligning_torque_mz,
+        trail_brake.aligning_torque_mz
+    );
+
+    // 5. Loose-soil sinkage blend (`0x005351a0`): shallow 9 mm gravel punches through to firmer
+    // hard base (`grip_static = 0.90`), while deep 50 mm loose gravel floats partly on softer soil (`0.72`).
+    let gravel_tyre = TyreCompound::default_for(StageSurface::Gravel);
+    let mut shallow = SurfaceMaterial::synthetic_gravel();
+    shallow.soil_thickness = 0.009;
+    shallow.grip_static = 0.90;
+    shallow.grip_static_soil = 0.72;
+    let mut deep = shallow.clone();
+    deep.soil_thickness = 0.060;
+    let f_shallow = rbr_physics::evaluate_tyre_forces(&gravel_tyre, &shallow, 4_000.0, 15.0, -3.5, 15.0 / r, r);
+    let f_deep = rbr_physics::evaluate_tyre_forces(&gravel_tyre, &deep, 4_000.0, 15.0, -3.5, 15.0 / r, r);
+    assert!(
+        f_shallow.effective_mu > f_deep.effective_mu + 0.08,
+        "punched-through shallow gravel ({:.3}) should grip stronger than floating deep gravel ({:.3})",
+        f_shallow.effective_mu,
+        f_deep.effective_mu
+    );
+}
+
+fn load_named_pack(name_substr: &str, surface: StageSurface) -> Option<CarPhysicsConfig> {
+    let root = game_root()?;
+    let vfs = RbrVfs::open_game_root(&root).ok()?;
+    let packs = list_physics_packs(&root);
+    let pack = packs
+        .iter()
+        .find(|p| p.name.to_ascii_lowercase().contains(&name_substr.to_ascii_lowercase()))?;
+    CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, surface).ok()
+}
+
+#[test]
+fn ngp_turbo_spool_als_and_na_response() {
+    let Some(mut wrc_als) = load_named_pack("Citroen C3 WRC 2017", StageSurface::Gravel) else {
+        return;
+    };
+    let Some(s2000_na) = load_named_pack("Abarth Grande Punto S2000", StageSurface::Gravel) else {
+        return;
+    };
+
+    assert!(
+        wrc_als.engine.is_turbo && wrc_als.engine.als_enabled,
+        "Citroen C3 WRC 2017 must parse as turbo + ALS enabled (got turbo={}, als={})",
+        wrc_als.engine.is_turbo,
+        wrc_als.engine.als_enabled
+    );
+    assert!(
+        !s2000_na.engine.is_turbo && !s2000_na.engine.als_enabled,
+        "Abarth Grande Punto S2000 must parse as naturally aspirated without ALS"
+    );
+
+    let dt = rbr_physics::vehicle::FIXED_DT;
+    let test_omega = 4_200.0 * rbr_physics::drivetrain::RAD_PER_SEC_PER_RPM;
+    let wheel_w = test_omega / wrc_als.drive.total_ratio(4).max(1.0);
+
+    // 1. Turbo spool lag under WOT vs instant NA response.
+    let mut pt_turbo = rbr_physics::PowertrainState::new(&wrc_als);
+    pt_turbo.current_gear = 4;
+    pt_turbo.target_gear = 4;
+    pt_turbo.engine_omega = test_omega;
+    pt_turbo.turbo_spool = 0.05;
+    let mut dmg_turbo = rbr_physics::VehicleDamageState::default();
+
+    let mut early_tq = 0.0f32;
+    let mut late_tq = 0.0f32;
+    for step in 0..240 {
+        pt_turbo.engine_omega = test_omega;
+        let out = rbr_physics::step_powertrain(
+            &wrc_als,
+            &mut pt_turbo,
+            &mut dmg_turbo,
+            rbr_physics::PowertrainStepInput {
+                wheel_omega: [wheel_w; 4],
+                car_speed_mps: 25.0,
+                altitude_m: 0.0,
+                throttle: 1.0,
+                brake: 0.0,
+                handbrake: 0.0,
+                clutch: 0.0,
+                auto_clutch: true,
+                dt,
+            },
+        );
+        if step == 10 {
+            early_tq = out.engine_torque_nm;
+        }
+        if step == 239 {
+            late_tq = out.engine_torque_nm;
+        }
+    }
+    assert!(
+        late_tq > early_tq * 1.15 && pt_turbo.boost_bar > 0.8,
+        "turbo WOT must spool up from lag ({early_tq:.1} Nm -> {late_tq:.1} Nm, boost={:.2} bar)",
+        pt_turbo.boost_bar
+    );
+
+    // NA car delivers immediate steady torque with zero boost.
+    let mut pt_na = rbr_physics::PowertrainState::new(&s2000_na);
+    pt_na.current_gear = 4;
+    pt_na.target_gear = 4;
+    let mut dmg_na = rbr_physics::VehicleDamageState::default();
+    let na_w = test_omega / s2000_na.drive.total_ratio(4).max(1.0);
+    let mut na_early = 0.0f32;
+    let mut na_late = 0.0f32;
+    for step in 0..180 {
+        pt_na.engine_omega = test_omega;
+        let out = rbr_physics::step_powertrain(
+            &s2000_na,
+            &mut pt_na,
+            &mut dmg_na,
+            rbr_physics::PowertrainStepInput {
+                wheel_omega: [na_w; 4],
+                car_speed_mps: 25.0,
+                altitude_m: 0.0,
+                throttle: 1.0,
+                brake: 0.0,
+                handbrake: 0.0,
+                clutch: 0.0,
+                auto_clutch: true,
+                dt,
+            },
+        );
+        if step == 10 {
+            na_early = out.engine_torque_nm;
+        }
+        if step == 179 {
+            na_late = out.engine_torque_nm;
+        }
+    }
+    assert!(
+        (na_late - na_early).abs() < 2.0 && pt_na.boost_bar == 0.0 && pt_na.turbo_spool == 0.0,
+        "NA engine must deliver immediate torque without boost lag (early={na_early:.1}, late={na_late:.1})"
+    );
+
+    // 2. Off-throttle ALS spool retention: ALS-on retains substantially more spool than ALS-off.
+    let mut pt_no_als = pt_turbo;
+    wrc_als.engine.als_enabled = false;
+    let mut wrc_with_als = wrc_als.clone();
+    wrc_with_als.engine.als_enabled = true;
+    let mut dmg_a = rbr_physics::VehicleDamageState::default();
+    let mut dmg_b = rbr_physics::VehicleDamageState::default();
+    for _ in 0..180 {
+        pt_turbo.engine_omega = test_omega;
+        pt_no_als.engine_omega = test_omega;
+        let inp = rbr_physics::PowertrainStepInput {
+            wheel_omega: [wheel_w; 4],
+            car_speed_mps: 25.0,
+            altitude_m: 0.0,
+            throttle: 0.0,
+            brake: 0.0,
+            handbrake: 0.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            dt,
+        };
+        let _ = rbr_physics::step_powertrain(&wrc_with_als, &mut pt_turbo, &mut dmg_a, inp);
+        let _ = rbr_physics::step_powertrain(&wrc_als, &mut pt_no_als, &mut dmg_b, inp);
+    }
+    assert!(
+        pt_turbo.turbo_spool > pt_no_als.turbo_spool + 0.15,
+        "ALS off-throttle must hold much higher spool ({:.3}) than non-ALS ({:.3})",
+        pt_turbo.turbo_spool,
+        pt_no_als.turbo_spool
+    );
+}
+
+#[test]
+fn ngp_active_vcu_diff_maps_torque_split_and_handbrake_release() {
+    let Some(wrc) = load_named_pack("Citroen C3 WRC 2017", StageSurface::Gravel) else {
+        return;
+    };
+
+    assert_eq!(wrc.drive.drivetrain, DrivetrainType::Awd);
+    assert_eq!(wrc.drive.center_diff.kind, rbr_physics::DiffType::Active);
+    assert!(
+        (wrc.drive.center_torque_split_rear - 0.60).abs() < 0.02,
+        "Citroen C3 WRC 2017 TorqueSplit_NGP must parse as 60% rear (got {:.3})",
+        wrc.drive.center_torque_split_rear
+    );
+    assert!(
+        wrc.drive.center_diff.lf_active_map.is_some(),
+        "Citroen C3 WRC 2017 must parse LFCenterDiff left-foot-brake active map"
+    );
+
+    let dt = rbr_physics::vehicle::FIXED_DT;
+    let ratio = wrc.drive.total_ratio(3);
+    let wheel_w = 45.0f32;
+    let mut pt = rbr_physics::PowertrainState::new(&wrc);
+    pt.current_gear = 3;
+    pt.target_gear = 3;
+    pt.engine_omega = wheel_w * ratio;
+    pt.turbo_spool = 0.9;
+    let mut dmg = rbr_physics::VehicleDamageState::default();
+
+    // 1. Equal wheel speeds: exact 40% front / 60% rear torque split (`NGP!0x10045920`).
+    let out_wot = rbr_physics::step_powertrain(
+        &wrc,
+        &mut pt,
+        &mut dmg,
+        rbr_physics::PowertrainStepInput {
+            wheel_omega: [wheel_w; 4],
+            car_speed_mps: 18.0,
+            altitude_m: 0.0,
+            throttle: 1.0,
+            brake: 0.0,
+            handbrake: 0.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            dt,
+        },
+    );
+    let front_sum = out_wot.wheel_drive_torque[0] + out_wot.wheel_drive_torque[1];
+    let rear_sum = out_wot.wheel_drive_torque[2] + out_wot.wheel_drive_torque[3];
+    let rear_frac = rear_sum / (front_sum + rear_sum).max(1.0);
+    assert!(
+        (rear_frac - 0.60).abs() < 0.02,
+        "AWD torque split must deliver 60% to rear axle (front={front_sum:.1}, rear={rear_sum:.1}, frac={rear_frac:.3})"
+    );
+    let wot_center_lock = pt.center_diff_lock_nm;
+    assert!(
+        wot_center_lock > 50.0,
+        "active center VCU map must produce positive locking torque under WOT (got {wot_center_lock:.1} Nm)"
+    );
+
+    // 2. Left-foot braking switches center map to `LFCenterDiff*` (`RBR!0x005376e0`).
+    pt.engine_omega = wheel_w * ratio;
+    let _ = rbr_physics::step_powertrain(
+        &wrc,
+        &mut pt,
+        &mut dmg,
+        rbr_physics::PowertrainStepInput {
+            wheel_omega: [wheel_w; 4],
+            car_speed_mps: 18.0,
+            altitude_m: 0.0,
+            throttle: 0.6,
+            brake: 0.8,
+            handbrake: 0.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            dt,
+        },
+    );
+    let lfb_center_lock = pt.center_diff_lock_nm;
+    assert!(
+        lfb_center_lock > 0.0 && (lfb_center_lock - wot_center_lock).abs() > 1.0,
+        "LFB map lock ({lfb_center_lock:.1} Nm) should differ cleanly from WOT center lock ({wot_center_lock:.1} Nm)"
+    );
+
+    // 3. Handbrake above `CenterDiffHandbrakeRelease` zeros center lock and disconnects rear drive (`NGP!0x10048e00`).
+    pt.engine_omega = wheel_w * ratio;
+    let out_hb = rbr_physics::step_powertrain(
+        &wrc,
+        &mut pt,
+        &mut dmg,
+        rbr_physics::PowertrainStepInput {
+            wheel_omega: [wheel_w, wheel_w, 5.0, 5.0],
+            car_speed_mps: 18.0,
+            altitude_m: 0.0,
+            throttle: 0.8,
+            brake: 0.0,
+            handbrake: 1.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            dt,
+        },
+    );
+    assert_eq!(pt.center_diff_lock_nm, 0.0, "handbrake must release center diff lock");
+    assert_eq!(
+        out_hb.wheel_drive_torque[2] + out_hb.wheel_drive_torque[3],
+        0.0,
+        "handbrake center release must disconnect rear axle drive"
+    );
+    assert!(
+        out_hb.wheel_drive_torque[0] + out_hb.wheel_drive_torque[1] > 100.0,
+        "front axle must continue pulling during AWD handbrake release"
+    );
+
+    // 4. Spool center diff with handbrake below release threshold transfers 50% of rear handbrake
+    //    torque to front axle (`NGP!0x10046930`).
+    let mut spool_car = wrc.clone();
+    spool_car.drive.center_diff.kind = rbr_physics::DiffType::Spool;
+    spool_car.drive.center_diff_handbrake_release = 0.80;
+    let mut pt_spool = rbr_physics::PowertrainState::new(&spool_car);
+    let brk_spool = rbr_physics::step_brakes_and_thermal(
+        &spool_car,
+        &mut pt_spool,
+        [40.0; 4],
+        15.0,
+        293.15,
+        0.0,
+        0.50,
+        dt,
+    );
+    assert!(
+        brk_spool[0] > 100.0 && (brk_spool[0] - brk_spool[2]).abs() < 20.0,
+        "Spool center diff with handbrake <= release must split handbrake 50/50 front/rear (got {brk_spool:?})"
+    );
+}
+
+#[test]
+fn ngp_two_layer_brake_thermal_fade_wear_and_cooling() {
+    let Some(wrc) = load_named_pack("Citroen C3 WRC 2017", StageSurface::Tarmac) else {
+        return;
+    };
+    let bf = &wrc.drive.brake_fade;
+    assert!(
+        bf.temp_low_k < bf.temp_mid_k && bf.temp_mid_k < bf.temp_high_k,
+        "brake temperature knots must be strictly ordered: {:?}",
+        bf
+    );
+
+    // 1. Exact COF curve shape: cold < peak(mid) > faded(high) > worn.
+    let cof_cold = rbr_physics::evaluate_brake_temp_cof(bf, bf.temp_low_k, 0.0);
+    let cof_peak = rbr_physics::evaluate_brake_temp_cof(bf, bf.temp_mid_k, 0.0);
+    let cof_hot = rbr_physics::evaluate_brake_temp_cof(bf, bf.temp_high_k + 50.0, 0.0);
+    let cof_worn = rbr_physics::evaluate_brake_temp_cof(bf, bf.temp_mid_k, bf.wear_limit + 1.0);
+    assert!(
+        cof_cold < cof_peak && cof_hot < cof_peak && cof_worn < cof_peak,
+        "expected cold ({cof_cold:.3}) < peak ({cof_peak:.3}) > hot ({cof_hot:.3}) & worn ({cof_worn:.3})"
+    );
+
+    // 2. Sustained heavy braking heats surface above core, accumulates wear, and triggers real fade.
+    let dt = rbr_physics::vehicle::FIXED_DT;
+    let mut pt = rbr_physics::PowertrainState::new(&wrc);
+    let init_surf = pt.brake_surf_temp_k[0];
+    let init_core = pt.brake_core_temp_k[0];
+
+    let mut peak_torque = 0.0f32;
+    let mut faded_torque = 0.0f32;
+    for step in 0..1_800 {
+        let brk = rbr_physics::step_brakes_and_thermal(
+            &wrc,
+            &mut pt,
+            [115.0; 4],
+            38.0,
+            293.15,
+            1.0,
+            0.0,
+            dt,
+        );
+        if step == 5 {
+            peak_torque = brk[0];
+        }
+        if step == 1_799 {
+            faded_torque = brk[0];
+        }
+    }
+    let hot_surf = pt.brake_surf_temp_k[0];
+    let hot_core = pt.brake_core_temp_k[0];
+    assert!(
+        hot_surf > init_surf + 200.0 && hot_surf > hot_core && hot_core > init_core + 15.0,
+        "heavy braking must heat rotor surface ({hot_surf:.1} K) above core ({hot_core:.1} K) from init ({init_surf:.1} K)"
+    );
+    assert!(
+        pt.brake_wear[0] > 0.0,
+        "heavy braking must accumulate positive pad wear"
+    );
+    assert!(
+        faded_torque < peak_torque * 0.90,
+        "overheated brakes ({hot_surf:.1} K) must fade braking torque ({peak_torque:.1} Nm -> {faded_torque:.1} Nm)"
+    );
+
+    // 3. Releasing brakes at speed cools surface via v^0.78 convection + radiation faster than core.
+    for _ in 0..1_200 {
+        let _ = rbr_physics::step_brakes_and_thermal(
+            &wrc,
+            &mut pt,
+            [110.0; 4],
+            36.0,
+            293.15,
+            0.0,
+            0.0,
+            dt,
+        );
+    }
+    assert!(
+        pt.brake_surf_temp_k[0] < hot_surf - 80.0,
+        "airflow cooling must substantially drop rotor surface temp ({hot_surf:.1} K -> {:.1} K)",
+        pt.brake_surf_temp_k[0]
+    );
+}
+
+#[test]
+fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
+    let Some(wrc) = load_named_pack("Citroen C3 WRC 2017", StageSurface::Tarmac) else {
+        return;
+    };
+    let stage = rbr_physics::flat_test_stage(1);
+    let tyre = rbr_physics::TyreCompound::default_for(StageSurface::Tarmac);
+    let dt = rbr_physics::vehicle::FIXED_DT;
+
+    // 1. Dog-box shift actuator + 50 ms TorqueCut_NGP.
+    let mut sim = VehicleSim::new(wrc.clone(), tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+    // Settle and roll at 15 m/s in 1st gear.
+    sim.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+    for w in &mut sim.state.wheels {
+        w.angular_velocity = 15.0 / wrc.eff_wheel_radius;
+    }
+    sim.powertrain.engine_omega = (15.0 / wrc.eff_wheel_radius) * wrc.drive.total_ratio(2);
+    sim.powertrain.turbo_spool = 0.85;
+    let wot = CarInputs {
+        throttle: 1.0,
+        auto_shift: false,
+        ..CarInputs::default()
+    };
+    for _ in 0..15 {
+        sim.step_fixed(&stage, wot, dt);
+    }
+    let pre_shift_tq = sim.state.engine_torque_nm;
+
+    sim.shift_up();
+    let mut saw_torque_cut = false;
+    let mut saw_disengaged = false;
+    let mut cut_min_tq = pre_shift_tq;
+    for _ in 0..90 {
+        sim.step_fixed(&stage, wot, dt);
+        if sim.state.torque_cut_active {
+            saw_torque_cut = true;
+            cut_min_tq = cut_min_tq.min(sim.state.engine_torque_nm);
+        }
+        if !sim.state.gear_engaged {
+            saw_disengaged = true;
+        }
+    }
+    assert!(saw_torque_cut, "upshift must activate 50 ms TorqueCut_NGP");
+    assert!(
+        cut_min_tq < pre_shift_tq * 0.65,
+        "TorqueCut_NGP must sharply reduce flywheel torque during shift ({pre_shift_tq:.1} -> {cut_min_tq:.1} Nm)"
+    );
+    assert!(saw_disengaged, "dog-box actuator must pass through disengaged neutral window");
+    assert_eq!(sim.state.gear_idx, 3, "upshift must complete into 2nd gear (idx=3)");
+    assert!(sim.state.gear_engaged, "gear must be re-engaged after actuator duration");
+
+    // 2. NGP!0x1004c830 cylinder/engine health damage + over-rev degradation + aero wing stages.
+    let mut dmg = rbr_physics::VehicleDamageState::default();
+    assert!((dmg.engine_power_multiplier() - 1.0).abs() < 1e-6);
+    dmg.cylinder_damage[0] = 0.80; // dead cylinder #1
+    assert!(
+        (dmg.engine_power_multiplier() - 0.75).abs() < 1e-4,
+        "1 dead cylinder must drop multiplier to 0.75 (got {:.4})",
+        dmg.engine_power_multiplier()
+    );
+    assert_eq!(rbr_physics::VehicleDamageState::aero_scale(0), 1.0);
+    assert_eq!(rbr_physics::VehicleDamageState::aero_scale(1), 0.5);
+    assert_eq!(rbr_physics::VehicleDamageState::aero_scale(2), 0.0);
+
+    let mut pt_ov = rbr_physics::PowertrainState::new(&wrc);
+    let mut dmg_ov = rbr_physics::VehicleDamageState::default();
+    let overrev_omega = wrc.engine.rpm_limit * rbr_physics::drivetrain::RAD_PER_SEC_PER_RPM * 1.10;
+    for _ in 0..60 {
+        pt_ov.engine_omega = overrev_omega;
+        let _ = rbr_physics::step_powertrain(
+            &wrc,
+            &mut pt_ov,
+            &mut dmg_ov,
+            rbr_physics::PowertrainStepInput {
+                wheel_omega: [0.0; 4],
+                car_speed_mps: 20.0,
+                altitude_m: 0.0,
+                throttle: 0.0,
+                brake: 0.0,
+                handbrake: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                dt,
+            },
+        );
+    }
+    assert!(
+        dmg_ov.engine_health < 0.995,
+        "sustained over-rev > 1.05*rpm_limit must degrade engine_health (got {:.4})",
+        dmg_ov.engine_health
+    );
+
+    // 3. Engine cooling ODE (`RBR!0x00518890`): damaged radiator runs hotter than intact radiator.
+    let mut pt_cool_ok = rbr_physics::PowertrainState::new(&wrc);
+    let mut pt_cool_bad = rbr_physics::PowertrainState::new(&wrc);
+    let mut dmg_ok = rbr_physics::VehicleDamageState::default();
+    let mut dmg_bad = rbr_physics::VehicleDamageState {
+        radiator_damage: 0.90,
+        ..Default::default()
+    };
+    let cruise_omega = 5_500.0 * rbr_physics::drivetrain::RAD_PER_SEC_PER_RPM;
+    let wheel_w = cruise_omega / wrc.drive.total_ratio(4).max(1.0);
+    for _ in 0..3_000 {
+        pt_cool_ok.engine_omega = cruise_omega;
+        pt_cool_bad.engine_omega = cruise_omega;
+        let inp = rbr_physics::PowertrainStepInput {
+            wheel_omega: [wheel_w; 4],
+            car_speed_mps: 25.0,
+            altitude_m: 0.0,
+            throttle: 1.0,
+            brake: 0.0,
+            handbrake: 0.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            dt,
+        };
+        let _ = rbr_physics::step_powertrain(&wrc, &mut pt_cool_ok, &mut dmg_ok, inp);
+        let _ = rbr_physics::step_powertrain(&wrc, &mut pt_cool_bad, &mut dmg_bad, inp);
+    }
+    assert!(
+        pt_cool_ok.engine_temp_k > pt_cool_ok.engine_coolant_temp_k
+            && pt_cool_bad.radiator_coolant_temp_k > pt_cool_ok.radiator_coolant_temp_k + 3.0,
+        "damaged radiator ({:.1} K) must run hotter than intact radiator ({:.1} K), engine_temp={:.1} K",
+        pt_cool_bad.radiator_coolant_temp_k,
+        pt_cool_ok.radiator_coolant_temp_k,
+        pt_cool_ok.engine_temp_k
+    );
+
+    // 4. 8-sector tyre thermal & ideal-gas pressure rise under sustained cornering slide.
+    let mut sim_t = VehicleSim::new(wrc, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+    sim_t.state.linear_vel_phys = Vec3::new(0.0, -32.0, 0.0);
+    sim_t.powertrain.current_gear = 4;
+    sim_t.powertrain.target_gear = 4;
+    sim_t.state.gear_idx = 4;
+    sim_t.state.target_gear = 4;
+    for w in &mut sim_t.state.wheels {
+        w.angular_velocity = 32.0 / sim_t.config.eff_wheel_radius;
+    }
+    sim_t.powertrain.engine_omega =
+        (32.0 / sim_t.config.eff_wheel_radius) * sim_t.config.drive.total_ratio(4);
+    sim_t.powertrain.turbo_spool = 0.90;
+    let init_tread = sim_t.state.wheels[0].tyre_tread_temp_k;
+    let init_press = sim_t.state.wheels[0].tyre_pressure_pa;
+    let slide_in = CarInputs {
+        throttle: 1.0,
+        steer: 0.80,
+        auto_shift: false,
+        ..CarInputs::default()
+    };
+    for _ in 0..1_800 {
+        sim_t.step_fixed(&stage, slide_in, dt);
+    }
+    let fl = &sim_t.state.wheels[0];
+    let max_sec_t = fl.tyre_sector_temps_k.iter().copied().fold(0.0f32, f32::max);
+    let total_wear: f32 = fl.tyre_sector_wear.iter().sum();
+    assert!(
+        max_sec_t > init_tread + 5.0 && fl.tyre_tread_temp_k > init_tread + 0.5,
+        "sustained cornering slide must heat tyre surface ({max_sec_t:.1} K) and tread ({:.1} K) above init ({init_tread:.1} K)",
+        fl.tyre_tread_temp_k
+    );
+    assert!(
+        total_wear > 0.0 && fl.tyre_pressure_pa > init_press,
+        "sustained slide must accumulate wear ({total_wear:.6}) and raise live gas pressure ({init_press:.0} -> {:.0} Pa)",
+        fl.tyre_pressure_pa
+    );
+
+    // 5. Oracle cross-check regressions:
+    //    (a) Exact 25-RPM two-stage NGP rev-limiter soft cut (50%) -> hard cut (0%).
+    let rpm_lim = sim_t.config.engine.rpm_limit;
+    let rad = rbr_physics::drivetrain::RAD_PER_SEC_PER_RPM;
+    let tq_under = rbr_physics::evaluate_engine_torque(&sim_t.config, (rpm_lim - 20.0) * rad, 1.0);
+    let tq_soft = rbr_physics::evaluate_engine_torque(&sim_t.config, (rpm_lim + 10.0) * rad, 1.0);
+    let tq_hard = rbr_physics::evaluate_engine_torque(&sim_t.config, (rpm_lim + 40.0) * rad, 1.0);
+    assert!(
+        tq_under > 150.0
+            && (tq_soft / tq_under - 0.5).abs() < 0.08
+            && tq_hard <= 0.0,
+        "25-RPM rev-limiter cut must halve torque at +10 RPM ({tq_soft:.1} vs {tq_under:.1}) and cut to <=0 at +40 RPM ({tq_hard:.1})"
+    );
+
+    //    (b) Active VCU diff lock low-speed gate (`<= 1.0 m/s` -> 0 Nm) and `LeftFootBrakeThreshold == 0` disables LFB.
+    let mut pt_park = rbr_physics::PowertrainState::new(&sim_t.config);
+    let mut dmg_park = rbr_physics::VehicleDamageState::default();
+    let _ = rbr_physics::step_powertrain(
+        &sim_t.config,
+        &mut pt_park,
+        &mut dmg_park,
+        rbr_physics::PowertrainStepInput {
+            wheel_omega: [0.0; 4],
+            car_speed_mps: 0.5,
+            altitude_m: 0.0,
+            throttle: 1.0,
+            brake: 0.0,
+            handbrake: 0.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            dt,
+        },
+    );
+    assert_eq!(
+        pt_park.center_diff_lock_nm, 0.0,
+        "active VCU center diff must fade to 0 Nm below 1.0 m/s"
+    );
+
+    //    (c) Wet surface (`wetness = 0.8`) suppresses tyre overheating vs dry tarmac under equal slip power.
+    let tyre_cmp = rbr_physics::TyreCompound::default_for(StageSurface::Tarmac);
+    let mut st_dry = rbr_physics::TyreDynamicState::new(330.0);
+    let mut st_wet = rbr_physics::TyreDynamicState::new(330.0);
+    for _ in 0..900 {
+        rbr_physics::step_tyre_thermal(
+            &tyre_cmp, &mut st_dry, 0, 0.32, 0.025, 0.0, 20.0, 62.5, 18_000.0, 400.0, 293.15, 1.0, dt,
+        );
+        rbr_physics::step_tyre_thermal(
+            &tyre_cmp, &mut st_wet, 0, 0.32, 0.025, 0.8, 20.0, 62.5, 18_000.0, 400.0, 293.15, 1.0, dt,
+        );
+    }
+    assert!(
+        st_dry.sector_temps_k[0] > st_wet.sector_temps_k[0] + 5.0,
+        "dry surface ({:.1} K) must heat tyre skin hotter than wet surface ({:.1} K)",
+        st_dry.sector_temps_k[0],
+        st_wet.sector_temps_k[0]
+    );
+}
+
+#[test]
+fn rigid_body_wall_impulse_restitution_scraping_and_angular_damping() {
+    use glam::{Quat, Vec3};
+    use rbr_physics::{
+        CollisionObjectKind, SurfaceDatabase, TyreCompound, flat_test_stage_with_surfaces,
+        solve_hard_contact_impulse,
+    };
+
+    // 1. Direct `RBR!0x004fc1a0` + `0x0052a0e0` solver invariant: speed-blended restitution &
+    //    coupled Coulomb tangential friction + `0.6` angular impulse damping.
+    let mut lin_v = Vec3::new(10.0, -20.0, 0.0); // hitting wall normal +Y at v_n = -20 m/s, v_t = +10 m/s
+    let mut ang_v = Vec3::ZERO;
+    let inv_m = 1.0 / 1200.0;
+    let inv_i = Vec3::new(1.0 / 1800.0, 1.0 / 500.0, 1.0 / 2000.0);
+    let r_hit = Vec3::new(0.8, -2.0, 0.0);
+    let (j_n, impulse) = solve_hard_contact_impulse(
+        r_hit, // off-center front-left hit
+        Vec3::Y,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        inv_m,
+        inv_i,
+        0.3,  // coll_my_low
+        0.8,  // coll_my_high (selected at v_n = -20 -> alpha = 1.0)
+        0.02, // restitution_low
+        0.10, // restitution_high
+        &mut lin_v,
+        &mut ang_v,
+    );
+    assert!(j_n > 15_000.0, "expected substantial head-on normal impulse, got {j_n:.1} N·s");
+    // Off-center hit with sticky friction (mu=0.8) at front-left nose (r_y=-2.0):
+    // CoG loses >14 m/s inward speed, coupled Coulomb friction scrubs >7 m/s of +X slip,
+    // and the large nose friction lever arm produces real clockwise yaw coupling.
+    assert!(
+        lin_v.y > -6.0 && lin_v.x < 4.0 && lin_v.x >= -0.1,
+        "off-center wall hit must arrest inward motion & scrub +X slip via Coulomb friction: lin_v={lin_v:?}"
+    );
+    assert!(
+        ang_v.z.abs() > 0.5 && ang_v.z.abs() < 15.0,
+        "off-center wall hit must impart bounded 0.6-damped yaw rate: ang_v={ang_v:?}"
+    );
+    let expected_domega_z = (r_hit.cross(impulse).z * inv_i.z) * 0.6;
+    assert!(
+        (ang_v.z - expected_domega_z).abs() < 1e-4,
+        "angular impulse must match exact RBR 0.6 scaling ({:.4} vs {:.4})",
+        ang_v.z,
+        expected_domega_z
+    );
+    // Second CollisionSolver pass (`nSteps = 2` in `physics.lsp`) clears any residual inward
+    // closing velocity caused by nose-friction torque coupling.
+    let _ = solve_hard_contact_impulse(
+        r_hit,
+        Vec3::Y,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        inv_m,
+        inv_i,
+        0.3,
+        0.8,
+        0.02,
+        0.10,
+        &mut lin_v,
+        &mut ang_v,
+    );
+    let v_contact_pass2 = lin_v + ang_v.cross(r_hit);
+    assert!(
+        v_contact_pass2.y > -1.5 && lin_v.y > -1.0,
+        "second solver pass must clear >94% of inward velocity: lin_v={lin_v:?}, v_c={v_contact_pass2:?}"
+    );
+    // Centerline head-on hit (`r.x = 0`): CoG itself rebounds strictly `+e_high * 20 = +2.0 m/s`.
+    let mut lin_c = Vec3::new(0.0, -20.0, 0.0);
+    let mut ang_c = Vec3::ZERO;
+    let _ = solve_hard_contact_impulse(
+        Vec3::new(0.0, -2.0, 0.0),
+        Vec3::Y,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        inv_m,
+        inv_i,
+        0.3,
+        0.8,
+        0.02,
+        0.10,
+        &mut lin_c,
+        &mut ang_c,
+    );
+    assert!(
+        (lin_c.y - 2.0).abs() < 1e-3,
+        "centerline 20 m/s hit with e_high=0.10 must rebound CoG at +2.0 m/s, got {:.4}",
+        lin_c.y
+    );
+
+    // 2. Full 6-DOF vehicle simulation: head-on wall vs 25°-angled grazing bank at 18 m/s.
+    let Some(cfg) = load_named_pack("Citroen C3 WRC 2017", StageSurface::Tarmac) else {
+        return;
+    };
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+    let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+    let dt = rbr_physics::vehicle::FIXED_DT;
+
+    // Head-on concrete wall at y = -12.0 m (car drives along -Y).
+    let mut stage_headon = flat_test_stage_with_surfaces(37, surfaces.clone());
+    stage_headon.add_synthetic_prop_box(
+        Vec3::new(-10.0, -14.0, -0.5),
+        Vec3::new(10.0, -12.0, 3.0),
+        58, // Rock_Large (solid, hard)
+        CollisionObjectKind::RigidProp,
+    );
+    let mut sim_headon = VehicleSim::new(
+        cfg.clone(),
+        tyre.clone(),
+        &stage_headon,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..30 {
+        sim_headon.step_fixed(&stage_headon, CarInputs::default(), dt);
+    }
+    sim_headon.state.linear_vel_phys = Vec3::new(0.0, -18.0, 0.0);
+
+    let mut peak_headon = 0.0f32;
+    let mut min_y_headon = 0.0f32;
+    for _ in 0..450 {
+        sim_headon.step_fixed(&stage_headon, CarInputs::default(), dt);
+        peak_headon = peak_headon.max(sim_headon.state.last_impact_impulse_ns);
+        min_y_headon = min_y_headon.min(sim_headon.state.cog_pos_phys.y);
+    }
+    assert!(
+        min_y_headon > -12.2,
+        "car must NOT tunnel past solid wall at y=-12.0 m (reached min_y={min_y_headon:.2} m)"
+    );
+    assert!(
+        peak_headon > 4_000.0 && sim_headon.state.linear_vel_phys.y > -3.0,
+        "head-on 18 m/s wall impact must register strong impulse ({peak_headon:.0} N·s) and arrest forward motion (v_y={:.2})",
+        sim_headon.state.linear_vel_phys.y
+    );
+
+    // Shallow 25°-angled bank tapering from +X toward -X as car drives along -Y:
+    // car grazes, deflects right (-X), slows cleanly without spinning out.
+    let mut stage_angled = flat_test_stage_with_surfaces(37, surfaces);
+    stage_angled.add_synthetic_oriented_box(
+        Vec3::new(3.5, -14.0, 1.0),
+        Vec3::new(1.0, 14.0, 1.5),
+        -25.0f32.to_radians(),
+        58,
+        CollisionObjectKind::RigidProp,
+    );
+    let mut sim_angled = VehicleSim::new(
+        cfg,
+        tyre,
+        &stage_angled,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..30 {
+        sim_angled.step_fixed(&stage_angled, CarInputs::default(), dt);
+    }
+    sim_angled.state.linear_vel_phys = Vec3::new(0.0, -18.0, 0.0);
+
+    let mut peak_angled = 0.0f32;
+    let mut max_yaw_rate = 0.0f32;
+    for _ in 0..450 {
+        sim_angled.step_fixed(&stage_angled, CarInputs::default(), dt);
+        peak_angled = peak_angled.max(sim_angled.state.last_impact_impulse_ns);
+        max_yaw_rate = max_yaw_rate.max(sim_angled.state.angular_vel_phys.z.abs());
+    }
+    assert!(
+        peak_angled > 500.0 && peak_headon > peak_angled * 1.3,
+        "head-on impact ({peak_headon:.0} N·s) must significantly exceed 25° grazing impact ({peak_angled:.0} N·s)"
+    );
+    assert!(
+        sim_angled.state.cog_pos_phys.x < -0.5 && max_yaw_rate < 10.0,
+        "angled bank must deflect car toward -X ({:.2} m) without violent helicopter spin (max_wz={max_yaw_rate:.2} rad/s)",
+        sim_angled.state.cog_pos_phys.x
+    );
+}
+
+#[test]
+fn zone_routed_impact_damage_frontal_vs_rear_vs_corner_and_thin_pole_sweep() {
+    use glam::Vec3;
+    use rbr_physics::{
+        CollisionObjectKind, SurfaceDatabase, TyreCompound, flat_test_stage_with_surfaces,
+    };
+
+    let Some(cfg) = load_named_pack("Citroen C3 WRC 2017", StageSurface::Tarmac) else {
+        return;
+    };
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+    let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+    let dt = rbr_physics::vehicle::FIXED_DT;
+
+    // A. Frontal center hit: damages radiator, engine health, and front aero wing — NOT rear wing!
+    let mut stage_front = flat_test_stage_with_surfaces(37, surfaces.clone());
+    stage_front.add_synthetic_prop_box(
+        Vec3::new(-6.0, -10.0, -0.5),
+        Vec3::new(6.0, -8.0, 3.0),
+        32, // Tree_Large
+        CollisionObjectKind::RigidProp,
+    );
+    let mut sim_front = VehicleSim::new(
+        cfg.clone(),
+        tyre.clone(),
+        &stage_front,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..30 {
+        sim_front.step_fixed(&stage_front, CarInputs::default(), dt);
+    }
+    sim_front.state.linear_vel_phys = Vec3::new(0.0, -18.0, 0.0);
+    for _ in 0..300 {
+        sim_front.step_fixed(&stage_front, CarInputs::default(), dt);
+    }
+    assert!(
+        sim_front.state.damage.radiator_damage > 0.25
+            && sim_front.state.damage.engine_health < 0.85
+            && sim_front.state.damage.aero_front_damage >= 1
+            && sim_front.state.damage.aero_rear_damage == 0,
+        "frontal hit must damage radiator ({:.2}), engine ({:.2}), front wing ({}) but not rear wing ({})",
+        sim_front.state.damage.radiator_damage,
+        sim_front.state.damage.engine_health,
+        sim_front.state.damage.aero_front_damage,
+        sim_front.state.damage.aero_rear_damage
+    );
+
+    // B. Rear center hit (reversing into wall at +16 m/s along +Y): damages rear wing, ZERO radiator/engine damage!
+    let mut stage_rear = flat_test_stage_with_surfaces(37, surfaces.clone());
+    stage_rear.add_synthetic_prop_box(
+        Vec3::new(-6.0, 7.0, -0.5),
+        Vec3::new(6.0, 9.0, 3.0),
+        32,
+        CollisionObjectKind::RigidProp,
+    );
+    let mut sim_rear = VehicleSim::new(
+        cfg.clone(),
+        tyre.clone(),
+        &stage_rear,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..30 {
+        sim_rear.step_fixed(&stage_rear, CarInputs::default(), dt);
+    }
+    sim_rear.state.linear_vel_phys = Vec3::new(0.0, 16.0, 0.0);
+    for _ in 0..300 {
+        sim_rear.step_fixed(&stage_rear, CarInputs::default(), dt);
+    }
+    assert!(
+        sim_rear.state.damage.aero_rear_damage >= 1
+            && sim_rear.state.damage.radiator_damage == 0.0
+            && (sim_rear.state.damage.engine_health - 1.0).abs() < 1e-6
+            && sim_rear.state.damage.aero_front_damage == 0,
+        "rear hit must damage rear wing ({}) with zero radiator ({:.2})/engine ({:.2})/front wing ({}) damage",
+        sim_rear.state.damage.aero_rear_damage,
+        sim_rear.state.damage.radiator_damage,
+        sim_rear.state.damage.engine_health,
+        sim_rear.state.damage.aero_front_damage
+    );
+
+    // C. Offset front-left corner pole hit (`x = +0.50 m`, `0.10 m` wide — right between center and
+    //    FL corner probes!): tests BOTH bumper-edge sweep catching thin poles AND asymmetric FL damper fade!
+    let mut stage_pole = flat_test_stage_with_surfaces(37, surfaces);
+    stage_pole.add_synthetic_prop_box(
+        Vec3::new(0.45, -8.10, -0.2),
+        Vec3::new(0.55, -8.00, 3.0),
+        31, // Tree_Medium
+        CollisionObjectKind::RigidProp,
+    );
+    let mut sim_pole = VehicleSim::new(
+        cfg,
+        tyre,
+        &stage_pole,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..30 {
+        sim_pole.step_fixed(&stage_pole, CarInputs::default(), dt);
+    }
+    sim_pole.state.linear_vel_phys = Vec3::new(0.0, -16.0, 0.0);
+    for _ in 0..300 {
+        sim_pole.step_fixed(&stage_pole, CarInputs::default(), dt);
+    }
+    assert!(
+        sim_pole.state.total_impact_impulse_ns > 2_000.0
+            && sim_pole.state.damage.damper_fade[0] > sim_pole.state.damage.damper_fade[1] + 0.05,
+        "thin 10cm FL pole must be caught by bumper sweep (imp={:.0} N·s) and damage FL damper ({:.2}) > FR ({:.2})",
+        sim_pole.state.total_impact_impulse_ns,
+        sim_pole.state.damage.damper_fade[0],
+        sim_pole.state.damage.damper_fade[1]
+    );
+}
+
+#[test]
+fn bendable_foliage_breakable_fence_brake_wall_and_water_drag() {
+    use glam::{Vec2, Vec3};
+    use rbr_physics::{
+        CollisionObjectKind, SurfaceDatabase, TyreCompound, flat_test_stage_with_surfaces,
+    };
+
+    let Some(cfg) = load_named_pack("Citroen C3 WRC 2017", StageSurface::Gravel) else {
+        return;
+    };
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+    let tyre = TyreCompound::default_for(StageSurface::Gravel);
+    let dt = rbr_physics::vehicle::FIXED_DT;
+
+    // A. `+BENDABLE` sapling/bush (`surface_id = 121`, `eHigh = 1000 N` cap) vs rigid tree:
+    //    car bends right through the bush with modest drag & zero engine/radiator damage!
+    let mut stage_bush = flat_test_stage_with_surfaces(17, surfaces.clone());
+    stage_bush.add_synthetic_prop_box(
+        Vec3::new(-2.0, -8.5, -0.2),
+        Vec3::new(2.0, -7.5, 2.5),
+        121, // Bendable_Tree
+        CollisionObjectKind::BendableProp,
+    );
+    let mut sim_bush = VehicleSim::new(
+        cfg.clone(),
+        tyre.clone(),
+        &stage_bush,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..30 {
+        sim_bush.step_fixed(&stage_bush, CarInputs::default(), dt);
+    }
+    sim_bush.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+    for _ in 0..360 {
+        sim_bush.step_fixed(&stage_bush, CarInputs::default(), dt);
+    }
+    assert!(
+        sim_bush.state.cog_pos_phys.y < -12.0 && sim_bush.state.damage.radiator_damage == 0.0,
+        "car must drive smoothly through +BENDABLE bush (y={:.1} m, rad_dmg={:.2})",
+        sim_bush.state.cog_pos_phys.y,
+        sim_bush.state.damage.radiator_damage
+    );
+
+    // B. Breakable `.fnc` wooden fence (`mass_kg = 35.0`): imparts measurable impulse, breaks once,
+    //    and lets the car continue cleanly through the knocked-down panel.
+    let mut stage_fence = flat_test_stage_with_surfaces(17, surfaces.clone());
+    stage_fence.add_synthetic_prop_box(
+        Vec3::new(-4.0, -8.2, 0.0),
+        Vec3::new(4.0, -8.0, 1.2),
+        59,
+        CollisionObjectKind::BreakableProp {
+            prop_id: 777,
+            mass_kg: 35.0,
+            very_soft: false,
+        },
+    );
+    let mut sim_fence = VehicleSim::new(
+        cfg.clone(),
+        tyre.clone(),
+        &stage_fence,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..30 {
+        sim_fence.step_fixed(&stage_fence, CarInputs::default(), dt);
+    }
+    sim_fence.state.linear_vel_phys = Vec3::new(0.0, -14.0, 0.0);
+    for _ in 0..360 {
+        sim_fence.step_fixed(&stage_fence, CarInputs::default(), dt);
+    }
+    assert!(
+        sim_fence.state.broken_props_count == 1
+            && sim_fence.state.total_impact_impulse_ns > 180.0
+            && sim_fence.state.cog_pos_phys.y < -12.0,
+        "car must knock down breakable fence (broken={}, imp={:.0} N·s, y={:.1} m)",
+        sim_fence.state.broken_props_count,
+        sim_fence.state.total_impact_impulse_ns,
+        sim_fence.state.cog_pos_phys.y
+    );
+
+    // C. `.col` water volume hydrodynamic splash drag (`RBR!0x004e7ad0`) & radiator cooling:
+    let stage_dry = flat_test_stage_with_surfaces(17, surfaces.clone());
+    let mut stage_water = flat_test_stage_with_surfaces(17, surfaces.clone());
+    stage_water.add_synthetic_water_volume(-10.0, -40.0, 10.0, -2.0, 0.55);
+
+    let mut sim_dry = VehicleSim::new(
+        cfg.clone(),
+        tyre.clone(),
+        &stage_dry,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    let mut sim_water = VehicleSim::new(
+        cfg.clone(),
+        tyre.clone(),
+        &stage_water,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..30 {
+        sim_dry.step_fixed(&stage_dry, CarInputs::default(), dt);
+        sim_water.step_fixed(&stage_water, CarInputs::default(), dt);
+    }
+    sim_dry.powertrain.radiator_coolant_temp_k = 375.0;
+    sim_water.powertrain.radiator_coolant_temp_k = 375.0;
+    sim_dry.state.linear_vel_phys = Vec3::new(0.0, -18.0, 0.0);
+    sim_water.state.linear_vel_phys = Vec3::new(0.0, -18.0, 0.0);
+    let mut max_depth = 0.0f32;
+    for _ in 0..300 {
+        sim_dry.step_fixed(&stage_dry, CarInputs::default(), dt);
+        sim_water.step_fixed(&stage_water, CarInputs::default(), dt);
+        max_depth = max_depth.max(sim_water.state.water_depth_m);
+    }
+    let v_dry = sim_dry.state.linear_vel_phys.length();
+    let v_water = sim_water.state.linear_vel_phys.length();
+    assert!(
+        max_depth > 0.15
+            && v_water < v_dry - 2.0
+            && sim_water.state.radiator_coolant_temp_k < sim_dry.state.radiator_coolant_temp_k - 1.0,
+        "water ford (depth={max_depth:.2} m) must slow car (water={v_water:.1} vs dry={v_dry:.1} m/s) and cool radiator ({:.1} vs {:.1} K)",
+        sim_water.state.radiator_coolant_temp_k,
+        sim_dry.state.radiator_coolant_temp_k
+    );
+
+    // D. `.col` brake-wall ribbon `wall_friction` (`RBR!0x004e7ad0`) + outer restoring stop (`0x004e3a10`):
+    let mut stage_bw = flat_test_stage_with_surfaces(17, surfaces);
+    // Outer wall along y = -10.0 from x = +15 to x = -15 -> inward normal (0, +1),
+    // inner ribbon edge at y = -2.0 (8 m strip!).
+    stage_bw.add_synthetic_brake_wall_segment(Vec2::new(15.0, -10.0), Vec2::new(-15.0, -10.0), 8.0);
+    // Verify inner-ribbon `segment_hit` quad returns smooth fractional `ribbon_penetration` BEFORE outer wall!
+    let inner_hit = stage_bw
+        .query_brake_wall(Vec2::new(0.0, -6.0), 2.0)
+        .expect("mid-ribbon point (y=-6.0) must hit brake-wall quad");
+    assert!(
+        (inner_hit.ribbon_penetration - 0.5).abs() < 0.05 && inner_hit.outer_penetration_m == 0.0,
+        "mid-ribbon point should have ribbon_penetration ~0.5 and outer_penetration 0.0, got {inner_hit:?}"
+    );
+    let mut sim_bw = VehicleSim::new(cfg, tyre, &stage_bw, Vec3::new(0.0, 0.0, 0.1), Vec3::NEG_Y);
+    for _ in 0..30 {
+        sim_bw.step_fixed(&stage_bw, CarInputs::default(), dt);
+    }
+    sim_bw.state.linear_vel_phys = Vec3::new(0.0, -12.0, 0.0);
+    let mut bw_triggered = false;
+    let mut min_y_bw = 0.0f32;
+    for _ in 0..450 {
+        sim_bw.step_fixed(&stage_bw, CarInputs::default(), dt);
+        bw_triggered |= sim_bw.state.brake_wall_active;
+        min_y_bw = min_y_bw.min(sim_bw.state.cog_pos_phys.y);
+    }
+    assert!(
+        bw_triggered && min_y_bw > -14.0 && sim_bw.state.linear_vel_phys.y > -0.5,
+        "brake wall must engage ({bw_triggered}), bound excursion (min_y={min_y_bw:.1} m), and damp/reverse outward velocity (vy={:.2})",
+        sim_bw.state.linear_vel_phys.y
+    );
+}
+
+#[test]
+fn real_stages_load_trk_fnc_brake_walls_water_volumes_and_btb_colbox() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+
+    // 1. Loch Ard (`track-41_M`): `.trk` trees/signs/fences + `.fnc` + `.col` brake wall.
+    let loch = StageCollision::load_stage(&root.join("Maps/track-41_M"), "dry", "new", surfaces.clone())
+        .expect("load Loch Ard");
+    assert!(
+        loch.prop_instance_count() > 4_000 && loch.brake_wall_segment_count() > 400,
+        "Loch Ard should load >4000 trackside instances (got {}) and >400 brake wall segs (got {})",
+        loch.prop_instance_count(),
+        loch.brake_wall_segment_count()
+    );
+
+    // 2. Kaihuavaara (`track-10_O`): includes `SNOWWALLSC.KSH` soft snowbanks & brake wall.
+    let kai = StageCollision::load_stage(&root.join("Maps/track-10_O"), "dry", "new", surfaces.clone())
+        .expect("load Kaihuavaara");
+    assert!(
+        kai.prop_instance_count() > 2_000 && kai.brake_wall_segment_count() > 400,
+        "Kaihuavaara should load >2000 trackside instances incl. snowbanks (got {}) and >400 brake wall segs (got {})",
+        kai.prop_instance_count(),
+        kai.brake_wall_segment_count()
+    );
+
+    // 3. Stage with water volumes (`track-20_N` has 25 wet+permanent water quads).
+    let water_base = root.join("Maps/track-20_N");
+    if water_base.with_extension("col").is_file() {
+        let wstage = StageCollision::load_stage(&water_base, "wet", "new", surfaces.clone())
+            .expect("load track-20_N");
+        assert!(
+            wstage.water_volume_count() >= 20,
+            "track-20_N should expose >=20 .col water volumes, got {}",
+            wstage.water_volume_count()
+        );
+    }
+
+    // 4. BTB/RX Bareyo: loads ~498 `CollisionModel == 2` `colBox` (European comma-decimal) props
+    //    AND actually intersects their world-transformed RH Z-up boxes!
+    let bareyo_dir = root.join("RX_CONTENT/Tracks/Bareyo");
+    if rbr_formats::btb::is_btb_stage_dir(&bareyo_dir) {
+        let bareyo = StageCollision::load_stage(&bareyo_dir, "dry", "new", surfaces)
+            .expect("load Bareyo BTB collision");
+        assert!(
+            bareyo.prop_instance_count() >= 490 && bareyo.prop_triangle_count() >= 490 * 12,
+            "Bareyo should load >=490 BTB colBox KSH prop instances (got {} inst, {} tris)",
+            bareyo.prop_instance_count(),
+            bareyo.prop_triangle_count()
+        );
+        // Verify first `obj_coll_0` instance at BTB `(1354.273, 12.789, -190.918)` -> RH Z-up
+        // `(1354.273, -190.918, 12.789)` registers as a `RigidProp` on a horizontal ray sweep!
+        let p_center = Vec3::new(1354.273, -190.918, 13.25);
+        let empty = std::collections::HashSet::new();
+        let hit = bareyo
+            .raycast_chassis_segment(
+                p_center + Vec3::new(-1.0, 0.0, 0.0),
+                p_center + Vec3::new(1.0, 0.0, 0.0),
+                &empty,
+            )
+            .expect("horizontal sweep across Bareyo obj_coll_0 instance 0 must hit");
+        assert_eq!(
+            hit.object_kind,
+            rbr_physics::CollisionObjectKind::RigidProp,
+            "Bareyo CollisionModel=2 colBox must classify as RigidProp"
+        );
+    }
+}
+
+#[test]
+fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+    let tyre = surfaces.tyre_for_surface(StageSurface::Gravel);
+    let flat_col = rbr_physics::vehicle::flat_test_stage_with_surfaces(17, surfaces.clone());
+
+    // 1. Citroen C2 GT S1600 (FWD, low-inertia 9000 RPM S1600) on flat gravel & Loch Ard:
+    //    previously trapped in a 15-17 km/h clutch limit cycle.
+    let (c2_name, c2_src) =
+        resolve_physics_for_car(&root, Some("Cars/CITROEN_C2_s1600/C2s1600.sgc"), None).unwrap();
+    let c2_cfg = CarPhysicsConfig::load(&vfs, &c2_name, &c2_src, StageSurface::Gravel).unwrap();
+    assert_eq!(c2_cfg.drive.drivetrain, DrivetrainType::Fwd);
+
+    let wot = CarInputs {
+        throttle: 1.0,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    let mut sim_flat = VehicleSim::new(
+        c2_cfg.clone(),
+        tyre.clone(),
+        &flat_col,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    let mut prev_v = 0.0f32;
+    let mut max_gear = 0usize;
+    let mut max_yaw_deg = 0.0f32;
+    for step in 0..1500 {
+        sim_flat.step_fixed(&flat_col, wot, rbr_physics::vehicle::FIXED_DT);
+        max_gear = max_gear.max(sim_flat.state.gear_idx);
+        let fwd_now = sim_flat.state.orientation_phys * Vec3::NEG_Y;
+        max_yaw_deg = max_yaw_deg.max(fwd_now.x.atan2(-fwd_now.y).to_degrees().abs());
+        if step >= 150 && step % 30 == 0 {
+            assert!(
+                sim_flat.state.speed_kmh >= prev_v - 1.0,
+                "C2 S1600 speed oscillated backward at step {step}: {:.1} -> {:.1} km/h",
+                prev_v,
+                sim_flat.state.speed_kmh
+            );
+            prev_v = sim_flat.state.speed_kmh;
+        }
+    }
+    assert!(
+        sim_flat.state.speed_kmh > 65.0 && max_gear >= 3 && max_yaw_deg < 0.5,
+        "C2 S1600 flat 5s WOT failed: speed={:.1} km/h, max_gear={max_gear}, max_yaw={max_yaw_deg:.2} deg",
+        sim_flat.state.speed_kmh
+    );
+
+    // Explicit left vs right steering symmetry check on Citroen C2 GT S1600.
+    let mut sim_l = VehicleSim::new(
+        c2_cfg.clone(),
+        tyre.clone(),
+        &flat_col,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    let mut sim_r = VehicleSim::new(
+        c2_cfg.clone(),
+        tyre.clone(),
+        &flat_col,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    let steer_l = CarInputs {
+        throttle: 0.7,
+        steer: 0.5,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    let steer_r = CarInputs {
+        throttle: 0.7,
+        steer: -0.5,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..900 {
+        sim_l.step_fixed(&flat_col, steer_l, rbr_physics::vehicle::FIXED_DT);
+        sim_r.step_fixed(&flat_col, steer_r, rbr_physics::vehicle::FIXED_DT);
+    }
+    assert!(
+        sim_l.state.cog_pos_phys.x > 3.0 && sim_r.state.cog_pos_phys.x < -3.0,
+        "C2 S1600 steering failed: left_x={:.2} m, right_x={:.2} m",
+        sim_l.state.cog_pos_phys.x,
+        sim_r.state.cog_pos_phys.x
+    );
+
+    // Loch Ard 4.0s straight launch before the RIGHT 5 bend.
+    let loch_base = root.join("Maps/127-Loch Ard/track-127_N");
+    let loch_col = StageCollision::load_stage(&loch_base, "dry", "new", surfaces.clone()).unwrap();
+    let (loch_start, loch_fwd) = start_pose_phys_from_lbs(&loch_base);
+    let init_left = Vec3::Z
+        .cross(Vec3::new(loch_fwd.x, loch_fwd.y, 0.0).normalize_or(Vec3::NEG_Y))
+        .normalize();
+    let mut sim_loch = VehicleSim::new(c2_cfg, tyre.clone(), &loch_col, loch_start, loch_fwd);
+    for _ in 0..1200 {
+        sim_loch.step_fixed(&loch_col, wot, rbr_physics::vehicle::FIXED_DT);
+    }
+    let loch_fwd_now = sim_loch.state.orientation_phys * Vec3::NEG_Y;
+    let loch_yaw_err = loch_fwd_now.dot(init_left).clamp(-1.0, 1.0).asin().to_degrees().abs();
+    assert!(
+        sim_loch.state.speed_kmh > 50.0 && loch_yaw_err < 2.0,
+        "C2 S1600 Loch Ard 4s launch failed: speed={:.1} km/h, yaw_err={loch_yaw_err:.2} deg",
+        sim_loch.state.speed_kmh
+    );
+
+    // 2. Sweep ALL 110 physics packs (102 custom NGP 7 + 8 stock) for clutch stability,
+    //    monotonic acceleration, straight-line yaw stability, and LF/RF strut steering polarity.
+    let packs = list_physics_packs(&root);
+    assert!(packs.len() >= 108);
+    for pack in &packs {
+        let cfg =
+            CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, StageSurface::Gravel).unwrap();
+
+        // Check LF & RF strut kinematics steering polarity & zero-rack toe symmetry.
+        if cfg.wheels[0].strut.valid && cfg.wheels[1].strut.valid {
+            let mid_lf = 0.5 * (cfg.wheels[0].inner_bump_pos + cfg.wheels[0].outer_droop_pos);
+            let mid_rf = 0.5 * (cfg.wheels[1].inner_bump_pos + cfg.wheels[1].outer_droop_pos);
+            let lf0 = cfg.wheels[0].strut.solve(mid_lf, 0.0).steer_angle_rad.to_degrees();
+            let rf0 = cfg.wheels[1].strut.solve(mid_rf, 0.0).steer_angle_rad.to_degrees();
+            assert!(
+                (lf0 + rf0).abs() < 1.5,
+                "{}: asymmetric zero-rack toe LF={lf0:.2} deg RF={rf0:.2} deg",
+                pack.name
+            );
+            let rack_left =
+                cfg.rack_sign_for_left * cfg.max_steering_lock * cfg.steering_rack_ratio.abs();
+            let lf_l = cfg.wheels[0].strut.solve(mid_lf, rack_left).steer_angle_rad.to_degrees();
+            let rf_l = cfg.wheels[1].strut.solve(mid_rf, rack_left).steer_angle_rad.to_degrees();
+            assert!(
+                lf_l > 12.0 && rf_l > 12.0,
+                "{}: full-left rack must steer BOTH front wheels left, got LF={lf_l:.2} RF={rf_l:.2} deg",
+                pack.name
+            );
+        }
+
+        let mut sim = VehicleSim::new(
+            cfg,
+            tyre.clone(),
+            &flat_col,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        let mut p_prev = 0.0f32;
+        let mut p_yaw = 0.0f32;
+        for step in 0..900 {
+            sim.step_fixed(&flat_col, wot, rbr_physics::vehicle::FIXED_DT);
+            if step >= 150 && step % 30 == 0 {
+                assert!(
+                    sim.state.speed_kmh >= p_prev - 1.0,
+                    "{}: clutch/drivetrain speed drop at step {step}: {p_prev:.1} -> {:.1} km/h",
+                    pack.name,
+                    sim.state.speed_kmh
+                );
+                p_prev = sim.state.speed_kmh;
+            }
+            let fwd_now = sim.state.orientation_phys * Vec3::NEG_Y;
+            p_yaw = p_yaw.max(fwd_now.x.atan2(-fwd_now.y).to_degrees().abs());
+        }
+        assert!(
+            sim.state.speed_kmh >= 18.0 && p_yaw < 1.0,
+            "{}: 3s flat WOT failed (speed={:.1} km/h, max_yaw={p_yaw:.2} deg)",
+            pack.name,
+            sim.state.speed_kmh
+        );
+    }
+}
+
+#[test]
+fn ngp_ffb_sensitivity_and_shaping_matches_binary_mechanics() {
+    use rbr_physics::{FfbSettings, SurfaceType};
+
+    // 1. Direct unit invariants of NGP.dll!0x1003f640 + 0x100646b0 + RBR!0x004e76c0/0x004c5f90.
+    let base = FfbSettings::default();
+    let (out_100, di_100) = base.shape_output(-57.5, 115.0, SurfaceType::Tarmac, 0.4);
+    assert!(
+        (out_100 + 0.5).abs() < 1e-3 && di_100 == -5000,
+        "100% tarmac sens should yield -0.5 / -5000, got {out_100} / {di_100}"
+    );
+    let mut light = base;
+    light.sensitivity_tarmac_pct = 200.0;
+    let (out_200, di_200) = light.shape_output(-57.5, 115.0, SurfaceType::Tarmac, 0.4);
+    assert!(
+        (out_200 + 0.25).abs() < 1e-3 && di_200 == -2500,
+        "200% tarmac sens (larger divisor) should halve FFB output, got {out_200} / {di_200}"
+    );
+    let mut inverted = base;
+    inverted.invert = true;
+    let (out_inv, di_inv) = inverted.shape_output(-57.5, 115.0, SurfaceType::Tarmac, 0.4);
+    assert_eq!(di_inv, 5000);
+    assert!((out_inv - 0.5).abs() < 1e-3);
+
+    // Exact NGP 7.5 0x100646b0 center-deadzone suppression:
+    // suppresses |di_mag| < threshold*10000 when |steer| < deadzone, passes larger kickbacks or off-center forces.
+    let dz = FfbSettings {
+        deadzone: 0.05,
+        deadzone_threshold: 0.08, // 800 DI units
+        ..FfbSettings::default()
+    };
+    let (dz_suppressed_f, dz_suppressed_i) = dz.shape_output(5.75, 115.0, SurfaceType::Gravel, 0.02);
+    assert_eq!(dz_suppressed_i, 0, "small center ripple (500 < 800) must be suppressed");
+    assert_eq!(dz_suppressed_f, 0.0);
+    let (_, dz_kickback) = dz.shape_output(17.25, 115.0, SurfaceType::Gravel, 0.02);
+    assert_eq!(dz_kickback, 1500, "large center kickback (1500 >= 800) must NOT be suppressed");
+    let (_, dz_offcenter) = dz.shape_output(5.75, 115.0, SurfaceType::Gravel, 0.20);
+    assert_eq!(dz_offcenter, 500, "off-center steer (0.20 >= 0.05) must NOT be suppressed");
+
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).expect("load SurfaceDatabase");
+    let packs = list_physics_packs(&root);
+    assert!(packs.len() >= 108);
+
+    // 2. Verify every NGP 7 + stock car pack parses valid ForceFeedbackSensitivity_NGP & steer arm radius.
+    let mut c2_sens = None;
+    for pack in &packs {
+        let cfg = CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, StageSurface::Tarmac)
+            .unwrap_or_else(|e| panic!("failed to load {}: {e}", pack.name));
+        assert!(
+            cfg.ffb_sensitivity_ngp >= 1.0 && cfg.ffb_sensitivity_ngp <= 2000.0,
+            "{}: invalid ffb_sensitivity_ngp={}",
+            pack.name,
+            cfg.ffb_sensitivity_ngp
+        );
+        for (wi, w) in cfg.wheels.iter().enumerate() {
+            assert!(
+                (0.08..=0.25).contains(&w.steer_arm_radius_m),
+                "{} wheel {wi}: invalid steer_arm_radius_m={}",
+                pack.name,
+                w.steer_arm_radius_m
+            );
+        }
+        if pack.name.eq_ignore_ascii_case("Citroen C2 GT S1600") {
+            c2_sens = Some(cfg.ffb_sensitivity_ngp);
+        }
+    }
+    assert!(
+        (c2_sens.expect("Citroen C2 GT S1600 pack") - 115.0).abs() < 1e-3,
+        "expected Citroen C2 GT S1600 ForceFeedbackSensitivity_NGP == 115.0, got {c2_sens:?}"
+    );
+
+    // 3. End-to-end vehicle dynamics FFB verification: left/right symmetry + airborne drop to zero.
+    let (c2_name, c2_src) =
+        resolve_physics_for_car(&root, None, Some("Citroen C2 GT S1600")).expect("resolve C2 S1600");
+    let c2_cfg = CarPhysicsConfig::load(&vfs, &c2_name, &c2_src, StageSurface::Tarmac).unwrap();
+    let tyre = surfaces.tyre_for_surface(StageSurface::Tarmac);
+    let stage = rbr_physics::flat_test_stage_with_surfaces(37, surfaces.clone());
+
+    let run_corner = |steer: f32| -> (f32, f32, i32) {
+        let mut sim = VehicleSim::new(c2_cfg.clone(), tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+        let hold = CarInputs {
+            brake: 0.5,
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+        for _ in 0..180 {
+            sim.step_fixed(&stage, hold, rbr_physics::vehicle::FIXED_DT);
+        }
+        sim.state.linear_vel_phys = Vec3::new(0.0, -22.0, 0.0);
+        for (i, w) in sim.state.wheels.iter_mut().enumerate() {
+            w.angular_velocity = 22.0 / sim.config.wheels[i].radius;
+        }
+        let turn_in = CarInputs {
+            throttle: 0.4,
+            steer,
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+        for _ in 0..240 {
+            sim.step_fixed(&stage, turn_in, rbr_physics::vehicle::FIXED_DT);
+        }
+        (sim.state.ffb_torque_nm, sim.state.ffb_output, sim.state.ffb_di_magnitude)
+    };
+
+    let (tq_l, out_l, di_l) = run_corner(0.50);
+    let (tq_r, out_r, di_r) = run_corner(-0.50);
+    assert!(
+        out_l < -0.15 && out_r > 0.15,
+        "steady cornering FFB should oppose steering direction (left < -0.15, right > +0.15): L=({tq_l:.1} Nm, {out_l:.3}, {di_l}) R=({tq_r:.1} Nm, {out_r:.3}, {di_r})"
+    );
+    assert!(
+        (out_l.abs() - out_r.abs()).abs() < 0.08,
+        "left/right cornering FFB should be symmetric: L={out_l:.3} R={out_r:.3}"
+    );
+    assert_eq!(di_l, (out_l * 10_000.0).round() as i32);
+    assert_eq!(di_r, (out_r * 10_000.0).round() as i32);
+
+    // Airborne front wheels -> steering torque drops cleanly to 0 (`RBR!0x004e7ff0`),
+    // even immediately after strong cornering FFB.
+    let mut sim_air = VehicleSim::new(c2_cfg, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..120 {
+        sim_air.step_fixed(
+            &stage,
+            CarInputs {
+                brake: 0.5,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+            rbr_physics::vehicle::FIXED_DT,
+        );
+    }
+    sim_air.state.linear_vel_phys = Vec3::new(0.0, -22.0, 0.0);
+    for (i, w) in sim_air.state.wheels.iter_mut().enumerate() {
+        w.angular_velocity = 22.0 / sim_air.config.wheels[i].radius;
+    }
+    for _ in 0..120 {
+        sim_air.step_fixed(
+            &stage,
+            CarInputs {
+                throttle: 0.4,
+                steer: 0.5,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+            rbr_physics::vehicle::FIXED_DT,
+        );
+    }
+    assert!(
+        sim_air.state.ffb_output.abs() > 0.15,
+        "expected strong grounded FFB before jump, got {}",
+        sim_air.state.ffb_output
+    );
+    // Launch car 15 m above the flat tarmac stage so all wheels are airborne;
+    // the speed-dependent LPF (`RBR!0x004e7ff0`) decays torque smoothly to zero within 0.2 s.
+    sim_air.state.cog_pos_phys.z += 15.0;
+    for _ in 0..60 {
+        sim_air.step_fixed(
+            &stage,
+            CarInputs {
+                steer: 0.8,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+            rbr_physics::vehicle::FIXED_DT,
+        );
+    }
+    assert!(
+        !sim_air.state.wheels[0].grounded && !sim_air.state.wheels[1].grounded,
+        "expected airborne front wheels"
+    );
+    assert!(
+        sim_air.state.ffb_torque_nm.abs() < 1e-4
+            && sim_air.state.ffb_output == 0.0
+            && sim_air.state.ffb_di_magnitude == 0,
+        "airborne front wheels must reset FFB to zero: torque={} out={} di={}",
+        sim_air.state.ffb_torque_nm,
+        sim_air.state.ffb_output,
+        sim_air.state.ffb_di_magnitude
+    );
+}
+
+#[test]
+fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
+    use glam::Vec3;
+    use rbr_physics::drivetrain::{
+        PowertrainState, PowertrainStepInput, RAD_PER_SEC_PER_RPM, VehicleDamageState,
+        step_engine_oil_network, step_powertrain,
+    };
+    use rbr_physics::{
+        CarPhysicsConfig, SurfaceDatabase, TyreCompound, flat_test_stage_with_surfaces,
+        list_physics_packs,
+    };
+
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+
+    // A. Per-axle NGP bumpstop setup overrides (`NGP!0x100599d0`) & oil/radiator/engine keys.
+    let Some(c3) = load_named_pack("Citroen C3 WRC 2017", StageSurface::Gravel) else {
+        return;
+    };
+    assert!(
+        (c3.wheels[0].bumpstop_stiffness - 168_000.0).abs() < 1.0
+            && (c3.wheels[0].bumpstop_damping - 15_250.0).abs() < 1.0,
+        "front bumpstop must pick up BumpStopStiffnessFront_NGP=168000 / BumpStopDampingBumpFront_NGP=15250, got k={} c={}",
+        c3.wheels[0].bumpstop_stiffness,
+        c3.wheels[0].bumpstop_damping
+    );
+    let expected_front_reb = 16_750.0 / 15_250.0;
+    assert!(
+        (c3.wheels[0].bumpstop_rebound_scale - expected_front_reb).abs() < 1e-3,
+        "front bumpstop rebound ratio must match 16750/15250 ({expected_front_reb:.4}), got {:.4}",
+        c3.wheels[0].bumpstop_rebound_scale
+    );
+    assert!(
+        (c3.wheels[2].bumpstop_stiffness - 172_500.0).abs() < 1.0
+            && (c3.wheels[2].bumpstop_damping - 15_500.0).abs() < 1.0,
+        "rear bumpstop must pick up BumpStopStiffnessRear_NGP=172500 / BumpStopDampingBumpRear_NGP=15500, got k={} c={}",
+        c3.wheels[2].bumpstop_stiffness,
+        c3.wheels[2].bumpstop_damping
+    );
+    assert!((c3.engine.thermal.oil_capacity_l - 12.0).abs() < 1e-3);
+    assert!((c3.engine.thermal.oil_pump_output - 0.0002).abs() < 1e-6);
+    assert!((c3.engine.idle_speed_throttle - 0.12).abs() < 1e-4);
+    assert!((c3.engine.cylinder_volume_m3 - 0.000_399_5).abs() < 1e-6);
+    assert!((c3.engine.inlet_pipe_area_m2 - 0.002_07).abs() < 1e-5);
+    assert!(
+        (c3.engine.thermal.radiator_coolant_mass_min_kg - 0.5).abs() < 1e-3
+            && (c3.engine.thermal.radiator_coolant_mass_max_kg - 7.0).abs() < 1e-3
+    );
+
+    // Sweep all custom packs to verify oil/bumpstop parameters stay valid across the corpus.
+    let packs = list_physics_packs(&root);
+    let mut custom_loaded = 0usize;
+    for pack in &packs {
+        if matches!(pack.source, rbr_formats::vfs::CarPhysicsSource::Directory(_)) {
+            let cfg = CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, StageSurface::Gravel)
+                .unwrap_or_else(|e| panic!("failed to load {}: {e}", pack.name));
+            assert!(cfg.engine.thermal.oil_capacity_l >= 2.0);
+            assert!(cfg.engine.thermal.oil_pump_output >= 1e-5);
+            assert!(cfg.wheels[0].bumpstop_stiffness >= 20_000.0);
+            custom_loaded += 1;
+        }
+    }
+    assert!(custom_loaded >= 100, "expected >= 100 custom packs, got {custom_loaded}");
+
+    // B. Engine oil gallery hydraulic network (`0x0050d410`, `0x0050e9f0`, `0x00518b20`, `0x0050e680`, `0x0050ecf0`).
+    let dt = rbr_physics::vehicle::FIXED_DT;
+    let mut pt_ok = PowertrainState::new(&c3);
+    pt_ok.engine_omega = 5_000.0 * RAD_PER_SEC_PER_RPM;
+    let mut dmg_ok = VehicleDamageState::default();
+    let drag_ok = step_engine_oil_network(&c3, &mut pt_ok, &mut dmg_ok, dt);
+    assert!(
+        pt_ok.oil_pressure_pa > 150_000.0 && dmg_ok.oil_level == 1.0 && drag_ok == 0.0,
+        "healthy 5000 RPM engine must maintain high oil pressure ({:.0} Pa), full oil ({:.3}), zero oil friction ({drag_ok:.2})",
+        pt_ok.oil_pressure_pa,
+        dmg_ok.oil_level
+    );
+
+    // Blown bearing on cylinder 0 collapses parallel gallery pressure, leaks oil, and starves other cylinders.
+    let mut pt_leak = PowertrainState::new(&c3);
+    pt_leak.engine_omega = 5_000.0 * RAD_PER_SEC_PER_RPM;
+    let mut dmg_leak = VehicleDamageState::default();
+    dmg_leak.cylinder_damage[0] = 0.85;
+    let mut drag_leak = 0.0f32;
+    for _ in 0..1_500 {
+        drag_leak = step_engine_oil_network(&c3, &mut pt_leak, &mut dmg_leak, dt);
+    }
+    // For a 5-gallery turbo engine (4 cyl + turbo), damaging cyl 0 by 0.85 raises its conductance
+    // 4.255x, dropping parallel R_eff to 5 / 8.255 = 60.57% of healthy pressure.
+    let expected_p_ratio = 5.0 / (4.0 + 1.0 / (1.0 - 0.85 * 0.9));
+    let actual_p_ratio = pt_leak.oil_pressure_pa / pt_ok.oil_pressure_pa;
+    assert!(
+        (actual_p_ratio - expected_p_ratio).abs() < 0.02
+            && dmg_leak.oil_level < 0.99
+            && drag_leak > 10.0,
+        "cylinder-0 gallery failure must drop oil pressure to {expected_p_ratio:.4}x ({actual_p_ratio:.4}x; {:.0} vs {:.0} Pa), drain oil ({:.4}), and add starvation drag ({drag_leak:.1} Nm)",
+        pt_leak.oil_pressure_pa,
+        pt_ok.oil_pressure_pa,
+        dmg_leak.oil_level
+    );
+
+    // High block temperature above `FrictionLossTemperatureThreshold_NGP` reduces net flywheel torque.
+    let mut pt_cool = PowertrainState::new(&c3);
+    pt_cool.engine_omega = 4_500.0 * RAD_PER_SEC_PER_RPM;
+    pt_cool.engine_temp_k = 365.0;
+    let mut pt_hot = pt_cool;
+    pt_hot.engine_temp_k = 425.0;
+    let mut d1 = VehicleDamageState::default();
+    let mut d2 = VehicleDamageState::default();
+    let inp = PowertrainStepInput {
+        wheel_omega: [40.0; 4],
+        car_speed_mps: 15.0,
+        altitude_m: 0.0,
+        throttle: 0.8,
+        brake: 0.0,
+        handbrake: 0.0,
+        clutch: 1.0,
+        auto_clutch: false,
+        dt,
+    };
+    let out_cool = step_powertrain(&c3, &mut pt_cool, &mut d1, inp);
+    let out_hot = step_powertrain(&c3, &mut pt_hot, &mut d2, inp);
+    assert!(
+        out_hot.engine_torque_nm < out_cool.engine_torque_nm - 40.0,
+        "overheated block must lose net torque via HighTemperatureFrictionLossTorqueCoefficient_NGP: hot={:.1} vs cool={:.1}",
+        out_hot.engine_torque_nm,
+        out_cool.engine_torque_nm
+    );
+
+    // Dry oil sump (`oil_level < 0.10`) kills engine combustion (`RBR!0x0050ecf0`).
+    let mut pt_dry = PowertrainState::new(&c3);
+    pt_dry.engine_omega = 4_000.0 * RAD_PER_SEC_PER_RPM;
+    let mut d_dry = VehicleDamageState {
+        oil_level: 0.05,
+        ..VehicleDamageState::default()
+    };
+    let out_dry = step_powertrain(&c3, &mut pt_dry, &mut d_dry, inp);
+    assert!(
+        out_dry.engine_torque_nm < 0.0,
+        "dry sump (oil_level=0.05) must kill combustion & apply drag, got {:.1} Nm",
+        out_dry.engine_torque_nm
+    );
+
+    // C. Mass-scaled damper impact fade (`RBR!0x0052e090` + `NGP!0x100599d0`) & top-mount/hub damage (`0x0053dd30`).
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+    let stage = flat_test_stage_with_surfaces(37, surfaces);
+    let tyre = TyreCompound::default_for(StageSurface::Gravel);
+
+    // Gentle 4 cm drop: stays well below `27000 * (mass / 1400)` -> zero damper fade & zero top-mount damage.
+    let mut sim_soft = VehicleSim::new(c3.clone(), tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..90 {
+        sim_soft.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    sim_soft.state.cog_pos_phys.z += 0.04;
+    for _ in 0..180 {
+        sim_soft.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    assert!(
+        sim_soft.state.damage.damper_fade.iter().all(|&f| f == 0.0)
+            && sim_soft.state.damage.top_mount_damage.iter().all(|&d| d == 0.0),
+        "gentle 4 cm hop must NOT accumulate damper fade ({:?}) or top-mount damage ({:?})",
+        sim_soft.state.damage.damper_fade,
+        sim_soft.state.damage.top_mount_damage
+    );
+
+    // Severe 4.2 m rally jump flat-landing (~9 m/s impact): slams struts past `27000 * (mass / 1400)`
+    // -> accumulates both mass-scaled damper fade (`RBR!0x0052e090`) and top-mount damage (`0x0053dd30`)!
+    let mut sim_hard = VehicleSim::new(c3, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..60 {
+        sim_hard.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    let baseline_camber_lf = sim_hard.state.wheels[0].camber_angle;
+    sim_hard.state.cog_pos_phys.z += 4.2;
+    for _ in 0..540 {
+        sim_hard.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    let max_fade = sim_hard
+        .state
+        .damage
+        .damper_fade
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+    let max_top = sim_hard
+        .state
+        .damage
+        .top_mount_damage
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_fade > 0.01 && max_top > 0.01,
+        "4.2 m jump flat-landing must trigger mass-scaled damper fade ({max_fade:.3}) & top-mount damage ({max_top:.3})"
+    );
+
+    // Direct hub bending damage (`RBR!0x0053ab00`) shifts LF wheel camber by `hub_damage * AxisInclinationDamageAngle_NGP`.
+    let pre_hub_camber = sim_soft.state.wheels[0].camber_angle;
+    sim_soft.state.damage.hub_damage[0] = -0.5;
+    sim_soft.step_fixed(&stage, CarInputs::default(), dt);
+    let post_hub_camber = sim_soft.state.wheels[0].camber_angle;
+    assert!(
+        (post_hub_camber - pre_hub_camber).abs() > 0.05 && baseline_camber_lf.is_finite(),
+        "hub damage (-0.5) must visibly tilt LF spindle camber via 0x0053ab00: before={pre_hub_camber:.4} after={post_hub_camber:.4}"
+    );
+}

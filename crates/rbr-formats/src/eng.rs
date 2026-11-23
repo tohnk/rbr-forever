@@ -1,0 +1,186 @@
+//! Stock RBR `.eng` (`ENGI`/`PART`/`WAVE`) multi-RPM engine audio loop parser.
+//!
+//! Independently derived from the 8 `.eng` files inside `out/rbr_game/audio.dat`
+//! (`subaru.eng`, `subaru2.eng`, `mitsu.eng`, `fiat.eng`, `Saxo.eng`, `bubbla.eng`,
+//! `vaux.eng`, `test.eng`):
+//! - Header: `"ENGI"`, `version: u32` (`0x100` or `0x101`), `band_count: u32`, `[u32; band_count]` layers per band
+//! - Repeated `PART` blocks: `"PART"`, `part_ver: u32`, `rpm: u32`, `load: u32` (`0` off-load, `100` on-load), `tag: u32`
+//! - Followed by `"WAVE"`, `wave_ver: u32`, `sample_rate: u32`, `sample_count: u32`,
+//!   `sample_count` little-endian `i16` mono PCM samples, and `grain_count: u32` + `grain_count * 8` byte granular cycle markers
+//!   (with an optional secondary interior/exterior PCM track in `bubbla.eng`/`fiat.eng` before the next `PART`).
+
+use crate::reader::Reader;
+use crate::{FormatError, Result};
+
+const ENGI_MAGIC: &[u8; 4] = b"ENGI";
+const PART_MAGIC: &[u8; 4] = b"PART";
+const WAVE_MAGIC: &[u8; 4] = b"WAVE";
+
+/// One RPM × load PCM engine loop inside a `.eng` file.
+#[derive(Debug, Clone)]
+pub struct EngPart {
+    pub rpm: f32,
+    /// Engine load layer (`0` = off-throttle / coast, `100` = full throttle).
+    pub load: u32,
+    pub sample_rate: u32,
+    /// Mono 16-bit PCM waveform normalized to `[-1.0, 1.0]`.
+    pub samples: Vec<f32>,
+    /// Pitch-cycle granular marker whole sample offsets (`u32` part of 16.16 fixed-point cycles).
+    pub grain_offsets: Vec<u32>,
+    /// Exact 16.16 fixed-point firing-cycle start positions in samples (`whole + frac / 65536.0`).
+    pub grain_cycles: Vec<f64>,
+}
+
+/// Complete parsed `.eng` multi-RPM engine audio bank.
+#[derive(Debug, Clone)]
+pub struct EngSound {
+    pub version: u32,
+    pub parts: Vec<EngPart>,
+}
+
+impl EngSound {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let magic = r.read_array::<4>()?;
+        if &magic != ENGI_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "ENGI",
+                actual: format!("{magic:02x?}"),
+            });
+        }
+        let version = r.read_u32()?;
+        let band_count = r.read_u32()? as usize;
+        if band_count == 0 || band_count > 64 {
+            return Err(FormatError::InvalidData {
+                context: "eng",
+                detail: format!("implausible RPM band count {band_count}"),
+            });
+        }
+        let mut total_parts = 0usize;
+        for _ in 0..band_count {
+            total_parts = total_parts.saturating_add(r.read_u32()? as usize);
+        }
+
+        let mut parts = Vec::with_capacity(total_parts);
+        for _ in 0..total_parts {
+            // Advance cleanly to next `PART` header if an earlier part contained a secondary track.
+            if r.remaining() < 36 {
+                break;
+            }
+            if data.get(r.pos()..r.pos() + 4) != Some(PART_MAGIC.as_slice()) {
+                let Some(rel) = find_subslice(&data[r.pos()..], PART_MAGIC) else {
+                    break;
+                };
+                r.seek(r.pos() + rel)?;
+            }
+
+            let pm = r.read_array::<4>()?;
+            if &pm != PART_MAGIC {
+                return Err(FormatError::InvalidMagic {
+                    expected: "PART",
+                    actual: format!("{pm:02x?}"),
+                });
+            }
+            let _part_ver = r.read_u32()?;
+            let rpm = r.read_u32()? as f32;
+            let load = r.read_u32()?;
+            let _tag = r.read_u32()?;
+
+            let wm = r.read_array::<4>()?;
+            if &wm != WAVE_MAGIC {
+                return Err(FormatError::InvalidMagic {
+                    expected: "WAVE",
+                    actual: format!("{wm:02x?}"),
+                });
+            }
+            let _wave_ver = r.read_u32()?;
+            let sample_rate = r.read_u32()?;
+            let sample_count = r.read_u32()? as usize;
+            let pcm_bytes = r.read_bytes(sample_count.saturating_mul(2))?;
+            let mut samples = Vec::with_capacity(sample_count);
+            for chunk in pcm_bytes.as_chunks::<2>().0 {
+                let s = i16::from_le_bytes(*chunk);
+                samples.push(f32::from(s) / 32768.0);
+            }
+
+            let mut grain_offsets = Vec::new();
+            let mut grain_cycles = Vec::new();
+            if r.remaining() >= 4 {
+                let grain_count = r.read_u32()? as usize;
+                let grain_bytes = grain_count.saturating_mul(8);
+                if grain_count <= 4096 && grain_bytes <= r.remaining() {
+                    grain_offsets.reserve(grain_count);
+                    grain_cycles.reserve(grain_count);
+                    for _ in 0..grain_count {
+                        let whole = r.read_u32()?;
+                        let frac = r.read_u32()?;
+                        grain_offsets.push(whole);
+                        grain_cycles.push(f64::from(whole) + f64::from(frac) / 65536.0);
+                    }
+                }
+            }
+
+            parts.push(EngPart {
+                rpm,
+                load,
+                sample_rate: sample_rate.clamp(8_000, 96_000),
+                samples,
+                grain_offsets,
+                grain_cycles,
+            });
+        }
+
+        if parts.is_empty() {
+            return Err(FormatError::InvalidData {
+                context: "eng",
+                detail: "no PART/WAVE blocks decoded".to_string(),
+            });
+        }
+
+        Ok(Self { version, parts })
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_synthetic_eng_and_rejects_bad_magic() {
+        assert!(matches!(
+            EngSound::parse(b"NOPE00000000"),
+            Err(FormatError::InvalidMagic { .. })
+        ));
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"ENGI");
+        buf.extend_from_slice(&0x101u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(b"PART");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&2000u32.to_le_bytes());
+        buf.extend_from_slice(&100u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&44100u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        for s in [0i16, 16384, -16384, 0] {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let eng = EngSound::parse(&buf).unwrap();
+        assert_eq!(eng.parts.len(), 1);
+        assert_eq!(eng.parts[0].rpm, 2000.0);
+        assert_eq!(eng.parts[0].samples.len(), 4);
+        assert_eq!(eng.parts[0].grain_offsets, vec![2]);
+    }
+}

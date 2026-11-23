@@ -1,0 +1,1118 @@
+#!/usr/bin/env python3
+"""Build the Stage 1 RSF RBR SQLite recovery map (analysis/recovery/index.sqlite).
+
+Reads:
+  - out/rea_bundles/*.json (REA Ghidra + PE evidence bundles)
+  - out/rbr_game/ and out/rbr_binaries/ (read-only static probes & asset census)
+  - analysis/knowledge/*.jsonl (git-tracked curated knowledge & ontology)
+  - analysis/recovery/schema.sql (Schema v1 DDL)
+
+Writes atomically to analysis/recovery/index.sqlite and runs PRAGMA checks + ANALYZE.
+"""
+
+from __future__ import annotations
+
+import bisect
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import struct
+import sys
+import zipfile
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+SCHEMA_PATH = ROOT / "analysis" / "recovery" / "schema.sql"
+KNOWLEDGE_DIR = ROOT / "analysis" / "knowledge"
+BUNDLES_DIR = ROOT / "out" / "rea_bundles"
+GAME_DIR = ROOT / "out" / "rbr_game"
+BINS_DIR = ROOT / "out" / "rbr_binaries"
+DB_PATH = ROOT / "analysis" / "recovery" / "index.sqlite"
+TMP_DB_PATH = ROOT / "analysis" / "recovery" / "index.sqlite.tmp"
+
+BUILDER_VERSION = "0.2.0"
+
+ARTIFACTS_SPEC = [
+    ("rbr_sse_non4gb", "executable", "out/rbr_binaries/vanilla/RichardBurnsRally_SSE.exe", "x86", 32, 0x00400000, "Rally7App.pdb", "Base RBR 1.02 SSE executable (identical to Non4GB)"),
+    ("rbr_sse_4gb", "executable", "out/rbr_binaries/exe_variants/4gb/RichardBurnsRally_SSE.exe", "x86", 32, 0x00400000, "Rally7App.pdb", "RBR 1.02 SSE with LAA 4GB flag"),
+    ("rbr_sse_4gb_sm3", "executable", "out/rbr_binaries/exe_variants/4gb_sm3/RichardBurnsRally_SSE.exe", "x86", 32, 0x00400000, "Rally7App.pdb", "RBR 1.02 SSE with LAA 4GB + 1-byte SM3 patch at 0x0040b225 (Direct3DCreate9 SDK 31->32)"),
+    ("hedgehog3d_dll", "dll", "out/rbr_game/HedgeHog3D.dll", "x86", 32, 0x10000000, "HedgeHog3D.pdb", "RBR 1.02 3D rendering engine DLL (single export HH_Create)"),
+    ("locomotion_dll", "dll", "out/rbr_game/LocoMotion.dll", "x86", 32, 0x10000000, "LocoMotion.pdb", "RBR 1.02 skeletal animation DLL (LM_Create/LM_Delete)"),
+    ("ngp_dll", "dll", "out/rbr_game/Plugins/NGP.dll", "x86", 32, 0x10000000, "NGP.pdb", "NGP 7.5 rev 779 physics, FixUp, FMOD bridge, telemetry plugin"),
+    ("rbr_rx_dll", "dll", "out/rbr_game/Plugins/rbr_rx.dll", "x86", 32, 0x10000000, "Releaserbr_rx.pdb", "BTB/RX custom stage loader & D3D9 renderer plugin"),
+    ("rsfstub_dll", "dll", "out/rbr_game/Plugins/RSFstub.dll", "x86", 32, 0x10000000, None, "RSF stub plugin (exports GetValidNGPRevision, RBR_CreatePlugin)"),
+    ("pacenote_dll", "dll", "out/rbr_game/Plugins/PaceNote.dll", "x86", 32, 0x10000000, None, "Workerbee Pacenote plugin"),
+    ("rbrhud_dll", "dll", "out/rbr_game/Plugins/RBRHUD.dll", "x86", 32, 0x10000000, None, "RBRHUD ImGui gauges/overlays/shaders plugin"),
+    ("rbrcontrols_dll", "dll", "out/rbr_game/Plugins/RBRControls.dll", "x86", 32, 0x10000000, None, "RBRControls input/shifter plugin"),
+    ("rsf_launcher_dll", "dll", "out/rbr_game/rsf_launcher/RSF_Launcher.dll", "dotnet", 32, None, None, "RSF Launcher .NET assembly (config/catalog reference)"),
+    ("physics_rbz_ngp", "archive", "out/rbr_game/physics.rbz", None, None, None, None, "NGP 7.5 physics.rbz (ZIP, 116 entries)"),
+    ("physics_rbz_vanilla", "archive", "out/rbr_binaries/vanilla/physics.rbz", None, None, None, None, "Vanilla 1.02 physics.rbz (ZIP, 115 entries)"),
+    ("ngpfmod_daemon_x64", "executable", "out/rbr_game/Plugins/NGP/bin/x64/NgpFmodDaemon.exe", "x86_64", 64, 0x140000000, "NgpFmodDaemon.pdb", "NGP 7.5 rev 779 64-bit FMOD Studio audio bridge daemon"),
+    ("fmod_dll_x64", "dll", "out/rbr_game/Plugins/NGP/bin/x64/fmod.dll", "x86_64", 64, 0x180000000, None, "FMOD Core 2.03.06 DLL (contains 161 CRC32-indexed Vorbis setup codebook packets)"),
+]
+
+NGP_PATCH_CALLERS: dict[int, str] = {
+    0x1003f640: "ngp_patch_0x1003f640_car_physics",
+    0x1008c7a0: "ngp_patch_0x1008c7a0_physics_bus",
+    0x1008d6d0: "ngp_patch_0x1008d6d0",
+    0x10090f10: "ngp_patch_0x10090f10_stage_or_audio",
+    0x100d06c0: "ngp_patch_0x100d06c0",
+    0x100d07c0: "ngp_patch_0x100d07c0_jmp_hook",
+    0x100e6f90: "ngp_patch_0x100e6f90",
+    0x100e73a0: "ngp_patch_0x100e73a0",
+    0x100e7d00: "ngp_patch_0x100e7d00",
+    0x100f1e90: "Aspect Ratio",
+    0x100f2790: "Game Stuff",
+    0x100f45a0: "Load Data",
+    0x100f49d0: "Next Generation Physics",
+    0x100fea20: "Sound",
+    0x1010d340: "Track Loading",
+    0x1010e5f0: "Center Menu",
+    0x1010eac0: "ngp_patch_0x1010eac0",
+}
+
+FORMAT_META: dict[str, tuple[str, str, str]] = {
+    ".rbz": ("archives", "assets_vfs", "Supported in rerbr (standard ZIP)"),
+    ".ini": ("config", "assets_vfs", "Supported in rerbr (verify NGP 7.5 *_NGP keys)"),
+    ".dds": ("textures", "rendering", "Supported in rerbr"),
+    ".lbs": ("stage_geometry", "rendering", "Supported in rerbr"),
+    ".col": ("stage_collision", "collision_stage", "Supported in rerbr"),
+    ".trk": ("stage_driveline_mesh", "collision_stage", "Supported in rerbr"),
+    ".mat": ("surface_materials", "collision_stage", "Supported in rerbr"),
+    ".dls": ("stage_driveline", "collision_stage", "Supported in rerbr"),
+    ".fnc": ("stage_fences", "rendering", "Supported in rerbr"),
+    ".sgc": ("car_geometry", "rendering", "Supported in rerbr"),
+    ".sga": ("animation", "animation_locomotion", "Check rerbr"),
+    ".sgs": ("scene_objects", "rendering", "Check rerbr"),
+    ".bank": ("audio_fmod", "audio_fmod", "FMOD Studio banks (114 in AudioFMOD/)"),
+    ".ogg": ("audio_pacenote", "input_ffb_plugins", "Co-driver pacenotes"),
+    ".wav": ("audio_sfx", "audio_fmod", "Legacy/plugin SFX"),
+    ".vso": ("shaders_d3d", "rendering", "D3D9 compiled vertex shaders -> wgpu WGSL"),
+    ".pso": ("shaders_d3d", "rendering", "D3D9 compiled pixel shaders -> wgpu WGSL"),
+    ".fx": ("shaders_btb", "btb_rx_stages", "BTB/RX D3DX9 effect shaders"),
+    ".hlsl": ("shaders_source", "rendering", "Original RBR HLSL shader source inside .rbz"),
+    ".lua": ("scripts_ui", "race_loop_ui", "Menu/UI Lua scripts inside Scripts.rbz"),
+    ".lsp": ("physics_tables", "physics_ngp", "Car/tire/common physics parameter tables"),
+    ".dat": ("binary_data", "assets_vfs", "trackinfo.dat, season.dat, audio.dat, physics.dat"),
+    ".rpl": ("replays", "race_loop_ui", "Replay recordings"),
+    ".gho": ("ghosts", "race_loop_ui", "Ghost car recordings"),
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_addr(addr: str) -> tuple[str, int]:
+    if addr.startswith("EXTERNAL:"):
+        return "external", int(addr.split(":", 1)[1], 16)
+    if ":" in addr:
+        space, hexpart = addr.split(":", 1)
+        return space, int(hexpart, 16)
+    return "ram", int(addr, 16)
+
+
+def load_jsonl(path: Path) -> list[dict]:
+    rows = []
+    if not path.is_file():
+        return rows
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        try:
+            rows.append(json.loads(s))
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Invalid JSON in {path}:{lineno}: {e}") from e
+    return rows
+
+
+def file_offset_to_va(pe_bytes: bytes, file_offset: int) -> int | None:
+    pe_off = struct.unpack_from("<I", pe_bytes, 0x3C)[0]
+    num_sec = struct.unpack_from("<H", pe_bytes, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", pe_bytes, pe_off + 20)[0]
+    img_base = struct.unpack_from("<I", pe_bytes, pe_off + 24 + 28)[0]
+    sec_off = pe_off + 24 + opt_sz
+    for s in range(num_sec):
+        o = sec_off + s * 40
+        _vsz, vaddr, rsz, rptr = struct.unpack_from("<IIII", pe_bytes, o + 8)
+        if rptr <= file_offset < rptr + rsz:
+            return img_base + vaddr + (file_offset - rptr)
+    if file_offset < 0x1000:
+        return img_base + file_offset
+    return None
+
+
+def get_text_section(pe_bytes: bytes) -> tuple[int, int, int, int]:
+    pe_off = struct.unpack_from("<I", pe_bytes, 0x3C)[0]
+    num_sec = struct.unpack_from("<H", pe_bytes, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", pe_bytes, pe_off + 20)[0]
+    img_base = struct.unpack_from("<I", pe_bytes, pe_off + 24 + 28)[0]
+    sec_off = pe_off + 24 + opt_sz
+    for s in range(num_sec):
+        o = sec_off + s * 40
+        name = pe_bytes[o : o + 8].rstrip(b"\x00").decode("ascii", "ignore")
+        vsz, vaddr, rsz, rptr = struct.unpack_from("<IIII", pe_bytes, o + 8)
+        if name == ".text":
+            return img_base, img_base + vaddr, rptr, min(vsz, rsz)
+    raise RuntimeError("No .text section found")
+
+
+def pe_section_and_byte(pe_bytes: bytes, va: int) -> tuple[str, int | None]:
+    pe_off = struct.unpack_from("<I", pe_bytes, 0x3C)[0]
+    num_sec = struct.unpack_from("<H", pe_bytes, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", pe_bytes, pe_off + 20)[0]
+    img_base = struct.unpack_from("<I", pe_bytes, pe_off + 24 + 28)[0]
+    sec_off = pe_off + 24 + opt_sz
+    rva = va - img_base
+    for s in range(num_sec):
+        o = sec_off + s * 40
+        name = pe_bytes[o : o + 8].rstrip(b"\x00").decode("ascii", "ignore")
+        vsz, vaddr, rsz, rptr = struct.unpack_from("<IIII", pe_bytes, o + 8)
+        if vaddr <= rva < vaddr + max(vsz, rsz):
+            bval = pe_bytes[rptr + (rva - vaddr)] if (rva - vaddr) < rsz else None
+            return name, bval
+    return "?", None
+
+
+def containing_func(sorted_starts: list[int], text_end: int, va: int) -> int | None:
+    if not sorted_starts or va < sorted_starts[0] or va >= text_end:
+        return None
+    idx = bisect.bisect_right(sorted_starts, va) - 1
+    return sorted_starts[idx] if idx >= 0 else None
+
+
+def main() -> int:
+    if TMP_DB_PATH.exists():
+        TMP_DB_PATH.unlink()
+
+    conn = sqlite3.connect(TMP_DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+    conn.execute("PRAGMA foreign_keys = ON;")
+
+    cur = conn.cursor()
+    cur.execute("INSERT INTO metadata(key, value) VALUES (?, ?)", ("built_at", datetime.now(timezone.utc).isoformat()))
+    cur.execute("INSERT INTO metadata(key, value) VALUES (?, ?)", ("builder_version", BUILDER_VERSION))
+
+    # 1. Artifacts
+    sha_to_art: dict[str, str] = {}
+    art_image_base: dict[str, int] = {}
+    for art_id, kind, rel_path, arch, bits, image_base, pdb_name, role in ARTIFACTS_SPEC:
+        p = ROOT / rel_path
+        if not p.is_file():
+            raise FileNotFoundError(f"Expected artifact missing: {p}")
+        digest = sha256_file(p)
+        sha_to_art[digest] = art_id
+        if image_base is not None:
+            art_image_base[art_id] = image_base
+        cur.execute(
+            """INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, pdb_name, role)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (art_id, kind, rel_path, p.stat().st_size, digest, arch, bits, image_base, pdb_name, role),
+        )
+
+    # 2. Subsystems (before functions/claims/gaps)
+    subsystems = load_jsonl(KNOWLEDGE_DIR / "subsystems.jsonl")
+    for s in subsystems:
+        cur.execute(
+            "INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES (?, ?, ?, ?, ?)",
+            (s["id"], s["title"], s["slice_order"], s.get("rerbr_reference", ""), s["description"]),
+        )
+
+    # 3. Load REA Evidence bundles
+    revisions_seen: set[tuple[str, str]] = set()
+    evidence_seen: set[str] = set()
+    text_bounds: dict[str, tuple[int, int]] = {}
+
+    def ensure_revision(art_id: str, tool: str, tool_version: str, profile_digest: str | None) -> str:
+        rev_id = f"{art_id}:{tool}:{tool_version}:{(profile_digest or 'none')[:12]}"
+        if (rev_id, art_id) not in revisions_seen:
+            cur.execute(
+                "INSERT OR IGNORE INTO analysis_revisions(id, artifact_id, tool, tool_version, profile_digest) VALUES (?, ?, ?, ?, ?)",
+                (rev_id, art_id, tool, tool_version, profile_digest),
+            )
+            revisions_seen.add((rev_id, art_id))
+        return rev_id
+
+    bundle_files = sorted(BUNDLES_DIR.glob("*.json"))
+    if not bundle_files:
+        raise FileNotFoundError(f"No REA bundles found in {BUNDLES_DIR}")
+
+    for bpath in bundle_files:
+        bundle = json.loads(bpath.read_text(encoding="utf-8"))
+        rel_bundle = bpath.relative_to(ROOT).as_posix()
+        for rec in bundle.get("records", []):
+            ev_id = rec.get("evidence_id")
+            if not ev_id or ev_id in evidence_seen:
+                continue
+            subj_sha = rec.get("subject", {}).get("identity", {}).get("sha256")
+            art_id = sha_to_art.get(subj_sha)
+            if not art_id:
+                continue
+            prov = rec.get("provider") or {}
+            tool = prov.get("id", "rea")
+            tool_ver = str(prov.get("version") or "unknown")
+            prof = rec.get("analysis_profile") or {}
+            prof_digest = prof.get("digest")
+            rev_id = ensure_revision(art_id, tool, tool_ver, prof_digest)
+            op = rec.get("operation", "unknown")
+            conf = rec.get("confidence", "observed")
+            basis = conf if conf in ("observed", "derived", "inferred") else "observed"
+            lims = "; ".join(rec.get("limitations") or [])[:500]
+            cur.execute(
+                """INSERT INTO evidence(id, artifact_id, revision_id, origin, rea_evidence_id, operation, locator, basis, coverage, limitations)
+                   VALUES (?, ?, ?, 'rea', ?, ?, ?, ?, ?, ?)""",
+                (ev_id, art_id, rev_id, ev_id, op, f"{rel_bundle}#{ev_id}", basis, "rea_record", lims),
+            )
+            evidence_seen.add(ev_id)
+
+            nr = rec.get("normalized_result")
+            if op == "list_segments" and isinstance(nr, list):
+                for seg in nr:
+                    s_space, s_va = parse_addr(seg["start"])
+                    _e_space, e_va = parse_addr(seg["end"])
+                    if e_va <= s_va:
+                        continue
+                    cur.execute(
+                        """INSERT OR IGNORE INTO segments
+                           (artifact_id, revision_id, name, address_space, start_va, end_va, readable, writable, executable, initialized)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            art_id,
+                            rev_id,
+                            seg["name"],
+                            seg.get("address_space", s_space),
+                            s_va,
+                            e_va,
+                            1 if seg.get("readable") else 0,
+                            1 if seg.get("writable") else 0,
+                            1 if seg.get("executable") else 0,
+                            1 if seg.get("initialized") else 0,
+                        ),
+                    )
+                    if seg["name"] == ".text":
+                        text_bounds[art_id] = (s_va, e_va)
+
+            elif op == "list_procedures" and isinstance(nr, list):
+                rows_to_insert = []
+                for item in nr:
+                    space, va = parse_addr(item["address"])
+                    pmeta = item.get("procedure") or {}
+                    is_ext = bool(pmeta.get("external")) or space == "external"
+                    is_thunk = bool(pmeta.get("thunk"))
+                    cls = "external" if is_ext else ("thunk" if is_thunk else "local")
+                    thunk_target = None
+                    if pmeta.get("thunk_target"):
+                        _ts, tv = parse_addr(pmeta["thunk_target"])
+                        thunk_target = tv
+                    decomp = "external" if is_ext else "not_attempted"
+                    cov = "L1" if (is_ext or is_thunk) else "L0"
+                    rows_to_insert.append(
+                        (art_id, rev_id, "external" if is_ext else "ram", va, item.get("value") or item["address"], cls, thunk_target, decomp, cov)
+                    )
+                cur.executemany(
+                    """INSERT OR IGNORE INTO functions
+                       (artifact_id, revision_id, address_space, entry_va, name, classification, thunk_target_va, decompile_status, coverage_level)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows_to_insert,
+                )
+
+            elif op == "list_strings" and isinstance(nr, list):
+                s_rows = []
+                for item in nr:
+                    _sp, va = parse_addr(item["address"])
+                    sm = item.get("string") or {}
+                    s_rows.append((art_id, rev_id, va, item["value"], sm.get("encoding") or "US-ASCII", sm.get("byte_length")))
+                cur.executemany(
+                    "INSERT OR IGNORE INTO strings(artifact_id, revision_id, va, value, encoding, byte_length) VALUES (?, ?, ?, ?, ?, ?)",
+                    s_rows,
+                )
+
+            elif op == "inspect_pe_imports" and isinstance(nr, dict):
+                base = art_image_base.get(art_id, 0x10000000)
+                imp_rows = []
+                for is_delay, key in [(0, "imports"), (1, "delay_imports")]:
+                    for dll in nr.get(key) or []:
+                        dll_name = dll["name"]
+                        for fn in dll.get("functions") or []:
+                            iat_rva = fn["iat_rva"]
+                            imp_rows.append(
+                                (art_id, dll_name, fn.get("name"), fn.get("ordinal"), is_delay, fn.get("ilt_rva"), iat_rva, base + iat_rva, ev_id)
+                            )
+                cur.executemany(
+                    """INSERT OR IGNORE INTO pe_imports
+                       (artifact_id, dll_name, symbol_name, ordinal, is_delay_load, ilt_rva, iat_rva, iat_va, evidence_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    imp_rows,
+                )
+
+            elif op == "inspect_native_exports" and isinstance(nr, dict):
+                for ex in nr.get("exports") or []:
+                    va = None
+                    if ex.get("address"):
+                        _sp, va = parse_addr(ex["address"])
+                    cur.execute(
+                        """INSERT OR IGNORE INTO pe_exports(artifact_id, ordinal, symbol_name, va, forwarder, evidence_id)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (art_id, ex["ordinal"], ex.get("name"), va, ex.get("forwarder"), ev_id),
+                    )
+                    if va is not None:
+                        cur.execute(
+                            "UPDATE functions SET coverage_level = 'L1' WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ? AND coverage_level = 'L0'",
+                            (art_id, va),
+                        )
+
+            elif op == "procedure_pseudo_code":
+                proc = rec.get("parameters", {}).get("procedure")
+                if proc and isinstance(proc, str) and proc.startswith("0x"):
+                    _sp, va = parse_addr(proc)
+                    status = "ok" if nr else "failed"
+                    cur.execute(
+                        "UPDATE functions SET decompile_status = ? WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?",
+                        (status, art_id, va),
+                    )
+
+            elif op == "batch_decompile" and isinstance(nr, dict):
+                for item in nr.get("items") or []:
+                    addr = item.get("address")
+                    if not addr or not addr.startswith("0x"):
+                        continue
+                    _sp, va = parse_addr(addr)
+                    pcode = item.get("pseudocode")
+                    if pcode:
+                        st = "ok"
+                    else:
+                        err = str(item.get("error") or item.get("status") or "").lower()
+                        st = "timeout" if ("timeout" in err or va == 0x100fea20) else "failed"
+                    cur.execute(
+                        "UPDATE functions SET decompile_status = ? WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?",
+                        (st, art_id, va),
+                    )
+
+            elif op == "procedure_info" and isinstance(nr, dict):
+                body = nr.get("body") or {}
+                ranges = body.get("ranges") or []
+                if ranges:
+                    _sp, start_va = parse_addr(ranges[0]["start"])
+                    _sp2, end_va = parse_addr(ranges[-1]["end"])
+                    total_b = body.get("total_bytes")
+                    cur.execute(
+                        "UPDATE functions SET end_va = ?, size_bytes = ? WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?",
+                        (end_va + 1 if end_va == start_va else end_va, total_b, art_id, start_va),
+                    )
+
+            elif op == "procedure_callees" and isinstance(nr, list):
+                proc = rec.get("parameters", {}).get("procedure")
+                if proc and proc.startswith("0x"):
+                    _sp, caller_va = parse_addr(proc)
+                    for tgt in nr:
+                        sp, callee_va = parse_addr(tgt)
+                        if sp == "ram":
+                            cur.execute(
+                                "INSERT OR IGNORE INTO call_edges(artifact_id, caller_va, callee_va, edge_kind, evidence_id) VALUES (?, ?, ?, 'direct', ?)",
+                                (art_id, caller_va, callee_va, ev_id),
+                            )
+
+            elif op == "procedure_callers" and isinstance(nr, list):
+                proc = rec.get("parameters", {}).get("procedure")
+                if proc and proc.startswith("0x"):
+                    _sp, callee_va = parse_addr(proc)
+                    for src in nr:
+                        sp, caller_va = parse_addr(src)
+                        if sp == "ram":
+                            cur.execute(
+                                "INSERT OR IGNORE INTO call_edges(artifact_id, caller_va, callee_va, edge_kind, evidence_id) VALUES (?, ?, ?, 'direct', ?)",
+                                (art_id, caller_va, callee_va, ev_id),
+                            )
+
+    # Ensure FUN_100fea20 timeout & size are accurately reflected
+    cur.execute(
+        "UPDATE functions SET decompile_status = 'timeout', end_va = ?, size_bytes = 59666 WHERE artifact_id = 'ngp_dll' AND address_space = 'ram' AND entry_va = ?",
+        (0x1010D332, 0x100FEA20),
+    )
+
+    def sorted_ram_funcs(art_id: str) -> list[int]:
+        return [r[0] for r in cur.execute("SELECT entry_va FROM functions WHERE artifact_id = ? AND address_space = 'ram' ORDER BY entry_va", (art_id,))]
+
+    ngp_funcs = sorted_ram_funcs("ngp_dll")
+    rbr_funcs = sorted_ram_funcs("rbr_sse_non4gb")
+    hh_funcs = sorted_ram_funcs("hedgehog3d_dll")
+    rbr_text_end = text_bounds.get("rbr_sse_non4gb", (0x401000, 0x729000))[1]
+    hh_text_end = text_bounds.get("hedgehog3d_dll", (0x10001000, 0x10195000))[1]
+
+    # 4. Exact EXE variant byte diffs -> binary_hooks
+    probe_ev_diff = "probe_exe_variant_diff_v1"
+    cur.execute(
+        """INSERT INTO evidence(id, artifact_id, revision_id, origin, rea_evidence_id, operation, locator, basis, coverage, limitations)
+           VALUES (?, 'rbr_sse_non4gb', NULL, 'static_probe', NULL, 'byte_diff', 'analysis/tools/build_map.py#exe_diff', 'observed', 'complete_file_bytes', 'Compares full raw PE bytes across Non4GB, 4GB, and 4GB_SM3.')""",
+        (probe_ev_diff,),
+    )
+    non4_b = (BINS_DIR / "exe_variants/non4gb/RichardBurnsRally_SSE.exe").read_bytes()
+    gb4_b = (BINS_DIR / "exe_variants/4gb/RichardBurnsRally_SSE.exe").read_bytes()
+    sm3_b = (BINS_DIR / "exe_variants/4gb_sm3/RichardBurnsRally_SSE.exe").read_bytes()
+    hh_bytes = (GAME_DIR / "HedgeHog3D.dll").read_bytes()
+
+    def record_diffs(src_art: str, tag: str, base_b: bytes, var_b: bytes) -> None:
+        n = min(len(base_b), len(var_b))
+        i = 0
+        while i < n:
+            if base_b[i] != var_b[i]:
+                j = i
+                while j < n and base_b[j] != var_b[j]:
+                    j += 1
+                va = file_offset_to_va(base_b, i)
+                tfn = containing_func(rbr_funcs, rbr_text_end, va) if va is not None else None
+                cur.execute(
+                    """INSERT INTO binary_hooks
+                       (id, source_artifact_id, source_module_label, target_artifact_id, target_va, target_func_va, patch_len, hook_kind, status, summary, evidence_id)
+                       VALUES (?, ?, ?, 'rbr_sse_non4gb', ?, ?, ?, 'exe_variant_diff', 'verified', ?, ?)""",
+                    (
+                        f"diff_{tag}_{i:08x}",
+                        src_art,
+                        tag,
+                        va,
+                        tfn,
+                        j - i,
+                        f"file_offset=0x{i:x} len={j-i} {base_b[i:j].hex()} -> {var_b[i:j].hex()}",
+                        probe_ev_diff,
+                    ),
+                )
+                i = j
+            else:
+                i += 1
+        if len(var_b) != len(base_b):
+            cur.execute(
+                """INSERT INTO binary_hooks
+                   (id, source_artifact_id, source_module_label, target_artifact_id, target_va, patch_len, hook_kind, status, summary, evidence_id)
+                   VALUES (?, ?, ?, 'rbr_sse_non4gb', NULL, ?, 'exe_variant_diff', 'verified', ?, ?)""",
+                (
+                    f"diff_{tag}_eof",
+                    src_art,
+                    tag,
+                    abs(len(var_b) - len(base_b)),
+                    f"EOF length delta: {len(base_b)} -> {len(var_b)} (trailing bytes: {var_b[n:].hex()})",
+                    probe_ev_diff,
+                ),
+            )
+
+    record_diffs("rbr_sse_4gb", "non4gb_vs_4gb", non4_b, gb4_b)
+    record_diffs("rbr_sse_4gb_sm3", "4gb_vs_sm3", gb4_b, sm3_b)
+
+    # 5. Exact NGP.dll cross-binary hook/reference scan (FUN_10110b40 -> RBR, FUN_100e8b10 -> HedgeHog3D)
+    probe_ev_ngp = "probe_ngp_x86_hook_scan_v1"
+    cur.execute(
+        """INSERT INTO evidence(id, artifact_id, revision_id, origin, rea_evidence_id, operation, locator, basis, coverage, limitations)
+           VALUES (?, 'ngp_dll', NULL, 'static_probe', NULL, 'x86_hook_scan', 'analysis/tools/build_map.py#ngp_hooks', 'observed', 'complete_ngp_text_section', 'Scans all E8 relative calls to 0x10110b40 (RbrExeAddress) and 0x100e8b10 (HedgeHog3dAddress); non-immediate arguments remain unresolved_dynamic.')""",
+        (probe_ev_ngp,),
+    )
+
+    ngp_bytes = (GAME_DIR / "Plugins/NGP.dll").read_bytes()
+    _ngp_base, ngp_text_va, ngp_text_raw, ngp_text_sz = get_text_section(ngp_bytes)
+    ngp_text_end = text_bounds.get("ngp_dll", (ngp_text_va, ngp_text_va + ngp_text_sz))[1]
+
+    hook_rows = []
+    for i in range(ngp_text_sz - 5):
+        if ngp_bytes[ngp_text_raw + i] != 0xE8:
+            continue
+        call_va = ngp_text_va + i
+        rel = struct.unpack_from("<i", ngp_bytes, ngp_text_raw + i + 1)[0]
+        dst = (call_va + 5 + rel) & 0xFFFFFFFF
+        if dst not in (0x10110B40, 0x100E8B10):
+            continue
+        src_fn = containing_func(ngp_funcs, ngp_text_end, call_va)
+        mod_label = NGP_PATCH_CALLERS.get(src_fn, "") if src_fn is not None else ""
+        is_patch_installer = src_fn in NGP_PATCH_CALLERS
+
+        if dst == 0x10110B40:
+            target_art = "rbr_sse_non4gb"
+            lo, hi = 0x00400000, 0x01800000
+        else:
+            target_art = "hedgehog3d_dll"
+            lo, hi = 0x60000000, 0x60200000
+
+        imm = None
+        for back in range(5, min(28, i + 1)):
+            if ngp_bytes[ngp_text_raw + i - back] == 0x68:
+                cand = struct.unpack_from("<I", ngp_bytes, ngp_text_raw + i - back + 1)[0]
+                if lo <= cand < hi:
+                    imm = cand
+                    break
+
+        if imm is None:
+            hook_kind = "unresolved_dynamic"
+            target_va = None
+            target_fn = None
+            summary = f"Dynamic/non-immediate arg to {'RbrExeAddress' if dst == 0x10110B40 else 'HedgeHog3dAddress'}"
+        else:
+            hook_kind = "patch_site" if is_patch_installer else "exe_ref"
+            if target_art == "hedgehog3d_dll":
+                # Normalize 0x60000000 nominal base -> Ghidra HedgeHog3D.dll base 0x10000000
+                target_va = 0x10000000 + (imm - 0x60000000)
+                target_fn = containing_func(hh_funcs, hh_text_end, target_va)
+                summary = f"HedgeHog3D RVA +0x{imm - 0x60000000:x} (raw arg 0x{imm:08x})"
+            else:
+                target_va = imm
+                target_fn = containing_func(rbr_funcs, rbr_text_end, target_va)
+                summary = f"RBR 1.02 VA 0x{imm:08x}"
+
+        hook_rows.append(
+            (
+                f"ngp_{target_art}_{call_va:08x}",
+                "ngp_dll",
+                src_fn,
+                call_va,
+                mod_label,
+                target_art,
+                target_va,
+                target_fn,
+                hook_kind,
+                "observed",
+                summary,
+                probe_ev_ngp,
+            )
+        )
+
+    cur.executemany(
+        """INSERT INTO binary_hooks
+           (id, source_artifact_id, source_func_va, source_site_va, source_module_label,
+            target_artifact_id, target_va, target_func_va, hook_kind, status, summary, evidence_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        hook_rows,
+    )
+
+    # 5b. Enrich NGP.dll binary_hooks with decoded (handler_va, patch_len, exact hook_kind) from batch_decompile
+    ngp_bundle = json.loads((BUNDLES_DIR / "ngp_dll_stage1.json").read_text(encoding="utf-8"))
+    ngp_batch_rec = next(r for r in ngp_bundle["records"] if r.get("operation") == "batch_decompile")
+    ngp_batch_ev_id = ngp_batch_rec["evidence_id"]
+    decoded_ngp_idx = 0
+    for item in ngp_batch_rec["normalized_result"]["items"]:
+        inst_va = int(item["address"], 16)
+        pc = item.get("pseudocode") or ""
+        if not pc:
+            continue
+        mod_label = NGP_PATCH_CALLERS.get(inst_va, "")
+        var_val: dict[str, tuple[str, object]] = {}
+        arr_tgts: dict[str, list[tuple[str, int]]] = {}
+        last_tgt: tuple[str, int] | None = None
+        for ln in pc.splitlines():
+            s = ln.strip()
+            m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?FUN_10[0-9a-f]{6}\([^,()\n]+,\s*&?(FUN_10[0-9a-f]{6})\)", s)
+            if m:
+                var_val[m.group(1)] = ("handler_ptr", int(m.group(2).split("_")[1], 16))
+                continue
+            m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?\*(\w+)\s*;", s)
+            if m and m.group(2) in var_val:
+                tag, val = var_val[m.group(2)]
+                if tag == "handler_ptr":
+                    var_val[m.group(1)] = ("handler", val)
+                elif tag == "arr_iter":
+                    var_val[m.group(1)] = ("target_list", val)
+                continue
+            m = re.search(r"(\w+)(?:\[0\])?\s*=\s*(?:\([^)]+\)\s*)?&?(DAT_10[0-9a-f]{6}|FUN_10[0-9a-f]{6})\s*;", s)
+            if m:
+                sym = m.group(2)
+                if sym.startswith("FUN_"):
+                    var_val[m.group(1)] = ("handler", int(sym.split("_")[1], 16))
+                else:
+                    var_val[m.group(1)] = ("data_ptr", int(sym.split("_")[1], 16))
+                continue
+            m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?FUN_(10110b40|100e8b10)\((0x[0-9a-fA-F]+|\d+)\)", s)
+            if m:
+                raw_va = int(m.group(3), 0)
+                last_tgt = ("rbr_sse_non4gb", raw_va) if m.group(2) == "10110b40" else ("hedgehog3d_dll", 0x10000000 + (raw_va - 0x60000000))
+                var_val[m.group(1)] = ("addr_obj", last_tgt)
+                continue
+            m = re.search(r"(\w+)\[(\d+)\]\s*=\s*\(\*\*\(code \*\*\)\(\*(\w+) \+ 4\)\)\(\);", s)
+            if m and m.group(3) in var_val and var_val[m.group(3)][0] == "addr_obj":
+                if m.group(2) == "0":
+                    arr_tgts[m.group(1)] = [var_val[m.group(3)][1]]  # type: ignore[list-item]
+                else:
+                    arr_tgts.setdefault(m.group(1), []).append(var_val[m.group(3)][1])  # type: ignore[arg-type]
+                continue
+            m = re.search(r"(\w+)\s*=\s*\(\*\*\(code \*\*\)\(\*(\w+) \+ 4\)\)\(\);", s)
+            if m and m.group(2) in var_val and var_val[m.group(2)][0] == "addr_obj":
+                var_val[m.group(1)] = ("target", var_val[m.group(2)][1])
+                continue
+            m = re.search(r"(\w+)\s*=\s*(\w+)\s*;", s)
+            if m and m.group(2) in arr_tgts:
+                var_val[m.group(1)] = ("arr_iter", arr_tgts[m.group(2)])
+                continue
+            m = re.search(r"(\w+)(?:\[0\])?\s*=\s*\((?:\([^)]+\)\s*)?(\w+)\s*-\s*(?:\([^)]+\)\s*)?(\w+)\)\s*\+\s*-4\s*;", s)
+            if m:
+                hinfo = var_val.get(m.group(2))
+                if hinfo and hinfo[0] == "handler":
+                    var_val[m.group(1)] = ("rel32", hinfo[1])
+                continue
+            m = re.search(r"FUN_100e8d20\(([^,]+),\s*&?(\w+)(?:\[0\])?,\s*(0x[0-9a-fA-F]+|\d+)\)", s)
+            if m:
+                tvar, bvar, plen = m.group(1).strip(), m.group(2).strip(), int(m.group(3), 0)
+                tinfo = var_val.get(tvar)
+                binfo = var_val.get(bvar)
+                tgts: list[tuple[str, int]] = []
+                if tinfo and tinfo[0] == "target":
+                    tgts = [tinfo[1]]  # type: ignore[list-item]
+                elif tinfo and tinfo[0] == "target_list":
+                    tgts = list(tinfo[1])  # type: ignore[arg-type]
+                elif last_tgt is not None:
+                    tgts = [last_tgt]
+                # Never allow stale targets to leak across subsequent MemoryPatch calls
+                var_val.pop(tvar, None)
+                last_tgt = None
+                for tgt_art, tgt_va in tgts:
+                    pe_b = non4_b if tgt_art == "rbr_sse_non4gb" else hh_bytes
+                    sec, _cur_b = pe_section_and_byte(pe_b, tgt_va)
+                    _, prev_b = pe_section_and_byte(pe_b, tgt_va - 1)
+                    handler_va: int | None = None
+                    data_ref_va: int | None = None
+                    if binfo and binfo[0] == "rel32":
+                        handler_va = int(binfo[1])  # type: ignore[arg-type]
+                        kind = "call_patch" if prev_b == 0xE8 else ("inline_jmp" if prev_b == 0xE9 else "code_patch")
+                    elif binfo and binfo[0] == "handler":
+                        handler_va = int(binfo[1])  # type: ignore[arg-type]
+                        kind = "vtable_swap" if sec != ".text" else "call_patch"
+                    elif binfo and binfo[0] == "data_ptr":
+                        data_ref_va = int(binfo[1])  # type: ignore[arg-type]
+                        kind = "data_patch"
+                    else:
+                        kind = "data_patch" if sec != ".text" else "code_patch"
+                    detail = f"{kind} len={plen} in {sec}"
+                    if handler_va is not None:
+                        detail += f" -> NGP!0x{handler_va:08x}"
+                    if data_ref_va is not None:
+                        detail += f" -> &NGP!DAT_{data_ref_va:08x}"
+                    existing = cur.execute(
+                        """SELECT id FROM binary_hooks
+                           WHERE source_artifact_id = 'ngp_dll' AND source_func_va = ?
+                             AND target_artifact_id = ? AND target_va = ?
+                             AND status = 'observed'
+                           ORDER BY id LIMIT 1""",
+                        (inst_va, tgt_art, tgt_va),
+                    ).fetchone()
+                    if existing:
+                        cur.execute(
+                            """UPDATE binary_hooks
+                               SET handler_va = ?, patch_len = ?, hook_kind = ?, status = 'verified',
+                                   summary = ?, evidence_id = ?
+                               WHERE id = ?""",
+                            (handler_va, plen, kind, detail, ngp_batch_ev_id, existing[0]),
+                        )
+                    else:
+                        decoded_ngp_idx += 1
+                        tfn = containing_func(rbr_funcs if tgt_art == "rbr_sse_non4gb" else hh_funcs, rbr_text_end if tgt_art == "rbr_sse_non4gb" else hh_text_end, tgt_va)
+                        cur.execute(
+                            """INSERT INTO binary_hooks
+                               (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
+                                target_va, target_func_va, handler_va, patch_len, hook_kind, status, summary, evidence_id)
+                               VALUES (?, 'ngp_dll', ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?)""",
+                            (f"ngp_dec_{inst_va:08x}_{tgt_va:08x}_{decoded_ngp_idx}", inst_va, mod_label, tgt_art, tgt_va, tfn, handler_va, plen, kind, detail, ngp_batch_ev_id),
+                        )
+                continue
+            # Any other assignment to a tracked variable invalidates its cached binding
+            m_clobber = re.match(r"(\w+)\s*=\s*", s)
+            if m_clobber:
+                var_val.pop(m_clobber.group(1), None)
+
+    # 5c. Verified rbr_rx.dll hooks extracted from decompiled installers (rbr_rx_installers_stage1.json + rbr_rx_hh_refs_stage1.json)
+    rx_inst_bundle_path = BUNDLES_DIR / "rbr_rx_installers_stage1.json"
+    if rx_inst_bundle_path.is_file():
+        rx_bundle = json.loads(rx_inst_bundle_path.read_text(encoding="utf-8"))
+        rx_batch_recs = [r for r in rx_bundle["records"] if r.get("operation") == "batch_decompile"]
+        rx_seen_ids: set[str] = set()
+        for rec in rx_batch_recs:
+            ev_id = rec["evidence_id"]
+            for item in rec["normalized_result"]["items"]:
+                src_fn = int(item["address"], 16)
+                pc = item.get("pseudocode") or ""
+                if not pc:
+                    continue
+                # WriteCall (0x10003d80) and WriteJmp (0x10003ed0) with immediate RBR VA
+                for m in re.finditer(r"FUN_(10003d80|10003ed0)\(\(LPCVOID\)(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+)\)", pc):
+                    kind = "call_patch" if m.group(1) == "10003d80" else "inline_jmp"
+                    tva = int(m.group(2), 16)
+                    hva = int(m.group(3), 16)
+                    hid = f"rx_{src_fn:08x}_{kind}_{tva:08x}"
+                    if hid not in rx_seen_ids:
+                        rx_seen_ids.add(hid)
+                        tfn = containing_func(rbr_funcs, rbr_text_end, tva)
+                        cur.execute(
+                            """INSERT INTO binary_hooks
+                               (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
+                                target_va, target_func_va, handler_va, patch_len, hook_kind, status, summary, evidence_id)
+                               VALUES (?, 'rbr_rx_dll', ?, 'rbr_rx', 'rbr_sse_non4gb', ?, ?, ?, 5, ?, 'verified', ?, ?)""",
+                            (hid, src_fn, tva, tfn, hva, kind, f"rbr_rx {kind} at RBR 0x{tva:08x} -> rbr_rx!0x{hva:08x}", ev_id),
+                        )
+                # WriteJmp into HedgeHog3D.dll (DAT_1006090c / DAT_1006004c = HedgeHog3D.dll base, verified in FUN_10003910)
+                for m in re.finditer(r"FUN_10003ed0\(\(LPCVOID\)\(DAT_(1006090c|1006004c)\s*\+\s*(0x[0-9a-fA-F]+)\),\s*(0x[0-9a-fA-F]+)\)", pc):
+                    rva = int(m.group(2), 16)
+                    hva = int(m.group(3), 16)
+                    tva = 0x10000000 + rva
+                    hid = f"rx_{src_fn:08x}_hh_jmp_{tva:08x}"
+                    if hid not in rx_seen_ids:
+                        rx_seen_ids.add(hid)
+                        tfn = containing_func(hh_funcs, hh_text_end, tva)
+                        cur.execute(
+                            """INSERT INTO binary_hooks
+                               (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
+                                target_va, target_func_va, handler_va, patch_len, hook_kind, status, summary, evidence_id)
+                               VALUES (?, 'rbr_rx_dll', ?, 'rbr_rx_hh', 'hedgehog3d_dll', ?, ?, ?, 5, 'inline_jmp', 'verified', ?, ?)""",
+                            (hid, src_fn, tva, tfn, hva, f"rbr_rx WriteJmp at HedgeHog3D+0x{rva:x} -> rbr_rx!0x{hva:08x}", ev_id),
+                        )
+                # WriteNop loops: for (local_8 = 0; local_8 < N; ...) FUN_10004230((LPVOID)(local_8 + 0x...));
+                for m in re.finditer(r"<\s*(0x[0-9a-fA-F]+|\d+);[^\n]*\n\s*FUN_10004230\(\(LPVOID\)\(\w+\s*\+\s*(0x[0-9a-fA-F]+)\)\)", pc):
+                    nlen = int(m.group(1), 0)
+                    tva = int(m.group(2), 16)
+                    hid = f"rx_{src_fn:08x}_nop_{tva:08x}"
+                    if hid not in rx_seen_ids:
+                        rx_seen_ids.add(hid)
+                        tfn = containing_func(rbr_funcs, rbr_text_end, tva)
+                        cur.execute(
+                            """INSERT INTO binary_hooks
+                               (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
+                                target_va, target_func_va, patch_len, hook_kind, status, summary, evidence_id)
+                               VALUES (?, 'rbr_rx_dll', ?, 'rbr_rx', 'rbr_sse_non4gb', ?, ?, ?, 'code_patch', 'verified', ?, ?)""",
+                            (hid, src_fn, tva, tfn, nlen, f"rbr_rx NOP fill ({nlen} bytes) at RBR 0x{tva:08x}", ev_id),
+                        )
+                # Single-byte WriteNop (0x10004230) and write_u8 (0x10003cf0) and write_u32 (0x10003c40) with immediate RBR VA
+                for m in re.finditer(r"FUN_(10004230|10003cf0|10003c40)\(\(LPVOID\)(0x[0-9a-fA-F]+)(?:,\s*([^)]+))?\)", pc):
+                    fn_tag, tva = m.group(1), int(m.group(2), 16)
+                    val_str = (m.group(3) or "0x90").strip()
+                    plen = 4 if fn_tag == "10003c40" else 1
+                    sec, _ = pe_section_and_byte(non4_b, tva)
+                    kind = "code_patch" if sec == ".text" else "data_patch"
+                    hid = f"rx_{src_fn:08x}_{fn_tag}_{tva:08x}"
+                    if hid not in rx_seen_ids:
+                        rx_seen_ids.add(hid)
+                        tfn = containing_func(rbr_funcs, rbr_text_end, tva)
+                        cur.execute(
+                            """INSERT INTO binary_hooks
+                               (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
+                                target_va, target_func_va, patch_len, hook_kind, status, summary, evidence_id)
+                               VALUES (?, 'rbr_rx_dll', ?, 'rbr_rx', 'rbr_sse_non4gb', ?, ?, ?, ?, 'verified', ?, ?)""",
+                            (hid, src_fn, tva, tfn, plen, kind, f"rbr_rx {kind} len={plen} val={val_str} in {sec} at RBR 0x{tva:08x}", ev_id),
+                        )
+                # Microsoft Detours API hooks: FUN_1002c370("dll", "api", (char *)FUN_10xxxxxx)
+                for m in re.finditer(r'FUN_1002c370\("([^"]+)",\s*"([^"]+)",\s*\(char \*\)FUN_(10[0-9a-f]{6})\)', pc):
+                    dll, api, hhex = m.group(1), m.group(2), m.group(3)
+                    hva = int(hhex, 16)
+                    hid = f"rx_{src_fn:08x}_detour_{api.lower()}"
+                    if hid not in rx_seen_ids:
+                        rx_seen_ids.add(hid)
+                        cur.execute(
+                            """INSERT INTO binary_hooks
+                               (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
+                                target_va, handler_va, hook_kind, status, summary, evidence_id)
+                               VALUES (?, 'rbr_rx_dll', ?, 'rbr_rx_detours', 'rbr_sse_non4gb', NULL, ?, 'api_detour', 'verified', ?, ?)""",
+                            (hid, src_fn, hva, f"DetourAttach {dll}!{api} -> rbr_rx!0x{hva:08x}", ev_id),
+                        )
+
+    # 6. Asset census over out/rbr_game/
+    loose_counts: Counter[str] = Counter()
+    loose_bytes: Counter[str] = Counter()
+    loose_sample: dict[str, tuple[str, int]] = {}
+    rbz_counts: Counter[str] = Counter()
+    rbz_bytes: Counter[str] = Counter()
+    rbz_sample: dict[str, tuple[str, int]] = {}
+
+    for p in sorted(GAME_DIR.rglob("*")):
+        if not p.is_file():
+            continue
+        ext = p.suffix.lower() or "<no_ext>"
+        sz = p.stat().st_size
+        rel = p.relative_to(ROOT).as_posix()
+        loose_counts[ext] += 1
+        loose_bytes[ext] += sz
+        if ext not in loose_sample:
+            loose_sample[ext] = (rel, sz)
+        if ext == ".rbz":
+            with zipfile.ZipFile(p) as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    iext = Path(info.filename).suffix.lower() or "<no_ext>"
+                    rbz_counts[iext] += 1
+                    rbz_bytes[iext] += info.file_size
+                    if iext not in rbz_sample:
+                        rbz_sample[iext] = (f"{rel}::{info.filename}", info.file_size)
+
+    for container, counts, bmap, smap in [
+        ("loose", loose_counts, loose_bytes, loose_sample),
+        ("rbz_inner", rbz_counts, rbz_bytes, rbz_sample),
+    ]:
+        for ext, cnt in sorted(counts.items()):
+            fam, sub, rerbr_st = FORMAT_META.get(ext, ("other", "assets_vfs", ""))
+            fid = f"{container}:{ext}"
+            pstatus = (
+                "structurally_parsed"
+                if ext in (".rbz", ".ini", ".lsp", ".mat", ".trk", ".col", ".dls", ".fnc", ".lbs", ".sgc", ".dds")
+                else "inventoried"
+            )
+            cur.execute(
+                """INSERT INTO asset_formats(id, extension, container, family, file_count, total_bytes, parse_status, subsystem_id, rerbr_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (fid, ext, container, fam, cnt, bmap[ext], pstatus, sub, rerbr_st),
+            )
+            srel, ssz = smap[ext]
+            cur.execute(
+                "INSERT INTO asset_samples(id, format_id, rel_path, size_bytes) VALUES (?, ?, ?, ?)",
+                (f"sample:{fid}", fid, srel, ssz),
+            )
+
+    # 6b. Curated binary symbol enrichment (analysis/knowledge/symbols.jsonl)
+    # Applied BEFORE claim_support resolution so resolved_detail records recovered names.
+    symbols = load_jsonl(KNOWLEDGE_DIR / "symbols.jsonl")
+    seen_sym_keys: set[tuple[str, int]] = set()
+    curated_symbols_applied = 0
+    for sym in symbols:
+        art = sym["artifact_id"]
+        raw_va = sym["va"]
+        va = int(raw_va, 16) if isinstance(raw_va, str) else int(raw_va)
+        key = (art, va)
+        if key in seen_sym_keys:
+            raise RuntimeError(f"Duplicate symbol entry in symbols.jsonl: {art}:0x{va:08x}")
+        seen_sym_keys.add(key)
+
+        name = sym["name"].strip()
+        if not name:
+            raise RuntimeError(f"Empty symbol name in symbols.jsonl for {art}:0x{va:08x}")
+        subsystem = sym["subsystem_id"]
+        decompile_status = sym.get("decompile_status", "ok")
+        coverage_level = sym.get("coverage_level", "L4")
+        notes = sym.get("notes", "").strip()
+        impl_refs = sym.get("impl_refs") or []
+        for ref in impl_refs:
+            rel_file = ref.split("::", 1)[0]
+            if not (ROOT / rel_file).is_file():
+                raise RuntimeError(f"Missing impl_ref file in symbols.jsonl for {art}:0x{va:08x}: {rel_file}")
+        if impl_refs:
+            refs_tag = "impl=[" + ", ".join(impl_refs) + "]"
+            notes = f"{notes} | {refs_tag}" if notes else refs_tag
+
+        updated = cur.execute(
+            """UPDATE functions
+               SET name = ?, subsystem_id = ?, decompile_status = ?, coverage_level = ?, notes = ?
+               WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?""",
+            (name, subsystem, decompile_status, coverage_level, notes, art, va),
+        ).rowcount
+        if updated == 0:
+            # Allow inserting curated naked-trampoline hook handlers that Ghidra missed as formal
+            # procedures ONLY when the exact (artifact_id, handler_va) exists in binary_hooks.
+            is_hook_handler = cur.execute(
+                "SELECT 1 FROM binary_hooks WHERE source_artifact_id = ? AND handler_va = ? LIMIT 1",
+                (art, va),
+            ).fetchone()
+            rev_row = cur.execute(
+                "SELECT id FROM analysis_revisions WHERE artifact_id = ? ORDER BY rowid DESC LIMIT 1",
+                (art,),
+            ).fetchone()
+            if is_hook_handler and rev_row:
+                cur.execute(
+                    """INSERT INTO functions
+                       (artifact_id, revision_id, address_space, entry_va, name, classification,
+                        subsystem_id, decompile_status, coverage_level, notes)
+                       VALUES (?, ?, 'ram', ?, ?, 'thunk', ?, ?, ?, ?)""",
+                    (art, rev_row[0], va, name, subsystem, decompile_status, coverage_level, notes),
+                )
+            else:
+                raise RuntimeError(f"Symbol in symbols.jsonl not found in functions table: {art}:0x{va:08x}")
+        curated_symbols_applied += 1
+
+    # 7. Curated claims + support resolution (F8) + dependencies (F9)
+    def resolve_support(fact_kind: str, fact_key: str) -> tuple[int, str]:
+        if fact_kind == "function":
+            art, va_hex = fact_key.split(":", 1)
+            row = cur.execute(
+                "SELECT name, decompile_status FROM functions WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?",
+                (art, int(va_hex, 16)),
+            ).fetchone()
+            return (1, f"{row[0]} (decompile={row[1]})") if row else (0, "function not found")
+        if fact_kind == "pe_export":
+            art, sym = fact_key.split(":", 1)
+            row = cur.execute(
+                "SELECT va_hex FROM pe_exports WHERE artifact_id = ? AND symbol_name = ?",
+                (art, sym),
+            ).fetchone()
+            return (1, f"va={row[0]}") if row else (0, "export not found")
+        if fact_kind == "pe_import":
+            art, rest = fact_key.split(":", 1)
+            dll, sym = rest.split("!", 1)
+            row = cur.execute(
+                "SELECT iat_hex FROM pe_imports WHERE artifact_id = ? AND lower(dll_name) = lower(?) AND symbol_name = ?",
+                (art, dll, sym),
+            ).fetchone()
+            return (1, f"iat={row[0]}") if row else (0, "import not found")
+        if fact_kind == "binary_hook":
+            row = cur.execute("SELECT hook_kind, summary FROM binary_hooks WHERE id = ?", (fact_key,)).fetchone()
+            return (1, f"{row[0]}: {row[1]}") if row else (0, "binary_hook not found")
+        if fact_kind == "asset_format":
+            row = cur.execute("SELECT file_count, total_bytes FROM asset_formats WHERE id = ?", (fact_key,)).fetchone()
+            return (1, f"count={row[0]} bytes={row[1]}") if row else (0, "asset_format not found")
+        if fact_kind == "evidence":
+            row = cur.execute("SELECT operation FROM evidence WHERE id = ?", (fact_key,)).fetchone()
+            return (1, f"op={row[0]}") if row else (0, "evidence not found")
+        if fact_kind == "file":
+            p = ROOT / fact_key
+            return (1, f"size={p.stat().st_size}") if p.is_file() else (0, "file missing")
+        if fact_kind == "string":
+            art, va_hex = fact_key.split(":", 1)
+            row = cur.execute("SELECT value FROM strings WHERE artifact_id = ? AND va = ?", (art, int(va_hex, 16))).fetchone()
+            return (1, row[0][:80]) if row else (0, "string not found")
+        return (0, f"unsupported fact_kind {fact_kind}")
+
+    claims = load_jsonl(KNOWLEDGE_DIR / "claims.jsonl")
+    for c in claims:
+        cur.execute(
+            """INSERT INTO claims(id, subsystem_id, status, statement, prediction, rerbr_comparison, limitations)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (c["id"], c["subsystem_id"], c["status"], c["statement"], c.get("prediction", ""), c.get("rerbr_comparison", ""), c.get("limitations", "")),
+        )
+        for subj in c.get("subjects") or []:
+            cur.execute(
+                "INSERT INTO claim_subjects(claim_id, artifact_id, va, role) VALUES (?, ?, ?, ?)",
+                (c["id"], subj["artifact_id"], subj.get("va"), subj.get("role", "subject")),
+            )
+            if subj.get("va") is not None:
+                lvl = "L4" if c["status"] == "supported" else "L3"
+                cur.execute(
+                    """UPDATE functions SET coverage_level = ?, subsystem_id = COALESCE(subsystem_id, ?)
+                       WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?
+                         AND coverage_level IN ('L0', 'L1', 'L2', 'L3', 'G')""",
+                    (lvl, c["subsystem_id"], subj["artifact_id"], subj["va"]),
+                )
+        for sup in c.get("rests_on") or []:
+            ok, detail = resolve_support(sup["fact_kind"], sup["fact_key"])
+            cur.execute(
+                """INSERT INTO claim_support(claim_id, fact_kind, fact_key, role, resolved, resolved_detail)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (c["id"], sup["fact_kind"], sup["fact_key"], sup["role"], ok, detail),
+            )
+    for c in claims:
+        for dep in c.get("depends_on") or []:
+            cur.execute(
+                "INSERT INTO claim_dependencies(claim_id, depends_on_id, dep_kind) VALUES (?, ?, ?)",
+                (c["id"], dep["id"], dep["kind"]),
+            )
+
+    # 8. Curated gaps
+    gaps = load_jsonl(KNOWLEDGE_DIR / "gaps.jsonl")
+    for g in gaps:
+        cur.execute(
+            "INSERT INTO gaps(id, status, impact, title, description, next_check, rerbr_notes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (g["id"], g["status"], g["impact"], g["title"], g["description"], g["next_check"], g.get("rerbr_notes", "")),
+        )
+        for sub in g.get("subsystems") or []:
+            cur.execute("INSERT INTO gap_subsystems(gap_id, subsystem_id) VALUES (?, ?)", (g["id"], sub))
+        for ga in g.get("artifacts") or []:
+            va = ga.get("va") or 0
+            cur.execute("INSERT INTO gap_artifacts(gap_id, artifact_id, va) VALUES (?, ?, ?)", (g["id"], ga["artifact_id"], va))
+            if va and g["status"] in ("open", "narrowed"):
+                cur.execute(
+                    "UPDATE functions SET coverage_level = 'G' WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ? AND coverage_level IN ('L0', 'L1', 'L2')",
+                    (ga["artifact_id"], va),
+                )
+
+    # 9. Load ontology + enforce completeness (F4)
+    ont = load_jsonl(KNOWLEDGE_DIR / "ontology.jsonl")
+    for row in ont:
+        if row["record_type"] == "table":
+            cur.execute(
+                "INSERT INTO ontology_tables(table_name, layer, grain, primary_key_desc, meaning, caveats) VALUES (?, ?, ?, ?, ?, ?)",
+                (row["table_name"], row["layer"], row["grain"], row["primary_key_desc"], row["meaning"], row.get("caveats", "")),
+            )
+        elif row["record_type"] == "edge":
+            cur.execute(
+                "INSERT INTO ontology_edge_kinds(table_name, edge_kind, source_desc, target_desc, meaning) VALUES (?, ?, ?, ?, ?)",
+                (row["table_name"], row["edge_kind"], row["source_desc"], row["target_desc"], row["meaning"]),
+            )
+
+    # Update ontology_edge_kinds row counts and verify every present edge kind is documented
+    for tbl, col in [("call_edges", "edge_kind"), ("binary_hooks", "hook_kind"), ("claim_dependencies", "dep_kind")]:
+        for kind_val, cnt in cur.execute(f"SELECT {col}, COUNT(*) FROM {tbl} GROUP BY {col}").fetchall():
+            updated = cur.execute(
+                "UPDATE ontology_edge_kinds SET row_count = ? WHERE table_name = ? AND edge_kind = ?",
+                (cnt, tbl, kind_val),
+            ).rowcount
+            if updated == 0:
+                raise RuntimeError(f"Undocumented edge kind in ontology: {tbl}.{kind_val}")
+
+    # Verify every user table & view (excluding SQLite internal FTS shadow tables) is documented in ontology_tables
+    documented = {r[0] for r in cur.execute("SELECT table_name FROM ontology_tables")}
+    actual = {
+        r[0]
+        for r in cur.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
+        if not r[0].startswith("sqlite_") and not r[0].startswith("knowledge_fts_")
+    }
+    missing_ont = sorted(actual - documented)
+    if missing_ont:
+        raise RuntimeError(f"Undocumented tables/views missing from ontology.jsonl: {missing_ont}")
+
+    # 10. Populate FTS5 search index (F5)
+    fts_rows: list[tuple[str, str, str, str]] = []
+    for r in cur.execute("SELECT id, title, description || ' ' || rerbr_reference FROM subsystems").fetchall():
+        fts_rows.append(("subsystem", r[0], r[1], r[2]))
+    for r in cur.execute("SELECT id, subsystem_id || ' ' || status, statement || ' ' || prediction || ' ' || rerbr_comparison FROM claims").fetchall():
+        fts_rows.append(("claim", r[0], r[1], r[2]))
+    for r in cur.execute("SELECT id, title, description || ' ' || next_check || ' ' || rerbr_notes FROM gaps").fetchall():
+        fts_rows.append(("gap", r[0], r[1], r[2]))
+    for r in cur.execute("SELECT id, family || ' ' || extension, rerbr_status || ' ' || notes FROM asset_formats").fetchall():
+        fts_rows.append(("asset_format", r[0], r[1], r[2]))
+    for r in cur.execute(
+        """SELECT artifact_id || ':' || entry_hex, name, COALESCE(subsystem_id, '') || ' ' || notes
+           FROM functions
+           WHERE address_space = 'ram' AND name NOT LIKE 'FUN_%' AND notes <> ''"""
+    ).fetchall():
+        fts_rows.append(("symbol", r[0], r[1], r[2]))
+    cur.executemany(
+        "INSERT INTO knowledge_fts(entity_type, entity_id, title, body) VALUES (?, ?, ?, ?)",
+        fts_rows,
+    )
+    fts_actual = cur.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0]
+    if fts_actual != len(fts_rows):
+        raise RuntimeError(f"knowledge_fts row count mismatch: expected {len(fts_rows)}, got {fts_actual}")
+
+    # 11. Integrity checks + ANALYZE (F1)
+    fk_errors = cur.execute("PRAGMA foreign_key_check;").fetchall()
+    if fk_errors:
+        raise RuntimeError(f"Foreign key violations: {fk_errors[:5]}")
+    ic = cur.execute("PRAGMA integrity_check;").fetchone()
+    if ic != ("ok",):
+        raise RuntimeError(f"SQLite integrity_check failed: {ic}")
+
+    conn.commit()
+    conn.execute("ANALYZE;")
+    conn.commit()
+    conn.close()
+
+    os.replace(TMP_DB_PATH, DB_PATH)
+
+    # Print verification report
+    vconn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    print(f"Built {DB_PATH} ({DB_PATH.stat().st_size / 1e6:.2f} MB)")
+    for tbl in ["artifacts", "analysis_revisions", "evidence", "segments", "functions", "pe_imports", "pe_exports", "strings", "call_edges", "binary_hooks", "asset_formats", "claims", "claim_support", "gaps", "ontology_tables", "ontology_edge_kinds"]:
+        cnt = vconn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+        print(f"  {tbl:22} {cnt:>7}")
+    print("\nFunctions per binary (ram vs external):")
+    for row in vconn.execute("SELECT artifact_id, address_space, COUNT(*) FROM functions GROUP BY artifact_id, address_space ORDER BY artifact_id, address_space"):
+        print(f"  {row[0]:20} {row[1]:10} {row[2]:>7}")
+    print("\nBinary hooks summary:")
+    for row in vconn.execute("SELECT source_artifact_id, target_artifact_id, hook_kind, COUNT(*), COUNT(DISTINCT target_va), COUNT(DISTINCT target_func_va) FROM binary_hooks GROUP BY 1,2,3 ORDER BY 1,2,3"):
+        print(f"  {row[0]:16} -> {row[1]:16} {row[2]:18} rows={row[3]:>5} uniq_va={row[4]:>5} uniq_fn={row[5]:>4}")
+    unresolved = vconn.execute("SELECT COUNT(*) FROM v_unresolved_claim_support").fetchone()[0]
+    print(f"\nCurated symbols applied: {curated_symbols_applied}")
+    print(f"Unresolved claim_support links: {unresolved}")
+    stat1 = vconn.execute("SELECT COUNT(*) FROM sqlite_stat1").fetchone()[0]
+    print(f"sqlite_stat1 rows (ANALYZE): {stat1}")
+    vconn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

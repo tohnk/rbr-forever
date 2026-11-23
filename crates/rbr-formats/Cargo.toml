@@ -1,0 +1,13 @@
+[package]
+name = "rbr-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room parsers and VFS for Richard Burns Rally 1.02 + NGP 7.5 + RSF assets"
+
+[dependencies]
+lewton = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

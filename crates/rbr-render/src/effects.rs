@@ -1,0 +1,991 @@
+//! Real-time dynamic tyre skidmarks and surface-aware dust, gravel, snow, water, and smoke
+//! particles rendered via preallocated `wgpu` dynamic vertex/index buffers.
+
+use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
+
+use crate::camera::Camera;
+
+const MAX_SKID_SEGMENTS: usize = 1600;
+const MAX_PARTICLES: usize = 1024;
+const MAX_PRECIP_PARTICLES: usize = 1200;
+
+/// Physical surface classification driving skidmark appearance and wheel-spray particle visuals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectSurfaceKind {
+    Tarmac,
+    Gravel,
+    Dirt,
+    Snow,
+    Grass,
+    Water,
+}
+
+/// Per-wheel live contact & slip telemetry submitted each frame to [`crate::Renderer::update_effects`].
+#[derive(Debug, Clone, Copy)]
+pub struct WheelEffectInput {
+    pub grounded: bool,
+    /// Contact patch world position in LH Y-up render space.
+    pub contact_pos: Vec3,
+    /// Contact surface normal in LH Y-up render space.
+    pub contact_normal: Vec3,
+    /// Particle emitter origin in LH Y-up render space (from `<car>.ini` `[Point_dirtspray_*]` or contact patch).
+    pub spray_origin: Vec3,
+    /// Wheel / vehicle horizontal velocity in LH Y-up render space (m/s).
+    pub velocity: Vec3,
+    /// Signed longitudinal slip ratio (`-1..1`).
+    pub slip_ratio: f32,
+    /// Signed slip angle (radians).
+    pub slip_angle: f32,
+    /// Vertical normal load on contact patch (N).
+    pub normal_load: f32,
+    /// Effective tyre tread width (m).
+    pub tyre_width: f32,
+    /// Surface category under this wheel.
+    pub surface: EffectSurfaceKind,
+    /// Water ford immersion depth (m; `> 0.03` forces water splash plumes).
+    pub water_depth_m: f32,
+}
+
+impl Default for WheelEffectInput {
+    fn default() -> Self {
+        Self {
+            grounded: false,
+            contact_pos: Vec3::ZERO,
+            contact_normal: Vec3::Y,
+            spray_origin: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            slip_ratio: 0.0,
+            slip_angle: 0.0,
+            normal_load: 0.0,
+            tyre_width: 0.22,
+            surface: EffectSurfaceKind::Tarmac,
+            water_depth_m: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct EffectVertex {
+    position: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+    params: [f32; 2],
+}
+
+impl EffectVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x2,
+            2 => Float32x4,
+            3 => Float32x2,
+        ],
+    };
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SkidAnchor {
+    pos: Vec3,
+    right: Vec3,
+    color: [f32; 3],
+    alpha: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SkidQuad {
+    v: [EffectVertex; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Particle {
+    pos: Vec3,
+    vel: Vec3,
+    age: f32,
+    lifetime: f32,
+    size_start: f32,
+    size_end: f32,
+    color: [f32; 3],
+    base_alpha: f32,
+    gravity: f32,
+    drag: f32,
+    mode: f32,
+    seed: f32,
+}
+
+/// GPU pipelines + CPU simulation pools for tyre skidmarks and wheel-spray particles.
+pub(crate) struct EffectsRenderer {
+    skid_pipeline: wgpu::RenderPipeline,
+    particle_pipeline: wgpu::RenderPipeline,
+    skid_vb: wgpu::Buffer,
+    skid_ib: wgpu::Buffer,
+    particle_vb: wgpu::Buffer,
+    particle_ib: wgpu::Buffer,
+    precip_vb: wgpu::Buffer,
+    precip_ib: wgpu::Buffer,
+
+    skid_ring: Vec<SkidQuad>,
+    skid_cursor: usize,
+    wheel_anchors: [Option<SkidAnchor>; 4],
+    emit_accum: [f32; 4],
+    particles: Vec<Particle>,
+    rng_state: u64,
+
+    precip_is_snow: bool,
+    precip_intensity: f32,
+    precip_time: f32,
+    precip_vehicle_vel: Vec3,
+
+    skid_verts_scratch: Vec<EffectVertex>,
+    skid_inds_scratch: Vec<u32>,
+    particle_verts_scratch: Vec<EffectVertex>,
+    particle_inds_scratch: Vec<u32>,
+    precip_verts_scratch: Vec<EffectVertex>,
+    precip_inds_scratch: Vec<u32>,
+}
+
+impl EffectsRenderer {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        frame_bgl: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rbr_effects_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("effects.wgsl").into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("effects_layout"),
+            bind_group_layouts: &[frame_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let make_pipe = |label: &str, bias: wgpu::DepthBiasState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_effect"),
+                    buffers: &[EffectVertex::LAYOUT],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_effect"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias,
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let skid_pipeline = make_pipe(
+            "skidmark_pipeline",
+            wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 1.0,
+                clamp: 0.0,
+            },
+        );
+        let particle_pipeline = make_pipe("particle_pipeline", wgpu::DepthBiasState::default());
+
+        let v_size = std::mem::size_of::<EffectVertex>() as u64;
+        let skid_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skid_vb"),
+            size: (MAX_SKID_SEGMENTS * 4) as u64 * v_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let skid_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skid_ib"),
+            size: (MAX_SKID_SEGMENTS * 6) as u64 * 4,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let particle_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle_vb"),
+            size: (MAX_PARTICLES * 4) as u64 * v_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let particle_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle_ib"),
+            size: (MAX_PARTICLES * 6) as u64 * 4,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let precip_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("precip_vb"),
+            size: (MAX_PRECIP_PARTICLES * 4) as u64 * v_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let precip_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("precip_ib"),
+            size: (MAX_PRECIP_PARTICLES * 6) as u64 * 4,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            skid_pipeline,
+            particle_pipeline,
+            skid_vb,
+            skid_ib,
+            particle_vb,
+            particle_ib,
+            precip_vb,
+            precip_ib,
+            skid_ring: Vec::with_capacity(MAX_SKID_SEGMENTS),
+            skid_cursor: 0,
+            wheel_anchors: [None; 4],
+            emit_accum: [0.0; 4],
+            particles: Vec::with_capacity(MAX_PARTICLES),
+            rng_state: 0x5EED_CAFE_1234_5678,
+            precip_is_snow: false,
+            precip_intensity: 0.0,
+            precip_time: 0.0,
+            precip_vehicle_vel: Vec3::ZERO,
+            skid_verts_scratch: Vec::with_capacity(MAX_SKID_SEGMENTS * 4),
+            skid_inds_scratch: Vec::with_capacity(MAX_SKID_SEGMENTS * 6),
+            particle_verts_scratch: Vec::with_capacity(MAX_PARTICLES * 4),
+            particle_inds_scratch: Vec::with_capacity(MAX_PARTICLES * 6),
+            precip_verts_scratch: Vec::with_capacity(MAX_PRECIP_PARTICLES * 4),
+            precip_inds_scratch: Vec::with_capacity(MAX_PRECIP_PARTICLES * 6),
+        }
+    }
+
+    pub(crate) fn set_precipitation(&mut self, is_snow: bool, intensity: f32) {
+        self.precip_is_snow = is_snow;
+        self.precip_intensity = intensity.clamp(0.0, 1.0);
+    }
+
+    pub(crate) fn step_precipitation(&mut self, dt: f32, vehicle_vel_render: Vec3) {
+        self.precip_time = (self.precip_time + dt.clamp(0.0, 0.1)) % 10_000.0;
+        self.precip_vehicle_vel = vehicle_vel_render;
+    }
+
+    #[must_use]
+    pub(crate) fn active_precip_count(&self) -> usize {
+        self.precip_inds_scratch.len() / 6
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.skid_ring.clear();
+        self.skid_cursor = 0;
+        self.wheel_anchors = [None; 4];
+        self.emit_accum = [0.0; 4];
+        self.particles.clear();
+    }
+
+    #[must_use]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.skid_ring.len(), self.particles.len())
+    }
+
+    fn next_rand01(&mut self) -> f32 {
+        // Deterministic xorshift64* PRNG for repeatable headless & interactive trails.
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+        (v as f32) / ((1u32 << 24) as f32)
+    }
+
+    /// Advances active particles and emits new skidmark ribbon segments + surface-aware wheel
+    /// spray plumes/clods for the 4 wheels.
+    pub(crate) fn update(&mut self, wheels: &[WheelEffectInput; 4], dt: f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        if dt <= 1e-6 {
+            return;
+        }
+
+        // 1. Advance and expire existing particles.
+        let mut i = 0;
+        while i < self.particles.len() {
+            let p = &mut self.particles[i];
+            p.age += dt;
+            if p.age >= p.lifetime {
+                self.particles.swap_remove(i);
+                continue;
+            }
+            let damping = (-p.drag * dt).exp();
+            p.vel *= damping;
+            p.vel.y += p.gravity * dt;
+            p.pos += p.vel * dt;
+            i += 1;
+        }
+
+        // 2. Process each wheel for skidmarks & surface-aware particle emission.
+        for (wi, w) in wheels.iter().enumerate() {
+            if !w.grounded || w.normal_load < 350.0 {
+                self.wheel_anchors[wi] = None;
+                continue;
+            }
+
+            let speed = w.velocity.length();
+            let slip_mag = w.slip_ratio.abs().hypot(w.slip_angle.abs() * 1.35);
+            let effective_surface = if w.water_depth_m > 0.03 {
+                EffectSurfaceKind::Water
+            } else {
+                w.surface
+            };
+
+            // ---- Skidmark / Tyre-Rut Ribbon ----
+            let (skid_color, skid_alpha) = skid_style(effective_surface, slip_mag, speed);
+            if skid_alpha > 0.04 {
+                let n = w.contact_normal.normalize_or(Vec3::Y);
+                let lifted = w.contact_pos + n * 0.024;
+                let half_w = (w.tyre_width * 0.52).clamp(0.08, 0.22);
+
+                if let Some(prev) = self.wheel_anchors[wi] {
+                    let delta = lifted - prev.pos;
+                    let dist = delta.length();
+                    if (0.22..=4.0).contains(&dist) {
+                        let fwd = delta / dist;
+                        let right = n.cross(fwd).normalize_or(prev.right);
+                        let p0 = prev.pos - prev.right * half_w;
+                        let p1 = prev.pos + prev.right * half_w;
+                        let p2 = lifted + right * half_w;
+                        let p3 = lifted - right * half_w;
+                        let c_prev = [prev.color[0], prev.color[1], prev.color[2], prev.alpha];
+                        let c_cur = [skid_color[0], skid_color[1], skid_color[2], skid_alpha];
+                        let quad = SkidQuad {
+                            v: [
+                                EffectVertex {
+                                    position: p0.to_array(),
+                                    uv: [0.0, 0.0],
+                                    color: c_prev,
+                                    params: [0.0, 0.0],
+                                },
+                                EffectVertex {
+                                    position: p1.to_array(),
+                                    uv: [1.0, 0.0],
+                                    color: c_prev,
+                                    params: [0.0, 0.0],
+                                },
+                                EffectVertex {
+                                    position: p2.to_array(),
+                                    uv: [1.0, 1.0],
+                                    color: c_cur,
+                                    params: [0.0, 0.0],
+                                },
+                                EffectVertex {
+                                    position: p3.to_array(),
+                                    uv: [0.0, 1.0],
+                                    color: c_cur,
+                                    params: [0.0, 0.0],
+                                },
+                            ],
+                        };
+                        self.push_skid_quad(quad);
+                        self.wheel_anchors[wi] = Some(SkidAnchor {
+                            pos: lifted,
+                            right,
+                            color: skid_color,
+                            alpha: skid_alpha,
+                        });
+                    } else if dist > 4.0 {
+                        // Discontinuity (reset / stage teleport): start fresh anchor.
+                        self.wheel_anchors[wi] = None;
+                    }
+                } else if speed > 0.6 {
+                    let fwd = (w.velocity - n * w.velocity.dot(n)).normalize_or(Vec3::Z);
+                    let right = n.cross(fwd).normalize_or(Vec3::X);
+                    self.wheel_anchors[wi] = Some(SkidAnchor {
+                        pos: lifted,
+                        right,
+                        color: skid_color,
+                        alpha: skid_alpha,
+                    });
+                }
+            } else {
+                self.wheel_anchors[wi] = None;
+            }
+
+            // ---- Surface-Aware Wheel Spray Particles ----
+            let rate = particle_emit_rate(effective_surface, speed, slip_mag, w.water_depth_m);
+            if rate > 0.1 {
+                self.emit_accum[wi] = (self.emit_accum[wi] + rate * dt).min(12.0);
+                let count = self.emit_accum[wi].floor() as usize;
+                self.emit_accum[wi] -= count as f32;
+                let fwd = w.velocity.normalize_or(Vec3::Z);
+                let side = Vec3::Y.cross(fwd).normalize_or(Vec3::X);
+                let origin = if w.spray_origin.is_finite()
+                    && w.spray_origin.distance(w.contact_pos) < 1.8
+                {
+                    w.spray_origin
+                } else {
+                    w.contact_pos + Vec3::Y * 0.18
+                };
+
+                for _ in 0..count {
+                    self.spawn_wheel_particle(
+                        effective_surface,
+                        origin,
+                        w.velocity,
+                        fwd,
+                        side,
+                        speed,
+                        slip_mag,
+                    );
+                }
+            }
+        }
+    }
+
+    fn push_skid_quad(&mut self, quad: SkidQuad) {
+        if self.skid_ring.len() < MAX_SKID_SEGMENTS {
+            self.skid_ring.push(quad);
+        } else {
+            self.skid_ring[self.skid_cursor] = quad;
+            self.skid_cursor = (self.skid_cursor + 1) % MAX_SKID_SEGMENTS;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_wheel_particle(
+        &mut self,
+        surface: EffectSurfaceKind,
+        origin: Vec3,
+        vel: Vec3,
+        fwd: Vec3,
+        side: Vec3,
+        speed: f32,
+        slip_mag: f32,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let r0 = self.next_rand01() - 0.5;
+        let r1 = self.next_rand01();
+        let r2 = self.next_rand01() - 0.5;
+        let seed = self.next_rand01();
+
+        let jitter = side * (r0 * 0.24) + Vec3::Y * (r1 * 0.14);
+        let kick_speed = (speed * 0.35 + slip_mag * 5.0).clamp(1.2, 12.0);
+
+        let particle = match surface {
+            EffectSurfaceKind::Gravel | EffectSurfaceKind::Dirt => {
+                // 25% crisp flying gravel clods, 75% billowing tan dust cloud plumes.
+                if seed < 0.26 {
+                    let color = if surface == EffectSurfaceKind::Gravel {
+                        [0.34, 0.30, 0.25]
+                    } else {
+                        [0.28, 0.22, 0.16]
+                    };
+                    Particle {
+                        pos: origin + jitter,
+                        vel: vel * 0.30 - fwd * (kick_speed * 0.85) + side * (r2 * 2.4)
+                            + Vec3::Y * (1.8 + r1 * 2.6),
+                        age: 0.0,
+                        lifetime: 0.45 + r1 * 0.35,
+                        size_start: 0.06 + r1 * 0.04,
+                        size_end: 0.05 + r1 * 0.03,
+                        color,
+                        base_alpha: 0.88,
+                        gravity: -9.81,
+                        drag: 0.6,
+                        mode: 2.0,
+                        seed,
+                    }
+                } else {
+                    let color = if surface == EffectSurfaceKind::Gravel {
+                        [0.64, 0.56, 0.44]
+                    } else {
+                        [0.52, 0.42, 0.31]
+                    };
+                    let intensity = ((speed / 24.0) + slip_mag * 0.65).clamp(0.25, 1.0);
+                    Particle {
+                        pos: origin + jitter,
+                        vel: vel * 0.22 - fwd * (kick_speed * 0.40) + side * (r2 * 1.4)
+                            + Vec3::Y * (0.7 + r1 * 1.4),
+                        age: 0.0,
+                        lifetime: 0.95 + r1 * 0.75,
+                        size_start: 0.34 + r1 * 0.18,
+                        size_end: 1.65 + r1 * 0.85,
+                        color,
+                        base_alpha: 0.38 * intensity,
+                        gravity: -0.35,
+                        drag: 1.65,
+                        mode: 1.0,
+                        seed,
+                    }
+                }
+            }
+            EffectSurfaceKind::Snow => {
+                let intensity = ((speed / 22.0) + slip_mag * 0.65).clamp(0.30, 1.0);
+                Particle {
+                    pos: origin + jitter,
+                    vel: vel * 0.28 - fwd * (kick_speed * 0.45) + side * (r2 * 1.7)
+                        + Vec3::Y * (1.0 + r1 * 1.8),
+                    age: 0.0,
+                    lifetime: 0.85 + r1 * 0.65,
+                    size_start: 0.38 + r1 * 0.18,
+                    size_end: 1.85 + r1 * 0.75,
+                    color: [0.88, 0.93, 0.99],
+                    base_alpha: 0.48 * intensity,
+                    gravity: -0.85,
+                    drag: 1.8,
+                    mode: 1.0,
+                    seed,
+                }
+            }
+            EffectSurfaceKind::Water => {
+                let is_drop = seed < 0.32;
+                Particle {
+                    pos: origin + jitter,
+                    vel: vel * 0.35 - fwd * (kick_speed * 0.55) + side * (r2 * 3.0)
+                        + Vec3::Y * (2.2 + r1 * 3.2),
+                    age: 0.0,
+                    lifetime: if is_drop { 0.45 + r1 * 0.25 } else { 0.75 + r1 * 0.5 },
+                    size_start: if is_drop { 0.07 } else { 0.36 + r1 * 0.16 },
+                    size_end: if is_drop { 0.06 } else { 1.45 + r1 * 0.65 },
+                    color: [0.80, 0.88, 0.94],
+                    base_alpha: if is_drop { 0.75 } else { 0.46 },
+                    gravity: if is_drop { -9.81 } else { -2.4 },
+                    drag: if is_drop { 0.8 } else { 1.9 },
+                    mode: if is_drop { 2.0 } else { 1.0 },
+                    seed,
+                }
+            }
+            EffectSurfaceKind::Tarmac => {
+                // Tyre smoke on hard tarmac slip / braking lockups.
+                let smoke_strength = ((slip_mag - 0.22) * 1.6).clamp(0.18, 1.0);
+                Particle {
+                    pos: origin + jitter * 0.6,
+                    vel: vel * 0.18 - fwd * (kick_speed * 0.25) + side * (r2 * 0.9)
+                        + Vec3::Y * (0.45 + r1 * 0.85),
+                    age: 0.0,
+                    lifetime: 0.75 + r1 * 0.55,
+                    size_start: 0.28 + r1 * 0.14,
+                    size_end: 1.35 + r1 * 0.55,
+                    color: [0.76, 0.78, 0.82],
+                    base_alpha: 0.36 * smoke_strength,
+                    gravity: 0.25,
+                    drag: 1.9,
+                    mode: 1.0,
+                    seed,
+                }
+            }
+            EffectSurfaceKind::Grass => {
+                let is_clod = seed < 0.45;
+                Particle {
+                    pos: origin + jitter,
+                    vel: vel * 0.25 - fwd * (kick_speed * 0.65) + side * (r2 * 2.1)
+                        + Vec3::Y * (1.2 + r1 * 2.0),
+                    age: 0.0,
+                    lifetime: if is_clod { 0.5 + r1 * 0.3 } else { 0.85 + r1 * 0.45 },
+                    size_start: if is_clod { 0.07 } else { 0.28 },
+                    size_end: if is_clod { 0.06 } else { 1.15 },
+                    color: if is_clod {
+                        [0.24, 0.30, 0.15]
+                    } else {
+                        [0.44, 0.41, 0.30]
+                    },
+                    base_alpha: if is_clod { 0.82 } else { 0.30 },
+                    gravity: if is_clod { -9.81 } else { -0.8 },
+                    drag: if is_clod { 0.7 } else { 1.8 },
+                    mode: if is_clod { 2.0 } else { 1.0 },
+                    seed,
+                }
+            }
+        };
+        self.particles.push(particle);
+    }
+
+    /// Uploads current skidmark quads and camera-facing particle billboards to GPU buffers.
+    pub(crate) fn upload(&mut self, queue: &wgpu::Queue, camera: &Camera) {
+        self.skid_verts_scratch.clear();
+        self.skid_inds_scratch.clear();
+        for q in &self.skid_ring {
+            let base = self.skid_verts_scratch.len() as u32;
+            self.skid_verts_scratch.extend_from_slice(&q.v);
+            self.skid_inds_scratch
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        if !self.skid_verts_scratch.is_empty() {
+            queue.write_buffer(&self.skid_vb, 0, bytemuck::cast_slice(&self.skid_verts_scratch));
+            queue.write_buffer(&self.skid_ib, 0, bytemuck::cast_slice(&self.skid_inds_scratch));
+        }
+
+        self.particle_verts_scratch.clear();
+        self.particle_inds_scratch.clear();
+        if !self.particles.is_empty() {
+            let cam_fwd = camera.forward();
+            let cam_right = camera.right();
+            let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+
+            // Back-to-front ordering along view axis keeps translucent dust plumes artifact-free.
+            let mut order: Vec<(usize, f32)> = self
+                .particles
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| (idx, (p.pos - camera.eye).length_squared()))
+                .collect();
+            order.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            for (idx, _) in order {
+                let p = self.particles[idx];
+                let t = (p.age / p.lifetime).clamp(0.0, 1.0);
+                let size = p.size_start + (p.size_end - p.size_start) * t.sqrt();
+                let half = size * 0.5;
+                // Smooth fade-in over first 12%, gentle fade-out toward end of life.
+                let fade_in = (t / 0.12).clamp(0.0, 1.0);
+                let fade_out = (1.0 - t) * (1.0 - t * 0.35);
+                let alpha = (p.base_alpha * fade_in * fade_out).clamp(0.0, 0.92);
+                if alpha < 0.01 {
+                    continue;
+                }
+                let r = cam_right * half;
+                let u = cam_up * half;
+                let base = self.particle_verts_scratch.len() as u32;
+                let col = [p.color[0], p.color[1], p.color[2], alpha];
+                let params = [p.mode, p.seed];
+                self.particle_verts_scratch.push(EffectVertex {
+                    position: (p.pos - r + u).to_array(),
+                    uv: [0.0, 0.0],
+                    color: col,
+                    params,
+                });
+                self.particle_verts_scratch.push(EffectVertex {
+                    position: (p.pos + r + u).to_array(),
+                    uv: [1.0, 0.0],
+                    color: col,
+                    params,
+                });
+                self.particle_verts_scratch.push(EffectVertex {
+                    position: (p.pos + r - u).to_array(),
+                    uv: [1.0, 1.0],
+                    color: col,
+                    params,
+                });
+                self.particle_verts_scratch.push(EffectVertex {
+                    position: (p.pos - r - u).to_array(),
+                    uv: [0.0, 1.0],
+                    color: col,
+                    params,
+                });
+                self.particle_inds_scratch
+                    .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+            if !self.particle_verts_scratch.is_empty() {
+                queue.write_buffer(
+                    &self.particle_vb,
+                    0,
+                    bytemuck::cast_slice(&self.particle_verts_scratch),
+                );
+                queue.write_buffer(
+                    &self.particle_ib,
+                    0,
+                    bytemuck::cast_slice(&self.particle_inds_scratch),
+                );
+            }
+        }
+
+        // Build camera-relative 3D falling rain streaks or swirling snowflakes (`RBR!0x005e2850`).
+        self.precip_verts_scratch.clear();
+        self.precip_inds_scratch.clear();
+        if self.precip_intensity > 0.01 {
+            let count = ((MAX_PRECIP_PARTICLES as f32) * self.precip_intensity)
+                .round()
+                .clamp(0.0, MAX_PRECIP_PARTICLES as f32) as usize;
+            let cam_fwd = camera.forward();
+            let cam_right = camera.right();
+            let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+            let span_xz = if self.precip_is_snow { 22.0 } else { 20.0 };
+            let span_y = 14.0;
+            let box_center = camera.eye + cam_fwd * 5.5;
+            let min_corner = box_center - Vec3::new(span_xz * 0.5, span_y * 0.42, span_xz * 0.5);
+            let t = self.precip_time;
+            let rel_vel = self.precip_vehicle_vel.clamp_length_max(32.0);
+
+            for idx in 0..count {
+                let h0 = hash_u32_unit((idx as u32).wrapping_mul(0x9E37_79B1) ^ 0x1357_2468);
+                let h1 = hash_u32_unit((idx as u32).wrapping_mul(0x85EB_CA6B) ^ 0x2468_1357);
+                let h2 = hash_u32_unit((idx as u32).wrapping_mul(0xC2B2_AE35) ^ 0xFACE_B00C);
+                let h3 = hash_u32_unit((idx as u32).wrapping_mul(0x27D4_EB2D) ^ 0xDEAD_BEEF);
+
+                let (pos, v_dir, half_w, half_h, mode, alpha, color) = if self.precip_is_snow {
+                    let fall_speed = 1.65 + h3 * 0.95;
+                    let drift_x = (t * (0.9 + h3 * 0.7) + h0 * 27.0).sin() * 1.1 + t * 0.65;
+                    let drift_z = (t * (0.8 + h1 * 0.6) + h2 * 31.0).cos() * 1.1 + t * 0.35;
+                    let wx = min_corner.x
+                        + (h0 * span_xz + drift_x - min_corner.x).rem_euclid(span_xz);
+                    let wy = min_corner.y
+                        + (h1 * span_y - t * fall_speed - min_corner.y).rem_euclid(span_y);
+                    let wz = min_corner.z
+                        + (h2 * span_xz + drift_z - min_corner.z).rem_euclid(span_xz);
+                    let p = Vec3::new(wx, wy, wz);
+                    let sz = 0.042 + h3 * 0.048;
+                    (
+                        p,
+                        cam_up,
+                        sz,
+                        sz,
+                        4.0,
+                        (0.60 + h3 * 0.28) * (0.55 + 0.45 * self.precip_intensity),
+                        [0.95, 0.97, 1.0],
+                    )
+                } else {
+                    let fall_speed = 15.5 + h3 * 5.0;
+                    let wind_x = 1.4;
+                    let wind_z = 0.7;
+                    let wx = min_corner.x
+                        + (h0 * span_xz + t * wind_x - min_corner.x).rem_euclid(span_xz);
+                    let wy = min_corner.y
+                        + (h1 * span_y - t * fall_speed - min_corner.y).rem_euclid(span_y);
+                    let wz = min_corner.z
+                        + (h2 * span_xz + t * wind_z - min_corner.z).rem_euclid(span_xz);
+                    let p = Vec3::new(wx, wy, wz);
+                    let streak_vel = Vec3::new(wind_x, -fall_speed, wind_z) - rel_vel * 0.35;
+                    let streak_dir = streak_vel.normalize_or(Vec3::NEG_Y);
+                    let half_len = 0.22 + h3 * 0.14;
+                    let half_thick = 0.0085 + h3 * 0.0045;
+                    (
+                        p,
+                        streak_dir,
+                        half_thick,
+                        half_len,
+                        3.0,
+                        (0.36 + h3 * 0.26) * (0.55 + 0.45 * self.precip_intensity),
+                        [0.84, 0.90, 0.98],
+                    )
+                };
+
+                let to_p = pos - camera.eye;
+                let dist_sq = to_p.length_squared();
+                // Keep raindrops/snowflakes outside cockpit glass & avoid near-plane popping.
+                if dist_sq < 1.15 || dist_sq > (span_xz * span_xz) {
+                    continue;
+                }
+                if to_p.dot(cam_fwd) < 0.35 {
+                    continue;
+                }
+                let dist = dist_sq.sqrt();
+                let dist_fade = (1.0 - (dist / span_xz)).clamp(0.0, 1.0);
+                let final_alpha = (alpha * (0.35 + 0.65 * dist_fade)).clamp(0.0, 0.88);
+                if final_alpha < 0.02 {
+                    continue;
+                }
+
+                let (r_vec, u_vec) = if self.precip_is_snow {
+                    (cam_right * half_w, cam_up * half_h)
+                } else {
+                    let side = to_p.cross(v_dir).normalize_or(cam_right);
+                    (side * half_w, v_dir * half_h)
+                };
+
+                let base = self.precip_verts_scratch.len() as u32;
+                let col = [color[0], color[1], color[2], final_alpha];
+                let params = [mode, h3];
+                self.precip_verts_scratch.push(EffectVertex {
+                    position: (pos - r_vec + u_vec).to_array(),
+                    uv: [0.0, 0.0],
+                    color: col,
+                    params,
+                });
+                self.precip_verts_scratch.push(EffectVertex {
+                    position: (pos + r_vec + u_vec).to_array(),
+                    uv: [1.0, 0.0],
+                    color: col,
+                    params,
+                });
+                self.precip_verts_scratch.push(EffectVertex {
+                    position: (pos + r_vec - u_vec).to_array(),
+                    uv: [1.0, 1.0],
+                    color: col,
+                    params,
+                });
+                self.precip_verts_scratch.push(EffectVertex {
+                    position: (pos - r_vec - u_vec).to_array(),
+                    uv: [0.0, 1.0],
+                    color: col,
+                    params,
+                });
+                self.precip_inds_scratch
+                    .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+
+            if !self.precip_verts_scratch.is_empty() {
+                queue.write_buffer(
+                    &self.precip_vb,
+                    0,
+                    bytemuck::cast_slice(&self.precip_verts_scratch),
+                );
+                queue.write_buffer(
+                    &self.precip_ib,
+                    0,
+                    bytemuck::cast_slice(&self.precip_inds_scratch),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn draw_precipitation<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        frame_bg: &'a wgpu::BindGroup,
+    ) {
+        if self.precip_inds_scratch.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.particle_pipeline);
+        pass.set_bind_group(0, frame_bg, &[]);
+        pass.set_vertex_buffer(0, self.precip_vb.slice(..));
+        pass.set_index_buffer(self.precip_ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.precip_inds_scratch.len() as u32, 0, 0..1);
+    }
+
+    pub(crate) fn draw_skidmarks<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        frame_bg: &'a wgpu::BindGroup,
+    ) {
+        if self.skid_inds_scratch.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.skid_pipeline);
+        pass.set_bind_group(0, frame_bg, &[]);
+        pass.set_vertex_buffer(0, self.skid_vb.slice(..));
+        pass.set_index_buffer(self.skid_ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.skid_inds_scratch.len() as u32, 0, 0..1);
+    }
+
+    pub(crate) fn draw_particles<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        frame_bg: &'a wgpu::BindGroup,
+    ) {
+        if self.particle_inds_scratch.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.particle_pipeline);
+        pass.set_bind_group(0, frame_bg, &[]);
+        pass.set_vertex_buffer(0, self.particle_vb.slice(..));
+        pass.set_index_buffer(self.particle_ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.particle_inds_scratch.len() as u32, 0, 0..1);
+    }
+}
+
+fn skid_style(surface: EffectSurfaceKind, slip_mag: f32, speed: f32) -> ([f32; 3], f32) {
+    match surface {
+        EffectSurfaceKind::Tarmac => {
+            if slip_mag < 0.16 || speed < 1.2 {
+                return ([0.06, 0.06, 0.07], 0.0);
+            }
+            let a = ((slip_mag - 0.16) * 1.45).clamp(0.0, 0.78);
+            ([0.05, 0.05, 0.06], a)
+        }
+        EffectSurfaceKind::Gravel => {
+            if speed < 1.5 {
+                return ([0.24, 0.19, 0.13], 0.0);
+            }
+            let base = ((speed - 1.5) / 14.0).clamp(0.0, 0.32);
+            let slip_add = (slip_mag * 0.65).clamp(0.0, 0.42);
+            ([0.24, 0.19, 0.13], (base + slip_add).clamp(0.0, 0.72))
+        }
+        EffectSurfaceKind::Dirt => {
+            if speed < 1.5 {
+                return ([0.19, 0.14, 0.09], 0.0);
+            }
+            let base = ((speed - 1.5) / 12.0).clamp(0.0, 0.38);
+            let slip_add = (slip_mag * 0.65).clamp(0.0, 0.40);
+            ([0.19, 0.14, 0.09], (base + slip_add).clamp(0.0, 0.75))
+        }
+        EffectSurfaceKind::Snow => {
+            if speed < 1.0 {
+                return ([0.44, 0.52, 0.64], 0.0);
+            }
+            let base = ((speed - 1.0) / 10.0).clamp(0.0, 0.42);
+            let slip_add = (slip_mag * 0.55).clamp(0.0, 0.35);
+            ([0.44, 0.52, 0.64], (base + slip_add).clamp(0.0, 0.74))
+        }
+        EffectSurfaceKind::Grass => {
+            if speed < 1.5 {
+                return ([0.16, 0.15, 0.09], 0.0);
+            }
+            let base = ((speed - 1.5) / 14.0).clamp(0.0, 0.30);
+            let slip_add = (slip_mag * 0.55).clamp(0.0, 0.38);
+            ([0.16, 0.15, 0.09], (base + slip_add).clamp(0.0, 0.68))
+        }
+        EffectSurfaceKind::Water => ([0.12, 0.16, 0.20], 0.0),
+    }
+}
+
+fn particle_emit_rate(
+    surface: EffectSurfaceKind,
+    speed: f32,
+    slip_mag: f32,
+    water_depth_m: f32,
+) -> f32 {
+    match surface {
+        EffectSurfaceKind::Water => {
+            let depth_boost = (water_depth_m * 10.0).clamp(0.6, 2.5);
+            ((speed * 2.8 + slip_mag * 18.0) * depth_boost).clamp(0.0, 55.0)
+        }
+        EffectSurfaceKind::Gravel | EffectSurfaceKind::Dirt => {
+            if speed < 2.5 && slip_mag < 0.25 {
+                0.0
+            } else {
+                (speed * 1.5 + slip_mag * 28.0).clamp(0.0, 48.0)
+            }
+        }
+        EffectSurfaceKind::Snow => {
+            if speed < 2.0 && slip_mag < 0.20 {
+                0.0
+            } else {
+                (speed * 1.7 + slip_mag * 24.0).clamp(0.0, 50.0)
+            }
+        }
+        EffectSurfaceKind::Tarmac => {
+            if slip_mag < 0.26 || speed < 2.0 {
+                0.0
+            } else {
+                ((slip_mag - 0.26) * 45.0).clamp(0.0, 32.0)
+            }
+        }
+        EffectSurfaceKind::Grass => {
+            if speed < 3.0 && slip_mag < 0.25 {
+                0.0
+            } else {
+                (speed * 0.9 + slip_mag * 18.0).clamp(0.0, 30.0)
+            }
+        }
+    }
+}
+
+#[inline]
+fn hash_u32_unit(mut x: u32) -> f32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    (x & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
+}

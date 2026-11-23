@@ -1,0 +1,1266 @@
+//! `.sgc` / `.sgs` HedgeHog3D scene container and full car mesh/material parser.
+//!
+//! Independently derived from `HedgeHog3D.dll`:
+//! - `0x1001f2a0` (`CHH_CarLoader::LoadCarFromBuf`)
+//! - `0x100072a0` (`CHH_3dsMaxCharacterLoader::LoadCharacterFromBuf`)
+//! - `0x1000acf0` (car mesh loader) & `0x1000b490` (`HH_3DSMAXLoaderUTILS::LoadGeomObject`)
+//! - `0x1000c310` (transform node loader), `0x1000c7a0` (56-byte PRS), `0x1000c6c0` (48-byte 3×4 matrix)
+//! - `0x100029d0` (node hierarchy transform composition) & `0x1007b0b0` (FaceBlock draw call)
+//!
+//! Framing:
+//! - 23-byte magic header: `"|-|3<|&3|-|()& 5<3|\\|3\0"` ("HEDGEHOG SCENE" in leetspeak)
+//! - Sequence of variable-header chunks until EOF:
+//!   - `header_size: u32` (typically `12` bytes: `chunk_type: u32`, `chunk_id: u32`, `version: u32`)
+//!   - `header: [u8; header_size]`
+//!   - `payload_size: u32`
+//!   - `payload: [u8; payload_size]`
+
+use std::collections::BTreeMap;
+
+use crate::reader::Reader;
+use crate::{FormatError, Result};
+
+/// Exact 23-byte `.sgc` / `.sgs` signature stored at `HedgeHog3D.dll!0x101af738`.
+pub const SGC_MAGIC: &[u8; 23] = b"|-|3<|&3|-|()& 5<3|\\|3\0";
+
+/// Known `.sgc` chunk classifications from `CHH_CarLoader::LoadCarFromBuf` (`0x1001f2a0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SgcChunkKind {
+    /// `(0, 1|2|3|4)`: mesh object (body, wheel, damage/internal mesh).
+    Mesh(u32),
+    /// `(2, 11)`: special hierarchy / wheel / suspension node.
+    SpecialNode,
+    /// `(3, 13|14)`: transform / dummy / bone node.
+    TransformNode(u32),
+    /// `(5, 18)`: material definition (name + shader/texture slots + Phong scalars).
+    Material,
+    /// `(6, 21)`: keyframe / animation track.
+    Animation,
+    /// `(14, 0)`: scene/exporter metadata.
+    SceneMeta,
+    /// `(16, 0)`: camera definition.
+    Camera,
+    /// `(17, 0)`: light / helper attachment.
+    LightOrHelper,
+    /// `(18, 0)` / `(20, 0)` / `(240, 15)`: header/skeleton/palette blocks.
+    Aux(u32, u32),
+    /// Unclassified `(type, id)`.
+    Unknown(u32, u32),
+}
+
+impl SgcChunkKind {
+    #[must_use]
+    pub const fn from_pair(chunk_type: u32, chunk_id: u32) -> Self {
+        match (chunk_type, chunk_id) {
+            (0, id) => Self::Mesh(id),
+            (2, 11) => Self::SpecialNode,
+            (3, id @ (13 | 14)) => Self::TransformNode(id),
+            (5, 18) => Self::Material,
+            (6, 21) => Self::Animation,
+            (14, 0) => Self::SceneMeta,
+            (16, 0) => Self::Camera,
+            (17, 0) => Self::LightOrHelper,
+            (18 | 20 | 240, id) => Self::Aux(chunk_type, id),
+            _ => Self::Unknown(chunk_type, chunk_id),
+        }
+    }
+}
+
+/// Chunk directory entry in an `.sgc` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SgcChunkIndex {
+    pub kind: SgcChunkKind,
+    pub chunk_type: u32,
+    pub chunk_id: u32,
+    pub version: u32,
+    pub payload_offset: usize,
+    pub payload_size: usize,
+}
+
+/// Decoded material header from chunk `(5, 18)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SgcMaterialHeader {
+    pub name: String,
+    pub flags_or_tex_kind: u32,
+    pub primary_texture: Option<String>,
+}
+
+/// Decoded mesh/node header from chunk `(0, _)` or `(3, 13|14)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SgcNamedNodeHeader {
+    pub kind: SgcChunkKind,
+    pub name: String,
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub payload_offset: usize,
+    pub payload_size: usize,
+}
+
+/// Complete parsed `.sgc` scene container (header/index pass).
+#[derive(Debug, Clone)]
+pub struct SgcFile {
+    pub chunks: Vec<SgcChunkIndex>,
+    pub materials: Vec<SgcMaterialHeader>,
+    pub meshes: Vec<SgcNamedNodeHeader>,
+    pub transform_nodes: Vec<SgcNamedNodeHeader>,
+}
+
+/// 56-byte PRS transform decoded by `HedgeHog3D.dll!0x1000c7a0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SgcPrs {
+    pub position: [f32; 3],
+    pub rot_angle: f32,
+    pub rot_axis: [f32; 3],
+    pub scale: [f32; 3],
+    pub scale_angle: f32,
+    pub scale_axis: [f32; 3],
+}
+
+impl Default for SgcPrs {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            rot_angle: 0.0,
+            rot_axis: [1.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            scale_angle: 0.0,
+            scale_axis: [1.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl SgcPrs {
+    /// Converts this PRS transform into a column-major 4×4 matrix (`cols[col][row]`) matching
+    /// `HedgeHog3D.dll!0x1000c7a0` + `0x1008d420`: `T * R * S`.
+    #[must_use]
+    pub fn to_col_major_mat4(&self) -> [[f32; 4]; 4] {
+        // Axis-angle quaternion (axis * sin(a/2), cos(a/2)) exactly as computed by FUN_1000c7a0.
+        let half = self.rot_angle * 0.5;
+        let (s, c) = half.sin_cos();
+        let mut ax = self.rot_axis;
+        let len_sq = ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2];
+        if len_sq > 1e-12 {
+            let inv = len_sq.sqrt().recip();
+            ax[0] *= inv;
+            ax[1] *= inv;
+            ax[2] *= inv;
+        }
+        let qx = ax[0] * s;
+        let qy = ax[1] * s;
+        let qz = ax[2] * s;
+        let qw = c;
+
+        let xx = qx * qx;
+        let yy = qy * qy;
+        let zz = qz * qz;
+        let xy = qx * qy;
+        let xz = qx * qz;
+        let yz = qy * qz;
+        let wx = qw * qx;
+        let wy = qw * qy;
+        let wz = qw * qz;
+
+        let r00 = 1.0 - 2.0 * (yy + zz);
+        let r01 = 2.0 * (xy - wz);
+        let r02 = 2.0 * (xz + wy);
+        let r10 = 2.0 * (xy + wz);
+        let r11 = 1.0 - 2.0 * (xx + zz);
+        let r12 = 2.0 * (yz - wx);
+        let r20 = 2.0 * (xz - wy);
+        let r21 = 2.0 * (yz + wx);
+        let r22 = 1.0 - 2.0 * (xx + yy);
+
+        let [sx, sy, sz] = self.scale;
+        let [tx, ty, tz] = self.position;
+
+        [
+            [r00 * sx, r10 * sx, r20 * sx, 0.0],
+            [r01 * sy, r11 * sy, r21 * sy, 0.0],
+            [r02 * sz, r12 * sz, r22 * sz, 0.0],
+            [tx, ty, tz, 1.0],
+        ]
+    }
+}
+
+/// One texture slot inside a `(5, 18)` `.sgc` material chunk.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgcTextureSlot {
+    /// Bit index in `tex_mask` (`0` = diffuse, `1` = opacity/alpha, `2` = bump/reflection).
+    pub slot_bit: u8,
+    pub filename: String,
+    pub map_channel: u32,
+    pub uv_offset: [f32; 2],
+    pub uv_tile: [f32; 2],
+    pub uv_angle: f32,
+    pub wrap_u: u32,
+    pub wrap_v: u32,
+}
+
+/// Full decoded material chunk `(5, 18)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgcMaterial {
+    pub name: String,
+    pub tex_mask: u32,
+    pub textures: Vec<SgcTextureSlot>,
+    pub flags: u32,
+    pub ambient: [f32; 3],
+    pub diffuse: [f32; 3],
+    pub specular: [f32; 3],
+    pub opacity: f32,
+    pub shininess: f32,
+    pub glossiness: f32,
+}
+
+impl SgcMaterial {
+    /// Returns the diffuse texture filename (bit 0) if present.
+    #[must_use]
+    pub fn diffuse_texture(&self) -> Option<&str> {
+        self.textures
+            .iter()
+            .find(|t| t.slot_bit == 0)
+            .or_else(|| self.textures.first())
+            .map(|t| t.filename.as_str())
+    }
+
+    /// Returns `true` if this material carries an explicit opacity/alpha map slot (bit 1)
+    /// or its name indicates transparency.
+    #[must_use]
+    pub fn is_transparent(&self) -> bool {
+        (self.tex_mask & 2) != 0
+            || self.name.to_ascii_lowercase().contains("transparent")
+            || self.name.to_ascii_lowercase().contains("window")
+            || self.name.to_ascii_lowercase().contains("windscreen")
+    }
+}
+
+/// Submesh draw range inside an [`SgcMesh`], matching `HedgeHog3D.dll!0x1000acf0` & `0x1007b0b0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SgcFaceBlock {
+    pub material_name: String,
+    pub prim_count: u32,
+    pub min_vertex_index: u32,
+    pub num_vertices: u32,
+    pub start_index: u32,
+}
+
+/// Decoded transform/dummy node from chunk `(3, 13|14)` or `(2, 11)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgcTransformNode {
+    pub kind: SgcChunkKind,
+    pub name: String,
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub prs: SgcPrs,
+    /// Inherited `NodeTM` (48-byte 3×4 affine matrix from `FUN_1000c6c0` inside `FUN_1000c310`).
+    pub node_matrix_rows: [[f32; 4]; 3],
+}
+
+impl SgcTransformNode {
+    /// Converts the 3×4 `node_matrix_rows` from `FUN_1000c6c0` into a column-major 4×4 matrix.
+    #[must_use]
+    pub const fn node_matrix_col_major(&self) -> [[f32; 4]; 4] {
+        let [r0, r1, r2] = self.node_matrix_rows;
+        [
+            [r0[0], r1[0], r2[0], 0.0],
+            [r0[1], r1[1], r2[1], 0.0],
+            [r0[2], r1[2], r2[2], 0.0],
+            [r0[3], r1[3], r2[3], 1.0],
+        ]
+    }
+}
+
+/// One `(vertex_index, weight)` entry inside a deformation damage zone list
+/// (`HedgeHog3D.dll!0x1000acf0` & `0x10003b80`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SgcDeformZoneWeight {
+    pub vertex_index: u32,
+    pub weight: f32,
+}
+
+/// Pre-authored per-vertex crumple displacement vectors and 64-zone vertex-weight lists parsed
+/// from a deformable `.sgc` car mesh (`HedgeHog3D.dll!0x1000bdd0`, `0x1000acf0`, `0x10003b80`).
+///
+/// Provenance: hedgehog3d_dll:0x1000acf0, hedgehog3d_dll:0x1000bdd0, hedgehog3d_dll:0x10003b80
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgcDeformData {
+    /// Per-vertex displacement vector per 1% of zone deformation (length == `positions.len()`).
+    pub displacements: Vec<[f32; 3]>,
+    /// Up to 64 damage zones, each holding `(vertex_index, weight)` pairs.
+    pub zone_weights: Vec<Vec<SgcDeformZoneWeight>>,
+}
+
+impl SgcDeformData {
+    /// Evaluates `HedgeHog3D.dll!0x10003b80` (`NHedgehog::CGeomObjectCar::UpdateDeformation`):
+    /// `acc[v] = min(100.0, sum_z(weight * zone_damage[z] * 100.0))`
+    /// `out_positions[v] = base_positions[v] + displacements[v] * acc[v]`.
+    ///
+    /// Returns the maximum vertex displacement magnitude applied (in `.sgc` meters).
+    ///
+    /// Provenance: hedgehog3d_dll:0x10003b80
+    pub fn evaluate(
+        &self,
+        base_positions: &[[f32; 3]],
+        zone_damage: &[f32; 64],
+        out_positions: &mut [[f32; 3]],
+    ) -> f32 {
+        let n = base_positions
+            .len()
+            .min(self.displacements.len())
+            .min(out_positions.len());
+        if n == 0 {
+            return 0.0;
+        }
+        let mut acc = vec![0.0f32; n];
+        for (zi, entries) in self.zone_weights.iter().enumerate() {
+            let dmg = zone_damage.get(zi).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            if dmg <= 1e-6 {
+                continue;
+            }
+            let dmg_pct = dmg * 100.0;
+            for entry in entries {
+                let vi = entry.vertex_index as usize;
+                if vi < n {
+                    acc[vi] = (acc[vi] + entry.weight * dmg_pct).min(100.0);
+                }
+            }
+        }
+        let mut max_disp = 0.0f32;
+        for vi in 0..n {
+            let a = acc[vi];
+            let base = base_positions[vi];
+            if a > 1e-5 {
+                let d = self.displacements[vi];
+                let dx = d[0] * a;
+                let dy = d[1] * a;
+                let dz = d[2] * a;
+                out_positions[vi] = [base[0] + dx, base[1] + dy, base[2] + dz];
+                let mag = (dx * dx + dy * dy + dz * dz).sqrt();
+                if mag > max_disp {
+                    max_disp = mag;
+                }
+            } else {
+                out_positions[vi] = base;
+            }
+        }
+        max_disp
+    }
+}
+
+/// Detachable body panel categories matching `RBR!0x0046b160` (`e_bumper_f`, `e_bumper_b`,
+/// `e_wing`, `e_bonnet`, `e_door_l`, `e_door_r`, `e_exhaust`).
+///
+/// Provenance: rbr_sse_non4gb:0x0046b160
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SgcDetachablePanelKind {
+    FrontBumper,
+    RearBumper,
+    RearWing,
+    Bonnet,
+    DoorLeft,
+    DoorRight,
+    Exhaust,
+}
+
+impl SgcDetachablePanelKind {
+    /// All 7 detachable car panel categories in canonical slot order (`0..7`).
+    pub const ALL: [Self; 7] = [
+        Self::FrontBumper,
+        Self::RearBumper,
+        Self::RearWing,
+        Self::Bonnet,
+        Self::DoorLeft,
+        Self::DoorRight,
+        Self::Exhaust,
+    ];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::FrontBumper => 0,
+            Self::RearBumper => 1,
+            Self::RearWing => 2,
+            Self::Bonnet => 3,
+            Self::DoorLeft => 4,
+            Self::DoorRight => 5,
+            Self::Exhaust => 6,
+        }
+    }
+}
+
+/// Left/right windshield wiper blade side (`e_wiper_l`/`i_wiper_l` and `e_wiper_r`/`i_wiper_r`,
+/// present across `110/110` shipped RSF `.sgc` cars).
+///
+/// Provenance: rbr_sse_non4gb:0x005f4840, rbr_sse_non4gb:0x005f4a30, rbr_sse_non4gb:0x004ad490
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SgcWiperSide {
+    Left,
+    Right,
+}
+
+/// Semantic role of an `.sgc` car mesh node for live animation, detachment, and rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SgcCarPartKind {
+    /// `e_steeringwheel` / `i_steeringwheel` (rotates around local Z by `±270°` per `LM_Driver.ini.sample`).
+    SteeringWheel,
+    /// `e_wiper_l`/`i_wiper_l` and `e_wiper_r`/`i_wiper_r` windshield wipers.
+    Wiper(SgcWiperSide),
+    /// Detachable exterior/interior panel linked to a rigid-body detachment slot (`RBR!0x0046b160`).
+    Detachable(SgcDetachablePanelKind),
+    /// Standard chassis/body/cockpit mesh.
+    Chassis,
+}
+
+/// Fully decoded geometry mesh from chunk `(0, 1|2|3|4)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgcMesh {
+    pub kind: SgcChunkKind,
+    pub name: String,
+    pub node_id: u32,
+    pub parent_id: u32,
+    /// Mesh-local `ObjectOffsetTM` (56-byte PRS, applied only to this mesh's own vertices).
+    pub object_offset: SgcPrs,
+    /// Inherited `NodeTM` (48-byte 3×4 affine matrix stored as 3 rows of 4 floats from `FUN_1000c6c0`).
+    pub node_matrix_rows: [[f32; 4]; 3],
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    pub stream_flags: u32,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors_bgra: Vec<u32>,
+    pub indices: Vec<u16>,
+    pub face_blocks: Vec<SgcFaceBlock>,
+    /// Optional per-vertex deformation vectors and 64-zone weights (`HedgeHog3D.dll!0x1000acf0`).
+    pub deform: Option<SgcDeformData>,
+}
+
+impl SgcMesh {
+    /// Classifies this car mesh as a steering wheel, detachable panel, or rigid chassis part
+    /// (`RBR!0x0046b160`).
+    #[must_use]
+    pub fn classify_car_part(&self) -> SgcCarPartKind {
+        let lower = self.name.to_ascii_lowercase();
+        if lower == "e_steeringwheel" || lower == "i_steeringwheel" {
+            return SgcCarPartKind::SteeringWheel;
+        }
+        if lower == "e_wiper_l" || lower == "i_wiper_l" || lower == "d_wiper_l" {
+            return SgcCarPartKind::Wiper(SgcWiperSide::Left);
+        }
+        if lower == "e_wiper_r" || lower == "i_wiper_r" || lower == "d_wiper_r" {
+            return SgcCarPartKind::Wiper(SgcWiperSide::Right);
+        }
+        if lower == "e_bumper_f" || lower.starts_with("e_bumper_f_") {
+            return SgcCarPartKind::Detachable(SgcDetachablePanelKind::FrontBumper);
+        }
+        if lower == "e_bumper_b" || lower.starts_with("e_bumper_b_") {
+            return SgcCarPartKind::Detachable(SgcDetachablePanelKind::RearBumper);
+        }
+        if lower == "e_wing" || lower == "i_wing" {
+            return SgcCarPartKind::Detachable(SgcDetachablePanelKind::RearWing);
+        }
+        if lower == "e_bonnet" || lower == "i_bonnet" {
+            return SgcCarPartKind::Detachable(SgcDetachablePanelKind::Bonnet);
+        }
+        if lower == "e_door_l" || lower == "e_door_l_mat" {
+            return SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorLeft);
+        }
+        if lower == "e_door_r" || lower == "e_door_r_mat" {
+            return SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorRight);
+        }
+        if lower == "e_exhaust" {
+            return SgcCarPartKind::Detachable(SgcDetachablePanelKind::Exhaust);
+        }
+        SgcCarPartKind::Chassis
+    }
+
+    /// Converts the 3×4 `node_matrix_rows` from `FUN_1000c6c0` into a column-major 4×4 matrix
+    /// (`cols[col][row]`, compatible with `glam::Mat4::from_cols_array_2d`).
+    #[must_use]
+    pub const fn node_matrix_col_major(&self) -> [[f32; 4]; 4] {
+        let [r0, r1, r2] = self.node_matrix_rows;
+        [
+            [r0[0], r1[0], r2[0], 0.0],
+            [r0[1], r1[1], r2[1], 0.0],
+            [r0[2], r1[2], r2[2], 0.0],
+            [r0[3], r1[3], r2[3], 1.0],
+        ]
+    }
+}
+
+/// Fully decoded `.sgc` car/object scene ready for rendering.
+#[derive(Debug, Clone)]
+pub struct SgcScene {
+    pub materials: Vec<SgcMaterial>,
+    pub meshes: Vec<SgcMesh>,
+    pub transform_nodes: Vec<SgcTransformNode>,
+}
+
+impl SgcScene {
+    /// Parses all materials, transform nodes, and mesh geometry from an `.sgc` buffer.
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let magic = r.read_array::<23>()?;
+        if &magic != SGC_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "|-|3<|&3|-|()& 5<3|\\|3\\0",
+                actual: format!("{magic:02x?}"),
+            });
+        }
+
+        let mut materials = Vec::new();
+        let mut meshes = Vec::new();
+        let mut transform_nodes = Vec::new();
+
+        while !r.is_eof() {
+            let hdr_size = r.read_u32()? as usize;
+            if hdr_size < 8 || hdr_size > r.remaining() {
+                return Err(FormatError::InvalidData {
+                    context: "sgc",
+                    detail: format!(
+                        "invalid chunk header size {hdr_size} at offset {:#x}",
+                        r.pos() - 4
+                    ),
+                });
+            }
+            let hdr_bytes = r.read_bytes(hdr_size)?;
+            let mut hr = Reader::new(hdr_bytes);
+            let chunk_type = hr.read_u32()?;
+            let chunk_id = hr.read_u32()?;
+            let payload_size = r.read_u32()? as usize;
+            let payload = r.read_bytes(payload_size)?;
+
+            let kind = SgcChunkKind::from_pair(chunk_type, chunk_id);
+            match kind {
+                SgcChunkKind::Material => {
+                    materials.push(parse_material_full(payload)?);
+                }
+                SgcChunkKind::Mesh(_) => {
+                    meshes.push(parse_mesh_full(kind, payload)?);
+                }
+                SgcChunkKind::TransformNode(_) | SgcChunkKind::SpecialNode => {
+                    if let Ok(node) = parse_transform_node_full(kind, payload) {
+                        transform_nodes.push(node);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Self {
+            materials,
+            meshes,
+            transform_nodes,
+        })
+    }
+
+    /// Resolves the chained parent-to-mesh `NodeTM` (without `mesh.object_offset`) for every mesh
+    /// in `self.meshes`. Useful for rotating a mesh such as `e_steeringwheel`/`i_steeringwheel`
+    /// around its own pivot axis before applying `object_offset`.
+    #[must_use]
+    pub fn compute_mesh_node_matrices(&self) -> Vec<[[f32; 4]; 4]> {
+        let mut local_node_tms: BTreeMap<u32, (u32, [[f32; 4]; 4])> = BTreeMap::new();
+        for n in &self.transform_nodes {
+            local_node_tms.insert(n.node_id, (n.parent_id, n.node_matrix_col_major()));
+        }
+        for m in &self.meshes {
+            local_node_tms.insert(m.node_id, (m.parent_id, m.node_matrix_col_major()));
+        }
+
+        let mut world_cache: BTreeMap<u32, [[f32; 4]; 4]> = BTreeMap::new();
+        let resolve_node = |start_id: u32,
+                            cache: &mut BTreeMap<u32, [[f32; 4]; 4]>|
+         -> [[f32; 4]; 4] {
+            if let Some(&m) = cache.get(&start_id) {
+                return m;
+            }
+            let mut chain = Vec::new();
+            let mut cur = start_id;
+            for _ in 0..64 {
+                if let Some(&cached) = cache.get(&cur) {
+                    let mut acc = cached;
+                    for mat in chain.into_iter().rev() {
+                        acc = mat4_mul(acc, mat);
+                    }
+                    cache.insert(start_id, acc);
+                    return acc;
+                }
+                let Some(&(pid, mat)) = local_node_tms.get(&cur) else {
+                    break;
+                };
+                if pid == u32::MAX || pid == cur || !local_node_tms.contains_key(&pid) {
+                    if cur == start_id {
+                        chain.push(mat);
+                    }
+                    break;
+                }
+                chain.push(mat);
+                cur = pid;
+            }
+            let mut acc = MAT4_IDENTITY;
+            for mat in chain.into_iter().rev() {
+                acc = mat4_mul(acc, mat);
+            }
+            cache.insert(start_id, acc);
+            acc
+        };
+
+        self.meshes
+            .iter()
+            .map(|m| resolve_node(m.node_id, &mut world_cache))
+            .collect()
+    }
+
+    /// Resolves the final column-major world matrix for every mesh in `self.meshes`,
+    /// following `HedgeHog3D.dll!0x100029d0` + `0x1000c310`:
+    /// `mesh_world = chained_node_tm * mesh.object_offset`, skipping the car root (`parent == -1`).
+    #[must_use]
+    pub fn compute_mesh_world_matrices(&self) -> Vec<[[f32; 4]; 4]> {
+        self.compute_mesh_node_matrices()
+            .into_iter()
+            .zip(self.meshes.iter())
+            .map(|(node_world, m)| mat4_mul(node_world, m.object_offset.to_col_major_mat4()))
+            .collect()
+    }
+}
+
+const MAT4_IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] = a[0][r] * b[c][0]
+                + a[1][r] * b[c][1]
+                + a[2][r] * b[c][2]
+                + a[3][r] * b[c][3];
+        }
+    }
+    out
+}
+
+impl SgcFile {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let magic = r.read_array::<23>()?;
+        if &magic != SGC_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "|-|3<|&3|-|()& 5<3|\\|3\\0",
+                actual: format!("{magic:02x?}"),
+            });
+        }
+
+        let mut chunks = Vec::new();
+        let mut materials = Vec::new();
+        let mut meshes = Vec::new();
+        let mut transform_nodes = Vec::new();
+
+        while !r.is_eof() {
+            let hdr_size = r.read_u32()? as usize;
+            if hdr_size < 8 || hdr_size > r.remaining() {
+                return Err(FormatError::InvalidData {
+                    context: "sgc",
+                    detail: format!(
+                        "invalid chunk header size {hdr_size} at offset {:#x}",
+                        r.pos() - 4
+                    ),
+                });
+            }
+            let hdr_bytes = r.read_bytes(hdr_size)?;
+            let mut hr = Reader::new(hdr_bytes);
+            let chunk_type = hr.read_u32()?;
+            let chunk_id = hr.read_u32()?;
+            let version = if hr.remaining() >= 4 {
+                hr.read_u32()?
+            } else {
+                0
+            };
+
+            let payload_size = r.read_u32()? as usize;
+            let payload_offset = r.pos();
+            let payload = r.read_bytes(payload_size)?;
+
+            let kind = SgcChunkKind::from_pair(chunk_type, chunk_id);
+            chunks.push(SgcChunkIndex {
+                kind,
+                chunk_type,
+                chunk_id,
+                version,
+                payload_offset,
+                payload_size,
+            });
+
+            match kind {
+                SgcChunkKind::Material => {
+                    if let Ok(mat) = parse_material_header(payload) {
+                        materials.push(mat);
+                    }
+                }
+                SgcChunkKind::Mesh(_) => {
+                    if let Ok(node) = parse_named_node(kind, payload, payload_offset, payload_size) {
+                        meshes.push(node);
+                    }
+                }
+                SgcChunkKind::TransformNode(_) => {
+                    if let Ok(node) = parse_named_node(kind, payload, payload_offset, payload_size) {
+                        transform_nodes.push(node);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Self {
+            chunks,
+            materials,
+            meshes,
+            transform_nodes,
+        })
+    }
+}
+
+pub(crate) fn read_prs(r: &mut Reader<'_>) -> Result<SgcPrs> {
+    let position = r.read_vec3()?;
+    let rot_angle = r.read_f32()?;
+    let rot_axis = r.read_vec3()?;
+    let scale = r.read_vec3()?;
+    let scale_angle = r.read_f32()?;
+    let scale_axis = r.read_vec3()?;
+    Ok(SgcPrs {
+        position,
+        rot_angle,
+        rot_axis,
+        scale,
+        scale_angle,
+        scale_axis,
+    })
+}
+
+pub(crate) fn parse_transform_node_full(
+    kind: SgcChunkKind,
+    payload: &[u8],
+) -> Result<SgcTransformNode> {
+    let mut r = Reader::new(payload);
+    let name = r.read_cstr()?;
+    let node_id = r.read_u32()?;
+    let parent_id = r.read_u32()?;
+    let prs = if r.remaining() >= 56 {
+        read_prs(&mut r)?
+    } else {
+        SgcPrs::default()
+    };
+    let mut node_matrix_rows = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    if r.remaining() >= 48 {
+        for row in &mut node_matrix_rows {
+            for cell in row.iter_mut() {
+                *cell = r.read_f32()?;
+            }
+        }
+    }
+    Ok(SgcTransformNode {
+        kind,
+        name,
+        node_id,
+        parent_id,
+        prs,
+        node_matrix_rows,
+    })
+}
+
+pub(crate) fn parse_material_full(payload: &[u8]) -> Result<SgcMaterial> {
+    let mut r = Reader::new(payload);
+    let name = r.read_cstr()?;
+    let tex_mask = if r.remaining() >= 4 {
+        r.read_u32()?
+    } else {
+        0
+    };
+
+    let mut textures = Vec::new();
+    for bit in 0..32u8 {
+        if (tex_mask & (1u32 << bit)) != 0 {
+            let filename = r.read_cstr()?;
+            let map_channel = r.read_u32()?;
+            let uv_offset = [r.read_f32()?, r.read_f32()?];
+            let uv_tile = [r.read_f32()?, r.read_f32()?];
+            let uv_angle = r.read_f32()?;
+            let wrap_u = r.read_u32()?;
+            let wrap_v = r.read_u32()?;
+            textures.push(SgcTextureSlot {
+                slot_bit: bit,
+                filename,
+                map_channel,
+                uv_offset,
+                uv_tile,
+                uv_angle,
+                wrap_u,
+                wrap_v,
+            });
+        }
+    }
+
+    let (flags, ambient, diffuse, specular, opacity, shininess, glossiness) = if r.remaining() >= 52 {
+        (
+            r.read_u32()?,
+            r.read_vec3()?,
+            r.read_vec3()?,
+            r.read_vec3()?,
+            r.read_f32()?,
+            r.read_f32()?,
+            r.read_f32()?,
+        )
+    } else {
+        (0, [0.5; 3], [0.8; 3], [0.5; 3], 1.0, 0.0, 0.0)
+    };
+
+    Ok(SgcMaterial {
+        name,
+        tex_mask,
+        textures,
+        flags,
+        ambient,
+        diffuse,
+        specular,
+        opacity,
+        shininess,
+        glossiness,
+    })
+}
+
+fn parse_mesh_full(kind: SgcChunkKind, payload: &[u8]) -> Result<SgcMesh> {
+    let mut r = Reader::new(payload);
+    let name = r.read_cstr()?;
+    let node_id = r.read_u32()?;
+    let parent_id = r.read_u32()?;
+    let object_offset = read_prs(&mut r)?;
+
+    let mut node_matrix_rows = [[0.0f32; 4]; 3];
+    for row in &mut node_matrix_rows {
+        for cell in row.iter_mut() {
+            *cell = r.read_f32()?;
+        }
+    }
+
+    let aabb_min = r.read_vec3()?;
+    let aabb_max = r.read_vec3()?;
+
+    let vertex_count = r.read_u32()? as usize;
+    let stream_flags = r.read_u32()?;
+
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    if (stream_flags & 0x01) != 0 {
+        let need = vertex_count
+            .checked_mul(24)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgc.mesh",
+                detail: format!("overflowing vertex count {vertex_count}"),
+            })?;
+        if need > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: need,
+                available: r.remaining(),
+            });
+        }
+        positions.reserve(vertex_count);
+        normals.reserve(vertex_count);
+        for _ in 0..vertex_count {
+            positions.push(r.read_vec3()?);
+            normals.push(r.read_vec3()?);
+        }
+    }
+
+    let mut uvs = Vec::new();
+    if (stream_flags & 0x04) != 0 {
+        let need = vertex_count
+            .checked_mul(8)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgc.mesh",
+                detail: format!("overflowing UV count {vertex_count}"),
+            })?;
+        if need > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: need,
+                available: r.remaining(),
+            });
+        }
+        uvs.reserve(vertex_count);
+        for _ in 0..vertex_count {
+            uvs.push([r.read_f32()?, r.read_f32()?]);
+        }
+    }
+
+    let mut colors_bgra = Vec::new();
+    if (stream_flags & 0x10) != 0 {
+        let need = vertex_count
+            .checked_mul(4)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgc.mesh",
+                detail: format!("overflowing color count {vertex_count}"),
+            })?;
+        if need > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: need,
+                available: r.remaining(),
+            });
+        }
+        colors_bgra.reserve(vertex_count);
+        for _ in 0..vertex_count {
+            colors_bgra.push(r.read_u32()?);
+        }
+    }
+
+    let tri_count = r.read_u32()? as usize;
+    let index_count = tri_count
+        .checked_mul(3)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "sgc.mesh",
+            detail: format!("overflowing triangle count {tri_count}"),
+        })?;
+    let idx_bytes = index_count
+        .checked_mul(2)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "sgc.mesh",
+            detail: format!("overflowing index byte count {index_count}"),
+        })?;
+    if idx_bytes > r.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: r.pos(),
+            needed: idx_bytes,
+            available: r.remaining(),
+        });
+    }
+    let mut indices = Vec::with_capacity(index_count);
+    for _ in 0..index_count {
+        let idx = r.read_u16()?;
+        if !positions.is_empty() && usize::from(idx) >= positions.len() {
+            return Err(FormatError::InvalidData {
+                context: "sgc.mesh",
+                detail: format!(
+                    "mesh '{name}' index {idx} out of bounds for {} vertices",
+                    positions.len()
+                ),
+            });
+        }
+        indices.push(idx);
+    }
+
+    let fb_count = r.read_u32()? as usize;
+    if fb_count > 4096 {
+        return Err(FormatError::InvalidData {
+            context: "sgc.mesh",
+            detail: format!("implausible face block count {fb_count} in '{name}'"),
+        });
+    }
+    let mut face_blocks = Vec::with_capacity(fb_count);
+    for _ in 0..fb_count {
+        let material_name = r.read_cstr()?;
+        let prim_count = r.read_u32()?;
+        let min_vertex_index = r.read_u32()?;
+        let num_vertices = r.read_u32()?;
+        let start_index = r.read_u32()?;
+        let end_idx =
+            (start_index as usize).saturating_add((prim_count as usize).saturating_mul(3));
+        if end_idx > indices.len() {
+            return Err(FormatError::InvalidData {
+                context: "sgc.mesh.faceblock",
+                detail: format!(
+                    "mesh '{name}' faceblock '{material_name}' range {start_index}+{}*3 exceeds {} indices",
+                    prim_count,
+                    indices.len()
+                ),
+            });
+        }
+        face_blocks.push(SgcFaceBlock {
+            material_name,
+            prim_count,
+            min_vertex_index,
+            num_vertices,
+            start_index,
+        });
+    }
+
+    // Parse optional morph/deformation vectors (`FUN_1000bdd0`) and 64-zone vertex-weight lists
+    // (`FUN_1000acf0`) appended to `Mesh(3)` deformable car meshes.
+    let deform = if matches!(kind, SgcChunkKind::Mesh(3)) && r.remaining() >= 12 {
+        parse_car_deform_tail(&mut r, positions.len())
+    } else {
+        None
+    };
+
+    Ok(SgcMesh {
+        kind,
+        name,
+        node_id,
+        parent_id,
+        object_offset,
+        node_matrix_rows,
+        aabb_min,
+        aabb_max,
+        stream_flags,
+        positions,
+        normals,
+        uvs,
+        colors_bgra,
+        indices,
+        face_blocks,
+        deform,
+    })
+}
+
+/// Parses `.sgc` car morph displacements (`HedgeHog3D.dll!0x1000bdd0`) + 64-zone weight lists
+/// (`HedgeHog3D.dll!0x1000acf0`).
+fn parse_car_deform_tail(r: &mut Reader<'_>, expected_verts: usize) -> Option<SgcDeformData> {
+    let morph_count = r.read_u32().ok()? as usize;
+    let morph_verts = r.read_u32().ok()? as usize;
+    if morph_count == 0 || morph_count > 16 || morph_verts != expected_verts {
+        return None;
+    }
+
+    let mut displacements = Vec::new();
+    for mi in 0..morph_count {
+        let _flag = r.read_u8().ok()?;
+        let need = morph_verts.checked_mul(12)?;
+        if need > r.remaining() {
+            return None;
+        }
+        if mi == 0 {
+            displacements.reserve(morph_verts);
+            for _ in 0..morph_verts {
+                displacements.push(r.read_vec3().ok()?);
+            }
+        } else {
+            r.skip(need).ok()?;
+        }
+    }
+
+    let mut zone_weights = Vec::new();
+    if r.remaining() >= 4 {
+        let zone_count = r.read_u32().ok()? as usize;
+        if zone_count <= 128 {
+            zone_weights.reserve(zone_count);
+            for _ in 0..zone_count {
+                let cnt = r.read_u32().ok()? as usize;
+                let need = cnt.checked_mul(8)?;
+                if need > r.remaining() {
+                    return None;
+                }
+                let mut entries = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let vertex_index = r.read_u32().ok()?;
+                    let weight = r.read_f32().ok()?;
+                    entries.push(SgcDeformZoneWeight {
+                        vertex_index,
+                        weight,
+                    });
+                }
+                zone_weights.push(entries);
+            }
+        }
+    }
+
+    Some(SgcDeformData {
+        displacements,
+        zone_weights,
+    })
+}
+
+fn parse_material_header(payload: &[u8]) -> Result<SgcMaterialHeader> {
+    let mat = parse_material_full(payload)?;
+    Ok(SgcMaterialHeader {
+        name: mat.name,
+        flags_or_tex_kind: mat.tex_mask,
+        primary_texture: mat.textures.into_iter().next().map(|t| t.filename),
+    })
+}
+
+fn parse_named_node(
+    kind: SgcChunkKind,
+    payload: &[u8],
+    payload_offset: usize,
+    payload_size: usize,
+) -> Result<SgcNamedNodeHeader> {
+    let mut r = Reader::new(payload);
+    let name = r.read_cstr()?;
+    let node_id = r.read_u32()?;
+    let parent_id = r.read_u32()?;
+    Ok(SgcNamedNodeHeader {
+        kind,
+        name,
+        node_id,
+        parent_id,
+        payload_offset,
+        payload_size,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_chunk(buf: &mut Vec<u8>, ct: u32, cid: u32, payload: &[u8]) {
+        buf.extend_from_slice(&12u32.to_le_bytes());
+        buf.extend_from_slice(&ct.to_le_bytes());
+        buf.extend_from_slice(&cid.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn parses_synthetic_sgc_scene_and_rejects_bad_magic() {
+        assert!(matches!(
+            SgcFile::parse(b"NOT_A_HEDGEHOG_SCENE_HEADER"),
+            Err(FormatError::InvalidMagic { .. })
+        ));
+
+        let mut buf = Vec::from(SGC_MAGIC.as_slice());
+
+        // Material chunk (5, 18) with 1 diffuse texture slot
+        let mut mat = Vec::new();
+        mat.extend_from_slice(b"external::carpaint\0");
+        mat.extend_from_slice(&1u32.to_le_bytes());
+        mat.extend_from_slice(b"car_ext.dds\0");
+        mat.extend_from_slice(&0u32.to_le_bytes()); // map_channel
+        for f in [0.0f32, 0.0, 1.0, 1.0, 0.0] {
+            mat.extend_from_slice(&f.to_le_bytes());
+        }
+        mat.extend_from_slice(&3u32.to_le_bytes()); // wrap_u
+        mat.extend_from_slice(&3u32.to_le_bytes()); // wrap_v
+        mat.extend_from_slice(&0x8410u32.to_le_bytes()); // flags
+        for f in [0.4f32, 0.4, 0.4, 0.8, 0.8, 0.8, 0.5, 0.5, 0.5, 1.0, 32.0, 0.5] {
+            mat.extend_from_slice(&f.to_le_bytes());
+        }
+        push_chunk(&mut buf, 5, 18, &mat);
+
+        // Mesh chunk (0, 1) with 3 verts + 1 triangle + 1 face block
+        let mut mesh = Vec::new();
+        mesh.extend_from_slice(b"e_body\0");
+        mesh.extend_from_slice(&10u32.to_le_bytes()); // node_id
+        mesh.extend_from_slice(&u32::MAX.to_le_bytes()); // parent_id
+        // PRS (56 bytes): pos=(1,2,3), rot=0, axis=(1,0,0), scale=(1,1,1), scale_rot=0, axis=(1,0,0)
+        for f in [1.0f32, 2.0, 3.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0] {
+            mesh.extend_from_slice(&f.to_le_bytes());
+        }
+        // NodeTM 3x4 (48 bytes): translation (10, 20, 30)
+        for f in [1.0f32, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 20.0, 0.0, 0.0, 1.0, 30.0] {
+            mesh.extend_from_slice(&f.to_le_bytes());
+        }
+        // AABB
+        for f in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            mesh.extend_from_slice(&f.to_le_bytes());
+        }
+        mesh.extend_from_slice(&3u32.to_le_bytes()); // vc
+        mesh.extend_from_slice(&0x07u32.to_le_bytes()); // pos+norm + uv
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                mesh.extend_from_slice(&c.to_le_bytes());
+            }
+            for n in [0.0f32, 0.0, 1.0] {
+                mesh.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        for uv in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]] {
+            mesh.extend_from_slice(&uv[0].to_le_bytes());
+            mesh.extend_from_slice(&uv[1].to_le_bytes());
+        }
+        mesh.extend_from_slice(&1u32.to_le_bytes()); // tri_count
+        for idx in [0u16, 1, 2] {
+            mesh.extend_from_slice(&idx.to_le_bytes());
+        }
+        mesh.extend_from_slice(&1u32.to_le_bytes()); // fb_count
+        mesh.extend_from_slice(b"external::carpaint\0");
+        for u in [1u32, 0, 3, 0] {
+            mesh.extend_from_slice(&u.to_le_bytes());
+        }
+        push_chunk(&mut buf, 0, 1, &mesh);
+
+        let sgc = SgcFile::parse(&buf).unwrap();
+        assert_eq!(sgc.chunks.len(), 2);
+        assert_eq!(sgc.materials.len(), 1);
+        assert_eq!(sgc.materials[0].name, "external::carpaint");
+        assert_eq!(
+            sgc.materials[0].primary_texture.as_deref(),
+            Some("car_ext.dds")
+        );
+
+        let scene = SgcScene::parse(&buf).unwrap();
+        assert_eq!(scene.meshes.len(), 1);
+        assert_eq!(scene.meshes[0].positions.len(), 3);
+        assert_eq!(scene.meshes[0].face_blocks.len(), 1);
+        let mats = scene.compute_mesh_world_matrices();
+        // Combined translation = NodeTM(10,20,30) + ObjectOffset(1,2,3) = (11,22,33)
+        assert!((mats[0][3][0] - 11.0).abs() < 1e-5);
+        assert!((mats[0][3][1] - 22.0).abs() < 1e-5);
+        assert!((mats[0][3][2] - 33.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn evaluates_sgc_deformation_and_verifies_shipped_car_deform_tables() {
+        let base = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let deform = SgcDeformData {
+            displacements: vec![[0.0, 0.002, 0.0], [0.0, 0.0, -0.003]],
+            zone_weights: vec![
+                vec![],
+                vec![
+                    SgcDeformZoneWeight {
+                        vertex_index: 0,
+                        weight: 1.0,
+                    },
+                    SgcDeformZoneWeight {
+                        vertex_index: 1,
+                        weight: 0.5,
+                    },
+                ],
+            ],
+        };
+        let mut zones = [0.0f32; 64];
+        zones[1] = 1.0;
+        let mut out = base;
+        let max_d = deform.evaluate(&base, &zones, &mut out);
+        // Vertex 0: 0.002 * 100 = 0.20 m; Vertex 1: -0.003 * 50 = -0.15 m
+        assert!((out[0][1] - 0.20).abs() < 1e-5);
+        assert!((out[1][2] + 0.15).abs() < 1e-5);
+        assert!((max_d - 0.20).abs() < 1e-5);
+
+        let accent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Cars/ACCENT/ACCENT.sgc");
+        if accent.exists() {
+            let scene = SgcScene::parse(&std::fs::read(accent).unwrap()).unwrap();
+            let body = scene
+                .meshes
+                .iter()
+                .find(|m| m.name == "e_body")
+                .expect("ACCENT e_body");
+            let def = body.deform.as_ref().expect("ACCENT e_body deform data");
+            assert_eq!(def.displacements.len(), body.positions.len());
+            assert_eq!(def.zone_weights.len(), 64);
+            let mut full = [1.0f32; 64];
+            full[0] = 0.0;
+            let mut deformed = body.positions.clone();
+            let disp = def.evaluate(&body.positions, &full, &mut deformed);
+            assert!(
+                disp > 0.15 && disp < 0.50,
+                "expected ACCENT e_body max deformation in 0.15..0.50 m, got {disp:.4}"
+            );
+            assert!(scene.meshes.iter().any(|m| {
+                m.classify_car_part() == SgcCarPartKind::SteeringWheel
+            }));
+            assert!(scene.meshes.iter().any(|m| {
+                m.classify_car_part()
+                    == SgcCarPartKind::Detachable(SgcDetachablePanelKind::FrontBumper)
+            }));
+        }
+    }
+}

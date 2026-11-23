@@ -1,0 +1,643 @@
+//! DirectX binary `.x` (`xof 0303bin 0032` / `0302bin`) mesh and `.xform` instance matrix parser
+//! for BTB / `rbr_rx.dll` stages (`RX_CONTENT/Tracks/<stage>/Objects.zip`).
+//!
+//! Independently derived from `Bareyo` / `Bareyo II` `.x` meshes and `Plugins/rbr_rx.dll`:
+//! - Binary XOF token stream: `NAME(1)`, `STRING(2)`, `INTEGER(3)`, `GUID(5)`, `INTEGER_LIST(6)`,
+//!   `FLOAT_LIST(7)`, `OBRACE(10)`, `CBRACE(11)`, `TEMPLATE(31)`.
+//! - Decodes `Mesh`, `MeshNormals`, `MeshTextureCoords`, `MeshMaterialList` (`Material` +
+//!   `TextureFilename`), and D3D9 `DeclData` (`BLENDWEIGHT` + `TEXCOORD1` for `BTB_DiffuseVertLerp`).
+
+use crate::reader::{Reader, decode_latin1};
+use crate::{FormatError, Result};
+
+/// One material slot declared inside an `.x` `MeshMaterialList`.
+#[derive(Debug, Clone, Default)]
+pub struct XMaterial {
+    pub diffuse_rgba: [f32; 4],
+    /// In BTB/RX `.x` files, `TextureFilename` holds the `materials.ini` material section key
+    /// (e.g. `"TexturasBareyo\\Materials\\texturabareyo_b"`).
+    pub texture_name: String,
+}
+
+/// Decoded mesh from a DirectX `.x` file (coordinates in native DirectX / BTB LH Y-up space).
+#[derive(Debug, Clone, Default)]
+pub struct XMesh {
+    pub positions: Vec<[f32; 3]>,
+    /// Triangulated face vertex indices (`faces.len()` triangles; quads/polygons fanned cleanly).
+    pub triangles: Vec<[u32; 3]>,
+    /// Material index per triangulated face (matches `materials`).
+    pub tri_materials: Vec<u32>,
+    pub normals: Vec<[f32; 3]>,
+    /// Optional normal index per triangulated face (when `MeshNormals` uses indexed normals).
+    pub tri_normal_indices: Vec<[u32; 3]>,
+    /// Primary UV0 per vertex (`positions.len()` when present).
+    pub uv0: Vec<[f32; 2]>,
+    /// Optional secondary UV1 per vertex from D3D9 `DeclData` (`Usage=5, UsageIndex=1`).
+    pub uv1: Vec<[f32; 2]>,
+    /// Optional vertex blend weight `[0..1]` per vertex from `DeclData` (`Usage=1 BLENDWEIGHT`).
+    pub blend_weights: Vec<f32>,
+    pub materials: Vec<XMaterial>,
+}
+
+/// Parses a `.xform` binary file containing `N` packed 64-byte (`16 × f32`) D3D9 4×4 matrices.
+pub fn parse_xforms(data: &[u8]) -> Result<Vec<[f32; 16]>> {
+    if data.len() < 64 {
+        return Err(FormatError::InvalidData {
+            context: "xform",
+            detail: format!("xform too small ({} bytes)", data.len()),
+        });
+    }
+    let count = data.len() / 64;
+    let mut r = Reader::new(data);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut m = [0.0f32; 16];
+        for slot in &mut m {
+            *slot = r.read_f32()?;
+        }
+        out.push(m);
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+enum XToken {
+    Name(String),
+    Str(String),
+    Int(u32),
+    IntList(Vec<u32>),
+    FloatList(Vec<f32>),
+    OBrace,
+    CBrace,
+    Template,
+    Other,
+}
+
+impl XMesh {
+    /// Parses a binary DirectX `.x` file (`xof 0302bin 0032` / `xof 0303bin 0032`).
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() < 16 || &data[0..4] != b"xof " {
+            return Err(FormatError::InvalidMagic {
+                expected: "xof ",
+                actual: format!("{:?}", data.get(0..4)),
+            });
+        }
+        let format_tag = &data[8..12];
+        if format_tag != b"bin " {
+            return Err(FormatError::InvalidData {
+                context: "xfile",
+                detail: format!(
+                    "unsupported .x format '{}' (expected binary 'bin ')",
+                    decode_latin1(format_tag)
+                ),
+            });
+        }
+        let float_bits = if &data[12..16] == b"0064" { 64 } else { 32 };
+
+        let tokens = tokenize_binary_x(&data[16..], float_bits)?;
+        let mut mesh = Self::default();
+        let mut i = 0usize;
+
+        while i < tokens.len() {
+            match &tokens[i] {
+                XToken::Template => {
+                    i = skip_block(&tokens, i + 1);
+                }
+                XToken::Name(name) if name.eq_ignore_ascii_case("Mesh") => {
+                    // Optional instance name before `{`.
+                    let mut j = i + 1;
+                    if matches!(tokens.get(j), Some(XToken::Name(_))) {
+                        j += 1;
+                    }
+                    if matches!(tokens.get(j), Some(XToken::OBrace)) {
+                        i = parse_mesh_block(&tokens, j + 1, &mut mesh)?;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+
+        if mesh.positions.is_empty() {
+            return Err(FormatError::InvalidData {
+                context: "xfile",
+                detail: "no Mesh vertex data found in .x file".to_string(),
+            });
+        }
+        Ok(mesh)
+    }
+}
+
+fn tokenize_binary_x(bytes: &[u8], float_bits: u32) -> Result<Vec<XToken>> {
+    let mut r = Reader::new(bytes);
+    let mut out = Vec::new();
+    while r.remaining() >= 2 {
+        let tok = r.read_u16()?;
+        match tok {
+            1 => {
+                let len = r.read_u32()? as usize;
+                let s = decode_latin1(r.read_bytes(len)?);
+                out.push(XToken::Name(s));
+            }
+            2 => {
+                let len = r.read_u32()? as usize;
+                let s = decode_latin1(r.read_bytes(len)?);
+                out.push(XToken::Str(s));
+            }
+            3 => out.push(XToken::Int(r.read_u32()?)),
+            5 => {
+                let _guid = r.read_bytes(16)?;
+                out.push(XToken::Other);
+            }
+            6 => {
+                let n = r.read_u32()? as usize;
+                let mut vals = Vec::with_capacity(n.min(2_000_000));
+                for _ in 0..n {
+                    vals.push(r.read_u32()?);
+                }
+                out.push(XToken::IntList(vals));
+            }
+            7 => {
+                let n = r.read_u32()? as usize;
+                let mut vals = Vec::with_capacity(n.min(2_000_000));
+                if float_bits == 64 {
+                    for _ in 0..n {
+                        vals.push(f64::from_bits(r.read_u64()?) as f32);
+                    }
+                } else {
+                    for _ in 0..n {
+                        vals.push(r.read_f32()?);
+                    }
+                }
+                out.push(XToken::FloatList(vals));
+            }
+            10 => out.push(XToken::OBrace),
+            11 => out.push(XToken::CBrace),
+            31 => out.push(XToken::Template),
+            _ => {
+                // Punctuation / template keywords (12..55) have no payload.
+                out.push(XToken::Other);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn skip_block(tokens: &[XToken], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    let mut entered = false;
+    while i < tokens.len() {
+        match tokens[i] {
+            XToken::OBrace => {
+                depth += 1;
+                entered = true;
+            }
+            XToken::CBrace if depth > 0 => {
+                depth -= 1;
+                if entered && depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Helper cursor flattening consecutive `Int` / `IntList` tokens into a uniform `u32` stream.
+struct ScalarStream<'a> {
+    tokens: &'a [XToken],
+    idx: usize,
+    sub: usize,
+}
+
+impl<'a> ScalarStream<'a> {
+    fn new(tokens: &'a [XToken], start: usize) -> Self {
+        Self {
+            tokens,
+            idx: start,
+            sub: 0,
+        }
+    }
+
+    fn next_u32(&mut self) -> Option<u32> {
+        while self.idx < self.tokens.len() {
+            match &self.tokens[self.idx] {
+                XToken::Int(v) => {
+                    self.idx += 1;
+                    self.sub = 0;
+                    return Some(*v);
+                }
+                XToken::IntList(list) => {
+                    if self.sub < list.len() {
+                        let v = list[self.sub];
+                        self.sub += 1;
+                        if self.sub >= list.len() {
+                            self.idx += 1;
+                            self.sub = 0;
+                        }
+                        return Some(v);
+                    }
+                    self.idx += 1;
+                    self.sub = 0;
+                }
+                XToken::Other => {
+                    self.idx += 1;
+                    self.sub = 0;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn next_f32(&mut self) -> Option<f32> {
+        while self.idx < self.tokens.len() {
+            match &self.tokens[self.idx] {
+                XToken::FloatList(list) => {
+                    if self.sub < list.len() {
+                        let v = list[self.sub];
+                        self.sub += 1;
+                        if self.sub >= list.len() {
+                            self.idx += 1;
+                            self.sub = 0;
+                        }
+                        return Some(v);
+                    }
+                    self.idx += 1;
+                    self.sub = 0;
+                }
+                XToken::Other => {
+                    self.idx += 1;
+                    self.sub = 0;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn finish_token(&mut self) -> usize {
+        if self.sub > 0 {
+            self.idx += 1;
+            self.sub = 0;
+        }
+        self.idx
+    }
+}
+
+fn parse_mesh_block(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<usize> {
+    let mut s = ScalarStream::new(tokens, start);
+    let n_verts = s.next_u32().unwrap_or(0) as usize;
+    mesh.positions.reserve(n_verts);
+    for _ in 0..n_verts {
+        let x = s.next_f32().unwrap_or(0.0);
+        let y = s.next_f32().unwrap_or(0.0);
+        let z = s.next_f32().unwrap_or(0.0);
+        mesh.positions.push([x, y, z]);
+    }
+
+    let n_faces = s.next_u32().unwrap_or(0) as usize;
+    // Track how many triangles each original polygon emits so MeshMaterialList & MeshNormals align.
+    let mut face_tri_counts = Vec::with_capacity(n_faces);
+    mesh.triangles.reserve(n_faces);
+    for _ in 0..n_faces {
+        let cnt = s.next_u32().unwrap_or(0) as usize;
+        let mut poly = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            poly.push(s.next_u32().unwrap_or(0));
+        }
+        if poly.len() >= 3 {
+            let emitted = poly.len() - 2;
+            face_tri_counts.push(emitted);
+            for k in 1..poly.len() - 1 {
+                mesh.triangles.push([poly[0], poly[k], poly[k + 1]]);
+            }
+        } else {
+            face_tri_counts.push(0);
+        }
+    }
+
+    let mut i = s.finish_token();
+    while i < tokens.len() {
+        match &tokens[i] {
+            XToken::CBrace => return Ok(i + 1),
+            XToken::Name(name) => {
+                let block_name = name.as_str();
+                let mut j = i + 1;
+                if matches!(tokens.get(j), Some(XToken::Name(_))) {
+                    j += 1;
+                }
+                if !matches!(tokens.get(j), Some(XToken::OBrace)) {
+                    i += 1;
+                    continue;
+                }
+                let body = j + 1;
+                if block_name.eq_ignore_ascii_case("MeshNormals") {
+                    i = parse_mesh_normals(tokens, body, mesh);
+                } else if block_name.eq_ignore_ascii_case("MeshTextureCoords") {
+                    i = parse_mesh_uvs(tokens, body, mesh);
+                } else if block_name.eq_ignore_ascii_case("MeshMaterialList") {
+                    i = parse_material_list(tokens, body, &face_tri_counts, mesh);
+                } else if block_name.eq_ignore_ascii_case("DeclData") {
+                    i = parse_decl_data(tokens, body, mesh);
+                } else if block_name.eq_ignore_ascii_case("FVFData") {
+                    i = parse_fvf_data(tokens, body, mesh);
+                } else {
+                    i = skip_block(tokens, j);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(i)
+}
+
+fn parse_mesh_normals(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> usize {
+    let mut s = ScalarStream::new(tokens, start);
+    let n_norms = s.next_u32().unwrap_or(0) as usize;
+    mesh.normals.reserve(n_norms);
+    for _ in 0..n_norms {
+        let x = s.next_f32().unwrap_or(0.0);
+        let y = s.next_f32().unwrap_or(1.0);
+        let z = s.next_f32().unwrap_or(0.0);
+        mesh.normals.push([x, y, z]);
+    }
+    let n_faces = s.next_u32().unwrap_or(0) as usize;
+    mesh.tri_normal_indices.reserve(n_faces);
+    for _ in 0..n_faces {
+        let cnt = s.next_u32().unwrap_or(0) as usize;
+        let mut poly = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            poly.push(s.next_u32().unwrap_or(0));
+        }
+        if poly.len() >= 3 {
+            for k in 1..poly.len() - 1 {
+                mesh.tri_normal_indices
+                    .push([poly[0], poly[k], poly[k + 1]]);
+            }
+        }
+    }
+    skip_to_cbrace(tokens, s.finish_token())
+}
+
+fn parse_mesh_uvs(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> usize {
+    let mut s = ScalarStream::new(tokens, start);
+    let n_uvs = s.next_u32().unwrap_or(0) as usize;
+    mesh.uv0.reserve(n_uvs);
+    for _ in 0..n_uvs {
+        let u = s.next_f32().unwrap_or(0.0);
+        let v = s.next_f32().unwrap_or(0.0);
+        mesh.uv0.push([u, v]);
+    }
+    skip_to_cbrace(tokens, s.finish_token())
+}
+
+fn parse_material_list(
+    tokens: &[XToken],
+    start: usize,
+    face_tri_counts: &[usize],
+    mesh: &mut XMesh,
+) -> usize {
+    let mut s = ScalarStream::new(tokens, start);
+    let _n_mats = s.next_u32().unwrap_or(0) as usize;
+    let n_face_idx = s.next_u32().unwrap_or(0) as usize;
+    mesh.tri_materials.clear();
+    mesh.tri_materials.reserve(mesh.triangles.len());
+    for f in 0..n_face_idx {
+        let mat_idx = s.next_u32().unwrap_or(0);
+        let reps = face_tri_counts.get(f).copied().unwrap_or(1);
+        for _ in 0..reps {
+            mesh.tri_materials.push(mat_idx);
+        }
+    }
+
+    let mut i = s.finish_token();
+    while i < tokens.len() {
+        match &tokens[i] {
+            XToken::CBrace => return i + 1,
+            XToken::Name(n) if n.eq_ignore_ascii_case("Material") => {
+                let mut j = i + 1;
+                if matches!(tokens.get(j), Some(XToken::Name(_))) {
+                    j += 1;
+                }
+                if matches!(tokens.get(j), Some(XToken::OBrace)) {
+                    let (mat, next_i) = parse_material_block(tokens, j + 1);
+                    mesh.materials.push(mat);
+                    i = next_i;
+                } else {
+                    i += 1;
+                }
+            }
+            XToken::OBrace => {
+                i = skip_block(tokens, i);
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn parse_material_block(tokens: &[XToken], start: usize) -> (XMaterial, usize) {
+    let mut s = ScalarStream::new(tokens, start);
+    let r = s.next_f32().unwrap_or(1.0);
+    let g = s.next_f32().unwrap_or(1.0);
+    let b = s.next_f32().unwrap_or(1.0);
+    let a = s.next_f32().unwrap_or(1.0);
+    // power (1) + specular (3) + emissive (3) = 7 floats
+    for _ in 0..7 {
+        let _ = s.next_f32();
+    }
+    let mut mat = XMaterial {
+        diffuse_rgba: [r, g, b, a],
+        texture_name: String::new(),
+    };
+
+    let mut i = s.finish_token();
+    while i < tokens.len() {
+        match &tokens[i] {
+            XToken::CBrace => return (mat, i + 1),
+            XToken::Name(n) if n.eq_ignore_ascii_case("TextureFilename") => {
+                let mut j = i + 1;
+                if matches!(tokens.get(j), Some(XToken::OBrace)) {
+                    j += 1;
+                    while j < tokens.len() {
+                        match &tokens[j] {
+                            XToken::Str(st) => {
+                                mat.texture_name.clone_from(st);
+                                j += 1;
+                            }
+                            XToken::CBrace => {
+                                j += 1;
+                                break;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            XToken::OBrace => i = skip_block(tokens, i),
+            _ => i += 1,
+        }
+    }
+    (mat, i)
+}
+
+/// Decodes D3D9 `DeclData` (`nElements`, `VertexElement[nElements]`, `nDWords`, `DWORD[nDWords]`)
+/// extracting vertex blend weights (`Usage=1 BLENDWEIGHT`) and secondary UVs (`Usage=5, Index=1`).
+fn parse_decl_data(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> usize {
+    let mut s = ScalarStream::new(tokens, start);
+    let Some(n_elems) = s.next_u32() else {
+        return skip_to_cbrace(tokens, start);
+    };
+    let n_elems = (n_elems as usize).min(32);
+
+    struct Elem {
+        dwords: usize,
+        usage: u32,
+        usage_idx: u32,
+        offset_dwords: usize,
+    }
+    let mut elems = Vec::with_capacity(n_elems);
+    let mut stride_dwords = 0usize;
+    for _ in 0..n_elems {
+        let decl_type = s.next_u32().unwrap_or(0);
+        let _method = s.next_u32().unwrap_or(0);
+        let usage = s.next_u32().unwrap_or(0);
+        let usage_idx = s.next_u32().unwrap_or(0);
+        let dwords = match decl_type {
+            0 | 4 | 5 => 1, // FLOAT1, D3DCOLOR, UBYTE4
+            1 => 2,         // FLOAT2
+            2 => 3,         // FLOAT3
+            3 => 4,         // FLOAT4
+            _ => 1,
+        };
+        elems.push(Elem {
+            dwords,
+            usage,
+            usage_idx,
+            offset_dwords: stride_dwords,
+        });
+        stride_dwords += dwords;
+    }
+
+    let n_dwords = s.next_u32().unwrap_or(0) as usize;
+    if stride_dwords > 0 && n_dwords >= stride_dwords {
+        let mut raw = Vec::with_capacity(n_dwords);
+        for _ in 0..n_dwords {
+            raw.push(s.next_u32().unwrap_or(0));
+        }
+        let n_verts = raw.len() / stride_dwords;
+        // Track highest TEXCOORD index >= 1 since `BTB_*VertLerp` places its lerp UV set last
+        // (after bump/specular/multiplier/additive UV sets).
+        let mut best_uv1_idx: Option<u32> = None;
+        for elem in &elems {
+            if elem.usage == 1 && elem.dwords >= 1 {
+                // D3DDECLUSAGE_BLENDWEIGHT -> f32 blend factor in [0..1]
+                mesh.blend_weights.clear();
+                mesh.blend_weights.reserve(n_verts);
+                for v in 0..n_verts {
+                    let w = f32::from_bits(raw[v * stride_dwords + elem.offset_dwords]);
+                    mesh.blend_weights.push(w.clamp(0.0, 1.0));
+                }
+            } else if elem.usage == 5
+                && elem.usage_idx >= 1
+                && elem.dwords >= 2
+                && best_uv1_idx.is_none_or(|prev| elem.usage_idx >= prev)
+            {
+                best_uv1_idx = Some(elem.usage_idx);
+                mesh.uv1.clear();
+                mesh.uv1.reserve(n_verts);
+                for v in 0..n_verts {
+                    let base = v * stride_dwords + elem.offset_dwords;
+                    mesh.uv1
+                        .push([f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]);
+                }
+            } else if elem.usage == 5 && elem.usage_idx == 0 && elem.dwords >= 2 && mesh.uv0.is_empty()
+            {
+                mesh.uv0.reserve(n_verts);
+                for v in 0..n_verts {
+                    let base = v * stride_dwords + elem.offset_dwords;
+                    mesh.uv0
+                        .push([f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]);
+                }
+            }
+        }
+    }
+
+    skip_to_cbrace(tokens, s.finish_token())
+}
+
+/// Decodes D3D9 `FVFData` (`dwFVF`, `nDWords`, `DWORD[nDWords]`) carrying 1 or 2 extra UV sets
+/// (`dwFVF` codes `0x102` = 258 or `0x202` = 514 in BTB `.x` meshes).
+fn parse_fvf_data(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> usize {
+    let mut s = ScalarStream::new(tokens, start);
+    let Some(fvf) = s.next_u32() else {
+        return skip_to_cbrace(tokens, start);
+    };
+    let n_dwords = s.next_u32().unwrap_or(0) as usize;
+    let tex_count = ((fvf & 0x0f00) >> 8) as usize;
+    if tex_count >= 1 && n_dwords >= tex_count * 2 {
+        let stride = tex_count * 2;
+        let mut raw = Vec::with_capacity(n_dwords);
+        for _ in 0..n_dwords {
+            raw.push(s.next_u32().unwrap_or(0));
+        }
+        let n_verts = raw.len() / stride;
+        let uv_off = (tex_count - 1) * 2;
+        if mesh.uv1.is_empty() {
+            mesh.uv1.reserve(n_verts);
+            for v in 0..n_verts {
+                let base = v * stride + uv_off;
+                mesh.uv1
+                    .push([f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]);
+            }
+        }
+    }
+    skip_to_cbrace(tokens, s.finish_token())
+}
+
+fn skip_to_cbrace(tokens: &[XToken], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    while i < tokens.len() {
+        match tokens[i] {
+            XToken::OBrace => depth += 1,
+            XToken::CBrace => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_synthetic_xform_and_rejects_bad_x_magic() {
+        let mut xf = Vec::new();
+        for v in [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 20.0, 30.0, 1.0,
+        ] {
+            xf.extend_from_slice(&v.to_le_bytes());
+        }
+        let mats = parse_xforms(&xf).unwrap();
+        assert_eq!(mats.len(), 1);
+        assert!((mats[0][12] - 10.0).abs() < 1e-6);
+        assert!(matches!(
+            XMesh::parse(b"NOT_XOF_HEADER_0000"),
+            Err(FormatError::InvalidMagic { .. })
+        ));
+    }
+}

@@ -1,0 +1,2062 @@
+//! FMOD Studio `RIFF`/`FEV ` (`FMT = 125`) project graph parser, `.strings.bank` `STDT`
+//! radix-tree decoder, and RSF car-to-bank resolver.
+//!
+//! Independently derived from all 57 RSF `AudioFMOD/*.bank` + `*.strings.bank` pairs and
+//! `Plugins/NGP/bin/x64/NgpFmodDaemon.exe` (`FUN_1400085a0`, `FUN_14000aa00`, `FUN_14000b310`):
+//! - `.strings.bank` `STDT` chunk: radix tree mapping 16-byte GUIDs to `event:/...`, `bus:/...`,
+//!   and `parameter:/...` paths (`57/57` banks decoded cleanly).
+//! - `.bank` `LIST[PROJ]` chunks: `EVTS` (`EVNT`/`EVTB`), `PMLS` (`PMLO`/`PMLB`/`CTRO`),
+//!   `PRMS` (`PARM`/`PRMB`), `CTRS` (`CTRL`), `CRVS` (`CURV`), `MPGS` (`MAP `), `WAIS`
+//!   (`WAIT`/`WAIB`/`INST`/`PRPS`), `MUIS` (`MUIT`/`MUIB`/`PLST`/`INST`/`PRPS`), `GBSS`
+//!   (`GBUS`/`BUS `/`PRPS`), `MBSS` (`MBUS`/`BUS `/`PRPS`), and `WAVS` (`WAV ` -> `(snd_idx, sample_idx)`).
+//!
+//! Provenance: `ngpfmod_daemon_x64:0x1400085a0`, `ngpfmod_daemon_x64:0x14000a4f0`,
+//! `ngpfmod_daemon_x64:0x14000aa00`, `ngpfmod_daemon_x64:0x14000b310`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::bnk::FmodBank;
+use crate::ini::IniDoc;
+use crate::{FormatError, Result};
+
+/// 16-byte FMOD Studio object GUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FmodGuid(pub [u8; 16]);
+
+impl FmodGuid {
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0u8; 16]
+    }
+
+    fn from_slice(s: &[u8]) -> Option<Self> {
+        let arr: [u8; 16] = s.get(..16)?.try_into().ok()?;
+        Some(Self(arr))
+    }
+}
+
+/// FMOD Studio parameter metadata (`PRMB`).
+#[derive(Debug, Clone)]
+pub struct FmodParameterDef {
+    pub guid: FmodGuid,
+    pub name: String,
+    pub param_type: u32,
+    pub min: f32,
+    pub max: f32,
+    pub default_value: f32,
+}
+
+/// Single control point on an FMOD Studio automation curve (`CURV`).
+#[derive(Debug, Clone, Copy)]
+pub struct FmodCurvePoint {
+    pub x: f32,
+    pub y: f32,
+    /// Shape factor in `[-1.0, 1.0]`: `0.0` linear, `< 0` concave-down (fast start), `> 0` convex (slow start).
+    pub shape: f32,
+    /// `0` = power/exponential curve, `1` = S-curve ease-in-out.
+    pub point_type: u32,
+}
+
+/// Piecewise automation curve (`CURV`).
+#[derive(Debug, Clone)]
+pub struct FmodCurve {
+    pub points: Vec<FmodCurvePoint>,
+}
+
+impl FmodCurve {
+    /// Evaluates the curve at parameter coordinate `x` (clamped at endpoints).
+    #[must_use]
+    pub fn eval(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        if self.points.len() == 1 || x <= self.points[0].x {
+            return self.points[0].y;
+        }
+        let last = self.points[self.points.len() - 1];
+        if x >= last.x {
+            return last.y;
+        }
+        for w in self.points.windows(2) {
+            let p0 = w[0];
+            let p1 = w[1];
+            if x <= p1.x {
+                let dx = p1.x - p0.x;
+                if dx.abs() < 1e-6 {
+                    // Vertical step discontinuity at `p0.x == p1.x`.
+                    return if x < p0.x { p0.y } else { p1.y };
+                }
+                let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
+                let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
+                return p0.y + (p1.y - p0.y) * u;
+            }
+        }
+        last.y
+    }
+}
+
+/// FMOD Studio curve shaping function (`shape in [-1, 1]`).
+///
+/// Verified against equal-power crossfade pairs in `Citroen_C2_S1600.bank` (`shape = ±0.25`
+/// gives `u(0.5) = 0.703 / 0.297`, i.e. `-3.0 dB` equal-power crossover) and `±1.0` roll-offs.
+#[inline]
+fn apply_fmod_curve_shape(t: f32, shape: f32, point_type: u32) -> f32 {
+    let s = shape.clamp(-1.0, 1.0);
+    if s.abs() < 1e-4 {
+        return t;
+    }
+    if point_type == 1 {
+        // S-curve ease-in-out with steepness driven by `|s|`.
+        let p = 1.0 + 3.0 * s.abs();
+        if s > 0.0 {
+            if t < 0.5 {
+                0.5 * (2.0 * t).powf(p)
+            } else {
+                1.0 - 0.5 * (2.0 * (1.0 - t)).powf(p)
+            }
+        } else if t < 0.5 {
+            0.5 - 0.5 * (1.0 - 2.0 * t).powf(p)
+        } else {
+            0.5 + 0.5 * (2.0 * t - 1.0).powf(p)
+        }
+    } else if s > 0.0 {
+        // Convex / slow start (`u(0.5) < 0.5`).
+        t.powf(1.0 + 3.0 * s)
+    } else {
+        // Concave-down / fast start (`u(0.5) > 0.5`).
+        1.0 - (1.0 - t).powf(1.0 + 3.0 * (-s))
+    }
+}
+
+/// Piecewise-linear transfer map (`MAP `), e.g. fader `-42..+10` -> `-80..+10 dB` or `-1..+1` -> `±24` semitones.
+#[derive(Debug, Clone)]
+pub struct FmodMap {
+    pub points: Vec<(f32, f32)>,
+}
+
+impl FmodMap {
+    #[must_use]
+    pub fn eval(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return x;
+        }
+        if self.points.len() == 1 || x <= self.points[0].0 {
+            return self.points[0].1;
+        }
+        let last = self.points[self.points.len() - 1];
+        if x >= last.0 {
+            return last.1;
+        }
+        for w in self.points.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if x <= x1 {
+                let dx = x1 - x0;
+                if dx.abs() < 1e-6 {
+                    return y1;
+                }
+                let t = ((x - x0) / dx).clamp(0.0, 1.0);
+                return y0 + (y1 - y0) * t;
+            }
+        }
+        last.1
+    }
+}
+
+/// Automation curve bound to a named parameter and optional transfer `MAP `.
+#[derive(Debug, Clone)]
+pub struct FmodBoundCurve {
+    /// Lowercased parameter name (e.g. `"rpms"`, `"throttle"`, `"fluctuation"`, `"distance"`, `"event cone angle"`).
+    pub param_name: String,
+    pub curve: FmodCurve,
+    pub map: Option<FmodMap>,
+}
+
+impl FmodBoundCurve {
+    #[must_use]
+    pub fn eval(&self, param_val: f32) -> f32 {
+        let raw = self.curve.eval(param_val);
+        match &self.map {
+            Some(m) => m.eval(raw),
+            None => raw,
+        }
+    }
+}
+
+/// One concrete FSB5 sample reference inside a `WAIT` or `MUIT` playlist.
+#[derive(Debug, Clone)]
+pub struct FmodSampleRef {
+    pub snd_index: usize,
+    pub sample_index: usize,
+    pub sample_name: String,
+    pub weight: f32,
+    pub volume_db: f32,
+    pub pitch_semitones: f32,
+}
+
+/// One parallel audio routing path from an instrument's track (`GBUS`) to the event master bus
+/// (`MBUS`), either via the dry fader or via pre-fader / post-fader send effects (`SEFF` -> `RBUS`).
+#[derive(Debug, Clone)]
+pub struct FmodGainPath {
+    pub base_volume_db: f32,
+    pub volume_db_curves: Vec<FmodBoundCurve>,
+}
+
+/// Flattened, evaluation-ready instrument voice inside an FMOD Studio event.
+#[derive(Debug, Clone)]
+pub struct FmodLayerInstrument {
+    /// One or more candidate FSB5 samples (`len == 1` for `WAIT`, `len >= 1` for `MUIT` playlists).
+    pub samples: Vec<FmodSampleRef>,
+    /// True if originating from a `MUIT` multi-instrument playlist.
+    pub is_playlist: bool,
+    /// Parameter-sheet trigger gates `(param_name_lower, start, end)`.
+    pub range_gates: Vec<(String, f32, f32)>,
+    /// Infinite loop flag (`loop_count == -1`).
+    pub looping: bool,
+    /// Static `INST` + `MBUS` volume offset in dB (applied after parallel `gain_paths` sum).
+    pub base_volume_db: f32,
+    /// Sum of static `INST` + `GBUS` + `MBUS` pitch offsets in semitones.
+    pub base_pitch_semitones: f32,
+    /// Lowercased autopitch parameter name (e.g. `Some("rpms")`), if autopitch is enabled.
+    pub autopitch_param: Option<String>,
+    /// Reference parameter value where pitch ratio equals `1.0` (e.g. `7980.0` RPM).
+    pub autopitch_root: f32,
+    /// Instrument crossfade/fade-in/fade-out curves (`PROP pid == 4`, linear `0..1`, multiplied).
+    pub fade_curves: Vec<FmodBoundCurve>,
+    /// Direct instrument + master-bus volume dB curves (`PROP pid == 0`).
+    pub volume_db_curves: Vec<FmodBoundCurve>,
+    /// Parallel track routing paths (`GBUS` dry fader and/or `SEFF` -> `RBUS` send chains).
+    /// Their linear gains sum cleanly (`<= -79.5 dB` per path = muted).
+    pub gain_paths: Vec<FmodGainPath>,
+    /// Pitch automation curves (`PROP pid == 1`, mapped to semitones, summed).
+    pub pitch_semitone_curves: Vec<FmodBoundCurve>,
+}
+
+/// Decoded FMOD Core bus DSP effect parameters parsed from `LIST[BEFX]/LIST[BEFF]`
+/// (`BEFB` + `PMEF` chunks across all `57/57` RSF `AudioFMOD/*.bank` files).
+///
+/// Provenance: ngpfmod_daemon_x64:0x1400085a0
+#[derive(Debug, Clone, PartialEq)]
+pub enum FmodDspEffectKind {
+    /// `FMOD_DSP_TYPE_LOWPASS` (3): resonant low-pass filter.
+    Lowpass { cutoff_hz: f32, resonance: f32 },
+    /// `FMOD_DSP_TYPE_HIGHPASS` (5): resonant high-pass filter.
+    Highpass { cutoff_hz: f32, resonance: f32 },
+    /// `FMOD_DSP_TYPE_ECHO` (6): delay line echo.
+    Echo {
+        delay_ms: f32,
+        feedback_pct: f32,
+        dry_db: f32,
+        wet_db: f32,
+    },
+    /// `FMOD_DSP_TYPE_FADER` (7): gain trim in dB.
+    Fader { gain_db: f32 },
+    /// `FMOD_DSP_TYPE_DISTORTION` (9): soft-clip waveshaper (`level in 0..=1`).
+    Distortion { level: f32 },
+    /// `FMOD_DSP_TYPE_LIMITER` (11): peak ceiling limiter.
+    Limiter {
+        release_ms: f32,
+        ceiling_db: f32,
+        max_gain_db: f32,
+    },
+    /// `FMOD_DSP_TYPE_PARAMEQ` (12): single-band parametric peaking EQ.
+    ParamEq {
+        center_hz: f32,
+        bandwidth_oct: f32,
+        gain_db: f32,
+    },
+    /// `FMOD_DSP_TYPE_COMPRESSOR` (18): dynamic range compressor.
+    Compressor {
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        gain_makeup_db: f32,
+    },
+    /// `FMOD_DSP_TYPE_SFXREVERB` (19): algorithmic stereo room/cockpit reverb.
+    SfxReverb {
+        decay_ms: f32,
+        early_delay_ms: f32,
+        late_delay_ms: f32,
+        hf_ref_hz: f32,
+        hf_decay_pct: f32,
+        diffusion_pct: f32,
+        density_pct: f32,
+        low_shelf_freq_hz: f32,
+        low_shelf_gain_db: f32,
+        high_cut_hz: f32,
+        early_late_mix_pct: f32,
+        wet_db: f32,
+        dry_db: f32,
+    },
+    /// `FMOD_DSP_TYPE_LOWPASS_SIMPLE` (20): 1-pole low-pass filter.
+    LowpassSimple { cutoff_hz: f32 },
+    /// `FMOD_DSP_TYPE_HIGHPASS_SIMPLE` (26): 1-pole high-pass filter.
+    HighpassSimple { cutoff_hz: f32 },
+    /// `FMOD_DSP_TYPE_THREE_EQ` (28): 3-band crossover EQ (`674` instances across RSF banks).
+    ThreeEq {
+        low_gain_db: f32,
+        mid_gain_db: f32,
+        high_gain_db: f32,
+        low_crossover_hz: f32,
+        high_crossover_hz: f32,
+        slope_24db: bool,
+    },
+    /// `FMOD_DSP_TYPE_CONVOLUTIONREVERB` (32): IR convolution reverb metadata.
+    ConvolutionReverb {
+        ir_bytes_len: usize,
+        wet_db: f32,
+        dry_db: f32,
+    },
+    /// Spatial panner (`27`), channel mix (`33`), send (`30`), or other DSP type.
+    Other { dsp_type: u32 },
+}
+
+/// One parsed bus DSP effect (`BEFB` + `PMEF`) from `LIST[BEFX]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FmodBusEffect {
+    pub guid: FmodGuid,
+    pub dsp_type: u32,
+    pub bypassed: bool,
+    pub kind: FmodDspEffectKind,
+}
+
+/// Resolved FMOD Studio event graph (e.g. `event:/engine_int`, `event:/engine_ext`, `event:/turbo`).
+#[derive(Debug, Clone)]
+pub struct FmodEventGraph {
+    pub guid: FmodGuid,
+    pub path: String,
+    /// User property `"fluctuation_length"` (seconds) read by `NgpFmodDaemon.exe` (`0x14000b310`).
+    pub fluctuation_length_s: f32,
+    pub instruments: Vec<FmodLayerInstrument>,
+    /// Active (non-bypassed) DSP bus effects along this event's `MBUS` and `IBUS` mixer chain.
+    pub bus_effects: Vec<FmodBusEffect>,
+}
+
+/// Complete parsed FMOD Studio bank (FSB5 sound headers + `RIFF/FEV` Studio project graph + strings).
+#[derive(Debug, Clone)]
+pub struct FmodStudioProject {
+    pub bank: FmodBank,
+    pub strings: HashMap<FmodGuid, String>,
+    pub parameters: Vec<FmodParameterDef>,
+    /// Events keyed by exact FMOD path (e.g. `"event:/engine_int"`).
+    pub events: HashMap<String, FmodEventGraph>,
+    /// All parsed bus DSP effects from `LIST[BEFX]` keyed by GUID.
+    pub bus_effects: HashMap<FmodGuid, FmodBusEffect>,
+}
+
+impl FmodStudioProject {
+    /// Parses a `.bank` and optional sibling `.strings.bank` into a complete playable Studio graph.
+    pub fn parse(bank_bytes: &[u8], strings_bytes: Option<&[u8]>) -> Result<Self> {
+        let bank = FmodBank::parse(bank_bytes)?;
+        let strings = match strings_bytes {
+            Some(sb) => parse_strings_bank_stdt(sb)?,
+            None => HashMap::new(),
+        };
+
+        let proj_slice = find_list_body(bank_bytes, 12, bank_bytes.len(), b"PROJ")
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "FEV",
+                detail: "missing LIST[PROJ] chunk in .bank".to_string(),
+            })?;
+
+        let mut list_ranges: HashMap<[u8; 4], (usize, usize)> = HashMap::new();
+        for ch in iter_riff_chunks(bank_bytes, proj_slice.0, proj_slice.1) {
+            if ch.id == *b"LIST"
+                && let Some(sub) = ch.list_type
+            {
+                list_ranges.insert(sub, (ch.body_start, ch.body_end));
+            }
+        }
+
+        // 1. Parse PRMS (`PARM` -> `PRMB`)
+        let mut param_map: HashMap<FmodGuid, FmodParameterDef> = HashMap::new();
+        let mut parameters = Vec::new();
+        if let Some((s, e)) = list_ranges.get(b"PRMS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"LIST" && ch.list_type == Some(*b"PARM") {
+                    for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                        if sub.id == *b"PRMB"
+                            && let Some(pdef) = parse_prmb(&bank_bytes[sub.body_start..sub.body_end])
+                        {
+                            param_map.insert(pdef.guid, pdef.clone());
+                            parameters.push(pdef);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Parse MPGS (`MAP `)
+        let mut maps: HashMap<FmodGuid, FmodMap> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"MPGS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"MAP "
+                    && let Some((guid, map)) = parse_map_chunk(&bank_bytes[ch.body_start..ch.body_end])
+                {
+                    maps.insert(guid, map);
+                }
+            }
+        }
+
+        // 3. Parse CRVS (`CURV`)
+        let mut curves: HashMap<FmodGuid, FmodCurve> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"CRVS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"CURV"
+                    && let Some((guid, curv)) = parse_curv_chunk(&bank_bytes[ch.body_start..ch.body_end])
+                {
+                    curves.insert(guid, curv);
+                }
+            }
+        }
+
+        // 4. Parse CTRS (`CTRL`)
+        let mut ctrls: HashMap<FmodGuid, (FmodGuid, u32)> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"CTRS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"CTRL" {
+                    let b = &bank_bytes[ch.body_start..ch.body_end];
+                    if b.len() >= 52
+                        && let (Some(g), Some(curv_g)) =
+                            (FmodGuid::from_slice(&b[0..16]), FmodGuid::from_slice(&b[32..48]))
+                    {
+                        let pid = u32::from_le_bytes(b[48..52].try_into().unwrap());
+                        ctrls.insert(g, (curv_g, pid));
+                    }
+                }
+            }
+        }
+
+        // 5. Parse PMLS (`PMLO` -> `PMLB` + `CTRO`) and build `ctrl_guid -> param_name_lower`
+        let mut pmlos: HashMap<FmodGuid, RawPmlo> = HashMap::new();
+        let mut ctrl_to_param: HashMap<FmodGuid, String> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"PMLS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"LIST" && ch.list_type == Some(*b"PMLO") {
+                    let mut pmlb_bytes: Option<&[u8]> = None;
+                    let mut ctro_bytes: Option<&[u8]> = None;
+                    for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                        if sub.id == *b"PMLB" {
+                            pmlb_bytes = Some(&bank_bytes[sub.body_start..sub.body_end]);
+                        } else if sub.id == *b"CTRO" {
+                            ctro_bytes = Some(&bank_bytes[sub.body_start..sub.body_end]);
+                        }
+                    }
+                    if let Some(pmlb) = pmlb_bytes
+                        && pmlb.len() >= 34
+                        && let (Some(pg), Some(param_g)) =
+                            (FmodGuid::from_slice(&pmlb[0..16]), FmodGuid::from_slice(&pmlb[16..32]))
+                    {
+                        let param_name = param_map
+                            .get(&param_g)
+                            .map(|p| p.name.to_ascii_lowercase())
+                            .or_else(|| {
+                                strings
+                                    .get(&param_g)
+                                    .and_then(|s| s.rsplit('/').next())
+                                    .map(str::to_ascii_lowercase)
+                            })
+                            .unwrap_or_default();
+
+                        let mut triggers = Vec::new();
+                        if let Some((items, _)) = read_packed_fixed_array(pmlb, 32) {
+                            for item in items {
+                                if item.len() >= 24
+                                    && let Some(ig) = FmodGuid::from_slice(&item[0..16])
+                                {
+                                    let x0 = f32::from_le_bytes(item[16..20].try_into().unwrap());
+                                    let x1 = f32::from_le_bytes(item[20..24].try_into().unwrap());
+                                    triggers.push((ig, x0, x1));
+                                }
+                            }
+                        }
+
+                        if let Some(ctro) = ctro_bytes
+                            && let Some((citems, _)) = read_packed_fixed_array(ctro, 0)
+                        {
+                            for ci in citems {
+                                if let Some(cg) = FmodGuid::from_slice(ci) {
+                                    ctrl_to_param.insert(cg, param_name.clone());
+                                }
+                            }
+                        }
+
+                        pmlos.insert(
+                            pg,
+                            RawPmlo {
+                                param_name,
+                                triggers,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6. Parse WAVS (`WAV ` -> `(snd_index, sample_index)`)
+        let mut wavs: HashMap<FmodGuid, (usize, usize)> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"WAVS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"WAV " {
+                    let b = &bank_bytes[ch.body_start..ch.body_end];
+                    if b.len() >= 26
+                        && let Some(g) = FmodGuid::from_slice(&b[0..16])
+                    {
+                        let snd_idx = usize::from(u16::from_le_bytes(b[18..20].try_into().unwrap()));
+                        let smp_idx = u32::from_le_bytes(b[22..26].try_into().unwrap()) as usize;
+                        wavs.insert(g, (snd_idx, smp_idx));
+                    }
+                }
+            }
+        }
+
+        // 7. Parse SEFX (`SEFF` -> `SEFB` + `PRPS`) send effects (used by 24/57 RSF banks!)
+        let mut seffs: HashMap<FmodGuid, RawSeff> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"SEFX") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"LIST" && ch.list_type == Some(*b"SEFF") {
+                    let mut guid = None;
+                    let mut target_rbus = FmodGuid::default();
+                    let mut level_db = 0.0f32;
+                    let mut props = ParsedProps::default();
+                    for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                        if sub.id == *b"SEFB" {
+                            let b = &bank_bytes[sub.body_start..sub.body_end];
+                            if b.len() >= 36 {
+                                guid = FmodGuid::from_slice(&b[0..16]);
+                                target_rbus = FmodGuid::from_slice(&b[16..32]).unwrap_or_default();
+                                let v = f32::from_le_bytes(b[32..36].try_into().unwrap());
+                                level_db = if v.is_finite() { v } else { 0.0 };
+                            }
+                        } else if sub.id == *b"LIST" && sub.list_type == Some(*b"PRPS") {
+                            props = parse_prps_list(
+                                bank_bytes,
+                                sub.body_start,
+                                sub.body_end,
+                                &maps,
+                                &curves,
+                                &ctrls,
+                                &ctrl_to_param,
+                            );
+                        }
+                    }
+                    if let Some(g) = guid {
+                        seffs.insert(
+                            g,
+                            RawSeff {
+                                target_rbus,
+                                level_db,
+                                props,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 7b. Parse BEFX (`BEFF` -> `BEFB` + `PMEF`) bus DSP effects across all 57 RSF banks.
+        let mut bus_effects: HashMap<FmodGuid, FmodBusEffect> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"BEFX") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"LIST" && ch.list_type == Some(*b"BEFF") {
+                    let mut befb: Option<&[u8]> = None;
+                    let mut pmef: Option<&[u8]> = None;
+                    for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                        if sub.id == *b"BEFB" {
+                            befb = Some(&bank_bytes[sub.body_start..sub.body_end]);
+                        } else if sub.id == *b"PMEF" {
+                            pmef = Some(&bank_bytes[sub.body_start..sub.body_end]);
+                        }
+                    }
+                    if let (Some(hb), Some(pb)) = (befb, pmef)
+                        && let Some(eff) = parse_beff_effect(hb, pb)
+                    {
+                        bus_effects.insert(eff.guid, eff);
+                    }
+                }
+            }
+        }
+
+        // 8. Parse GBSS, RBSS, MBSS & IBSS (`GBUS` / `RBUS` / `MBUS` / `IBUS`)
+        let mut buses: HashMap<FmodGuid, RawBus> = HashMap::new();
+        for (list_tag, item_tag, hdr_tag) in [
+            (*b"GBSS", *b"GBUS", *b"GBSB"),
+            (*b"RBSS", *b"RBUS", *b"RBSB"),
+            (*b"MBSS", *b"MBUS", *b"MBSB"),
+            (*b"IBSS", *b"IBUS", *b"IBSB"),
+        ] {
+            if let Some((s, e)) = list_ranges.get(&list_tag) {
+                for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                    if ch.id == *b"LIST" && ch.list_type == Some(item_tag) {
+                        let mut guid = None;
+                        let mut parent_guid = FmodGuid::default();
+                        let mut vol_db = 0.0f32;
+                        let mut pitch_st = 0.0f32;
+                        let mut pre_effects = Vec::new();
+                        let mut post_effects = Vec::new();
+                        let mut props = ParsedProps::default();
+                        for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                            if sub.id == hdr_tag {
+                                let hb = &bank_bytes[sub.body_start..sub.body_end];
+                                guid = FmodGuid::from_slice(hb);
+                                if hb.len() >= 34 {
+                                    parent_guid =
+                                        FmodGuid::from_slice(&hb[18..34]).unwrap_or_default();
+                                }
+                            } else if sub.id == *b"BUS " {
+                                if let Some(parsed) =
+                                    parse_bus_chunk(&bank_bytes[sub.body_start..sub.body_end])
+                                {
+                                    vol_db = parsed.volume_db;
+                                    pitch_st = parsed.pitch_semitones;
+                                    pre_effects = parsed.pre_effects;
+                                    post_effects = parsed.post_effects;
+                                }
+                            } else if sub.id == *b"LIST" && sub.list_type == Some(*b"PRPS") {
+                                props = parse_prps_list(
+                                    bank_bytes,
+                                    sub.body_start,
+                                    sub.body_end,
+                                    &maps,
+                                    &curves,
+                                    &ctrls,
+                                    &ctrl_to_param,
+                                );
+                            }
+                        }
+                        if let Some(g) = guid {
+                            buses.insert(
+                                g,
+                                RawBus {
+                                    parent_guid,
+                                    volume_db: vol_db,
+                                    pitch_semitones: pitch_st,
+                                    pre_effects,
+                                    post_effects,
+                                    props,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Parse WAIS (`WAIT` -> `WAIB` + `INST` + `PRPS`)
+        let mut waits: HashMap<FmodGuid, RawWait> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"WAIS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"LIST" && ch.list_type == Some(*b"WAIT") {
+                    let mut wait_g = None;
+                    let mut wav_g = FmodGuid::default();
+                    let mut inst = RawInst::default();
+                    let mut props = ParsedProps::default();
+                    for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                        if sub.id == *b"WAIB" {
+                            let b = &bank_bytes[sub.body_start..sub.body_end];
+                            if b.len() >= 32 {
+                                wait_g = FmodGuid::from_slice(&b[0..16]);
+                                wav_g = FmodGuid::from_slice(&b[16..32]).unwrap_or_default();
+                            }
+                        } else if sub.id == *b"INST" {
+                            if let Some(parsed) = parse_inst_chunk(
+                                &bank_bytes[sub.body_start..sub.body_end],
+                                &param_map,
+                                &strings,
+                            ) {
+                                inst = parsed;
+                            }
+                        } else if sub.id == *b"LIST" && sub.list_type == Some(*b"PRPS") {
+                            props = parse_prps_list(
+                                bank_bytes,
+                                sub.body_start,
+                                sub.body_end,
+                                &maps,
+                                &curves,
+                                &ctrls,
+                                &ctrl_to_param,
+                            );
+                        }
+                    }
+                    if let Some(g) = wait_g {
+                        waits.insert(g, RawWait { wav_g, inst, props });
+                    }
+                }
+            }
+        }
+
+        // 9. Parse MUIS (`MUIT` -> `MUIB` + `PLST` + `INST` + `PRPS`)
+        let mut muits: HashMap<FmodGuid, RawMuit> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"MUIS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"LIST" && ch.list_type == Some(*b"MUIT") {
+                    let mut muit_g = None;
+                    let mut entries = Vec::new();
+                    let mut inst = RawInst::default();
+                    let mut props = ParsedProps::default();
+                    for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                        if sub.id == *b"MUIB" {
+                            muit_g = FmodGuid::from_slice(&bank_bytes[sub.body_start..sub.body_end]);
+                        } else if sub.id == *b"PLST" {
+                            let b = &bank_bytes[sub.body_start..sub.body_end];
+                            if b.len() >= 10
+                                && let Some((items, _)) = read_packed_fixed_array(b, 8)
+                            {
+                                for it in items {
+                                    if it.len() >= 20
+                                        && let Some(cg) = FmodGuid::from_slice(&it[0..16])
+                                    {
+                                        let weight =
+                                            f32::from_le_bytes(it[16..20].try_into().unwrap());
+                                        entries.push((cg, weight));
+                                    }
+                                }
+                            }
+                        } else if sub.id == *b"INST" {
+                            if let Some(parsed) = parse_inst_chunk(
+                                &bank_bytes[sub.body_start..sub.body_end],
+                                &param_map,
+                                &strings,
+                            ) {
+                                inst = parsed;
+                            }
+                        } else if sub.id == *b"LIST" && sub.list_type == Some(*b"PRPS") {
+                            props = parse_prps_list(
+                                bank_bytes,
+                                sub.body_start,
+                                sub.body_end,
+                                &maps,
+                                &curves,
+                                &ctrls,
+                                &ctrl_to_param,
+                            );
+                        }
+                    }
+                    if let Some(g) = muit_g {
+                        muits.insert(
+                            g,
+                            RawMuit {
+                                entries,
+                                inst,
+                                props,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 10. Parse EVTS (`EVNT` -> `EVTB`) and resolve every event into flat `FmodLayerInstrument`s!
+        let mut events = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"EVTS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"LIST" && ch.list_type == Some(*b"EVNT") {
+                    for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                        if sub.id == *b"EVTB" {
+                            let evtb = &bank_bytes[sub.body_start..sub.body_end];
+                            if let Some(ev) = resolve_event(
+                                evtb,
+                                &bank,
+                                &strings,
+                                &pmlos,
+                                &wavs,
+                                &buses,
+                                &seffs,
+                                &bus_effects,
+                                &waits,
+                                &muits,
+                            ) {
+                                events.insert(ev.path.clone(), ev);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            bank,
+            strings,
+            parameters,
+            events,
+            bus_effects,
+        })
+    }
+
+    /// Returns an event graph by path (case-insensitive fallback).
+    #[must_use]
+    pub fn event(&self, path: &str) -> Option<&FmodEventGraph> {
+        self.events.get(path).or_else(|| {
+            self.events
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(path))
+                .map(|(_, v)| v)
+        })
+    }
+}
+
+/// Decodes FMOD Studio's `.strings.bank` `STDT` radix-tree string table (`57/57` RSF banks verified).
+pub fn parse_strings_bank_stdt(strings_bank_bytes: &[u8]) -> Result<HashMap<FmodGuid, String>> {
+    if strings_bank_bytes.len() < 12
+        || &strings_bank_bytes[0..4] != b"RIFF"
+        || &strings_bank_bytes[8..12] != b"FEV "
+    {
+        return Err(FormatError::InvalidMagic {
+            expected: "RIFF/FEV ",
+            actual: format!("{:02x?}", &strings_bank_bytes[..strings_bank_bytes.len().min(12)]),
+        });
+    }
+    let Some((ps, pe)) = find_list_body(strings_bank_bytes, 12, strings_bank_bytes.len(), b"PROJ")
+    else {
+        return Ok(HashMap::new());
+    };
+    let mut stdt = None;
+    for ch in iter_riff_chunks(strings_bank_bytes, ps, pe) {
+        if ch.id == *b"STDT" {
+            stdt = Some(&strings_bank_bytes[ch.body_start..ch.body_end]);
+            break;
+        }
+    }
+    let Some(st) = stdt else {
+        return Ok(HashMap::new());
+    };
+    if st.len() < 12 {
+        return Ok(HashMap::new());
+    }
+    let ver = u32::from_le_bytes(st[0..4].try_into().unwrap());
+    if ver != 1 {
+        return Err(FormatError::UnsupportedVersion {
+            format: "FMOD STDT",
+            version: ver,
+        });
+    }
+
+    let Some((node_slices, pos)) = read_packed_fixed_array(st, 4) else {
+        return Ok(HashMap::new());
+    };
+    let mut nodes = Vec::with_capacity(node_slices.len());
+    for b in node_slices {
+        if b.len() < 8 {
+            return Ok(HashMap::new());
+        }
+        let str_off = u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16);
+        let child_or_guid = u32::from(b[4]) | (u32::from(b[5]) << 8) | (u32::from(b[6]) << 16);
+        let num_children = b[7];
+        nodes.push((str_off, child_or_guid, num_children));
+    }
+
+    let Some((guid_slices, pos)) = read_packed_fixed_array(st, pos) else {
+        return Ok(HashMap::new());
+    };
+    let mut guids = Vec::with_capacity(guid_slices.len());
+    for gs in guid_slices {
+        guids.push(FmodGuid::from_slice(gs).unwrap_or_default());
+    }
+
+    if pos + 2 > st.len() {
+        return Ok(HashMap::new());
+    }
+    let str_base = pos + 2;
+    let str_pool = &st[str_base..];
+
+    let mut out = HashMap::with_capacity(guids.len());
+    if !nodes.is_empty() {
+        walk_stdt_radix(&nodes, &guids, str_pool, 0, "", &mut out);
+    }
+    Ok(out)
+}
+
+fn walk_stdt_radix(
+    nodes: &[(u32, u32, u8)],
+    guids: &[FmodGuid],
+    str_pool: &[u8],
+    idx: usize,
+    prefix: &str,
+    out: &mut HashMap<FmodGuid, String>,
+) {
+    let Some(&(str_off, child_or_guid, num_children)) = nodes.get(idx) else {
+        return;
+    };
+    let mut cur = prefix.to_string();
+    if str_off != 0x00FF_FFFF {
+        let start = str_off as usize;
+        if start < str_pool.len() {
+            let tail = &str_pool[start..];
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            cur.push_str(&String::from_utf8_lossy(&tail[..end]));
+        }
+    }
+    if num_children == 0 {
+        if let Some(&g) = guids.get(child_or_guid as usize) {
+            out.insert(g, cur);
+        }
+    } else {
+        for c in 0..usize::from(num_children) {
+            walk_stdt_radix(
+                nodes,
+                guids,
+                str_pool,
+                child_or_guid as usize + c,
+                &cur,
+                out,
+            );
+        }
+    }
+}
+
+/// Matched RSF `AudioFMOD/*.bank` + `*.strings.bank` pair for a car.
+#[derive(Debug, Clone)]
+pub struct ResolvedFmodBank {
+    pub bank_name: String,
+    pub bank_path: PathBuf,
+    pub strings_path: Option<PathBuf>,
+    pub master_volume: f32,
+}
+
+/// Resolves the authentic RSF `AudioFMOD/*.bank` for `car_name` (and optional car directory name).
+///
+/// Resolution priority:
+/// 1. Explicit `AudioFMOD/AudioFMOD.ini` override (`enableFMOD=true`, `[CarXX]` if present — future slot use)
+/// 2. Exact / best match against `AudioFMOD/readme.*.txt`'s `NGP car` / `NGP cars` declarations
+/// 3. Normalized token matching against `AudioFMOD/*.bank` filenames (preferring standard over `_broken_exhaust`)
+#[must_use]
+pub fn resolve_fmod_bank_for_car(
+    game_root: &Path,
+    car_name: &str,
+    car_folder: Option<&str>,
+) -> Option<ResolvedFmodBank> {
+    let fmod_dir = game_root.join("AudioFMOD");
+    if !fmod_dir.is_dir() {
+        return None;
+    }
+
+    // Respect `AudioFMOD/AudioFMOD.ini` if explicitly disabled (`enableFMOD=false`).
+    let ini_path = fmod_dir.join("AudioFMOD.ini");
+    if ini_path.is_file()
+        && let Ok(bytes) = fs::read(&ini_path)
+    {
+        let doc = IniDoc::parse_bytes(&bytes);
+        if let Some(val) = doc.get("Settings", "enableFMOD")
+            && (val.eq_ignore_ascii_case("false") || val == "0")
+        {
+            return None;
+        }
+    }
+
+    // Collect all `.bank` files (excluding `.strings.bank` and `master`).
+    let mut bank_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&fmod_dir).ok()?.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let low = fname.to_ascii_lowercase();
+        if !low.ends_with(".bank") || low.ends_with(".strings.bank") || low.starts_with("master") {
+            continue;
+        }
+        let stem = fname[..fname.len() - 5].to_string();
+        bank_files.push((stem, p));
+    }
+    bank_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let query_tokens = extract_car_tokens(car_name, car_folder);
+    if query_tokens.is_empty() {
+        return None;
+    }
+
+    // Build readme-assisted candidate descriptions (`NGP car(s)` lines in `readme.<stem>.txt`).
+    let mut readme_entries: Vec<(String, Vec<String>)> = Vec::new();
+    for entry in fs::read_dir(&fmod_dir).ok()?.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let low = fname.to_ascii_lowercase();
+        if low.starts_with("readme.") && low.ends_with(".txt") {
+            let key = low[7..low.len() - 4].to_string();
+            if let Ok(raw) = fs::read(entry.path()) {
+                let text = String::from_utf8_lossy(&raw);
+                let mut car_lines = Vec::new();
+                let mut in_ngp_cars = false;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    let llow = trimmed.to_ascii_lowercase();
+                    if llow.starts_with("ngp car") {
+                        in_ngp_cars = true;
+                        let after = trimmed
+                            .split_once(char::is_whitespace)
+                            .and_then(|(_, r)| r.trim().split_once(char::is_whitespace))
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or("");
+                        if !after.is_empty() {
+                            car_lines.push(after.to_string());
+                        }
+                    } else if in_ngp_cars {
+                        if trimmed.is_empty()
+                            || llow.starts_with("changelog")
+                            || llow.starts_with("note")
+                            || llow.starts_with("install")
+                            || llow.starts_with("author")
+                            || trimmed.starts_with('-')
+                            || trimmed.starts_with('*')
+                        {
+                            in_ngp_cars = false;
+                        } else if line.starts_with(' ') || line.starts_with('\t') {
+                            car_lines.push(trimmed.to_string());
+                        } else {
+                            in_ngp_cars = false;
+                        }
+                    }
+                }
+                if !car_lines.is_empty() {
+                    readme_entries.push((key, car_lines));
+                }
+            }
+        }
+    }
+
+    let query_norm = normalize_car_key(car_name);
+    let folder_norm = car_folder.map(normalize_car_key).unwrap_or_default();
+
+    let mut best: Option<(i32, usize, PathBuf, String)> = None;
+    for (stem, bank_path) in &bank_files {
+        let stem_low = stem.to_ascii_lowercase();
+        let stem_norm = normalize_car_key(stem);
+        // Deprioritize gimmick variants like `_broken_exhaust` unless explicitly named.
+        let variant_penalty = if stem_low.contains("broken_exhaust") && !query_norm.contains("broken")
+        {
+            -80
+        } else {
+            0
+        };
+
+        let mut score = 0i32;
+
+        // 1. Check readme `NGP car(s)` entries associated with this bank stem.
+        for (rm_key, lines) in &readme_entries {
+            let rm_norm = normalize_car_key(rm_key);
+            let rm_matches_bank = *rm_key == stem_low
+                || rm_norm == stem_norm
+                || rm_key.ends_with(&format!("_{stem_low}"))
+                || rm_norm.ends_with(&stem_norm);
+            if !rm_matches_bank {
+                continue;
+            }
+            for line in lines {
+                let lnorm = normalize_car_key(line);
+                if !lnorm.is_empty()
+                    && (lnorm == query_norm
+                        || (!folder_norm.is_empty() && lnorm == folder_norm))
+                {
+                    score = score.max(1000 + variant_penalty);
+                } else {
+                    let ltokens = extract_car_tokens(line, None);
+                    let dice = token_dice_permille(&query_tokens, &ltokens);
+                    if dice >= 640 {
+                        score = score.max(dice + variant_penalty);
+                    }
+                }
+            }
+        }
+
+        // 2. Direct bank filename stem token Dice similarity.
+        let stem_tokens = extract_car_tokens(stem, None);
+        let stem_dice = token_dice_permille(&query_tokens, &stem_tokens);
+        if stem_dice >= 680 {
+            score = score.max(stem_dice - 20 + variant_penalty);
+        }
+
+        if score >= 620 {
+            let candidate_name = format!("{stem}.bank");
+            let tie_len = stem.len();
+            let replace = match &best {
+                None => true,
+                Some((best_score, best_len, _, _)) => {
+                    score > *best_score || (score == *best_score && tie_len < *best_len)
+                }
+            };
+            if replace {
+                best = Some((score, tie_len, bank_path.clone(), candidate_name));
+            }
+        }
+    }
+
+    let (_, _, bank_path, bank_name) = best?;
+    let strings_candidate = fmod_dir.join(format!(
+        "{}.strings.bank",
+        &bank_name[..bank_name.len() - 5]
+    ));
+    let strings_path = strings_candidate.is_file().then_some(strings_candidate);
+
+    Some(ResolvedFmodBank {
+        bank_name,
+        bank_path,
+        strings_path,
+        master_volume: 1.0,
+    })
+}
+
+fn normalize_car_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn extract_car_tokens(name: &str, folder: Option<&str>) -> Vec<String> {
+    const STOP_WORDS: &[&str] = &[
+        "car", "ngp", "kit", "gt", "hf", "type", "sport", "coupe", "4wd", "awd", "max", "pro",
+        "rev1", "b", "l", "bm",
+    ];
+    let mut out = Vec::new();
+    for src in std::iter::once(name).chain(folder) {
+        for raw_tok in src
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+        {
+            // Normalize common RSF shorthand aliases (`126p` -> `126`, `gr4` -> `grp4`, `grb` -> `grpb`).
+            let tok = match raw_tok {
+                "126p" => "126",
+                "gr4" => "grp4",
+                "grb" => "grpb",
+                "gra" => "grpa",
+                "gr2" => "grp2",
+                "gti" | "16v" => continue,
+                other => other,
+            };
+            if tok.len() >= 2 && !STOP_WORDS.contains(&tok) && !out.iter().any(|x| x == tok) {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn token_weight(tok: &str) -> i32 {
+    if tok.chars().any(|c| c.is_ascii_digit()) {
+        3
+    } else if tok.len() >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Symmetric Dice similarity in permille (`0..=1000`), weighted toward model/generation tokens.
+fn token_dice_permille(query: &[String], cand: &[String]) -> i32 {
+    let q_total: i32 = query.iter().map(|t| token_weight(t)).sum();
+    let c_total: i32 = cand.iter().map(|t| token_weight(t)).sum();
+    if q_total == 0 || c_total == 0 {
+        return 0;
+    }
+    let mut matched = 0i32;
+    for q in query {
+        if cand.iter().any(|c| c == q) {
+            matched += token_weight(q);
+        }
+    }
+    (2000 * matched) / (q_total + c_total)
+}
+
+// ============================================================================
+// Internal RIFF / FEV Chunk Helpers
+// ============================================================================
+
+struct RiffChunk {
+    id: [u8; 4],
+    list_type: Option<[u8; 4]>,
+    body_start: usize,
+    body_end: usize,
+}
+
+fn iter_riff_chunks(data: &[u8], start: usize, end: usize) -> Vec<RiffChunk> {
+    let mut out = Vec::new();
+    let end = end.min(data.len());
+    let mut pos = start;
+    while pos + 8 <= end {
+        let id: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
+        let sz = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body = pos + 8;
+        let body_end = body.saturating_add(sz).min(end);
+        let padded = sz.saturating_add(sz & 1);
+        let next = body.saturating_add(padded);
+        if id == *b"LIST" && body + 4 <= body_end {
+            let sub: [u8; 4] = data[body..body + 4].try_into().unwrap();
+            out.push(RiffChunk {
+                id,
+                list_type: Some(sub),
+                body_start: body + 4,
+                body_end,
+            });
+        } else {
+            out.push(RiffChunk {
+                id,
+                list_type: None,
+                body_start: body,
+                body_end,
+            });
+        }
+        if next <= pos || next > end {
+            break;
+        }
+        pos = next;
+    }
+    out
+}
+
+fn find_list_body(data: &[u8], start: usize, end: usize, list_type: &[u8; 4]) -> Option<(usize, usize)> {
+    for ch in iter_riff_chunks(data, start, end) {
+        if ch.id == *b"LIST" && ch.list_type.as_ref() == Some(list_type) {
+            return Some((ch.body_start, ch.body_end));
+        }
+    }
+    None
+}
+
+fn read_packed_varint(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let v16 = u16::from_le_bytes(buf[pos..pos + 2].try_into().ok()?);
+    if (v16 & 1) == 1 {
+        Some((usize::from(v16 >> 1), pos + 2))
+    } else if pos + 4 <= buf.len() {
+        let v32 = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?);
+        Some(((v32 >> 1) as usize, pos + 4))
+    } else {
+        None
+    }
+}
+
+fn read_packed_fixed_array(buf: &[u8], pos: usize) -> Option<(Vec<&[u8]>, usize)> {
+    let (cnt, mut p) = read_packed_varint(buf, pos)?;
+    if cnt == 0 {
+        return Some((Vec::new(), p));
+    }
+    if p + 2 > buf.len() {
+        return None;
+    }
+    let stride = usize::from(u16::from_le_bytes(buf[p..p + 2].try_into().ok()?));
+    p += 2;
+    let total = cnt.checked_mul(stride)?;
+    if p + total > buf.len() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        items.push(&buf[p + i * stride..p + (i + 1) * stride]);
+    }
+    Some((items, p + total))
+}
+
+fn parse_prmb(b: &[u8]) -> Option<FmodParameterDef> {
+    if b.len() < 26 {
+        return None;
+    }
+    let guid = FmodGuid::from_slice(&b[0..16])?;
+    let param_type = u32::from_le_bytes(b[16..20].try_into().ok()?);
+    let name_len = usize::from(u16::from_le_bytes(b[24..26].try_into().ok()?));
+    let tail_off = 26 + name_len;
+    if tail_off + 12 > b.len() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&b[26..tail_off]).to_string();
+    let min = f32::from_le_bytes(b[tail_off..tail_off + 4].try_into().ok()?);
+    let max = f32::from_le_bytes(b[tail_off + 4..tail_off + 8].try_into().ok()?);
+    let default_value = f32::from_le_bytes(b[tail_off + 8..tail_off + 12].try_into().ok()?);
+    Some(FmodParameterDef {
+        guid,
+        name,
+        param_type,
+        min,
+        max,
+        default_value,
+    })
+}
+
+fn parse_map_chunk(b: &[u8]) -> Option<(FmodGuid, FmodMap)> {
+    let guid = FmodGuid::from_slice(b)?;
+    let (items, _) = read_packed_fixed_array(b, 16)?;
+    let mut points = Vec::with_capacity(items.len());
+    for it in items {
+        if it.len() >= 8 {
+            let x = f32::from_le_bytes(it[0..4].try_into().ok()?);
+            let y = f32::from_le_bytes(it[4..8].try_into().ok()?);
+            points.push((x, y));
+        }
+    }
+    Some((guid, FmodMap { points }))
+}
+
+fn parse_curv_chunk(b: &[u8]) -> Option<(FmodGuid, FmodCurve)> {
+    if b.len() < 34 {
+        return None;
+    }
+    let guid = FmodGuid::from_slice(&b[0..16])?;
+    let (items, _) = read_packed_fixed_array(b, 32)?;
+    let mut points = Vec::with_capacity(items.len());
+    for it in items {
+        if it.len() >= 16 {
+            let x = f32::from_le_bytes(it[0..4].try_into().ok()?);
+            let y = f32::from_le_bytes(it[4..8].try_into().ok()?);
+            let shape = f32::from_le_bytes(it[8..12].try_into().ok()?);
+            let point_type = u32::from_le_bytes(it[12..16].try_into().ok()?);
+            points.push(FmodCurvePoint {
+                x,
+                y,
+                shape,
+                point_type,
+            });
+        }
+    }
+    Some((guid, FmodCurve { points }))
+}
+
+struct ParsedBusChunk {
+    volume_db: f32,
+    pitch_semitones: f32,
+    pre_effects: Vec<FmodGuid>,
+    post_effects: Vec<FmodGuid>,
+}
+
+fn parse_bus_chunk(bus: &[u8]) -> Option<ParsedBusChunk> {
+    if bus.len() < 15 {
+        return None;
+    }
+    let (pre_raw, p1) = read_packed_fixed_array(bus, 5)?;
+    let (post_raw, p2) = read_packed_fixed_array(bus, p1)?;
+    if p2 + 10 > bus.len() {
+        return None;
+    }
+    let pre_effects = pre_raw
+        .into_iter()
+        .filter_map(FmodGuid::from_slice)
+        .collect();
+    let post_effects = post_raw
+        .into_iter()
+        .filter_map(FmodGuid::from_slice)
+        .collect();
+    let vol = f32::from_le_bytes(bus[p2 + 2..p2 + 6].try_into().ok()?);
+    let pitch = f32::from_le_bytes(bus[p2 + 6..p2 + 10].try_into().ok()?);
+    let vol = if vol.is_finite() { vol } else { 0.0 };
+    let pitch = if pitch.is_finite() { pitch } else { 0.0 };
+    Some(ParsedBusChunk {
+        volume_db: vol,
+        pitch_semitones: pitch,
+        pre_effects,
+        post_effects,
+    })
+}
+
+#[derive(Default, Clone)]
+struct ParsedProps {
+    fade_curves: Vec<FmodBoundCurve>,
+    volume_db_curves: Vec<FmodBoundCurve>,
+    pitch_semitone_curves: Vec<FmodBoundCurve>,
+}
+
+fn parse_prps_list(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    maps: &HashMap<FmodGuid, FmodMap>,
+    curves: &HashMap<FmodGuid, FmodCurve>,
+    ctrls: &HashMap<FmodGuid, (FmodGuid, u32)>,
+    ctrl_to_param: &HashMap<FmodGuid, String>,
+) -> ParsedProps {
+    let mut out = ParsedProps::default();
+    for ch in iter_riff_chunks(data, start, end) {
+        if ch.id != *b"PROP" {
+            continue;
+        }
+        let b = &data[ch.body_start..ch.body_end];
+        if b.len() < 26 {
+            continue;
+        }
+        let pid = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        let map_g = FmodGuid::from_slice(&b[8..24]).unwrap_or_default();
+        let map = maps.get(&map_g).cloned();
+        let Some((ctrl_items, _)) = read_packed_fixed_array(b, 24) else {
+            continue;
+        };
+        for ci in ctrl_items {
+            let Some(cg) = FmodGuid::from_slice(ci) else {
+                continue;
+            };
+            let Some(&(curv_g, _)) = ctrls.get(&cg) else {
+                continue;
+            };
+            let Some(curve) = curves.get(&curv_g).cloned() else {
+                continue;
+            };
+            let Some(param_name) = ctrl_to_param.get(&cg).cloned() else {
+                continue;
+            };
+            let bound = FmodBoundCurve {
+                param_name,
+                curve,
+                map: map.clone(),
+            };
+            match pid {
+                0 => out.volume_db_curves.push(bound),
+                1 => out.pitch_semitone_curves.push(bound),
+                4 => out.fade_curves.push(bound),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default, Clone)]
+struct RawInst {
+    volume_db: f32,
+    pitch_semitones: f32,
+    loop_count: i32,
+    autopitch_param: Option<String>,
+    autopitch_root: f32,
+    output_gbus: FmodGuid,
+}
+
+fn parse_inst_chunk(
+    b: &[u8],
+    param_map: &HashMap<FmodGuid, FmodParameterDef>,
+    strings: &HashMap<FmodGuid, String>,
+) -> Option<RawInst> {
+    if b.len() < 99 {
+        return None;
+    }
+    let volume_db = f32::from_le_bytes(b[16..20].try_into().ok()?);
+    let pitch_semitones = f32::from_le_bytes(b[20..24].try_into().ok()?);
+    let loop_count = i32::from_le_bytes(b[24..28].try_into().ok()?);
+    let ap_guid = FmodGuid::from_slice(&b[53..69]).unwrap_or_default();
+    let autopitch_root = f32::from_le_bytes(b[69..73].try_into().ok()?);
+    let output_gbus = FmodGuid::from_slice(&b[83..99]).unwrap_or_default();
+
+    let autopitch_param = if !ap_guid.is_zero() && autopitch_root.is_finite() && autopitch_root > 0.0
+    {
+        param_map
+            .get(&ap_guid)
+            .map(|p| p.name.to_ascii_lowercase())
+            .or_else(|| {
+                strings
+                    .get(&ap_guid)
+                    .and_then(|s| s.rsplit('/').next())
+                    .map(str::to_ascii_lowercase)
+            })
+    } else {
+        None
+    };
+
+    Some(RawInst {
+        volume_db: if volume_db.is_finite() { volume_db } else { 0.0 },
+        pitch_semitones: if pitch_semitones.is_finite() {
+            pitch_semitones
+        } else {
+            0.0
+        },
+        loop_count,
+        autopitch_param,
+        autopitch_root,
+        output_gbus,
+    })
+}
+
+struct RawPmlo {
+    param_name: String,
+    triggers: Vec<(FmodGuid, f32, f32)>,
+}
+
+struct RawSeff {
+    target_rbus: FmodGuid,
+    level_db: f32,
+    props: ParsedProps,
+}
+
+struct RawBus {
+    parent_guid: FmodGuid,
+    volume_db: f32,
+    pitch_semitones: f32,
+    pre_effects: Vec<FmodGuid>,
+    post_effects: Vec<FmodGuid>,
+    props: ParsedProps,
+}
+
+struct RawWait {
+    wav_g: FmodGuid,
+    inst: RawInst,
+    props: ParsedProps,
+}
+
+struct RawMuit {
+    entries: Vec<(FmodGuid, f32)>,
+    inst: RawInst,
+    props: ParsedProps,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_event(
+    evtb: &[u8],
+    bank: &FmodBank,
+    strings: &HashMap<FmodGuid, String>,
+    pmlos: &HashMap<FmodGuid, RawPmlo>,
+    wavs: &HashMap<FmodGuid, (usize, usize)>,
+    buses: &HashMap<FmodGuid, RawBus>,
+    seffs: &HashMap<FmodGuid, RawSeff>,
+    bus_effects_map: &HashMap<FmodGuid, FmodBusEffect>,
+    waits: &HashMap<FmodGuid, RawWait>,
+    muits: &HashMap<FmodGuid, RawMuit>,
+) -> Option<FmodEventGraph> {
+    if evtb.len() < 95 {
+        return None;
+    }
+    let guid = FmodGuid::from_slice(&evtb[0..16])?;
+    let path = strings.get(&guid)?.clone();
+    let ibus_g = FmodGuid::from_slice(&evtb[48..64]).unwrap_or_default();
+    let mbus_g = FmodGuid::from_slice(&evtb[64..80]).unwrap_or_default();
+    let (pmlo_items, after_pmlos) = read_packed_fixed_array(evtb, 93)?;
+
+    // Accumulate the FMOD Studio mixer routing chain (`IBUS` -> `bus:/internal/engine_int` -> `bus:/internal` -> `bus:/`)
+    // and collect active DSP bus effects (`MBUS` + mixer chain).
+    let mut mixer_bus_volume_db = 0.0f32;
+    let mut event_bus_effects: Vec<FmodBusEffect> = Vec::new();
+    let mut push_bus_effects = |b: &RawBus| {
+        for eg in b.pre_effects.iter().chain(b.post_effects.iter()) {
+            if let Some(eff) = bus_effects_map.get(eg)
+                && !eff.bypassed
+                && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
+                && !event_bus_effects.iter().any(|existing| existing.guid == eff.guid)
+            {
+                event_bus_effects.push(eff.clone());
+            }
+        }
+    };
+    if let Some(mb) = buses.get(&mbus_g) {
+        push_bus_effects(mb);
+    }
+    let mut cur_bus = ibus_g;
+    for _ in 0..8 {
+        if cur_bus.is_zero() {
+            break;
+        }
+        let Some(b) = buses.get(&cur_bus) else {
+            break;
+        };
+        mixer_bus_volume_db += b.volume_db;
+        push_bus_effects(b);
+        cur_bus = b.parent_guid;
+    }
+
+    // Parse optional user property `"fluctuation_length"` right after the PMLO array.
+    let mut fluctuation_length_s = 0.0f32;
+    let needle = b"fluctuation_length";
+    if let Some(rel) = evtb[after_pmlos..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
+        let foff = after_pmlos + rel + needle.len();
+        if foff + 4 <= evtb.len() {
+            let v = f32::from_le_bytes(evtb[foff..foff + 4].try_into().unwrap());
+            if v.is_finite() && v > 0.0 {
+                fluctuation_length_s = v;
+            }
+        }
+    }
+
+    // Collect all instruments referenced by this event's PMLOs, deduplicating by instrument GUID
+    // and merging all `(param_name, start, end)` trigger ranges.
+    let mut inst_order: Vec<FmodGuid> = Vec::new();
+    let mut inst_ranges: HashMap<FmodGuid, Vec<(String, f32, f32)>> = HashMap::new();
+    for pi in pmlo_items {
+        let Some(pg) = FmodGuid::from_slice(pi) else {
+            continue;
+        };
+        let Some(pmlo) = pmlos.get(&pg) else {
+            continue;
+        };
+        for &(ig, x0, x1) in &pmlo.triggers {
+            if !inst_ranges.contains_key(&ig) {
+                inst_order.push(ig);
+            }
+            inst_ranges
+                .entry(ig)
+                .or_default()
+                .push((pmlo.param_name.clone(), x0, x1));
+        }
+    }
+
+    let mbus = buses.get(&mbus_g);
+    let mut instruments = Vec::new();
+
+    for ig in inst_order {
+        let range_gates = inst_ranges.remove(&ig).unwrap_or_default();
+        if let Some(w) = waits.get(&ig) {
+            let Some(&(snd_idx, smp_idx)) = wavs.get(&w.wav_g) else {
+                continue;
+            };
+            let sname = bank
+                .fsb5_sections
+                .get(snd_idx)
+                .and_then(|s| s.samples.get(smp_idx))
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let sample_ref = FmodSampleRef {
+                snd_index: snd_idx,
+                sample_index: smp_idx,
+                sample_name: sname,
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            };
+            instruments.push(build_layer_instrument(
+                vec![sample_ref],
+                false,
+                range_gates,
+                &w.inst,
+                &w.props,
+                w.inst.output_gbus,
+                buses,
+                seffs,
+                mbus,
+                mixer_bus_volume_db,
+            ));
+        } else if let Some(m) = muits.get(&ig) {
+            let mut playlist = Vec::new();
+            for &(child_g, weight) in &m.entries {
+                if let Some(cw) = waits.get(&child_g)
+                    && let Some(&(snd_idx, smp_idx)) = wavs.get(&cw.wav_g)
+                {
+                    let sname = bank
+                        .fsb5_sections
+                        .get(snd_idx)
+                        .and_then(|s| s.samples.get(smp_idx))
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    playlist.push(FmodSampleRef {
+                        snd_index: snd_idx,
+                        sample_index: smp_idx,
+                        sample_name: sname,
+                        weight: weight.max(1.0),
+                        volume_db: cw.inst.volume_db,
+                        pitch_semitones: cw.inst.pitch_semitones,
+                    });
+                }
+            }
+            if !playlist.is_empty() {
+                instruments.push(build_layer_instrument(
+                    playlist,
+                    true,
+                    range_gates,
+                    &m.inst,
+                    &m.props,
+                    m.inst.output_gbus,
+                    buses,
+                    seffs,
+                    mbus,
+                    mixer_bus_volume_db,
+                ));
+            }
+        }
+    }
+
+    Some(FmodEventGraph {
+        guid,
+        path,
+        fluctuation_length_s,
+        instruments,
+        bus_effects: event_bus_effects,
+    })
+}
+
+#[derive(Debug, Clone)]
+enum PmefParam {
+    Float(f32),
+    Int(i32),
+    Bool(bool),
+    DataLen(usize),
+}
+
+impl PmefParam {
+    fn as_f32(&self) -> Option<f32> {
+        match *self {
+            Self::Float(v) if v.is_finite() => Some(v),
+            Self::Int(v) => Some(v as f32),
+            _ => None,
+        }
+    }
+
+    fn as_i32(&self) -> Option<i32> {
+        match *self {
+            Self::Int(v) => Some(v),
+            Self::Bool(v) => Some(i32::from(v)),
+            _ => None,
+        }
+    }
+}
+
+/// Parses one `LIST[BEFF]` (`BEFB` 21-byte header + `PMEF` typed parameter stream).
+fn parse_beff_effect(befb: &[u8], pmef: &[u8]) -> Option<FmodBusEffect> {
+    if befb.len() < 21 || pmef.len() < 4 {
+        return None;
+    }
+    let guid = FmodGuid::from_slice(&befb[0..16])?;
+    let dsp_type = u32::from_le_bytes(befb[16..20].try_into().ok()?);
+    let bypassed = befb[20] != 0;
+
+    let param_count = u32::from_le_bytes(pmef[0..4].try_into().ok()?) as usize;
+    let mut params = Vec::with_capacity(param_count.min(68));
+    let mut off = 4usize;
+    for _ in 0..param_count {
+        if off + 4 > pmef.len() {
+            break;
+        }
+        let ptype = u32::from_le_bytes(pmef[off..off + 4].try_into().ok()?);
+        off += 4;
+        match ptype {
+            0 => {
+                if off + 4 > pmef.len() {
+                    break;
+                }
+                let v = f32::from_le_bytes(pmef[off..off + 4].try_into().ok()?);
+                off += 4;
+                params.push(PmefParam::Float(v));
+            }
+            1 => {
+                if off + 4 > pmef.len() {
+                    break;
+                }
+                let v = i32::from_le_bytes(pmef[off..off + 4].try_into().ok()?);
+                off += 4;
+                params.push(PmefParam::Int(v));
+            }
+            2 => {
+                if off + 1 > pmef.len() {
+                    break;
+                }
+                let v = pmef[off] != 0;
+                off += 1;
+                params.push(PmefParam::Bool(v));
+            }
+            3 => {
+                // Bit-15 continuation `u15` / `u30` DATA blob byte length verified across all 57 banks.
+                if off + 2 > pmef.len() {
+                    break;
+                }
+                let lo = u16::from_le_bytes(pmef[off..off + 2].try_into().ok()?);
+                off += 2;
+                let blen = if (lo & 0x8000) != 0 {
+                    if off + 2 > pmef.len() {
+                        break;
+                    }
+                    let hi = u16::from_le_bytes(pmef[off..off + 2].try_into().ok()?);
+                    off += 2;
+                    usize::from(lo & 0x7FFF) | (usize::from(hi) << 15)
+                } else {
+                    usize::from(lo)
+                };
+                if off.saturating_add(blen) > pmef.len() {
+                    break;
+                }
+                off += blen;
+                params.push(PmefParam::DataLen(blen));
+            }
+            _ => break,
+        }
+    }
+
+    let f = |idx: usize, def: f32| params.get(idx).and_then(PmefParam::as_f32).unwrap_or(def);
+    let i = |idx: usize, def: i32| params.get(idx).and_then(PmefParam::as_i32).unwrap_or(def);
+    let dlen = |idx: usize| match params.get(idx) {
+        Some(PmefParam::DataLen(n)) => *n,
+        _ => 0,
+    };
+
+    let kind = match dsp_type {
+        3 => FmodDspEffectKind::Lowpass {
+            cutoff_hz: f(0, 5000.0).clamp(10.0, 22_000.0),
+            resonance: f(1, 1.0).clamp(0.5, 10.0),
+        },
+        5 => FmodDspEffectKind::Highpass {
+            cutoff_hz: f(0, 5000.0).clamp(10.0, 22_000.0),
+            resonance: f(1, 1.0).clamp(0.5, 10.0),
+        },
+        6 => FmodDspEffectKind::Echo {
+            delay_ms: f(0, 500.0).clamp(1.0, 5000.0),
+            feedback_pct: f(1, 50.0).clamp(0.0, 100.0),
+            dry_db: f(2, 0.0).clamp(-80.0, 10.0),
+            wet_db: f(3, 0.0).clamp(-80.0, 10.0),
+        },
+        7 => FmodDspEffectKind::Fader {
+            gain_db: f(0, 0.0).clamp(-80.0, 12.0),
+        },
+        9 => FmodDspEffectKind::Distortion {
+            level: f(0, 0.5).clamp(0.0, 1.0),
+        },
+        11 => FmodDspEffectKind::Limiter {
+            release_ms: f(0, 10.0).clamp(1.0, 1000.0),
+            ceiling_db: f(1, 0.0).clamp(-12.0, 0.0),
+            max_gain_db: f(2, 0.0).clamp(0.0, 12.0),
+        },
+        12 => FmodDspEffectKind::ParamEq {
+            center_hz: f(0, 8000.0).clamp(20.0, 22_000.0),
+            bandwidth_oct: f(1, 1.0).clamp(0.2, 5.0),
+            gain_db: f(2, 0.0).clamp(-30.0, 30.0),
+        },
+        18 => FmodDspEffectKind::Compressor {
+            threshold_db: f(0, 0.0).clamp(-60.0, 0.0),
+            ratio: f(1, 2.5).clamp(1.0, 50.0),
+            attack_ms: f(2, 20.0).clamp(0.1, 500.0),
+            release_ms: f(3, 200.0).clamp(10.0, 5000.0),
+            gain_makeup_db: f(4, 0.0).clamp(-30.0, 30.0),
+        },
+        19 => FmodDspEffectKind::SfxReverb {
+            decay_ms: f(0, 1500.0).clamp(100.0, 20_000.0),
+            early_delay_ms: f(1, 20.0).clamp(0.0, 300.0),
+            late_delay_ms: f(2, 40.0).clamp(0.0, 100.0),
+            hf_ref_hz: f(3, 5000.0).clamp(20.0, 20_000.0),
+            hf_decay_pct: f(4, 50.0).clamp(10.0, 100.0),
+            diffusion_pct: f(5, 100.0).clamp(0.0, 100.0),
+            density_pct: f(6, 100.0).clamp(0.0, 100.0),
+            low_shelf_freq_hz: f(7, 250.0).clamp(20.0, 1000.0),
+            low_shelf_gain_db: f(8, 0.0).clamp(-36.0, 12.0),
+            high_cut_hz: f(9, 20_000.0).clamp(20.0, 20_000.0),
+            early_late_mix_pct: f(10, 50.0).clamp(0.0, 100.0),
+            wet_db: f(11, -6.0).clamp(-80.0, 20.0),
+            dry_db: f(12, 0.0).clamp(-80.0, 20.0),
+        },
+        20 => FmodDspEffectKind::LowpassSimple {
+            cutoff_hz: f(0, 5000.0).clamp(10.0, 22_000.0),
+        },
+        26 => FmodDspEffectKind::HighpassSimple {
+            cutoff_hz: f(0, 5000.0).clamp(10.0, 22_000.0),
+        },
+        28 => FmodDspEffectKind::ThreeEq {
+            low_gain_db: f(0, 0.0).clamp(-80.0, 10.0),
+            mid_gain_db: f(1, 0.0).clamp(-80.0, 10.0),
+            high_gain_db: f(2, 0.0).clamp(-80.0, 10.0),
+            low_crossover_hz: f(3, 400.0).clamp(10.0, 22_000.0),
+            high_crossover_hz: f(4, 4000.0).clamp(10.0, 22_000.0),
+            slope_24db: i(5, 0) != 0,
+        },
+        32 => FmodDspEffectKind::ConvolutionReverb {
+            ir_bytes_len: dlen(0),
+            wet_db: f(1, 0.0).clamp(-80.0, 10.0),
+            dry_db: f(2, 0.0).clamp(-80.0, 10.0),
+        },
+        _ => FmodDspEffectKind::Other { dsp_type },
+    };
+
+    Some(FmodBusEffect {
+        guid,
+        dsp_type,
+        bypassed,
+        kind,
+    })
+}
+
+/// Recursively resolves all dry and pre/post-fader `SEFF` -> `RBUS` gain paths from `bus_guid`
+/// to the event master bus (`MBUS`), collapsing identical multiband-EQ fan-out clones to unity.
+fn collect_bus_gain_paths(
+    bus_guid: FmodGuid,
+    buses: &HashMap<FmodGuid, RawBus>,
+    seffs: &HashMap<FmodGuid, RawSeff>,
+    acc_db: f32,
+    acc_curves: &[FmodBoundCurve],
+    visited: &mut Vec<FmodGuid>,
+    out: &mut Vec<FmodGainPath>,
+) {
+    if visited.len() >= 6 || visited.contains(&bus_guid) {
+        return;
+    }
+    let Some(bus) = buses.get(&bus_guid) else {
+        out.push(FmodGainPath {
+            base_volume_db: acc_db,
+            volume_db_curves: acc_curves.to_vec(),
+        });
+        return;
+    };
+    visited.push(bus_guid);
+
+    // 1. Pre-fader send effects (`a1` in `BUS `, bypasses this bus's own fader!).
+    for eff_g in &bus.pre_effects {
+        if let Some(seff) = seffs.get(eff_g)
+            && seff.level_db > -79.5
+        {
+            let mut next_curves = acc_curves.to_vec();
+            next_curves.extend(seff.props.volume_db_curves.iter().cloned());
+            collect_bus_gain_paths(
+                seff.target_rbus,
+                buses,
+                seffs,
+                acc_db + seff.level_db,
+                &next_curves,
+                visited,
+                out,
+            );
+        }
+    }
+
+    // 2. Dry fader path + post-fader send effects (`a2` in `BUS `).
+    if bus.volume_db > -79.5 {
+        let dry_db = acc_db + bus.volume_db;
+        let mut dry_curves = acc_curves.to_vec();
+        dry_curves.extend(bus.props.volume_db_curves.iter().cloned());
+
+        out.push(FmodGainPath {
+            base_volume_db: dry_db,
+            volume_db_curves: dry_curves.clone(),
+        });
+
+        for eff_g in &bus.post_effects {
+            if let Some(seff) = seffs.get(eff_g)
+                && seff.level_db > -79.5
+            {
+                let mut post_curves = dry_curves.clone();
+                post_curves.extend(seff.props.volume_db_curves.iter().cloned());
+                collect_bus_gain_paths(
+                    seff.target_rbus,
+                    buses,
+                    seffs,
+                    dry_db + seff.level_db,
+                    &post_curves,
+                    visited,
+                    out,
+                );
+            }
+        }
+    }
+
+    visited.pop();
+}
+
+/// Deduplicates identical parallel gain paths (such as 6-band multiband EQ splits whose bands
+/// recombine to unity gain at the downstream return bus).
+fn deduplicate_gain_paths(paths: Vec<FmodGainPath>) -> Vec<FmodGainPath> {
+    let mut out: Vec<FmodGainPath> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let dup = out.iter().any(|existing| {
+            (existing.base_volume_db - p.base_volume_db).abs() < 1e-3
+                && existing.volume_db_curves.len() == p.volume_db_curves.len()
+                && existing
+                    .volume_db_curves
+                    .iter()
+                    .zip(p.volume_db_curves.iter())
+                    .all(|(a, b)| {
+                        a.param_name == b.param_name
+                            && a.curve.points.len() == b.curve.points.len()
+                            && a.curve
+                                .points
+                                .iter()
+                                .zip(b.curve.points.iter())
+                                .all(|(pa, pb)| (pa.x - pb.x).abs() < 1e-3 && (pa.y - pb.y).abs() < 1e-3)
+                    })
+        });
+        if !dup {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_layer_instrument(
+    samples: Vec<FmodSampleRef>,
+    is_playlist: bool,
+    range_gates: Vec<(String, f32, f32)>,
+    inst: &RawInst,
+    inst_props: &ParsedProps,
+    output_gbus: FmodGuid,
+    buses: &HashMap<FmodGuid, RawBus>,
+    seffs: &HashMap<FmodGuid, RawSeff>,
+    mbus: Option<&RawBus>,
+    mixer_bus_volume_db: f32,
+) -> FmodLayerInstrument {
+    let mut base_volume_db = inst.volume_db + mixer_bus_volume_db;
+    let mut base_pitch_semitones = inst.pitch_semitones;
+    let fade_curves = inst_props.fade_curves.clone();
+    let mut volume_db_curves = inst_props.volume_db_curves.clone();
+    let mut pitch_semitone_curves = inst_props.pitch_semitone_curves.clone();
+
+    if let Some(gb) = buses.get(&output_gbus) {
+        base_pitch_semitones += gb.pitch_semitones;
+        pitch_semitone_curves.extend(gb.props.pitch_semitone_curves.iter().cloned());
+    }
+    if let Some(mb) = mbus {
+        base_volume_db += mb.volume_db;
+        base_pitch_semitones += mb.pitch_semitones;
+        volume_db_curves.extend(mb.props.volume_db_curves.iter().cloned());
+        pitch_semitone_curves.extend(mb.props.pitch_semitone_curves.iter().cloned());
+    }
+
+    let mut raw_paths = Vec::new();
+    if output_gbus.is_zero() {
+        raw_paths.push(FmodGainPath {
+            base_volume_db: 0.0,
+            volume_db_curves: Vec::new(),
+        });
+    } else {
+        let mut visited = Vec::with_capacity(6);
+        collect_bus_gain_paths(
+            output_gbus,
+            buses,
+            seffs,
+            0.0,
+            &[],
+            &mut visited,
+            &mut raw_paths,
+        );
+    }
+    let gain_paths = deduplicate_gain_paths(raw_paths);
+
+    FmodLayerInstrument {
+        samples,
+        is_playlist,
+        range_gates,
+        looping: inst.loop_count < 0,
+        base_volume_db,
+        base_pitch_semitones,
+        autopitch_param: inst.autopitch_param.clone(),
+        autopitch_root: inst.autopitch_root,
+        fade_curves,
+        volume_db_curves,
+        gain_paths,
+        pitch_semitone_curves,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curve_shape_equal_power_crossover_and_step() {
+        // Equal-power fade-in (-0.25) and fade-out (+0.25) meet at ~0.703 (-3 dB).
+        let fade_in = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 6500.0, y: 0.0, shape: -0.25, point_type: 0 },
+                FmodCurvePoint { x: 7200.0, y: 1.0, shape: 0.0, point_type: 0 },
+            ],
+        };
+        let fade_out = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 6500.0, y: 1.0, shape: 0.25, point_type: 0 },
+                FmodCurvePoint { x: 7200.0, y: 0.0, shape: 0.0, point_type: 0 },
+            ],
+        };
+        let mid_in = fade_in.eval(6850.0);
+        let mid_out = fade_out.eval(6850.0);
+        assert!((mid_in - 0.703).abs() < 0.01, "mid_in={mid_in}");
+        assert!((mid_out - 0.703).abs() < 0.01, "mid_out={mid_out}");
+        assert!((mid_in * mid_in + mid_out * mid_out - 1.0).abs() < 0.03);
+
+        // Duplicate x vertical step does not divide by zero.
+        let step = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 1.4, y: 0.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 1.4, y: -42.0, shape: 0.0, point_type: 0 },
+            ],
+        };
+        assert!((step.eval(1.0) - 0.0).abs() < 1e-4);
+        assert!((step.eval(1.4) - (-42.0)).abs() < 1e-4);
+        assert!((step.eval(2.0) - (-42.0)).abs() < 1e-4);
+    }
+}
