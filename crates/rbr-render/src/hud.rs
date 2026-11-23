@@ -11,7 +11,7 @@ const ATLAS_W: u32 = 128;
 const ATLAS_H: u32 = 40;
 const CELL_W: u32 = 8;
 const CELL_H: u32 = 8;
-const MAX_HUD_QUADS: usize = 2048;
+const MAX_HUD_QUADS: usize = 4096;
 
 /// Visual severity color class for the co-driver pacenote badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,9 +85,118 @@ pub enum MenuFocusPane {
     Cars,
 }
 
-/// Complete state snapshot rendered by the native GPU Stage & Car Launcher overlay.
+/// Top-level page tab inside the native GPU launcher / garage / campaign UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuTab {
+    SingleStage = 0,
+    Rally = 1,
+    School = 2,
+    Garage = 3,
+    Controls = 4,
+    Replays = 5,
+}
+
+impl MenuTab {
+    pub const ALL: [Self; 6] = [
+        Self::SingleStage,
+        Self::Rally,
+        Self::School,
+        Self::Garage,
+        Self::Controls,
+        Self::Replays,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SingleStage => "[1] STAGE",
+            Self::Rally => "[2] RALLY",
+            Self::School => "[3] SCHOOL",
+            Self::Garage => "[4] GARAGE",
+            Self::Controls => "[5] CONTROLS",
+            Self::Replays => "[6] REPLAYS",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SingleStage => Self::Rally,
+            Self::Rally => Self::School,
+            Self::School => Self::Garage,
+            Self::Garage => Self::Controls,
+            Self::Controls => Self::Replays,
+            Self::Replays => Self::SingleStage,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::SingleStage => Self::Replays,
+            Self::Rally => Self::SingleStage,
+            Self::School => Self::Rally,
+            Self::Garage => Self::School,
+            Self::Controls => Self::Garage,
+            Self::Replays => Self::Controls,
+        }
+    }
+}
+
+/// Visual tone for a list badge or detail text line in native UI panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuTone {
+    Normal,
+    Heading,
+    Accent,
+    Good,
+    Warning,
+    Danger,
+    Muted,
+}
+
+/// One interactive row inside a left-pane list (Garage slider, Service Park job, School lesson,
+/// Championship rally/stage, Controls calibration, or Replay entry).
+#[derive(Debug, Clone)]
+pub struct MenuPanelRow {
+    pub label: String,
+    pub value_text: String,
+    pub badge: Option<String>,
+    pub badge_tone: MenuTone,
+    /// Optional normalized slider/damage bar in `0.0..=1.0`.
+    pub bar_01: Option<f32>,
+    /// Optional checkbox (`Some(true)` = `[X]`, `Some(false)` = `[ ]`).
+    pub checked: Option<bool>,
+}
+
+/// One formatted line in the right-pane detail / telemetry / standings panel.
+#[derive(Debug, Clone)]
+pub struct MenuDetailLine {
+    pub left: String,
+    pub right: String,
+    pub tone: MenuTone,
+}
+
+/// Declarative two-pane content snapshot rendered for non-SingleStage native UI tabs
+/// (`Rally / Service Park`, `School`, `Garage`, `Controls`, `Replays`).
+#[derive(Debug, Clone)]
+pub struct MenuPanelView {
+    pub header_right: String,
+    pub left_title: String,
+    pub left_rows: Vec<MenuPanelRow>,
+    pub selected_row: usize,
+    pub right_title: String,
+    pub right_lines: Vec<MenuDetailLine>,
+    /// Optional right-pane gauge bar (`(label, fill_01, tone)` — e.g. Service Park clock).
+    pub right_gauge: Option<(String, f32, MenuTone)>,
+    pub footer_summary: String,
+    pub footer_actions: String,
+}
+
+/// Complete state snapshot rendered by the native GPU Stage & Car Launcher + Garage/Campaign overlay.
 #[derive(Debug, Clone)]
 pub struct MenuOverlayState {
+    pub active_tab: MenuTab,
     pub stages: Vec<MenuStageItem>,
     pub cars: Vec<MenuCarItem>,
     pub selected_stage: usize,
@@ -98,6 +207,8 @@ pub struct MenuOverlayState {
     pub ghost_enabled: bool,
     pub has_pb_replay: bool,
     pub status_message: Option<String>,
+    /// Active panel content when `active_tab != MenuTab::SingleStage`.
+    pub panel: Option<MenuPanelView>,
 }
 
 /// Complete per-frame rally HUD data snapshot passed to [`crate::Renderer::set_hud`].
@@ -753,9 +864,9 @@ fn draw_center_banner(b: &mut HudBatch<'_>, banner: &HudBannerDisplay, sw: f32, 
 
 fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh: f32, s: f32) {
     // Full-screen translucent carbon scrim
-    b.rect(0.0, 0.0, sw, sh, srgb(6, 10, 18, 0.90));
+    b.rect(0.0, 0.0, sw, sh, srgb(6, 10, 18, 0.91));
 
-    let pad = 28.0 * s;
+    let pad = 26.0 * s;
     let pw = (sw - pad * 2.0).max(400.0 * s);
     let ph = (sh - pad * 2.0).max(320.0 * s);
     let px = pad;
@@ -763,38 +874,86 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
 
     // Outer frame + rally red header strip
     b.rect(px, py, pw, ph, srgb(12, 17, 27, 0.96));
-    b.rect(px, py, pw, 46.0 * s, srgb(208, 42, 32, 0.96));
+    b.rect(px, py, pw, 42.0 * s, srgb(208, 42, 32, 0.96));
     b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(255, 255, 255, 0.16));
 
     b.text_shadow(
         px + 18.0 * s,
-        py + 13.0 * s,
-        "RBR NATIVE // STAGE & CAR LAUNCHER",
-        2.35 * s,
+        py + 12.0 * s,
+        "RBR NATIVE // RALLY SIMULATOR",
+        2.15 * s,
         srgb(255, 255, 255, 1.0),
     );
-    let counts = format!(
-        "{} STAGES  |  {} CARS",
-        menu.stages.len(),
-        menu.cars.len()
-    );
-    let cw = b.text_width(&counts, 1.55 * s);
+    let right_hdr = menu
+        .panel
+        .as_ref()
+        .map(|p| p.header_right.clone())
+        .unwrap_or_else(|| format!("{} STAGES  |  {} CARS", menu.stages.len(), menu.cars.len()));
+    let cw = b.text_width(&right_hdr, 1.45 * s);
     b.text_shadow(
         px + pw - cw - 18.0 * s,
-        py + 16.0 * s,
-        &counts,
-        1.55 * s,
+        py + 14.0 * s,
+        &right_hdr,
+        1.45 * s,
         srgb(255, 232, 180, 1.0),
     );
 
-    // Split two-column stage/car browser
+    // Horizontal 6-tab navigation bar
+    let tab_y = py + 46.0 * s;
+    let tab_h = 28.0 * s;
+    let tab_gap = 6.0 * s;
+    let inner_w = pw - 36.0 * s;
+    let tab_w = (inner_w - tab_gap * (MenuTab::ALL.len() - 1) as f32) / MenuTab::ALL.len() as f32;
+    for (ti, tab) in MenuTab::ALL.iter().enumerate() {
+        let tx = px + 18.0 * s + ti as f32 * (tab_w + tab_gap);
+        let active = *tab == menu.active_tab;
+        let bg = if active {
+            srgb(236, 152, 32, 0.96)
+        } else {
+            srgb(22, 31, 46, 0.95)
+        };
+        let fg = if active {
+            srgb(12, 16, 22, 1.0)
+        } else {
+            srgb(188, 202, 222, 0.95)
+        };
+        b.rect(tx, tab_y, tab_w, tab_h, bg);
+        b.rect_outline(
+            tx,
+            tab_y,
+            tab_w,
+            tab_h,
+            1.0 * s,
+            if active {
+                srgb(255, 238, 172, 1.0)
+            } else {
+                srgb(255, 255, 255, 0.10)
+            },
+        );
+        b.text_centered(tx + tab_w * 0.5, tab_y + 8.0 * s, tab.label(), 1.35 * s, fg);
+    }
+
     let col_gap = 18.0 * s;
-    let col_y = py + 60.0 * s;
-    let footer_h = 98.0 * s;
-    let col_h = (ph - 60.0 * s - footer_h - 14.0 * s).max(160.0 * s);
+    let col_y = tab_y + tab_h + 10.0 * s;
+    let footer_h = 94.0 * s;
+    let col_h = (py + ph - footer_h - col_y - 10.0 * s).max(160.0 * s);
     let col_w = (pw - 36.0 * s - col_gap) * 0.5;
     let left_x = px + 18.0 * s;
     let right_x = left_x + col_w + col_gap;
+
+    if menu.active_tab != MenuTab::SingleStage
+        && let Some(panel) = &menu.panel
+    {
+        draw_generic_menu_panel(
+            b,
+            panel,
+            [left_x, right_x, col_y, col_w, col_h],
+            [px, py, pw, ph, footer_h],
+            menu.status_message.as_deref(),
+            s,
+        );
+        return;
+    }
 
     let stages_focused = menu.focus == MenuFocusPane::Stages;
     let cars_focused = menu.focus == MenuFocusPane::Cars;
@@ -816,8 +975,8 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
 
     // Visible list geometry
     let list_top = col_y + 34.0 * s;
-    let row_h = 31.0 * s;
-    let visible_rows = (((col_h - 42.0 * s) / row_h).floor() as usize).clamp(4, 15);
+    let row_h = 30.0 * s;
+    let visible_rows = (((col_h - 40.0 * s) / row_h).floor() as usize).clamp(4, 15);
 
     // Render Stages rows
     let stage_start = scroll_window_start(menu.selected_stage, menu.stages.len(), visible_rows);
@@ -848,11 +1007,10 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             left_x + 14.0 * s,
             ry + 8.0 * s,
             &name,
-            1.55 * s,
+            1.5 * s,
             srgb(248, 250, 255, 1.0),
         );
 
-        // Surface badge
         let surf_col = match item.surface.as_str() {
             "TARMAC" => srgb(44, 132, 224, 0.92),
             "SNOW" => srgb(100, 198, 238, 0.92),
@@ -872,12 +1030,12 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             .pb_text
             .as_deref()
             .unwrap_or(item.length_text.as_str());
-        let mw = b.text_width(right_meta, 1.3 * s);
+        let mw = b.text_width(right_meta, 1.25 * s);
         b.text(
             left_x + col_w - 14.0 * s - mw,
             ry + 9.0 * s,
             right_meta,
-            1.3 * s,
+            1.25 * s,
             if item.pb_text.is_some() {
                 srgb(255, 224, 92, 1.0)
             } else {
@@ -914,7 +1072,7 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             right_x + 14.0 * s,
             ry + 8.0 * s,
             &name,
-            1.55 * s,
+            1.5 * s,
             srgb(248, 250, 255, 1.0),
         );
         let tw = b.text_width(&item.tag, 1.2 * s);
@@ -956,45 +1114,258 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     );
     b.text_shadow(
         px + 30.0 * s,
-        fy + 12.0 * s,
+        fy + 10.0 * s,
         &summary,
-        1.55 * s,
+        1.45 * s,
         srgb(255, 224, 108, 1.0),
     );
 
     if let Some(msg) = &menu.status_message {
         b.text(
             px + 30.0 * s,
-            fy + 36.0 * s,
+            fy + 34.0 * s,
             msg,
-            1.4 * s,
+            1.35 * s,
             srgb(120, 224, 150, 1.0),
         );
     } else {
         let replay_hint = if menu.has_pb_replay {
-            "  [P] WATCH PB REPLAY"
+            "  [P] WATCH PB"
         } else {
             ""
         };
         let action_line = format!(
-            "[ENTER] DRIVE STAGE{replay_hint}   [V] WEATHER   [G] TOGGLE GHOST   [T] COUNTDOWN:{}",
+            "[ENTER] DRIVE{replay_hint}   [V] COND   [G] GHOST   [T] COUNTDOWN:{}   [1-6] SWITCH TAB",
             if menu.countdown_enabled { "ON" } else { "OFF" }
         );
         b.text(
             px + 30.0 * s,
-            fy + 36.0 * s,
+            fy + 34.0 * s,
             &action_line,
-            1.4 * s,
+            1.35 * s,
             srgb(130, 212, 255, 0.98),
         );
     }
 
-    let nav_line = "[UP/DN] SELECT  [PGUP/PGDN] PAGE  [LEFT/RIGHT] SWITCH LIST  [TAB] RESUME  [ESC] QUIT";
+    let nav_line = "[UP/DN] SELECT  [LEFT/RIGHT] PANE  [1-6] OR [/] TABS  [TAB] RESUME  [ESC] QUIT";
     b.text(
         px + 30.0 * s,
-        fy + 60.0 * s,
+        fy + 58.0 * s,
         nav_line,
-        1.3 * s,
+        1.25 * s,
+        srgb(175, 190, 210, 0.92),
+    );
+}
+
+fn tone_color(tone: MenuTone) -> [f32; 4] {
+    match tone {
+        MenuTone::Normal => srgb(232, 238, 248, 0.96),
+        MenuTone::Heading => srgb(255, 224, 108, 1.0),
+        MenuTone::Accent => srgb(112, 206, 255, 0.98),
+        MenuTone::Good => srgb(84, 228, 126, 0.98),
+        MenuTone::Warning => srgb(248, 186, 56, 0.98),
+        MenuTone::Danger => srgb(242, 74, 62, 0.98),
+        MenuTone::Muted => srgb(154, 170, 192, 0.90),
+    }
+}
+
+fn draw_generic_menu_panel(
+    b: &mut HudBatch<'_>,
+    panel: &MenuPanelView,
+    cols: [f32; 5],
+    frame: [f32; 5],
+    status_message: Option<&str>,
+    s: f32,
+) {
+    let [left_x, right_x, col_y, col_w, col_h] = cols;
+    let [px, py, pw, ph, footer_h] = frame;
+
+    draw_menu_column_box(b, [left_x, col_y, col_w, col_h], &panel.left_title, true, s);
+    draw_menu_column_box(
+        b,
+        [right_x, col_y, col_w, col_h],
+        &panel.right_title,
+        false,
+        s,
+    );
+
+    // Left interactive rows
+    let list_top = col_y + 34.0 * s;
+    let row_h = 30.0 * s;
+    let visible_rows = (((col_h - 40.0 * s) / row_h).floor() as usize).clamp(4, 15);
+    let start = scroll_window_start(panel.selected_row, panel.left_rows.len(), visible_rows);
+
+    for (slot, idx) in (start..(start + visible_rows).min(panel.left_rows.len())).enumerate() {
+        let row = &panel.left_rows[idx];
+        let ry = list_top + slot as f32 * row_h;
+        let selected = idx == panel.selected_row;
+        if selected {
+            b.rect(
+                left_x + 6.0 * s,
+                ry,
+                col_w - 12.0 * s,
+                row_h - 3.0 * s,
+                srgb(232, 72, 38, 0.90),
+            );
+        } else if slot % 2 == 1 {
+            b.rect(
+                left_x + 6.0 * s,
+                ry,
+                col_w - 12.0 * s,
+                row_h - 3.0 * s,
+                srgb(255, 255, 255, 0.03),
+            );
+        }
+
+        let mut text_x = left_x + 14.0 * s;
+        if let Some(checked) = row.checked {
+            let box_col = if checked {
+                srgb(72, 224, 118, 0.96)
+            } else {
+                srgb(120, 134, 152, 0.85)
+            };
+            let chk = if checked { "[X]" } else { "[ ]" };
+            b.text(text_x, ry + 8.0 * s, chk, 1.35 * s, box_col);
+            text_x += 34.0 * s;
+        }
+
+        let label: String = row.label.chars().take(26).collect();
+        b.text_shadow(text_x, ry + 8.0 * s, &label, 1.45 * s, srgb(248, 250, 255, 1.0));
+
+        if let Some(fill) = row.bar_01 {
+            let bw = 88.0 * s;
+            let bx = left_x + col_w - 196.0 * s;
+            let by = ry + 9.0 * s;
+            b.rect(bx, by, bw, 10.0 * s, srgb(10, 14, 22, 0.88));
+            b.rect(
+                bx,
+                by,
+                bw * fill.clamp(0.0, 1.0),
+                10.0 * s,
+                tone_color(row.badge_tone),
+            );
+            b.rect_outline(bx, by, bw, 10.0 * s, 1.0 * s, srgb(255, 255, 255, 0.20));
+        }
+
+        if let Some(badge) = &row.badge {
+            let bg = tone_color(row.badge_tone);
+            let bw = (b.text_width(badge, 1.1 * s) + 10.0 * s).min(80.0 * s);
+            let bx = left_x + col_w - 202.0 * s;
+            b.rect(bx, ry + 5.0 * s, bw, 18.0 * s, bg);
+            b.text(
+                bx + 5.0 * s,
+                ry + 9.0 * s,
+                &badge.chars().take(8).collect::<String>(),
+                1.1 * s,
+                srgb(10, 14, 20, 1.0),
+            );
+        }
+
+        if !row.value_text.is_empty() {
+            let vw = b.text_width(&row.value_text, 1.3 * s);
+            b.text(
+                left_x + col_w - 14.0 * s - vw,
+                ry + 8.0 * s,
+                &row.value_text,
+                1.3 * s,
+                if selected {
+                    srgb(255, 244, 196, 1.0)
+                } else {
+                    srgb(198, 214, 232, 0.96)
+                },
+            );
+        }
+    }
+
+    // Right info / standings / briefing panel
+    let mut dy = col_y + 38.0 * s;
+    if let Some((g_label, g_fill, g_tone)) = &panel.right_gauge {
+        b.text_shadow(right_x + 14.0 * s, dy, g_label, 1.35 * s, tone_color(*g_tone));
+        dy += 18.0 * s;
+        let gw = col_w - 28.0 * s;
+        b.rect(right_x + 14.0 * s, dy, gw, 14.0 * s, srgb(10, 14, 22, 0.92));
+        b.rect(
+            right_x + 14.0 * s,
+            dy,
+            gw * g_fill.clamp(0.0, 1.0),
+            14.0 * s,
+            tone_color(*g_tone),
+        );
+        b.rect_outline(
+            right_x + 14.0 * s,
+            dy,
+            gw,
+            14.0 * s,
+            1.0 * s,
+            srgb(255, 255, 255, 0.22),
+        );
+        dy += 24.0 * s;
+    }
+
+    let max_y = col_y + col_h - 18.0 * s;
+    for line in &panel.right_lines {
+        if dy + 18.0 * s > max_y {
+            break;
+        }
+        let col = tone_color(line.tone);
+        let scale = if line.tone == MenuTone::Heading {
+            1.45 * s
+        } else {
+            1.28 * s
+        };
+        let left_trunc: String = line.left.chars().take(54).collect();
+        b.text_shadow(right_x + 14.0 * s, dy, &left_trunc, scale, col);
+        if !line.right.is_empty() {
+            let rw = b.text_width(&line.right, scale);
+            b.text(right_x + col_w - 14.0 * s - rw, dy, &line.right, scale, col);
+        }
+        dy += if line.tone == MenuTone::Heading {
+            23.0 * s
+        } else {
+            20.0 * s
+        };
+    }
+
+    // Bottom footer box
+    let fy = py + ph - footer_h;
+    b.rect(px + 18.0 * s, fy, pw - 36.0 * s, footer_h - 12.0 * s, srgb(18, 25, 38, 0.96));
+    b.rect_outline(
+        px + 18.0 * s,
+        fy,
+        pw - 36.0 * s,
+        footer_h - 12.0 * s,
+        1.2 * s,
+        srgb(255, 255, 255, 0.14),
+    );
+    b.text_shadow(
+        px + 30.0 * s,
+        fy + 10.0 * s,
+        &panel.footer_summary,
+        1.42 * s,
+        srgb(255, 224, 108, 1.0),
+    );
+    if let Some(msg) = status_message {
+        b.text(
+            px + 30.0 * s,
+            fy + 34.0 * s,
+            msg,
+            1.35 * s,
+            srgb(120, 224, 150, 1.0),
+        );
+    } else {
+        b.text(
+            px + 30.0 * s,
+            fy + 34.0 * s,
+            &panel.footer_actions,
+            1.32 * s,
+            srgb(130, 212, 255, 0.98),
+        );
+    }
+    b.text(
+        px + 30.0 * s,
+        fy + 58.0 * s,
+        "[1-6] OR [/] TABS   [UP/DN] SELECT   [LEFT/RIGHT] ADJUST   [TAB] RESUME   [ESC] QUIT",
+        1.22 * s,
         srgb(175, 190, 210, 0.92),
     );
 }

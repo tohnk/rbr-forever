@@ -1,0 +1,803 @@
+//! Authentic RBR 1.02 + NGP 7.5 Car Setup (`.lsp`) parser, range validator (`r_*.lsp`),
+//! and canonical `.lsp` serializer/writer.
+//!
+//! Independently derived from `RichardBurnsRally_SSE.exe` (`FUN_0048de30`, `FUN_0048df80`,
+//! `FUN_0048d940`, `FUN_0055ccd0`) and verified across all 110 RSF NGP 7.5 cars and 8 stock cars.
+
+use std::fs;
+use std::path::Path;
+
+use crate::lsp::{LspBlock, LspDocument};
+use crate::vfs::{CarPhysicsSource, RbrVfs};
+use crate::{FormatError, Result};
+
+/// Allowed numeric range (`min..=max` in increments of `step`) for one editable setup parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeSpec {
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+}
+
+impl RangeSpec {
+    #[must_use]
+    pub const fn new(min: f32, max: f32, step: f32) -> Self {
+        Self { min, max, step }
+    }
+
+    /// Clamps `v` into `[min, max]` and snaps to the nearest `step` increment (when `step > 0`).
+    #[must_use]
+    pub fn clamp_and_snap(self, v: f32) -> f32 {
+        let lo = self.min.min(self.max);
+        let hi = self.min.max(self.max);
+        let clamped = v.clamp(lo, hi);
+        if self.step > 1e-7 && hi > lo {
+            let steps = ((clamped - lo) / self.step).round();
+            (lo + steps * self.step).clamp(lo, hi)
+        } else {
+            clamped
+        }
+    }
+
+    /// Steps `v` by `delta_steps` (`+1` / `-1` / etc.), clamping and snapping within bounds.
+    #[must_use]
+    pub fn nudge(self, v: f32, delta_steps: i32) -> f32 {
+        let step = if self.step > 1e-7 {
+            self.step
+        } else {
+            ((self.max - self.min).abs() * 0.05).max(1e-4)
+        };
+        self.clamp_and_snap(v + delta_steps as f32 * step)
+    }
+}
+
+/// Per-corner suspension, alignment, and tyre pressure ranges parsed from `r_{tarmac,gravel,snow}.lsp`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerRanges {
+    pub spring_length: RangeSpec,
+    pub spring_stiffness: RangeSpec,
+    pub helper_spring_length: RangeSpec,
+    pub helper_spring_stiffness: RangeSpec,
+    pub damping_bump: RangeSpec,
+    pub damping_rebound: RangeSpec,
+    pub damping_bump_high_speed: RangeSpec,
+    pub bump_high_speed_break: RangeSpec,
+    pub steering_rod_length: RangeSpec,
+    pub wheel_axis_inclination: RangeSpec,
+    pub strut_platform_height: RangeSpec,
+    pub top_mount_slots: u32,
+    pub tyre_pressure: RangeSpec,
+}
+
+impl Default for CornerRanges {
+    fn default() -> Self {
+        Self {
+            spring_length: RangeSpec::new(0.10, 0.50, 0.005),
+            spring_stiffness: RangeSpec::new(15_000.0, 120_000.0, 500.0),
+            helper_spring_length: RangeSpec::new(0.0, 0.30, 0.005),
+            helper_spring_stiffness: RangeSpec::new(0.0, 100_000.0, 500.0),
+            damping_bump: RangeSpec::new(500.0, 20_000.0, 100.0),
+            damping_rebound: RangeSpec::new(500.0, 20_000.0, 100.0),
+            damping_bump_high_speed: RangeSpec::new(500.0, 20_000.0, 100.0),
+            bump_high_speed_break: RangeSpec::new(0.0, 1.0, 0.01),
+            steering_rod_length: RangeSpec::new(0.30, 0.55, 0.0005),
+            wheel_axis_inclination: RangeSpec::new(-0.20, 0.05, 0.001),
+            strut_platform_height: RangeSpec::new(0.0, 0.08, 0.001),
+            top_mount_slots: 7,
+            tyre_pressure: RangeSpec::new(150_000.0, 350_000.0, 1_000.0),
+        }
+    }
+}
+
+/// Complete set of legal garage bounds parsed from a car's `r_{tarmac,gravel,snow}.lsp`.
+#[derive(Debug, Clone)]
+pub struct CarSetupRanges {
+    pub surface: String,
+    pub max_steering_lock: RangeSpec,
+    pub front_roll_bar: RangeSpec,
+    pub rear_roll_bar: RangeSpec,
+    pub front_brake_pressure: RangeSpec,
+    pub rear_brake_pressure: RangeSpec,
+    pub handbrake_pct: RangeSpec,
+    pub center_diff_torque: RangeSpec,
+    pub front_diff_torque: RangeSpec,
+    pub rear_diff_torque: RangeSpec,
+    pub bumpstop_stiffness_front: RangeSpec,
+    pub bumpstop_damping_bump_front: RangeSpec,
+    pub bumpstop_damping_rebound_front: RangeSpec,
+    pub bumpstop_stiffness_rear: RangeSpec,
+    pub bumpstop_damping_bump_rear: RangeSpec,
+    pub bumpstop_damping_rebound_rear: RangeSpec,
+    pub gear_count: u32,
+    /// `[LF, RF, LB, RB]`.
+    pub corners: [CornerRanges; 4],
+}
+
+impl Default for CarSetupRanges {
+    fn default() -> Self {
+        Self {
+            surface: "gravel".to_string(),
+            max_steering_lock: RangeSpec::new(0.55, 1.0, 0.01),
+            front_roll_bar: RangeSpec::new(0.0, 50_000.0, 200.0),
+            rear_roll_bar: RangeSpec::new(0.0, 50_000.0, 200.0),
+            front_brake_pressure: RangeSpec::new(0.0, 9_000_000.0, 50_000.0),
+            rear_brake_pressure: RangeSpec::new(0.0, 9_000_000.0, 50_000.0),
+            handbrake_pct: RangeSpec::new(0.10, 1.0, 0.01),
+            center_diff_torque: RangeSpec::new(0.0, 6_000.0, 50.0),
+            front_diff_torque: RangeSpec::new(0.0, 500.0, 10.0),
+            rear_diff_torque: RangeSpec::new(0.0, 500.0, 10.0),
+            bumpstop_stiffness_front: RangeSpec::new(50_000.0, 600_000.0, 5_000.0),
+            bumpstop_damping_bump_front: RangeSpec::new(2_000.0, 60_000.0, 500.0),
+            bumpstop_damping_rebound_front: RangeSpec::new(2_000.0, 60_000.0, 500.0),
+            bumpstop_stiffness_rear: RangeSpec::new(50_000.0, 600_000.0, 5_000.0),
+            bumpstop_damping_bump_rear: RangeSpec::new(2_000.0, 60_000.0, 500.0),
+            bumpstop_damping_rebound_rear: RangeSpec::new(2_000.0, 60_000.0, 500.0),
+            gear_count: 8,
+            corners: [CornerRanges::default(); 4],
+        }
+    }
+}
+
+impl CarSetupRanges {
+    /// Parses a car's `r_{tarmac,gravel,snow}.lsp` range specification.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048df80
+    pub fn from_lsp(doc: &LspDocument, surface: &str) -> Result<Self> {
+        let root = doc.root_block().ok_or_else(|| FormatError::InvalidData {
+            context: "r_*.lsp",
+            detail: "missing root block in range .lsp".to_string(),
+        })?;
+        let mut ranges = Self {
+            surface: surface.to_string(),
+            ..Self::default()
+        };
+
+        if let Some(car) = root.sub_block("CarOptions") {
+            ranges.max_steering_lock =
+                read_range(car, "MaxSteeringLockRange", ranges.max_steering_lock);
+            ranges.front_roll_bar = read_range(car, "FrontRollBarStiffness", ranges.front_roll_bar);
+            ranges.rear_roll_bar = read_range(car, "RearRollBarStiffness", ranges.rear_roll_bar);
+        }
+
+        if let Some(drv) = root.sub_block("DriveOptions") {
+            if let Some(g) = drv.field_i64("Gears") {
+                ranges.gear_count = g.clamp(4, 12) as u32;
+            }
+            ranges.front_brake_pressure =
+                read_range(drv, "FrontBrakePressure", ranges.front_brake_pressure);
+            ranges.rear_brake_pressure =
+                read_range(drv, "RearBrakePressure", ranges.rear_brake_pressure);
+            ranges.center_diff_torque =
+                read_range(drv, "CenterDiffTorque", ranges.center_diff_torque);
+            ranges.front_diff_torque = read_range(drv, "FrontDiffTorque", ranges.front_diff_torque);
+            ranges.rear_diff_torque = read_range(drv, "RearDiffTorque", ranges.rear_diff_torque);
+        }
+
+        let suffixes = ["LF", "RF", "LB", "RB"];
+        for (i, suf) in suffixes.iter().enumerate() {
+            let mut c = ranges.corners[i];
+            if let Some(sd) = root.sub_block(&format!("SpringDamperOptions{suf}")) {
+                c.spring_length = read_range(sd, "SpringLength", c.spring_length);
+                c.spring_stiffness = read_range(sd, "SpringStiffness", c.spring_stiffness);
+                c.helper_spring_length =
+                    read_range(sd, "HelperSpringLength", c.helper_spring_length);
+                c.helper_spring_stiffness =
+                    read_range(sd, "HelperSpringStiffness", c.helper_spring_stiffness);
+                c.damping_bump = read_range(sd, "DampingBump", c.damping_bump);
+                c.damping_rebound = read_range(sd, "DampingRebound", c.damping_rebound);
+                c.damping_bump_high_speed =
+                    read_range(sd, "DampingBumpHighSpeed", c.damping_bump_high_speed);
+                c.bump_high_speed_break =
+                    read_range(sd, "DampSpeedBrake", c.bump_high_speed_break);
+            }
+            if let Some(wh) = root.sub_block(&format!("WheelOptions{suf}")) {
+                if let Some(n) = wh.field_i64("nTopMountPositions") {
+                    c.top_mount_slots = n.clamp(1, 16) as u32;
+                }
+                c.steering_rod_length = read_range(wh, "SteeringRod", c.steering_rod_length);
+                c.wheel_axis_inclination =
+                    read_range(wh, "WheelAxisIncl", c.wheel_axis_inclination);
+                c.strut_platform_height =
+                    read_range(wh, "PlatformHeight", c.strut_platform_height);
+            }
+            if let Some(ty) = root.sub_block(&format!("TyreOptions{suf}")) {
+                c.tyre_pressure = read_range(ty, "Pressure", c.tyre_pressure);
+            }
+            ranges.corners[i] = c;
+        }
+
+        Ok(ranges)
+    }
+
+    /// Loads `r_<surface>.lsp` from a car physics source (`Physics/<car>/` or `physics.rbz`).
+    pub fn load_for_car(src: &CarPhysicsSource, vfs: &RbrVfs, surface: &str) -> Result<Self> {
+        let filename = format!("r_{surface}.lsp");
+        let bytes = src.read_file(vfs, &filename)?;
+        let doc = LspDocument::parse_bytes(&bytes)?;
+        Self::from_lsp(&doc, surface)
+    }
+}
+
+fn read_range(blk: LspBlock<'_>, stem: &str, fallback: RangeSpec) -> RangeSpec {
+    let min = blk
+        .field_f64(&format!("{stem}Min"))
+        .map_or(fallback.min, |v| v as f32);
+    let max = blk
+        .field_f64(&format!("{stem}Max"))
+        .map_or(fallback.max, |v| v as f32);
+    let step = blk
+        .field_f64(&format!("{stem}Step"))
+        .map_or(fallback.step, |v| v as f32);
+    RangeSpec { min, max, step }
+}
+
+/// Per-corner suspension, alignment, and tyre setup values inside `(("CarSetup" ...))`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerSetup {
+    pub spring_length: f32,
+    pub spring_stiffness: f32,
+    pub helper_spring_min_length: f32,
+    pub helper_spring_length: f32,
+    pub helper_spring_stiffness: f32,
+    pub damping_bump: f32,
+    pub damping_rebound: f32,
+    pub bump_high_speed_break: f32,
+    pub damping_bump_high_speed: f32,
+    pub top_mount_slot: u32,
+    pub steering_rod_length: f32,
+    pub strut_platform_height: f32,
+    pub wheel_axis_inclination: f32,
+    pub tyre_pressure_pa: f32,
+}
+
+impl Default for CornerSetup {
+    fn default() -> Self {
+        Self {
+            spring_length: 0.30,
+            spring_stiffness: 38_000.0,
+            helper_spring_min_length: 0.025,
+            helper_spring_length: 0.065,
+            helper_spring_stiffness: 25_000.0,
+            damping_bump: 4_500.0,
+            damping_rebound: 4_000.0,
+            bump_high_speed_break: 0.30,
+            damping_bump_high_speed: 3_500.0,
+            top_mount_slot: 3,
+            steering_rod_length: 0.40,
+            strut_platform_height: 0.025,
+            wheel_axis_inclination: -0.05,
+            tyre_pressure_pa: 220_000.0,
+        }
+    }
+}
+
+/// Complete editable and serializable RBR / NGP 7.5 Car Setup (`setups/d_*.lsp` & saved `.lsp`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarSetupDoc {
+    pub name: String,
+    pub max_steering_lock: f32,
+    pub front_roll_bar_stiffness: f32,
+    pub rear_roll_bar_stiffness: f32,
+    pub front_diff_max_torque: f32,
+    pub center_diff_max_torque: f32,
+    pub rear_diff_max_torque: f32,
+    pub max_brake_pressure_front: f32,
+    pub max_brake_pressure_rear: f32,
+    pub handbrake_pct_ngp: f32,
+    pub gear_ids: [u32; 8],
+    pub final_drive_id: u32,
+    pub drop_gear_id: u32,
+    pub bumpstop_stiffness_front_ngp: Option<f32>,
+    pub bumpstop_damping_bump_front_ngp: Option<f32>,
+    pub bumpstop_damping_rebound_front_ngp: Option<f32>,
+    pub bumpstop_stiffness_rear_ngp: Option<f32>,
+    pub bumpstop_damping_bump_rear_ngp: Option<f32>,
+    pub bumpstop_damping_rebound_rear_ngp: Option<f32>,
+    pub engine_features_ngp: u32,
+    pub center_diff_handbrake_release: f32,
+    pub left_foot_brake_threshold: f32,
+    pub center_diff_throttle: [f32; 11],
+    pub center_diff_brake: [f32; 11],
+    pub front_diff_throttle: [f32; 11],
+    pub front_diff_brake: [f32; 11],
+    pub rear_diff_throttle: [f32; 11],
+    pub rear_diff_brake: [f32; 11],
+    /// `[LF, RF, LB, RB]`.
+    pub corners: [CornerSetup; 4],
+    /// Tyre compound index (`0` = dry/normal, `1` = intermediate, `2` = wet, `3` = gravel, `4` = snow).
+    pub tyre_compound_idx: u8,
+}
+
+impl Default for CarSetupDoc {
+    fn default() -> Self {
+        Self {
+            name: "Default".to_string(),
+            max_steering_lock: 0.75,
+            front_roll_bar_stiffness: 7_500.0,
+            rear_roll_bar_stiffness: 8_500.0,
+            front_diff_max_torque: 90.0,
+            center_diff_max_torque: 3_000.0,
+            rear_diff_max_torque: 120.0,
+            max_brake_pressure_front: 4_570_000.0,
+            max_brake_pressure_rear: 3_730_000.0,
+            handbrake_pct_ngp: 0.57,
+            gear_ids: [1, 2, 3, 4, 5, 6, 7, 8],
+            final_drive_id: 9,
+            drop_gear_id: 11,
+            bumpstop_stiffness_front_ngp: Some(270_000.0),
+            bumpstop_damping_bump_front_ngp: Some(20_500.0),
+            bumpstop_damping_rebound_front_ngp: Some(22_500.0),
+            bumpstop_stiffness_rear_ngp: Some(230_000.0),
+            bumpstop_damping_bump_rear_ngp: Some(17_500.0),
+            bumpstop_damping_rebound_rear_ngp: Some(19_000.0),
+            engine_features_ngp: 0,
+            center_diff_handbrake_release: 0.5,
+            left_foot_brake_threshold: 0.2,
+            center_diff_throttle: [0.0, 0.05, 0.08, 0.12, 0.18, 0.25, 0.35, 0.45, 0.60, 0.80, 1.0],
+            center_diff_brake: [0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 0.70, 1.0, 1.0, 1.0, 1.0],
+            front_diff_throttle: [0.35; 11],
+            front_diff_brake: [0.20; 11],
+            rear_diff_throttle: [0.40; 11],
+            rear_diff_brake: [0.25; 11],
+            corners: [CornerSetup::default(); 4],
+            tyre_compound_idx: 0,
+        }
+    }
+}
+
+impl CarSetupDoc {
+    /// Parses a `(("CarSetup" ...))` `.lsp` document (`RBR!0x0048de30`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048de30
+    pub fn from_lsp(doc: &LspDocument, name: &str) -> Result<Self> {
+        let root = doc.root_block().ok_or_else(|| FormatError::InvalidData {
+            context: "CarSetup.lsp",
+            detail: "missing root block in setup .lsp".to_string(),
+        })?;
+        let mut s = Self {
+            name: name.to_string(),
+            ..Self::default()
+        };
+
+        if let Some(car) = root.sub_block("Car") {
+            if let Some(v) = car.field_f64("MaxSteeringLock") {
+                s.max_steering_lock = v as f32;
+            }
+            if let Some(v) = car.field_f64("FrontRollBarStiffness") {
+                s.front_roll_bar_stiffness = v as f32;
+            }
+            if let Some(v) = car.field_f64("RearRollBarStiffness") {
+                s.rear_roll_bar_stiffness = v as f32;
+            }
+        }
+
+        if let Some(drv) = root.sub_block("Drive") {
+            if let Some(v) = drv.field_f64("FrontDiffMaxTorque") {
+                s.front_diff_max_torque = v as f32;
+            }
+            if let Some(v) = drv.field_f64("CenterDiffMaxTorque") {
+                s.center_diff_max_torque = v as f32;
+            }
+            if let Some(v) = drv.field_f64("RearDiffMaxTorque") {
+                s.rear_diff_max_torque = v as f32;
+            }
+            if let Some(v) = drv.field_f64("MaxBrakePressureFront") {
+                s.max_brake_pressure_front = v as f32;
+            }
+            if let Some(v) = drv.field_f64("MaxBrakePressureRear") {
+                s.max_brake_pressure_rear = v as f32;
+            }
+            if let Some(v) = drv.field_f64("HandbrakePercentage_NGP") {
+                s.handbrake_pct_ngp = v as f32;
+            }
+            for i in 0..8 {
+                if let Some(v) = drv.field_i64(&format!("GearId{i}")) {
+                    s.gear_ids[i] = v.max(0) as u32;
+                }
+            }
+            if let Some(v) = drv.field_i64("FinalDriveId") {
+                s.final_drive_id = v.max(0) as u32;
+            }
+            if let Some(v) = drv.field_i64("DropGearId") {
+                s.drop_gear_id = v.max(0) as u32;
+            }
+            s.bumpstop_stiffness_front_ngp = drv
+                .field_f64("BumpStopStiffnessFront_NGP")
+                .map(|v| v as f32);
+            s.bumpstop_damping_bump_front_ngp = drv
+                .field_f64("BumpStopDampingBumpFront_NGP")
+                .map(|v| v as f32);
+            s.bumpstop_damping_rebound_front_ngp = drv
+                .field_f64("BumpStopDampingReboundFront_NGP")
+                .map(|v| v as f32);
+            s.bumpstop_stiffness_rear_ngp =
+                drv.field_f64("BumpStopStiffnessRear_NGP").map(|v| v as f32);
+            s.bumpstop_damping_bump_rear_ngp = drv
+                .field_f64("BumpStopDampingBumpRear_NGP")
+                .map(|v| v as f32);
+            s.bumpstop_damping_rebound_rear_ngp = drv
+                .field_f64("BumpStopDampingReboundRear_NGP")
+                .map(|v| v as f32);
+        }
+
+        if let Some(eng) = root.sub_block("Engine")
+            && let Some(v) = eng.field_i64("Features_NGP")
+        {
+            s.engine_features_ngp = v.max(0) as u32;
+        }
+
+        if let Some(vcu) = root.sub_block("VehicleControlUnit") {
+            if let Some(v) = vcu.field_f64("CenterDiffHandbrakeRelease") {
+                s.center_diff_handbrake_release = v as f32;
+            }
+            if let Some(v) = vcu.field_f64("LeftFootBrakeThreshold") {
+                s.left_foot_brake_threshold = v as f32;
+            }
+            read_diff_curve(vcu, "CenterDiffThrottle", &mut s.center_diff_throttle);
+            read_diff_curve(vcu, "CenterDiffBrake", &mut s.center_diff_brake);
+            read_diff_curve(vcu, "FrontDiffThrottle", &mut s.front_diff_throttle);
+            read_diff_curve(vcu, "FrontDiffBrake", &mut s.front_diff_brake);
+            read_diff_curve(vcu, "RearDiffThrottle", &mut s.rear_diff_throttle);
+            read_diff_curve(vcu, "RearDiffBrake", &mut s.rear_diff_brake);
+        }
+
+        let suffixes = ["LF", "RF", "LB", "RB"];
+        for (i, suf) in suffixes.iter().enumerate() {
+            let mut c = s.corners[i];
+            if let Some(sd) = root.sub_block(&format!("SpringDamper{suf}")) {
+                if let Some(v) = sd.field_f64("SpringLength") {
+                    c.spring_length = v as f32;
+                }
+                if let Some(v) = sd.field_f64("SpringStiffness") {
+                    c.spring_stiffness = v as f32;
+                }
+                if let Some(v) = sd.field_f64("HelperSpringMinLength") {
+                    c.helper_spring_min_length = v as f32;
+                }
+                if let Some(v) = sd.field_f64("HelperSpringLength") {
+                    c.helper_spring_length = v as f32;
+                }
+                if let Some(v) = sd.field_f64("HelperSpringStiffness") {
+                    c.helper_spring_stiffness = v as f32;
+                }
+                if let Some(v) = sd.field_f64("DampingBump") {
+                    c.damping_bump = v as f32;
+                }
+                if let Some(v) = sd.field_f64("DampingRebound") {
+                    c.damping_rebound = v as f32;
+                }
+                if let Some(v) = sd.field_f64("BumpHighSpeedBreak") {
+                    c.bump_high_speed_break = v as f32;
+                }
+                if let Some(v) = sd.field_f64("DampingBumpHighSpeed") {
+                    c.damping_bump_high_speed = v as f32;
+                }
+            }
+            if let Some(wh) = root.sub_block(&format!("Wheel{suf}")) {
+                if let Some(v) = wh.field_i64("TopMountSlot") {
+                    c.top_mount_slot = v.max(0) as u32;
+                }
+                if let Some(v) = wh.field_f64("SteeringRodLength") {
+                    c.steering_rod_length = v as f32;
+                }
+                if let Some(v) = wh.field_f64("StrutPlatformHeight") {
+                    c.strut_platform_height = v as f32;
+                }
+                if let Some(v) = wh.field_f64("WheelAxisInclination") {
+                    c.wheel_axis_inclination = v as f32;
+                }
+            }
+            if let Some(ty) = root.sub_block(&format!("Tyre{suf}"))
+                && let Some(v) = ty.field_f64("Pressure")
+            {
+                c.tyre_pressure_pa = v as f32;
+            }
+            s.corners[i] = c;
+        }
+
+        if let Some(v) = root.field_i64("TyreCompoundIdx") {
+            s.tyre_compound_idx = v.clamp(0, 4) as u8;
+        }
+
+        Ok(s)
+    }
+
+    /// Loads `setups/d_<surface>.lsp` from a car physics source.
+    pub fn load_default_for_car(
+        src: &CarPhysicsSource,
+        vfs: &RbrVfs,
+        surface: &str,
+    ) -> Result<Self> {
+        let filename = format!("setups/d_{surface}.lsp");
+        let bytes = src.read_file(vfs, &filename)?;
+        let doc = LspDocument::parse_bytes(&bytes)?;
+        Self::from_lsp(&doc, &format!("d_{surface}"))
+    }
+
+    /// Loads a `.lsp` car setup file from disk.
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path)?;
+        let doc = LspDocument::parse_bytes(&bytes)?;
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Custom");
+        Self::from_lsp(&doc, name)
+    }
+
+    /// Clamps and snaps every editable field strictly to the car's `r_*.lsp` ranges.
+    pub fn clamp_to_ranges(&mut self, r: &CarSetupRanges) {
+        self.max_steering_lock = r.max_steering_lock.clamp_and_snap(self.max_steering_lock);
+        self.front_roll_bar_stiffness = r
+            .front_roll_bar
+            .clamp_and_snap(self.front_roll_bar_stiffness);
+        self.rear_roll_bar_stiffness = r.rear_roll_bar.clamp_and_snap(self.rear_roll_bar_stiffness);
+        self.front_diff_max_torque = r.front_diff_torque.clamp_and_snap(self.front_diff_max_torque);
+        self.center_diff_max_torque = r
+            .center_diff_torque
+            .clamp_and_snap(self.center_diff_max_torque);
+        self.rear_diff_max_torque = r.rear_diff_torque.clamp_and_snap(self.rear_diff_max_torque);
+        self.max_brake_pressure_front = r
+            .front_brake_pressure
+            .clamp_and_snap(self.max_brake_pressure_front);
+        self.max_brake_pressure_rear = r
+            .rear_brake_pressure
+            .clamp_and_snap(self.max_brake_pressure_rear);
+        self.handbrake_pct_ngp = r.handbrake_pct.clamp_and_snap(self.handbrake_pct_ngp);
+        if let Some(v) = &mut self.bumpstop_stiffness_front_ngp {
+            *v = r.bumpstop_stiffness_front.clamp_and_snap(*v);
+        }
+        if let Some(v) = &mut self.bumpstop_damping_bump_front_ngp {
+            *v = r.bumpstop_damping_bump_front.clamp_and_snap(*v);
+        }
+        if let Some(v) = &mut self.bumpstop_damping_rebound_front_ngp {
+            *v = r.bumpstop_damping_rebound_front.clamp_and_snap(*v);
+        }
+        if let Some(v) = &mut self.bumpstop_stiffness_rear_ngp {
+            *v = r.bumpstop_stiffness_rear.clamp_and_snap(*v);
+        }
+        if let Some(v) = &mut self.bumpstop_damping_bump_rear_ngp {
+            *v = r.bumpstop_damping_bump_rear.clamp_and_snap(*v);
+        }
+        if let Some(v) = &mut self.bumpstop_damping_rebound_rear_ngp {
+            *v = r.bumpstop_damping_rebound_rear.clamp_and_snap(*v);
+        }
+        for i in 0..4 {
+            let cr = r.corners[i];
+            let c = &mut self.corners[i];
+            c.spring_length = cr.spring_length.clamp_and_snap(c.spring_length);
+            c.spring_stiffness = cr.spring_stiffness.clamp_and_snap(c.spring_stiffness);
+            c.helper_spring_length = cr
+                .helper_spring_length
+                .clamp_and_snap(c.helper_spring_length);
+            c.helper_spring_stiffness = cr
+                .helper_spring_stiffness
+                .clamp_and_snap(c.helper_spring_stiffness);
+            c.damping_bump = cr.damping_bump.clamp_and_snap(c.damping_bump);
+            c.damping_rebound = cr.damping_rebound.clamp_and_snap(c.damping_rebound);
+            c.damping_bump_high_speed = cr
+                .damping_bump_high_speed
+                .clamp_and_snap(c.damping_bump_high_speed);
+            c.bump_high_speed_break = cr
+                .bump_high_speed_break
+                .clamp_and_snap(c.bump_high_speed_break);
+            c.steering_rod_length = cr.steering_rod_length.clamp_and_snap(c.steering_rod_length);
+            c.wheel_axis_inclination = cr
+                .wheel_axis_inclination
+                .clamp_and_snap(c.wheel_axis_inclination);
+            c.strut_platform_height = cr
+                .strut_platform_height
+                .clamp_and_snap(c.strut_platform_height);
+            c.top_mount_slot = c.top_mount_slot.min(cr.top_mount_slots.saturating_sub(1));
+            c.tyre_pressure_pa = cr.tyre_pressure.clamp_and_snap(c.tyre_pressure_pa);
+        }
+    }
+
+    /// Front brake bias fraction in `[0.0, 1.0]` (`front / (front + rear)`).
+    #[must_use]
+    pub fn brake_bias_front(&self) -> f32 {
+        let total = self.max_brake_pressure_front + self.max_brake_pressure_rear;
+        if total <= 1.0 {
+            0.55
+        } else {
+            (self.max_brake_pressure_front / total).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Serializes this setup into canonical RBR / NGP 7.5 `(("CarSetup" ...))` `.lsp` text.
+    #[must_use]
+    pub fn to_lsp_string(&self) -> String {
+        let mut s = String::with_capacity(4096);
+        s.push_str("((\"CarSetup\"\n");
+        s.push_str("  Car\n  (\"Car\"\n");
+        s.push_str(&format!("   MaxSteeringLock\t\t\t{:.4}\n", self.max_steering_lock));
+        s.push_str(&format!(
+            "   FrontRollBarStiffness\t\t{:.1}\n",
+            self.front_roll_bar_stiffness
+        ));
+        s.push_str(&format!(
+            "   RearRollBarStiffness\t\t{:.1}\n",
+            self.rear_roll_bar_stiffness
+        ));
+        s.push_str("   )\n");
+
+        s.push_str("  Drive\n  (\":-D\"\n");
+        s.push_str(&format!(
+            "   FrontDiffMaxTorque\t\t{:.2}\n",
+            self.front_diff_max_torque
+        ));
+        s.push_str(&format!(
+            "   CenterDiffMaxTorque\t\t{:.2}\n",
+            self.center_diff_max_torque
+        ));
+        s.push_str(&format!(
+            "   RearDiffMaxTorque\t\t{:.2}\n",
+            self.rear_diff_max_torque
+        ));
+        s.push_str(&format!(
+            "   MaxBrakePressureFront\t\t{:.0}\n",
+            self.max_brake_pressure_front
+        ));
+        s.push_str(&format!(
+            "   MaxBrakePressureRear\t\t{:.0}\n",
+            self.max_brake_pressure_rear
+        ));
+        s.push_str(&format!(
+            "   HandbrakePercentage_NGP\t\t{:.3}\n",
+            self.handbrake_pct_ngp
+        ));
+        for (i, gid) in self.gear_ids.iter().enumerate() {
+            s.push_str(&format!("   GearId{i}\t\t\t\t{gid}\n"));
+        }
+        s.push_str(&format!("   FinalDriveId\t\t\t{}\n", self.final_drive_id));
+        s.push_str(&format!("   DropGearId\t\t\t{}\n", self.drop_gear_id));
+        if let Some(v) = self.bumpstop_stiffness_front_ngp {
+            s.push_str(&format!("   BumpStopStiffnessFront_NGP\t{v:.0}\n"));
+        }
+        if let Some(v) = self.bumpstop_damping_bump_front_ngp {
+            s.push_str(&format!("   BumpStopDampingBumpFront_NGP\t{v:.0}\n"));
+        }
+        if let Some(v) = self.bumpstop_damping_rebound_front_ngp {
+            s.push_str(&format!("   BumpStopDampingReboundFront_NGP\t{v:.0}\n"));
+        }
+        if let Some(v) = self.bumpstop_stiffness_rear_ngp {
+            s.push_str(&format!("   BumpStopStiffnessRear_NGP\t{v:.0}\n"));
+        }
+        if let Some(v) = self.bumpstop_damping_bump_rear_ngp {
+            s.push_str(&format!("   BumpStopDampingBumpRear_NGP\t{v:.0}\n"));
+        }
+        if let Some(v) = self.bumpstop_damping_rebound_rear_ngp {
+            s.push_str(&format!("   BumpStopDampingReboundRear_NGP\t{v:.0}\n"));
+        }
+        s.push_str("   )\n");
+
+        s.push_str("  Engine\n  (\":-D\"\n");
+        s.push_str(&format!("   Features_NGP\t\t\t{}\n", self.engine_features_ngp));
+        s.push_str("   )\n");
+
+        s.push_str("  VehicleControlUnit\n  (\":-D\"\n");
+        s.push_str(&format!(
+            "   CenterDiffHandbrakeRelease\t{:.4}\n",
+            self.center_diff_handbrake_release
+        ));
+        s.push_str(&format!(
+            "   LeftFootBrakeThreshold\t\t{:.4}\n",
+            self.left_foot_brake_threshold
+        ));
+        write_diff_curve(&mut s, "CenterDiffThrottle", &self.center_diff_throttle);
+        write_diff_curve(&mut s, "CenterDiffBrake", &self.center_diff_brake);
+        write_diff_curve(&mut s, "FrontDiffThrottle", &self.front_diff_throttle);
+        write_diff_curve(&mut s, "FrontDiffBrake", &self.front_diff_brake);
+        write_diff_curve(&mut s, "RearDiffThrottle", &self.rear_diff_throttle);
+        write_diff_curve(&mut s, "RearDiffBrake", &self.rear_diff_brake);
+        s.push_str("   )\n");
+
+        let suffixes = ["LF", "RF", "LB", "RB"];
+        for (i, suf) in suffixes.iter().enumerate() {
+            let c = self.corners[i];
+            s.push_str(&format!("  SpringDamper{suf}\n  (\":-D\"\n"));
+            s.push_str(&format!("   SpringLength\t\t\t{:.4}\n", c.spring_length));
+            s.push_str(&format!("   SpringStiffness\t\t{:.1}\n", c.spring_stiffness));
+            s.push_str(&format!(
+                "   HelperSpringMinLength\t\t{:.4}\n",
+                c.helper_spring_min_length
+            ));
+            s.push_str(&format!(
+                "   HelperSpringLength\t\t{:.4}\n",
+                c.helper_spring_length
+            ));
+            s.push_str(&format!(
+                "   HelperSpringStiffness\t\t{:.1}\n",
+                c.helper_spring_stiffness
+            ));
+            s.push_str(&format!("   DampingBump\t\t\t{:.1}\n", c.damping_bump));
+            s.push_str(&format!("   DampingRebound\t\t\t{:.1}\n", c.damping_rebound));
+            s.push_str(&format!(
+                "   BumpHighSpeedBreak\t\t{:.3}\n",
+                c.bump_high_speed_break
+            ));
+            s.push_str(&format!(
+                "   DampingBumpHighSpeed\t\t{:.1}\n",
+                c.damping_bump_high_speed
+            ));
+            s.push_str("   )\n");
+
+            s.push_str(&format!("  Wheel{suf}\n  (\":-D\"\n"));
+            s.push_str(&format!("   TopMountSlot\t\t\t{}\n", c.top_mount_slot));
+            s.push_str(&format!(
+                "   SteeringRodLength\t\t{:.6}\n",
+                c.steering_rod_length
+            ));
+            s.push_str(&format!(
+                "   StrutPlatformHeight\t\t{:.6}\n",
+                c.strut_platform_height
+            ));
+            s.push_str(&format!(
+                "   WheelAxisInclination\t\t{:.6}\n",
+                c.wheel_axis_inclination
+            ));
+            s.push_str("   )\n");
+
+            s.push_str(&format!("  Tyre{suf}\n  (\":-D\"\n"));
+            s.push_str(&format!("   Pressure\t\t\t{:.0}\n", c.tyre_pressure_pa));
+            s.push_str("   )\n");
+        }
+        s.push_str(&format!("  TyreCompoundIdx\t\t{}\n", self.tyre_compound_idx));
+        s.push_str(" ))\n");
+        s
+    }
+
+    /// Saves this setup as a canonical RBR `.lsp` file on disk.
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, self.to_lsp_string())?;
+        Ok(())
+    }
+}
+
+fn read_diff_curve(vcu: LspBlock<'_>, prefix: &str, out: &mut [f32; 11]) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(v) = vcu.field_f64(&format!("{prefix}_{i:02}")) {
+            *slot = v as f32;
+        }
+    }
+}
+
+fn write_diff_curve(out: &mut String, prefix: &str, curve: &[f32; 11]) {
+    for (i, &val) in curve.iter().enumerate() {
+        out.push_str(&format!("   {prefix}_{i:02}\t\t\t{val:.4}\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_car_setup_lsp_and_clamps_to_ranges() {
+        let mut setup = CarSetupDoc {
+            front_roll_bar_stiffness: 12_345.0,
+            max_brake_pressure_front: 6_123_456.0,
+            ..CarSetupDoc::default()
+        };
+        setup.corners[0].spring_stiffness = 54_321.0;
+        setup.corners[2].damping_rebound = 6_432.0;
+
+        let ranges = CarSetupRanges::default();
+        setup.clamp_to_ranges(&ranges);
+        assert!((setup.front_roll_bar_stiffness - 12_400.0).abs() < 1e-2);
+        assert!((setup.corners[0].spring_stiffness - 54_500.0).abs() < 1e-2);
+
+        let text = setup.to_lsp_string();
+        let doc = LspDocument::parse_str(&text).unwrap();
+        let reparsed = CarSetupDoc::from_lsp(&doc, &setup.name).unwrap();
+        assert!((reparsed.front_roll_bar_stiffness - setup.front_roll_bar_stiffness).abs() < 1e-2);
+        assert!((reparsed.max_brake_pressure_front - setup.max_brake_pressure_front).abs() < 1.0);
+        assert!((reparsed.corners[0].spring_stiffness - setup.corners[0].spring_stiffness).abs() < 1e-2);
+        assert_eq!(reparsed.tyre_compound_idx, setup.tyre_compound_idx);
+    }
+}

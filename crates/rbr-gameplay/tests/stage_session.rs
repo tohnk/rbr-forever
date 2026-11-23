@@ -192,3 +192,101 @@ fn real_rsf_loch_ard_and_kaihuavaara_stage_sessions_load_and_fire_voice_clips() 
         );
     }
 }
+
+#[test]
+fn real_rsf_campaign_service_park_school_setup_and_tv_cameras() {
+    let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("out/rbr_game");
+    if !game_root.is_dir() {
+        return;
+    }
+
+    // 1. Live Car Setup .lsp validation & application onto real CarPhysicsConfig.
+    let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).expect("open VFS");
+    let (pack_name, src) = rbr_physics::resolve_physics_for_car(
+        &game_root,
+        Some("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc"),
+        None,
+    )
+    .expect("resolve 124 Abarth physics");
+    let mut cfg = rbr_physics::CarPhysicsConfig::load(
+        &vfs,
+        &pack_name,
+        &src,
+        rbr_physics::StageSurface::Gravel,
+    )
+    .expect("load CarPhysicsConfig");
+    let ranges = rbr_formats::setup::CarSetupRanges::load_for_car(&src, &vfs, "gravel")
+        .expect("load r_gravel.lsp");
+    let mut setup = rbr_formats::setup::CarSetupDoc::load_default_for_car(&src, &vfs, "gravel")
+        .expect("load d_gravel.lsp");
+    let orig_spring = setup.corners[0].spring_stiffness;
+    let new_spring = ranges.corners[0]
+        .spring_stiffness
+        .nudge(orig_spring, 10);
+    setup.corners[0].spring_stiffness = new_spring;
+    setup.corners[1].spring_stiffness = new_spring;
+    setup.clamp_to_ranges(&ranges);
+
+    // Round-trip canonical `.lsp` text and apply onto live physics config.
+    let reparsed = rbr_formats::setup::CarSetupDoc::from_lsp(
+        &rbr_formats::lsp::LspDocument::parse_str(&setup.to_lsp_string()).unwrap(),
+        "test",
+    )
+    .unwrap();
+    cfg.apply_setup(&reparsed);
+    assert!((cfg.wheels[0].spring_stiffness - new_spring).abs() < 1.0);
+    let extracted = cfg.extract_setup();
+    assert!((extracted.corners[0].spring_stiffness - new_spring).abs() < 1.0);
+
+    // 2. Real season.dat + aidrv.ini + times.ini + repair.ini campaign & timed Service Park.
+    let season = rbr_formats::season::SeasonData::load_from_game_root(&game_root).unwrap();
+    let ai = rbr_formats::season::AiDriverRoster::load_from_misc_rbz(&game_root).unwrap();
+    let par =
+        rbr_formats::season::StageParTimes::load_from_misc_rbz(&game_root, "Misc/times.ini")
+            .unwrap();
+    let catalog = rbr_formats::catalog::GameCatalog::scan(&game_root);
+    let repair_tree = rbr_formats::season::RepairPartTree::parse_bytes(
+        &src.read_file(&vfs, "repair.ini").unwrap(),
+    )
+    .unwrap();
+    let mut camp = rbr_gameplay::RallyCampaign::from_season_index(
+        &season, 1, 1, &catalog, &par, ai, "Driver",
+    )
+    .expect("England rally campaign");
+    assert_eq!(camp.itinerary.len(), 7);
+    assert_eq!(camp.standings.len(), 15); // Player + 14 AI
+
+    let mut dmg = rbr_physics::VehicleDamageState {
+        radiator_damage: 0.75,
+        ..rbr_physics::VehicleDamageState::default()
+    };
+    dmg.damper_fade[0] = 0.50;
+    camp.record_player_stage_finish(210.0, 0.0, dmg, Some(&repair_tree));
+    assert!(camp.active_service_park.is_none());
+    camp.record_player_stage_finish(215.0, 0.0, dmg, Some(&repair_tree));
+    assert!(camp.active_service_park.is_some());
+    let _pen = camp.commit_service_park();
+    assert!(camp.persistent_damage.radiator_damage < 1e-4);
+
+    // 3. Real bstrings.eng Rally School curriculum & real .dls Trackside TV cameras.
+    let eng = rbr_formats::locale::LocaleStringTable::load_from_game_root(&game_root, "eng")
+        .unwrap();
+    let school = rbr_gameplay::RallySchoolCurriculum::build(Some(&eng));
+    assert_eq!(school.lessons.len(), 17);
+    assert!(school.lessons.iter().any(|l| l.code == "A11" && l.briefing.contains("scandinavian")));
+
+    let base = game_root.join("Maps/track-13_O");
+    let dl = DrivelineTrack::load_for_stage(&base);
+    let dls = rbr_formats::dls::DlsFile::parse(&std::fs::read(base.with_extension("dls")).unwrap())
+        .unwrap();
+    let mut tv = rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(Some(&dls), &dl);
+    assert!(tv.is_authored_dls());
+    assert!(tv.zone_count() >= 30);
+    let (p1, _) = dl.sample_at_distance(100.0).unwrap();
+    let (p2, _) = dl.sample_at_distance(1200.0).unwrap();
+    let f1 = tv.evaluate(100.0, p1, Vec3::ZERO, 0.016);
+    let f2 = tv.evaluate(1200.0, p2, Vec3::ZERO, 0.016);
+    assert_ne!(f1.active_cam_id, f2.active_cam_id);
+}

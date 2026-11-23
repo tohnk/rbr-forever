@@ -1,0 +1,659 @@
+//! Multi-stage Rally, Championship Season, AI leaderboard simulation, and timed Service Park.
+//!
+//! Driven directly by shipped RBR assets:
+//! - `season.dat` ([`rbr_formats::season::SeasonData`]): 6 championship rallies × 3 tiers × 7 stages
+//! - `Misc/ai/aidrv.ini` ([`rbr_formats::season::AiDriverRoster`]): 14 AI competitors
+//! - `Misc/times.ini` & `Misc/rbctimes.ini` ([`rbr_formats::season::StageParTimes`]): reference times
+//! - `Physics/<car>/repair.ini` ([`rbr_formats::season::RepairPartTree`]): hierarchical repair times
+//!   and exact mechanic skill / damage multipliers (`RBR!0x005b0dc0`, `0x0058d790`)
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use rbr_formats::catalog::GameCatalog;
+use rbr_formats::ini::IniDoc;
+use rbr_formats::season::{
+    AiDriverRoster, RepairPartTree, SeasonData, SeasonRally, StageParTimes,
+};
+use rbr_physics::VehicleDamageState;
+
+/// WRC-style championship points awarded to the top 8 rally finishers.
+pub const CHAMPIONSHIP_POINTS: [u32; 8] = [10, 8, 6, 5, 4, 3, 2, 1];
+
+/// Penalty seconds per started minute over the allowed Service Park window (`MSG_REPAIR_PEN`).
+pub const SERVICE_OVERTIME_PENALTY_PER_MIN_S: f32 = 10.0;
+
+/// One stage inside a multi-stage rally itinerary.
+#[derive(Debug, Clone)]
+pub struct RallyStageEntry {
+    pub stage_index: usize,
+    pub stage_id: u32,
+    pub stage_spec: String,
+    pub stage_name: String,
+    pub surface_hint: String,
+    pub condition: String,
+    pub hour: u8,
+    pub minute: u8,
+    pub par_time_s: f32,
+    /// If `Some(mins)`, a timed Service Park opens immediately after completing this stage.
+    pub service_after_minutes: Option<u32>,
+}
+
+/// One competitor row in a rally or championship standings table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StandingEntry {
+    pub driver_name: String,
+    pub codriver: String,
+    pub is_player: bool,
+    pub last_stage_time_s: f32,
+    pub total_time_s: f32,
+    pub championship_points: u32,
+}
+
+/// One selectable repair item inside a timed Service Park session.
+#[derive(Debug, Clone)]
+pub struct ServiceRepairItem {
+    pub part_name: String,
+    pub physics_id: i32,
+    pub importance: i32,
+    pub damage_01: f32,
+    pub repair_time_s: f32,
+    pub selected: bool,
+}
+
+/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `0x0058d790`).
+#[derive(Debug, Clone)]
+pub struct ServiceParkSession {
+    pub rally_name: String,
+    pub completed_stage_index: usize,
+    pub allowed_minutes: u32,
+    pub skill_tier: usize,
+    pub damage_level: usize,
+    pub items: Vec<ServiceRepairItem>,
+}
+
+impl ServiceParkSession {
+    /// Builds a Service Park job list from the live [`VehicleDamageState`] and optional car `repair.ini`.
+    #[must_use]
+    pub fn from_damage(
+        rally_name: String,
+        completed_stage_index: usize,
+        tree: Option<&RepairPartTree>,
+        damage: &VehicleDamageState,
+        allowed_minutes: u32,
+        skill_tier: usize,
+        damage_level: usize,
+    ) -> Self {
+        let mut items = Vec::new();
+        if let Some(t) = tree {
+            for part in t.all_parts() {
+                let d = damage.part_damage_01(&part.name);
+                if d > 0.01 {
+                    let time_s = part.scaled_repair_time_s(d, skill_tier, damage_level);
+                    items.push(ServiceRepairItem {
+                        part_name: part.name.clone(),
+                        physics_id: part.physics_id,
+                        importance: part.importance,
+                        damage_01: d,
+                        repair_time_s: time_s,
+                        selected: true,
+                    });
+                }
+            }
+        }
+        // Fallback standard subsystem list if `repair.ini` didn't cover every damaged channel
+        // or no `repair.ini` was available.
+        let fallback_parts = [
+            ("EngineBlock", 10, 10, 320.0f32),
+            ("Radiator", 11, 9, 150.0),
+            ("Turbo", 12, 8, 220.0),
+            ("OilSump", 13, 9, 180.0),
+            ("Clutch", 14, 7, 240.0),
+            ("DamperLF", 20, 7, 130.0),
+            ("DamperRF", 21, 7, 130.0),
+            ("DamperLB", 22, 7, 130.0),
+            ("DamperRB", 23, 7, 130.0),
+            ("FrontBumper", 50, 2, 110.0),
+            ("RearBumper", 51, 2, 110.0),
+            ("RearWing", 52, 4, 120.0),
+            ("Bodywork", 29, 3, 210.0),
+        ];
+        for (name, pid, imp, base_s) in fallback_parts {
+            let d = damage.part_damage_01(name);
+            if d > 0.01
+                && !items
+                    .iter()
+                    .any(|it| it.part_name.eq_ignore_ascii_case(name))
+            {
+                let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
+                    [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+                let dmg_mul = rbr_formats::season::REPAIR_DAMAGE_MULTIPLIERS
+                    [damage_level.min(rbr_formats::season::REPAIR_DAMAGE_MULTIPLIERS.len() - 1)];
+                items.push(ServiceRepairItem {
+                    part_name: name.to_string(),
+                    physics_id: pid,
+                    importance: imp,
+                    damage_01: d,
+                    repair_time_s: (base_s * (0.35 + 0.65 * d) * skill_mul * dmg_mul).max(20.0),
+                    selected: true,
+                });
+            }
+        }
+        items.sort_by(|a, b| {
+            b.importance
+                .cmp(&a.importance)
+                .then_with(|| b.damage_01.total_cmp(&a.damage_01))
+        });
+        Self {
+            rally_name,
+            completed_stage_index,
+            allowed_minutes,
+            skill_tier,
+            damage_level,
+            items,
+        }
+    }
+
+    /// Total repair duration in seconds for all currently checked items.
+    #[must_use]
+    pub fn selected_repair_time_s(&self) -> f32 {
+        self.items
+            .iter()
+            .filter(|i| i.selected)
+            .map(|i| i.repair_time_s)
+            .sum()
+    }
+
+    /// Allowed service duration in seconds.
+    #[must_use]
+    pub const fn allowed_seconds(&self) -> f32 {
+        (self.allowed_minutes * 60) as f32
+    }
+
+    /// Overtime duration beyond allowed service window (0 if within limit).
+    #[must_use]
+    pub fn overtime_seconds(&self) -> f32 {
+        (self.selected_repair_time_s() - self.allowed_seconds()).max(0.0)
+    }
+
+    /// Authentic RBR overtime penalty in seconds (`10 s` per started minute over allowed window,
+    /// matching `MSG_REPAIR_PEN` in `RBR!0x0058d790`).
+    #[must_use]
+    pub fn overtime_penalty_s(&self) -> f32 {
+        let over = self.overtime_seconds();
+        if over <= 0.0 {
+            0.0
+        } else {
+            (over / 60.0).ceil() * SERVICE_OVERTIME_PENALTY_PER_MIN_S
+        }
+    }
+
+    /// Toggles repair checkbox at `index`.
+    pub fn toggle_item(&mut self, index: usize) {
+        if let Some(item) = self.items.get_mut(index) {
+            item.selected = !item.selected;
+        }
+    }
+
+    /// Applies all checked repairs to `damage` and returns any Service Park overtime penalty (s).
+    pub fn apply_repairs(&self, damage: &mut VehicleDamageState) -> f32 {
+        for item in &self.items {
+            if item.selected {
+                damage.repair_part(&item.part_name);
+            }
+        }
+        self.overtime_penalty_s()
+    }
+}
+
+/// Complete offline Multi-Stage Rally / Championship Season state with persistent cross-stage damage.
+#[derive(Debug, Clone)]
+pub struct RallyCampaign {
+    pub title: String,
+    pub season_tier: u8,
+    pub rally_index: usize,
+    pub total_rallies: usize,
+    pub current_stage_idx: usize,
+    pub itinerary: Vec<RallyStageEntry>,
+    pub standings: Vec<StandingEntry>,
+    pub championship_points: BTreeMap<String, u32>,
+    pub persistent_damage: VehicleDamageState,
+    pub active_service_park: Option<ServiceParkSession>,
+    pub rally_finished: bool,
+    pub player_name: String,
+    ai_roster: AiDriverRoster,
+}
+
+impl RallyCampaign {
+    /// Constructs a Multi-Stage Rally from a `season.dat` [`SeasonRally`], mapping its numeric
+    /// stage IDs onto installed stages in [`GameCatalog`] and par times in [`StageParTimes`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_season_rally(
+        rally: &SeasonRally,
+        rally_index: usize,
+        total_rallies: usize,
+        season_tier: u8,
+        catalog: &GameCatalog,
+        par_times: &StageParTimes,
+        ai_roster: AiDriverRoster,
+        player_name: &str,
+    ) -> Self {
+        let slots = rally.stages_for_tier(season_tier);
+        let mut itinerary = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            let matched = catalog.stages.iter().find(|s| {
+                s.spec
+                    .to_ascii_lowercase()
+                    .contains(&format!("track-{}", slot.stage_id))
+                    || s.spec == slot.stage_id.to_string()
+            });
+            let (stage_spec, stage_name, surface_hint) = if let Some(st) = matched {
+                (
+                    st.spec.clone(),
+                    st.display_name.clone(),
+                    st.surface_hint.clone(),
+                )
+            } else if let Some(fallback) = catalog.stages.get(idx % catalog.stages.len().max(1)) {
+                (
+                    fallback.spec.clone(),
+                    format!("SS{} {} (#{})", idx + 1, fallback.display_name, slot.stage_id),
+                    fallback.surface_hint.clone(),
+                )
+            } else {
+                (
+                    slot.stage_id.to_string(),
+                    format!("SS{} Stage {}", idx + 1, slot.stage_id),
+                    "Gravel".to_string(),
+                )
+            };
+
+            let condition = if rally.setup.rain_chance >= 60.0 && (idx % 2 == 1) {
+                "wet".to_string()
+            } else if rally.setup.rain_chance >= 30.0 && (idx % 3 == 2) {
+                "damp".to_string()
+            } else {
+                "dry".to_string()
+            };
+            let par_time_s = par_times
+                .get(slot.stage_id)
+                .map_or(240.0, |t| t.finish_s);
+            // Service Park opens every 2 stages (authentic WRC/RBR 2-stage service legs, 30 min window).
+            let is_last = idx + 1 >= slots.len();
+            let service_after_minutes = if !is_last && (idx % 2 == 1) {
+                Some(30)
+            } else {
+                None
+            };
+
+            itinerary.push(RallyStageEntry {
+                stage_index: idx,
+                stage_id: slot.stage_id,
+                stage_spec,
+                stage_name,
+                surface_hint,
+                condition,
+                hour: slot.hour,
+                minute: slot.minute,
+                par_time_s,
+                service_after_minutes,
+            });
+        }
+
+        let mut standings = Vec::with_capacity(ai_roster.drivers.len() + 1);
+        standings.push(StandingEntry {
+            driver_name: player_name.to_string(),
+            codriver: "Co-Driver".to_string(),
+            is_player: true,
+            last_stage_time_s: 0.0,
+            total_time_s: 0.0,
+            championship_points: 0,
+        });
+        for drv in &ai_roster.drivers {
+            standings.push(StandingEntry {
+                driver_name: drv.name.clone(),
+                codriver: drv.codriver.clone(),
+                is_player: false,
+                last_stage_time_s: 0.0,
+                total_time_s: 0.0,
+                championship_points: 0,
+            });
+        }
+
+        Self {
+            title: format!("{} Rally (Season {})", rally.name, season_tier),
+            season_tier,
+            rally_index,
+            total_rallies,
+            current_stage_idx: 0,
+            itinerary,
+            standings,
+            championship_points: BTreeMap::new(),
+            persistent_damage: VehicleDamageState::default(),
+            active_service_park: None,
+            rally_finished: false,
+            player_name: player_name.to_string(),
+            ai_roster,
+        }
+    }
+
+    /// Builds a full Championship rally from `SeasonData` by index (`0..season.rallies.len()`).
+    #[must_use]
+    pub fn from_season_index(
+        season: &SeasonData,
+        rally_index: usize,
+        season_tier: u8,
+        catalog: &GameCatalog,
+        par_times: &StageParTimes,
+        ai_roster: AiDriverRoster,
+        player_name: &str,
+    ) -> Option<Self> {
+        let rally = season.rallies.get(rally_index)?;
+        Some(Self::from_season_rally(
+            rally,
+            rally_index,
+            season.rallies.len(),
+            season_tier,
+            catalog,
+            par_times,
+            ai_roster,
+            player_name,
+        ))
+    }
+
+    #[must_use]
+    pub fn current_stage(&self) -> Option<&RallyStageEntry> {
+        self.itinerary.get(self.current_stage_idx)
+    }
+
+    /// Records the player's completed stage time and live vehicle damage, simulates AI competitor
+    /// stage times deterministically from `aidrv.ini` skill profiles + `times.ini` par times,
+    /// updates standings, and opens the timed Service Park if scheduled after this stage.
+    pub fn record_player_stage_finish(
+        &mut self,
+        stage_time_s: f32,
+        penalties_s: f32,
+        damage_after_stage: VehicleDamageState,
+        repair_tree: Option<&RepairPartTree>,
+    ) {
+        let Some(stage) = self.itinerary.get(self.current_stage_idx).cloned() else {
+            self.rally_finished = true;
+            return;
+        };
+        let player_total_stage = stage_time_s + penalties_s;
+        let wet = stage.condition != "dry";
+
+        self.persistent_damage = damage_after_stage;
+
+        for entry in &mut self.standings {
+            if entry.is_player {
+                entry.last_stage_time_s = player_total_stage;
+                entry.total_time_s += player_total_stage;
+            } else {
+                let skill = self
+                    .ai_roster
+                    .drivers
+                    .iter()
+                    .find(|d| d.name == entry.driver_name)
+                    .map_or(0.65, |d| d.surface_skill_01(&stage.surface_hint, wet));
+                // Deterministic pseudo-variation per (driver, stage) so standings stay realistic & repeatable.
+                let hash = simple_str_hash(&entry.driver_name)
+                    .wrapping_add(stage.stage_id.wrapping_mul(2654435761));
+                let jitter = ((hash % 1000) as f32 / 1000.0 - 0.5) * 0.04;
+                // Best AI drivers (skill ~0.95) match par time; lower-ranked drivers are up to +14% slower.
+                let pace_mul = (1.14 - 0.16 * skill + jitter).clamp(0.96, 1.22);
+                let ai_time = stage.par_time_s * pace_mul;
+                entry.last_stage_time_s = ai_time;
+                entry.total_time_s += ai_time;
+            }
+        }
+
+        self.standings
+            .sort_by(|a, b| a.total_time_s.total_cmp(&b.total_time_s));
+
+        if let Some(service_mins) = stage.service_after_minutes {
+            self.active_service_park = Some(ServiceParkSession::from_damage(
+                self.title.clone(),
+                self.current_stage_idx,
+                repair_tree,
+                &self.persistent_damage,
+                service_mins,
+                2,
+                2,
+            ));
+        } else {
+            self.advance_stage();
+        }
+    }
+
+    /// Commits the active Service Park repairs onto `persistent_damage`, applies any overtime
+    /// penalty to the player's rally total time, closes Service Park, and advances to the next stage.
+    pub fn commit_service_park(&mut self) -> f32 {
+        let Some(sp) = self.active_service_park.take() else {
+            return 0.0;
+        };
+        let penalty_s = sp.apply_repairs(&mut self.persistent_damage);
+        if penalty_s > 0.0
+            && let Some(player) = self.standings.iter_mut().find(|s| s.is_player)
+        {
+            player.total_time_s += penalty_s;
+        }
+        self.standings
+            .sort_by(|a, b| a.total_time_s.total_cmp(&b.total_time_s));
+        self.advance_stage();
+        penalty_s
+    }
+
+    fn advance_stage(&mut self) {
+        if self.current_stage_idx + 1 >= self.itinerary.len() {
+            self.rally_finished = true;
+            // Award WRC championship points to top 8 overall finishers.
+            for (rank, entry) in self.standings.iter_mut().enumerate() {
+                let pts = CHAMPIONSHIP_POINTS.get(rank).copied().unwrap_or(0);
+                entry.championship_points += pts;
+                *self
+                    .championship_points
+                    .entry(entry.driver_name.clone())
+                    .or_insert(0) += pts;
+            }
+        } else {
+            self.current_stage_idx += 1;
+        }
+    }
+
+    /// Current overall rally rank of the player (`1`-based).
+    #[must_use]
+    pub fn player_position(&self) -> usize {
+        self.standings
+            .iter()
+            .position(|s| s.is_player)
+            .map_or(1, |i| i + 1)
+    }
+
+    /// Saves campaign summary & points progress to an INI file under `out/saves/campaign.ini`.
+    pub fn save_summary(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = String::new();
+        out.push_str("[Campaign]\n");
+        out.push_str(&format!("title = \"{}\"\n", self.title));
+        out.push_str(&format!("rally_index = {}\n", self.rally_index));
+        out.push_str(&format!("season_tier = {}\n", self.season_tier));
+        out.push_str(&format!("current_stage_idx = {}\n", self.current_stage_idx));
+        out.push_str(&format!("rally_finished = {}\n", u8::from(self.rally_finished)));
+        out.push_str(&format!(
+            "overall_damage = {:.4}\n",
+            self.persistent_damage.overall_damage_01()
+        ));
+        out.push_str("\n[Standings]\n");
+        for (i, s) in self.standings.iter().enumerate() {
+            out.push_str(&format!(
+                "pos_{:02} = \"{}|{:.2}|{}\"\n",
+                i + 1,
+                s.driver_name,
+                s.total_time_s,
+                s.championship_points
+            ));
+        }
+        fs::write(path, out)
+    }
+
+    /// Reads the saved championship rally index and points summary if present.
+    #[must_use]
+    pub fn load_saved_points(path: &Path) -> BTreeMap<String, u32> {
+        let Ok(bytes) = fs::read(path) else {
+            return BTreeMap::new();
+        };
+        let doc = IniDoc::parse_bytes(&bytes);
+        let mut out = BTreeMap::new();
+        if let Some(sec) = doc.section("Standings") {
+            for rank in 1..=32 {
+                let Some(raw) = sec.get_unquoted(&format!("pos_{rank:02}")) else {
+                    continue;
+                };
+                let parts: Vec<&str> = raw.split('|').collect();
+                if parts.len() == 3
+                    && let Ok(pts) = parts[2].parse::<u32>()
+                {
+                    out.insert(parts[0].to_string(), pts);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn simple_str_hash(s: &str) -> u32 {
+    let mut h = 2166136261u32;
+    for b in s.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbr_formats::season::{AiDriverProfile, SeasonRallySetup, SeasonStageSlot};
+
+    #[test]
+    fn service_park_repairs_damage_and_computes_overtime_penalty() {
+        let mut dmg = VehicleDamageState {
+            radiator_damage: 0.85,
+            turbo_damage: 0.75,
+            engine_health: 0.40,
+            ..VehicleDamageState::default()
+        };
+        dmg.damper_fade[0] = 0.65;
+
+        let sp = ServiceParkSession::from_damage(
+            "England".to_string(),
+            1,
+            None,
+            &dmg,
+            1, // tiny 1-minute service window to force overtime penalty
+            0, // slowest mechanic tier
+            0, // highest repair time scale
+        );
+        assert!(sp.items.len() >= 4);
+        assert!(sp.selected_repair_time_s() > 60.0);
+        let penalty = sp.overtime_penalty_s();
+        assert!(penalty >= 10.0, "expected >=10s overtime penalty, got {penalty}");
+
+        let applied_pen = sp.apply_repairs(&mut dmg);
+        assert!((applied_pen - penalty).abs() < 1e-3);
+        assert!(dmg.radiator_damage < 1e-4);
+        assert!(dmg.turbo_damage < 1e-4);
+        assert!(dmg.damper_fade[0] < 1e-4);
+        assert!((dmg.engine_health - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn multi_stage_rally_carries_damage_and_awards_championship_points() {
+        let rally = SeasonRally {
+            name: "England".to_string(),
+            setup: SeasonRallySetup::default(),
+            stages: vec![
+                SeasonStageSlot {
+                    season_tier: 1,
+                    stage_index: 0,
+                    stage_id: 10,
+                    time_of_day: 0,
+                    tint_set: 0,
+                    hour: 9,
+                    minute: 0,
+                },
+                SeasonStageSlot {
+                    season_tier: 1,
+                    stage_index: 1,
+                    stage_id: 11,
+                    time_of_day: 0,
+                    tint_set: 0,
+                    hour: 11,
+                    minute: 30,
+                },
+                SeasonStageSlot {
+                    season_tier: 1,
+                    stage_index: 2,
+                    stage_id: 12,
+                    time_of_day: 1,
+                    tint_set: 1,
+                    hour: 14,
+                    minute: 0,
+                },
+            ],
+        };
+        let ai = AiDriverRoster {
+            drivers: vec![AiDriverProfile {
+                name: "Fast Rival".to_string(),
+                codriver: "Co".to_string(),
+                photo_id: 0,
+                technique: 5,
+                temperament: 0,
+                gravel_skill: 5,
+                tarmac_skill: 5,
+                snow_skill: 5,
+                wet_skill: 5,
+                speed: 5,
+                endurance: 5,
+                physical_condition: 9,
+                history_string_id: 0,
+                nationality: 3,
+            }],
+        };
+        let catalog = GameCatalog::default();
+        let par = StageParTimes::default();
+        let mut camp =
+            RallyCampaign::from_season_rally(&rally, 0, 6, 1, &catalog, &par, ai, "Player");
+        assert_eq!(camp.itinerary.len(), 3);
+
+        // Stage 1: accumulate radiator damage, no service park yet -> damage persists to SS2.
+        let dmg = VehicleDamageState {
+            radiator_damage: 0.6,
+            ..VehicleDamageState::default()
+        };
+        camp.record_player_stage_finish(200.0, 0.0, dmg, None);
+        assert!(camp.active_service_park.is_none());
+        assert_eq!(camp.current_stage_idx, 1);
+        assert!((camp.persistent_damage.radiator_damage - 0.6).abs() < 1e-4);
+
+        // Stage 2: service park opens after SS2 (idx == 1)!
+        camp.record_player_stage_finish(205.0, 0.0, dmg, None);
+        assert!(camp.active_service_park.is_some());
+        let pen = camp.commit_service_park();
+        assert_eq!(pen, 0.0); // fits comfortably in 30 min window
+        assert!(camp.persistent_damage.radiator_damage < 1e-4);
+        assert_eq!(camp.current_stage_idx, 2);
+
+        // Stage 3: rally finishes and awards 10 points to winner!
+        camp.record_player_stage_finish(190.0, 0.0, camp.persistent_damage, None);
+        assert!(camp.rally_finished);
+        assert_eq!(camp.player_position(), 1);
+        assert_eq!(camp.championship_points.get("Player"), Some(&10));
+    }
+}

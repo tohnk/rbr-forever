@@ -107,6 +107,17 @@ impl InputManager {
         }
     }
 
+    /// Returns a copy of the active `PC_InputFilter.ini` steering filter settings.
+    #[must_use]
+    pub const fn filter_config(&self) -> InputFilterConfig {
+        self.filter
+    }
+
+    /// Updates live steering filter calibration parameters (`PC_InputFilter.ini`).
+    pub fn set_filter_config(&mut self, cfg: InputFilterConfig) {
+        self.filter = cfg;
+    }
+
     /// Drives connected force-feedback / rumble HID hardware from NGP 7.5 shaped steering FFB
     /// output (`-1.0..=1.0`) and rigid-body impact impulses (N·s). Safely no-ops when no FF-capable
     /// controller is connected.

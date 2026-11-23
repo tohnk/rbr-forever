@@ -1,20 +1,98 @@
-//! `.dls` (`"MINAATAD"`, version `18.0`) animation/driveline/pacenote/trigger parser.
+//! `.dls` (`"MINAATAD"`, version `18.0`) animation/driveline/pacenote/trigger/TV-camera parser.
 //!
 //! Independently derived from `RichardBurnsRally_SSE.exe`:
-//! - `FUN_00479020`: main `.dls` loader (checks `"MINAATAD"` = `0x414e494d, 0x44415441`, major `18`, minor `0`, 10 section offsets)
+//! - `FUN_00479020`: main `.dls` loader (checks `"MINAATAD"` = `0x414e494d, 0x44415441`, major `18`,
+//!   minor `0`, 10 section offsets, section 1 camera splines, section 2 56-byte camera nodes,
+//!   section 3 24-byte camera descriptors)
+//! - `FUN_00475d40`: binary-search lookup of camera nodes by ID
 //! - `FUN_005e96f0`: particle emitter table (section 4, `12`-byte entries)
+
+use std::collections::HashMap;
+use std::f32::consts::PI;
 
 use crate::reader::Reader;
 use crate::{FormatError, Result};
 
 const DLS_MAGIC: &[u8; 8] = b"MINAATAD";
 
-/// One entry in an animation set's pacenote/event channel (`local_140[9]`, 12 bytes on disk).
+/// One entry in an animation set's driveline cut / event channel (`hdr[2]` at `hdr[10]`, 12 bytes on disk).
+///
+/// Historically named `DlsPacenoteEntry`; binary analysis of `RBR!0x00479020` confirms this channel
+/// stores driveline camera/animation cut intervals `(anim_idx, distance_m, is_exit)` while actual
+/// co-driver pacenotes live in `triggers` (`hdr[6]` at `hdr[14]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DlsPacenoteEntry {
     pub note_type: u32,
     pub distance: f32,
     pub flags: u32,
+}
+
+/// One animation target binding (`hdr[1]` at `hdr[9]`, 8 bytes on disk) mapping an animation index
+/// to a camera/prop node ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DlsAnimId {
+    pub target_id: u32,
+    pub kind: u32,
+}
+
+/// One typed driveline camera cut trigger (`hdr[2]` at `hdr[10]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsCameraCut {
+    pub anim_idx: u32,
+    pub distance_m: f32,
+    pub is_exit: bool,
+}
+
+/// One camera motion spline parsed from `.dls` section 1 (`section_offsets[1]`).
+#[derive(Debug, Clone)]
+pub struct DlsCameraSpline {
+    pub group_id: u32,
+    pub spline_id: u32,
+    /// Keyframe positions in RBR Physics RH Z-up world space (first 3 floats of each 44-byte key).
+    pub points_phys: Vec<[f32; 3]>,
+}
+
+/// One 56-byte trackside camera/prop node from `.dls` section 2 (`section_offsets[2]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsCameraNode {
+    pub id: u32,
+    pub sub_id: u32,
+    pub path_group: u32,
+    pub path_spline: u32,
+    /// Camera eye position in RBR Physics RH Z-up world space.
+    pub pos_phys: [f32; 3],
+    /// Initial Euler orientation converted to radians (`deg * PI / 180`, matching `RBR!0x00479020`).
+    pub euler_rad: [f32; 3],
+    pub extra: [f32; 3],
+    pub flags: u32,
+}
+
+/// One 24-byte trackside TV camera descriptor from `.dls` section 3 (`section_offsets[3]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsCameraDescriptor {
+    pub cam_id: u32,
+    /// `0xffff_ffff` tracks the player car; otherwise looks at a specific node ID.
+    pub target_id: u32,
+    pub fov_deg: f32,
+    pub zoom_or_lead: f32,
+    pub flags: u32,
+    pub param5: f32,
+}
+
+/// One resolved trackside TV camera zone covering driveline distances `[enter_m, exit_m]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DlsTvCameraZone {
+    pub cam_id: u32,
+    pub enter_m: f32,
+    pub exit_m: f32,
+    /// Authored camera eye position in RBR Physics RH Z-up world space.
+    pub pos_phys: [f32; 3],
+    pub euler_rad: [f32; 3],
+    pub fov_deg: f32,
+    pub zoom_or_lead: f32,
+    pub track_player_car: bool,
+    /// Optional crane/dolly spline waypoints in RBR Physics RH Z-up space.
+    pub path_points_phys: Vec<[f32; 3]>,
 }
 
 /// One sorted pacenote or stage timing trigger (`local_140[13]`, 12 bytes on disk).
@@ -91,7 +169,9 @@ pub struct DlsNamedEvent {
 pub struct DlsAnimationSet {
     pub name: String,
     pub anim_id_count: u32,
+    pub anim_ids: Vec<DlsAnimId>,
     pub pacenotes: Vec<DlsPacenoteEntry>,
+    pub camera_cuts: Vec<DlsCameraCut>,
     pub triggers: Vec<DlsTriggerEntry>,
     pub named_events: Vec<DlsNamedEvent>,
     pub spline_data_offset: u32,
@@ -120,6 +200,9 @@ pub struct DlsFile {
     pub section_offsets: [i32; 10],
     pub strings: Vec<String>,
     pub animation_sets: Vec<DlsAnimationSet>,
+    pub camera_splines: Vec<DlsCameraSpline>,
+    pub camera_nodes: Vec<DlsCameraNode>,
+    pub camera_descriptors: Vec<DlsCameraDescriptor>,
     pub particle_emitters: Vec<DlsParticleEmitter>,
     pub respawn_spheres: Vec<DlsSphere>,
     pub helicopter_sphere: Option<DlsSphere>,
@@ -201,8 +284,21 @@ impl DlsFile {
                 let name = read_pool_str(hdr[0]);
                 let anim_id_count = hdr[1];
 
-                // `hdr[2]` count at `hdr[10]` (`local_140[9]`): pacenote/event entries (12 bytes each).
+                // `hdr[1]` count at `hdr[9]`: animation target ID bindings (8 bytes each).
+                let mut anim_ids = Vec::new();
+                if hdr[1] > 0 && (hdr[9] as usize) < data.len() {
+                    let mut ar = Reader::new(data);
+                    ar.seek(hdr[9] as usize)?;
+                    for _ in 0..hdr[1] {
+                        let target_id = ar.read_u32()?;
+                        let kind = ar.read_u32()?;
+                        anim_ids.push(DlsAnimId { target_id, kind });
+                    }
+                }
+
+                // `hdr[2]` count at `hdr[10]` (`local_140[9]`): driveline camera/animation cuts (12 bytes each).
                 let mut pacenotes = Vec::new();
+                let mut camera_cuts = Vec::new();
                 if hdr[2] > 0 {
                     let mut pr = Reader::new(data);
                     pr.seek(hdr[10] as usize)?;
@@ -214,6 +310,11 @@ impl DlsFile {
                             note_type,
                             distance,
                             flags,
+                        });
+                        camera_cuts.push(DlsCameraCut {
+                            anim_idx: note_type,
+                            distance_m: distance,
+                            is_exit: flags != 0,
                         });
                     }
                 }
@@ -256,11 +357,108 @@ impl DlsFile {
                 animation_sets.push(DlsAnimationSet {
                     name,
                     anim_id_count,
+                    anim_ids,
                     pacenotes,
+                    camera_cuts,
                     triggers,
                     named_events,
                     spline_data_offset: hdr[16],
                 });
+            }
+        }
+
+        // Section 1 (`section_offsets[1]`): camera path splines (`RBR!0x00479020`).
+        let mut camera_splines = Vec::new();
+        if section_offsets[1] >= 0 {
+            let off = checked_section_offset(data.len(), section_offsets[1], "dls.splines")?;
+            let mut spr = Reader::new(data);
+            spr.seek(off)?;
+            let count = spr.read_u32()? as usize;
+            if count <= 4096 {
+                for _ in 0..count {
+                    let group_id = spr.read_u32()?;
+                    let spline_id = spr.read_u32()?;
+                    let key_count = spr.read_u32()? as usize;
+                    if key_count > 100_000 {
+                        break;
+                    }
+                    let mut points_phys = Vec::with_capacity(key_count);
+                    for _ in 0..key_count {
+                        let p = spr.read_vec3()?;
+                        // Skip remaining 32 bytes (tangents / timing) of each 44-byte spline key.
+                        spr.skip(32)?;
+                        points_phys.push(p);
+                    }
+                    camera_splines.push(DlsCameraSpline {
+                        group_id,
+                        spline_id,
+                        points_phys,
+                    });
+                }
+            }
+        }
+
+        // Section 2 (`section_offsets[2]`): 56-byte camera/prop nodes (`RBR!0x00479020`).
+        let mut camera_nodes = Vec::new();
+        if section_offsets[2] >= 0 {
+            let off = checked_section_offset(data.len(), section_offsets[2], "dls.cam_nodes")?;
+            let mut nr = Reader::new(data);
+            nr.seek(off)?;
+            let count = nr.read_u32()? as usize;
+            if count <= 16_384 {
+                camera_nodes.reserve(count);
+                for _ in 0..count {
+                    let id = nr.read_u32()?;
+                    let sub_id = nr.read_u32()?;
+                    let path_group = nr.read_u32()?;
+                    let path_spline = nr.read_u32()?;
+                    let pos_phys = nr.read_vec3()?;
+                    let euler_deg = nr.read_vec3()?;
+                    let extra = nr.read_vec3()?;
+                    let flags = nr.read_u32()?;
+                    camera_nodes.push(DlsCameraNode {
+                        id,
+                        sub_id,
+                        path_group,
+                        path_spline,
+                        pos_phys,
+                        euler_rad: [
+                            euler_deg[0] * (PI / 180.0),
+                            euler_deg[1] * (PI / 180.0),
+                            euler_deg[2] * (PI / 180.0),
+                        ],
+                        extra,
+                        flags,
+                    });
+                }
+            }
+        }
+
+        // Section 3 (`section_offsets[3]`): 24-byte TV camera descriptors (`RBR!0x00479020`).
+        let mut camera_descriptors = Vec::new();
+        if section_offsets[3] >= 0 {
+            let off = checked_section_offset(data.len(), section_offsets[3], "dls.cam_descs")?;
+            let mut cr = Reader::new(data);
+            cr.seek(off)?;
+            let count = cr.read_u32()? as usize;
+            if count <= 16_384 {
+                camera_descriptors.reserve(count);
+                for _ in 0..count {
+                    let cam_id = cr.read_u32()?;
+                    let target_id = cr.read_u32()?;
+                    let fov_deg = cr.read_f32()?;
+                    let zoom_or_lead = cr.read_f32()?;
+                    let flags = cr.read_u32()?;
+                    let param5 = cr.read_f32()?;
+                    camera_descriptors.push(DlsCameraDescriptor {
+                        cam_id,
+                        target_id,
+                        fov_deg,
+                        zoom_or_lead,
+                        flags,
+                        param5,
+                    });
+                }
             }
         }
 
@@ -327,10 +525,99 @@ impl DlsFile {
             section_offsets,
             strings,
             animation_sets,
+            camera_splines,
+            camera_nodes,
+            camera_descriptors,
             particle_emitters,
             respawn_spheres,
             helicopter_sphere,
         })
+    }
+
+    /// Resolves all authored trackside TV camera zones along the `"Driveline"` animation set
+    /// (`RBR!0x00479020`, `0x00475d40`), sorted ascending by `enter_m`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00479020, rbr_sse_non4gb:0x00475d40
+    #[must_use]
+    pub fn tv_camera_zones(&self) -> Vec<DlsTvCameraZone> {
+        let Some(dl) = self.driveline_set() else {
+            return Vec::new();
+        };
+        if self.camera_descriptors.is_empty() || self.camera_nodes.is_empty() {
+            return Vec::new();
+        }
+        let node_by_id: HashMap<u32, DlsCameraNode> =
+            self.camera_nodes.iter().copied().map(|n| (n.id, n)).collect();
+        let desc_by_id: HashMap<u32, DlsCameraDescriptor> = self
+            .camera_descriptors
+            .iter()
+            .copied()
+            .map(|d| (d.cam_id, d))
+            .collect();
+
+        // Collect all camera cuts whose `anim_ids[anim_idx].target_id` matches a TV camera descriptor.
+        let mut enters: Vec<(u32, f32, Option<f32>)> = Vec::new();
+        for cut in &dl.camera_cuts {
+            if !cut.distance_m.is_finite() {
+                continue;
+            }
+            let Some(binding) = dl.anim_ids.get(cut.anim_idx as usize) else {
+                continue;
+            };
+            let cam_id = binding.target_id;
+            if !desc_by_id.contains_key(&cam_id) || !node_by_id.contains_key(&cam_id) {
+                continue;
+            }
+            if !cut.is_exit {
+                enters.push((cam_id, cut.distance_m, None));
+            } else if let Some(slot) = enters
+                .iter_mut()
+                .rev()
+                .find(|(id, _, exit)| *id == cam_id && exit.is_none())
+            {
+                slot.2 = Some(cut.distance_m);
+            }
+        }
+
+        enters.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        // Fill in implicit exit distances (as seen in `track-12_O.dls`) from the next camera's enter_m.
+        let mut zones = Vec::with_capacity(enters.len());
+        for i in 0..enters.len() {
+            let (cam_id, enter_m, explicit_exit) = enters[i];
+            let next_enter = enters.get(i + 1).map_or(f32::INFINITY, |e| e.1);
+            let exit_m = explicit_exit
+                .filter(|&ex| ex > enter_m)
+                .unwrap_or(next_enter);
+            let node = node_by_id[&cam_id];
+            let desc = desc_by_id[&cam_id];
+            let path_points_phys = if node.path_group != 0 || node.path_spline != 0 {
+                self.camera_splines
+                    .iter()
+                    .find(|s| s.group_id == node.path_group && s.spline_id == node.path_spline)
+                    .map(|s| s.points_phys.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            zones.push(DlsTvCameraZone {
+                cam_id,
+                enter_m,
+                exit_m,
+                pos_phys: node.pos_phys,
+                euler_rad: node.euler_rad,
+                fov_deg: if desc.fov_deg.is_finite() && desc.fov_deg > 10.0 && desc.fov_deg < 130.0
+                {
+                    desc.fov_deg
+                } else {
+                    60.0
+                },
+                zoom_or_lead: desc.zoom_or_lead,
+                track_player_car: desc.target_id == u32::MAX,
+                path_points_phys,
+            });
+        }
+        zones
     }
 
     /// Finds the stage's driveline animation set (case-insensitive `"Driveline"` / `"DriveLine"`).

@@ -24,16 +24,19 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3};
 use rbr_audio::{AudioEngine, ImpactAudioKind};
+use rbr_formats::catalog::GameCatalog;
+use rbr_formats::dls::DlsFile;
 use rbr_formats::ini::{
     CarCameraDef, CarIniData, TrackWeatherPreset, WeatherPresetKind, load_track_weather_preset,
 };
 use rbr_formats::lbs::LbsFile;
 use rbr_formats::pacenote::{NoteDirection, NoteSeverity};
-use rbr_formats::replay::ReplayRecording;
+use rbr_formats::replay::{GhoGhostFile, ReplayRecording};
+use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::vfs::RbrVfs;
 use rbr_gameplay::{
-    BannerKind, ReplayPlayer, ReplayPose, ReplayRecorder, StageEvent, StagePhase, StageSession,
-    UdpTelemetryBroadcaster, format_stage_time,
+    BannerKind, DrivelineTrack, ReplayPlayer, ReplayPose, ReplayRecorder, StageEvent, StagePhase,
+    StageSession, TracksideTvCameraController, UdpTelemetryBroadcaster, format_stage_time,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, StageCollision, StageSurface, SurfaceDatabase,
@@ -43,8 +46,8 @@ use rbr_render::renderer::request_device;
 use rbr_render::{
     Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DynamicPropRenderItem,
     EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudNoteDirection, HudNoteSeverity,
-    HudPacenoteDisplay, HudState, Renderer, RendererConfig, SceneData, StageLoadOptions, TyreKind,
-    VehicleLightState, WheelEffectInput, load_car_into_scene, load_stage, save_png,
+    HudPacenoteDisplay, HudState, MenuTab, Renderer, RendererConfig, SceneData, StageLoadOptions,
+    TyreKind, VehicleLightState, WheelEffectInput, load_car_into_scene, load_stage, save_png,
     spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
@@ -63,13 +66,16 @@ struct CliArgs {
     stage: Option<String>,
     car: Option<String>,
     physics: Option<String>,
+    setup_path: Option<PathBuf>,
     tyre: Option<TyreKind>,
     condition: String,
     weather: Option<WeatherPresetKind>,
     camera: CameraPreset,
+    tv_cam: bool,
     drive: bool,
     free_cam: bool,
     open_menu: bool,
+    menu_tab: Option<MenuTab>,
     drive_test_secs: Option<f32>,
     record_replay: Option<PathBuf>,
     replay_path: Option<PathBuf>,
@@ -99,13 +105,16 @@ fn parse_args() -> Result<CliArgs, String> {
             stage: None,
             car: None,
             physics: None,
+            setup_path: None,
             tyre: None,
             condition: "dry".to_string(),
             weather: None,
             camera: CameraPreset::Start,
+            tv_cam: false,
             drive: false,
             free_cam: false,
             open_menu: false,
+            menu_tab: None,
             drive_test_secs: None,
             record_replay: None,
             replay_path: None,
@@ -126,13 +135,16 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut stage = None;
     let mut car = None;
     let mut physics = None;
+    let mut setup_path = None;
     let mut tyre = None;
     let mut condition = "dry".to_string();
     let mut weather = None;
     let mut camera = CameraPreset::Start;
+    let mut tv_cam = false;
     let mut drive = false;
     let mut free_cam = false;
     let mut open_menu = false;
+    let mut menu_tab = None;
     let mut drive_test_secs = None;
     let mut record_replay = None;
     let mut replay_path = None;
@@ -152,6 +164,11 @@ fn parse_args() -> Result<CliArgs, String> {
             "--stage" => stage = Some(args.next().ok_or("--stage requires a value")?),
             "--car" => car = Some(args.next().ok_or("--car requires a value")?),
             "--physics" => physics = Some(args.next().ok_or("--physics requires a value")?),
+            "--setup" => {
+                setup_path = Some(PathBuf::from(
+                    args.next().ok_or("--setup requires a .lsp file path")?,
+                ));
+            }
             "--condition" => condition = args.next().ok_or("--condition requires a value")?,
             "--weather" => {
                 let v = args.next().ok_or("--weather requires a value")?;
@@ -164,7 +181,26 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--drive" => drive = true,
             "--free-cam" => free_cam = true,
+            "--tv-cam" => tv_cam = true,
             "--menu" => open_menu = true,
+            "--menu-tab" => {
+                let v = args.next().ok_or("--menu-tab requires a tab name")?;
+                let tab = match v.to_ascii_lowercase().as_str() {
+                    "stage" => MenuTab::SingleStage,
+                    "rally" | "service" => MenuTab::Rally,
+                    "school" => MenuTab::School,
+                    "garage" | "setup" => MenuTab::Garage,
+                    "controls" | "ffb" => MenuTab::Controls,
+                    "replays" | "ghosts" => MenuTab::Replays,
+                    _ => {
+                        return Err(format!(
+                            "unknown --menu-tab '{v}' (expected stage|rally|school|garage|controls|replays)"
+                        ));
+                    }
+                };
+                menu_tab = Some(tab);
+                open_menu = true;
+            }
             "--no-audio" => no_audio = true,
             "--no-hud" => no_hud = true,
             "--no-countdown" => no_countdown = true,
@@ -248,13 +284,16 @@ fn parse_args() -> Result<CliArgs, String> {
         stage,
         car,
         physics,
+        setup_path,
         tyre,
         condition,
         weather,
         camera,
+        tv_cam,
         drive,
         free_cam,
         open_menu,
+        menu_tab,
         drive_test_secs,
         record_replay,
         replay_path,
@@ -272,13 +311,13 @@ fn parse_args() -> Result<CliArgs, String> {
 }
 
 fn usage() -> String {
-    "Usage: rbr-viewer <game_root> [--menu] [--stage Maps/track-10_O | Bareyo] \
-     [--car Cars/124_Abarth_RGT/124_Abarth_RGT.sgc] [--physics <pack_or_dir>] \
-     [--tyre tarmac|gravel|snow] [--condition dry|damp|wet] \
-     [--weather clear|cloudy|overcast|fog|heavyfog|rain|heavyrain|snow|heavysnow] \
-     [--camera start|chase|overview|car] [--drive] [--free-cam] [--drive-test <seconds>] \
-     [--record-replay out/saves/run.rbrrpl] [--replay out/saves/run.rbrrpl] \
-     [--ghost out/saves/pb.rbrrpl] [--saves out/saves] \
+    "Usage: rbr-viewer <game_root> [--menu] [--menu-tab stage|rally|school|garage|controls|replays] \
+     [--stage Maps/track-10_O | Bareyo] [--car Cars/124_Abarth_RGT/124_Abarth_RGT.sgc] \
+     [--physics <pack_or_dir>] [--setup <setup.lsp>] [--tyre tarmac|gravel|snow] \
+     [--condition dry|damp|wet] [--weather clear|cloudy|overcast|fog|heavyfog|rain|heavyrain|snow|heavysnow] \
+     [--camera start|chase|overview|car] [--tv-cam] [--drive] [--free-cam] [--drive-test <seconds>] \
+     [--record-replay out/saves/run.rbrrpl] [--replay <run.rbrrpl|ghost.gho>] \
+     [--ghost <pb.rbrrpl|ghost.gho>] [--saves out/saves] \
      [--no-audio] [--no-hud] [--no-countdown] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
      [--width 1280] [--height 720] [--screenshot out/renders/shot.png]"
         .to_string()
@@ -296,6 +335,7 @@ struct DrivingRig {
     ghost: Option<ReplayPlayer>,
     pb_submitted: bool,
     driveline_phys: Vec<Vec3>,
+    tv_cam: TracksideTvCameraController,
     auto_shift: bool,
     show_hud: bool,
     audio_muted: bool,
@@ -311,6 +351,8 @@ struct DrivingRig {
 struct ReplayRig {
     stage_name: String,
     player: ReplayPlayer,
+    driveline: DrivelineTrack,
+    tv_cam: TracksideTvCameraController,
     audio: Option<AudioEngine>,
     show_hud: bool,
     audio_muted: bool,
@@ -327,6 +369,7 @@ enum DriveCameraMode {
     Cockpit,
     Backseat,
     TracksideHero,
+    TracksideTv,
     FreeFly,
 }
 
@@ -338,7 +381,8 @@ impl DriveCameraMode {
             Self::Bumper => Self::Cockpit,
             Self::Cockpit => Self::Backseat,
             Self::Backseat => Self::TracksideHero,
-            Self::TracksideHero => Self::FreeFly,
+            Self::TracksideHero => Self::TracksideTv,
+            Self::TracksideTv => Self::FreeFly,
             Self::FreeFly => Self::Chase,
         }
     }
@@ -351,6 +395,7 @@ impl DriveCameraMode {
             Self::Cockpit => "COCKPIT",
             Self::Backseat => "CABIN",
             Self::TracksideHero => "HERO",
+            Self::TracksideTv => "TV CAM",
             Self::FreeFly => "FREE",
         }
     }
@@ -358,6 +403,13 @@ impl DriveCameraMode {
     const fn is_interior(self) -> bool {
         matches!(self, Self::Bonnet | Self::Cockpit | Self::Backseat)
     }
+}
+
+fn load_stage_tv_cameras(stage_base: &Path, driveline: &DrivelineTrack) -> TracksideTvCameraController {
+    let dls = fs::read(stage_base.with_extension("dls"))
+        .ok()
+        .and_then(|b| DlsFile::parse(&b).ok());
+    TracksideTvCameraController::from_dls_or_driveline(dls.as_ref(), driveline)
 }
 
 fn stage_surface_to_tyre(s: StageSurface) -> TyreKind {
@@ -402,7 +454,17 @@ fn build_driving_rig(
 
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(car_sgc), cli.physics.as_deref())?;
-    let car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
+    let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
+    if let Some(setup_path) = &cli.setup_path {
+        let setup_doc = CarSetupDoc::load_from_file(setup_path)?;
+        car_cfg.apply_setup(&setup_doc);
+        eprintln!(
+            "Applied car setup '{}' (brake bias {:.1}% F, front spring {:.0} N/m)",
+            setup_path.display(),
+            setup_doc.brake_bias_front() * 100.0,
+            setup_doc.corners[0].spring_stiffness,
+        );
+    }
     let tyre_compound = surfaces.tyre_for_surface(dominant);
 
     let start_pos_phys = render_to_phys(start_pos_render);
@@ -476,9 +538,13 @@ fn build_driving_rig(
     };
 
     let (ghost, ghost_car_sgc) = if let Some(gp) = &cli.ghost_path {
-        match ReplayRecording::load_from_file(gp) {
+        match ReplayRecording::load_any_from_file(gp) {
             Ok(rec) => {
-                let gcar = rec.header.car_path.clone();
+                let gcar = if rec.header.car_path.ends_with(".sgc") {
+                    rec.header.car_path.clone()
+                } else {
+                    car_sgc.to_string()
+                };
                 eprintln!(
                     "Loaded ghost replay {}: {:.2}s ({} frames, car={})",
                     gp.display(),
@@ -502,9 +568,10 @@ fn build_driving_rig(
         car_sgc.to_string(),
         pack_name.clone(),
     );
+    let tv_cam = load_stage_tv_cameras(&stage_base, &session.driveline);
 
     eprintln!(
-        "Physics initialized: '{}' ({:?}, {:.0} kg, {:.0} N·m, {} gears) on {:?} | Stage '{}' ({:.2} km, {} pacenotes)",
+        "Physics initialized: '{}' ({:?}, {:.0} kg, {:.0} N·m, {} gears) on {:?} | Stage '{}' ({:.2} km, {} pacenotes, {} TV cams{})",
         sim.config.name,
         sim.config.drive.drivetrain,
         sim.config.mass,
@@ -514,6 +581,8 @@ fn build_driving_rig(
         session.stage_name,
         session.stage_length_m() / 1000.0,
         session.pacenotes.note_count(),
+        tv_cam.zone_count(),
+        if tv_cam.is_authored_dls() { " [DLS]" } else { " [AUTO]" },
     );
 
     let eye = start_pos_render - start_fwd_render * 5.8 + Vec3::Y * 2.1;
@@ -532,12 +601,17 @@ fn build_driving_rig(
             ghost,
             pb_submitted: false,
             driveline_phys,
+            tv_cam,
             auto_shift: true,
             show_hud: !cli.no_hud,
             audio_muted: cli.no_audio,
             input_label: "KB".to_string(),
             last_inputs: CarInputs::default(),
-            cam_mode: DriveCameraMode::Chase,
+            cam_mode: if cli.tv_cam {
+                DriveCameraMode::TracksideTv
+            } else {
+                DriveCameraMode::Chase
+            },
             smooth_cam_eye: eye,
             smooth_cam_target: target,
             weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
@@ -552,10 +626,48 @@ fn build_replay_scene_and_rig(
     cli: &CliArgs,
     replay_path: &Path,
 ) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
-    let rec = ReplayRecording::load_from_file(replay_path)?;
+    let rec = ReplayRecording::load_any_from_file(replay_path)?;
+    let label = replay_path.display().to_string();
+    build_replay_scene_from_recording(cli, rec, &label)
+}
+
+fn build_replay_scene_from_recording(
+    cli: &CliArgs,
+    mut rec: ReplayRecording,
+    label: &str,
+) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
+    // Resolve `stage-<id>` / `car-slot-<n>` placeholders emitted by standalone `.gho` files!
+    if let Some(id_str) = rec.header.stage_spec.strip_prefix("stage-")
+        && let Ok(stage_id) = id_str.parse::<u32>()
+    {
+        let cat = GameCatalog::scan(&cli.game_root);
+        let needle = format!("track-{stage_id}_");
+        if let Some(st) = cat
+            .stages
+            .iter()
+            .find(|s| s.spec.to_ascii_lowercase().contains(&needle))
+        {
+            rec.header.stage_spec = st.spec.clone();
+        } else {
+            rec.header.stage_spec = format!("Maps/track-{stage_id}_O");
+        }
+    }
+    if let Some(cli_stage) = &cli.stage {
+        rec.header.stage_spec = cli_stage.clone();
+    }
+    if !rec.header.car_path.to_ascii_lowercase().ends_with(".sgc") {
+        let cat = GameCatalog::scan(&cli.game_root);
+        rec.header.car_path = cli.car.clone().unwrap_or_else(|| {
+            cat.cars
+                .first()
+                .map_or_else(|| "Cars/XSARA/XSARA.sgc".to_string(), |c| c.sgc_rel_path.clone())
+        });
+    } else if let Some(cli_car) = &cli.car {
+        rec.header.car_path = cli_car.clone();
+    }
+
     eprintln!(
-        "Loaded replay '{}': stage='{}', car='{}', duration={:.2}s ({} frames)",
-        replay_path.display(),
+        "Loaded replay '{label}': stage='{}', car='{}', duration={:.2}s ({} frames)",
         rec.header.stage_spec,
         rec.header.car_path,
         rec.duration_s(),
@@ -570,6 +682,16 @@ fn build_replay_scene_and_rig(
     car_opts.tyre = cli.tyre.unwrap_or(TyreKind::Tarmac);
     car_opts.dynamic_car = true;
     load_car_into_scene(&cli.game_root, &car_opts, &mut scene)?;
+
+    let stage_base = resolve_stage_base(&cli.game_root, &rec.header.stage_spec);
+    let sess_for_dl = StageSession::load_for_stage(
+        &cli.game_root,
+        &stage_base,
+        render_to_phys(scene.start_pose.position),
+        true,
+    );
+    let tv_cam = load_stage_tv_cameras(&stage_base, &sess_for_dl.driveline);
+    let driveline = sess_for_dl.driveline;
 
     let headless_audio = cli.no_audio || cli.screenshot.is_some();
     let audio = if cli.no_audio {
@@ -598,10 +720,16 @@ fn build_replay_scene_and_rig(
         ReplayRig {
             stage_name,
             player: ReplayPlayer::new(rec, true),
+            driveline,
+            tv_cam,
             audio,
             show_hud: !cli.no_hud,
             audio_muted: cli.no_audio,
-            cam_mode: DriveCameraMode::Chase,
+            cam_mode: if cli.tv_cam {
+                DriveCameraMode::TracksideTv
+            } else {
+                DriveCameraMode::Chase
+            },
             smooth_cam_eye: eye,
             smooth_cam_target: target,
         },
@@ -1008,7 +1136,9 @@ fn compute_chase_camera_from_pose(
             *prev_target = prev_target.lerp(desired_target, alpha);
             Camera::look_at(*prev_eye, *prev_target, 54.0)
         }
-        DriveCameraMode::FreeFly => Camera::look_at(*prev_eye, *prev_target, 62.0),
+        DriveCameraMode::TracksideTv | DriveCameraMode::FreeFly => {
+            Camera::look_at(*prev_eye, *prev_target, 62.0)
+        }
     }
 }
 
@@ -1304,25 +1434,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut eye = pose.render_cog_pos;
             let mut target = eye;
             let aspect = cli.width as f32 / cli.height.max(1) as f32;
-            let cam = compute_chase_camera_from_pose(
-                pose.body_render_mat,
-                pose.render_cog_pos,
-                pose.render_forward,
-                scene.car_ini.as_ref(),
-                scene.car_ground_offset_y,
-                aspect,
-                DriveCameraMode::Chase,
-                &mut eye,
-                &mut target,
-                10.0,
-            );
+            let cam = if cli.tv_cam {
+                let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
+                let dist_m = rrig.driveline.project(car_pos_phys, None).distance_m;
+                let tv = rrig.tv_cam.evaluate(dist_m, car_pos_phys, Vec3::ZERO, 1.0);
+                eprintln!(
+                    "TV camera active: cam_id={} zone={}/{} fov={:.1} deg (authored_dls={})",
+                    tv.active_cam_id,
+                    tv.zone_index + 1,
+                    tv.total_zones,
+                    tv.fov_deg,
+                    tv.authored_dls
+                );
+                Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
+            } else {
+                compute_chase_camera_from_pose(
+                    pose.body_render_mat,
+                    pose.render_cog_pos,
+                    pose.render_forward,
+                    scene.car_ini.as_ref(),
+                    scene.car_ground_offset_y,
+                    aspect,
+                    DriveCameraMode::Chase,
+                    &mut eye,
+                    &mut target,
+                    10.0,
+                )
+            };
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
             save_png(out_path, cli.width, cli.height, &rgba)?;
             eprintln!("Saved replay screenshot {} (t={mid_t:.2}s)", out_path.display());
             return Ok(());
         }
 
-        let menu = LauncherMenu::new(
+        let mut menu = LauncherMenu::new(
             &cli.game_root,
             cli.saves_dir.clone(),
             Some(&rrig.player.recording.header.stage_spec),
@@ -1331,11 +1476,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             !cli.no_countdown,
             cli.open_menu,
         );
+        if let Some(tab) = cli.menu_tab {
+            menu.active_tab = tab;
+        }
         let initial_cam = Camera::from_preset(cli.camera, scene.start_pose);
         return run_window_app(cli, scene, None, Some(rrig), menu, initial_cam);
     }
 
-    let menu = LauncherMenu::new(
+    let mut menu = LauncherMenu::new(
         &cli.game_root,
         cli.saves_dir.clone(),
         cli.stage.as_deref(),
@@ -1344,6 +1492,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         !cli.no_countdown,
         cli.open_menu,
     );
+    if let Some(tab) = cli.menu_tab {
+        menu.active_tab = tab;
+    }
 
     let (scene, mut rig) = if cli.stage.is_some() || cli.car.is_some() {
         build_scene_and_rig(&cli)?
@@ -1469,25 +1620,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for (wheels_fx, dt_fx) in &drive_test_effect_frames {
                 renderer.update_effects(wheels_fx, *dt_fx);
             }
-            let cam_mode = match cli.camera {
-                CameraPreset::Car => DriveCameraMode::TracksideHero,
-                _ => DriveCameraMode::Chase,
+            let cam_mode = if cli.tv_cam {
+                DriveCameraMode::TracksideTv
+            } else {
+                match cli.camera {
+                    CameraPreset::Car => DriveCameraMode::TracksideHero,
+                    _ => DriveCameraMode::Chase,
+                }
             };
             rig.cam_mode = cam_mode;
             sync_renderer_to_sim(&mut renderer, rig);
             let mut eye = rig.sim.state.render_cog_pos();
             let mut target = eye;
             let aspect = cli.width as f32 / cli.height.max(1) as f32;
-            let cam = compute_chase_camera(
-                &rig.sim,
-                scene.car_ini.as_ref(),
-                scene.car_ground_offset_y,
-                aspect,
-                cam_mode,
-                &mut eye,
-                &mut target,
-                10.0,
-            );
+            let cam = if cam_mode == DriveCameraMode::TracksideTv {
+                let dist_m = rig
+                    .session
+                    .driveline
+                    .project(rig.sim.state.cog_pos_phys, None)
+                    .distance_m;
+                let tv = rig.tv_cam.evaluate(
+                    dist_m,
+                    rig.sim.state.cog_pos_phys,
+                    rig.sim.state.linear_vel_phys,
+                    1.0,
+                );
+                eprintln!(
+                    "Drive-test TV camera: cam_id={} zone={}/{} fov={:.1} deg (authored_dls={})",
+                    tv.active_cam_id,
+                    tv.zone_index + 1,
+                    tv.total_zones,
+                    tv.fov_deg,
+                    tv.authored_dls
+                );
+                Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
+            } else {
+                compute_chase_camera(
+                    &rig.sim,
+                    scene.car_ini.as_ref(),
+                    scene.car_ground_offset_y,
+                    aspect,
+                    cam_mode,
+                    &mut eye,
+                    &mut target,
+                    10.0,
+                )
+            };
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
             save_png(out_path, cli.width, cli.height, &rgba)?;
             eprintln!(
@@ -1534,12 +1712,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run_window_app(
     cli: CliArgs,
     scene: SceneData,
-    rig: Option<DrivingRig>,
+    mut rig: Option<DrivingRig>,
     replay_rig: Option<ReplayRig>,
-    menu: LauncherMenu,
+    mut menu: LauncherMenu,
     initial_cam: Camera,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let input_mgr = InputManager::new_with_game_root(true, Some(&cli.game_root));
+    let mut input_mgr = InputManager::new_with_game_root(true, Some(&cli.game_root));
+    if menu.saves_dir.join("controls.ini").is_file() {
+        input_mgr.set_filter_config(menu.input_filter);
+    } else {
+        menu.input_filter = input_mgr.filter_config();
+    }
+    if let Some(r) = rig.as_mut() {
+        r.sim.ffb_settings = menu.ffb_settings;
+    }
     let event_loop = EventLoop::new()?;
     let width = cli.width;
     let height = cli.height;
@@ -1627,22 +1813,51 @@ impl ViewerApp {
         match cmd {
             MenuCommand::None | MenuCommand::CloseResume => {}
             MenuCommand::Quit => event_loop.exit(),
+            MenuCommand::ApplyLiveSetup { setup } => {
+                if let Some(rig) = self.rig.as_mut() {
+                    rig.sim.apply_setup(&setup, None);
+                }
+            }
+            MenuCommand::ApplyLiveControls { filter, ffb } => {
+                self.input_mgr.set_filter_config(filter);
+                if let Some(rig) = self.rig.as_mut() {
+                    rig.sim.ffb_settings = ffb;
+                }
+            }
             MenuCommand::LaunchDrive {
                 stage_spec,
                 car_sgc,
                 condition,
                 countdown,
                 ghost_replay,
+                ghost_recording,
+                setup_override,
+                initial_damage,
             } => {
                 let mut next_cli = self.cli.clone();
                 next_cli.stage = Some(stage_spec);
-                next_cli.car = Some(car_sgc);
+                next_cli.car = Some(car_sgc.clone());
                 next_cli.condition = condition;
                 next_cli.no_countdown = !countdown;
                 next_cli.drive = true;
                 next_cli.ghost_path = ghost_replay;
                 match build_scene_and_rig(&next_cli) {
-                    Ok((new_scene, new_rig)) => {
+                    Ok((mut new_scene, mut new_rig)) => {
+                        if let Some(rig) = new_rig.as_mut() {
+                            rig.sim.ffb_settings = self.menu.ffb_settings;
+                            if let Some(setup) = setup_override {
+                                rig.sim.apply_setup(&setup, None);
+                            }
+                            if let Some(dmg) = initial_damage {
+                                rig.sim.set_damage(*dmg);
+                            }
+                            if let Some(grec) = ghost_recording {
+                                rig.ghost = Some(ReplayPlayer::new(*grec, false));
+                                let mut gopts = CarLoadOptions::new(&car_sgc);
+                                gopts.as_ghost = true;
+                                let _ = load_car_into_scene(&self.cli.game_root, &gopts, &mut new_scene);
+                            }
+                        }
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.replay_rig = None;
                         self.rig = new_rig;
@@ -1657,6 +1872,23 @@ impl ViewerApp {
             }
             MenuCommand::LaunchReplay { replay_path } => {
                 match build_replay_scene_and_rig(&self.cli, &replay_path) {
+                    Ok((new_scene, new_rrig)) => {
+                        self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
+                        self.rig = None;
+                        self.replay_rig = Some(new_rrig);
+                        self.reload_gpu_scene(new_scene);
+                        self.keys_down.clear();
+                    }
+                    Err(err) => {
+                        self.menu.open = true;
+                        self.menu.status_message = Some(format!("REPLAY FAILED: {err}"));
+                    }
+                }
+            }
+            MenuCommand::LaunchReplayRecording { recording, label } => {
+                let mut rcli = self.cli.clone();
+                rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
+                match build_replay_scene_from_recording(&rcli, *recording, &label) {
                     Ok((new_scene, new_rrig)) => {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
@@ -1763,7 +1995,14 @@ impl ViewerApp {
                         renderer.set_hud(None);
                     }
                 }
-                if rrig.cam_mode != DriveCameraMode::FreeFly {
+                if rrig.cam_mode == DriveCameraMode::TracksideTv {
+                    let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
+                    let dist_m = rrig.driveline.project(car_pos_phys, None).distance_m;
+                    let tv = rrig.tv_cam.evaluate(dist_m, car_pos_phys, Vec3::ZERO, dt);
+                    rrig.smooth_cam_eye = tv.eye_render;
+                    rrig.smooth_cam_target = tv.target_render;
+                    self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
+                } else if rrig.cam_mode != DriveCameraMode::FreeFly {
                     let aspect = self.width as f32 / self.height.max(1) as f32;
                     self.camera = compute_chase_camera_from_pose(
                         pose.body_render_mat,
@@ -1830,7 +2069,7 @@ impl ViewerApp {
                     .record_step(rig.session.race_time_s, &rig.sim.state, &inputs, dt);
             }
 
-            // Persist personal best + replay on stage finish!
+            // Persist personal best + replay (.rbrrpl + authentic .gho) and feed Rally/School!
             if !rig.pb_submitted
                 && let StagePhase::Finished(res) = &rig.session.phase
             {
@@ -1840,19 +2079,27 @@ impl ViewerApp {
                     let _ = rec.save_to_file(explicit);
                 }
                 let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
-                let is_pb = self.menu.submit_finish(
+                let (is_pb, mode_banner) = self.menu.submit_finish(
                     &rig.stage_spec,
-                    res.total_time_s,
+                    res.raw_time_s,
+                    res.penalties_s,
                     res.split1_s,
                     res.split2_s,
                     &rig.sim.config.name,
                     Some(pb_rpl_path.to_string_lossy().to_string()),
+                    rig.sim.damage(),
                 );
                 if is_pb {
                     let _ = rec.save_to_file(&pb_rpl_path);
+                    let gho_path = pb_rpl_path.with_extension("gho");
+                    let gho = GhoGhostFile::from_replay_recording(&rec, 0, 5);
+                    let _ = fs::write(&gho_path, gho.encode_gho());
                     if let Some(b) = rig.session.banner.as_mut() {
                         b.title = "NEW PERSONAL BEST!".to_string();
                     }
+                }
+                if let (Some(note), Some(b)) = (mode_banner, rig.session.banner.as_mut()) {
+                    b.subtitle = note;
                 }
             }
 
@@ -1870,7 +2117,22 @@ impl ViewerApp {
             }
 
             let mut needs_free_cam = false;
-            if rig.cam_mode != DriveCameraMode::FreeFly {
+            if rig.cam_mode == DriveCameraMode::TracksideTv {
+                let dist_m = rig
+                    .session
+                    .driveline
+                    .project(rig.sim.state.cog_pos_phys, None)
+                    .distance_m;
+                let tv = rig.tv_cam.evaluate(
+                    dist_m,
+                    rig.sim.state.cog_pos_phys,
+                    rig.sim.state.linear_vel_phys,
+                    dt,
+                );
+                rig.smooth_cam_eye = tv.eye_render;
+                rig.smooth_cam_target = tv.target_render;
+                self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
+            } else if rig.cam_mode != DriveCameraMode::FreeFly {
                 let aspect = self.width as f32 / self.height.max(1) as f32;
                 self.camera = compute_chase_camera(
                     &rig.sim,

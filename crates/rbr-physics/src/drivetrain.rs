@@ -160,6 +160,201 @@ impl VehicleDamageState {
             _ => 0.0,
         }
     }
+
+    /// Aggregate overall vehicle mechanical + body damage severity in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn overall_damage_01(&self) -> f32 {
+        let eng = 1.0 - self.engine_health.clamp(0.0, 1.0);
+        let cyl = self.cylinder_damage.iter().copied().sum::<f32>() * 0.25;
+        let susp = (self.damper_fade.iter().copied().sum::<f32>()
+            + self.top_mount_damage.iter().copied().sum::<f32>()
+            + self.wheel_axial_damage.iter().copied().sum::<f32>()
+            + self.hub_damage.iter().map(|v| v.abs()).sum::<f32>())
+            / 16.0;
+        let body = self
+            .deform_zones
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max)
+            .max(
+                self.panel_detached.iter().filter(|&&d| d).count() as f32 / 7.0,
+            );
+        (eng * 0.25
+            + cyl * 0.15
+            + self.radiator_damage * 0.15
+            + self.turbo_damage * 0.10
+            + self.oil_sump_damage * 0.10
+            + (1.0 - self.clutch_health.clamp(0.0, 1.0)) * 0.05
+            + susp * 0.12
+            + body * 0.08)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Maps an RBR `repair.ini` part name (e.g. `HeadGasket`, `Radiator`, `Turbo`, `Bodywork`,
+    /// `FrontBumper`, `DamperLF`, `SuspensionRF`, `Clutch`, `Windshield`) to its live damage level
+    /// in `[0.0, 1.0]`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0
+    #[must_use]
+    pub fn part_damage_01(&self, part_name: &str) -> f32 {
+        let low = part_name.to_ascii_lowercase();
+        if low.contains("headgasket") || low.contains("engine") || low.contains("block") {
+            let cyl_avg = self.cylinder_damage.iter().copied().sum::<f32>() * 0.25;
+            return (1.0 - self.engine_health).max(cyl_avg).clamp(0.0, 1.0);
+        }
+        if low.contains("cylinder") {
+            if low.contains('1') || low.contains("00") {
+                return self.cylinder_damage[0];
+            }
+            if low.contains('2') || low.contains("01") {
+                return self.cylinder_damage[1];
+            }
+            if low.contains('3') || low.contains("02") {
+                return self.cylinder_damage[2];
+            }
+            if low.contains('4') || low.contains("03") {
+                return self.cylinder_damage[3];
+            }
+            return self.cylinder_damage.iter().copied().fold(0.0, f32::max);
+        }
+        if low.contains("turbo") || low.contains("exhaust") {
+            return self.turbo_damage.clamp(0.0, 1.0);
+        }
+        if low.contains("radiator") || low.contains("cool") || low.contains("water") {
+            return self.radiator_damage.clamp(0.0, 1.0);
+        }
+        if low.contains("oil") || low.contains("sump") {
+            return self
+                .oil_sump_damage
+                .max((1.0 - self.oil_level).clamp(0.0, 1.0));
+        }
+        if low.contains("clutch") || low.contains("gear") || low.contains("diff") {
+            return (1.0 - self.clutch_health).clamp(0.0, 1.0);
+        }
+        if let Some(wi) = wheel_index_from_part_name(&low) {
+            if low.contains("damper") || low.contains("shock") || low.contains("spring") {
+                return self.damper_fade[wi].clamp(0.0, 1.0);
+            }
+            if low.contains("mount") || low.contains("strut") {
+                return self.top_mount_damage[wi].clamp(0.0, 1.0);
+            }
+            if low.contains("hub") || low.contains("axle") || low.contains("wheel") || low.contains("steer") {
+                return self.wheel_axial_damage[wi]
+                    .max(self.hub_damage[wi].abs())
+                    .clamp(0.0, 1.0);
+            }
+            return self.damper_fade[wi]
+                .max(self.top_mount_damage[wi])
+                .max(self.wheel_axial_damage[wi])
+                .max(self.hub_damage[wi].abs())
+                .clamp(0.0, 1.0);
+        }
+        if low.contains("frontbumper") || low.contains("bumper_f") || low.contains("fbumper") {
+            return if self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] {
+                1.0
+            } else {
+                (self.aero_front_damage as f32 * 0.5).clamp(0.0, 1.0)
+            };
+        }
+        if low.contains("rearbumper") || low.contains("bumper_b") || low.contains("rbumper") {
+            return if self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        if low.contains("bonnet") || low.contains("hood") {
+            return if self.panel_detached[SgcDetachablePanelKind::Bonnet.index()] {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        if low.contains("wing") || low.contains("spoiler") {
+            return if self.panel_detached[SgcDetachablePanelKind::RearWing.index()] {
+                1.0
+            } else {
+                (self.aero_rear_damage as f32 * 0.5).clamp(0.0, 1.0)
+            };
+        }
+        if low.contains("windshield") || low.contains("body") || low.contains("chassis") {
+            return self.deform_zones.iter().copied().fold(0.0, f32::max);
+        }
+        0.0
+    }
+
+    /// Repairs the subsystem corresponding to an RBR `repair.ini` part name in the Service Park.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0
+    pub fn repair_part(&mut self, part_name: &str) {
+        let low = part_name.to_ascii_lowercase();
+        if low.contains("headgasket") || low.contains("engine") || low.contains("block") {
+            self.engine_health = 1.0;
+            self.cylinder_damage = [0.0; 4];
+        } else if low.contains("cylinder") {
+            if low.contains('1') || low.contains("00") {
+                self.cylinder_damage[0] = 0.0;
+            } else if low.contains('2') || low.contains("01") {
+                self.cylinder_damage[1] = 0.0;
+            } else if low.contains('3') || low.contains("02") {
+                self.cylinder_damage[2] = 0.0;
+            } else if low.contains('4') || low.contains("03") {
+                self.cylinder_damage[3] = 0.0;
+            } else {
+                self.cylinder_damage = [0.0; 4];
+            }
+        } else if low.contains("turbo") || low.contains("exhaust") {
+            self.turbo_damage = 0.0;
+        } else if low.contains("radiator") || low.contains("cool") || low.contains("water") {
+            self.radiator_damage = 0.0;
+        } else if low.contains("oil") || low.contains("sump") {
+            self.oil_sump_damage = 0.0;
+            self.oil_level = 1.0;
+        } else if low.contains("clutch") || low.contains("gear") || low.contains("diff") {
+            self.clutch_health = 1.0;
+        } else if let Some(wi) = wheel_index_from_part_name(&low) {
+            self.damper_fade[wi] = 0.0;
+            self.top_mount_damage[wi] = 0.0;
+            self.wheel_axial_damage[wi] = 0.0;
+            self.hub_damage[wi] = 0.0;
+        } else if low.contains("frontbumper") || low.contains("bumper_f") || low.contains("fbumper") {
+            self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] = false;
+            self.aero_front_damage = 0;
+        } else if low.contains("rearbumper") || low.contains("bumper_b") || low.contains("rbumper") {
+            self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] = false;
+        } else if low.contains("bonnet") || low.contains("hood") {
+            self.panel_detached[SgcDetachablePanelKind::Bonnet.index()] = false;
+        } else if low.contains("wing") || low.contains("spoiler") {
+            self.panel_detached[SgcDetachablePanelKind::RearWing.index()] = false;
+            self.aero_rear_damage = 0;
+        } else if low.contains("windshield") || low.contains("body") || low.contains("chassis") {
+            self.deform_zones = [0.0; 64];
+            self.panel_detached = [false; 7];
+            self.deform_revision = self.deform_revision.wrapping_add(1);
+        }
+    }
+}
+
+fn wheel_index_from_part_name(low: &str) -> Option<usize> {
+    if low.ends_with("lf") || low.ends_with("_fl") || (low.contains("front") && low.contains("left")) {
+        return Some(0);
+    }
+    if low.ends_with("rf") || low.ends_with("_fr") || (low.contains("front") && low.contains("right")) {
+        return Some(1);
+    }
+    if low.ends_with("lb")
+        || low.ends_with("_rl")
+        || ((low.contains("rear") || low.contains("back")) && low.contains("left"))
+    {
+        return Some(2);
+    }
+    if low.ends_with("rb")
+        || low.ends_with("_rr")
+        || ((low.contains("rear") || low.contains("back")) && low.contains("right"))
+    {
+        return Some(3);
+    }
+    None
 }
 
 /// Persistent per-vehicle powertrain, turbo, shift actuator, brake thermal, and cooling state.

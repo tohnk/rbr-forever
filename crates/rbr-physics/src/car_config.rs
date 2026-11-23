@@ -1000,6 +1000,135 @@ impl CarPhysicsConfig {
         )
     }
 
+    /// Applies an editable/loaded [`rbr_formats::setup::CarSetupDoc`] directly onto this live
+    /// physics configuration (suspension springs, 4-way dampers, ARBs, alignment, NGP bumpstops,
+    /// hydraulic brake pressures, handbrake, differential maps/preload, and tyre pressures).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048de30, ngp_dll:0x100599d0
+    pub fn apply_setup(&mut self, setup: &rbr_formats::setup::CarSetupDoc) {
+        self.max_steering_lock = setup.max_steering_lock.clamp(0.25, 2.0);
+        self.front_arb_stiffness = setup.front_roll_bar_stiffness.max(0.0);
+        self.rear_arb_stiffness = setup.rear_roll_bar_stiffness.max(0.0);
+
+        self.drive.front_diff.preload_torque = setup.front_diff_max_torque.max(0.0);
+        self.drive.center_diff.preload_torque = setup.center_diff_max_torque.max(0.0);
+        self.drive.rear_diff.preload_torque = setup.rear_diff_max_torque.max(0.0);
+        self.drive.center_diff_handbrake_release =
+            setup.center_diff_handbrake_release.clamp(0.0, 1.0);
+        self.drive.left_foot_brake_threshold = setup.left_foot_brake_threshold.clamp(0.0, 1.0);
+        self.drive.center_diff.active_map.throttle_lock = setup.center_diff_throttle;
+        self.drive.center_diff.active_map.brake_lock = setup.center_diff_brake;
+        self.drive.front_diff.active_map.throttle_lock = setup.front_diff_throttle;
+        self.drive.front_diff.active_map.brake_lock = setup.front_diff_brake;
+        self.drive.rear_diff.active_map.throttle_lock = setup.rear_diff_throttle;
+        self.drive.rear_diff.active_map.brake_lock = setup.rear_diff_brake;
+        self.drive.front_diff.lock_accel = setup.front_diff_throttle[0].clamp(0.0, 0.99);
+        self.drive.front_diff.lock_decel = setup.front_diff_brake[0].clamp(0.0, 0.99);
+        self.drive.rear_diff.lock_accel = setup.rear_diff_throttle[0].clamp(0.0, 0.99);
+        self.drive.rear_diff.lock_decel = setup.rear_diff_brake[0].clamp(0.0, 0.99);
+
+        self.drive.max_brake_pressure_front = setup.max_brake_pressure_front.max(100_000.0);
+        self.drive.max_brake_pressure_rear = setup.max_brake_pressure_rear.max(100_000.0);
+        self.drive.handbrake_percentage = setup.handbrake_pct_ngp.clamp(0.05, 1.0);
+        self.engine.als_enabled = (setup.engine_features_ngp & 1) != 0;
+
+        for (i, w) in self.wheels.iter_mut().enumerate() {
+            let c = setup.corners[i];
+            w.spring_stiffness = c.spring_stiffness.max(1_000.0);
+            w.helper_stiffness = c.helper_spring_stiffness.max(0.0);
+            w.helper_stroke = (c.helper_spring_length - c.helper_spring_min_length).max(0.0);
+            w.damp_bump_ls = c.damping_bump.max(100.0);
+            w.damp_rebound_ls = c.damping_rebound.max(100.0);
+            w.damp_bump_hs = c.damping_bump_high_speed.max(100.0);
+            w.bump_hs_break = c.bump_high_speed_break.clamp(0.01, 2.0);
+            w.tyre_pressure_pa = c.tyre_pressure_pa.clamp(100_000.0, 450_000.0);
+            w.strut.steer_rod_len = c.steering_rod_length.max(0.10);
+            w.strut.wheel_axis_inclination = c.wheel_axis_inclination.clamp(-0.35, 0.35);
+
+            if w.is_front {
+                if let Some(k) = setup.bumpstop_stiffness_front_ngp {
+                    w.bumpstop_stiffness = k.max(10_000.0);
+                }
+                if let Some(d) = setup.bumpstop_damping_bump_front_ngp {
+                    w.bumpstop_damping = d.max(500.0);
+                    if let Some(dr) = setup.bumpstop_damping_rebound_front_ngp {
+                        w.bumpstop_rebound_scale = (dr / d.max(1.0)).clamp(0.2, 3.0);
+                    }
+                }
+            } else {
+                if let Some(k) = setup.bumpstop_stiffness_rear_ngp {
+                    w.bumpstop_stiffness = k.max(10_000.0);
+                }
+                if let Some(d) = setup.bumpstop_damping_bump_rear_ngp {
+                    w.bumpstop_damping = d.max(500.0);
+                    if let Some(dr) = setup.bumpstop_damping_rebound_rear_ngp {
+                        w.bumpstop_rebound_scale = (dr / d.max(1.0)).clamp(0.2, 3.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Extracts the current live configuration back into an editable [`rbr_formats::setup::CarSetupDoc`].
+    #[must_use]
+    pub fn extract_setup(&self) -> rbr_formats::setup::CarSetupDoc {
+        use rbr_formats::setup::{CarSetupDoc, CornerSetup};
+
+        let mut corners = [CornerSetup::default(); 4];
+        for (i, w) in self.wheels.iter().enumerate() {
+            corners[i] = CornerSetup {
+                spring_length: 0.30,
+                spring_stiffness: w.spring_stiffness,
+                helper_spring_min_length: 0.025,
+                helper_spring_length: 0.025 + w.helper_stroke,
+                helper_spring_stiffness: w.helper_stiffness,
+                damping_bump: w.damp_bump_ls,
+                damping_rebound: w.damp_rebound_ls,
+                bump_high_speed_break: w.bump_hs_break,
+                damping_bump_high_speed: w.damp_bump_hs,
+                top_mount_slot: 3,
+                steering_rod_length: w.strut.steer_rod_len,
+                strut_platform_height: 0.025,
+                wheel_axis_inclination: w.strut.wheel_axis_inclination,
+                tyre_pressure_pa: w.tyre_pressure_pa,
+            };
+        }
+
+        CarSetupDoc {
+            name: self.name.clone(),
+            max_steering_lock: self.max_steering_lock,
+            front_roll_bar_stiffness: self.front_arb_stiffness,
+            rear_roll_bar_stiffness: self.rear_arb_stiffness,
+            front_diff_max_torque: self.drive.front_diff.preload_torque,
+            center_diff_max_torque: self.drive.center_diff.preload_torque,
+            rear_diff_max_torque: self.drive.rear_diff.preload_torque,
+            max_brake_pressure_front: self.drive.max_brake_pressure_front,
+            max_brake_pressure_rear: self.drive.max_brake_pressure_rear,
+            handbrake_pct_ngp: self.drive.handbrake_percentage,
+            bumpstop_stiffness_front_ngp: Some(self.wheels[0].bumpstop_stiffness),
+            bumpstop_damping_bump_front_ngp: Some(self.wheels[0].bumpstop_damping),
+            bumpstop_damping_rebound_front_ngp: Some(
+                self.wheels[0].bumpstop_damping * self.wheels[0].bumpstop_rebound_scale,
+            ),
+            bumpstop_stiffness_rear_ngp: Some(self.wheels[2].bumpstop_stiffness),
+            bumpstop_damping_bump_rear_ngp: Some(self.wheels[2].bumpstop_damping),
+            bumpstop_damping_rebound_rear_ngp: Some(
+                self.wheels[2].bumpstop_damping * self.wheels[2].bumpstop_rebound_scale,
+            ),
+            engine_features_ngp: u32::from(self.engine.als_enabled),
+            center_diff_handbrake_release: self.drive.center_diff_handbrake_release,
+            left_foot_brake_threshold: self.drive.left_foot_brake_threshold,
+            center_diff_throttle: self.drive.center_diff.active_map.throttle_lock,
+            center_diff_brake: self.drive.center_diff.active_map.brake_lock,
+            front_diff_throttle: self.drive.front_diff.active_map.throttle_lock,
+            front_diff_brake: self.drive.front_diff.active_map.brake_lock,
+            rear_diff_throttle: self.drive.rear_diff.active_map.throttle_lock,
+            rear_diff_brake: self.drive.rear_diff.active_map.brake_lock,
+            corners,
+            ..CarSetupDoc::default()
+        }
+    }
+
     /// Parses and merges already-parsed `.lsp` documents into a validated `CarPhysicsConfig`.
     ///
     /// Provenance: ngp_dll:0x100599d0, ngp_dll:0x10042490, ngp_dll:0x10045920

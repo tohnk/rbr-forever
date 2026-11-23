@@ -516,6 +516,36 @@ impl VehicleSim {
         self.state.headlights_on = on;
     }
 
+    /// Applies an editable/loaded [`rbr_formats::setup::CarSetupDoc`] live onto this simulator's
+    /// physics config and optionally swaps the active tyre compound.
+    pub fn apply_setup(
+        &mut self,
+        setup: &rbr_formats::setup::CarSetupDoc,
+        tyre_override: Option<TyreCompound>,
+    ) {
+        self.config.apply_setup(setup);
+        if let Some(tyre) = tyre_override {
+            self.tyre = tyre;
+            self.wheel_tyres = std::array::from_fn(|i| {
+                self.tyre
+                    .with_car_ngp_overrides(self.config.mass, &self.config.wheels[i].tyre_override)
+            });
+        }
+    }
+
+    /// Replaces the live vehicle damage state (e.g. carrying persistent damage between stages in
+    /// a multi-stage rally or applying Service Park repairs).
+    pub fn set_damage(&mut self, damage: VehicleDamageState) {
+        self.state.damage = damage;
+        self.state.oil_level = damage.oil_level;
+    }
+
+    /// Snapshots the live vehicle mechanical & body damage state for rally persistence.
+    #[must_use]
+    pub const fn damage(&self) -> VehicleDamageState {
+        self.state.damage
+    }
+
     /// Toggles windshield wipers on/off (`RBR!0x005f4840`, `RBR!0x004ad490`).
     pub fn toggle_wipers(&mut self) {
         self.set_wipers(!self.wiper_active);

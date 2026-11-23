@@ -6,21 +6,30 @@
 
 pub mod driveline;
 pub mod pacenotes;
+pub mod rally;
 pub mod replay_session;
+pub mod school;
 pub mod stage_loop;
 pub mod telemetry;
+pub mod tv_camera;
 
 use thiserror::Error;
 
 pub use driveline::{DrivelineProjection, DrivelineSample, DrivelineTrack};
 pub use pacenotes::{HudPaceNote, PaceNoteScheduler, PaceNoteTrigger};
+pub use rally::{
+    CHAMPIONSHIP_POINTS, RallyCampaign, RallyStageEntry, SERVICE_OVERTIME_PENALTY_PER_MIN_S,
+    ServiceParkSession, ServiceRepairItem, StandingEntry,
+};
 pub use replay_session::{ReplayPlayer, ReplayPose, ReplayRecorder};
+pub use school::{RallySchoolCurriculum, RallySchoolLesson, SchoolMedal};
 pub use stage_loop::{
     BannerKind, StageBanner, StageEvent, StagePhase, StageResult, StageSession, format_stage_time,
 };
 pub use telemetry::{
     NGP_DEFAULT_UDP_ADDR, NGP_TELEMETRY_PACKET_SIZE, NgpTelemetryPacket, UdpTelemetryBroadcaster,
 };
+pub use tv_camera::{TracksideTvCameraController, TvCameraFrame};
 
 #[derive(Debug, Error)]
 pub enum GameplayError {

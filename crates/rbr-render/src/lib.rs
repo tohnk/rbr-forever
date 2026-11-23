@@ -21,7 +21,8 @@ pub use car_loader::{CarLoadOptions, TyreKind, load_car_into_scene};
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{
     HudBannerDisplay, HudBannerKind, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
-    HudState, MenuCarItem, MenuFocusPane, MenuOverlayState, MenuStageItem,
+    HudState, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuOverlayState, MenuPanelRow,
+    MenuPanelView, MenuStageItem, MenuTab, MenuTone,
 };
 pub use live_world::{load_animated_character_into_scene, spawn_stage_start_marshals};
 pub use renderer::{Renderer, RendererConfig};

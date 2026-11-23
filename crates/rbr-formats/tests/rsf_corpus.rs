@@ -998,3 +998,170 @@ fn sweep_p3p3_weather_befx_audio_dat_and_wipers() {
     }
     assert!(cars_with_wipers >= 2);
 }
+
+#[test]
+fn sweep_p3p4_season_locale_setups_replays_and_dls_tv_cameras() {
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // 1. All 8 localized Strings/bstrings.* tables in strings.rbz.
+    let strings_rbz = root.join("strings.rbz");
+    let string_entries = list_rbz_entries(&strings_rbz).expect("list strings.rbz");
+    let mut bstring_count = 0usize;
+    for name in &string_entries {
+        if name.to_ascii_lowercase().contains("bstrings.") {
+            let bytes = read_rbz_entry(&strings_rbz, name).expect("read bstrings");
+            let tbl = rbr_formats::locale::LocaleStringTable::parse(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse {name}: {e}"));
+            assert!(tbl.len() >= 1500, "{name} too small: {}", tbl.len());
+            bstring_count += 1;
+        }
+    }
+    assert_eq!(bstring_count, 8, "expected 8 localized bstrings.* files");
+    let eng = rbr_formats::locale::LocaleStringTable::load_from_game_root(&root, "eng")
+        .expect("load bstrings.eng");
+    assert_eq!(eng.len(), 1687);
+    assert!(eng.get("A11INSTR").unwrap().contains("scandinavian"));
+    assert_eq!(eng.get("SERV_FIX"), Some("Fix?"));
+    assert!(eng.get("MSG_REPAIR_PEN").unwrap().contains("penalty"));
+
+    // 2. season.dat, trackinfo.dat, Misc/times.ini, Misc/rbctimes.ini, Misc/ai/aidrv.ini.
+    let ti = rbr_formats::season::TrackInfoDat::parse(
+        &fs::read(root.join("trackinfo.dat")).expect("read trackinfo.dat"),
+    )
+    .expect("parse trackinfo.dat");
+    assert_eq!(ti.version_string, "rbr pc version 0.42");
+
+    let season = rbr_formats::season::SeasonData::load_from_game_root(&root)
+        .expect("parse season.dat");
+    assert_eq!(season.rallies.len(), 6, "expected 6 championship rallies");
+    let total_slots: usize = season.rallies.iter().map(|r| r.stages.len()).sum();
+    assert_eq!(total_slots, 126, "expected 6 rallies x 3 seasons x 7 stages");
+
+    let times = rbr_formats::season::StageParTimes::load_from_misc_rbz(&root, "Misc/times.ini")
+        .expect("parse times.ini");
+    assert_eq!(times.entries.len(), 37);
+    let rbc = rbr_formats::season::StageParTimes::load_from_misc_rbz(&root, "Misc/rbctimes.ini")
+        .expect("parse rbctimes.ini");
+    assert_eq!(rbc.entries.len(), 7);
+    let ai = rbr_formats::season::AiDriverRoster::load_from_misc_rbz(&root)
+        .expect("parse aidrv.ini");
+    assert_eq!(ai.drivers.len(), 14);
+
+    // 3. Sweep every Physics/<car>/repair.ini, r_*.lsp, and setups/d_*.lsp across all loose NGP cars.
+    let phys_dir = root.join("Physics");
+    let mut repair_ok = 0usize;
+    let mut range_ok = 0usize;
+    let mut setup_ok = 0usize;
+    for entry in fs::read_dir(&phys_dir).expect("read Physics dir").flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let rp = p.join("repair.ini");
+        if rp.is_file() {
+            let tree = rbr_formats::season::RepairPartTree::parse_bytes(&fs::read(&rp).unwrap())
+                .unwrap_or_else(|e| panic!("repair.ini failed for {:?}: {e}", p));
+            assert!(tree.all_parts().len() >= 20, "too few parts in {:?}", rp);
+            repair_ok += 1;
+        }
+        for surf in ["tarmac", "gravel", "snow"] {
+            let rfile = p.join(format!("r_{surf}.lsp"));
+            if rfile.is_file() {
+                let doc = LspDocument::parse_bytes(&fs::read(&rfile).unwrap()).unwrap();
+                let ranges = rbr_formats::setup::CarSetupRanges::from_lsp(&doc, surf)
+                    .unwrap_or_else(|e| panic!("ranges failed for {:?}: {e}", rfile));
+                assert!(ranges.front_brake_pressure.max > 0.0);
+                range_ok += 1;
+            }
+            let dfile = p.join("setups").join(format!("d_{surf}.lsp"));
+            if dfile.is_file() {
+                let mut setup = rbr_formats::setup::CarSetupDoc::load_from_file(&dfile)
+                    .unwrap_or_else(|e| panic!("setup failed for {:?}: {e}", dfile));
+                let encoded = setup.to_lsp_string();
+                let reparsed_doc = LspDocument::parse_str(&encoded).unwrap();
+                let reparsed =
+                    rbr_formats::setup::CarSetupDoc::from_lsp(&reparsed_doc, &setup.name).unwrap();
+                assert!(
+                    (reparsed.max_brake_pressure_front - setup.max_brake_pressure_front).abs()
+                        < 1.0
+                );
+                if rfile.is_file() {
+                    let rdoc = LspDocument::parse_bytes(&fs::read(&rfile).unwrap()).unwrap();
+                    let ranges = rbr_formats::setup::CarSetupRanges::from_lsp(&rdoc, surf).unwrap();
+                    setup.clamp_to_ranges(&ranges);
+                }
+                setup_ok += 1;
+            }
+        }
+    }
+    assert!(repair_ok >= 100, "expected >=100 repair.ini trees, got {repair_ok}");
+    assert!(range_ok >= 300, "expected >=300 r_*.lsp range specs, got {range_ok}");
+    assert!(setup_ok >= 300, "expected >=300 d_*.lsp default setups, got {setup_ok}");
+
+    // 4. All 20 .gho files + demo1.rpl inside ghosts.rbz.
+    let ghosts_rbz = root.join("ghosts.rbz");
+    let ghost_entries = list_rbz_entries(&ghosts_rbz).expect("list ghosts.rbz");
+    let mut gho_count = 0usize;
+    for name in &ghost_entries {
+        if name.to_ascii_lowercase().ends_with(".gho") {
+            let bytes = read_rbz_entry(&ghosts_rbz, name).expect("read .gho");
+            let gho = rbr_formats::replay::GhoGhostFile::parse(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse {name}: {e}"));
+            assert!(gho.samples.len() >= 100, "{name} too few samples: {}", gho.samples.len());
+            assert!(gho.duration_s() > 5.0, "{name} duration too short: {}", gho.duration_s());
+            // Round-trip encode -> decode!
+            let enc = gho.encode_gho();
+            let gho2 = rbr_formats::replay::GhoGhostFile::parse(&enc).expect("reparse encoded gho");
+            assert_eq!(gho2.samples.len(), gho.samples.len());
+            let d0 = gho.samples[0].pos_phys;
+            let d1 = gho2.samples[0].pos_phys;
+            assert!((d0[0] - d1[0]).abs() < 1e-3 && (d0[1] - d1[1]).abs() < 1e-3);
+            gho_count += 1;
+        }
+    }
+    assert_eq!(gho_count, 20, "expected all 20 .gho files in ghosts.rbz");
+
+    let demo_bytes = read_rbz_entry(&ghosts_rbz, "Ghosts/demo1.rpl").expect("read demo1.rpl");
+    let demo = rbr_formats::replay::RplReplayFile::parse(&demo_bytes).expect("parse demo1.rpl");
+    assert_eq!(demo.version, 7);
+    assert_eq!(demo.name, "Teachers Pet");
+    assert_eq!(demo.stage_id, 71);
+    assert_eq!(demo.car_slot, 5);
+    assert_eq!(demo.packets.len(), 554);
+    assert_eq!(demo.expanded_frame_count(), 6937);
+    assert!(demo.has_damage_block);
+    let embedded_lsp = demo
+        .embedded_setup_lsp
+        .as_deref()
+        .expect("demo1.rpl should contain embedded CarSetup");
+    let emb_doc = LspDocument::parse_str(embedded_lsp).expect("parse embedded CarSetup");
+    let emb_setup =
+        rbr_formats::setup::CarSetupDoc::from_lsp(&emb_doc, "demo1").expect("decode demo1 setup");
+    assert!(emb_setup.max_brake_pressure_front > 0.0);
+
+    // 5. Sweep .dls trackside TV camera zones across Maps/*.dls.
+    let dls_files = collect_ext(&root.join("Maps"), "dls");
+    assert!(!dls_files.is_empty());
+    let mut dls_with_tv_cams = 0usize;
+    let mut total_tv_zones = 0usize;
+    for p in &dls_files {
+        let dls = DlsFile::parse(&fs::read(p).unwrap())
+            .unwrap_or_else(|e| panic!("failed to parse {:?}: {e}", p));
+        let zones = dls.tv_camera_zones();
+        if !zones.is_empty() {
+            dls_with_tv_cams += 1;
+            total_tv_zones += zones.len();
+            for z in &zones {
+                assert!(z.fov_deg >= 10.0 && z.fov_deg <= 130.0);
+                assert!(z.pos_phys.iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+    eprintln!(
+        "P3P4 corpus verified: bstrings={bstring_count}, repair={repair_ok}, ranges={range_ok}, setups={setup_ok}, gho={gho_count}, dls_tv_stages={dls_with_tv_cams}/{}, total_tv_zones={total_tv_zones}",
+        dls_files.len()
+    );
+    assert!(dls_with_tv_cams >= 50, "expected >=50 stages with .dls TV cameras, got {dls_with_tv_cams}");
+}
