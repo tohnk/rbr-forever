@@ -1588,3 +1588,58 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         renderer.triggered_character_count(),
     );
 }
+
+#[test]
+fn physical_cockpit_mirror_stays_live_when_virtual_overlay_disabled() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let mut scene = load_stage(&root, &StageLoadOptions::new("Maps/track-10_O"))
+        .expect("load track-10_O");
+    let mut car_opts = CarLoadOptions::new("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc");
+    car_opts.dynamic_car = true;
+    load_car_into_scene(&root, &car_opts, &mut scene).expect("load 124_Abarth_RGT");
+
+    let mirror_local = scene
+        .car_crew_anchors
+        .interior_mirror_pos
+        .expect("124_Abarth_RGT must expose physical i_mirror_intglass anchor");
+
+    let mut renderer = Renderer::new_headless(&scene).expect("init mirror test renderer");
+    let body_mat = scene.car_initial_body_matrix;
+    renderer.set_vehicle_pose(body_mat, [0.0; 4], [0.0; 4], [0.0; 4]);
+    renderer.set_hide_driver_in_cockpit(true);
+    renderer.set_hud(None);
+
+    // Aim cockpit camera directly at the physical 3D rearview mirror on the upper windshield.
+    let mirror_world = body_mat.transform_point3(mirror_local);
+    let eye_world = body_mat.transform_point3(mirror_local + Vec3::new(0.22, -0.10, 0.55));
+    let cam = Camera::look_at(eye_world, mirror_world, 52.0);
+    let (w, h) = (640u32, 360u32);
+
+    renderer.set_rearview_mirror(true, true);
+    let both_on = renderer
+        .render_to_rgba8(w, h, &cam)
+        .expect("render both virtual and physical mirror");
+
+    renderer.set_rearview_mirror(true, false);
+    let physical_only = renderer
+        .render_to_rgba8(w, h, &cam)
+        .expect("render physical 3D mirror with virtual overlay hidden");
+
+    renderer.set_rearview_mirror(false, false);
+    let both_off = renderer
+        .render_to_rgba8(w, h, &cam)
+        .expect("render mirrors off");
+
+    let virtual_overlay_diff = count_diff_pixels(&both_on, &physical_only, 12);
+    let physical_mirror_diff = count_diff_pixels(&physical_only, &both_off, 12);
+    assert!(
+        virtual_overlay_diff > 10_000,
+        "disabling virtual overlay must hide top-center HUD mirror (diff={virtual_overlay_diff}px)"
+    );
+    assert!(
+        physical_mirror_diff > 200,
+        "physical 3D i_mirror_intglass must keep live reflection when virtual overlay is disabled (diff={physical_mirror_diff}px)"
+    );
+}

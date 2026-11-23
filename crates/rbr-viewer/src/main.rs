@@ -359,7 +359,7 @@ struct DrivingRig {
     tv_cam: TracksideTvCameraController,
     auto_shift: bool,
     dash_mode: HudDashMode,
-    mirror_enabled: bool,
+    virtual_mirror_enabled: bool,
     digidash_layout: Arc<DigidashLayout>,
     minidash_layout: Arc<MinidashLayout>,
     prev_gear_idx: usize,
@@ -383,6 +383,7 @@ struct ReplayRig {
     tv_cam: TracksideTvCameraController,
     audio: Option<AudioEngine>,
     show_hud: bool,
+    virtual_mirror_enabled: bool,
     audio_muted: bool,
     cam_mode: DriveCameraMode,
     smooth_cam_eye: Vec3,
@@ -439,6 +440,26 @@ impl DriveCameraMode {
     const fn wants_virtual_mirror(self) -> bool {
         matches!(self, Self::Cockpit | Self::Bonnet | Self::Bumper)
     }
+
+    const fn sees_physical_mirror(self) -> bool {
+        matches!(
+            self,
+            Self::Cockpit | Self::Backseat | Self::TracksideHero | Self::FreeFly
+        )
+    }
+}
+
+/// Computes `(rtt_enabled, virtual_overlay_visible)` for the rearview mirror pass.
+///
+/// Toggling the HUD virtual mirror overlay (`I`) must NEVER disable the physical 3D cockpit
+/// rearview mirror glass (`i_mirror_intglass`) when viewing inside the cabin.
+const fn resolve_rearview_mirror_flags(
+    cam_mode: DriveCameraMode,
+    virtual_mirror_enabled: bool,
+) -> (bool, bool) {
+    let virtual_overlay = virtual_mirror_enabled && cam_mode.wants_virtual_mirror();
+    let rtt_enabled = virtual_overlay || cam_mode.sees_physical_mirror();
+    (rtt_enabled, virtual_overlay)
 }
 
 fn load_stage_tv_cameras(stage_base: &Path, driveline: &DrivelineTrack) -> TracksideTvCameraController {
@@ -648,7 +669,7 @@ fn build_driving_rig(
             } else {
                 HudDashMode::Digidash
             },
-            mirror_enabled: true,
+            virtual_mirror_enabled: true,
             digidash_layout,
             minidash_layout,
             prev_gear_idx,
@@ -998,6 +1019,7 @@ fn build_replay_scene_from_recording(
             tv_cam,
             audio,
             show_hud: !cli.no_hud,
+            virtual_mirror_enabled: true,
             audio_muted: cli.no_audio,
             cam_mode: if cli.tv_cam {
                 DriveCameraMode::TracksideTv
@@ -1076,7 +1098,8 @@ fn build_hud_state(rig: &DrivingRig) -> HudState {
         turbo: st.damage.turbo_damage > 0.25 || st.turbo_spool > 0.92,
         handbrake: rig.last_inputs.handbrake > 0.20,
     };
-    let virtual_mirror_active = rig.mirror_enabled && rig.cam_mode.wants_virtual_mirror();
+    let (_, virtual_mirror_active) =
+        resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled);
 
     HudState {
         stage_name: sess.stage_name.clone(),
@@ -1164,7 +1187,11 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
             handbrake: f.handbrake > 0.2,
             ..HudWarnings::default()
         },
-        virtual_mirror_active: rig.cam_mode.wants_virtual_mirror(),
+        virtual_mirror_active: resolve_rearview_mirror_flags(
+            rig.cam_mode,
+            rig.virtual_mirror_enabled,
+        )
+        .1,
         digidash_layout: None,
         minidash_layout: None,
         pacenote: None,
@@ -1307,10 +1334,9 @@ fn sync_renderer_to_sim(renderer: &mut Renderer, rig: &DrivingRig) {
 
     // Sync interior crew visibility, LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
     renderer.set_hide_driver_in_cockpit(rig.cam_mode == DriveCameraMode::Cockpit);
-    renderer.set_rearview_mirror(
-        rig.mirror_enabled,
-        rig.mirror_enabled && rig.cam_mode.wants_virtual_mirror(),
-    );
+    let (mirror_rtt, mirror_virtual) =
+        resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled);
+    renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
     let clock_state = match rig.session.phase {
         StagePhase::Countdown { remaining_s } => {
             StartClockDisplayState::from_seconds(remaining_s, false)
@@ -2472,7 +2498,11 @@ impl ViewerApp {
                         headlights: false,
                     });
                     renderer.set_hide_driver_in_cockpit(rrig.cam_mode == DriveCameraMode::Cockpit);
-                    renderer.set_rearview_mirror(true, rrig.cam_mode.wants_virtual_mirror());
+                    let (mirror_rtt, mirror_virtual) = resolve_rearview_mirror_flags(
+                        rrig.cam_mode,
+                        rrig.virtual_mirror_enabled,
+                    );
+                    renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
                     renderer.set_start_clock_state(StartClockDisplayState::from_seconds(
                         rrig.player.time_s,
                         true,
@@ -2954,6 +2984,10 @@ impl ApplicationHandler for ViewerApp {
                                         rrig.show_hud = !rrig.show_hud;
                                         return;
                                     }
+                                    KeyCode::KeyI => {
+                                        rrig.virtual_mirror_enabled = !rrig.virtual_mirror_enabled;
+                                        return;
+                                    }
                                     KeyCode::KeyN => {
                                         rrig.audio_muted = !rrig.audio_muted;
                                         if let Some(audio) = rrig.audio.as_mut() {
@@ -2995,7 +3029,8 @@ impl ApplicationHandler for ViewerApp {
                                     }
                                     KeyCode::KeyI => {
                                         if let Some(rig) = self.rig.as_mut() {
-                                            rig.mirror_enabled = !rig.mirror_enabled;
+                                            rig.virtual_mirror_enabled =
+                                                !rig.virtual_mirror_enabled;
                                         }
                                         return;
                                     }
@@ -3205,7 +3240,48 @@ fn cycle_time_of_day(
 
 #[cfg(test)]
 mod tests {
-    use super::cycle_time_of_day;
+    use super::{DriveCameraMode, cycle_time_of_day, resolve_rearview_mirror_flags};
+
+    #[test]
+    fn disabling_virtual_mirror_keeps_physical_cockpit_mirror_rtt_active() {
+        // Cockpit & Backseat: disabling virtual overlay still renders RTT for physical 3D mirror.
+        assert_eq!(
+            resolve_rearview_mirror_flags(DriveCameraMode::Cockpit, true),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_rearview_mirror_flags(DriveCameraMode::Cockpit, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_rearview_mirror_flags(DriveCameraMode::Backseat, false),
+            (true, false)
+        );
+
+        // Bonnet / Bumper: virtual mirror toggles RTT cleanly since no 3D cabin mirror is visible.
+        assert_eq!(
+            resolve_rearview_mirror_flags(DriveCameraMode::Bonnet, true),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_rearview_mirror_flags(DriveCameraMode::Bonnet, false),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_rearview_mirror_flags(DriveCameraMode::Bumper, false),
+            (false, false)
+        );
+
+        // Exterior chase / TV cameras: neither virtual overlay nor physical cockpit mirror needed.
+        assert_eq!(
+            resolve_rearview_mirror_flags(DriveCameraMode::Chase, true),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_rearview_mirror_flags(DriveCameraMode::TracksideTv, true),
+            (false, false)
+        );
+    }
 
     #[test]
     fn time_of_day_cycle_turns_auto_headlights_back_off_in_daylight() {
