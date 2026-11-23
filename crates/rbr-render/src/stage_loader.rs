@@ -191,6 +191,9 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
                 layer,
                 lod,
                 bounds_center: block_center,
+                bounds_min: Vec3::splat(f32::INFINITY),
+                bounds_max: Vec3::splat(f32::NEG_INFINITY),
+                max_draw_dist: 0.0,
                 vertex_offset: vbase,
                 first_index: ibase + rc.start_index,
                 index_count: rc.prim_count * 3,
@@ -332,14 +335,20 @@ fn push_simple_mesh(
     let ibase = scene.indices.len() as u32;
 
     scene.vertices.reserve(vertices.len());
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
     for v in vertices {
         let mut gv = convert_lbs_vertex(v);
         if let Some(m) = transform {
             let p = m.transform_point3(Vec3::from(gv.position));
             gv.position = p.to_array();
         }
-        if !is_valid_stage_pos(Vec3::from(gv.position)) {
+        let vp = Vec3::from(gv.position);
+        if !is_valid_stage_pos(vp) {
             gv.position = spec.bounds_center.to_array();
+        } else {
+            bmin = bmin.min(vp);
+            bmax = bmax.max(vp);
         }
         scene.vertices.push(gv);
     }
@@ -358,10 +367,23 @@ fn push_simple_mesh(
         }
     }
 
+    let (bounds_min, bounds_max, bounds_center) = if bmin.is_finite() && bmax.is_finite() {
+        (bmin, bmax, (bmin + bmax) * 0.5)
+    } else {
+        (
+            spec.bounds_center - Vec3::ONE,
+            spec.bounds_center + Vec3::ONE,
+            spec.bounds_center,
+        )
+    };
+
     scene.draws.push(DrawSurface {
         layer: spec.layer,
         lod: spec.lod,
-        bounds_center: spec.bounds_center,
+        bounds_center,
+        bounds_min,
+        bounds_max,
+        max_draw_dist: 0.0,
         vertex_offset: vbase,
         first_index: ibase,
         index_count: (tri_count * 3) as u32,

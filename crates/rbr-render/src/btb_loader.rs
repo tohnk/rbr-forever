@@ -34,6 +34,7 @@ struct BatchAccum {
     has_bounds: bool,
     layer: RenderLayer,
     lod: LodClass,
+    max_draw_dist: f32,
     tex0: usize,
     tex1: Option<usize>,
     tex2: Option<usize>,
@@ -117,8 +118,10 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
 
     // Cache decoded `.x` meshes since multiple `Object_*` entries can reference the same mesh.
     let mut mesh_cache: HashMap<String, Option<XMesh>> = HashMap::new();
-    // Spatial + material draw batch key: (mat_key, grid_x, grid_z, is_near_lod)
-    let mut batches: BTreeMap<(String, i32, i32, bool), BatchAccum> = BTreeMap::new();
+    // Spatial + material + LOD-tier draw batch key: (mat_key, grid_x, grid_z, lod_tier)
+    // Smaller spatial cells (120 m terrain, 80 m props/foliage) enable high-ratio 6-plane
+    // frustum culling on dense BTB/RX stages (e.g., Bareyo / Bareyo II) while preserving low draw counts.
+    let mut batches: BTreeMap<(String, i32, i32, u8), BatchAccum> = BTreeMap::new();
 
     for obj in &btb.objects {
         if !obj.visible {
@@ -141,12 +144,18 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
             .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array()]);
 
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
-        let is_near_lod = !is_terrain && obj.lod_out < 550.0;
-        let lod = if is_near_lod {
-            LodClass::Near
+        let (lod_tier, lod, obj_max_dist) = if is_terrain || obj.lod_out <= 0.0 || obj.lod_out >= 1200.0 {
+            (0u8, LodClass::Always, 0.0f32)
+        } else if obj.lod_out <= 180.0 {
+            (1u8, LodClass::Near, (obj.lod_out + 45.0).max(120.0))
+        } else if obj.lod_out <= 360.0 {
+            (2u8, LodClass::Near, obj.lod_out + 55.0)
+        } else if obj.lod_out < 600.0 {
+            (3u8, LodClass::Near, obj.lod_out + 60.0)
         } else {
-            LodClass::Always
+            (4u8, LodClass::Always, obj.lod_out + 80.0)
         };
+        let cell_size = if is_terrain { 120.0 } else { 80.0 };
 
         // `rbr_rx.dll!0x1001dc40` (`ReadClones`): instance count comes from `.xform` byte
         // size (`len / 64`), ignoring stale `cloneCount` values in `objectlist.ini`.
@@ -162,8 +171,8 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
             if !sample_p.is_finite() || sample_p.abs().max_element() > BTB_COORD_LIMIT {
                 continue;
             }
-            let cell_x = (sample_p.x / 250.0).floor() as i32;
-            let cell_z = (sample_p.z / 250.0).floor() as i32;
+            let cell_x = (sample_p.x / cell_size).floor() as i32;
+            let cell_z = (sample_p.z / cell_size).floor() as i32;
 
             for (tri_i, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
                 let mat_idx = mesh.tri_materials.get(tri_i).copied().unwrap_or(0) as usize;
@@ -181,7 +190,7 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                     xmat_key.to_ascii_lowercase(),
                     cell_x,
                     cell_z,
-                    is_near_lod,
+                    lod_tier,
                 );
                 let batch = batches.entry(batch_key).or_insert_with(|| {
                     let (
@@ -277,6 +286,7 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                         has_bounds: false,
                         layer,
                         lod,
+                        max_draw_dist: obj_max_dist,
                         tex0,
                         tex1,
                         tex2,
@@ -288,6 +298,11 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                         alpha_cutout,
                     }
                 });
+                if obj_max_dist == 0.0 {
+                    batch.max_draw_dist = 0.0;
+                } else if batch.max_draw_dist > 0.0 {
+                    batch.max_draw_dist = batch.max_draw_dist.max(obj_max_dist);
+                }
 
                 let n_idx = mesh.tri_normal_indices.get(tri_i).copied();
                 let tri_verts = if flip_winding {
@@ -382,6 +397,9 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
             layer: batch.layer,
             lod: batch.lod,
             bounds_center: center,
+            bounds_min: batch.min_pos,
+            bounds_max: batch.max_pos,
+            max_draw_dist: batch.max_draw_dist,
             vertex_offset: vbase,
             first_index: ibase,
             index_count: icount,

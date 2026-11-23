@@ -6,7 +6,7 @@
 //! (`NGP.dll!0x1004b9d0` / `0x10048e00` / `0x10046930`), combined-slip tyres, aero drag, and
 //! chassis ground/wall contact constraints.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 
@@ -428,6 +428,38 @@ impl VehicleState {
     pub fn front_aligning_torque_mz(&self) -> f32 {
         self.wheels[0].aligning_torque_mz + self.wheels[1].aligning_torque_mz
     }
+
+    /// Captures a bit-exact IEEE-754 state fingerprint of this vehicle's pose, velocity,
+    /// powertrain, and 4 wheel states for deterministic replay verification.
+    #[must_use]
+    pub fn fingerprint(&self) -> VehicleStateFingerprint {
+        VehicleStateFingerprint {
+            cog_pos_bits: self.cog_pos_phys.to_array().map(f32::to_bits),
+            car_origin_bits: self.car_origin_phys.to_array().map(f32::to_bits),
+            orientation_bits: self.orientation_phys.to_array().map(f32::to_bits),
+            velocity_bits: self.linear_vel_phys.to_array().map(f32::to_bits),
+            angular_vel_bits: self.angular_vel_phys.to_array().map(f32::to_bits),
+            engine_rpm_bits: self.engine_rpm.to_bits(),
+            gear_idx: self.gear_idx as u32,
+            wheel_spin_bits: std::array::from_fn(|i| self.wheels[i].spin_angle.to_bits()),
+            wheel_comp_bits: std::array::from_fn(|i| self.wheels[i].compression.to_bits()),
+        }
+    }
+}
+
+/// Bit-exact IEEE-754 snapshot of [`VehicleState`] used to assert deterministic fixed-timestep
+/// re-simulation across independent runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VehicleStateFingerprint {
+    pub cog_pos_bits: [u32; 3],
+    pub car_origin_bits: [u32; 3],
+    pub orientation_bits: [u32; 4],
+    pub velocity_bits: [u32; 3],
+    pub angular_vel_bits: [u32; 3],
+    pub engine_rpm_bits: u32,
+    pub gear_idx: u32,
+    pub wheel_spin_bits: [u32; 4],
+    pub wheel_comp_bits: [u32; 4],
 }
 
 /// Interactive fixed-timestep NGP 7.5 vehicle simulator.
@@ -445,7 +477,7 @@ pub struct VehicleSim {
     smoothed_steer: f32,
     auto_shift_hold_s: f32,
     accum_dt: f32,
-    knocked_props: HashSet<u32>,
+    knocked_props: BTreeSet<u32>,
     /// Active 6-DOF tumbling breakable trackside props and detached car body panels.
     pub dynamic_props: Vec<DynamicPropBody>,
     next_dynamic_prop_id: u32,
@@ -489,7 +521,7 @@ impl VehicleSim {
             smoothed_steer: 0.0,
             auto_shift_hold_s: 0.0,
             accum_dt: 0.0,
-            knocked_props: HashSet::new(),
+            knocked_props: BTreeSet::new(),
             dynamic_props: Vec::new(),
             next_dynamic_prop_id: 1,
             headlights_on: false,
@@ -619,6 +651,7 @@ impl VehicleSim {
         if reset_sim_time {
             self.knocked_props.clear();
             self.dynamic_props.clear();
+            self.next_dynamic_prop_id = 1;
         }
         for (i, ts) in self.tyre_states.iter_mut().enumerate() {
             *ts = TyreDynamicState::new(self.wheel_tyres[i].optimal_temp_k);
@@ -691,6 +724,27 @@ impl VehicleSim {
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
                     .max(self.config.drive.shift_latency_s);
         }
+    }
+
+    /// Direct H-shifter gear selection (`0`=R, `1`=N, `2`=1st..top gear; `RBR!0x00537a80` -> `0x00506840`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00537a80
+    pub fn select_gear(&mut self, gear_idx: usize) {
+        let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
+        let target = gear_idx.min(max_gear);
+        if target != self.powertrain.target_gear {
+            self.powertrain.request_shift(target);
+            self.state.target_gear = self.powertrain.target_gear;
+            self.state.shift_cooldown_s =
+                (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
+                    .max(self.config.drive.shift_latency_s);
+        }
+    }
+
+    /// Executes exactly ONE fixed 300 Hz physics substep (`FIXED_DT = 1/300 s`), bypassing
+    /// variable frame-time accumulation for bit-exact deterministic `.rpl` replay simulation.
+    pub fn step_fixed_once(&mut self, stage: &StageCollision, inputs: CarInputs) {
+        self.step_fixed(stage, inputs, FIXED_DT);
     }
 
     /// Advances simulation by `frame_dt` seconds using fixed 300 Hz substeps.

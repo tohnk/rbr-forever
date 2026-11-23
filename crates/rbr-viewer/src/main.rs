@@ -31,16 +31,22 @@ use rbr_formats::ini::{
 };
 use rbr_formats::lbs::LbsFile;
 use rbr_formats::pacenote::{NoteDirection, NoteSeverity};
-use rbr_formats::replay::{GhoGhostFile, ReplayRecording};
+use rbr_formats::replay::{
+    GhoGhostFile, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayRecording, RplControlFrame,
+    RplInputRecorder, RplReplayFile,
+};
 use rbr_formats::setup::CarSetupDoc;
-use rbr_formats::vfs::RbrVfs;
+use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
-    BannerKind, DrivelineTrack, ReplayPlayer, ReplayPose, ReplayRecorder, StageEvent, StagePhase,
-    StageSession, TracksideTvCameraController, UdpTelemetryBroadcaster, format_stage_time,
+    BannerKind, DeterministicReplayConfig, DrivelineTrack, ReplayPlayer, ReplayPose,
+    ReplayRecorder, StageEvent, StagePhase, StageSession, TracksideTvCameraController,
+    UdpTelemetryBroadcaster, format_stage_time, simulate_rpl_deterministically,
+    verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
-    CarInputs, CarPhysicsConfig, DynamicPropKind, StageCollision, StageSurface, SurfaceDatabase,
-    SurfaceType, VehicleSim, phys_to_render, render_to_phys, resolve_physics_for_car,
+    CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
+    SurfaceDatabase, SurfaceType, VehicleSim, phys_to_render, render_to_phys,
+    resolve_physics_for_car,
 };
 use rbr_render::renderer::request_device;
 use rbr_render::{
@@ -80,6 +86,7 @@ struct CliArgs {
     record_replay: Option<PathBuf>,
     replay_path: Option<PathBuf>,
     ghost_path: Option<PathBuf>,
+    verify_determinism: bool,
     saves_dir: PathBuf,
     no_audio: bool,
     no_hud: bool,
@@ -119,6 +126,7 @@ fn parse_args() -> Result<CliArgs, String> {
             record_replay: None,
             replay_path: None,
             ghost_path: None,
+            verify_determinism: false,
             saves_dir: PathBuf::from("out/saves"),
             no_audio: true,
             no_hud: true,
@@ -149,6 +157,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut record_replay = None;
     let mut replay_path = None;
     let mut ghost_path = None;
+    let mut verify_determinism = false;
     let mut saves_dir = PathBuf::from("out/saves");
     let mut no_audio = false;
     let mut no_hud = false;
@@ -220,6 +229,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("--ghost requires a replay file path")?,
                 ));
             }
+            "--verify-determinism" => verify_determinism = true,
             "--saves" => {
                 saves_dir = PathBuf::from(args.next().ok_or("--saves requires a directory")?);
             }
@@ -264,7 +274,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = args.next().ok_or("--height requires a value")?;
                 height = v.parse().map_err(|_| format!("invalid --height '{v}'"))?;
             }
-            "--screenshot" => {
+            "--screenshot" | "--out" => {
                 screenshot = Some(PathBuf::from(
                     args.next().ok_or("--screenshot requires a path")?,
                 ));
@@ -298,6 +308,7 @@ fn parse_args() -> Result<CliArgs, String> {
         record_replay,
         replay_path,
         ghost_path,
+        verify_determinism,
         saves_dir,
         no_audio,
         no_hud,
@@ -316,8 +327,8 @@ fn usage() -> String {
      [--physics <pack_or_dir>] [--setup <setup.lsp>] [--tyre tarmac|gravel|snow] \
      [--condition dry|damp|wet] [--weather clear|cloudy|overcast|fog|heavyfog|rain|heavyrain|snow|heavysnow] \
      [--camera start|chase|overview|car] [--tv-cam] [--drive] [--free-cam] [--drive-test <seconds>] \
-     [--record-replay out/saves/run.rbrrpl] [--replay <run.rbrrpl|ghost.gho>] \
-     [--ghost <pb.rbrrpl|ghost.gho>] [--saves out/saves] \
+     [--record-replay out/saves/run.rbrrpl|run.rpl] [--replay <run.rbrrpl|ghost.gho|demo1.rpl>] \
+     [--verify-determinism] [--ghost <pb.rbrrpl|ghost.gho>] [--saves out/saves] \
      [--no-audio] [--no-hud] [--no-countdown] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
      [--width 1280] [--height 720] [--screenshot out/renders/shot.png]"
         .to_string()
@@ -622,12 +633,235 @@ fn build_driving_rig(
     ))
 }
 
+fn log_render_stats(renderer: &Renderer) {
+    let s = renderer.last_frame_stats();
+    let culled_pct = if s.total_draws > 0 {
+        100.0 * (s.main_draws_culled_frustum + s.main_draws_culled_lod) as f32
+            / s.total_draws as f32
+    } else {
+        0.0
+    };
+    eprintln!(
+        "  [Render stats]: main={}/{} draws ({:.1}% culled: {} frustum, {} lod), tris={}, shadow_cascades={:?}",
+        s.main_draws_submitted,
+        s.total_draws,
+        culled_pct,
+        s.main_draws_culled_frustum,
+        s.main_draws_culled_lod,
+        s.main_tris_submitted,
+        s.shadow_cascade_draws,
+    );
+}
+
+fn resolve_stage_id_from_spec(stage_spec: &str) -> u32 {
+    let low = stage_spec.to_ascii_lowercase();
+    if let Some(pos) = low.find("track-") {
+        let rest = &low[pos + 6..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<u32>() {
+            return id;
+        }
+    }
+    0
+}
+
+fn resolve_rpl_stage_start_pose(stage_base: &Path) -> (Vec3, Vec3) {
+    if rbr_formats::btb::is_btb_stage_dir(stage_base)
+        && let Ok(btb) = rbr_formats::btb::BtbStage::load_metadata(stage_base)
+    {
+        let pos_render = Vec3::from(btb.spawn.position_render);
+        let fwd_render =
+            Vec3::new(btb.spawn.yaw_rad.sin(), 0.0, btb.spawn.yaw_rad.cos()).normalize_or(Vec3::Z);
+        return (render_to_phys(pos_render), render_to_phys(fwd_render));
+    }
+
+    if let Ok(lbs_bytes) = fs::read(stage_base.with_extension("lbs"))
+        && let Ok(lbs) = LbsFile::parse(&lbs_bytes)
+    {
+        if let Some(sl) = lbs.start_location {
+            let pos_render = Vec3::from(sl.position);
+            if pos_render.is_finite() && pos_render.length() < 50_000.0 {
+                let fwd_render =
+                    Vec3::new(sl.yaw_rad.sin(), 0.0, sl.yaw_rad.cos()).normalize_or(Vec3::Z);
+                return (render_to_phys(pos_render), render_to_phys(fwd_render));
+            }
+        }
+        if let Some(p0) = lbs.driveline.first() {
+            let pos = Vec3::from(p0.position);
+            let fwd = if let Some(p1) = lbs.driveline.get(1) {
+                (Vec3::from(p1.position) - pos).normalize_or(Vec3::NEG_Y)
+            } else {
+                Vec3::from(p0.tangent).normalize_or(Vec3::NEG_Y)
+            };
+            return (pos, fwd);
+        }
+    }
+
+    (Vec3::new(0.0, 0.0, 1.0), Vec3::NEG_Y)
+}
+
+fn resolve_car_sgc_for_slot(cat: &GameCatalog, car_slot: u32) -> String {
+    let slot_needles: &[&str] = match car_slot {
+        0 => &["xsara", "citroen"],
+        1 => &["accent", "hyundai"],
+        2 => &["mg_zr", "mg"],
+        3 => &["lancer", "evo"],
+        4 => &["206", "peugeot"],
+        5 => &["subaru03", "impreza"],
+        6 => &["corolla", "toyota"],
+        7 => &["subaru00", "impreza"],
+        _ => &[],
+    };
+    for needle in slot_needles {
+        if let Some(car) = cat.cars.iter().find(|c| {
+            c.folder_name.to_ascii_lowercase().contains(needle)
+                || c.sgc_rel_path.to_ascii_lowercase().contains(needle)
+        }) {
+            return car.sgc_rel_path.clone();
+        }
+    }
+    cat.cars
+        .first()
+        .map_or_else(|| "Cars/XSARA/XSARA.sgc".to_string(), |c| c.sgc_rel_path.clone())
+}
+
+fn load_rpl_file_or_rbz(
+    game_root: &Path,
+    replay_path: &Path,
+) -> Result<RplReplayFile, Box<dyn std::error::Error>> {
+    if replay_path.is_file() {
+        let bytes = fs::read(replay_path)?;
+        return Ok(RplReplayFile::parse(&bytes)?);
+    }
+    let ghosts_rbz = game_root.join("ghosts.rbz");
+    if ghosts_rbz.is_file() {
+        let entry = replay_path.to_string_lossy().replace('\\', "/");
+        if let Ok(bytes) = read_rbz_entry(&ghosts_rbz, &entry) {
+            return Ok(RplReplayFile::parse(&bytes)?);
+        }
+        let alt = format!("Ghosts/{}", entry.trim_start_matches("Ghosts/"));
+        if let Ok(bytes) = read_rbz_entry(&ghosts_rbz, &alt) {
+            return Ok(RplReplayFile::parse(&bytes)?);
+        }
+    }
+    Err(format!(
+        "could not find .rpl replay '{}' on disk or inside ghosts.rbz",
+        replay_path.display()
+    )
+    .into())
+}
+
+fn resimulate_rpl_to_recording(
+    cli: &CliArgs,
+    rpl: &RplReplayFile,
+    label: &str,
+) -> Result<ReplayRecording, Box<dyn std::error::Error>> {
+    let cat = GameCatalog::scan(&cli.game_root);
+    let stage_spec = if let Some(st) = &cli.stage {
+        st.clone()
+    } else if rpl.stage_id > 0 {
+        let needle = format!("track-{}_", rpl.stage_id);
+        cat.stages
+            .iter()
+            .find(|s| s.spec.to_ascii_lowercase().contains(&needle))
+            .map_or_else(|| format!("Maps/track-{}_O", rpl.stage_id), |s| s.spec.clone())
+    } else {
+        cat.stages
+            .first()
+            .map_or_else(|| "Maps/track-10_O".to_string(), |s| s.spec.clone())
+    };
+    let car_sgc = cli
+        .car
+        .clone()
+        .unwrap_or_else(|| resolve_car_sgc_for_slot(&cat, rpl.car_slot));
+
+    let vfs = RbrVfs::open_game_root(&cli.game_root)?;
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
+    let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
+    let stage_collision =
+        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.clone())?;
+    let dominant = stage_collision.dominant_surface();
+    let (pack_name, pack_source) =
+        resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
+    let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
+    if let Some(setup_path) = &cli.setup_path {
+        let setup_doc = CarSetupDoc::load_from_file(setup_path)?;
+        car_cfg.apply_setup(&setup_doc);
+    }
+    let tyre = surfaces.tyre_for_surface(dominant);
+    let (start_pos_phys, start_fwd_phys) = resolve_rpl_stage_start_pose(&stage_base);
+
+    let cfg = DeterministicReplayConfig::new(&stage_spec, &car_sgc, &pack_name);
+    if cli.verify_determinism {
+        let report = verify_rpl_bitwise_determinism(
+            rpl,
+            &stage_collision,
+            &car_cfg,
+            tyre,
+            start_pos_phys,
+            start_fwd_phys,
+            &cfg,
+        );
+        eprintln!(
+            "Deterministic .rpl verification '{label}' (v{}, {} Hz, {}x{}={} steps, {:.2}s): dist={:.1}m, vmax={:.1} km/h, shifts={}, setup={}, hash=0x{:016x}, bitwise_identical={}, bytes_identical={}",
+            rpl.version,
+            report.run_a.input_hz,
+            report.run_a.input_frames_simulated,
+            report.run_a.substeps_per_input,
+            report.run_a.physics_steps_simulated,
+            report.run_a.duration_s,
+            report.run_a.distance_traveled_m,
+            report.run_a.max_speed_kmh,
+            report.run_a.shift_events,
+            report.run_a.applied_embedded_setup,
+            report.run_a.trajectory_hash_u64,
+            report.bitwise_identical,
+            report.encoded_bytes_identical,
+        );
+        if !report.bitwise_identical || !report.encoded_bytes_identical {
+            return Err("determinism verification failed: repeated runs diverged!".into());
+        }
+        Ok(report.recording)
+    } else {
+        let res = simulate_rpl_deterministically(
+            rpl,
+            &stage_collision,
+            &car_cfg,
+            tyre,
+            start_pos_phys,
+            start_fwd_phys,
+            &cfg,
+        );
+        eprintln!(
+            "Re-simulated .rpl '{label}' (v{}, {} Hz, {} steps, {:.2}s): dist={:.1}m, vmax={:.1} km/h, shifts={}, hash=0x{:016x}",
+            rpl.version,
+            res.summary.input_hz,
+            res.summary.physics_steps_simulated,
+            res.summary.duration_s,
+            res.summary.distance_traveled_m,
+            res.summary.max_speed_kmh,
+            res.summary.shift_events,
+            res.summary.trajectory_hash_u64,
+        );
+        Ok(res.recording)
+    }
+}
+
 fn build_replay_scene_and_rig(
     cli: &CliArgs,
     replay_path: &Path,
 ) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
-    let rec = ReplayRecording::load_any_from_file(replay_path)?;
     let label = replay_path.display().to_string();
+    let is_rpl = replay_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
+    let rec = if is_rpl {
+        let rpl = load_rpl_file_or_rbz(&cli.game_root, replay_path)?;
+        resimulate_rpl_to_recording(cli, &rpl, &label)?
+    } else {
+        ReplayRecording::load_any_from_file(replay_path)?
+    };
     build_replay_scene_from_recording(cli, rec, &label)
 }
 
@@ -1413,10 +1647,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Standalone Replay Playback mode (`--replay <file>`)
     if let Some(rpl_path) = cli.replay_path.clone() {
+        let is_rpl = rpl_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
+        if is_rpl && cli.verify_determinism && cli.screenshot.is_none() && !cli.open_menu {
+            let rpl = load_rpl_file_or_rbz(&cli.game_root, &rpl_path)?;
+            let label = rpl_path.display().to_string();
+            let _rec = resimulate_rpl_to_recording(&cli, &rpl, &label)?;
+            return Ok(());
+        }
+
         let (scene, mut rrig) = build_replay_scene_and_rig(&cli, &rpl_path)?;
         if let Some(out_path) = &cli.screenshot {
             let mut renderer = Renderer::new_headless(&scene)?;
-            let mid_t = rrig.player.duration_s() * 0.75;
+            let mid_t = (rrig.player.duration_s() * 0.25).clamp(1.0, rrig.player.duration_s());
             rrig.player.time_s = mid_t;
             let pose = rrig
                 .player
@@ -1462,6 +1707,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             };
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
+            log_render_stats(&renderer);
             save_png(out_path, cli.width, cli.height, &rgba)?;
             eprintln!("Saved replay screenshot {} (t={mid_t:.2}s)", out_path.display());
             return Ok(());
@@ -1502,25 +1748,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (SceneData::new(), None)
     };
 
-    // Headless drive-test mode (supports `--record-replay` & `--ghost` too!)
+    // Headless drive-test mode (supports `--record-replay <path.rbrrpl|path.rpl>` & `--ghost` too!)
     if let Some(duration_s) = cli.drive_test_secs {
         let rig = rig
             .as_mut()
             .ok_or("--drive-test requires both --stage and --car")?;
         let start_pos = rig.sim.state.cog_pos_phys;
+        let record_as_rpl = rig.record_out_path.as_ref().is_some_and(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rpl"))
+        });
+        let mut rpl_recorder = RplInputRecorder::new();
 
-        let settle_in = CarInputs {
-            brake: 0.8,
-            auto_shift: true,
-            ..CarInputs::default()
-        };
         for _ in 0..120 {
-            rig.sim
-                .step_fixed(&rig.stage_collision, settle_in, rbr_physics::vehicle::FIXED_DT);
+            if record_as_rpl {
+                let ctrl = RplControlFrame {
+                    brake: 0.8,
+                    ..RplControlFrame::default()
+                };
+                let q = RplControlFrame::from_quantized(ctrl.quantize());
+                let settle_in = CarInputs {
+                    brake: q.brake,
+                    auto_shift: false,
+                    ..CarInputs::default()
+                };
+                rig.sim.step_fixed_once(&rig.stage_collision, settle_in);
+                rpl_recorder.push_frame(ctrl, rig.sim.state.car_origin_phys.into());
+            } else {
+                let settle_in = CarInputs {
+                    brake: 0.8,
+                    auto_shift: true,
+                    ..CarInputs::default()
+                };
+                rig.sim.step_fixed(&rig.stage_collision, settle_in, FIXED_DT);
+            }
         }
         let settled_pos = rig.sim.state.cog_pos_phys;
 
-        let total_steps = (duration_s / rbr_physics::vehicle::FIXED_DT).round() as usize;
+        let total_steps = (duration_s / FIXED_DT).round() as usize;
         let mut peak_kmh = 0.0f32;
         let mut surfaces_seen = Vec::<String>::new();
         let mut pacenotes_called = Vec::<String>::new();
@@ -1528,13 +1794,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let capture_effects = cli.screenshot.is_some();
 
         for step in 0..total_steps {
-            let inp = driveline_autopilot(rig);
-            rig.last_inputs = inp;
-            rig.sim
-                .step_fixed(&rig.stage_collision, inp, rbr_physics::vehicle::FIXED_DT);
+            let mut inp = driveline_autopilot(rig);
+            if record_as_rpl {
+                let max_gear = rig.sim.config.drive.gear_ratios.len().saturating_sub(1);
+                let mut flags = 0u8;
+                if rig.sim.state.shift_cooldown_s <= 0.0 && rig.sim.state.gear_engaged {
+                    let rpm = rig.sim.state.engine_rpm;
+                    let limit = rig.sim.config.engine.rpm_limit;
+                    if rpm > limit * 0.90 && rig.sim.state.gear_idx < max_gear {
+                        flags |= RPL_FLAG_SHIFT_UP;
+                        rig.sim.shift_up();
+                    } else if rpm < limit * 0.36 && rig.sim.state.gear_idx > 2 {
+                        flags |= RPL_FLAG_SHIFT_DOWN;
+                        rig.sim.shift_down();
+                    }
+                }
+                let ctrl = RplControlFrame {
+                    throttle: inp.throttle,
+                    brake: inp.brake,
+                    steer: inp.steer,
+                    handbrake: inp.handbrake,
+                    clutch: inp.clutch,
+                    flags,
+                    ..RplControlFrame::default()
+                };
+                let q = RplControlFrame::from_quantized(ctrl.quantize());
+                inp = CarInputs {
+                    throttle: q.throttle,
+                    brake: q.brake,
+                    steer: q.steer,
+                    handbrake: q.handbrake,
+                    clutch: q.clutch,
+                    auto_shift: false,
+                };
+                rig.last_inputs = inp;
+                rig.sim.step_fixed_once(&rig.stage_collision, inp);
+                rpl_recorder.push_frame(ctrl, rig.sim.state.car_origin_phys.into());
+            } else {
+                rig.last_inputs = inp;
+                rig.sim.step_fixed(&rig.stage_collision, inp, FIXED_DT);
+            }
 
             if step % 5 == 0 {
-                let dt_60 = rbr_physics::vehicle::FIXED_DT * 5.0;
+                let dt_60 = FIXED_DT * 5.0;
                 if capture_effects && total_steps.saturating_sub(step) <= 1200 {
                     drive_test_effect_frames.push((
                         build_wheel_effect_inputs(
@@ -1576,7 +1878,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 eprintln!(
                     "  [drive-test t={:4.1}s] speed={:5.1} km/h | G{} | {:4.0} RPM | grounded={}/4 | dist={:5.1} m | surf={} | note={}",
-                    step as f32 * rbr_physics::vehicle::FIXED_DT,
+                    step as f32 * FIXED_DT,
                     rig.sim.state.speed_kmh,
                     rig.sim.state.gear_label(),
                     rig.sim.state.engine_rpm,
@@ -1589,16 +1891,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if let Some(rpl_out) = &rig.record_out_path {
-            let rec = rig
-                .recorder
-                .finish(rig.session.race_time_s, rig.session.penalties_s);
-            rec.save_to_file(rpl_out)?;
-            eprintln!(
-                "Saved replay {} ({} frames, {:.2}s)",
-                rpl_out.display(),
-                rec.frames.len(),
-                rec.duration_s()
-            );
+            if let Some(parent) = rpl_out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = fs::create_dir_all(parent);
+            }
+            if record_as_rpl {
+                let setup_lsp = cli
+                    .setup_path
+                    .as_ref()
+                    .and_then(|p| fs::read_to_string(p).ok());
+                let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
+                let rpl = rpl_recorder.finish(
+                    &rig.session.stage_name,
+                    stage_id,
+                    0,
+                    0,
+                    0,
+                    300,
+                    setup_lsp,
+                );
+                let bytes = rpl.encode_v8();
+                fs::write(rpl_out, &bytes)?;
+                eprintln!(
+                    "Saved deterministic .rpl v8 {} ({} RLE pkts = {} frames @ 300 Hz, {} bytes)",
+                    rpl_out.display(),
+                    rpl.packets.len(),
+                    rpl.total_frames,
+                    bytes.len(),
+                );
+            } else {
+                let rec = rig
+                    .recorder
+                    .finish(rig.session.race_time_s, rig.session.penalties_s);
+                rec.save_to_file(rpl_out)?;
+                eprintln!(
+                    "Saved replay {} ({} frames, {:.2}s)",
+                    rpl_out.display(),
+                    rec.frames.len(),
+                    rec.duration_s()
+                );
+            }
         }
 
         let end_dist = (rig.sim.state.cog_pos_phys - start_pos).length();
@@ -1667,6 +2000,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             };
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
+            log_render_stats(&renderer);
             save_png(out_path, cli.width, cli.height, &rgba)?;
             eprintln!(
                 "Saved drive-test screenshot {} ({}x{})",
@@ -1695,6 +2029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             renderer.supports_bc()
         );
         let rgba = renderer.render_to_rgba8(cli.width, cli.height, &initial_cam)?;
+        log_render_stats(&renderer);
         save_png(out_path, cli.width, cli.height, &rgba)?;
         eprintln!(
             "Saved {} ({}x{}) in {:.2}s",
@@ -1899,6 +2234,58 @@ impl ViewerApp {
                     Err(err) => {
                         self.menu.open = true;
                         self.menu.status_message = Some(format!("REPLAY FAILED: {err}"));
+                    }
+                }
+            }
+            MenuCommand::LaunchRplReplay {
+                rpl,
+                label,
+                as_ghost,
+            } => {
+                let mut rcli = self.cli.clone();
+                rcli.stage = None;
+                rcli.car = None;
+                match resimulate_rpl_to_recording(&rcli, &rpl, &label) {
+                    Ok(rec) => {
+                        if as_ghost {
+                            let stage_spec = rec.header.stage_spec.clone();
+                            let car_sgc = self.menu.current_car().map_or_else(
+                                || rec.header.car_path.clone(),
+                                |c| c.sgc_rel_path.clone(),
+                            );
+                            let drive_cmd = MenuCommand::LaunchDrive {
+                                stage_spec,
+                                car_sgc,
+                                condition: self.cli.condition.clone(),
+                                countdown: self.menu.countdown_enabled,
+                                ghost_replay: None,
+                                ghost_recording: Some(Box::new(rec)),
+                                setup_override: Some(Box::new(self.menu.setup_doc.clone())),
+                                initial_damage: None,
+                            };
+                            self.execute_menu_command(drive_cmd, event_loop);
+                        } else {
+                            rcli.tv_cam = true;
+                            match build_replay_scene_from_recording(&rcli, rec, &label) {
+                                Ok((new_scene, new_rrig)) => {
+                                    self.camera =
+                                        Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
+                                    self.rig = None;
+                                    self.replay_rig = Some(new_rrig);
+                                    self.reload_gpu_scene(new_scene);
+                                    self.keys_down.clear();
+                                }
+                                Err(err) => {
+                                    self.menu.open = true;
+                                    self.menu.status_message =
+                                        Some(format!("RPL PLAYBACK FAILED: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.menu.open = true;
+                        self.menu.status_message = Some(format!("RPL RESIM FAILED: {err}"));
                     }
                 }
             }

@@ -180,12 +180,38 @@ pub enum BtbShaderMode {
     MultiplyAdd = 4,
 }
 
+/// Per-frame GPU draw & culling telemetry recorded by [`crate::Renderer::render_to_view`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameRenderStats {
+    /// Total non-empty `DrawSurface`s registered in the scene.
+    pub total_draws: usize,
+    /// Draws submitted in the main camera pass after frustum and LOD culling.
+    pub main_draws_submitted: usize,
+    /// Static draws skipped by 6-plane main-camera frustum culling.
+    pub main_draws_culled_frustum: usize,
+    /// Static draws skipped by distance LOD / BTB `lod_out` culling.
+    pub main_draws_culled_lod: usize,
+    /// Triangles submitted in the main camera pass.
+    pub main_tris_submitted: u64,
+    /// Draws submitted in each of the 3 CSM directional shadow cascades `[near, mid, far]`.
+    pub shadow_cascade_draws: [usize; 3],
+    /// Static draws skipped by orthographic cascade frustum/LOD culling across all 3 cascades.
+    pub shadow_draws_culled: usize,
+}
+
 /// One draw call over a slice of a scene's vertex/index buffers.
 #[derive(Debug, Clone)]
 pub struct DrawSurface {
     pub layer: RenderLayer,
     pub lod: LodClass,
     pub bounds_center: Vec3,
+    /// Tight world-space AABB minimum (for static slot `0`) or local-space minimum.
+    /// Leave as `Vec3::splat(f32::INFINITY)` to auto-compute from indexed vertices on upload.
+    pub bounds_min: Vec3,
+    /// Tight world-space AABB maximum (for static slot `0`) or local-space maximum.
+    pub bounds_max: Vec3,
+    /// Optional per-draw maximum visibility distance in meters (`0.0` = no extra cap beyond `lod`).
+    pub max_draw_dist: f32,
     pub vertex_offset: u32,
     pub first_index: u32,
     pub index_count: u32,
@@ -548,6 +574,39 @@ impl SceneData {
         let idx = self.textures.len();
         self.textures.push(tex);
         idx
+    }
+
+    /// Returns a tight `(bounds_min, bounds_max)` AABB for `draw`, using pre-populated bounds when
+    /// valid (`min <= max` and finite) or computing exact bounds from its indexed vertices.
+    #[must_use]
+    pub fn resolve_draw_bounds(&self, draw: &DrawSurface) -> (Vec3, Vec3) {
+        if draw.bounds_min.is_finite()
+            && draw.bounds_max.is_finite()
+            && draw.bounds_min.x <= draw.bounds_max.x
+            && draw.bounds_min.y <= draw.bounds_max.y
+            && draw.bounds_min.z <= draw.bounds_max.z
+        {
+            return (draw.bounds_min, draw.bounds_max);
+        }
+        let start = draw.first_index as usize;
+        let end = start.saturating_add(draw.index_count as usize).min(self.indices.len());
+        let voff = draw.vertex_offset as usize;
+        let mut mn = Vec3::splat(f32::INFINITY);
+        let mut mx = Vec3::splat(f32::NEG_INFINITY);
+        for &idx in &self.indices[start..end] {
+            if let Some(v) = self.vertices.get(voff.saturating_add(idx as usize)) {
+                let p = Vec3::from(v.position);
+                if p.is_finite() {
+                    mn = mn.min(p);
+                    mx = mx.max(p);
+                }
+            }
+        }
+        if mn.is_finite() && mx.is_finite() {
+            (mn, mx)
+        } else {
+            (draw.bounds_center - Vec3::ONE, draw.bounds_center + Vec3::ONE)
+        }
     }
 }
 

@@ -48,8 +48,8 @@ pub use tyre::{
     step_tyre_forces, step_tyre_thermal,
 };
 pub use vehicle::{
-    CarInputs, FfbSettings, VehicleSim, VehicleState, WheelId, WheelState, flat_test_stage,
-    flat_test_stage_with_surfaces,
+    CarInputs, FIXED_DT, FfbSettings, VehicleSim, VehicleState, VehicleStateFingerprint, WheelId,
+    WheelState, flat_test_stage, flat_test_stage_with_surfaces,
 };
 
 /// Errors produced while loading stage collision, surface tables, or car physics packs.

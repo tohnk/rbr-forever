@@ -1,6 +1,6 @@
 //! Left-handed Y-up camera with reversed-Z perspective projection matching RBR / D3D9 & `wgpu`.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 use crate::scene::StageStartPose;
 
@@ -131,6 +131,74 @@ impl Camera {
     }
 }
 
+/// Six normalized inward-pointing clip planes `(nx, ny, nz, d)` where `n·p + d >= 0` is inside.
+#[derive(Debug, Clone, Copy)]
+pub struct FrustumPlanes {
+    /// Order: `[left, right, bottom, top, plane_z0, plane_zw]`.
+    pub planes: [Vec4; 6],
+}
+
+impl FrustumPlanes {
+    /// Extracts the 6 frustum planes from a WebGPU / Metal `[0, 1]` clip-space view-projection
+    /// matrix (valid for both reversed-Z perspective and standard `[0, 1]` orthographic cascades).
+    #[must_use]
+    pub fn from_view_proj_01(vp: Mat4) -> Self {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        let raw = [
+            r3 + r0, // left:   x >= -w
+            r3 - r0, // right:  x <=  w
+            r3 + r1, // bottom: y >= -w
+            r3 - r1, // top:    y <=  w
+            r2,      // z >= 0 (far in reversed-Z, near in standard ortho)
+            r3 - r2, // z <= w (near in reversed-Z, far in standard ortho)
+        ];
+        let mut planes = [Vec4::ZERO; 6];
+        for (dst, p) in planes.iter_mut().zip(raw) {
+            let len = Vec3::new(p.x, p.y, p.z).length();
+            *dst = if len > 1e-8 { p / len } else { p };
+        }
+        Self { planes }
+    }
+
+    /// Exact Gribb-Hartmann frustum planes for a reversed-Z perspective `view_proj`.
+    #[must_use]
+    pub fn from_reversed_z_view_proj(vp: Mat4) -> Self {
+        Self::from_view_proj_01(vp)
+    }
+
+    /// Exact Gribb-Hartmann frustum planes for a `[0, 1]` orthographic shadow cascade `view_proj`.
+    #[must_use]
+    pub fn from_standard_ortho_view_proj(vp: Mat4) -> Self {
+        Self::from_view_proj_01(vp)
+    }
+
+    /// Conservative AABB-vs-frustum overlap test using the positive-vertex (p-vertex) rule.
+    /// Returns `false` only when the entire AABB lies strictly outside at least one clip plane.
+    #[must_use]
+    pub fn intersects_aabb(&self, min: Vec3, max: Vec3) -> bool {
+        for p in &self.planes {
+            let px = if p.x >= 0.0 { max.x } else { min.x };
+            let py = if p.y >= 0.0 { max.y } else { min.y };
+            let pz = if p.z >= 0.0 { max.z } else { min.z };
+            if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Squared Euclidean distance from `point` to the closest point on the AABB `[min, max]`.
+/// Returns `0.0` when `point` lies inside the box.
+#[must_use]
+pub fn aabb_distance_sq(point: Vec3, min: Vec3, max: Vec3) -> f32 {
+    let clamped = point.clamp(min, max);
+    (point - clamped).length_squared()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +211,40 @@ mod tests {
         let p_far = vp.project_point3(Vec3::new(0.0, 0.0, FAR_PLANE));
         assert!((p_near.z - 1.0).abs() < 1e-4, "near z={}", p_near.z);
         assert!(p_far.z.abs() < 1e-4, "far z={}", p_far.z);
+    }
+
+    #[test]
+    fn frustum_culling_classifies_boxes_accurately_for_reversed_z_and_ortho() {
+        let cam = Camera::look_at(Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 2.0, 10.0), 60.0);
+        let vp = cam.view_projection(16.0 / 9.0);
+        let fr = FrustumPlanes::from_reversed_z_view_proj(vp);
+
+        // Inside ahead of camera
+        assert!(fr.intersects_aabb(Vec3::new(-1.0, 1.0, 10.0), Vec3::new(1.0, 3.0, 12.0)));
+        // Straddling the right clip plane
+        assert!(fr.intersects_aabb(Vec3::new(4.0, 1.0, 10.0), Vec3::new(20.0, 3.0, 12.0)));
+        // Strictly behind camera
+        assert!(!fr.intersects_aabb(Vec3::new(-2.0, 0.0, -20.0), Vec3::new(2.0, 4.0, -5.0)));
+        // Strictly to the far left outside FOV
+        assert!(!fr.intersects_aabb(Vec3::new(-50.0, 0.0, 10.0), Vec3::new(-30.0, 4.0, 12.0)));
+        // Strictly above top plane
+        assert!(!fr.intersects_aabb(Vec3::new(-1.0, 40.0, 10.0), Vec3::new(1.0, 50.0, 12.0)));
+        // Strictly beyond far plane
+        assert!(!fr.intersects_aabb(
+            Vec3::new(-1.0, 0.0, FAR_PLANE + 100.0),
+            Vec3::new(1.0, 5.0, FAR_PLANE + 200.0)
+        ));
+
+        // Standard orthographic shadow frustum
+        let ortho_vp = Mat4::orthographic_lh(-25.0, 25.0, -25.0, 25.0, 1.0, 200.0)
+            * Mat4::look_to_lh(Vec3::ZERO, Vec3::Z, Vec3::Y);
+        let ofr = FrustumPlanes::from_standard_ortho_view_proj(ortho_vp);
+        assert!(ofr.intersects_aabb(Vec3::new(-5.0, -5.0, 50.0), Vec3::new(5.0, 5.0, 60.0)));
+        assert!(!ofr.intersects_aabb(Vec3::new(30.0, -5.0, 50.0), Vec3::new(40.0, 5.0, 60.0)));
+        assert!(!ofr.intersects_aabb(Vec3::new(-5.0, -5.0, 210.0), Vec3::new(5.0, 5.0, 230.0)));
+
+        // Closest-point AABB distance
+        assert_eq!(aabb_distance_sq(Vec3::ZERO, Vec3::splat(-1.0), Vec3::splat(1.0)), 0.0);
+        assert!((aabb_distance_sq(Vec3::new(4.0, 0.0, 0.0), Vec3::splat(-1.0), Vec3::splat(1.0)) - 9.0).abs() < 1e-5);
     }
 }

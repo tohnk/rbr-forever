@@ -1,7 +1,8 @@
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    cascade_view_proj: array<mat4x4<f32>, 3>,
+    cascade_splits: vec4<f32>,
     eye_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient_color: vec4<f32>,

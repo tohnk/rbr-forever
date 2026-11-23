@@ -1,0 +1,560 @@
+//! Deterministic fixed-timestep `.rpl` input-replay re-simulation and bitwise determinism
+//! verification (`RBR!0x0047f420`, `0x0048d130`, `0x00499ff0`, `0x0049a130`, `0x0049af10`).
+//!
+//! Feeds decoded 9-byte `CSigQuantizedCarControl` packets from an [`RplReplayFile`] directly into
+//! [`VehicleSim::step_fixed_once`] at exact `FIXED_DT = 1/300 s` cadence, producing a full 3D
+//! [`ReplayRecording`] (poses, wheel steer/spin/jounce, RPM, gear, telemetry) plus a bit-exact
+//! IEEE-754 state fingerprint and FNV-1a trajectory hash.
+
+use glam::Vec3;
+use rbr_formats::replay::{
+    RPL_FLAG_CALL_FOR_HELP, RPL_FLAG_DIRECT_GEAR, RPL_FLAG_RESPAWN, RPL_FLAG_SHIFT_DOWN,
+    RPL_FLAG_SHIFT_UP, ReplayFrame, ReplayHeader, ReplayRecording, RplReplayFile,
+};
+use rbr_formats::setup::CarSetupDoc;
+use rbr_physics::{
+    CarInputs, CarPhysicsConfig, FIXED_DT, StageCollision, TyreCompound, VehicleSim,
+    VehicleStateFingerprint,
+};
+
+/// Configuration controlling deterministic `.rpl` re-simulation.
+#[derive(Debug, Clone)]
+pub struct DeterministicReplayConfig {
+    pub stage_spec: String,
+    pub car_path: String,
+    pub physics_pack: String,
+    /// Target 3D pose capture rate in Hz (exact integer divisor of 300 Hz, default `30.0`).
+    pub sample_hz: f32,
+    /// When `true`, parses and applies `rpl.embedded_setup_lsp` before simulating frame 0.
+    pub apply_embedded_setup: bool,
+    /// Optional cap on simulated input frames (`None` simulates the entire `.rpl`).
+    pub max_input_frames: Option<usize>,
+}
+
+impl DeterministicReplayConfig {
+    #[must_use]
+    pub fn new(
+        stage_spec: impl Into<String>,
+        car_path: impl Into<String>,
+        physics_pack: impl Into<String>,
+    ) -> Self {
+        Self {
+            stage_spec: stage_spec.into(),
+            car_path: car_path.into(),
+            physics_pack: physics_pack.into(),
+            sample_hz: 30.0,
+            apply_embedded_setup: true,
+            max_input_frames: None,
+        }
+    }
+}
+
+/// Summary telemetry and cryptographic-style bit-exact fingerprint of one deterministic `.rpl` run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeterministicRunSummary {
+    pub input_frames_simulated: usize,
+    pub physics_steps_simulated: usize,
+    pub input_hz: u32,
+    pub substeps_per_input: usize,
+    pub duration_s: f32,
+    pub distance_traveled_m: f32,
+    pub max_speed_kmh: f32,
+    pub shift_events: usize,
+    pub applied_embedded_setup: bool,
+    pub final_fingerprint: VehicleStateFingerprint,
+    /// FNV-1a 64-bit hash folded over exact `f32::to_bits()` pose/velocity/RPM/wheel state of every
+    /// sampled frame across the entire trajectory.
+    pub trajectory_hash_u64: u64,
+}
+
+/// Complete output of re-simulating an `.rpl` input stream through [`VehicleSim`].
+#[derive(Debug, Clone)]
+pub struct DeterministicReplayResult {
+    pub recording: ReplayRecording,
+    pub summary: DeterministicRunSummary,
+}
+
+/// Comparison report produced by [`verify_rpl_bitwise_determinism`].
+#[derive(Debug, Clone)]
+pub struct BitwiseDeterminismReport {
+    pub bitwise_identical: bool,
+    pub encoded_bytes_identical: bool,
+    pub run_a: DeterministicRunSummary,
+    pub run_b: DeterministicRunSummary,
+    pub recording: ReplayRecording,
+}
+
+/// Deterministically re-simulates an RBR `.rpl` input stream through [`VehicleSim`] at fixed
+/// 300 Hz (`FIXED_DT = 1/300 s`), returning a playable 3D [`ReplayRecording`] and exact bit-level
+/// verification summary.
+///
+/// Provenance: rbr_sse_non4gb:0x0047f420, rbr_sse_non4gb:0x0048d130, rbr_sse_non4gb:0x0049a130, rbr_sse_non4gb:0x0049af10
+#[must_use]
+pub fn simulate_rpl_deterministically(
+    rpl: &RplReplayFile,
+    stage: &StageCollision,
+    car_config: &CarPhysicsConfig,
+    tyre: TyreCompound,
+    start_pos_phys: Vec3,
+    start_fwd_phys: Vec3,
+    opts: &DeterministicReplayConfig,
+) -> DeterministicReplayResult {
+    let mut sim = VehicleSim::new(
+        car_config.clone(),
+        tyre,
+        stage,
+        start_pos_phys,
+        start_fwd_phys,
+    );
+
+    let mut applied_embedded_setup = false;
+    if opts.apply_embedded_setup
+        && let Some(lsp_text) = &rpl.embedded_setup_lsp
+        && let Ok(lsp_doc) = rbr_formats::lsp::LspDocument::parse_str(lsp_text)
+        && let Ok(setup_doc) = CarSetupDoc::from_lsp(&lsp_doc, &rpl.name)
+    {
+        sim.apply_setup(&setup_doc, None);
+        sim.reset(stage);
+        applied_embedded_setup = true;
+    }
+
+    let input_hz = rpl.input_hz().clamp(30, 300);
+    // Exact integer substep cadence: 300 Hz native -> 1 substep, stock 100 Hz -> 3 substeps.
+    let substeps_per_input = (300u32.div_ceil(input_hz)).clamp(1, 10) as usize;
+    let effective_sample_hz = opts.sample_hz.clamp(5.0, 300.0);
+    let sample_stride_steps = ((300.0 / effective_sample_hz).round() as usize).max(1);
+    let max_input_frames = opts.max_input_frames.unwrap_or(usize::MAX);
+
+    let est_frames = (rpl.expanded_frame_count() as usize)
+        .min(max_input_frames)
+        .saturating_mul(substeps_per_input)
+        / sample_stride_steps
+        + 2;
+    let mut frames = Vec::with_capacity(est_frames.min(100_000));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+
+    // Frame 0 initial pose
+    push_replay_sample(&mut frames, &mut hash, &sim, CarInputs::default(), 0.0);
+
+    let mut input_frames_simulated = 0usize;
+    let mut physics_steps_simulated = 0usize;
+    let mut shift_events = 0usize;
+    let mut max_speed_kmh = 0.0f32;
+    let mut distance_traveled_m = 0.0f32;
+    let mut prev_pos = sim.state.cog_pos_phys;
+
+    'packets: for pkt in &rpl.packets {
+        let ctrl = pkt.decode_controls();
+        for rep in 0..pkt.repeat_count {
+            if input_frames_simulated >= max_input_frames {
+                break 'packets;
+            }
+            if rep == 0 && ctrl.flags != 0 {
+                if (ctrl.flags & RPL_FLAG_SHIFT_UP) != 0 {
+                    sim.shift_up();
+                    shift_events += 1;
+                }
+                if (ctrl.flags & RPL_FLAG_SHIFT_DOWN) != 0 {
+                    sim.shift_down();
+                    shift_events += 1;
+                }
+                if (ctrl.flags & RPL_FLAG_DIRECT_GEAR) != 0 {
+                    sim.select_gear(usize::from(ctrl.direct_gear));
+                    shift_events += 1;
+                }
+                if (ctrl.flags & (RPL_FLAG_RESPAWN | RPL_FLAG_CALL_FOR_HELP)) != 0 {
+                    sim.reset_to_pose(stage, start_pos_phys, start_fwd_phys, false);
+                }
+            }
+
+            let car_in = CarInputs {
+                throttle: ctrl.throttle,
+                brake: ctrl.brake,
+                steer: ctrl.steer,
+                handbrake: ctrl.handbrake,
+                clutch: ctrl.clutch,
+                auto_shift: false,
+            };
+
+            for _ in 0..substeps_per_input {
+                sim.step_fixed_once(stage, car_in);
+                physics_steps_simulated += 1;
+                let pos = sim.state.cog_pos_phys;
+                distance_traveled_m += pos.distance(prev_pos);
+                prev_pos = pos;
+                max_speed_kmh = max_speed_kmh.max(sim.state.speed_kmh);
+                if physics_steps_simulated.is_multiple_of(sample_stride_steps) {
+                    let t_s = physics_steps_simulated as f32 * FIXED_DT;
+                    push_replay_sample(&mut frames, &mut hash, &sim, car_in, t_s);
+                }
+            }
+
+            input_frames_simulated += 1;
+        }
+    }
+
+    let duration_s = physics_steps_simulated as f32 * FIXED_DT;
+    let last_t = frames.last().map_or(0.0, |f| f.time_s);
+    if (duration_s - last_t).abs() > 1e-4 {
+        push_replay_sample(&mut frames, &mut hash, &sim, CarInputs::default(), duration_s);
+    }
+
+    let recording = ReplayRecording {
+        header: ReplayHeader {
+            stage_spec: opts.stage_spec.clone(),
+            car_path: opts.car_path.clone(),
+            physics_pack: opts.physics_pack.clone(),
+            stage_time_s: duration_s,
+            penalties_s: 0.0,
+            sample_hz: 300.0 / sample_stride_steps as f32,
+        },
+        frames,
+    };
+
+    let summary = DeterministicRunSummary {
+        input_frames_simulated,
+        physics_steps_simulated,
+        input_hz,
+        substeps_per_input,
+        duration_s,
+        distance_traveled_m,
+        max_speed_kmh,
+        shift_events,
+        applied_embedded_setup,
+        final_fingerprint: sim.state.fingerprint(),
+        trajectory_hash_u64: hash,
+    };
+
+    DeterministicReplayResult { recording, summary }
+}
+
+/// Executes [`simulate_rpl_deterministically`] twice independently from scratch and verifies
+/// 100% bit-for-bit identical final physics state, trajectory hash, and encoded replay bytes.
+#[must_use]
+pub fn verify_rpl_bitwise_determinism(
+    rpl: &RplReplayFile,
+    stage: &StageCollision,
+    car_config: &CarPhysicsConfig,
+    tyre: TyreCompound,
+    start_pos_phys: Vec3,
+    start_fwd_phys: Vec3,
+    opts: &DeterministicReplayConfig,
+) -> BitwiseDeterminismReport {
+    let run_a = simulate_rpl_deterministically(
+        rpl,
+        stage,
+        car_config,
+        tyre.clone(),
+        start_pos_phys,
+        start_fwd_phys,
+        opts,
+    );
+    let run_b = simulate_rpl_deterministically(
+        rpl,
+        stage,
+        car_config,
+        tyre,
+        start_pos_phys,
+        start_fwd_phys,
+        opts,
+    );
+
+    let bitwise_identical = run_a.summary.final_fingerprint == run_b.summary.final_fingerprint
+        && run_a.summary.trajectory_hash_u64 == run_b.summary.trajectory_hash_u64
+        && run_a.summary.physics_steps_simulated == run_b.summary.physics_steps_simulated;
+    let encoded_bytes_identical = run_a.recording.encode() == run_b.recording.encode();
+
+    BitwiseDeterminismReport {
+        bitwise_identical,
+        encoded_bytes_identical,
+        run_a: run_a.summary,
+        run_b: run_b.summary,
+        recording: run_a.recording,
+    }
+}
+
+fn push_replay_sample(
+    frames: &mut Vec<ReplayFrame>,
+    hash: &mut u64,
+    sim: &VehicleSim,
+    inputs: CarInputs,
+    time_s: f32,
+) {
+    let st = &sim.state;
+    let surface_id = st
+        .wheels
+        .iter()
+        .find(|w| w.grounded)
+        .map_or(0, |w| w.surface_id);
+    let frame = ReplayFrame {
+        time_s,
+        car_origin_phys: st.car_origin_phys.to_array(),
+        orientation_xyzw: st.orientation_phys.to_array(),
+        speed_kmh: st.speed_kmh,
+        engine_rpm: st.engine_rpm,
+        gear_idx: st.gear_idx.min(255) as u8,
+        surface_id,
+        throttle: inputs.throttle,
+        brake: inputs.brake,
+        steer: inputs.steer,
+        handbrake: inputs.handbrake,
+        wheel_steer: std::array::from_fn(|i| st.wheels[i].steer_angle),
+        wheel_spin: std::array::from_fn(|i| st.wheels[i].spin_angle),
+        wheel_jounce: std::array::from_fn(|i| st.wheels[i].visual_jounce_z),
+    };
+    fold_fingerprint(hash, &st.fingerprint());
+    frames.push(frame);
+}
+
+fn fnv1a_u32(hash: &mut u64, val: u32) {
+    for b in val.to_le_bytes() {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn fold_fingerprint(hash: &mut u64, fp: &VehicleStateFingerprint) {
+    for v in fp.cog_pos_bits {
+        fnv1a_u32(hash, v);
+    }
+    for v in fp.car_origin_bits {
+        fnv1a_u32(hash, v);
+    }
+    for v in fp.orientation_bits {
+        fnv1a_u32(hash, v);
+    }
+    for v in fp.velocity_bits {
+        fnv1a_u32(hash, v);
+    }
+    for v in fp.angular_vel_bits {
+        fnv1a_u32(hash, v);
+    }
+    fnv1a_u32(hash, fp.engine_rpm_bits);
+    fnv1a_u32(hash, fp.gear_idx);
+    for v in fp.wheel_spin_bits {
+        fnv1a_u32(hash, v);
+    }
+    for v in fp.wheel_comp_bits {
+        fnv1a_u32(hash, v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rbr_formats::replay::{
+        RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, RplControlFrame, RplInputRecorder,
+    };
+    use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
+    use rbr_physics::{
+        StageSurface, SurfaceDatabase, flat_test_stage_with_surfaces,
+    };
+
+    use super::*;
+
+    fn game_root() -> Option<PathBuf> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        root.is_dir().then_some(root)
+    }
+
+    #[test]
+    fn recorded_rpl_input_stream_resimulates_bitwise_identically_on_flat_stage() {
+        let Some(root) = game_root() else {
+            return;
+        };
+        let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+        let (pack_name, pack_src) = match rbr_physics::resolve_physics_for_car(
+            &root,
+            None,
+            Some("Citroen C3 WRC 2017"),
+        ) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let packs = rbr_physics::list_physics_packs(&root);
+                let first = packs.first().expect("at least one physics pack");
+                (first.name.clone(), first.source.clone())
+            }
+        };
+        let surfaces = SurfaceDatabase::load_from_vfs(&vfs).expect("load surfaces");
+        let cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_src, StageSurface::Tarmac)
+            .expect("load car physics config");
+        let stage = flat_test_stage_with_surfaces(37, surfaces.clone());
+        let tyre = surfaces.tyre_for_surface(StageSurface::Tarmac);
+
+        // Build a synthetic 5.0 s rally launch + slalom + upshifts + brake + downshift `.rpl`.
+        let mut rec = RplInputRecorder::new();
+        for step in 0..1500 {
+            let t = step as f32 * FIXED_DT;
+            let mut ctrl = RplControlFrame {
+                throttle: if t < 4.2 { 1.0 } else { 0.0 },
+                brake: if t >= 4.2 { 0.75 } else { 0.0 },
+                steer: if (1.5..3.2).contains(&t) {
+                    ((t - 1.5) * 3.0).sin() * 0.12
+                } else {
+                    0.0
+                },
+                handbrake: if t >= 4.6 { 0.6 } else { 0.0 },
+                clutch: 0.0,
+                ..RplControlFrame::default()
+            };
+            if step == 540 || step == 960 {
+                ctrl.flags = RPL_FLAG_SHIFT_UP;
+            } else if step == 1350 {
+                ctrl.flags = RPL_FLAG_SHIFT_DOWN;
+            }
+            rec.push_frame(ctrl, [0.0, -(t * 15.0), 0.5]);
+        }
+
+        let rpl = rec.finish("BitwiseFlat", 10, 0, 0, 0, 300, None);
+        let encoded = rpl.encode_v8();
+        let parsed = RplReplayFile::parse(&encoded).expect("parse v8 rpl");
+
+        let report = verify_rpl_bitwise_determinism(
+            &parsed,
+            &stage,
+            &cfg,
+            tyre,
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::NEG_Y,
+            &DeterministicReplayConfig::new("flat", "default", &pack_name),
+        );
+        eprintln!(
+            "  [P3P5 flat.rpl ({pack_name})]: {} steps ({:.1}s) | dist={:.1}m | vmax={:.1} km/h | shifts={} | hash=0x{:016x} | bitwise_eq={}",
+            report.run_a.physics_steps_simulated,
+            report.run_a.duration_s,
+            report.run_a.distance_traveled_m,
+            report.run_a.max_speed_kmh,
+            report.run_a.shift_events,
+            report.run_a.trajectory_hash_u64,
+            report.bitwise_identical,
+        );
+        assert!(
+            report.bitwise_identical,
+            "repeated fixed-timestep runs must be bit-identical"
+        );
+        assert!(
+            report.encoded_bytes_identical,
+            "encoded replay bytes must match identically"
+        );
+        assert_eq!(report.run_a.input_frames_simulated, 1500);
+        assert_eq!(report.run_a.physics_steps_simulated, 1500);
+        assert_eq!(report.run_a.shift_events, 3);
+        assert!(
+            report.run_a.distance_traveled_m > 50.0,
+            "car should accelerate across stage, moved {:.2}m",
+            report.run_a.distance_traveled_m
+        );
+        assert!(
+            report.run_a.max_speed_kmh > 70.0,
+            "expected >70 km/h peak speed, got {:.1}",
+            report.run_a.max_speed_kmh
+        );
+    }
+
+    #[test]
+    fn real_shipped_demo1_rpl_resimulates_deterministically_on_track_71() {
+        let Some(root) = game_root() else {
+            return;
+        };
+        let ghosts_rbz = root.join("ghosts.rbz");
+        let rpl_bytes = read_rbz_entry(&ghosts_rbz, "Ghosts/demo1.rpl").expect("read demo1.rpl");
+        let rpl = RplReplayFile::parse(&rpl_bytes).expect("parse demo1.rpl");
+        assert_eq!(rpl.stage_id, 71);
+        assert_eq!(rpl.input_hz(), 100);
+        assert!(rpl.embedded_setup_lsp.is_some());
+
+        let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+        let surfaces = SurfaceDatabase::load_from_vfs(&vfs).expect("load surfaces");
+        let stage = StageCollision::load_stage(
+            &root.join("Maps/track-71_M"),
+            "dry",
+            "new",
+            surfaces.clone(),
+        )
+        .expect("load track-71_M collision");
+        let stage_surface = stage.dominant_surface();
+        let (pack_name, pack_src) =
+            match rbr_physics::resolve_physics_for_car(&root, Some("Cars/SUBARU03/SUBARU03.sgc"), None)
+            {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let packs = rbr_physics::list_physics_packs(&root);
+                    let first = packs.first().expect("at least one physics pack");
+                    (first.name.clone(), first.source.clone())
+                }
+            };
+        let cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_src, stage_surface)
+            .expect("load car physics config");
+        let tyre = TyreCompound::default_for(stage_surface);
+
+        // Resolve stage start pose from `Maps/track-71_M.lbs` driveline.
+        let lbs_bytes =
+            std::fs::read(root.join("Maps/track-71_M.lbs")).expect("read track-71_M.lbs");
+        let lbs = rbr_formats::lbs::LbsFile::parse(&lbs_bytes).expect("parse lbs");
+        let (start_pos, start_fwd) = if let (Some(p0), Some(p1)) = (
+            lbs.driveline.first(),
+            lbs.driveline.get(2).or_else(|| lbs.driveline.last()),
+        ) {
+            let pos = Vec3::from(p0.position);
+            let fwd = (Vec3::from(p1.position) - pos).normalize_or(Vec3::NEG_Y);
+            (pos, fwd)
+        } else {
+            (Vec3::ZERO, Vec3::NEG_Y)
+        };
+
+        // Simulate first 1500 input frames (15.0 s at 100 Hz = 4500 fixed 300 Hz physics steps)
+        // twice from scratch and assert 100% bit-exact determinism!
+        let mut opts = DeterministicReplayConfig::new(
+            "Maps/track-71_M",
+            "Cars/SUBARU03/SUBARU03.sgc",
+            &pack_name,
+        );
+        opts.max_input_frames = Some(1500);
+
+        let report = verify_rpl_bitwise_determinism(
+            &rpl,
+            &stage,
+            &cfg,
+            tyre,
+            start_pos,
+            start_fwd,
+            &opts,
+        );
+        assert!(
+            report.bitwise_identical,
+            "demo1.rpl re-sim must be bit-identical"
+        );
+        assert!(
+            report.encoded_bytes_identical,
+            "demo1.rpl encoded output must be byte-identical"
+        );
+        assert!(
+            report.run_a.applied_embedded_setup,
+            "demo1.rpl embedded CarSetup should apply"
+        );
+        assert_eq!(report.run_a.input_frames_simulated, 1500);
+        assert_eq!(report.run_a.physics_steps_simulated, 4500);
+        assert!(
+            report.run_a.shift_events >= 3,
+            "demo1.rpl should trigger shift events in first 15s, got {}",
+            report.run_a.shift_events
+        );
+        assert!(
+            report.run_a.distance_traveled_m > 60.0,
+            "demo1.rpl car should drive >60m on track-71_M, got {:.1}m",
+            report.run_a.distance_traveled_m
+        );
+        eprintln!(
+            "  [P3P5 demo1.rpl]: 1500x3={} steps ({:.1}s) | dist={:.1}m | vmax={:.1} km/h | shifts={} | setup={} | hash={:#018x} | bitwise_eq={}",
+            report.run_a.physics_steps_simulated,
+            report.run_a.duration_s,
+            report.run_a.distance_traveled_m,
+            report.run_a.max_speed_kmh,
+            report.run_a.shift_events,
+            report.run_a.applied_embedded_setup,
+            report.run_a.trajectory_hash_u64,
+            report.bitwise_identical,
+        );
+    }
+}

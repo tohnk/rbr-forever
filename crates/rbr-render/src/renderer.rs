@@ -8,22 +8,29 @@ use rbr_formats::dds::{DdsFormat, DdsImage};
 use rbr_formats::ini::{CarLightFlareDef, CarLightKind, TrackWeatherPreset};
 use wgpu::util::DeviceExt;
 
-use crate::camera::{Camera, DEPTH_CLEAR};
+use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::hud::{HudRenderer, HudState, MenuOverlayState};
 use crate::live_world::LiveWorldRenderer;
 use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, DETACHABLE_PANEL_SLOT_BASE,
-    DeformableCarMesh, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, GpuVertex, LodClass,
-    MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT, SceneData, TextureAsset, VehicleLightState,
-    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    DeformableCarMesh, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats,
+    GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT, SceneData,
+    TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
 
-/// Resolution of the real-time directional sunlight shadow map (`2048 × 2048` `Depth32Float`).
+/// Number of directional shadow-map cascades (near car/road, mid trees/buildings, far terrain).
+pub const SHADOW_CASCADE_COUNT: usize = 3;
+/// Resolution per cascade of the directional CSM shadow array (`2048 × 2048 × 3` `Depth32Float`).
 const SHADOW_MAP_SIZE: u32 = 2048;
-/// Orthographic half-extent around the active car / camera focus in meters (`96 × 96 m` window).
-const SHADOW_HALF_EXTENT: f32 = 48.0;
+/// Orthographic half-extents (meters) for `[near, mid, far]` directional shadow cascades.
+const SHADOW_CASCADE_HALF_EXTENTS: [f32; SHADOW_CASCADE_COUNT] = [20.0, 80.0, 240.0];
+/// Forward offsets (meters) ahead of focus along flat camera view direction for each cascade.
+const SHADOW_CASCADE_FWD_OFFSETS: [f32; SHADOW_CASCADE_COUNT] = [5.0, 48.0, 155.0];
+/// Light-space depth ranges `(pullback_toward_sun, push_past_focus)` per cascade (meters).
+const SHADOW_CASCADE_DEPTH_SPANS: [(f32, f32); SHADOW_CASCADE_COUNT] =
+    [(180.0, 110.0), (260.0, 170.0), (380.0, 260.0)];
 
 /// Renderer initialization configuration.
 #[derive(Debug, Clone, Copy)]
@@ -45,7 +52,8 @@ impl Default for RendererConfig {
 struct FrameUniform {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
-    light_view_proj: [[f32; 4]; 4],
+    cascade_view_proj: [[[f32; 4]; 4]; SHADOW_CASCADE_COUNT],
+    cascade_splits: [f32; 4],
     eye_pos: [f32; 4],
     sun_dir: [f32; 4],
     ambient_color: [f32; 4],
@@ -61,6 +69,13 @@ struct FrameUniform {
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
+struct ShadowCascadeUniform {
+    light_view_proj: [[f32; 4]; 4],
+    meta: [u32; 4],
+}
+
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 struct DrawUniform {
     base_color: [f32; 4],
     flags: [f32; 4],
@@ -72,6 +87,9 @@ struct GpuDraw {
     layer: RenderLayer,
     lod: LodClass,
     bounds_center: glam::Vec3,
+    bounds_min: glam::Vec3,
+    bounds_max: glam::Vec3,
+    max_draw_dist: f32,
     vertex_offset: i32,
     first_index: u32,
     index_count: u32,
@@ -100,8 +118,12 @@ pub struct Renderer {
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     shadow_frame_bind_group: wgpu::BindGroup,
-    shadow_depth_view: wgpu::TextureView,
+    shadow_cascade_buffers: [wgpu::Buffer; SHADOW_CASCADE_COUNT],
+    shadow_cascade_bind_groups: [wgpu::BindGroup; SHADOW_CASCADE_COUNT],
+    shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
     shadows_enabled: bool,
+    culling_enabled: bool,
+    last_frame_stats: FrameRenderStats,
 
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -172,6 +194,7 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
 
+        // Basic `@binding(0) frame` layout shared by effects & car light flares.
         let shadow_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow_frame_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -184,6 +207,35 @@ impl Renderer {
                 },
                 count: None,
             }],
+        });
+
+        // Shadow depth-pass layout: `@binding(0) frame` + `@binding(3) shadow_cascade` (per-cascade matrix).
+        let shadow_pass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow_pass_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<ShadowCascadeUniform>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -204,7 +256,7 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -293,7 +345,7 @@ impl Renderer {
         });
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow_layout"),
-            bind_group_layouts: &[&shadow_frame_bgl, &tex_bgl, &draw_bgl],
+            bind_group_layouts: &[&shadow_pass_bgl, &tex_bgl, &draw_bgl],
             push_constant_ranges: &[],
         });
         let geom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -450,12 +502,13 @@ impl Renderer {
             Some(wgpu::BlendState::ALPHA_BLENDING),
         );
 
+        // 3-cascade directional CSM shadow map (`2048 × 2048 × 3` `Depth32Float` array).
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shadow_map_tex"),
+            label: Some("shadow_csm_array_tex"),
             size: wgpu::Extent3d {
                 width: SHADOW_MAP_SIZE,
                 height: SHADOW_MAP_SIZE,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: SHADOW_CASCADE_COUNT as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -464,7 +517,23 @@ impl Renderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let shadow_depth_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_array_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("shadow_csm_array_view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(SHADOW_CASCADE_COUNT as u32),
+            ..Default::default()
+        });
+        let shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT] =
+            std::array::from_fn(|layer| {
+                shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("shadow_cascade_layer_view"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            });
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow_cmp_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -491,6 +560,32 @@ impl Renderer {
                 resource: frame_buffer.as_entire_binding(),
             }],
         });
+        let shadow_cascade_buffers: [wgpu::Buffer; SHADOW_CASCADE_COUNT] =
+            std::array::from_fn(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("shadow_cascade_uniform_buf"),
+                    size: std::mem::size_of::<ShadowCascadeUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+        let shadow_cascade_bind_groups: [wgpu::BindGroup; SHADOW_CASCADE_COUNT] =
+            std::array::from_fn(|c| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shadow_cascade_pass_bg"),
+                    layout: &shadow_pass_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: frame_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: shadow_cascade_buffers[c].as_entire_binding(),
+                        },
+                    ],
+                })
+            });
         let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame_bg"),
             layout: &frame_bgl,
@@ -501,7 +596,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_depth_view),
+                    resource: wgpu::BindingResource::TextureView(&shadow_array_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -679,10 +774,19 @@ impl Renderer {
             let raw = bytemuck::bytes_of(&u);
             uniform_blob[off..off + raw.len()].copy_from_slice(raw);
 
+            let (bounds_min, bounds_max) = scene.resolve_draw_bounds(d);
+            let bounds_center = if bounds_min.is_finite() && bounds_max.is_finite() {
+                (bounds_min + bounds_max) * 0.5
+            } else {
+                d.bounds_center
+            };
             gpu_draws.push(GpuDraw {
                 layer: d.layer,
                 lod: d.lod,
-                bounds_center: d.bounds_center,
+                bounds_center,
+                bounds_min,
+                bounds_max,
+                max_draw_dist: d.max_draw_dist,
                 vertex_offset: d.vertex_offset as i32,
                 first_index: d.first_index,
                 index_count: d.index_count,
@@ -808,8 +912,12 @@ impl Renderer {
             frame_buffer,
             frame_bind_group,
             shadow_frame_bind_group,
-            shadow_depth_view,
+            shadow_cascade_buffers,
+            shadow_cascade_bind_groups,
+            shadow_cascade_views,
             shadows_enabled: true,
+            culling_enabled: true,
+            last_frame_stats: FrameRenderStats::default(),
             vertex_buffer,
             index_buffer,
             draw_uniform_bind_group,
@@ -842,9 +950,20 @@ impl Renderer {
         })
     }
 
-    /// Enables or disables real-time directional sunlight shadow maps.
+    /// Enables or disables real-time 3-cascade directional sunlight shadow maps.
     pub fn set_shadows_enabled(&mut self, enabled: bool) {
         self.shadows_enabled = enabled;
+    }
+
+    /// Enables or disables 6-plane AABB frustum and distance-LOD culling (enabled by default).
+    pub fn set_culling_enabled(&mut self, enabled: bool) {
+        self.culling_enabled = enabled;
+    }
+
+    /// Returns draw/triangle submission and frustum/LOD culling telemetry from the most recent frame.
+    #[must_use]
+    pub fn last_frame_stats(&self) -> FrameRenderStats {
+        self.last_frame_stats
     }
 
     /// Updates dynamic tyre skidmark ribbons and surface-aware dust/gravel/snow/water/smoke
@@ -1219,24 +1338,57 @@ impl Renderer {
             sun_dir
         };
 
-        // Center the texel-snapped directional shadow frustum around the dynamic car if present
-        // and near the camera; otherwise center ahead of the camera eye.
+        // Build 3 world-anchored, texel-snapped directional CSM shadow cascades:
+        //   Cascade 0: crisp near window (20 m half-extent, ~2 cm/texel) centered on the car/camera
+        //   Cascade 1: mid-range window (80 m half-extent) covering trackside trees & road ahead
+        //   Cascade 2: far canopy/hills window (240 m half-extent) extending shadows to ~395 m
         let car_pos = self.models[1].w_axis.truncate();
         let has_car = self.models[1].w_axis.w > 0.5
             && (self.models[1] != glam::Mat4::IDENTITY || car_pos.length_squared() > 1e-4);
         let cam_fwd = camera.forward();
         let cam_fwd_flat = glam::Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or(glam::Vec3::Z);
-        let shadow_focus = if has_car && car_pos.distance(camera.eye) < 90.0 {
-            car_pos + cam_fwd_flat * 10.0
+        let base_focus = if has_car && car_pos.distance(camera.eye) < 110.0 {
+            car_pos
         } else {
-            camera.eye + cam_fwd * 20.0
+            camera.eye
         };
-        let light_vp = compute_shadow_view_proj(shadow_focus, shadow_sun_dir, SHADOW_HALF_EXTENT);
+        let mut cascade_vps = [glam::Mat4::IDENTITY; SHADOW_CASCADE_COUNT];
+        for c in 0..SHADOW_CASCADE_COUNT {
+            let fwd_off = if c == 0 && !(has_car && car_pos.distance(camera.eye) < 110.0) {
+                10.0
+            } else {
+                SHADOW_CASCADE_FWD_OFFSETS[c]
+            };
+            let focus = base_focus + cam_fwd_flat * fwd_off;
+            let (depth_back, depth_front) = SHADOW_CASCADE_DEPTH_SPANS[c];
+            cascade_vps[c] = compute_shadow_view_proj(
+                focus,
+                shadow_sun_dir,
+                SHADOW_CASCADE_HALF_EXTENTS[c],
+                depth_back,
+                depth_front,
+            );
+            let cascade_u = ShadowCascadeUniform {
+                light_view_proj: cascade_vps[c].to_cols_array_2d(),
+                meta: [c as u32, 0, 0, 0],
+            };
+            self.queue.write_buffer(
+                &self.shadow_cascade_buffers[c],
+                0,
+                bytemuck::bytes_of(&cascade_u),
+            );
+        }
 
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
-            light_view_proj: light_vp.to_cols_array_2d(),
+            cascade_view_proj: cascade_vps.map(|m| m.to_cols_array_2d()),
+            cascade_splits: [
+                SHADOW_CASCADE_HALF_EXTENTS[0],
+                SHADOW_CASCADE_HALF_EXTENTS[1],
+                SHADOW_CASCADE_HALF_EXTENTS[2],
+                SHADOW_CASCADE_COUNT as f32,
+            ],
             eye_pos: camera.eye.extend(1.0).to_array(),
             sun_dir: sun_dir.extend(0.0).to_array(),
             ambient_color: [
@@ -1274,7 +1426,7 @@ impl Renderer {
                 if self.shadows_enabled { 1.0 } else { 0.0 },
                 1.0 / SHADOW_MAP_SIZE as f32,
                 atmo.car_shadow_alpha,
-                0.045,
+                0.042,
             ],
             weather_params: [
                 atmo.wetness,
@@ -1297,78 +1449,99 @@ impl Renderer {
             detached_flags,
         );
 
+        let mut stats = FrameRenderStats {
+            total_draws: self.draws.iter().filter(|d| d.index_count > 0).count(),
+            ..FrameRenderStats::default()
+        };
+        let main_frustum = FrustumPlanes::from_reversed_z_view_proj(vp);
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rbr_frame_encoder"),
             });
 
-        // 0. Real-time directional sunlight shadow map depth pass (2048x2048 Depth32Float).
+        // 0. Real-time 3-cascade directional sunlight shadow map depth passes (`2048×2048 × 3`).
         if self.shadows_enabled {
-            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rbr_shadow_pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+            for (c, &cascade_vp) in cascade_vps.iter().enumerate() {
+                let cascade_frustum = FrustumPlanes::from_standard_ortho_view_proj(cascade_vp);
+                let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rbr_shadow_csm_pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow_cascade_views[c],
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            spass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            spass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            let mut cur_cutout: Option<bool> = None;
-            let mut cur_tex_set: Option<usize> = None;
-            let cull_radius = SHADOW_HALF_EXTENT + 140.0;
-            for d in &self.draws {
-                // Skip empty, sky, transparent, ghost slots (6..=10), inactive light switches,
-                // or evicted detached panel slots whose matrix was zeroed.
-                if d.index_count == 0
-                    || d.layer == RenderLayer::Sky
-                    || d.layer == RenderLayer::Transparent
-                    || (6..=10).contains(&d.transform_slot)
-                {
-                    continue;
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                spass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                spass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                let mut cur_cutout: Option<bool> = None;
+                let mut cur_tex_set: Option<usize> = None;
+                for d in &self.draws {
+                    // Skip empty, sky, transparent, ghost slots (6..=10), inactive light switches,
+                    // or evicted detached panel slots whose matrix was zeroed.
+                    if d.index_count == 0
+                        || d.layer == RenderLayer::Sky
+                        || d.layer == RenderLayer::Transparent
+                        || (6..=10).contains(&d.transform_slot)
+                    {
+                        continue;
+                    }
+                    if let Some((kind, pred_on)) = d.light_switch
+                        && self.car_lights.is_kind_on(kind) != pred_on
+                    {
+                        continue;
+                    }
+                    if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
+                        && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                    {
+                        continue;
+                    }
+                    if d.transform_slot == 0 && self.culling_enabled {
+                        // In far cascade 2, skip tiny short-range shrub cutouts that cannot cast
+                        // perceptible shadows at 23 cm/texel resolution.
+                        if c == 2
+                            && d.alpha_cutout
+                            && d.max_draw_dist > 0.0
+                            && d.max_draw_dist <= 225.0
+                        {
+                            stats.shadow_draws_culled += 1;
+                            continue;
+                        }
+                        if !cascade_frustum.intersects_aabb(d.bounds_min, d.bounds_max) {
+                            stats.shadow_draws_culled += 1;
+                            continue;
+                        }
+                    }
+                    let use_cutout = d.alpha_cutout;
+                    if cur_cutout != Some(use_cutout) {
+                        let pipe = if use_cutout {
+                            &self.shadow_cutout_pipeline
+                        } else {
+                            &self.shadow_opaque_pipeline
+                        };
+                        spass.set_pipeline(pipe);
+                        spass.set_bind_group(0, &self.shadow_cascade_bind_groups[c], &[]);
+                        cur_cutout = Some(use_cutout);
+                    }
+                    if cur_tex_set != Some(d.tex_set_idx) {
+                        spass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
+                        cur_tex_set = Some(d.tex_set_idx);
+                    }
+                    spass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
+                    spass.draw_indexed(
+                        d.first_index..d.first_index + d.index_count,
+                        d.vertex_offset,
+                        0..1,
+                    );
+                    stats.shadow_cascade_draws[c] += 1;
                 }
-                if let Some((kind, pred_on)) = d.light_switch
-                    && self.car_lights.is_kind_on(kind) != pred_on
-                {
-                    continue;
-                }
-                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
-                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
-                {
-                    continue;
-                }
-                // Static stage chunks far outside the shadow frustum are skipped.
-                if d.transform_slot == 0 && d.bounds_center.distance(shadow_focus) > cull_radius {
-                    continue;
-                }
-                let use_cutout = d.alpha_cutout;
-                if cur_cutout != Some(use_cutout) {
-                    let pipe = if use_cutout {
-                        &self.shadow_cutout_pipeline
-                    } else {
-                        &self.shadow_opaque_pipeline
-                    };
-                    spass.set_pipeline(pipe);
-                    spass.set_bind_group(0, &self.shadow_frame_bind_group, &[]);
-                    cur_cutout = Some(use_cutout);
-                }
-                if cur_tex_set != Some(d.tex_set_idx) {
-                    spass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
-                    cur_tex_set = Some(d.tex_set_idx);
-                }
-                spass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
-                spass.draw_indexed(
-                    d.first_index..d.first_index + d.index_count,
-                    d.vertex_offset,
-                    0..1,
-                );
             }
         }
 
@@ -1427,10 +1600,33 @@ impl Renderer {
                 {
                     continue;
                 }
-                if d.lod != LodClass::Always {
-                    let dist = d.bounds_center.distance(camera.eye);
-                    if !d.lod.visible_at(dist) {
+                if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
+                    if self.culling_enabled
+                        && !main_frustum.intersects_aabb(d.bounds_min, d.bounds_max)
+                    {
+                        stats.main_draws_culled_frustum += 1;
                         continue;
+                    }
+                    let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
+                    if self.culling_enabled
+                        && d.max_draw_dist > 0.0
+                        && dist_sq > d.max_draw_dist * d.max_draw_dist
+                    {
+                        stats.main_draws_culled_lod += 1;
+                        continue;
+                    }
+                    if d.lod != LodClass::Always {
+                        // Use closest-point distance for `Near` so large chunks never pop early,
+                        // and center distance for classic `Far` horizon meshes.
+                        let dist = if d.lod == LodClass::Near {
+                            dist_sq.sqrt()
+                        } else {
+                            d.bounds_center.distance(camera.eye)
+                        };
+                        if !d.lod.visible_at(dist) {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
                     }
                 }
                 if cur_layer != Some(d.layer) {
@@ -1453,6 +1649,8 @@ impl Renderer {
                     d.vertex_offset,
                     0..1,
                 );
+                stats.main_draws_submitted += 1;
+                stats.main_tris_submitted += u64::from(d.index_count / 3);
             }
 
             // 2b. Live 6-DOF tumbling breakable trackside props (fences, poles, markers).
@@ -1485,6 +1683,7 @@ impl Renderer {
             );
         }
 
+        self.last_frame_stats = stats;
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
@@ -1580,12 +1779,17 @@ impl Renderer {
     }
 }
 
-/// Builds a texel-snapped directional sunlight orthographic view-projection matrix in LH Y-up
-/// space centered on `focus` with half-extent `half_ext` (meters).
+/// Builds a world-anchored, texel-snapped directional sunlight orthographic view-projection matrix
+/// in LH Y-up space centered near `focus` with half-extent `half_ext` (meters).
+///
+/// Using a fixed world-origin light view matrix ensures snapping `focus` in light space locks
+/// shadow texels to a world-space grid, eliminating shadow-edge shimmering while driving.
 fn compute_shadow_view_proj(
     focus: glam::Vec3,
     sun_to_dir: glam::Vec3,
     half_ext: f32,
+    depth_back: f32,
+    depth_front: f32,
 ) -> glam::Mat4 {
     let sun_dir = sun_to_dir.normalize_or(glam::Vec3::Y);
     let up = if sun_dir.y.abs() > 0.96 {
@@ -1593,20 +1797,20 @@ fn compute_shadow_view_proj(
     } else {
         glam::Vec3::Y
     };
-    let light_eye = focus + sun_dir * 140.0;
-    let view = glam::Mat4::look_at_lh(light_eye, focus, up);
-    // Snap shadow frustum center to shadow-map texel grid in light space to eliminate edge crawl.
-    let origin_ls = view.transform_point3(focus);
+    let view = glam::Mat4::look_to_lh(glam::Vec3::ZERO, -sun_dir, up);
+    let focus_ls = view.transform_point3(focus);
     let texel_world = (2.0 * half_ext) / SHADOW_MAP_SIZE as f32;
-    let snapped_x = (origin_ls.x / texel_world).floor() * texel_world;
-    let snapped_y = (origin_ls.y / texel_world).floor() * texel_world;
+    let snapped_x = (focus_ls.x / texel_world).floor() * texel_world;
+    let snapped_y = (focus_ls.y / texel_world).floor() * texel_world;
+    let z_near = focus_ls.z - depth_back;
+    let z_far = focus_ls.z + depth_front;
     let proj = glam::Mat4::orthographic_lh(
         snapped_x - half_ext,
         snapped_x + half_ext,
         snapped_y - half_ext,
         snapped_y + half_ext,
-        1.0,
-        320.0,
+        z_near,
+        z_far,
     );
     proj * view
 }
@@ -1778,4 +1982,34 @@ fn upload_rgba8(
         },
     );
     tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csm_texel_snapping_eliminates_subtexel_shadow_swim() {
+        let sun_dir = glam::Vec3::new(0.42, 0.78, -0.46).normalize();
+        let world_pt = glam::Vec3::new(12.3, 1.5, -7.8);
+        let half_ext = SHADOW_CASCADE_HALF_EXTENTS[0];
+        let vp_a = compute_shadow_view_proj(glam::Vec3::new(10.0, 0.0, -5.0), sun_dir, half_ext, 180.0, 110.0);
+        let vp_b = compute_shadow_view_proj(glam::Vec3::new(11.37, 0.25, -4.19), sun_dir, half_ext, 180.0, 110.0);
+
+        let ndc_a = vp_a.project_point3(world_pt);
+        let ndc_b = vp_b.project_point3(world_pt);
+        assert!(ndc_a.z > 0.1 && ndc_a.z < 0.9, "depth in range: {}", ndc_a.z);
+        assert!(ndc_b.z > 0.1 && ndc_b.z < 0.9, "depth in range: {}", ndc_b.z);
+
+        // Convert NDC [-1..1] to shadow-map texel coordinates [0..2048]; the shift between frames
+        // must be an EXACT integer number of texels (fractional part difference < 1e-3).
+        let tex_a_x = (ndc_a.x * 0.5 + 0.5) * SHADOW_MAP_SIZE as f32;
+        let tex_b_x = (ndc_b.x * 0.5 + 0.5) * SHADOW_MAP_SIZE as f32;
+        let tex_a_y = (0.5 - ndc_a.y * 0.5) * SHADOW_MAP_SIZE as f32;
+        let tex_b_y = (0.5 - ndc_b.y * 0.5) * SHADOW_MAP_SIZE as f32;
+        let dx = (tex_b_x - tex_a_x) - (tex_b_x - tex_a_x).round();
+        let dy = (tex_b_y - tex_a_y) - (tex_b_y - tex_a_y).round();
+        assert!(dx.abs() < 1e-3, "non-integer texel drift dx={dx}");
+        assert!(dy.abs() < 1e-3, "non-integer texel drift dy={dy}");
+    }
 }

@@ -753,13 +753,236 @@ fn encode_gho_payload(samples: &[GhoPoseSample]) -> Vec<u8> {
     out
 }
 
+/// One-shot control flag bitmask in `CSigQuantizedCarControl::byte[0]` (`RBR!0x0048d130`, `0x00537a80`, `0x004e91f0`).
+pub const RPL_FLAG_SHIFT_UP: u8 = 0x01;
+pub const RPL_FLAG_SHIFT_DOWN: u8 = 0x02;
+pub const RPL_FLAG_DIRECT_GEAR: u8 = 0x04;
+pub const RPL_FLAG_CALL_FOR_HELP: u8 = 0x20;
+pub const RPL_FLAG_RESPAWN: u8 = 0x40;
+
+/// Exact decoded 9-byte RBR `CSigQuantizedCarControl` control snapshot (`RBR!0x0048c910` encoder /
+/// `RBR!0x0048d130` decoder / `RBR!0x004e91f0` + `0x00537f20` + `0x00537a80` + `0x00505970` consumers).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RplControlFrame {
+    /// Steering axis `[-1.0, +1.0]` (`byte[3]` signed `i8` / `127.5`).
+    pub steer: f32,
+    /// Throttle pedal `[0.0, 1.0]` (`byte[4]` unsigned `u8` / `255.0`).
+    pub throttle: f32,
+    /// Foot brake pedal `[0.0, 1.0]` (`byte[5]` unsigned `u8` / `255.0`).
+    pub brake: f32,
+    /// Handbrake `[0.0, 1.0]` (`byte[6]` unsigned `u8` / `255.0`).
+    pub handbrake: f32,
+    /// Clutch pedal `[0.0, 1.0]` (`byte[7]` unsigned `u8` / `255.0`).
+    pub clutch: f32,
+    /// One-shot event flags (`byte[0]`: `RPL_FLAG_*`).
+    pub flags: u8,
+    /// Auxiliary drivetrain/control flags (`byte[1]`, bit 0 forwarded to `CSigCarControl+0x1c`).
+    pub aux_flags: u8,
+    /// Miscellaneous control byte (`byte[2]`).
+    pub misc_byte: u8,
+    /// Direct H-shifter target gear (`byte[8]`, active when `flags & RPL_FLAG_DIRECT_GEAR != 0`).
+    pub direct_gear: u8,
+}
+
+impl RplControlFrame {
+    /// Quantizes continuous driver controls into RBR's exact 9-byte `CSigQuantizedCarControl`
+    /// packet layout (`RBR!0x0048c910`: `CCarControlQuantizer::OnCarControlFiltered`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048c910
+    #[must_use]
+    pub fn quantize(&self) -> [u8; 9] {
+        // Exact x86 SSE sequence at 0x0048c916..0x0048c939:
+        //   (steer + 1.0) * 127.5 - 128.0 -> cvttss2si (truncate toward zero) -> i8.
+        let steer_i = (((self.steer.clamp(-1.0, 1.0) + 1.0) * 127.5 - 128.0) as i32)
+            .clamp(-128, 127) as i8;
+        let q_u8 = |v: f32| -> u8 { ((v.clamp(0.0, 1.0) * 255.0 + 0.5) as i32).clamp(0, 255) as u8 };
+        [
+            self.flags,
+            self.aux_flags,
+            self.misc_byte,
+            steer_i as u8,
+            q_u8(self.throttle),
+            q_u8(self.brake),
+            q_u8(self.handbrake),
+            q_u8(self.clutch),
+            self.direct_gear,
+        ]
+    }
+
+    /// Decodes RBR's 9-byte `CSigQuantizedCarControl` packet back into floating-point controls
+    /// (`RBR!0x0048d130`: `CCarControlQuantizer::OnQuantizedCarControl`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048d130, rbr_sse_non4gb:0x00537f20, rbr_sse_non4gb:0x00537a80
+    #[must_use]
+    pub fn from_quantized(b: [u8; 9]) -> Self {
+        const INV_127_5: f32 = 1.0 / 127.5; // 0x0072ba80 = 0.007843138
+        const INV_255: f32 = 1.0 / 255.0; // 0x0072ba84 = 0.003921569
+        Self {
+            steer: (f32::from(b[3] as i8) * INV_127_5).clamp(-1.0, 1.0),
+            throttle: f32::from(b[4]) * INV_255,
+            brake: f32::from(b[5]) * INV_255,
+            handbrake: f32::from(b[6]) * INV_255,
+            clutch: f32::from(b[7]) * INV_255,
+            flags: b[0],
+            aux_flags: b[1],
+            misc_byte: b[2],
+            direct_gear: b[8],
+        }
+    }
+
+    #[must_use]
+    pub const fn shift_up(&self) -> bool {
+        (self.flags & RPL_FLAG_SHIFT_UP) != 0
+    }
+
+    #[must_use]
+    pub const fn shift_down(&self) -> bool {
+        (self.flags & RPL_FLAG_SHIFT_DOWN) != 0
+    }
+
+    #[must_use]
+    pub const fn direct_gear_select(&self) -> Option<u8> {
+        if (self.flags & RPL_FLAG_DIRECT_GEAR) != 0 {
+            Some(self.direct_gear)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn call_for_help(&self) -> bool {
+        (self.flags & RPL_FLAG_CALL_FOR_HELP) != 0
+    }
+
+    #[must_use]
+    pub const fn respawn(&self) -> bool {
+        (self.flags & RPL_FLAG_RESPAWN) != 0
+    }
+}
+
+/// Computes RBR's 1-byte replay state verification CRC8 over a 12-byte car position vector
+/// (`RBR!0x00499ff0` -> `FUN_00490c00(this + 0x18b8e0, 0xc)`).
+///
+/// Provenance: rbr_sse_non4gb:0x00490c00, rbr_sse_non4gb:0x00499ff0
+#[must_use]
+pub fn rbr_state_crc8(pos_xyz: [f32; 3]) -> u8 {
+    let mut bytes = [0u8; 12];
+    bytes[0..4].copy_from_slice(&pos_xyz[0].to_le_bytes());
+    bytes[4..8].copy_from_slice(&pos_xyz[1].to_le_bytes());
+    bytes[8..12].copy_from_slice(&pos_xyz[2].to_le_bytes());
+    (rbr_crc32(&bytes) & 0xff) as u8
+}
+
 /// One 12-byte RLE control input packet inside an RBR `.rpl` replay (`RBR!0x00499ff0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RplInputPacket {
     pub repeat_count: u16,
     pub state_crc8: u8,
-    /// Packed 9-byte RBR control snapshot (`steering, throttle, brake, handbrake, clutch, gear/flags`).
+    /// Packed 9-byte RBR `CSigQuantizedCarControl` snapshot (`flags, aux, misc, steer, throttle, brake, handbrake, clutch, direct_gear`).
     pub inputs: [u8; 9],
+}
+
+impl RplInputPacket {
+    /// Decodes this packet's 9-byte `CSigQuantizedCarControl` payload into floating-point controls.
+    #[must_use]
+    pub fn decode_controls(&self) -> RplControlFrame {
+        RplControlFrame::from_quantized(self.inputs)
+    }
+
+    /// Packs a control snapshot into a 12-byte RLE packet.
+    #[must_use]
+    pub fn from_controls(ctrl: RplControlFrame, repeat_count: u16, state_crc8: u8) -> Self {
+        Self {
+            repeat_count,
+            state_crc8,
+            inputs: ctrl.quantize(),
+        }
+    }
+}
+
+/// Run-length encoder for deterministic `.rpl` input streams matching `RBR!0x00499ff0`
+/// (`CReplayManager::RecordInputTick`) and `RBR!0x00499490` (9-byte equality check).
+#[derive(Debug, Clone, Default)]
+pub struct RplInputRecorder {
+    packets: Vec<RplInputPacket>,
+    total_frames: u32,
+}
+
+impl RplInputRecorder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.packets.clear();
+        self.total_frames = 0;
+    }
+
+    /// Records one fixed-timestep control snapshot and car position CRC8 (`RBR!0x00499ff0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00499ff0, rbr_sse_non4gb:0x00499490
+    pub fn push_frame(&mut self, ctrl: RplControlFrame, car_pos_phys: [f32; 3]) {
+        let q = ctrl.quantize();
+        // Match `FUN_00499ff0`: coalesce identical consecutive 9-byte packets up to `u16::MAX`
+        // (one-shot flags in byte 0 never merge across adjacent ticks if cleared between ticks).
+        if let Some(last) = self.packets.last_mut()
+            && last.inputs == q
+            && last.repeat_count < u16::MAX
+            && ctrl.flags == 0
+        {
+            last.repeat_count += 1;
+        } else {
+            self.packets.push(RplInputPacket {
+                repeat_count: 1,
+                state_crc8: rbr_state_crc8(car_pos_phys),
+                inputs: q,
+            });
+        }
+        self.total_frames = self.total_frames.saturating_add(1);
+    }
+
+    #[must_use]
+    pub fn total_frames(&self) -> u32 {
+        self.total_frames
+    }
+
+    #[must_use]
+    pub fn packet_count(&self) -> usize {
+        self.packets.len()
+    }
+
+    /// Finalizes the recorded RLE packets into an authentic v8 [`RplReplayFile`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        &self,
+        name: impl Into<String>,
+        stage_id: u32,
+        car_slot: u32,
+        weather_mode: u32,
+        surface_mode: u32,
+        input_hz: u32,
+        embedded_setup_lsp: Option<String>,
+    ) -> RplReplayFile {
+        // Store native input tick rate in `metadata_words[4]` (stock RBR files leave this 0 -> 100 Hz).
+        let metadata_words = [0, 0, 0, 0, input_hz, 0];
+        RplReplayFile {
+            checksum: 0,
+            declared_size: 0,
+            version: 8,
+            name: name.into(),
+            stage_id,
+            car_slot,
+            weather_mode,
+            surface_mode,
+            metadata_words,
+            total_frames: self.total_frames,
+            packets: self.packets.clone(),
+            has_damage_block: true,
+            embedded_setup_lsp,
+        }
+    }
 }
 
 /// Parsed authentic RBR `CReplayManager` `.rpl` deterministic input replay (`RBR!0x0049a2b0` /
@@ -911,6 +1134,36 @@ impl RplReplayFile {
     pub fn expanded_frame_count(&self) -> u32 {
         self.packets.iter().map(|p| u32::from(p.repeat_count)).sum()
     }
+
+    /// Input recording tick rate in Hz (`metadata_words[4]` if tagged in `30..=600`, else stock
+    /// RBR 1.02 `100` Hz).
+    #[must_use]
+    pub fn input_hz(&self) -> u32 {
+        let tagged = self.metadata_words[4];
+        if (30..=600).contains(&tagged) {
+            tagged
+        } else {
+            100
+        }
+    }
+
+    /// Expands all RLE packets into a flat per-tick sequence of decoded [`RplControlFrame`]s
+    /// (with one-shot event flags applied on the first tick of a packet).
+    #[must_use]
+    pub fn expand_controls(&self) -> Vec<RplControlFrame> {
+        let cap = self.expanded_frame_count() as usize;
+        let mut out = Vec::with_capacity(cap.min(1_000_000));
+        for pkt in &self.packets {
+            let mut ctrl = pkt.decode_controls();
+            for rep in 0..pkt.repeat_count {
+                if rep > 0 {
+                    ctrl.flags = 0;
+                }
+                out.push(ctrl);
+            }
+        }
+        out
+    }
 }
 
 fn extract_embedded_car_setup_lsp(tail: &[u8]) -> Option<String> {
@@ -1002,5 +1255,78 @@ mod tests {
         assert!((mid.car_origin_phys[1] + 10.0).abs() < 1e-4);
         assert!((mid.speed_kmh - 40.0).abs() < 1e-4);
         assert!((mid.wheel_spin[0] - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn quantizes_and_decodes_rpl_control_frames_matching_rbr_binary() {
+        // Zero / neutral center must quantize steer to 0 (RBR!0x0048c916 cvttss2si truncation).
+        let neutral = RplControlFrame::default();
+        assert_eq!(neutral.quantize(), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(RplControlFrame::from_quantized(neutral.quantize()), neutral);
+
+        // Full inputs + shift up + direct gear round-trip within 1 LSB (`1/255` / `1/127.5`).
+        let full = RplControlFrame {
+            steer: -0.5,
+            throttle: 0.85,
+            brake: 0.25,
+            handbrake: 1.0,
+            clutch: 0.4,
+            flags: RPL_FLAG_SHIFT_UP | RPL_FLAG_DIRECT_GEAR,
+            aux_flags: 1,
+            misc_byte: 3,
+            direct_gear: 4,
+        };
+        let q = full.quantize();
+        let dec = RplControlFrame::from_quantized(q);
+        assert!((dec.steer - full.steer).abs() < 0.012, "steer {}", dec.steer);
+        assert!((dec.throttle - full.throttle).abs() < 0.005);
+        assert!((dec.brake - full.brake).abs() < 0.005);
+        assert!((dec.handbrake - full.handbrake).abs() < 0.005);
+        assert!((dec.clutch - full.clutch).abs() < 0.005);
+        assert!(dec.shift_up());
+        assert!(!dec.shift_down());
+        assert_eq!(dec.direct_gear_select(), Some(4));
+        assert_eq!(dec.aux_flags, 1);
+        assert_eq!(dec.misc_byte, 3);
+
+        // RLE recorder + v8 binary encode -> parse -> expand round-trip
+        let mut rec = RplInputRecorder::new();
+        for i in 0..30 {
+            let mut f = RplControlFrame {
+                throttle: 1.0,
+                steer: if i < 15 { 0.0 } else { 0.35 },
+                ..RplControlFrame::default()
+            };
+            if i == 15 {
+                f.flags = RPL_FLAG_SHIFT_UP;
+            }
+            rec.push_frame(f, [0.0, -(i as f32), 0.5]);
+        }
+        assert_eq!(rec.total_frames(), 30);
+        // 15 identical frames + 1 shift-up pulse frame + 14 identical frames = 3 RLE packets!
+        assert_eq!(rec.packet_count(), 3);
+
+        let rpl = rec.finish(
+            "DetTest",
+            71,
+            5,
+            0,
+            0,
+            300,
+            Some("((\"CarSetup\" (\"Common\" (\"Gear\" 1))))".to_string()),
+        );
+        let bytes = rpl.encode_v8();
+        let parsed = RplReplayFile::parse(&bytes).expect("parse v8 rpl");
+        assert_eq!(parsed.version, 8);
+        assert_eq!(parsed.input_hz(), 300);
+        assert_eq!(parsed.total_frames, 30);
+        assert_eq!(parsed.expanded_frame_count(), 30);
+        let expanded = parsed.expand_controls();
+        assert_eq!(expanded.len(), 30);
+        assert!(!expanded[14].shift_up());
+        assert!(expanded[15].shift_up());
+        assert!(!expanded[16].shift_up());
+        assert!(expanded[16].steer > 0.3);
+        assert!(parsed.embedded_setup_lsp.is_some());
     }
 }

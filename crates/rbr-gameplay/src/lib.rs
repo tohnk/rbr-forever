@@ -4,6 +4,7 @@
 //! Coordinates operate in RBR Physics RH Z-up world space, matching `.lbs`/`.trk` drivelines and
 //! `rbr_physics::VehicleState`.
 
+pub mod deterministic_replay;
 pub mod driveline;
 pub mod pacenotes;
 pub mod rally;
@@ -14,6 +15,11 @@ pub mod telemetry;
 pub mod tv_camera;
 
 use thiserror::Error;
+
+pub use deterministic_replay::{
+    BitwiseDeterminismReport, DeterministicReplayConfig, DeterministicReplayResult,
+    DeterministicRunSummary, simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
+};
 
 pub use driveline::{DrivelineProjection, DrivelineSample, DrivelineTrack};
 pub use pacenotes::{HudPaceNote, PaceNoteScheduler, PaceNoteTrigger};

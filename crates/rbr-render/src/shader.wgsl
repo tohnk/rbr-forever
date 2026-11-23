@@ -1,7 +1,9 @@
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    cascade_view_proj: array<mat4x4<f32>, 3>,
+    // x,y,z: cascade half-extents (m); w: cascade count (3.0)
+    cascade_splits: vec4<f32>,
     eye_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient_color: vec4<f32>,
@@ -19,6 +21,11 @@ struct FrameUniform {
     models: array<mat4x4<f32>, 22>,
 };
 
+struct ShadowCascadeUniform {
+    light_view_proj: mat4x4<f32>,
+    cascade_info: vec4<u32>,
+};
+
 struct DrawUniform {
     base_color: vec4<f32>,
     // x: second_tex_mode (0=none, 1=RLDoubleTexture, 2=BTB_VertLerp), y: alpha_cutout, z: alpha_ref, w: lit
@@ -32,9 +39,11 @@ struct DrawUniform {
 @group(0) @binding(0)
 var<uniform> frame: FrameUniform;
 @group(0) @binding(1)
-var shadow_map: texture_depth_2d;
+var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2)
 var shadow_sampler: sampler_comparison;
+@group(0) @binding(3)
+var<uniform> shadow_cascade: ShadowCascadeUniform;
 
 @group(1) @binding(0)
 var tex0: texture_2d<f32>;
@@ -70,7 +79,7 @@ fn vs_shadow(in: VsIn) -> @builtin(position) vec4<f32> {
     let slot = min(u32(draw.extra.z + 0.5), 21u);
     let model = frame.models[slot];
     let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
-    return frame.light_view_proj * vec4<f32>(world_p, 1.0);
+    return shadow_cascade.light_view_proj * vec4<f32>(world_p, 1.0);
 }
 
 @vertex
@@ -79,7 +88,7 @@ fn vs_shadow_cutout(in: VsIn) -> ShadowCutoutOut {
     let model = frame.models[slot];
     let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
     var out: ShadowCutoutOut;
-    out.clip_pos = frame.light_view_proj * vec4<f32>(world_p, 1.0);
+    out.clip_pos = shadow_cascade.light_view_proj * vec4<f32>(world_p, 1.0);
     out.uv0 = in.uv0;
     return out;
 }
@@ -164,34 +173,75 @@ fn vs_main(in: VsIn) -> VsOut {
     return out;
 }
 
-// 3x3 hardware-PCF directional shadow map lookup (must be invoked in uniform control flow).
-fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+// Single-cascade 3x3 hardware-PCF sample via `textureSampleCompareLevel` (explicit mip 0,
+// valid in non-uniform control flow). Returns `vec2(pcf_visibility, coverage_weight)`.
+fn sample_cascade_pcf(
+    world_pos: vec3<f32>,
+    world_n: vec3<f32>,
+    sun_dir: vec3<f32>,
+    cascade_idx: i32,
+    bias_scale: f32,
+) -> vec2<f32> {
     let ndl = max(dot(world_n, sun_dir), 0.0);
-    let bias = frame.shadow_params.w * (1.0 - 0.5 * ndl);
-    let biased_p = world_pos + world_n * bias + sun_dir * 0.03;
-    let light_clip = frame.light_view_proj * vec4<f32>(biased_p, 1.0);
+    let bias = frame.shadow_params.w * bias_scale * (1.0 - 0.5 * ndl);
+    let biased_p = world_pos + world_n * bias + sun_dir * (0.025 * bias_scale);
+    let light_clip = frame.cascade_view_proj[cascade_idx] * vec4<f32>(biased_p, 1.0);
     let ndc = light_clip.xyz / max(light_clip.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let in_xy = step(0.002, uv.x) * step(uv.x, 0.998) * step(0.002, uv.y) * step(uv.y, 0.998);
+    let in_z = step(0.0005, ndc.z) * step(ndc.z, 0.9995);
+    if (in_xy * in_z < 0.5) {
+        return vec2<f32>(1.0, 0.0);
+    }
+
     let texel = frame.shadow_params.y;
-    let z_ref = clamp(ndc.z - 0.00045, 0.0, 1.0);
+    let z_ref = clamp(ndc.z - 0.00035 * bias_scale, 0.0, 1.0);
     let uv_c = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
 
     var sum = 0.0;
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
         for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
             let off = vec2<f32>(f32(dx), f32(dy)) * texel;
-            sum += textureSampleCompare(shadow_map, shadow_sampler, uv_c + off, z_ref);
+            sum += textureSampleCompareLevel(
+                shadow_map,
+                shadow_sampler,
+                uv_c + off,
+                cascade_idx,
+                z_ref,
+            );
         }
     }
     let pcf = sum * (1.0 / 9.0);
-
-    let in_bounds = step(0.0, uv.x) * step(uv.x, 1.0)
-        * step(0.0, uv.y) * step(uv.y, 1.0)
-        * step(0.0005, ndc.z) * step(ndc.z, 0.9995);
     let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
-    let fade = 1.0 - smoothstep(0.42, 0.495, edge);
-    let shadow_weight = frame.shadow_params.x * in_bounds * fade;
-    return mix(1.0, pcf, shadow_weight);
+    let fade = 1.0 - smoothstep(0.41, 0.495, edge);
+    return vec2<f32>(pcf, fade);
+}
+
+// 3-cascade directional CSM shadow map lookup with smooth cascade-border cross-fading.
+fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if (frame.shadow_params.x < 0.5) {
+        return 1.0;
+    }
+    // Cascade 0: near crisp car/road shadows (~20 m half-extent, ~2 cm/texel).
+    let c0 = sample_cascade_pcf(world_pos, world_n, sun_dir, 0, 1.0);
+    if (c0.y > 0.99) {
+        return c0.x;
+    }
+    // Cascade 1: mid-range roadside trees/buildings/road ahead (~80 m half-extent).
+    let c1 = sample_cascade_pcf(world_pos, world_n, sun_dir, 1, 2.8);
+    if (c0.y > 0.001) {
+        return mix(mix(1.0, c1.x, c1.y), c0.x, c0.y);
+    }
+    if (c1.y > 0.99) {
+        return c1.x;
+    }
+    // Cascade 2: far forest canopy and hills (~240 m half-extent) with smooth outer fade.
+    let c2 = sample_cascade_pcf(world_pos, world_n, sun_dir, 2, 6.2);
+    let far_vis = mix(1.0, c2.x, c2.y);
+    if (c1.y > 0.001) {
+        return mix(far_vis, c1.x, c1.y);
+    }
+    return far_vis;
 }
 
 // Cotangent-frame tangent-space normal perturbation (`BTB_DiffuseBump.fx` / `BTB_DiffuseBumpSpecular.fx`).

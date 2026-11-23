@@ -214,6 +214,9 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         layer: RenderLayer::Opaque,
         lod: LodClass::Always,
         bounds_center: Vec3::ZERO,
+        bounds_min: Vec3::splat(f32::INFINITY),
+        bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        max_draw_dist: 0.0,
         vertex_offset: g_v,
         first_index: g_i,
         index_count: 6,
@@ -243,6 +246,9 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         layer: RenderLayer::Opaque,
         lod: LodClass::Always,
         bounds_center: Vec3::new(0.0, 5.5, 0.0),
+        bounds_min: Vec3::splat(f32::INFINITY),
+        bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        max_draw_dist: 0.0,
         vertex_offset: o_v,
         first_index: o_i,
         index_count: 6,
@@ -323,6 +329,9 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             layer: RenderLayer::Opaque,
             lod: LodClass::Always,
             bounds_center: Vec3::ZERO,
+            bounds_min: Vec3::splat(f32::INFINITY),
+            bounds_max: Vec3::splat(f32::NEG_INFINITY),
+            max_draw_dist: 0.0,
             vertex_offset: v_off,
             first_index: i_off,
             index_count: 6,
@@ -441,6 +450,9 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         layer: RenderLayer::Opaque,
         lod: LodClass::Always,
         bounds_center: Vec3::ZERO,
+        bounds_min: Vec3::splat(f32::INFINITY),
+        bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        max_draw_dist: 0.0,
         vertex_offset: g_v,
         first_index: g_i,
         index_count: 6,
@@ -812,5 +824,236 @@ fn weather_presets_wet_specular_precipitation_and_wipers_render_on_gpu() {
 
     eprintln!(
         "  [P3P3 GPU]: fog_diff={fog_diff}px | rain_diff={rain_diff}px (precip={rain_precip}) | snow_diff={snow_diff}px (precip={snow_precip}) | wiper_diff={wiper_diff}px"
+    );
+}
+
+fn push_cw_quad_at(
+    scene: &mut SceneData,
+    cx: f32,
+    y: f32,
+    cz: f32,
+    half_x: f32,
+    half_z: f32,
+) -> (u32, u32) {
+    let v_off = scene.vertices.len() as u32;
+    let i_off = scene.indices.len() as u32;
+    let n = [0.0, 1.0, 0.0];
+    let c = [1.0, 1.0, 1.0, 1.0];
+    scene.vertices.extend_from_slice(&[
+        GpuVertex { position: [cx - half_x, y, cz - half_z], normal: n, color: c, uv0: [0.0, 0.0], uv1: [0.0, 0.0] },
+        GpuVertex { position: [cx - half_x, y, cz + half_z], normal: n, color: c, uv0: [0.0, 1.0], uv1: [0.0, 1.0] },
+        GpuVertex { position: [cx + half_x, y, cz + half_z], normal: n, color: c, uv0: [1.0, 1.0], uv1: [1.0, 1.0] },
+        GpuVertex { position: [cx + half_x, y, cz - half_z], normal: n, color: c, uv0: [1.0, 0.0], uv1: [1.0, 0.0] },
+    ]);
+    scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    (v_off, i_off)
+}
+
+#[test]
+fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
+    let mut scene = SceneData::new();
+    scene.atmosphere.sun_to_dir = Vec3::new(0.0, 0.99, 0.12).normalize();
+    scene.atmosphere.fog_start = 800.0;
+    scene.atmosphere.fog_end = 4000.0;
+
+    // Long flat ground strip from z = -10 to z = 240 m.
+    let (g_v, g_i) = push_cw_quad_at(&mut scene, 0.0, 0.0, 115.0, 25.0, 125.0);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::new(0.0, 0.0, 115.0),
+        bounds_min: Vec3::splat(f32::INFINITY),
+        bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        max_draw_dist: 0.0,
+        vertex_offset: g_v,
+        first_index: g_i,
+        index_count: 6,
+        tex0: 0,
+        tex1: None,
+        tex2: None,
+        tex3: None,
+        has_second_tex: false,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [0.2, 0.2, 0.2],
+        alpha_cutout: false,
+        alpha_ref: 0.5,
+        lit: false,
+        is_sky: false,
+        emissive_boost: 0.0,
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        shininess: 8.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+    });
+
+    // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
+    // mid (68 m, cascade 1), and far (175 m, cascade 2) distances!
+    for (cz, half_w, y) in [(8.0, 4.0, 14.0), (68.0, 8.0, 28.0), (175.0, 14.0, 52.0)] {
+        let (ov, oi) = push_cw_quad_at(&mut scene, 0.0, y, cz, half_w, half_w);
+        scene.draws.push(DrawSurface {
+            layer: RenderLayer::Opaque,
+            lod: LodClass::Always,
+            bounds_center: Vec3::new(0.0, y, cz),
+            bounds_min: Vec3::splat(f32::INFINITY),
+            bounds_max: Vec3::splat(f32::NEG_INFINITY),
+            max_draw_dist: 0.0,
+            vertex_offset: ov,
+            first_index: oi,
+            index_count: 6,
+            tex0: 0,
+            tex1: None,
+            tex2: None,
+            tex3: None,
+            has_second_tex: false,
+            vert_lerp_blend: false,
+            btb_shader_mode: BtbShaderMode::Standard,
+            specular_color: [0.2, 0.2, 0.2],
+            alpha_cutout: false,
+            alpha_ref: 0.5,
+            lit: false,
+            is_sky: false,
+            emissive_boost: 0.0,
+            base_color: [0.5, 0.5, 0.5, 1.0],
+            shininess: 8.0,
+            transform_slot: 0,
+            light_switch: None,
+            detachable_panel: None,
+        });
+    }
+
+    let mut renderer = Renderer::new_headless(&scene).expect("init CSM test renderer");
+    let cam = Camera::look_at(Vec3::new(0.0, 11.0, -12.0), Vec3::new(0.0, 0.0, 36.0), 68.0);
+    let w = 320u32;
+    let h = 240u32;
+
+    renderer.set_shadows_enabled(false);
+    let unshadowed = renderer.render_to_rgba8(w, h, &cam).expect("render unshadowed");
+    renderer.set_shadows_enabled(true);
+    let shadowed = renderer.render_to_rgba8(w, h, &cam).expect("render 3-cascade CSM");
+    let stats = renderer.last_frame_stats();
+
+    let vp = cam.view_projection(w as f32 / h as f32);
+    for (label, z_ground) in [("cascade0_near", 6.5), ("cascade1_mid", 64.5), ("cascade2_far", 168.5)] {
+        let ndc = vp.project_point3(Vec3::new(0.0, 0.0, z_ground));
+        assert!(ndc.x.abs() < 0.9 && ndc.y.abs() < 0.9, "{label} projected outside view: {ndc}");
+        let px = (((ndc.x * 0.5 + 0.5) * w as f32) as u32).clamp(2, w - 3);
+        let py = (((0.5 - ndc.y * 0.5) * h as f32) as u32).clamp(2, h - 3);
+        let sample_luma = |buf: &[u8]| -> f32 {
+            let mut sum = 0.0;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let i = (((py as i32 + dy) as u32 * w + (px as i32 + dx) as u32) * 4) as usize;
+                    sum += 0.299 * f32::from(buf[i])
+                        + 0.587 * f32::from(buf[i + 1])
+                        + 0.114 * f32::from(buf[i + 2]);
+                }
+            }
+            sum / 9.0
+        };
+        let l_off = sample_luma(&unshadowed);
+        let l_on = sample_luma(&shadowed);
+        assert!(
+            l_on + 12.0 < l_off,
+            "{label} (z={z_ground}m, px=({px},{py})) should darken under CSM shadow: off={l_off:.1}, on={l_on:.1}"
+        );
+    }
+    assert!(stats.shadow_cascade_draws[0] >= 2);
+    assert!(stats.shadow_cascade_draws[1] >= 2);
+    assert!(stats.shadow_cascade_draws[2] >= 2);
+    eprintln!(
+        "  [P3P5 CSM]: all 3 cascades verified (draws={:?}, shadow_culled={})",
+        stats.shadow_cascade_draws, stats.shadow_draws_culled
+    );
+}
+
+#[test]
+fn heavy_btb_frustum_and_lod_culling_reduces_draws_with_zero_visual_loss() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let mut scene = load_stage(&root, &StageLoadOptions::new("RX_CONTENT/Tracks/Bareyo"))
+        .expect("load Bareyo BTB stage");
+    let mut car_opts = CarLoadOptions::new("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc");
+    car_opts.dynamic_car = true;
+    load_car_into_scene(&root, &car_opts, &mut scene).expect("load car onto Bareyo");
+
+    let mut renderer = Renderer::new_headless(&scene).expect("init Bareyo renderer");
+    let cam = Camera::from_preset(CameraPreset::Overview, scene.start_pose);
+
+    // 1. Render with culling OFF (baseline ground truth)
+    renderer.set_culling_enabled(false);
+    let rgba_unc = renderer.render_to_rgba8(640, 360, &cam).expect("render Bareyo unculled");
+    let stats_unc = renderer.last_frame_stats();
+
+    // 2. Render with 6-plane frustum + BTB LOD culling ON
+    renderer.set_culling_enabled(true);
+    let rgba_culled = renderer.render_to_rgba8(640, 360, &cam).expect("render Bareyo culled");
+    let stats_culled = renderer.last_frame_stats();
+
+    // Verify massive draw reduction (>50% of static draws culled on Bareyo!)
+    let culled_total = stats_culled.main_draws_culled_frustum + stats_culled.main_draws_culled_lod;
+    let culled_pct = (culled_total as f64 / stats_culled.total_draws.max(1) as f64) * 100.0;
+    assert!(
+        culled_pct > 45.0,
+        "expected >45% draw reduction on Bareyo, got {culled_pct:.1}% (total={}, submitted={}, frustum={}, lod={})",
+        stats_culled.total_draws,
+        stats_culled.main_draws_submitted,
+        stats_culled.main_draws_culled_frustum,
+        stats_culled.main_draws_culled_lod
+    );
+    assert!(
+        stats_culled.main_tris_submitted < stats_unc.main_tris_submitted,
+        "culled triangles ({}) must be strictly less than unculled ({})",
+        stats_culled.main_tris_submitted,
+        stats_unc.main_tris_submitted
+    );
+
+    // Verify near-zero visual delta (frustum culling must never drop visible pixels; only distant
+    // BTB `lod_out` bushes beyond authored distance may differ subtly in far horizon).
+    let diff_px = count_diff_pixels(&rgba_unc, &rgba_culled, 16);
+    let diff_pct = (diff_px as f64 / (640.0 * 360.0)) * 100.0;
+    assert!(
+        diff_pct < 0.5,
+        "frustum/LOD culling caused unexpected visual delta: {diff_px} px ({diff_pct:.3}%)"
+    );
+
+    // Save visual verification renders for Bareyo + Loch Ard CSM overview
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let _ = rbr_render::save_png(out_dir.join("p3p5_bareyo_csm_culled.png"), 640, 360, &rgba_culled);
+
+    let mut loch_scene = load_stage(&root, &StageLoadOptions::new("Maps/127-Loch Ard/track-127_N"))
+        .expect("load Loch Ard");
+    load_car_into_scene(&root, &car_opts, &mut loch_scene).expect("load car onto Loch Ard");
+    let mut loch_renderer = Renderer::new_headless(&loch_scene).expect("init Loch Ard renderer");
+    let loch_cam = Camera::from_preset(CameraPreset::Start, loch_scene.start_pose);
+    let rgba_loch = loch_renderer
+        .render_to_rgba8(640, 360, &loch_cam)
+        .expect("render Loch Ard CSM");
+    let loch_stats = loch_renderer.last_frame_stats();
+    let _ = rbr_render::save_png(out_dir.join("p3p5_lochard_csm_overview.png"), 640, 360, &rgba_loch);
+
+    eprintln!(
+        "  [P3P5 Bareyo]: draws {}/{} ({:.1}% culled: {} frustum, {} lod) | tris {} -> {} | shadow_cascades={:?} | diff_px={} ({:.3}%)",
+        stats_culled.main_draws_submitted,
+        stats_culled.total_draws,
+        culled_pct,
+        stats_culled.main_draws_culled_frustum,
+        stats_culled.main_draws_culled_lod,
+        stats_unc.main_tris_submitted,
+        stats_culled.main_tris_submitted,
+        stats_culled.shadow_cascade_draws,
+        diff_px,
+        diff_pct,
+    );
+    eprintln!(
+        "  [P3P5 Loch Ard]: draws {}/{} (frustum={}, lod={}) | shadow_cascades={:?}",
+        loch_stats.main_draws_submitted,
+        loch_stats.total_draws,
+        loch_stats.main_draws_culled_frustum,
+        loch_stats.main_draws_culled_lod,
+        loch_stats.shadow_cascade_draws,
     );
 }

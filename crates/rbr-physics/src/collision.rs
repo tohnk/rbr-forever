@@ -12,7 +12,7 @@
 //!
 //! Coordinates are strictly in RBR Physics **RH Z-up** space (`+Z` up), matching `.col` vertices.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -855,7 +855,7 @@ impl StageCollision {
         &self,
         start: Vec3,
         end: Vec3,
-        ignored_props: &HashSet<u32>,
+        ignored_props: &BTreeSet<u32>,
     ) -> Option<ChassisHit> {
         let terrain_hit = self.raycast_segment(start, end);
         let max_t = terrain_hit.as_ref().map_or(1.000_01, |h| h.t);
@@ -873,7 +873,7 @@ impl StageCollision {
         start: Vec3,
         end: Vec3,
         max_t: f32,
-        ignored_props: &HashSet<u32>,
+        ignored_props: &BTreeSet<u32>,
     ) -> Option<ChassisHit> {
         if self.props_bvh.nodes.is_empty() {
             return None;

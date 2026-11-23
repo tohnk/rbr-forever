@@ -1881,7 +1881,7 @@ fn real_stages_load_trk_fnc_brake_walls_water_volumes_and_btb_colbox() {
         // Verify first `obj_coll_0` instance at BTB `(1354.273, 12.789, -190.918)` -> RH Z-up
         // `(1354.273, -190.918, 12.789)` registers as a `RigidProp` on a horizontal ray sweep!
         let p_center = Vec3::new(1354.273, -190.918, 13.25);
-        let empty = std::collections::HashSet::new();
+        let empty = std::collections::BTreeSet::new();
         let hit = bareyo
             .raycast_chassis_segment(
                 p_center + Vec3::new(-1.0, 0.0, 0.0),

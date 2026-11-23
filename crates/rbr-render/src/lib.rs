@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-pub use camera::{Camera, CameraPreset};
+pub use camera::{Camera, CameraPreset, FrustumPlanes};
 pub use car_loader::{CarLoadOptions, TyreKind, load_car_into_scene};
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{
@@ -28,7 +28,8 @@ pub use live_world::{load_animated_character_into_scene, spawn_stage_start_marsh
 pub use renderer::{Renderer, RendererConfig};
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, DetachedPanelPose, DrawSurface,
-    DynamicPropRenderItem, GpuVertex, RenderLayer, SceneData, StageStartPose, VehicleLightState,
+    DynamicPropRenderItem, FrameRenderStats, GpuVertex, RenderLayer, SceneData, StageStartPose,
+    VehicleLightState,
 };
 pub use stage_loader::{StageLoadOptions, load_stage};
 

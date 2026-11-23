@@ -19,7 +19,7 @@
 //! - `RichardBurnsRally_SSE.exe!0x004f12a0` / `0x004ef680` / `NGP.dll!0x1018544c` (`500 N·s`
 //!   damage threshold, `11000 N·s` catastrophic scale, and neighbor zone propagation)
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use glam::{Mat4, Quat, Vec2, Vec3};
 use rbr_formats::sgc::SgcDetachablePanelKind;
@@ -694,7 +694,7 @@ pub fn step_chassis_collision(
     total_force: &mut Vec3,
     total_torque: &mut Vec3,
     damage: &mut VehicleDamageState,
-    knocked_props: &mut HashSet<u32>,
+    knocked_props: &mut BTreeSet<u32>,
     dynamic_props: &mut Vec<DynamicPropBody>,
     next_dynamic_prop_id: &mut u32,
 ) -> ChassisStepReport {
@@ -722,7 +722,7 @@ pub fn step_chassis_collision(
                           tot_f: &mut Vec3,
                           tot_t: &mut Vec3,
                           dmg: &mut VehicleDamageState,
-                          knocked: &mut HashSet<u32>,
+                          knocked: &mut BTreeSet<u32>,
                           dyn_props: &mut Vec<DynamicPropBody>,
                           next_id: &mut u32,
                           rep: &mut ChassisStepReport,

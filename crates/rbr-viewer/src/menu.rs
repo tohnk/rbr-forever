@@ -46,6 +46,11 @@ pub enum MenuCommand {
         recording: Box<ReplayRecording>,
         label: String,
     },
+    LaunchRplReplay {
+        rpl: Box<RplReplayFile>,
+        label: String,
+        as_ghost: bool,
+    },
     ApplyLiveSetup {
         setup: Box<CarSetupDoc>,
     },
@@ -1170,11 +1175,23 @@ impl LauncherMenu {
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("rpl"))
                         {
-                            self.status_message = Some(
-                                "RPL INPUT-STREAM METADATA PARSED; SELECT .RBRRPL OR .GHO FOR 3D PLAYBACK"
-                                    .to_string(),
-                            );
-                            return MenuCommand::None;
+                            match fs::read(&p)
+                                .map_err(|e| format!("{e}"))
+                                .and_then(|b| RplReplayFile::parse(&b).map_err(|e| format!("{e}")))
+                            {
+                                Ok(rpl) => {
+                                    self.open = false;
+                                    return MenuCommand::LaunchRplReplay {
+                                        rpl: Box::new(rpl),
+                                        label: item.title,
+                                        as_ghost,
+                                    };
+                                }
+                                Err(e) => {
+                                    self.status_message = Some(format!("RPL LOAD FAILED: {e}"));
+                                    return MenuCommand::None;
+                                }
+                            }
                         }
                         if as_ghost {
                             if let (Some(st), Some(car)) =
@@ -1237,15 +1254,12 @@ impl LauncherMenu {
                             .and_then(|b| RplReplayFile::parse(&b))
                         {
                             Ok(rpl) => {
-                                self.status_message = Some(format!(
-                                    "PARSED RPL '{}' V{}: STAGE {} CAR {} ({} RLE PKTS = {} FRAMES)",
-                                    rpl.name,
-                                    rpl.version,
-                                    rpl.stage_id,
-                                    rpl.car_slot,
-                                    rpl.packets.len(),
-                                    rpl.total_frames
-                                ));
+                                self.open = false;
+                                return MenuCommand::LaunchRplReplay {
+                                    rpl: Box::new(rpl),
+                                    label: item.title,
+                                    as_ghost,
+                                };
                             }
                             Err(e) => {
                                 self.status_message = Some(format!("RPL LOAD FAILED: {e}"));
