@@ -13,33 +13,45 @@ use crate::reader::Reader;
 use crate::sgc::SGC_MAGIC;
 use crate::{FormatError, Result};
 
-/// One scalar keyframe inside an `.sga` float controller (`LocoMotion.dll!0x100160f0`).
+/// One scalar keyframe inside an `.sga` float controller (`LocoMotion.dll!0x100160f0`,
+/// `0x10032360` TCB, `0x10032760` Bezier).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SgaFloatKey {
     pub time: f32,
     pub value: f32,
+    /// Kochanek-Bartels TCB tension (`0x2a` key) or Bezier incoming tangent (`0x26` key).
+    pub tension_or_in: f32,
+    /// Kochanek-Bartels TCB continuity (`0x2a` key) or Bezier outgoing tangent (`0x26` key).
+    pub continuity_or_out: f32,
+    /// Kochanek-Bartels TCB bias (`0x2a` key).
+    pub bias: f32,
 }
 
-/// Scalar keyframe track (`LocoMotion.dll!0x100171c0` -> `0x100160f0`).
+/// Scalar keyframe track (`LocoMotion.dll!0x100171c0` -> `0x100160f0`, `0x10032360`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SgaFloatTrack {
     pub pre_ort: u32,
     pub post_ort: u32,
+    /// Keyframe interpolation mode: `0x26` = Bezier, `0x2a` = TCB (Kochanek-Bartels), `0x2d` = Linear.
     pub key_kind: u32,
     pub keys: Vec<SgaFloatKey>,
 }
 
 impl SgaFloatTrack {
-    /// Evaluates the scalar track at `time` via piecewise linear interpolation.
+    /// Evaluates the scalar track at `time` using `LocoMotion.dll`'s Kochanek-Bartels TCB
+    /// (`0x10032360`), cubic Bezier/Hermite (`0x10032760`), or Linear (`0x2d`) interpolation.
+    ///
+    /// Provenance: locomotion_dll:0x10032360, locomotion_dll:0x10032760, locomotion_dll:0x100160f0
     #[must_use]
     pub fn sample(&self, time: f32) -> f32 {
         let Some(first) = self.keys.first() else {
             return 0.0;
         };
-        if self.keys.len() == 1 || time <= first.time {
+        let n = self.keys.len();
+        if n == 1 || time <= first.time {
             return first.value;
         }
-        let last = &self.keys[self.keys.len() - 1];
+        let last = &self.keys[n - 1];
         if time >= last.time {
             return last.value;
         }
@@ -47,15 +59,130 @@ impl SgaFloatTrack {
             .keys
             .partition_point(|k| k.time <= time)
             .saturating_sub(1);
+        let next = (idx + 1).min(n - 1);
         let a = &self.keys[idx];
-        let b = &self.keys[(idx + 1).min(self.keys.len() - 1)];
+        let b = &self.keys[next];
         let span = b.time - a.time;
         if span <= 1e-6 {
             return a.value;
         }
-        let alpha = ((time - a.time) / span).clamp(0.0, 1.0);
-        a.value + (b.value - a.value) * alpha
+        let u = ((time - a.time) / span).clamp(0.0, 1.0);
+        match self.key_kind {
+            // Kochanek-Bartels TCB (`LocoMotion.dll!0x10032360`)
+            0x2a => {
+                let d_out = tcb_outgoing_tangent(&self.keys, idx);
+                let d_in = tcb_incoming_tangent(&self.keys, next);
+                eval_cubic_hermite(a.value, b.value, d_out, d_in, u)
+            }
+            // Cubic Bezier (`LocoMotion.dll!0x10032760`): `p0 = a.value`, `p1 = b.value`,
+            // `out = a.continuity_or_out`, `in = b.tension_or_in`.
+            0x26 => {
+                let m0 = a.continuity_or_out * span;
+                let m1 = b.tension_or_in * span;
+                eval_cubic_hermite(a.value, b.value, m0, m1, u)
+            }
+            _ => a.value + (b.value - a.value) * u,
+        }
     }
+}
+
+/// Evaluates a cubic Hermite spline segment `H(u)` for `u in [0, 1]`.
+#[must_use]
+pub fn eval_cubic_hermite(p0: f32, p1: f32, m0: f32, m1: f32, u: f32) -> f32 {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
+}
+
+/// Evaluates a 3D cubic Bezier curve (`LocoMotion.dll!0x10032760`) given endpoints `p0, p1` and
+/// tangent offsets `out_tan, in_tan` (`Misc/LM_Driver.ini` `[Animation Tangents]`).
+#[must_use]
+pub fn eval_cubic_bezier_vec3(
+    p0: [f32; 3],
+    out_tan: [f32; 3],
+    in_tan: [f32; 3],
+    p1: [f32; 3],
+    u: f32,
+) -> [f32; 3] {
+    let t = u.clamp(0.0, 1.0);
+    let omt = 1.0 - t;
+    let b0 = omt * omt * omt;
+    let b1 = 3.0 * omt * omt * t;
+    let b2 = 3.0 * omt * t * t;
+    let b3 = t * t * t;
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let c1 = p0[c] + out_tan[c] * (1.0 / 3.0);
+        let c2 = p1[c] + in_tan[c] * (1.0 / 3.0);
+        out[c] = b0 * p0[c] + b1 * c1 + b2 * c2 + b3 * p1[c];
+    }
+    out
+}
+
+/// Computes Kochanek-Bartels outgoing tangent at key `i` matching `LocoMotion.dll!0x10032360`.
+fn tcb_outgoing_tangent(keys: &[SgaFloatKey], i: usize) -> f32 {
+    let n = keys.len();
+    if n < 2 || i + 1 >= n {
+        return 0.0;
+    }
+    let cur = keys[i];
+    let next = keys[i + 1];
+    let tension = cur.tension_or_in.clamp(-1.0, 1.0);
+    if n == 2 {
+        return (1.0 - tension) * (next.value - cur.value);
+    }
+    if i == 0 {
+        let k2 = keys[2];
+        let dv02 = k2.value - cur.value;
+        let dt02 = (k2.time - cur.time).max(1e-6);
+        let ratio = (next.time - cur.time) / (2.0 * dt02);
+        return (((0.25 - ratio) + 0.5) * dv02 + ((next.value - cur.value) - dv02 * 0.5) * 1.5)
+            * (1.0 - tension);
+    }
+    let prev = keys[i - 1];
+    let c = cur.continuity_or_out.clamp(-1.0, 1.0);
+    let b = cur.bias.clamp(-1.0, 1.0);
+    let dt_prev = (cur.time - prev.time).max(1e-6);
+    let dt_next = (next.time - cur.time).max(1e-6);
+    let adjust = (2.0 * dt_next) / (dt_prev + dt_next);
+    let g0 = 0.5 * (1.0 - tension) * (1.0 - c) * (1.0 + b);
+    let g1 = 0.5 * (1.0 - tension) * (1.0 + c) * (1.0 - b);
+    adjust * (g0 * (cur.value - prev.value) + g1 * (next.value - cur.value))
+}
+
+/// Computes Kochanek-Bartels incoming tangent at key `i` matching `LocoMotion.dll!0x10032360`.
+fn tcb_incoming_tangent(keys: &[SgaFloatKey], i: usize) -> f32 {
+    let n = keys.len();
+    if n < 2 || i == 0 {
+        return 0.0;
+    }
+    let prev = keys[i - 1];
+    let cur = keys[i];
+    let tension = cur.tension_or_in.clamp(-1.0, 1.0);
+    if n == 2 {
+        return (1.0 - tension) * (cur.value - prev.value);
+    }
+    if i == n - 1 {
+        let k_m2 = keys[n - 3];
+        let dv = cur.value - k_m2.value;
+        let dt = (cur.time - k_m2.time).max(1e-6);
+        let ratio = (cur.time - prev.time) / (2.0 * dt);
+        return (((0.25 - ratio) + 0.5) * dv + ((cur.value - prev.value) - dv * 0.5) * 1.5)
+            * (1.0 - tension);
+    }
+    let next = keys[i + 1];
+    let c = cur.continuity_or_out.clamp(-1.0, 1.0);
+    let b = cur.bias.clamp(-1.0, 1.0);
+    let dt_prev = (cur.time - prev.time).max(1e-6);
+    let dt_next = (next.time - cur.time).max(1e-6);
+    let adjust = (2.0 * dt_prev) / (dt_prev + dt_next);
+    let g0 = 0.5 * (1.0 - tension) * (1.0 + c) * (1.0 + b);
+    let g1 = 0.5 * (1.0 - tension) * (1.0 - c) * (1.0 - b);
+    adjust * (g0 * (cur.value - prev.value) + g1 * (next.value - cur.value))
 }
 
 /// One 3D vector keyframe inside a scale track (`LocoMotion.dll!0x10016c90`).
@@ -429,7 +556,20 @@ fn parse_float_track(payload: &[u8]) -> Result<SgaFloatTrack> {
         if kr.remaining() >= 8 {
             let time = kr.read_f32()?;
             let value = kr.read_f32()?;
-            keys.push(SgaFloatKey { time, value });
+            let (tension_or_in, continuity_or_out, bias) = match kid {
+                0x2a if kr.remaining() >= 12 => {
+                    (kr.read_f32()?, kr.read_f32()?, kr.read_f32()?)
+                }
+                0x26 if kr.remaining() >= 8 => (kr.read_f32()?, kr.read_f32()?, 0.0),
+                _ => (0.0, 0.0, 0.0),
+            };
+            keys.push(SgaFloatKey {
+                time,
+                value,
+                tension_or_in,
+                continuity_or_out,
+                bias,
+            });
         }
     }
 
@@ -593,5 +733,36 @@ mod tests {
             prs_tracks >= 3900,
             "expected >=3900 PRS tracks across shipped .sga files, got {prs_tracks}"
         );
+    }
+
+    #[test]
+    fn tcb_and_bezier_evaluators_differ_from_linear_and_hit_keyframe_endpoints() {
+        // 3-key arch: (0, 0) -> (1, 10) -> (2, 0). Tension=0 (Catmull-Rom) overshoots smoothly
+        // compared to Tension=+1 (tight flat tangents -> S-curve slower start).
+        let make_tcb = |tension: f32| SgaFloatTrack {
+            pre_ort: 0,
+            post_ort: 0,
+            key_kind: 0x2a,
+            keys: vec![
+                SgaFloatKey { time: 0.0, value: 0.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0 },
+                SgaFloatKey { time: 1.0, value: 10.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0 },
+                SgaFloatKey { time: 2.0, value: 0.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0 },
+            ],
+        };
+        let smooth = make_tcb(0.0);
+        let tight = make_tcb(1.0);
+        assert!((smooth.sample(0.0) - 0.0).abs() < 1e-5);
+        assert!((smooth.sample(1.0) - 10.0).abs() < 1e-5);
+        assert!((smooth.sample(2.0) - 0.0).abs() < 1e-5);
+        // At t=0.5, smooth TCB rises faster than linear (5.0) while tight TCB (tension=1 -> m0=m1=0)
+        // stays at 5.0 (symmetric Hermite with zero tangents); at t=0.25 tight < linear < smooth!
+        assert!(smooth.sample(0.25) > 2.5, "smooth TCB should lead linear at t=0.25: {}", smooth.sample(0.25));
+        assert!(tight.sample(0.25) < 2.5, "tight TCB (tension=1) should ease-in below linear at t=0.25: {}", tight.sample(0.25));
+
+        // 3D cubic Bezier with LM_Driver-style Z tangent offset curves away from chord!
+        let mid = eval_cubic_bezier_vec3([0.0, 0.0, 0.0], [0.0, 0.0, 300.0], [0.0, 0.0, -300.0], [100.0, 0.0, 0.0], 0.25);
+        assert!(mid[2] > 10.0, "Bezier out-tangent +Z should bow curve toward +Z: {mid:?}");
+        let end = eval_cubic_bezier_vec3([0.0, 0.0, 0.0], [0.0, 0.0, 300.0], [0.0, 0.0, -300.0], [100.0, 0.0, 0.0], 1.0);
+        assert!((end[0] - 100.0).abs() < 1e-4 && end[2].abs() < 1e-4);
     }
 }

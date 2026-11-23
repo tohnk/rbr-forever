@@ -7,6 +7,7 @@ pub mod car_loader;
 pub mod effects;
 pub mod hud;
 pub mod live_world;
+pub mod mirror;
 pub mod particle_atlas;
 pub mod renderer;
 pub mod scene;
@@ -22,17 +23,21 @@ pub use camera::{Camera, CameraPreset, FrustumPlanes};
 pub use car_loader::{CarLoadOptions, TyreKind, load_car_into_scene};
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{
-    HudBannerDisplay, HudBannerKind, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
-    HudState, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuOverlayState, MenuPanelRow,
-    MenuPanelView, MenuStageItem, MenuTab, MenuTone,
+    HudBannerDisplay, HudBannerKind, HudDashMode, HudNoteDirection, HudNoteSeverity,
+    HudPacenoteDisplay, HudState, HudWarnings, MenuCarItem, MenuDetailLine, MenuFocusPane,
+    MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
 };
-pub use live_world::{load_animated_character_into_scene, spawn_stage_start_marshals};
+pub use live_world::{
+    CharacterSpawnOptions, load_animated_character_into_scene, load_interior_crew_into_scene,
+    spawn_stage_start_marshals,
+};
+pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera};
 pub use particle_atlas::ShippedSpriteAtlases;
-pub use renderer::{Renderer, RendererConfig};
+pub use renderer::{DriverAnimInput, Renderer, RendererConfig};
 pub use scene::{
-    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, DetachedPanelPose, DrawSurface,
-    DynamicPropRenderItem, FrameRenderStats, GpuVertex, RenderLayer, SceneData, StageStartPose,
-    VehicleLightState,
+    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarCrewAnchors, CharacterBehaviorKind,
+    CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuVertex,
+    RenderLayer, SceneData, StageStartPose, StartClockDisplayState, VehicleLightState,
 };
 pub use stage_loader::{StageLoadOptions, load_stage};
 pub use windscreen::WindscreenOverlayInput;

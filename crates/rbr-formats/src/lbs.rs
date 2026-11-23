@@ -353,6 +353,80 @@ pub struct LbsStartLocation {
     pub yaw_rad: f32,
 }
 
+/// One authored trackside animated character/hazard placement from `.lbs` chunk `(2, 0x0e)`
+/// (`HedgeHog3D.dll!0x10059230`, verified across all 88 shipped `.lbs` stages — 7,041 placements).
+///
+/// Provenance: hedgehog3d_dll:0x10059230
+#[derive(Debug, Clone, PartialEq)]
+pub struct LbsAnimatedPlacement {
+    pub name: String,
+    pub node_id: u32,
+    pub flags: u32,
+    pub group_id: u32,
+    /// Relative script path (e.g. `"MAPS/GENERIC OBJECTS/SCRIPTS/LOAD_MARSHAL_WALK.LUA"`).
+    pub load_script: String,
+    /// Relative run state-machine script (e.g. `"MAPS/GENERIC OBJECTS/SCRIPTS/RUN_THREESTATE.LUA"`).
+    pub run_script: String,
+    /// World placement position `[x, y, z]` in HedgeHog3D Y-up render space.
+    pub position: [f32; 3],
+    /// Euler orientation `[pitch, yaw, roll]` in degrees.
+    pub euler_deg: [f32; 3],
+    /// Local scale `[sx, sy, sz]` (typically `[1.0, 1.0, 1.0]`).
+    pub scale: [f32; 3],
+    /// World-space bounding box minimum `[x, y, z]`.
+    pub bounds_min: [f32; 3],
+    /// World-space bounding box extents `[dx, dy, dz]`.
+    pub bounds_size: [f32; 3],
+    /// Baked ambient vertex tint in `0xAARRGGBB` (`D3DCOLOR`) format.
+    pub ambient_argb: u32,
+}
+
+impl LbsAnimatedPlacement {
+    /// Returns the lowercased basename of `load_script` (e.g. `"load_marshal_walk.lua"`).
+    #[must_use]
+    pub fn load_script_basename(&self) -> String {
+        self.load_script
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+
+    /// Returns the lowercased basename of `run_script` (e.g. `"run_threestate.lua"`).
+    #[must_use]
+    pub fn run_script_basename(&self) -> String {
+        self.run_script
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+
+    /// Converts `ambient_argb` (`0xAARRGGBB`) into normalized `[r, g, b, a]` in `0.0..=1.0`.
+    #[must_use]
+    pub fn ambient_rgba_f32(&self) -> [f32; 4] {
+        let r = ((self.ambient_argb >> 16) & 0xff) as f32 / 255.0;
+        let g = ((self.ambient_argb >> 8) & 0xff) as f32 / 255.0;
+        let b = (self.ambient_argb & 0xff) as f32 / 255.0;
+        let a = ((self.ambient_argb >> 24) & 0xff) as f32 / 255.0;
+        [r, g, b, a]
+    }
+}
+
+/// One authored trackside animation group from `.lbs` chunk `(2, 0x0f)`
+/// (`HedgeHog3D.dll!0x10059690`, verified across all 88 shipped `.lbs` stages — 1,525 groups).
+///
+/// Provenance: hedgehog3d_dll:0x10059690
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LbsAnimationGroup {
+    pub name: String,
+    pub group_id: u32,
+    pub min_active: u32,
+    pub max_active: u32,
+}
+
 /// Complete parsed `.lbs` container (with decoded metadata chunks + byte ranges for heavy geometry chunks).
 #[derive(Debug, Clone, Default)]
 pub struct LbsFile {
@@ -361,6 +435,8 @@ pub struct LbsFile {
     pub start_location: Option<LbsStartLocation>,
     pub textures: Vec<LbsTextureRef>,
     pub driveline: Vec<LbsDrivelinePoint>,
+    pub animated_placements: Vec<LbsAnimatedPlacement>,
+    pub animation_groups: Vec<LbsAnimationGroup>,
 }
 
 impl LbsFile {
@@ -434,6 +510,12 @@ impl LbsFile {
                 LbsChunkKind::Driveline => {
                     self.driveline = parse_driveline_chunk(payload)?;
                 }
+                LbsChunkKind::Placements => {
+                    self.animated_placements = parse_animated_placements_chunk(payload)?;
+                }
+                LbsChunkKind::ObjectGroups => {
+                    self.animation_groups = parse_animation_groups_chunk(payload)?;
+                }
                 _ => {}
             }
         }
@@ -492,6 +574,84 @@ fn parse_driveline_chunk(payload: &[u8]) -> Result<Vec<LbsDrivelinePoint>> {
             position,
             tangent,
             distance,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses `.lbs` chunk `(2, 0x0e)` animated character/hazard placements (`HedgeHog3D.dll!0x10059230`).
+///
+/// Provenance: hedgehog3d_dll:0x10059230
+fn parse_animated_placements_chunk(payload: &[u8]) -> Result<Vec<LbsAnimatedPlacement>> {
+    let mut r = Reader::new(payload);
+    if r.remaining() < 4 {
+        return Ok(Vec::new());
+    }
+    let count = r.read_u32()? as usize;
+    if count > 16_384 {
+        return Err(FormatError::InvalidData {
+            context: "lbs.placements",
+            detail: format!("implausible animated placement count: {count}"),
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = r.read_cstr()?;
+        let node_id = r.read_u32()?;
+        let flags = r.read_u32()?;
+        let group_id = r.read_u32()?;
+        let load_script = r.read_cstr()?;
+        let run_script = r.read_cstr()?;
+        let position = r.read_vec3()?;
+        let euler_deg = r.read_vec3()?;
+        let scale = r.read_vec3()?;
+        let bounds_min = r.read_vec3()?;
+        let bounds_size = r.read_vec3()?;
+        let ambient_argb = r.read_u32()?;
+        out.push(LbsAnimatedPlacement {
+            name,
+            node_id,
+            flags,
+            group_id,
+            load_script,
+            run_script,
+            position,
+            euler_deg,
+            scale,
+            bounds_min,
+            bounds_size,
+            ambient_argb,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses `.lbs` chunk `(2, 0x0f)` animation trigger groups (`HedgeHog3D.dll!0x10059690`).
+///
+/// Provenance: hedgehog3d_dll:0x10059690
+fn parse_animation_groups_chunk(payload: &[u8]) -> Result<Vec<LbsAnimationGroup>> {
+    let mut r = Reader::new(payload);
+    if r.remaining() < 4 {
+        return Ok(Vec::new());
+    }
+    let count = r.read_u32()? as usize;
+    if count > 16_384 {
+        return Err(FormatError::InvalidData {
+            context: "lbs.animation_groups",
+            detail: format!("implausible animation group count: {count}"),
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = r.read_cstr()?;
+        let group_id = r.read_u32()?;
+        let min_active = r.read_u32()?;
+        let max_active = r.read_u32()?;
+        out.push(LbsAnimationGroup {
+            name,
+            group_id,
+            min_active,
+            max_active,
         });
     }
     Ok(out)
@@ -1165,5 +1325,38 @@ mod tests {
         assert_eq!(stage.geom_blocks.len(), 1);
         assert_eq!(stage.total_triangles(), 1);
         assert_eq!(stage.geom_blocks[0].render_chunks[0].tex_idx0, 0);
+    }
+
+    #[test]
+    fn parses_animated_placements_and_groups_across_all_shipped_lbs_stages() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps");
+        if !dir.is_dir() {
+            return;
+        }
+        let mut parsed = 0usize;
+        let mut total_placements = 0usize;
+        let mut total_groups = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read Maps") {
+            let p = entry.expect("entry").path();
+            if p.extension().and_then(|s| s.to_str()) != Some("lbs") {
+                continue;
+            }
+            let bytes = std::fs::read(&p).expect("read lbs");
+            let lbs = LbsFile::parse(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", p.display()));
+            parsed += 1;
+            total_placements += lbs.animated_placements.len();
+            total_groups += lbs.animation_groups.len();
+        }
+        assert!(parsed >= 80, "expected >=80 shipped .lbs files, got {parsed}");
+        assert!(
+            total_placements >= 7000,
+            "expected >=7000 animated placements across shipped .lbs stages, got {total_placements}"
+        );
+        assert!(
+            total_groups >= 1500,
+            "expected >=1500 animation groups across shipped .lbs stages, got {total_groups}"
+        );
     }
 }

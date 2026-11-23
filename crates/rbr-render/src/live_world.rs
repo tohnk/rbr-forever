@@ -1,33 +1,125 @@
 //! Live rally world visual systems:
-//! 1. `.sgs` + `.sga` skinned trackside marshals & spectators (`HedgeHog3D.dll!0x1007f4c0`,
-//!    `LocoMotion.dll!0x10018130`) streamed into the scene vertex buffer each frame.
-//! 2. Tumbling 6-DOF breakable trackside prop geometry (`DynamicPropRenderItem` lit oriented boxes).
-//! 3. Emissive additive radial billboard flares for car brake, reverse, tail, and headlights
-//!    (`HedgeHog3D.dll!0x10016fd0`).
+//! 1. `.sgs` + `.sga` skinned interior driver/co-driver crew (`RBR!0x00466710`,
+//!    `HedgeHog3D.dll!0x10007620`, `0x10066260`, `LocoMotion.dll!0x1001ea00`, `0x1001d630`).
+//! 2. Stage-authored trackside marshals, photographers, spectators & wildlife hazards decoded from
+//!    `.lbs` chunk `(2, 0x0e)` (`HedgeHog3D.dll!0x10059230`) + `Scripts.rbz` (`RBR!0x0043cdd0`) +
+//!    `.dls` section 9 (`RBR!0x00479020`, `0x005fe890`).
+//! 3. 3D stage-start digital countdown clock & red/green launch traffic light
+//!    (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`, `Textures/start_clock_digits.dds`).
+//! 4. Tumbling 6-DOF breakable trackside prop geometry (`DynamicPropRenderItem` lit oriented boxes).
+//! 5. Emissive additive radial billboard flares for car brake, reverse, tail, headlight, and start-clock lamps.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
 use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
+use rbr_formats::lbs::LbsAnimatedPlacement;
+use rbr_formats::scripts::ScriptsIndex;
 use rbr_formats::sga::SgaAnimation;
 use rbr_formats::sgc::SgcDetachablePanelKind;
 use rbr_formats::sgs::SgsCharacter;
 
 use crate::camera::Camera;
 use crate::scene::{
-    AnimatedCharacterInstance, BtbShaderMode, DrawSurface, DynamicPropRenderItem, GpuVertex,
-    LodClass, RenderLayer, SceneData, TextureAsset, VehicleLightState,
+    AnimatedCharacterInstance, BtbShaderMode, CharacterBehaviorKind, CrewRole, DrawSurface,
+    DynamicPropRenderItem, GpuVertex, LodClass, RenderLayer, SceneData, StartClockDisplayState,
+    TextureAsset, VehicleLightState,
 };
 use crate::{RenderError, Result};
 
 const MAX_DYNAMIC_PROP_BOXES: usize = 48;
 const VERTS_PER_BOX: usize = 24;
 const INDICES_PER_BOX: usize = 36;
-const MAX_LIGHT_FLARES: usize = 64;
+const MAX_LIGHT_FLARES: usize = 72;
+const START_CLOCK_DIGITS: usize = 8;
+/// Exact UV width per glyph in `Textures/start_clock_digits.dds` (`80 / 1024 = 0.078125`,
+/// verified in `HedgeHog3D.dll!0x10070b20`).
+const START_CLOCK_GLYPH_U_STEP: f32 = 0.078_125;
+
+/// Optional overrides for loading an `.sgs` skinned character into [`SceneData`].
+#[derive(Debug, Clone)]
+pub struct CharacterSpawnOptions<'a> {
+    pub sga_rel_path: Option<&'a str>,
+    pub action_sga_rel_path: Option<&'a str>,
+    pub world_matrix: Mat4,
+    pub transform_slot: u32,
+    pub crew_role: Option<CrewRole>,
+    pub behavior: CharacterBehaviorKind,
+    pub trigger_radius_m: f32,
+    pub time_offset_s: f32,
+    pub ambient_tint: [f32; 4],
+    /// Optional explicit unit scale (`None` auto-detects mm `0.001` vs cm `0.01` vs m `1.0`).
+    pub unit_scale_override: Option<f32>,
+}
+
+impl Default for CharacterSpawnOptions<'_> {
+    fn default() -> Self {
+        Self {
+            sga_rel_path: None,
+            action_sga_rel_path: None,
+            world_matrix: Mat4::IDENTITY,
+            transform_slot: 0,
+            crew_role: None,
+            behavior: CharacterBehaviorKind::StaticLoop,
+            trigger_radius_m: 0.0,
+            time_offset_s: 0.0,
+            ambient_tint: [1.0, 1.0, 1.0, 1.0],
+            unit_scale_override: None,
+        }
+    }
+}
+
+/// Shared asset cache for bulk-spawning trackside characters cleanly without re-reading disk.
+struct CharacterAssetCache {
+    tex_index: BTreeMap<String, PathBuf>,
+    uploaded_tex: BTreeMap<String, usize>,
+    sgs_cache: BTreeMap<String, SgsCharacter>,
+    sga_cache: BTreeMap<String, SgaAnimation>,
+}
+
+impl CharacterAssetCache {
+    fn new(game_root: &Path) -> Self {
+        Self {
+            tex_index: index_sgs_textures(game_root),
+            uploaded_tex: BTreeMap::new(),
+            sgs_cache: BTreeMap::new(),
+            sga_cache: BTreeMap::new(),
+        }
+    }
+
+    fn load_sgs(&mut self, game_root: &Path, rel: &str) -> Result<SgsCharacter> {
+        let key = rel.replace('\\', "/").to_ascii_lowercase();
+        if let Some(cached) = self.sgs_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let sgs_path = resolve_rel_ci(game_root, rel).ok_or_else(|| {
+            RenderError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("character .sgs not found: {rel}"),
+            ))
+        })?;
+        let sgs_bytes = fs::read(&sgs_path)?;
+        let parsed = SgsCharacter::parse(&sgs_bytes)?;
+        self.sgs_cache.insert(key, parsed.clone());
+        Ok(parsed)
+    }
+
+    fn load_sga(&mut self, game_root: &Path, rel: &str) -> Option<SgaAnimation> {
+        let key = rel.replace('\\', "/").to_ascii_lowercase();
+        if let Some(cached) = self.sga_cache.get(&key) {
+            return Some(cached.clone());
+        }
+        let path = resolve_rel_ci(game_root, rel)?;
+        let bytes = fs::read(path).ok()?;
+        let parsed = SgaAnimation::parse(&bytes).ok()?;
+        self.sga_cache.insert(key, parsed.clone());
+        Some(parsed)
+    }
+}
 
 /// Loads an `.sgs` skinned character + optional `.sga` animation clip into `scene`, resolving
 /// character textures from `game_root/SGS/textures/` and placing the character at `world_matrix`.
@@ -41,30 +133,37 @@ pub fn load_animated_character_into_scene(
     time_offset_s: f32,
     scene: &mut SceneData,
 ) -> Result<()> {
-    let sgs_path = resolve_rel_ci(game_root, sgs_rel_path).ok_or_else(|| {
-        RenderError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("character .sgs not found: {sgs_rel_path}"),
-        ))
-    })?;
-    let sgs_bytes = fs::read(&sgs_path)?;
-    let character = SgsCharacter::parse(&sgs_bytes)?;
+    let mut cache = CharacterAssetCache::new(game_root);
+    load_character_cached(
+        game_root,
+        sgs_rel_path,
+        &CharacterSpawnOptions {
+            sga_rel_path,
+            world_matrix,
+            time_offset_s,
+            ..CharacterSpawnOptions::default()
+        },
+        &mut cache,
+        scene,
+    )
+}
 
-    let animation = if let Some(sga_rel) = sga_rel_path {
-        if let Some(sga_path) = resolve_rel_ci(game_root, sga_rel) {
-            fs::read(&sga_path).ok().and_then(|b| SgaAnimation::parse(&b).ok())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+fn load_character_cached(
+    game_root: &Path,
+    sgs_rel_path: &str,
+    opts: &CharacterSpawnOptions<'_>,
+    cache: &mut CharacterAssetCache,
+    scene: &mut SceneData,
+) -> Result<()> {
+    let character = cache.load_sgs(game_root, sgs_rel_path)?;
+    let animation = opts
+        .sga_rel_path
+        .and_then(|rel| cache.load_sga(game_root, rel));
+    let action_animation = opts
+        .action_sga_rel_path
+        .and_then(|rel| cache.load_sga(game_root, rel));
 
-    // Index `SGS/textures/` (and `Textures/`) once per load for character DDS materials.
-    let tex_index = index_sgs_textures(game_root);
     let mut mat_tex_map: BTreeMap<String, (usize, [f32; 3])> = BTreeMap::new();
-    let mut loaded_tex_cache: BTreeMap<String, usize> = BTreeMap::new();
-
     for mat in &character.materials {
         let mut tex_idx = 0usize;
         if let Some(fname) = mat.diffuse_texture() {
@@ -73,9 +172,9 @@ pub fn load_animated_character_into_scene(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if let Some(&cached) = loaded_tex_cache.get(&stem) {
+            if let Some(&cached) = cache.uploaded_tex.get(&stem) {
                 tex_idx = cached;
-            } else if let Some(path) = tex_index.get(&stem)
+            } else if let Some(path) = cache.tex_index.get(&stem)
                 && let Ok(bytes) = fs::read(path)
                 && let Ok(dds) = DdsImage::parse(&bytes)
             {
@@ -83,19 +182,24 @@ pub fn load_animated_character_into_scene(
                     name: fname.to_string(),
                     image: dds,
                 });
-                loaded_tex_cache.insert(stem, idx);
+                cache.uploaded_tex.insert(stem, idx);
                 tex_idx = idx;
             }
         }
         mat_tex_map.insert(mat.name.to_ascii_lowercase(), (tex_idx, mat.diffuse));
     }
 
-    // Evaluate initial pose at `time_offset_s` (`.sgs` units are millimeters -> `0.001` meters).
-    let unit_scale = 0.001f32;
-    let initial_pose = character.evaluate_pose(animation.as_ref(), time_offset_s, true, unit_scale);
-    let normal_mat = Mat3::from_mat4(world_matrix).inverse().transpose();
-    let flip_winding = world_matrix.determinant() < 0.0;
-    let bounds_center = world_matrix.w_axis.truncate();
+    // Calibrate coordinate unit scale cleanly from raw mesh dimensions (most `.sgs` characters
+    // are authored in millimeters `~1750` -> `0.001` m; small species like `bird_03.sgs` may use cm).
+    let unit_scale = opts
+        .unit_scale_override
+        .unwrap_or_else(|| infer_sgs_unit_scale(&character, sgs_rel_path));
+    let initial_pose =
+        character.evaluate_pose(animation.as_ref(), opts.time_offset_s, true, unit_scale);
+    let normal_mat = Mat3::from_mat4(opts.world_matrix).inverse().transpose();
+    let flip_winding = opts.world_matrix.determinant() < 0.0;
+    let bounds_center = opts.world_matrix.w_axis.truncate();
+    let tint = opts.ambient_tint;
 
     let mut mesh_slices = Vec::with_capacity(character.meshes.len());
 
@@ -108,7 +212,7 @@ pub fn load_animated_character_into_scene(
         let mut base_verts = Vec::with_capacity(mesh.positions.len());
 
         for vi in 0..mesh.positions.len() {
-            let wp = world_matrix.transform_point3(Vec3::from(posed.positions[vi]));
+            let wp = opts.world_matrix.transform_point3(Vec3::from(posed.positions[vi]));
             let mut wn = normal_mat.mul_vec3(Vec3::from(posed.normals[vi]));
             if flip_winding {
                 wn = -wn;
@@ -117,7 +221,7 @@ pub fn load_animated_character_into_scene(
             let v = GpuVertex {
                 position: wp.to_array(),
                 normal: wn.normalize_or(Vec3::Y).to_array(),
-                color: [1.0, 1.0, 1.0, 1.0],
+                color: tint,
                 uv0: uv,
                 uv1: uv,
             };
@@ -126,6 +230,17 @@ pub fn load_animated_character_into_scene(
         }
         mesh_slices.push((vbase, base_verts));
 
+        let draw_bounds_min = if opts.transform_slot == 0 {
+            bounds_center - Vec3::new(1.8, 0.4, 1.8)
+        } else {
+            Vec3::splat(f32::INFINITY)
+        };
+        let draw_bounds_max = if opts.transform_slot == 0 {
+            bounds_center + Vec3::new(1.8, 2.8, 1.8)
+        } else {
+            Vec3::splat(f32::NEG_INFINITY)
+        };
+
         if mesh.face_blocks.is_empty() {
             let ibase = scene.indices.len() as u32;
             push_sgs_indices(&mut scene.indices, &mesh.indices, flip_winding);
@@ -133,9 +248,9 @@ pub fn load_animated_character_into_scene(
                 layer: RenderLayer::Opaque,
                 lod: LodClass::Always,
                 bounds_center,
-                bounds_min: bounds_center - Vec3::new(1.2, 0.2, 1.2),
-                bounds_max: bounds_center + Vec3::new(1.2, 2.4, 1.2),
-                max_draw_dist: 0.0,
+                bounds_min: draw_bounds_min,
+                bounds_max: draw_bounds_max,
+                max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
                 vertex_offset: vbase,
                 first_index: ibase,
                 index_count: (mesh.indices.len() / 3 * 3) as u32,
@@ -154,9 +269,11 @@ pub fn load_animated_character_into_scene(
                 emissive_boost: 0.0,
                 base_color: [0.75, 0.72, 0.68, 1.0],
                 shininess: 8.0,
-                transform_slot: 0,
+                transform_slot: opts.transform_slot,
                 light_switch: None,
                 detachable_panel: None,
+                crew_role: opts.crew_role,
+                is_rearview_mirror: false,
             });
             continue;
         }
@@ -185,9 +302,9 @@ pub fn load_animated_character_into_scene(
                 layer: RenderLayer::Opaque,
                 lod: LodClass::Always,
                 bounds_center,
-                bounds_min: bounds_center - Vec3::new(1.2, 0.2, 1.2),
-                bounds_max: bounds_center + Vec3::new(1.2, 2.4, 1.2),
-                max_draw_dist: 0.0,
+                bounds_min: draw_bounds_min,
+                bounds_max: draw_bounds_max,
+                max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
                 vertex_offset: vbase,
                 first_index: ibase,
                 index_count: count as u32,
@@ -198,7 +315,7 @@ pub fn load_animated_character_into_scene(
                 has_second_tex: false,
                 vert_lerp_blend: false,
                 btb_shader_mode: BtbShaderMode::Standard,
-                specular_color: [0.25, 0.25, 0.25],
+                specular_color: [0.22, 0.22, 0.22],
                 alpha_cutout: false,
                 alpha_ref: 0.0,
                 lit: true,
@@ -210,34 +327,160 @@ pub fn load_animated_character_into_scene(
                     [diff[0], diff[1], diff[2], 1.0]
                 },
                 shininess: 10.0,
-                transform_slot: 0,
+                transform_slot: opts.transform_slot,
                 light_switch: None,
                 detachable_panel: None,
+                crew_role: opts.crew_role,
+                is_rearview_mirror: false,
             });
         }
     }
 
+    let name = Path::new(&sgs_rel_path.replace('\\', "/"))
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("character")
+        .to_string();
+
     scene.animated_characters.push(AnimatedCharacterInstance {
-        name: sgs_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("character")
-            .to_string(),
+        name,
         character,
         animation,
-        world_matrix,
+        action_animation,
+        world_matrix: opts.world_matrix,
+        transform_slot: opts.transform_slot,
         unit_scale,
-        time_offset_s,
+        time_offset_s: opts.time_offset_s,
+        behavior: opts.behavior,
+        trigger_radius_m: opts.trigger_radius_m,
+        triggered_elapsed_s: None,
         mesh_slices,
     });
     Ok(())
 }
 
-/// Spawns authentic animated RBR start-line countdown marshal + trackside spectators along the
-/// opening meters of the stage, snapping each character cleanly onto the terrain height returned
-/// by `ground_y_at(x, z)`.
+/// Auto-calibrates `.sgs` raw coordinate units (`0.001` mm -> m for humans/deer/crew, or
+/// proportional scaling if a species like `bird_03.sgs` uses centimeters or meters).
+fn infer_sgs_unit_scale(character: &SgsCharacter, sgs_rel_path: &str) -> f32 {
+    let mut mn = Vec3::splat(f32::INFINITY);
+    let mut mx = Vec3::splat(f32::NEG_INFINITY);
+    for m in &character.meshes {
+        for p in &m.positions {
+            let v = Vec3::from(*p);
+            if v.is_finite() {
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+        }
+    }
+    let span = if mn.is_finite() && mx.is_finite() {
+        (mx - mn).max_element()
+    } else {
+        1750.0
+    };
+    let low = sgs_rel_path.to_ascii_lowercase();
+    if low.contains("bird") {
+        // Real rally crow/seagull wingspan ~0.65m
+        if span > 10.0 {
+            (0.65 / span).clamp(0.0005, 0.05)
+        } else {
+            0.65 / span.max(0.2)
+        }
+    } else if span > 200.0 {
+        0.001
+    } else if span > 20.0 {
+        0.01
+    } else if span > 5.0 {
+        0.1
+    } else {
+        1.0
+    }
+}
+
+/// Loads authentic interior rally driver (`SGS/richard.sgs` + `SGA/richard.sga`) and co-driver
+/// (`SGS/robert.sgs` + `SGA/robert.sga`) anchored to the car's `.sgc` `D_driver_use` &
+/// `D_codriver_use` dummy nodes (`RBR!0x00466710`, `HedgeHog3D.dll!0x10007620`, `0x10066260`,
+/// `LocoMotion.dll!0x1001d630`).
 ///
-/// Returns the number of characters successfully loaded and placed.
+/// Provenance: rbr_sse_non4gb:0x00466710, hedgehog3d_dll:0x10007620, hedgehog3d_dll:0x10066260, locomotion_dll:0x1001d630
+pub fn load_interior_crew_into_scene(
+    game_root: &Path,
+    dynamic_car: bool,
+    static_world_from_car: Mat4,
+    scene: &mut SceneData,
+) -> usize {
+    let mut cache = CharacterAssetCache::new(game_root);
+    let slot = if dynamic_car { 1 } else { 0 };
+    let mut loaded = 0usize;
+
+    let seats = [
+        (
+            "SGS/richard.sgs",
+            "SGA/richard.sga",
+            scene.car_crew_anchors.driver_node,
+            CrewRole::Driver,
+            CharacterBehaviorKind::InteriorDriver,
+            5.0 / 30.0, // `Misc/LM_Driver.ini` Normal = frame 5
+        ),
+        (
+            "SGS/robert.sgs",
+            "SGA/robert.sga",
+            scene.car_crew_anchors.codriver_node,
+            CrewRole::CoDriver,
+            CharacterBehaviorKind::InteriorCoDriver,
+            0.0,
+        ),
+    ];
+
+    for (sgs, sga, anchor_opt, role, behavior, initial_t) in seats {
+        let Some(mut anchor) = anchor_opt else {
+            continue;
+        };
+        // Auto-fit `SGS/richard.sgs` (whose frame-5 neutral hand midpoint sits at
+        // `(+0.005, +0.765, -0.244)` in driver-anchor space) onto the specific car's
+        // `D_hand L` / `D_hand R` steering wheel rim (`LocoMotion.dll!0x1001d630`).
+        if role == CrewRole::Driver
+            && let (Some(hl), Some(hr)) = (
+                scene.car_crew_anchors.hand_l_pos,
+                scene.car_crew_anchors.hand_r_pos,
+            )
+        {
+            let hand_mid_rel = (hl + hr) * 0.5 - anchor.w_axis.truncate();
+            let richard_neutral_mid = Vec3::new(0.005, 0.765, -0.244);
+            let fit_delta = (hand_mid_rel - richard_neutral_mid)
+                .clamp(Vec3::splat(-0.075), Vec3::splat(0.075));
+            anchor = Mat4::from_translation(fit_delta) * anchor;
+        }
+        let world_matrix = if dynamic_car {
+            anchor
+        } else {
+            static_world_from_car * anchor
+        };
+        let opts = CharacterSpawnOptions {
+            sga_rel_path: Some(sga),
+            action_sga_rel_path: None,
+            world_matrix,
+            transform_slot: slot,
+            crew_role: Some(role),
+            behavior,
+            trigger_radius_m: 0.0,
+            time_offset_s: initial_t,
+            ambient_tint: [0.95, 0.95, 0.95, 1.0],
+            unit_scale_override: None,
+        };
+        if load_character_cached(game_root, sgs, &opts, &mut cache, scene).is_ok() {
+            loaded += 1;
+        }
+    }
+    loaded
+}
+
+/// Spawns authentic stage-authored trackside marshals, photographers/media, spectators, and
+/// wildlife hazards decoded from `.lbs` chunk `(2, 0x0e)` (`HedgeHog3D.dll!0x10059230`) +
+/// `Scripts.rbz` (`RBR!0x0043cdd0`), falling back to start-line marshals/spectators for stages
+/// without chunk `(2, 0x0e)` (such as BTB/RX stages).
+///
+/// Provenance: hedgehog3d_dll:0x10059230, rbr_sse_non4gb:0x0043cdd0, rbr_sse_non4gb:0x00479020
 pub fn spawn_stage_start_marshals<F>(
     game_root: &Path,
     scene: &mut SceneData,
@@ -246,27 +489,29 @@ pub fn spawn_stage_start_marshals<F>(
 where
     F: FnMut(f32, f32, f32) -> f32,
 {
+    let lbs_spawned = spawn_lbs_animated_world(game_root, scene, &mut ground_y_at);
+    if lbs_spawned > 0 {
+        return lbs_spawned;
+    }
+
+    // Graceful fallback for BTB/RX stages lacking `.lbs` chunk `(2, 0x0e)`.
     let pose = scene.start_pose;
     let fwd = Vec3::new(pose.forward.x, 0.0, pose.forward.z).normalize_or(Vec3::Z);
     let right = Vec3::Y.cross(fwd).normalize_or(Vec3::X);
 
-    // Candidate placements: (sgs, sga, forward_m, right_m, face_toward_road_sign, time_offset)
     let specs: [(&str, &str, f32, f32, f32, f32); 3] = [
-        // Start-line countdown marshal standing ahead-left of the car facing the start line.
         ("SGS/ar_marshal_00.sgs", "SGA/anim_countdown.sga", 4.2, -2.7, 1.0, 0.0),
-        // Right-shoulder trackside spectator cheering/idling ahead of the start.
         ("SGS/br_spectator_00.sgs", "SGA/anim_left_idle.sga", 9.5, 3.6, -1.0, 1.3),
-        // Left-shoulder rally photographer taking pictures along the opening straight.
         ("SGS/br_spectator_01.sgs", "SGA/anim_right_take_picture.sga", 14.0, -3.8, 1.0, 2.7),
     ];
 
+    let mut cache = CharacterAssetCache::new(game_root);
     let mut spawned = 0usize;
     for (sgs, sga, fwd_off, right_off, face_sign, phase) in specs {
         let base_pos = pose.position + fwd * fwd_off + right * right_off;
         let y = ground_y_at(base_pos.x, base_pos.z, pose.position.y);
         let pos = Vec3::new(base_pos.x, y, base_pos.z);
 
-        // Face inward toward the road / car (`face_sign > 0` => standing on left, face right).
         let look = (right * face_sign - fwd * 0.35).normalize_or(right);
         let char_right = Vec3::Y.cross(look).normalize_or(fwd);
         let world_mat = Mat4::from_cols(
@@ -275,13 +520,183 @@ where
             look.extend(0.0),
             pos.extend(1.0),
         );
-        if load_animated_character_into_scene(game_root, sgs, Some(sga), world_mat, phase, scene)
-            .is_ok()
-        {
+        let opts = CharacterSpawnOptions {
+            sga_rel_path: Some(sga),
+            world_matrix: world_mat,
+            time_offset_s: phase,
+            behavior: if spawned == 0 {
+                CharacterBehaviorKind::StartMarshal
+            } else {
+                CharacterBehaviorKind::StaticLoop
+            },
+            ..CharacterSpawnOptions::default()
+        };
+        if load_character_cached(game_root, sgs, &opts, &mut cache, scene).is_ok() {
             spawned += 1;
         }
     }
     spawned
+}
+
+fn spawn_lbs_animated_world<F>(
+    game_root: &Path,
+    scene: &mut SceneData,
+    ground_y_at: &mut F,
+) -> usize
+where
+    F: FnMut(f32, f32, f32) -> f32,
+{
+    if scene.stage_animated_placements.is_empty() {
+        return 0;
+    }
+    let scripts = ScriptsIndex::load(game_root);
+    if scripts.is_empty() {
+        return 0;
+    }
+    let placements = scene.stage_animated_placements.clone();
+    let region = scene.stage_region.clone();
+    let start_pos = scene.start_pose.position;
+
+    // Partition placements by role/proximity so every stage shows authentic start-line marshals,
+    // wildlife hazards, photographers, and trackside spectators along the entire driveline without
+    // overloading initial load time.
+    let mut near_start: Vec<(f32, usize)> = Vec::new();
+    let mut wildlife: Vec<usize> = Vec::new();
+    let mut trackside: Vec<usize> = Vec::new();
+
+    for (i, pl) in placements.iter().enumerate() {
+        let p = Vec3::from(pl.position);
+        if !p.is_finite() || p.length() > 50_000.0 {
+            continue;
+        }
+        let base = pl.load_script_basename();
+        if base.contains("frontend") || base.contains("prize") || base.contains("mechanic") {
+            continue;
+        }
+        let dist = p.distance(start_pos);
+        if base.contains("start_race") || dist <= 90.0 {
+            near_start.push((dist, i));
+        } else if is_wildlife_script(&base) {
+            wildlife.push(i);
+        } else {
+            trackside.push(i);
+        }
+    }
+    near_start.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut chosen_indices: Vec<usize> = Vec::with_capacity(48);
+    for &(_, idx) in near_start.iter().take(16) {
+        chosen_indices.push(idx);
+    }
+    for &idx in wildlife.iter().take(12) {
+        if !chosen_indices.contains(&idx) {
+            chosen_indices.push(idx);
+        }
+    }
+    let remaining_budget = 44usize.saturating_sub(chosen_indices.len());
+    if remaining_budget > 0 && !trackside.is_empty() {
+        let step = (trackside.len() as f32 / remaining_budget as f32).max(1.0);
+        let mut acc = 0.0f32;
+        while (acc as usize) < trackside.len() && chosen_indices.len() < 44 {
+            let idx = trackside[acc as usize];
+            if !chosen_indices.contains(&idx) {
+                chosen_indices.push(idx);
+            }
+            acc += step;
+        }
+    }
+
+    let mut cache = CharacterAssetCache::new(game_root);
+    let mut spawned = 0usize;
+
+    for (order, &idx) in chosen_indices.iter().enumerate() {
+        let pl: &LbsAnimatedPlacement = &placements[idx];
+        let base = pl.load_script_basename();
+        let Some(spec) = scripts.resolve_character_script(&region, &base) else {
+            continue;
+        };
+        let sgs_choice = &spec.sgs_candidates[(pl.node_id as usize) % spec.sgs_candidates.len()];
+
+        let is_bird = base.contains("bird") || sgs_choice.to_ascii_lowercase().contains("bird");
+        let is_wild = is_wildlife_script(&base);
+        let is_start = base.contains("start_race") || pl.name.to_ascii_lowercase().contains("start");
+
+        // Use authored Y directly for elevated birds/rooftops; gently validate terrain height
+        // for ground-dwelling marshals/spectators if authored Y drifted far from collision mesh.
+        let mut pos = Vec3::from(pl.position);
+        if !is_bird {
+            let gy = ground_y_at(pos.x, pos.z, pos.y);
+            if (gy - pos.y).abs() < 1.25 {
+                pos.y = gy;
+            }
+        }
+        let pitch = pl.euler_deg[0].to_radians();
+        let yaw = pl.euler_deg[1].to_radians();
+        let roll = pl.euler_deg[2].to_radians();
+        let scl = Vec3::new(
+            pl.scale[0].clamp(0.5, 2.0),
+            pl.scale[1].clamp(0.5, 2.0),
+            pl.scale[2].clamp(0.5, 2.0),
+        );
+        let world_mat =
+            Mat4::from_scale_rotation_translation(scl, glam::Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll), pos);
+
+        let behavior = if is_start {
+            CharacterBehaviorKind::StartMarshal
+        } else if is_wild {
+            CharacterBehaviorKind::WildlifeHazard
+        } else if spec.action_sga.is_some() {
+            CharacterBehaviorKind::TracksideReactive
+        } else {
+            CharacterBehaviorKind::StaticLoop
+        };
+        let trigger_radius = match behavior {
+            CharacterBehaviorKind::WildlifeHazard => 58.0,
+            CharacterBehaviorKind::TracksideReactive => 42.0,
+            _ => 0.0,
+        };
+        let idle_sga = spec
+            .idle_sga
+            .as_deref()
+            .or(spec.action_sga.as_deref())
+            .or(spec.end_sga.as_deref());
+        let action_sga = if matches!(
+            behavior,
+            CharacterBehaviorKind::TracksideReactive | CharacterBehaviorKind::WildlifeHazard
+        ) {
+            spec.action_sga.as_deref()
+        } else {
+            None
+        };
+
+        let opts = CharacterSpawnOptions {
+            sga_rel_path: idle_sga,
+            action_sga_rel_path: action_sga,
+            world_matrix: world_mat,
+            transform_slot: 0,
+            crew_role: None,
+            behavior,
+            trigger_radius_m: trigger_radius,
+            time_offset_s: (order as f32 * 0.73) % 4.0,
+            ambient_tint: pl.ambient_rgba_f32(),
+            unit_scale_override: None,
+        };
+        if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
+            spawned += 1;
+        }
+    }
+
+    spawned
+}
+
+fn is_wildlife_script(base_lower: &str) -> bool {
+    base_lower.contains("deer")
+        || base_lower.contains("moose")
+        || base_lower.contains("cow")
+        || base_lower.contains("kangaroo")
+        || base_lower.contains("rabbit")
+        || base_lower.contains("sheep")
+        || base_lower.contains("bird")
 }
 
 fn push_sgs_indices(dst: &mut Vec<u32>, src: &[u16], flip_winding: bool) {
@@ -351,7 +766,7 @@ fn index_sgs_textures(game_root: &Path) -> BTreeMap<String, PathBuf> {
     out
 }
 
-// ---- GPU Dynamic Tumbling Props + Emissive Car Light Flares ----
+// ---- GPU Dynamic Tumbling Props + 3D Stage-Start Digital Clock + Emissive Light Flares ----
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -435,7 +850,8 @@ fn fs_flare(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// GPU sub-renderer managing dynamic tumbling breakable props and additive car light flares.
+/// GPU sub-renderer managing dynamic tumbling breakable props, the 3D stage-start digital
+/// countdown clock (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`), and additive light flares.
 pub(crate) struct LiveWorldRenderer {
     // Dynamic tumbling boxes rendered via main `opaque_pipeline`
     prop_vb: wgpu::Buffer,
@@ -445,7 +861,16 @@ pub(crate) struct LiveWorldRenderer {
     prop_indices_cpu: Vec<u32>,
     active_prop_indices: u32,
 
-    // Emissive car light flares rendered with additive blending
+    // 3D Stage-Start Digital Clock (`Textures/start_clock_digits.dds`, 8 quads = 32 verts / 48 inds)
+    clock_vb: wgpu::Buffer,
+    clock_ib: wgpu::Buffer,
+    clock_draw_bg: wgpu::BindGroup,
+    clock_tex_bg: wgpu::BindGroup,
+    clock_verts_cpu: Vec<GpuVertex>,
+    clock_active: bool,
+    clock_shipped_dds_loaded: bool,
+
+    // Emissive car & start-clock light flares rendered with additive blending
     flare_pipeline: wgpu::RenderPipeline,
     flare_vb: wgpu::Buffer,
     flare_ib: wgpu::Buffer,
@@ -454,12 +879,19 @@ pub(crate) struct LiveWorldRenderer {
 }
 
 impl LiveWorldRenderer {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         shadow_frame_bgl: &wgpu::BindGroupLayout,
         draw_bgl: &wgpu::BindGroupLayout,
+        tex_bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        white_view: &wgpu::TextureView,
         color_format: wgpu::TextureFormat,
         draw_uniform_bytes: &[u8],
+        clock_draw_uniform_bytes: &[u8],
+        game_root: Option<&Path>,
     ) -> Self {
         let prop_vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live_world_prop_vb"),
@@ -475,29 +907,120 @@ impl LiveWorldRenderer {
             mapped_at_creation: false,
         });
 
-        let prop_draw_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("live_world_prop_draw_u"),
-            size: draw_uniform_bytes.len().max(256) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        let make_draw_bg = |label: &str, bytes: &[u8]| -> wgpu::BindGroup {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.len().max(256) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+            {
+                let mut view = buf.slice(..).get_mapped_range_mut();
+                view[..bytes.len()].copy_from_slice(bytes);
+            }
+            buf.unmap();
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: draw_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(bytes.len() as u64),
+                    }),
+                }],
+            })
+        };
+
+        let prop_draw_bg = make_draw_bg("live_world_prop_draw_bg", draw_uniform_bytes);
+        let clock_draw_bg = make_draw_bg("start_clock_draw_bg", clock_draw_uniform_bytes);
+
+        // Load `Textures/start_clock_digits.dds` (1024×128 DXT3) or procedural 7-segment fallback.
+        let (clock_rgba, cw, ch, clock_shipped_dds_loaded) = load_start_clock_digits_rgba(game_root);
+        let clock_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("start_clock_digits_tex"),
+            size: wgpu::Extent3d {
+                width: cw,
+                height: ch,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &clock_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &clock_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cw * 4),
+                rows_per_image: Some(ch),
+            },
+            wgpu::Extent3d {
+                width: cw,
+                height: ch,
+                depth_or_array_layers: 1,
+            },
+        );
+        let clock_view = clock_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let clock_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("start_clock_tex_bg"),
+            layout: tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&clock_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+
+        let clock_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("start_clock_vb"),
+            size: (START_CLOCK_DIGITS * 4 * std::mem::size_of::<GpuVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut clock_idx = Vec::with_capacity(START_CLOCK_DIGITS * 6);
+        for d in 0..START_CLOCK_DIGITS as u32 {
+            let b = d * 4;
+            clock_idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let clock_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("start_clock_ib"),
+            size: (clock_idx.len() * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX,
             mapped_at_creation: true,
         });
-        {
-            let mut view = prop_draw_buf.slice(..).get_mapped_range_mut();
-            view[..draw_uniform_bytes.len()].copy_from_slice(draw_uniform_bytes);
-        }
-        prop_draw_buf.unmap();
-        let prop_draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("live_world_prop_draw_bg"),
-            layout: draw_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &prop_draw_buf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(draw_uniform_bytes.len() as u64),
-                }),
-            }],
-        });
+        clock_ib
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&clock_idx));
+        clock_ib.unmap();
 
         let flare_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("car_light_flare_shader"),
@@ -581,12 +1104,98 @@ impl LiveWorldRenderer {
             prop_verts_cpu: Vec::with_capacity(MAX_DYNAMIC_PROP_BOXES * VERTS_PER_BOX),
             prop_indices_cpu: Vec::with_capacity(MAX_DYNAMIC_PROP_BOXES * INDICES_PER_BOX),
             active_prop_indices: 0,
+            clock_vb,
+            clock_ib,
+            clock_draw_bg,
+            clock_tex_bg,
+            clock_verts_cpu: Vec::with_capacity(START_CLOCK_DIGITS * 4),
+            clock_active: false,
+            clock_shipped_dds_loaded,
             flare_pipeline,
             flare_vb,
             flare_ib,
             flare_verts_cpu: Vec::with_capacity(MAX_LIGHT_FLARES * 4),
             active_flare_indices: 0,
         }
+    }
+
+    /// Updates the 8 digital quads (`MM:SS:CC`) on the stage's 3D `START_CLOCK` prop using
+    /// exact `HedgeHog3D.dll!0x10070b20` geometry & `0.078125` UV stride.
+    ///
+    /// Provenance: hedgehog3d_dll:0x100706c0, hedgehog3d_dll:0x10070b20
+    pub(crate) fn update_start_clock(
+        &mut self,
+        queue: &wgpu::Queue,
+        clock_matrix: Option<Mat4>,
+        state: StartClockDisplayState,
+    ) {
+        self.clock_verts_cpu.clear();
+        let Some(mat) = clock_matrix.filter(|_| state.active) else {
+            self.clock_active = false;
+            return;
+        };
+        let glyphs = state.glyph_indices();
+        // Verified against `START_CLOCK_DIGITS_PLACEHOLDER` in `track-10_O.lbs` & `HedgeHog3D.dll!0x10070b20`:
+        // Left-to-right X = [-0.4719 .. +0.5083] (8 * 0.122525), Top-to-bottom Y = [0.4008 .. 0.1730], Z = -0.168.
+        let x_left = -0.4719f32;
+        let step_x = 0.122_525f32;
+        let y_top = 0.4008f32;
+        let y_bot = 0.1730f32;
+        let z_front = -0.168f32;
+        let normal = Mat3::from_mat4(mat)
+            .mul_vec3(Vec3::NEG_Z)
+            .normalize_or(Vec3::NEG_Z)
+            .to_array();
+        let col = if state.green_light {
+            [0.82, 1.0, 0.86, 1.0]
+        } else {
+            [1.0, 0.90, 0.72, 1.0]
+        };
+
+        for (i, &g) in glyphs.iter().enumerate() {
+            let x0 = x_left + i as f32 * step_x;
+            let x1 = x0 + step_x;
+            let u0 = g as f32 * START_CLOCK_GLYPH_U_STEP;
+            let u1 = (g + 1) as f32 * START_CLOCK_GLYPH_U_STEP;
+            let p_tl = mat.transform_point3(Vec3::new(x0, y_top, z_front)).to_array();
+            let p_tr = mat.transform_point3(Vec3::new(x1, y_top, z_front)).to_array();
+            let p_br = mat.transform_point3(Vec3::new(x1, y_bot, z_front)).to_array();
+            let p_bl = mat.transform_point3(Vec3::new(x0, y_bot, z_front)).to_array();
+            for (pos, uv) in [
+                (p_tl, [u0, 0.0]),
+                (p_tr, [u1, 0.0]),
+                (p_br, [u1, 1.0]),
+                (p_bl, [u0, 1.0]),
+            ] {
+                self.clock_verts_cpu.push(GpuVertex {
+                    position: pos,
+                    normal,
+                    color: col,
+                    uv0: uv,
+                    uv1: uv,
+                });
+            }
+        }
+        queue.write_buffer(&self.clock_vb, 0, bytemuck::cast_slice(&self.clock_verts_cpu));
+        self.clock_active = true;
+    }
+
+    pub(crate) fn draw_start_clock<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        cutout_pipeline: &'a wgpu::RenderPipeline,
+        frame_bg: &'a wgpu::BindGroup,
+    ) {
+        if !self.clock_active {
+            return;
+        }
+        pass.set_pipeline(cutout_pipeline);
+        pass.set_bind_group(0, frame_bg, &[]);
+        pass.set_bind_group(1, &self.clock_tex_bg, &[]);
+        pass.set_bind_group(2, &self.clock_draw_bg, &[0]);
+        pass.set_vertex_buffer(0, self.clock_vb.slice(..));
+        pass.set_index_buffer(self.clock_ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..(START_CLOCK_DIGITS * 6) as u32, 0, 0..1);
     }
 
     /// Rebuilds the dynamic tumbling prop vertex/index buffers for the latest physics state.
@@ -617,10 +1226,11 @@ impl LiveWorldRenderer {
         }
     }
 
-    /// Rebuilds camera-facing additive car light flare quads (`HedgeHog3D.dll!0x10016fd0`) plus
-    /// vertically stretched wet-road light reflection flares (`HedgeHog3D.dll!0x10018670`).
+    /// Rebuilds camera-facing additive car light flare quads (`HedgeHog3D.dll!0x10016fd0`),
+    /// wet-road light reflection flares (`HedgeHog3D.dll!0x10018670`), and the 3D start-clock
+    /// red/green launch traffic light flare (`HedgeHog3D.dll!0x10070b20`).
     ///
-    /// Provenance: hedgehog3d_dll:0x10016fd0, hedgehog3d_dll:0x10018670
+    /// Provenance: hedgehog3d_dll:0x10016fd0, hedgehog3d_dll:0x10018670, hedgehog3d_dll:0x10070b20
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_light_flares(
         &mut self,
@@ -631,6 +1241,8 @@ impl LiveWorldRenderer {
         lights: VehicleLightState,
         panel_detached: [bool; 7],
         wetness: f32,
+        start_clock_matrix: Option<Mat4>,
+        start_clock_state: StartClockDisplayState,
     ) {
         self.flare_verts_cpu.clear();
         let cam_fwd = camera.forward();
@@ -646,14 +1258,12 @@ impl LiveWorldRenderer {
             if !lights.is_kind_on(flare.kind) {
                 continue;
             }
-            // Hide front/rear bumper flares if that bumper detached.
             if flare.kind == CarLightKind::Headlight
                 && panel_detached[SgcDetachablePanelKind::FrontBumper.index()]
             {
                 continue;
             }
             let world_pos = car_body_mat.transform_point3(Vec3::from(flare.pos));
-            // Pull flare 6 cm toward camera so it sits cleanly in front of the lamp glass without Z-fighting.
             let to_cam = (camera.eye - world_pos).normalize_or(Vec3::Y);
             let center = world_pos + to_cam * 0.06;
             let half = flare.size.clamp(0.08, 0.55);
@@ -687,8 +1297,6 @@ impl LiveWorldRenderer {
             }
             count += 1;
 
-            // Wet-road vertical reflection streak mirrored across road plane (`HedgeHog3D.dll!0x10018670`:
-            // `refl = p - 2*h*Y`, lower stretch proportional to `cam_dist * 0.3`).
             if wetness > 0.25 && count < MAX_LIGHT_FLARES {
                 let h_above = (world_pos.y - car_ground_y).clamp(0.15, 1.6);
                 let cam_dist = (camera.eye - world_pos).length();
@@ -720,6 +1328,47 @@ impl LiveWorldRenderer {
                 count += 1;
             }
         }
+
+        // Start-clock red/green launch traffic light additive flare (`HedgeHog3D.dll!0x10070b20` lines 460-544)
+        if let Some(cmat) = start_clock_matrix
+            && start_clock_state.active
+            && count < MAX_LIGHT_FLARES
+        {
+            let local_lamp = if start_clock_state.green_light {
+                Vec3::new(-0.27, 0.0749, -0.172)
+            } else {
+                Vec3::new(0.27, 0.0749, -0.172)
+            };
+            let world_lamp = cmat.transform_point3(local_lamp);
+            let front_dir = Mat3::from_mat4(cmat).mul_vec3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+            let to_cam = (camera.eye - world_lamp).normalize_or(Vec3::Y);
+            let facing = front_dir.dot(to_cam);
+            if facing > 0.05 {
+                let center = world_lamp + to_cam * 0.08;
+                let half = 0.28 * (0.45 + 0.55 * facing);
+                let r_vec = cam_right * half;
+                let u_vec = cam_up * half;
+                let col = if start_clock_state.green_light {
+                    [0.14, 1.0, 0.22, 1.65 * facing]
+                } else {
+                    [1.0, 0.14, 0.08, 1.65 * facing]
+                };
+                for (p, uv) in [
+                    (center - r_vec - u_vec, [0.0, 1.0]),
+                    (center + r_vec - u_vec, [1.0, 1.0]),
+                    (center + r_vec + u_vec, [1.0, 0.0]),
+                    (center - r_vec + u_vec, [0.0, 0.0]),
+                ] {
+                    self.flare_verts_cpu.push(FlareVertex {
+                        position: p.to_array(),
+                        uv,
+                        color: col,
+                    });
+                }
+                count += 1;
+            }
+        }
+
         self.active_flare_indices = (count * 6) as u32;
         if !self.flare_verts_cpu.is_empty() {
             queue.write_buffer(
@@ -773,6 +1422,77 @@ impl LiveWorldRenderer {
     pub(crate) const fn active_flare_count(&self) -> usize {
         (self.active_flare_indices as usize) / 6
     }
+
+    #[must_use]
+    pub(crate) const fn start_clock_shipped_dds_loaded(&self) -> bool {
+        self.clock_shipped_dds_loaded
+    }
+}
+
+/// Loads `Textures/start_clock_digits.dds` (`1024×128` `DXT3`) as RGBA8, falling back to a crisp
+/// procedural 7-segment digit strip matching the exact `0.078125` (`80/1024`) UV stride.
+fn load_start_clock_digits_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
+    if let Some(root) = game_root
+        && let Some(path) = resolve_rel_ci(root, "Textures/start_clock_digits.dds")
+        && let Ok(bytes) = fs::read(path)
+        && let Ok(dds) = DdsImage::parse(&bytes)
+        && let Ok(rgba) = dds.decode_rgba8(0)
+    {
+        return (rgba, dds.width, dds.height, true);
+    }
+    // Procedural fallback: 1024×128 RGBA8 with 11 crisp 7-segment glyphs (`0..9` + `:`) at 80px stride.
+    let (w, h) = (1024u32, 128u32);
+    let mut img = vec![0u8; (w * h * 4) as usize];
+    let seg_masks: [u8; 10] = [
+        0b111_0111, // 0
+        0b010_0100, // 1
+        0b101_1101, // 2
+        0b110_1101, // 3
+        0b010_1110, // 4
+        0b110_1011, // 5
+        0b111_1011, // 6
+        0b010_0101, // 7
+        0b111_1111, // 8
+        0b110_1111, // 9
+    ];
+    let mut fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32, rgba: [u8; 4]| {
+        for y in y0.min(h)..y1.min(h) {
+            for x in x0.min(w)..x1.min(w) {
+                let idx = ((y * w + x) * 4) as usize;
+                img[idx..idx + 4].copy_from_slice(&rgba);
+            }
+        }
+    };
+    let lit = [255, 224, 96, 255];
+    for (g, &mask) in seg_masks.iter().enumerate() {
+        let ox = g as u32 * 80;
+        if (mask & 1) != 0 {
+            fill_rect(ox + 16, 12, ox + 64, 24, lit);
+        }
+        if (mask & 2) != 0 {
+            fill_rect(ox + 12, 20, ox + 22, 62, lit);
+        }
+        if (mask & 4) != 0 {
+            fill_rect(ox + 58, 20, ox + 68, 62, lit);
+        }
+        if (mask & 8) != 0 {
+            fill_rect(ox + 16, 58, ox + 64, 70, lit);
+        }
+        if (mask & 16) != 0 {
+            fill_rect(ox + 12, 66, ox + 22, 108, lit);
+        }
+        if (mask & 32) != 0 {
+            fill_rect(ox + 58, 66, ox + 68, 108, lit);
+        }
+        if (mask & 64) != 0 {
+            fill_rect(ox + 16, 104, ox + 64, 116, lit);
+        }
+    }
+    // Glyph 10: colon `:`
+    let ox = 10 * 80;
+    fill_rect(ox + 34, 34, ox + 46, 48, lit);
+    fill_rect(ox + 34, 80, ox + 46, 94, lit);
+    (img, w, h, false)
 }
 
 fn append_oriented_box(
@@ -788,7 +1508,6 @@ fn append_oriented_box(
     let hz = he.z.max(0.03);
     let nmat = Mat3::from_mat4(model);
 
-    // 6 faces in LH CW front-face order: (normal, 4 corners)
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
         ([0.0, 1.0, 0.0], [[-hx, hy, -hz], [-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz]]),
         ([0.0, -1.0, 0.0], [[-hx, -hy, hz], [-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz]]),

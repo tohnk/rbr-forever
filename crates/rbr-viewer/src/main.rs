@@ -25,6 +25,9 @@ use std::time::Instant;
 use glam::{Mat4, Vec3};
 use rbr_audio::{AudioEngine, ImpactAudioKind};
 use rbr_formats::catalog::GameCatalog;
+use rbr_formats::digidash::{
+    DigidashLayout, MinidashLayout, load_digidash_layout, load_minidash_layout,
+};
 use rbr_formats::dls::DlsFile;
 use rbr_formats::ini::{
     CarCameraDef, CarIniData, TrackWeatherPreset, WeatherPresetKind, load_track_weather_preset,
@@ -50,11 +53,12 @@ use rbr_physics::{
 };
 use rbr_render::renderer::request_device;
 use rbr_render::{
-    Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DynamicPropRenderItem,
-    EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudNoteDirection, HudNoteSeverity,
-    HudPacenoteDisplay, HudState, MenuTab, Renderer, RendererConfig, SceneData, StageLoadOptions,
-    TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput, load_car_into_scene,
-    load_stage, save_png, spawn_stage_start_marshals,
+    Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DriverAnimInput,
+    DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudDashMode,
+    HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudState, HudWarnings, MenuTab,
+    Renderer, RendererConfig, SceneData, StageLoadOptions, StartClockDisplayState, TyreKind,
+    VehicleLightState, WheelEffectInput, WindscreenOverlayInput, load_car_into_scene, load_stage,
+    save_png, spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -354,7 +358,12 @@ struct DrivingRig {
     driveline_phys: Vec<Vec3>,
     tv_cam: TracksideTvCameraController,
     auto_shift: bool,
-    show_hud: bool,
+    dash_mode: HudDashMode,
+    mirror_enabled: bool,
+    digidash_layout: Arc<DigidashLayout>,
+    minidash_layout: Arc<MinidashLayout>,
+    prev_gear_idx: usize,
+    gear_shift_timer_s: f32,
     audio_muted: bool,
     input_label: String,
     last_inputs: CarInputs,
@@ -425,6 +434,10 @@ impl DriveCameraMode {
 
     const fn has_windscreen(self) -> bool {
         matches!(self, Self::Cockpit | Self::Backseat)
+    }
+
+    const fn wants_virtual_mirror(self) -> bool {
+        matches!(self, Self::Cockpit | Self::Bonnet | Self::Bumper)
     }
 }
 
@@ -611,6 +624,10 @@ fn build_driving_rig(
     let eye = start_pos_render - start_fwd_render * 5.8 + Vec3::Y * 2.1;
     let target = start_pos_render + start_fwd_render * 8.0 + Vec3::Y * 0.9;
 
+    let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, cli.width));
+    let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, cli.width));
+    let prev_gear_idx = sim.state.gear_idx;
+
     Ok((
         DrivingRig {
             stage_spec: stage_stem.to_string(),
@@ -626,7 +643,16 @@ fn build_driving_rig(
             driveline_phys,
             tv_cam,
             auto_shift: true,
-            show_hud: !cli.no_hud,
+            dash_mode: if cli.no_hud {
+                HudDashMode::Off
+            } else {
+                HudDashMode::Digidash
+            },
+            mirror_enabled: true,
+            digidash_layout,
+            minidash_layout,
+            prev_gear_idx,
+            gear_shift_timer_s: 0.0,
             audio_muted: cli.no_audio,
             input_label: "KB".to_string(),
             last_inputs: CarInputs::default(),
@@ -1040,6 +1066,18 @@ fn build_hud_state(rig: &DrivingRig) -> HudState {
         "OFF".to_string()
     };
 
+    let engine_temp_c = (st.engine_coolant_temp_k - 273.15).clamp(40.0, 140.0);
+    let distance_driven_m = (sess.stage_length_m() - sess.distance_to_finish_m()).max(0.0);
+    let warnings = HudWarnings {
+        coolant_hot: engine_temp_c >= 108.0,
+        radiator: st.damage.radiator_damage > 0.25 || st.damage.engine_health < 0.70,
+        headlights: st.headlights_on,
+        gearbox: st.damage.clutch_health < 0.65 || st.stalled,
+        turbo: st.damage.turbo_damage > 0.25 || st.turbo_spool > 0.92,
+        handbrake: rig.last_inputs.handbrake > 0.20,
+    };
+    let virtual_mirror_active = rig.mirror_enabled && rig.cam_mode.wants_virtual_mirror();
+
     HudState {
         stage_name: sess.stage_name.clone(),
         surface_name: friendly_surface_label(st.current_surface_name()),
@@ -1047,9 +1085,12 @@ fn build_hud_state(rig: &DrivingRig) -> HudState {
         penalty_text,
         progress_01: sess.progress_01(),
         distance_remaining_m: sess.distance_to_finish_m(),
+        distance_driven_m,
         speed_kmh: st.speed_kmh,
         engine_rpm: st.engine_rpm,
         redline_rpm: rig.sim.config.engine.rpm_limit.max(6000.0),
+        turbo_boost_01: st.turbo_spool.clamp(0.0, 1.0),
+        engine_temp_c,
         gear_label: st.gear_label(),
         auto_shift: rig.auto_shift,
         throttle: rig.last_inputs.throttle,
@@ -1061,6 +1102,11 @@ fn build_hud_state(rig: &DrivingRig) -> HudState {
         camera_label: rig.cam_mode.label().to_string(),
         input_label: rig.input_label.clone(),
         audio_label,
+        dash_mode: rig.dash_mode,
+        warnings,
+        virtual_mirror_active,
+        digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
+        minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         pacenote,
         banner,
     }
@@ -1092,9 +1138,12 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         penalty_text: Some(format!("{:.1}X", rig.player.speed_scale)),
         progress_01: progress,
         distance_remaining_m: (dur - rig.player.time_s).max(0.0) * 20.0,
+        distance_driven_m: rig.player.time_s * 20.0,
         speed_kmh: f.speed_kmh,
         engine_rpm: f.engine_rpm,
         redline_rpm: 7800.0,
+        turbo_boost_01: (f.throttle * (f.engine_rpm / 6500.0)).clamp(0.0, 1.0),
+        engine_temp_c: 90.0,
         gear_label,
         auto_shift: true,
         throttle: f.throttle,
@@ -1106,6 +1155,18 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         camera_label: rig.cam_mode.label().to_string(),
         input_label: "RPL".to_string(),
         audio_label: if rig.audio_muted { "MUTE" } else { "LIVE" }.to_string(),
+        dash_mode: if rig.show_hud {
+            HudDashMode::Digidash
+        } else {
+            HudDashMode::Off
+        },
+        warnings: HudWarnings {
+            handbrake: f.handbrake > 0.2,
+            ..HudWarnings::default()
+        },
+        virtual_mirror_active: rig.cam_mode.wants_virtual_mirror(),
+        digidash_layout: None,
+        minidash_layout: None,
         pacenote: None,
         banner,
     }
@@ -1243,6 +1304,27 @@ fn sync_renderer_to_sim(renderer: &mut Renderer, rig: &DrivingRig) {
     renderer.set_detached_panels(detached_panels);
     renderer.update_dynamic_props(&prop_items);
     renderer.update_car_deformation(&st.damage.deform_zones, st.damage.deform_revision);
+
+    // Sync interior crew visibility, LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
+    renderer.set_hide_driver_in_cockpit(rig.cam_mode == DriveCameraMode::Cockpit);
+    renderer.set_rearview_mirror(
+        rig.mirror_enabled,
+        rig.mirror_enabled && rig.cam_mode.wants_virtual_mirror(),
+    );
+    let clock_state = match rig.session.phase {
+        StagePhase::Countdown { remaining_s } => {
+            StartClockDisplayState::from_seconds(remaining_s, false)
+        }
+        StagePhase::Running | StagePhase::Finished(_) => {
+            StartClockDisplayState::from_seconds(rig.session.race_time_s, true)
+        }
+    };
+    renderer.set_start_clock_state(clock_state);
+    renderer.set_driver_anim_input(DriverAnimInput {
+        steer_wheel_angle_rad: st.steer_wheel_angle_rad,
+        gear_shift_timer_s: rig.gear_shift_timer_s,
+        handbrake_01: rig.last_inputs.handbrake,
+    });
     renderer.update_animated_characters(st.sim_time_s as f32);
 
     // Update ghost car pose synchronized to stage race clock.
@@ -1261,11 +1343,7 @@ fn sync_renderer_to_sim(renderer: &mut Renderer, rig: &DrivingRig) {
         renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     }
 
-    if rig.show_hud {
-        renderer.set_hud(Some(build_hud_state(rig)));
-    } else {
-        renderer.set_hud(None);
-    }
+    renderer.set_hud(Some(build_hud_state(rig)));
 }
 
 fn transform_car_cam_def(
@@ -2393,6 +2471,12 @@ impl ViewerApp {
                         reverse: pose.frame.gear_idx == 0,
                         headlights: false,
                     });
+                    renderer.set_hide_driver_in_cockpit(rrig.cam_mode == DriveCameraMode::Cockpit);
+                    renderer.set_rearview_mirror(true, rrig.cam_mode.wants_virtual_mirror());
+                    renderer.set_start_clock_state(StartClockDisplayState::from_seconds(
+                        rrig.player.time_s,
+                        true,
+                    ));
                     renderer.update_animated_characters(rrig.player.time_s);
                     renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
                     if rrig.show_hud {
@@ -2468,6 +2552,12 @@ impl ViewerApp {
 
             rig.last_inputs = inputs;
             rig.sim.update(&rig.stage_collision, inputs, dt);
+            if rig.sim.state.gear_idx != rig.prev_gear_idx {
+                rig.prev_gear_idx = rig.sim.state.gear_idx;
+                rig.gear_shift_timer_s = 0.50;
+            } else {
+                rig.gear_shift_timer_s = (rig.gear_shift_timer_s - dt).max(0.0);
+            }
 
             let events = rig.session.update(&rig.sim.state, &inputs, dt);
             if matches!(rig.session.phase, StagePhase::Running) {
@@ -2899,7 +2989,13 @@ impl ApplicationHandler for ViewerApp {
                                     }
                                     KeyCode::KeyH => {
                                         if let Some(rig) = self.rig.as_mut() {
-                                            rig.show_hud = !rig.show_hud;
+                                            rig.dash_mode = rig.dash_mode.next();
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyI => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            rig.mirror_enabled = !rig.mirror_enabled;
                                         }
                                         return;
                                     }

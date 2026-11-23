@@ -67,6 +67,31 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
     scene.game_root = Some(game_root.to_path_buf());
     scene.atmosphere = load_stage_atmosphere(game_root, &stem_path);
     scene.start_pose = compute_start_pose(&stem_path, &stage);
+    scene.stage_animated_placements = stage.header.animated_placements.clone();
+    scene.stage_region = stage
+        .header
+        .textures
+        .iter()
+        .find_map(|t| {
+            let low = t.filename.to_ascii_lowercase();
+            if low.contains("arctic") || low.contains("ar_superbowl") {
+                Some("arctic")
+            } else if low.contains("canberra") || low.contains("au_superbowl") {
+                Some("canberra")
+            } else if low.contains("hokkaido") || low.contains("ho_superbowl") {
+                Some("hokkaido")
+            } else if low.contains("montblanc") || low.contains("cote") || low.contains("mo_superbowl") {
+                Some("montblanc")
+            } else if low.contains("pirelli") || low.contains("br_superbowl") {
+                Some("pirelli")
+            } else if low.contains("ramada") || low.contains("us_superbowl") {
+                Some("ramada")
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| rbr_formats::scripts::infer_stage_script_region(&opts.stage_stem))
+        .to_string();
 
     // Build texture lookup index from stage `_textures.rbz`, sibling `*_textures.rbz`,
     // `TextureFilenameMap*.ini`, and loose textures.
@@ -218,6 +243,8 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
                 transform_slot: 0,
                 light_switch: None,
                 detachable_panel: None,
+                crew_role: None,
+                is_rearview_mirror: false,
             });
         }
     }
@@ -265,11 +292,15 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
 
     // 4. InteractiveObjects (start clock, rally triangles, signs, barriers, gantries)
     for io in &stage.interactive_objects {
+        let is_start_clock = io.name.eq_ignore_ascii_case("START_CLOCK");
         for inst in &io.instances {
             let mat = Mat4::from_cols_array_2d(&inst.to_col_major_mat4());
             let pos = mat.w_axis.truncate();
             if !is_valid_stage_pos(pos) {
                 continue;
+            }
+            if is_start_clock && scene.start_clock_matrix.is_none() {
+                scene.start_clock_matrix = Some(mat);
             }
             for mesh in &io.meshes {
                 if mesh.vertices.is_empty() || mesh.indices.is_empty() {
@@ -408,6 +439,8 @@ fn push_simple_mesh(
         transform_slot: 0,
         light_switch: None,
         detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
     });
 }
 

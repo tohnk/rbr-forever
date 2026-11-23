@@ -423,6 +423,8 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
             transform_slot: 0,
             light_switch: None,
             detachable_panel: None,
+            crew_role: None,
+            is_rearview_mirror: false,
         });
     }
 

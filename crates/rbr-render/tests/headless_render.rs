@@ -238,6 +238,8 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         transform_slot: 0,
         light_switch: None,
         detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
     });
 
     // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
@@ -270,6 +272,8 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         transform_slot: 0,
         light_switch: None,
         detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -353,6 +357,8 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             transform_slot: 0,
             light_switch: None,
             detachable_panel: None,
+            crew_role: None,
+            is_rearview_mirror: false,
         });
 
         let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -474,6 +480,8 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         transform_slot: 0,
         light_switch: None,
         detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -590,7 +598,8 @@ fn live_rally_world_lights_steering_deform_props_and_sga_characters_render_on_gp
 
     let (deform_cnt, char_cnt, _, _) = renderer.live_world_stats();
     assert!(deform_cnt >= 4, "expected >=4 deformable ACCENT meshes, got {deform_cnt}");
-    assert_eq!(char_cnt, 1, "expected 1 animated marshal");
+    assert_eq!(renderer.crew_character_count(), 2, "expected 2 interior crew members");
+    assert_eq!(char_cnt, 3, "expected 2 interior crew + 1 animated marshal");
 
     // 1. Live car body vertex deformation (`HedgeHog3D.dll!0x10003b80`) + front bumper detachment:
     // Car forward in world is +Z (because car_initial_body_matrix maps car -Z -> +Z).
@@ -661,7 +670,8 @@ fn live_rally_world_lights_steering_deform_props_and_sga_characters_render_on_gp
         "brake + reverse + tail lights should visibly illuminate >100 pixels, got {lights_px}"
     );
 
-    // 3. Cockpit steering wheel rotation (`±270°` around hub Z-axis):
+    // 3. Cockpit steering wheel rotation (`±270°` around hub Z-axis; hide driver in cockpit per HedgeHog3D!0x10066260):
+    renderer.set_hide_driver_in_cockpit(true);
     let cockpit_cam = Camera::look_at(
         body_mat.transform_point3(Vec3::new(0.36, 0.85, -0.75)),
         body_mat.transform_point3(Vec3::new(0.36, 0.65, -1.55)),
@@ -675,6 +685,7 @@ fn live_rally_world_lights_steering_deform_props_and_sga_characters_render_on_gp
     let wheel_turned = renderer
         .render_to_rgba8(200, 160, &cockpit_cam)
         .expect("render wheel turned");
+    renderer.set_hide_driver_in_cockpit(false);
     let wheel_px = count_diff_pixels(&wheel_0, &wheel_turned, 12);
     assert!(
         wheel_px > 80,
@@ -886,6 +897,8 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         transform_slot: 0,
         light_switch: None,
         detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
     });
 
     // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
@@ -920,6 +933,8 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
             transform_slot: 0,
             light_switch: None,
             detachable_panel: None,
+            crew_role: None,
+            is_rearview_mirror: false,
         });
     }
 
@@ -1326,5 +1341,250 @@ fn p4p1_headlights_night_reflections_windscreen_and_particle_atlas_render_on_gpu
 
     eprintln!(
         "  [P4P1 GPU]: sprites=11/11 | night road luma {road_off:.1}->{road_on:.1} (diff={beam_diff_px}px, left_dmg={left_intact:.1}->{left_damaged:.1}) | windscreen drops={drops_before_wipe} wiped={wiped} (rain_diff={rain_diff_px}px, wipe_diff={wipe_diff_px}px, crack_diff={crack_diff_px}px) | fx=({skids} skids, {parts} particles)"
+    );
+}
+
+#[test]
+fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    use rbr_formats::digidash::{load_digidash_layout, load_minidash_layout};
+    use rbr_render::{
+        DriverAnimInput, HudDashMode, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
+        HudState, HudWarnings, StartClockDisplayState, spawn_stage_start_marshals,
+    };
+    use std::sync::Arc;
+
+    let stage_spec = "Maps/track-10_O";
+    let mut scene = load_stage(&root, &StageLoadOptions::new(stage_spec)).expect("load track-10_O");
+    assert!(
+        scene.start_clock_matrix.is_some(),
+        "track-10_O must resolve START_CLOCK InteractiveObject matrix"
+    );
+    assert!(
+        scene.stage_animated_placements.len() >= 100,
+        "track-10_O must decode >=100 LBS (2, 0x0e) animated placements, got {}",
+        scene.stage_animated_placements.len()
+    );
+
+    let mut car_opts = CarLoadOptions::new("Cars/XSARA/XSARA.sgc");
+    car_opts.dynamic_car = true;
+    load_car_into_scene(&root, &car_opts, &mut scene).expect("load XSARA + interior crew");
+
+    let start_y = scene.start_pose.position.y;
+    let trackside_spawned = spawn_stage_start_marshals(&root, &mut scene, |_x, _z, y| {
+        if y.is_finite() { y } else { start_y }
+    });
+    assert!(
+        trackside_spawned >= 15,
+        "expected >=15 stage-authored trackside characters from LBS (2,0x0e) + Scripts.rbz, got {trackside_spawned}"
+    );
+
+    let mut renderer = Renderer::new_headless(&scene).expect("init P4P2 renderer");
+    assert!(renderer.has_start_clock(), "renderer must bind START_CLOCK");
+    assert!(
+        renderer.start_clock_shipped_dds_loaded(),
+        "renderer must load shipped Textures/start_clock_digits.dds"
+    );
+    assert_eq!(
+        renderer.crew_character_count(),
+        2,
+        "expected both interior Driver (Richard) and CoDriver (Robert)"
+    );
+
+    let body_mat = scene.car_initial_body_matrix;
+    renderer.set_vehicle_pose(body_mat, [0.0; 4], [0.0; 4], [0.0; 4]);
+    renderer.set_steering_wheel_angle(0.0);
+    renderer.set_driver_anim_input(DriverAnimInput {
+        steer_wheel_angle_rad: 0.0,
+        gear_shift_timer_s: 0.0,
+        handbrake_01: 0.0,
+    });
+    renderer.update_animated_characters(1.2);
+    assert!(
+        renderer.triggered_character_count() >= 1,
+        "nearby trackside reactive characters should trigger from car proximity"
+    );
+
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let (w, h) = (960u32, 540u32);
+    let aspect = w as f32 / h as f32;
+
+    // 1. 3D Stage-Start Countdown Clock: RED countdown (00:05:00) vs GREEN GO! (00:01:42)
+    let clock_mat = scene.start_clock_matrix.expect("start clock matrix");
+    let clock_pos = clock_mat.w_axis.truncate();
+    let clock_front = glam::Mat3::from_mat4(clock_mat)
+        .mul_vec3(Vec3::NEG_Z)
+        .normalize_or(Vec3::NEG_Z);
+    let clock_cam = Camera::look_at(
+        clock_pos + clock_front * 2.35 + Vec3::Y * 0.25,
+        clock_pos + Vec3::Y * 0.16,
+        46.0,
+    );
+    renderer.set_hud(None);
+    renderer.set_rearview_mirror(false, false);
+    renderer.set_start_clock_state(StartClockDisplayState::from_seconds(5.0, false));
+    let clock_red = renderer
+        .render_to_rgba8(w, h, &clock_cam)
+        .expect("render start clock red");
+    let _ = rbr_render::save_png(out_dir.join("p4p2_start_clock_countdown.png"), w, h, &clock_red);
+
+    renderer.set_start_clock_state(StartClockDisplayState::from_seconds(1.42, true));
+    let clock_green = renderer
+        .render_to_rgba8(w, h, &clock_cam)
+        .expect("render start clock green");
+    let _ = rbr_render::save_png(out_dir.join("p4p2_start_clock_go.png"), w, h, &clock_green);
+    let clock_diff_px = count_diff_pixels(&clock_red, &clock_green, 18);
+    assert!(
+        clock_diff_px > 2_500,
+        "3D START_CLOCK digits & red/green launch light must visibly change on GO! (diff={clock_diff_px}px)"
+    );
+
+    // 2. Driver-Eye Cockpit Camera: Authentic WRC Digidash + Virtual Rearview Mirror RTT + Driver Hide
+    let digi = Arc::new(load_digidash_layout(&root, 1280));
+    let mini = Arc::new(load_minidash_layout(&root, 1280));
+    let shift = Vec3::Y * scene.car_ground_offset_y;
+    let cockpit_cam = if let Some(def) = scene.car_ini.as_ref().and_then(|c| c.internal) {
+        let eye = body_mat.transform_point3(Vec3::from(def.pos) + shift);
+        let tgt = body_mat.transform_point3(Vec3::from(def.target) + shift);
+        Camera::look_at(eye, tgt, def.widescreen_fov_x_deg(aspect))
+    } else {
+        let pos = scene.start_pose.position;
+        let fwd = scene.start_pose.forward.normalize_or(Vec3::Z);
+        Camera::look_at(pos + Vec3::Y * 1.12, pos + fwd * 25.0 + Vec3::Y * 0.9, 72.0)
+    };
+
+    let make_hud = |mode: HudDashMode, mirror_on: bool| HudState {
+        stage_name: "KAIHUAVAARA".to_string(),
+        surface_name: "SNOW".to_string(),
+        race_time_text: "00:14.82".to_string(),
+        penalty_text: None,
+        progress_01: 0.18,
+        distance_remaining_m: 4120.0,
+        distance_driven_m: 910.0,
+        speed_kmh: 118.0,
+        engine_rpm: 6750.0,
+        redline_rpm: 7500.0,
+        turbo_boost_01: 0.84,
+        engine_temp_c: 94.0,
+        gear_label: "4".to_string(),
+        auto_shift: false,
+        throttle: 0.92,
+        brake: 0.0,
+        handbrake: 0.0,
+        steer: 0.28,
+        ffb_output: 0.42,
+        off_track: false,
+        camera_label: "COCKPIT".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "FMOD".to_string(),
+        dash_mode: mode,
+        warnings: HudWarnings {
+            headlights: true,
+            turbo: true,
+            ..HudWarnings::default()
+        },
+        virtual_mirror_active: mirror_on,
+        digidash_layout: Some(Arc::clone(&digi)),
+        minidash_layout: Some(Arc::clone(&mini)),
+        pacenote: Some(HudPacenoteDisplay {
+            short_code: "L4".to_string(),
+            label: "FOUR LEFT LONG".to_string(),
+            distance_ahead_m: 65.0,
+            next_gap_m: Some(120),
+            severity: HudNoteSeverity::Medium,
+            direction: HudNoteDirection::Left,
+        }),
+        banner: None,
+    };
+
+    renderer.set_hide_driver_in_cockpit(true);
+    renderer.set_rearview_mirror(true, true);
+    renderer.set_hud(Some(make_hud(HudDashMode::Digidash, true)));
+    let cockpit_digi_mirror = renderer
+        .render_to_rgba8(w, h, &cockpit_cam)
+        .expect("render cockpit digidash + mirror");
+    let _ = rbr_render::save_png(
+        out_dir.join("p4p2_cockpit_digidash_mirror.png"),
+        w,
+        h,
+        &cockpit_digi_mirror,
+    );
+
+    // Verify rearview mirror RTT region is non-uniform (real sky + stage geometry, not flat blank!)
+    let mut mirror_min_luma = 255.0f32;
+    let mut mirror_max_luma = 0.0f32;
+    for py in (h * 4 / 100)..(h * 13 / 100) {
+        for px in (w * 36 / 100)..(w * 64 / 100) {
+            let idx = ((py * w + px) * 4) as usize;
+            let l = 0.299 * f32::from(cockpit_digi_mirror[idx])
+                + 0.587 * f32::from(cockpit_digi_mirror[idx + 1])
+                + 0.114 * f32::from(cockpit_digi_mirror[idx + 2]);
+            mirror_min_luma = mirror_min_luma.min(l);
+            mirror_max_luma = mirror_max_luma.max(l);
+        }
+    }
+    assert!(
+        mirror_max_luma - mirror_min_luma > 35.0,
+        "rearview mirror RTT must display real contrast from rear stage (min={mirror_min_luma:.1}, max={mirror_max_luma:.1})"
+    );
+
+    renderer.set_rearview_mirror(false, false);
+    renderer.set_hud(Some(make_hud(HudDashMode::Minidash, false)));
+    let cockpit_mini = renderer
+        .render_to_rgba8(w, h, &cockpit_cam)
+        .expect("render cockpit minidash");
+    let _ = rbr_render::save_png(out_dir.join("p4p2_cockpit_minidash.png"), w, h, &cockpit_mini);
+    let mode_diff_px = count_diff_pixels(&cockpit_digi_mirror, &cockpit_mini, 14);
+    assert!(
+        mode_diff_px > 25_000,
+        "switching Digidash+Mirror -> Minidash without mirror must visibly change frame (diff={mode_diff_px}px)"
+    );
+
+    // 3. Exterior 3/4 View showing Interior Driver & Co-Driver Crew + Start Clock + Trackside Marshals
+    renderer.set_hide_driver_in_cockpit(false);
+    renderer.set_rearview_mirror(false, false);
+    renderer.set_hud(None);
+    let car_pos = scene.start_pose.position;
+    let car_fwd = Vec3::new(scene.start_pose.forward.x, 0.0, scene.start_pose.forward.z)
+        .normalize_or(Vec3::Z);
+    let car_right = Vec3::Y.cross(car_fwd).normalize_or(Vec3::X);
+    let crew_cam = Camera::look_at(
+        car_pos + car_fwd * 2.9 + car_right * 2.2 + Vec3::Y * 1.45,
+        car_pos + car_fwd * 0.2 + Vec3::Y * 0.85,
+        52.0,
+    );
+    let crew_normal = renderer
+        .render_to_rgba8(w, h, &crew_cam)
+        .expect("render exterior crew normal");
+    let _ = rbr_render::save_png(
+        out_dir.join("p4p2_exterior_crew_and_marshals.png"),
+        w,
+        h,
+        &crew_normal,
+    );
+
+    // Shift gear (`LM_Driver.ini` frames 15..25) and verify interior driver visibly animates!
+    renderer.set_driver_anim_input(DriverAnimInput {
+        steer_wheel_angle_rad: -0.6,
+        gear_shift_timer_s: 0.25,
+        handbrake_01: 0.0,
+    });
+    renderer.update_animated_characters(1.5);
+    let crew_shift = renderer
+        .render_to_rgba8(w, h, &crew_cam)
+        .expect("render exterior crew gearshift");
+    let crew_anim_diff = count_diff_pixels(&crew_normal, &crew_shift, 10);
+    assert!(
+        crew_anim_diff > 50,
+        "LM_Driver.ini gearshift + steering animation must visibly move interior crew (diff={crew_anim_diff}px)"
+    );
+
+    eprintln!(
+        "  [P4P2 GPU]: start_clock_diff={clock_diff_px}px (shipped_dds=true) | mirror_contrast={:.1} | digi_vs_mini_diff={mode_diff_px}px | crew=2 (anim_diff={crew_anim_diff}px) | trackside_spawned={trackside_spawned} triggered={}",
+        mirror_max_luma - mirror_min_luma,
+        renderer.triggered_character_count(),
     );
 }

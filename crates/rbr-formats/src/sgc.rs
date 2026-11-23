@@ -621,6 +621,53 @@ impl SgcScene {
             .map(|(node_world, m)| mat4_mul(node_world, m.object_offset.to_col_major_mat4()))
             .collect()
     }
+
+    /// Resolves the chained car-local column-major 4×4 matrix of any named dummy or mesh node
+    /// (case-insensitive, e.g. `"D_driver_use"`, `"D_codriver_use"`, `"D_hand L"`, `"D_hand R"`,
+    /// `"D_hand R_gear"`, `"D_hand R_handbrake"` — `LocoMotion.dll!0x1001d630`).
+    #[must_use]
+    pub fn find_node_world_matrix(&self, target_name: &str) -> Option<[[f32; 4]; 4]> {
+        let target_id = self
+            .transform_nodes
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(target_name))
+            .map(|n| n.node_id)
+            .or_else(|| {
+                self.meshes
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(target_name))
+                    .map(|m| m.node_id)
+            })?;
+
+        let mut local_node_tms: BTreeMap<u32, (u32, [[f32; 4]; 4])> = BTreeMap::new();
+        for n in &self.transform_nodes {
+            local_node_tms.insert(n.node_id, (n.parent_id, n.node_matrix_col_major()));
+        }
+        for m in &self.meshes {
+            local_node_tms.insert(m.node_id, (m.parent_id, m.node_matrix_col_major()));
+        }
+
+        let mut chain = Vec::new();
+        let mut cur = target_id;
+        for _ in 0..64 {
+            let Some(&(pid, mat)) = local_node_tms.get(&cur) else {
+                break;
+            };
+            if pid == u32::MAX || pid == cur || !local_node_tms.contains_key(&pid) {
+                if cur == target_id {
+                    chain.push(mat);
+                }
+                break;
+            }
+            chain.push(mat);
+            cur = pid;
+        }
+        let mut acc = MAT4_IDENTITY;
+        for mat in chain.into_iter().rev() {
+            acc = mat4_mul(acc, mat);
+        }
+        Some(acc)
+    }
 }
 
 const MAT4_IDENTITY: [[f32; 4]; 4] = [

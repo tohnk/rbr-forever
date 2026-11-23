@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use bytemuck::{Pod, Zeroable};
 use rbr_formats::dds::{DdsFormat, DdsImage};
+use rbr_formats::digidash::{LmDriverConfig, load_lm_driver_config};
 use rbr_formats::ini::{CarLightFlareDef, CarLightKind, TrackWeatherPreset};
 use rbr_formats::sgc::SgcDetachablePanelKind;
 use wgpu::util::DeviceExt;
@@ -13,12 +14,16 @@ use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::hud::{HudRenderer, HudState, MenuOverlayState};
 use crate::live_world::LiveWorldRenderer;
+use crate::mirror::{
+    MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
+};
 use crate::particle_atlas::ShippedSpriteAtlases;
 use crate::scene::{
-    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, DETACHABLE_PANEL_SLOT_BASE,
-    DeformableCarMesh, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats,
-    GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT, SceneData,
-    TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CharacterBehaviorKind, CrewRole,
+    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DrawSurface,
+    DynamicPropRenderItem, FrameRenderStats, GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer,
+    STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState, TextureAsset, VehicleLightState,
+    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
 use crate::{RenderError, Result};
@@ -101,6 +106,17 @@ struct DrawUniform {
     spec_color: [f32; 4],
 }
 
+/// Live control inputs driving interior driver arm/steering/gearshift/handbrake pose blending
+/// via `Misc/LM_Driver.ini` (`LocoMotion.dll!0x1001ea00`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriverAnimInput {
+    pub steer_wheel_angle_rad: f32,
+    /// Remaining duration (seconds) of an active gearshift pulse (`> 0.0` reaches for gear lever).
+    pub gear_shift_timer_s: f32,
+    /// Normalized handbrake pull (`0.0..=1.0`).
+    pub handbrake_01: f32,
+}
+
 struct GpuDraw {
     layer: RenderLayer,
     lod: LodClass,
@@ -116,6 +132,8 @@ struct GpuDraw {
     transform_slot: u32,
     alpha_cutout: bool,
     light_switch: Option<(CarLightKind, bool)>,
+    crew_role: Option<CrewRole>,
+    is_rearview_mirror: bool,
 }
 
 /// GPU-resident scene and render pipelines backed by `wgpu`.
@@ -168,6 +186,16 @@ pub struct Renderer {
     deformable_car_meshes: Vec<DeformableCarMesh>,
     applied_deform_revision: u32,
     animated_characters: Vec<AnimatedCharacterInstance>,
+    lm_driver_config: LmDriverConfig,
+    driver_anim: DriverAnimInput,
+    hide_driver_in_cockpit: bool,
+    start_clock_matrix: Option<glam::Mat4>,
+    start_clock_state: StartClockDisplayState,
+    car_interior_mirror_pos: Option<glam::Vec3>,
+    has_3d_mirror_mesh: bool,
+    mirror_enabled: bool,
+    virtual_mirror_visible: bool,
+    mirror_renderer: RearviewMirrorRenderer,
     ghost_wheel_pivots: [glam::Vec3; 4],
     depth_size: (u32, u32),
     depth_view: Option<wgpu::TextureView>,
@@ -818,6 +846,8 @@ impl Renderer {
                 transform_slot: d.transform_slot,
                 alpha_cutout: d.alpha_cutout,
                 light_switch: d.light_switch,
+                crew_role: d.crew_role,
+                is_rearview_mirror: d.is_rearview_mirror,
             });
         }
 
@@ -882,13 +912,42 @@ impl Renderer {
             extra: [0.0, 12.0, 0.0, 0.0], // slot 0 = world space
             spec_color: [0.4, 0.4, 0.4, 0.0],
         };
+        let clock_draw_uniform = DrawUniform {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            flags: [0.0, 1.0, 0.18, 0.0], // cutout = 1.0, alpha_ref = 0.18, lit = 0.0 (unlit LED)
+            extra: [0.0, 0.0, 0.0, 0.0],
+            spec_color: [1.0, 1.0, 1.0, 1.35], // emissive_boost = 1.35 for bright 3D digits
+        };
         let live_world_renderer = LiveWorldRenderer::new(
             &device,
+            &queue,
             &shadow_frame_bgl,
             &draw_bgl,
+            &tex_bgl,
+            &sampler,
+            &tex_views[0],
             config.color_format,
             bytemuck::bytes_of(&prop_draw_uniform),
+            bytemuck::bytes_of(&clock_draw_uniform),
+            scene.game_root.as_deref(),
         );
+        let mirror_renderer = RearviewMirrorRenderer::new(
+            &device,
+            &frame_bgl,
+            &tex_bgl,
+            &shadow_array_view,
+            &shadow_sampler,
+            &sampler,
+            &tex_views[0],
+            config.color_format,
+            std::mem::size_of::<FrameUniform>() as u64,
+        );
+        let has_3d_mirror_mesh = gpu_draws.iter().any(|d| d.is_rearview_mirror);
+        let lm_driver_config = scene
+            .game_root
+            .as_deref()
+            .map(load_lm_driver_config)
+            .unwrap_or_default();
 
         let initial_body = scene.car_initial_body_matrix;
         let mut models = [glam::Mat4::IDENTITY; MAX_MODEL_SLOTS];
@@ -974,6 +1033,16 @@ impl Renderer {
             deformable_car_meshes: scene.deformable_car_meshes.clone(),
             applied_deform_revision: 0,
             animated_characters: scene.animated_characters.clone(),
+            lm_driver_config,
+            driver_anim: DriverAnimInput::default(),
+            hide_driver_in_cockpit: false,
+            start_clock_matrix: scene.start_clock_matrix,
+            start_clock_state: StartClockDisplayState::default(),
+            car_interior_mirror_pos: scene.car_crew_anchors.interior_mirror_pos,
+            has_3d_mirror_mesh,
+            mirror_enabled: true,
+            virtual_mirror_visible: false,
+            mirror_renderer,
             ghost_wheel_pivots: scene.ghost_wheel_pivots,
             depth_size: (0, 0),
             depth_view: None,
@@ -1342,24 +1411,151 @@ impl Renderer {
             .update_dynamic_props(&self.queue, items);
     }
 
-    /// Evaluates `.sga`-driven linear-blend skinning (`HedgeHog3D.dll!0x1007f4c0`) for all loaded
-    /// `.sgs` characters at `elapsed_s` and streams updated vertex poses directly into VRAM.
+    /// Sets the live 3D stage-start digital countdown clock state (`HedgeHog3D.dll!0x100706c0`,
+    /// `0x10070b20`, `Textures/start_clock_digits.dds`).
+    pub fn set_start_clock_state(&mut self, state: StartClockDisplayState) {
+        self.start_clock_state = state;
+    }
+
+    /// Controls whether the interior driver mesh (`CrewRole::Driver`) is hidden to prevent
+    /// camera clipping in driver-eye `Cockpit` view (`HedgeHog3D.dll!0x10007620`).
+    pub fn set_hide_driver_in_cockpit(&mut self, hide: bool) {
+        self.hide_driver_in_cockpit = hide;
+    }
+
+    /// Enables or disables the offscreen rearview mirror RTT pass and top-center virtual interior
+    /// mirror overlay.
+    pub fn set_rearview_mirror(&mut self, enabled: bool, show_virtual_overlay: bool) {
+        self.mirror_enabled = enabled;
+        self.virtual_mirror_visible = show_virtual_overlay;
+    }
+
+    /// Updates live steering, gearshift, and handbrake inputs for `Misc/LM_Driver.ini` interior
+    /// driver animation (`LocoMotion.dll!0x1001ea00`).
+    pub fn set_driver_anim_input(&mut self, input: DriverAnimInput) {
+        self.driver_anim = input;
+    }
+
+    /// Returns whether the loaded stage contains a 3D `START_CLOCK` prop (`HedgeHog3D.dll!0x100706c0`).
+    #[must_use]
+    pub const fn has_start_clock(&self) -> bool {
+        self.start_clock_matrix.is_some()
+    }
+
+    /// Returns whether `Textures/start_clock_digits.dds` was loaded from shipped game assets.
+    #[must_use]
+    pub const fn start_clock_shipped_dds_loaded(&self) -> bool {
+        self.live_world_renderer.start_clock_shipped_dds_loaded()
+    }
+
+    /// Returns the number of loaded interior crew characters (`Driver` + `CoDriver`).
+    #[must_use]
+    pub fn crew_character_count(&self) -> usize {
+        self.animated_characters
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.behavior,
+                    CharacterBehaviorKind::InteriorDriver | CharacterBehaviorKind::InteriorCoDriver
+                )
+            })
+            .count()
+    }
+
+    /// Returns how many reactive trackside spectators/marshals/wildlife have triggered from car proximity.
+    #[must_use]
+    pub fn triggered_character_count(&self) -> usize {
+        self.animated_characters
+            .iter()
+            .filter(|c| c.triggered_elapsed_s.is_some())
+            .count()
+    }
+
+    /// Evaluates `.sga`-driven linear-blend skinning (`HedgeHog3D.dll!0x1007f4c0`) for interior
+    /// driver/co-driver crew (`Misc/LM_Driver.ini`, `LocoMotion.dll!0x1001ea00`) and nearby
+    /// trackside marshals, photographers, and wildlife hazards (`HedgeHog3D.dll!0x10059230`),
+    /// streaming updated vertex poses directly into VRAM.
     ///
-    /// Provenance: hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x1007f4c0, locomotion_dll:0x10018130
+    /// Provenance: hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x1007f4c0, locomotion_dll:0x10018130, locomotion_dll:0x1001ea00
     pub fn update_animated_characters(&mut self, elapsed_s: f32) {
         if self.animated_characters.is_empty() {
             return;
         }
         let vstride = std::mem::size_of::<GpuVertex>() as u64;
         let mut gpu_scratch: Vec<GpuVertex> = Vec::new();
+        let body_mat = if self.car_is_dynamic {
+            self.models[1]
+        } else {
+            self.car_static_body_matrix
+        };
+        let car_pos = body_mat.w_axis.truncate();
+        let lm = &self.lm_driver_config;
+        let drv = self.driver_anim;
 
-        for ch in &self.animated_characters {
-            let posed_meshes = ch.character.evaluate_pose(
-                ch.animation.as_ref(),
-                elapsed_s + ch.time_offset_s,
-                true,
-                ch.unit_scale,
-            );
+        for ch in &mut self.animated_characters {
+            // Distance-cull CPU skinning for distant world-static trackside characters (`> 125m`)
+            // so 40+ authored stage characters stay fast at 60+ fps.
+            if ch.transform_slot == 0 {
+                let ch_pos = ch.world_matrix.w_axis.truncate();
+                let dist = ch_pos.distance(car_pos);
+                if ch.trigger_radius_m > 0.0
+                    && ch.triggered_elapsed_s.is_none()
+                    && dist <= ch.trigger_radius_m
+                {
+                    ch.triggered_elapsed_s = Some(elapsed_s);
+                }
+                if dist > 125.0 {
+                    continue;
+                }
+            }
+
+            let (active_anim, sample_time, looping) = match ch.behavior {
+                CharacterBehaviorKind::InteriorDriver => {
+                    // Map `LM_Driver.ini` frames (`30 fps`) directly onto `SGA/richard.sga`:
+                    // handbrake pull -> frames 30..40; gearshift pulse -> frames 15..25;
+                    // normal steering -> frame 5 modulated smoothly by steering angle.
+                    let t = if drv.handbrake_01 > 0.12 {
+                        let a = ((drv.handbrake_01 - 0.12) / 0.88).clamp(0.0, 1.0);
+                        (lm.frame_handbrake_start
+                            + (lm.frame_handbrake_pulled - lm.frame_handbrake_start) * a)
+                            / 30.0
+                    } else if drv.gear_shift_timer_s > 0.0 {
+                        let dur = (lm.len_steer_to_gear + lm.len_gear_to_pushed).max(0.2);
+                        let phase = (1.0 - (drv.gear_shift_timer_s / dur).clamp(0.0, 1.0)) * 2.0;
+                        let tri = if phase <= 1.0 { phase } else { 2.0 - phase };
+                        (lm.frame_gear_start
+                            + (lm.frame_gear_pushed - lm.frame_gear_start) * tri.clamp(0.0, 1.0))
+                            / 30.0
+                    } else {
+                        let max_rad = lm.max_steeringwheel_deg.max(20.0).to_radians();
+                        let norm_steer = (drv.steer_wheel_angle_rad / max_rad).clamp(-1.0, 1.0);
+                        // In `SGA/richard.sga` (verified per-frame): frame 0 (`0.0s`) = full left
+                        // lock (`steer > 0`), frame 5 (`Normal = 0.167s`) = straight ahead, frame 10
+                        // (`0.333s`) = full right lock (`steer < 0`).
+                        let center_t = lm.frame_normal / 30.0;
+                        (center_t - norm_steer * center_t).clamp(0.0, center_t * 2.0)
+                    };
+                    (ch.animation.as_ref(), t, false)
+                }
+                CharacterBehaviorKind::InteriorCoDriver => {
+                    (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                }
+                CharacterBehaviorKind::TracksideReactive | CharacterBehaviorKind::WildlifeHazard => {
+                    if let (Some(trig_t), Some(act)) = (ch.triggered_elapsed_s, ch.action_animation.as_ref()) {
+                        let dt_trig = (elapsed_s - trig_t).max(0.0);
+                        (Some(act), dt_trig, false)
+                    } else {
+                        (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                    }
+                }
+                CharacterBehaviorKind::StartMarshal | CharacterBehaviorKind::StaticLoop => {
+                    (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                }
+            };
+
+            let posed_meshes =
+                ch.character
+                    .evaluate_pose(active_anim, sample_time, looping, ch.unit_scale);
             let normal_mat = glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose();
             let flip_winding = ch.world_matrix.determinant() < 0.0;
 
@@ -1614,6 +1810,11 @@ impl Renderer {
         } else {
             self.car_static_body_matrix
         };
+        self.live_world_renderer.update_start_clock(
+            &self.queue,
+            self.start_clock_matrix,
+            self.start_clock_state,
+        );
         self.live_world_renderer.update_light_flares(
             &self.queue,
             camera,
@@ -1622,6 +1823,8 @@ impl Renderer {
             self.car_lights,
             detached_flags,
             atmo.wetness,
+            self.start_clock_matrix,
+            self.start_clock_state,
         );
 
         let mut stats = FrameRenderStats {
@@ -1720,6 +1923,105 @@ impl Renderer {
             }
         }
 
+        // 0b. Offscreen Rearview Mirror RTT pass (`384 × 112`) feeding both 3D interior mirror
+        // glass (`i_mirror_intglass`) and the top-center virtual interior mirror overlay.
+        let render_mirror_rtt = self.mirror_enabled
+            && (self.virtual_mirror_visible || self.has_3d_mirror_mesh)
+            && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
+        if render_mirror_rtt {
+            let mirror_cam = compute_rearview_camera(flare_body, self.car_interior_mirror_pos);
+            let mirror_aspect = MIRROR_RTT_WIDTH as f32 / MIRROR_RTT_HEIGHT as f32;
+            let mirror_vp = mirror_cam.view_projection(mirror_aspect);
+            let mirror_frustum = FrustumPlanes::from_reversed_z_view_proj(mirror_vp);
+            let mut mirror_u = frame_u;
+            mirror_u.view_proj = mirror_vp.to_cols_array_2d();
+            mirror_u.inv_view_proj = mirror_vp.inverse().to_cols_array_2d();
+            mirror_u.eye_pos = mirror_cam.eye.extend(1.0).to_array();
+            self.queue.write_buffer(
+                &self.mirror_renderer.frame_buffer,
+                0,
+                bytemuck::bytes_of(&mirror_u),
+            );
+
+            let mut mpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rbr_rearview_mirror_rtt_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.mirror_renderer.color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: f64::from(atmo.sky_horizon[0]),
+                            g: f64::from(atmo.sky_horizon[1]),
+                            b: f64::from(atmo.sky_horizon[2]),
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.mirror_renderer.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            mpass.set_pipeline(&self.sky_pipeline);
+            mpass.set_bind_group(0, &self.mirror_renderer.frame_bind_group, &[]);
+            mpass.draw(0..3, 0..1);
+
+            mpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            mpass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            let mut m_layer: Option<RenderLayer> = None;
+            let mut m_tex: Option<usize> = None;
+            for d in &self.draws {
+                // Skip player's own cabin/wheels/crew/mirror so rear lens has an unobstructed view.
+                if d.index_count == 0
+                    || d.layer == RenderLayer::Transparent
+                    || d.crew_role.is_some()
+                    || d.is_rearview_mirror
+                    || (1..=5).contains(&d.transform_slot)
+                    || d.transform_slot >= STEERING_WHEEL_SLOT
+                {
+                    continue;
+                }
+                if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
+                    if self.culling_enabled
+                        && !mirror_frustum.intersects_aabb(d.bounds_min, d.bounds_max)
+                    {
+                        continue;
+                    }
+                    let dist_sq = aabb_distance_sq(mirror_cam.eye, d.bounds_min, d.bounds_max);
+                    if dist_sq > 420.0 * 420.0 {
+                        continue;
+                    }
+                }
+                if m_layer != Some(d.layer) {
+                    let pipe = match d.layer {
+                        RenderLayer::Sky | RenderLayer::Opaque => &self.opaque_pipeline,
+                        RenderLayer::Cutout => &self.cutout_pipeline,
+                        RenderLayer::Transparent => &self.transparent_pipeline,
+                    };
+                    mpass.set_pipeline(pipe);
+                    mpass.set_bind_group(0, &self.mirror_renderer.frame_bind_group, &[]);
+                    m_layer = Some(d.layer);
+                }
+                if m_tex != Some(d.tex_set_idx) {
+                    mpass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
+                    m_tex = Some(d.tex_set_idx);
+                }
+                mpass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
+                mpass.draw_indexed(
+                    d.first_index..d.first_index + d.index_count,
+                    d.vertex_offset,
+                    0..1,
+                );
+            }
+        }
+
         {
             let depth_view = self.depth_view.as_ref().expect("depth view initialized");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1763,6 +2065,9 @@ impl Renderer {
 
             for d in &self.draws {
                 if d.index_count == 0 {
+                    continue;
+                }
+                if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                     continue;
                 }
                 if let Some((kind, pred_on)) = d.light_switch
@@ -1814,7 +2119,10 @@ impl Renderer {
                     pass.set_bind_group(0, &self.frame_bind_group, &[]);
                     cur_layer = Some(d.layer);
                 }
-                if cur_tex_set != Some(d.tex_set_idx) {
+                if d.is_rearview_mirror && render_mirror_rtt {
+                    pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
+                    cur_tex_set = None;
+                } else if cur_tex_set != Some(d.tex_set_idx) {
                     pass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
                     cur_tex_set = Some(d.tex_set_idx);
                 }
@@ -1827,6 +2135,13 @@ impl Renderer {
                 stats.main_draws_submitted += 1;
                 stats.main_tris_submitted += u64::from(d.index_count / 3);
             }
+
+            // 2a. 3D Stage-Start Digital Countdown Clock (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`).
+            self.live_world_renderer.draw_start_clock(
+                &mut pass,
+                &self.cutout_pipeline,
+                &self.frame_bind_group,
+            );
 
             // 2b. Live 6-DOF tumbling breakable trackside props (fences, poles, markers).
             self.live_world_renderer.draw_dynamic_props(
@@ -1850,6 +2165,12 @@ impl Renderer {
         // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass (`WS_Broken.dds`).
         self.windscreen_renderer
             .render(&self.queue, &mut encoder, target_view, width, height);
+
+        // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
+        if render_mirror_rtt && self.virtual_mirror_visible && self.menu_state.is_none() {
+            self.mirror_renderer
+                .render_overlay(&self.queue, &mut encoder, target_view, width, height);
+        }
 
         if self.hud_state.is_some() || self.menu_state.is_some() {
             self.hud_renderer.render(

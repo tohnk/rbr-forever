@@ -10,9 +10,9 @@ use rbr_formats::ini::{CarIniData, CarLightKind, IniDoc, parse_car_ini};
 use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperSide};
 
 use crate::scene::{
-    BtbShaderMode, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex, LodClass,
-    RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
-    WIPER_RIGHT_SLOT,
+    BtbShaderMode, CarCrewAnchors, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface,
+    GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset,
+    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
 
@@ -382,9 +382,29 @@ pub fn load_car_into_scene(
         } else {
             0.0
         };
-        let is_window_mesh = mesh_low.contains("window")
-            || mesh_low.contains("windscreen")
-            || mesh_low.contains("glass");
+        let is_rearview_mirror = !opts.as_ghost
+            && (mesh_low.contains("mirror_intglass")
+                || mesh_low.contains("mirrorglass_int")
+                || mesh_low == "i_mirror_int");
+        let is_window_mesh = !is_rearview_mirror
+            && (mesh_low.contains("window")
+                || mesh_low.contains("windscreen")
+                || mesh_low.contains("glass"));
+
+        if is_rearview_mirror {
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0u32;
+            for p in &mesh.positions {
+                let wp = mesh_mat.transform_point3(Vec3::from(*p));
+                if wp.is_finite() {
+                    sum += wp;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                scene.car_crew_anchors.interior_mirror_pos = Some(sum / cnt as f32);
+            }
+        }
 
         if mesh.face_blocks.is_empty() {
             let ibase = scene.indices.len() as u32;
@@ -413,14 +433,20 @@ pub fn load_car_into_scene(
                 specular_color: [1.0, 1.0, 1.0],
                 alpha_cutout: false,
                 alpha_ref: 0.0,
-                lit: true,
+                lit: !is_rearview_mirror,
                 is_sky: false,
                 emissive_boost,
-                base_color: [0.7, 0.7, 0.72, if is_window_mesh { 0.4 } else { 1.0 }],
+                base_color: if is_rearview_mirror {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    [0.7, 0.7, 0.72, if is_window_mesh { 0.4 } else { 1.0 }]
+                },
                 shininess: 32.0,
                 transform_slot,
                 light_switch,
                 detachable_panel,
+                crew_role: None,
+                is_rearview_mirror,
             });
             continue;
         }
@@ -469,11 +495,16 @@ pub fn load_car_into_scene(
                     shininess: 24.0,
                 });
 
-            let is_glass = is_window_mesh
-                || ini_shader.contains("glass")
-                || mat_name_low.contains("glass")
-                || resolved.transparent;
-            let is_cutout = resolved.transparent
+            let is_mirror_fb = is_rearview_mirror
+                || (!opts.as_ghost
+                    && (mat_name_low.contains("mirror_int") || mat_name_low.contains("mirrorglass")));
+            let is_glass = !is_mirror_fb
+                && (is_window_mesh
+                    || ini_shader.contains("glass")
+                    || mat_name_low.contains("glass")
+                    || resolved.transparent);
+            let is_cutout = !is_mirror_fb
+                && resolved.transparent
                 && !is_window_mesh
                 && !ini_shader.contains("glass")
                 && !mat_name_low.contains("glass");
@@ -523,11 +554,13 @@ pub fn load_car_into_scene(
                 specular_color: [1.0, 1.0, 1.0],
                 alpha_cutout: if opts.as_ghost { false } else { is_cutout },
                 alpha_ref: 0.35,
-                lit: true,
+                lit: !is_mirror_fb,
                 is_sky: false,
                 emissive_boost,
                 base_color: if opts.as_ghost {
                     [0.36, 0.86, 1.0, 0.34]
+                } else if is_mirror_fb {
+                    [1.0, 1.0, 1.0, 1.0]
                 } else if resolved.tex0 != 0 {
                     [1.0, 1.0, 1.0, alpha]
                 } else {
@@ -573,8 +606,47 @@ pub fn load_car_into_scene(
                 transform_slot,
                 light_switch,
                 detachable_panel,
+                crew_role: None,
+                is_rearview_mirror: is_mirror_fb,
             });
         }
+    }
+
+    if !opts.as_ghost {
+        // Extract LocoMotion car dummy anchors (`D_driver_use`, `D_codriver_use`, `D_hand L/R`,
+        // `D_hand R_gear`, `D_hand R_handbrake` — `LocoMotion.dll!0x1001d630`).
+        let mut anchors = CarCrewAnchors {
+            interior_mirror_pos: scene.car_crew_anchors.interior_mirror_pos,
+            ..CarCrewAnchors::default()
+        };
+        let resolve_shifted = |name: &str| -> Option<Mat4> {
+            car_scene
+                .find_node_world_matrix(name)
+                .map(|m| local_shift * Mat4::from_cols_array_2d(&m))
+        };
+        anchors.driver_node = resolve_shifted("D_driver_use");
+        anchors.codriver_node = resolve_shifted("D_codriver_use");
+        anchors.hand_l_pos = resolve_shifted("D_hand L").map(|m| m.w_axis.truncate());
+        anchors.hand_r_pos = resolve_shifted("D_hand R").map(|m| m.w_axis.truncate());
+        anchors.hand_r_gear_pos = resolve_shifted("D_hand R_gear")
+            .or_else(|| resolve_shifted("Point_gearbox"))
+            .map(|m| m.w_axis.truncate());
+        anchors.hand_r_handbrake_pos =
+            resolve_shifted("D_hand R_handbrake").map(|m| m.w_axis.truncate());
+        scene.car_crew_anchors = anchors;
+
+        // Attach authentic animated interior driver (`SGS/richard.sgs`) & co-driver (`SGS/robert.sgs`)
+        // matching `RBR!0x00466710` (`scripts/richard.lua`, `scripts/robert.lua`).
+        crate::live_world::load_interior_crew_into_scene(
+            game_root,
+            opts.dynamic_car,
+            if opts.dynamic_car {
+                Mat4::IDENTITY
+            } else {
+                car_to_world_static * local_shift.inverse()
+            },
+            scene,
+        );
     }
 
     if opts.as_ghost {

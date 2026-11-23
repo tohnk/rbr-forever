@@ -192,6 +192,26 @@ pub struct DlsParticleEmitter {
     pub flags: u32,
 }
 
+/// One sound/ambient/flyby emitter record from section 5 (`section_offsets[5]`, 28 bytes on disk,
+/// `RBR!0x00479020` lines 730–782 — e.g. `"Heli"` flyby zones).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DlsSoundEmitter {
+    pub node_id: u32,
+    pub name: String,
+    pub volume: f32,
+    pub flags: u32,
+    /// `[min_dist, max_dist, driveline_trigger_m]` or 3D spatial parameters.
+    pub params: [f32; 3],
+}
+
+/// One named node reference from section 9 (`section_offsets[9]`, 8 bytes on disk, `RBR!0x00479020`
+/// lines 180–199 & `0x005fe890` — e.g. `start_animation1`, `start_animation2`, `end_animation0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DlsNamedNodeRef {
+    pub node_id: u32,
+    pub name: String,
+}
+
 /// Complete parsed `.dls` (`MINAATAD`) file.
 #[derive(Debug, Clone)]
 pub struct DlsFile {
@@ -204,8 +224,10 @@ pub struct DlsFile {
     pub camera_nodes: Vec<DlsCameraNode>,
     pub camera_descriptors: Vec<DlsCameraDescriptor>,
     pub particle_emitters: Vec<DlsParticleEmitter>,
+    pub sound_emitters: Vec<DlsSoundEmitter>,
     pub respawn_spheres: Vec<DlsSphere>,
     pub helicopter_sphere: Option<DlsSphere>,
+    pub named_nodes: Vec<DlsNamedNodeRef>,
 }
 
 impl DlsFile {
@@ -487,6 +509,32 @@ impl DlsFile {
             }
         }
 
+        // Section 5 (`local_3c`): 28-byte sound/flyby emitters (`RBR!0x00479020`).
+        let mut sound_emitters = Vec::new();
+        if section_offsets[5] >= 0 {
+            let off = checked_section_offset(data.len(), section_offsets[5], "dls.sound_emitters")?;
+            let mut sr5 = Reader::new(data);
+            sr5.seek(off)?;
+            let count = sr5.read_u32()? as usize;
+            if count <= 4096 {
+                sound_emitters.reserve(count);
+                for _ in 0..count {
+                    let node_id = sr5.read_u32()?;
+                    let name_off = sr5.read_u32()?;
+                    let volume = sr5.read_f32()?;
+                    let flags = sr5.read_u32()?;
+                    let params = sr5.read_vec3()?;
+                    sound_emitters.push(DlsSoundEmitter {
+                        node_id,
+                        name: read_pool_str(name_off),
+                        volume,
+                        flags,
+                        params,
+                    });
+                }
+            }
+        }
+
         // Section 6 (`local_38`): respawn spheres (`[f32; 4]`).
         let mut respawn_spheres = Vec::new();
         if section_offsets[6] >= 0 {
@@ -519,6 +567,26 @@ impl DlsFile {
             None
         };
 
+        // Section 9 (`local_2c`): named node references `(node_id, str_off)` (`RBR!0x00479020`, `0x005fe890`).
+        let mut named_nodes = Vec::new();
+        if section_offsets[9] >= 0 {
+            let off = checked_section_offset(data.len(), section_offsets[9], "dls.named_nodes")?;
+            let mut nr9 = Reader::new(data);
+            nr9.seek(off)?;
+            let count = nr9.read_u32()? as usize;
+            if count <= 4096 {
+                named_nodes.reserve(count);
+                for _ in 0..count {
+                    let node_id = nr9.read_u32()?;
+                    let name_off = nr9.read_u32()?;
+                    named_nodes.push(DlsNamedNodeRef {
+                        node_id,
+                        name: read_pool_str(name_off),
+                    });
+                }
+            }
+        }
+
         Ok(Self {
             major_version,
             minor_version,
@@ -529,9 +597,22 @@ impl DlsFile {
             camera_nodes,
             camera_descriptors,
             particle_emitters,
+            sound_emitters,
             respawn_spheres,
             helicopter_sphere,
+            named_nodes,
         })
+    }
+
+    /// Resolves a `.dls` section-9 named node (`start_animation1`, `end_animation0`, etc.) to its
+    /// authored 56-byte `DlsCameraNode` 3D pose from section 2 (`RBR!0x00479020`, `0x005fe890`).
+    #[must_use]
+    pub fn resolve_named_node(&self, name: &str) -> Option<DlsCameraNode> {
+        let entry = self
+            .named_nodes
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(name))?;
+        self.camera_nodes.iter().copied().find(|c| c.id == entry.node_id)
     }
 
     /// Resolves all authored trackside TV camera zones along the `"Driveline"` animation set
@@ -714,5 +795,53 @@ mod tests {
             DlsFile::parse(b"MINAATAD\x13\x00\x00\x00\x00\x00\x00\x00"),
             Err(FormatError::UnsupportedVersion { version: 19, .. })
         ));
+    }
+
+    #[test]
+    fn parses_section5_and_section9_across_all_shipped_dls_stages() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps");
+        if !dir.is_dir() {
+            return;
+        }
+        let mut parsed = 0usize;
+        let mut with_named = 0usize;
+        let mut total_sound_emitters = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read Maps") {
+            let p = entry.expect("entry").path();
+            if p.extension().and_then(|s| s.to_str()) != Some("dls") {
+                continue;
+            }
+            let bytes = std::fs::read(&p).expect("read dls");
+            let dls = DlsFile::parse(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", p.display()));
+            parsed += 1;
+            if !dls.named_nodes.is_empty() {
+                with_named += 1;
+            }
+            total_sound_emitters += dls.sound_emitters.len();
+        }
+        assert!(parsed >= 80, "expected >=80 shipped .dls files, got {parsed}");
+        assert!(with_named >= 70, "expected >=70 stages with section 9 named nodes, got {with_named}");
+        assert!(total_sound_emitters >= 4, "expected Heli emitters in section 5, got {total_sound_emitters}");
+
+        // Verify track-10_O.dls section-9 named nodes (`start_animation1`, `end_animation1`)
+        // cross-reference exact `node_id`s inside sibling `track-10_O.lbs` chunk `(2, 0x0e)`!
+        let t10_dls = DlsFile::parse(&std::fs::read(dir.join("track-10_O.dls")).unwrap()).unwrap();
+        let t10_lbs =
+            crate::lbs::LbsFile::parse(&std::fs::read(dir.join("track-10_O.lbs")).unwrap())
+                .unwrap();
+        assert!(t10_dls.named_nodes.len() >= 4);
+        for nn in &t10_dls.named_nodes {
+            assert!(
+                t10_lbs
+                    .animated_placements
+                    .iter()
+                    .any(|p| p.node_id == nn.node_id),
+                "DLS section-9 named node '{}' (id={}) should match an LBS (2, 0x0e) placement",
+                nn.name,
+                nn.node_id
+            );
+        }
     }
 }

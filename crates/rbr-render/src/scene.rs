@@ -6,6 +6,7 @@ use rbr_formats::dds::DdsImage;
 use rbr_formats::ini::{
     CarIniData, CarLightFlareDef, CarLightKind, TrackWeatherPreset, WeatherPresetKind,
 };
+use rbr_formats::lbs::LbsAnimatedPlacement;
 use rbr_formats::sga::SgaAnimation;
 use rbr_formats::sgc::{SgcDeformData, SgcDetachablePanelKind};
 use rbr_formats::sgs::SgsCharacter;
@@ -69,20 +70,139 @@ pub struct DeformableCarMesh {
     pub deform: SgcDeformData,
 }
 
-/// CPU-retained `.sgs` skinned character + `.sga` animation clip placed in the scene so
+/// Interior rally crew seat role (`HedgeHog3D.dll!0x10007620`, `0x10066260`).
+///
+/// Allows hiding the driver mesh in driver-eye `Cockpit` camera (so the helmet/torso never clip
+/// the lens) while keeping the co-driver visible in the passenger seat and rendering both crew
+/// members from exterior cameras (`Chase`, `Hero`, `TV`, `Backseat`, `Free`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrewRole {
+    Driver,
+    CoDriver,
+}
+
+/// Live digital display state for the 3D stage-start countdown clock (`HedgeHog3D.dll!0x100706c0`,
+/// `0x10070b20`, `Textures/start_clock_digits.dds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartClockDisplayState {
+    pub active: bool,
+    pub minutes: u32,
+    pub seconds: u32,
+    pub centiseconds: u32,
+    /// `false` = red countdown light (`+0.27`), `true` = green GO light (`-0.27`).
+    pub green_light: bool,
+}
+
+impl Default for StartClockDisplayState {
+    fn default() -> Self {
+        Self {
+            active: true,
+            minutes: 0,
+            seconds: 5,
+            centiseconds: 0,
+            green_light: false,
+        }
+    }
+}
+
+impl StartClockDisplayState {
+    /// Formats a pre-start countdown (`remaining_s >= 0.0`, red light) or live stage clock
+    /// (`elapsed_s >= 0.0`, green light).
+    #[must_use]
+    pub fn from_seconds(seconds_total: f32, green_light: bool) -> Self {
+        let clamped = seconds_total.max(0.0);
+        let total_cs = (clamped * 100.0).round() as u32;
+        let centiseconds = total_cs % 100;
+        let total_s = total_cs / 100;
+        let seconds = total_s % 60;
+        let minutes = (total_s / 60).min(99);
+        Self {
+            active: true,
+            minutes,
+            seconds,
+            centiseconds,
+            green_light,
+        }
+    }
+
+    /// Returns the 8 glyph indices into `Textures/start_clock_digits.dds` (`0..=9`, `10` = `:`)
+    /// matching `HedgeHog3D.dll!0x10070b20` (`MM:SS:CC`, UV stride `0.078125`).
+    #[must_use]
+    pub const fn glyph_indices(self) -> [u32; 8] {
+        [
+            (self.minutes / 10) % 10,
+            self.minutes % 10,
+            10,
+            (self.seconds / 10) % 10,
+            self.seconds % 10,
+            10,
+            (self.centiseconds / 10) % 10,
+            self.centiseconds % 10,
+        ]
+    }
+}
+
+/// Car-local `.sgc` dummy node anchors extracted for LocoMotion interior driver/co-driver rigging
+/// (`LocoMotion.dll!0x1001d630`).
+#[derive(Debug, Clone, Default)]
+pub struct CarCrewAnchors {
+    /// Car-local `D_driver_use` seat anchor matrix (shifted by `car_ground_offset_y`).
+    pub driver_node: Option<Mat4>,
+    /// Car-local `D_codriver_use` seat anchor matrix (shifted by `car_ground_offset_y`).
+    pub codriver_node: Option<Mat4>,
+    /// Car-local `D_hand L` steering-wheel left-hand target.
+    pub hand_l_pos: Option<Vec3>,
+    /// Car-local `D_hand R` steering-wheel right-hand target.
+    pub hand_r_pos: Option<Vec3>,
+    /// Car-local `D_hand R_gear` / `Point_gearbox` gearstick target.
+    pub hand_r_gear_pos: Option<Vec3>,
+    /// Car-local `D_hand R_handbrake` handbrake target.
+    pub hand_r_handbrake_pos: Option<Vec3>,
+    /// Car-local rearview interior mirror centroid (for rear RTT camera placement).
+    pub interior_mirror_pos: Option<Vec3>,
+}
+
+/// Runtime animation state & proximity behavior for an `.sgs` skinned character instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharacterBehaviorKind {
+    /// Static looping idle/countdown clip.
+    StaticLoop,
+    /// Interior rally driver rigged via `LM_Driver.ini` (`LocoMotion.dll!0x1001ea00`).
+    InteriorDriver,
+    /// Interior rally co-driver reading pacenotes in passenger seat.
+    InteriorCoDriver,
+    /// Stage start-line countdown marshal synced to start-clock countdown.
+    StartMarshal,
+    /// Trackside photographer / media / marshal switching to dodge/action clip when car approaches.
+    TracksideReactive,
+    /// Trackside wildlife hazard (`deer_01`, `moose_01`, `bird_03`, etc.) bolting when car approaches.
+    WildlifeHazard,
+}
+
+/// CPU-retained `.sgs` skinned character + `.sga` animation clip(s) placed in the scene so
 /// `Renderer::update_animated_characters` can stream live posed vertices into VRAM each frame.
 #[derive(Debug, Clone)]
 pub struct AnimatedCharacterInstance {
     pub name: String,
     pub character: SgsCharacter,
     pub animation: Option<SgaAnimation>,
-    /// World placement matrix in `rbr-render` LH Y-up space.
+    /// Optional secondary action/startle/dodge `.sga` clip played when triggered by car proximity.
+    pub action_animation: Option<SgaAnimation>,
+    /// World placement matrix (for `transform_slot == 0`) or car-local seat matrix (`slot == 1`).
     pub world_matrix: Mat4,
-    /// Coordinate scale from `.sgs` raw units (millimeters) to meters (`0.001`).
+    /// Dynamic transform slot (`0` = world static trackside, `1` = attached to car body).
+    pub transform_slot: u32,
+    /// Coordinate scale from `.sgs` raw units to meters (`0.001` mm or calibrated per-species).
     pub unit_scale: f32,
     /// Phase offset (seconds) so multiple spectators/marshals do not move in lockstep.
     pub time_offset_s: f32,
-    /// Per-mesh `(vertex_start, vertex_count, base_vertices)` slices in `SceneData::vertices`.
+    /// Behavior state machine governing playback & car-proximity reactions.
+    pub behavior: CharacterBehaviorKind,
+    /// Proximity trigger radius in meters for `TracksideReactive` / `WildlifeHazard` (`0.0` = always idle).
+    pub trigger_radius_m: f32,
+    /// Elapsed seconds since this character was triggered (`None` if still in idle state).
+    pub triggered_elapsed_s: Option<f32>,
+    /// Per-mesh `(vertex_start, base_vertices)` slices in `SceneData::vertices`.
     pub mesh_slices: Vec<(u32, Vec<GpuVertex>)>,
 }
 
@@ -245,6 +365,10 @@ pub struct DrawSurface {
     pub light_switch: Option<(CarLightKind, bool)>,
     /// Optional detachable panel association (for hiding or decoupling light flares on detached panels).
     pub detachable_panel: Option<SgcDetachablePanelKind>,
+    /// Optional interior crew role (`Driver` hidden in driver-eye `Cockpit` camera).
+    pub crew_role: Option<CrewRole>,
+    /// When `true`, binds the live offscreen rearview-mirror RTT texture instead of `tex0`.
+    pub is_rearview_mirror: bool,
 }
 
 /// Loaded texture ready for GPU upload (either parsed DDS or fallback RGBA8).
@@ -541,6 +665,14 @@ pub struct SceneData {
     pub animated_characters: Vec<AnimatedCharacterInstance>,
     /// Ghost car wheel hub pivot centers `[LF, RF, LB, RB]` (`CarLoadOptions::as_ghost`).
     pub ghost_wheel_pivots: [Vec3; 4],
+    /// World placement transform of the stage's 3D `START_CLOCK` InteractiveObject (`HedgeHog3D.dll!0x100706c0`).
+    pub start_clock_matrix: Option<Mat4>,
+    /// Car-local `.sgc` dummy node anchors for interior driver/co-driver rigging & mirror camera.
+    pub car_crew_anchors: CarCrewAnchors,
+    /// Inferred RBR `Scripts.rbz` region folder (`"arctic"`, `"canberra"`, `"hokkaido"`, `"montblanc"`, `"pirelli"`, `"ramada"`).
+    pub stage_region: String,
+    /// Stage-authored trackside animated character/hazard placements decoded from `.lbs` chunk `(2, 0x0e)`.
+    pub stage_animated_placements: Vec<LbsAnimatedPlacement>,
     pub stage_textures_resolved: usize,
     pub stage_textures_total: usize,
     pub car_textures_resolved: usize,
@@ -572,6 +704,10 @@ impl SceneData {
             deformable_car_meshes: Vec::new(),
             animated_characters: Vec::new(),
             ghost_wheel_pivots: [Vec3::ZERO; 4],
+            start_clock_matrix: None,
+            car_crew_anchors: CarCrewAnchors::default(),
+            stage_region: "pirelli".to_string(),
+            stage_animated_placements: Vec::new(),
             stage_textures_resolved: 0,
             stage_textures_total: 0,
             car_textures_resolved: 0,
