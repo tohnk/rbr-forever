@@ -265,36 +265,43 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let v = normalize(frame.eye_pos.xyz - in.world_pos);
     let h = normalize(sun_l + v);
     let wetness = clamp(frame.weather_params.x, 0.0, 1.0);
-    let spec_alpha = clamp(frame.weather_params.y, 0.05, 1.0);
-    let spec_gloss = clamp(frame.weather_params.z, 8.0, 180.0);
-    let terr_refl = clamp(frame.weather_params.w, 0.0, 1.0);
+    let spec_alpha = clamp(frame.weather_params.y, 0.05, 0.85);
+    let spec_gloss = clamp(frame.weather_params.z, 40.0, 128.0);
+    let terr_refl = clamp(frame.weather_params.w, 0.0, 0.40);
     let sky_horiz_lin = pow(frame.sky_horizon.rgb, vec3<f32>(2.2));
     let sky_zenith_lin = pow(frame.sky_zenith.rgb, vec3<f32>(2.2));
+    let sky_horiz_luma = dot(sky_horiz_lin, vec3<f32>(0.299, 0.587, 0.114));
+    // Muted canopy-damped sky reflection environment so wet roads/cars never wash out white or blue.
+    let wet_env_lin = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.22) * 0.34;
+    let sun_vis_wet = shadow_vis * max(1.0 - frame.fog_params.z * 0.75, 0.14);
     var lit_rgb: vec3<f32>;
 
     if (draw.flags.w > 0.5) {
-        // Lit car / character / dynamic prop surface: directional sun (shadow-modulated) + hemisphere ambient + Blinn-Phong + Fresnel + emissive.
+        // Lit car / character / dynamic prop surface: neutral hemisphere ambient + directional sun + Fresnel clearcoat.
         let lit_surface = surface * in.color.rgb;
         let ndl = max(dot(n_geom, sun_l), 0.0);
         let hemi = n_geom.y * 0.5 + 0.5;
-        let sky_amb = sky_horiz_lin * 0.28
-            + pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.25;
-        let ground_amb = vec3<f32>(0.08, 0.08, 0.07);
+        let amb_lin = pow(frame.ambient_color.rgb, vec3<f32>(2.2));
+        let sky_tint = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.32);
+        let sky_amb = amb_lin * 0.38 + sky_tint * 0.16;
+        let ground_amb = vec3<f32>(0.08, 0.08, 0.075);
         let ambient = mix(ground_amb, sky_amb, hemi);
 
-        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * ndl * 0.90 * shadow_vis;
-        let shininess = max(draw.extra.y, 8.0) * (1.0 + wetness * 0.8);
+        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * ndl * 0.88 * shadow_vis;
+        let shininess = max(draw.extra.y, 12.0) * (1.0 + wetness * 0.45);
         let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis;
-        let fresnel_base = 0.02 + 0.14 * pow(1.0 - max(dot(n_geom, v), 0.0), 4.0);
-        let fresnel = fresnel_base * (1.0 + wetness * 0.65);
-        let refl_col = mix(
+        let fresnel_base = 0.02 + 0.11 * pow(1.0 - max(dot(n_geom, v), 0.0), 4.5);
+        let fresnel = fresnel_base * (1.0 + wetness * 0.30);
+        let raw_refl = mix(
             sky_horiz_lin,
             sky_zenith_lin,
             clamp(reflect(-v, n_geom).y, 0.0, 1.0),
         );
+        let refl_luma = dot(raw_refl, vec3<f32>(0.299, 0.587, 0.114));
+        let refl_col = mix(vec3<f32>(refl_luma), raw_refl, 0.42);
 
         lit_rgb = lit_surface * (ambient + diff)
-            + vec3<f32>(1.0, 0.97, 0.92) * (spec_pow * (0.25 + wetness * 0.22))
+            + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * (0.24 + wetness * 0.12))
             + refl_col * fresnel
             + lit_surface * max(draw.spec_color.w, 0.0);
     } else if (btb_mode == 1u || btb_mode == 2u || btb_mode == 3u) {
@@ -317,26 +324,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // `BTB_DiffuseSpecular.fx` / `BTB_DiffuseBumpSpecular.fx` uses `specularLevel = 0.5`.
             spec_term = s3.rgb * draw.spec_color.rgb * sp * 0.5 * shadow_vis;
         }
-        var btb_surf = surface;
-        var wet_sheen = vec3<f32>(0.0);
+        var btb_rgb = surface * (amb + diff) + spec_term;
         if (wetness > 0.01 && draw.extra.x < 0.5 && draw.flags.y < 0.5) {
-            let up_facing = smoothstep(0.62, 0.95, n_eff.y);
+            let up_facing = smoothstep(0.72, 0.97, n_eff.y);
+            let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
+            let wet_mask = 1.0 - greenness * 0.88;
             let p_noise = 0.5
                 + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
                 + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
-            let puddle = smoothstep(0.20, 0.85, p_noise);
-            btb_surf *= 1.0 - wetness * up_facing * (0.14 + 0.12 * puddle);
+            let puddle = smoothstep(0.32, 0.85, p_noise);
+            btb_rgb *= 1.0 - wetness * up_facing * (0.16 + 0.14 * puddle);
             let ndv = max(dot(n_eff, v), 0.0);
-            let wet_fresnel = (0.04 + 0.42 * pow(1.0 - ndv, 3.5)) * wetness * up_facing * (0.45 + 0.55 * puddle);
-            let wet_spec = pow(max(dot(n_eff, h), 0.0), spec_gloss * 0.75) * spec_alpha * wetness * up_facing * (0.6 + 0.8 * puddle);
-            wet_sheen = sky_horiz_lin * (wet_fresnel * (0.45 + terr_refl * 1.8))
-                + vec3<f32>(0.92, 0.95, 1.0) * (wet_spec * 0.65);
+            let grazing = pow(1.0 - ndv, 5.0);
+            let tex_grain = clamp(dot(surface, vec3<f32>(0.299, 0.587, 0.114)) * 3.0, 0.30, 1.10);
+            let fresnel_w = clamp(
+                (0.008 + 0.12 * grazing) * wetness * up_facing * wet_mask
+                    * (0.25 + 0.75 * puddle) * (0.55 + 0.45 * tex_grain) * (0.75 + terr_refl * 1.8),
+                0.0,
+                0.22,
+            );
+            let wet_spec = pow(max(dot(n_eff, h), 0.0), spec_gloss)
+                * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
+            btb_rgb = mix(btb_rgb, wet_env_lin, fresnel_w) + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
         }
-        lit_rgb = btb_surf * (amb + diff) + spec_term + wet_sheen;
+        lit_rgb = btb_rgb;
     } else {
         // Pre-lit stage geometry (classic `.lbs` + `BTB_Diffuse` / `BTB_DiffuseMultiplyAdd`):
         // D3D9 baked vertex colour modulation linearized for sRGB target + directional shadow darkening
-        // + rain-soaked wet-road specular & puddle Fresnel sheen (`HedgeHog3D.dll!0x100526f0`).
+        // + energy-conserving rain-soaked darkening & subtle grazing puddle sheen (`HedgeHog3D.dll!0x100526f0`).
         let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
         let is_sky_surf = draw.extra.x > 0.5;
         let shadow_mod = select(
@@ -345,26 +360,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             is_sky_surf,
         );
         // Slightly dim pre-lit terrain under overcast/storm skies so weather changes atmosphere naturally.
-        let overcast_dim = select(1.0 - frame.fog_params.z * 0.18, 1.0 - frame.fog_params.z * 0.22, is_sky_surf);
+        let overcast_dim = select(1.0 - frame.fog_params.z * 0.16, 1.0 - frame.fog_params.z * 0.20, is_sky_surf);
         var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
         if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
-            let up_facing = smoothstep(0.62, 0.95, n_geom.y);
+            let up_facing = smoothstep(0.72, 0.97, n_geom.y);
+            // Keep grass/moss verges matte & darker when rain-soaked rather than shiny mirrors.
+            let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
+            let wet_mask = 1.0 - greenness * 0.88;
             let p_noise = 0.5
                 + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
                 + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
-            let puddle = smoothstep(0.20, 0.85, p_noise);
-            // Rain-soaked asphalt & gravel darkens porous diffuse albedo while gaining mirror-like puddle sheen.
-            stage_rgb *= 1.0 - wetness * up_facing * (0.15 + 0.13 * puddle);
+            let puddle = smoothstep(0.32, 0.85, p_noise);
+            // Rain-soaked asphalt & gravel darkens porous diffuse albedo while preserving grain contrast.
+            stage_rgb *= 1.0 - wetness * up_facing * (0.18 + 0.14 * puddle);
             let ndv = max(dot(n_geom, v), 0.0);
-            let wet_fresnel = (0.04 + 0.45 * pow(1.0 - ndv, 3.2)) * wetness * up_facing * (0.40 + 0.60 * puddle);
-            let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss * 0.65)
-                * spec_alpha
-                * wetness
-                * up_facing
-                * (0.55 + 0.85 * puddle);
-            let sky_refl = mix(sky_horiz_lin, sky_zenith_lin, clamp(reflect(-v, n_geom).y, 0.0, 1.0));
-            stage_rgb += sky_refl * (wet_fresnel * (0.52 + terr_refl * 1.9))
-                + vec3<f32>(0.90, 0.94, 1.0) * (wet_spec * 0.65);
+            let grazing = pow(1.0 - ndv, 5.0);
+            let tex_grain = clamp(dot(surface, vec3<f32>(0.299, 0.587, 0.114)) * 3.0, 0.30, 1.10);
+            let fresnel_w = clamp(
+                (0.008 + 0.12 * grazing) * wetness * up_facing * wet_mask
+                    * (0.25 + 0.75 * puddle) * (0.55 + 0.45 * tex_grain) * (0.75 + terr_refl * 1.8),
+                0.0,
+                0.22,
+            );
+            let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss)
+                * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
+            stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
+                + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
         }
         lit_rgb = stage_rgb;
     }
@@ -373,10 +394,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist = length(in.world_pos - frame.eye_pos.xyz);
     let fog_start = frame.fog_color.w;
     let fog_end = frame.fog_params.x;
-    let fog_max = clamp(frame.fog_params.y, 0.25, 0.96);
+    let fog_max = clamp(frame.fog_params.y, 0.18, 0.92);
     let raw_fog = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
     let fog_factor = select(raw_fog * fog_max, raw_fog * (fog_max * 0.55), draw.extra.x > 0.5);
-    let fog_lin = mix(sky_horiz_lin, pow(frame.fog_color.rgb, vec3<f32>(2.2)), clamp(frame.fog_params.z + 0.25, 0.0, 1.0));
+    let fog_lin = pow(frame.fog_color.rgb, vec3<f32>(2.2));
     let final_rgb = mix(lit_rgb, fog_lin, fog_factor);
 
     // Gentle highlight compression without lifting shadows or midtones.

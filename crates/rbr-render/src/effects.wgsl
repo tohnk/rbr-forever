@@ -107,13 +107,9 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
     let dist = length(in.world_pos - frame.eye_pos.xyz);
     let fog_start = frame.fog_color.w;
     let fog_end = frame.fog_params.x;
-    let fog_max = clamp(frame.fog_params.y, 0.25, 0.96);
+    let fog_max = clamp(frame.fog_params.y, 0.18, 0.92);
     let fog_factor = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0) * fog_max;
-    let fog_lin = mix(
-        pow(frame.sky_horizon.rgb, vec3<f32>(2.2)),
-        pow(frame.fog_color.rgb, vec3<f32>(2.2)),
-        clamp(frame.fog_params.z + 0.25, 0.0, 1.0),
-    );
+    let fog_lin = pow(frame.fog_color.rgb, vec3<f32>(2.2));
     let final_rgb = mix(rgb, fog_lin, fog_factor);
     let mapped = final_rgb / (vec3<f32>(1.0) + final_rgb * 0.22) * 1.05;
     return vec4<f32>(mapped, clamp(alpha, 0.0, 0.92));

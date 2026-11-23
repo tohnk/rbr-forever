@@ -2230,20 +2230,20 @@ impl ApplicationHandler for ViewerApp {
                                         if let Some(rig) = self.rig.as_mut() {
                                             let next_kind =
                                                 next_weather_preset_kind(rig.weather_preset.kind);
-                                            let cond_wet =
-                                                condition_wetness_factor(&self.cli.condition);
+                                            // Use the chosen weather preset's own natural surface wetness
+                                            // rather than forcing `--condition wet` into Clear weather.
                                             let preset = load_track_weather_preset(
                                                 &self.cli.game_root,
                                                 &rig.stage_spec,
                                                 next_kind,
-                                                cond_wet,
+                                                0.0,
                                             );
                                             if let Some(renderer) = self.renderer.as_mut() {
                                                 renderer.set_weather_preset(&preset);
                                             }
-                                            if preset.kind.is_rain() || preset.kind.is_snow() {
-                                                rig.sim.set_wipers(true);
-                                            }
+                                            rig.sim.set_wipers(
+                                                preset.kind.is_rain() || preset.kind.is_snow(),
+                                            );
                                             rig.weather_preset = preset;
                                         }
                                         return;

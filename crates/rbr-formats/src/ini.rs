@@ -992,11 +992,11 @@ impl WeatherPresetKind {
     pub const fn default_wetness(self) -> f32 {
         match self {
             Self::Clear | Self::PartlyCloudy => 0.0,
-            Self::Overcast | Self::LightFog => 0.25,
-            Self::HeavyFog => 0.40,
-            Self::LightRain => 0.72,
-            Self::HeavyRain => 1.0,
-            Self::LightSnow | Self::HeavySnow => 0.30,
+            Self::Overcast | Self::LightFog => 0.12,
+            Self::HeavyFog => 0.20,
+            Self::LightRain => 0.62,
+            Self::HeavyRain => 0.95,
+            Self::LightSnow | Self::HeavySnow => 0.18,
         }
     }
 
@@ -1470,9 +1470,13 @@ pub fn load_track_weather_preset(
 
     preset.kind = desired_weather;
     preset.precipitation_intensity = desired_weather.default_precipitation();
+    let eff_cond_wet = match desired_weather {
+        WeatherPresetKind::Clear | WeatherPresetKind::PartlyCloudy => condition_wetness.min(0.30),
+        _ => condition_wetness,
+    };
     preset.wetness = desired_weather
         .default_wetness()
-        .max(condition_wetness)
+        .max(eff_cond_wet)
         .clamp(0.0, 1.0);
     preset
 }

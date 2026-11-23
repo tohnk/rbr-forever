@@ -370,27 +370,12 @@ impl Atmosphere {
             (preset.car_shadow_alpha.clamp(0.20, 0.85) * (1.0 - overcast * 0.55)).clamp(0.12, 0.65);
 
         let fog = [
-            preset.fog_rgb[0].clamp(0.12, 0.98),
-            preset.fog_rgb[1].clamp(0.12, 0.98),
-            preset.fog_rgb[2].clamp(0.12, 0.98),
+            preset.fog_rgb[0].clamp(0.12, 0.96),
+            preset.fog_rgb[1].clamp(0.12, 0.96),
+            preset.fog_rgb[2].clamp(0.12, 0.96),
         ];
-        atmo.fog_color = fog;
-
-        let clear_horiz = [
-            (fog[0] * 1.05 + 0.08).clamp(0.20, 0.95),
-            (fog[1] * 1.05 + 0.08).clamp(0.20, 0.95),
-            (fog[2] * 1.05 + 0.10).clamp(0.25, 0.98),
-        ];
-        let clear_zenith = [
-            (fog[0] * 0.45).clamp(0.10, 0.55),
-            (fog[1] * 0.65).clamp(0.22, 0.72),
-            (fog[2] * 0.95 + 0.12).clamp(0.45, 0.92),
-        ];
-        let cloud_zenith = [
-            (fog[0] * 0.82).clamp(0.18, 0.92),
-            (fog[1] * 0.84).clamp(0.19, 0.92),
-            (fog[2] * 0.88).clamp(0.22, 0.95),
-        ];
+        // Neutralize overly saturated blue fog tints on clear skies into realistic pale aerial haze.
+        let fog_luma = fog[0] * 0.299 + fog[1] * 0.587 + fog[2] * 0.114;
         let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
             [
                 a[0] + (b[0] - a[0]) * t,
@@ -398,42 +383,76 @@ impl Atmosphere {
                 a[2] + (b[2] - a[2]) * t,
             ]
         };
-        atmo.sky_horizon = lerp3(clear_horiz, fog, overcast);
-        atmo.sky_zenith = lerp3(clear_zenith, cloud_zenith, overcast.max(1.0 - atmo.skybox_saturation * 1.4).clamp(0.0, 1.0));
-
-        let heavy_weather_fog = preset.use_fog
-            || matches!(
-                preset.kind,
-                WeatherPresetKind::Overcast
-                    | WeatherPresetKind::LightFog
-                    | WeatherPresetKind::HeavyFog
-                    | WeatherPresetKind::LightRain
-                    | WeatherPresetKind::HeavyRain
-                    | WeatherPresetKind::LightSnow
-                    | WeatherPresetKind::HeavySnow
-            );
-        atmo.use_fog = heavy_weather_fog;
-        if heavy_weather_fog {
-            atmo.fog_start = preset.fog_start.max(12.0);
-            atmo.fog_end = preset.fog_end.max(atmo.fog_start + 75.0);
-            atmo.fog_density = match preset.kind {
-                WeatherPresetKind::HeavyFog => 0.95,
-                WeatherPresetKind::HeavyRain | WeatherPresetKind::HeavySnow => 0.88,
-                WeatherPresetKind::LightFog
-                | WeatherPresetKind::LightRain
-                | WeatherPresetKind::LightSnow => 0.76,
-                _ => 0.64,
-            };
+        let neutral_haze = [
+            (fog_luma * 1.12 + 0.08).clamp(0.28, 0.92),
+            (fog_luma * 1.14 + 0.09).clamp(0.30, 0.93),
+            (fog_luma * 1.18 + 0.11).clamp(0.34, 0.96),
+        ];
+        let clear_horiz = lerp3(
+            [
+                (fog[0] * 1.05 + 0.08).clamp(0.24, 0.92),
+                (fog[1] * 1.05 + 0.08).clamp(0.26, 0.93),
+                (fog[2] * 1.02 + 0.08).clamp(0.30, 0.95),
+            ],
+            neutral_haze,
+            0.52,
+        );
+        let clear_zenith = [
+            (fog[0] * 0.45).clamp(0.14, 0.48),
+            (fog[1] * 0.68).clamp(0.28, 0.68),
+            (fog[2] * 0.96 + 0.08).clamp(0.50, 0.88),
+        ];
+        let cloud_zenith = [
+            (fog[0] * 0.80).clamp(0.20, 0.86),
+            (fog[1] * 0.82).clamp(0.21, 0.87),
+            (fog[2] * 0.85).clamp(0.23, 0.90),
+        ];
+        atmo.fog_color = if overcast < 0.35 {
+            lerp3(fog, neutral_haze, 0.55)
         } else {
-            atmo.fog_start = preset.fog_start.max(140.0);
-            atmo.fog_end = preset.fog_end.max(atmo.fog_start + 550.0);
-            atmo.fog_density = 0.50;
+            fog
+        };
+        atmo.sky_horizon = lerp3(clear_horiz, fog, overcast);
+        atmo.sky_zenith = lerp3(
+            clear_zenith,
+            cloud_zenith,
+            overcast.max(1.0 - atmo.skybox_saturation * 1.4).clamp(0.0, 1.0),
+        );
+
+        let heavy_weather_fog = matches!(
+            preset.kind,
+            WeatherPresetKind::Overcast
+                | WeatherPresetKind::LightFog
+                | WeatherPresetKind::HeavyFog
+                | WeatherPresetKind::LightRain
+                | WeatherPresetKind::HeavyRain
+                | WeatherPresetKind::LightSnow
+                | WeatherPresetKind::HeavySnow
+        );
+        atmo.use_fog = heavy_weather_fog || preset.use_fog;
+        if heavy_weather_fog {
+            let (min_start, min_span, density) = match preset.kind {
+                WeatherPresetKind::HeavyFog => (14.0, 125.0, 0.86),
+                WeatherPresetKind::LightFog => (24.0, 220.0, 0.70),
+                WeatherPresetKind::HeavyRain => (22.0, 195.0, 0.70),
+                WeatherPresetKind::HeavySnow => (18.0, 165.0, 0.76),
+                WeatherPresetKind::LightRain | WeatherPresetKind::LightSnow => (32.0, 260.0, 0.58),
+                _ => (60.0, 420.0, 0.46), // Overcast
+            };
+            atmo.fog_start = preset.fog_start.max(min_start);
+            atmo.fog_end = preset.fog_end.max(atmo.fog_start + min_span);
+            atmo.fog_density = density;
+        } else {
+            atmo.fog_start = preset.fog_start.max(220.0);
+            atmo.fog_end = preset.fog_end.max(atmo.fog_start + 950.0);
+            atmo.fog_density = if preset.use_fog { 0.36 } else { 0.26 };
         }
 
         atmo.wetness = preset.wetness.clamp(0.0, 1.0);
-        atmo.specular_alpha = preset.specular_alpha.clamp(0.05, 1.0);
-        atmo.specular_glossiness = preset.specular_glossiness.clamp(8.0, 180.0);
-        atmo.terrain_reflectance = preset.terrain_reflectance.clamp(0.0, 1.0);
+        atmo.specular_alpha = preset.specular_alpha.clamp(0.05, 0.85);
+        // RBR TrackSettings `Specular_Glossiness` is in ~2.5..8.0 scale; map to crisp Phong exponent.
+        atmo.specular_glossiness = (preset.specular_glossiness * 16.0).clamp(44.0, 128.0);
+        atmo.terrain_reflectance = preset.terrain_reflectance.clamp(0.0, 0.40);
         atmo.precipitation_intensity = preset.precipitation_intensity.clamp(0.0, 1.0);
         atmo
     }
