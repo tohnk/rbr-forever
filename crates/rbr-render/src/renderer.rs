@@ -6,18 +6,21 @@ use std::collections::BTreeMap;
 use bytemuck::{Pod, Zeroable};
 use rbr_formats::dds::{DdsFormat, DdsImage};
 use rbr_formats::ini::{CarLightFlareDef, CarLightKind, TrackWeatherPreset};
+use rbr_formats::sgc::SgcDetachablePanelKind;
 use wgpu::util::DeviceExt;
 
 use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::hud::{HudRenderer, HudState, MenuOverlayState};
 use crate::live_world::LiveWorldRenderer;
+use crate::particle_atlas::ShippedSpriteAtlases;
 use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, DETACHABLE_PANEL_SLOT_BASE,
     DeformableCarMesh, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats,
     GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT, SceneData,
     TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
+use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
 use crate::{RenderError, Result};
 
 /// Number of directional shadow-map cascades (near car/road, mid trees/buildings, far terrain).
@@ -64,6 +67,12 @@ struct FrameUniform {
     sky_horizon: [f32; 4],
     shadow_params: [f32; 4],
     weather_params: [f32; 4],
+    headlight_pos_l: [f32; 4],
+    headlight_dir_l: [f32; 4],
+    headlight_pos_r: [f32; 4],
+    headlight_dir_r: [f32; 4],
+    headlight_color: [f32; 4],
+    headlight_params: [f32; 4],
     models: [[[f32; 4]; 4]; MAX_MODEL_SLOTS],
 }
 
@@ -72,6 +81,15 @@ struct FrameUniform {
 struct ShadowCascadeUniform {
     light_view_proj: [[f32; 4]; 4],
     meta: [u32; 4],
+}
+
+struct HeadlightUniforms {
+    pos_l: [f32; 4],
+    dir_l: [f32; 4],
+    pos_r: [f32; 4],
+    dir_r: [f32; 4],
+    color: [f32; 4],
+    params: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -134,6 +152,8 @@ pub struct Renderer {
 
     atmosphere: Atmosphere,
     models: [glam::Mat4; MAX_MODEL_SLOTS],
+    car_static_body_matrix: glam::Mat4,
+    car_is_dynamic: bool,
     car_wheel_pivots: [glam::Vec3; 4],
     car_steering_node_matrix: Option<glam::Mat4>,
     steer_wheel_angle_rad: f32,
@@ -144,6 +164,7 @@ pub struct Renderer {
     detached_panels: [DetachedPanelPose; 7],
     car_light_flares: Vec<CarLightFlareDef>,
     car_lights: VehicleLightState,
+    headlight_damage: [f32; 2],
     deformable_car_meshes: Vec<DeformableCarMesh>,
     applied_deform_revision: u32,
     animated_characters: Vec<AnimatedCharacterInstance>,
@@ -152,6 +173,8 @@ pub struct Renderer {
     depth_view: Option<wgpu::TextureView>,
     live_world_renderer: LiveWorldRenderer,
     effects_renderer: EffectsRenderer,
+    windscreen_renderer: WindscreenRenderer,
+    shipped_sprite_textures_loaded: usize,
     hud_renderer: HudRenderer,
     hud_state: Option<HudState>,
     menu_state: Option<MenuOverlayState>,
@@ -889,12 +912,21 @@ impl Renderer {
             .car_wiper_right_node
             .map_or(initial_body, |(n, _)| initial_body * n);
 
-        let mut effects_renderer =
-            EffectsRenderer::new(&device, &shadow_frame_bgl, config.color_format);
+        let atlases = ShippedSpriteAtlases::load(scene.game_root.as_deref());
+        let shipped_sprite_textures_loaded = atlases.shipped_textures_loaded;
+        let mut effects_renderer = EffectsRenderer::new(
+            &device,
+            &queue,
+            &shadow_frame_bgl,
+            config.color_format,
+            &atlases,
+        );
         effects_renderer.set_precipitation(
             scene.atmosphere.weather_kind.is_snow(),
             scene.atmosphere.precipitation_intensity,
         );
+        let windscreen_renderer =
+            WindscreenRenderer::new(&device, &queue, config.color_format, &atlases);
         let hud_renderer = HudRenderer::new(&device, &queue, config.color_format);
 
         Ok(Self {
@@ -926,6 +958,8 @@ impl Renderer {
             draws: gpu_draws,
             atmosphere: scene.atmosphere,
             models,
+            car_static_body_matrix: scene.car_initial_body_matrix,
+            car_is_dynamic: scene.car_is_dynamic,
             car_wheel_pivots: scene.car_wheel_pivots,
             car_steering_node_matrix: scene.car_steering_node_matrix,
             steer_wheel_angle_rad: 0.0,
@@ -936,6 +970,7 @@ impl Renderer {
             detached_panels: [DetachedPanelPose::default(); 7],
             car_light_flares: scene.car_light_flares.clone(),
             car_lights: VehicleLightState::default(),
+            headlight_damage: [0.0; 2],
             deformable_car_meshes: scene.deformable_car_meshes.clone(),
             applied_deform_revision: 0,
             animated_characters: scene.animated_characters.clone(),
@@ -944,6 +979,8 @@ impl Renderer {
             depth_view: None,
             live_world_renderer,
             effects_renderer,
+            windscreen_renderer,
+            shipped_sprite_textures_loaded,
             hud_renderer,
             hud_state: None,
             menu_state: None,
@@ -972,9 +1009,40 @@ impl Renderer {
         self.effects_renderer.update(wheels, dt);
     }
 
-    /// Clears all persistent skidmarks and live particle trails (e.g. on stage restart).
+    /// Clears all persistent skidmarks, particle trails, and 2D windscreen droplets (e.g. on stage restart).
     pub fn clear_effects(&mut self) {
         self.effects_renderer.clear();
+        self.windscreen_renderer.clear();
+    }
+
+    /// Advances 2D interior windscreen raindrop accumulation, airflow streaking, wiper clearing,
+    /// and cracked-glass overlay (`RBR!0x00451770`, `0x005f23f0`, `0x005f3960`, `0x005f5960`).
+    pub fn update_windscreen(&mut self, dt: f32, input: WindscreenOverlayInput) {
+        self.windscreen_renderer.step(dt, input);
+    }
+
+    /// Clears all active 2D windscreen droplets and fading wiper trails.
+    pub fn clear_windscreen(&mut self) {
+        self.windscreen_renderer.clear();
+    }
+
+    /// Returns the number of active 2D raindrops/snowflakes currently clinging to the windscreen.
+    #[must_use]
+    pub fn windscreen_drop_count(&self) -> usize {
+        self.windscreen_renderer.active_drop_count()
+    }
+
+    /// Returns the cumulative number of windscreen droplets cleared by sweeping wiper blades.
+    #[must_use]
+    pub const fn windscreen_wiped_total(&self) -> u64 {
+        self.windscreen_renderer.wiped_count_total()
+    }
+
+    /// Returns how many authentic shipped `.dds` sprite textures were decoded from
+    /// `Textures/particles.dat` and `Textures/WS_Broken.dds` (`11` when all shipped assets load).
+    #[must_use]
+    pub const fn shipped_sprite_textures_loaded(&self) -> usize {
+        self.shipped_sprite_textures_loaded
     }
 
     /// Returns `(skid_segment_count, active_particle_count)` for diagnostics and verification.
@@ -1039,7 +1107,9 @@ impl Renderer {
     ///
     /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930, rbr_sse_non4gb:0x005e2850
     pub fn set_weather_preset(&mut self, preset: &TrackWeatherPreset) {
-        let atmo = Atmosphere::from_weather_preset(preset);
+        let prev_night = self.atmosphere.night_dusk_factor;
+        let mut atmo = Atmosphere::from_weather_preset(preset);
+        atmo.night_dusk_factor = prev_night;
         self.atmosphere = atmo;
         self.effects_renderer
             .set_precipitation(preset.kind.is_snow(), atmo.precipitation_intensity);
@@ -1066,6 +1136,98 @@ impl Renderer {
     /// Updates active brake, reverse, and headlight illumination states (`HedgeHog3D.dll!0x10068e30`).
     pub fn set_vehicle_lights(&mut self, lights: VehicleLightState) {
         self.car_lights = lights;
+    }
+
+    /// Sets dusk/night atmospheric darkness (`0.0` daylight .. `0.7` twilight .. `1.0` full night).
+    pub fn set_night_dusk(&mut self, factor: f32) {
+        self.atmosphere.night_dusk_factor = factor.clamp(0.0, 1.0);
+    }
+
+    /// Returns the active dusk/night atmospheric darkness factor (`0.0..=1.0`).
+    #[must_use]
+    pub const fn night_dusk(&self) -> f32 {
+        self.atmosphere.night_dusk_factor
+    }
+
+    /// Sets left and right headlamp damage attenuation (`0.0` intact .. `1.0` smashed).
+    pub fn set_headlight_damage(&mut self, left_dmg: f32, right_dmg: f32) {
+        self.headlight_damage = [left_dmg.clamp(0.0, 1.0), right_dmg.clamp(0.0, 1.0)];
+    }
+
+    /// Computes world-space left & right dynamic car headlight spotlight uniforms
+    /// (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`).
+    fn compute_headlight_uniforms(&self) -> HeadlightUniforms {
+        let night = self.atmosphere.night_dusk_factor.clamp(0.0, 1.0);
+        let front_bumper_detached =
+            self.detached_panels[SgcDetachablePanelKind::FrontBumper.index()].detached;
+        let base_on = self.car_lights.headlights && !front_bumper_detached;
+        let body_mat = if self.car_is_dynamic {
+            self.models[1]
+        } else {
+            self.car_static_body_matrix
+        };
+
+        // Resolve left & right headlamp bulb anchors from `<car>.ini` `[Point_light_lf]`/`[Point_light_rf]`
+        // (`RBR!0x00469210`), falling back cleanly to RBR's binary defaults `(±0.55, 0.62, -1.95)`.
+        let mut left_local = glam::Vec3::new(0.55, 0.62, -1.95);
+        let mut right_local = glam::Vec3::new(-0.55, 0.62, -1.95);
+        let mut beam_rgb = [1.0f32, 0.96, 0.86];
+        let mut found_l = false;
+        let mut found_r = false;
+        for f in &self.car_light_flares {
+            if f.kind != CarLightKind::Headlight {
+                continue;
+            }
+            beam_rgb = [
+                f.color_rgb[0].clamp(0.5, 1.0),
+                f.color_rgb[1].clamp(0.5, 1.0),
+                f.color_rgb[2].clamp(0.5, 1.0),
+            ];
+            let part = f.car_part.to_ascii_lowercase();
+            let p = glam::Vec3::from(f.pos);
+            if part.contains("_lf") || (!found_l && p.x >= 0.0) {
+                left_local = p;
+                found_l = true;
+            } else if part.contains("_rf") || (!found_r && p.x < 0.0) {
+                right_local = p;
+                found_r = true;
+            }
+        }
+
+        // Aim beams slightly downward onto the road ahead (~4.5 deg pitch) with gentle left/right spread.
+        let aim_l_world = body_mat
+            .transform_vector3(glam::Vec3::new(0.04, -0.08, -1.0))
+            .normalize_or(glam::Vec3::Z);
+        let aim_r_world = body_mat
+            .transform_vector3(glam::Vec3::new(-0.04, -0.08, -1.0))
+            .normalize_or(glam::Vec3::Z);
+        let pos_l_world = body_mat.transform_point3(left_local);
+        let pos_r_world = body_mat.transform_point3(right_local);
+
+        // Boost perceived beam punch cleanly in dusk/night/fog/rain while keeping daylight realistic.
+        let env_boost = 1.0 + night * 1.15 + self.atmosphere.overcast_factor * 0.25;
+        let int_l = if base_on {
+            ((1.0 - self.headlight_damage[0] * 0.90) * env_boost).max(0.0)
+        } else {
+            0.0
+        };
+        let int_r = if base_on {
+            ((1.0 - self.headlight_damage[1] * 0.90) * env_boost).max(0.0)
+        } else {
+            0.0
+        };
+        let range = 95.0f32;
+        let outer_cos = 26.0f32.to_radians().cos();
+        let inner_cos = 11.0f32.to_radians().cos();
+
+        HeadlightUniforms {
+            pos_l: [pos_l_world.x, pos_l_world.y, pos_l_world.z, int_l],
+            dir_l: [aim_l_world.x, aim_l_world.y, aim_l_world.z, range],
+            pos_r: [pos_r_world.x, pos_r_world.y, pos_r_world.z, int_r],
+            dir_r: [aim_r_world.x, aim_r_world.y, aim_r_world.z, range],
+            color: [beam_rgb[0], beam_rgb[1], beam_rgb[2], outer_cos],
+            params: [inner_cos, night, self.atmosphere.wetness, 0.0],
+        }
     }
 
     /// Updates the 7 detachable car body panel transforms (`RBR!0x0046b160`, `0x0051fd00`).
@@ -1379,6 +1541,7 @@ impl Renderer {
             );
         }
 
+        let hl = self.compute_headlight_uniforms();
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
@@ -1434,19 +1597,31 @@ impl Renderer {
                 atmo.specular_glossiness,
                 atmo.terrain_reflectance,
             ],
+            headlight_pos_l: hl.pos_l,
+            headlight_dir_l: hl.dir_l,
+            headlight_pos_r: hl.pos_r,
+            headlight_dir_r: hl.dir_r,
+            headlight_color: hl.color,
+            headlight_params: hl.params,
             models: self.models.map(|m| m.to_cols_array_2d()),
         };
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
         self.effects_renderer.upload(&self.queue, camera);
         let detached_flags = self.detached_panels.map(|p| p.detached);
+        let flare_body = if self.car_is_dynamic {
+            self.models[1]
+        } else {
+            self.car_static_body_matrix
+        };
         self.live_world_renderer.update_light_flares(
             &self.queue,
             camera,
-            self.models[1],
+            flare_body,
             &self.car_light_flares,
             self.car_lights,
             detached_flags,
+            atmo.wetness,
         );
 
         let mut stats = FrameRenderStats {
@@ -1671,6 +1846,10 @@ impl Renderer {
             self.live_world_renderer
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
+
+        // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass (`WS_Broken.dds`).
+        self.windscreen_renderer
+            .render(&self.queue, &mut encoder, target_view, width, height);
 
         if self.hud_state.is_some() || self.menu_state.is_some() {
             self.hud_renderer.render(

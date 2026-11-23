@@ -13,17 +13,32 @@ struct FrameUniform {
     sky_horizon: vec4<f32>,
     shadow_params: vec4<f32>,
     weather_params: vec4<f32>,
+    headlight_pos_l: vec4<f32>,
+    headlight_dir_l: vec4<f32>,
+    headlight_pos_r: vec4<f32>,
+    headlight_dir_r: vec4<f32>,
+    headlight_color: vec4<f32>,
+    headlight_params: vec4<f32>,
     models: array<mat4x4<f32>, 22>,
 };
 
 @group(0) @binding(0)
 var<uniform> frame: FrameUniform;
 
+// Authentic `Textures/particles.dat` sprite array (`128x128 x 6`, `RBR!0x00465760`):
+// 0=dust (`br1_smoke_a`), 1=smoke (`mb_tiresmoke_a`), 2=snow_plume (`ar_smoke_a`),
+// 3=water_splash (`g_rainsplash`), 4=snowflake (`g_snow01`), 5=skidmarks (`skidmarks.dds` 8-strip)
+@group(1) @binding(0)
+var particle_tex: texture_2d_array<f32>;
+@group(1) @binding(1)
+var particle_sampler: sampler;
+
 struct EffectVsIn {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // x: mode (0 = skidmark ribbon, 1 = soft dust/snow/smoke/water plume, 2 = gravel/mud clod, 3 = rain streak, 4 = snowflake), y: seed
+    // x: mode (0=skidmark, 1=dust, 2=tyre_smoke, 3=snow_plume, 4=water_splash, 5=clod, 6=rain_streak, 7=snowflake)
+    // y: strip index (0..7) for skidmarks, or random seed (0..1) for particles
     @location(3) params: vec2<f32>,
 };
 
@@ -46,71 +61,153 @@ fn vs_effect(in: EffectVsIn) -> EffectVsOut {
     return out;
 }
 
+fn eval_particle_beam(
+    world_pos: vec3<f32>,
+    pos_int: vec4<f32>,
+    dir_rng: vec4<f32>,
+    outer_cos: f32,
+    inner_cos: f32,
+) -> f32 {
+    if (pos_int.w <= 0.001) {
+        return 0.0;
+    }
+    let to_p = world_pos - pos_int.xyz;
+    let dist = length(to_p);
+    let range = max(dir_rng.w, 1.0);
+    if (dist >= range || dist < 0.20) {
+        return 0.0;
+    }
+    let l_dir = to_p / dist;
+    let cos_ang = dot(l_dir, normalize(dir_rng.xyz));
+    let cone = smoothstep(outer_cos, inner_cos, cos_ang);
+    let atten = (1.0 - smoothstep(range * 0.55, range, dist)) / (1.0 + 0.012 * dist + 0.0022 * dist * dist);
+    return cone * atten * pos_int.w * 1.45;
+}
+
 @fragment
 fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
+    let mode = in.params.x;
+    var layer: i32 = 0;
+    var sample_uv = in.uv;
+    if (mode < 0.5) {
+        // Skidmark 8-strip horizontal atlas (`skidmarks.dds`).
+        layer = 5;
+        let strip = floor(clamp(in.params.y, 0.0, 7.0));
+        let u_sub = clamp(in.uv.x, 0.04, 0.96);
+        sample_uv = vec2<f32>((strip + u_sub) * 0.125, fract(in.uv.y));
+    } else if (mode < 4.5) {
+        // Shipped billowing puff / splash sprite with gentle per-particle rotation.
+        layer = i32(clamp(floor(mode - 0.5), 0.0, 3.0));
+        let ang = (in.params.y - 0.5) * 0.85;
+        let c = cos(ang);
+        let s = sin(ang);
+        let d = in.uv - vec2<f32>(0.5, 0.55);
+        sample_uv = clamp(
+            vec2<f32>(d.x * c - d.y * s, d.x * s + d.y * c) + vec2<f32>(0.5, 0.55),
+            vec2<f32>(0.01),
+            vec2<f32>(0.99),
+        );
+    } else {
+        // Falling snowflake sprite (`g_snow01.dds`) with full spin variation.
+        layer = 4;
+        let ang = in.params.y * 6.2831853;
+        let c = cos(ang);
+        let s = sin(ang);
+        let d = in.uv - vec2<f32>(0.5);
+        sample_uv = clamp(
+            vec2<f32>(d.x * c - d.y * s, d.x * s + d.y * c) + vec2<f32>(0.5),
+            vec2<f32>(0.01),
+            vec2<f32>(0.99),
+        );
+    }
+
+    // Perform textureSample in uniform control flow before any conditional discard.
+    let texel = textureSample(particle_tex, particle_sampler, sample_uv, layer);
+
+    let night = clamp(frame.headlight_params.y, 0.0, 1.0);
+    let day_scale = mix(1.0, 0.06, smoothstep(0.0, 1.0, night));
+    let beam_hit = eval_particle_beam(
+            in.world_pos,
+            frame.headlight_pos_l,
+            frame.headlight_dir_l,
+            frame.headlight_color.w,
+            frame.headlight_params.x,
+        ) + eval_particle_beam(
+            in.world_pos,
+            frame.headlight_pos_r,
+            frame.headlight_dir_r,
+            frame.headlight_color.w,
+            frame.headlight_params.x,
+        );
+    let beam_rgb = pow(frame.headlight_color.rgb, vec3<f32>(2.2)) * beam_hit;
+
     var rgb = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     var alpha = in.color.a;
 
-    if (in.params.x < 0.5) {
-        // Skidmark / rut ribbon: uv.x across tyre tread [0..1] with soft edges + subtle tread ribs.
+    if (mode < 0.5) {
+        // Authentic `skidmarks.dds` treaded tyre-track ribbon.
         let edge = 1.0 - abs(in.uv.x * 2.0 - 1.0);
-        let soft_edge = smoothstep(0.0, 0.28, edge);
-        let tread_rib = 0.86 + 0.14 * cos((in.uv.x - 0.5) * 18.849556);
-        alpha *= soft_edge * tread_rib;
-    } else if (in.params.x < 1.5) {
-        // Soft billowing dust / gravel mist / snow powder / water spray / tyre smoke puff.
-        let d_vec = in.uv * 2.0 - vec2<f32>(1.0);
-        let r2 = dot(d_vec, d_vec);
-        let ang = atan2(d_vec.y, d_vec.x) + in.params.y * 6.2831853;
-        // Subtle 3-lobe organic puff silhouette without needing an external noise texture.
-        let wobble = 0.88 + 0.12 * sin(ang * 3.0 + in.params.y * 13.7) * cos(ang * 2.0);
-        let r_norm = sqrt(r2) / max(wobble, 0.5);
-        let puff = smoothstep(1.0, 0.15, r_norm);
-        alpha *= puff * puff;
+        let soft_edge = smoothstep(0.0, 0.22, edge);
+        let tex_a = clamp(texel.a * 1.45, 0.0, 1.0);
+        alpha *= soft_edge * tex_a;
+        let skid_albedo = mix(rgb, texel.rgb * rgb * 1.55, 0.65);
+        rgb = skid_albedo * (day_scale + beam_rgb * 0.85);
+    } else if (mode < 4.5) {
+        // Authentic `particles.dat` dust (`br1_smoke_a`), tyre smoke (`mb_tiresmoke_a`),
+        // snow plume (`ar_smoke_a`), and water splash (`g_rainsplash`).
+        let edge_x = smoothstep(0.0, 0.10, sample_uv.x) * smoothstep(1.0, 0.90, sample_uv.x);
+        let edge_y = smoothstep(0.0, 0.10, sample_uv.y) * smoothstep(1.0, 0.90, sample_uv.y);
+        alpha *= clamp(texel.a * 1.30, 0.0, 1.0) * edge_x * edge_y;
 
-        // Soft top-down hemisphere shading so plumes have volume in sunlight.
-        let top_lit = clamp(0.55 - d_vec.y * 0.35, 0.25, 1.0);
-        let light_tint = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.45
-            + pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * 0.65 * top_lit;
-        rgb *= light_tint;
-    } else if (in.params.x < 2.5) {
-        // Crisp kicked-up gravel pebble / dirt clod speck.
+        let d_vec = in.uv * 2.0 - vec2<f32>(1.0);
+        let top_lit = clamp(0.58 - d_vec.y * 0.32, 0.28, 1.0);
+        let light_tint = (pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.45
+            + pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * 0.65 * top_lit) * day_scale
+            + beam_rgb * 0.95;
+        rgb = mix(rgb, rgb * texel.rgb * 1.35, 0.55) * light_tint;
+    } else if (mode < 5.5) {
+        // Crisp kicked-up gravel pebble / dirt clod / water droplet speck.
         let d_vec = in.uv * 2.0 - vec2<f32>(1.0);
         let r = length(d_vec);
-        alpha *= smoothstep(1.0, 0.55, r);
-        let light_tint = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.5
-            + pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * 0.6;
+        alpha *= smoothstep(1.0, 0.52, r);
+        let light_tint = (pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.5
+            + pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * 0.6) * day_scale
+            + beam_rgb;
         rgb *= light_tint;
-    } else if (in.params.x < 3.5) {
-        // Falling 3D raindrop streak (`RBR!0x005e2850`): slender translucent water filament tapered at tips.
+    } else if (mode < 6.5) {
+        // Falling 3D raindrop streak (`RBR!0x005e2850`): slender translucent water filament.
         let across = abs(in.uv.x * 2.0 - 1.0);
         let along = abs(in.uv.y * 2.0 - 1.0);
         let core = smoothstep(1.0, 0.15, across);
         let tip = smoothstep(1.0, 0.25, along);
         alpha *= core * tip;
-        rgb = mix(pow(frame.fog_color.rgb, vec3<f32>(2.2)), vec3<f32>(0.92, 0.96, 1.0), 0.55);
+        let rain_base = mix(pow(frame.fog_color.rgb, vec3<f32>(2.2)), vec3<f32>(0.92, 0.96, 1.0), 0.55);
+        rgb = rain_base * max(day_scale, 0.14) + beam_rgb * 1.25;
     } else {
-        // Swirling 3D falling snowflake (`RBR!0x005e2850`): soft crystalline radial disc.
+        // Swirling 3D falling snowflake (`g_snow01.dds`, `RBR!0x005e2850`).
         let d_vec = in.uv * 2.0 - vec2<f32>(1.0);
         let r = length(d_vec);
-        let ang = atan2(d_vec.y, d_vec.x) + in.params.y * 6.2831853;
-        let crystal = 0.86 + 0.14 * cos(ang * 6.0);
-        let flake = smoothstep(1.0, 0.18, r / crystal);
-        alpha *= flake * flake;
-        rgb = mix(pow(frame.fog_color.rgb, vec3<f32>(2.2)), vec3<f32>(0.98, 0.99, 1.0), 0.72);
+        let radial = smoothstep(1.0, 0.20, r);
+        alpha *= max(texel.a, radial * 0.75) * radial;
+        let flake_base = mix(pow(frame.fog_color.rgb, vec3<f32>(2.2)), vec3<f32>(0.98, 0.99, 1.0), 0.72);
+        rgb = flake_base * max(day_scale, 0.16) + beam_rgb * 1.15;
     }
 
     if (alpha < 0.01) {
         discard;
     }
 
-    // Match main scene atmospheric distance fog & highlight compression.
+    // Match main scene atmospheric distance fog (including night fog darkening) & highlight compression.
     let dist = length(in.world_pos - frame.eye_pos.xyz);
     let fog_start = frame.fog_color.w;
     let fog_end = frame.fog_params.x;
     let fog_max = clamp(frame.fog_params.y, 0.18, 0.92);
     let fog_factor = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0) * fog_max;
-    let fog_lin = pow(frame.fog_color.rgb, vec3<f32>(2.2));
+    let fog_lin = mix(
+        pow(frame.fog_color.rgb, vec3<f32>(2.2)),
+        vec3<f32>(0.008, 0.012, 0.022),
+        smoothstep(0.15, 1.0, night),
+    );
     let final_rgb = mix(rgb, fog_lin, fog_factor);
     let mapped = final_rgb / (vec3<f32>(1.0) + final_rgb * 0.22) * 1.05;
     return vec4<f32>(mapped, clamp(alpha, 0.0, 0.92));

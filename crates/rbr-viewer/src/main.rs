@@ -53,8 +53,8 @@ use rbr_render::{
     Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DynamicPropRenderItem,
     EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudNoteDirection, HudNoteSeverity,
     HudPacenoteDisplay, HudState, MenuTab, Renderer, RendererConfig, SceneData, StageLoadOptions,
-    TyreKind, VehicleLightState, WheelEffectInput, load_car_into_scene, load_stage, save_png,
-    spawn_stage_start_marshals,
+    TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput, load_car_into_scene,
+    load_stage, save_png, spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -76,6 +76,7 @@ struct CliArgs {
     tyre: Option<TyreKind>,
     condition: String,
     weather: Option<WeatherPresetKind>,
+    night_dusk: f32,
     camera: CameraPreset,
     tv_cam: bool,
     drive: bool,
@@ -116,6 +117,7 @@ fn parse_args() -> Result<CliArgs, String> {
             tyre: None,
             condition: "dry".to_string(),
             weather: None,
+            night_dusk: 0.0,
             camera: CameraPreset::Start,
             tv_cam: false,
             drive: false,
@@ -147,6 +149,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut tyre = None;
     let mut condition = "dry".to_string();
     let mut weather = None;
+    let mut night_dusk = 0.0f32;
     let mut camera = CameraPreset::Start;
     let mut tv_cam = false;
     let mut drive = false;
@@ -188,6 +191,8 @@ fn parse_args() -> Result<CliArgs, String> {
                 })?;
                 weather = Some(parsed);
             }
+            "--dusk" => night_dusk = 0.62,
+            "--night" => night_dusk = 0.94,
             "--drive" => drive = true,
             "--free-cam" => free_cam = true,
             "--tv-cam" => tv_cam = true,
@@ -298,6 +303,7 @@ fn parse_args() -> Result<CliArgs, String> {
         tyre,
         condition,
         weather,
+        night_dusk,
         camera,
         tv_cam,
         drive,
@@ -326,7 +332,7 @@ fn usage() -> String {
      [--stage Maps/track-10_O | Bareyo] [--car Cars/124_Abarth_RGT/124_Abarth_RGT.sgc] \
      [--physics <pack_or_dir>] [--setup <setup.lsp>] [--tyre tarmac|gravel|snow] \
      [--condition dry|damp|wet] [--weather clear|cloudy|overcast|fog|heavyfog|rain|heavyrain|snow|heavysnow] \
-     [--camera start|chase|overview|car] [--tv-cam] [--drive] [--free-cam] [--drive-test <seconds>] \
+     [--dusk | --night] [--camera start|chase|overview|car] [--tv-cam] [--drive] [--free-cam] [--drive-test <seconds>] \
      [--record-replay out/saves/run.rbrrpl|run.rpl] [--replay <run.rbrrpl|ghost.gho|demo1.rpl>] \
      [--verify-determinism] [--ghost <pb.rbrrpl|ghost.gho>] [--saves out/saves] \
      [--no-audio] [--no-hud] [--no-countdown] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
@@ -356,6 +362,8 @@ struct DrivingRig {
     smooth_cam_eye: Vec3,
     smooth_cam_target: Vec3,
     weather_preset: TrackWeatherPreset,
+    night_dusk: f32,
+    headlights_auto_night: bool,
     prev_detached_panels: [bool; 7],
 }
 
@@ -413,6 +421,10 @@ impl DriveCameraMode {
 
     const fn is_interior(self) -> bool {
         matches!(self, Self::Bonnet | Self::Cockpit | Self::Backseat)
+    }
+
+    const fn has_windscreen(self) -> bool {
+        matches!(self, Self::Cockpit | Self::Backseat)
     }
 }
 
@@ -626,6 +638,8 @@ fn build_driving_rig(
             smooth_cam_eye: eye,
             smooth_cam_target: target,
             weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
+            night_dusk: cli.night_dusk,
+            headlights_auto_night: false,
             prev_detached_panels: [false; 7],
         },
         tyre_kind,
@@ -1201,6 +1215,8 @@ fn sync_renderer_to_sim(renderer: &mut Renderer, rig: &DrivingRig) {
         reverse: st.reverse_lights_on,
         headlights: st.headlights_on,
     });
+    renderer.set_headlight_damage(st.damage.headlight_damage[0], st.damage.headlight_damage[1]);
+    renderer.set_night_dusk(rig.night_dusk);
 
     // Split active 6-DOF tumbling bodies into detached car panels (slots 12..=18) vs breakable props.
     let mut detached_panels = std::array::from_fn(|pi| DetachedPanelPose {
@@ -1548,15 +1564,17 @@ fn build_scene_and_rig(
             is_snow,
         );
         scene.atmosphere = Atmosphere::from_weather_preset(&weather_preset);
-        if cli.condition.eq_ignore_ascii_case("wet")
+        scene.atmosphere.night_dusk_factor = cli.night_dusk;
+        let weather_wants_lights = cli.condition.eq_ignore_ascii_case("wet")
             || matches!(
                 weather_preset.kind,
                 WeatherPresetKind::HeavyRain
                     | WeatherPresetKind::HeavyFog
                     | WeatherPresetKind::HeavySnow
-            )
-        {
+            );
+        if cli.night_dusk >= 0.45 || weather_wants_lights {
             built_rig.sim.set_headlights(true);
+            built_rig.headlights_auto_night = cli.night_dusk >= 0.45 && !weather_wants_lights;
         }
         if weather_preset.kind.is_rain() || weather_preset.kind.is_snow() {
             built_rig.sim.set_wipers(true);
@@ -1584,6 +1602,7 @@ fn build_scene_and_rig(
             is_snow,
         );
         scene.atmosphere = Atmosphere::from_weather_preset(&weather_preset);
+        scene.atmosphere.night_dusk_factor = cli.night_dusk;
     }
 
     if let Some(car_path) = &cli.car {
@@ -2501,6 +2520,19 @@ impl ViewerApp {
                 sync_renderer_to_sim(renderer, rig);
                 renderer.update_effects(&wheel_fx, dt);
                 renderer.update_precipitation(dt, phys_to_render(rig.sim.state.linear_vel_phys));
+                renderer.update_windscreen(
+                    dt,
+                    WindscreenOverlayInput {
+                        visible: rig.cam_mode.has_windscreen(),
+                        precip_intensity: rig.weather_preset.precipitation_intensity,
+                        is_snow: rig.weather_preset.kind.is_snow(),
+                        speed_mps: rig.sim.state.forward_speed_mps,
+                        water_depth_m: rig.sim.state.water_depth_m,
+                        wiper_angle_rad: rig.sim.state.wiper_angle_rad,
+                        wipers_active: rig.sim.state.wiper_active,
+                        crack_damage: rig.sim.state.damage.windshield_damage,
+                    },
+                );
             }
 
             let mut needs_free_cam = false;
@@ -2611,8 +2643,15 @@ impl ViewerApp {
             {
                 let st = &rig.sim.state;
                 let wiper_tag = if st.wiper_active { " | WIPERS" } else { "" };
+                let tod_tag = if rig.night_dusk >= 0.80 {
+                    " | NIGHT"
+                } else if rig.night_dusk >= 0.35 {
+                    " | DUSK"
+                } else {
+                    ""
+                };
                 w.set_title(&format!(
-                    "RBR Native | {} | {} | {:3.0} km/h | G{} | {:4.0} RPM | [{}] | {}{} (B=Weather V=Wipers L=Lights)",
+                    "RBR Native | {} | {} | {:3.0} km/h | G{} | {:4.0} RPM | [{}] | {}{}{} (B=Weather T=Time V=Wipers L=Lights)",
                     rig.sim.config.name,
                     format_stage_time(rig.session.total_time_s()),
                     st.speed_kmh,
@@ -2620,6 +2659,7 @@ impl ViewerApp {
                     st.engine_rpm,
                     rig.cam_mode.label(),
                     rig.weather_preset.kind.label(),
+                    tod_tag,
                     wiper_tag,
                 ));
                 self.last_title_update = Instant::now();
@@ -2866,6 +2906,24 @@ impl ApplicationHandler for ViewerApp {
                                     KeyCode::KeyL => {
                                         if let Some(rig) = self.rig.as_mut() {
                                             rig.sim.toggle_headlights();
+                                            rig.headlights_auto_night = false;
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyT => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            let (next_night, next_lights, next_auto) =
+                                                cycle_time_of_day(
+                                                    rig.night_dusk,
+                                                    rig.sim.state.headlights_on,
+                                                    rig.headlights_auto_night,
+                                                );
+                                            rig.night_dusk = next_night;
+                                            rig.headlights_auto_night = next_auto;
+                                            rig.sim.set_headlights(next_lights);
+                                            if let Some(renderer) = self.renderer.as_mut() {
+                                                renderer.set_night_dusk(rig.night_dusk);
+                                            }
                                         }
                                         return;
                                     }
@@ -3013,5 +3071,64 @@ impl ApplicationHandler for ViewerApp {
             }
             _ => {}
         }
+    }
+}
+
+/// Cycles Daylight (`0.0`) -> Dusk (`0.62`) -> Night (`0.94`) -> Daylight (`0.0`), automatically
+/// enabling headlights when transitioning into darkness and turning them back off on return to
+/// daylight unless the driver toggled headlights manually (`L`) or wet/storm weather required them.
+fn cycle_time_of_day(
+    night_dusk: f32,
+    headlights_on: bool,
+    headlights_auto_night: bool,
+) -> (f32, bool, bool) {
+    let next_night = if night_dusk < 0.30 {
+        0.62
+    } else if night_dusk < 0.80 {
+        0.94
+    } else {
+        0.0
+    };
+    let (next_lights, next_auto) = if night_dusk < 0.45 && next_night >= 0.45 {
+        if headlights_on {
+            (true, headlights_auto_night)
+        } else {
+            (true, true)
+        }
+    } else if night_dusk >= 0.45 && next_night < 0.45 {
+        if headlights_auto_night {
+            (false, false)
+        } else {
+            (headlights_on, false)
+        }
+    } else {
+        (headlights_on, headlights_auto_night)
+    };
+    (next_night, next_lights, next_auto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cycle_time_of_day;
+
+    #[test]
+    fn time_of_day_cycle_turns_auto_headlights_back_off_in_daylight() {
+        // Daylight (off) -> Dusk (auto on) -> Night (auto on) -> Daylight (off)
+        let (t, on, auto) = cycle_time_of_day(0.0, false, false);
+        assert!(t > 0.5 && t < 0.8 && on && auto);
+        let (t, on, auto) = cycle_time_of_day(t, on, auto);
+        assert!(t > 0.85 && on && auto);
+        let (t, on, auto) = cycle_time_of_day(t, on, auto);
+        assert_eq!(t, 0.0);
+        assert!(!on && !auto);
+
+        // Manual headlights turned on in daylight stay on through the full cycle.
+        let (t, on, auto) = cycle_time_of_day(0.0, true, false);
+        assert!(on && !auto);
+        let (t, on, auto) = cycle_time_of_day(t, on, auto);
+        assert!(on && !auto);
+        let (t, on, auto) = cycle_time_of_day(t, on, auto);
+        assert_eq!(t, 0.0);
+        assert!(on && !auto);
     }
 }

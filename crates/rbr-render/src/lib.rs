@@ -7,9 +7,11 @@ pub mod car_loader;
 pub mod effects;
 pub mod hud;
 pub mod live_world;
+pub mod particle_atlas;
 pub mod renderer;
 pub mod scene;
 pub mod stage_loader;
+pub mod windscreen;
 
 use std::fmt;
 use std::fs::File;
@@ -25,6 +27,7 @@ pub use hud::{
     MenuPanelView, MenuStageItem, MenuTab, MenuTone,
 };
 pub use live_world::{load_animated_character_into_scene, spawn_stage_start_marshals};
+pub use particle_atlas::ShippedSpriteAtlases;
 pub use renderer::{Renderer, RendererConfig};
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, DetachedPanelPose, DrawSurface,
@@ -32,6 +35,7 @@ pub use scene::{
     VehicleLightState,
 };
 pub use stage_loader::{StageLoadOptions, load_stage};
+pub use windscreen::WindscreenOverlayInput;
 
 /// Unified error type for `rbr-render`.
 #[derive(Debug)]

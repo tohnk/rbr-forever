@@ -5,6 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
 use crate::camera::Camera;
+use crate::particle_atlas::{PARTICLE_LAYER_SIZE, ShippedSpriteAtlases};
 
 const MAX_SKID_SEGMENTS: usize = 1600;
 const MAX_PARTICLES: usize = 1024;
@@ -120,6 +121,8 @@ struct Particle {
 pub(crate) struct EffectsRenderer {
     skid_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
+    atlas_bg: wgpu::BindGroup,
+    _atlas_tex: wgpu::Texture,
     skid_vb: wgpu::Buffer,
     skid_ib: wgpu::Buffer,
     particle_vb: wgpu::Buffer,
@@ -150,16 +153,69 @@ pub(crate) struct EffectsRenderer {
 impl EffectsRenderer {
     pub(crate) fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         frame_bgl: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
+        atlases: &ShippedSpriteAtlases,
     ) -> Self {
+        let (atlas_tex, atlas_view) = ShippedSpriteAtlases::upload_rgba8_array(
+            device,
+            queue,
+            "particles_dat_2d_array",
+            PARTICLE_LAYER_SIZE,
+            &atlases.particle_layers,
+        );
+        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("particles_dat_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("particles_dat_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particles_dat_bg"),
+            layout: &atlas_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+                },
+            ],
+        });
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rbr_effects_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("effects.wgsl").into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("effects_layout"),
-            bind_group_layouts: &[frame_bgl],
+            bind_group_layouts: &[frame_bgl, &atlas_bgl],
             push_constant_ranges: &[],
         });
 
@@ -253,6 +309,8 @@ impl EffectsRenderer {
         Self {
             skid_pipeline,
             particle_pipeline,
+            atlas_bg,
+            _atlas_tex: atlas_tex,
             skid_vb,
             skid_ib,
             particle_vb,
@@ -375,31 +433,32 @@ impl EffectsRenderer {
                         let p3 = lifted - right * half_w;
                         let c_prev = [prev.color[0], prev.color[1], prev.color[2], prev.alpha];
                         let c_cur = [skid_color[0], skid_color[1], skid_color[2], skid_alpha];
+                        let strip = skid_strip_index(effective_surface);
                         let quad = SkidQuad {
                             v: [
                                 EffectVertex {
                                     position: p0.to_array(),
                                     uv: [0.0, 0.0],
                                     color: c_prev,
-                                    params: [0.0, 0.0],
+                                    params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p1.to_array(),
                                     uv: [1.0, 0.0],
                                     color: c_prev,
-                                    params: [0.0, 0.0],
+                                    params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p2.to_array(),
                                     uv: [1.0, 1.0],
                                     color: c_cur,
-                                    params: [0.0, 0.0],
+                                    params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p3.to_array(),
                                     uv: [0.0, 1.0],
                                     color: c_cur,
-                                    params: [0.0, 0.0],
+                                    params: [0.0, strip],
                                 },
                             ],
                         };
@@ -511,7 +570,7 @@ impl EffectsRenderer {
                         base_alpha: 0.88,
                         gravity: -9.81,
                         drag: 0.6,
-                        mode: 2.0,
+                        mode: 5.0,
                         seed,
                     }
                 } else {
@@ -552,7 +611,7 @@ impl EffectsRenderer {
                     base_alpha: 0.48 * intensity,
                     gravity: -0.85,
                     drag: 1.8,
-                    mode: 1.0,
+                    mode: 3.0,
                     seed,
                 }
             }
@@ -570,7 +629,7 @@ impl EffectsRenderer {
                     base_alpha: if is_drop { 0.75 } else { 0.46 },
                     gravity: if is_drop { -9.81 } else { -2.4 },
                     drag: if is_drop { 0.8 } else { 1.9 },
-                    mode: if is_drop { 2.0 } else { 1.0 },
+                    mode: if is_drop { 5.0 } else { 4.0 },
                     seed,
                 }
             }
@@ -589,7 +648,7 @@ impl EffectsRenderer {
                     base_alpha: 0.36 * smoke_strength,
                     gravity: 0.25,
                     drag: 1.9,
-                    mode: 1.0,
+                    mode: 2.0,
                     seed,
                 }
             }
@@ -611,7 +670,7 @@ impl EffectsRenderer {
                     base_alpha: if is_clod { 0.82 } else { 0.30 },
                     gravity: if is_clod { -9.81 } else { -0.8 },
                     drag: if is_clod { 0.7 } else { 1.8 },
-                    mode: if is_clod { 2.0 } else { 1.0 },
+                    mode: if is_clod { 5.0 } else { 1.0 },
                     seed,
                 }
             }
@@ -748,7 +807,7 @@ impl EffectsRenderer {
                         cam_up,
                         sz,
                         sz,
-                        4.0,
+                        7.0,
                         (0.60 + h3 * 0.28) * (0.55 + 0.45 * self.precip_intensity),
                         [0.95, 0.97, 1.0],
                     )
@@ -772,7 +831,7 @@ impl EffectsRenderer {
                         streak_dir,
                         half_thick,
                         half_len,
-                        3.0,
+                        6.0,
                         (0.36 + h3 * 0.26) * (0.55 + 0.45 * self.precip_intensity),
                         [0.84, 0.90, 0.98],
                     )
@@ -857,6 +916,7 @@ impl EffectsRenderer {
         }
         pass.set_pipeline(&self.particle_pipeline);
         pass.set_bind_group(0, frame_bg, &[]);
+        pass.set_bind_group(1, &self.atlas_bg, &[]);
         pass.set_vertex_buffer(0, self.precip_vb.slice(..));
         pass.set_index_buffer(self.precip_ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.precip_inds_scratch.len() as u32, 0, 0..1);
@@ -872,6 +932,7 @@ impl EffectsRenderer {
         }
         pass.set_pipeline(&self.skid_pipeline);
         pass.set_bind_group(0, frame_bg, &[]);
+        pass.set_bind_group(1, &self.atlas_bg, &[]);
         pass.set_vertex_buffer(0, self.skid_vb.slice(..));
         pass.set_index_buffer(self.skid_ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.skid_inds_scratch.len() as u32, 0, 0..1);
@@ -887,9 +948,22 @@ impl EffectsRenderer {
         }
         pass.set_pipeline(&self.particle_pipeline);
         pass.set_bind_group(0, frame_bg, &[]);
+        pass.set_bind_group(1, &self.atlas_bg, &[]);
         pass.set_vertex_buffer(0, self.particle_vb.slice(..));
         pass.set_index_buffer(self.particle_ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.particle_inds_scratch.len() as u32, 0, 0..1);
+    }
+}
+
+/// Maps `EffectSurfaceKind` to its matching column strip (`0..=7`) inside RBR's `256×64`
+/// 8-column `Textures/particles.dat -> skidmarks.dds` atlas.
+const fn skid_strip_index(surface: EffectSurfaceKind) -> f32 {
+    match surface {
+        EffectSurfaceKind::Tarmac => 4.0,
+        EffectSurfaceKind::Gravel => 7.0,
+        EffectSurfaceKind::Dirt | EffectSurfaceKind::Grass => 5.0,
+        EffectSurfaceKind::Snow => 0.0,
+        EffectSurfaceKind::Water => 3.0,
     }
 }
 

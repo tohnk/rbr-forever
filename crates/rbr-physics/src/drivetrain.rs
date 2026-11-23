@@ -83,6 +83,11 @@ pub struct VehicleDamageState {
     /// Detachment flags for the 7 body panels in [`SgcDetachablePanelKind::ALL`] order
     /// (`RBR!0x0046b160`, `0x004ec040`, `0x004ec070`).
     pub panel_detached: [bool; 7],
+    /// Windshield fracture severity in `[0.0, 1.0]` (`0.0` intact .. `1.0` spiderweb cracked via
+    /// `Textures/WS_Broken.dds`, `RBR!0x00451770`, `0x005f7d40`).
+    pub windshield_damage: f32,
+    /// Left and right front headlamp damage in `[0.0, 1.0]` (`0.0` intact .. `1.0` smashed).
+    pub headlight_damage: [f32; 2],
 }
 
 impl Default for VehicleDamageState {
@@ -104,6 +109,8 @@ impl Default for VehicleDamageState {
             deform_zones: [0.0; 64],
             deform_revision: 0,
             panel_detached: [false; 7],
+            windshield_damage: 0.0,
+            headlight_damage: [0.0; 2],
         }
     }
 }
@@ -277,8 +284,18 @@ impl VehicleDamageState {
                 (self.aero_rear_damage as f32 * 0.5).clamp(0.0, 1.0)
             };
         }
-        if low.contains("windshield") || low.contains("body") || low.contains("chassis") {
-            return self.deform_zones.iter().copied().fold(0.0, f32::max);
+        if low.contains("windshield") || low.contains("windscreen") || low.contains("glass") {
+            return self.windshield_damage.clamp(0.0, 1.0);
+        }
+        if low.contains("headlight") || low.contains("lamp") {
+            return self.headlight_damage[0].max(self.headlight_damage[1]).clamp(0.0, 1.0);
+        }
+        if low.contains("body") || low.contains("chassis") {
+            return self
+                .deform_zones
+                .iter()
+                .copied()
+                .fold(self.windshield_damage, f32::max);
         }
         0.0
     }
@@ -320,6 +337,9 @@ impl VehicleDamageState {
         } else if low.contains("frontbumper") || low.contains("bumper_f") || low.contains("fbumper") {
             self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] = false;
             self.aero_front_damage = 0;
+            self.headlight_damage = [0.0; 2];
+        } else if low.contains("headlight") || low.contains("lamp") {
+            self.headlight_damage = [0.0; 2];
         } else if low.contains("rearbumper") || low.contains("bumper_b") || low.contains("rbumper") {
             self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] = false;
         } else if low.contains("bonnet") || low.contains("hood") {
@@ -327,9 +347,13 @@ impl VehicleDamageState {
         } else if low.contains("wing") || low.contains("spoiler") {
             self.panel_detached[SgcDetachablePanelKind::RearWing.index()] = false;
             self.aero_rear_damage = 0;
-        } else if low.contains("windshield") || low.contains("body") || low.contains("chassis") {
+        } else if low.contains("windshield") || low.contains("windscreen") || low.contains("glass") {
+            self.windshield_damage = 0.0;
+        } else if low.contains("body") || low.contains("chassis") {
             self.deform_zones = [0.0; 64];
             self.panel_detached = [false; 7];
+            self.windshield_damage = 0.0;
+            self.headlight_damage = [0.0; 2];
             self.deform_revision = self.deform_revision.wrapping_add(1);
         }
     }

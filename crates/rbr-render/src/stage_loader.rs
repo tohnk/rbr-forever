@@ -46,7 +46,9 @@ impl StageLoadOptions {
 /// fresh [`SceneData`].
 pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData> {
     if let Some(btb_dir) = rbr_formats::btb::resolve_btb_stage_dir(game_root, &opts.stage_stem) {
-        return crate::btb_loader::load_btb_stage(&btb_dir);
+        let mut scene = crate::btb_loader::load_btb_stage(&btb_dir)?;
+        scene.game_root = Some(game_root.to_path_buf());
+        return Ok(scene);
     }
 
     let stem_path = resolve_stage_stem(game_root, &opts.stage_stem)?;
@@ -62,6 +64,7 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
     };
 
     let mut scene = SceneData::new();
+    scene.game_root = Some(game_root.to_path_buf());
     scene.atmosphere = load_stage_atmosphere(game_root, &stem_path);
     scene.start_pose = compute_start_pose(&stem_path, &stage);
 

@@ -27,7 +27,7 @@ use crate::{RenderError, Result};
 const MAX_DYNAMIC_PROP_BOXES: usize = 48;
 const VERTS_PER_BOX: usize = 24;
 const INDICES_PER_BOX: usize = 36;
-const MAX_LIGHT_FLARES: usize = 32;
+const MAX_LIGHT_FLARES: usize = 64;
 
 /// Loads an `.sgs` skinned character + optional `.sga` animation clip into `scene`, resolving
 /// character textures from `game_root/SGS/textures/` and placing the character at `world_matrix`.
@@ -389,6 +389,12 @@ struct FrameUniform {
     sky_horizon: vec4<f32>,
     shadow_params: vec4<f32>,
     weather_params: vec4<f32>,
+    headlight_pos_l: vec4<f32>,
+    headlight_dir_l: vec4<f32>,
+    headlight_pos_r: vec4<f32>,
+    headlight_dir_r: vec4<f32>,
+    headlight_color: vec4<f32>,
+    headlight_params: vec4<f32>,
     models: array<mat4x4<f32>, 22>,
 };
 
@@ -611,7 +617,11 @@ impl LiveWorldRenderer {
         }
     }
 
-    /// Rebuilds camera-facing additive car light flare quads (`HedgeHog3D.dll!0x10016fd0`).
+    /// Rebuilds camera-facing additive car light flare quads (`HedgeHog3D.dll!0x10016fd0`) plus
+    /// vertically stretched wet-road light reflection flares (`HedgeHog3D.dll!0x10018670`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x10016fd0, hedgehog3d_dll:0x10018670
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_light_flares(
         &mut self,
         queue: &wgpu::Queue,
@@ -620,11 +630,13 @@ impl LiveWorldRenderer {
         flares: &[CarLightFlareDef],
         lights: VehicleLightState,
         panel_detached: [bool; 7],
+        wetness: f32,
     ) {
         self.flare_verts_cpu.clear();
         let cam_fwd = camera.forward();
         let cam_right = Vec3::Y.cross(cam_fwd).normalize_or(Vec3::X);
         let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+        let car_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
 
         for flare in flares {
@@ -674,6 +686,39 @@ impl LiveWorldRenderer {
                 });
             }
             count += 1;
+
+            // Wet-road vertical reflection streak mirrored across road plane (`HedgeHog3D.dll!0x10018670`:
+            // `refl = p - 2*h*Y`, lower stretch proportional to `cam_dist * 0.3`).
+            if wetness > 0.25 && count < MAX_LIGHT_FLARES {
+                let h_above = (world_pos.y - car_ground_y).clamp(0.15, 1.6);
+                let cam_dist = (camera.eye - world_pos).length();
+                let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
+                let ground_pt = Vec3::new(world_pos.x, car_ground_y + 0.04, world_pos.z);
+                let refl_center = ground_pt + to_cam * 0.10 - Vec3::Y * (h_above * 0.12);
+                let rx = cam_right * (half * 0.85);
+                let ry = Vec3::Y * (stretch * 0.45);
+                let refl_alpha = alpha * wetness * 0.36;
+                let rcol = [
+                    flare.color_rgb[0],
+                    flare.color_rgb[1],
+                    flare.color_rgb[2],
+                    refl_alpha,
+                ];
+                let r_corners = [
+                    (refl_center - rx - ry, [0.0, 1.0]),
+                    (refl_center + rx - ry, [1.0, 1.0]),
+                    (refl_center + rx + ry * 0.35, [1.0, 0.0]),
+                    (refl_center - rx + ry * 0.35, [0.0, 0.0]),
+                ];
+                for (p, uv) in r_corners {
+                    self.flare_verts_cpu.push(FlareVertex {
+                        position: p.to_array(),
+                        uv,
+                        color: rcol,
+                    });
+                }
+                count += 1;
+            }
         }
         self.active_flare_indices = (count * 6) as u32;
         if !self.flare_verts_cpu.is_empty() {

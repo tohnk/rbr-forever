@@ -1057,3 +1057,274 @@ fn heavy_btb_frustum_and_lod_culling_reduces_draws_with_zero_visual_loss() {
         loch_stats.shadow_cascade_draws,
     );
 }
+
+#[test]
+fn p4p1_headlights_night_reflections_windscreen_and_particle_atlas_render_on_gpu() {
+    use rbr_formats::ini::{WeatherPresetKind, load_track_weather_preset};
+    use rbr_render::{EffectSurfaceKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput};
+
+    let Some(root) = game_root() else {
+        return;
+    };
+    let stage_spec = "Maps/127-Loch Ard/track-127_N";
+    let mut scene = load_stage(&root, &StageLoadOptions::new(stage_spec)).expect("load Loch Ard");
+    let mut car_opts = CarLoadOptions::new("Cars/ACCENT/ACCENT.sgc");
+    car_opts.dynamic_car = true;
+    load_car_into_scene(&root, &car_opts, &mut scene).expect("load ACCENT.sgc onto Loch Ard");
+
+    let mut renderer = Renderer::new_headless(&scene).expect("init P4P1 renderer");
+    assert_eq!(
+        renderer.shipped_sprite_textures_loaded(),
+        11,
+        "expected all 11 authentic particles.dat + WS_Broken.dds sprite textures loaded"
+    );
+
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let w = 640u32;
+    let h = 360u32;
+
+    let body_mat = scene.car_initial_body_matrix;
+    let car_pos = body_mat.w_axis.truncate();
+    let car_fwd = (-body_mat.z_axis.truncate()).normalize_or(Vec3::Z);
+    let car_right = Vec3::Y.cross(car_fwd).normalize_or(Vec3::X);
+
+    // Helper: mean luminance in a normalized `[x0..x1, y0..y1]` crop.
+    let region_luma = |rgba: &[u8], x0: f32, x1: f32, y0: f32, y1: f32| -> f32 {
+        let sx = (x0 * w as f32) as u32;
+        let ex = (x1 * w as f32) as u32;
+        let sy = (y0 * h as f32) as u32;
+        let ey = (y1 * h as f32) as u32;
+        let mut sum = 0.0f64;
+        let mut cnt = 0u64;
+        for py in sy..ey {
+            for px in sx..ex {
+                let i = ((py * w + px) * 4) as usize;
+                sum += 0.299 * f64::from(rgba[i])
+                    + 0.587 * f64::from(rgba[i + 1])
+                    + 0.114 * f64::from(rgba[i + 2]);
+                cnt += 1;
+            }
+        }
+        (sum / cnt.max(1) as f64) as f32
+    };
+
+    // ---- Part A: Night Headlight Spotlight Cones & Wet-Road Specular Reflections ----
+    let rain_preset = load_track_weather_preset(&root, stage_spec, WeatherPresetKind::HeavyRain, 0.9);
+    renderer.set_weather_preset(&rain_preset);
+    renderer.set_night_dusk(0.94);
+
+    let chase_cam = Camera::look_at(
+        car_pos - car_fwd * 6.2 + Vec3::Y * 2.1,
+        car_pos + car_fwd * 14.0 + Vec3::Y * 0.7,
+        66.0,
+    );
+    renderer.set_vehicle_lights(VehicleLightState {
+        brake: false,
+        reverse: false,
+        headlights: false,
+    });
+    let night_off = renderer
+        .render_to_rgba8(w, h, &chase_cam)
+        .expect("render night headlights off");
+
+    renderer.set_vehicle_lights(VehicleLightState {
+        brake: false,
+        reverse: false,
+        headlights: true,
+    });
+    let night_on = renderer
+        .render_to_rgba8(w, h, &chase_cam)
+        .expect("render night headlights on");
+    let _ = rbr_render::save_png(out_dir.join("p4p1_lochard_night_headlights.png"), w, h, &night_on);
+
+    let road_off = region_luma(&night_off, 0.25, 0.75, 0.45, 0.78);
+    let road_on = region_luma(&night_on, 0.25, 0.75, 0.45, 0.78);
+    let beam_diff_px = count_diff_pixels(&night_off, &night_on, 10);
+    assert!(
+        road_on > road_off * 1.75 && beam_diff_px > 18_000,
+        "headlights must brightly illuminate the wet night road ahead: luma off={road_off:.1}, on={road_on:.1}, diff_px={beam_diff_px}"
+    );
+
+    // Damaging the left headlamp must visibly dim the left half of the forward spotlight beam.
+    renderer.set_headlight_damage(1.0, 0.0);
+    let night_left_dmg = renderer
+        .render_to_rgba8(w, h, &chase_cam)
+        .expect("render damaged left headlamp");
+    let left_intact = region_luma(&night_on, 0.15, 0.48, 0.48, 0.76);
+    let left_damaged = region_luma(&night_left_dmg, 0.15, 0.48, 0.48, 0.76);
+    assert!(
+        left_damaged + 2.5 < left_intact,
+        "damaged left headlamp must reduce left road illumination: intact={left_intact:.1}, damaged={left_damaged:.1}"
+    );
+    renderer.set_headlight_damage(0.0, 0.0);
+
+    // ---- Part B: 2D Cockpit Windscreen Raindrops, Wiper-Clear Arc & Cracked WS_Broken.dds ----
+    renderer.set_night_dusk(0.0);
+    let cockpit_cam = if let Some(def) = scene.car_ini.as_ref().and_then(|c| c.internal) {
+        let shift = Vec3::Y * scene.car_ground_offset_y;
+        let eye = body_mat.transform_point3(Vec3::from(def.pos) + shift);
+        let tgt = body_mat.transform_point3(Vec3::from(def.target) + shift);
+        Camera::look_at(eye, tgt, def.widescreen_fov_x_deg(w as f32 / h as f32))
+    } else {
+        Camera::look_at(
+            car_pos + Vec3::Y * 1.15 - car_right * 0.30,
+            car_pos + car_fwd * 20.0 + Vec3::Y * 0.75,
+            72.0,
+        )
+    };
+
+    renderer.update_windscreen(
+        0.016,
+        WindscreenOverlayInput {
+            visible: false,
+            ..WindscreenOverlayInput::default()
+        },
+    );
+    let cockpit_dry = renderer
+        .render_to_rgba8(w, h, &cockpit_cam)
+        .expect("render dry cockpit");
+
+    // Accumulate heavy raindrops over 1.6s with parked wipers (`0.0 rad`).
+    for _ in 0..32 {
+        renderer.update_windscreen(
+            0.05,
+            WindscreenOverlayInput {
+                visible: true,
+                precip_intensity: 0.95,
+                is_snow: false,
+                speed_mps: 16.0,
+                water_depth_m: 0.0,
+                wiper_angle_rad: 0.0,
+                wipers_active: false,
+                crack_damage: 0.0,
+            },
+        );
+    }
+    let drops_before_wipe = renderer.windscreen_drop_count();
+    assert!(
+        drops_before_wipe >= 35,
+        "expected >=35 accumulated windscreen raindrops, got {drops_before_wipe}"
+    );
+    let cockpit_rain = renderer
+        .render_to_rgba8(w, h, &cockpit_cam)
+        .expect("render rained cockpit");
+    let rain_diff_px = count_diff_pixels(&cockpit_dry, &cockpit_rain, 10);
+    assert!(
+        rain_diff_px > 2_000,
+        "2D windscreen raindrops should visibly affect cockpit frame (diff_px={rain_diff_px})"
+    );
+
+    // Sweep twin wipers across glass (`0.0 -> 1.10 rad`) to verify blade-arc clearing + smear trail.
+    for step in 1..=12 {
+        let ang = (step as f32 / 12.0) * 1.10;
+        renderer.set_wiper_angle(ang);
+        renderer.update_windscreen(
+            0.03,
+            WindscreenOverlayInput {
+                visible: true,
+                precip_intensity: 0.0,
+                is_snow: false,
+                speed_mps: 16.0,
+                water_depth_m: 0.0,
+                wiper_angle_rad: ang,
+                wipers_active: true,
+                crack_damage: 0.0,
+            },
+        );
+    }
+    let wiped = renderer.windscreen_wiped_total();
+    assert!(
+        wiped >= 10,
+        "sweeping wipers must clear droplets inside blade arc (wiped={wiped}, remaining={})",
+        renderer.windscreen_drop_count()
+    );
+    let cockpit_wiped = renderer
+        .render_to_rgba8(w, h, &cockpit_cam)
+        .expect("render wiped cockpit");
+    let wipe_diff_px = count_diff_pixels(&cockpit_rain, &cockpit_wiped, 10);
+    assert!(
+        wipe_diff_px > 1_000,
+        "wiper sweep must visibly clear drops and draw fading trail (diff_px={wipe_diff_px})"
+    );
+
+    // Add heavy windshield fracture (`Textures/WS_Broken.dds`) over wet cockpit glass.
+    renderer.update_windscreen(
+        0.016,
+        WindscreenOverlayInput {
+            visible: true,
+            precip_intensity: 0.85,
+            is_snow: false,
+            speed_mps: 18.0,
+            water_depth_m: 0.0,
+            wiper_angle_rad: 0.55,
+            wipers_active: true,
+            crack_damage: 0.85,
+        },
+    );
+    let cockpit_cracked = renderer
+        .render_to_rgba8(w, h, &cockpit_cam)
+        .expect("render cracked cockpit");
+    let _ = rbr_render::save_png(out_dir.join("p4p1_cockpit_rain_cracked.png"), w, h, &cockpit_cracked);
+    let crack_diff_px = count_diff_pixels(&cockpit_wiped, &cockpit_cracked, 12);
+    assert!(
+        crack_diff_px > 20_000,
+        "WS_Broken.dds crack overlay must visibly fracture the cockpit windscreen (diff_px={crack_diff_px})"
+    );
+
+    // ---- Part C: Daylight Car Clearcoat Reflections + Authentic particles.dat Dust & Skidmarks ----
+    renderer.clear_windscreen();
+    renderer.update_windscreen(0.016, WindscreenOverlayInput::default());
+    let clear_preset = load_track_weather_preset(&root, stage_spec, WeatherPresetKind::Clear, 0.0);
+    renderer.set_weather_preset(&clear_preset);
+    renderer.set_night_dusk(0.0);
+    renderer.set_vehicle_lights(VehicleLightState::default());
+    renderer.set_wiper_angle(0.0);
+
+    // Emit gravel skidmarks + billowing `particles.dat` (`br1_smoke_a.dds` / `skidmarks.dds`) plumes.
+    for step in 0..18 {
+        let back = (18 - step) as f32 * 0.45;
+        let base_p = car_pos - car_fwd * back;
+        let wheels = [
+            car_right * -0.78 + car_fwd * 1.25,
+            car_right * 0.78 + car_fwd * 1.25,
+            car_right * -0.78 - car_fwd * 1.25,
+            car_right * 0.78 - car_fwd * 1.25,
+        ]
+        .map(|off| WheelEffectInput {
+            grounded: true,
+            contact_pos: base_p + off,
+            contact_normal: Vec3::Y,
+            spray_origin: base_p + off + Vec3::Y * 0.22,
+            velocity: car_fwd * 18.0,
+            slip_ratio: 0.35,
+            slip_angle: 0.22,
+            normal_load: 3500.0,
+            tyre_width: 0.22,
+            surface: EffectSurfaceKind::Gravel,
+            water_depth_m: 0.0,
+        });
+        renderer.update_effects(&wheels, 0.04);
+    }
+    let (skids, parts) = renderer.effect_counts();
+    assert!(skids >= 20 && parts >= 25, "expected active skidmarks ({skids}) and particles ({parts})");
+
+    let hero_cam = Camera::look_at(
+        car_pos + car_fwd * 4.2 + car_right * 3.1 + Vec3::Y * 1.35,
+        car_pos - car_fwd * 1.2 + Vec3::Y * 0.65,
+        56.0,
+    );
+    let daylight_hero = renderer
+        .render_to_rgba8(w, h, &hero_cam)
+        .expect("render daylight clearcoat + particles");
+    let _ = rbr_render::save_png(
+        out_dir.join("p4p1_daylight_clearcoat_particles.png"),
+        w,
+        h,
+        &daylight_hero,
+    );
+
+    eprintln!(
+        "  [P4P1 GPU]: sprites=11/11 | night road luma {road_off:.1}->{road_on:.1} (diff={beam_diff_px}px, left_dmg={left_intact:.1}->{left_damaged:.1}) | windscreen drops={drops_before_wipe} wiped={wiped} (rain_diff={rain_diff_px}px, wipe_diff={wipe_diff_px}px, crack_diff={crack_diff_px}px) | fx=({skids} skids, {parts} particles)"
+    );
+}

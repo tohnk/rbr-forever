@@ -16,6 +16,17 @@ struct FrameUniform {
     shadow_params: vec4<f32>,
     // x: wetness (0..1), y: specular_alpha, z: specular_glossiness, w: terrain_reflectance
     weather_params: vec4<f32>,
+    // Dual dynamic car headlight spotlight cones (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`).
+    // xyz: world bulb position, w: intensity (0..1, 0 when off or detached/smashed)
+    headlight_pos_l: vec4<f32>,
+    // xyz: world unit beam aim direction, w: beam range (m)
+    headlight_dir_l: vec4<f32>,
+    headlight_pos_r: vec4<f32>,
+    headlight_dir_r: vec4<f32>,
+    // rgb: warm rally headlamp beam color, w: cos(outer_cone_angle)
+    headlight_color: vec4<f32>,
+    // x: cos(inner_cone_angle), y: night_dusk_factor (0..1), z: wet_flare_strength, w: reserved
+    headlight_params: vec4<f32>,
     // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=steering wheel,
     // 12..18=detachable panels, 19=reserved, 20=wiper_l, 21=wiper_r
     models: array<mat4x4<f32>, 22>,
@@ -131,14 +142,21 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 
     let elev = clamp(dir.y, 0.0, 1.0);
     let t = pow(elev, 0.55);
-    let horiz = pow(frame.sky_horizon.rgb, vec3<f32>(2.2));
-    let zenith = pow(frame.sky_zenith.rgb, vec3<f32>(2.2));
+    let night = clamp(frame.headlight_params.y, 0.0, 1.0);
+    let dusk_bell = clamp(sin(night * 3.14159265), 0.0, 1.0);
+    let horiz_day = pow(frame.sky_horizon.rgb, vec3<f32>(2.2));
+    let zenith_day = pow(frame.sky_zenith.rgb, vec3<f32>(2.2));
+    let horiz = mix(horiz_day, vec3<f32>(0.007, 0.010, 0.019), smoothstep(0.0, 1.0, night))
+        + vec3<f32>(0.11, 0.045, 0.015) * dusk_bell * (1.0 - t);
+    let zenith = mix(zenith_day, vec3<f32>(0.0018, 0.0028, 0.0075), smoothstep(0.0, 1.0, night));
     var col = mix(horiz, zenith, t);
 
-    // Subtle warm sun halo + crisp disc attenuated under overcast/rain/fog cloud cover.
+    // Subtle warm sun halo + crisp disc attenuated under overcast/rain/fog/night cover.
     let sun = normalize(frame.sun_dir.xyz);
     let sun_dot = max(dot(dir, sun), 0.0);
-    let sun_vis = max(1.0 - frame.fog_params.z * 0.88, 0.06) * clamp(frame.fog_params.w, 0.25, 1.35);
+    let sun_vis = max(1.0 - frame.fog_params.z * 0.88, 0.06)
+        * clamp(frame.fog_params.w, 0.25, 1.35)
+        * (1.0 - smoothstep(0.15, 0.70, night));
     col += vec3<f32>(1.0, 0.92, 0.78) * sun_vis * (pow(sun_dot, 24.0) * 0.25 + pow(sun_dot, 512.0) * 1.4);
 
     return vec4<f32>(col, 1.0);
@@ -270,6 +288,123 @@ fn perturb_normal_tbn(
     return normalize(t * ts_n.x + b * ts_n.y + n_geom * ts_n.z);
 }
 
+// Procedural sky-hemisphere + horizon treeline + ground-bounce + sun-lobe environment reflection
+// for metallic car paint, chrome, and glass (`HedgeHog3D.dll` clearcoat / cubemap reflection).
+fn sample_env_reflection(
+    refl_dir: vec3<f32>,
+    sun_l: vec3<f32>,
+    sky_horiz_lin: vec3<f32>,
+    sky_zenith_lin: vec3<f32>,
+    shadow_vis: f32,
+    night: f32,
+) -> vec3<f32> {
+    let ry = refl_dir.y;
+    let day_scale = pow(clamp(1.0 - 0.84 * night, 0.12, 1.0), 2.2);
+    // Upper sky gradient (desaturated to avoid blue cast on clear days).
+    let upper_raw = mix(sky_horiz_lin, sky_zenith_lin, pow(clamp(ry, 0.0, 1.0), 0.65));
+    let upper_luma = dot(upper_raw, vec3<f32>(0.299, 0.587, 0.114));
+    let upper = mix(vec3<f32>(upper_luma), upper_raw, 0.36) * day_scale;
+
+    // Subtle treeline / hillside band right at the horizon so curved fenders read like clearcoat.
+    let horizon_band = exp(-abs(ry - 0.04) * 14.0);
+    let tree_col = vec3<f32>(0.11, 0.125, 0.105) * day_scale;
+
+    // Lower hemisphere warm road / gravel bounce.
+    let ground_col = vec3<f32>(0.10, 0.095, 0.088) * day_scale;
+    var env_col = mix(ground_col, upper, smoothstep(-0.14, 0.12, ry));
+    env_col = mix(env_col, tree_col, horizon_band * 0.42);
+
+    // Crisp sun specular reflection disc attenuated by cloud cover, shadow, and night.
+    let sun_dot = max(dot(refl_dir, sun_l), 0.0);
+    let sun_vis = max(1.0 - frame.fog_params.z * 0.85, 0.08) * (1.0 - smoothstep(0.15, 0.70, night)) * shadow_vis;
+    env_col += vec3<f32>(1.0, 0.96, 0.88) * sun_vis * (pow(sun_dot, 36.0) * 0.32 + pow(sun_dot, 256.0) * 1.15);
+    return env_col;
+}
+
+// Evaluates a single car headlamp spotlight cone onto world geometry (`RBR!0x00469210`).
+fn eval_one_headlight(
+    light_pos: vec3<f32>,
+    intensity: f32,
+    light_dir: vec3<f32>,
+    range: f32,
+    world_pos: vec3<f32>,
+    world_n: vec3<f32>,
+    v: vec3<f32>,
+    surface: vec3<f32>,
+    wetness: f32,
+) -> vec3<f32> {
+    if (intensity <= 0.001 || range <= 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let to_frag = world_pos - light_pos;
+    let dist_sq = dot(to_frag, to_frag);
+    // Skip very close self-fragments (< 0.38 m from bulb) and beyond beam range.
+    if (dist_sq < 0.144 || dist_sq > range * range) {
+        return vec3<f32>(0.0);
+    }
+    let dist = sqrt(dist_sq);
+    let frag_from_light = to_frag / dist;
+    let l_dir = -frag_from_light;
+
+    let spot_cos = dot(frag_from_light, normalize(light_dir));
+    let outer_cos = frame.headlight_color.w;
+    let inner_cos = frame.headlight_params.x;
+    // Focused high-intensity rally core + subtle peripheral reflector spill.
+    let core_cone = smoothstep(outer_cos, inner_cos, spot_cos);
+    let spill_cone = smoothstep(max(outer_cos - 0.11, 0.65), outer_cos, spot_cos) * 0.055;
+    let cone = core_cone + spill_cone;
+    if (cone <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+
+    let range_fade = 1.0 - smoothstep(range * 0.52, range, dist);
+    let atten = range_fade / (1.0 + 0.016 * dist + 0.0018 * dist_sq);
+    // Wrap diffuse slightly so low-angle gravel road & roadside trees catch rich beam illumination.
+    let ndl = clamp(dot(world_n, l_dir) * 0.85 + 0.15, 0.0, 1.0);
+    let beam_col = frame.headlight_color.rgb * (intensity * cone * atten);
+
+    // Forward specular glint on wet asphalt/gravel road ahead (`HedgeHog3D.dll!0x10018670`).
+    let hl_h = normalize(l_dir + v);
+    let hl_spec_pow = mix(20.0, 68.0, wetness);
+    let hl_spec = pow(max(dot(world_n, hl_h), 0.0), hl_spec_pow)
+        * (0.08 + wetness * 0.55)
+        * smoothstep(0.65, 0.96, world_n.y);
+
+    return (surface * (ndl * 2.35) + vec3<f32>(hl_spec)) * beam_col;
+}
+
+fn evaluate_headlights(
+    world_pos: vec3<f32>,
+    world_n: vec3<f32>,
+    v: vec3<f32>,
+    surface: vec3<f32>,
+    wetness: f32,
+) -> vec3<f32> {
+    let hl_l = eval_one_headlight(
+        frame.headlight_pos_l.xyz,
+        frame.headlight_pos_l.w,
+        frame.headlight_dir_l.xyz,
+        frame.headlight_dir_l.w,
+        world_pos,
+        world_n,
+        v,
+        surface,
+        wetness,
+    );
+    let hl_r = eval_one_headlight(
+        frame.headlight_pos_r.xyz,
+        frame.headlight_pos_r.w,
+        frame.headlight_dir_r.xyz,
+        frame.headlight_dir_r.w,
+        world_pos,
+        world_n,
+        v,
+        surface,
+        wetness,
+    );
+    return hl_l + hl_r;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Perform all texture lookups, screen-space derivatives, and shadow PCF in uniform control
@@ -318,41 +453,58 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let spec_alpha = clamp(frame.weather_params.y, 0.05, 0.85);
     let spec_gloss = clamp(frame.weather_params.z, 40.0, 128.0);
     let terr_refl = clamp(frame.weather_params.w, 0.0, 0.40);
+    let night = clamp(frame.headlight_params.y, 0.0, 1.0);
+    // Perceptually linear dusk/night darkening curve in linear RGB space:
+    // day (0.0) -> 1.00, dusk (0.62) -> 0.19 linear (~47% sRGB), night (0.94) -> 0.026 linear (~19% sRGB).
+    let day_scale = pow(clamp(1.0 - 0.86 * night, 0.12, 1.0), 2.2);
     let sky_horiz_lin = pow(frame.sky_horizon.rgb, vec3<f32>(2.2));
     let sky_zenith_lin = pow(frame.sky_zenith.rgb, vec3<f32>(2.2));
     let sky_horiz_luma = dot(sky_horiz_lin, vec3<f32>(0.299, 0.587, 0.114));
     // Muted canopy-damped sky reflection environment so wet roads/cars never wash out white or blue.
-    let wet_env_lin = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.22) * 0.34;
-    let sun_vis_wet = shadow_vis * max(1.0 - frame.fog_params.z * 0.75, 0.14);
+    let wet_env_lin = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.22) * (0.34 * day_scale);
+    let sun_vis_wet = shadow_vis * max(1.0 - frame.fog_params.z * 0.75, 0.14) * day_scale;
     var lit_rgb: vec3<f32>;
 
     if (draw.flags.w > 0.5) {
-        // Lit car / character / dynamic prop surface: neutral hemisphere ambient + directional sun + Fresnel clearcoat.
+        // Lit car / character / dynamic prop surface: neutral hemisphere ambient + directional sun
+        // + material-tiered Schlick Fresnel environment clearcoat (`HedgeHog3D.dll` paint/glass/matte).
         let lit_surface = surface * in.color.rgb;
         let ndl = max(dot(n_geom, sun_l), 0.0);
         let hemi = n_geom.y * 0.5 + 0.5;
         let amb_lin = pow(frame.ambient_color.rgb, vec3<f32>(2.2));
-        let sky_tint = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.32);
-        let sky_amb = amb_lin * 0.38 + sky_tint * 0.16;
-        let ground_amb = vec3<f32>(0.08, 0.08, 0.075);
+        let sky_tint = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.30);
+        let sky_amb = (amb_lin * 0.38 + sky_tint * 0.16) * day_scale + vec3<f32>(0.015, 0.018, 0.028) * night;
+        let ground_amb = vec3<f32>(0.08, 0.08, 0.075) * day_scale;
         let ambient = mix(ground_amb, sky_amb, hemi);
 
-        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * ndl * 0.88 * shadow_vis;
-        let shininess = max(draw.extra.y, 12.0) * (1.0 + wetness * 0.45);
-        let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis;
-        let fresnel_base = 0.02 + 0.11 * pow(1.0 - max(dot(n_geom, v), 0.0), 4.5);
-        let fresnel = fresnel_base * (1.0 + wetness * 0.30);
-        let raw_refl = mix(
+        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * (ndl * 0.88 * shadow_vis * day_scale);
+        let base_gloss = max(draw.extra.y, 12.0);
+        let shininess = base_gloss * (1.0 + wetness * 0.40);
+        let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis * day_scale;
+
+        // Tiered reflectivity by material gloss: matte/interior (<=20), painted body (~68), glass/chrome (>=90).
+        let gloss_t = clamp((base_gloss - 18.0) / 86.0, 0.0, 1.0);
+        let ndv = max(dot(n_geom, v), 0.0);
+        let schlick = pow(1.0 - ndv, 4.5);
+        let f0 = mix(0.008, 0.055, gloss_t);
+        let f_edge = mix(0.035, 0.34, gloss_t);
+        let fresnel = (f0 + f_edge * schlick) * (1.0 + wetness * 0.28);
+        let refl_dir = reflect(-v, n_geom);
+        let refl_col = sample_env_reflection(
+            refl_dir,
+            sun_l,
             sky_horiz_lin,
             sky_zenith_lin,
-            clamp(reflect(-v, n_geom).y, 0.0, 1.0),
+            shadow_vis,
+            night,
         );
-        let refl_luma = dot(raw_refl, vec3<f32>(0.299, 0.587, 0.114));
-        let refl_col = mix(vec3<f32>(refl_luma), raw_refl, 0.42);
+        let spec_strength = mix(0.06, 0.36, gloss_t) + wetness * 0.10;
+        let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
 
         lit_rgb = lit_surface * (ambient + diff)
-            + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * (0.24 + wetness * 0.12))
+            + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength)
             + refl_col * fresnel
+            + head_lit
             + lit_surface * max(draw.spec_color.w, 0.0);
     } else if (btb_mode == 1u || btb_mode == 2u || btb_mode == 3u) {
         // BTB secondary lit FX passes:
@@ -366,13 +518,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
         let ndl = max(dot(n_eff, sun_l), 0.0);
         let hemi = n_eff.y * 0.5 + 0.5;
-        let amb = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * (0.48 + 0.22 * hemi);
-        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * ndl * 0.72 * shadow_vis;
+        let amb = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * ((0.48 + 0.22 * hemi) * day_scale)
+            + vec3<f32>(0.012, 0.014, 0.022) * night;
+        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * (ndl * 0.72 * shadow_vis * day_scale);
         var spec_term = vec3<f32>(0.0);
         if (use_spec) {
             let sp = pow(max(dot(n_eff, h), 0.0), max(draw.extra.y, 1.0));
             // `BTB_DiffuseSpecular.fx` / `BTB_DiffuseBumpSpecular.fx` uses `specularLevel = 0.5`.
-            spec_term = s3.rgb * draw.spec_color.rgb * sp * 0.5 * shadow_vis;
+            spec_term = s3.rgb * draw.spec_color.rgb * (sp * 0.5 * shadow_vis * day_scale);
         }
         var btb_rgb = surface * (amb + diff) + spec_term;
         if (wetness > 0.01 && draw.extra.x < 0.5 && draw.flags.y < 0.5) {
@@ -397,6 +550,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
             btb_rgb = mix(btb_rgb, wet_env_lin, fresnel_w) + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
         }
+        if (draw.extra.x < 0.5) {
+            btb_rgb += evaluate_headlights(in.world_pos, n_eff, v, surface, wetness);
+        }
         lit_rgb = btb_rgb;
     } else {
         // Pre-lit stage geometry (classic `.lbs` + `BTB_Diffuse` / `BTB_DiffuseMultiplyAdd`):
@@ -409,8 +565,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             1.0,
             is_sky_surf,
         );
-        // Slightly dim pre-lit terrain under overcast/storm skies so weather changes atmosphere naturally.
-        let overcast_dim = select(1.0 - frame.fog_params.z * 0.16, 1.0 - frame.fog_params.z * 0.20, is_sky_surf);
+        // Dim pre-lit terrain under overcast/storm skies and dusk/night so headlights illuminate dark roads.
+        let overcast_dim = select(
+            (1.0 - frame.fog_params.z * 0.16) * day_scale,
+            (1.0 - frame.fog_params.z * 0.20) * (day_scale * 0.72),
+            is_sky_surf,
+        );
         var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
         if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
             let up_facing = smoothstep(0.72, 0.97, n_geom.y);
@@ -437,6 +597,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
                 + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
         }
+        if (!is_sky_surf) {
+            stage_rgb += evaluate_headlights(in.world_pos, n_geom, v, surface * vcol_lin, wetness);
+        }
         lit_rgb = stage_rgb;
     }
 
@@ -447,7 +610,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fog_max = clamp(frame.fog_params.y, 0.18, 0.92);
     let raw_fog = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
     let fog_factor = select(raw_fog * fog_max, raw_fog * (fog_max * 0.55), draw.extra.x > 0.5);
-    let fog_lin = pow(frame.fog_color.rgb, vec3<f32>(2.2));
+    let fog_day = pow(frame.fog_color.rgb, vec3<f32>(2.2));
+    let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
     let final_rgb = mix(lit_rgb, fog_lin, fog_factor);
 
     // Gentle highlight compression without lifting shadows or midtones.

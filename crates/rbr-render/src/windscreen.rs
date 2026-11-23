@@ -1,0 +1,623 @@
+//! 2D interior windscreen raindrop accumulation, wiper-blade arc clearing, fading wiper trails,
+//! and impact-driven cracked glass (`Textures/WS_Broken.dds`) overlay.
+//!
+//! Independently derived from RBR's `NParticleSystem2D::CParticleSystem` (`RBR!0x00451770`,
+//! `0x005f23f0`, `0x005f3960`, `0x005f55d0`, `0x005f5960`, `0x005f5c30`, `0x005f5ff0`,
+//! `0x005f6820`, `0x005f7d40`).
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::particle_atlas::{
+    ShippedSpriteAtlases, WINDSCREEN_LAYER_SIZE, WS_LAYER_BROKEN, WS_LAYER_RAIN_ADD,
+    WS_LAYER_RAIN_STREAK, WS_LAYER_RAIN_SUB, WS_LAYER_WIPER_TRAIL,
+};
+
+const MAX_DROPS: usize = 220;
+const MAX_WIPER_TRAILS: usize = 48;
+/// Maximum screen-space quads: 2 quads/drop (sub+add) + trails + 1 full-screen crack quad.
+const MAX_WS_QUADS: usize = MAX_DROPS * 2 + MAX_WIPER_TRAILS + 4;
+
+/// Left and right wiper pivot positions in normalized windscreen UV `(x in 0..1, y in 0..1 top->bottom)`
+/// matching RBR's twin bottom-hinged wipers (`DAT_0167e820` / `DAT_0167e828` in `0x005f5960`).
+const LEFT_WIPER_PIVOT: [f32; 2] = [0.27, 1.06];
+const RIGHT_WIPER_PIVOT: [f32; 2] = [0.76, 1.06];
+const WIPER_R_MIN: f32 = 0.26;
+const WIPER_R_MAX: f32 = 0.74;
+/// Aspect-balanced horizontal span factor shared identically by wiper droplet clearing and
+/// rendered wiper-trail arcs so the swept clear zone aligns 1:1 with the visible smear trail.
+const WIPER_X_SCALE: f32 = 0.72;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct WsVertex {
+    pos_ndc: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+    params: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WindscreenDrop {
+    /// Normalized screen UV `[0..1, 0..1]` (`0,0` = top-left, `1,1` = bottom-right).
+    u: f32,
+    v: f32,
+    radius: f32,
+    age_s: f32,
+    life_s: f32,
+    /// `true` once car airflow (`speed_mps * 0.036 > 0.25`, `RBR!0x005f6820`/`0x005f3960`) turns
+    /// this drop into an upward-running rain streak.
+    streaking: bool,
+    is_snow: bool,
+    /// Previous signed side relative to left/right wiper blades (`RBR!0x005f5960` bits `2`/`3`).
+    side_left: bool,
+    side_right: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WiperTrailQuad {
+    pivot: [f32; 2],
+    angle_a: f32,
+    angle_b: f32,
+    age_s: f32,
+    life_s: f32,
+}
+
+/// Live cockpit windscreen overlay parameters fed from physics/weather/camera state each frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindscreenOverlayInput {
+    /// `true` when rendering from an interior cockpit/backseat view (or forced in tests).
+    pub visible: bool,
+    /// Active rain/snow precipitation density in `[0.0, 1.0]`.
+    pub precip_intensity: f32,
+    /// `true` for snow precipitation (`WS_Snow_add`), `false` for rain (`WS_Rain_*`).
+    pub is_snow: bool,
+    /// Current forward vehicle speed (m/s), used for airflow streaking (`speed * 0.036 > 0.25`).
+    pub speed_mps: f32,
+    /// Water wading splash depth (m); bursts droplets onto windscreen when splashing through fords.
+    pub water_depth_m: f32,
+    /// Live wiper sweep angle in `[0.0, 1.38]` rad (`0.0` = parked right, `1.10` = full left sweep).
+    pub wiper_angle_rad: f32,
+    /// `true` while wipers are actively sweeping.
+    pub wipers_active: bool,
+    /// Windshield fracture severity in `[0.0, 1.0]` (`Textures/WS_Broken.dds`, `RBR!0x00451770`).
+    pub crack_damage: f32,
+}
+
+/// GPU sub-renderer for 2D windscreen rain droplets, wiper-cleared arcs, smear trails, and cracks.
+pub(crate) struct WindscreenRenderer {
+    pipeline: wgpu::RenderPipeline,
+    tex_bg: wgpu::BindGroup,
+    _tex: wgpu::Texture,
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    verts_cpu: Vec<WsVertex>,
+    active_indices: u32,
+
+    drops: Vec<WindscreenDrop>,
+    trails: Vec<WiperTrailQuad>,
+    spawn_accum: f32,
+    rng_state: u32,
+    prev_wiper_angle_rad: f32,
+    last_input: WindscreenOverlayInput,
+    wiped_count_total: u64,
+}
+
+impl WindscreenRenderer {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_format: wgpu::TextureFormat,
+        atlases: &ShippedSpriteAtlases,
+    ) -> Self {
+        let (tex, tex_view) = ShippedSpriteAtlases::upload_rgba8_array(
+            device,
+            queue,
+            "windscreen_atlas_2d_array",
+            WINDSCREEN_LAYER_SIZE,
+            &atlases.windscreen_layers,
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("windscreen_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("windscreen_tex_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("windscreen_tex_bg"),
+            layout: &tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rbr_windscreen_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("windscreen.wgsl").into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("windscreen_pipeline_layout"),
+            bind_group_layouts: &[&tex_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("windscreen_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_windscreen"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<WsVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 8,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 16,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 32,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_windscreen"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("windscreen_vb"),
+            size: (MAX_WS_QUADS * 4 * std::mem::size_of::<WsVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut idx_data = Vec::with_capacity(MAX_WS_QUADS * 6);
+        for q in 0..MAX_WS_QUADS as u32 {
+            let b = q * 4;
+            idx_data.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("windscreen_ib"),
+            size: (idx_data.len() * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        ib.slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&idx_data));
+        ib.unmap();
+
+        Self {
+            pipeline,
+            tex_bg,
+            _tex: tex,
+            vb,
+            ib,
+            verts_cpu: Vec::with_capacity(MAX_WS_QUADS * 4),
+            active_indices: 0,
+            drops: Vec::with_capacity(MAX_DROPS),
+            trails: Vec::with_capacity(MAX_WIPER_TRAILS),
+            spawn_accum: 0.0,
+            rng_state: 0x2004_05f5,
+            prev_wiper_angle_rad: 0.0,
+            last_input: WindscreenOverlayInput::default(),
+            wiped_count_total: 0,
+        }
+    }
+
+    fn next_rand(&mut self) -> f32 {
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        ((self.rng_state >> 8) as f32) * (1.0 / 16_777_216.0)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.drops.clear();
+        self.trails.clear();
+        self.spawn_accum = 0.0;
+        self.active_indices = 0;
+        self.wiped_count_total = 0;
+    }
+
+    /// Advances 2D windscreen droplet accumulation, airflow streaking (`RBR!0x005f3960`,
+    /// `0x005f6820`), and dual wiper-blade sweep clearing (`RBR!0x005f5960`, `0x005f5ff0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005f23f0, rbr_sse_non4gb:0x005f3960, rbr_sse_non4gb:0x005f55d0, rbr_sse_non4gb:0x005f5960, rbr_sse_non4gb:0x005f5ff0, rbr_sse_non4gb:0x005f6820
+    pub(crate) fn step(&mut self, dt: f32, input: WindscreenOverlayInput) {
+        self.last_input = input;
+        let dt = dt.clamp(0.0, 0.10);
+
+        // Map `wiper_angle_rad` (`0.0` parked right .. `1.10` full sweep left) into 2D screen polar
+        // blade angle relative to bottom-hinged pivots (`0.22 rad` near right edge -> `2.42 rad` left).
+        let cur_blade_ang = blade_polar_angle(input.wiper_angle_rad);
+        let prev_blade_ang = blade_polar_angle(self.prev_wiper_angle_rad);
+        let blade_moved = (cur_blade_ang - prev_blade_ang).abs() > 0.008;
+
+        // Spawn fading `Effect Wiper Trail` smear quads (`RBR!0x005f5ff0`: Life=0.6s, Alpha=0x40)
+        // whenever wipers sweep across a wet/rainy windscreen.
+        if blade_moved && (input.precip_intensity > 0.05 || !self.drops.is_empty()) {
+            for pivot in [LEFT_WIPER_PIVOT, RIGHT_WIPER_PIVOT] {
+                if self.trails.len() >= MAX_WIPER_TRAILS {
+                    self.trails.remove(0);
+                }
+                self.trails.push(WiperTrailQuad {
+                    pivot,
+                    angle_a: prev_blade_ang,
+                    angle_b: cur_blade_ang,
+                    age_s: 0.0,
+                    life_s: 0.60,
+                });
+            }
+        }
+        self.prev_wiper_angle_rad = input.wiper_angle_rad;
+
+        // Update fading wiper trails.
+        for tr in &mut self.trails {
+            tr.age_s += dt;
+        }
+        self.trails.retain(|tr| tr.age_s < tr.life_s);
+
+        // Spawn new rain/snow droplets (`RBR!0x005f23f0`) proportional to precipitation + water splash.
+        let speed_factor = (input.speed_mps.abs() * 0.036).clamp(0.0, 1.0); // `0x005f6820`
+        let splash_rate = if input.water_depth_m > 0.06 && input.speed_mps.abs() > 4.0 {
+            (input.water_depth_m * input.speed_mps.abs() * 14.0).min(120.0)
+        } else {
+            0.0
+        };
+        let precip_rate = input.precip_intensity * (24.0 + 48.0 * speed_factor);
+        self.spawn_accum += (precip_rate + splash_rate) * dt;
+        while self.spawn_accum >= 1.0 && self.drops.len() < MAX_DROPS {
+            self.spawn_accum -= 1.0;
+            let u = 0.03 + self.next_rand() * 0.94;
+            let v = 0.03 + self.next_rand() * 0.69;
+            let radius = (0.0085 + self.next_rand() * 0.014) * if input.is_snow { 1.35 } else { 1.0 };
+            let side_left = point_blade_side([u, v], LEFT_WIPER_PIVOT, cur_blade_ang);
+            let side_right = point_blade_side([u, v], RIGHT_WIPER_PIVOT, cur_blade_ang);
+            let life_s = 5.5 + self.next_rand() * 5.0;
+            self.drops.push(WindscreenDrop {
+                u,
+                v,
+                radius,
+                age_s: 0.0,
+                life_s,
+                streaking: false,
+                is_snow: input.is_snow,
+                side_left,
+                side_right,
+            });
+        }
+        if self.drops.len() >= MAX_DROPS {
+            self.spawn_accum = 0.0;
+        }
+
+        // Update droplets: airflow streaking (`0x005f3960` `0.25 < speed_factor`) & wiper-arc sweep
+        // removal (`0x005f5960`: blade side sign-flip inside `(r_in^2, r_out^2)`).
+        let mut wiped_this_step = 0u64;
+        self.drops.retain_mut(|d| {
+            d.age_s += dt;
+            if d.age_s >= d.life_s {
+                return false;
+            }
+            if !d.is_snow {
+                if speed_factor > 0.25 && d.radius > 0.0145 {
+                    d.streaking = true;
+                }
+                if d.streaking {
+                    // Airflow pushes streaking water drops upward and slightly outward on the glass.
+                    d.v -= (0.14 + 0.42 * speed_factor) * dt;
+                    d.u += (d.u - 0.5) * 0.18 * speed_factor * dt;
+                } else {
+                    // Gravity slowly pulls stationary drops slightly downward.
+                    d.v += 0.008 * dt;
+                }
+            } else {
+                d.v += 0.012 * dt;
+            }
+
+            if d.v < -0.04 || d.v > 1.04 || d.u < -0.04 || d.u > 1.04 {
+                return false;
+            }
+
+            // Check both twin wiper arcs (`RBR!0x005f5960` / `0x005f3960`).
+            let new_l = point_blade_side([d.u, d.v], LEFT_WIPER_PIVOT, cur_blade_ang);
+            let new_r = point_blade_side([d.u, d.v], RIGHT_WIPER_PIVOT, cur_blade_ang);
+            if blade_moved || input.wipers_active {
+                if new_l != d.side_left && point_in_wiper_band([d.u, d.v], LEFT_WIPER_PIVOT) {
+                    wiped_this_step += 1;
+                    return false;
+                }
+                if new_r != d.side_right && point_in_wiper_band([d.u, d.v], RIGHT_WIPER_PIVOT) {
+                    wiped_this_step += 1;
+                    return false;
+                }
+            }
+            d.side_left = new_l;
+            d.side_right = new_r;
+            true
+        });
+        self.wiped_count_total += wiped_this_step;
+    }
+
+    /// Uploads current windscreen droplet, wiper-trail, and crack quads to GPU vertex buffer.
+    pub(crate) fn upload(&mut self, queue: &wgpu::Queue, width: u32, height: u32) {
+        self.verts_cpu.clear();
+        if !self.last_input.visible {
+            self.active_indices = 0;
+            return;
+        }
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let mut quads = 0usize;
+
+        // 1. Fading wiper blade arc smear trails (`Effect Wiper Trail`, `RBR!0x005f5ff0`).
+        for tr in &self.trails {
+            if quads >= MAX_WS_QUADS - 2 {
+                break;
+            }
+            let fade = (1.0 - tr.age_s / tr.life_s).clamp(0.0, 1.0);
+            let alpha = fade * 0.075;
+            if alpha < 0.008 {
+                continue;
+            }
+            let p0 = polar_point(tr.pivot, tr.angle_a, WIPER_R_MIN);
+            let p1 = polar_point(tr.pivot, tr.angle_a, WIPER_R_MAX);
+            let p2 = polar_point(tr.pivot, tr.angle_b, WIPER_R_MAX);
+            let p3 = polar_point(tr.pivot, tr.angle_b, WIPER_R_MIN);
+            push_uv_quad(
+                &mut self.verts_cpu,
+                [p0, p1, p2, p3],
+                [0.92, 0.96, 1.0, alpha],
+                WS_LAYER_WIPER_TRAIL as f32,
+                3.0,
+            );
+            quads += 1;
+        }
+
+        // 2. Active 2D raindrops & streaks (`WS_Rain_Sub` dark lower edge + `WS_Rain_Add` meniscus).
+        for d in &self.drops {
+            if quads + 2 >= MAX_WS_QUADS - 1 {
+                break;
+            }
+            let fade_in = (d.age_s / 0.12).clamp(0.0, 1.0);
+            let fade_out = ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0);
+            let alpha = fade_in * fade_out;
+            if alpha < 0.02 {
+                continue;
+            }
+            let rx = d.radius / aspect.max(0.5);
+            let ry = if d.streaking { d.radius * 2.8 } else { d.radius };
+
+            if d.streaking {
+                let corners = rect_corners(d.u, d.v, rx * 0.72, ry);
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    corners,
+                    [0.95, 0.98, 1.0, alpha * 0.78],
+                    WS_LAYER_RAIN_STREAK as f32,
+                    0.0,
+                );
+                quads += 1;
+            } else if d.is_snow {
+                let corners = rect_corners(d.u, d.v, rx, ry);
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    corners,
+                    [0.97, 0.98, 1.0, alpha * 0.68],
+                    WS_LAYER_WIPER_TRAIL as f32,
+                    0.0,
+                );
+                quads += 1;
+            } else {
+                // Sub-shadow rim shifted 1.5px downward for authentic glass droplet depth.
+                let sub_corners = rect_corners(d.u, d.v + ry * 0.14, rx * 1.05, ry * 1.05);
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    sub_corners,
+                    [1.0, 1.0, 1.0, alpha * 0.58],
+                    WS_LAYER_RAIN_SUB as f32,
+                    1.0,
+                );
+                // Specular glass highlight layer (`WS_Rain_Add.dds`).
+                let add_corners = rect_corners(d.u, d.v, rx, ry);
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    add_corners,
+                    [0.96, 0.98, 1.0, alpha * 0.85],
+                    WS_LAYER_RAIN_ADD as f32,
+                    0.0,
+                );
+                quads += 2;
+            }
+        }
+
+        // 3. Full-windscreen fracture overlay (`Textures/WS_Broken.dds`, `Effect Break` buffer=1).
+        if self.last_input.crack_damage > 0.04 && quads < MAX_WS_QUADS {
+            let dmg = self.last_input.crack_damage.clamp(0.0, 1.0);
+            let crack_alpha = (0.35 + 0.60 * dmg).clamp(0.0, 0.95);
+            let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            push_uv_quad(
+                &mut self.verts_cpu,
+                corners,
+                [1.0, 1.0, 1.0, crack_alpha],
+                WS_LAYER_BROKEN as f32,
+                2.0,
+            );
+            quads += 1;
+        }
+
+        self.active_indices = (quads * 6) as u32;
+        if !self.verts_cpu.is_empty() {
+            queue.write_buffer(&self.vb, 0, bytemuck::cast_slice(&self.verts_cpu));
+        }
+    }
+
+    /// Uploads and renders active 2D windscreen droplets, wiper trails, and glass cracks in a
+    /// lightweight depth-less overlay pass directly over the 3D cockpit frame (under the HUD).
+    pub(crate) fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) {
+        self.upload(queue, width, height);
+        if self.active_indices == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rbr_windscreen_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.tex_bg, &[]);
+        pass.set_vertex_buffer(0, self.vb.slice(..));
+        pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.active_indices, 0, 0..1);
+    }
+
+    #[must_use]
+    pub(crate) fn active_drop_count(&self) -> usize {
+        self.drops.len()
+    }
+
+    #[must_use]
+    pub(crate) const fn wiped_count_total(&self) -> u64 {
+        self.wiped_count_total
+    }
+}
+
+/// Converts `VehicleState::wiper_angle_rad` (`0.0..1.10`) into screen-space polar blade angle
+/// sweeping counter-clockwise from right-parked (`0.22 rad`) to left-apex (`2.42 rad`).
+fn blade_polar_angle(wiper_angle_rad: f32) -> f32 {
+    let t = (wiper_angle_rad / 1.10).clamp(0.0, 1.35);
+    0.22 + t * 2.08
+}
+
+/// Returns signed half-plane side of `pt` relative to the wiper blade ray from `pivot` at `angle`
+/// (`RBR!0x005f5960` cross-product sign check `FUN_005f16e0 > 0.0`).
+fn point_blade_side(pt: [f32; 2], pivot: [f32; 2], angle: f32) -> bool {
+    let dx = (pt[0] - pivot[0]) / WIPER_X_SCALE;
+    let dy = pivot[1] - pt[1]; // +Y upward from bottom pivot
+    let bx = angle.cos();
+    let by = angle.sin();
+    // 2D cross product `blade × delta`
+    (bx * dy - by * dx) > 0.0
+}
+
+fn point_in_wiper_band(pt: [f32; 2], pivot: [f32; 2]) -> bool {
+    let dx = (pt[0] - pivot[0]) / WIPER_X_SCALE;
+    let dy = pivot[1] - pt[1];
+    if dy < 0.0 {
+        return false;
+    }
+    let r2 = dx * dx + dy * dy;
+    r2 > WIPER_R_MIN * WIPER_R_MIN && r2 < WIPER_R_MAX * WIPER_R_MAX
+}
+
+fn polar_point(pivot: [f32; 2], angle: f32, r: f32) -> [f32; 2] {
+    [
+        pivot[0] + angle.cos() * r * WIPER_X_SCALE,
+        pivot[1] - angle.sin() * r,
+    ]
+}
+
+fn rect_corners(u: f32, v: f32, rx: f32, ry: f32) -> [[f32; 2]; 4] {
+    [
+        [u - rx, v - ry],
+        [u + rx, v - ry],
+        [u + rx, v + ry],
+        [u - rx, v + ry],
+    ]
+}
+
+fn push_uv_quad(
+    verts: &mut Vec<WsVertex>,
+    uv_pts: [[f32; 2]; 4],
+    color: [f32; 4],
+    layer: f32,
+    blend_mode: f32,
+) {
+    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    for i in 0..4 {
+        let ndc = [uv_pts[i][0] * 2.0 - 1.0, 1.0 - uv_pts[i][1] * 2.0];
+        verts.push(WsVertex {
+            pos_ndc: ndc,
+            uv: uvs[i],
+            color,
+            params: [layer, blend_mode],
+        });
+    }
+}

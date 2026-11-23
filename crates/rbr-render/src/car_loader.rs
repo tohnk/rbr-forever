@@ -176,8 +176,12 @@ pub fn load_car_into_scene(
         car_origin_static.extend(1.0),
     );
     let local_shift = Mat4::from_translation(Vec3::Y * ground_offset_y);
+    if scene.game_root.is_none() {
+        scene.game_root = Some(game_root.to_path_buf());
+    }
     if !opts.as_ghost {
         scene.car_ground_offset_y = ground_offset_y;
+        scene.car_is_dynamic = opts.dynamic_car;
         if let Some(ref cini) = parsed_car_ini {
             let mut flares = cini.resolve_light_flares(settings_ini.as_ref());
             for f in &mut flares {
@@ -200,6 +204,12 @@ pub fn load_car_into_scene(
         );
         local_shift
     } else {
+        scene.car_initial_body_matrix = Mat4::from_cols(
+            (-right).extend(0.0),
+            Vec3::Y.extend(0.0),
+            (-fwd).extend(0.0),
+            pose.position.extend(1.0),
+        );
         car_to_world_static
     };
 
@@ -528,10 +538,37 @@ pub fn load_car_into_scene(
                         alpha,
                     ]
                 },
-                shininess: if ini_shader.contains("paint") || ini_shader.contains("glass") {
-                    64.0
+                shininess: if is_glass {
+                    104.0
+                } else if ini_shader.contains("chrome")
+                    || mat_name_low.contains("chrome")
+                    || mat_name_low.contains("reflect")
+                    || mesh_low.contains("light")
+                {
+                    92.0
+                } else if wheel_slot.is_some()
+                    || mesh_low.starts_with("i_")
+                    || mesh_low.contains("interior")
+                    || mesh_low.contains("cockpit")
+                    || mesh_low.contains("seat")
+                    || mesh_low.contains("tyre")
+                    || mesh_low.contains("tire")
+                    || mat_name_low.contains("rubber")
+                    || mat_name_low.contains("dash")
+                {
+                    14.0
+                } else if ini_shader.contains("paint")
+                    || mesh_low.starts_with("e_")
+                    || mesh_low.contains("body")
+                    || mesh_low.contains("bonnet")
+                    || mesh_low.contains("hood")
+                    || mesh_low.contains("bumper")
+                    || mesh_low.contains("door")
+                    || mesh_low.contains("wing")
+                {
+                    68.0
                 } else {
-                    resolved.shininess.clamp(8.0, 48.0)
+                    resolved.shininess.clamp(12.0, 56.0)
                 },
                 transform_slot,
                 light_switch,

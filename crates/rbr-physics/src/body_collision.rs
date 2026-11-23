@@ -545,6 +545,12 @@ pub fn apply_zone_impact_damage(
             } else if impulse_ns > 1_800.0 {
                 damage.aero_front_damage = damage.aero_front_damage.max(1);
             }
+            damage.headlight_damage[0] = (damage.headlight_damage[0] + sev * 0.70).clamp(0.0, 1.0);
+            damage.headlight_damage[1] = (damage.headlight_damage[1] + sev * 0.70).clamp(0.0, 1.0);
+            if sev > 0.25 {
+                damage.windshield_damage =
+                    (damage.windshield_damage + (sev - 0.25) * 1.20).clamp(0.0, 1.0);
+            }
             for z in [1, 5, 6, 7, 8] {
                 accum(damage, z, def_level);
             }
@@ -562,6 +568,11 @@ pub fn apply_zone_impact_damage(
                 damage.aero_front_damage = damage.aero_front_damage.max(2);
             } else if impulse_ns > 2_000.0 {
                 damage.aero_front_damage = damage.aero_front_damage.max(1);
+            }
+            damage.headlight_damage[wi] = (damage.headlight_damage[wi] + sev * 0.95).clamp(0.0, 1.0);
+            if sev > 0.35 {
+                damage.windshield_damage =
+                    (damage.windshield_damage + (sev - 0.35) * 0.85).clamp(0.0, 1.0);
             }
             let (side_z, sub_zones) = if zone == DamageZone::FrontLeft {
                 (4, [6, 7, 13, 14])
@@ -624,6 +635,8 @@ pub fn apply_zone_impact_damage(
                 damage.radiator_damage = (damage.radiator_damage + s * 0.20).clamp(0.0, 1.0);
             }
             if zone == DamageZone::Roof {
+                damage.windshield_damage =
+                    (damage.windshield_damage + sev * 1.35).clamp(0.0, 1.0);
                 for z in [29, 30, 31, 32] {
                     accum(damage, z, def_level);
                 }
@@ -1281,5 +1294,42 @@ mod tests {
         assert_eq!(sim.state.gear_idx, 0);
         assert!(sim.state.reverse_lights_on);
         assert!(!sim.state.brake_lights_on);
+    }
+
+    #[test]
+    fn front_and_roof_impacts_damage_headlights_and_windshield_with_service_repair() {
+        let mut dmg = VehicleDamageState::default();
+        assert_eq!(dmg.windshield_damage, 0.0);
+        assert_eq!(dmg.headlight_damage, [0.0, 0.0]);
+
+        // Heavy front-left strike damages left headlamp much more than right and cracks windshield.
+        let _ = apply_zone_impact_damage(DamageZone::FrontLeft, 6_500.0, &mut dmg);
+        assert!(
+            dmg.headlight_damage[0] > 0.45 && dmg.headlight_damage[0] > dmg.headlight_damage[1] * 2.0,
+            "left headlight should take primary FrontLeft impact: {:?}",
+            dmg.headlight_damage
+        );
+        assert!(
+            dmg.windshield_damage > 0.10,
+            "heavy FrontLeft impact should begin fracturing windshield: {}",
+            dmg.windshield_damage
+        );
+
+        // Roof rollover heavily shatters the windshield.
+        let prev_ws = dmg.windshield_damage;
+        let _ = apply_zone_impact_damage(DamageZone::Roof, 5_000.0, &mut dmg);
+        assert!(
+            dmg.windshield_damage > prev_ws + 0.35,
+            "roof impact should strongly fracture windshield ({prev_ws} -> {})",
+            dmg.windshield_damage
+        );
+        assert!(dmg.part_damage_01("windshield") > 0.5);
+        assert!(dmg.part_damage_01("headlight") > 0.45);
+
+        // Service Park repairs cleanly restore windshield and headlamps.
+        dmg.repair_part("windshield");
+        dmg.repair_part("headlight");
+        assert_eq!(dmg.windshield_damage, 0.0);
+        assert_eq!(dmg.headlight_damage, [0.0, 0.0]);
     }
 }

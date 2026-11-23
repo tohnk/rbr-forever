@@ -314,6 +314,9 @@ pub struct Atmosphere {
     pub terrain_reflectance: f32,
     /// Falling precipitation density (`0.0` none .. `1.0` heavy rain/snow; `RBR!0x004a9b80 * 0.01`).
     pub precipitation_intensity: f32,
+    /// Dusk / night darkness factor (`0.0` daylight .. `0.7` twilight .. `1.0` night) dimming sky &
+    /// ambient/stage daylight so dual dynamic car headlight spotlights carve through the dark.
+    pub night_dusk_factor: f32,
 }
 
 impl Default for Atmosphere {
@@ -341,6 +344,7 @@ impl Default for Atmosphere {
             specular_glossiness: 64.0,
             terrain_reflectance: 0.06,
             precipitation_intensity: 0.0,
+            night_dusk_factor: 0.0,
         }
     }
 }
@@ -509,8 +513,12 @@ pub struct SceneData {
     pub textures: Vec<TextureAsset>,
     pub atmosphere: Atmosphere,
     pub start_pose: StageStartPose,
-    /// Initial world transform for dynamic car meshes (`transform_slot == 1..=5`).
+    /// Optional game root path used by `Renderer` to load `Textures/particles.dat` & `Textures/WS_Broken.dds`.
+    pub game_root: Option<std::path::PathBuf>,
+    /// Initial world transform for car meshes (`transform_slot == 1..=5` when dynamic, or static placement).
     pub car_initial_body_matrix: Mat4,
+    /// `true` when the loaded car uses dynamic transform slots (`models[1..=5]`).
+    pub car_is_dynamic: bool,
     /// Vertical lift applied to car `.sgc` vertices so tyres sit flush at local `y = 0`.
     pub car_ground_offset_y: f32,
     /// Parsed `<car>.ini` camera presets (`[Cam_*]`) and wheel spray points (`[Point_dirtspray_*]`).
@@ -550,7 +558,9 @@ impl SceneData {
             textures: vec![TextureAsset::solid_rgba("<white>", [255, 255, 255, 255])],
             atmosphere: Atmosphere::default(),
             start_pose: StageStartPose::default(),
+            game_root: None,
             car_initial_body_matrix: Mat4::IDENTITY,
+            car_is_dynamic: false,
             car_ground_offset_y: 0.0,
             car_ini: None,
             car_light_flares: Vec::new(),
