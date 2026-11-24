@@ -33,6 +33,8 @@ pub struct StageResult {
     pub false_start: bool,
     pub resets_count: u32,
     pub impact_count: u32,
+    pub tyres_changed: u32,
+    pub max_speed_kmh: f32,
 }
 
 /// Lifecycle phase of a stage run.
@@ -119,6 +121,8 @@ pub struct StageSession {
     pub split2_s: Option<f32>,
     pub resets_count: u32,
     pub impact_count: u32,
+    pub tyres_changed: u32,
+    pub max_speed_kmh: f32,
     pub banner: Option<StageBanner>,
     pub projection: DrivelineProjection,
     pub total_steps: u32,
@@ -144,6 +148,29 @@ impl StageSession {
         start_pos_phys: Vec3,
         skip_countdown: bool,
     ) -> Self {
+        Self::load_for_stage_with_pacenotes(
+            game_root,
+            stage_base,
+            start_pos_phys,
+            skip_countdown,
+            None,
+            None,
+            2.5,
+        )
+    }
+
+    /// Loads stage session with explicit RSF `Plugins/PaceNote/` voice pack, style, and callout
+    /// lead-time overrides (`ReadMe.PaceNote.txt`, `RBR!0x004783b0`).
+    #[must_use]
+    pub fn load_for_stage_with_pacenotes(
+        game_root: &Path,
+        stage_base: &Path,
+        start_pos_phys: Vec3,
+        skip_countdown: bool,
+        voice_pack: Option<&str>,
+        pacenote_style: Option<&str>,
+        callout_lead_s: f32,
+    ) -> Self {
         if is_btb_stage_dir(stage_base)
             && let Ok(btb) = BtbStage::load_metadata(stage_base)
         {
@@ -152,8 +179,10 @@ impl StageSession {
             let markers = btb
                 .stage_markers
                 .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
-            let catalog = PaceNoteCatalog::load_from_game_root(game_root);
-            let pacenotes = PaceNoteScheduler::new(btb.callout_notes, catalog);
+            let catalog =
+                PaceNoteCatalog::load_with_options(game_root, voice_pack, pacenote_style);
+            let mut pacenotes = PaceNoteScheduler::new(btb.callout_notes, catalog);
+            pacenotes.set_callout_lead_s(callout_lead_s);
             return Self::from_parts(
                 btb.info.name,
                 41, // Classic rbr_rx BTB map slot
@@ -191,8 +220,9 @@ impl StageSession {
             )
         };
 
-        let catalog = PaceNoteCatalog::load_from_game_root(game_root);
-        let pacenotes = PaceNoteScheduler::new(callout_notes, catalog);
+        let catalog = PaceNoteCatalog::load_with_options(game_root, voice_pack, pacenote_style);
+        let mut pacenotes = PaceNoteScheduler::new(callout_notes, catalog);
+        pacenotes.set_callout_lead_s(callout_lead_s);
 
         Self::from_parts(
             stage_name,
@@ -254,6 +284,8 @@ impl StageSession {
             split2_s: None,
             resets_count: 0,
             impact_count: 0,
+            tyres_changed: 0,
+            max_speed_kmh: 0.0,
             banner,
             projection,
             total_steps: 0,
@@ -281,6 +313,8 @@ impl StageSession {
         self.split2_s = None;
         self.resets_count = 0;
         self.impact_count = 0;
+        self.tyres_changed = 0;
+        self.max_speed_kmh = 0.0;
         self.last_beep_sent = None;
         self.prev_gear_idx = 2;
         self.prev_throttle = 0.0;
@@ -386,6 +420,7 @@ impl StageSession {
         let penalty_s = if matches!(self.phase, StagePhase::Running) {
             let p = SPARE_TYRE_CHANGE_PENALTY_S * f32::from(count);
             self.penalties_s += p;
+            self.tyres_changed += u32::from(count);
             p
         } else {
             0.0
@@ -493,16 +528,19 @@ impl StageSession {
             StagePhase::Countdown { remaining_s } => {
                 *remaining_s -= dt;
 
-                // False-start detection if car creeps > 0.75 m horizontally before GO!
+                // Authentic jump-start / false-start detection (`RBR!0x004783b0` case 0x15):
+                // triggers when creeping > 0.35 m off the line OR crossing the `.dls` start beam
+                // before `GO!`, applying the authentic +10 s penalty (`FUN_00579430`).
                 let creep_m = (vehicle.cog_pos_phys - self.start_pos_phys)
                     .truncate()
                     .length();
-                if !self.false_start && creep_m > 0.75 && *remaining_s > 0.05 {
+                let crossed_start_beam = self.projection.distance_m > self.start_dist_m + 0.35;
+                if !self.false_start && (creep_m > 0.35 || crossed_start_beam) && *remaining_s > 0.05 {
                     self.false_start = true;
                     self.penalties_s += FALSE_START_PENALTY_S;
                     self.banner = Some(StageBanner {
-                        title: "FALSE START!".to_string(),
-                        subtitle: format!("+{FALSE_START_PENALTY_S:.0}s PENALTY"),
+                        title: "JUMP START!".to_string(),
+                        subtitle: format!("+{FALSE_START_PENALTY_S:.0}S PENALTY"),
                         kind: BannerKind::Warning,
                         remaining_s: 2.2,
                     });
@@ -543,6 +581,7 @@ impl StageSession {
             }
             StagePhase::Running => {
                 self.race_time_s += dt;
+                self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
                 let dist = self.projection.distance_m;
 
                 // Check Split 1 & Split 2 crossings.
@@ -601,6 +640,8 @@ impl StageSession {
                         false_start: self.false_start,
                         resets_count: self.resets_count,
                         impact_count: self.impact_count,
+                        tyres_changed: self.tyres_changed,
+                        max_speed_kmh: self.max_speed_kmh,
                     };
                     let subtitle = if result.penalties_s > 0.0 {
                         format!(
@@ -663,4 +704,80 @@ fn parse_stage_index(stage_name: &str) -> i32 {
         .take_while(char::is_ascii_digit)
         .collect();
     digits.parse::<i32>().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driveline::DrivelineSample;
+    use rbr_formats::dls::DlsCalloutNote;
+
+    #[test]
+    fn jump_start_creep_triggers_10s_penalty_and_pacenote_rewinds_in_reverse() {
+        let samples: Vec<DrivelineSample> = (0..100)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(150.0),
+            split2_m: Some(300.0),
+            finish_m: 450.0,
+            stop_control_m: Some(490.0),
+        };
+        let mut sched = PaceNoteScheduler::new(
+            vec![DlsCalloutNote {
+                note_id: 2, // Hard Left
+                flags: 0,
+                distance_m: 100.0,
+            }],
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        sched.set_callout_lead_s(2.5);
+
+        let start_pos = Vec3::new(0.0, -10.0, 0.0);
+        let mut sess = StageSession::from_parts(
+            "Test Stage".to_string(),
+            10,
+            dl,
+            markers,
+            sched,
+            start_pos,
+            false,
+        );
+
+        // Creep 0.6 m forward during countdown (`RBR!0x004783b0` > 0.35 m creep -> +10 s jump-start).
+        let mut st = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -10.6, 0.0),
+            speed_kmh: 5.0,
+            forward_speed_mps: 1.4,
+            ..VehicleState::default()
+        };
+        let evs = sess.update(&st, &CarInputs::default(), 0.1);
+        assert!(sess.false_start);
+        assert!((sess.penalties_s - FALSE_START_PENALTY_S).abs() < 1e-4);
+        assert!(evs.iter().any(|e| matches!(e, StageEvent::FalseStart { .. })));
+
+        // Advance past countdown into Running and verify pacenote fires, then rewinds on reverse!
+        sess.phase = StagePhase::Running;
+        st.cog_pos_phys = Vec3::new(0.0, -65.0, 0.0);
+        st.forward_speed_mps = 20.0;
+        st.speed_kmh = 72.0;
+        let call1 = sess.pacenotes.update(65.0, 20.0, 0.05);
+        assert_eq!(call1.len(), 1);
+        assert!(!call1[0].hud_note.label.is_empty());
+
+        // Reverse 55 m back to 10 m -> scheduler rewinds and re-emits when approaching again!
+        assert!(sess.pacenotes.update(10.0, -5.0, 0.05).is_empty());
+        let call2 = sess.pacenotes.update(65.0, 20.0, 0.05);
+        assert_eq!(
+            call2.len(),
+            1,
+            "reversing well behind a pacenote must rewind and re-emit on re-approach"
+        );
+    }
 }

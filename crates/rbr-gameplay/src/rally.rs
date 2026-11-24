@@ -40,6 +40,49 @@ pub struct RallyStageEntry {
     pub service_after_minutes: Option<u32>,
 }
 
+/// Authentic RBR AI rally-radio incident bulletin categories (`RBR!0x00591c80`,
+/// `CAIBulletinEvent{Shaken,Accident,DamageHurt,DamageRetire,Dead,FalseStart,ServicePenalty}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiBulletinKind {
+    Uneventful,
+    Shaken,
+    Accident,
+    DamageHurt,
+    DamageRetire,
+    MechanicalFailure,
+    FalseStart,
+    ServicePenalty,
+}
+
+impl AiBulletinKind {
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Uneventful => "CLEAN",
+            Self::Shaken => "SHAKEN",
+            Self::Accident => "ACCIDENT",
+            Self::DamageHurt => "DAMAGE",
+            Self::DamageRetire => "RET/DMG",
+            Self::MechanicalFailure => "RET/MECH",
+            Self::FalseStart => "JUMP +10S",
+            Self::ServicePenalty => "SERV PEN",
+        }
+    }
+}
+
+/// One deterministic AI stage incident bulletin (`RBR!0x00591c80`, `CAICarDmgPenaltyTable` `0x005c9240`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiStageBulletin {
+    pub driver_name: String,
+    pub stage_name: String,
+    /// Stage section label (`"FIRST"`, `"MIDDLE"`, or `"LAST"` — `SECTION_FIRST/MIDDLE/LAST`).
+    pub section: &'static str,
+    pub kind: AiBulletinKind,
+    pub time_loss_s: f32,
+    pub retired: bool,
+    pub headline: String,
+}
+
 /// One competitor row in a rally or championship standings table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StandingEntry {
@@ -49,6 +92,7 @@ pub struct StandingEntry {
     pub last_stage_time_s: f32,
     pub total_time_s: f32,
     pub championship_points: u32,
+    pub retired: bool,
 }
 
 /// One selectable repair item inside a timed Service Park session.
@@ -222,6 +266,8 @@ pub struct RallyCampaign {
     pub active_service_park: Option<ServiceParkSession>,
     pub rally_finished: bool,
     pub player_name: String,
+    /// AI stage incident & retirement bulletins generated after the most recent stage (`RBR!0x00591c80`).
+    pub last_stage_bulletins: Vec<AiStageBulletin>,
     ai_roster: AiDriverRoster,
 }
 
@@ -309,6 +355,7 @@ impl RallyCampaign {
             last_stage_time_s: 0.0,
             total_time_s: 0.0,
             championship_points: 0,
+            retired: false,
         });
         for drv in &ai_roster.drivers {
             standings.push(StandingEntry {
@@ -318,6 +365,7 @@ impl RallyCampaign {
                 last_stage_time_s: 0.0,
                 total_time_s: 0.0,
                 championship_points: 0,
+                retired: false,
             });
         }
 
@@ -334,6 +382,7 @@ impl RallyCampaign {
             active_service_park: None,
             rally_finished: false,
             player_name: player_name.to_string(),
+            last_stage_bulletins: Vec::new(),
             ai_roster,
         }
     }
@@ -385,12 +434,13 @@ impl RallyCampaign {
         let wet = stage.condition != "dry";
 
         self.persistent_damage = damage_after_stage;
+        self.last_stage_bulletins.clear();
 
         for entry in &mut self.standings {
             if entry.is_player {
                 entry.last_stage_time_s = player_total_stage;
                 entry.total_time_s += player_total_stage;
-            } else {
+            } else if !entry.retired {
                 let skill = self
                     .ai_roster
                     .drivers
@@ -399,18 +449,92 @@ impl RallyCampaign {
                     .map_or(0.65, |d| d.surface_skill_01(&stage.surface_hint, wet));
                 // Deterministic pseudo-variation per (driver, stage) so standings stay realistic & repeatable.
                 let hash = simple_str_hash(&entry.driver_name)
-                    .wrapping_add(stage.stage_id.wrapping_mul(2654435761));
+                    .wrapping_add(stage.stage_id.wrapping_mul(2654435761))
+                    .wrapping_add((self.current_stage_idx as u32).wrapping_mul(0x9e37_79b9));
                 let jitter = ((hash % 1000) as f32 / 1000.0 - 0.5) * 0.04;
                 // Best AI drivers (skill ~0.95) match par time; lower-ranked drivers are up to +14% slower.
                 let pace_mul = (1.14 - 0.16 * skill + jitter).clamp(0.96, 1.22);
-                let ai_time = stage.par_time_s * pace_mul;
-                entry.last_stage_time_s = ai_time;
-                entry.total_time_s += ai_time;
+                let mut ai_time = stage.par_time_s * pace_mul;
+
+                // Authentic AI accident / damage / retirement roll (`RBR!0x00591c80`, `CAICarDmgPenaltyTable` `0x005c9240`):
+                // wet conditions and lower driver skill raise incident probability cleanly.
+                let incident_roll = ((hash >> 10) % 1000) as f32 / 1000.0;
+                let risk_scale = (1.35 - 0.70 * skill) * if wet { 1.30 } else { 1.0 };
+                let sec = match (hash >> 20) % 3 {
+                    0 => "FIRST",
+                    1 => "MIDDLE",
+                    _ => "LAST",
+                };
+                if incident_roll < 0.022 * risk_scale {
+                    entry.retired = true;
+                    entry.last_stage_time_s = 0.0;
+                    let (kind, verb) = if (hash & 1) == 0 {
+                        (AiBulletinKind::DamageRetire, "RETIRED (CRASH DAMAGE)")
+                    } else {
+                        (AiBulletinKind::MechanicalFailure, "RETIRED (MECHANICAL)")
+                    };
+                    self.last_stage_bulletins.push(AiStageBulletin {
+                        driver_name: entry.driver_name.clone(),
+                        stage_name: stage.stage_name.clone(),
+                        section: sec,
+                        kind,
+                        time_loss_s: 0.0,
+                        retired: true,
+                        headline: format!("{} {verb} IN {sec} SECTOR", entry.driver_name),
+                    });
+                } else if incident_roll < 0.060 * risk_scale {
+                    let pen = 18.0 + ((hash >> 4) % 24) as f32;
+                    ai_time += pen;
+                    self.last_stage_bulletins.push(AiStageBulletin {
+                        driver_name: entry.driver_name.clone(),
+                        stage_name: stage.stage_name.clone(),
+                        section: sec,
+                        kind: AiBulletinKind::Accident,
+                        time_loss_s: pen,
+                        retired: false,
+                        headline: format!("{} OFF-ROAD ACCIDENT (+{pen:.0}S) IN {sec} SECTOR", entry.driver_name),
+                    });
+                    entry.last_stage_time_s = ai_time;
+                    entry.total_time_s += ai_time;
+                } else if incident_roll < 0.115 * risk_scale {
+                    let pen = 5.0 + ((hash >> 4) % 9) as f32;
+                    ai_time += pen;
+                    self.last_stage_bulletins.push(AiStageBulletin {
+                        driver_name: entry.driver_name.clone(),
+                        stage_name: stage.stage_name.clone(),
+                        section: sec,
+                        kind: AiBulletinKind::Shaken,
+                        time_loss_s: pen,
+                        retired: false,
+                        headline: format!("{} SHAKEN BY NEAR MISS (+{pen:.0}S)", entry.driver_name),
+                    });
+                    entry.last_stage_time_s = ai_time;
+                    entry.total_time_s += ai_time;
+                } else if incident_roll < 0.135 * risk_scale {
+                    ai_time += 10.0;
+                    self.last_stage_bulletins.push(AiStageBulletin {
+                        driver_name: entry.driver_name.clone(),
+                        stage_name: stage.stage_name.clone(),
+                        section: "FIRST",
+                        kind: AiBulletinKind::FalseStart,
+                        time_loss_s: 10.0,
+                        retired: false,
+                        headline: format!("{} JUMP START PENALTY (+10S)", entry.driver_name),
+                    });
+                    entry.last_stage_time_s = ai_time;
+                    entry.total_time_s += ai_time;
+                } else {
+                    entry.last_stage_time_s = ai_time;
+                    entry.total_time_s += ai_time;
+                }
             }
         }
 
-        self.standings
-            .sort_by(|a, b| a.total_time_s.total_cmp(&b.total_time_s));
+        self.standings.sort_by(|a, b| {
+            a.retired
+                .cmp(&b.retired)
+                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
+        });
 
         if let Some(service_mins) = stage.service_after_minutes {
             self.active_service_park = Some(ServiceParkSession::from_damage(
@@ -439,8 +563,11 @@ impl RallyCampaign {
         {
             player.total_time_s += penalty_s;
         }
-        self.standings
-            .sort_by(|a, b| a.total_time_s.total_cmp(&b.total_time_s));
+        self.standings.sort_by(|a, b| {
+            a.retired
+                .cmp(&b.retired)
+                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
+        });
         self.advance_stage();
         penalty_s
     }
@@ -524,6 +651,171 @@ impl RallyCampaign {
             }
         }
         out
+    }
+}
+
+/// Multi-driver Hotseat or Richard Burns Challenge (RBC) mode (`CHotSeatRallyStageResultsUI`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotseatMode {
+    /// 2–4 local drivers taking turns on the same stage(s).
+    Hotseat,
+    /// Single or multi-driver Richard Burns Challenge comparing directly against `Misc/rbctimes.ini`.
+    RbcChallenge,
+}
+
+/// One driver's cumulative Hotseat / RBC session entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HotseatDriver {
+    pub name: String,
+    pub total_time_s: f32,
+    pub last_stage_time_s: Option<f32>,
+    pub penalties_s: f32,
+    pub is_richard_burns_par: bool,
+}
+
+/// Turn-based Hotseat / Richard Burns Challenge (RBC) session tracker.
+#[derive(Debug, Clone)]
+pub struct HotseatSession {
+    pub mode: HotseatMode,
+    pub stage_spec: String,
+    pub stage_name: String,
+    pub condition: String,
+    pub rbc_target_s: Option<f32>,
+    pub drivers: Vec<HotseatDriver>,
+    pub active_driver_idx: usize,
+    pub round_complete: bool,
+}
+
+impl HotseatSession {
+    /// Creates a 2–4 player local Hotseat session on `stage_spec`.
+    #[must_use]
+    pub fn new_hotseat(
+        stage_spec: String,
+        stage_name: String,
+        condition: String,
+        driver_names: Vec<String>,
+    ) -> Self {
+        let names = if driver_names.len() < 2 {
+            vec!["DRIVER 1".to_string(), "DRIVER 2".to_string()]
+        } else {
+            driver_names
+        };
+        let drivers = names
+            .into_iter()
+            .take(4)
+            .map(|name| HotseatDriver {
+                name,
+                total_time_s: 0.0,
+                last_stage_time_s: None,
+                penalties_s: 0.0,
+                is_richard_burns_par: false,
+            })
+            .collect();
+        Self {
+            mode: HotseatMode::Hotseat,
+            stage_spec,
+            stage_name,
+            condition,
+            rbc_target_s: None,
+            drivers,
+            active_driver_idx: 0,
+            round_complete: false,
+        }
+    }
+
+    /// Creates a Richard Burns Challenge session benchmarking the player against `rbctimes.ini`.
+    #[must_use]
+    pub fn new_rbc(
+        stage_spec: String,
+        stage_name: String,
+        condition: String,
+        player_name: String,
+        rbc_target_s: f32,
+    ) -> Self {
+        let drivers = vec![
+            HotseatDriver {
+                name: player_name,
+                total_time_s: 0.0,
+                last_stage_time_s: None,
+                penalties_s: 0.0,
+                is_richard_burns_par: false,
+            },
+            HotseatDriver {
+                name: "RICHARD BURNS (RBC)".to_string(),
+                total_time_s: rbc_target_s,
+                last_stage_time_s: Some(rbc_target_s),
+                penalties_s: 0.0,
+                is_richard_burns_par: true,
+            },
+        ];
+        Self {
+            mode: HotseatMode::RbcChallenge,
+            stage_spec,
+            stage_name,
+            condition,
+            rbc_target_s: Some(rbc_target_s),
+            drivers,
+            active_driver_idx: 0,
+            round_complete: false,
+        }
+    }
+
+    #[must_use]
+    pub fn active_driver_name(&self) -> &str {
+        self.drivers
+            .get(self.active_driver_idx)
+            .map_or("DRIVER", |d| d.name.as_str())
+    }
+
+    /// Records the active driver's stage run and advances to the next human driver (or completes the round).
+    pub fn record_active_driver_run(&mut self, raw_time_s: f32, penalties_s: f32) -> String {
+        let total = raw_time_s + penalties_s;
+        if let Some(d) = self.drivers.get_mut(self.active_driver_idx) {
+            d.last_stage_time_s = Some(total);
+            d.total_time_s += total;
+            d.penalties_s += penalties_s;
+        }
+        // Advance to next non-par driver.
+        let mut next = self.active_driver_idx + 1;
+        while next < self.drivers.len() && self.drivers[next].is_richard_burns_par {
+            next += 1;
+        }
+        if next >= self.drivers.len() {
+            self.round_complete = true;
+            if self.mode == HotseatMode::RbcChallenge
+                && let Some(target) = self.rbc_target_s
+            {
+                let diff = total - target;
+                if diff <= 0.0 {
+                    format!("RBC VICTORY! BEAT RICHARD BURNS BY {:.2}S", -diff)
+                } else {
+                    format!("RBC FINISH: +{diff:.2}S BEHIND RICHARD BURNS")
+                }
+            } else {
+                let leader = self.sorted_standings();
+                format!(
+                    "HOTSEAT WINNER: {} ({})",
+                    leader[0].name,
+                    crate::format_stage_time(leader[0].total_time_s)
+                )
+            }
+        } else {
+            self.active_driver_idx = next;
+            format!("NEXT HOTSEAT DRIVER: {}", self.drivers[next].name)
+        }
+    }
+
+    #[must_use]
+    pub fn sorted_standings(&self) -> Vec<HotseatDriver> {
+        let mut s = self.drivers.clone();
+        s.sort_by(|a, b| {
+            let a_done = a.last_stage_time_s.is_some();
+            let b_done = b.last_stage_time_s.is_some();
+            b_done
+                .cmp(&a_done)
+                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
+        });
+        s
     }
 }
 
@@ -655,5 +947,93 @@ mod tests {
         assert!(camp.rally_finished);
         assert_eq!(camp.player_position(), 1);
         assert_eq!(camp.championship_points.get("Player"), Some(&10));
+    }
+
+    #[test]
+    fn ai_bulletins_and_hotseat_rbc_turns_work_deterministically() {
+        // Build a 16-driver roster on a wet rally so deterministic incident bulletins fire.
+        let drivers: Vec<AiDriverProfile> = (0..16)
+            .map(|i| AiDriverProfile {
+                name: format!("AI Rival {i}"),
+                codriver: "Co".to_string(),
+                photo_id: i,
+                technique: 1,
+                temperament: 2,
+                gravel_skill: 1,
+                tarmac_skill: 1,
+                snow_skill: 1,
+                wet_skill: 1,
+                speed: 2,
+                endurance: 1,
+                physical_condition: 5,
+                history_string_id: 0,
+                nationality: 0,
+            })
+            .collect();
+        let rally = SeasonRally {
+            name: "Wet Test".to_string(),
+            setup: SeasonRallySetup {
+                rain_chance: 90.0,
+                ..SeasonRallySetup::default()
+            },
+            stages: (0..4)
+                .map(|idx| SeasonStageSlot {
+                    season_tier: 1,
+                    stage_index: idx,
+                    stage_id: 10 + idx as u32,
+                    time_of_day: 0,
+                    tint_set: 0,
+                    hour: 9 + idx,
+                    minute: 0,
+                })
+                .collect(),
+        };
+        let mut camp = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            AiDriverRoster { drivers },
+            "Driver",
+        );
+        let mut total_bulletins = 0usize;
+        for _ in 0..4 {
+            camp.record_player_stage_finish(210.0, 0.0, VehicleDamageState::default(), None);
+            total_bulletins += camp.last_stage_bulletins.len();
+            if camp.active_service_park.is_some() {
+                camp.commit_service_park();
+            }
+        }
+        assert!(
+            total_bulletins > 0,
+            "expected deterministic AI incident bulletins (`BULL_ACCIDENT`/`BULL_SHAKEN`/`DNF`) across wet stages"
+        );
+
+        // Verify 2-player Hotseat turn advancement & winner ranking.
+        let mut hs = HotseatSession::new_hotseat(
+            "Maps/track-10_O".to_string(),
+            "Harwood Forest".to_string(),
+            "dry".to_string(),
+            vec!["ALICE".to_string(), "BOB".to_string()],
+        );
+        assert_eq!(hs.active_driver_name(), "ALICE");
+        let m1 = hs.record_active_driver_run(195.0, 5.0);
+        assert!(m1.contains("BOB") && !hs.round_complete);
+        let m2 = hs.record_active_driver_run(188.0, 0.0);
+        assert!(hs.round_complete && m2.contains("BOB"));
+        assert_eq!(hs.sorted_standings()[0].name, "BOB");
+
+        // Verify Richard Burns Challenge (`rbctimes.ini`) victory / deficit message.
+        let mut rbc = HotseatSession::new_rbc(
+            "Maps/track-10_O".to_string(),
+            "Harwood Forest".to_string(),
+            "dry".to_string(),
+            "MULLIGATAWNY".to_string(),
+            190.0,
+        );
+        let win_msg = rbc.record_active_driver_run(185.5, 0.0);
+        assert!(rbc.round_complete && win_msg.contains("VICTORY"));
     }
 }

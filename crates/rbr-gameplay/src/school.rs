@@ -186,6 +186,123 @@ impl RallySchoolCurriculum {
     }
 }
 
+/// Live scripted Rally School trigger & objective evaluator (`RBR!0x005a43a0`,
+/// `CRallySchoolDecorator` `0x0059d560`, `CSchoolAwardUI` `0x005a0e00`).
+#[derive(Debug, Clone)]
+pub struct SchoolTriggerSession {
+    pub lesson_code: String,
+    pub lesson_title: String,
+    pub target_min_speed_kmh: f32,
+    pub requires_handbrake: bool,
+    pub requires_brake_stop: bool,
+    pub max_off_track_s: f32,
+    pub peak_speed_kmh: f32,
+    pub peak_yaw_rate_rad_s: f32,
+    pub used_handbrake: bool,
+    pub reached_target_speed: bool,
+    pub off_track_time_s: f32,
+    pub failed_reason: Option<String>,
+}
+
+impl SchoolTriggerSession {
+    /// Creates a scripted Rally School exercise tracker tailored to `lesson`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005a43a0, rbr_sse_non4gb:0x0059d560
+    #[must_use]
+    pub fn for_lesson(lesson: &RallySchoolLesson) -> Self {
+        let low = lesson.title.to_ascii_lowercase();
+        let requires_handbrake = low.contains("handbrake") || lesson.code == "A1" || lesson.code == "A8";
+        let requires_brake_stop = low.contains("braking") || lesson.code == "B3" || lesson.code == "A6";
+        let target_min_speed_kmh = if lesson.code == "B1" {
+            45.0
+        } else if lesson.is_advanced {
+            75.0
+        } else {
+            60.0
+        };
+        Self {
+            lesson_code: lesson.code.clone(),
+            lesson_title: lesson.title.clone(),
+            target_min_speed_kmh,
+            requires_handbrake,
+            requires_brake_stop,
+            max_off_track_s: 4.5,
+            peak_speed_kmh: 0.0,
+            peak_yaw_rate_rad_s: 0.0,
+            used_handbrake: false,
+            reached_target_speed: false,
+            off_track_time_s: 0.0,
+            failed_reason: None,
+        }
+    }
+
+    /// Updates scripted Rally School gate criteria each frame from vehicle state and driveline offset.
+    pub fn update(
+        &mut self,
+        speed_kmh: f32,
+        yaw_rate_rad_s: f32,
+        handbrake: f32,
+        off_track: bool,
+        dt: f32,
+    ) {
+        self.peak_speed_kmh = self.peak_speed_kmh.max(speed_kmh);
+        self.peak_yaw_rate_rad_s = self.peak_yaw_rate_rad_s.max(yaw_rate_rad_s.abs());
+        if self.peak_speed_kmh >= self.target_min_speed_kmh {
+            self.reached_target_speed = true;
+        }
+        if handbrake > 0.35 && speed_kmh > 20.0 {
+            self.used_handbrake = true;
+        }
+        if off_track {
+            self.off_track_time_s += dt.max(0.0);
+            if self.off_track_time_s > self.max_off_track_s && self.failed_reason.is_none() {
+                self.failed_reason = Some("LEFT SCHOOL COURSE BOUNDARY".to_string());
+            }
+        }
+    }
+
+    /// Concise live HUD prompt describing the active scripted exercise goal.
+    #[must_use]
+    pub fn hud_objective_prompt(&self) -> String {
+        if let Some(fail) = &self.failed_reason {
+            return format!("SCHOOL [{}] FAIL: {fail}", self.lesson_code);
+        }
+        if !self.reached_target_speed {
+            return format!(
+                "SCHOOL [{}]: REACH {:.0} KM/H (PEAK {:.0})",
+                self.lesson_code, self.target_min_speed_kmh, self.peak_speed_kmh
+            );
+        }
+        if self.requires_handbrake && !self.used_handbrake {
+            return format!(
+                "SCHOOL [{}]: EXECUTE HANDBRAKE TURN [SPACE]",
+                self.lesson_code
+            );
+        }
+        format!(
+            "SCHOOL [{}]: OBJECTIVE MET - PUSH TO FINISH!",
+            self.lesson_code
+        )
+    }
+
+    /// Evaluates whether all scripted triggers were satisfied upon crossing Finish.
+    pub fn evaluate_pass(&self) -> Result<(), String> {
+        if let Some(reason) = &self.failed_reason {
+            return Err(reason.clone());
+        }
+        if !self.reached_target_speed {
+            return Err(format!(
+                "BELOW TARGET SPEED ({:.0}/{:.0} KM/H)",
+                self.peak_speed_kmh, self.target_min_speed_kmh
+            ));
+        }
+        if self.requires_handbrake && !self.used_handbrake {
+            return Err("HANDBRAKE TECHNIQUE NOT EXECUTED".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +315,14 @@ mod tests {
         assert_eq!(school.lessons[0].record_attempt(35.0), SchoolMedal::Bronze);
         assert_eq!(school.lessons[0].record_attempt(27.5), SchoolMedal::Gold);
         assert_eq!(school.lessons[0].medal, SchoolMedal::Gold);
+
+        // Scripted A1 handbrake lesson trigger evaluation.
+        let a1 = school.lessons.iter().find(|l| l.code == "A1").unwrap();
+        let mut tr = SchoolTriggerSession::for_lesson(a1);
+        assert!(tr.requires_handbrake);
+        tr.update(82.0, 0.4, 0.0, false, 0.5);
+        assert!(tr.evaluate_pass().is_err(), "A1 must fail without handbrake turn");
+        tr.update(55.0, 1.4, 1.0, false, 0.5);
+        assert!(tr.evaluate_pass().is_ok(), "A1 should pass once speed + handbrake satisfied");
     }
 }

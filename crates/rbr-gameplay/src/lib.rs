@@ -24,11 +24,12 @@ pub use deterministic_replay::{
 pub use driveline::{DrivelineProjection, DrivelineSample, DrivelineTrack};
 pub use pacenotes::{HudPaceNote, PaceNoteScheduler, PaceNoteTrigger};
 pub use rally::{
-    CHAMPIONSHIP_POINTS, RallyCampaign, RallyStageEntry, SERVICE_OVERTIME_PENALTY_PER_MIN_S,
+    AiBulletinKind, AiStageBulletin, CHAMPIONSHIP_POINTS, HotseatDriver, HotseatMode,
+    HotseatSession, RallyCampaign, RallyStageEntry, SERVICE_OVERTIME_PENALTY_PER_MIN_S,
     ServiceParkSession, ServiceRepairItem, StandingEntry,
 };
 pub use replay_session::{ReplayPlayer, ReplayPose, ReplayRecorder};
-pub use school::{RallySchoolCurriculum, RallySchoolLesson, SchoolMedal};
+pub use school::{RallySchoolCurriculum, RallySchoolLesson, SchoolMedal, SchoolTriggerSession};
 pub use stage_loop::{
     BannerKind, SPARE_TYRE_CHANGE_PENALTY_S, StageBanner, StageEvent, StagePhase, StageResult,
     StageSession, format_stage_time,

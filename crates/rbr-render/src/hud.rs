@@ -210,8 +210,164 @@ pub struct MenuOverlayState {
     pub ghost_enabled: bool,
     pub has_pb_replay: bool,
     pub status_message: Option<String>,
+    /// Optional mouse-hovered top tab for interactive visual feedback.
+    pub hovered_tab: Option<MenuTab>,
+    /// Optional mouse-hovered visible row (`(pane, absolute_index)`).
+    pub hovered_row: Option<(MenuFocusPane, usize)>,
     /// Active panel content when `active_tab != MenuTab::SingleStage`.
     pub panel: Option<MenuPanelView>,
+}
+
+/// Interactive in-stage Pause Menu modal overlay (`Esc` while driving).
+#[derive(Debug, Clone)]
+pub struct PauseMenuOverlay {
+    pub stage_name: String,
+    pub subtitle: String,
+    pub items: Vec<String>,
+    pub selected: usize,
+    pub hovered: Option<usize>,
+}
+
+/// Retail-style Post-Stage Sector Split, Rally Leaderboard & AI Incident Bulletin summary overlay.
+#[derive(Debug, Clone)]
+pub struct PostStageResultsOverlay {
+    pub title: String,
+    pub stage_name: String,
+    pub raw_time: String,
+    pub penalties: String,
+    pub total_time: String,
+    pub split1: String,
+    pub split2: String,
+    pub max_speed: String,
+    pub standings_title: String,
+    pub standings_rows: Vec<(String, String, MenuTone)>,
+    pub bulletins: Vec<String>,
+    pub footer_hint: String,
+}
+
+/// Exact mouse hit-test target inside [`draw_launcher_menu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuHit {
+    None,
+    Tab(MenuTab),
+    StageRow(usize),
+    CarRow(usize),
+    PanelRow(usize),
+    FooterLaunch,
+}
+
+/// Computes exact pixel hit-test for mouse hover/click inside [`MenuOverlayState`], sharing the
+/// exact layout geometry of [`draw_launcher_menu`].
+#[must_use]
+pub fn menu_hit_test(
+    viewport: (u32, u32),
+    mouse_xy: (f32, f32),
+    menu: &MenuOverlayState,
+) -> MenuHit {
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let s = (sh / 720.0).clamp(0.75, 2.25);
+    let (mx, my) = mouse_xy;
+
+    let pad = 26.0 * s;
+    let pw = (sw - pad * 2.0).max(400.0 * s);
+    let ph = (sh - pad * 2.0).max(320.0 * s);
+    let px = pad;
+    let py = pad;
+
+    // 1. Top 6-tab bar
+    let tab_y = py + 46.0 * s;
+    let tab_h = 28.0 * s;
+    let tab_gap = 6.0 * s;
+    let inner_w = pw - 36.0 * s;
+    let tab_w = (inner_w - tab_gap * (MenuTab::ALL.len() - 1) as f32) / MenuTab::ALL.len() as f32;
+    if my >= tab_y && my <= tab_y + tab_h {
+        for (ti, tab) in MenuTab::ALL.iter().enumerate() {
+            let tx = px + 18.0 * s + ti as f32 * (tab_w + tab_gap);
+            if mx >= tx && mx <= tx + tab_w {
+                return MenuHit::Tab(*tab);
+            }
+        }
+    }
+
+    // 2. Two-column body lists
+    let col_gap = 18.0 * s;
+    let col_y = tab_y + tab_h + 10.0 * s;
+    let footer_h = 94.0 * s;
+    let col_h = (py + ph - footer_h - col_y - 10.0 * s).max(160.0 * s);
+    let col_w = (pw - 36.0 * s - col_gap) * 0.5;
+    let left_x = px + 18.0 * s;
+    let right_x = left_x + col_w + col_gap;
+
+    let list_top = col_y + 34.0 * s;
+    let row_h = 30.0 * s;
+    let visible_rows = (((col_h - 40.0 * s) / row_h).floor() as usize).clamp(4, 15);
+
+    if my >= list_top && my < list_top + visible_rows as f32 * row_h {
+        let slot = ((my - list_top) / row_h).floor() as usize;
+        if menu.active_tab == MenuTab::SingleStage {
+            if mx >= left_x && mx <= left_x + col_w {
+                let start = scroll_window_start(menu.selected_stage, menu.stages.len(), visible_rows);
+                let idx = start + slot;
+                if idx < menu.stages.len() {
+                    return MenuHit::StageRow(idx);
+                }
+            } else if mx >= right_x && mx <= right_x + col_w {
+                let start = scroll_window_start(menu.selected_car, menu.cars.len(), visible_rows);
+                let idx = start + slot;
+                if idx < menu.cars.len() {
+                    return MenuHit::CarRow(idx);
+                }
+            }
+        } else if let Some(panel) = &menu.panel
+            && mx >= left_x
+            && mx <= left_x + col_w
+        {
+            let start = scroll_window_start(panel.selected_row, panel.left_rows.len(), visible_rows);
+            let idx = start + slot;
+            if idx < panel.left_rows.len() {
+                return MenuHit::PanelRow(idx);
+            }
+        }
+    }
+
+    // 3. Bottom action/launch strip
+    let fy = py + ph - footer_h;
+    if mx >= px + 18.0 * s && mx <= px + pw - 18.0 * s && my >= fy && my <= fy + footer_h - 12.0 * s
+    {
+        return MenuHit::FooterLaunch;
+    }
+
+    MenuHit::None
+}
+
+/// Computes exact pixel hit-test for mouse hover/click inside [`PauseMenuOverlay`].
+#[must_use]
+pub fn pause_menu_hit_test(
+    viewport: (u32, u32),
+    mouse_xy: (f32, f32),
+    item_count: usize,
+) -> Option<usize> {
+    if item_count == 0 {
+        return None;
+    }
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let s = (sh / 720.0).clamp(0.75, 2.25);
+    let (mx, my) = mouse_xy;
+    let mw = (440.0 * s).min(sw - 40.0 * s);
+    let row_h = 38.0 * s;
+    let mh = 112.0 * s + item_count as f32 * row_h;
+    let bx = (sw - mw) * 0.5;
+    let by = (sh - mh) * 0.5;
+    let list_y = by + 76.0 * s;
+    if mx >= bx + 20.0 * s && mx <= bx + mw - 20.0 * s && my >= list_y {
+        let idx = ((my - list_y) / row_h).floor() as usize;
+        if idx < item_count {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Dashboard HUD display mode matching RBR's `DIGIDASH` / `MINIMAL` / Off options (`RBR!0x00594820`).
@@ -303,6 +459,10 @@ pub struct HudState {
     /// High-priority bottom-left mechanical alert (puncture / tyre change prompt, stall / ignition
     /// prompt, hydrolock, or overheating clutch).
     pub mechanical_alert: Option<String>,
+    /// Optional in-stage Pause Menu modal overlay (`Esc`).
+    pub pause_menu: Option<PauseMenuOverlay>,
+    /// Optional post-stage Sector Split, Rally Leaderboard & AI Incident Bulletin overlay.
+    pub stage_results: Option<PostStageResultsOverlay>,
     pub pacenote: Option<HudPacenoteDisplay>,
     pub banner: Option<HudBannerDisplay>,
 }
@@ -536,8 +696,19 @@ impl HudRenderer {
             {
                 draw_bottom_left_status(&mut b, hud, sh, s);
             }
-            if let Some(banner) = &hud.banner {
+            if let Some(banner) = &hud.banner
+                && hud.pause_menu.is_none()
+                && hud.stage_results.is_none()
+            {
                 draw_center_banner(&mut b, banner, sw, sh, s);
+            }
+            if let Some(results) = &hud.stage_results
+                && hud.pause_menu.is_none()
+            {
+                draw_stage_results_overlay(&mut b, results, sw, sh, s);
+            }
+            if let Some(pause) = &hud.pause_menu {
+                draw_pause_menu_overlay(&mut b, pause, sw, sh, s);
             }
         }
         if let Some(menu) = menu {
@@ -1203,6 +1374,162 @@ fn draw_center_banner(b: &mut HudBatch<'_>, banner: &HudBannerDisplay, sw: f32, 
     }
 }
 
+fn draw_pause_menu_overlay(b: &mut HudBatch<'_>, pause: &PauseMenuOverlay, sw: f32, sh: f32, s: f32) {
+    b.rect(0.0, 0.0, sw, sh, srgb(4, 8, 14, 0.72));
+    let mw = (440.0 * s).min(sw - 40.0 * s);
+    let row_h = 38.0 * s;
+    let mh = 112.0 * s + pause.items.len() as f32 * row_h;
+    let bx = (sw - mw) * 0.5;
+    let by = (sh - mh) * 0.5;
+
+    b.rect(bx, by, mw, mh, srgb(12, 17, 27, 0.97));
+    b.rect(bx, by, mw, 42.0 * s, srgb(208, 42, 32, 0.96));
+    b.rect_outline(bx, by, mw, mh, 1.5 * s, srgb(255, 255, 255, 0.20));
+
+    b.text_centered(sw * 0.5, by + 11.0 * s, "STAGE PAUSED", 2.1 * s, srgb(255, 255, 255, 1.0));
+    let sub = format!("{}  |  {}", pause.stage_name, pause.subtitle);
+    b.text_centered(sw * 0.5, by + 52.0 * s, &sub, 1.25 * s, srgb(255, 224, 128, 0.96));
+
+    let list_y = by + 76.0 * s;
+    for (idx, item) in pause.items.iter().enumerate() {
+        let ry = list_y + idx as f32 * row_h;
+        let sel = idx == pause.selected;
+        let hov = pause.hovered == Some(idx);
+        let bg = if sel {
+            srgb(232, 72, 38, 0.94)
+        } else if hov {
+            srgb(48, 72, 108, 0.90)
+        } else {
+            srgb(22, 31, 46, 0.92)
+        };
+        b.rect(bx + 20.0 * s, ry, mw - 40.0 * s, row_h - 6.0 * s, bg);
+        b.rect_outline(
+            bx + 20.0 * s,
+            ry,
+            mw - 40.0 * s,
+            row_h - 6.0 * s,
+            1.0 * s,
+            if sel {
+                srgb(255, 232, 170, 0.9)
+            } else {
+                srgb(255, 255, 255, 0.12)
+            },
+        );
+        b.text_centered(
+            sw * 0.5,
+            ry + 9.0 * s,
+            item,
+            1.55 * s,
+            srgb(248, 250, 255, 1.0),
+        );
+    }
+
+    b.text_centered(
+        sw * 0.5,
+        by + mh - 24.0 * s,
+        "[UP/DN / CLICK] SELECT   [ENTER] CONFIRM   [ESC] RESUME",
+        1.15 * s,
+        srgb(176, 192, 214, 0.92),
+    );
+}
+
+fn draw_stage_results_overlay(
+    b: &mut HudBatch<'_>,
+    res: &PostStageResultsOverlay,
+    sw: f32,
+    sh: f32,
+    s: f32,
+) {
+    b.rect(0.0, 0.0, sw, sh, srgb(5, 9, 16, 0.78));
+    let pw = (840.0 * s).min(sw - 48.0 * s);
+    let ph = (440.0 * s).min(sh - 64.0 * s);
+    let px = (sw - pw) * 0.5;
+    let py = (sh - ph) * 0.5;
+
+    b.rect(px, py, pw, ph, srgb(12, 17, 27, 0.96));
+    b.rect(px, py, pw, 42.0 * s, srgb(232, 152, 24, 0.96));
+    b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(255, 255, 255, 0.22));
+    b.text_shadow(
+        px + 18.0 * s,
+        py + 11.0 * s,
+        &res.title,
+        2.1 * s,
+        srgb(12, 16, 22, 1.0),
+    );
+    let stw = b.text_width(&res.stage_name, 1.5 * s);
+    b.text(
+        px + pw - stw - 18.0 * s,
+        py + 14.0 * s,
+        &res.stage_name,
+        1.5 * s,
+        srgb(16, 22, 30, 0.96),
+    );
+
+    let col_w = (pw - 52.0 * s) * 0.5;
+    let lx = px + 18.0 * s;
+    let rx = lx + col_w + 16.0 * s;
+    let top_y = py + 56.0 * s;
+
+    // Left pane: Sector splits + Total timing card
+    b.text_shadow(lx, top_y, "SECTOR SPLITS & TELEMETRY", 1.45 * s, srgb(255, 224, 108, 1.0));
+    let rows = [
+        ("SPLIT 1", res.split1.as_str(), MenuTone::Accent),
+        ("SPLIT 2", res.split2.as_str(), MenuTone::Accent),
+        ("RAW STAGE TIME", res.raw_time.as_str(), MenuTone::Normal),
+        ("PENALTIES", res.penalties.as_str(), MenuTone::Warning),
+        ("TOTAL TIME", res.total_time.as_str(), MenuTone::Good),
+        ("PEAK SPEED", res.max_speed.as_str(), MenuTone::Muted),
+    ];
+    let mut y = top_y + 28.0 * s;
+    for (lbl, val, tone) in rows {
+        b.rect(lx, y - 3.0 * s, col_w, 24.0 * s, srgb(20, 28, 42, 0.85));
+        b.text(lx + 10.0 * s, y + 3.0 * s, lbl, 1.28 * s, srgb(186, 200, 218, 0.94));
+        let vw = b.text_width(val, 1.38 * s);
+        b.text_shadow(lx + col_w - 10.0 * s - vw, y + 2.0 * s, val, 1.38 * s, tone_color(tone));
+        y += 28.0 * s;
+    }
+
+    // AI Stage Bulletins below timing card on left pane (`RBR!0x00591c80`)
+    if !res.bulletins.is_empty() {
+        y += 10.0 * s;
+        b.text_shadow(lx, y, "RALLY RADIO BULLETINS", 1.35 * s, srgb(248, 166, 48, 1.0));
+        y += 22.0 * s;
+        for b_line in res.bulletins.iter().take(4) {
+            if y + 18.0 * s > py + ph - 42.0 * s {
+                break;
+            }
+            let trunc: String = b_line.chars().take(44).collect();
+            b.text(lx + 4.0 * s, y, &trunc, 1.12 * s, srgb(252, 198, 134, 0.96));
+            y += 18.0 * s;
+        }
+    }
+
+    // Right pane: Stage / Rally / Hotseat Leaderboard
+    b.text_shadow(rx, top_y, &res.standings_title, 1.45 * s, srgb(255, 224, 108, 1.0));
+    let mut ry = top_y + 28.0 * s;
+    for (left_txt, right_txt, tone) in res.standings_rows.iter().take(11) {
+        if ry + 20.0 * s > py + ph - 42.0 * s {
+            break;
+        }
+        let col = tone_color(*tone);
+        let trunc: String = left_txt.chars().take(28).collect();
+        b.text_shadow(rx + 6.0 * s, ry, &trunc, 1.25 * s, col);
+        let rw = b.text_width(right_txt, 1.25 * s);
+        b.text(rx + col_w - 6.0 * s - rw, ry, right_txt, 1.25 * s, col);
+        ry += 22.0 * s;
+    }
+
+    // Footer action hint
+    b.rect(px + 18.0 * s, py + ph - 36.0 * s, pw - 36.0 * s, 26.0 * s, srgb(18, 25, 38, 0.96));
+    b.text_centered(
+        sw * 0.5,
+        py + ph - 28.0 * s,
+        &res.footer_hint,
+        1.25 * s,
+        srgb(130, 212, 255, 0.98),
+    );
+}
+
 fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh: f32, s: f32) {
     // Full-screen translucent carbon scrim
     b.rect(0.0, 0.0, sw, sh, srgb(6, 10, 18, 0.91));
@@ -1248,8 +1575,11 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     for (ti, tab) in MenuTab::ALL.iter().enumerate() {
         let tx = px + 18.0 * s + ti as f32 * (tab_w + tab_gap);
         let active = *tab == menu.active_tab;
+        let hovered = menu.hovered_tab == Some(*tab);
         let bg = if active {
             srgb(236, 152, 32, 0.96)
+        } else if hovered {
+            srgb(44, 62, 92, 0.96)
         } else {
             srgb(22, 31, 46, 0.95)
         };
@@ -1285,12 +1615,14 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     if menu.active_tab != MenuTab::SingleStage
         && let Some(panel) = &menu.panel
     {
+        let hovered_panel_row = menu.hovered_row.map(|(_, idx)| idx);
         draw_generic_menu_panel(
             b,
             panel,
             [left_x, right_x, col_y, col_w, col_h],
             [px, py, pw, ph, footer_h],
             menu.status_message.as_deref(),
+            hovered_panel_row,
             s,
         );
         return;
@@ -1326,6 +1658,7 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         let item = &menu.stages[idx];
         let ry = list_top + slot as f32 * row_h;
         let selected = idx == menu.selected_stage;
+        let hovered = menu.hovered_row == Some((MenuFocusPane::Stages, idx));
         if selected {
             let hl = if stages_focused {
                 srgb(232, 72, 38, 0.92)
@@ -1333,6 +1666,14 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
                 srgb(48, 72, 108, 0.85)
             };
             b.rect(left_x + 6.0 * s, ry, col_w - 12.0 * s, row_h - 3.0 * s, hl);
+        } else if hovered {
+            b.rect(
+                left_x + 6.0 * s,
+                ry,
+                col_w - 12.0 * s,
+                row_h - 3.0 * s,
+                srgb(70, 96, 134, 0.45),
+            );
         } else if slot % 2 == 1 {
             b.rect(
                 left_x + 6.0 * s,
@@ -1391,6 +1732,7 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         let item = &menu.cars[idx];
         let ry = list_top + slot as f32 * row_h;
         let selected = idx == menu.selected_car;
+        let hovered = menu.hovered_row == Some((MenuFocusPane::Cars, idx));
         if selected {
             let hl = if cars_focused {
                 srgb(232, 72, 38, 0.92)
@@ -1398,6 +1740,14 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
                 srgb(48, 72, 108, 0.85)
             };
             b.rect(right_x + 6.0 * s, ry, col_w - 12.0 * s, row_h - 3.0 * s, hl);
+        } else if hovered {
+            b.rect(
+                right_x + 6.0 * s,
+                ry,
+                col_w - 12.0 * s,
+                row_h - 3.0 * s,
+                srgb(70, 96, 134, 0.45),
+            );
         } else if slot % 2 == 1 {
             b.rect(
                 right_x + 6.0 * s,
@@ -1516,6 +1866,7 @@ fn draw_generic_menu_panel(
     cols: [f32; 5],
     frame: [f32; 5],
     status_message: Option<&str>,
+    hovered_row: Option<usize>,
     s: f32,
 ) {
     let [left_x, right_x, col_y, col_w, col_h] = cols;
@@ -1540,6 +1891,7 @@ fn draw_generic_menu_panel(
         let row = &panel.left_rows[idx];
         let ry = list_top + slot as f32 * row_h;
         let selected = idx == panel.selected_row;
+        let hovered = hovered_row == Some(idx);
         if selected {
             b.rect(
                 left_x + 6.0 * s,
@@ -1547,6 +1899,14 @@ fn draw_generic_menu_panel(
                 col_w - 12.0 * s,
                 row_h - 3.0 * s,
                 srgb(232, 72, 38, 0.90),
+            );
+        } else if hovered {
+            b.rect(
+                left_x + 6.0 * s,
+                ry,
+                col_w - 12.0 * s,
+                row_h - 3.0 * s,
+                srgb(70, 96, 134, 0.45),
             );
         } else if slot % 2 == 1 {
             b.rect(

@@ -30,11 +30,13 @@ pub struct PaceNoteTrigger {
     pub voice_clips: Vec<PathBuf>,
 }
 
-/// Tracks upcoming `.dls` pacenotes along the stage driveline.
+/// Tracks upcoming `.dls` pacenotes along the stage driveline (`RBR!0x004783b0`).
 #[derive(Debug, Clone)]
 pub struct PaceNoteScheduler {
     notes: Vec<DlsCalloutNote>,
     catalog: PaceNoteCatalog,
+    /// Co-driver callout lead time in seconds (`RBR!0x004783b0` `DAT_01660b74`, default `2.5 s`).
+    callout_lead_s: f32,
     next_idx: usize,
     active: Option<HudPaceNote>,
 }
@@ -45,9 +47,21 @@ impl PaceNoteScheduler {
         Self {
             notes,
             catalog,
+            callout_lead_s: 2.5,
             next_idx: 0,
             active: None,
         }
+    }
+
+    /// Adjusts the co-driver callout lead time (`0.5..=6.0 s`, matching `RBR!0x004783b0`
+    /// `DAT_01660b74`, `0.5 s` per square).
+    pub fn set_callout_lead_s(&mut self, lead_s: f32) {
+        self.callout_lead_s = lead_s.clamp(0.5, 6.0);
+    }
+
+    /// Hot-swaps the active RSF voice pack & pacenote style catalog mid-stage.
+    pub fn set_catalog(&mut self, catalog: PaceNoteCatalog) {
+        self.catalog = catalog;
     }
 
     #[must_use]
@@ -106,8 +120,17 @@ impl PaceNoteScheduler {
     ) -> Vec<PaceNoteTrigger> {
         let mut fired = Vec::new();
 
-        // Speed-adaptive co-driver lead distance: ~42 m off the line, up to ~125 m at flat-out WRC pace.
-        let lead_m = (42.0 + speed_mps.max(0.0) * 2.8).clamp(42.0, 125.0);
+        // Speed-adaptive co-driver lead distance (`RBR!0x004783b0`: `DAT_01660b74 * v_mps + pos`,
+        // floored at ~40 m off the line and capped at 145 m at flat-out WRC pace).
+        let lead_m = (38.0 + speed_mps.max(0.0) * self.callout_lead_s).clamp(38.0, 145.0);
+
+        // Re-arm visited notes if the driver reverses back before a missed corner
+        // (`ReadMe.PaceNote.txt`: PaceNote Plugin callout handler rewind behavior).
+        while self.next_idx > 0
+            && current_dist_m + lead_m + 18.0 < self.notes[self.next_idx - 1].distance_m
+        {
+            self.next_idx -= 1;
+        }
 
         // Catch up if the car somehow jumped far ahead (skip notes > 18m behind the car).
         while self.next_idx < self.notes.len()

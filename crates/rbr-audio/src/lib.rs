@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use rbr_formats::dat::DatArchive;
+use rbr_formats::ini::SoundMusicConfig;
 use rbr_gameplay::StageEvent;
 use rbr_physics::{CarInputs, SurfaceType, VehicleState};
 use thiserror::Error;
@@ -35,7 +36,9 @@ pub use decoder::{AudioClip, decode_ogg, decode_wav, load_audio_file};
 pub use dsp::{BusDspChain, ProceduralRainSynth};
 pub use engine_synth::{EngineSynth, FmodBankSummary};
 pub use fmod_synth::{FmodBankSynth, FmodOneShotBank};
-pub use mixer::{AmbientAudioClips, AudioVehicleParams, MixerState, SurfaceAudioClass};
+pub use mixer::{
+    AmbientAudioClips, AudioVehicleParams, MixerState, MusicMode, SurfaceAudioClass, UiSfxKind,
+};
 
 /// Physical material classification for chassis impact one-shot selection from `audio.dat`
 /// (`Impact/{Heavy,Medium,Soft,SoftMet,Branch,Offroad,Shatter,Glass}`).
@@ -74,12 +77,18 @@ struct AtomicVehicleParams {
     grounded_ratio: AtomicU32,
     scrape_intensity: AtomicU32,
     water_depth: AtomicU32,
+    road_wetness: AtomicU32,
     rain_intensity: AtomicU32,
     wind_ambient: AtomicU32,
     crowd_level: AtomicU32,
     gravel_debris_rate: AtomicU32,
+    wall_reflection_l: AtomicU32,
+    wall_reflection_r: AtomicU32,
+    doppler_ratio: AtomicU32,
     surface_class: AtomicU8,
     interior_view: AtomicBool,
+    music_mode: AtomicU8,
+    vehicle_paused: AtomicBool,
     master_volume: AtomicU32,
 }
 
@@ -99,12 +108,18 @@ impl AtomicVehicleParams {
             grounded_ratio: AtomicU32::new(init.grounded_ratio.to_bits()),
             scrape_intensity: AtomicU32::new(init.scrape_intensity.to_bits()),
             water_depth: AtomicU32::new(init.water_depth.to_bits()),
+            road_wetness: AtomicU32::new(init.road_wetness.to_bits()),
             rain_intensity: AtomicU32::new(init.rain_intensity.to_bits()),
             wind_ambient: AtomicU32::new(init.wind_ambient.to_bits()),
             crowd_level: AtomicU32::new(init.crowd_level.to_bits()),
             gravel_debris_rate: AtomicU32::new(init.gravel_debris_rate.to_bits()),
+            wall_reflection_l: AtomicU32::new(init.wall_reflection_l.to_bits()),
+            wall_reflection_r: AtomicU32::new(init.wall_reflection_r.to_bits()),
+            doppler_ratio: AtomicU32::new(init.doppler_ratio.to_bits()),
             surface_class: AtomicU8::new(init.surface_class as u8),
             interior_view: AtomicBool::new(init.interior_view),
+            music_mode: AtomicU8::new(init.music_mode as u8),
+            vehicle_paused: AtomicBool::new(init.vehicle_paused),
             master_volume: AtomicU32::new(init.master_volume.to_bits()),
         }
     }
@@ -133,6 +148,8 @@ impl AtomicVehicleParams {
             .store(p.scrape_intensity.to_bits(), Ordering::Relaxed);
         self.water_depth
             .store(p.water_depth.to_bits(), Ordering::Relaxed);
+        self.road_wetness
+            .store(p.road_wetness.to_bits(), Ordering::Relaxed);
         self.rain_intensity
             .store(p.rain_intensity.to_bits(), Ordering::Relaxed);
         self.wind_ambient
@@ -141,10 +158,19 @@ impl AtomicVehicleParams {
             .store(p.crowd_level.to_bits(), Ordering::Relaxed);
         self.gravel_debris_rate
             .store(p.gravel_debris_rate.to_bits(), Ordering::Relaxed);
+        self.wall_reflection_l
+            .store(p.wall_reflection_l.to_bits(), Ordering::Relaxed);
+        self.wall_reflection_r
+            .store(p.wall_reflection_r.to_bits(), Ordering::Relaxed);
+        self.doppler_ratio
+            .store(p.doppler_ratio.to_bits(), Ordering::Relaxed);
         self.surface_class
             .store(p.surface_class as u8, Ordering::Relaxed);
         self.interior_view
             .store(p.interior_view, Ordering::Relaxed);
+        self.music_mode.store(p.music_mode as u8, Ordering::Relaxed);
+        self.vehicle_paused
+            .store(p.vehicle_paused, Ordering::Relaxed);
         self.master_volume
             .store(p.master_volume.to_bits(), Ordering::Relaxed);
     }
@@ -153,11 +179,25 @@ impl AtomicVehicleParams {
         self.master_volume.store(vol.to_bits(), Ordering::Relaxed);
     }
 
+    fn set_music_mode(&self, mode: MusicMode) {
+        self.music_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    fn set_vehicle_paused(&self, paused: bool) {
+        self.vehicle_paused.store(paused, Ordering::Relaxed);
+    }
+
     fn load(&self) -> AudioVehicleParams {
         let surface_class = match self.surface_class.load(Ordering::Relaxed) {
             0 => SurfaceAudioClass::Tarmac,
             2 => SurfaceAudioClass::Snow,
             _ => SurfaceAudioClass::Gravel,
+        };
+        let music_mode = match self.music_mode.load(Ordering::Relaxed) {
+            1 => MusicMode::Frontend,
+            2 => MusicMode::ServicePark,
+            3 => MusicMode::Replay,
+            _ => MusicMode::Off,
         };
         AudioVehicleParams {
             engine_rpm: f32::from_bits(self.engine_rpm.load(Ordering::Relaxed)),
@@ -173,12 +213,18 @@ impl AtomicVehicleParams {
             grounded_ratio: f32::from_bits(self.grounded_ratio.load(Ordering::Relaxed)),
             scrape_intensity: f32::from_bits(self.scrape_intensity.load(Ordering::Relaxed)),
             water_depth: f32::from_bits(self.water_depth.load(Ordering::Relaxed)),
+            road_wetness: f32::from_bits(self.road_wetness.load(Ordering::Relaxed)),
             rain_intensity: f32::from_bits(self.rain_intensity.load(Ordering::Relaxed)),
             wind_ambient: f32::from_bits(self.wind_ambient.load(Ordering::Relaxed)),
             crowd_level: f32::from_bits(self.crowd_level.load(Ordering::Relaxed)),
             gravel_debris_rate: f32::from_bits(self.gravel_debris_rate.load(Ordering::Relaxed)),
+            wall_reflection_l: f32::from_bits(self.wall_reflection_l.load(Ordering::Relaxed)),
+            wall_reflection_r: f32::from_bits(self.wall_reflection_r.load(Ordering::Relaxed)),
+            doppler_ratio: f32::from_bits(self.doppler_ratio.load(Ordering::Relaxed)),
             surface_class,
             interior_view: self.interior_view.load(Ordering::Relaxed),
+            music_mode,
+            vehicle_paused: self.vehicle_paused.load(Ordering::Relaxed),
             master_volume: f32::from_bits(self.master_volume.load(Ordering::Relaxed)),
         }
     }
@@ -239,6 +285,11 @@ struct SfxBank {
     wiper_eng: Option<Arc<AudioClip>>,
     water_splash: Option<Arc<AudioClip>>,
     crowd_cheer: Option<Arc<AudioClip>>,
+    ui_cursor_up: Arc<AudioClip>,
+    ui_cursor_down: Arc<AudioClip>,
+    ui_confirm: Arc<AudioClip>,
+    ui_back: Arc<AudioClip>,
+    ui_error: Arc<AudioClip>,
     split_chime: Arc<AudioClip>,
     finish_chime: Arc<AudioClip>,
     warning_chime: Arc<AudioClip>,
@@ -258,6 +309,12 @@ pub struct AudioEngine {
     rain_intensity: f32,
     wind_ambient: f32,
     crowd_level: f32,
+    wall_reflection_l: f32,
+    wall_reflection_r: f32,
+    doppler_ratio: f32,
+    music_mode: MusicMode,
+    vehicle_paused: bool,
+    muted: bool,
     prev_water_depth: f32,
     prev_broken_props: u32,
     codriver_cache: HashMap<PathBuf, Arc<AudioClip>>,
@@ -338,6 +395,12 @@ impl AudioEngine {
             rain_intensity: 0.0,
             wind_ambient: 0.15,
             crowd_level: 0.0,
+            wall_reflection_l: 0.0,
+            wall_reflection_r: 0.0,
+            doppler_ratio: 1.0,
+            music_mode: MusicMode::Off,
+            vehicle_paused: false,
+            muted: false,
             prev_water_depth: 0.0,
             prev_broken_props: 0,
             codriver_cache: HashMap::new(),
@@ -355,6 +418,43 @@ impl AudioEngine {
         self.rain_intensity = rain_intensity.clamp(0.0, 1.0);
         self.wind_ambient = wind_ambient.clamp(0.0, 1.0);
         self.crowd_level = crowd_level.clamp(0.0, 1.0);
+    }
+
+    /// Updates trackside wall reflection proximity (`0.0..=1.0` L/R; `RBR!0x004b1bc0`) and live
+    /// trackside TV camera Doppler pitch multiplier (`0.78..=1.28`).
+    pub fn set_spatial_acoustics(
+        &mut self,
+        wall_reflection_l: f32,
+        wall_reflection_r: f32,
+        doppler_ratio: f32,
+    ) {
+        self.wall_reflection_l = wall_reflection_l.clamp(0.0, 1.0);
+        self.wall_reflection_r = wall_reflection_r.clamp(0.0, 1.0);
+        self.doppler_ratio = doppler_ratio.clamp(0.78, 1.28);
+    }
+
+    /// Selects active background music mode (`RBR!0x004b4760`: Frontend / Service Park / Replay / Off).
+    pub fn set_music_mode(&mut self, mode: MusicMode) {
+        self.music_mode = mode;
+        self.shared_params.set_music_mode(mode);
+    }
+
+    /// Pauses or resumes continuous vehicle/stage audio while keeping UI SFX and menu music active.
+    pub fn set_vehicle_paused(&mut self, paused: bool) {
+        self.vehicle_paused = paused;
+        self.shared_params.set_vehicle_paused(paused);
+    }
+
+    /// Plays one of RBR's retail `Audio/Frontend/*.wav` UI navigation sounds.
+    pub fn play_ui_sfx(&mut self, kind: UiSfxKind) {
+        let clip = match kind {
+            UiSfxKind::CursorUp => Arc::clone(&self.sfx.ui_cursor_up),
+            UiSfxKind::CursorDown => Arc::clone(&self.sfx.ui_cursor_down),
+            UiSfxKind::Confirm => Arc::clone(&self.sfx.ui_confirm),
+            UiSfxKind::Back => Arc::clone(&self.sfx.ui_back),
+            UiSfxKind::Error => Arc::clone(&self.sfx.ui_error),
+        };
+        self.play_one_shot(clip, 0.52, 1.0);
     }
 
     /// Triggers a stereo-panned chassis/prop impact sound selected from authentic `audio.dat`
@@ -561,13 +661,19 @@ impl AudioEngine {
             grounded_ratio,
             scrape_intensity,
             water_depth,
+            road_wetness: vehicle.road_wetness,
             rain_intensity: self.rain_intensity,
             wind_ambient: self.wind_ambient,
             crowd_level: self.crowd_level,
             gravel_debris_rate,
+            wall_reflection_l: self.wall_reflection_l,
+            wall_reflection_r: self.wall_reflection_r,
+            doppler_ratio: self.doppler_ratio,
             surface_class: surf_class,
             interior_view,
-            master_volume: 0.85,
+            music_mode: self.music_mode,
+            vehicle_paused: self.vehicle_paused,
+            master_volume: if self.muted { 0.0 } else { 0.85 },
         });
     }
 
@@ -595,13 +701,19 @@ impl AudioEngine {
             grounded_ratio: 1.0,
             scrape_intensity: 0.0,
             water_depth: 0.0,
+            road_wetness: 0.0,
             rain_intensity: self.rain_intensity,
             wind_ambient: self.wind_ambient,
             crowd_level: self.crowd_level,
             gravel_debris_rate: 0.0,
+            wall_reflection_l: self.wall_reflection_l,
+            wall_reflection_r: self.wall_reflection_r,
+            doppler_ratio: self.doppler_ratio,
             surface_class: SurfaceAudioClass::Tarmac,
             interior_view,
-            master_volume: if paused { 0.0 } else { 0.80 },
+            music_mode: self.music_mode,
+            vehicle_paused: paused,
+            master_volume: if self.muted { 0.0 } else { 0.80 },
         });
     }
 
@@ -698,6 +810,7 @@ impl AudioEngine {
 
     /// Smoothly mutes or unmutes the real-time mixer output lock-free.
     pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
         self.shared_params
             .set_master_volume(if muted { 0.0 } else { 0.85 });
     }
@@ -807,7 +920,11 @@ fn load_dat_clip(dat: Option<(&[u8], &DatArchive)>, path_suffix: &str) -> Option
     let (blob, arc) = dat?;
     let entry = arc.find_by_path_suffix(path_suffix)?;
     let bytes = arc.entry_bytes(blob, entry)?;
-    decode_wav(bytes).ok().map(Arc::new)
+    if path_suffix.to_ascii_lowercase().ends_with(".ogg") {
+        decode_ogg(bytes).ok().map(Arc::new)
+    } else {
+        decode_wav(bytes).ok().map(Arc::new)
+    }
 }
 
 fn load_dat_wav_dir(
@@ -826,10 +943,10 @@ fn load_dat_wav_dir(
         .collect()
 }
 
-/// Loads looping environment/water/scrape/wind/crowd & `IMPACT::GRUS` wheelhouse ping WAV clips
-/// from `Audio/` and `audio.dat`.
+/// Loads looping environment/water/scrape/wind/crowd/music & `IMPACT::GRUS` wheelhouse ping clips
+/// from `Audio/`, `Audio/Sound.ini`, and `audio.dat`.
 ///
-/// Provenance: rbr_sse_non4gb:0x004aae10, rbr_sse_non4gb:0x004d6cb0, rbr_sse_non4gb:0x004d7330
+/// Provenance: rbr_sse_non4gb:0x004aae10, rbr_sse_non4gb:0x004b4760, rbr_sse_non4gb:0x004d6cb0, rbr_sse_non4gb:0x004d7330
 fn load_ambient_clips(game_root: &Path, dat: Option<(&[u8], &DatArchive)>) -> AmbientAudioClips {
     let water_normal = load_clip_opt(&game_root.join("Audio/Surfaces/Normal/normwater.wav"))
         .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
@@ -840,6 +957,23 @@ fn load_ambient_clips(game_root: &Path, dat: Option<(&[u8], &DatArchive)>) -> Am
     let wind = load_dat_clip(dat, "ambient/wind.wav");
     let crowd = load_dat_clip(dat, "ambient/crowd.wav");
     let gravel_pings = load_dat_wav_dir(dat, "impact/grus", 20);
+    let music_cfg = SoundMusicConfig::load_from_game_root(game_root);
+    let fe_suffix = music_cfg
+        .frontend_track
+        .strip_prefix("Audio/")
+        .or_else(|| music_cfg.frontend_track.strip_prefix("audio/"))
+        .unwrap_or(&music_cfg.frontend_track);
+    let sp_suffix = music_cfg
+        .service_park_track
+        .strip_prefix("Audio/")
+        .or_else(|| music_cfg.service_park_track.strip_prefix("audio/"))
+        .unwrap_or(&music_cfg.service_park_track);
+    let music_frontend = load_clip_opt(&game_root.join(&music_cfg.frontend_track))
+        .or_else(|| load_dat_clip(dat, fe_suffix))
+        .or_else(|| load_dat_clip(dat, "music/ba.ogg"));
+    let music_service_park = load_clip_opt(&game_root.join(&music_cfg.service_park_track))
+        .or_else(|| load_dat_clip(dat, sp_suffix))
+        .or_else(|| load_dat_clip(dat, "music/sp.ogg"));
     AmbientAudioClips {
         water_normal,
         water_skid,
@@ -847,6 +981,8 @@ fn load_ambient_clips(game_root: &Path, dat: Option<(&[u8], &DatArchive)>) -> Am
         wind,
         crowd,
         gravel_pings,
+        music_frontend,
+        music_service_park,
     }
 }
 
@@ -892,6 +1028,21 @@ fn load_sfx_bank(
     let water_splash = load_clip_opt(&game_root.join("Audio/Surfaces/Skid/skidwater.wav"))
         .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
     let crowd_cheer = load_dat_clip(dat, "ambient/crowd.wav");
+    let ui_cursor_up = load_clip_opt(&game_root.join("Audio/Frontend/CrsrUp.wav"))
+        .or_else(|| load_dat_clip(dat, "frontend/crsrup.wav"))
+        .unwrap_or_else(|| Arc::new(AudioClip::synth_chime(sample_rate, &[780.0], 0.06)));
+    let ui_cursor_down = load_clip_opt(&game_root.join("Audio/Frontend/CrsrDown.wav"))
+        .or_else(|| load_dat_clip(dat, "frontend/crsrdown.wav"))
+        .unwrap_or_else(|| Arc::new(AudioClip::synth_chime(sample_rate, &[640.0], 0.06)));
+    let ui_confirm = load_clip_opt(&game_root.join("Audio/Frontend/MenuNext.wav"))
+        .or_else(|| load_dat_clip(dat, "frontend/menunext.wav"))
+        .unwrap_or_else(|| Arc::new(AudioClip::synth_chime(sample_rate, &[580.0, 880.0], 0.12)));
+    let ui_back = load_clip_opt(&game_root.join("Audio/Frontend/MenuPrev.wav"))
+        .or_else(|| load_dat_clip(dat, "frontend/menuprev.wav"))
+        .unwrap_or_else(|| Arc::new(AudioClip::synth_chime(sample_rate, &[660.0, 440.0], 0.12)));
+    let ui_error = load_clip_opt(&game_root.join("Audio/Frontend/Error.wav"))
+        .or_else(|| load_dat_clip(dat, "frontend/error.wav"))
+        .unwrap_or_else(|| Arc::new(AudioClip::synth_chime(sample_rate, &[240.0, 190.0], 0.18)));
 
     SfxBank {
         countdown,
@@ -909,6 +1060,11 @@ fn load_sfx_bank(
         wiper_eng,
         water_splash,
         crowd_cheer,
+        ui_cursor_up,
+        ui_cursor_down,
+        ui_confirm,
+        ui_back,
+        ui_error,
         split_chime: Arc::new(AudioClip::synth_chime(sample_rate, &[660.0, 990.0], 0.28)),
         finish_chime: Arc::new(AudioClip::synth_chime(
             sample_rate,

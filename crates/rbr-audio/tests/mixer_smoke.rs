@@ -599,3 +599,92 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
         rms(&env_buf)
     );
 }
+
+#[test]
+fn p4p4_wall_reflections_doppler_service_park_music_and_ui_sfx() {
+    use rbr_audio::{MusicMode, UiSfxKind};
+
+    let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("out/rbr_game");
+    if !game_root.is_dir() {
+        return;
+    }
+
+    let mut engine = AudioEngine::new(&game_root, "Citroen C2 GT S1600", true);
+    let car = make_vehicle(5200.0, 28.0, 4, 0.0);
+    let inp = CarInputs {
+        throttle: 0.85,
+        ..CarInputs::default()
+    };
+
+    // 1. Stereo wall reflections (`RBR!0x004b1bc0` "Reflection L" / "Reflection R"):
+    //    left wall proximity (`L=1.0, R=0.0`) produces distinct L-R stereo reflection difference!
+    engine.set_spatial_acoustics(1.0, 0.0, 1.0);
+    engine.update_vehicle(&car, &inp, SurfaceType::Tarmac, false);
+    let _ = engine.mix_offline(9_600); // settle smoothing + fill 17ms/23ms delay line
+    let refl_buf = engine.mix_offline(14_400);
+    let lr_diff_rms = {
+        let mut s = 0.0f64;
+        let mut n = 0usize;
+        for pair in refl_buf.as_chunks::<2>().0 {
+            let d = f64::from(pair[0] - pair[1]);
+            s += d * d;
+            n += 1;
+        }
+        (s / n.max(1) as f64).sqrt() as f32
+    };
+    assert!(
+        lr_diff_rms > 0.005,
+        "left-side wall reflection must create audible stereo L-R difference, got {lr_diff_rms:.5}"
+    );
+
+    // 2. TV camera Doppler shift: approaching (`1.24x`) has measurably higher ZCR than receding (`0.80x`).
+    engine.set_environment_audio(0.0, 0.0, 0.0);
+    engine.set_spatial_acoustics(0.0, 0.0, 1.24);
+    engine.update_vehicle(&car, &inp, SurfaceType::Tarmac, false);
+    let _ = engine.mix_offline(9_600);
+    let hi_pcm: Vec<f32> = engine.mix_offline(24_000).into_iter().step_by(2).collect();
+    let zcr_hi = zero_crossing_rate_hz(&hi_pcm, 48_000.0);
+
+    engine.set_spatial_acoustics(0.0, 0.0, 0.80);
+    engine.update_vehicle(&car, &inp, SurfaceType::Tarmac, false);
+    let _ = engine.mix_offline(9_600);
+    let lo_pcm: Vec<f32> = engine.mix_offline(24_000).into_iter().step_by(2).collect();
+    let zcr_lo = zero_crossing_rate_hz(&lo_pcm, 48_000.0);
+    assert!(
+        zcr_hi > zcr_lo * 1.05,
+        "TV Doppler approaching (1.24x: {zcr_hi:.0} Hz) must pitch higher than receding (0.80x: {zcr_lo:.0} Hz)"
+    );
+
+    // 3. Vehicle pause silences engine while Service Park music (`Audio/Music/sp.ogg` in `audio.dat`)
+    //    and retail UI navigation SFX (`Audio/Frontend/MenuNext.wav`) play cleanly!
+    engine.set_vehicle_paused(true);
+    engine.set_music_mode(MusicMode::Off);
+    let _ = engine.mix_offline(9_600);
+    let silent_pause = engine.mix_offline(4_800);
+    assert!(
+        rms(&silent_pause) < 0.002,
+        "paused vehicle with music off must be silent, got rms={:.5}",
+        rms(&silent_pause)
+    );
+
+    engine.set_music_mode(MusicMode::ServicePark);
+    let _ = engine.mix_offline(96_000); // pass sp.ogg soft 2.0 s intro fade-in
+    let sp_music = engine.mix_offline(24_000);
+    assert!(
+        rms(&sp_music) > 0.005 && sp_music.iter().all(|s| s.is_finite()),
+        "Service Park music (`sp.ogg` from audio.dat) must be audible while paused, got rms={:.5}",
+        rms(&sp_music)
+    );
+
+    engine.set_music_mode(MusicMode::Off);
+    let _ = engine.mix_offline(9_600);
+    engine.play_ui_sfx(UiSfxKind::Confirm);
+    let ui_buf = engine.mix_offline(9_600);
+    assert!(
+        rms(&ui_buf) > 0.008 && ui_buf.iter().all(|s| s.is_finite()),
+        "retail UI MenuNext.wav must play cleanly while paused, got rms={:.5}",
+        rms(&ui_buf)
+    );
+}

@@ -1490,6 +1490,8 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         digidash_layout: Some(Arc::clone(&digi)),
         minidash_layout: Some(Arc::clone(&mini)),
         mechanical_alert: None,
+        pause_menu: None,
+        stage_results: None,
         pacenote: Some(HudPacenoteDisplay {
             short_code: "L4".to_string(),
             label: "FOUR LEFT LONG".to_string(),
@@ -1642,5 +1644,163 @@ fn physical_cockpit_mirror_stays_live_when_virtual_overlay_disabled() {
     assert!(
         physical_mirror_diff > 200,
         "physical 3D i_mirror_intglass must keep live reflection when virtual overlay is disabled (diff={physical_mirror_diff}px)"
+    );
+}
+
+#[test]
+fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
+    use rbr_render::{
+        HudDashMode, HudState, HudWarnings, MenuCarItem, MenuFocusPane, MenuHit, MenuOverlayState,
+        MenuStageItem, MenuTab, MenuTone, PauseMenuOverlay, PostStageResultsOverlay,
+        menu_hit_test, pause_menu_hit_test,
+    };
+
+    let (w, h) = (1280u32, 720u32);
+    // 1. Verify exact mouse hit-testing on top 6 tabs, stage rows, car rows, footer, and pause modal!
+    let menu_state = MenuOverlayState {
+        active_tab: MenuTab::SingleStage,
+        stages: vec![
+            MenuStageItem {
+                name: "HARWOOD FOREST".to_string(),
+                surface: "GRAVEL".to_string(),
+                length_text: "6.0 KM".to_string(),
+                is_btb: false,
+                pb_text: None,
+            },
+            MenuStageItem {
+                name: "BAREYO".to_string(),
+                surface: "TARMAC".to_string(),
+                length_text: "9.2 KM".to_string(),
+                is_btb: true,
+                pb_text: Some("PB 04:12.00".to_string()),
+            },
+        ],
+        cars: vec![MenuCarItem {
+            name: "124 ABARTH RGT".to_string(),
+            tag: "NGP7".to_string(),
+        }],
+        selected_stage: 0,
+        selected_car: 0,
+        focus: MenuFocusPane::Stages,
+        condition_label: "DRY".to_string(),
+        countdown_enabled: true,
+        ghost_enabled: true,
+        has_pb_replay: false,
+        status_message: None,
+        hovered_tab: Some(MenuTab::Controls),
+        hovered_row: Some((MenuFocusPane::Stages, 1)),
+        panel: None,
+    };
+    // Tab 5 (`Controls`, index 4 of 6) sits around x = 860, y = 85 in 1280x720.
+    assert_eq!(menu_hit_test((w, h), (860.0, 85.0), &menu_state), MenuHit::Tab(MenuTab::Controls));
+    // Stage row 1 (`BAREYO`) sits around x = 220, y = 188.
+    assert_eq!(menu_hit_test((w, h), (220.0, 188.0), &menu_state), MenuHit::StageRow(1));
+    // Car row 0 sits in right column around x = 820, y = 158.
+    assert_eq!(menu_hit_test((w, h), (820.0, 158.0), &menu_state), MenuHit::CarRow(0));
+    // Pause modal row 0 (`RESUME STAGE`) sits centered around x = 640, y = 278.
+    assert_eq!(pause_menu_hit_test((w, h), (640.0, 278.0), 6), Some(0));
+    assert_eq!(pause_menu_hit_test((w, h), (640.0, 318.0), 6), Some(1));
+    assert_eq!(pause_menu_hit_test((w, h), (10.0, 10.0), 6), None);
+
+    // 2. Render Pause Menu modal and Post-Stage Results overlay on real Metal GPU and verify pixel diffs!
+    let scene = SceneData::new();
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let cam = Camera::look_at(Vec3::new(0.0, 2.0, -5.0), Vec3::ZERO, 60.0);
+
+    let base_hud = HudState {
+        stage_name: "HARWOOD FOREST".to_string(),
+        surface_name: "GRAVEL".to_string(),
+        race_time_text: "02:34.18".to_string(),
+        penalty_text: None,
+        progress_01: 1.0,
+        distance_remaining_m: 0.0,
+        distance_driven_m: 6012.0,
+        speed_kmh: 0.0,
+        engine_rpm: 1100.0,
+        redline_rpm: 7500.0,
+        turbo_boost_01: 0.0,
+        engine_temp_c: 92.0,
+        gear_label: "N".to_string(),
+        auto_shift: true,
+        throttle: 0.0,
+        brake: 0.0,
+        handbrake: 0.0,
+        steer: 0.0,
+        ffb_output: 0.0,
+        off_track: false,
+        camera_label: "CHASE".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "LIVE".to_string(),
+        dash_mode: HudDashMode::Digidash,
+        warnings: HudWarnings::default(),
+        virtual_mirror_active: false,
+        digidash_layout: None,
+        minidash_layout: None,
+        mechanical_alert: None,
+        pacenote: None,
+        banner: None,
+        pause_menu: None,
+        stage_results: None,
+    };
+
+    renderer.set_hud(Some(base_hud.clone()));
+    let frame_clean = renderer.render_to_rgba8(640, 360, &cam).expect("render clean hud");
+
+    let mut pause_hud = base_hud.clone();
+    pause_hud.pause_menu = Some(PauseMenuOverlay {
+        stage_name: "HARWOOD FOREST".to_string(),
+        subtitle: "124 ABARTH RGT | TIME 02:34.18 | DMG 8%".to_string(),
+        items: vec![
+            "RESUME STAGE".to_string(),
+            "RESTART STAGE".to_string(),
+            "CALL FOR HELP (+5S)".to_string(),
+            "CONTROLS & KEYBINDINGS".to_string(),
+            "STAGE & CAR LAUNCHER".to_string(),
+            "RETIRE / EXIT".to_string(),
+        ],
+        selected: 0,
+        hovered: Some(1),
+    });
+    renderer.set_hud(Some(pause_hud));
+    let frame_pause = renderer.render_to_rgba8(640, 360, &cam).expect("render pause modal");
+
+    let mut results_hud = base_hud;
+    results_hud.stage_results = Some(PostStageResultsOverlay {
+        title: "STAGE COMPLETE // CHAMPIONSHIP".to_string(),
+        stage_name: "HARWOOD FOREST".to_string(),
+        raw_time: "02:34.18".to_string(),
+        penalties: "+10.0S".to_string(),
+        total_time: "02:44.18".to_string(),
+        split1: "00:51.02".to_string(),
+        split2: "01:44.90".to_string(),
+        max_speed: "154 KM/H".to_string(),
+        standings_title: "OVERALL RALLY STANDINGS".to_string(),
+        standings_rows: vec![
+            (" 1. MULLIGATAWNY".to_string(), "02:44.18".to_string(), MenuTone::Heading),
+            (" 2. R. BURNS".to_string(), "02:47.05".to_string(), MenuTone::Normal),
+            (" 3. A. RIVAL".to_string(), "DNF".to_string(), MenuTone::Danger),
+        ],
+        bulletins: vec![
+            "BULL_ACCIDENT: A. RIVAL RETIRED AFTER OFF IN MIDDLE SECTION".to_string(),
+        ],
+        footer_hint: "[ENTER] CONTINUE TO MENU   [R] RESTART STAGE".to_string(),
+    });
+    renderer.set_hud(Some(results_hud));
+    let frame_results = renderer.render_to_rgba8(640, 360, &cam).expect("render stage results");
+
+    let pause_diff = count_diff_pixels(&frame_clean, &frame_pause, 10);
+    let results_diff = count_diff_pixels(&frame_clean, &frame_results, 10);
+    let pause_vs_results = count_diff_pixels(&frame_pause, &frame_results, 10);
+    assert!(
+        pause_diff > 20_000,
+        "PauseMenuOverlay must render prominently over stage HUD (diff={pause_diff}px)"
+    );
+    assert!(
+        results_diff > 20_000,
+        "PostStageResultsOverlay must render prominently over stage HUD (diff={results_diff}px)"
+    );
+    assert!(
+        pause_vs_results > 5_000,
+        "PauseMenuOverlay and PostStageResultsOverlay must be visually distinct (diff={pause_vs_results}px)"
     );
 }

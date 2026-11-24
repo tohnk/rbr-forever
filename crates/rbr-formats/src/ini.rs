@@ -1616,6 +1616,88 @@ pub fn parse_track_settings_weather(doc: &IniDoc) -> Vec<TrackWeatherEntry> {
     out
 }
 
+/// Parsed `Audio/Sound.ini` music track routing (`RBR!0x004b4760`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundMusicConfig {
+    pub frontend_track: String,
+    pub service_park_track: String,
+    pub prize_ceremony_track: String,
+    pub replay_random: bool,
+    pub replay_tracks: Vec<String>,
+}
+
+impl Default for SoundMusicConfig {
+    fn default() -> Self {
+        Self {
+            frontend_track: "Audio/Music/ba.ogg".to_string(),
+            service_park_track: "Audio/Music/sp.ogg".to_string(),
+            prize_ceremony_track: "Audio/Music/ba.ogg".to_string(),
+            replay_random: true,
+            replay_tracks: vec![
+                "Audio/Music/ba.ogg".to_string(),
+                "Audio/Music/cy.ogg".to_string(),
+                "Audio/Music/go.ogg".to_string(),
+                "Audio/Music/creep.ogg".to_string(),
+                "Audio/Music/gt.ogg".to_string(),
+            ],
+        }
+    }
+}
+
+impl SoundMusicConfig {
+    /// Parses `[MUSICPC::FRONTEND]`, `[MUSICPC::SERVICEPARK]`, `[MUSICPC::PRIZECERMONY]`, and
+    /// `[MUSICPC::REPLAY]` from `Audio/Sound.ini` (`RBR!0x004b4760`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b4760
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let mut out = Self::default();
+        let norm = |s: &str| s.trim().replace('\\', "/");
+        if let Some(sec) = doc.section("MUSICPC::FRONTEND")
+            && let Some(m) = sec.get_unquoted("Music")
+        {
+            out.frontend_track = norm(m);
+        }
+        if let Some(sec) = doc.section("MUSICPC::SERVICEPARK")
+            && let Some(m) = sec.get_unquoted("Music")
+        {
+            out.service_park_track = norm(m);
+        }
+        if let Some(sec) = doc.section("MUSICPC::PRIZECERMONY")
+            && let Some(m) = sec.get_unquoted("Music")
+        {
+            out.prize_ceremony_track = norm(m);
+        }
+        if let Some(sec) = doc.section("MUSICPC::REPLAY") {
+            if let Some(r) = sec.get_unquoted("Random") {
+                out.replay_random = r.eq_ignore_ascii_case("true") || r.trim() == "1";
+            }
+            let mut tracks = Vec::new();
+            for (k, v) in sec.iter() {
+                if k.to_ascii_lowercase().starts_with("music") {
+                    let clean = norm(v.trim_matches('"'));
+                    if !clean.is_empty() && !tracks.contains(&clean) {
+                        tracks.push(clean);
+                    }
+                }
+            }
+            if !tracks.is_empty() {
+                out.replay_tracks = tracks;
+            }
+        }
+        out
+    }
+
+    /// Loads `Audio/Sound.ini` from `game_root`, falling back cleanly to retail defaults.
+    #[must_use]
+    pub fn load_from_game_root(game_root: &std::path::Path) -> Self {
+        std::fs::read(game_root.join("Audio/Sound.ini"))
+            .ok()
+            .map(|b| Self::from_ini(&IniDoc::parse_bytes(&b)))
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1901,6 +1983,15 @@ AmbientRed = 0.4
             );
             assert!(parsed.iter().any(|e| e.road_wetness == RoadWetness::Dry));
             assert!(parsed.iter().any(|e| e.road_wetness != RoadWetness::Dry));
+        }
+
+        // Verify Sound.ini music track routing (`RBR!0x004b4760`).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("Audio/Sound.ini").exists() {
+            let snd = SoundMusicConfig::load_from_game_root(&root);
+            assert!(snd.frontend_track.ends_with("ba.ogg"));
+            assert!(snd.service_park_track.ends_with("sp.ogg"));
+            assert!(snd.replay_tracks.len() >= 3);
         }
     }
 }

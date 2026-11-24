@@ -12,8 +12,108 @@ use gilrs::{Axis, Button, EventType, Gilrs};
 use rbr_formats::ini::{
     IniDoc, InputFilterConfig, InputSettings, parse_input_filter_ini, parse_input_ini,
 };
+use rbr_formats::profile::{BindAction, ControlBindings};
 use rbr_physics::CarInputs;
 use winit::keyboard::KeyCode;
+
+/// Formats a [`KeyCode`] to its canonical persisted binding name (`"KeyW"`, `"Space"`, etc.).
+#[must_use]
+pub fn key_code_name(code: KeyCode) -> String {
+    format!("{code:?}")
+}
+
+/// Parses a persisted key binding name back into a [`KeyCode`].
+#[must_use]
+pub fn parse_key_code(name: &str) -> Option<KeyCode> {
+    Some(match name.trim() {
+        "KeyA" => KeyCode::KeyA,
+        "KeyB" => KeyCode::KeyB,
+        "KeyC" => KeyCode::KeyC,
+        "KeyD" => KeyCode::KeyD,
+        "KeyE" => KeyCode::KeyE,
+        "KeyF" => KeyCode::KeyF,
+        "KeyG" => KeyCode::KeyG,
+        "KeyH" => KeyCode::KeyH,
+        "KeyI" => KeyCode::KeyI,
+        "KeyJ" => KeyCode::KeyJ,
+        "KeyK" => KeyCode::KeyK,
+        "KeyL" => KeyCode::KeyL,
+        "KeyM" => KeyCode::KeyM,
+        "KeyN" => KeyCode::KeyN,
+        "KeyO" => KeyCode::KeyO,
+        "KeyP" => KeyCode::KeyP,
+        "KeyQ" => KeyCode::KeyQ,
+        "KeyR" => KeyCode::KeyR,
+        "KeyS" => KeyCode::KeyS,
+        "KeyT" => KeyCode::KeyT,
+        "KeyU" => KeyCode::KeyU,
+        "KeyV" => KeyCode::KeyV,
+        "KeyW" => KeyCode::KeyW,
+        "KeyX" => KeyCode::KeyX,
+        "KeyY" => KeyCode::KeyY,
+        "KeyZ" => KeyCode::KeyZ,
+        "Digit0" => KeyCode::Digit0,
+        "Digit1" => KeyCode::Digit1,
+        "Digit2" => KeyCode::Digit2,
+        "Digit3" => KeyCode::Digit3,
+        "Digit4" => KeyCode::Digit4,
+        "Digit5" => KeyCode::Digit5,
+        "Digit6" => KeyCode::Digit6,
+        "Digit7" => KeyCode::Digit7,
+        "Digit8" => KeyCode::Digit8,
+        "Digit9" => KeyCode::Digit9,
+        "Numpad0" => KeyCode::Numpad0,
+        "Numpad1" => KeyCode::Numpad1,
+        "Numpad2" => KeyCode::Numpad2,
+        "Numpad3" => KeyCode::Numpad3,
+        "Numpad4" => KeyCode::Numpad4,
+        "Numpad5" => KeyCode::Numpad5,
+        "Numpad6" => KeyCode::Numpad6,
+        "Numpad7" => KeyCode::Numpad7,
+        "Numpad8" => KeyCode::Numpad8,
+        "Numpad9" => KeyCode::Numpad9,
+        "ArrowUp" => KeyCode::ArrowUp,
+        "ArrowDown" => KeyCode::ArrowDown,
+        "ArrowLeft" => KeyCode::ArrowLeft,
+        "ArrowRight" => KeyCode::ArrowRight,
+        "Space" => KeyCode::Space,
+        "ShiftLeft" => KeyCode::ShiftLeft,
+        "ShiftRight" => KeyCode::ShiftRight,
+        "ControlLeft" => KeyCode::ControlLeft,
+        "ControlRight" => KeyCode::ControlRight,
+        "AltLeft" => KeyCode::AltLeft,
+        "AltRight" => KeyCode::AltRight,
+        "Backquote" => KeyCode::Backquote,
+        "Minus" => KeyCode::Minus,
+        "Equal" => KeyCode::Equal,
+        "BracketLeft" => KeyCode::BracketLeft,
+        "BracketRight" => KeyCode::BracketRight,
+        "Comma" => KeyCode::Comma,
+        "Period" => KeyCode::Period,
+        "Slash" => KeyCode::Slash,
+        "Semicolon" => KeyCode::Semicolon,
+        "Quote" => KeyCode::Quote,
+        "PageUp" => KeyCode::PageUp,
+        "PageDown" => KeyCode::PageDown,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        "Insert" => KeyCode::Insert,
+        "Delete" => KeyCode::Delete,
+        "F1" => KeyCode::F1,
+        "F2" => KeyCode::F2,
+        "F3" => KeyCode::F3,
+        "F4" => KeyCode::F4,
+        "F5" => KeyCode::F5,
+        "F6" => KeyCode::F6,
+        "F7" => KeyCode::F7,
+        "F8" => KeyCode::F8,
+        "F9" => KeyCode::F9,
+        "F10" => KeyCode::F10,
+        "F11" => KeyCode::F11,
+        "F12" => KeyCode::F12,
+        _ => return None,
+    })
+}
 
 /// Discrete one-shot actions triggered from a connected controller this frame.
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,6 +171,8 @@ pub struct InputManager {
     filter: InputFilterConfig,
     /// Loaded `input.ini` `[Settings]` axis inversion flags.
     settings: InputSettings,
+    /// User-configurable keyboard action bindings (`RBR!0x0055d220`, `saves/keybindings.ini`).
+    bindings: ControlBindings,
     /// Filtered digital keyboard steering state (`-1.0` right .. `+1.0` left).
     kb_steer_state: f32,
     /// Filtered analog gamepad stick steering state (`-1.0` right .. `+1.0` left).
@@ -102,6 +204,7 @@ impl InputManager {
                 active_pad_name: None,
                 filter,
                 settings,
+                bindings: ControlBindings::default(),
                 kb_steer_state: 0.0,
                 pad_steer_state: 0.0,
                 hshifter: HShifterGateTracker::default(),
@@ -123,6 +226,7 @@ impl InputManager {
                     active_pad_name: first_name,
                     filter,
                     settings,
+                    bindings: ControlBindings::default(),
                     kb_steer_state: 0.0,
                     pad_steer_state: 0.0,
                     hshifter: HShifterGateTracker::default(),
@@ -137,6 +241,7 @@ impl InputManager {
                     active_pad_name: None,
                     filter,
                     settings,
+                    bindings: ControlBindings::default(),
                     kb_steer_state: 0.0,
                     pad_steer_state: 0.0,
                     hshifter: HShifterGateTracker::default(),
@@ -156,6 +261,17 @@ impl InputManager {
     /// Updates live steering filter calibration parameters (`PC_InputFilter.ini`).
     pub fn set_filter_config(&mut self, cfg: InputFilterConfig) {
         self.filter = cfg;
+    }
+
+    /// Updates live keyboard control bindings (`RBR!0x0055d220`).
+    pub fn set_bindings(&mut self, bindings: ControlBindings) {
+        self.bindings = bindings;
+    }
+
+    /// Returns whether `code` is currently bound to `action`.
+    #[must_use]
+    pub fn matches_action(&self, action: BindAction, code: KeyCode) -> bool {
+        parse_key_code(self.bindings.get(action)) == Some(code)
     }
 
     /// Drives connected force-feedback / rumble HID hardware from NGP 7.5 shaped steering FFB
@@ -388,25 +504,34 @@ impl InputManager {
             self.hshifter.update(pad_hshifter_gate)
         };
 
-        // Keyboard controls (merged cleanly with gamepad/wheel).
+        // Keyboard controls using live rebindable `ControlBindings` (`RBR!0x0055d220`),
+        // retaining arrow keys as secondary defaults when bound to WASD.
+        let held = |act: BindAction, fallback: KeyCode| -> bool {
+            let primary = parse_key_code(self.bindings.get(act)).unwrap_or(fallback);
+            keys_down.contains(&primary)
+        };
         let kb_throttle = if driving_keys_active
-            && (keys_down.contains(&KeyCode::KeyW) || keys_down.contains(&KeyCode::ArrowUp))
+            && (held(BindAction::Throttle, KeyCode::KeyW)
+                || (self.bindings.throttle == "KeyW" && keys_down.contains(&KeyCode::ArrowUp)))
         {
             1.0
         } else {
             0.0
         };
         let kb_brake = if driving_keys_active
-            && (keys_down.contains(&KeyCode::KeyS) || keys_down.contains(&KeyCode::ArrowDown))
+            && (held(BindAction::Brake, KeyCode::KeyS)
+                || (self.bindings.brake == "KeyS" && keys_down.contains(&KeyCode::ArrowDown)))
         {
             1.0
         } else {
             0.0
         };
         let kb_left = driving_keys_active
-            && (keys_down.contains(&KeyCode::KeyA) || keys_down.contains(&KeyCode::ArrowLeft));
+            && (held(BindAction::SteerLeft, KeyCode::KeyA)
+                || (self.bindings.steer_left == "KeyA" && keys_down.contains(&KeyCode::ArrowLeft)));
         let kb_right = driving_keys_active
-            && (keys_down.contains(&KeyCode::KeyD) || keys_down.contains(&KeyCode::ArrowRight));
+            && (held(BindAction::SteerRight, KeyCode::KeyD)
+                || (self.bindings.steer_right == "KeyD" && keys_down.contains(&KeyCode::ArrowRight)));
         let kb_raw: f32 = match (kb_left, kb_right) {
             (true, false) => 1.0,
             (false, true) => -1.0,
@@ -424,17 +549,18 @@ impl InputManager {
             self.kb_steer_state = 0.0;
         }
         let kb_steer = self.kb_steer_state;
-        let kb_handbrake = if driving_keys_active && keys_down.contains(&KeyCode::Space) {
+        let kb_handbrake = if driving_keys_active && held(BindAction::Handbrake, KeyCode::Space) {
             1.0
         } else {
             0.0
         };
-        let kb_clutch = if driving_keys_active && keys_down.contains(&KeyCode::ShiftLeft) {
+        let kb_clutch = if driving_keys_active && held(BindAction::Clutch, KeyCode::ShiftLeft) {
             1.0
         } else {
             0.0
         };
-        let kb_ignition = driving_keys_active && keys_down.contains(&KeyCode::KeyX);
+        let kb_ignition =
+            driving_keys_active && held(BindAction::IgnitionStarter, KeyCode::KeyX);
 
         let inputs = CarInputs {
             throttle: pad_throttle.max(kb_throttle),

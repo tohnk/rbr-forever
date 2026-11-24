@@ -12,6 +12,27 @@ use crate::engine_synth::EngineSynth;
 
 const MAX_ONE_SHOTS: usize = 24;
 
+/// Background music track routing (`Audio/Sound.ini`, `RBR!0x004b4760`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum MusicMode {
+    #[default]
+    Off = 0,
+    Frontend = 1,
+    ServicePark = 2,
+    Replay = 3,
+}
+
+/// Retail frontend UI navigation sound effects (`Audio/Frontend/*.wav`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiSfxKind {
+    CursorUp,
+    CursorDown,
+    Confirm,
+    Back,
+    Error,
+}
+
 /// Continuous vehicle & environment telemetry parameters fed to the mixer each frame.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioVehicleParams {
@@ -38,6 +59,8 @@ pub struct AudioVehicleParams {
     pub scrape_intensity: f32,
     /// Water wading immersion depth (`0.0..=1.0`, drives `Surfaces/Normal/water.wav` & `skidwater.wav`).
     pub water_depth: f32,
+    /// Dynamic weather road surface wetness (`0.0..=1.0`, feeds `TIRE::SURFACES SkidWater` `RBR!0x004d69a0`).
+    pub road_wetness: f32,
     /// Weather rainfall intensity (`0.0..=1.0`, drives procedural rain `RBR!0x004d17e0`/`0x004b7b90`).
     pub rain_intensity: f32,
     /// Stage/weather wind ambience intensity (`0.0..=1.0`, drives `Ambient/wind.wav`).
@@ -46,8 +69,17 @@ pub struct AudioVehicleParams {
     pub crowd_level: f32,
     /// Wheel-thrown gravel/stone underbody debris ping rate (`0.0..=1.0`, drives `IMPACT::GRUS` `RBR!0x004d7330`).
     pub gravel_debris_rate: f32,
+    /// Trackside wall/rock proximity reflection intensity for left & right ears (`0.0..=1.0`, `RBR!0x004b1bc0`).
+    pub wall_reflection_l: f32,
+    pub wall_reflection_r: f32,
+    /// Trackside TV camera Doppler pitch multiplier (`0.78..=1.28`, `1.0` = no shift).
+    pub doppler_ratio: f32,
     pub surface_class: SurfaceAudioClass,
     pub interior_view: bool,
+    /// Active menu/Service Park/replay music routing (`RBR!0x004b4760`).
+    pub music_mode: MusicMode,
+    /// Silences continuous vehicle & stage ambience while paused without blocking UI SFX or music.
+    pub vehicle_paused: bool,
     pub master_volume: f32,
 }
 
@@ -67,18 +99,24 @@ impl Default for AudioVehicleParams {
             grounded_ratio: 1.0,
             scrape_intensity: 0.0,
             water_depth: 0.0,
+            road_wetness: 0.0,
             rain_intensity: 0.0,
             wind_ambient: 0.15,
             crowd_level: 0.0,
             gravel_debris_rate: 0.0,
+            wall_reflection_l: 0.0,
+            wall_reflection_r: 0.0,
+            doppler_ratio: 1.0,
             surface_class: SurfaceAudioClass::Gravel,
             interior_view: false,
+            music_mode: MusicMode::Off,
+            vehicle_paused: false,
             master_volume: 0.85,
         }
     }
 }
 
-/// Optional ambient & spatial environment audio clips loaded from `audio.dat` / `Audio/`.
+/// Optional ambient, music & spatial environment audio clips loaded from `audio.dat` / `Audio/`.
 #[derive(Debug, Clone, Default)]
 pub struct AmbientAudioClips {
     pub water_normal: Option<Arc<AudioClip>>,
@@ -87,6 +125,8 @@ pub struct AmbientAudioClips {
     pub wind: Option<Arc<AudioClip>>,
     pub crowd: Option<Arc<AudioClip>>,
     pub gravel_pings: Vec<Arc<AudioClip>>,
+    pub music_frontend: Option<Arc<AudioClip>>,
+    pub music_service_park: Option<Arc<AudioClip>>,
 }
 
 /// Bucketed road audio material matching RBR's `Audio/Surfaces/{Normal,Skid}/*.wav`.
@@ -209,10 +249,17 @@ pub struct MixerState {
     wall_scrape: Option<LoopingVoice>,
     ambient_wind: Option<LoopingVoice>,
     ambient_crowd: Option<LoopingVoice>,
+    music_frontend: Option<LoopingVoice>,
+    music_service_park: Option<LoopingVoice>,
     gravel_pings: Vec<Arc<AudioClip>>,
     rain_synth: ProceduralRainSynth,
     gravel_ping_countdown: i32,
     gravel_rng: u32,
+    /// Stereo early-reflection tapped delay buffer (`Reflection L` / `Reflection R`, `RBR!0x004b1bc0`).
+    wall_refl_buf: Vec<f32>,
+    wall_refl_write: usize,
+    wall_refl_lp_l: f32,
+    wall_refl_lp_r: f32,
     one_shots: Vec<OneShotVoice>,
     codriver_queue: VecDeque<Arc<AudioClip>>,
     active_codriver: Option<OneShotVoice>,
@@ -220,12 +267,18 @@ pub struct MixerState {
     // Per-sample smoothed parameters to avoid clicks/zipper artifacts.
     smooth_rpm: f32,
     smooth_throttle: f32,
+    smooth_doppler: f32,
     smooth_roll_gain: [f32; 3],
     smooth_skid_gain: [f32; 3],
     smooth_water_gain: f32,
     smooth_scrape_gain: f32,
     smooth_wind_gain: f32,
     smooth_crowd_gain: f32,
+    smooth_refl_l: f32,
+    smooth_refl_r: f32,
+    smooth_music_fe: f32,
+    smooth_music_sp: f32,
+    smooth_vehicle_gate: f32,
     smooth_duck: f32,
     smooth_master_vol: f32,
 }
@@ -249,28 +302,40 @@ impl MixerState {
             wall_scrape: None,
             ambient_wind: None,
             ambient_crowd: None,
+            music_frontend: None,
+            music_service_park: None,
             gravel_pings: Vec::new(),
             rain_synth: ProceduralRainSynth::default(),
             gravel_ping_countdown: 2400,
             gravel_rng: 0xA341_316C,
+            wall_refl_buf: vec![0.0; 2048],
+            wall_refl_write: 0,
+            wall_refl_lp_l: 0.0,
+            wall_refl_lp_r: 0.0,
             one_shots: Vec::with_capacity(MAX_ONE_SHOTS),
             codriver_queue: VecDeque::with_capacity(16),
             active_codriver: None,
             codriver_gap_samples: 0,
             smooth_rpm: 1100.0,
             smooth_throttle: 0.0,
+            smooth_doppler: 1.0,
             smooth_roll_gain: [0.0; 3],
             smooth_skid_gain: [0.0; 3],
             smooth_water_gain: 0.0,
             smooth_scrape_gain: 0.0,
             smooth_wind_gain: 0.0,
             smooth_crowd_gain: 0.0,
+            smooth_refl_l: 0.0,
+            smooth_refl_r: 0.0,
+            smooth_music_fe: 0.0,
+            smooth_music_sp: 0.0,
+            smooth_vehicle_gate: 1.0,
             smooth_duck: 1.0,
             smooth_master_vol: 0.85,
         }
     }
 
-    /// Attaches spatial ambient, water, wall-scrape, and `IMPACT::GRUS` wheelhouse stone ping pools.
+    /// Attaches spatial ambient, water, wall-scrape, music, and `IMPACT::GRUS` wheelhouse stone ping pools.
     #[must_use]
     pub fn with_ambient_clips(mut self, clips: AmbientAudioClips) -> Self {
         self.water_normal = clips.water_normal.map(LoopingVoice::new);
@@ -278,6 +343,8 @@ impl MixerState {
         self.wall_scrape = clips.wall_scrape.map(LoopingVoice::new);
         self.ambient_wind = clips.wind.map(LoopingVoice::new);
         self.ambient_crowd = clips.crowd.map(LoopingVoice::new);
+        self.music_frontend = clips.music_frontend.map(LoopingVoice::new);
+        self.music_service_park = clips.music_service_park.map(LoopingVoice::new);
         self.gravel_pings = clips.gravel_pings;
         self
     }
@@ -333,34 +400,66 @@ impl MixerState {
             self.params.tyre_slip.clamp(0.0, 1.0) * self.params.grounded_ratio * 0.34;
         let active_surf = self.params.surface_class as usize;
 
-        let target_water =
-            self.params.water_depth.clamp(0.0, 1.0) * (0.18 + speed_norm * 0.52);
+        let wet_spray = self.params.road_wetness.clamp(0.0, 1.0)
+            * speed_norm
+            * self.params.grounded_ratio
+            * 0.24;
+        let target_water = (self.params.water_depth.clamp(0.0, 1.0) * (0.18 + speed_norm * 0.52))
+            .max(wet_spray);
         let target_scrape = self.params.scrape_intensity.clamp(0.0, 1.0) * 0.42;
         let target_wind =
             (self.params.wind_ambient.clamp(0.0, 1.0) * 0.14 + speed_norm * speed_norm * 0.16)
                 * if self.params.interior_view { 0.65 } else { 1.0 };
         let target_crowd = self.params.crowd_level.clamp(0.0, 1.0) * 0.24;
         let gravel_rate = self.params.gravel_debris_rate.clamp(0.0, 1.0);
+        let target_doppler = self.params.doppler_ratio.clamp(0.78, 1.28);
+        let target_refl_l = self.params.wall_reflection_l.clamp(0.0, 1.0);
+        let target_refl_r = self.params.wall_reflection_r.clamp(0.0, 1.0);
+        let target_music_fe = match self.params.music_mode {
+            MusicMode::Frontend | MusicMode::Replay => 0.36,
+            _ => 0.0,
+        };
+        let target_music_sp = match self.params.music_mode {
+            MusicMode::ServicePark => 0.42,
+            _ => 0.0,
+        };
+        let target_veh_gate = if self.params.vehicle_paused { 0.0 } else { 1.0 };
+
+        let refl_len = self.wall_refl_buf.len().max(1);
+        let tap_l = ((sr * 0.017) as usize).clamp(32, refl_len - 1);
+        let tap_r = ((sr * 0.023) as usize).clamp(32, refl_len - 1);
 
         for f in 0..frames {
             self.smooth_rpm += (self.params.engine_rpm - self.smooth_rpm) * alpha_fast;
             self.smooth_throttle += (self.params.throttle - self.smooth_throttle) * alpha_fast;
+            self.smooth_doppler += (target_doppler - self.smooth_doppler) * alpha_fast;
             self.smooth_water_gain += (target_water - self.smooth_water_gain) * alpha_surf;
             self.smooth_scrape_gain += (target_scrape - self.smooth_scrape_gain) * alpha_fast;
             self.smooth_wind_gain += (target_wind - self.smooth_wind_gain) * alpha_surf;
             self.smooth_crowd_gain += (target_crowd - self.smooth_crowd_gain) * alpha_surf;
+            self.smooth_refl_l += (target_refl_l - self.smooth_refl_l) * alpha_surf;
+            self.smooth_refl_r += (target_refl_r - self.smooth_refl_r) * alpha_surf;
+            self.smooth_music_fe += (target_music_fe - self.smooth_music_fe) * alpha_surf;
+            self.smooth_music_sp += (target_music_sp - self.smooth_music_sp) * alpha_surf;
+            self.smooth_vehicle_gate += (target_veh_gate - self.smooth_vehicle_gate) * alpha_fast;
 
-            // 1. Engine voice (native RSF FMOD Studio `.bank` w/ BEFX DSP + event:/wheel, or stock `.eng`)
+            // 1. Engine voice with live TV camera Doppler pitch shift (`doppler_ratio`).
+            let doppler = self.smooth_doppler;
             let smoothed = AudioVehicleParams {
-                engine_rpm: self.smooth_rpm,
+                engine_rpm: (self.smooth_rpm * doppler).clamp(400.0, 12_000.0),
+                wheel_speed_kmh: (self.params.wheel_speed_kmh * doppler).clamp(0.0, 420.0),
                 throttle: self.smooth_throttle,
                 ..self.params
             };
-            let mut mono = self.engine.next_sample_full(&smoothed, sr) * 0.62;
+            let mut mono = if self.smooth_vehicle_gate > 1e-4 {
+                self.engine.next_sample_full(&smoothed, sr) * 0.62
+            } else {
+                0.0
+            };
 
-            // 2. Road rolling & tyre skid loops
-            let roll_pitch = 0.72 + speed_norm * 0.65;
-            let skid_pitch = 0.85 + self.params.tyre_slip * 0.35;
+            // 2. Road rolling & tyre skid loops (Doppler-shifted on TV cameras)
+            let roll_pitch = (0.72 + speed_norm * 0.65) * doppler;
+            let skid_pitch = (0.85 + self.params.tyre_slip * 0.35) * doppler;
             for i in 0..3 {
                 let want_r = if i == active_surf { target_roll } else { 0.0 };
                 let want_s = if i == active_surf { target_skid } else { 0.0 };
@@ -439,8 +538,33 @@ impl MixerState {
                 }
             }
 
-            let mut left = mono;
-            let mut right = mono;
+            mono *= self.smooth_vehicle_gate;
+
+            // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b1bc0`: "Reflection L"/"R").
+            self.wall_refl_buf[self.wall_refl_write] = mono;
+            let idx_l = (self.wall_refl_write + refl_len - tap_l) % refl_len;
+            let idx_r = (self.wall_refl_write + refl_len - tap_r) % refl_len;
+            self.wall_refl_write = (self.wall_refl_write + 1) % refl_len;
+            self.wall_refl_lp_l += (self.wall_refl_buf[idx_l] - self.wall_refl_lp_l) * 0.32;
+            self.wall_refl_lp_r += (self.wall_refl_buf[idx_r] - self.wall_refl_lp_r) * 0.32;
+
+            let mut left = mono + self.wall_refl_lp_l * (self.smooth_refl_l * 0.34);
+            let mut right = mono + self.wall_refl_lp_r * (self.smooth_refl_r * 0.34);
+
+            // 2e. Frontend / Service Park / Replay music (`Audio/Sound.ini`, `RBR!0x004b4760`).
+            let mut music_s = 0.0f32;
+            if self.smooth_music_fe > 1e-4
+                && let Some(v) = &mut self.music_frontend
+            {
+                music_s += v.next_sample(1.0, sr) * self.smooth_music_fe;
+            }
+            if self.smooth_music_sp > 1e-4
+                && let Some(v) = &mut self.music_service_park
+            {
+                music_s += v.next_sample(1.0, sr) * self.smooth_music_sp;
+            }
+            left += music_s;
+            right += music_s;
 
             // 3. Stereo-panned one-shot SFX (countdown, shifts, BOV, bangs, impacts, wipers, gravel pings, chimes)
             let mut i = 0;

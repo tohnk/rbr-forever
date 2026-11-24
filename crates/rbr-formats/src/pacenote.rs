@@ -63,21 +63,127 @@ pub mod flags {
     pub const EXTENDED_ID: u32 = 0x4000;
 }
 
+/// Metadata for one discovered RSF `Plugins/PaceNote/sounds/` co-driver voice pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoicePackInfo {
+    /// Relative voice pack path inside `Plugins/PaceNote/sounds/` (e.g. `"english/male/steve"`).
+    pub id: String,
+    /// Human-readable label (e.g. `"ENGLISH / STEVE (459)"`).
+    pub label: String,
+    pub dir: PathBuf,
+    pub clip_count: usize,
+}
+
 /// Loaded co-driver pacenote catalog + resolved voice pack directory.
 #[derive(Debug, Clone)]
 pub struct PaceNoteCatalog {
     pub voice_dir: Option<PathBuf>,
+    pub active_voice_pack: String,
+    pub active_style: String,
     defs: HashMap<u32, PaceNoteDef>,
 }
 
 impl PaceNoteCatalog {
+    /// Discovers all installed `.ogg` co-driver voice packs under `Plugins/PaceNote/sounds/`.
+    #[must_use]
+    pub fn discover_voice_packs(game_root: &Path) -> Vec<VoicePackInfo> {
+        let sounds_root = game_root.join("Plugins/PaceNote/sounds");
+        let mut packs = Vec::new();
+        if !sounds_root.is_dir() {
+            return packs;
+        }
+        fn walk(root: &Path, cur: &Path, out: &mut Vec<VoicePackInfo>) {
+            let Ok(entries) = fs::read_dir(cur) else {
+                return;
+            };
+            let mut ogg_count = 0usize;
+            let mut subdirs = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    subdirs.push(p);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ogg"))
+                {
+                    ogg_count += 1;
+                }
+            }
+            if ogg_count >= 12
+                && let Ok(rel) = cur.strip_prefix(root)
+            {
+                let id = rel.to_string_lossy().replace('\\', "/");
+                if !id.is_empty() {
+                    let pretty = id
+                        .split('/')
+                        .filter(|seg| !seg.eq_ignore_ascii_case("male") && !seg.eq_ignore_ascii_case("female"))
+                        .map(str::to_ascii_uppercase)
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    let label = format!("{pretty} ({ogg_count})");
+                    out.push(VoicePackInfo {
+                        id,
+                        label,
+                        dir: cur.to_path_buf(),
+                        clip_count: ogg_count,
+                    });
+                }
+            }
+            subdirs.sort();
+            for sd in subdirs {
+                walk(root, &sd, out);
+            }
+        }
+        walk(&sounds_root, &sounds_root, &mut packs);
+        packs.sort_by(|a, b| b.clip_count.cmp(&a.clip_count).then_with(|| a.id.cmp(&b.id)));
+        packs
+    }
+
+    /// Discovers available pacenote naming styles (`Numeric`, `Descriptive`, `Rbr-Enhanced`, etc.)
+    /// under `Plugins/PaceNote/config/pacenotes/`.
+    #[must_use]
+    pub fn discover_styles(game_root: &Path) -> Vec<String> {
+        let dir = game_root.join("Plugins/PaceNote/config/pacenotes");
+        let mut styles = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|ex| ex.to_str())
+                        .is_some_and(|ex| ex.eq_ignore_ascii_case("ini"))
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                {
+                    styles.push(stem.to_string());
+                }
+            }
+        }
+        styles.sort();
+        if styles.is_empty() {
+            styles.push("Numeric".to_string());
+        }
+        styles
+    }
+
     /// Loads the PaceNote catalog and active `.ogg` voice pack from `game_root/Plugins/PaceNote/`.
     #[must_use]
     pub fn load_from_game_root(game_root: &Path) -> Self {
+        Self::load_with_options(game_root, None, None)
+    }
+
+    /// Loads the PaceNote catalog with an optional explicit voice pack override (e.g.
+    /// `"french/male/christophe"`) and pacenote style override (e.g. `"Descriptive"`, `"Numeric"`).
+    #[must_use]
+    pub fn load_with_options(
+        game_root: &Path,
+        voice_pack_override: Option<&str>,
+        style_override: Option<&str>,
+    ) -> Self {
         let mut defs = default_rbr_note_defs();
         let pn_root = game_root.join("Plugins").join("PaceNote");
 
-        // Resolve voice pack directory from `Plugins/PaceNote/PaceNote.ini`.
+        // Resolve voice pack directory from explicit override or `Plugins/PaceNote/PaceNote.ini`.
         let mut voice_rel = "english/male/steve".to_string();
         if let Ok(bytes) = fs::read(pn_root.join("PaceNote.ini")) {
             let ini = IniDoc::parse_bytes(&bytes);
@@ -87,20 +193,37 @@ impl PaceNoteCatalog {
                 voice_rel = snd.replace('\\', "/");
             }
         }
+        if let Some(ov) = voice_pack_override
+            && !ov.trim().is_empty()
+        {
+            voice_rel = ov.trim().replace('\\', "/");
+        }
         let voice_dir = {
             let p = pn_root.join("sounds").join(&voice_rel);
             if p.is_dir() {
                 Some(p)
             } else {
                 let fallback = pn_root.join("sounds/english/male/steve");
-                fallback.is_dir().then_some(fallback)
+                if fallback.is_dir() {
+                    voice_rel = "english/male/steve".to_string();
+                    Some(fallback)
+                } else {
+                    None
+                }
             }
         };
 
-        // Overlay ID -> sound mappings from Numeric + Extended package INIs.
+        let active_style = style_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Numeric")
+            .to_string();
+
+        // Overlay ID -> sound mappings from chosen style + Extended package INIs.
         let pkg_dir = pn_root.join("config/pacenotes/packages");
+        let corner_ini = format!("corners/{active_style}.ini");
         let ini_order = [
             "corners/Numeric.ini",
+            corner_ini.as_str(),
             "cautions/Extended.ini",
             "obstacles/Extended.ini",
             "line/Extended.ini",
@@ -119,7 +242,31 @@ impl PaceNoteCatalog {
             }
         }
 
-        Self { voice_dir, defs }
+        // Also apply top-level style wrapper INI (`config/pacenotes/<style>.ini`) if present.
+        let top_style_ini = pn_root
+            .join("config/pacenotes")
+            .join(format!("{active_style}.ini"));
+        if let Ok(bytes) = fs::read(&top_style_ini) {
+            let doc = IniDoc::parse_bytes(&bytes);
+            for sec in doc.sections() {
+                for (k, v) in sec.iter() {
+                    if k.to_ascii_lowercase().starts_with("file") {
+                        let rel = v.trim_matches('"').replace('\\', "/");
+                        let sub = pn_root.join("config/pacenotes").join(&rel);
+                        if let Ok(sub_bytes) = fs::read(&sub) {
+                            parse_package_ini(&sub_bytes, &mut defs);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            voice_dir,
+            active_voice_pack: voice_rel,
+            active_style,
+            defs,
+        }
     }
 
     #[must_use]
@@ -399,4 +546,34 @@ fn default_rbr_note_defs() -> HashMap<u32, PaceNoteDef> {
         );
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_shipped_rsf_voice_packs_and_styles() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Plugins/PaceNote/sounds").is_dir() {
+            return;
+        }
+        let packs = PaceNoteCatalog::discover_voice_packs(&root);
+        assert!(
+            packs.len() >= 3,
+            "expected >=3 shipped RSF voice packs (steve/christophe/czech/german), got {packs:?}"
+        );
+        assert!(packs.iter().any(|p| p.id.contains("steve") && p.clip_count >= 400));
+        assert!(packs.iter().any(|p| p.id.contains("christophe") && p.clip_count >= 400));
+
+        let styles = PaceNoteCatalog::discover_styles(&root);
+        assert!(styles.iter().any(|s| s.eq_ignore_ascii_case("Numeric")));
+        assert!(styles.iter().any(|s| s.eq_ignore_ascii_case("Descriptive")));
+
+        let fr_cat =
+            PaceNoteCatalog::load_with_options(&root, Some("french/male/christophe"), Some("Descriptive"));
+        assert_eq!(fr_cat.active_voice_pack, "french/male/christophe");
+        assert_eq!(fr_cat.active_style, "Descriptive");
+        assert!(fr_cat.voice_dir.as_ref().is_some_and(|d| d.ends_with("christophe")));
+    }
 }

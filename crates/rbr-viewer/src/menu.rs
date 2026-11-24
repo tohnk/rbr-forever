@@ -8,21 +8,26 @@ use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKin
 use rbr_formats::ini::{IniDoc, InputFilterConfig};
 use rbr_formats::locale::LocaleStringTable;
 use rbr_formats::lsp::LspDocument;
+use rbr_formats::pacenote::{PaceNoteCatalog, VoicePackInfo};
+use rbr_formats::profile::{BindAction, ControlBindings, DriverProfile};
 use rbr_formats::replay::{GhoGhostFile, ReplayRecording, RplReplayFile, StageRecord, StageRecordBook};
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
 use rbr_formats::vfs::{RbrVfs, list_rbz_entries, read_rbz_entry};
 use rbr_gameplay::{
-    RallyCampaign, RallySchoolCurriculum, SchoolMedal, format_stage_time,
+    HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageResult,
+    format_stage_time,
 };
 use rbr_physics::{
     FfbSettings, StageSurface, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
-    MenuCarItem, MenuDetailLine, MenuFocusPane, MenuOverlayState, MenuPanelRow, MenuPanelView,
-    MenuStageItem, MenuTab, MenuTone,
+    MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
+    MenuPanelView, MenuStageItem, MenuTab, MenuTone, PostStageResultsOverlay, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
+
+use crate::input::key_code_name;
 
 /// Result of handling a keypress inside the native multi-tab UI.
 #[derive(Debug, Clone)]
@@ -57,6 +62,10 @@ pub enum MenuCommand {
     ApplyLiveControls {
         filter: InputFilterConfig,
         ffb: FfbSettings,
+        bindings: Box<ControlBindings>,
+        voice_pack: String,
+        pacenote_style: String,
+        pacenote_lead_s: f32,
     },
     Quit,
 }
@@ -82,12 +91,13 @@ pub struct ReplayBrowserItem {
     pub source: ReplayBrowserSource,
 }
 
-/// Active mode context when driving a stage (tracks whether finishes feed Rally or School!).
+/// Active mode context when driving a stage (tracks whether finishes feed Rally, School, or Hotseat!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveRunMode {
     SingleStage,
     RallyCampaign,
     RallySchool { lesson_idx: usize },
+    Hotseat,
 }
 
 /// Stateful 6-tab native launcher, campaign, school, garage, controls & replay controller.
@@ -105,17 +115,21 @@ pub struct LauncherMenu {
     pub countdown_enabled: bool,
     pub ghost_enabled: bool,
     pub status_message: Option<String>,
+    pub hovered_tab: Option<MenuTab>,
+    pub hovered_row: Option<(MenuFocusPane, usize)>,
 
     // Shipped Pillar #4 datasets
     pub locale: Option<LocaleStringTable>,
     pub season: SeasonData,
     pub par_times: StageParTimes,
+    pub rbc_times: StageParTimes,
     pub ai_roster: AiDriverRoster,
 
-    // [2] Rally & Championship + Service Park
+    // [2] Rally & Championship + Service Park + Hotseat/RBC
     pub selected_rally_idx: usize,
     pub season_tier: u8,
     pub active_campaign: Option<RallyCampaign>,
+    pub active_hotseat: Option<HotseatSession>,
     pub selected_service_item: usize,
 
     // [3] Rally School
@@ -129,9 +143,18 @@ pub struct LauncherMenu {
     pub setup_surface: String,
     pub selected_setup_row: usize,
 
-    // [5] Controls & FFB Calibration
+    // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
     pub input_filter: InputFilterConfig,
     pub ffb_settings: FfbSettings,
+    pub bindings: ControlBindings,
+    pub awaiting_rebind: Option<BindAction>,
+    pub voice_packs: Vec<VoicePackInfo>,
+    pub selected_voice_pack: usize,
+    pub pacenote_styles: Vec<String>,
+    pub selected_style: usize,
+    pub pacenote_lead_s: f32,
+    pub profiles: Vec<DriverProfile>,
+    pub selected_profile: usize,
     pub selected_control_row: usize,
 
     // [6] Replays & Ghosts Browser
@@ -158,7 +181,23 @@ impl LauncherMenu {
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
         let par_times = StageParTimes::load_from_misc_rbz(game_root, "Misc/times.ini")
             .unwrap_or_default();
+        let rbc_times = StageParTimes::load_from_misc_rbz(game_root, "Misc/rbctimes.ini")
+            .unwrap_or_else(|_| par_times.clone());
         let ai_roster = AiDriverRoster::load_from_misc_rbz(game_root).unwrap_or_default();
+        let voice_packs = PaceNoteCatalog::discover_voice_packs(game_root);
+        let pacenote_styles = PaceNoteCatalog::discover_styles(game_root);
+        let profiles = DriverProfile::discover_profiles(game_root, &saves_dir);
+        let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
+        let active_prof = profiles.first().cloned().unwrap_or_default();
+        let selected_voice_pack = voice_packs
+            .iter()
+            .position(|v| v.id.eq_ignore_ascii_case(&active_prof.voice_pack))
+            .unwrap_or(0);
+        let selected_style = pacenote_styles
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(&active_prof.pacenote_style))
+            .unwrap_or(0);
+        let pacenote_lead_s = active_prof.pacenote_lead_s;
 
         let mut school = RallySchoolCurriculum::build(locale.as_ref());
         school.load_progress(&saves_dir.join("school.ini"));
@@ -229,13 +268,17 @@ impl LauncherMenu {
             countdown_enabled,
             ghost_enabled: true,
             status_message: None,
+            hovered_tab: None,
+            hovered_row: None,
             locale,
             season,
             par_times,
+            rbc_times,
             ai_roster,
             selected_rally_idx: 0,
             season_tier: 1,
             active_campaign: None,
+            active_hotseat: None,
             selected_service_item: 0,
             school,
             selected_lesson: 0,
@@ -246,6 +289,15 @@ impl LauncherMenu {
             selected_setup_row: 0,
             input_filter,
             ffb_settings,
+            bindings,
+            awaiting_rebind: None,
+            voice_packs,
+            selected_voice_pack,
+            pacenote_styles,
+            selected_style,
+            pacenote_lead_s,
+            profiles,
+            selected_profile: 0,
             selected_control_row: 0,
             replay_items: Vec::new(),
             selected_replay_row: 0,
@@ -442,6 +494,67 @@ impl LauncherMenu {
         self.saves_dir.join("replays").join(format!("{slug}.rbrrpl"))
     }
 
+    #[must_use]
+    pub fn active_profile(&self) -> Option<&DriverProfile> {
+        self.profiles.get(self.selected_profile)
+    }
+
+    #[must_use]
+    pub fn active_profile_name(&self) -> &str {
+        self.active_profile()
+            .map_or("DRIVER", |p| p.name.as_str())
+    }
+
+    #[must_use]
+    pub fn active_voice_pack_id(&self) -> String {
+        self.voice_packs
+            .get(self.selected_voice_pack)
+            .map_or_else(|| "english/male/steve".to_string(), |v| v.id.clone())
+    }
+
+    #[must_use]
+    pub fn active_pacenote_style(&self) -> String {
+        self.pacenote_styles
+            .get(self.selected_style)
+            .cloned()
+            .unwrap_or_else(|| "Numeric".to_string())
+    }
+
+    #[must_use]
+    pub fn in_service_park(&self) -> bool {
+        self.active_campaign
+            .as_ref()
+            .is_some_and(|c| c.active_service_park.is_some())
+    }
+
+    #[must_use]
+    pub fn apply_controls_cmd(&self) -> MenuCommand {
+        MenuCommand::ApplyLiveControls {
+            filter: self.input_filter,
+            ffb: self.ffb_settings,
+            bindings: Box::new(self.bindings.clone()),
+            voice_pack: self.active_voice_pack_id(),
+            pacenote_style: self.active_pacenote_style(),
+            pacenote_lead_s: self.pacenote_lead_s,
+        }
+    }
+
+    pub fn save_active_profile(&mut self) {
+        let voice = self.active_voice_pack_id();
+        let style = self.active_pacenote_style();
+        let lead = self.pacenote_lead_s;
+        if let Some(p) = self.profiles.get_mut(self.selected_profile) {
+            p.voice_pack = voice;
+            p.pacenote_style = style;
+            p.pacenote_lead_s = lead;
+            let pro_path = self
+                .saves_dir
+                .join("profiles")
+                .join(p.canonical_rbr_filename(0));
+            let _ = p.save_pro(&pro_path);
+        }
+    }
+
     /// Loads `repair.ini` for the currently selected car (for timed Service Park job calculation).
     #[must_use]
     pub fn load_repair_tree_for_selected_car(&self) -> Option<RepairPartTree> {
@@ -453,7 +566,7 @@ impl LauncherMenu {
         RepairPartTree::parse_bytes(&bytes).ok()
     }
 
-    /// Submits a completed stage time and feeds PB book + active Rally Campaign / Rally School!
+    /// Submits a completed stage time and feeds PB book + active Rally Campaign / School / Hotseat!
     #[allow(clippy::too_many_arguments)]
     pub fn submit_finish(
         &mut self,
@@ -465,6 +578,7 @@ impl LauncherMenu {
         car_name: &str,
         replay_path: Option<String>,
         damage_after_stage: VehicleDamageState,
+        school_trigger_result: Option<Result<(), String>>,
     ) -> (bool, Option<String>) {
         let total_time_s = raw_time_s + penalties_s;
         let is_pb = self.records.submit(StageRecord {
@@ -478,6 +592,10 @@ impl LauncherMenu {
         if is_pb {
             let _ = self.records.save(&self.records_path());
         }
+        if let Some(p) = self.profiles.get_mut(self.selected_profile) {
+            p.stages_completed = p.stages_completed.saturating_add(1);
+        }
+        self.save_active_profile();
 
         let mut banner_note = None;
         match self.active_run_mode {
@@ -493,37 +611,48 @@ impl LauncherMenu {
                     let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
                     if camp.active_service_park.is_some() {
                         banner_note = Some(
-                            "SERVICE PARK OPEN! PRESS [TAB] TO REPAIR CAR".to_string(),
+                            "SERVICE PARK OPEN! PRESS [ENTER] OR [TAB] TO REPAIR CAR".to_string(),
                         );
                         self.active_tab = MenuTab::Rally;
                         self.selected_service_item = 0;
                     } else if camp.rally_finished {
                         banner_note = Some(format!(
-                            "RALLY COMPLETE! P{} OVERALL - PRESS [TAB]",
+                            "RALLY COMPLETE! P{} OVERALL - PRESS [ENTER]",
                             camp.player_position()
                         ));
                         self.active_tab = MenuTab::Rally;
                     } else {
                         banner_note = Some(format!(
-                            "STAGE DONE (P{}) - PRESS [TAB] FOR NEXT STAGE",
+                            "STAGE DONE (P{}) - PRESS [ENTER] FOR NEXT STAGE",
                             camp.player_position()
                         ));
                     }
                 }
             }
+            ActiveRunMode::Hotseat => {
+                if let Some(hs) = self.active_hotseat.as_mut() {
+                    let msg = hs.record_active_driver_run(raw_time_s, penalties_s);
+                    banner_note = Some(msg);
+                    self.active_tab = MenuTab::Rally;
+                }
+            }
             ActiveRunMode::RallySchool { lesson_idx } => {
                 if let Some(lesson) = self.school.lessons.get_mut(lesson_idx) {
-                    let medal = lesson.record_attempt(total_time_s);
                     let code = lesson.code.clone();
                     let bronze = lesson.bronze_time_s;
-                    let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
-                    banner_note = Some(match medal {
-                        SchoolMedal::None => format!(
-                            "SCHOOL {code}: TRY AGAIN (TARGET {})",
-                            format_stage_time(bronze)
-                        ),
-                        m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
-                    });
+                    if let Some(Err(reason)) = school_trigger_result {
+                        banner_note = Some(format!("SCHOOL {code} FAILED: {reason}"));
+                    } else {
+                        let medal = lesson.record_attempt(total_time_s);
+                        let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
+                        banner_note = Some(match medal {
+                            SchoolMedal::None => format!(
+                                "SCHOOL {code}: TRY AGAIN (TARGET {})",
+                                format_stage_time(bronze)
+                            ),
+                            m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
+                        });
+                    }
                 }
             }
             ActiveRunMode::SingleStage => {}
@@ -558,11 +687,32 @@ impl LauncherMenu {
 
     /// Processes a discrete keypress while the multi-tab overlay is open.
     pub fn handle_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
+        // Live interactive keybinding capture (`RBR!0x0055d220`: `CControlConfigUI`)!
+        if let Some(action) = self.awaiting_rebind {
+            if code == KeyCode::Escape {
+                self.awaiting_rebind = None;
+                self.status_message = Some("KEY REBIND CANCELLED".to_string());
+                return MenuCommand::None;
+            }
+            let key_name = key_code_name(code);
+            self.bindings.set(action, &key_name);
+            let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
+            self.awaiting_rebind = None;
+            self.status_message = Some(format!("REBOUND {} -> {}", action.label(), key_name));
+            return self.apply_controls_cmd();
+        }
+
         self.status_message = None;
 
         // Global tab navigation & escape/resume
         match code {
-            KeyCode::Escape => return MenuCommand::Quit,
+            KeyCode::Escape => {
+                if can_resume {
+                    self.open = false;
+                    return MenuCommand::CloseResume;
+                }
+                return MenuCommand::Quit;
+            }
             KeyCode::Tab if can_resume => {
                 self.open = false;
                 return MenuCommand::CloseResume;
@@ -708,6 +858,41 @@ impl LauncherMenu {
     }
 
     fn handle_rally_key(&mut self, code: KeyCode) -> MenuCommand {
+        // Active Hotseat / Richard Burns Challenge turn loop!
+        if let Some(hs) = self.active_hotseat.as_mut() {
+            match code {
+                KeyCode::KeyN | KeyCode::Backspace => {
+                    self.active_hotseat = None;
+                    self.status_message = Some("EXITED HOTSEAT / RBC MODE".to_string());
+                }
+                KeyCode::Enter | KeyCode::Space => {
+                    if hs.round_complete {
+                        self.active_hotseat = None;
+                        self.status_message = Some("HOTSEAT / RBC SESSION COMPLETE".to_string());
+                        return MenuCommand::None;
+                    }
+                    let stage_spec = hs.stage_spec.clone();
+                    let condition = hs.condition.clone();
+                    if let Some(car) = self.current_car().cloned() {
+                        self.active_run_mode = ActiveRunMode::Hotseat;
+                        self.open = false;
+                        return MenuCommand::LaunchDrive {
+                            stage_spec,
+                            car_sgc: car.sgc_rel_path,
+                            condition,
+                            countdown: self.countdown_enabled,
+                            ghost_replay: None,
+                            ghost_recording: None,
+                            setup_override: Some(Box::new(self.setup_doc.clone())),
+                            initial_damage: None,
+                        };
+                    }
+                }
+                _ => {}
+            }
+            return MenuCommand::None;
+        }
+
         // If a Service Park session is active, operate on the repair checklist!
         if let Some(camp) = self.active_campaign.as_mut()
             && let Some(sp) = camp.active_service_park.as_mut()
@@ -739,7 +924,7 @@ impl LauncherMenu {
             return MenuCommand::None;
         }
 
-        // Otherwise browse Championship rallies or launch current campaign stage!
+        // Otherwise browse Championship rallies or launch current campaign / Hotseat / RBC!
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
                 if self.active_campaign.is_none() {
@@ -762,6 +947,46 @@ impl LauncherMenu {
                     self.season_tier = if self.season_tier >= 3 { 1 } else { self.season_tier + 1 };
                 }
             }
+            KeyCode::KeyH if self.active_campaign.is_none() => {
+                if let Some(st) = self.current_stage().cloned() {
+                    let p1 = self.active_profile_name().to_string();
+                    let p2 = self
+                        .profiles
+                        .iter()
+                        .find(|p| p.name != p1)
+                        .map_or_else(|| "DRIVER 2".to_string(), |p| p.name.clone());
+                    self.active_hotseat = Some(HotseatSession::new_hotseat(
+                        st.spec,
+                        st.display_name,
+                        CONDITIONS[self.condition_idx].to_string(),
+                        vec![p1, p2],
+                    ));
+                    self.status_message =
+                        Some("2-PLAYER HOTSEAT READY - PRESS [ENTER] FOR DRIVER 1".to_string());
+                }
+            }
+            KeyCode::KeyB if self.active_campaign.is_none() => {
+                if let Some(st) = self.current_stage().cloned() {
+                    let stage_id = parse_track_id_from_spec(&st.spec);
+                    let rbc_target = self
+                        .rbc_times
+                        .get(stage_id)
+                        .or_else(|| self.par_times.get(stage_id))
+                        .map_or(185.0, |t| t.finish_s);
+                    let p1 = self.active_profile_name().to_string();
+                    self.active_hotseat = Some(HotseatSession::new_rbc(
+                        st.spec,
+                        st.display_name,
+                        CONDITIONS[self.condition_idx].to_string(),
+                        p1,
+                        rbc_target,
+                    ));
+                    self.status_message = Some(format!(
+                        "RICHARD BURNS CHALLENGE: BEAT {} - PRESS [ENTER]",
+                        format_stage_time(rbc_target)
+                    ));
+                }
+            }
             KeyCode::KeyN | KeyCode::Backspace => {
                 self.active_campaign = None;
                 self.status_message = Some("SELECT A CHAMPIONSHIP RALLY TO BEGIN".to_string());
@@ -774,6 +999,7 @@ impl LauncherMenu {
                     self.active_campaign = None;
                 }
                 if self.active_campaign.is_none() {
+                    let player_name = self.active_profile_name().to_string();
                     self.active_campaign = RallyCampaign::from_season_index(
                         &self.season,
                         self.selected_rally_idx,
@@ -781,7 +1007,7 @@ impl LauncherMenu {
                         &self.catalog,
                         &self.par_times,
                         self.ai_roster.clone(),
-                        "Player",
+                        &player_name,
                     );
                 }
                 if let (Some(camp), Some(car)) = (self.active_campaign.as_ref(), self.current_car())
@@ -1056,13 +1282,13 @@ impl LauncherMenu {
     }
 
     fn handle_controls_key(&mut self, code: KeyCode) -> MenuCommand {
-        const CONTROL_ROWS: usize = 10;
+        let control_rows = 14 + BindAction::ALL.len();
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
                 self.selected_control_row = self.selected_control_row.saturating_sub(1);
             }
             KeyCode::ArrowDown | KeyCode::KeyS => {
-                self.selected_control_row = (self.selected_control_row + 1).min(CONTROL_ROWS - 1);
+                self.selected_control_row = (self.selected_control_row + 1).min(control_rows - 1);
             }
             KeyCode::ArrowLeft | KeyCode::KeyA | KeyCode::ArrowRight | KeyCode::KeyD => {
                 let dir = if matches!(code, KeyCode::ArrowRight | KeyCode::KeyD) {
@@ -1114,20 +1340,91 @@ impl LauncherMenu {
                     9 => {
                         self.ffb_settings.invert = !self.ffb_settings.invert;
                     }
-                    _ => {}
+                    10 => {
+                        if !self.voice_packs.is_empty() {
+                            let n = self.voice_packs.len();
+                            self.selected_voice_pack = if dir > 0.0 {
+                                (self.selected_voice_pack + 1) % n
+                            } else {
+                                (self.selected_voice_pack + n - 1) % n
+                            };
+                            self.save_active_profile();
+                            self.status_message = Some(format!(
+                                "CO-DRIVER VOICE: {}",
+                                self.active_voice_pack_id().to_ascii_uppercase()
+                            ));
+                        }
+                    }
+                    11 => {
+                        if !self.pacenote_styles.is_empty() {
+                            let n = self.pacenote_styles.len();
+                            self.selected_style = if dir > 0.0 {
+                                (self.selected_style + 1) % n
+                            } else {
+                                (self.selected_style + n - 1) % n
+                            };
+                            self.save_active_profile();
+                            self.status_message = Some(format!(
+                                "PACENOTE STYLE: {}",
+                                self.active_pacenote_style().to_ascii_uppercase()
+                            ));
+                        }
+                    }
+                    12 => {
+                        self.pacenote_lead_s = (self.pacenote_lead_s + dir * 0.5).clamp(1.0, 5.0);
+                        self.save_active_profile();
+                    }
+                    13 => {
+                        if !self.profiles.is_empty() {
+                            let n = self.profiles.len();
+                            self.selected_profile = if dir > 0.0 {
+                                (self.selected_profile + 1) % n
+                            } else {
+                                (self.selected_profile + n - 1) % n
+                            };
+                            if let Some(p) = self.profiles.get(self.selected_profile).cloned() {
+                                if let Some(vi) = self
+                                    .voice_packs
+                                    .iter()
+                                    .position(|v| v.id.eq_ignore_ascii_case(&p.voice_pack))
+                                {
+                                    self.selected_voice_pack = vi;
+                                }
+                                if let Some(si) = self
+                                    .pacenote_styles
+                                    .iter()
+                                    .position(|s| s.eq_ignore_ascii_case(&p.pacenote_style))
+                                {
+                                    self.selected_style = si;
+                                }
+                                self.pacenote_lead_s = p.pacenote_lead_s;
+                                self.status_message = Some(format!(
+                                    "ACTIVE PROFILE: {}{}",
+                                    p.name.to_ascii_uppercase(),
+                                    if p.mulligatawny_unlocked {
+                                        " [MULLIGATAWNY ALL-UNLOCKED]"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                            }
+                        }
+                    }
+                    _ => return MenuCommand::None,
                 }
-                return MenuCommand::ApplyLiveControls {
-                    filter: self.input_filter,
-                    ffb: self.ffb_settings,
-                };
+                return self.apply_controls_cmd();
             }
             KeyCode::KeyF => {
                 let path = self.saves_dir.join("controls.ini");
-                match save_controls(&path, &self.input_filter, &self.ffb_settings) {
-                    Ok(()) => {
-                        self.status_message = Some(format!("SAVED CONTROLS: {}", path.display()));
+                let r1 = save_controls(&path, &self.input_filter, &self.ffb_settings);
+                let r2 = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
+                self.save_active_profile();
+                match (r1, r2) {
+                    (Ok(()), Ok(())) => {
+                        self.status_message =
+                            Some("SAVED CONTROLS.INI + KEYBINDINGS.INI + PROFILE".to_string());
                     }
-                    Err(e) => {
+                    (Err(e), _) | (_, Err(e)) => {
                         self.status_message = Some(format!("SAVE FAILED: {e}"));
                     }
                 }
@@ -1135,18 +1432,27 @@ impl LauncherMenu {
             KeyCode::KeyR => {
                 self.input_filter = InputFilterConfig::default();
                 self.ffb_settings = FfbSettings::default();
-                self.status_message = Some("RESET CONTROLS & FFB TO DEFAULTS".to_string());
-                return MenuCommand::ApplyLiveControls {
-                    filter: self.input_filter,
-                    ffb: self.ffb_settings,
-                };
+                self.bindings = ControlBindings::default();
+                self.pacenote_lead_s = 2.5;
+                let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
+                self.status_message =
+                    Some("RESET CONTROLS, FFB & KEYBINDINGS TO DEFAULTS".to_string());
+                return self.apply_controls_cmd();
             }
-            KeyCode::Enter => {
-                self.open = false;
-                return MenuCommand::ApplyLiveControls {
-                    filter: self.input_filter,
-                    ffb: self.ffb_settings,
-                };
+            KeyCode::Enter | KeyCode::Space => {
+                if self.selected_control_row >= 14 {
+                    if let Some(&act) = BindAction::ALL.get(self.selected_control_row - 14) {
+                        self.awaiting_rebind = Some(act);
+                        self.status_message = Some(format!(
+                            "PRESS NEW KEY FOR {} (ESC TO CANCEL)",
+                            act.label()
+                        ));
+                        return MenuCommand::None;
+                    }
+                } else {
+                    self.open = false;
+                    return self.apply_controls_cmd();
+                }
             }
             _ => {}
         }
@@ -1352,11 +1658,417 @@ impl LauncherMenu {
             ghost_enabled: self.ghost_enabled,
             has_pb_replay: self.pb_replay_for_selected_stage().is_some(),
             status_message: self.status_message.clone(),
+            hovered_tab: self.hovered_tab,
+            hovered_row: self.hovered_row,
             panel,
         }
     }
 
+    /// Updates live mouse hover state for all 6 tabs and visible list rows.
+    /// Returns `true` when the hovered target changed.
+    pub fn handle_mouse_move(&mut self, viewport: (u32, u32), mx: f32, my: f32) -> bool {
+        let overlay = self.to_overlay_state();
+        let hit = menu_hit_test(viewport, (mx, my), &overlay);
+        let (next_tab, next_row) = match hit {
+            MenuHit::Tab(t) => (Some(t), None),
+            MenuHit::StageRow(i) => (None, Some((MenuFocusPane::Stages, i))),
+            MenuHit::CarRow(i) => (None, Some((MenuFocusPane::Cars, i))),
+            MenuHit::PanelRow(i) => (None, Some((MenuFocusPane::Stages, i))),
+            MenuHit::None | MenuHit::FooterLaunch => (None, None),
+        };
+        let changed = self.hovered_tab != next_tab || self.hovered_row != next_row;
+        self.hovered_tab = next_tab;
+        self.hovered_row = next_row;
+        changed
+    }
+
+    /// Handles a left mouse click inside the 6-tab launcher menu.
+    /// Returns `(MenuCommand, interacted)` where `interacted` is true when a UI element was hit.
+    pub fn handle_mouse_click(
+        &mut self,
+        viewport: (u32, u32),
+        mx: f32,
+        my: f32,
+        can_resume: bool,
+    ) -> (MenuCommand, bool) {
+        if self.awaiting_rebind.is_some() {
+            self.awaiting_rebind = None;
+            self.status_message = Some("KEY REBIND CANCELLED".to_string());
+            return (MenuCommand::None, true);
+        }
+        let overlay = self.to_overlay_state();
+        let hit = menu_hit_test(viewport, (mx, my), &overlay);
+        match hit {
+            MenuHit::Tab(tab) => {
+                self.active_tab = tab;
+                if tab == MenuTab::Garage {
+                    self.reload_setup_for_selected_car();
+                } else if tab == MenuTab::Replays {
+                    self.refresh_replay_browser();
+                }
+                (MenuCommand::None, true)
+            }
+            MenuHit::StageRow(idx) => {
+                let already = self.selected_stage == idx && self.focus == MenuFocusPane::Stages;
+                self.focus = MenuFocusPane::Stages;
+                if idx < self.catalog.stages.len() {
+                    self.selected_stage = idx;
+                    self.reload_setup_for_selected_car();
+                }
+                if already {
+                    (self.handle_single_stage_key(KeyCode::Enter), true)
+                } else {
+                    (MenuCommand::None, true)
+                }
+            }
+            MenuHit::CarRow(idx) => {
+                let already = self.selected_car == idx && self.focus == MenuFocusPane::Cars;
+                self.focus = MenuFocusPane::Cars;
+                if idx < self.catalog.cars.len() {
+                    self.selected_car = idx;
+                    self.reload_setup_for_selected_car();
+                }
+                if already {
+                    (self.handle_single_stage_key(KeyCode::Enter), true)
+                } else {
+                    (MenuCommand::None, true)
+                }
+            }
+            MenuHit::PanelRow(idx) => {
+                let cmd = match self.active_tab {
+                    MenuTab::Rally => {
+                        if let Some(camp) = self.active_campaign.as_mut()
+                            && let Some(sp) = camp.active_service_park.as_mut()
+                        {
+                            self.selected_service_item = idx.min(sp.items.len().saturating_sub(1));
+                            sp.toggle_item(self.selected_service_item);
+                            MenuCommand::None
+                        } else if self.active_hotseat.is_some() || self.active_campaign.is_some() {
+                            self.handle_rally_key(KeyCode::Enter)
+                        } else {
+                            let already = self.selected_rally_idx == idx;
+                            self.selected_rally_idx =
+                                idx.min(self.season.rallies.len().saturating_sub(1));
+                            if already {
+                                self.handle_rally_key(KeyCode::Enter)
+                            } else {
+                                MenuCommand::None
+                            }
+                        }
+                    }
+                    MenuTab::School => {
+                        let already = self.selected_lesson == idx;
+                        self.selected_lesson =
+                            idx.min(self.school.lessons.len().saturating_sub(1));
+                        if already {
+                            self.handle_school_key(KeyCode::Enter)
+                        } else {
+                            MenuCommand::None
+                        }
+                    }
+                    MenuTab::Garage => {
+                        self.selected_setup_row = idx.min(15);
+                        if self.selected_setup_row == 15 {
+                            self.handle_garage_key(KeyCode::ArrowRight)
+                        } else {
+                            MenuCommand::None
+                        }
+                    }
+                    MenuTab::Controls => {
+                        let max_row = 14 + BindAction::ALL.len() - 1;
+                        let already = self.selected_control_row == idx;
+                        self.selected_control_row = idx.min(max_row);
+                        if self.selected_control_row >= 14 {
+                            self.handle_controls_key(KeyCode::Enter)
+                        } else if already || matches!(self.selected_control_row, 9..=13) {
+                            self.handle_controls_key(KeyCode::ArrowRight)
+                        } else {
+                            MenuCommand::None
+                        }
+                    }
+                    MenuTab::Replays => {
+                        let already = self.selected_replay_row == idx;
+                        self.selected_replay_row =
+                            idx.min(self.replay_items.len().saturating_sub(1));
+                        if already {
+                            self.handle_replays_key(KeyCode::Enter)
+                        } else {
+                            MenuCommand::None
+                        }
+                    }
+                    MenuTab::SingleStage => MenuCommand::None,
+                };
+                (cmd, true)
+            }
+            MenuHit::FooterLaunch => (self.handle_key(KeyCode::Enter, can_resume), true),
+            MenuHit::None => (MenuCommand::None, false),
+        }
+    }
+
+    /// Builds a retail-style Post-Stage Sector Splits, Rally/Hotseat Leaderboard & AI Bulletin overlay.
+    #[must_use]
+    pub fn build_post_stage_results(
+        &self,
+        res: &StageResult,
+        stage_name: &str,
+    ) -> PostStageResultsOverlay {
+        let mut standings_rows = Vec::new();
+        let mut bulletins = Vec::new();
+        let standings_title;
+        let title;
+
+        match self.active_run_mode {
+            ActiveRunMode::RallyCampaign => {
+                title = "STAGE COMPLETE // CHAMPIONSHIP".to_string();
+                standings_title = "OVERALL RALLY STANDINGS".to_string();
+                if let Some(camp) = &self.active_campaign {
+                    for (rank, st) in camp.standings.iter().take(7).enumerate() {
+                        let right = if st.retired {
+                            "DNF".to_string()
+                        } else {
+                            format_stage_time(st.total_time_s)
+                        };
+                        let tone = if st.is_player {
+                            MenuTone::Heading
+                        } else if st.retired {
+                            MenuTone::Danger
+                        } else {
+                            MenuTone::Normal
+                        };
+                        standings_rows.push((
+                            format!("{:2}. {}", rank + 1, st.driver_name.to_ascii_uppercase()),
+                            right,
+                            tone,
+                        ));
+                    }
+                    for b in camp.last_stage_bulletins.iter().take(3) {
+                        bulletins.push(b.headline.clone());
+                    }
+                }
+            }
+            ActiveRunMode::Hotseat => {
+                title = "STAGE COMPLETE // HOTSEAT & RBC".to_string();
+                standings_title = "HOTSEAT / RBC LEADERBOARD".to_string();
+                if let Some(hs) = &self.active_hotseat {
+                    for (rank, d) in hs.sorted_standings().iter().take(6).enumerate() {
+                        let right = d
+                            .last_stage_time_s
+                            .map_or_else(|| "WAITING".to_string(), format_stage_time);
+                        let tone = if d.is_richard_burns_par {
+                            MenuTone::Heading
+                        } else if d.last_stage_time_s.is_some() {
+                            MenuTone::Good
+                        } else {
+                            MenuTone::Muted
+                        };
+                        standings_rows.push((
+                            format!("{:2}. {}", rank + 1, d.name.to_ascii_uppercase()),
+                            right,
+                            tone,
+                        ));
+                    }
+                }
+            }
+            ActiveRunMode::RallySchool { lesson_idx } => {
+                title = "RALLY SCHOOL EVALUATION".to_string();
+                standings_title = "LESSON TARGETS & MEDALS".to_string();
+                if let Some(l) = self.school.lessons.get(lesson_idx) {
+                    standings_rows.push((
+                        "GOLD MEDAL TARGET".to_string(),
+                        format_stage_time(l.gold_time_s),
+                        MenuTone::Heading,
+                    ));
+                    standings_rows.push((
+                        "SILVER MEDAL TARGET".to_string(),
+                        format_stage_time(l.silver_time_s),
+                        MenuTone::Accent,
+                    ));
+                    standings_rows.push((
+                        "BRONZE MEDAL TARGET".to_string(),
+                        format_stage_time(l.bronze_time_s),
+                        MenuTone::Warning,
+                    ));
+                    standings_rows.push((
+                        "YOUR AWARDED MEDAL".to_string(),
+                        l.medal.label().to_string(),
+                        MenuTone::Good,
+                    ));
+                }
+            }
+            ActiveRunMode::SingleStage => {
+                title = "STAGE COMPLETE // TIMING SHEET".to_string();
+                standings_title = "STAGE BENCHMARKS".to_string();
+                let stage_id = self
+                    .current_stage()
+                    .map_or(0, |s| parse_track_id_from_spec(&s.spec));
+                standings_rows.push((
+                    format!("1. {}", self.active_profile_name().to_ascii_uppercase()),
+                    format_stage_time(res.total_time_s),
+                    MenuTone::Heading,
+                ));
+                if let Some(st) = self.current_stage()
+                    && let Some(pb) = self.records.get(&st.spec)
+                {
+                    standings_rows.push((
+                        "PERSONAL BEST".to_string(),
+                        format_stage_time(pb.best_time_s),
+                        MenuTone::Good,
+                    ));
+                }
+                if let Some(rbc) = self.rbc_times.get(stage_id) {
+                    standings_rows.push((
+                        "RICHARD BURNS (RBC)".to_string(),
+                        format_stage_time(rbc.finish_s),
+                        MenuTone::Accent,
+                    ));
+                }
+                if let Some(par) = self.par_times.get(stage_id) {
+                    standings_rows.push((
+                        "AI CHAMPIONSHIP PAR".to_string(),
+                        format_stage_time(par.finish_s),
+                        MenuTone::Normal,
+                    ));
+                }
+            }
+        }
+
+        if bulletins.is_empty() {
+            if res.false_start {
+                bulletins.push("JUMP START PENALTY (+10.0S) RECORDED AT START BEAM".to_string());
+            }
+            if res.tyres_changed > 0 {
+                bulletins.push(format!(
+                    "SPARE TYRE CHANGE ON STAGE: {} WHEEL(S) REPLACED",
+                    res.tyres_changed
+                ));
+            }
+            if res.resets_count > 0 {
+                bulletins.push(format!(
+                    "MARSHAL RECOVERY (CALL FOR HELP) USED {} TIME(S)",
+                    res.resets_count
+                ));
+            }
+        }
+
+        PostStageResultsOverlay {
+            title,
+            stage_name: stage_name.to_ascii_uppercase(),
+            raw_time: format_stage_time(res.raw_time_s),
+            penalties: if res.penalties_s > 0.0 {
+                format!("+{:.1}S", res.penalties_s)
+            } else {
+                "0.0S".to_string()
+            },
+            total_time: format_stage_time(res.total_time_s),
+            split1: res
+                .split1_s
+                .map_or_else(|| "--:--.--".to_string(), format_stage_time),
+            split2: res
+                .split2_s
+                .map_or_else(|| "--:--.--".to_string(), format_stage_time),
+            max_speed: format!("{:.0} KM/H", res.max_speed_kmh),
+            standings_title,
+            standings_rows,
+            bulletins,
+            footer_hint: "[ENTER] CONTINUE TO MENU   [R] RESTART STAGE   [ESC] PAUSE".to_string(),
+        }
+    }
+
     fn build_rally_panel(&self) -> MenuPanelView {
+        // Active Hotseat / Richard Burns Challenge view!
+        if let Some(hs) = &self.active_hotseat {
+            let left_rows: Vec<MenuPanelRow> = hs
+                .drivers
+                .iter()
+                .enumerate()
+                .map(|(idx, d)| {
+                    let badge = if d.is_richard_burns_par {
+                        ("RBC PAR", MenuTone::Heading)
+                    } else if d.last_stage_time_s.is_some() {
+                        ("DONE", MenuTone::Good)
+                    } else if idx == hs.active_driver_idx && !hs.round_complete {
+                        ("UP NEXT", MenuTone::Warning)
+                    } else {
+                        ("WAIT", MenuTone::Muted)
+                    };
+                    MenuPanelRow {
+                        label: d.name.to_ascii_uppercase(),
+                        value_text: d
+                            .last_stage_time_s
+                            .map_or_else(|| "--:--.--".to_string(), format_stage_time),
+                        badge: Some(badge.0.to_string()),
+                        badge_tone: badge.1,
+                        bar_01: None,
+                        checked: None,
+                    }
+                })
+                .collect();
+
+            let mut right_lines = vec![
+                MenuDetailLine {
+                    left: format!("STAGE: {}", hs.stage_name.to_ascii_uppercase()),
+                    right: hs.condition.to_ascii_uppercase(),
+                    tone: MenuTone::Heading,
+                },
+                MenuDetailLine {
+                    left: if hs.round_complete {
+                        "FINAL STANDINGS".to_string()
+                    } else {
+                        format!("CURRENT TURN: {}", hs.active_driver_name().to_ascii_uppercase())
+                    },
+                    right: if hs.rbc_target_s.is_some() {
+                        "RB CHALLENGE".to_string()
+                    } else {
+                        "HOTSEAT".to_string()
+                    },
+                    tone: MenuTone::Accent,
+                },
+            ];
+            for (rank, d) in hs.sorted_standings().iter().enumerate() {
+                right_lines.push(MenuDetailLine {
+                    left: format!("{}. {}", rank + 1, d.name.to_ascii_uppercase()),
+                    right: d
+                        .last_stage_time_s
+                        .map_or_else(|| "WAITING".to_string(), format_stage_time),
+                    tone: if d.is_richard_burns_par {
+                        MenuTone::Heading
+                    } else if d.last_stage_time_s.is_some() {
+                        MenuTone::Good
+                    } else {
+                        MenuTone::Muted
+                    },
+                });
+            }
+
+            return MenuPanelView {
+                header_right: if hs.rbc_target_s.is_some() {
+                    "RICHARD BURNS CHALLENGE (RBCTIMES.INI)".to_string()
+                } else {
+                    format!("LOCAL HOTSEAT // {} DRIVERS", hs.drivers.len())
+                },
+                left_title: "HOTSEAT / RBC TURN ORDER".to_string(),
+                left_rows,
+                selected_row: hs.active_driver_idx,
+                right_title: "STANDINGS & TARGET TIMES".to_string(),
+                right_lines,
+                right_gauge: None,
+                footer_summary: format!(
+                    "STAGE: {}  |  DRIVER: {}  |  STATUS: {}",
+                    hs.stage_name.to_ascii_uppercase(),
+                    hs.active_driver_name().to_ascii_uppercase(),
+                    if hs.round_complete { "COMPLETE" } else { "READY" }
+                ),
+                footer_actions: if hs.round_complete {
+                    "[ENTER] FINISH SESSION   [N] BACK TO RALLY SELECT".to_string()
+                } else {
+                    format!(
+                        "[ENTER] DRIVE AS {}   [N] CANCEL HOTSEAT",
+                        hs.active_driver_name().to_ascii_uppercase()
+                    )
+                },
+            };
+        }
+
         // Active Service Park view!
         if let Some(camp) = &self.active_campaign
             && let Some(sp) = &camp.active_service_park
@@ -1518,11 +2230,16 @@ impl LauncherMenu {
                     tone: MenuTone::Heading,
                 },
             ];
-            for (rank, st) in camp.standings.iter().take(12).enumerate() {
+            for (rank, st) in camp.standings.iter().take(9).enumerate() {
                 let pts = if st.championship_points > 0 {
                     format!(" ({}P)", st.championship_points)
                 } else {
                     String::new()
+                };
+                let right = if st.retired {
+                    "DNF".to_string()
+                } else {
+                    format!("{}{pts}", format_stage_time(st.total_time_s))
                 };
                 right_lines.push(MenuDetailLine {
                     left: format!(
@@ -1530,13 +2247,33 @@ impl LauncherMenu {
                         rank + 1,
                         st.driver_name.to_ascii_uppercase()
                     ),
-                    right: format!("{}{pts}", format_stage_time(st.total_time_s)),
+                    right,
                     tone: if st.is_player {
                         MenuTone::Heading
+                    } else if st.retired {
+                        MenuTone::Danger
                     } else {
                         MenuTone::Normal
                     },
                 });
+            }
+            if !camp.last_stage_bulletins.is_empty() {
+                right_lines.push(MenuDetailLine {
+                    left: "RALLY RADIO BULLETINS".to_string(),
+                    right: format!("{} INCIDENTS", camp.last_stage_bulletins.len()),
+                    tone: MenuTone::Warning,
+                });
+                for b in camp.last_stage_bulletins.iter().take(3) {
+                    right_lines.push(MenuDetailLine {
+                        left: b.headline.clone(),
+                        right: String::new(),
+                        tone: if b.retired {
+                            MenuTone::Danger
+                        } else {
+                            MenuTone::Warning
+                        },
+                    });
+                }
             }
 
             return MenuPanelView {
@@ -1633,7 +2370,9 @@ impl LauncherMenu {
                 "CHAMPIONSHIP SEASON TIER {}  |  TIMED SERVICE PARK EVERY 2 STAGES",
                 self.season_tier
             ),
-            footer_actions: "[ENTER] START RALLY   [LEFT/RIGHT] SEASON TIER (1-3)".to_string(),
+            footer_actions:
+                "[ENTER] START RALLY   [LEFT/RIGHT] TIER (1-3)   [H] 2P HOTSEAT   [B] RB CHALLENGE"
+                    .to_string(),
         }
     }
 
@@ -2016,7 +2755,17 @@ impl LauncherMenu {
     fn build_controls_panel(&self) -> MenuPanelView {
         let f = &self.input_filter;
         let ffb = &self.ffb_settings;
-        let left_rows = vec![
+        let voice_label = self
+            .voice_packs
+            .get(self.selected_voice_pack)
+            .map_or_else(|| "STEVE (EN)".to_string(), |v| v.label.to_ascii_uppercase());
+        let style_label = self.active_pacenote_style().to_ascii_uppercase();
+        let prof_name = self.active_profile_name().to_ascii_uppercase();
+        let prof_mull = self
+            .active_profile()
+            .is_some_and(|p| p.mulligatawny_unlocked);
+
+        let mut left_rows = vec![
             MenuPanelRow {
                 label: "KB STEER RISE RATE".to_string(),
                 value_text: format!("{:.2}/S", f.steer_digital.rise_rate),
@@ -2097,63 +2846,167 @@ impl LauncherMenu {
                 bar_01: None,
                 checked: Some(ffb.invert),
             },
+            MenuPanelRow {
+                label: "CO-DRIVER VOICE PACK".to_string(),
+                value_text: voice_label.clone(),
+                badge: Some("RSF".to_string()),
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "PACENOTE CALLOUT STYLE".to_string(),
+                value_text: style_label.clone(),
+                badge: None,
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "PACENOTE LEAD TIME".to_string(),
+                value_text: format!("{:.1}S", self.pacenote_lead_s),
+                badge: None,
+                badge_tone: MenuTone::Warning,
+                bar_01: Some(((self.pacenote_lead_s - 1.0) / 4.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "CAREER PROFILE".to_string(),
+                value_text: prof_name.clone(),
+                badge: if prof_mull {
+                    Some("ALL UNLOCK".to_string())
+                } else {
+                    None
+                },
+                badge_tone: MenuTone::Heading,
+                bar_01: None,
+                checked: None,
+            },
         ];
 
+        for act in BindAction::ALL {
+            let is_waiting = self.awaiting_rebind == Some(act);
+            left_rows.push(MenuPanelRow {
+                label: act.label().to_ascii_uppercase(),
+                value_text: if is_waiting {
+                    "PRESS KEY...".to_string()
+                } else {
+                    self.bindings.get(act).to_string()
+                },
+                badge: Some(if is_waiting { "CAPTURE" } else { "REBIND" }.to_string()),
+                badge_tone: if is_waiting {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Muted
+                },
+                bar_01: None,
+                checked: None,
+            });
+        }
+
+        let stages_done = self.active_profile().map_or(0, |p| p.stages_completed);
+        let voice_clips = self
+            .voice_packs
+            .get(self.selected_voice_pack)
+            .map_or(0, |v| v.clip_count);
         let right_lines = vec![
             MenuDetailLine {
-                left: "PC_INPUTFILTER.INI & NGP 7.5 FFB".to_string(),
+                left: "CONTROLS, CO-DRIVER & PROFILE".to_string(),
                 right: "LIVE".to_string(),
                 tone: MenuTone::Heading,
             },
             MenuDetailLine {
-                left: "DRIVING KEYBOARD BINDINGS:".to_string(),
-                right: String::new(),
+                left: format!("PROFILE: {prof_name}"),
+                right: if prof_mull {
+                    "MULLIGATAWNY!".to_string()
+                } else {
+                    format!("{stages_done} STAGES")
+                },
+                tone: if prof_mull {
+                    MenuTone::Heading
+                } else {
+                    MenuTone::Accent
+                },
+            },
+            MenuDetailLine {
+                left: format!("VOICE: {voice_label}"),
+                right: format!("{voice_clips} OGG CLIPS"),
+                tone: MenuTone::Good,
+            },
+            MenuDetailLine {
+                left: format!("STYLE: {style_label}"),
+                right: format!("LEAD {:.1}S", self.pacenote_lead_s),
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "ACTIVE DRIVING KEYS:".to_string(),
+                right: "KEYBINDINGS.INI".to_string(),
                 tone: MenuTone::Accent,
             },
             MenuDetailLine {
-                left: "W/S OR UP/DN".to_string(),
-                right: "THROTTLE / BRAKE".to_string(),
+                left: format!(
+                    "{}/{} STEER  {}/{} GAS/BRK",
+                    self.bindings.get(BindAction::SteerLeft),
+                    self.bindings.get(BindAction::SteerRight),
+                    self.bindings.get(BindAction::Throttle),
+                    self.bindings.get(BindAction::Brake),
+                ),
+                right: String::new(),
                 tone: MenuTone::Normal,
             },
             MenuDetailLine {
-                left: "A/D OR LEFT/RIGHT".to_string(),
-                right: "STEER (FILTERED)".to_string(),
+                left: format!(
+                    "{} HBK  {}/{} SHIFT  {} CLUTCH",
+                    self.bindings.get(BindAction::Handbrake),
+                    self.bindings.get(BindAction::ShiftDown),
+                    self.bindings.get(BindAction::ShiftUp),
+                    self.bindings.get(BindAction::Clutch),
+                ),
+                right: String::new(),
                 tone: MenuTone::Normal,
             },
             MenuDetailLine {
-                left: "SPACE / Q / E".to_string(),
-                right: "HANDBRAKE / SHIFT".to_string(),
+                left: format!(
+                    "{} IGN  {} TYRE  {} CFH  {} CAM",
+                    self.bindings.get(BindAction::IgnitionStarter),
+                    self.bindings.get(BindAction::SpareTyre),
+                    self.bindings.get(BindAction::CallForHelp),
+                    self.bindings.get(BindAction::CycleCamera),
+                ),
+                right: String::new(),
                 tone: MenuTone::Normal,
             },
             MenuDetailLine {
-                left: "C / L / K / O".to_string(),
-                right: "CAM / LIGHTS / WIPER / WTHR".to_string(),
-                tone: MenuTone::Normal,
+                left: "SELECT ANY KEY ROW & PRESS [ENTER]".to_string(),
+                right: "OR CLICK".to_string(),
+                tone: MenuTone::Warning,
             },
             MenuDetailLine {
-                left: "H / R / M / TAB".to_string(),
-                right: "CFH / RESTART / MUTE / MENU".to_string(),
-                tone: MenuTone::Normal,
+                left: "PRESS [ESC] WHILE DRIVING FOR PAUSE MENU".to_string(),
+                right: String::new(),
+                tone: MenuTone::Muted,
             },
         ];
 
         MenuPanelView {
-            header_right: "CONTROLS & FFB CALIBRATION".to_string(),
-            left_title: "STEERING FILTER & NGP FFB".to_string(),
+            header_right: format!(
+                "CONTROLS // {} VOICES // {} PROFILES",
+                self.voice_packs.len(),
+                self.profiles.len()
+            ),
+            left_title: "FILTER, FFB, CO-DRIVER & KEY REBIND".to_string(),
             left_rows,
             selected_row: self.selected_control_row,
-            right_title: "KEYBINDINGS & CALIBRATION".to_string(),
+            right_title: "PROFILE, PACENOTE & ACTIVE KEYS".to_string(),
             right_lines,
             right_gauge: None,
             footer_summary: format!(
-                "FFB GAIN: {:.0}%  |  KB RISE/FALL: {:.1}/{:.1}  |  SPEED FADE: {:.0}%",
-                ffb.gain * 100.0,
-                f.steer_digital.rise_rate,
-                f.steer_digital.fall_rate,
-                f.steer_digital.max_speed_fade * 100.0
+                "PROFILE: {prof_name}  |  VOICE: {voice_label} ({style_label})  |  FFB: {:.0}%",
+                ffb.gain * 100.0
             ),
-            footer_actions: "[LEFT/RIGHT] ADJUST LIVE   [F] SAVE CONTROLS.INI   [R] RESET DEFAULTS"
-                .to_string(),
+            footer_actions:
+                "[LEFT/RIGHT] ADJUST/CYCLE   [ENTER/CLICK] REBIND KEY   [F] SAVE ALL   [R] RESET"
+                    .to_string(),
         }
     }
 
@@ -2317,6 +3170,18 @@ fn save_controls(path: &Path, f: &InputFilterConfig, ffb: &FfbSettings) -> std::
         u8::from(ffb.invert),
     );
     fs::write(path, text)
+}
+
+fn parse_track_id_from_spec(spec: &str) -> u32 {
+    let low = spec.to_ascii_lowercase();
+    if let Some(pos) = low.find("track-") {
+        let rest = &low[pos + 6..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<u32>() {
+            return id;
+        }
+    }
+    spec.parse::<u32>().unwrap_or(0)
 }
 
 #[allow(dead_code)]

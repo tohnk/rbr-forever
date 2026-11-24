@@ -15,7 +15,7 @@
 mod input;
 mod menu;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
-use rbr_audio::{AudioEngine, ImpactAudioKind};
+use rbr_audio::{AudioEngine, ImpactAudioKind, MusicMode, UiSfxKind};
 use rbr_formats::catalog::GameCatalog;
 use rbr_formats::digidash::{
     DigidashLayout, MinidashLayout, load_digidash_layout, load_minidash_layout,
@@ -33,7 +33,8 @@ use rbr_formats::ini::{
     CarCameraDef, CarIniData, TrackWeatherPreset, WeatherPresetKind, load_track_weather_preset,
 };
 use rbr_formats::lbs::LbsFile;
-use rbr_formats::pacenote::{NoteDirection, NoteSeverity};
+use rbr_formats::pacenote::{NoteDirection, NoteSeverity, PaceNoteCatalog};
+use rbr_formats::profile::BindAction;
 use rbr_formats::replay::{
     GhoGhostFile, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayRecording, RplControlFrame,
     RplInputRecorder, RplReplayFile,
@@ -42,9 +43,9 @@ use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
     BannerKind, DeterministicReplayConfig, DrivelineTrack, ReplayPlayer, ReplayPose,
-    ReplayRecorder, StageEvent, StagePhase, StageSession, TracksideTvCameraController,
-    UdpTelemetryBroadcaster, format_stage_time, simulate_rpl_deterministically,
-    verify_rpl_bitwise_determinism,
+    ReplayRecorder, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
+    TracksideTvCameraController, UdpTelemetryBroadcaster, format_stage_time,
+    simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -56,9 +57,10 @@ use rbr_render::{
     Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DriverAnimInput,
     DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudDashMode,
     HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudState, HudWarnings, MenuTab,
-    Renderer, RendererConfig, SceneData, StageLoadOptions, StartClockDisplayState, TyreKind,
-    VehicleLightState, WheelEffectInput, WindscreenOverlayInput, load_car_into_scene, load_stage,
-    save_png, spawn_stage_start_marshals,
+    PauseMenuOverlay, PostStageResultsOverlay, Renderer, RendererConfig, SceneData,
+    StageLoadOptions, StartClockDisplayState, TyreKind, VehicleLightState, WheelEffectInput,
+    WindscreenOverlayInput, load_car_into_scene, load_stage, pause_menu_hit_test, save_png,
+    spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -68,7 +70,16 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::input::InputManager;
-use crate::menu::{LauncherMenu, MenuCommand};
+use crate::menu::{ActiveRunMode, LauncherMenu, MenuCommand};
+
+const PAUSE_MENU_ITEMS: [&str; 6] = [
+    "RESUME STAGE",
+    "RESTART STAGE",
+    "CALL FOR HELP (+5S)",
+    "CONTROLS & KEYBINDINGS",
+    "STAGE & CAR LAUNCHER",
+    "RETIRE / EXIT",
+];
 
 #[derive(Clone)]
 struct CliArgs {
@@ -501,6 +512,7 @@ fn build_driving_rig(
     car_sgc: &str,
     start_pos_render: Vec3,
     start_fwd_render: Vec3,
+    pacenote_opts: Option<(&str, &str, f32)>,
 ) -> Result<(DrivingRig, TyreKind, Option<String>), Box<dyn std::error::Error>> {
     let stage_base = resolve_stage_base(&cli.game_root, stage_stem);
     let vfs = RbrVfs::open_game_root(&cli.game_root)?;
@@ -559,12 +571,24 @@ fn build_driving_rig(
         start_fwd_phys,
     );
 
-    let session = StageSession::load_for_stage(
-        &cli.game_root,
-        &stage_base,
-        sim.state.cog_pos_phys,
-        cli.no_countdown,
-    );
+    let session = if let Some((voice, style, lead_s)) = pacenote_opts {
+        StageSession::load_for_stage_with_pacenotes(
+            &cli.game_root,
+            &stage_base,
+            sim.state.cog_pos_phys,
+            cli.no_countdown,
+            Some(voice),
+            Some(style),
+            lead_s,
+        )
+    } else {
+        StageSession::load_for_stage(
+            &cli.game_root,
+            &stage_base,
+            sim.state.cog_pos_phys,
+            cli.no_countdown,
+        )
+    };
 
     let headless_audio = cli.no_audio || cli.screenshot.is_some() || cli.drive_test_secs.is_some();
     let audio = if cli.no_audio && cli.drive_test_secs.is_none() {
@@ -1034,7 +1058,12 @@ fn build_replay_scene_from_recording(
     ))
 }
 
-fn build_hud_state(rig: &DrivingRig) -> HudState {
+fn build_hud_state(
+    rig: &DrivingRig,
+    pause_menu: Option<PauseMenuOverlay>,
+    stage_results: Option<PostStageResultsOverlay>,
+    school_prompt: Option<String>,
+) -> HudState {
     let st = &rig.sim.state;
     let sess = &rig.session;
 
@@ -1134,7 +1163,7 @@ fn build_hud_state(rig: &DrivingRig) -> HudState {
     } else if st.water_intake_load > 0.25 {
         Some("DEEP WATER - ENGINE INTAKE FLOODING!".to_string())
     } else {
-        None
+        school_prompt
     };
     let (_, virtual_mirror_active) =
         resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled);
@@ -1171,6 +1200,8 @@ fn build_hud_state(rig: &DrivingRig) -> HudState {
         mechanical_alert,
         pacenote,
         banner,
+        pause_menu,
+        stage_results,
     }
 }
 
@@ -1236,6 +1267,8 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         mechanical_alert: None,
         pacenote: None,
         banner,
+        pause_menu: None,
+        stage_results: None,
     }
 }
 
@@ -1329,7 +1362,13 @@ fn build_wheel_effect_inputs(
     })
 }
 
-fn sync_renderer_to_sim(renderer: &mut Renderer, rig: &DrivingRig) {
+fn sync_renderer_to_sim(
+    renderer: &mut Renderer,
+    rig: &DrivingRig,
+    pause_menu: Option<PauseMenuOverlay>,
+    stage_results: Option<PostStageResultsOverlay>,
+    school_prompt: Option<String>,
+) {
     let st = &rig.sim.state;
     let body = st.render_body_matrix();
     let steer = std::array::from_fn(|i| st.wheels[i].steer_angle);
@@ -1409,7 +1448,12 @@ fn sync_renderer_to_sim(renderer: &mut Renderer, rig: &DrivingRig) {
         renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     }
 
-    renderer.set_hud(Some(build_hud_state(rig)));
+    renderer.set_hud(Some(build_hud_state(
+        rig,
+        pause_menu,
+        stage_results,
+        school_prompt,
+    )));
 }
 
 fn transform_car_cam_def(
@@ -1690,6 +1734,7 @@ fn resolve_stage_weather_preset(
 
 fn build_scene_and_rig(
     cli: &CliArgs,
+    pacenote_opts: Option<(&str, &str, f32)>,
 ) -> Result<(SceneData, Option<DrivingRig>), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let mut scene = if let Some(stem) = &cli.stage {
@@ -1716,6 +1761,7 @@ fn build_scene_and_rig(
             car_sgc,
             scene.start_pose.position,
             scene.start_pose.forward,
+            pacenote_opts,
         )?;
         let is_snow = auto_tyre == TyreKind::Snow;
         let weather_preset = resolve_stage_weather_preset(
@@ -1925,8 +1971,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         menu.active_tab = tab;
     }
 
+    let voice_pack = menu.active_voice_pack_id();
+    let pn_style = menu.active_pacenote_style();
+    let pn_lead = menu.pacenote_lead_s;
     let (scene, mut rig) = if cli.stage.is_some() || cli.car.is_some() {
-        build_scene_and_rig(&cli)?
+        build_scene_and_rig(&cli, Some((&voice_pack, &pn_style, pn_lead)))?
     } else {
         (SceneData::new(), None)
     };
@@ -2146,7 +2195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rig.cam_mode = cam_mode;
-            sync_renderer_to_sim(&mut renderer, rig);
+            sync_renderer_to_sim(&mut renderer, rig, None, None, None);
             let mut eye = rig.sim.state.render_cog_pos();
             let mut target = eye;
             let aspect = cli.width as f32 / cli.height.max(1) as f32;
@@ -2202,7 +2251,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let t0 = Instant::now();
         let mut renderer = Renderer::new_headless(&scene)?;
         if let Some(r) = &rig {
-            sync_renderer_to_sim(&mut renderer, r);
+            sync_renderer_to_sim(&mut renderer, r, None, None, None);
         }
         if menu.open {
             renderer.set_menu(Some(menu.to_overlay_state()));
@@ -2242,9 +2291,20 @@ fn run_window_app(
     } else {
         menu.input_filter = input_mgr.filter_config();
     }
+    input_mgr.set_bindings(menu.bindings.clone());
     if let Some(r) = rig.as_mut() {
         r.sim.ffb_settings = menu.ffb_settings;
     }
+    // Lightweight frontend AudioEngine when opening directly into `--menu` with no stage loaded yet.
+    let menu_audio = if rig.is_none() && replay_rig.is_none() && !cli.no_audio {
+        let mut eng = AudioEngine::new(&cli.game_root, "frontend", false);
+        eng.set_vehicle_paused(true);
+        eng.set_music_mode(MusicMode::Frontend);
+        Some(eng)
+    } else {
+        None
+    };
+
     let event_loop = EventLoop::new()?;
     let width = cli.width;
     let height = cli.height;
@@ -2253,6 +2313,7 @@ fn run_window_app(
         scene,
         rig,
         replay_rig,
+        menu_audio,
         menu,
         input_mgr,
         camera: initial_cam,
@@ -2265,6 +2326,13 @@ fn run_window_app(
         keys_down: HashSet::new(),
         mouse_dragging: false,
         last_cursor: None,
+        mouse_pos: (0.0, 0.0),
+        pause_menu_open: false,
+        pause_menu_selected: 0,
+        pause_menu_hovered: None,
+        stage_results_dismissed: false,
+        school_tracker: None,
+        prev_cam_eye: None,
         last_frame: Instant::now(),
         last_title_update: Instant::now(),
     };
@@ -2277,6 +2345,7 @@ struct ViewerApp {
     scene: SceneData,
     rig: Option<DrivingRig>,
     replay_rig: Option<ReplayRig>,
+    menu_audio: Option<AudioEngine>,
     menu: LauncherMenu,
     input_mgr: InputManager,
     camera: Camera,
@@ -2289,6 +2358,13 @@ struct ViewerApp {
     keys_down: HashSet<KeyCode>,
     mouse_dragging: bool,
     last_cursor: Option<(f64, f64)>,
+    mouse_pos: (f32, f32),
+    pause_menu_open: bool,
+    pause_menu_selected: usize,
+    pause_menu_hovered: Option<usize>,
+    stage_results_dismissed: bool,
+    school_tracker: Option<SchoolTriggerSession>,
+    prev_cam_eye: Option<Vec3>,
     last_frame: Instant,
     last_title_update: Instant,
 }
@@ -2296,10 +2372,124 @@ struct ViewerApp {
 impl ViewerApp {
     fn is_driving_controls_active(&self) -> bool {
         !self.menu.open
+            && !self.pause_menu_open
             && self
                 .rig
                 .as_ref()
                 .is_some_and(|r| r.cam_mode != DriveCameraMode::FreeFly)
+    }
+
+    fn play_ui_sfx(&mut self, kind: UiSfxKind) {
+        if let Some(rig) = self.rig.as_mut()
+            && !rig.audio_muted
+            && let Some(audio) = rig.audio.as_mut()
+        {
+            audio.play_ui_sfx(kind);
+        } else if let Some(rrig) = self.replay_rig.as_mut()
+            && !rrig.audio_muted
+            && let Some(audio) = rrig.audio.as_mut()
+        {
+            audio.play_ui_sfx(kind);
+        } else if let Some(audio) = self.menu_audio.as_mut() {
+            audio.play_ui_sfx(kind);
+        }
+    }
+
+    fn build_pause_overlay(&self) -> Option<PauseMenuOverlay> {
+        if !self.pause_menu_open {
+            return None;
+        }
+        let stage_name = self
+            .rig
+            .as_ref()
+            .map_or_else(|| "STAGE".to_string(), |r| r.session.stage_name.to_ascii_uppercase());
+        let subtitle = self.rig.as_ref().map_or_else(
+            || "PAUSED".to_string(),
+            |r| {
+                format!(
+                    "{}  |  TIME {}  |  DMG {:.0}%",
+                    r.sim.config.name.to_ascii_uppercase(),
+                    format_stage_time(r.session.total_time_s()),
+                    r.sim.state.damage.overall_damage_01() * 100.0
+                )
+            },
+        );
+        Some(PauseMenuOverlay {
+            stage_name,
+            subtitle,
+            items: PAUSE_MENU_ITEMS.iter().map(|s| (*s).to_string()).collect(),
+            selected: self.pause_menu_selected,
+            hovered: self.pause_menu_hovered,
+        })
+    }
+
+    fn build_stage_results_overlay(&self) -> Option<PostStageResultsOverlay> {
+        if self.stage_results_dismissed || self.pause_menu_open {
+            return None;
+        }
+        let rig = self.rig.as_ref()?;
+        if let StagePhase::Finished(res) = &rig.session.phase {
+            Some(self.menu.build_post_stage_results(res, &rig.session.stage_name))
+        } else {
+            None
+        }
+    }
+
+    fn activate_pause_menu_choice(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        match idx {
+            0 => {
+                // Resume Stage
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.keys_down.clear();
+            }
+            1 => {
+                // Restart Stage
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.trigger_full_restart();
+                self.keys_down.clear();
+            }
+            2 => {
+                // Call for Help (+5s)
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.trigger_call_for_help();
+                self.keys_down.clear();
+            }
+            3 => {
+                // Controls & Keybindings
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.menu.active_tab = MenuTab::Controls;
+                self.menu.open = true;
+                self.keys_down.clear();
+            }
+            4 => {
+                // Stage & Car Launcher
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.menu.open = true;
+                self.keys_down.clear();
+            }
+            5 => {
+                // Retire / Exit
+                event_loop.exit();
+            }
+            _ => {}
+        }
+    }
+
+    fn reset_school_tracker_if_active(&mut self) {
+        self.school_tracker = match self.menu.active_run_mode {
+            ActiveRunMode::RallySchool { lesson_idx } => self
+                .menu
+                .school
+                .lessons
+                .get(lesson_idx)
+                .map(SchoolTriggerSession::for_lesson),
+            _ => None,
+        };
     }
 
     fn reload_gpu_scene(&mut self, new_scene: SceneData) {
@@ -2316,8 +2506,14 @@ impl ViewerApp {
                 &self.scene,
             ) {
                 Ok(mut new_r) => {
+                    let pause = self.build_pause_overlay();
+                    let results = self.build_stage_results_overlay();
+                    let prompt = self
+                        .school_tracker
+                        .as_ref()
+                        .map(SchoolTriggerSession::hud_objective_prompt);
                     if let Some(rig) = &self.rig {
-                        sync_renderer_to_sim(&mut new_r, rig);
+                        sync_renderer_to_sim(&mut new_r, rig, pause, results, prompt);
                     }
                     self.renderer = Some(new_r);
                 }
@@ -2337,10 +2533,25 @@ impl ViewerApp {
                     rig.sim.apply_setup(&setup, None);
                 }
             }
-            MenuCommand::ApplyLiveControls { filter, ffb } => {
+            MenuCommand::ApplyLiveControls {
+                filter,
+                ffb,
+                bindings,
+                voice_pack,
+                pacenote_style,
+                pacenote_lead_s,
+            } => {
                 self.input_mgr.set_filter_config(filter);
+                self.input_mgr.set_bindings(*bindings);
                 if let Some(rig) = self.rig.as_mut() {
                     rig.sim.ffb_settings = ffb;
+                    let cat = PaceNoteCatalog::load_with_options(
+                        &self.cli.game_root,
+                        Some(&voice_pack),
+                        Some(&pacenote_style),
+                    );
+                    rig.session.pacenotes.set_catalog(cat);
+                    rig.session.pacenotes.set_callout_lead_s(pacenote_lead_s);
                 }
             }
             MenuCommand::LaunchDrive {
@@ -2353,6 +2564,12 @@ impl ViewerApp {
                 setup_override,
                 initial_damage,
             } => {
+                // Release frontend audio stream before opening the stage AudioEngine stream.
+                self.menu_audio = None;
+                self.pause_menu_open = false;
+                self.stage_results_dismissed = false;
+                self.prev_cam_eye = None;
+
                 let mut next_cli = self.cli.clone();
                 next_cli.stage = Some(stage_spec);
                 next_cli.car = Some(car_sgc.clone());
@@ -2360,7 +2577,10 @@ impl ViewerApp {
                 next_cli.no_countdown = !countdown;
                 next_cli.drive = true;
                 next_cli.ghost_path = ghost_replay;
-                match build_scene_and_rig(&next_cli) {
+                let voice_pack = self.menu.active_voice_pack_id();
+                let pn_style = self.menu.active_pacenote_style();
+                let pn_lead = self.menu.pacenote_lead_s;
+                match build_scene_and_rig(&next_cli, Some((&voice_pack, &pn_style, pn_lead))) {
                     Ok((mut new_scene, mut new_rig)) => {
                         if let Some(rig) = new_rig.as_mut() {
                             rig.sim.ffb_settings = self.menu.ffb_settings;
@@ -2380,6 +2600,7 @@ impl ViewerApp {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.replay_rig = None;
                         self.rig = new_rig;
+                        self.reset_school_tracker_if_active();
                         self.reload_gpu_scene(new_scene);
                         self.keys_down.clear();
                     }
@@ -2390,6 +2611,9 @@ impl ViewerApp {
                 }
             }
             MenuCommand::LaunchReplay { replay_path } => {
+                self.menu_audio = None;
+                self.pause_menu_open = false;
+                self.school_tracker = None;
                 match build_replay_scene_and_rig(&self.cli, &replay_path) {
                     Ok((new_scene, new_rrig)) => {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
@@ -2405,6 +2629,9 @@ impl ViewerApp {
                 }
             }
             MenuCommand::LaunchReplayRecording { recording, label } => {
+                self.menu_audio = None;
+                self.pause_menu_open = false;
+                self.school_tracker = None;
                 let mut rcli = self.cli.clone();
                 rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
                 match build_replay_scene_from_recording(&rcli, *recording, &label) {
@@ -2449,6 +2676,9 @@ impl ViewerApp {
                             };
                             self.execute_menu_command(drive_cmd, event_loop);
                         } else {
+                            self.menu_audio = None;
+                            self.pause_menu_open = false;
+                            self.school_tracker = None;
                             rcli.tv_cam = true;
                             match build_replay_scene_from_recording(&rcli, rec, &label) {
                                 Ok((new_scene, new_rrig)) => {
@@ -2490,6 +2720,9 @@ impl ViewerApp {
     }
 
     fn trigger_full_restart(&mut self) {
+        self.stage_results_dismissed = false;
+        self.prev_cam_eye = None;
+        self.reset_school_tracker_if_active();
         if let Some(rig) = self.rig.as_mut() {
             rig.sim.reset(&rig.stage_collision);
             rig.session.reset();
@@ -2510,15 +2743,28 @@ impl ViewerApp {
 
     fn update_frame(&mut self, dt: f32) {
         if self.menu.open {
+            let music_mode = if self.menu.in_service_park() {
+                MusicMode::ServicePark
+            } else {
+                MusicMode::Frontend
+            };
             if let Some(rig) = self.rig.as_mut()
                 && let Some(audio) = rig.audio.as_mut()
             {
-                audio.set_muted(true);
+                audio.set_muted(rig.audio_muted);
+                audio.set_vehicle_paused(true);
+                audio.set_music_mode(music_mode);
             }
             if let Some(rrig) = self.replay_rig.as_mut()
                 && let Some(audio) = rrig.audio.as_mut()
             {
-                audio.set_muted(true);
+                audio.set_muted(rrig.audio_muted);
+                audio.set_vehicle_paused(true);
+                audio.set_music_mode(music_mode);
+            }
+            if let Some(audio) = self.menu_audio.as_mut() {
+                audio.set_vehicle_paused(true);
+                audio.set_music_mode(music_mode);
             }
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_menu(Some(self.menu.to_overlay_state()));
@@ -2529,12 +2775,39 @@ impl ViewerApp {
             renderer.set_menu(None);
         }
 
+        // In-Stage Pause Menu modal: freeze physics/stage clock, play subtle frontend music & keep UI SFX live.
+        if self.pause_menu_open {
+            let pause_overlay = self.build_pause_overlay();
+            let school_prompt = self
+                .school_tracker
+                .as_ref()
+                .map(SchoolTriggerSession::hud_objective_prompt);
+            if let Some(rig) = self.rig.as_mut() {
+                if let Some(audio) = rig.audio.as_mut() {
+                    audio.set_muted(rig.audio_muted);
+                    audio.set_vehicle_paused(true);
+                    audio.set_music_mode(MusicMode::Frontend);
+                }
+                if let Some(renderer) = self.renderer.as_mut() {
+                    sync_renderer_to_sim(renderer, rig, pause_overlay, None, school_prompt);
+                }
+            }
+            return;
+        }
+
         // Replay Playback mode
         if let Some(rrig) = self.replay_rig.as_mut() {
             if let Some(pose) = rrig.player.advance(dt) {
                 if let Some(audio) = rrig.audio.as_mut()
                     && !rrig.audio_muted
                 {
+                    audio.set_muted(false);
+                    audio.set_vehicle_paused(rrig.player.paused);
+                    audio.set_music_mode(if rrig.player.paused {
+                        MusicMode::Replay
+                    } else {
+                        MusicMode::Off
+                    });
                     audio.update_replay(
                         pose.frame.engine_rpm,
                         pose.frame.throttle,
@@ -2660,18 +2933,32 @@ impl ViewerApp {
             if matches!(rig.session.phase, StagePhase::Running) {
                 rig.recorder
                     .record_step(rig.session.race_time_s, &rig.sim.state, &inputs, dt);
+                if let Some(tracker) = self.school_tracker.as_mut() {
+                    tracker.update(
+                        rig.sim.state.speed_kmh,
+                        rig.sim.state.angular_vel_phys.z,
+                        inputs.handbrake,
+                        rig.session.is_off_track(),
+                        dt,
+                    );
+                }
             }
 
-            // Persist personal best + replay (.rbrrpl + authentic .gho) and feed Rally/School!
+            // Persist personal best + replay (.rbrrpl + authentic .gho) and feed Rally/School/Hotseat!
             if !rig.pb_submitted
                 && let StagePhase::Finished(res) = &rig.session.phase
             {
                 rig.pb_submitted = true;
+                self.stage_results_dismissed = false;
                 let rec = rig.recorder.finish(res.raw_time_s, res.penalties_s);
                 if let Some(explicit) = &rig.record_out_path {
                     let _ = rec.save_to_file(explicit);
                 }
                 let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
+                let school_eval = self
+                    .school_tracker
+                    .as_ref()
+                    .map(SchoolTriggerSession::evaluate_pass);
                 let (is_pb, mode_banner) = self.menu.submit_finish(
                     &rig.stage_spec,
                     res.raw_time_s,
@@ -2681,6 +2968,7 @@ impl ViewerApp {
                     &rig.sim.config.name,
                     Some(pb_rpl_path.to_string_lossy().to_string()),
                     rig.sim.damage(),
+                    school_eval,
                 );
                 if is_pb {
                     let _ = rec.save_to_file(&pb_rpl_path);
@@ -2703,8 +2991,19 @@ impl ViewerApp {
                 self.scene.car_ini.as_ref(),
                 self.scene.car_ground_offset_y,
             );
+            let stage_results = if !self.stage_results_dismissed
+                && let StagePhase::Finished(res) = &rig.session.phase
+            {
+                Some(self.menu.build_post_stage_results(res, &rig.session.stage_name))
+            } else {
+                None
+            };
+            let school_prompt = self
+                .school_tracker
+                .as_ref()
+                .map(SchoolTriggerSession::hud_objective_prompt);
             if let Some(renderer) = self.renderer.as_mut() {
-                sync_renderer_to_sim(renderer, rig);
+                sync_renderer_to_sim(renderer, rig, None, stage_results, school_prompt);
                 renderer.update_effects(&wheel_fx, dt);
                 renderer.update_precipitation(dt, phys_to_render(rig.sim.state.linear_vel_phys));
                 renderer.update_windscreen(
@@ -2773,9 +3072,64 @@ impl ViewerApp {
                 }
                 *prev_det = now_det;
             }
+            let cam_vel_render = if let Some(prev) = self.prev_cam_eye
+                && dt > 1e-4
+                && (self.camera.eye - prev).length_squared() < 400.0
+            {
+                (self.camera.eye - prev) / dt
+            } else {
+                Vec3::ZERO
+            };
+            self.prev_cam_eye = Some(self.camera.eye);
+
             if let Some(audio) = rig.audio.as_mut()
                 && !rig.audio_muted
             {
+                audio.set_muted(false);
+                audio.set_vehicle_paused(false);
+                audio.set_music_mode(MusicMode::Off);
+
+                // Stereo trackside wall/bank early reflections (`RBR!0x004b1bc0`: "Reflection L"/"R").
+                let probe_origin = rig.sim.state.cog_pos_phys + Vec3::Z * 0.9;
+                let left_phys = (rig.sim.state.orientation_phys * Vec3::X).normalize_or(Vec3::X);
+                let empty_ignored = BTreeSet::new();
+                let refl_l = rig
+                    .stage_collision
+                    .raycast_chassis_segment(
+                        probe_origin,
+                        probe_origin + left_phys * 14.0,
+                        &empty_ignored,
+                    )
+                    .map_or(0.0, |h| (1.0 - h.surface.t).clamp(0.0, 1.0));
+                let refl_r = rig
+                    .stage_collision
+                    .raycast_chassis_segment(
+                        probe_origin,
+                        probe_origin - left_phys * 14.0,
+                        &empty_ignored,
+                    )
+                    .map_or(0.0, |h| (1.0 - h.surface.t).clamp(0.0, 1.0));
+
+                // Trackside TV / Hero camera Doppler pitch ratio (`343 / (343 + v_radial)`).
+                let doppler_ratio = if matches!(
+                    rig.cam_mode,
+                    DriveCameraMode::TracksideTv | DriveCameraMode::TracksideHero
+                ) {
+                    let car_pos_r = rig.sim.state.render_cog_pos();
+                    let car_vel_r = phys_to_render(rig.sim.state.linear_vel_phys);
+                    let to_car = car_pos_r - self.camera.eye;
+                    let dist = to_car.length();
+                    if dist > 0.5 {
+                        let v_radial = (car_vel_r - cam_vel_render).dot(to_car / dist);
+                        (343.0 / (343.0 + v_radial).max(200.0)).clamp(0.78, 1.28)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+                audio.set_spatial_acoustics(refl_l, refl_r, doppler_ratio);
+
                 let to_cam = self.camera.eye - rig.sim.state.render_cog_pos();
                 let cam_dist_m = if interior { 0.5 } else { to_cam.length() };
                 let cam_cone_deg = if interior || cam_dist_m <= 1e-3 {
@@ -2931,11 +3285,13 @@ impl ApplicationHandler for ViewerApp {
             .unwrap_or(caps.formats[0]);
 
         let size = window.inner_size();
+        self.width = size.width.max(1);
+        self.height = size.height.max(1);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: self.width,
+            height: self.height,
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -2961,7 +3317,7 @@ impl ApplicationHandler for ViewerApp {
         .expect("init renderer");
 
         if let Some(rig) = &self.rig {
-            sync_renderer_to_sim(&mut renderer, rig);
+            sync_renderer_to_sim(&mut renderer, rig, None, None, None);
         }
         if self.menu.open {
             renderer.set_menu(Some(self.menu.to_overlay_state()));
@@ -2988,13 +3344,15 @@ impl ApplicationHandler for ViewerApp {
                 self.last_cursor = None;
             }
             WindowEvent::Resized(new_size) => {
+                self.width = new_size.width.max(1);
+                self.height = new_size.height.max(1);
                 if let (Some(surface), Some(cfg), Some(renderer)) = (
                     self.surface.as_ref(),
                     self.surface_config.as_mut(),
                     self.renderer.as_ref(),
                 ) {
-                    cfg.width = new_size.width.max(1);
-                    cfg.height = new_size.height.max(1);
+                    cfg.width = self.width;
+                    cfg.height = self.height;
                     surface.configure(renderer.device(), cfg);
                 }
             }
@@ -3005,16 +3363,109 @@ impl ApplicationHandler for ViewerApp {
                             if self.menu.open {
                                 let can_resume =
                                     self.rig.is_some() || self.replay_rig.is_some();
+                                let sfx = match code {
+                                    KeyCode::ArrowUp | KeyCode::KeyW | KeyCode::PageUp => {
+                                        Some(UiSfxKind::CursorUp)
+                                    }
+                                    KeyCode::ArrowDown | KeyCode::KeyS | KeyCode::PageDown => {
+                                        Some(UiSfxKind::CursorDown)
+                                    }
+                                    KeyCode::Enter | KeyCode::Space => Some(UiSfxKind::Confirm),
+                                    KeyCode::Escape | KeyCode::Backspace | KeyCode::Tab => {
+                                        Some(UiSfxKind::Back)
+                                    }
+                                    KeyCode::ArrowLeft
+                                    | KeyCode::ArrowRight
+                                    | KeyCode::Digit1
+                                    | KeyCode::Digit2
+                                    | KeyCode::Digit3
+                                    | KeyCode::Digit4
+                                    | KeyCode::Digit5
+                                    | KeyCode::Digit6
+                                    | KeyCode::BracketLeft
+                                    | KeyCode::BracketRight => Some(UiSfxKind::CursorUp),
+                                    _ => None,
+                                };
+                                if let Some(kind) = sfx {
+                                    self.play_ui_sfx(kind);
+                                }
                                 let cmd = self.menu.handle_key(code, can_resume);
                                 self.execute_menu_command(cmd, event_loop);
                                 return;
                             }
 
-                            if code == KeyCode::Escape {
+                            // In-Stage Pause Menu modal keyboard navigation (`Esc`, arrows, `Enter`).
+                            if self.pause_menu_open {
+                                match code {
+                                    KeyCode::Escape => {
+                                        self.play_ui_sfx(UiSfxKind::Back);
+                                        self.pause_menu_open = false;
+                                        self.pause_menu_hovered = None;
+                                        self.keys_down.clear();
+                                    }
+                                    KeyCode::ArrowUp | KeyCode::KeyW => {
+                                        self.play_ui_sfx(UiSfxKind::CursorUp);
+                                        self.pause_menu_selected =
+                                            if self.pause_menu_selected == 0 {
+                                                PAUSE_MENU_ITEMS.len() - 1
+                                            } else {
+                                                self.pause_menu_selected - 1
+                                            };
+                                    }
+                                    KeyCode::ArrowDown | KeyCode::KeyS => {
+                                        self.play_ui_sfx(UiSfxKind::CursorDown);
+                                        self.pause_menu_selected =
+                                            (self.pause_menu_selected + 1) % PAUSE_MENU_ITEMS.len();
+                                    }
+                                    KeyCode::Enter | KeyCode::Space => {
+                                        self.play_ui_sfx(UiSfxKind::Confirm);
+                                        let choice = self.pause_menu_selected;
+                                        self.activate_pause_menu_choice(choice, event_loop);
+                                    }
+                                    _ => {}
+                                }
+                                return;
+                            }
+
+                            // Post-Stage Results overlay shortcuts (`Enter` -> Menu / next stage, `R` -> Restart).
+                            if !event.repeat
+                                && !self.stage_results_dismissed
+                                && self
+                                    .rig
+                                    .as_ref()
+                                    .is_some_and(|r| matches!(r.session.phase, StagePhase::Finished(_)))
+                            {
+                                match code {
+                                    KeyCode::Enter | KeyCode::Space => {
+                                        self.play_ui_sfx(UiSfxKind::Confirm);
+                                        self.stage_results_dismissed = true;
+                                        self.menu.open = true;
+                                        self.keys_down.clear();
+                                        return;
+                                    }
+                                    KeyCode::KeyR => {
+                                        self.play_ui_sfx(UiSfxKind::Confirm);
+                                        self.trigger_full_restart();
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            if !event.repeat && code == KeyCode::Escape {
+                                if self.rig.is_some() {
+                                    self.play_ui_sfx(UiSfxKind::Back);
+                                    self.pause_menu_open = true;
+                                    self.pause_menu_selected = 0;
+                                    self.pause_menu_hovered = None;
+                                    self.keys_down.clear();
+                                    return;
+                                }
                                 event_loop.exit();
                                 return;
                             }
                             if !event.repeat && code == KeyCode::Tab {
+                                self.play_ui_sfx(UiSfxKind::Confirm);
                                 self.menu.open = true;
                                 self.keys_down.clear();
                                 return;
@@ -3067,19 +3518,74 @@ impl ApplicationHandler for ViewerApp {
                             }
 
                             if !event.repeat && self.rig.is_some() {
-                                match code {
-                                    KeyCode::KeyF | KeyCode::Backspace => {
-                                        self.trigger_call_for_help();
-                                        return;
+                                // Check user-rebindable discrete driving actions first (`keybindings.ini`)!
+                                if self.input_mgr.matches_action(BindAction::CallForHelp, code)
+                                    || code == KeyCode::Backspace
+                                {
+                                    self.trigger_call_for_help();
+                                    return;
+                                }
+                                if self.input_mgr.matches_action(BindAction::CycleCamera, code) {
+                                    if let Some(rig) = self.rig.as_mut() {
+                                        rig.cam_mode = rig.cam_mode.next();
                                     }
+                                    return;
+                                }
+                                if self.input_mgr.matches_action(BindAction::Headlights, code) {
+                                    if let Some(rig) = self.rig.as_mut() {
+                                        rig.sim.toggle_headlights();
+                                        rig.headlights_auto_night = false;
+                                    }
+                                    return;
+                                }
+                                if self.input_mgr.matches_action(BindAction::Wipers, code) {
+                                    if let Some(rig) = self.rig.as_mut() {
+                                        rig.sim.toggle_wipers();
+                                    }
+                                    return;
+                                }
+                                if self.input_mgr.matches_action(BindAction::SpareTyre, code) {
+                                    if let Some(rig) = self.rig.as_mut() {
+                                        match rig.sim.change_punctured_wheels() {
+                                            Ok(changed) => {
+                                                let ev = rig
+                                                    .session
+                                                    .apply_spare_tyre_change(changed);
+                                                if let Some(audio) = rig.audio.as_mut() {
+                                                    audio.handle_stage_events(&[ev]);
+                                                }
+                                            }
+                                            Err(msg) => {
+                                                rig.session.show_notice(
+                                                    "TYRE CHANGE",
+                                                    msg,
+                                                    BannerKind::Warning,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                                if (self.input_mgr.matches_action(BindAction::ShiftUp, code)
+                                    || code == KeyCode::PageUp)
+                                    && let Some(rig) = self.rig.as_mut()
+                                    && rig.cam_mode != DriveCameraMode::FreeFly
+                                {
+                                    rig.sim.shift_up();
+                                    return;
+                                }
+                                if (self.input_mgr.matches_action(BindAction::ShiftDown, code)
+                                    || code == KeyCode::PageDown)
+                                    && let Some(rig) = self.rig.as_mut()
+                                    && rig.cam_mode != DriveCameraMode::FreeFly
+                                {
+                                    rig.sim.shift_down();
+                                    return;
+                                }
+
+                                match code {
                                     KeyCode::KeyR => {
                                         self.trigger_full_restart();
-                                        return;
-                                    }
-                                    KeyCode::KeyC => {
-                                        if let Some(rig) = self.rig.as_mut() {
-                                            rig.cam_mode = rig.cam_mode.next();
-                                        }
                                         return;
                                     }
                                     KeyCode::KeyM => {
@@ -3101,13 +3607,6 @@ impl ApplicationHandler for ViewerApp {
                                         }
                                         return;
                                     }
-                                    KeyCode::KeyL => {
-                                        if let Some(rig) = self.rig.as_mut() {
-                                            rig.sim.toggle_headlights();
-                                            rig.headlights_auto_night = false;
-                                        }
-                                        return;
-                                    }
                                     KeyCode::KeyT => {
                                         if let Some(rig) = self.rig.as_mut() {
                                             let (next_night, next_lights, next_auto) =
@@ -3122,12 +3621,6 @@ impl ApplicationHandler for ViewerApp {
                                             if let Some(renderer) = self.renderer.as_mut() {
                                                 renderer.set_night_dusk(rig.night_dusk);
                                             }
-                                        }
-                                        return;
-                                    }
-                                    KeyCode::KeyV => {
-                                        if let Some(rig) = self.rig.as_mut() {
-                                            rig.sim.toggle_wipers();
                                         }
                                         return;
                                     }
@@ -3172,28 +3665,6 @@ impl ApplicationHandler for ViewerApp {
                                         }
                                         return;
                                     }
-                                    KeyCode::KeyP => {
-                                        if let Some(rig) = self.rig.as_mut() {
-                                            match rig.sim.change_punctured_wheels() {
-                                                Ok(changed) => {
-                                                    let ev = rig
-                                                        .session
-                                                        .apply_spare_tyre_change(changed);
-                                                    if let Some(audio) = rig.audio.as_mut() {
-                                                        audio.handle_stage_events(&[ev]);
-                                                    }
-                                                }
-                                                Err(msg) => {
-                                                    rig.session.show_notice(
-                                                        "TYRE CHANGE",
-                                                        msg,
-                                                        BannerKind::Warning,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        return;
-                                    }
                                     KeyCode::KeyN => {
                                         if let Some(rig) = self.rig.as_mut() {
                                             rig.audio_muted = !rig.audio_muted;
@@ -3202,22 +3673,6 @@ impl ApplicationHandler for ViewerApp {
                                             }
                                         }
                                         return;
-                                    }
-                                    KeyCode::KeyE | KeyCode::PageUp => {
-                                        if let Some(rig) = self.rig.as_mut()
-                                            && rig.cam_mode != DriveCameraMode::FreeFly
-                                        {
-                                            rig.sim.shift_up();
-                                            return;
-                                        }
-                                    }
-                                    KeyCode::KeyQ | KeyCode::PageDown => {
-                                        if let Some(rig) = self.rig.as_mut()
-                                            && rig.cam_mode != DriveCameraMode::FreeFly
-                                        {
-                                            rig.sim.shift_down();
-                                            return;
-                                        }
                                     }
                                     KeyCode::Backquote
                                     | KeyCode::Numpad0
@@ -3297,13 +3752,60 @@ impl ApplicationHandler for ViewerApp {
                 button: MouseButton::Left,
                 ..
             } => {
+                if state == ElementState::Pressed {
+                    let (mx, my) = self.mouse_pos;
+                    if self.menu.open {
+                        let can_resume = self.rig.is_some() || self.replay_rig.is_some();
+                        let (cmd, hit) = self.menu.handle_mouse_click(
+                            (self.width, self.height),
+                            mx,
+                            my,
+                            can_resume,
+                        );
+                        if hit {
+                            self.play_ui_sfx(UiSfxKind::Confirm);
+                        }
+                        self.execute_menu_command(cmd, event_loop);
+                        return;
+                    }
+                    if self.pause_menu_open {
+                        if let Some(idx) = pause_menu_hit_test(
+                            (self.width, self.height),
+                            (mx, my),
+                            PAUSE_MENU_ITEMS.len(),
+                        ) {
+                            self.play_ui_sfx(UiSfxKind::Confirm);
+                            self.pause_menu_selected = idx;
+                            self.activate_pause_menu_choice(idx, event_loop);
+                        }
+                        return;
+                    }
+                }
                 self.mouse_dragging = state == ElementState::Pressed;
                 if !self.mouse_dragging {
                     self.last_cursor = None;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.mouse_dragging && !self.is_driving_controls_active() && !self.menu.open {
+                let mx = position.x as f32;
+                let my = position.y as f32;
+                self.mouse_pos = (mx, my);
+                if self.menu.open {
+                    self.menu.handle_mouse_move((self.width, self.height), mx, my);
+                    return;
+                }
+                if self.pause_menu_open {
+                    self.pause_menu_hovered = pause_menu_hit_test(
+                        (self.width, self.height),
+                        (mx, my),
+                        PAUSE_MENU_ITEMS.len(),
+                    );
+                    if let Some(idx) = self.pause_menu_hovered {
+                        self.pause_menu_selected = idx;
+                    }
+                    return;
+                }
+                if self.mouse_dragging && !self.is_driving_controls_active() {
                     if let Some((lx, ly)) = self.last_cursor {
                         let dx = (position.x - lx) as f32;
                         let dy = (position.y - ly) as f32;
@@ -3444,5 +3946,34 @@ mod tests {
         let (t, on, auto) = cycle_time_of_day(t, on, auto);
         assert_eq!(t, 0.0);
         assert!(on && !auto);
+    }
+
+    #[test]
+    fn keybinding_roundtrip_and_live_rebind_matching() {
+        use crate::input::{InputManager, key_code_name, parse_key_code};
+        use rbr_formats::profile::{BindAction, ControlBindings};
+        use winit::keyboard::KeyCode;
+
+        for code in [
+            KeyCode::KeyW,
+            KeyCode::KeyP,
+            KeyCode::Space,
+            KeyCode::ShiftLeft,
+            KeyCode::ArrowUp,
+            KeyCode::BracketRight,
+        ] {
+            let name = key_code_name(code);
+            assert_eq!(parse_key_code(&name), Some(code), "roundtrip failed for {name}");
+        }
+
+        let mut mgr = InputManager::new(false);
+        let mut binds = ControlBindings::default();
+        binds.set(BindAction::CallForHelp, key_code_name(KeyCode::KeyU));
+        binds.set(BindAction::ShiftUp, key_code_name(KeyCode::KeyO));
+        mgr.set_bindings(binds);
+
+        assert!(mgr.matches_action(BindAction::CallForHelp, KeyCode::KeyU));
+        assert!(!mgr.matches_action(BindAction::CallForHelp, KeyCode::KeyF));
+        assert!(mgr.matches_action(BindAction::ShiftUp, KeyCode::KeyO));
     }
 }
