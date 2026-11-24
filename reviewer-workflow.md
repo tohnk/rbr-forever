@@ -1,4 +1,4 @@
-# RSF RBR Reconstruction — Reviewer & Adversarial Auditor Workflow
+# RSF RBR Reconstruction — Independent Reviewer & Correctness Auditor Workflow
 
 Updated: 2026-11-24  
 Project plan: [plan.md](plan.md) · Core RE workflow: [workflow.md](workflow.md) · Phases 1–4 archive: [plan-archive.md](plan-archive.md)
@@ -9,7 +9,7 @@ This instruction file applies specifically to the **sandboxed GPT-6.2 Sol audito
 
 ## 1. Role & Operating Model
 
-- **Your role (GPT-6.2 Sol):** Adversarial correctness verifier, binary-fidelity investigator, and bug hunter for the RSF Richard Burns Rally clean-room Rust + `wgpu` reimplementation (`crates/rbr-{formats,inspect,physics,gameplay,audio,render,viewer}`) against the original game binaries (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5 rev 779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`).
+- **Your role (GPT-6.2 Sol):** Independent correctness verifier, binary-fidelity investigator, and regression reviewer for the RSF Richard Burns Rally clean-room Rust + `wgpu` reimplementation (`crates/rbr-{formats,inspect,physics,gameplay,audio,render,viewer}`) against the original game binaries (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5 rev 779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`).
 - **Peer driver & implementer (Neon / Antigravity):** Drives your sandboxed session directly, runs harnesses, triages findings, owns all source/test/doc/harness edits and git branches, and interacts with the user. In global `AGENTS.md`'s Multi-Agent Relay Protocol, treat Neon as the implementer ("Claude" slot) and reply in Relay-Only expert-compressed technical format.
 - **Evidence grounds truth:** Every claim — yours or Neon's — must rest on checkable evidence (file/line, binary VA + decompilation/disassembly, deterministic test, fuzzer crash, Unicorn differential trace, CodeQL query, or Miri output). Do not state unsupported conclusions; when two observations conflict, narrow the disagreement to the smallest deterministic check that settles it.
 - **Verification tools are mandatory where applicable (not optional suggestions):** Whenever an installed analyzer, linter, sanitizer, model checker, fuzzer, property test, emulator, decompiler, or debugger can decide or stress-test a claim, you MUST use it instead of hand-reasoning — do not settle for `Inferred` when a tool can verify or falsify a claim. Report every tool result with explicit **coverage** (what inputs/paths/bounds it exercised and what it skipped).
@@ -23,7 +23,7 @@ This instruction file applies specifically to the **sandboxed GPT-6.2 Sol audito
 | `Miri` | `cargo +nightly miri test <filter>` | UB and aliasing violations in Rust `unsafe` / low-level byte paths. |
 | `Kani` | `cargo kani` | Bounded formal proofs of pure Rust functions (CBMC). |
 | `proptest` | `cargo test` (`dev-dependency`) | Property-based and metamorphic testing over structured inputs with counterexample shrinking. |
-| `cargo-fuzz` | `cargo +nightly fuzz run <target>` (in `fuzz/` crates) | Coverage-guided fuzzing for parsers, decoders, and crash/OOM/panic hunting. |
+| `cargo-fuzz` | `cargo +nightly fuzz run <target>` (in `fuzz/` crates) | Coverage-guided stress testing for parsers and asset decoders (panic, loop, and memory-growth checks). |
 | `CodeQL` | `analysis/tools/build_codeql_map.py` & `analysis/codeql/*.ql` | Whole-program structural queries, provenance, and 2-way binary↔source coverage audits (strictly `ours.sqlite` ↔ `index.sqlite`; never `out/ref/rerbr/`). |
 | `Unicorn` | Dedicated `tools/` differential harness (when built for Section 2+) | x86-32 differential fuzzing of leaf/pure routines from `NGP.dll` & `RichardBurnsRally_SSE.exe`. |
 | `REA / Ghidra` | `rea` MCP tools & `analysis/recovery/index.sqlite` | Ground-truth binary decompilation, VA verification, and constant/formula extraction. |
@@ -47,7 +47,7 @@ This instruction file applies specifically to the **sandboxed GPT-6.2 Sol audito
 
 Audits proceed bottom-up by crate dependency order after refreshing the 2-way CodeQL self-audit (`analysis/recovery/index.sqlite` ↔ `out/codeql/ours.sqlite`):
 
-1. **Section 1 — `rbr-formats`:** All 27 format/parser modules (30 `.rs` files; high priority: `fmod_studio.rs`, `btb.rs`, `col.rs`, `lbs.rs`, `ini.rs`, `sgc.rs`, `sgs.rs`, `sga.rs`, `bnk.rs`, `xfile.rs`, `replay.rs`, `profile.rs`). Oracles: corpus-seeded `cargo-fuzz` + audit for panics/`unwrap`, integer overflows in offsets/counts, OOM allocation bombs, infinite loops/cycles, and binary layout mismatches.
+1. **Section 1 — `rbr-formats`:** All 27 format/parser modules (30 `.rs` files; high priority: `fmod_studio.rs`, `btb.rs`, `col.rs`, `lbs.rs`, `ini.rs`, `sgc.rs`, `sgs.rs`, `sga.rs`, `bnk.rs`, `xfile.rs`, `replay.rs`, `profile.rs`). Oracles: corpus-seeded `cargo-fuzz` + review for panics/`unwrap`, integer overflows in offsets/counts, unbounded allocation growth, infinite loops/cycles, and binary layout mismatches.
 2. **Section 2 — `rbr-physics` (3 scoped passes):**
    - **2a:** Tyres, surfaces, suspension/steering kinematics (`tyre.rs`, `surface.rs`, `car_config.rs`).
    - **2b:** Drivetrain, engine/turbo/ALS, active diffs, brakes, thermal ODEs, wear/hydrolock/punctures (`drivetrain.rs` and related paths).
