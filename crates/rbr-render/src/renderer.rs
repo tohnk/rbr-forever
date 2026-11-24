@@ -2363,10 +2363,22 @@ fn upload_dds(
     image: &DdsImage,
     supports_bc: bool,
 ) -> wgpu::TextureView {
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let base_mip_idx = image
+        .mips
+        .iter()
+        .position(|m| m.width <= max_dim && m.height <= max_dim)
+        .unwrap_or(0);
+    let Some(base_mip) = image.mips.get(base_mip_idx) else {
+        return upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255]);
+    };
+
     let can_hw_bc = supports_bc
         && image.format.is_block_compressed()
-        && image.width.is_multiple_of(4)
-        && image.height.is_multiple_of(4);
+        && base_mip.width <= max_dim
+        && base_mip.height <= max_dim
+        && base_mip.width.is_multiple_of(4)
+        && base_mip.height.is_multiple_of(4);
 
     if can_hw_bc {
         let wgpu_fmt = match image.format {
@@ -2375,11 +2387,11 @@ fn upload_dds(
             DdsFormat::Bc3 => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
             _ => unreachable!(),
         };
-        // Only upload mip levels whose physical size matches standard halving.
+        // Only upload mip levels whose physical size matches standard halving from `base_mip`.
         let mut valid_mips = Vec::new();
-        let mut ew = image.width;
-        let mut eh = image.height;
-        for m in &image.mips {
+        let mut ew = base_mip.width;
+        let mut eh = base_mip.height;
+        for m in &image.mips[base_mip_idx..] {
             if m.width != ew || m.height != eh {
                 break;
             }
@@ -2394,8 +2406,8 @@ fn upload_dds(
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(name),
             size: wgpu::Extent3d {
-                width: image.width,
-                height: image.height,
+                width: base_mip.width,
+                height: base_mip.height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: mip_count,
@@ -2433,9 +2445,10 @@ fn upload_dds(
         return tex.create_view(&wgpu::TextureViewDescriptor::default());
     }
 
-    // Fallback: CPU-decode all valid mip levels to RGBA8UnormSrgb (handles uncompressed, A8, non-4x4, or non-BC GPU).
-    if let Ok(rgba) = image.decode_rgba8(0) {
-        return upload_rgba8(device, queue, name, image.width, image.height, &rgba);
+    // Fallback: CPU-decode the largest fitting mip level to RGBA8UnormSrgb (downscaling in
+    // `upload_rgba8` if even mip 0 exceeds `max_texture_dimension_2d`).
+    if let Ok(rgba) = image.decode_rgba8(base_mip_idx) {
+        return upload_rgba8(device, queue, name, base_mip.width, base_mip.height, &rgba);
     }
     upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255])
 }
@@ -2448,11 +2461,51 @@ fn upload_rgba8(
     height: u32,
     rgba: &[u8],
 ) -> wgpu::TextureView {
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let mut w = width.max(1);
+    let mut h = height.max(1);
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(rgba.len()) {
+        return upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255]);
+    }
+    let mut owned: Option<Vec<u8>> = None;
+    while w > max_dim || h > max_dim {
+        let src: &[u8] = owned.as_deref().unwrap_or(rgba);
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        for y in 0..nh as usize {
+            let sy0 = (y * 2).min(h as usize - 1);
+            let sy1 = (sy0 + 1).min(h as usize - 1);
+            for x in 0..nw as usize {
+                let sx0 = (x * 2).min(w as usize - 1);
+                let sx1 = (sx0 + 1).min(w as usize - 1);
+                let i00 = (sy0 * w as usize + sx0) * 4;
+                let i10 = (sy0 * w as usize + sx1) * 4;
+                let i01 = (sy1 * w as usize + sx0) * 4;
+                let i11 = (sy1 * w as usize + sx1) * 4;
+                let o = (y * nw as usize + x) * 4;
+                for c in 0..4 {
+                    let sum = u32::from(src[i00 + c])
+                        + u32::from(src[i10 + c])
+                        + u32::from(src[i01 + c])
+                        + u32::from(src[i11 + c]);
+                    dst[o + c] = (sum / 4) as u8;
+                }
+            }
+        }
+        w = nw;
+        h = nh;
+        owned = Some(dst);
+    }
+    let upload_bytes: &[u8] = owned.as_deref().unwrap_or(rgba);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(name),
         size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -2469,15 +2522,15 @@ fn upload_rgba8(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        rgba,
+        upload_bytes,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width.max(1) * 4),
-            rows_per_image: Some(height.max(1)),
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
         },
         wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         },
     );

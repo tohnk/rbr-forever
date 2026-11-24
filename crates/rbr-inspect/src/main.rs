@@ -122,7 +122,7 @@ fn inspect_file(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(path)?;
             let col = ColFile::parse(&bytes)?;
             println!(
-                "{}: COL (root v{} kind={}, {} subchunks, {} verts, {} BVH nodes, {} tris, brake_wall={}, {} water)",
+                "{}: COL (root v{} kind={}, {} subchunks, {} verts, {} BVH nodes, {} tris, brake_wall={}, {} perm + {} wet water)",
                 path.display(),
                 col.root.version,
                 col.root.kind,
@@ -131,7 +131,8 @@ fn inspect_file(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 col.total_bvh_nodes(),
                 col.total_triangles(),
                 col.root.has_brake_wall,
-                col.root.water_volumes.len()
+                col.root.water_volumes.len(),
+                col.root.wet_water_volumes.len()
             );
         }
         "dls" => {

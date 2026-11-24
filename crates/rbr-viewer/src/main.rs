@@ -1798,6 +1798,10 @@ fn build_scene_and_rig(
         }
         let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
         built_rig.sim.set_weather_conditions(road_wet, temp_off_k);
+        built_rig.stage_collision.set_wet_weather_active(
+            cli.condition.eq_ignore_ascii_case("wet")
+                || matches!(weather_preset.kind, WeatherPresetKind::HeavyRain),
+        );
         built_rig.weather_preset = weather_preset;
         chosen_tyre = auto_tyre;
         ghost_car_sgc = gcar;
@@ -3645,6 +3649,10 @@ impl ApplicationHandler for ViewerApp {
                                             let (road_wet, temp_off_k) =
                                                 weather_physics_conditions(&preset);
                                             rig.sim.set_weather_conditions(road_wet, temp_off_k);
+                                            rig.stage_collision.set_wet_weather_active(matches!(
+                                                preset.kind,
+                                                WeatherPresetKind::HeavyRain
+                                            ));
                                             rig.weather_preset = preset;
                                         }
                                         return;

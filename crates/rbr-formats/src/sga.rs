@@ -32,7 +32,7 @@ pub struct SgaFloatKey {
 pub struct SgaFloatTrack {
     pub pre_ort: u32,
     pub post_ort: u32,
-    /// Keyframe interpolation mode: `0x26` = Bezier, `0x2a` = TCB (Kochanek-Bartels), `0x2d` = Linear.
+    /// Keyframe interpolation mode: `0x26` = Bezier, `0x2a` = TCB (Kochanek-Bartels), `0x2e` = Linear.
     pub key_kind: u32,
     pub keys: Vec<SgaFloatKey>,
 }
@@ -490,6 +490,12 @@ pub(crate) fn read_locomotion_mat4(r: &mut Reader<'_>) -> Result<[[f32; 4]; 4]> 
     ])
 }
 
+/// Parses an `(8, 0x1f)` separated XYZ float controller (`LocoMotion.dll!0x10017420`).
+///
+/// On disk, `(8, 0x1f)` stores three consecutive framed child float-controller chunks (X, Y, Z),
+/// with no C-string prefix (native concatenates `"::x"`, `"::y"`, `"::z"` in RAM).
+///
+/// Provenance: locomotion_dll:0x10017420, locomotion_dll:0x100171c0
 fn parse_xyz_float_track(payload: &[u8]) -> Result<SgaTrackData> {
     let mut r = Reader::new(payload);
     let mut tracks = [
@@ -497,80 +503,116 @@ fn parse_xyz_float_track(payload: &[u8]) -> Result<SgaTrackData> {
         SgaFloatTrack::default(),
         SgaFloatTrack::default(),
     ];
-    let mut idx = 0usize;
-    while !r.is_eof() && idx < 3 {
+    for slot in &mut tracks {
+        if r.is_eof() {
+            break;
+        }
         let hdr_size = r.read_u32()? as usize;
         if hdr_size < 8 || hdr_size > r.remaining() {
-            break;
+            return Err(FormatError::InvalidData {
+                context: "sga.xyz_float",
+                detail: format!("invalid XYZ sub-chunk header size {hdr_size}"),
+            });
         }
         let _hdr = r.read_bytes(hdr_size)?;
         let plen = r.read_u32()? as usize;
         let pl = r.read_bytes(plen)?;
-        // Sub-track starts with cstr name (`::x`, `::y`, `::z`) followed by inner float chunk.
-        let mut sr = Reader::new(pl);
-        let _sub_name = sr.read_cstr()?;
-        if sr.remaining() >= 12 {
-            let ihs = sr.read_u32()? as usize;
-            if ihs >= 8 && ihs <= sr.remaining() {
-                let _ih = sr.read_bytes(ihs)?;
-                let iplen = sr.read_u32()? as usize;
-                let ipl = sr.read_bytes(iplen)?;
-                tracks[idx] = parse_float_track(ipl)?;
-            }
-        }
-        idx += 1;
+        *slot = parse_float_track(pl)?;
     }
     let [x, y, z] = tracks;
     Ok(SgaTrackData::XyzFloat { x, y, z })
 }
 
-/// Parses scalar Bezier (`0x26`), TCB (`0x2a`), or Linear (`0x2d`) float keys
-/// (`LocoMotion.dll!0x100171c0` -> `0x100160f0`).
+/// Parses a framed scalar float controller (`LocoMotion.dll!0x100171c0` -> `0x100160f0`):
+/// inner chunk `(0x0d, key_kind)` containing `(pre_ort, post_ort, key_count)` followed by packed
+/// Bezier (`0x26`, 24 B), TCB (`0x2a`, 28 B), or Linear (`0x2e`, 8 B) float keys.
+///
+/// Provenance: locomotion_dll:0x100171c0, locomotion_dll:0x100160f0
 fn parse_float_track(payload: &[u8]) -> Result<SgaFloatTrack> {
     let mut r = Reader::new(payload);
     if r.remaining() < 12 {
         return Ok(SgaFloatTrack::default());
     }
-    let pre_ort = r.read_u32()?;
-    let post_ort = r.read_u32()?;
-    let key_count = r.read_u32()? as usize;
-    let mut keys = Vec::with_capacity(key_count.min(4096));
-    let mut key_kind = 0u32;
+    let ihs = r.read_u32()? as usize;
+    if ihs < 8 || ihs > r.remaining() {
+        return Err(FormatError::InvalidData {
+            context: "sga.float_track",
+            detail: format!("invalid inner controller header size {ihs}"),
+        });
+    }
+    let ih = r.read_bytes(ihs)?;
+    let mut ihr = Reader::new(ih);
+    let inner_type = ihr.read_u32()?;
+    let key_kind = ihr.read_u32()?;
+    let iplen = r.read_u32()? as usize;
+    let ipl = r.read_bytes(iplen)?;
+    if inner_type != 0x0d {
+        return Ok(SgaFloatTrack::default());
+    }
 
-    for _ in 0..key_count {
-        if r.remaining() < 12 {
-            break;
-        }
-        let khs = r.read_u32()? as usize;
-        if khs < 8 || khs > r.remaining() {
-            break;
-        }
-        let kh = r.read_bytes(khs)?;
-        let mut khr = Reader::new(kh);
-        let _kt = khr.read_u32()?;
-        let kid = khr.read_u32()?;
-        key_kind = kid;
-        let kplen = r.read_u32()? as usize;
-        let kpl = r.read_bytes(kplen)?;
-        let mut kr = Reader::new(kpl);
-        if kr.remaining() >= 8 {
-            let time = kr.read_f32()?;
-            let value = kr.read_f32()?;
-            let (tension_or_in, continuity_or_out, bias) = match kid {
-                0x2a if kr.remaining() >= 12 => {
-                    (kr.read_f32()?, kr.read_f32()?, kr.read_f32()?)
-                }
-                0x26 if kr.remaining() >= 8 => (kr.read_f32()?, kr.read_f32()?, 0.0),
-                _ => (0.0, 0.0, 0.0),
-            };
-            keys.push(SgaFloatKey {
-                time,
-                value,
-                tension_or_in,
-                continuity_or_out,
-                bias,
+    let mut kr = Reader::new(ipl);
+    if kr.remaining() < 12 {
+        return Ok(SgaFloatTrack::default());
+    }
+    let pre_ort = kr.read_u32()?;
+    let post_ort = kr.read_u32()?;
+    let key_count = kr.read_u32()? as usize;
+    let key_stride = match key_kind {
+        0x26 => 24usize, // Bezier: time, value, in_tan[2], out_tan[2]
+        0x2a => 28usize, // TCB: time, value, tension, continuity, bias, ease_to, ease_from
+        0x2e => 8usize,  // Linear: time, value
+        _ => {
+            return Ok(SgaFloatTrack {
+                pre_ort,
+                post_ort,
+                key_kind,
+                keys: Vec::new(),
             });
         }
+    };
+    let needed = key_count
+        .checked_mul(key_stride)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "sga.float_track",
+            detail: format!("overflowing float key count {key_count}"),
+        })?;
+    if needed > kr.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: kr.pos(),
+            needed,
+            available: kr.remaining(),
+        });
+    }
+
+    let mut keys = Vec::with_capacity(key_count);
+    for _ in 0..key_count {
+        let time = kr.read_f32()?;
+        let value = kr.read_f32()?;
+        let (tension_or_in, continuity_or_out, bias) = match key_kind {
+            0x26 => {
+                let in_tan0 = kr.read_f32()?;
+                let _in_tan1 = kr.read_f32()?;
+                let out_tan0 = kr.read_f32()?;
+                let _out_tan1 = kr.read_f32()?;
+                (in_tan0, out_tan0, 0.0)
+            }
+            0x2a => {
+                let tension = kr.read_f32()?;
+                let continuity = kr.read_f32()?;
+                let bias = kr.read_f32()?;
+                let _ease_to = kr.read_f32()?;
+                let _ease_from = kr.read_f32()?;
+                (tension, continuity, bias)
+            }
+            _ => (0.0, 0.0, 0.0),
+        };
+        keys.push(SgaFloatKey {
+            time,
+            value,
+            tension_or_in,
+            continuity_or_out,
+            bias,
+        });
     }
 
     Ok(SgaFloatTrack {
@@ -581,37 +623,73 @@ fn parse_float_track(payload: &[u8]) -> Result<SgaFloatTrack> {
     })
 }
 
+/// Parses a framed `(10, 0)` 3D scale controller (`LocoMotion.dll!0x10017970` -> `0x10016c90`):
+/// inner chunk `(0x0d, key_kind)` containing `(pre_ort, post_ort, key_count)` followed by packed
+/// Bezier (`0x25`, 80 B), TCB (`0x29`, 52 B), or Linear (`0x2d`, 32 B) scale keys.
+///
+/// Provenance: locomotion_dll:0x10017970, locomotion_dll:0x10016c90
 fn parse_scale_track(payload: &[u8]) -> Result<SgaTrackData> {
     let mut r = Reader::new(payload);
     if r.remaining() < 12 {
         return Ok(SgaTrackData::Scale(SgaScaleTrack::default()));
     }
-    let pre_ort = r.read_u32()?;
-    let post_ort = r.read_u32()?;
-    let key_count = r.read_u32()? as usize;
-    let mut keys = Vec::with_capacity(key_count.min(4096));
-    let mut key_kind = 0u32;
+    let ihs = r.read_u32()? as usize;
+    if ihs < 8 || ihs > r.remaining() {
+        return Err(FormatError::InvalidData {
+            context: "sga.scale_track",
+            detail: format!("invalid inner scale controller header size {ihs}"),
+        });
+    }
+    let ih = r.read_bytes(ihs)?;
+    let mut ihr = Reader::new(ih);
+    let inner_type = ihr.read_u32()?;
+    let key_kind = ihr.read_u32()?;
+    let iplen = r.read_u32()? as usize;
+    let ipl = r.read_bytes(iplen)?;
+    if inner_type != 0x0d {
+        return Ok(SgaTrackData::Scale(SgaScaleTrack::default()));
+    }
 
+    let mut kr = Reader::new(ipl);
+    if kr.remaining() < 12 {
+        return Ok(SgaTrackData::Scale(SgaScaleTrack::default()));
+    }
+    let pre_ort = kr.read_u32()?;
+    let post_ort = kr.read_u32()?;
+    let key_count = kr.read_u32()? as usize;
+    let (key_stride, tail_skip) = match key_kind {
+        0x25 => (80usize, 64usize), // Bezier: time + scale[3] + angle + axis[3] + 4*vec3
+        0x29 => (52usize, 36usize), // TCB: time + scale[3] + angle + axis[3] + 5*f32
+        0x2d => (32usize, 16usize), // Linear: time + scale[3] + angle + axis[3]
+        _ => {
+            return Ok(SgaTrackData::Scale(SgaScaleTrack {
+                pre_ort,
+                post_ort,
+                key_kind,
+                keys: Vec::new(),
+            }));
+        }
+    };
+    let needed = key_count
+        .checked_mul(key_stride)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "sga.scale_track",
+            detail: format!("overflowing scale key count {key_count}"),
+        })?;
+    if needed > kr.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: kr.pos(),
+            needed,
+            available: kr.remaining(),
+        });
+    }
+
+    let mut keys = Vec::with_capacity(key_count);
     for _ in 0..key_count {
-        if r.remaining() < 12 {
-            break;
-        }
-        let khs = r.read_u32()? as usize;
-        if khs < 8 || khs > r.remaining() {
-            break;
-        }
-        let kh = r.read_bytes(khs)?;
-        let mut khr = Reader::new(kh);
-        let _kt = khr.read_u32()?;
-        key_kind = khr.read_u32()?;
-        let kplen = r.read_u32()? as usize;
-        let kpl = r.read_bytes(kplen)?;
-        let mut kr = Reader::new(kpl);
-        if kr.remaining() >= 16 {
-            let time = kr.read_f32()?;
-            let value = kr.read_vec3()?;
-            keys.push(SgaVec3Key { time, value });
-        }
+        let time = kr.read_f32()?;
+        let value = kr.read_vec3()?;
+        kr.skip(tail_skip)?;
+        keys.push(SgaVec3Key { time, value });
     }
 
     Ok(SgaTrackData::Scale(SgaScaleTrack {

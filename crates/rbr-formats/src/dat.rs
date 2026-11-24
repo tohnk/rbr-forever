@@ -37,25 +37,45 @@ pub struct DatArchive {
     pub entries: Vec<DatEntry>,
 }
 
+const MAX_DAT_DEPTH: usize = 128;
+const MAX_DAT_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
+
 impl DatArchive {
     pub fn parse(data: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(data);
-        let magic = r.read_array::<8>()?;
+        let mut hr = Reader::new(data);
+        let magic = hr.read_array::<8>()?;
         if &magic != DAT_MAGIC {
             return Err(FormatError::InvalidMagic {
                 expected: "CHELALIC",
                 actual: format!("{magic:02x?}"),
             });
         }
-        let node_count = r.read_u32()? as usize;
-        let data_start = r.read_u32()? as usize;
-        if node_count > 500_000 || data_start > data.len() {
+        let node_count = hr.read_u32()? as usize;
+        let data_start = hr.read_u32()? as usize;
+        if node_count > 500_000 || data_start < 16 || data_start > data.len() {
             return Err(FormatError::InvalidData {
                 context: "dat",
                 detail: format!("implausible header: node_count={node_count}, data_start={data_start:#x}"),
             });
         }
 
+        // Fence directory table reads strictly at `data_start` (each entry is >= 20 bytes).
+        let dir_slice = &data[16..data_start];
+        let min_dir_bytes = node_count
+            .checked_mul(20)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "dat",
+                detail: format!("overflowing node count {node_count}"),
+            })?;
+        if min_dir_bytes > dir_slice.len() {
+            return Err(FormatError::UnexpectedEof {
+                offset: 16,
+                needed: min_dir_bytes,
+                available: dir_slice.len(),
+            });
+        }
+
+        let mut r = Reader::new(dir_slice);
         let mut entries = Vec::with_capacity(node_count);
         for _ in 0..node_count {
             let rel_offset = r.read_u32()? as usize;
@@ -70,8 +90,18 @@ impl DatArchive {
             };
             let name = decode_latin1(trimmed);
             let is_dir = size == 0 && child_count > 0;
-            let abs_offset = data_start.saturating_add(rel_offset);
-            if !is_dir && size > 0 && abs_offset.saturating_add(size) > data.len() {
+            let abs_offset = data_start
+                .checked_add(rel_offset)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "dat.entry",
+                    detail: format!("entry '{name}' offset overflow"),
+                })?;
+            if !is_dir
+                && size > 0
+                && abs_offset
+                    .checked_add(size)
+                    .is_none_or(|end| end > data.len())
+            {
                 return Err(FormatError::InvalidData {
                     context: "dat.entry",
                     detail: format!("entry '{name}' range {abs_offset:#x}..+{size} out of bounds"),
@@ -87,33 +117,61 @@ impl DatArchive {
             });
         }
 
-        // Reconstruct normalized DFS directory paths using `child_count`.
-        fn assign_paths(entries: &mut [DatEntry], idx: usize, prefix: &str) -> usize {
-            if idx >= entries.len() {
-                return idx;
-            }
-            let cur = if prefix.is_empty() {
-                entries[idx].name.replace('\\', "/")
-            } else {
-                format!("{prefix}/{}", entries[idx].name.replace('\\', "/"))
-            };
-            let is_dir = entries[idx].is_dir;
-            let child_count = entries[idx].child_count as usize;
-            entries[idx].full_path = cur.clone();
-            let mut next = idx + 1;
-            if is_dir {
-                for _ in 0..child_count {
-                    if next >= entries.len() {
-                        break;
-                    }
-                    next = assign_paths(entries, next, &cur);
-                }
-            }
-            next
+        // Iteratively reconstruct normalized DFS directory paths using `child_count`, enforcing
+        // depth, total path memory budget, and exact child satisfaction.
+        struct DirFrame {
+            prefix: String,
+            remaining: usize,
         }
-        let mut cursor = 0usize;
-        while cursor < entries.len() {
-            cursor = assign_paths(&mut entries, cursor, "");
+        let mut stack: Vec<DirFrame> = Vec::new();
+        let mut total_path_bytes = 0usize;
+
+        for entry in &mut entries {
+            let clean_name = entry.name.replace('\\', "/");
+            let cur = if let Some(top) = stack.last() {
+                format!("{}/{clean_name}", top.prefix)
+            } else {
+                clean_name
+            };
+            total_path_bytes = total_path_bytes.saturating_add(cur.len());
+            if total_path_bytes > MAX_DAT_TOTAL_PATH_BYTES {
+                return Err(FormatError::InvalidData {
+                    context: "dat.paths",
+                    detail: "reconstructed directory path bytes exceed budget".to_string(),
+                });
+            }
+            entry.full_path = cur.clone();
+
+            if let Some(top) = stack.last_mut() {
+                top.remaining -= 1;
+            }
+
+            if entry.is_dir {
+                if stack.len() >= MAX_DAT_DEPTH {
+                    return Err(FormatError::InvalidData {
+                        context: "dat.paths",
+                        detail: format!("directory nesting exceeds limit ({MAX_DAT_DEPTH})"),
+                    });
+                }
+                stack.push(DirFrame {
+                    prefix: cur,
+                    remaining: entry.child_count as usize,
+                });
+            }
+
+            while stack.last().is_some_and(|f| f.remaining == 0) {
+                stack.pop();
+            }
+        }
+
+        if let Some(unclosed) = stack.last() {
+            return Err(FormatError::InvalidData {
+                context: "dat.paths",
+                detail: format!(
+                    "directory '{}' declared {} unsatisfied child entries at EOF",
+                    unclosed.prefix, unclosed.remaining
+                ),
+            });
         }
 
         Ok(Self {

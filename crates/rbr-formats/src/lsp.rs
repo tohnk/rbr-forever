@@ -256,45 +256,54 @@ impl LspDocument {
     /// Counts total AST nodes across the document (useful for sanity/completeness checks).
     #[must_use]
     pub fn node_count(&self) -> usize {
-        fn count(v: &LspValue) -> usize {
-            match v {
-                LspValue::List(items) => 1 + items.iter().map(count).sum::<usize>(),
-                _ => 1,
+        let mut total = 0usize;
+        let mut stack: Vec<&LspValue> = self.roots.iter().collect();
+        while let Some(node) = stack.pop() {
+            total += 1;
+            if let LspValue::List(items) = node {
+                stack.extend(items.iter());
             }
         }
-        self.roots.iter().map(count).sum()
+        total
     }
 }
 
-fn collect_def_managers<'a>(node: &'a LspValue, out: &mut Vec<LspDefEntry<'a>>) {
-    let Some(items) = node.as_list() else {
-        return;
-    };
-    let mut i = 0;
-    while i < items.len() {
-        if let LspValue::Atom(a) = &items[i]
-            && a.eq_ignore_ascii_case("DefManager")
-            && let Some(defs) = items.get(i + 1).and_then(LspValue::as_list)
-        {
-            for def in defs {
-                if let Some(pair) = def.as_list()
-                    && pair.len() >= 2
-                    && let Some(def_type) = pair[0].as_str()
-                    && let Some(inner) = pair[1].as_list()
-                    && let Some(def_name) = inner.first().and_then(LspValue::as_str)
-                {
-                    out.push(LspDefEntry {
-                        def_type,
-                        def_name,
-                        body: &inner[1..],
-                    });
-                }
-            }
-            i += 2;
+fn collect_def_managers<'a>(root: &'a LspValue, out: &mut Vec<LspDefEntry<'a>>) {
+    let mut stack: Vec<&'a LspValue> = vec![root];
+    while let Some(node) = stack.pop() {
+        let Some(items) = node.as_list() else {
             continue;
+        };
+        let mut pending: Vec<&'a LspValue> = Vec::new();
+        let mut i = 0;
+        while i < items.len() {
+            if let LspValue::Atom(a) = &items[i]
+                && a.eq_ignore_ascii_case("DefManager")
+                && let Some(defs) = items.get(i + 1).and_then(LspValue::as_list)
+            {
+                for def in defs {
+                    if let Some(pair) = def.as_list()
+                        && pair.len() >= 2
+                        && let Some(def_type) = pair[0].as_str()
+                        && let Some(inner) = pair[1].as_list()
+                        && let Some(def_name) = inner.first().and_then(LspValue::as_str)
+                    {
+                        out.push(LspDefEntry {
+                            def_type,
+                            def_name,
+                            body: &inner[1..],
+                        });
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            pending.push(&items[i]);
+            i += 1;
         }
-        collect_def_managers(&items[i], out);
-        i += 1;
+        for child in pending.into_iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
@@ -325,11 +334,11 @@ impl<'a> Lexer<'a> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             match b {
-                b' ' | b'\t' | b'\r' | b',' => self.pos += 1,
                 b'\n' => {
                     self.line += 1;
                     self.pos += 1;
                 }
+                b if b.is_ascii_whitespace() || b == b',' || b == 0x0B => self.pos += 1,
                 b';' => {
                     while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
                         self.pos += 1;
@@ -342,15 +351,23 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' if self.bytes.get(self.pos + 1) == Some(&b'*') => {
                     self.pos += 2;
+                    let mut closed = false;
                     while self.pos + 1 < self.bytes.len() {
                         if self.bytes[self.pos] == b'\n' {
                             self.line += 1;
                         }
                         if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
                             self.pos += 2;
+                            closed = true;
                             break;
                         }
                         self.pos += 1;
+                    }
+                    if !closed {
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
+                            self.line += 1;
+                        }
+                        self.pos = self.bytes.len();
                     }
                 }
                 _ => break,
@@ -375,27 +392,34 @@ impl<'a> Lexer<'a> {
             }
             b'"' => {
                 self.pos += 1;
-                let mut s = String::new();
+                let mut raw = Vec::new();
                 while self.pos < self.bytes.len() {
                     let b = self.bytes[self.pos];
                     self.pos += 1;
                     match b {
-                        b'"' => return Ok(Some(Token::String(s))),
+                        b'"' => {
+                            let s = String::from_utf8(raw).map_err(|e| FormatError::Syntax {
+                                format: "lsp",
+                                line: start_line,
+                                detail: e.to_string(),
+                            })?;
+                            return Ok(Some(Token::String(s)));
+                        }
                         b'\\' if self.pos < self.bytes.len() => {
                             let esc = self.bytes[self.pos];
                             self.pos += 1;
                             match esc {
-                                b'n' => s.push('\n'),
-                                b't' => s.push('\t'),
-                                b'r' => s.push('\r'),
-                                other => s.push(other as char),
+                                b'n' => raw.push(b'\n'),
+                                b't' => raw.push(b'\t'),
+                                b'r' => raw.push(b'\r'),
+                                other => raw.push(other),
                             }
                         }
                         b'\n' => {
                             self.line += 1;
-                            s.push('\n');
+                            raw.push(b'\n');
                         }
-                        other => s.push(other as char),
+                        other => raw.push(other),
                     }
                 }
                 Err(FormatError::Syntax {
@@ -408,7 +432,10 @@ impl<'a> Lexer<'a> {
                 let start = self.pos;
                 while self.pos < self.bytes.len() {
                     let b = self.bytes[self.pos];
-                    if b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'"' | b';' | b',') {
+                    if b.is_ascii_whitespace()
+                        || b == 0x0B
+                        || matches!(b, b'(' | b')' | b'"' | b';' | b',')
+                    {
                         break;
                     }
                     if b == b'/' && matches!(self.bytes.get(self.pos + 1), Some(b'/' | b'*')) {
@@ -428,37 +455,64 @@ impl<'a> Lexer<'a> {
     }
 }
 
+const MAX_LSP_DEPTH: usize = 256;
+
 fn parse_expr(first: Token, lex: &mut Lexer<'_>) -> Result<LspValue> {
-    match first {
-        Token::LParen(open_line) => {
-            let mut items = Vec::new();
-            loop {
-                match lex.next_token()? {
-                    Some(Token::RParen(_)) => return Ok(LspValue::List(items)),
-                    Some(tok) => items.push(parse_expr(tok, lex)?),
-                    None => {
-                        return Err(FormatError::Syntax {
-                            format: "lsp",
-                            line: open_line,
-                            detail: "unclosed '('".to_string(),
-                        });
-                    }
+    let mut stack: Vec<(usize, Vec<LspValue>)> = Vec::new();
+    let mut current = first;
+    loop {
+        let maybe_val = match current {
+            Token::LParen(open_line) => {
+                if stack.len() >= MAX_LSP_DEPTH {
+                    return Err(FormatError::Syntax {
+                        format: "lsp",
+                        line: open_line,
+                        detail: format!("maximum nesting depth ({MAX_LSP_DEPTH}) exceeded"),
+                    });
+                }
+                stack.push((open_line, Vec::new()));
+                None
+            }
+            Token::RParen(line) => {
+                if let Some((_, items)) = stack.pop() {
+                    Some(LspValue::List(items))
+                } else {
+                    return Err(FormatError::Syntax {
+                        format: "lsp",
+                        line,
+                        detail: "unexpected ')'".to_string(),
+                    });
                 }
             }
-        }
-        Token::RParen(line) => Err(FormatError::Syntax {
-            format: "lsp",
-            line,
-            detail: "unexpected ')'".to_string(),
-        }),
-        Token::String(s) => Ok(LspValue::String(s)),
-        Token::Atom(atom) => {
-            if let Ok(num) = atom.parse::<f64>()
-                && num.is_finite()
-            {
-                Ok(LspValue::Number(num))
+            Token::String(s) => Some(LspValue::String(s)),
+            Token::Atom(atom) => {
+                if let Ok(num) = atom.parse::<f64>()
+                    && num.is_finite()
+                {
+                    Some(LspValue::Number(num))
+                } else {
+                    Some(LspValue::Atom(atom))
+                }
+            }
+        };
+
+        if let Some(val) = maybe_val {
+            if let Some((_, parent_items)) = stack.last_mut() {
+                parent_items.push(val);
             } else {
-                Ok(LspValue::Atom(atom))
+                return Ok(val);
+            }
+        }
+
+        match lex.next_token()? {
+            Some(tok) => current = tok,
+            None => {
+                let open_line = stack.last().map_or(lex.line, |&(l, _)| l);
+                return Err(FormatError::Syntax {
+                    format: "lsp",
+                    line: open_line,
+                    detail: "unclosed '('".to_string(),
+                });
             }
         }
     }

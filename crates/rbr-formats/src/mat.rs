@@ -77,7 +77,7 @@ impl MatFile {
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let num_sets = r.read_u32()? as usize;
-        if num_sets > 1024 {
+        if num_sets > 1024 || num_sets.saturating_mul(5) > r.remaining() {
             return Err(FormatError::InvalidData {
                 context: "mat",
                 detail: format!("implausible material set count: {num_sets}"),

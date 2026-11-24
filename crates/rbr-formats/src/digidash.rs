@@ -11,7 +11,6 @@
 //! - `LocoMotion.dll!0x1001ea00` (`CLM_CharacterDriver::LoadDriverIni`, `Misc\LM_Driver.ini`)
 
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use crate::ini::IniDoc;
@@ -484,6 +483,7 @@ pub fn load_lm_driver_config(game_root: &Path) -> LmDriverConfig {
 }
 
 fn read_misc_text(game_root: &Path, rel: &str) -> Option<String> {
+    const MAX_MISC_TEXT_BYTES: u64 = 4 * 1024 * 1024;
     let loose = game_root.join(rel);
     if let Ok(bytes) = fs::read(&loose) {
         return Some(crate::reader::decode_latin1(&bytes));
@@ -496,8 +496,10 @@ fn read_misc_text(game_root: &Path, rel: &str) -> Option<String> {
         let mut entry = zip.by_index(i).ok()?;
         let name = entry.name().replace('\\', "/").to_ascii_lowercase();
         if name == target {
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).ok()?;
+            let sz = entry.size();
+            let buf =
+                crate::vfs::read_zip_entry_bounded(&mut entry, sz, MAX_MISC_TEXT_BYTES, &name)
+                    .ok()?;
             return Some(crate::reader::decode_latin1(&buf));
         }
     }

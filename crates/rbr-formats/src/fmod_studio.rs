@@ -215,6 +215,8 @@ pub struct FmodLayerInstrument {
     pub range_gates: Vec<(String, f32, f32)>,
     /// Infinite loop flag (`loop_count == -1`).
     pub looping: bool,
+    /// Raw FMOD `INST` loop count (`-1` = infinite, `0` = one-shot, `> 0` = finite repeat count).
+    pub loop_count: i32,
     /// Static `INST` + `MBUS` volume offset in dB (applied after parallel `gain_paths` sum).
     pub base_volume_db: f32,
     /// Sum of static `INST` + `GBUS` + `MBUS` pitch offsets in semitones.
@@ -862,49 +864,92 @@ pub fn parse_strings_bank_stdt(strings_bank_bytes: &[u8]) -> Result<HashMap<Fmod
     let str_base = pos + 2;
     let str_pool = &st[str_base..];
 
-    let mut out = HashMap::with_capacity(guids.len());
+    let mut out = HashMap::with_capacity(guids.len().min(65_536));
     if !nodes.is_empty() {
-        walk_stdt_radix(&nodes, &guids, str_pool, 0, "", &mut out);
+        let mut visited = vec![false; nodes.len()];
+        let mut prefix = String::new();
+        let mut total_bytes = 0usize;
+        walk_stdt_radix(
+            &nodes,
+            &guids,
+            str_pool,
+            0,
+            0,
+            &mut prefix,
+            &mut visited,
+            &mut total_bytes,
+            &mut out,
+        );
     }
     Ok(out)
 }
 
+const MAX_STDT_DEPTH: usize = 128;
+const MAX_STDT_STRING_BYTES: usize = 16 * 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
 fn walk_stdt_radix(
     nodes: &[(u32, u32, u8)],
     guids: &[FmodGuid],
     str_pool: &[u8],
     idx: usize,
-    prefix: &str,
+    depth: usize,
+    prefix: &mut String,
+    visited: &mut [bool],
+    total_bytes: &mut usize,
     out: &mut HashMap<FmodGuid, String>,
 ) {
+    if depth >= MAX_STDT_DEPTH || *total_bytes >= MAX_STDT_STRING_BYTES {
+        return;
+    }
     let Some(&(str_off, child_or_guid, num_children)) = nodes.get(idx) else {
         return;
     };
-    let mut cur = prefix.to_string();
+    // Each STDT radix-tree node is visited at most once (prevents both cycles and exponential DAG blowup).
+    if visited[idx] {
+        return;
+    }
+    visited[idx] = true;
+
+    let saved_len = prefix.len();
     if str_off != 0x00FF_FFFF {
         let start = str_off as usize;
         if start < str_pool.len() {
             let tail = &str_pool[start..];
             let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-            cur.push_str(&String::from_utf8_lossy(&tail[..end]));
+            prefix.push_str(&String::from_utf8_lossy(&tail[..end]));
         }
     }
     if num_children == 0 {
         if let Some(&g) = guids.get(child_or_guid as usize) {
-            out.insert(g, cur);
+            *total_bytes = total_bytes.saturating_add(prefix.len());
+            if *total_bytes <= MAX_STDT_STRING_BYTES {
+                out.insert(g, prefix.clone());
+            }
         }
-    } else {
+    } else if prefix.len() <= 4096 {
+        let base = child_or_guid as usize;
         for c in 0..usize::from(num_children) {
+            let Some(next_idx) = base.checked_add(c) else {
+                break;
+            };
             walk_stdt_radix(
                 nodes,
                 guids,
                 str_pool,
-                child_or_guid as usize + c,
-                &cur,
+                next_idx,
+                depth + 1,
+                prefix,
+                visited,
+                total_bytes,
                 out,
             );
+            if *total_bytes >= MAX_STDT_STRING_BYTES {
+                break;
+            }
         }
     }
+    prefix.truncate(saved_len);
 }
 
 /// Matched RSF `AudioFMOD/*.bank` + `*.strings.bank` pair for a car.
@@ -1236,15 +1281,19 @@ fn read_packed_fixed_array(buf: &[u8], pos: usize) -> Option<(Vec<&[u8]>, usize)
     }
     let stride = usize::from(u16::from_le_bytes(buf[p..p + 2].try_into().ok()?));
     p += 2;
+    if stride == 0 {
+        return None;
+    }
     let total = cnt.checked_mul(stride)?;
-    if p + total > buf.len() {
+    let end = p.checked_add(total)?;
+    if end > buf.len() {
         return None;
     }
     let mut items = Vec::with_capacity(cnt);
     for i in 0..cnt {
         items.push(&buf[p + i * stride..p + (i + 1) * stride]);
     }
-    Some((items, p + total))
+    Some((items, end))
 }
 
 fn parse_prmb(b: &[u8]) -> Option<FmodParameterDef> {
@@ -1561,18 +1610,27 @@ fn resolve_event(
         }
     }
 
-    // Collect all instruments referenced by this event's PMLOs, deduplicating by instrument GUID
-    // and merging all `(param_name, start, end)` trigger ranges.
+    // Collect all instruments referenced by this event's PMLOs, deduplicating by PMLO & instrument
+    // GUID and merging `(param_name, start, end)` trigger ranges under a strict gate budget.
+    const MAX_EVENT_TRIGGER_GATES: usize = 65_536;
     let mut inst_order: Vec<FmodGuid> = Vec::new();
     let mut inst_ranges: HashMap<FmodGuid, Vec<(String, f32, f32)>> = HashMap::new();
+    let mut seen_pmlos: std::collections::HashSet<FmodGuid> = std::collections::HashSet::new();
+    let mut total_gates = 0usize;
     for pi in pmlo_items {
         let Some(pg) = FmodGuid::from_slice(pi) else {
             continue;
         };
+        if !seen_pmlos.insert(pg) {
+            continue;
+        }
         let Some(pmlo) = pmlos.get(&pg) else {
             continue;
         };
         for &(ig, x0, x1) in &pmlo.triggers {
+            if total_gates >= MAX_EVENT_TRIGGER_GATES {
+                break;
+            }
             if !inst_ranges.contains_key(&ig) {
                 inst_order.push(ig);
             }
@@ -1580,6 +1638,7 @@ fn resolve_event(
                 .entry(ig)
                 .or_default()
                 .push((pmlo.param_name.clone(), x0, x1));
+            total_gates += 1;
         }
     }
 
@@ -1852,6 +1911,8 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8]) -> Option<FmodBusEffect> {
     })
 }
 
+const MAX_BUS_GAIN_PATHS: usize = 256;
+
 /// Recursively resolves all dry and pre/post-fader `SEFF` -> `RBUS` gain paths from `bus_guid`
 /// to the event master bus (`MBUS`), collapsing identical multiband-EQ fan-out clones to unity.
 fn collect_bus_gain_paths(
@@ -1863,7 +1924,7 @@ fn collect_bus_gain_paths(
     visited: &mut Vec<FmodGuid>,
     out: &mut Vec<FmodGainPath>,
 ) {
-    if visited.len() >= 6 || visited.contains(&bus_guid) {
+    if out.len() >= MAX_BUS_GAIN_PATHS || visited.len() >= 6 || visited.contains(&bus_guid) {
         return;
     }
     let Some(bus) = buses.get(&bus_guid) else {
@@ -1877,6 +1938,9 @@ fn collect_bus_gain_paths(
 
     // 1. Pre-fader send effects (`a1` in `BUS `, bypasses this bus's own fader!).
     for eff_g in &bus.pre_effects {
+        if out.len() >= MAX_BUS_GAIN_PATHS {
+            break;
+        }
         if let Some(seff) = seffs.get(eff_g)
             && seff.level_db > -79.5
         {
@@ -1895,7 +1959,7 @@ fn collect_bus_gain_paths(
     }
 
     // 2. Dry fader path + post-fader send effects (`a2` in `BUS `).
-    if bus.volume_db > -79.5 {
+    if bus.volume_db > -79.5 && out.len() < MAX_BUS_GAIN_PATHS {
         let dry_db = acc_db + bus.volume_db;
         let mut dry_curves = acc_curves.to_vec();
         dry_curves.extend(bus.props.volume_db_curves.iter().cloned());
@@ -1906,6 +1970,9 @@ fn collect_bus_gain_paths(
         });
 
         for eff_g in &bus.post_effects {
+            if out.len() >= MAX_BUS_GAIN_PATHS {
+                break;
+            }
             if let Some(seff) = seffs.get(eff_g)
                 && seff.level_db > -79.5
             {
@@ -1927,8 +1994,24 @@ fn collect_bus_gain_paths(
     visited.pop();
 }
 
-/// Deduplicates identical parallel gain paths (such as 6-band multiband EQ splits whose bands
-/// recombine to unity gain at the downstream return bus).
+fn maps_equivalent(a: Option<&FmodMap>, b: Option<&FmodMap>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ma), Some(mb)) => {
+            ma.points.len() == mb.points.len()
+                && ma
+                    .points
+                    .iter()
+                    .zip(mb.points.iter())
+                    .all(|((ax, ay), (bx, by))| (ax - bx).abs() < 1e-3 && (ay - by).abs() < 1e-3)
+        }
+        _ => false,
+    }
+}
+
+/// Deduplicates truly identical parallel gain paths (such as 6-band multiband EQ splits whose bands
+/// recombine to unity gain at the downstream return bus), preserving distinct curve shapes, point
+/// types, and transfer maps.
 fn deduplicate_gain_paths(paths: Vec<FmodGainPath>) -> Vec<FmodGainPath> {
     let mut out: Vec<FmodGainPath> = Vec::with_capacity(paths.len());
     for p in paths {
@@ -1941,12 +2024,16 @@ fn deduplicate_gain_paths(paths: Vec<FmodGainPath>) -> Vec<FmodGainPath> {
                     .zip(p.volume_db_curves.iter())
                     .all(|(a, b)| {
                         a.param_name == b.param_name
+                            && maps_equivalent(a.map.as_ref(), b.map.as_ref())
                             && a.curve.points.len() == b.curve.points.len()
-                            && a.curve
-                                .points
-                                .iter()
-                                .zip(b.curve.points.iter())
-                                .all(|(pa, pb)| (pa.x - pb.x).abs() < 1e-3 && (pa.y - pb.y).abs() < 1e-3)
+                            && a.curve.points.iter().zip(b.curve.points.iter()).all(
+                                |(pa, pb)| {
+                                    (pa.x - pb.x).abs() < 1e-3
+                                        && (pa.y - pb.y).abs() < 1e-3
+                                        && (pa.shape - pb.shape).abs() < 1e-3
+                                        && pa.point_type == pb.point_type
+                                },
+                            )
                     })
         });
         if !dup {
@@ -2011,6 +2098,7 @@ fn build_layer_instrument(
         is_playlist,
         range_gates,
         looping: inst.loop_count < 0,
+        loop_count: inst.loop_count,
         base_volume_db,
         base_pitch_semitones,
         autopitch_param: inst.autopitch_param.clone(),
@@ -2058,5 +2146,42 @@ mod tests {
         assert!((step.eval(1.0) - 0.0).abs() < 1e-4);
         assert!((step.eval(1.4) - (-42.0)).abs() < 1e-4);
         assert!((step.eval(2.0) - (-42.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zero_stride_fixed_array_rejected_and_gain_path_dedup_checks_full_curve_semantics() {
+        // Non-empty fixed array with stride=0 must be rejected instead of materializing `cnt` items.
+        // varint(cnt=100) encoded as (100 << 1) | 1 = 201 = 0x00c9, stride = 0x0000
+        let zero_stride = [0xc9u8, 0x00, 0x00, 0x00];
+        assert!(read_packed_fixed_array(&zero_stride, 0).is_none());
+
+        // Equal knot (x, y) coordinates with different curve shape, point_type, or transfer map
+        // must NOT be collapsed by `deduplicate_gain_paths`.
+        let make_path = |shape: f32, point_type: u32, map: Option<FmodMap>| FmodGainPath {
+            base_volume_db: 0.0,
+            volume_db_curves: vec![FmodBoundCurve {
+                param_name: "rpms".to_string(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 1000.0, y: -20.0, shape, point_type },
+                        FmodCurvePoint { x: 5000.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map,
+            }],
+        };
+        let p_linear = make_path(0.0, 0, None);
+        let p_shaped = make_path(0.75, 0, None);
+        let p_scurve = make_path(0.75, 1, None);
+        let p_mapped = make_path(
+            0.0,
+            0,
+            Some(FmodMap {
+                points: vec![(-20.0, -40.0), (0.0, 0.0)],
+            }),
+        );
+        let p_dup = make_path(0.0, 0, None);
+        let deduped = deduplicate_gain_paths(vec![p_linear, p_shaped, p_scurve, p_mapped, p_dup]);
+        assert_eq!(deduped.len(), 4, "distinct curve shapes/types/maps must be preserved while true duplicate collapses");
     }
 }

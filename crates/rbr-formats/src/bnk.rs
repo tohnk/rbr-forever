@@ -230,7 +230,22 @@ impl FmodBank {
                 actual: format!("{magic:02x?}"),
             });
         }
-        let _riff_size = r.read_u32()?;
+        let riff_size = r.read_u32()? as usize;
+        let riff_end = 8usize
+            .checked_add(riff_size)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "RIFF",
+                detail: format!("overflowing RIFF size {riff_size}"),
+            })?;
+        if riff_end < 12 || riff_end > data.len() {
+            return Err(FormatError::InvalidData {
+                context: "RIFF",
+                detail: format!("RIFF extent {riff_end} out of bounds (file len {})", data.len()),
+            });
+        }
+        let riff_slice = &data[..riff_end];
+        let mut r = Reader::new(riff_slice);
+        r.seek(8)?;
         let form = r.read_array::<4>()?;
         if &form != FEV_FORM {
             return Err(FormatError::InvalidMagic {
@@ -247,21 +262,26 @@ impl FmodBank {
             let chunk_size = r.read_u32()? as usize;
             let body_start = r.pos();
             if chunk_size > r.remaining() {
-                break;
+                return Err(FormatError::UnexpectedEof {
+                    offset: body_start,
+                    needed: chunk_size,
+                    available: r.remaining(),
+                });
             }
             match &chunk_id {
                 b"FMT " if chunk_size >= 4 => {
                     format_version = r.read_u32()?;
                 }
                 b"SND " => {
-                    let slice = &data[body_start..body_start + chunk_size];
+                    let slice = &riff_slice[body_start..body_start + chunk_size];
                     let mut search_off = 0usize;
                     while let Some(rel) = slice[search_off..]
                         .windows(4)
                         .position(|w| w == FSB5_MAGIC)
                     {
-                        let fsb_abs = body_start + search_off + rel;
-                        let sec = parse_fsb5(data, fsb_abs)?;
+                        let fsb_rel = search_off + rel;
+                        let fsb_abs = body_start + fsb_rel;
+                        let sec = parse_fsb5(&slice[fsb_rel..], fsb_abs)?;
                         let next_abs = sec
                             .samples
                             .last()
@@ -276,8 +296,8 @@ impl FmodBank {
                 }
                 _ => {}
             }
-            let padded = chunk_size + (chunk_size & 1);
-            let next = body_start.saturating_add(padded).min(data.len());
+            let padded = chunk_size.saturating_add(chunk_size & 1);
+            let next = body_start.saturating_add(padded).min(riff_slice.len());
             r.seek(next)?;
         }
 
@@ -414,10 +434,11 @@ fn decode_fsb5_vorbis(
         detail: format!("crc={crc:#010x}: {e}"),
     })?;
 
+    const MAX_DECODED_VORBIS_SAMPLES: usize = 16_777_216;
     let ch = usize::from(ident.audio_channels).max(1);
     let inv_ch = 1.0f32 / (ch as f32 * 32768.0);
     let mut pwr = PreviousWindowRight::new();
-    let mut out = Vec::with_capacity(smp.sample_count as usize);
+    let mut out = Vec::with_capacity((smp.sample_count as usize).min(65_536));
 
     let mut pos = 0usize;
     while pos + 2 <= payload.len() {
@@ -436,6 +457,15 @@ fn decode_fsb5_vorbis(
             }
         })?;
         let n_frames = decoded.first().map_or(0, Vec::len);
+        if out.len().saturating_add(n_frames) > MAX_DECODED_VORBIS_SAMPLES {
+            return Err(FormatError::InvalidData {
+                context: "FSB5 Vorbis",
+                detail: format!(
+                    "decoded PCM length for sample '{}' exceeds budget ({MAX_DECODED_VORBIS_SAMPLES} samples)",
+                    smp.name
+                ),
+            });
+        }
         for f in 0..n_frames {
             let mut sum = 0.0f32;
             for channel_buf in &decoded {
@@ -534,12 +564,11 @@ impl PeImage {
         };
 
         let sec_off = opt_off + opt_size;
-        let mut sections = Vec::with_capacity(num_sections);
-        for i in 0..num_sections {
+        let max_sections = bytes.len().saturating_sub(sec_off) / 40;
+        let actual_sections = num_sections.min(max_sections);
+        let mut sections = Vec::with_capacity(actual_sections);
+        for i in 0..actual_sections {
             let o = sec_off + i * 40;
-            if o + 40 > bytes.len() {
-                break;
-            }
             let vsize = u32::from_le_bytes(bytes[o + 8..o + 12].try_into().unwrap());
             let vaddr = u32::from_le_bytes(bytes[o + 12..o + 16].try_into().unwrap());
             let rsize = u32::from_le_bytes(bytes[o + 16..o + 20].try_into().unwrap());
@@ -560,7 +589,12 @@ impl PeImage {
         for &(vaddr, vsize, raddr, rsize) in &self.sections {
             let span = vsize.max(rsize);
             if rva32 >= vaddr && rva32 < vaddr.saturating_add(span) {
-                return Some((raddr + (rva32 - vaddr)) as usize);
+                let delta = rva32 - vaddr;
+                if delta >= rsize {
+                    return None;
+                }
+                let raw = raddr.checked_add(delta)?;
+                return usize::try_from(raw).ok();
             }
         }
         None
@@ -644,9 +678,8 @@ pub fn ieee_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn parse_fsb5(data: &[u8], base: usize) -> Result<Fsb5Section> {
-    let mut r = Reader::new(data);
-    r.seek(base)?;
+fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
+    let mut r = Reader::new(snd_tail);
     let magic = r.read_array::<4>()?;
     if &magic != FSB5_MAGIC {
         return Err(FormatError::InvalidMagic {
@@ -663,23 +696,48 @@ fn parse_fsb5(data: &[u8], base: usize) -> Result<Fsb5Section> {
     let mode = Fsb5Mode::from_u32(mode_raw);
 
     // FSB5 v1 header is 60 bytes; v0 header is 64 bytes.
-    let header_len = if version == 0 { 64 } else { 60 };
-    let shdr_start = base + header_len;
-    let name_start = shdr_start + shdr_size;
-    let data_base = name_start + name_size;
-    if data_base + data_size > data.len() {
+    let header_len: usize = if version == 0 { 64 } else { 60 };
+    let shdr_start = header_len;
+    let name_start = shdr_start
+        .checked_add(shdr_size)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "FSB5",
+            detail: format!("overflowing shdr_size {shdr_size}"),
+        })?;
+    let data_base = name_start
+        .checked_add(name_size)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "FSB5",
+            detail: format!("overflowing name_size {name_size}"),
+        })?;
+    let data_end_rel = data_base
+        .checked_add(data_size)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "FSB5",
+            detail: format!("overflowing data_size {data_size}"),
+        })?;
+    if data_end_rel > snd_tail.len() {
         return Err(FormatError::UnexpectedEof {
-            offset: data_base,
+            offset: abs_base.saturating_add(data_base),
             needed: data_size,
-            available: data.len().saturating_sub(data_base),
+            available: snd_tail.len().saturating_sub(data_base),
+        });
+    }
+    if num_samples > shdr_size / 8 {
+        return Err(FormatError::InvalidData {
+            context: "FSB5",
+            detail: format!(
+                "num_samples {num_samples} exceeds sample-header section capacity ({} bytes)",
+                shdr_size
+            ),
         });
     }
 
-    // Parse sample headers (64-bit packed word + optional chunk chain).
-    r.seek(shdr_start)?;
+    // Parse sample headers fenced strictly inside `[shdr_start..name_start]`.
+    let mut sr = Reader::new(&snd_tail[shdr_start..name_start]);
     let mut raw_samples = Vec::with_capacity(num_samples);
     for idx in 0..num_samples {
-        let word = r.read_u64()?;
+        let word = sr.read_u64()?;
         let has_chunks = (word & 1) != 0;
         let freq_idx = ((word >> 1) & 0xF) as usize;
         let mut sample_rate = FSB5_FREQUENCIES[freq_idx];
@@ -692,29 +750,42 @@ fn parse_fsb5(data: &[u8], base: usize) -> Result<Fsb5Section> {
 
         if has_chunks {
             loop {
-                let ch = r.read_u32()?;
+                let ch = sr.read_u32()?;
                 let more = (ch & 1) != 0;
                 let csize = ((ch >> 1) & 0x00FF_FFFF) as usize;
                 let ctype = (ch >> 25) & 0x7F;
-                let cstart = r.pos();
+                let cstart = sr.pos();
+                let cend = cstart
+                    .checked_add(csize)
+                    .ok_or_else(|| FormatError::InvalidData {
+                        context: "FSB5",
+                        detail: format!("overflowing metadata chunk size {csize}"),
+                    })?;
+                if cend > shdr_size {
+                    return Err(FormatError::UnexpectedEof {
+                        offset: abs_base.saturating_add(shdr_start + cstart),
+                        needed: csize,
+                        available: shdr_size.saturating_sub(cstart),
+                    });
+                }
                 match ctype {
                     1 if csize >= 1 => {
-                        channels = u32::from(r.read_u8()?);
+                        channels = u32::from(sr.read_u8()?);
                     }
                     2 if csize >= 4 => {
-                        sample_rate = r.read_u32()?;
+                        sample_rate = sr.read_u32()?;
                     }
                     3 if csize >= 8 => {
-                        let l0 = r.read_u32()?;
-                        let l1 = r.read_u32()?;
+                        let l0 = sr.read_u32()?;
+                        let l1 = sr.read_u32()?;
                         loop_points = Some((l0, l1));
                     }
                     11 if csize >= 4 => {
-                        vorbis_crc32 = Some(r.read_u32()?);
+                        vorbis_crc32 = Some(sr.read_u32()?);
                     }
                     _ => {}
                 }
-                r.seek(cstart + csize)?;
+                sr.seek(cend)?;
                 if !more {
                     break;
                 }
@@ -732,22 +803,41 @@ fn parse_fsb5(data: &[u8], base: usize) -> Result<Fsb5Section> {
         ));
     }
 
-    // Read optional FSB5 name table (`[u32; num_samples]` offsets relative to `name_start`).
+    // Read optional FSB5 name table (`[u32; num_samples]` offsets relative to `name_start`),
+    // caching decoded offsets and bounding total materialized string bytes.
+    const MAX_FSB5_NAME_BYTES: usize = 8 * 1024 * 1024;
     let mut names = vec![String::new(); num_samples];
-    if name_size >= num_samples * 4 {
-        let mut nr = Reader::new(data);
-        nr.seek(name_start)?;
+    if name_size >= num_samples.saturating_mul(4) {
+        let name_slice = &snd_tail[name_start..data_base];
+        let mut nr = Reader::new(name_slice);
+        let mut decoded_cache: HashMap<usize, String> = HashMap::new();
+        let mut total_name_bytes = 0usize;
         for slot in &mut names {
             let rel = nr.read_u32()? as usize;
-            let abs = name_start + rel;
-            if abs < data_base {
-                let slice = &data[abs..data_base];
-                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-                *slot = decode_latin1(&slice[..end]);
+            if rel < name_slice.len() {
+                let s = if let Some(cached) = decoded_cache.get(&rel) {
+                    cached.clone()
+                } else {
+                    let tail = &name_slice[rel..];
+                    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                    let dec = decode_latin1(&tail[..end]);
+                    decoded_cache.insert(rel, dec.clone());
+                    dec
+                };
+                total_name_bytes = total_name_bytes.saturating_add(s.len());
+                if total_name_bytes > MAX_FSB5_NAME_BYTES {
+                    return Err(FormatError::InvalidData {
+                        context: "FSB5",
+                        detail: "materialized FSB5 sample names exceed budget".to_string(),
+                    });
+                }
+                *slot = s;
             }
         }
     }
 
+    let abs_data_base = abs_base.saturating_add(data_base);
+    let abs_data_limit = abs_data_base.saturating_add(data_size);
     let mut samples = Vec::with_capacity(num_samples);
     for i in 0..num_samples {
         let (idx, sample_rate, channels, sample_count, loop_points, vorbis_crc32, rel_off) =
@@ -757,10 +847,11 @@ fn parse_fsb5(data: &[u8], base: usize) -> Result<Fsb5Section> {
         } else {
             data_size
         };
-        let data_start = data_base + rel_off;
-        let data_end = (data_base + next_rel)
+        let data_start = abs_data_base.saturating_add(rel_off).min(abs_data_limit);
+        let data_end = abs_data_base
+            .saturating_add(next_rel)
             .max(data_start)
-            .min(data_base + data_size);
+            .min(abs_data_limit);
         samples.push(Fsb5Sample {
             index: idx,
             name: std::mem::take(&mut names[i]),
@@ -775,7 +866,7 @@ fn parse_fsb5(data: &[u8], base: usize) -> Result<Fsb5Section> {
     }
 
     Ok(Fsb5Section {
-        file_offset: base,
+        file_offset: abs_base,
         version,
         mode,
         samples,
@@ -797,5 +888,22 @@ mod tests {
     #[test]
     fn ieee_crc32_matches_standard_check_vector() {
         assert_eq!(ieee_crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn pe_va_to_raw_rejects_overflow_and_virtual_bss_tail() {
+        let pe = PeImage {
+            is_64bit: false,
+            image_base: 0x1000_0000,
+            sections: vec![
+                // Overflowing raddr + delta in u32
+                (0x1000, 0x2000, 0xFFFF_FF00, 0x2000),
+                // Virtual size > raw size (BSS tail has no file backing)
+                (0x4000, 0x2000, 0x0400, 0x0100),
+            ],
+        };
+        assert_eq!(pe.va_to_raw(0x1000_1200), None);
+        assert_eq!(pe.va_to_raw(0x1000_4080), Some(0x0480));
+        assert_eq!(pe.va_to_raw(0x1000_4100), None);
     }
 }

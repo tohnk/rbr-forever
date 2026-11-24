@@ -15,7 +15,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
@@ -288,8 +287,13 @@ impl BtbZipBundle {
         if let (Some(zip), Some(entry_name)) = (self.zip.as_mut(), self.by_basename.get(&key))
             && let Ok(mut f) = zip.by_name(entry_name)
         {
-            let mut buf = Vec::with_capacity(f.size() as usize);
-            if f.read_to_end(&mut buf).is_ok() {
+            let sz = f.size();
+            if let Ok(buf) = crate::vfs::read_zip_entry_bounded(
+                &mut f,
+                sz,
+                crate::vfs::MAX_ZIP_MEMBER_BYTES,
+                entry_name,
+            ) {
                 return Some(buf);
             }
         }
@@ -471,15 +475,20 @@ fn load_driveline(dir: &Path) -> Vec<LbsDrivelinePoint> {
         .get_unquoted("count")
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    let mut pts = Vec::with_capacity(count);
-    for i in 0..count {
-        let key = format!("K{i}");
-        let Some(val) = sec.get_unquoted(&key) else {
-            continue;
-        };
+    let mut indexed: Vec<(usize, &str)> = sec
+        .iter()
+        .filter_map(|(k, v)| {
+            let rest = k.strip_prefix('K').or_else(|| k.strip_prefix('k'))?;
+            let idx = rest.parse::<usize>().ok()?;
+            (idx < count).then_some((idx, v.trim().trim_matches('"')))
+        })
+        .collect();
+    indexed.sort_by_key(|(i, _)| *i);
+    let mut pts = Vec::with_capacity(indexed.len());
+    for (_, val) in indexed {
         let nums: Vec<f32> = val
             .split(',')
-            .filter_map(|t| t.trim().parse::<f32>().ok())
+            .filter_map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
             .collect();
         if nums.len() >= 7 {
             pts.push(LbsDrivelinePoint {
@@ -509,11 +518,20 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
     let mut splits = Vec::new();
     let mut callouts = Vec::new();
 
-    for i in 0..count {
-        let sec_name = format!("P{i}");
-        let Some(sec) = doc.section(&sec_name) else {
-            continue;
-        };
+    let mut indexed_secs: Vec<(usize, &crate::ini::IniSection)> = doc
+        .sections()
+        .filter_map(|sec| {
+            let rest = sec
+                .name
+                .strip_prefix('P')
+                .or_else(|| sec.name.strip_prefix('p'))?;
+            let idx = rest.parse::<usize>().ok()?;
+            (idx < count).then_some((idx, sec))
+        })
+        .collect();
+    indexed_secs.sort_by_key(|(i, _)| *i);
+
+    for (_, sec) in indexed_secs {
         let Some(raw_type) = sec
             .get_unquoted("type")
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -702,12 +720,19 @@ fn load_mat_maps(dir: &Path) -> HashMap<String, BtbMatMap> {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
 
-    let mut maps = HashMap::with_capacity(count);
-    for i in 0..count {
-        let sec_name = format!("MAP{i}");
-        let Some(sec) = doc.section(&sec_name) else {
-            continue;
-        };
+    let mut indexed_maps: Vec<(usize, &crate::ini::IniSection)> = doc
+        .sections()
+        .filter_map(|sec| {
+            let low = sec.name.to_ascii_lowercase();
+            let rest = low.strip_prefix("map")?;
+            let idx = rest.parse::<usize>().ok()?;
+            (idx < count).then_some((idx, sec))
+        })
+        .collect();
+    indexed_maps.sort_by_key(|(i, _)| *i);
+
+    let mut maps = HashMap::with_capacity(indexed_maps.len());
+    for (_, sec) in indexed_maps {
         let tex_base = sec
             .get_unquoted("texture")
             .map(basename_lower)
@@ -746,12 +771,20 @@ fn load_objectlist(dir: &Path) -> Result<Vec<BtbObjectDef>> {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
 
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
+    let mut indexed_objs: Vec<(usize, &crate::ini::IniSection)> = doc
+        .sections()
+        .filter_map(|sec| {
+            let low = sec.name.to_ascii_lowercase();
+            let rest = low.strip_prefix("object_")?;
+            let idx = rest.parse::<usize>().ok()?;
+            (idx < count).then_some((idx, sec))
+        })
+        .collect();
+    indexed_objs.sort_by_key(|(i, _)| *i);
+
+    let mut out = Vec::with_capacity(indexed_objs.len());
+    for (i, sec) in indexed_objs {
         let sec_name = format!("Object_{i}");
-        let Some(sec) = doc.section(&sec_name) else {
-            continue;
-        };
         let Some(file_stem) = sec.get_unquoted("file").map(str::to_string) else {
             continue;
         };

@@ -1816,6 +1816,7 @@ pub fn flat_test_stage_with_surfaces(
         has_brake_wall: false,
         brake_wall: None,
         water_volumes: Vec::new(),
+        wet_water_volumes: Vec::new(),
     };
     let mat_set = MaterialSet {
         name: "standard dry new".to_string(),

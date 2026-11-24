@@ -38,15 +38,19 @@ impl LocaleStringTable {
             });
         }
         let count = r.read_u32()? as usize;
-        if count > 200_000 {
+        if count > 200_000 || count.saturating_mul(8) > r.remaining() {
             return Err(FormatError::InvalidData {
                 context: "bstrings",
                 detail: format!("implausible string count {count}"),
             });
         }
 
+        const MAX_LOCALE_DECODED_BYTES: usize = 32 * 1024 * 1024;
         let mut entries = HashMap::with_capacity(count);
         let mut upper_index = HashMap::with_capacity(count);
+        let mut key_cache: HashMap<usize, String> = HashMap::new();
+        let mut val_cache: HashMap<usize, String> = HashMap::new();
+        let mut total_decoded_bytes = 0usize;
         for i in 0..count {
             let key_off = r.read_u32()? as usize;
             let val_off = r.read_u32()? as usize;
@@ -60,25 +64,48 @@ impl LocaleStringTable {
                 });
             }
 
-            let key_slice = &data[key_off..];
-            let key_end = key_slice
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(key_slice.len());
-            let key = decode_latin1(&key_slice[..key_end]);
+            let key = if let Some(cached) = key_cache.get(&key_off) {
+                cached.clone()
+            } else {
+                let key_slice = &data[key_off..];
+                let key_end = key_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(key_slice.len());
+                let dec = decode_latin1(&key_slice[..key_end]);
+                key_cache.insert(key_off, dec.clone());
+                dec
+            };
 
-            let val_slice = &data[val_off..];
-            let mut units = Vec::new();
-            let mut pos = 0usize;
-            while pos + 1 < val_slice.len() {
-                let u = u16::from_le_bytes([val_slice[pos], val_slice[pos + 1]]);
-                if u == 0 {
-                    break;
+            let val = if let Some(cached) = val_cache.get(&val_off) {
+                cached.clone()
+            } else {
+                let val_slice = &data[val_off..];
+                let mut units = Vec::new();
+                let mut pos = 0usize;
+                while pos + 1 < val_slice.len() {
+                    let u = u16::from_le_bytes([val_slice[pos], val_slice[pos + 1]]);
+                    if u == 0 {
+                        break;
+                    }
+                    units.push(u);
+                    pos += 2;
                 }
-                units.push(u);
-                pos += 2;
+                let dec = String::from_utf16_lossy(&units);
+                val_cache.insert(val_off, dec.clone());
+                dec
+            };
+
+            total_decoded_bytes = total_decoded_bytes
+                .saturating_add(key.len().saturating_mul(2))
+                .saturating_add(val.len());
+            if total_decoded_bytes > MAX_LOCALE_DECODED_BYTES {
+                return Err(FormatError::InvalidData {
+                    context: "bstrings",
+                    detail: "decoded locale string table exceeds memory budget".to_string(),
+                });
             }
-            let val = String::from_utf16_lossy(&units);
+
             let upper = key.to_ascii_uppercase();
             upper_index.insert(upper, key.clone());
             entries.insert(key, val);

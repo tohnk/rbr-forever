@@ -60,6 +60,16 @@ impl EngSound {
         for _ in 0..band_count {
             total_parts = total_parts.saturating_add(r.read_u32()? as usize);
         }
+        let max_possible_parts = r.remaining() / 36;
+        if total_parts > 4096 || total_parts > max_possible_parts {
+            return Err(FormatError::InvalidData {
+                context: "eng",
+                detail: format!(
+                    "implausible total PART count {total_parts} for {} remaining bytes",
+                    r.remaining()
+                ),
+            });
+        }
 
         let mut parts = Vec::with_capacity(total_parts);
         for _ in 0..total_parts {
@@ -96,7 +106,13 @@ impl EngSound {
             let _wave_ver = r.read_u32()?;
             let sample_rate = r.read_u32()?;
             let sample_count = r.read_u32()? as usize;
-            let pcm_bytes = r.read_bytes(sample_count.saturating_mul(2))?;
+            let pcm_len = sample_count
+                .checked_mul(2)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "eng.wave",
+                    detail: format!("overflowing sample count {sample_count}"),
+                })?;
+            let pcm_bytes = r.read_bytes(pcm_len)?;
             let mut samples = Vec::with_capacity(sample_count);
             for chunk in pcm_bytes.as_chunks::<2>().0 {
                 let s = i16::from_le_bytes(*chunk);

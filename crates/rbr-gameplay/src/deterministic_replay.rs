@@ -123,7 +123,7 @@ pub fn simulate_rpl_deterministically(
     let substeps_per_input = (300u32.div_ceil(input_hz)).clamp(1, 10) as usize;
     let effective_sample_hz = opts.sample_hz.clamp(5.0, 300.0);
     let sample_stride_steps = ((300.0 / effective_sample_hz).round() as usize).max(1);
-    let max_input_frames = opts.max_input_frames.unwrap_or(usize::MAX);
+    let max_input_frames = opts.max_input_frames.unwrap_or(5_000_000).min(5_000_000);
 
     let est_frames = (rpl.expanded_frame_count() as usize)
         .min(max_input_frames)

@@ -200,14 +200,38 @@ impl RbrVfs {
     }
 }
 
+/// Maximum decompressed byte budget for a single `.rbz`/`.zip` archive member (64 MiB;
+/// comfortably above the largest observed 22.3 MiB shipped asset while preventing runaway expansion).
+pub(crate) const MAX_ZIP_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads a ZIP member with capped preallocation and an enforced maximum output byte budget.
+pub(crate) fn read_zip_entry_bounded<R: Read>(
+    entry: &mut R,
+    advertised_size: u64,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let init_cap = advertised_size.min(max_bytes).min(1024 * 1024) as usize;
+    let mut buf = Vec::with_capacity(init_cap);
+    entry.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(FormatError::InvalidData {
+            context: "zip",
+            detail: format!(
+                "archive member '{label}' decompressed size exceeds {max_bytes} byte limit"
+            ),
+        });
+    }
+    Ok(buf)
+}
+
 /// Reads a single named entry out of a `.rbz` ZIP archive (case-insensitive fallback).
 pub fn read_rbz_entry(archive_path: &Path, entry_name: &str) -> Result<Vec<u8>> {
     let file = File::open(archive_path)?;
     let mut zip = ZipArchive::new(file)?;
     if let Ok(mut entry) = zip.by_name(entry_name) {
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf)?;
-        return Ok(buf);
+        let sz = entry.size();
+        return read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, entry_name);
     }
 
     let want = normalize_rel_path(entry_name);
@@ -221,9 +245,8 @@ pub fn read_rbz_entry(archive_path: &Path, entry_name: &str) -> Result<Vec<u8>> 
     }
     let idx = found_idx.ok_or_else(|| FormatError::NotFound(entry_name.to_string()))?;
     let mut entry = zip.by_index(idx)?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
-    Ok(buf)
+    let sz = entry.size();
+    read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, entry_name)
 }
 
 /// Lists all non-directory entry names inside a `.rbz` ZIP archive.
@@ -301,5 +324,22 @@ impl CarPhysicsSource {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_zip_reader_caps_oversized_member() {
+        let payload = vec![0u8; 4096];
+        let mut cursor = std::io::Cursor::new(payload.as_slice());
+        assert!(read_zip_entry_bounded(&mut cursor, 4096, 4096, "ok.bin").is_ok());
+        let mut cursor2 = std::io::Cursor::new(payload.as_slice());
+        assert!(matches!(
+            read_zip_entry_bounded(&mut cursor2, u64::MAX, 1024, "too_big.bin"),
+            Err(FormatError::InvalidData { context: "zip", .. })
+        ));
     }
 }

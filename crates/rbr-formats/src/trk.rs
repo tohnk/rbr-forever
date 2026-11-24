@@ -155,7 +155,7 @@ fn parse_driveline_chunk(payload: &[u8]) -> Result<Vec<TrkDrivelinePoint>> {
 fn parse_shape_meshes_chunk(payload: &[u8]) -> Result<Vec<ShapeCollisionMesh>> {
     let mut r = Reader::new(payload);
     let mesh_count = r.read_u32()? as usize;
-    if mesh_count > 65_536 {
+    if mesh_count > 65_536 || mesh_count.saturating_mul(23) > r.remaining() {
         return Err(FormatError::InvalidData {
             context: "trk.shape_meshes",
             detail: format!("implausible collision mesh count: {mesh_count}"),
@@ -187,10 +187,16 @@ fn parse_shape_meshes_chunk(payload: &[u8]) -> Result<Vec<ShapeCollisionMesh>> {
         };
 
         let vert_count = r.read_u32()? as usize;
-        if vert_count.saturating_mul(12) > r.remaining() {
+        let vert_bytes = vert_count
+            .checked_mul(12)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "trk.shape_meshes",
+                detail: format!("overflowing vertex count {vert_count}"),
+            })?;
+        if vert_bytes > r.remaining() {
             return Err(FormatError::UnexpectedEof {
                 offset: r.pos(),
-                needed: vert_count.saturating_mul(12),
+                needed: vert_bytes,
                 available: r.remaining(),
             });
         }
@@ -200,10 +206,16 @@ fn parse_shape_meshes_chunk(payload: &[u8]) -> Result<Vec<ShapeCollisionMesh>> {
         }
 
         let tri_count = r.read_u32()? as usize;
-        if tri_count.saturating_mul(13) > r.remaining() {
+        let tri_bytes = tri_count
+            .checked_mul(13)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "trk.shape_meshes",
+                detail: format!("overflowing triangle count {tri_count}"),
+            })?;
+        if tri_bytes > r.remaining() {
             return Err(FormatError::UnexpectedEof {
                 offset: r.pos(),
-                needed: tri_count.saturating_mul(13),
+                needed: tri_bytes,
                 available: r.remaining(),
             });
         }
@@ -220,10 +232,16 @@ fn parse_shape_meshes_chunk(payload: &[u8]) -> Result<Vec<ShapeCollisionMesh>> {
         }
 
         let inst_count = r.read_u32()? as usize;
-        if inst_count.saturating_mul(44) > r.remaining() {
+        let inst_bytes = inst_count
+            .checked_mul(44)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "trk.shape_meshes",
+                detail: format!("overflowing instance count {inst_count}"),
+            })?;
+        if inst_bytes > r.remaining() {
             return Err(FormatError::UnexpectedEof {
                 offset: r.pos(),
-                needed: inst_count.saturating_mul(44),
+                needed: inst_bytes,
                 available: r.remaining(),
             });
         }

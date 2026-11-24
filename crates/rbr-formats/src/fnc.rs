@@ -44,7 +44,7 @@ impl FncFile {
             });
         }
         let fence_count = r.read_u32()? as usize;
-        if fence_count > 100_000 {
+        if fence_count > 100_000 || fence_count.saturating_mul(44) > r.remaining() {
             return Err(FormatError::InvalidData {
                 context: "fnc",
                 detail: format!("implausible fence count: {fence_count}"),
@@ -95,6 +95,12 @@ impl FncFile {
             let tex_count = r.read_u32()? as usize;
             if tex_count > 0 {
                 let name_stride = r.read_u32()? as usize;
+                if name_stride == 0 {
+                    return Err(FormatError::InvalidData {
+                        context: "fnc.textures",
+                        detail: format!("zero texture name stride for {tex_count} textures"),
+                    });
+                }
                 let needed = tex_count.checked_mul(name_stride).ok_or_else(|| FormatError::InvalidData {
                     context: "fnc.textures",
                     detail: format!("overflowing texture table {tex_count} * {name_stride}"),
@@ -106,6 +112,7 @@ impl FncFile {
                         available: r.remaining(),
                     });
                 }
+                texture_names.reserve(tex_count);
                 for _ in 0..tex_count {
                     texture_names.push(r.read_fixed_cstr(name_stride)?);
                 }
