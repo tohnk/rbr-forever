@@ -269,40 +269,40 @@ impl LspDocument {
 }
 
 fn collect_def_managers<'a>(root: &'a LspValue, out: &mut Vec<LspDefEntry<'a>>) {
-    let mut stack: Vec<&'a LspValue> = vec![root];
-    while let Some(node) = stack.pop() {
-        let Some(items) = node.as_list() else {
+    let Some(root_items) = root.as_list() else {
+        return;
+    };
+    let mut stack: Vec<(&'a [LspValue], usize)> = vec![(root_items, 0)];
+    while let Some((items, idx)) = stack.last_mut() {
+        if *idx >= items.len() {
+            stack.pop();
             continue;
-        };
-        let mut pending: Vec<&'a LspValue> = Vec::new();
-        let mut i = 0;
-        while i < items.len() {
-            if let LspValue::Atom(a) = &items[i]
-                && a.eq_ignore_ascii_case("DefManager")
-                && let Some(defs) = items.get(i + 1).and_then(LspValue::as_list)
-            {
-                for def in defs {
-                    if let Some(pair) = def.as_list()
-                        && pair.len() >= 2
-                        && let Some(def_type) = pair[0].as_str()
-                        && let Some(inner) = pair[1].as_list()
-                        && let Some(def_name) = inner.first().and_then(LspValue::as_str)
-                    {
-                        out.push(LspDefEntry {
-                            def_type,
-                            def_name,
-                            body: &inner[1..],
-                        });
-                    }
-                }
-                i += 2;
-                continue;
-            }
-            pending.push(&items[i]);
-            i += 1;
         }
-        for child in pending.into_iter().rev() {
-            stack.push(child);
+        let i = *idx;
+        if let LspValue::Atom(a) = &items[i]
+            && a.eq_ignore_ascii_case("DefManager")
+            && let Some(defs) = items.get(i + 1).and_then(LspValue::as_list)
+        {
+            for def in defs {
+                if let Some(pair) = def.as_list()
+                    && pair.len() >= 2
+                    && let Some(def_type) = pair[0].as_str()
+                    && let Some(inner) = pair[1].as_list()
+                    && let Some(def_name) = inner.first().and_then(LspValue::as_str)
+                {
+                    out.push(LspDefEntry {
+                        def_type,
+                        def_name,
+                        body: &inner[1..],
+                    });
+                }
+            }
+            *idx = i + 2;
+            continue;
+        }
+        *idx = i + 1;
+        if let Some(child_items) = items[i].as_list() {
+            stack.push((child_items, 0));
         }
     }
 }

@@ -1006,7 +1006,9 @@ impl CarPhysicsConfig {
     ///
     /// Provenance: rbr_sse_non4gb:0x0048de30, ngp_dll:0x100599d0, ngp_dll:0x10006610, ngp_dll:0x100452e0, ngp_dll:0x1005d0d0
     pub fn apply_setup(&mut self, setup: &rbr_formats::setup::CarSetupDoc) {
-        use rbr_formats::setup::{CarSetupRanges, NgpDiffTopology, validate_ngp_setup_bounds};
+        use rbr_formats::setup::{
+            CarSetupRanges, NgpDiffTopology, RangeSpec, validate_ngp_setup_bounds,
+        };
 
         let topo_for = |dt: DiffType| match dt {
             DiffType::Active => NgpDiffTopology::Active,
@@ -1033,9 +1035,36 @@ impl CarPhysicsConfig {
         } else {
             NgpDiffTopology::Open
         };
+        let mut ranges = CarSetupRanges::default();
+        if self.drive.bumpstop_stiffness_max > 0.0 {
+            let min = self.drive.bumpstop_stiffness_min.max(0.0);
+            let max = self.drive.bumpstop_stiffness_max.max(min);
+            let step = if self.drive.bumpstop_stiffness_step > 0.0 {
+                self.drive.bumpstop_stiffness_step
+            } else {
+                ranges.bumpstop_stiffness_front.step
+            };
+            let spec = RangeSpec::new(min, max, step);
+            ranges.bumpstop_stiffness_front = spec;
+            ranges.bumpstop_stiffness_rear = spec;
+        }
+        if self.drive.bumpstop_damping_max > 0.0 {
+            let min = self.drive.bumpstop_damping_min.max(0.0);
+            let max = self.drive.bumpstop_damping_max.max(min);
+            let step = if self.drive.bumpstop_damping_step > 0.0 {
+                self.drive.bumpstop_damping_step
+            } else {
+                ranges.bumpstop_damping_bump_front.step
+            };
+            let spec = RangeSpec::new(min, max, step);
+            ranges.bumpstop_damping_bump_front = spec;
+            ranges.bumpstop_damping_rebound_front = spec;
+            ranges.bumpstop_damping_bump_rear = spec;
+            ranges.bumpstop_damping_rebound_rear = spec;
+        }
         let _ = validate_ngp_setup_bounds(
             &mut validated,
-            &CarSetupRanges::default(),
+            &ranges,
             center_topo,
             front_topo,
             rear_topo,

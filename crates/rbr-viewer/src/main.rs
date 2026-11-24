@@ -865,8 +865,13 @@ fn resimulate_rpl_to_recording(
     let vfs = RbrVfs::open_game_root(&cli.game_root)?;
     let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
+    let rpl_condition = if rpl.weather_mode == 2 {
+        "wet"
+    } else {
+        cli.condition.as_str()
+    };
     let stage_collision =
-        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.clone())?;
+        StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.clone())?;
     let dominant = stage_collision.dominant_surface();
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;

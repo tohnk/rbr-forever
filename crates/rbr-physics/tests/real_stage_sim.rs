@@ -3002,3 +3002,44 @@ fn p4p3_btb_moveable_ksh_prop_hshifter_manual_clutch_and_ignition_starter() {
         sim_m.state.engine_rpm
     );
 }
+
+#[test]
+fn apply_setup_respects_car_specific_ngp_bumpstop_ranges() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Physics/Abarth Grande Punto S2000/r_tarmac.lsp").is_file() {
+        return;
+    }
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let pack = rbr_physics::list_physics_packs(&root)
+        .into_iter()
+        .find(|p| p.name == "Abarth Grande Punto S2000")
+        .expect("Abarth Grande Punto S2000 pack");
+    let mut cfg = CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, StageSurface::Tarmac)
+        .expect("load Abarth Grande Punto S2000 tarmac");
+
+    // 650,000 is above the old hardcoded 600,000 default but valid for Abarth (max 750,000).
+    let valid_setup = rbr_formats::setup::CarSetupDoc {
+        bumpstop_stiffness_front_ngp: Some(650_000.0),
+        ..Default::default()
+    };
+    cfg.apply_setup(&valid_setup);
+    assert!(
+        (cfg.wheels[0].bumpstop_stiffness - 650_000.0).abs() < 1.0,
+        "expected 650,000 N/m preserved, got {}",
+        cfg.wheels[0].bumpstop_stiffness
+    );
+
+    // 760,000 exceeds Abarth's 750,000 max and must clamp to 750,000 (not 600,000).
+    let over_setup = rbr_formats::setup::CarSetupDoc {
+        bumpstop_stiffness_front_ngp: Some(760_000.0),
+        ..Default::default()
+    };
+    cfg.apply_setup(&over_setup);
+    assert!(
+        (cfg.wheels[0].bumpstop_stiffness - 750_000.0).abs() < 1.0,
+        "expected 760,000 N/m clamped to 750,000, got {}",
+        cfg.wheels[0].bumpstop_stiffness
+    );
+}

@@ -398,15 +398,15 @@ fn parse_mesh_block(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result
                 }
                 let body = j + 1;
                 if block_name.eq_ignore_ascii_case("MeshNormals") {
-                    i = parse_mesh_normals(tokens, body, mesh)?;
+                    i = parse_mesh_normals(tokens, body, tri_base, mesh)?;
                 } else if block_name.eq_ignore_ascii_case("MeshTextureCoords") {
-                    i = parse_mesh_uvs(tokens, body, mesh)?;
+                    i = parse_mesh_uvs(tokens, body, vert_base as usize, mesh)?;
                 } else if block_name.eq_ignore_ascii_case("MeshMaterialList") {
                     i = parse_material_list(tokens, body, &face_tri_counts, tri_base, mat_base, mesh)?;
                 } else if block_name.eq_ignore_ascii_case("DeclData") {
-                    i = parse_decl_data(tokens, body, mesh)?;
+                    i = parse_decl_data(tokens, body, vert_base as usize, mesh)?;
                 } else if block_name.eq_ignore_ascii_case("FVFData") {
-                    i = parse_fvf_data(tokens, body, mesh)?;
+                    i = parse_fvf_data(tokens, body, vert_base as usize, mesh)?;
                 } else {
                     i = skip_block(tokens, j);
                 }
@@ -417,7 +417,20 @@ fn parse_mesh_block(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result
     Ok(i)
 }
 
-fn parse_mesh_normals(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<usize> {
+fn parse_mesh_normals(
+    tokens: &[XToken],
+    start: usize,
+    tri_base: usize,
+    mesh: &mut XMesh,
+) -> Result<usize> {
+    if tri_base > 0 && mesh.tri_normal_indices.len() < tri_base {
+        if mesh.normals.is_empty() {
+            mesh.normals.push([0.0, 1.0, 0.0]);
+        }
+        mesh.tri_normal_indices.resize(tri_base, [0, 0, 0]);
+    } else if mesh.tri_normal_indices.len() > tri_base {
+        mesh.tri_normal_indices.truncate(tri_base);
+    }
     let norm_base = u32::try_from(mesh.normals.len()).map_err(|_| FormatError::InvalidData {
         context: "xfile.normals",
         detail: "cumulative normal count exceeds u32".to_string(),
@@ -464,9 +477,19 @@ fn parse_mesh_normals(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Resu
     Ok(skip_to_cbrace(tokens, s.finish_token()))
 }
 
-fn parse_mesh_uvs(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<usize> {
+fn parse_mesh_uvs(
+    tokens: &[XToken],
+    start: usize,
+    vert_base: usize,
+    mesh: &mut XMesh,
+) -> Result<usize> {
     let mut s = ScalarStream::new(tokens, start);
     let n_uvs = s.req_u32("xfile.uvs")? as usize;
+    if mesh.uv0.len() < vert_base {
+        mesh.uv0.resize(vert_base, [0.0, 0.0]);
+    } else if mesh.uv0.len() > vert_base {
+        mesh.uv0.truncate(vert_base);
+    }
     mesh.uv0.reserve(n_uvs.min(4096));
     for _ in 0..n_uvs {
         let u = s.req_f32("xfile.uvs")?;
@@ -579,7 +602,12 @@ fn parse_material_block(tokens: &[XToken], start: usize) -> (XMaterial, usize) {
 
 /// Decodes D3D9 `DeclData` (`nElements`, `VertexElement[nElements]`, `nDWords`, `DWORD[nDWords]`)
 /// extracting vertex blend weights (`Usage=1 BLENDWEIGHT`) and secondary UVs (`Usage=5, Index=1`).
-fn parse_decl_data(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<usize> {
+fn parse_decl_data(
+    tokens: &[XToken],
+    start: usize,
+    vert_base: usize,
+    mesh: &mut XMesh,
+) -> Result<usize> {
     let mut s = ScalarStream::new(tokens, start);
     let Some(n_elems) = s.next_u32() else {
         return Ok(skip_to_cbrace(tokens, start));
@@ -634,6 +662,11 @@ fn parse_decl_data(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<
         for elem in &elems {
             if elem.usage == 1 && elem.dwords >= 1 {
                 // D3DDECLUSAGE_BLENDWEIGHT -> f32 blend factor in [0..1]
+                if mesh.blend_weights.len() < vert_base {
+                    mesh.blend_weights.resize(vert_base, 0.0);
+                } else if mesh.blend_weights.len() > vert_base {
+                    mesh.blend_weights.truncate(vert_base);
+                }
                 mesh.blend_weights.reserve(n_verts);
                 for v in 0..n_verts {
                     let w = f32::from_bits(raw[v * stride_dwords + elem.offset_dwords]);
@@ -645,16 +678,25 @@ fn parse_decl_data(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<
                 && best_uv1_idx.is_none_or(|prev| elem.usage_idx >= prev)
             {
                 best_uv1_idx = Some(elem.usage_idx);
-                let prev_len = mesh.uv1.len();
-                mesh.uv1.truncate(prev_len);
+                if mesh.uv1.len() < vert_base {
+                    mesh.uv1.resize(vert_base, [0.0, 0.0]);
+                } else if mesh.uv1.len() > vert_base {
+                    mesh.uv1.truncate(vert_base);
+                }
                 mesh.uv1.reserve(n_verts);
                 for v in 0..n_verts {
                     let base = v * stride_dwords + elem.offset_dwords;
                     mesh.uv1
                         .push([f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]);
                 }
-            } else if elem.usage == 5 && elem.usage_idx == 0 && elem.dwords >= 2 && mesh.uv0.is_empty()
+            } else if elem.usage == 5
+                && elem.usage_idx == 0
+                && elem.dwords >= 2
+                && mesh.uv0.len() <= vert_base
             {
+                if mesh.uv0.len() < vert_base {
+                    mesh.uv0.resize(vert_base, [0.0, 0.0]);
+                }
                 mesh.uv0.reserve(n_verts);
                 for v in 0..n_verts {
                     let base = v * stride_dwords + elem.offset_dwords;
@@ -670,7 +712,12 @@ fn parse_decl_data(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<
 
 /// Decodes D3D9 `FVFData` (`dwFVF`, `nDWords`, `DWORD[nDWords]`) carrying 1 or 2 extra UV sets
 /// (`dwFVF` codes `0x102` = 258 or `0x202` = 514 in BTB `.x` meshes).
-fn parse_fvf_data(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<usize> {
+fn parse_fvf_data(
+    tokens: &[XToken],
+    start: usize,
+    vert_base: usize,
+    mesh: &mut XMesh,
+) -> Result<usize> {
     let mut s = ScalarStream::new(tokens, start);
     let Some(fvf) = s.next_u32() else {
         return Ok(skip_to_cbrace(tokens, start));
@@ -685,7 +732,10 @@ fn parse_fvf_data(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result<u
         }
         let n_verts = raw.len() / stride;
         let uv_off = (tex_count - 1) * 2;
-        if mesh.uv1.is_empty() {
+        if mesh.uv1.len() <= vert_base {
+            if mesh.uv1.len() < vert_base {
+                mesh.uv1.resize(vert_base, [0.0, 0.0]);
+            }
             mesh.uv1.reserve(n_verts);
             for v in 0..n_verts {
                 let base = v * stride + uv_off;

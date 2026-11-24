@@ -352,8 +352,13 @@ impl StageRecordBook {
             let Some(best_time_s) = sec.get_f32("best_time_s") else {
                 continue;
             };
+            let stage_spec = sec
+                .get_unquoted("stage_spec")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&sec.name)
+                .to_string();
             let rec = StageRecord {
-                stage_spec: sec.name.clone(),
+                stage_spec: stage_spec.clone(),
                 best_time_s,
                 split1_s: sec.get_f32("split1_s"),
                 split2_s: sec.get_f32("split2_s"),
@@ -363,7 +368,7 @@ impl StageRecordBook {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
             };
-            records.insert(sec.name.clone(), rec);
+            records.insert(stage_spec, rec);
         }
         Self { records }
     }
@@ -376,7 +381,25 @@ impl StageRecordBook {
         }
         let mut out = String::new();
         for rec in self.records.values() {
-            out.push_str(&format!("[{}]\n", rec.stage_spec));
+            let needs_escape = rec
+                .stage_spec
+                .chars()
+                .any(|c| matches!(c, '[' | ']' | '\r' | '\n'));
+            if needs_escape {
+                let safe: String = rec
+                    .stage_spec
+                    .chars()
+                    .map(|c| match c {
+                        '[' | ']' | '\r' | '\n' => '_',
+                        other => other,
+                    })
+                    .collect();
+                let hash = rbr_crc32(rec.stage_spec.as_bytes());
+                out.push_str(&format!("[{safe}#{hash:08x}]\n"));
+                out.push_str(&format!("stage_spec = \"{}\"\n", rec.stage_spec));
+            } else {
+                out.push_str(&format!("[{}]\n", rec.stage_spec));
+            }
             out.push_str(&format!("best_time_s = {:.3}\n", rec.best_time_s));
             if let Some(s1) = rec.split1_s {
                 out.push_str(&format!("split1_s = {s1:.3}\n"));

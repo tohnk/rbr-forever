@@ -85,8 +85,8 @@ impl DriverProfile {
     /// Formats RBR's canonical `SavedGames/` filename for a given profile slot kind (`RBR!0x0049e230`).
     ///
     /// Plain alphanumeric/`_` names keep exact retail filenames (`MULLIGATAWNY.pro`); names with
-    /// punctuation or spaces (e.g. `"A-B"` vs `"AB"`) append a deterministic 8-hex hash suffix so
-    /// distinct profiles never overwrite one another on disk.
+    /// punctuation or spaces (e.g. `"A-B"` vs `"AB"`) append a deterministic `-<crc32>` suffix
+    /// using `'-'` (disjoint from plain `[A-Za-z0-9_]` names) so distinct profiles never collide.
     ///
     /// Provenance: rbr_sse_non4gb:0x0049e230
     #[must_use]
@@ -106,7 +106,7 @@ impl DriverProfile {
                 .collect();
             let base = if base.is_empty() { "DRIVER" } else { base.as_str() };
             let hash = crate::replay::rbr_crc32(self.name.to_ascii_lowercase().as_bytes());
-            format!("{base}_{hash:08x}")
+            format!("{base}-{hash:08x}")
         };
         match kind {
             1 => format!("pf{slug}.rbr"),
@@ -214,11 +214,23 @@ impl DriverProfile {
     #[must_use]
     pub fn discover_profiles(game_root: &Path, saves_dir: &Path) -> Vec<Self> {
         let mut out: Vec<Self> = Vec::new();
-        let mut push_unique = |prof: Self| {
-            if !out
-                .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&prof.name))
+        let is_canonical_pro = |prof: &Self| -> bool {
+            let expected = prof.canonical_rbr_filename(0);
+            prof.source_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| f.eq_ignore_ascii_case(&expected))
+        };
+        let mut push_unique = |prof: Self, prefer_canonical: bool| {
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&prof.name))
             {
+                if prefer_canonical && is_canonical_pro(&prof) && !is_canonical_pro(existing) {
+                    *existing = prof;
+                }
+            } else {
                 out.push(prof);
             }
         };
@@ -238,7 +250,7 @@ impl DriverProfile {
             paths.sort();
             for p in paths {
                 if let Some(prof) = Self::load_pro(&p) {
-                    push_unique(prof);
+                    push_unique(prof, true);
                 }
             }
         }
@@ -254,7 +266,7 @@ impl DriverProfile {
                 };
                 if ext.eq_ignore_ascii_case("pro") {
                     if let Some(prof) = Self::load_pro(&p) {
-                        push_unique(prof);
+                        push_unique(prof, false);
                     }
                     continue;
                 }
@@ -270,7 +282,7 @@ impl DriverProfile {
                     .unwrap_or(stem);
                 let mut prof = Self::new(raw_name);
                 prof.source_path = Some(p);
-                push_unique(prof);
+                push_unique(prof, false);
             }
         }
 

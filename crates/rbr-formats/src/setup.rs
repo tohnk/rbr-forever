@@ -920,6 +920,49 @@ pub fn validate_ngp_setup_bounds(
     }
     check(&mut setup.center_diff_handbrake_release, 0.0, 1.0);
     check(&mut setup.left_foot_brake_threshold, 0.0, 1.0);
+    // Per-axle NGP bumpstop bounds (`NGP.dll!0x100599d0`).
+    if let Some(v) = &mut setup.bumpstop_stiffness_front_ngp {
+        check(
+            v,
+            ranges.bumpstop_stiffness_front.min,
+            ranges.bumpstop_stiffness_front.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_stiffness_rear_ngp {
+        check(
+            v,
+            ranges.bumpstop_stiffness_rear.min,
+            ranges.bumpstop_stiffness_rear.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_damping_bump_front_ngp {
+        check(
+            v,
+            ranges.bumpstop_damping_bump_front.min,
+            ranges.bumpstop_damping_bump_front.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_damping_rebound_front_ngp {
+        check(
+            v,
+            ranges.bumpstop_damping_rebound_front.min,
+            ranges.bumpstop_damping_rebound_front.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_damping_bump_rear_ngp {
+        check(
+            v,
+            ranges.bumpstop_damping_bump_rear.min,
+            ranges.bumpstop_damping_bump_rear.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_damping_rebound_rear_ngp {
+        check(
+            v,
+            ranges.bumpstop_damping_rebound_rear.min,
+            ranges.bumpstop_damping_rebound_rear.max,
+        );
+    }
 
     // Exact `NGP.dll!0x1005d0d0` drivetrain-topology diff map clamping:
     // - Active: all 11 knots valid in [0.0, 1.0]

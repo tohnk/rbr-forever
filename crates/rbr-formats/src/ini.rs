@@ -895,11 +895,13 @@ pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
     for (k, v) in sec.iter() {
         let low = k.to_ascii_lowercase();
         if let Some(rest) = low.strip_prefix("texture")
+            && (rest == "0" || !rest.starts_with('0'))
             && let Ok(idx) = rest.parse::<u32>()
             && idx < num_tex
         {
             tex_pairs.push((idx, strip_quotes(v).to_string()));
         } else if let Some(rest) = low.strip_prefix("shadowtexture")
+            && (rest == "0" || !rest.starts_with('0'))
             && let Ok(idx) = rest.parse::<u32>()
             && idx < num_shadow
         {

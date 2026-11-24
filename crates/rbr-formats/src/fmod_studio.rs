@@ -352,6 +352,7 @@ pub struct FmodStudioProject {
 impl FmodStudioProject {
     /// Parses a `.bank` and optional sibling `.strings.bank` into a complete playable Studio graph.
     pub fn parse(bank_bytes: &[u8], strings_bytes: Option<&[u8]>) -> Result<Self> {
+        let bank_bytes = riff_fev_slice(bank_bytes)?;
         let bank = FmodBank::parse(bank_bytes)?;
         let strings = match strings_bytes {
             Some(sb) => parse_strings_bank_stdt(sb)?,
@@ -800,17 +801,32 @@ impl FmodStudioProject {
     }
 }
 
-/// Decodes FMOD Studio's `.strings.bank` `STDT` radix-tree string table (`57/57` RSF banks verified).
-pub fn parse_strings_bank_stdt(strings_bank_bytes: &[u8]) -> Result<HashMap<FmodGuid, String>> {
-    if strings_bank_bytes.len() < 12
-        || &strings_bank_bytes[0..4] != b"RIFF"
-        || &strings_bank_bytes[8..12] != b"FEV "
-    {
+fn riff_fev_slice(bytes: &[u8]) -> Result<&[u8]> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"FEV " {
         return Err(FormatError::InvalidMagic {
             expected: "RIFF/FEV ",
-            actual: format!("{:02x?}", &strings_bank_bytes[..strings_bank_bytes.len().min(12)]),
+            actual: format!("{:02x?}", &bytes[..bytes.len().min(12)]),
         });
     }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let riff_end = 8usize
+        .checked_add(riff_size)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "RIFF",
+            detail: format!("overflowing RIFF size {riff_size}"),
+        })?;
+    if riff_end < 12 || riff_end > bytes.len() {
+        return Err(FormatError::InvalidData {
+            context: "RIFF",
+            detail: format!("RIFF extent {riff_end} out of bounds (file len {})", bytes.len()),
+        });
+    }
+    Ok(&bytes[..riff_end])
+}
+
+/// Decodes FMOD Studio's `.strings.bank` `STDT` radix-tree string table (`57/57` RSF banks verified).
+pub fn parse_strings_bank_stdt(strings_bank_bytes: &[u8]) -> Result<HashMap<FmodGuid, String>> {
+    let strings_bank_bytes = riff_fev_slice(strings_bank_bytes)?;
     let Some((ps, pe)) = find_list_body(strings_bank_bytes, 12, strings_bank_bytes.len(), b"PROJ")
     else {
         return Ok(HashMap::new());

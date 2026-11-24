@@ -387,11 +387,13 @@ fn ini_rejects_nan_caps_stage_textures_and_matches_native_input_filter_defaults(
     let doc = IniDoc::parse_str(
         r#"
 [TextureInfo]
-NumTextures = 1000000000
+NumTextures = 3
 Texture0 = road.dds
+Texture00 = alias.dds
 Texture2 = grass.dds
 NumShadowTextures = 999999999
 ShadowTexture0 = shadow.dds
+ShadowTexture00 = bad_shadow.dds
 
 [STEER::BUTTON_DIGITAL]
 MaxSpeedFade = NaN
@@ -400,6 +402,14 @@ MaxSpeedFade = NaN
     let tex = parse_stage_texture_info(&doc);
     assert_eq!(tex.textures, vec!["road.dds", "grass.dds"]);
     assert_eq!(tex.shadow_textures, vec!["shadow.dds"]);
+
+    let huge_doc = IniDoc::parse_str(
+        "[TextureInfo]\nNumTextures = 1000000000\nTexture0 = road.dds\nTexture2 = grass.dds\n",
+    );
+    assert_eq!(
+        parse_stage_texture_info(&huge_doc).textures,
+        vec!["road.dds", "grass.dds"]
+    );
 
     assert!(doc.section("STEER::BUTTON_DIGITAL").unwrap().get_f32("MaxSpeedFade").is_none());
 
@@ -414,14 +424,18 @@ MaxSpeedFade = NaN
     assert!(nan_cfg.steer_digital.max_speed_fade.is_finite());
     assert!(nan_cfg.steer_digital.step(f32::NAN, 0.0, 30.0, 0.016).is_finite());
 
-    // Equal nonzero `raw == prev` must short-circuit BEFORE curvature and speed fade (`RBR!0x0048af90`).
-    let mut active_fade = empty_cfg.steer_axis;
+    // Equal nonzero `raw == prev` with explicitly active channel + speed fade must short-circuit
+    // BEFORE curvature and speed fade (`RBR!0x0048af90`).
+    let mut active_fade = empty_cfg.steer_digital;
+    active_fade.active = true;
+    active_fade.rise_rate = 5.0;
+    active_fade.fall_rate = 5.0;
     active_fade.max_speed_fade = 0.5;
-    active_fade.max_speed_fade_speed = 20.0;
-    let held = active_fade.step(0.5, 0.5, 40.0, 0.016);
+    active_fade.max_speed_fade_speed = 27.0;
+    let held = active_fade.step(1.0, 1.0, 27.0, 0.1);
     assert!(
-        (held - 0.5).abs() < 1e-6,
-        "equal raw==prev should return raw (0.5) before curvature/speed-fade, got {held}"
+        (held - 1.0).abs() < 1e-6,
+        "equal raw==prev on active channel should return 1.0 before speed-fade, got {held}"
     );
 }
 
@@ -440,6 +454,19 @@ fn lsp_handles_form_feed_block_comment_utf8_and_depth_limit() {
     // Deep nesting beyond MAX_LSP_DEPTH must return Syntax error cleanly.
     let deep = format!("{}{}", "(".repeat(300), ")".repeat(300));
     assert!(LspDocument::parse_str(&deep).is_err());
+
+    // Iterative `def_entries()` must preserve exact recursive pre-order DFS (nested child before
+    // later sibling `DefManager`).
+    let order_doc = LspDocument::parse_str(
+        "( (DefManager ((Car (Common InverseMass 0.001)))) DefManager ((Car (Common InverseMass 0.002))) )",
+    )
+    .unwrap();
+    let masses: Vec<f64> = order_doc
+        .def_entries()
+        .iter()
+        .filter_map(|d| d.field_f64("InverseMass"))
+        .collect();
+    assert_eq!(masses, vec![0.001, 0.002]);
 }
 
 #[test]
@@ -482,52 +509,79 @@ fn fmod_stdt_cyclic_and_diamond_dag_terminate_cleanly() {
     let parsed = parse_strings_bank_stdt(&riff).expect("cyclic STDT terminates safely");
     assert_eq!(parsed.len(), 1);
 
-    // Corpus check: preserve `loop_count == 2` on `i20_WRC_2021.bank` (`event:/engine_ext`).
+    // Declared RIFF size == 4 (empty RIFF) must NOT read LIST[PROJ]/STDT past the RIFF boundary.
+    let mut fenced_riff = riff.clone();
+    fenced_riff[4..8].copy_from_slice(&4u32.to_le_bytes());
+    assert!(parse_strings_bank_stdt(&fenced_riff).unwrap().is_empty());
+
+    // Corpus check: preserve `loop_count == 2` on `i20_WRC_2021.bank` (`event:/engine_ext`)
+    // and confirm RIFF framing hides PROJ when RIFF extent is truncated to 4 bytes.
     if let Some(root) = game_root() {
         let bank_p = root.join("AudioFMOD/i20_WRC_2021.bank");
         let str_p = root.join("AudioFMOD/i20_WRC_2021.strings.bank");
         if bank_p.is_file() && str_p.is_file() {
+            let bank_bytes = std::fs::read(bank_p).unwrap();
             let str_bytes = std::fs::read(str_p).unwrap();
-            let proj = FmodStudioProject::parse(
-                &std::fs::read(bank_p).unwrap(),
-                Some(&str_bytes),
-            )
-            .unwrap();
+            let proj = FmodStudioProject::parse(&bank_bytes, Some(&str_bytes)).unwrap();
             let has_loop_2 = proj
                 .events
                 .values()
                 .flat_map(|ev| ev.instruments.iter())
                 .any(|inst| inst.loop_count == 2);
             assert!(has_loop_2, "i20_WRC_2021.bank should preserve loop_count == 2");
+
+            let mut empty_bank = bank_bytes;
+            empty_bank[4..8].copy_from_slice(&4u32.to_le_bytes());
+            assert!(FmodStudioProject::parse(&empty_bank, Some(&str_bytes)).is_err());
         }
     }
 }
 
 #[test]
 fn bnk_fences_riff_snd_and_shdr_sections() {
-    // RIFF with SND chunk whose FSB5 claims data_size extending past SND into a following chunk.
-    let mut fsb = Vec::new();
-    fsb.extend_from_slice(b"FSB5");
-    fsb.extend_from_slice(&1u32.to_le_bytes()); // version 1
-    fsb.extend_from_slice(&100u32.to_le_bytes()); // num_samples = 100
-    fsb.extend_from_slice(&8u32.to_le_bytes()); // shdr_size = 8 (cannot hold 100 samples!)
-    fsb.extend_from_slice(&0u32.to_le_bytes()); // name_size
-    fsb.extend_from_slice(&0u32.to_le_bytes()); // data_size
-    fsb.extend_from_slice(&2u32.to_le_bytes()); // mode = PCM16
-    fsb.resize(60 + 8, 0);
+    // 1. Valid 1-sample PCM16 FSB5 inside `SND `, whose `data_size` spills past the `SND ` chunk
+    //    into a following `JUNK` chunk. Unfenced parsing would read into `JUNK` and return `Ok`.
+    let mut spill_fsb = Vec::new();
+    spill_fsb.extend_from_slice(b"FSB5");
+    spill_fsb.extend_from_slice(&1u32.to_le_bytes()); // version 1
+    spill_fsb.extend_from_slice(&1u32.to_le_bytes()); // num_samples = 1
+    spill_fsb.extend_from_slice(&8u32.to_le_bytes()); // shdr_size = 8
+    spill_fsb.extend_from_slice(&0u32.to_le_bytes()); // name_size = 0
+    spill_fsb.extend_from_slice(&64u32.to_le_bytes()); // data_size = 64 (exceeds SND payload!)
+    spill_fsb.extend_from_slice(&2u32.to_le_bytes()); // mode = PCM16
+    spill_fsb.resize(60, 0);
+    // 1 sample header (8 bytes): freq_idx=8 (44.1 kHz, bits 1..=4), samples=32 (bits 34..64)
+    let hdr_word: u64 = (8u64 << 1) | (32u64 << 34);
+    spill_fsb.extend_from_slice(&hdr_word.to_le_bytes());
+    // Only 8 bytes of data inside SND (56 bytes short — spilled into following JUNK chunk!).
+    spill_fsb.extend_from_slice(&[0u8; 8]);
 
-    let mut bank = Vec::new();
-    bank.extend_from_slice(b"RIFF");
-    bank.extend_from_slice(&((4 + 8 + fsb.len()) as u32).to_le_bytes());
-    bank.extend_from_slice(b"FEV ");
-    bank.extend_from_slice(b"SND ");
-    bank.extend_from_slice(&(fsb.len() as u32).to_le_bytes());
-    bank.extend_from_slice(&fsb);
-    assert!(FmodBank::parse(&bank).is_err());
+    let mut spill_bank = Vec::new();
+    let junk_len = 128u32;
+    let riff_body = 4 + (8 + spill_fsb.len() as u32) + (8 + junk_len);
+    spill_bank.extend_from_slice(b"RIFF");
+    spill_bank.extend_from_slice(&riff_body.to_le_bytes());
+    spill_bank.extend_from_slice(b"FEV ");
+    spill_bank.extend_from_slice(b"SND ");
+    spill_bank.extend_from_slice(&(spill_fsb.len() as u32).to_le_bytes());
+    spill_bank.extend_from_slice(&spill_fsb);
+    spill_bank.extend_from_slice(b"JUNK");
+    spill_bank.extend_from_slice(&junk_len.to_le_bytes());
+    spill_bank.extend_from_slice(&vec![0u8; junk_len as usize]);
+    assert!(FmodBank::parse(&spill_bank).is_err());
 
-    // Oversized RIFF extent beyond file bytes must be rejected.
-    let mut bad_riff = bank.clone();
-    bad_riff[4..8].copy_from_slice(&999_999u32.to_le_bytes());
+    // 2. Valid 0-sample FSB5 inside SND, but RIFF header declares extent past EOF.
+    let mut ok_fsb = Vec::new();
+    ok_fsb.extend_from_slice(b"FSB5");
+    ok_fsb.extend_from_slice(&1u32.to_le_bytes());
+    ok_fsb.resize(60, 0);
+    let mut bad_riff = Vec::new();
+    bad_riff.extend_from_slice(b"RIFF");
+    bad_riff.extend_from_slice(&999_999u32.to_le_bytes()); // exceeds file length!
+    bad_riff.extend_from_slice(b"FEV ");
+    bad_riff.extend_from_slice(b"SND ");
+    bad_riff.extend_from_slice(&(ok_fsb.len() as u32).to_le_bytes());
+    bad_riff.extend_from_slice(&ok_fsb);
     assert!(FmodBank::parse(&bad_riff).is_err());
 }
 
@@ -665,12 +719,24 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
         car_name: "Škoda Fabia".to_string(),
         replay_path: Some("saves/Côte.rbrrpl".to_string()),
     });
+    book.submit(StageRecord {
+        stage_spec: "Tracks/Stage] Sprint".to_string(),
+        best_time_s: 64.25,
+        split1_s: None,
+        split2_s: None,
+        car_name: "Impreza".to_string(),
+        replay_path: None,
+    });
     book.save(&rec_path).unwrap();
     let loaded_book = StageRecordBook::load(&rec_path);
     let loaded = loaded_book
         .get("RX_CONTENT/Tracks/Côte_d_Azur")
         .expect("UTF-8 stage_spec must round-trip in records.ini");
     assert_eq!(loaded.car_name, "Škoda Fabia");
+    let bracket_rec = loaded_book
+        .get("Tracks/Stage] Sprint")
+        .expect("stage_spec containing ']' must round-trip in records.ini");
+    assert!((bracket_rec.best_time_s - 64.25).abs() < 1e-3);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
@@ -729,6 +795,65 @@ fn xfile_rejects_truncated_and_oob_and_rebases_multi_mesh() {
     assert_eq!(mesh.positions.len(), 6);
     assert_eq!(mesh.triangles, vec![[0, 1, 2], [3, 4, 5]]);
     assert_eq!(mesh.tri_materials, vec![0, 1]);
+
+    // 3. Single mesh with two TEXCOORD>=1 declarations in DeclData must keep ONLY the highest
+    //    TEXCOORD index (3 entries for 3 vertices, not 6).
+    let mut dual_uv1 = b"xof 0303bin 0032".to_vec();
+    push_name(&mut dual_uv1, "Mesh");
+    dual_uv1.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut dual_uv1, &[3]);
+    push_float_list(&mut dual_uv1, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    push_int_list(&mut dual_uv1, &[1, 3, 0, 1, 2]);
+    push_name(&mut dual_uv1, "DeclData");
+    dual_uv1.extend_from_slice(&10u16.to_le_bytes());
+    // 2 FLOAT2 TEXCOORD elements: index 1 (0.25, 0.5) and index 2 (0.75, 1.0)
+    push_int_list(&mut dual_uv1, &[2, 1, 0, 5, 1, 1, 0, 5, 2, 12]);
+    let dwords: Vec<u32> = [0.25f32, 0.5, 0.75, 1.0]
+        .iter()
+        .cycle()
+        .take(12)
+        .map(|f| f.to_bits())
+        .collect();
+    push_int_list(&mut dual_uv1, &dwords);
+    dual_uv1.extend_from_slice(&11u16.to_le_bytes()); // } DeclData
+    dual_uv1.extend_from_slice(&11u16.to_le_bytes()); // } Mesh
+    let parsed_uv1 = XMesh::parse(&dual_uv1).expect("dual TEXCOORD DeclData");
+    assert_eq!(parsed_uv1.uv1, vec![[0.75, 1.0]; 3]);
+
+    // 4. Multi-mesh where only mesh 2 has MeshTextureCoords and MeshNormals must pad mesh 1's
+    //    vertex/triangle slots so mesh 2's attributes align with mesh 2's indices.
+    let mut partial = b"xof 0303bin 0032".to_vec();
+    // Mesh 1 (no UVs, no normals)
+    push_name(&mut partial, "Mesh");
+    partial.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut partial, &[3]);
+    push_float_list(&mut partial, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    push_int_list(&mut partial, &[1, 3, 0, 1, 2]);
+    partial.extend_from_slice(&11u16.to_le_bytes());
+    // Mesh 2 (has UVs and normals)
+    push_name(&mut partial, "Mesh");
+    partial.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut partial, &[3]);
+    push_float_list(&mut partial, &[10.0, 0.0, 0.0, 11.0, 0.0, 0.0, 10.0, 1.0, 0.0]);
+    push_int_list(&mut partial, &[1, 3, 0, 1, 2]);
+    push_name(&mut partial, "MeshTextureCoords");
+    partial.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut partial, &[3]);
+    push_float_list(&mut partial, &[0.25, 0.5, 0.25, 0.5, 0.25, 0.5]);
+    partial.extend_from_slice(&11u16.to_le_bytes());
+    push_name(&mut partial, "MeshNormals");
+    partial.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut partial, &[1]);
+    push_float_list(&mut partial, &[0.0, 0.0, 1.0]);
+    push_int_list(&mut partial, &[1, 3, 0, 0, 0]);
+    partial.extend_from_slice(&11u16.to_le_bytes());
+    partial.extend_from_slice(&11u16.to_le_bytes());
+    let parsed_partial = XMesh::parse(&partial).expect("partial attribute multi-mesh");
+    assert_eq!(parsed_partial.uv0.len(), 6);
+    assert_eq!(parsed_partial.uv0[0], [0.0, 0.0]);
+    assert_eq!(parsed_partial.uv0[3], [0.25, 0.5]);
+    assert_eq!(parsed_partial.tri_normal_indices.len(), 2);
+    assert_eq!(parsed_partial.tri_normal_indices[1], [1, 1, 1]);
 }
 
 #[test]
@@ -894,12 +1019,14 @@ fn dat_lbs_sgs_sgc_fnc_eng_locale_season_and_profile_regressions() {
     push_framed_chunk(&mut bad_sgs_bone, 0, 2, &sb_pl);
     assert!(SgsCharacter::parse(&bad_sgs_bone).is_err());
 
-    // Profile: distinct punctuation names must NOT collide on disk, while plain names stay exact.
+    // Profile: distinct punctuation names must NOT collide with plain names or each other,
+    // and canonical `.pro` files take precedence over legacy unhashed filenames during discovery.
     let p_plain = DriverProfile::new("MULLIGATAWNY");
     assert_eq!(p_plain.canonical_rbr_filename(0), "MULLIGATAWNY.pro");
     let p_ab = DriverProfile::new("AB");
     let p_dash = DriverProfile::new("A-B");
     let p_space = DriverProfile::new("A B");
+    let p_under = DriverProfile::new("AB_35c2229e");
     assert_ne!(
         p_ab.canonical_rbr_filename(0),
         p_dash.canonical_rbr_filename(0)
@@ -908,4 +1035,28 @@ fn dat_lbs_sgs_sgc_fnc_eng_locale_season_and_profile_regressions() {
         p_dash.canonical_rbr_filename(0),
         p_space.canonical_rbr_filename(0)
     );
+    assert_ne!(
+        p_dash.canonical_rbr_filename(0),
+        p_under.canonical_rbr_filename(0)
+    );
+    assert!(p_dash.canonical_rbr_filename(0).contains('-'));
+
+    let tmp_prof = std::env::temp_dir().join(format!("rbr_s1_prof_{}", std::process::id()));
+    let pro_dir = tmp_prof.join("profiles");
+    std::fs::create_dir_all(&pro_dir).unwrap();
+    let mut legacy = DriverProfile::new("A-B");
+    legacy.stages_completed = 10;
+    legacy.save_pro(&pro_dir.join("AB.pro")).unwrap();
+    let mut updated = DriverProfile::new("A-B");
+    updated.stages_completed = 11;
+    updated
+        .save_pro(&pro_dir.join(updated.canonical_rbr_filename(0)))
+        .unwrap();
+    let discovered = DriverProfile::discover_profiles(&tmp_prof, &tmp_prof);
+    let found = discovered
+        .into_iter()
+        .find(|p| p.name == "A-B")
+        .expect("A-B profile discovered");
+    assert_eq!(found.stages_completed, 11);
+    let _ = std::fs::remove_dir_all(&tmp_prof);
 }
