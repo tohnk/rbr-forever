@@ -353,20 +353,33 @@ impl StageRecordBook {
                 continue;
             };
             let stage_spec = sec
-                .get_unquoted("stage_spec")
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&sec.name)
-                .to_string();
+                .get_unquoted("stage_spec_pct")
+                .and_then(pct_decode_utf8)
+                .or_else(|| {
+                    sec.get_unquoted("stage_spec")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| sec.name.clone());
+            let car_name = sec
+                .get_unquoted("car_name_pct")
+                .and_then(pct_decode_utf8)
+                .unwrap_or_else(|| sec.get_unquoted("car_name").unwrap_or("").to_string());
+            let replay_path = sec
+                .get_unquoted("replay_path_pct")
+                .and_then(pct_decode_utf8)
+                .or_else(|| {
+                    sec.get_unquoted("replay_path")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
             let rec = StageRecord {
                 stage_spec: stage_spec.clone(),
                 best_time_s,
                 split1_s: sec.get_f32("split1_s"),
                 split2_s: sec.get_f32("split2_s"),
-                car_name: sec.get_unquoted("car_name").unwrap_or("").to_string(),
-                replay_path: sec
-                    .get_unquoted("replay_path")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                car_name,
+                replay_path,
             };
             records.insert(stage_spec, rec);
         }
@@ -381,22 +394,24 @@ impl StageRecordBook {
         }
         let mut out = String::new();
         for rec in self.records.values() {
-            let needs_escape = rec
-                .stage_spec
-                .chars()
-                .any(|c| matches!(c, '[' | ']' | '\r' | '\n'));
+            let needs_escape = rec.stage_spec.trim() != rec.stage_spec
+                || rec
+                    .stage_spec
+                    .chars()
+                    .any(|c| matches!(c, '[' | ']' | '\r' | '\n' | ';' | '"'));
             if needs_escape {
                 let safe: String = rec
                     .stage_spec
+                    .trim()
                     .chars()
                     .map(|c| match c {
-                        '[' | ']' | '\r' | '\n' => '_',
+                        '[' | ']' | '\r' | '\n' | ';' | '"' => '_',
                         other => other,
                     })
                     .collect();
                 let hash = rbr_crc32(rec.stage_spec.as_bytes());
                 out.push_str(&format!("[{safe}#{hash:08x}]\n"));
-                out.push_str(&format!("stage_spec = \"{}\"\n", rec.stage_spec));
+                out.push_str(&format!("stage_spec_pct = {}\n", pct_encode_utf8(&rec.stage_spec)));
             } else {
                 out.push_str(&format!("[{}]\n", rec.stage_spec));
             }
@@ -407,9 +422,17 @@ impl StageRecordBook {
             if let Some(s2) = rec.split2_s {
                 out.push_str(&format!("split2_s = {s2:.3}\n"));
             }
-            out.push_str(&format!("car_name = \"{}\"\n", rec.car_name));
+            if needs_ini_val_escape(&rec.car_name) {
+                out.push_str(&format!("car_name_pct = {}\n", pct_encode_utf8(&rec.car_name)));
+            } else {
+                out.push_str(&format!("car_name = \"{}\"\n", rec.car_name));
+            }
             if let Some(rp) = &rec.replay_path {
-                out.push_str(&format!("replay_path = \"{rp}\"\n"));
+                if needs_ini_val_escape(rp) {
+                    out.push_str(&format!("replay_path_pct = {}\n", pct_encode_utf8(rp)));
+                } else {
+                    out.push_str(&format!("replay_path = \"{rp}\"\n"));
+                }
             }
             out.push('\n');
         }
@@ -433,6 +456,40 @@ impl StageRecordBook {
     pub fn get(&self, stage_spec: &str) -> Option<&StageRecord> {
         self.records.get(stage_spec)
     }
+}
+
+fn needs_ini_val_escape(s: &str) -> bool {
+    s.trim() != s || s.chars().any(|c| matches!(c, '\r' | '\n' | '"' | ';'))
+}
+
+fn pct_encode_utf8(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn pct_decode_utf8(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn write_len_str(out: &mut Vec<u8>, s: &str) {

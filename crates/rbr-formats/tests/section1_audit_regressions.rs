@@ -724,6 +724,14 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
         best_time_s: 64.25,
         split1_s: None,
         split2_s: None,
+        car_name: "Car; \"Special\"".to_string(),
+        replay_path: Some("  saves/a;b\".rbrrpl  ".to_string()),
+    });
+    book.submit(StageRecord {
+        stage_spec: "  Tracks/Padded;Spec  ".to_string(),
+        best_time_s: 55.0,
+        split1_s: None,
+        split2_s: None,
         car_name: "Impreza".to_string(),
         replay_path: None,
     });
@@ -737,6 +745,12 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
         .get("Tracks/Stage] Sprint")
         .expect("stage_spec containing ']' must round-trip in records.ini");
     assert!((bracket_rec.best_time_s - 64.25).abs() < 1e-3);
+    assert_eq!(bracket_rec.car_name, "Car; \"Special\"");
+    assert_eq!(
+        bracket_rec.replay_path.as_deref(),
+        Some("  saves/a;b\".rbrrpl  ")
+    );
+    assert!(loaded_book.get("  Tracks/Padded;Spec  ").is_some());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
@@ -854,6 +868,52 @@ fn xfile_rejects_truncated_and_oob_and_rebases_multi_mesh() {
     assert_eq!(parsed_partial.uv0[3], [0.25, 0.5]);
     assert_eq!(parsed_partial.tri_normal_indices.len(), 2);
     assert_eq!(parsed_partial.tri_normal_indices[1], [1, 1, 1]);
+
+    // 5. Multi-mesh where mesh 1 has uv0+normals and mesh 2 has FVFData uv1 + no normals:
+    //    mesh 1's uv1 padding must copy mesh 1's uv0 (not [0,0]), and mesh 2's triangle must get
+    //    a dedicated up-normal index rather than falling through to mesh 1's normals.
+    let mut mixed = b"xof 0303bin 0032".to_vec();
+    push_name(&mut mixed, "Mesh");
+    mixed.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut mixed, &[3]);
+    push_float_list(&mut mixed, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    push_int_list(&mut mixed, &[1, 3, 0, 1, 2]);
+    push_name(&mut mixed, "MeshTextureCoords");
+    mixed.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut mixed, &[3]);
+    push_float_list(&mut mixed, &[0.4, 0.6, 0.4, 0.6, 0.4, 0.6]);
+    mixed.extend_from_slice(&11u16.to_le_bytes());
+    push_name(&mut mixed, "MeshNormals");
+    mixed.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut mixed, &[1]);
+    push_float_list(&mut mixed, &[1.0, 0.0, 0.0]);
+    push_int_list(&mut mixed, &[1, 3, 0, 0, 0]);
+    mixed.extend_from_slice(&11u16.to_le_bytes());
+    mixed.extend_from_slice(&11u16.to_le_bytes()); // } Mesh 1
+    push_name(&mut mixed, "Mesh");
+    mixed.extend_from_slice(&10u16.to_le_bytes());
+    push_int_list(&mut mixed, &[3]);
+    push_float_list(&mut mixed, &[5.0, 0.0, 0.0, 6.0, 0.0, 0.0, 5.0, 1.0, 0.0]);
+    push_int_list(&mut mixed, &[1, 3, 0, 1, 2]);
+    push_name(&mut mixed, "FVFData");
+    mixed.extend_from_slice(&10u16.to_le_bytes());
+    let fvf_dwords: Vec<u32> = [0.8f32, 0.9]
+        .iter()
+        .cycle()
+        .take(6)
+        .map(|f| f.to_bits())
+        .collect();
+    push_int_list(&mut mixed, &[0x102, 6]);
+    push_int_list(&mut mixed, &fvf_dwords);
+    mixed.extend_from_slice(&11u16.to_le_bytes()); // } FVFData
+    mixed.extend_from_slice(&11u16.to_le_bytes()); // } Mesh 2
+    let parsed_mixed = XMesh::parse(&mixed).expect("mixed default attributes");
+    assert_eq!(parsed_mixed.uv1.len(), 6);
+    assert_eq!(parsed_mixed.uv1[0], [0.4, 0.6]);
+    assert_eq!(parsed_mixed.uv1[3], [0.8, 0.9]);
+    assert_eq!(parsed_mixed.tri_normal_indices.len(), 2);
+    let m2_norm_idx = parsed_mixed.tri_normal_indices[1][0] as usize;
+    assert_eq!(parsed_mixed.normals[m2_norm_idx], [0.0, 1.0, 0.0]);
 }
 
 #[test]

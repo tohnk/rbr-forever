@@ -2144,11 +2144,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .and_then(|p| fs::read_to_string(p).ok());
                 let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
+                let weather_mode = if rig.stage_collision.wet_weather_active() {
+                    2
+                } else if cli.condition.eq_ignore_ascii_case("damp") {
+                    1
+                } else {
+                    0
+                };
                 let rpl = rpl_recorder.finish(
                     &rig.session.stage_name,
                     stage_id,
                     0,
-                    0,
+                    weather_mode,
                     0,
                     300,
                     setup_lsp,

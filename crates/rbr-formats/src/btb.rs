@@ -463,6 +463,16 @@ fn load_spawn(dir: &Path) -> BtbSpawn {
     }
 }
 
+fn parse_canonical_index(rest: &str) -> Option<usize> {
+    if rest.is_empty()
+        || !rest.bytes().all(|b| b.is_ascii_digit())
+        || (rest != "0" && rest.starts_with('0'))
+    {
+        return None;
+    }
+    rest.parse::<usize>().ok()
+}
+
 fn load_driveline(dir: &Path) -> Vec<LbsDrivelinePoint> {
     let Ok(bytes) = fs::read(dir.join("driveline.ini")) else {
         return Vec::new();
@@ -479,7 +489,7 @@ fn load_driveline(dir: &Path) -> Vec<LbsDrivelinePoint> {
         .iter()
         .filter_map(|(k, v)| {
             let rest = k.strip_prefix('K').or_else(|| k.strip_prefix('k'))?;
-            let idx = rest.parse::<usize>().ok()?;
+            let idx = parse_canonical_index(rest)?;
             (idx < count).then_some((idx, v.trim().trim_matches('"')))
         })
         .collect();
@@ -525,7 +535,7 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
                 .name
                 .strip_prefix('P')
                 .or_else(|| sec.name.strip_prefix('p'))?;
-            let idx = rest.parse::<usize>().ok()?;
+            let idx = parse_canonical_index(rest)?;
             (idx < count).then_some((idx, sec))
         })
         .collect();
@@ -725,7 +735,7 @@ fn load_mat_maps(dir: &Path) -> HashMap<String, BtbMatMap> {
         .filter_map(|sec| {
             let low = sec.name.to_ascii_lowercase();
             let rest = low.strip_prefix("map")?;
-            let idx = rest.parse::<usize>().ok()?;
+            let idx = parse_canonical_index(rest)?;
             (idx < count).then_some((idx, sec))
         })
         .collect();
@@ -776,7 +786,7 @@ fn load_objectlist(dir: &Path) -> Result<Vec<BtbObjectDef>> {
         .filter_map(|sec| {
             let low = sec.name.to_ascii_lowercase();
             let rest = low.strip_prefix("object_")?;
-            let idx = rest.parse::<usize>().ok()?;
+            let idx = parse_canonical_index(rest)?;
             (idx < count).then_some((idx, sec))
         })
         .collect();

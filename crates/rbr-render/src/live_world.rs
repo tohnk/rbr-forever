@@ -936,8 +936,11 @@ impl LiveWorldRenderer {
         let prop_draw_bg = make_draw_bg("live_world_prop_draw_bg", draw_uniform_bytes);
         let clock_draw_bg = make_draw_bg("start_clock_draw_bg", clock_draw_uniform_bytes);
 
-        // Load `Textures/start_clock_digits.dds` (1024×128 DXT3) or procedural 7-segment fallback.
-        let (clock_rgba, cw, ch, clock_shipped_dds_loaded) = load_start_clock_digits_rgba(game_root);
+        // Load `Textures/start_clock_digits.dds` (1024×128 DXT3) or procedural 7-segment fallback,
+        // respecting the device's `max_texture_dimension_2d` limit.
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let (clock_rgba, cw, ch, clock_shipped_dds_loaded) =
+            load_start_clock_digits_rgba(game_root, max_dim);
         let clock_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("start_clock_digits_tex"),
             size: wgpu::Extent3d {
@@ -1431,14 +1434,55 @@ impl LiveWorldRenderer {
 
 /// Loads `Textures/start_clock_digits.dds` (`1024×128` `DXT3`) as RGBA8, falling back to a crisp
 /// procedural 7-segment digit strip matching the exact `0.078125` (`80/1024`) UV stride.
-fn load_start_clock_digits_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
+fn load_start_clock_digits_rgba(
+    game_root: Option<&Path>,
+    max_dim: u32,
+) -> (Vec<u8>, u32, u32, bool) {
+    let max_dim = max_dim.max(1);
     if let Some(root) = game_root
         && let Some(path) = resolve_rel_ci(root, "Textures/start_clock_digits.dds")
         && let Ok(bytes) = fs::read(path)
         && let Ok(dds) = DdsImage::parse(&bytes)
-        && let Ok(rgba) = dds.decode_rgba8(0)
+        && !dds.mips.is_empty()
     {
-        return (rgba, dds.width, dds.height, true);
+        let mip_idx = dds
+            .mips
+            .iter()
+            .position(|m| m.width <= max_dim && m.height <= max_dim)
+            .unwrap_or(0);
+        if let Ok(mut rgba) = dds.decode_rgba8(mip_idx) {
+            let mut w = dds.mips[mip_idx].width.max(1);
+            let mut h = dds.mips[mip_idx].height.max(1);
+            while w > max_dim || h > max_dim {
+                let nw = (w / 2).max(1);
+                let nh = (h / 2).max(1);
+                let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+                for y in 0..nh as usize {
+                    let sy0 = (y * 2).min(h as usize - 1);
+                    let sy1 = (sy0 + 1).min(h as usize - 1);
+                    for x in 0..nw as usize {
+                        let sx0 = (x * 2).min(w as usize - 1);
+                        let sx1 = (sx0 + 1).min(w as usize - 1);
+                        let i00 = (sy0 * w as usize + sx0) * 4;
+                        let i10 = (sy0 * w as usize + sx1) * 4;
+                        let i01 = (sy1 * w as usize + sx0) * 4;
+                        let i11 = (sy1 * w as usize + sx1) * 4;
+                        let o = (y * nw as usize + x) * 4;
+                        for c in 0..4 {
+                            let sum = u32::from(rgba[i00 + c])
+                                + u32::from(rgba[i10 + c])
+                                + u32::from(rgba[i01 + c])
+                                + u32::from(rgba[i11 + c]);
+                            dst[o + c] = (sum / 4) as u8;
+                        }
+                    }
+                }
+                rgba = dst;
+                w = nw;
+                h = nh;
+            }
+            return (rgba, w, h, true);
+        }
     }
     // Procedural fallback: 1024×128 RGBA8 with 11 crisp 7-segment glyphs (`0..9` + `:`) at 80px stride.
     let (w, h) = (1024u32, 128u32);

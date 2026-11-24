@@ -383,9 +383,13 @@ fn parse_mesh_block(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result
     }
 
     let mut i = s.finish_token();
+    let mut end_i = tokens.len();
     while i < tokens.len() {
         match &tokens[i] {
-            XToken::CBrace => return Ok(i + 1),
+            XToken::CBrace => {
+                end_i = i + 1;
+                break;
+            }
             XToken::Name(name) => {
                 let block_name = name.as_str();
                 let mut j = i + 1;
@@ -414,7 +418,18 @@ fn parse_mesh_block(tokens: &[XToken], start: usize, mesh: &mut XMesh) -> Result
             _ => i += 1,
         }
     }
-    Ok(i)
+    // If an earlier mesh populated `tri_normal_indices` but this mesh had no `MeshNormals`,
+    // pad its triangles to a dedicated default up-normal so it never indexes prior mesh normals.
+    if !mesh.tri_normal_indices.is_empty() && mesh.tri_normal_indices.len() < mesh.triangles.len() {
+        let pad_idx = u32::try_from(mesh.normals.len()).map_err(|_| FormatError::InvalidData {
+            context: "xfile.normals",
+            detail: "cumulative normal count exceeds u32".to_string(),
+        })?;
+        mesh.normals.push([0.0, 1.0, 0.0]);
+        mesh.tri_normal_indices
+            .resize(mesh.triangles.len(), [pad_idx, pad_idx, pad_idx]);
+    }
+    Ok(end_i)
 }
 
 fn parse_mesh_normals(
@@ -424,10 +439,13 @@ fn parse_mesh_normals(
     mesh: &mut XMesh,
 ) -> Result<usize> {
     if tri_base > 0 && mesh.tri_normal_indices.len() < tri_base {
-        if mesh.normals.is_empty() {
-            mesh.normals.push([0.0, 1.0, 0.0]);
-        }
-        mesh.tri_normal_indices.resize(tri_base, [0, 0, 0]);
+        let pad_idx = u32::try_from(mesh.normals.len()).map_err(|_| FormatError::InvalidData {
+            context: "xfile.normals",
+            detail: "cumulative normal count exceeds u32".to_string(),
+        })?;
+        mesh.normals.push([0.0, 1.0, 0.0]);
+        mesh.tri_normal_indices
+            .resize(tri_base, [pad_idx, pad_idx, pad_idx]);
     } else if mesh.tri_normal_indices.len() > tri_base {
         mesh.tri_normal_indices.truncate(tri_base);
     }
@@ -679,7 +697,9 @@ fn parse_decl_data(
             {
                 best_uv1_idx = Some(elem.usage_idx);
                 if mesh.uv1.len() < vert_base {
-                    mesh.uv1.resize(vert_base, [0.0, 0.0]);
+                    for pv in mesh.uv1.len()..vert_base {
+                        mesh.uv1.push(mesh.uv0.get(pv).copied().unwrap_or([0.0, 0.0]));
+                    }
                 } else if mesh.uv1.len() > vert_base {
                     mesh.uv1.truncate(vert_base);
                 }
@@ -734,7 +754,9 @@ fn parse_fvf_data(
         let uv_off = (tex_count - 1) * 2;
         if mesh.uv1.len() <= vert_base {
             if mesh.uv1.len() < vert_base {
-                mesh.uv1.resize(vert_base, [0.0, 0.0]);
+                for pv in mesh.uv1.len()..vert_base {
+                    mesh.uv1.push(mesh.uv0.get(pv).copied().unwrap_or([0.0, 0.0]));
+                }
             }
             mesh.uv1.reserve(n_verts);
             for v in 0..n_verts {
