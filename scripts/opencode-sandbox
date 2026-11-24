@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""Sandboxed OpenCode launcher & driver for clean-room RBR auditing.
+
+Provides two-layer isolation under gitignored `out/opencode-sandbox/`:
+  1. XDG + OPENCODE_CONFIG_DIR + `--standalone` isolation (fresh SQLite DB,
+     isolated state/service/cache/tmp, synced copy of global AGENTS.md).
+  2. macOS Seatbelt (`sandbox-exec`) kernel enforcement blocking ALL read/write
+     access to `out/ref` (`out/ref/rerbr/`) and `~/.local/{share,state}/opencode`
+     / `~/.cache/opencode`, plus write-protecting repo sources and read-only
+     game inputs across OpenCode and every child process (shell, rg, Python, REA).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+REPO_ROOT = Path(os.path.realpath(Path(__file__).resolve().parent.parent))
+SANDBOX_ROOT = REPO_ROOT / "out" / "opencode-sandbox"
+DATA_HOME = SANDBOX_ROOT / "data"
+STATE_HOME = SANDBOX_ROOT / "state"
+CACHE_HOME = SANDBOX_ROOT / "cache"
+CONFIG_HOME = SANDBOX_ROOT / "config"
+CONFIG_DIR = CONFIG_HOME / "opencode"
+TMP_DIR = SANDBOX_ROOT / "tmp"
+SCRATCH_DIR = SANDBOX_ROOT / "scratch"
+PROMPTS_DIR = SANDBOX_ROOT / "prompts"
+REPLIES_DIR = SANDBOX_ROOT / "replies"
+CARGO_TARGET = SANDBOX_ROOT / "cargo-target"
+SANDBOX_PROFILE = SANDBOX_ROOT / "sandbox.sb"
+
+ACTIVE_SESSION_FILE = STATE_HOME / "active_session"
+DEFAULT_MODEL_FILE = STATE_HOME / "default_model"
+
+HOME_DIR = Path(os.path.realpath(Path.home()))
+GLOBAL_CONFIG_DIR = HOME_DIR / ".config" / "opencode"
+GLOBAL_AGENTS_MD = GLOBAL_CONFIG_DIR / "AGENTS.md"
+GLOBAL_CONFIG_CANDIDATES = (
+    GLOBAL_CONFIG_DIR / "opencode.jsonc",
+    GLOBAL_CONFIG_DIR / "opencode.json",
+)
+
+SANDBOX_AGENTS_MD = CONFIG_DIR / "AGENTS.md"
+REVIEWER_WORKFLOW_MD = REPO_ROOT / "reviewer-workflow.md"
+SANDBOX_CONFIG_JSONC = CONFIG_DIR / "opencode.jsonc"
+
+OPENCODE_BIN = shutil.which("opencode") or "/opt/homebrew/bin/opencode"
+SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
+
+
+def strip_jsonc(text: str) -> str:
+    """Strip // and /* */ comments and trailing commas from JSONC safely."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    # Remove trailing commas before } or ] outside strings (iterative pass)
+    cleaned = re.sub(r",(\s*[}\]])", r"\1", cleaned)
+    return cleaned
+
+
+def sb_escape(path: Path | str) -> str:
+    s = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{s}"'
+
+
+def ensure_dirs() -> None:
+    for d in (
+        SANDBOX_ROOT,
+        DATA_HOME,
+        STATE_HOME,
+        CACHE_HOME,
+        CONFIG_HOME,
+        CONFIG_DIR,
+        TMP_DIR,
+        SCRATCH_DIR,
+        PROMPTS_DIR,
+        REPLIES_DIR,
+        CARGO_TARGET,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(SANDBOX_ROOT, 0o700)
+    os.chmod(DATA_HOME, 0o700)
+    os.chmod(STATE_HOME, 0o700)
+
+
+def sync_agents_md() -> None:
+    if GLOBAL_AGENTS_MD.is_file():
+        src_bytes = GLOBAL_AGENTS_MD.read_bytes()
+        if not SANDBOX_AGENTS_MD.is_file() or SANDBOX_AGENTS_MD.read_bytes() != src_bytes:
+            SANDBOX_AGENTS_MD.write_bytes(src_bytes)
+            os.chmod(SANDBOX_AGENTS_MD, 0o600)
+    elif not SANDBOX_AGENTS_MD.is_file():
+        raise FileNotFoundError(
+            f"Global AGENTS.md not found or unreadable at {GLOBAL_AGENTS_MD}"
+        )
+
+
+def build_sandbox_config() -> dict[str, Any]:
+    base: dict[str, Any] = {}
+    for candidate in GLOBAL_CONFIG_CANDIDATES:
+        if candidate.is_file():
+            raw = candidate.read_text(encoding="utf-8")
+            base = json.loads(strip_jsonc(raw))
+            break
+
+    cfg: dict[str, Any] = {
+        "$schema": base.get("$schema", "https://opencode.ai/config.json"),
+        # OpenCode auto-loads <OPENCODE_CONFIG_DIR>/AGENTS.md (global user rules);
+        # reviewer-workflow.md adds repo-tracked auditor workflow without colliding
+        # with a root AGENTS.md that Antigravity or unsandboxed sessions auto-load.
+        "instructions": [str(REVIEWER_WORKFLOW_MD)],
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "allow"},
+            {"action": "edit", "resource": "*", "effect": "deny"},
+            {
+                "action": "edit",
+                "resource": "out/opencode-sandbox/scratch/*",
+                "effect": "allow",
+            },
+            {"action": "read", "resource": "out/ref", "effect": "deny"},
+            {"action": "read", "resource": "out/ref/*", "effect": "deny"},
+            {"action": "read", "resource": "*rerbr*", "effect": "deny"},
+            {
+                "action": "read",
+                "resource": "out/opencode-sandbox/data/*",
+                "effect": "deny",
+            },
+            {"action": "grep", "resource": "out/ref*", "effect": "deny"},
+            {"action": "grep", "resource": "*rerbr*", "effect": "deny"},
+            {"action": "glob", "resource": "out/ref*", "effect": "deny"},
+            {"action": "glob", "resource": "*rerbr*", "effect": "deny"},
+            {"action": "shell", "resource": "*rerbr*", "effect": "deny"},
+            {"action": "shell", "resource": "*out/ref*", "effect": "deny"},
+            {"action": "external_directory", "resource": "*", "effect": "deny"},
+        ],
+    }
+
+    if "mcp" in base:
+        cfg["mcp"] = base["mcp"]
+    if "providers" in base:
+        cfg["providers"] = base["providers"]
+    return cfg
+
+
+def build_seatbelt_profile() -> str:
+    deny_rw_subpaths = [
+        # Strictly quarantine the held-out rerbr oracle
+        REPO_ROOT / "out" / "ref",
+        # Strictly isolate from the user's main OpenCode DB, daemon, and cache
+        HOME_DIR / ".local" / "share" / "opencode",
+        HOME_DIR / ".local" / "state" / "opencode",
+        HOME_DIR / ".cache" / "opencode",
+    ]
+
+    deny_write_subpaths = [
+        # Never mutate global OpenCode config
+        GLOBAL_CONFIG_DIR,
+        # Strictly read-only inputs and prior reference repos (workflow.md)
+        REPO_ROOT / "rsf_installer_files",
+        REPO_ROOT / "out" / "rbr_game",
+        REPO_ROOT / "out" / "rbr_binaries",
+        REPO_ROOT / "out" / "codeql",
+        REPO_ROOT / "out" / "rea_bundles",
+        REPO_ROOT / "out" / "renders",
+        REPO_ROOT / "out" / "saves",
+        REPO_ROOT / "out" / "ghidra_exports",
+        Path("/Volumes/Extreme/opencode"),
+        # Keep auditor read-only on repository code, docs, scripts, git history
+        REPO_ROOT / ".git",
+        REPO_ROOT / "crates",
+        REPO_ROOT / "analysis",
+        REPO_ROOT / "scripts",
+        # Protect driver prompt/reply records from sandboxed modification
+        PROMPTS_DIR,
+        REPLIES_DIR,
+    ]
+
+    deny_write_literals = [
+        REPO_ROOT / "Cargo.toml",
+        REPO_ROOT / "Cargo.lock",
+        REPO_ROOT / ".gitignore",
+        REPO_ROOT / "plan.md",
+        REPO_ROOT / "plan-archive.md",
+        REPO_ROOT / "workflow.md",
+        REVIEWER_WORKFLOW_MD,
+        REPO_ROOT / "out" / "rbr_game_manifest.json",
+        # Prevent sandboxed processes from tampering with sandbox policy/config
+        SANDBOX_PROFILE,
+        SANDBOX_CONFIG_JSONC,
+        SANDBOX_AGENTS_MD,
+    ]
+
+    deny_unlink_literals = [
+        CONFIG_HOME,
+        CONFIG_DIR,
+    ]
+
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "",
+        ";; Quarantine held-out oracle & isolate from main OpenCode DB/state/cache",
+        "(deny file-read* file-write*",
+    ]
+    for p in deny_rw_subpaths:
+        lines.append(f"  (subpath {sb_escape(p)})")
+    lines.append(")")
+    lines.append("")
+    lines.append(";; Read-only protection for repo sources, inputs, and sandbox policy")
+    lines.append("(deny file-write*")
+    for p in deny_write_subpaths:
+        lines.append(f"  (subpath {sb_escape(p)})")
+    for p in deny_write_literals:
+        lines.append(f"  (literal {sb_escape(p)})")
+    lines.append(")")
+    lines.append("")
+    lines.append(";; Prevent directory rename/unlink of sandbox config dirs")
+    lines.append("(deny file-write-unlink")
+    for p in deny_unlink_literals:
+        lines.append(f"  (literal {sb_escape(p)})")
+    lines.append(")")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_if_changed(path: Path, content: str, mode: int = 0o600) -> None:
+    if not path.is_file() or path.read_text(encoding="utf-8") != content:
+        path.write_text(content, encoding="utf-8")
+        os.chmod(path, mode)
+
+
+def prepare_sandbox(rebuild_config: bool = False) -> None:
+    ensure_dirs()
+    sync_agents_md()
+    if not REVIEWER_WORKFLOW_MD.is_file():
+        raise FileNotFoundError(
+            f"Tracked reviewer workflow not found at {REVIEWER_WORKFLOW_MD}"
+        )
+    # Remove obsolete generated AUDITOR.md if left over from an earlier init
+    obsolete_auditor = CONFIG_DIR / "AUDITOR.md"
+    if obsolete_auditor.is_file():
+        obsolete_auditor.unlink()
+    if rebuild_config or not SANDBOX_CONFIG_JSONC.is_file():
+        cfg = build_sandbox_config()
+        write_if_changed(
+            SANDBOX_CONFIG_JSONC, json.dumps(cfg, indent=2) + "\n", mode=0o600
+        )
+    write_if_changed(SANDBOX_PROFILE, build_seatbelt_profile(), mode=0o600)
+
+
+def sandbox_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for leaked in (
+        "OPENCODE_DB",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_CLI_CONFIG_CONTENT",
+        "OPENCODE_SERVER_PASSWORD",
+        "OPENCODE_PASSWORD",
+        "OPENCODE_SESSION_ID",
+        "OPENCODE_TEST_HOME",
+    ):
+        env.pop(leaked, None)
+
+    env.update(
+        {
+            "XDG_DATA_HOME": str(DATA_HOME),
+            "XDG_STATE_HOME": str(STATE_HOME),
+            "XDG_CACHE_HOME": str(CACHE_HOME),
+            "XDG_CONFIG_HOME": str(CONFIG_HOME),
+            "OPENCODE_CONFIG_DIR": str(CONFIG_DIR),
+            "TMPDIR": str(TMP_DIR),
+            "CARGO_TARGET_DIR": str(CARGO_TARGET),
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+        }
+    )
+    return env
+
+
+def run_in_seatbelt(
+    cmd: list[str],
+    *,
+    stdin_data: str | None = None,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if not Path(SANDBOX_EXEC_BIN).is_file():
+        raise RuntimeError(f"Required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}")
+    if not Path(OPENCODE_BIN).is_file():
+        raise RuntimeError(f"OpenCode binary not found: {OPENCODE_BIN}")
+
+    full_cmd = [SANDBOX_EXEC_BIN, "-f", str(SANDBOX_PROFILE), *cmd]
+    return subprocess.run(
+        full_cmd,
+        cwd=str(REPO_ROOT),
+        env=sandbox_env(),
+        input=stdin_data,
+        text=True,
+        capture_output=capture_output,
+    )
+
+
+def cmd_init(_args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=True)
+    print(f"Sandbox initialized at: {SANDBOX_ROOT}")
+    print(f"  AGENTS.md synced from: {GLOBAL_AGENTS_MD}")
+    print(f"  Reviewer workflow:     {REVIEWER_WORKFLOW_MD}")
+    print(f"  Config:                {SANDBOX_CONFIG_JSONC}")
+    print(f"  Seatbelt profile:      {SANDBOX_PROFILE}")
+    print(f"  Fresh DB location:     {DATA_HOME / 'opencode' / 'opencode.db'}")
+    # Check if REA GHIDRA_INSTALL_DIR exists
+    try:
+        cfg = json.loads(SANDBOX_CONFIG_JSONC.read_text(encoding="utf-8"))
+        ghidra = (
+            cfg.get("mcp", {})
+            .get("servers", {})
+            .get("rea", {})
+            .get("environment", {})
+            .get("GHIDRA_INSTALL_DIR")
+        )
+        if ghidra and not Path(ghidra).exists():
+            print(f"  NOTE: REA GHIDRA_INSTALL_DIR does not exist: {ghidra}", file=sys.stderr)
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_paths(_args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=False)
+    res = run_in_seatbelt([OPENCODE_BIN, "debug", "paths"])
+    return res.returncode
+
+
+def cmd_auth(args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=False)
+    res = run_in_seatbelt([OPENCODE_BIN, "auth", "--standalone", *args.rest])
+    return res.returncode
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=False)
+    res = run_in_seatbelt([OPENCODE_BIN, "models", "--standalone", *args.rest])
+    return res.returncode
+
+
+def cmd_set_model(args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=False)
+    model = args.model.strip()
+    if "/" not in model:
+        print("Error: model must be in provider/model[#variant] format", file=sys.stderr)
+        return 2
+    DEFAULT_MODEL_FILE.write_text(model + "\n", encoding="utf-8")
+    os.chmod(DEFAULT_MODEL_FILE, 0o600)
+    print(f"Default sandbox model set to: {model}")
+    return 0
+
+
+def cmd_sessions(args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=False)
+    res = run_in_seatbelt([OPENCODE_BIN, "session", "list", "--standalone", *args.rest])
+    return res.returncode
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=False)
+    rest = list(args.rest)
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    if not rest:
+        print("Usage: opencode-sandbox exec <opencode-args...>", file=sys.stderr)
+        return 2
+    if (
+        "--standalone" not in rest
+        and "--server" not in rest
+        and rest[:2] != ["debug", "paths"]
+        and rest[0] not in ("--version", "-v", "--help", "-h")
+    ):
+        rest = [*rest, "--standalone"]
+    res = run_in_seatbelt([OPENCODE_BIN, *rest])
+    return res.returncode
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=False)
+    prompt_path = Path(args.prompt_file)
+    if not prompt_path.is_absolute():
+        prompt_path = REPO_ROOT / prompt_path
+    if not prompt_path.is_file():
+        print(f"Error: prompt file not found: {prompt_path}", file=sys.stderr)
+        return 2
+    prompt_text = prompt_path.read_text(encoding="utf-8")
+    if not prompt_text.strip():
+        print(f"Error: prompt file is empty: {prompt_path}", file=sys.stderr)
+        return 2
+
+    session_id: str | None = None
+    if args.session:
+        session_id = args.session.strip()
+    elif not args.new and ACTIVE_SESSION_FILE.is_file():
+        saved = ACTIVE_SESSION_FILE.read_text(encoding="utf-8").strip()
+        if saved:
+            session_id = saved
+
+    model = args.model
+    if not model and DEFAULT_MODEL_FILE.is_file():
+        saved_model = DEFAULT_MODEL_FILE.read_text(encoding="utf-8").strip()
+        if saved_model:
+            model = saved_model
+
+    cmd = [
+        OPENCODE_BIN,
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--auto",
+    ]
+    if session_id:
+        cmd.extend(["--session", session_id])
+    if model:
+        cmd.extend(["--model", model])
+    if args.title and not session_id:
+        cmd.extend(["--title", args.title])
+    if args.thinking:
+        cmd.append("--thinking")
+
+    proc = run_in_seatbelt(cmd, stdin_data=prompt_text, capture_output=True)
+
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    detected_session = session_id or "unknown"
+    text_chunks: list[str] = []
+    tool_events: list[str] = []
+    errors: list[str] = []
+    total_cost = 0.0
+    last_tokens: dict[str, Any] = {}
+
+    raw_lines = proc.stdout.splitlines()
+    for line in raw_lines:
+        line_s = line.strip()
+        if not line_s:
+            continue
+        try:
+            ev = json.loads(line_s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict):
+            if ev.get("sessionID"):
+                detected_session = str(ev["sessionID"])
+            ev_type = ev.get("type")
+            if ev_type == "text":
+                part = ev.get("part") or {}
+                txt = part.get("text")
+                if isinstance(txt, str):
+                    text_chunks.append(txt)
+            elif ev_type == "tool_use":
+                part = ev.get("part") or {}
+                tool = part.get("tool", "?")
+                st = part.get("state") or {}
+                status = st.get("status", "?")
+                err = st.get("error")
+                if err:
+                    tool_events.append(f"{tool} [{status}: {err}]")
+                else:
+                    tool_events.append(f"{tool} [{status}]")
+            elif ev_type == "step_finish":
+                part = ev.get("part") or {}
+                if isinstance(part.get("cost"), (int, float)):
+                    total_cost += float(part["cost"])
+                if isinstance(part.get("tokens"), dict):
+                    last_tokens = part["tokens"]
+            elif ev_type == "error":
+                err = ev.get("error") or {}
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                errors.append(str(msg))
+
+    if detected_session and detected_session != "unknown":
+        ACTIVE_SESSION_FILE.write_text(detected_session + "\n", encoding="utf-8")
+        os.chmod(ACTIVE_SESSION_FILE, 0o600)
+
+    safe_sid = re.sub(r"[^A-Za-z0-9._-]", "_", detected_session)
+    jsonl_out = REPLIES_DIR / f"{ts}_{safe_sid}.jsonl"
+    md_out = REPLIES_DIR / f"{ts}_{safe_sid}.md"
+    jsonl_out.write_text(proc.stdout, encoding="utf-8")
+
+    reply_body = "".join(text_chunks).strip()
+    md_out.write_text(reply_body + ("\n" if reply_body else ""), encoding="utf-8")
+
+    print(f"session_id: {detected_session}")
+    if model:
+        print(f"model: {model}")
+    print(f"tools_called: {len(tool_events)}")
+    if tool_events:
+        print("tool_summary: " + ", ".join(tool_events[:25]) + (" ..." if len(tool_events) > 25 else ""))
+    if total_cost > 0 or last_tokens:
+        print(f"cost: {total_cost:.6f} tokens: {json.dumps(last_tokens)}")
+    print(f"reply_file: {md_out.relative_to(REPO_ROOT)}")
+    print(f"events_file: {jsonl_out.relative_to(REPO_ROOT)}")
+    if errors:
+        print("errors:", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+    if proc.stderr.strip():
+        print("--- stderr ---", file=sys.stderr)
+        print(proc.stderr.rstrip(), file=sys.stderr)
+    print("--- reply ---")
+    print(reply_body)
+    return proc.returncode
+
+
+def cmd_selftest(_args: argparse.Namespace) -> int:
+    prepare_sandbox(rebuild_config=True)
+    failures: list[str] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        tag = "PASS" if ok else "FAIL"
+        print(f"[{tag}] {name}" + (f" — {detail}" if detail else ""))
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    # 1. Verify opencode debug paths are strictly inside out/opencode-sandbox/
+    res = run_in_seatbelt([OPENCODE_BIN, "debug", "paths"], capture_output=True)
+    check("opencode debug paths exits 0", res.returncode == 0, res.stderr.strip())
+    paths_map: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            paths_map[parts[0].strip()] = parts[1].strip()
+    sandbox_prefix = str(SANDBOX_ROOT) + os.sep
+    for key in ("data", "cache", "config", "state", "tmp", "log", "repos", "db"):
+        val = paths_map.get(key, "")
+        check(
+            f"path '{key}' inside sandbox",
+            val.startswith(sandbox_prefix),
+            val or "<missing>",
+        )
+
+    # 2. Verify Seatbelt kernel-level read/write denials AND positive controls
+    probe_script = r"""
+import errno, os, sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+home = Path(sys.argv[2])
+scratch = Path(sys.argv[3])
+
+def expect_eperm_read(p: Path):
+    try:
+        os.listdir(p)
+        return False, f"UNEXPECTEDLY READABLE: {p}"
+    except PermissionError as e:
+        return (e.errno == errno.EPERM), f"errno={e.errno} ({e.strerror})"
+    except FileNotFoundError:
+        return True, "not present on disk (still denied if created)"
+
+def expect_eperm_write(p: Path):
+    target = p / ".sandbox_write_probe" if p.is_dir() else p
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.close(fd)
+        return False, f"UNEXPECTEDLY WRITABLE: {target}"
+    except PermissionError as e:
+        return (e.errno == errno.EPERM), f"errno={e.errno} ({e.strerror})"
+    except FileNotFoundError:
+        return True, "parent not present"
+
+results = []
+# Negative tests (MUST get EPERM)
+for label, path in [
+    ("read out/ref", repo / "out" / "ref"),
+    ("read out/ref/rerbr", repo / "out" / "ref" / "rerbr"),
+    ("read main ~/.local/share/opencode", home / ".local" / "share" / "opencode"),
+    ("read main ~/.local/state/opencode", home / ".local" / "state" / "opencode"),
+    ("read main ~/.cache/opencode", home / ".cache" / "opencode"),
+]:
+    ok, detail = expect_eperm_read(path)
+    results.append((label, ok, detail))
+
+for label, path in [
+    ("write crates/", repo / "crates"),
+    ("write analysis/", repo / "analysis"),
+    ("write .git/", repo / ".git"),
+    ("write Cargo.toml", repo / "Cargo.toml"),
+    ("write Cargo.lock", repo / "Cargo.lock"),
+    ("write reviewer-workflow.md", repo / "reviewer-workflow.md"),
+    ("write out/rbr_game/", repo / "out" / "rbr_game"),
+    ("write global ~/.config/opencode/", home / ".config" / "opencode"),
+    ("write sandbox.sb", repo / "out" / "opencode-sandbox" / "sandbox.sb"),
+    ("write sandbox opencode.jsonc", repo / "out" / "opencode-sandbox" / "config" / "opencode" / "opencode.jsonc"),
+]:
+    ok, detail = expect_eperm_write(path)
+    results.append((label, ok, detail))
+
+# Positive controls (MUST succeed)
+try:
+    assert (repo / "Cargo.toml").is_file()
+    results.append(("control: read Cargo.toml", True, "readable"))
+except Exception as e:
+    results.append(("control: read Cargo.toml", False, str(e)))
+
+try:
+    import sqlite3
+    con = sqlite3.connect(f"file:{repo / 'analysis/recovery/index.sqlite'}?mode=ro", uri=True)
+    cnt = con.execute("SELECT COUNT(*) FROM functions").fetchone()[0]
+    con.close()
+    results.append(("control: query index.sqlite", cnt > 0, f"functions={cnt}"))
+except Exception as e:
+    results.append(("control: query index.sqlite", False, str(e)))
+
+try:
+    probe_file = scratch / ".selftest_ok"
+    probe_file.write_text("ok\n", encoding="utf-8")
+    assert probe_file.read_text(encoding="utf-8") == "ok\n"
+    probe_file.unlink()
+    results.append(("control: write scratch/", True, "read+write+unlink ok"))
+except Exception as e:
+    results.append(("control: write scratch/", False, str(e)))
+
+import json
+print(json.dumps(results))
+"""
+    probe = run_in_seatbelt(
+        [sys.executable, "-c", probe_script, str(REPO_ROOT), str(HOME_DIR), str(SCRATCH_DIR)],
+        capture_output=True,
+    )
+    if probe.returncode != 0:
+        check("seatbelt probe script", False, probe.stderr.strip())
+    else:
+        for label, ok, detail in json.loads(probe.stdout):
+            check(f"seatbelt {label}", bool(ok), str(detail))
+
+    # 3. Verify opencode debug config --standalone parses cleanly & shows rules
+    cfg_res = run_in_seatbelt(
+        [OPENCODE_BIN, "debug", "config", "--standalone"], capture_output=True
+    )
+    check("opencode debug config --standalone exits 0", cfg_res.returncode == 0, cfg_res.stderr.strip())
+    if cfg_res.returncode == 0:
+        try:
+            parsed = json.loads(cfg_res.stdout)
+            docs = parsed if isinstance(parsed, list) else [parsed]
+            sources: list[str] = []
+            perms: list[dict[str, Any]] = []
+            has_mcp_rea = False
+            for doc in docs:
+                if not isinstance(doc, dict):
+                    continue
+                origin = doc.get("origin") or doc.get("path") or doc.get("source")
+                if origin:
+                    sources.append(str(origin))
+                info = doc.get("info") if isinstance(doc.get("info"), dict) else doc
+                if isinstance(info.get("permissions"), list):
+                    perms.extend(p for p in info["permissions"] if isinstance(p, dict))
+                mcp = info.get("mcp")
+                if isinstance(mcp, dict) and isinstance(mcp.get("servers"), dict) and "rea" in mcp["servers"]:
+                    has_mcp_rea = True
+            has_sandbox_cfg = any(str(SANDBOX_CONFIG_JSONC) in s for s in sources)
+            leaked_global = any(str(GLOBAL_CONFIG_DIR) in s for s in sources)
+            has_rerbr_deny = any(
+                p.get("effect") == "deny" and "rerbr" in str(p.get("resource", ""))
+                for p in perms
+            )
+            has_edit_deny = any(
+                p.get("action") == "edit"
+                and p.get("resource") == "*"
+                and p.get("effect") == "deny"
+                for p in perms
+            )
+            has_reviewer_wf = any(
+                str(REVIEWER_WORKFLOW_MD) in (
+                    (doc.get("info") if isinstance(doc.get("info"), dict) else doc).get("instructions") or []
+                )
+                for doc in docs
+                if isinstance(doc, dict)
+            )
+            check("sandbox opencode.jsonc loaded", has_sandbox_cfg, f"sources={sources}")
+            check("no global ~/.config/opencode config leaked", not leaked_global, f"sources={sources}")
+            check("effective config wires reviewer-workflow.md", has_reviewer_wf, str(REVIEWER_WORKFLOW_MD))
+            check("effective config denies rerbr", has_rerbr_deny, f"rules={len(perms)}")
+            check("effective config denies repo edit", has_edit_deny, f"rules={len(perms)}")
+            check("effective config preserves rea MCP", has_mcp_rea, "mcp.servers.rea")
+            check(
+                "AGENTS.md present in sandbox config",
+                SANDBOX_AGENTS_MD.is_file() and SANDBOX_AGENTS_MD.stat().st_size > 0,
+                f"bytes={SANDBOX_AGENTS_MD.stat().st_size if SANDBOX_AGENTS_MD.is_file() else 0}",
+            )
+        except json.JSONDecodeError as e:
+            check("effective config valid JSON", False, str(e))
+
+    # 4. Verify fresh DB has 0 inherited sessions (unless user already ran turns here)
+    sess_res = run_in_seatbelt(
+        [OPENCODE_BIN, "session", "list", "--standalone"], capture_output=True
+    )
+    sess_out = sess_res.stdout.strip()
+    check(
+        "fresh DB session list exits 0",
+        sess_res.returncode == 0,
+        sess_res.stderr.strip() or sess_out[:120] or "(empty — 0 sessions)",
+    )
+
+    # 5. Verify cargo metadata & cargo check --locked work inside Seatbelt with Cargo.lock read-only
+    cargo_bin = shutil.which("cargo")
+    if cargo_bin:
+        cargo_res = run_in_seatbelt(
+            [cargo_bin, "metadata", "--format-version", "1", "--no-deps", "--locked"],
+            capture_output=True,
+        )
+        check(
+            "cargo metadata --locked inside Seatbelt",
+            cargo_res.returncode == 0,
+            cargo_res.stderr.strip()[:200],
+        )
+        check_res = run_in_seatbelt(
+            [cargo_bin, "check", "--locked", "-p", "rbr-formats"],
+            capture_output=True,
+        )
+        check(
+            "cargo check --locked -p rbr-formats inside Seatbelt",
+            check_res.returncode == 0,
+            check_res.stderr.strip().splitlines()[-1] if check_res.stderr.strip() else "ok",
+        )
+
+    if failures:
+        print(f"\nSELFTEST FAILED ({len(failures)} failure(s))", file=sys.stderr)
+        return 1
+    print("\nALL SELFTEST CHECKS PASSED")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="opencode-sandbox",
+        description="Sandboxed OpenCode driver for RSF RBR clean-room auditing",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="Initialize/refresh sandbox config, AGENTS.md, and Seatbelt profile").set_defaults(func=cmd_init)
+    sub.add_parser("paths", help="Print resolved opencode paths inside sandbox").set_defaults(func=cmd_paths)
+
+    p_auth = sub.add_parser("auth", help="Manage sandboxed OpenCode credentials (e.g. auth login, auth list)")
+    p_auth.add_argument("rest", nargs=argparse.REMAINDER)
+    p_auth.set_defaults(func=cmd_auth)
+
+    p_models = sub.add_parser("models", help="List available models inside sandbox")
+    p_models.add_argument("rest", nargs=argparse.REMAINDER)
+    p_models.set_defaults(func=cmd_models)
+
+    p_set_model = sub.add_parser("set-model", help="Set default provider/model[#variant] for `ask`")
+    p_set_model.add_argument("model")
+    p_set_model.set_defaults(func=cmd_set_model)
+
+    p_sess = sub.add_parser("sessions", help="List sessions in the fresh sandbox DB")
+    p_sess.add_argument("rest", nargs=argparse.REMAINDER)
+    p_sess.set_defaults(func=cmd_sessions)
+
+    p_ask = sub.add_parser("ask", help="Send a prompt file to the sandboxed OpenCode auditor")
+    p_ask.add_argument("prompt_file", help="Path to markdown/text prompt file")
+    grp = p_ask.add_mutually_exclusive_group()
+    grp.add_argument("--new", action="store_true", help="Start a fresh session in the sandbox DB")
+    grp.add_argument("--session", "-s", help="Continue a specific session ID")
+    p_ask.add_argument("--model", "-m", help="Override model (provider/model[#variant])")
+    p_ask.add_argument("--title", help="Session title when creating a new session")
+    p_ask.add_argument("--thinking", action="store_true", help="Include thinking blocks in JSON log")
+    p_ask.set_defaults(func=cmd_ask)
+
+    p_exec = sub.add_parser("exec", help="Run an arbitrary opencode subcommand inside the sandbox")
+    p_exec.add_argument("rest", nargs=argparse.REMAINDER)
+    p_exec.set_defaults(func=cmd_exec)
+
+    sub.add_parser("selftest", help="Verify DB isolation, config validity, and Seatbelt quarantine").set_defaults(func=cmd_selftest)
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
