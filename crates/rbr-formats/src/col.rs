@@ -13,6 +13,11 @@ use crate::{FormatError, Result};
 const COL_MAGIC: &[u8; 4] = b"OC7R";
 const BVH_NODE_SIZE: usize = 32;
 const LEAF_TRI_SIZE: usize = 18;
+const MAX_COL_BVH_DEPTH: usize = 128;
+const MAX_COL_NODES_PER_CHUNK: usize = 500_000;
+const MAX_COL_TRIS_PER_CHUNK: usize = 1_000_000;
+const MAX_BRAKE_WALL_NODES: usize = 100_000;
+const MAX_BRAKE_WALL_LEAF_REFS: usize = 200_000;
 
 /// Axis-aligned bounding box as stored in `.col` BVH nodes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -232,7 +237,10 @@ pub struct ColChunk {
     pub triangles: Vec<ColTriangle>,
     pub has_brake_wall: bool,
     pub brake_wall: Option<BrakeWall>,
+    /// Permanent water volumes (v3 `+0x18/+0x1c`, v4 `+0x20/+0x24`; always active per `RBR!0x004fdff0`).
     pub water_volumes: Vec<WaterVolume>,
+    /// Wet-weather-only water volumes (v4 `+0x18/+0x1c`; active only when weather == Wet per `RBR!0x004fdff0`).
+    pub wet_water_volumes: Vec<WaterVolume>,
 }
 
 /// Complete parsed `.col` (`OC7R`) file.
@@ -263,16 +271,39 @@ impl ColFile {
             });
         }
 
-        let mut sub_offsets = Vec::with_capacity(sub_count);
+        let mut sub_offsets = Vec::new();
         if sub_count > 0 {
             r.seek(sub_table_offset)?;
+            let table_bytes = sub_count
+                .checked_mul(4)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "col",
+                    detail: format!("overflowing subchunk table count {sub_count}"),
+                })?;
+            if table_bytes > r.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: sub_table_offset,
+                    needed: table_bytes,
+                    available: r.remaining(),
+                });
+            }
+            sub_offsets.reserve(sub_count);
+            let mut seen = std::collections::HashSet::with_capacity(sub_count + 1);
+            seen.insert(root_offset);
             for _ in 0..sub_count {
-                sub_offsets.push(r.read_u32()? as usize);
+                let so = r.read_u32()? as usize;
+                if !seen.insert(so) {
+                    return Err(FormatError::InvalidData {
+                        context: "col",
+                        detail: format!("duplicate or aliased subchunk offset {so:#x}"),
+                    });
+                }
+                sub_offsets.push(so);
             }
         }
 
         // Determine conservative upper bounds for each chunk slice using sorted chunk offsets.
-        let mut all_starts = Vec::with_capacity(sub_count + 1);
+        let mut all_starts = Vec::with_capacity(sub_offsets.len() + 1);
         all_starts.push(root_offset);
         all_starts.extend_from_slice(&sub_offsets);
         all_starts.sort_unstable();
@@ -286,7 +317,7 @@ impl ColFile {
         };
 
         let root = parse_chunk(data, root_offset, chunk_end(root_offset))?;
-        let mut subchunks = Vec::with_capacity(sub_count);
+        let mut subchunks = Vec::with_capacity(sub_offsets.len());
         for &so in &sub_offsets {
             subchunks.push(parse_chunk(data, so, chunk_end(so))?);
         }
@@ -333,6 +364,7 @@ fn parse_chunk(data: &[u8], chunk_start: usize, chunk_limit: usize) -> Result<Co
     let mut has_brake_wall = false;
     let mut brake_wall = None;
     let mut water_volumes = Vec::new();
+    let mut wet_water_volumes = Vec::new();
 
     // Root chunk (`kind == 3`) holds optional brake-wall and water-volume descriptors (`FUN_004fdff0`).
     if kind == 3 {
@@ -365,7 +397,7 @@ fn parse_chunk(data: &[u8], chunk_start: usize, chunk_limit: usize) -> Result<Co
                 let perm_water_off = r.read_u32()? as usize;
                 has_brake_wall = wall_off != 0;
                 if wet_water_cnt > 0 && wet_water_off > 0 {
-                    parse_water_volumes(slice, wet_water_off, wet_water_cnt, &mut water_volumes)?;
+                    parse_water_volumes(slice, wet_water_off, wet_water_cnt, &mut wet_water_volumes)?;
                 }
                 if perm_water_cnt > 0 && perm_water_off > 0 {
                     parse_water_volumes(slice, perm_water_off, perm_water_cnt, &mut water_volumes)?;
@@ -373,14 +405,38 @@ fn parse_chunk(data: &[u8], chunk_start: usize, chunk_limit: usize) -> Result<Co
             }
             _ => {}
         }
-        if wall_off != 0 && wall_off + 16 <= slice.len() {
-            brake_wall = parse_brake_wall(slice, wall_off).ok();
+        if wall_off != 0 {
+            if wall_off.checked_add(16).is_none_or(|end| end > slice.len()) {
+                return Err(FormatError::UnexpectedEof {
+                    offset: wall_off,
+                    needed: 16,
+                    available: slice.len().saturating_sub(wall_off),
+                });
+            }
+            brake_wall = Some(parse_brake_wall(slice, wall_off)?);
         }
     }
 
     // Parse vertex pool (`vert_count * 12` bytes of `[f32; 3]`).
-    let mut vertices = Vec::with_capacity(vert_count);
+    let mut vertices = Vec::new();
     if vert_count > 0 {
+        let vert_bytes = vert_count
+            .checked_mul(12)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "col.vertices",
+                detail: format!("overflowing vertex count {vert_count}"),
+            })?;
+        if vert_offset
+            .checked_add(vert_bytes)
+            .is_none_or(|end| end > slice.len())
+        {
+            return Err(FormatError::UnexpectedEof {
+                offset: vert_offset,
+                needed: vert_bytes,
+                available: slice.len().saturating_sub(vert_offset),
+            });
+        }
+        vertices.reserve(vert_count);
         let mut vr = Reader::new(slice);
         vr.seek(vert_offset)?;
         for _ in 0..vert_count {
@@ -401,12 +457,17 @@ fn parse_chunk(data: &[u8], chunk_start: usize, chunk_limit: usize) -> Result<Co
     if tree_offset < slice.len() && slice.len() - tree_offset >= BVH_NODE_SIZE {
         let tree_slice = &slice[tree_offset..];
         let mut visited_offsets = std::collections::HashMap::<usize, usize>::new();
+        let mut active_offsets = std::collections::HashSet::<usize>::new();
+        let mut leaf_cache = std::collections::HashMap::<(usize, usize), usize>::new();
         walk_bvh_node(
             tree_slice,
             0,
             stop_mask,
             vertices.len(),
+            0,
             &mut visited_offsets,
+            &mut active_offsets,
+            &mut leaf_cache,
             &mut bvh_nodes,
             &mut triangles,
         )?;
@@ -423,6 +484,7 @@ fn parse_chunk(data: &[u8], chunk_start: usize, chunk_limit: usize) -> Result<Co
         has_brake_wall,
         brake_wall,
         water_volumes,
+        wet_water_volumes,
     })
 }
 
@@ -446,7 +508,17 @@ fn parse_brake_wall(chunk_slice: &[u8], wall_off: usize) -> Result<BrakeWall> {
         wall_slice
     };
 
-    if vert_count > 1_000_000 || verts_off + vert_count.saturating_mul(8) > bounded.len() {
+    let vert_bytes = vert_count
+        .checked_mul(8)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "col.brake_wall",
+            detail: format!("overflowing brake-wall vertex count {vert_count}"),
+        })?;
+    if vert_count > 1_000_000
+        || verts_off
+            .checked_add(vert_bytes)
+            .is_none_or(|end| end > bounded.len())
+    {
         return Err(FormatError::InvalidData {
             context: "col.brake_wall",
             detail: format!("invalid brake-wall vertex pool (count={vert_count}, off={verts_off:#x})"),
@@ -465,14 +537,22 @@ fn parse_brake_wall(chunk_slice: &[u8], wall_off: usize) -> Result<BrakeWall> {
     let mut segments = Vec::new();
     let mut seg_dedup = std::collections::HashMap::<u16, usize>::new();
 
-    if tree_off + BRAKE_WALL_NODE_SIZE <= bounded.len() {
+    if tree_off
+        .checked_add(BRAKE_WALL_NODE_SIZE)
+        .is_some_and(|end| end <= bounded.len())
+    {
         let tree_slice = &bounded[tree_off..];
         let mut visited = std::collections::HashMap::<usize, usize>::new();
+        let mut active = std::collections::HashSet::<usize>::new();
+        let mut leaf_cache = std::collections::HashMap::<(usize, usize), (usize, usize)>::new();
         walk_brake_wall_node(
             tree_slice,
             0,
             &vertices,
+            0,
             &mut visited,
+            &mut active,
+            &mut leaf_cache,
             &mut nodes,
             &mut leaf_segment_indices,
             &mut segments,
@@ -493,16 +573,40 @@ fn walk_brake_wall_node(
     tree_slice: &[u8],
     node_off: usize,
     vertices: &[[f32; 2]],
+    depth: usize,
     visited: &mut std::collections::HashMap<usize, usize>,
+    active: &mut std::collections::HashSet<usize>,
+    leaf_cache: &mut std::collections::HashMap<(usize, usize), (usize, usize)>,
     nodes: &mut Vec<BrakeWallNode>,
     leaf_segment_indices: &mut Vec<usize>,
     segments: &mut Vec<BrakeWallSegment>,
     seg_dedup: &mut std::collections::HashMap<u16, usize>,
 ) -> Result<usize> {
+    if active.contains(&node_off) {
+        return Err(FormatError::InvalidData {
+            context: "col.brake_wall",
+            detail: format!("cyclic brake-wall BVH edge at offset {node_off:#x}"),
+        });
+    }
     if let Some(&existing) = visited.get(&node_off) {
         return Ok(existing);
     }
-    if node_off + BRAKE_WALL_NODE_SIZE > tree_slice.len() {
+    if depth >= MAX_COL_BVH_DEPTH {
+        return Err(FormatError::InvalidData {
+            context: "col.brake_wall",
+            detail: format!("brake-wall BVH depth exceeds limit ({MAX_COL_BVH_DEPTH})"),
+        });
+    }
+    if nodes.len() >= MAX_BRAKE_WALL_NODES {
+        return Err(FormatError::InvalidData {
+            context: "col.brake_wall",
+            detail: format!("brake-wall BVH node count exceeds limit ({MAX_BRAKE_WALL_NODES})"),
+        });
+    }
+    if node_off
+        .checked_add(BRAKE_WALL_NODE_SIZE)
+        .is_none_or(|end| end > tree_slice.len())
+    {
         return Err(FormatError::UnexpectedEof {
             offset: node_off,
             needed: BRAKE_WALL_NODE_SIZE,
@@ -517,6 +621,7 @@ fn walk_brake_wall_node(
     let child_or_leaf_off = r.read_u32()? as usize;
 
     let my_idx = nodes.len();
+    active.insert(node_off);
     visited.insert(node_off, my_idx);
     nodes.push(BrakeWallNode {
         center,
@@ -529,13 +634,18 @@ fn walk_brake_wall_node(
 
     if leaf_count == 0 {
         if child_or_leaf_off != 0
-            && child_or_leaf_off + 2 * BRAKE_WALL_NODE_SIZE <= tree_slice.len()
+            && child_or_leaf_off
+                .checked_add(2 * BRAKE_WALL_NODE_SIZE)
+                .is_some_and(|end| end <= tree_slice.len())
         {
             let left = walk_brake_wall_node(
                 tree_slice,
                 child_or_leaf_off,
                 vertices,
+                depth + 1,
                 visited,
+                active,
+                leaf_cache,
                 nodes,
                 leaf_segment_indices,
                 segments,
@@ -545,7 +655,10 @@ fn walk_brake_wall_node(
                 tree_slice,
                 child_or_leaf_off + BRAKE_WALL_NODE_SIZE,
                 vertices,
+                depth + 1,
                 visited,
+                active,
+                leaf_cache,
                 nodes,
                 leaf_segment_indices,
                 segments,
@@ -554,45 +667,66 @@ fn walk_brake_wall_node(
             nodes[my_idx].left_child = Some(left);
             nodes[my_idx].right_child = Some(right);
         }
-    } else if child_or_leaf_off + leaf_count.saturating_mul(2) <= tree_slice.len() {
-        let leaf_start = leaf_segment_indices.len();
-        let mut lr = Reader::new(&tree_slice[child_or_leaf_off..child_or_leaf_off + leaf_count * 2]);
-        for _ in 0..leaf_count {
-            let raw = lr.read_u16()?;
-            let idx = (raw & 0x3FFF) as usize;
-            if idx + 3 >= vertices.len() {
-                continue;
-            }
-            let seg_idx = *seg_dedup.entry(raw).or_insert_with(|| {
-                let inner_a = vertices[idx];
-                let outer_a = vertices[idx + 1];
-                let inner_b = vertices[idx + 2];
-                let outer_b = vertices[idx + 3];
-                let dx = outer_b[0] - outer_a[0];
-                let dy = outer_b[1] - outer_a[1];
-                let len = (dx * dx + dy * dy).sqrt();
-                let inward_normal = if len > 1e-5 {
-                    [dy / len, -dx / len]
-                } else {
-                    [0.0, 1.0]
-                };
-                let id = segments.len();
-                segments.push(BrakeWallSegment {
-                    inner_a,
-                    inner_b,
-                    outer_a,
-                    outer_b,
-                    inward_normal,
-                    soft_only: (raw & 0x4000) != 0,
+    } else if let Some(leaf_bytes) = leaf_count.checked_mul(2)
+        && child_or_leaf_off
+            .checked_add(leaf_bytes)
+            .is_some_and(|end| end <= tree_slice.len())
+    {
+        if let Some(&(cached_start, cached_count)) = leaf_cache.get(&(child_or_leaf_off, leaf_count))
+        {
+            nodes[my_idx].leaf_start = cached_start;
+            nodes[my_idx].leaf_count = cached_count;
+        } else {
+            if leaf_segment_indices.len().saturating_add(leaf_count) > MAX_BRAKE_WALL_LEAF_REFS {
+                active.remove(&node_off);
+                return Err(FormatError::InvalidData {
+                    context: "col.brake_wall",
+                    detail: "brake-wall leaf reference count exceeds budget".to_string(),
                 });
-                id
-            });
-            leaf_segment_indices.push(seg_idx);
+            }
+            let leaf_start = leaf_segment_indices.len();
+            let mut lr =
+                Reader::new(&tree_slice[child_or_leaf_off..child_or_leaf_off + leaf_bytes]);
+            for _ in 0..leaf_count {
+                let raw = lr.read_u16()?;
+                let idx = (raw & 0x3FFF) as usize;
+                if idx + 3 >= vertices.len() {
+                    continue;
+                }
+                let seg_idx = *seg_dedup.entry(raw).or_insert_with(|| {
+                    let inner_a = vertices[idx];
+                    let outer_a = vertices[idx + 1];
+                    let inner_b = vertices[idx + 2];
+                    let outer_b = vertices[idx + 3];
+                    let dx = outer_b[0] - outer_a[0];
+                    let dy = outer_b[1] - outer_a[1];
+                    let len = (dx * dx + dy * dy).sqrt();
+                    let inward_normal = if len > 1e-5 {
+                        [dy / len, -dx / len]
+                    } else {
+                        [0.0, 1.0]
+                    };
+                    let id = segments.len();
+                    segments.push(BrakeWallSegment {
+                        inner_a,
+                        inner_b,
+                        outer_a,
+                        outer_b,
+                        inward_normal,
+                        soft_only: (raw & 0x4000) != 0,
+                    });
+                    id
+                });
+                leaf_segment_indices.push(seg_idx);
+            }
+            let actual_count = leaf_segment_indices.len() - leaf_start;
+            leaf_cache.insert((child_or_leaf_off, leaf_count), (leaf_start, actual_count));
+            nodes[my_idx].leaf_start = leaf_start;
+            nodes[my_idx].leaf_count = actual_count;
         }
-        nodes[my_idx].leaf_start = leaf_start;
-        nodes[my_idx].leaf_count = leaf_segment_indices.len() - leaf_start;
     }
 
+    active.remove(&node_off);
     Ok(my_idx)
 }
 
@@ -602,8 +736,25 @@ fn parse_water_volumes(
     count: usize,
     out: &mut Vec<WaterVolume>,
 ) -> Result<()> {
+    let needed = count
+        .checked_mul(64)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "col.water",
+            detail: format!("overflowing water volume count {count}"),
+        })?;
+    if offset
+        .checked_add(needed)
+        .is_none_or(|end| end > chunk_slice.len())
+    {
+        return Err(FormatError::UnexpectedEof {
+            offset,
+            needed,
+            available: chunk_slice.len().saturating_sub(offset),
+        });
+    }
     let mut r = Reader::new(chunk_slice);
     r.seek(offset)?;
+    out.reserve(count);
     for _ in 0..count {
         let v0 = r.read_vec4()?;
         let v1 = r.read_vec4()?;
@@ -616,19 +767,44 @@ fn parse_water_volumes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_bvh_node(
     tree_slice: &[u8],
     node_rel_off: usize,
     stop_mask: u32,
     vert_count: usize,
+    depth: usize,
     visited: &mut std::collections::HashMap<usize, usize>,
+    active: &mut std::collections::HashSet<usize>,
+    leaf_cache: &mut std::collections::HashMap<(usize, usize), usize>,
     nodes: &mut Vec<BvhNode>,
     triangles: &mut Vec<ColTriangle>,
 ) -> Result<usize> {
+    if active.contains(&node_rel_off) {
+        return Err(FormatError::InvalidData {
+            context: "col.bvh",
+            detail: format!("cyclic BVH node edge at offset {node_rel_off:#x}"),
+        });
+    }
     if let Some(&existing) = visited.get(&node_rel_off) {
         return Ok(existing);
     }
-    if node_rel_off + BVH_NODE_SIZE > tree_slice.len() {
+    if depth >= MAX_COL_BVH_DEPTH {
+        return Err(FormatError::InvalidData {
+            context: "col.bvh",
+            detail: format!("BVH depth exceeds limit ({MAX_COL_BVH_DEPTH})"),
+        });
+    }
+    if nodes.len() >= MAX_COL_NODES_PER_CHUNK {
+        return Err(FormatError::InvalidData {
+            context: "col.bvh",
+            detail: format!("BVH node count exceeds limit ({MAX_COL_NODES_PER_CHUNK})"),
+        });
+    }
+    if node_rel_off
+        .checked_add(BVH_NODE_SIZE)
+        .is_none_or(|end| end > tree_slice.len())
+    {
         return Err(FormatError::UnexpectedEof {
             offset: node_rel_off,
             needed: BVH_NODE_SIZE,
@@ -663,6 +839,7 @@ fn walk_bvh_node(
     }
 
     let tri_count = (flags_raw & 0x001F_FFFF) as usize;
+    active.insert(node_rel_off);
 
     // Reserve slot first so children get stable indices.
     nodes.push(BvhNode {
@@ -678,14 +855,20 @@ fn walk_bvh_node(
     if tri_count == 0 {
         if child_or_leaf_off != 0 {
             let left_off = child_or_leaf_off as usize;
-            let right_off = left_off + BVH_NODE_SIZE;
-            if right_off + BVH_NODE_SIZE <= tree_slice.len() {
+            if let Some(right_off) = left_off.checked_add(BVH_NODE_SIZE)
+                && right_off
+                    .checked_add(BVH_NODE_SIZE)
+                    .is_some_and(|end| end <= tree_slice.len())
+            {
                 let left_idx = walk_bvh_node(
                     tree_slice,
                     left_off,
                     stop_mask,
                     vert_count,
+                    depth + 1,
                     visited,
+                    active,
+                    leaf_cache,
                     nodes,
                     triangles,
                 )?;
@@ -694,7 +877,10 @@ fn walk_bvh_node(
                     right_off,
                     stop_mask,
                     vert_count,
+                    depth + 1,
                     visited,
+                    active,
+                    leaf_cache,
                     nodes,
                     triangles,
                 )?;
@@ -707,51 +893,73 @@ fn walk_bvh_node(
         }
     } else {
         let leaf_off = child_or_leaf_off as usize;
-        let needed = tri_count.checked_mul(LEAF_TRI_SIZE).ok_or_else(|| FormatError::InvalidData {
-            context: "col.bvh_leaf",
-            detail: format!("overflowing leaf triangle count {tri_count}"),
-        })?;
-        if leaf_off.checked_add(needed).is_none_or(|end| end > tree_slice.len()) {
+        let needed = tri_count
+            .checked_mul(LEAF_TRI_SIZE)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "col.bvh_leaf",
+                detail: format!("overflowing leaf triangle count {tri_count}"),
+            })?;
+        if leaf_off
+            .checked_add(needed)
+            .is_none_or(|end| end > tree_slice.len())
+        {
+            active.remove(&node_rel_off);
             return Err(FormatError::UnexpectedEof {
                 offset: leaf_off,
                 needed,
                 available: tree_slice.len().saturating_sub(leaf_off),
             });
         }
-        let first_tri = triangles.len();
-        let mut lr = Reader::new(&tree_slice[leaf_off..leaf_off + needed]);
-        for _ in 0..tri_count {
-            let i0 = lr.read_u16()?;
-            let i1 = lr.read_u16()?;
-            let i2 = lr.read_u16()?;
-            if vert_count > 0
-                && (i0 as usize >= vert_count
-                    || i1 as usize >= vert_count
-                    || i2 as usize >= vert_count)
-            {
+        let first_tri = if let Some(&cached_first) = leaf_cache.get(&(leaf_off, tri_count)) {
+            cached_first
+        } else {
+            if triangles.len().saturating_add(tri_count) > MAX_COL_TRIS_PER_CHUNK {
+                active.remove(&node_rel_off);
                 return Err(FormatError::InvalidData {
                     context: "col.bvh_leaf",
                     detail: format!(
-                        "triangle vertex index ({i0}, {i1}, {i2}) out of range (vert_count={vert_count})"
+                        "chunk triangle count exceeds limit ({MAX_COL_TRIS_PER_CHUNK})"
                     ),
                 });
             }
-            let flags = lr.read_u32()?;
-            let material_maps = lr.read_array::<2>()?;
-            let packed_uvs = lr.read_array::<6>()?;
-            triangles.push(ColTriangle {
-                indices: [i0, i1, i2],
-                flags_raw: flags,
-                material_maps,
-                packed_uvs,
-            });
-        }
+            let first = triangles.len();
+            let mut lr = Reader::new(&tree_slice[leaf_off..leaf_off + needed]);
+            for _ in 0..tri_count {
+                let i0 = lr.read_u16()?;
+                let i1 = lr.read_u16()?;
+                let i2 = lr.read_u16()?;
+                if i0 as usize >= vert_count
+                    || i1 as usize >= vert_count
+                    || i2 as usize >= vert_count
+                {
+                    active.remove(&node_rel_off);
+                    return Err(FormatError::InvalidData {
+                        context: "col.bvh_leaf",
+                        detail: format!(
+                            "triangle vertex index ({i0}, {i1}, {i2}) out of range (vert_count={vert_count})"
+                        ),
+                    });
+                }
+                let flags = lr.read_u32()?;
+                let material_maps = lr.read_array::<2>()?;
+                let packed_uvs = lr.read_array::<6>()?;
+                triangles.push(ColTriangle {
+                    indices: [i0, i1, i2],
+                    flags_raw: flags,
+                    material_maps,
+                    packed_uvs,
+                });
+            }
+            leaf_cache.insert((leaf_off, tri_count), first);
+            first
+        };
         nodes[my_idx].kind = BvhNodeKind::Leaf {
             first_tri,
             tri_count,
         };
     }
 
+    active.remove(&node_rel_off);
     Ok(my_idx)
 }
 

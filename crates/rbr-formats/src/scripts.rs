@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 /// Extracted character asset specification from a `load_*.lua` script in `Scripts.rbz`.
@@ -41,17 +40,29 @@ impl ScriptsIndex {
     /// Loads all `.lua` entries from `game_root/Scripts.rbz` (and any loose `game_root/Scripts/`).
     #[must_use]
     pub fn load(game_root: &Path) -> Self {
+        const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_SCRIPTS_TOTAL_BYTES: usize = 32 * 1024 * 1024;
         let mut entries = HashMap::new();
+        let mut total_bytes = 0usize;
         let rbz = game_root.join("Scripts.rbz");
         if let Ok(file) = fs::File::open(rbz)
             && let Ok(mut zip) = zip::ZipArchive::new(file)
         {
             for i in 0..zip.len() {
+                if total_bytes >= MAX_SCRIPTS_TOTAL_BYTES {
+                    break;
+                }
                 if let Ok(mut entry) = zip.by_index(i) {
                     let key = entry.name().replace('\\', "/").to_ascii_lowercase();
                     if key.ends_with(".lua") {
-                        let mut buf = Vec::new();
-                        if entry.read_to_end(&mut buf).is_ok() {
+                        let remaining_budget =
+                            (MAX_SCRIPTS_TOTAL_BYTES - total_bytes) as u64;
+                        let limit = MAX_SCRIPT_BYTES.min(remaining_budget);
+                        let sz = entry.size();
+                        if let Ok(buf) =
+                            crate::vfs::read_zip_entry_bounded(&mut entry, sz, limit, &key)
+                        {
+                            total_bytes = total_bytes.saturating_add(buf.len());
                             entries.insert(key, crate::reader::decode_latin1(&buf));
                         }
                     }

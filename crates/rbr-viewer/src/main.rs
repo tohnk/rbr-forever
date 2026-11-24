@@ -865,8 +865,13 @@ fn resimulate_rpl_to_recording(
     let vfs = RbrVfs::open_game_root(&cli.game_root)?;
     let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
+    let rpl_condition = if rpl.weather_mode == 2 {
+        "wet"
+    } else {
+        cli.condition.as_str()
+    };
     let stage_collision =
-        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.clone())?;
+        StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.clone())?;
     let dominant = stage_collision.dominant_surface();
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
@@ -1798,6 +1803,10 @@ fn build_scene_and_rig(
         }
         let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
         built_rig.sim.set_weather_conditions(road_wet, temp_off_k);
+        built_rig.stage_collision.set_wet_weather_active(
+            cli.condition.eq_ignore_ascii_case("wet")
+                || matches!(weather_preset.kind, WeatherPresetKind::HeavyRain),
+        );
         built_rig.weather_preset = weather_preset;
         chosen_tyre = auto_tyre;
         ghost_car_sgc = gcar;
@@ -2135,11 +2144,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .and_then(|p| fs::read_to_string(p).ok());
                 let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
+                let weather_mode = if rig.stage_collision.wet_weather_active() {
+                    2
+                } else if cli.condition.eq_ignore_ascii_case("damp") {
+                    1
+                } else {
+                    0
+                };
                 let rpl = rpl_recorder.finish(
                     &rig.session.stage_name,
                     stage_id,
                     0,
-                    0,
+                    weather_mode,
                     0,
                     300,
                     setup_lsp,
@@ -3645,6 +3661,10 @@ impl ApplicationHandler for ViewerApp {
                                             let (road_wet, temp_off_k) =
                                                 weather_physics_conditions(&preset);
                                             rig.sim.set_weather_conditions(road_wet, temp_off_k);
+                                            rig.stage_collision.set_wet_weather_active(matches!(
+                                                preset.kind,
+                                                WeatherPresetKind::HeavyRain
+                                            ));
                                             rig.weather_preset = preset;
                                         }
                                         return;

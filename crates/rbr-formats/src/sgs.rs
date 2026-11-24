@@ -467,27 +467,66 @@ fn parse_sgs_mesh(subtype: u32, payload: &[u8]) -> Result<SgsMesh> {
     }
 
     let tri_count = r.read_u32()? as usize;
-    let index_count = tri_count.saturating_mul(3);
-    if index_count.saturating_mul(2) > r.remaining() {
+    let index_count = tri_count
+        .checked_mul(3)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "sgs.mesh",
+            detail: format!("overflowing triangle count {tri_count}"),
+        })?;
+    let idx_bytes = index_count
+        .checked_mul(2)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "sgs.mesh",
+            detail: format!("overflowing index count {index_count}"),
+        })?;
+    if idx_bytes > r.remaining() {
         return Err(FormatError::UnexpectedEof {
             offset: r.pos(),
-            needed: index_count * 2,
+            needed: idx_bytes,
             available: r.remaining(),
         });
     }
     let mut indices = Vec::with_capacity(index_count);
     for _ in 0..index_count {
-        indices.push(r.read_u16()?);
+        let idx = r.read_u16()?;
+        if usize::from(idx) >= positions.len() {
+            return Err(FormatError::InvalidData {
+                context: "sgs.mesh",
+                detail: format!(
+                    "mesh '{name}' index {idx} out of bounds for {} vertices",
+                    positions.len()
+                ),
+            });
+        }
+        indices.push(idx);
     }
 
     let fb_count = r.read_u32()? as usize;
-    let mut face_blocks = Vec::with_capacity(fb_count.min(4096));
+    if fb_count > 4096 || fb_count.saturating_mul(17) > r.remaining() {
+        return Err(FormatError::InvalidData {
+            context: "sgs.mesh",
+            detail: format!("implausible face block count {fb_count} in '{name}'"),
+        });
+    }
+    let mut face_blocks = Vec::with_capacity(fb_count);
     for _ in 0..fb_count {
         let material_name = r.read_cstr()?;
         let prim_count = r.read_u32()?;
         let min_vertex_index = r.read_u32()?;
         let num_vertices = r.read_u32()?;
         let start_index = r.read_u32()?;
+        let end_idx =
+            (start_index as usize).saturating_add((prim_count as usize).saturating_mul(3));
+        if end_idx > indices.len() {
+            return Err(FormatError::InvalidData {
+                context: "sgs.mesh.faceblock",
+                detail: format!(
+                    "mesh '{name}' faceblock '{material_name}' range {start_index}+{}*3 exceeds {} indices",
+                    prim_count,
+                    indices.len()
+                ),
+            });
+        }
         face_blocks.push(SgcFaceBlock {
             material_name,
             prim_count,
@@ -499,16 +538,33 @@ fn parse_sgs_mesh(subtype: u32, payload: &[u8]) -> Result<SgsMesh> {
 
     // Per HedgeHog3D.dll!0x100072a0 -> 0x1000b490:
     // subtype == 1 => static; subtype == 2 => skinned (FUN_1000bb50); subtype == 3 => morph + skin.
-    if subtype == 3 && r.remaining() >= 8 {
+    if subtype == 3 {
         let morph_count = r.read_u32()? as usize;
         let morph_verts = r.read_u32()? as usize;
-        let skip = morph_count.saturating_mul(1 + morph_verts.saturating_mul(12));
-        if skip <= r.remaining() {
-            r.skip(skip)?;
+        let per_morph = morph_verts
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgs.morph",
+                detail: format!("overflowing morph table ({morph_count} x {morph_verts})"),
+            })?;
+        let skip = morph_count
+            .checked_mul(per_morph)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgs.morph",
+                detail: format!("overflowing morph table ({morph_count} x {morph_verts})"),
+            })?;
+        if skip > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: skip,
+                available: r.remaining(),
+            });
         }
+        r.skip(skip)?;
     }
 
-    let skin = if (subtype == 2 || subtype == 3) && r.remaining() >= 56 {
+    let skin = if subtype == 2 || subtype == 3 {
         Some(parse_skin_data(&mut r)?)
     } else {
         None
@@ -538,7 +594,7 @@ fn parse_sgs_mesh(subtype: u32, payload: &[u8]) -> Result<SgsMesh> {
 fn parse_skin_data(r: &mut Reader<'_>) -> Result<SgsSkinData> {
     let skin_init_matrix = read_locomotion_mat4(r)?;
     let bone_count = r.read_u32()? as usize;
-    if bone_count > 1024 {
+    if bone_count > 1024 || bone_count.saturating_mul(49) > r.remaining() {
         return Err(FormatError::InvalidData {
             context: "sgs.skin",
             detail: format!("implausible skin bone count {bone_count}"),
@@ -559,7 +615,12 @@ fn parse_skin_data(r: &mut Reader<'_>) -> Result<SgsSkinData> {
     }
 
     let vert_count = r.read_u32()? as usize;
-    let need = vert_count.saturating_mul(32);
+    let need = vert_count
+        .checked_mul(32)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "sgs.skin",
+            detail: format!("overflowing skin vertex count {vert_count}"),
+        })?;
     if need > r.remaining() {
         return Err(FormatError::UnexpectedEof {
             offset: r.pos(),
@@ -574,8 +635,25 @@ fn parse_skin_data(r: &mut Reader<'_>) -> Result<SgsSkinData> {
         for slot in &mut bone_indices {
             let raw_off = r.read_i32()?;
             // On-disk bone indices are pre-multiplied by 64 (0x40), with -64 (-0x40) for unused.
-            if raw_off >= 0 && raw_off % 64 == 0 {
-                *slot = (raw_off / 64) as i16;
+            if raw_off == -64 {
+                *slot = -1;
+            } else if raw_off >= 0 && raw_off % 64 == 0 {
+                let bone_idx = (raw_off / 64) as usize;
+                if bone_idx >= bones.len() {
+                    return Err(FormatError::InvalidData {
+                        context: "sgs.skin",
+                        detail: format!(
+                            "skin bone index {bone_idx} (raw offset {raw_off}) out of bounds for {} bones",
+                            bones.len()
+                        ),
+                    });
+                }
+                *slot = bone_idx as i16;
+            } else {
+                return Err(FormatError::InvalidData {
+                    context: "sgs.skin",
+                    detail: format!("invalid skin bone offset {raw_off}"),
+                });
             }
         }
         vertex_weights.push(SgsSkinVertexWeight {

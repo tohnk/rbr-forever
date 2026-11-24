@@ -48,7 +48,8 @@ pub struct DlsCameraCut {
 pub struct DlsCameraSpline {
     pub group_id: u32,
     pub spline_id: u32,
-    /// Keyframe positions in RBR Physics RH Z-up world space (first 3 floats of each 44-byte key).
+    /// Keyframe positions in RBR Physics RH Z-up world space (dwords `1..=3` of each 44-byte key,
+    /// following the leading knot-time dword 0; verified against `RBR!0x00479020`).
     pub points_phys: Vec<[f32; 3]>,
 }
 
@@ -266,14 +267,46 @@ impl DlsFile {
             .map(crate::reader::decode_latin1)
             .collect::<Vec<_>>();
 
-        let read_pool_str = |rel: u32| -> String {
-            let off = rel as usize;
-            if off >= str_pool_bytes.len() {
-                return format!("<invalid_str@{off:#x}>");
+        const MAX_DLS_STRING_COPY_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_DLS_TOTAL_RECORDS: usize = 500_000;
+        let mut string_cache: HashMap<u32, String> = HashMap::new();
+        let mut copied_string_bytes: usize = 0;
+        let mut total_records: usize = 0;
+
+        let mut read_pool_str = |rel: u32| -> Result<String> {
+            let s = if let Some(cached) = string_cache.get(&rel) {
+                cached.clone()
+            } else {
+                let off = rel as usize;
+                let decoded = if off >= str_pool_bytes.len() {
+                    format!("<invalid_str@{off:#x}>")
+                } else {
+                    let slice = &str_pool_bytes[off..];
+                    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                    crate::reader::decode_latin1(&slice[..end])
+                };
+                string_cache.insert(rel, decoded.clone());
+                decoded
+            };
+            copied_string_bytes = copied_string_bytes.saturating_add(s.len());
+            if copied_string_bytes > MAX_DLS_STRING_COPY_BYTES {
+                return Err(FormatError::InvalidData {
+                    context: "dls.strings",
+                    detail: "decoded string references exceed memory budget".to_string(),
+                });
             }
-            let slice = &str_pool_bytes[off..];
-            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-            crate::reader::decode_latin1(&slice[..end])
+            Ok(s)
+        };
+
+        let mut add_records = |n: usize, ctx: &'static str| -> Result<()> {
+            total_records = total_records.saturating_add(n);
+            if total_records > MAX_DLS_TOTAL_RECORDS {
+                return Err(FormatError::InvalidData {
+                    context: ctx,
+                    detail: format!("total DLS record count exceeds budget ({total_records})"),
+                });
+            }
+            Ok(())
         };
 
         // Section 0 (`local_50[0]`): animation / driveline sets.
@@ -283,17 +316,20 @@ impl DlsFile {
             let mut r0 = Reader::new(data);
             r0.seek(sec0_off)?;
             let set_count = r0.read_u32()? as usize;
-            if set_count > 4096 {
+            if set_count > 4096 || set_count.saturating_mul(8) > r0.remaining() {
                 return Err(FormatError::InvalidData {
                     context: "dls.sets",
                     detail: format!("implausible animation set count: {set_count}"),
                 });
             }
             let mut set_offs = Vec::with_capacity(set_count);
+            let mut seen_set_offs = std::collections::HashSet::with_capacity(set_count);
             for _ in 0..set_count {
                 let off = r0.read_u32()? as usize;
                 let _unk = r0.read_u32()?;
-                set_offs.push(off);
+                if seen_set_offs.insert(off) {
+                    set_offs.push(off);
+                }
             }
 
             for set_off in set_offs {
@@ -303,15 +339,29 @@ impl DlsFile {
                 for word in &mut hdr {
                     *word = hr.read_u32()?;
                 }
-                let name = read_pool_str(hdr[0]);
+                let name = read_pool_str(hdr[0])?;
                 let anim_id_count = hdr[1];
 
                 // `hdr[1]` count at `hdr[9]`: animation target ID bindings (8 bytes each).
                 let mut anim_ids = Vec::new();
                 if hdr[1] > 0 && (hdr[9] as usize) < data.len() {
+                    let cnt = hdr[1] as usize;
                     let mut ar = Reader::new(data);
                     ar.seek(hdr[9] as usize)?;
-                    for _ in 0..hdr[1] {
+                    let need = cnt.checked_mul(8).ok_or_else(|| FormatError::InvalidData {
+                        context: "dls.anim_ids",
+                        detail: format!("overflowing anim_id count {cnt}"),
+                    })?;
+                    if need > ar.remaining() {
+                        return Err(FormatError::UnexpectedEof {
+                            offset: ar.pos(),
+                            needed: need,
+                            available: ar.remaining(),
+                        });
+                    }
+                    add_records(cnt, "dls.anim_ids")?;
+                    anim_ids.reserve(cnt);
+                    for _ in 0..cnt {
                         let target_id = ar.read_u32()?;
                         let kind = ar.read_u32()?;
                         anim_ids.push(DlsAnimId { target_id, kind });
@@ -322,9 +372,24 @@ impl DlsFile {
                 let mut pacenotes = Vec::new();
                 let mut camera_cuts = Vec::new();
                 if hdr[2] > 0 {
+                    let cnt = hdr[2] as usize;
                     let mut pr = Reader::new(data);
                     pr.seek(hdr[10] as usize)?;
-                    for _ in 0..hdr[2] {
+                    let need = cnt.checked_mul(12).ok_or_else(|| FormatError::InvalidData {
+                        context: "dls.cuts",
+                        detail: format!("overflowing camera cut count {cnt}"),
+                    })?;
+                    if need > pr.remaining() {
+                        return Err(FormatError::UnexpectedEof {
+                            offset: pr.pos(),
+                            needed: need,
+                            available: pr.remaining(),
+                        });
+                    }
+                    add_records(cnt, "dls.cuts")?;
+                    pacenotes.reserve(cnt);
+                    camera_cuts.reserve(cnt);
+                    for _ in 0..cnt {
                         let note_type = pr.read_u32()?;
                         let distance = pr.read_f32()?;
                         let flags = pr.read_u32()?;
@@ -344,9 +409,23 @@ impl DlsFile {
                 // `hdr[6]` count at `hdr[14]` (`local_140[13]`): sorted 12-byte trigger records.
                 let mut triggers = Vec::new();
                 if hdr[6] > 0 {
+                    let cnt = hdr[6] as usize;
                     let mut tr = Reader::new(data);
                     tr.seek(hdr[14] as usize)?;
-                    for _ in 0..hdr[6] {
+                    let need = cnt.checked_mul(12).ok_or_else(|| FormatError::InvalidData {
+                        context: "dls.triggers",
+                        detail: format!("overflowing trigger count {cnt}"),
+                    })?;
+                    if need > tr.remaining() {
+                        return Err(FormatError::UnexpectedEof {
+                            offset: tr.pos(),
+                            needed: need,
+                            available: tr.remaining(),
+                        });
+                    }
+                    add_records(cnt, "dls.triggers")?;
+                    triggers.reserve(cnt);
+                    for _ in 0..cnt {
                         triggers.push(DlsTriggerEntry {
                             field0: tr.read_u32()?,
                             field1: tr.read_u32()?,
@@ -358,16 +437,30 @@ impl DlsFile {
                 // `hdr[7]` count at `hdr[15]` (`local_140[14]`): 20-byte named event records.
                 let mut named_events = Vec::new();
                 if hdr[7] > 0 {
+                    let cnt = hdr[7] as usize;
                     let mut er = Reader::new(data);
                     er.seek(hdr[15] as usize)?;
-                    for _ in 0..hdr[7] {
+                    let need = cnt.checked_mul(20).ok_or_else(|| FormatError::InvalidData {
+                        context: "dls.named_events",
+                        detail: format!("overflowing named event count {cnt}"),
+                    })?;
+                    if need > er.remaining() {
+                        return Err(FormatError::UnexpectedEof {
+                            offset: er.pos(),
+                            needed: need,
+                            available: er.remaining(),
+                        });
+                    }
+                    add_records(cnt, "dls.named_events")?;
+                    named_events.reserve(cnt);
+                    for _ in 0..cnt {
                         let name_off = er.read_u32()?;
                         let field1 = er.read_u32()?;
                         let field2 = er.read_u32()?;
                         let field3 = er.read_u32()?;
                         let flags = er.read_u32()?;
                         named_events.push(DlsNamedEvent {
-                            name: read_pool_str(name_off),
+                            name: read_pool_str(name_off)?,
                             field1,
                             field2,
                             field3,
@@ -396,7 +489,8 @@ impl DlsFile {
             let mut spr = Reader::new(data);
             spr.seek(off)?;
             let count = spr.read_u32()? as usize;
-            if count <= 4096 {
+            if count <= 4096 && count.saturating_mul(12) <= spr.remaining() {
+                camera_splines.reserve(count);
                 for _ in 0..count {
                     let group_id = spr.read_u32()?;
                     let spline_id = spr.read_u32()?;
@@ -404,11 +498,25 @@ impl DlsFile {
                     if key_count > 100_000 {
                         break;
                     }
+                    let need = key_count.checked_mul(44).ok_or_else(|| FormatError::InvalidData {
+                        context: "dls.splines",
+                        detail: format!("overflowing spline key count {key_count}"),
+                    })?;
+                    if need > spr.remaining() {
+                        return Err(FormatError::UnexpectedEof {
+                            offset: spr.pos(),
+                            needed: need,
+                            available: spr.remaining(),
+                        });
+                    }
+                    add_records(key_count, "dls.splines")?;
                     let mut points_phys = Vec::with_capacity(key_count);
                     for _ in 0..key_count {
+                        // `RBR!0x00479020`: each 44-byte spline key starts with knot time (dword 0),
+                        // followed by XYZ position (dwords 1..=3), tangents (dwords 4..=9), and flags (dword 10).
+                        let _knot_time = spr.read_f32()?;
                         let p = spr.read_vec3()?;
-                        // Skip remaining 32 bytes (tangents / timing) of each 44-byte spline key.
-                        spr.skip(32)?;
+                        spr.skip(28)?;
                         points_phys.push(p);
                     }
                     camera_splines.push(DlsCameraSpline {
@@ -427,7 +535,8 @@ impl DlsFile {
             let mut nr = Reader::new(data);
             nr.seek(off)?;
             let count = nr.read_u32()? as usize;
-            if count <= 16_384 {
+            if count <= 16_384 && count.saturating_mul(56) <= nr.remaining() {
+                add_records(count, "dls.cam_nodes")?;
                 camera_nodes.reserve(count);
                 for _ in 0..count {
                     let id = nr.read_u32()?;
@@ -463,7 +572,8 @@ impl DlsFile {
             let mut cr = Reader::new(data);
             cr.seek(off)?;
             let count = cr.read_u32()? as usize;
-            if count <= 16_384 {
+            if count <= 16_384 && count.saturating_mul(24) <= cr.remaining() {
+                add_records(count, "dls.cam_descs")?;
                 camera_descriptors.reserve(count);
                 for _ in 0..count {
                     let cam_id = cr.read_u32()?;
@@ -491,18 +601,20 @@ impl DlsFile {
             let mut er = Reader::new(data);
             er.seek(off)?;
             let count = er.read_u32()? as usize;
-            if count > 4096 {
+            if count > 4096 || count.saturating_mul(12) > er.remaining() {
                 return Err(FormatError::InvalidData {
                     context: "dls.emitters",
                     detail: format!("implausible emitter count: {count}"),
                 });
             }
+            add_records(count, "dls.emitters")?;
+            particle_emitters.reserve(count);
             for _ in 0..count {
                 let name_off = er.read_u32()?;
                 let dummy_id = er.read_u32()?;
                 let flags = er.read_u32()?;
                 particle_emitters.push(DlsParticleEmitter {
-                    name: read_pool_str(name_off),
+                    name: read_pool_str(name_off)?,
                     dummy_id,
                     flags,
                 });
@@ -516,7 +628,8 @@ impl DlsFile {
             let mut sr5 = Reader::new(data);
             sr5.seek(off)?;
             let count = sr5.read_u32()? as usize;
-            if count <= 4096 {
+            if count <= 4096 && count.saturating_mul(28) <= sr5.remaining() {
+                add_records(count, "dls.sound_emitters")?;
                 sound_emitters.reserve(count);
                 for _ in 0..count {
                     let node_id = sr5.read_u32()?;
@@ -526,7 +639,7 @@ impl DlsFile {
                     let params = sr5.read_vec3()?;
                     sound_emitters.push(DlsSoundEmitter {
                         node_id,
-                        name: read_pool_str(name_off),
+                        name: read_pool_str(name_off)?,
                         volume,
                         flags,
                         params,
@@ -542,12 +655,14 @@ impl DlsFile {
             let mut rr = Reader::new(data);
             rr.seek(off)?;
             let count = rr.read_u32()? as usize;
-            if count > 4096 {
+            if count > 4096 || count.saturating_mul(16) > rr.remaining() {
                 return Err(FormatError::InvalidData {
                     context: "dls.respawn",
                     detail: format!("implausible respawn sphere count: {count}"),
                 });
             }
+            add_records(count, "dls.respawn")?;
+            respawn_spheres.reserve(count);
             for _ in 0..count {
                 let center = rr.read_vec3()?;
                 let radius = rr.read_f32()?;
@@ -574,14 +689,15 @@ impl DlsFile {
             let mut nr9 = Reader::new(data);
             nr9.seek(off)?;
             let count = nr9.read_u32()? as usize;
-            if count <= 4096 {
+            if count <= 4096 && count.saturating_mul(8) <= nr9.remaining() {
+                add_records(count, "dls.named_nodes")?;
                 named_nodes.reserve(count);
                 for _ in 0..count {
                     let node_id = nr9.read_u32()?;
                     let name_off = nr9.read_u32()?;
                     named_nodes.push(DlsNamedNodeRef {
                         node_id,
-                        name: read_pool_str(name_off),
+                        name: read_pool_str(name_off)?,
                     });
                 }
             }
@@ -663,6 +779,13 @@ impl DlsFile {
         enters.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         // Fill in implicit exit distances (as seen in `track-12_O.dls`) from the next camera's enter_m.
+        const MAX_TOTAL_ZONE_SPLINE_POINTS: usize = 200_000;
+        let spline_by_key: HashMap<(u32, u32), &[ [f32; 3] ]> = self
+            .camera_splines
+            .iter()
+            .map(|s| ((s.group_id, s.spline_id), s.points_phys.as_slice()))
+            .collect();
+        let mut cloned_spline_points = 0usize;
         let mut zones = Vec::with_capacity(enters.len());
         for i in 0..enters.len() {
             let (cam_id, enter_m, explicit_exit) = enters[i];
@@ -673,10 +796,17 @@ impl DlsFile {
             let node = node_by_id[&cam_id];
             let desc = desc_by_id[&cam_id];
             let path_points_phys = if node.path_group != 0 || node.path_spline != 0 {
-                self.camera_splines
-                    .iter()
-                    .find(|s| s.group_id == node.path_group && s.spline_id == node.path_spline)
-                    .map(|s| s.points_phys.clone())
+                spline_by_key
+                    .get(&(node.path_group, node.path_spline))
+                    .and_then(|pts| {
+                        let next_total = cloned_spline_points.saturating_add(pts.len());
+                        if next_total <= MAX_TOTAL_ZONE_SPLINE_POINTS {
+                            cloned_spline_points = next_total;
+                            Some(pts.to_vec())
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or_default()
             } else {
                 Vec::new()

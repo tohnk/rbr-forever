@@ -1864,15 +1864,45 @@ fn real_stages_load_trk_fnc_brake_walls_water_volumes_and_btb_colbox() {
         kai.brake_wall_segment_count()
     );
 
-    // 3. Stage with water volumes (`track-20_N` has 25 wet+permanent water quads).
+    // 3. Stage with water volumes (`track-20_N` has 16 wet-only + 9 permanent = 25 water quads).
     let water_base = root.join("Maps/track-20_N");
     if water_base.with_extension("col").is_file() {
         let wstage = StageCollision::load_stage(&water_base, "wet", "new", surfaces.clone())
-            .expect("load track-20_N");
+            .expect("load track-20_N wet");
+        let dstage = StageCollision::load_stage(&water_base, "dry", "new", surfaces.clone())
+            .expect("load track-20_N dry");
+        assert_eq!(
+            wstage.permanent_water_volume_count(),
+            9,
+            "track-20_N should have 9 permanent water volumes"
+        );
+        assert_eq!(
+            wstage.wet_only_water_volume_count(),
+            16,
+            "track-20_N should have 16 wet-only water volumes"
+        );
+        assert_eq!(wstage.water_volume_count(), 25);
+        assert_eq!(
+            dstage.water_volume_count(),
+            9,
+            "dry stage must NOT activate v4 wet-only water volumes (`RBR!0x004fdff0`)"
+        );
+        // Probe inside a wet-only puddle from `track-20_N.col`: active on wet, zero on dry!
+        let col_raw = std::fs::read(water_base.with_extension("col")).unwrap();
+        let col = rbr_formats::col::ColFile::parse(&col_raw).unwrap();
+        let wet_quad = col.root.wet_water_volumes[0];
+        let cx = wet_quad.vertices.iter().map(|v| v[0]).sum::<f32>() * 0.25;
+        let cy = wet_quad.vertices.iter().map(|v| v[1]).sum::<f32>() * 0.25;
+        let cz = wet_quad.vertices[0][2] - 0.15;
+        let probe = Vec3::new(cx, cy, cz);
         assert!(
-            wstage.water_volume_count() >= 20,
-            "track-20_N should expose >=20 .col water volumes, got {}",
-            wstage.water_volume_count()
+            wstage.query_water_depth(probe) > 0.05,
+            "wet-only puddle should be active when weather == wet"
+        );
+        assert_eq!(
+            dstage.query_water_depth(probe),
+            0.0,
+            "wet-only puddle must report 0 depth when weather == dry"
         );
     }
 
@@ -2970,5 +3000,46 @@ fn p4p3_btb_moveable_ksh_prop_hshifter_manual_clutch_and_ignition_starter() {
         "holding ignition_starter in Neutral must crank and restart engine: stalled={} rpm={:.0}",
         sim_m.state.stalled,
         sim_m.state.engine_rpm
+    );
+}
+
+#[test]
+fn apply_setup_respects_car_specific_ngp_bumpstop_ranges() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Physics/Abarth Grande Punto S2000/r_tarmac.lsp").is_file() {
+        return;
+    }
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let pack = rbr_physics::list_physics_packs(&root)
+        .into_iter()
+        .find(|p| p.name == "Abarth Grande Punto S2000")
+        .expect("Abarth Grande Punto S2000 pack");
+    let mut cfg = CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, StageSurface::Tarmac)
+        .expect("load Abarth Grande Punto S2000 tarmac");
+
+    // 650,000 is above the old hardcoded 600,000 default but valid for Abarth (max 750,000).
+    let valid_setup = rbr_formats::setup::CarSetupDoc {
+        bumpstop_stiffness_front_ngp: Some(650_000.0),
+        ..Default::default()
+    };
+    cfg.apply_setup(&valid_setup);
+    assert!(
+        (cfg.wheels[0].bumpstop_stiffness - 650_000.0).abs() < 1.0,
+        "expected 650,000 N/m preserved, got {}",
+        cfg.wheels[0].bumpstop_stiffness
+    );
+
+    // 760,000 exceeds Abarth's 750,000 max and must clamp to 750,000 (not 600,000).
+    let over_setup = rbr_formats::setup::CarSetupDoc {
+        bumpstop_stiffness_front_ngp: Some(760_000.0),
+        ..Default::default()
+    };
+    cfg.apply_setup(&over_setup);
+    assert!(
+        (cfg.wheels[0].bumpstop_stiffness - 750_000.0).abs() < 1.0,
+        "expected 760,000 N/m clamped to 750,000, got {}",
+        cfg.wheels[0].bumpstop_stiffness
     );
 }

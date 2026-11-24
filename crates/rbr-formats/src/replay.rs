@@ -115,16 +115,51 @@ impl ReplayRecording {
         let stage_time_s = r.read_f32()?;
         let penalties_s = r.read_f32()?;
         let sample_hz = r.read_f32()?;
+        if !stage_time_s.is_finite() || !penalties_s.is_finite() || !sample_hz.is_finite() {
+            return Err(FormatError::InvalidData {
+                context: "replay",
+                detail: "non-finite replay header timing fields".to_string(),
+            });
+        }
         let count = r.read_u32()? as usize;
+        let frame_bytes = count
+            .checked_mul(108)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "replay",
+                detail: format!("overflowing replay frame count {count}"),
+            })?;
         if count > 1_000_000 {
             return Err(FormatError::InvalidData {
                 context: "replay",
                 detail: format!("implausible replay frame count {count}"),
             });
         }
+        if frame_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: frame_bytes,
+                available: r.remaining(),
+            });
+        }
         let mut frames = Vec::with_capacity(count);
+        let mut prev_time_s: Option<f32> = None;
         for _ in 0..count {
             let time_s = r.read_f32()?;
+            if !time_s.is_finite() {
+                return Err(FormatError::InvalidData {
+                    context: "replay",
+                    detail: "non-finite replay frame timestamp".to_string(),
+                });
+            }
+            if let Some(prev) = prev_time_s
+                && time_s < prev
+            {
+                return Err(FormatError::InvalidData {
+                    context: "replay",
+                    detail: format!("non-monotonic replay timestamp {time_s} < {prev}"),
+                });
+            }
+            prev_time_s = Some(time_s);
             let car_origin_phys = r.read_vec3()?;
             let orientation_xyzw = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
             let speed_kmh = r.read_f32()?;
@@ -307,24 +342,46 @@ impl StageRecordBook {
         let Ok(bytes) = fs::read(path) else {
             return Self::default();
         };
-        let doc = IniDoc::parse_bytes(&bytes);
+        let doc = match std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))
+        {
+            Ok(utf8) => IniDoc::parse_str(utf8),
+            Err(_) => IniDoc::parse_bytes(&bytes),
+        };
         let mut records = BTreeMap::new();
         for sec in doc.sections() {
             let Some(best_time_s) = sec.get_f32("best_time_s") else {
                 continue;
             };
+            let stage_spec = sec
+                .get_unquoted("stage_spec_pct")
+                .and_then(pct_decode_utf8)
+                .or_else(|| {
+                    sec.get_unquoted("stage_spec")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| sec.name.clone());
+            let car_name = sec
+                .get_unquoted("car_name_pct")
+                .and_then(pct_decode_utf8)
+                .unwrap_or_else(|| sec.get_unquoted("car_name").unwrap_or("").to_string());
+            let replay_path = sec
+                .get_unquoted("replay_path_pct")
+                .and_then(pct_decode_utf8)
+                .or_else(|| {
+                    sec.get_unquoted("replay_path")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
             let rec = StageRecord {
-                stage_spec: sec.name.clone(),
+                stage_spec: stage_spec.clone(),
                 best_time_s,
                 split1_s: sec.get_f32("split1_s"),
                 split2_s: sec.get_f32("split2_s"),
-                car_name: sec.get_unquoted("car_name").unwrap_or("").to_string(),
-                replay_path: sec
-                    .get_unquoted("replay_path")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                car_name,
+                replay_path,
             };
-            records.insert(sec.name.clone(), rec);
+            records.insert(stage_spec, rec);
         }
         Self { records }
     }
@@ -337,7 +394,27 @@ impl StageRecordBook {
         }
         let mut out = String::new();
         for rec in self.records.values() {
-            out.push_str(&format!("[{}]\n", rec.stage_spec));
+            let needs_escape = rec.stage_spec.trim() != rec.stage_spec
+                || rec
+                    .stage_spec
+                    .chars()
+                    .any(|c| matches!(c, '[' | ']' | '\r' | '\n' | ';' | '"'));
+            if needs_escape {
+                let safe: String = rec
+                    .stage_spec
+                    .trim()
+                    .chars()
+                    .map(|c| match c {
+                        '[' | ']' | '\r' | '\n' | ';' | '"' => '_',
+                        other => other,
+                    })
+                    .collect();
+                let hash = rbr_crc32(rec.stage_spec.as_bytes());
+                out.push_str(&format!("[{safe}#{hash:08x}]\n"));
+                out.push_str(&format!("stage_spec_pct = {}\n", pct_encode_utf8(&rec.stage_spec)));
+            } else {
+                out.push_str(&format!("[{}]\n", rec.stage_spec));
+            }
             out.push_str(&format!("best_time_s = {:.3}\n", rec.best_time_s));
             if let Some(s1) = rec.split1_s {
                 out.push_str(&format!("split1_s = {s1:.3}\n"));
@@ -345,9 +422,17 @@ impl StageRecordBook {
             if let Some(s2) = rec.split2_s {
                 out.push_str(&format!("split2_s = {s2:.3}\n"));
             }
-            out.push_str(&format!("car_name = \"{}\"\n", rec.car_name));
+            if needs_ini_val_escape(&rec.car_name) {
+                out.push_str(&format!("car_name_pct = {}\n", pct_encode_utf8(&rec.car_name)));
+            } else {
+                out.push_str(&format!("car_name = \"{}\"\n", rec.car_name));
+            }
             if let Some(rp) = &rec.replay_path {
-                out.push_str(&format!("replay_path = \"{rp}\"\n"));
+                if needs_ini_val_escape(rp) {
+                    out.push_str(&format!("replay_path_pct = {}\n", pct_encode_utf8(rp)));
+                } else {
+                    out.push_str(&format!("replay_path = \"{rp}\"\n"));
+                }
             }
             out.push('\n');
         }
@@ -373,20 +458,67 @@ impl StageRecordBook {
     }
 }
 
-fn write_len_str(out: &mut Vec<u8>, s: &str) {
+fn needs_ini_val_escape(s: &str) -> bool {
+    s.trim() != s || s.chars().any(|c| matches!(c, '\r' | '\n' | '"' | ';'))
+}
+
+fn pct_encode_utf8(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn pct_decode_utf8(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn write_len_str(out: &mut Vec<u8>, s: &str) {
+    let mut bytes = s.as_bytes();
+    if bytes.len() > usize::from(u16::MAX) {
+        let mut cut = usize::from(u16::MAX);
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        bytes = &bytes[..cut];
+    }
     out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(bytes);
 }
 
 fn read_len_str(r: &mut Reader<'_>) -> Result<String> {
     let len = r.read_u16()? as usize;
-    Ok(decode_latin1(r.read_bytes(len)?))
+    let raw = r.read_bytes(len)?;
+    match std::str::from_utf8(raw) {
+        Ok(s) => Ok(s.to_string()),
+        Err(_) => Ok(decode_latin1(raw)),
+    }
 }
 
 const GHO_MAGIC: &[u8; 8] = b"SOHGRACT";
 const GHC_MAGIC: u32 = 0x4748_5354; // "GHST" in u32 LE at offset 8
 const DMGH_MAGIC: &[u8; 4] = b"HGMD"; // 0x444d4748 "DMGH"
+const CSTP_MAGIC: &[u8; 4] = b"PTSC"; // 0x43535450 "CSTP"
+const MAX_RPL_EXPANDED_FRAMES: u32 = 5_000_000;
 
 /// Standard IEEE 802.3 CRC-32 helper (`RBR!0x00490c00` table-driven CRC-32).
 #[must_use]
@@ -449,20 +581,69 @@ impl GhoGhostFile {
             let car_slot = r.read_u16()?;
             let version = r.read_u16()?;
             let payload_len = r.read_u32()? as usize;
-            let end = 32usize.saturating_add(payload_len).min(data.len());
+            let end = 32usize
+                .checked_add(payload_len)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "gho",
+                    detail: format!("overflowing .gho payload_len {payload_len}"),
+                })?;
+            if end > data.len() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: 32,
+                    needed: payload_len,
+                    available: data.len() - 32,
+                });
+            }
             (stage_id, car_slot, version, false, &data[32..end])
         } else if data.len() >= 56
             && u32::from_le_bytes([data[8], data[9], data[10], data[11]]) == GHC_MAGIC
         {
             let mut r = Reader::new(data);
-            let _crc = r.read_u32()?;
-            let _body_len = r.read_u32()?;
+            let crc = r.read_u32()?;
+            let body_len = r.read_u32()? as usize;
+            let body_end = 8usize
+                .checked_add(body_len)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "ghc",
+                    detail: format!("overflowing .ghc body_len {body_len}"),
+                })?;
+            if body_len < 48 || body_end > data.len() {
+                return Err(FormatError::InvalidData {
+                    context: "ghc",
+                    detail: format!(
+                        "invalid .ghc body_len {body_len} for {} byte file",
+                        data.len()
+                    ),
+                });
+            }
+            // Native `RBR!0x00492eb0`/`0x004930d0`: IEEE CRC-32 over `&data[8..8 + body_len]`.
+            let computed = rbr_crc32(&data[8..body_end]);
+            if computed != crc {
+                return Err(FormatError::InvalidData {
+                    context: "ghc",
+                    detail: format!(
+                        "GHC checksum mismatch (header={crc:#010x}, computed={computed:#010x})"
+                    ),
+                });
+            }
             let _magic = r.read_u32()?;
             let stage_id = r.read_u32()?;
             let car_slot = r.read_u32()? as u16;
             r.seek(52)?;
             let payload_len = r.read_u32()? as usize;
-            let end = 56usize.saturating_add(payload_len).min(data.len());
+            let end = 56usize
+                .checked_add(payload_len)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "ghc",
+                    detail: format!("overflowing .ghc payload_len {payload_len}"),
+                })?;
+            if end > body_end {
+                return Err(FormatError::UnexpectedEof {
+                    offset: 56,
+                    needed: payload_len,
+                    available: body_end.saturating_sub(56),
+                });
+            }
             (stage_id, car_slot, 2, true, &data[56..end])
         } else {
             return Err(FormatError::InvalidMagic {
@@ -621,10 +802,18 @@ fn decode_gho_payload(payload: &[u8]) -> Result<Vec<GhoPoseSample>> {
         }
         match rec_type {
             2 => {
+                let needed = usize::from(count) * 20;
+                if cursor
+                    .checked_add(needed)
+                    .is_none_or(|end| end > payload.len())
+                {
+                    return Err(FormatError::UnexpectedEof {
+                        offset: cursor,
+                        needed,
+                        available: payload.len().saturating_sub(cursor),
+                    });
+                }
                 for _ in 0..count {
-                    if cursor + 20 > payload.len() {
-                        break;
-                    }
                     let px = f32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap());
                     let py =
                         f32::from_le_bytes(payload[cursor + 4..cursor + 8].try_into().unwrap());
@@ -650,10 +839,18 @@ fn decode_gho_payload(payload: &[u8]) -> Result<Vec<GhoPoseSample>> {
                 }
             }
             1 => {
+                let needed = usize::from(count) * 10;
+                if cursor
+                    .checked_add(needed)
+                    .is_none_or(|end| end > payload.len())
+                {
+                    return Err(FormatError::UnexpectedEof {
+                        offset: cursor,
+                        needed,
+                        available: payload.len().saturating_sub(cursor),
+                    });
+                }
                 for _ in 0..count {
-                    if cursor + 10 > payload.len() {
-                        break;
-                    }
                     let t_ticks = u32::from(payload[cursor])
                         | (u32::from(payload[cursor + 1]) << 8)
                         | (u32::from(payload[cursor + 2]) << 16);
@@ -676,6 +873,8 @@ fn decode_gho_payload(payload: &[u8]) -> Result<Vec<GhoPoseSample>> {
                     });
                 }
             }
+            // Unknown record tags (e.g. retail MSVC debug-heap fill tail in `rse0.gho`/`rse13.gho`)
+            // cleanly terminate the pose stream.
             _ => break,
         }
     }
@@ -1026,6 +1225,30 @@ impl RplReplayFile {
                 version,
             });
         }
+        let declared_len = declared_size as usize;
+        if declared_len < 76 || declared_len > data.len() {
+            return Err(FormatError::InvalidData {
+                context: "rpl",
+                detail: format!(
+                    "declared_size {declared_len} out of bounds for {} byte file",
+                    data.len()
+                ),
+            });
+        }
+        // Native `RBR!0x0049a2b0`: v8 verifies IEEE CRC-32 over `&data[4..declared_size]`.
+        // (Legacy v7 files such as shipped `demo1.rpl` use a different CRC coverage and are not
+        // rejected by the v8 rule.)
+        if version == 8 {
+            let computed = rbr_crc32(&data[4..declared_len]);
+            if computed != checksum {
+                return Err(FormatError::InvalidData {
+                    context: "rpl",
+                    detail: format!(
+                        "RPL v8 checksum mismatch (header={checksum:#010x}, computed={computed:#010x})"
+                    ),
+                });
+            }
+        }
         let raw_name = r.read_bytes(16)?;
         let name_end = raw_name
             .iter()
@@ -1043,27 +1266,51 @@ impl RplReplayFile {
         }
         let rle_count = r.read_u32()? as usize;
         let total_frames = r.read_u32()?;
-        if rle_count > 500_000 || 76usize.saturating_add(rle_count.saturating_mul(12)) > data.len()
-        {
+        let rle_end = rle_count
+            .checked_mul(12)
+            .and_then(|b| 76usize.checked_add(b))
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "rpl",
+                detail: format!("overflowing rle_count {rle_count}"),
+            })?;
+        if rle_count > 500_000 || rle_end > declared_len {
             return Err(FormatError::InvalidData {
                 context: "rpl",
-                detail: format!("invalid rle_count {rle_count} for {} byte file", data.len()),
+                detail: format!("invalid rle_count {rle_count} for {declared_len} byte replay"),
             });
         }
 
         let mut packets = Vec::with_capacity(rle_count);
+        let mut expanded_sum: u64 = 0;
         for _ in 0..rle_count {
             let repeat_count = r.read_u16()?;
             let state_crc8 = r.read_u8()?;
             let inputs = r.read_array::<9>()?;
+            expanded_sum = expanded_sum.saturating_add(u64::from(repeat_count));
+            if expanded_sum > u64::from(MAX_RPL_EXPANDED_FRAMES) {
+                return Err(FormatError::InvalidData {
+                    context: "rpl",
+                    detail: format!(
+                        "expanded frame count {expanded_sum} exceeds limit ({MAX_RPL_EXPANDED_FRAMES})"
+                    ),
+                });
+            }
             packets.push(RplInputPacket {
                 repeat_count,
                 state_crc8,
                 inputs,
             });
         }
+        if expanded_sum != u64::from(total_frames) {
+            return Err(FormatError::InvalidData {
+                context: "rpl",
+                detail: format!(
+                    "header total_frames ({total_frames}) disagrees with RLE repeat sum ({expanded_sum})"
+                ),
+            });
+        }
 
-        let tail = &data[r.pos()..];
+        let tail = &data[r.pos()..declared_len];
         let has_damage_block = tail.starts_with(DMGH_MAGIC);
         let embedded_setup_lsp = extract_embedded_car_setup_lsp(tail);
 
@@ -1086,10 +1333,15 @@ impl RplReplayFile {
 
     /// Encodes a version-8 RBR `.rpl` replay stream (`RBR!0x0049a970`).
     ///
+    /// Note: emits RBR's v8 header, RLE packets, minimal `HGMD` v3 header, the 6 replay-info
+    /// DWORDs (`RBR!0x0049a970` `+0x14..+0x28`), and optional `PTSC` (`CSTP`) length-framed
+    /// `CarSetup` LSP text. Full retail component-damage tree serialization (`0x00567930`) is
+    /// tracked separately as a partial-fidelity gap.
+    ///
     /// Provenance: rbr_sse_non4gb:0x0049a970
     #[must_use]
     pub fn encode_v8(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128 + self.packets.len() * 12);
+        let mut out = Vec::with_capacity(160 + self.packets.len() * 12);
         out.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder
         out.extend_from_slice(&0u32.to_le_bytes()); // total size placeholder
         out.extend_from_slice(&8u32.to_le_bytes()); // version 8
@@ -1107,19 +1359,27 @@ impl RplReplayFile {
             out.extend_from_slice(&w.to_le_bytes());
         }
         out.extend_from_slice(&(self.packets.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.total_frames.to_le_bytes());
+        let sum_frames = self.expanded_frame_count();
+        out.extend_from_slice(&sum_frames.to_le_bytes());
 
         for p in &self.packets {
             out.extend_from_slice(&p.repeat_count.to_le_bytes());
             out.push(p.state_crc8);
             out.extend_from_slice(&p.inputs);
         }
-        // Minimal DMGH header + optional CarSetup text tail
+        // Minimal DMGH header + 6 replay-info DWORDs (`RBR!0x0049a970`) + optional PTSC-framed CarSetup.
         out.extend_from_slice(DMGH_MAGIC);
         out.extend_from_slice(&3u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..6 {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
         if let Some(lsp) = &self.embedded_setup_lsp {
-            out.extend_from_slice(lsp.as_bytes());
+            let lsp_bytes = lsp.as_bytes();
+            let framed_len = (lsp_bytes.len() + 1) as u32;
+            out.extend_from_slice(CSTP_MAGIC);
+            out.extend_from_slice(&framed_len.to_le_bytes());
+            out.extend_from_slice(lsp_bytes);
             out.push(0);
         }
 
@@ -1132,7 +1392,9 @@ impl RplReplayFile {
 
     #[must_use]
     pub fn expanded_frame_count(&self) -> u32 {
-        self.packets.iter().map(|p| u32::from(p.repeat_count)).sum()
+        self.packets
+            .iter()
+            .fold(0u32, |acc, p| acc.saturating_add(u32::from(p.repeat_count)))
     }
 
     /// Input recording tick rate in Hz (`metadata_words[4]` if tagged in `30..=600`, else stock
@@ -1148,14 +1410,18 @@ impl RplReplayFile {
     }
 
     /// Expands all RLE packets into a flat per-tick sequence of decoded [`RplControlFrame`]s
-    /// (with one-shot event flags applied on the first tick of a packet).
+    /// (with one-shot event flags applied on the first tick of a packet), capped to
+    /// `MAX_RPL_EXPANDED_FRAMES`.
     #[must_use]
     pub fn expand_controls(&self) -> Vec<RplControlFrame> {
-        let cap = self.expanded_frame_count() as usize;
-        let mut out = Vec::with_capacity(cap.min(1_000_000));
+        let limit = (self.expanded_frame_count().min(MAX_RPL_EXPANDED_FRAMES)) as usize;
+        let mut out = Vec::with_capacity(limit.min(1_000_000));
         for pkt in &self.packets {
             let mut ctrl = pkt.decode_controls();
             for rep in 0..pkt.repeat_count {
+                if out.len() >= limit {
+                    return out;
+                }
                 if rep > 0 {
                     ctrl.flags = 0;
                 }
@@ -1167,6 +1433,22 @@ impl RplReplayFile {
 }
 
 fn extract_embedded_car_setup_lsp(tail: &[u8]) -> Option<String> {
+    // Prefer native `PTSC` (`CSTP`) length-framed setup block when present (matches `demo1.rpl`
+    // and `RBR!0x00547890`).
+    if let Some(pos) = tail.windows(4).position(|w| w == CSTP_MAGIC)
+        && pos + 8 <= tail.len()
+    {
+        let len = u32::from_le_bytes(tail[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let start = pos + 8;
+        if len > 0
+            && start.checked_add(len).is_some_and(|end| end <= tail.len())
+            && tail[start..start + len].starts_with(b"((\"CarSetup\"")
+        {
+            let slice = &tail[start..start + len];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            return Some(decode_latin1(&slice[..end]));
+        }
+    }
     let needle = b"((\"CarSetup\"";
     let start = tail.windows(needle.len()).position(|w| w == needle)?;
     let slice = &tail[start..];

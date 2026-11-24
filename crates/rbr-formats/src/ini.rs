@@ -51,8 +51,9 @@ impl IniSection {
         self.get_unquoted(key)?
             .trim()
             .replace(',', ".")
-            .parse()
+            .parse::<f32>()
             .ok()
+            .filter(|v| v.is_finite())
     }
 
     /// Parses a whitespace-separated 3D vector (`x y z`), handling comma-decimal locales.
@@ -615,7 +616,12 @@ impl InputFilterChannelConfig {
     /// Provenance: rbr_sse_non4gb:0x0048a4e0
     #[must_use]
     pub fn speed_scale(&self, speed_mps: f32) -> f32 {
-        if self.max_speed_fade <= 0.0 || self.max_speed_fade_speed <= 0.0 {
+        if !speed_mps.is_finite()
+            || !self.max_speed_fade.is_finite()
+            || !self.max_speed_fade_speed.is_finite()
+            || self.max_speed_fade <= 0.0
+            || self.max_speed_fade_speed <= 0.0
+        {
             return 1.0;
         }
         let fade = self.max_speed_fade.clamp(0.0, 0.95);
@@ -632,11 +638,26 @@ impl InputFilterChannelConfig {
     /// Provenance: rbr_sse_non4gb:0x0048af90, rbr_sse_non4gb:0x0048a4e0
     #[must_use]
     pub fn step(&self, raw: f32, prev: f32, speed_mps: f32, dt: f32) -> f32 {
-        let raw = raw.clamp(-1.0, 1.0);
-        if !self.active {
+        let raw = if raw.is_finite() {
+            raw.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let prev = if prev.is_finite() {
+            prev.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        // Native `RBR!0x0048af90`: early-return when inactive OR `raw == prev`, before curvature
+        // and speed fade.
+        if !self.active || raw == prev {
             return raw;
         }
-        let dt = dt.clamp(0.0, 0.2);
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.2)
+        } else {
+            0.0
+        };
 
         // 1. Parabolic / polynomial curvature (`RBR!0x0048af90` lines 238-253).
         let sign = if raw < 0.0 { -1.0f32 } else { 1.0f32 };
@@ -723,11 +744,13 @@ impl Default for InputFilterConfig {
                 max_speed_fade: 0.5,
                 max_speed_fade_speed: 27.0,
             },
+            // Native `RBR!0x0048b310`: absent `[STEER::AXIS]` `Active` and `Parabolic` both default
+            // to `true`, `MaxSpeedFade = 0.3`, `MaxSpeedFadeSpeed = 35.0`.
             steer_axis: InputFilterChannelConfig {
-                active: false,
-                parabolic: false,
-                curve_c1: 1.0,
-                curve_c2: 0.0,
+                active: true,
+                parabolic: true,
+                curve_c1: 0.0,
+                curve_c2: 1.0,
                 curve_c3: 0.0,
                 rise_rate: 0.0,
                 fall_rate: 0.0,
@@ -774,6 +797,10 @@ pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
             cfg.steer_stick.curve_c1 = 0.0;
             cfg.steer_stick.curve_c2 = 1.0;
             cfg.steer_stick.curve_c3 = 0.0;
+        } else {
+            cfg.steer_stick.curve_c1 = 1.0;
+            cfg.steer_stick.curve_c2 = 0.0;
+            cfg.steer_stick.curve_c3 = 0.0;
         }
         cfg.steer_stick.rise_rate = sec
             .get_f32("RiseRate")
@@ -801,6 +828,10 @@ pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
         if cfg.steer_axis.parabolic {
             cfg.steer_axis.curve_c1 = 0.0;
             cfg.steer_axis.curve_c2 = 1.0;
+            cfg.steer_axis.curve_c3 = 0.0;
+        } else {
+            cfg.steer_axis.curve_c1 = 1.0;
+            cfg.steer_axis.curve_c2 = 0.0;
             cfg.steer_axis.curve_c3 = 0.0;
         }
         cfg.steer_axis.rise_rate = sec
@@ -858,22 +889,34 @@ pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
         return StageTextureInfo::default();
     };
     let num_tex = sec.get_u32("NumTextures").unwrap_or(0);
-    let mut textures = Vec::with_capacity(num_tex as usize);
-    for i in 0..num_tex {
-        if let Some(name) = sec.get_unquoted(&format!("Texture{i}")) {
-            textures.push(name.to_string());
-        }
-    }
     let num_shadow = sec.get_u32("NumShadowTextures").unwrap_or(0);
-    let mut shadow_textures = Vec::with_capacity(num_shadow as usize);
-    for i in 0..num_shadow {
-        if let Some(name) = sec.get_unquoted(&format!("ShadowTexture{i}")) {
-            shadow_textures.push(name.to_string());
+    let mut tex_pairs: Vec<(u32, String)> = Vec::new();
+    let mut shadow_pairs: Vec<(u32, String)> = Vec::new();
+    for (k, v) in sec.iter() {
+        let low = k.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("texture")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && (rest == "0" || !rest.starts_with('0'))
+            && let Ok(idx) = rest.parse::<u32>()
+            && idx < num_tex
+        {
+            tex_pairs.push((idx, strip_quotes(v).to_string()));
+        } else if let Some(rest) = low.strip_prefix("shadowtexture")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && (rest == "0" || !rest.starts_with('0'))
+            && let Ok(idx) = rest.parse::<u32>()
+            && idx < num_shadow
+        {
+            shadow_pairs.push((idx, strip_quotes(v).to_string()));
         }
     }
+    tex_pairs.sort_by_key(|(i, _)| *i);
+    shadow_pairs.sort_by_key(|(i, _)| *i);
     StageTextureInfo {
-        textures,
-        shadow_textures,
+        textures: tex_pairs.into_iter().map(|(_, v)| v).collect(),
+        shadow_textures: shadow_pairs.into_iter().map(|(_, v)| v).collect(),
     }
 }
 
@@ -1854,16 +1897,25 @@ Active = false
         let rev = cfg.steer_digital.step(-1.0, 0.20, 0.0, 0.1);
         assert!(rev.abs() < 1e-6, "crossing reversal should stop at 0.0, got {rev}");
 
-        // Speed fade caps target at 0.5 even when raw == prev == 1.0 (rising speed decay).
-        let hi_decay = cfg.steer_digital.step(1.0, 1.0, 27.0, 0.1);
+        // Native `RBR!0x0048af90` returns immediately when `raw == prev`, before curvature/speed fade.
+        let same_hi = cfg.steer_digital.step(1.0, 1.0, 27.0, 0.1);
         assert!(
-            (hi_decay - 0.75).abs() < 1e-5,
-            "holding full lock at 27 m/s should decay via FallRate*0.5 toward 0.5, got {hi_decay}"
+            (same_hi - 1.0).abs() < 1e-6,
+            "raw == prev must short-circuit before speed fade per 0x0048af90, got {same_hi}"
+        );
+        // When `raw != prev`, speed fade caps target at 0.5 and slew unwinds via FallRate*0.5.
+        let hi_decay = cfg.steer_digital.step(1.0, 0.99, 27.0, 0.1);
+        assert!(
+            (hi_decay - 0.74).abs() < 1e-5,
+            "holding full lock with raw != prev at 27 m/s should decay via FallRate*0.5 toward 0.5, got {hi_decay}"
         );
 
-        // Parabolic stick (`sign(x) * x^2`) with speed fade: raw=0.5 at 0 m/s -> 0.25 even if prev=0.5.
-        let stick_low = cfg.steer_stick.step(0.5, 0.5, 0.0, 0.016);
+        // Parabolic stick (`sign(x) * x^2`) with speed fade: raw=0.5 != prev=0.0 -> 0.25 at 0 m/s,
+        // while raw == prev == 0.5 returns 0.5 immediately per 0x0048af90.
+        let stick_low = cfg.steer_stick.step(0.5, 0.0, 0.0, 0.016);
         assert!((stick_low - 0.25).abs() < 1e-5, "expected 0.25, got {stick_low}");
+        let stick_same = cfg.steer_stick.step(0.5, 0.5, 0.0, 0.016);
+        assert!((stick_same - 0.5).abs() < 1e-6, "expected 0.5, got {stick_same}");
         let stick_hi = cfg.steer_stick.step(-0.5, 0.0, 27.0, 0.016);
         assert!((stick_hi + 0.125).abs() < 1e-5, "expected -0.125, got {stick_hi}");
 

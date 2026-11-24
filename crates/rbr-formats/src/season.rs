@@ -47,6 +47,15 @@ impl TrackInfoDat {
             });
         }
         let payload = r.read_bytes(payload_len)?;
+        let computed_crc = crate::replay::rbr_crc32(payload);
+        if computed_crc != checksum {
+            return Err(FormatError::InvalidData {
+                context: "trackinfo.dat",
+                detail: format!(
+                    "checksum mismatch (header={checksum:#010x}, computed={computed_crc:#010x})"
+                ),
+            });
+        }
         let flag = payload[0];
         let str_slice = &payload[1..];
         let end = str_slice
@@ -231,12 +240,11 @@ impl AiDriverRoster {
             line: 1,
             detail: format!("expected driver count, got '{}'", lines[0]),
         })?;
-        let mut drivers = Vec::with_capacity(count);
+        let avail_drivers = lines.len().saturating_sub(1) / 14;
+        let actual_count = count.min(avail_drivers);
+        let mut drivers = Vec::with_capacity(actual_count);
         let mut cursor = 1usize;
-        for _ in 0..count {
-            if cursor + 13 >= lines.len() {
-                break;
-            }
+        for _ in 0..actual_count {
             let name = lines[cursor].clone();
             let photo_id = lines[cursor + 1].parse::<i32>().unwrap_or(0);
             let technique = lines[cursor + 2].parse::<u8>().unwrap_or(3);
@@ -472,14 +480,19 @@ impl RepairPartNode {
         (base * skill_mul * dmg_mul).max(15.0)
     }
 
-    /// Flattens this node and all descendants into `out`.
+    /// Flattens this node and all descendants iteratively into `out` in pre-order.
     pub fn flatten_into<'a>(&'a self, out: &mut Vec<&'a RepairPartNode>) {
-        out.push(self);
-        for child in &self.children {
-            child.flatten_into(out);
+        let mut stack: Vec<&'a RepairPartNode> = vec![self];
+        while let Some(node) = stack.pop() {
+            out.push(node);
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
         }
     }
 }
+
+const MAX_REPAIR_TREE_DEPTH: usize = 64;
 
 /// Complete parsed `Physics/<car>/repair.ini` tree (`RBR!0x005b16f0`).
 #[derive(Debug, Clone, Default)]
@@ -534,7 +547,7 @@ impl RepairPartTree {
         let mut roots = Vec::new();
         while pos < tokens.len() {
             if tokens[pos] == "{" {
-                roots.push(parse_repair_node(&tokens, &mut pos)?);
+                roots.push(parse_repair_node(&tokens, &mut pos, 0)?);
             } else {
                 pos += 1;
             }
@@ -548,7 +561,7 @@ impl RepairPartTree {
 
     #[must_use]
     pub fn all_parts(&self) -> Vec<&RepairPartNode> {
-        let mut out = Vec::with_capacity(self.declared_part_count);
+        let mut out = Vec::with_capacity(self.declared_part_count.min(4096));
         for root in &self.roots {
             root.flatten_into(&mut out);
         }
@@ -563,7 +576,18 @@ impl RepairPartTree {
     }
 }
 
-fn parse_repair_node(tokens: &[String], pos: &mut usize) -> Result<RepairPartNode> {
+fn parse_repair_node(
+    tokens: &[String],
+    pos: &mut usize,
+    depth: usize,
+) -> Result<RepairPartNode> {
+    if depth >= MAX_REPAIR_TREE_DEPTH {
+        return Err(FormatError::Syntax {
+            format: "repair.ini",
+            line: *pos + 1,
+            detail: format!("maximum repair tree nesting ({MAX_REPAIR_TREE_DEPTH}) exceeded"),
+        });
+    }
     if tokens.get(*pos).map(String::as_str) != Some("{") {
         return Err(FormatError::Syntax {
             format: "repair.ini",
@@ -591,15 +615,24 @@ fn parse_repair_node(tokens: &[String], pos: &mut usize) -> Result<RepairPartNod
     *pos += 9;
 
     let mut children = Vec::new();
+    let mut closed = false;
     while *pos < tokens.len() {
         match tokens[*pos].as_str() {
-            "{" => children.push(parse_repair_node(tokens, pos)?),
+            "{" => children.push(parse_repair_node(tokens, pos, depth + 1)?),
             "}" => {
                 *pos += 1;
+                closed = true;
                 break;
             }
             _ => *pos += 1,
         }
+    }
+    if !closed {
+        return Err(FormatError::Syntax {
+            format: "repair.ini",
+            line: *pos + 1,
+            detail: format!("unclosed '{{' in repair part '{name}'"),
+        });
     }
 
     Ok(RepairPartNode {
@@ -623,8 +656,9 @@ mod tests {
     #[test]
     fn parses_synthetic_trackinfo_times_and_repair_tree() {
         let mut ti = Vec::new();
-        ti.extend_from_slice(&0x1234_5678u32.to_le_bytes());
         let payload = b"\x01rbr pc version 0.42\0";
+        let crc = crate::replay::rbr_crc32(payload);
+        ti.extend_from_slice(&crc.to_le_bytes());
         ti.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         ti.extend_from_slice(payload);
         let parsed = TrackInfoDat::parse(&ti).unwrap();

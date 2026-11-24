@@ -991,7 +991,7 @@ fn parse_mesh_full(kind: SgcChunkKind, payload: &[u8]) -> Result<SgcMesh> {
     let mut indices = Vec::with_capacity(index_count);
     for _ in 0..index_count {
         let idx = r.read_u16()?;
-        if !positions.is_empty() && usize::from(idx) >= positions.len() {
+        if usize::from(idx) >= positions.len() {
             return Err(FormatError::InvalidData {
                 context: "sgc.mesh",
                 detail: format!(
@@ -1004,7 +1004,7 @@ fn parse_mesh_full(kind: SgcChunkKind, payload: &[u8]) -> Result<SgcMesh> {
     }
 
     let fb_count = r.read_u32()? as usize;
-    if fb_count > 4096 {
+    if fb_count > 4096 || fb_count.saturating_mul(17) > r.remaining() {
         return Err(FormatError::InvalidData {
             context: "sgc.mesh",
             detail: format!("implausible face block count {fb_count} in '{name}'"),

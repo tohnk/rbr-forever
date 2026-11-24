@@ -193,6 +193,8 @@ pub struct StageCollision {
     breakable_props: HashMap<u32, BreakablePropSpec>,
     brake_wall: Option<BrakeWall>,
     water_volumes: Vec<WaterVolumeEntry>,
+    wet_water_volumes: Vec<WaterVolumeEntry>,
+    wet_weather_active: bool,
     surfaces: SurfaceDatabase,
     dominant_surface: StageSurface,
 }
@@ -248,6 +250,7 @@ impl StageCollision {
         });
 
         let mut stage = Self::from_parts(col, material_set, surfaces);
+        stage.set_wet_weather_active(weather.eq_ignore_ascii_case("wet"));
 
         // Load sibling trackside `.trk` shape collision meshes (`RBR!0x0046e300`) and `.fnc`
         // stage fences (`RBR!0x006038c0`) into the unified trackside prop BVH.
@@ -506,6 +509,8 @@ impl StageCollision {
             breakable_props,
             brake_wall: None,
             water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
             surfaces,
             dominant_surface,
         })
@@ -526,6 +531,13 @@ impl StageCollision {
             .copied()
             .map(WaterVolumeEntry::from_volume)
             .collect();
+        let mut wet_water_volumes: Vec<WaterVolumeEntry> = col
+            .root
+            .wet_water_volumes
+            .iter()
+            .copied()
+            .map(WaterVolumeEntry::from_volume)
+            .collect();
 
         let mut chunks = Vec::with_capacity(col.subchunks.len() + 1);
         if !col.root.triangles.is_empty() && !col.root.bvh_nodes.is_empty() {
@@ -537,6 +549,9 @@ impl StageCollision {
             }
             for &wv in &sub.water_volumes {
                 water_volumes.push(WaterVolumeEntry::from_volume(wv));
+            }
+            for &wv in &sub.wet_water_volumes {
+                wet_water_volumes.push(WaterVolumeEntry::from_volume(wv));
             }
             if !sub.triangles.is_empty() && !sub.bvh_nodes.is_empty() {
                 chunks.push(sub);
@@ -569,6 +584,8 @@ impl StageCollision {
             breakable_props: HashMap::new(),
             brake_wall,
             water_volumes,
+            wet_water_volumes,
+            wet_weather_active: false,
             surfaces,
             dominant_surface,
         }
@@ -632,10 +649,38 @@ impl StageCollision {
         self.brake_wall.as_ref().map_or(0, |bw| bw.segments.len())
     }
 
-    /// Number of `.col` water surface volumes loaded into this stage.
+    /// Enables or disables `.col` v4 wet-weather-only water volumes (`RBR!0x004fdff0`: active only
+    /// when weather condition == Wet).
+    pub fn set_wet_weather_active(&mut self, active: bool) {
+        self.wet_weather_active = active;
+    }
+
+    #[must_use]
+    pub const fn wet_weather_active(&self) -> bool {
+        self.wet_weather_active
+    }
+
+    /// Number of currently active `.col` water surface volumes (permanent + wet-only when wet).
     #[must_use]
     pub fn water_volume_count(&self) -> usize {
         self.water_volumes.len()
+            + if self.wet_weather_active {
+                self.wet_water_volumes.len()
+            } else {
+                0
+            }
+    }
+
+    /// Number of permanent `.col` water volumes (always active).
+    #[must_use]
+    pub fn permanent_water_volume_count(&self) -> usize {
+        self.water_volumes.len()
+    }
+
+    /// Number of wet-only `.col` v4 water volumes (active only when `wet_weather_active()`).
+    #[must_use]
+    pub fn wet_only_water_volume_count(&self) -> usize {
+        self.wet_water_volumes.len()
     }
 
     /// Appends a synthetic axis-aligned box obstacle (in RH Z-up space) into the trackside prop
@@ -796,13 +841,18 @@ impl StageCollision {
     }
 
     /// Queries the water immersion depth (m, `>= 0.0`) at `pos_phys` against `.col` water volumes
-    /// (`RichardBurnsRally_SSE.exe!0x004fb110` / `0x004e7ad0`).
+    /// (`RichardBurnsRally_SSE.exe!0x004fb110` / `0x004e7ad0` / `0x004fdff0`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x004fb110, rbr_sse_non4gb:0x004fb220
+    /// Provenance: rbr_sse_non4gb:0x004fb110, rbr_sse_non4gb:0x004fb220, rbr_sse_non4gb:0x004fdff0
     #[must_use]
     pub fn query_water_depth(&self, pos_phys: Vec3) -> f32 {
         let mut best_depth = 0.0f32;
-        for wv in &self.water_volumes {
+        let active_wet = if self.wet_weather_active {
+            self.wet_water_volumes.as_slice()
+        } else {
+            &[]
+        };
+        for wv in self.water_volumes.iter().chain(active_wet.iter()) {
             if pos_phys.x < wv.min_xy[0]
                 || pos_phys.x > wv.max_xy[0]
                 || pos_phys.y < wv.min_xy[1]
@@ -841,9 +891,14 @@ impl StageCollision {
         stack[0] = 0;
 
         let mut best: Option<BrakeWallHit> = None;
-        while sp > 0 {
+        let max_visits = bw.nodes.len().saturating_mul(2).max(64);
+        let mut visits = 0usize;
+        while sp > 0 && visits < max_visits {
+            visits += 1;
             sp -= 1;
-            let node = &bw.nodes[stack[sp]];
+            let Some(node) = bw.nodes.get(stack[sp]) else {
+                continue;
+            };
             if (pos_xy.x - node.center[0]).abs() > node.half_extents[0] + search_half
                 || (pos_xy.y - node.center[1]).abs() > node.half_extents[1] + search_half
             {
@@ -1208,9 +1263,14 @@ impl StageCollision {
         stack[0] = 0;
         sp += 1;
 
-        while sp > 0 {
+        let max_visits = chunk.bvh_nodes.len().saturating_mul(2).max(64);
+        let mut visits = 0usize;
+        while sp > 0 && visits < max_visits {
+            visits += 1;
             sp -= 1;
-            let node = &chunk.bvh_nodes[stack[sp]];
+            let Some(node) = chunk.bvh_nodes.get(stack[sp]) else {
+                continue;
+            };
             if !ray_intersects_aabb(start, inv_dir, best.t, &node.aabb) {
                 continue;
             }
@@ -1238,10 +1298,19 @@ impl StageCollision {
                     tri_count,
                 } => {
                     for ti in first_tri..first_tri + tri_count {
-                        let tri: &ColTriangle = &chunk.triangles[ti];
-                        let v0 = Vec3::from(chunk.vertices[tri.indices[0] as usize]);
-                        let v1 = Vec3::from(chunk.vertices[tri.indices[1] as usize]);
-                        let v2 = Vec3::from(chunk.vertices[tri.indices[2] as usize]);
+                        let Some(tri): Option<&ColTriangle> = chunk.triangles.get(ti) else {
+                            break;
+                        };
+                        let (Some(&p0), Some(&p1), Some(&p2)) = (
+                            chunk.vertices.get(tri.indices[0] as usize),
+                            chunk.vertices.get(tri.indices[1] as usize),
+                            chunk.vertices.get(tri.indices[2] as usize),
+                        ) else {
+                            continue;
+                        };
+                        let v0 = Vec3::from(p0);
+                        let v1 = Vec3::from(p1);
+                        let v2 = Vec3::from(p2);
                         if let Some((t, b1, b2, normal)) =
                             intersect_segment_triangle(start, dir, v0, v1, v2, best.t)
                         {
@@ -1921,6 +1990,7 @@ mod tests {
             has_brake_wall: false,
             brake_wall: None,
             water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
         };
         let col = ColFile {
             root: chunk,

@@ -28,12 +28,23 @@ impl RangeSpec {
     /// Clamps `v` into `[min, max]` and snaps to the nearest `step` increment (when `step > 0`).
     #[must_use]
     pub fn clamp_and_snap(self, v: f32) -> f32 {
+        if !self.min.is_finite() || !self.max.is_finite() {
+            return if v.is_finite() { v } else { 0.0 };
+        }
         let lo = self.min.min(self.max);
         let hi = self.min.max(self.max);
+        if !v.is_finite() {
+            return lo;
+        }
         let clamped = v.clamp(lo, hi);
-        if self.step > 1e-7 && hi > lo {
+        if self.step.is_finite() && self.step > 1e-7 && hi > lo {
             let steps = ((clamped - lo) / self.step).round();
-            (lo + steps * self.step).clamp(lo, hi)
+            let snapped = lo + steps * self.step;
+            if snapped.is_finite() {
+                snapped.clamp(lo, hi)
+            } else {
+                clamped
+            }
         } else {
             clamped
         }
@@ -42,12 +53,15 @@ impl RangeSpec {
     /// Steps `v` by `delta_steps` (`+1` / `-1` / etc.), clamping and snapping within bounds.
     #[must_use]
     pub fn nudge(self, v: f32, delta_steps: i32) -> f32 {
-        let step = if self.step > 1e-7 {
+        let step = if self.step.is_finite() && self.step > 1e-7 {
             self.step
-        } else {
+        } else if self.min.is_finite() && self.max.is_finite() {
             ((self.max - self.min).abs() * 0.05).max(1e-4)
+        } else {
+            1e-4
         };
-        self.clamp_and_snap(v + delta_steps as f32 * step)
+        let base = if v.is_finite() { v } else { self.min };
+        self.clamp_and_snap(base + delta_steps as f32 * step)
     }
 }
 
@@ -171,6 +185,25 @@ impl CarSetupRanges {
                 read_range(drv, "CenterDiffTorque", ranges.center_diff_torque);
             ranges.front_diff_torque = read_range(drv, "FrontDiffTorque", ranges.front_diff_torque);
             ranges.rear_diff_torque = read_range(drv, "RearDiffTorque", ranges.rear_diff_torque);
+            // NGP 7.5 per-axle bumpstop bounds (`NGP.dll!0x100599d0`).
+            let bs_stiff = read_range_suffixed(
+                drv,
+                "BumpStopStiffness",
+                "_NGP",
+                ranges.bumpstop_stiffness_front,
+            );
+            let bs_damp = read_range_suffixed(
+                drv,
+                "BumpStopDamping",
+                "_NGP",
+                ranges.bumpstop_damping_bump_front,
+            );
+            ranges.bumpstop_stiffness_front = bs_stiff;
+            ranges.bumpstop_stiffness_rear = bs_stiff;
+            ranges.bumpstop_damping_bump_front = bs_damp;
+            ranges.bumpstop_damping_rebound_front = bs_damp;
+            ranges.bumpstop_damping_bump_rear = bs_damp;
+            ranges.bumpstop_damping_rebound_rear = bs_damp;
         }
 
         let suffixes = ["LF", "RF", "LB", "RB"];
@@ -218,16 +251,34 @@ impl CarSetupRanges {
     }
 }
 
+fn finite_f32(v: f64) -> Option<f32> {
+    let f = v as f32;
+    f.is_finite().then_some(f)
+}
+
 fn read_range(blk: LspBlock<'_>, stem: &str, fallback: RangeSpec) -> RangeSpec {
+    read_range_suffixed(blk, stem, "", fallback)
+}
+
+fn read_range_suffixed(
+    blk: LspBlock<'_>,
+    stem: &str,
+    suffix: &str,
+    fallback: RangeSpec,
+) -> RangeSpec {
     let min = blk
-        .field_f64(&format!("{stem}Min"))
-        .map_or(fallback.min, |v| v as f32);
+        .field_f64(&format!("{stem}Min{suffix}"))
+        .and_then(finite_f32)
+        .unwrap_or(fallback.min);
     let max = blk
-        .field_f64(&format!("{stem}Max"))
-        .map_or(fallback.max, |v| v as f32);
+        .field_f64(&format!("{stem}Max{suffix}"))
+        .and_then(finite_f32)
+        .unwrap_or(fallback.max);
     let step = blk
-        .field_f64(&format!("{stem}Step"))
-        .map_or(fallback.step, |v| v as f32);
+        .field_f64(&format!("{stem}Step{suffix}"))
+        .and_then(finite_f32)
+        .filter(|&s| s >= 0.0)
+        .unwrap_or(fallback.step);
     RangeSpec { min, max, step }
 }
 
@@ -360,35 +411,35 @@ impl CarSetupDoc {
         };
 
         if let Some(car) = root.sub_block("Car") {
-            if let Some(v) = car.field_f64("MaxSteeringLock") {
-                s.max_steering_lock = v as f32;
+            if let Some(v) = car.field_f64("MaxSteeringLock").and_then(finite_f32) {
+                s.max_steering_lock = v;
             }
-            if let Some(v) = car.field_f64("FrontRollBarStiffness") {
-                s.front_roll_bar_stiffness = v as f32;
+            if let Some(v) = car.field_f64("FrontRollBarStiffness").and_then(finite_f32) {
+                s.front_roll_bar_stiffness = v;
             }
-            if let Some(v) = car.field_f64("RearRollBarStiffness") {
-                s.rear_roll_bar_stiffness = v as f32;
+            if let Some(v) = car.field_f64("RearRollBarStiffness").and_then(finite_f32) {
+                s.rear_roll_bar_stiffness = v;
             }
         }
 
         if let Some(drv) = root.sub_block("Drive") {
-            if let Some(v) = drv.field_f64("FrontDiffMaxTorque") {
-                s.front_diff_max_torque = v as f32;
+            if let Some(v) = drv.field_f64("FrontDiffMaxTorque").and_then(finite_f32) {
+                s.front_diff_max_torque = v;
             }
-            if let Some(v) = drv.field_f64("CenterDiffMaxTorque") {
-                s.center_diff_max_torque = v as f32;
+            if let Some(v) = drv.field_f64("CenterDiffMaxTorque").and_then(finite_f32) {
+                s.center_diff_max_torque = v;
             }
-            if let Some(v) = drv.field_f64("RearDiffMaxTorque") {
-                s.rear_diff_max_torque = v as f32;
+            if let Some(v) = drv.field_f64("RearDiffMaxTorque").and_then(finite_f32) {
+                s.rear_diff_max_torque = v;
             }
-            if let Some(v) = drv.field_f64("MaxBrakePressureFront") {
-                s.max_brake_pressure_front = v as f32;
+            if let Some(v) = drv.field_f64("MaxBrakePressureFront").and_then(finite_f32) {
+                s.max_brake_pressure_front = v;
             }
-            if let Some(v) = drv.field_f64("MaxBrakePressureRear") {
-                s.max_brake_pressure_rear = v as f32;
+            if let Some(v) = drv.field_f64("MaxBrakePressureRear").and_then(finite_f32) {
+                s.max_brake_pressure_rear = v;
             }
-            if let Some(v) = drv.field_f64("HandbrakePercentage_NGP") {
-                s.handbrake_pct_ngp = v as f32;
+            if let Some(v) = drv.field_f64("HandbrakePercentage_NGP").and_then(finite_f32) {
+                s.handbrake_pct_ngp = v;
             }
             for i in 0..8 {
                 if let Some(v) = drv.field_i64(&format!("GearId{i}")) {
@@ -403,21 +454,22 @@ impl CarSetupDoc {
             }
             s.bumpstop_stiffness_front_ngp = drv
                 .field_f64("BumpStopStiffnessFront_NGP")
-                .map(|v| v as f32);
+                .and_then(finite_f32);
             s.bumpstop_damping_bump_front_ngp = drv
                 .field_f64("BumpStopDampingBumpFront_NGP")
-                .map(|v| v as f32);
+                .and_then(finite_f32);
             s.bumpstop_damping_rebound_front_ngp = drv
                 .field_f64("BumpStopDampingReboundFront_NGP")
-                .map(|v| v as f32);
-            s.bumpstop_stiffness_rear_ngp =
-                drv.field_f64("BumpStopStiffnessRear_NGP").map(|v| v as f32);
+                .and_then(finite_f32);
+            s.bumpstop_stiffness_rear_ngp = drv
+                .field_f64("BumpStopStiffnessRear_NGP")
+                .and_then(finite_f32);
             s.bumpstop_damping_bump_rear_ngp = drv
                 .field_f64("BumpStopDampingBumpRear_NGP")
-                .map(|v| v as f32);
+                .and_then(finite_f32);
             s.bumpstop_damping_rebound_rear_ngp = drv
                 .field_f64("BumpStopDampingReboundRear_NGP")
-                .map(|v| v as f32);
+                .and_then(finite_f32);
         }
 
         if let Some(eng) = root.sub_block("Engine")
@@ -427,11 +479,14 @@ impl CarSetupDoc {
         }
 
         if let Some(vcu) = root.sub_block("VehicleControlUnit") {
-            if let Some(v) = vcu.field_f64("CenterDiffHandbrakeRelease") {
-                s.center_diff_handbrake_release = v as f32;
+            if let Some(v) = vcu
+                .field_f64("CenterDiffHandbrakeRelease")
+                .and_then(finite_f32)
+            {
+                s.center_diff_handbrake_release = v;
             }
-            if let Some(v) = vcu.field_f64("LeftFootBrakeThreshold") {
-                s.left_foot_brake_threshold = v as f32;
+            if let Some(v) = vcu.field_f64("LeftFootBrakeThreshold").and_then(finite_f32) {
+                s.left_foot_brake_threshold = v;
             }
             read_diff_curve(vcu, "CenterDiffThrottle", &mut s.center_diff_throttle);
             read_diff_curve(vcu, "CenterDiffBrake", &mut s.center_diff_brake);
@@ -445,52 +500,52 @@ impl CarSetupDoc {
         for (i, suf) in suffixes.iter().enumerate() {
             let mut c = s.corners[i];
             if let Some(sd) = root.sub_block(&format!("SpringDamper{suf}")) {
-                if let Some(v) = sd.field_f64("SpringLength") {
-                    c.spring_length = v as f32;
+                if let Some(v) = sd.field_f64("SpringLength").and_then(finite_f32) {
+                    c.spring_length = v;
                 }
-                if let Some(v) = sd.field_f64("SpringStiffness") {
-                    c.spring_stiffness = v as f32;
+                if let Some(v) = sd.field_f64("SpringStiffness").and_then(finite_f32) {
+                    c.spring_stiffness = v;
                 }
-                if let Some(v) = sd.field_f64("HelperSpringMinLength") {
-                    c.helper_spring_min_length = v as f32;
+                if let Some(v) = sd.field_f64("HelperSpringMinLength").and_then(finite_f32) {
+                    c.helper_spring_min_length = v;
                 }
-                if let Some(v) = sd.field_f64("HelperSpringLength") {
-                    c.helper_spring_length = v as f32;
+                if let Some(v) = sd.field_f64("HelperSpringLength").and_then(finite_f32) {
+                    c.helper_spring_length = v;
                 }
-                if let Some(v) = sd.field_f64("HelperSpringStiffness") {
-                    c.helper_spring_stiffness = v as f32;
+                if let Some(v) = sd.field_f64("HelperSpringStiffness").and_then(finite_f32) {
+                    c.helper_spring_stiffness = v;
                 }
-                if let Some(v) = sd.field_f64("DampingBump") {
-                    c.damping_bump = v as f32;
+                if let Some(v) = sd.field_f64("DampingBump").and_then(finite_f32) {
+                    c.damping_bump = v;
                 }
-                if let Some(v) = sd.field_f64("DampingRebound") {
-                    c.damping_rebound = v as f32;
+                if let Some(v) = sd.field_f64("DampingRebound").and_then(finite_f32) {
+                    c.damping_rebound = v;
                 }
-                if let Some(v) = sd.field_f64("BumpHighSpeedBreak") {
-                    c.bump_high_speed_break = v as f32;
+                if let Some(v) = sd.field_f64("BumpHighSpeedBreak").and_then(finite_f32) {
+                    c.bump_high_speed_break = v;
                 }
-                if let Some(v) = sd.field_f64("DampingBumpHighSpeed") {
-                    c.damping_bump_high_speed = v as f32;
+                if let Some(v) = sd.field_f64("DampingBumpHighSpeed").and_then(finite_f32) {
+                    c.damping_bump_high_speed = v;
                 }
             }
             if let Some(wh) = root.sub_block(&format!("Wheel{suf}")) {
                 if let Some(v) = wh.field_i64("TopMountSlot") {
                     c.top_mount_slot = v.max(0) as u32;
                 }
-                if let Some(v) = wh.field_f64("SteeringRodLength") {
-                    c.steering_rod_length = v as f32;
+                if let Some(v) = wh.field_f64("SteeringRodLength").and_then(finite_f32) {
+                    c.steering_rod_length = v;
                 }
-                if let Some(v) = wh.field_f64("StrutPlatformHeight") {
-                    c.strut_platform_height = v as f32;
+                if let Some(v) = wh.field_f64("StrutPlatformHeight").and_then(finite_f32) {
+                    c.strut_platform_height = v;
                 }
-                if let Some(v) = wh.field_f64("WheelAxisInclination") {
-                    c.wheel_axis_inclination = v as f32;
+                if let Some(v) = wh.field_f64("WheelAxisInclination").and_then(finite_f32) {
+                    c.wheel_axis_inclination = v;
                 }
             }
             if let Some(ty) = root.sub_block(&format!("Tyre{suf}"))
-                && let Some(v) = ty.field_f64("Pressure")
+                && let Some(v) = ty.field_f64("Pressure").and_then(finite_f32)
             {
-                c.tyre_pressure_pa = v as f32;
+                c.tyre_pressure_pa = v;
             }
             s.corners[i] = c;
         }
@@ -865,6 +920,49 @@ pub fn validate_ngp_setup_bounds(
     }
     check(&mut setup.center_diff_handbrake_release, 0.0, 1.0);
     check(&mut setup.left_foot_brake_threshold, 0.0, 1.0);
+    // Per-axle NGP bumpstop bounds (`NGP.dll!0x100599d0`).
+    if let Some(v) = &mut setup.bumpstop_stiffness_front_ngp {
+        check(
+            v,
+            ranges.bumpstop_stiffness_front.min,
+            ranges.bumpstop_stiffness_front.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_stiffness_rear_ngp {
+        check(
+            v,
+            ranges.bumpstop_stiffness_rear.min,
+            ranges.bumpstop_stiffness_rear.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_damping_bump_front_ngp {
+        check(
+            v,
+            ranges.bumpstop_damping_bump_front.min,
+            ranges.bumpstop_damping_bump_front.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_damping_rebound_front_ngp {
+        check(
+            v,
+            ranges.bumpstop_damping_rebound_front.min,
+            ranges.bumpstop_damping_rebound_front.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_damping_bump_rear_ngp {
+        check(
+            v,
+            ranges.bumpstop_damping_bump_rear.min,
+            ranges.bumpstop_damping_bump_rear.max,
+        );
+    }
+    if let Some(v) = &mut setup.bumpstop_damping_rebound_rear_ngp {
+        check(
+            v,
+            ranges.bumpstop_damping_rebound_rear.min,
+            ranges.bumpstop_damping_rebound_rear.max,
+        );
+    }
 
     // Exact `NGP.dll!0x1005d0d0` drivetrain-topology diff map clamping:
     // - Active: all 11 knots valid in [0.0, 1.0]

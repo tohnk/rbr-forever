@@ -853,7 +853,7 @@ fn parse_geom_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsGeomBlock>> {
     let mut r = Reader::new(payload);
     let block_count = r.read_u32()? as usize;
     let _unk_header = r.read_u32()?;
-    if block_count > 65_536 {
+    if block_count > 65_536 || block_count.saturating_mul(100) > r.remaining() {
         return Err(FormatError::InvalidData {
             context: "lbs.geom_blocks",
             detail: format!("implausible GeomBlock count {block_count}"),
@@ -887,6 +887,17 @@ fn parse_geom_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsGeomBlock>> {
             let mut vertices = Vec::with_capacity(vertex_count);
             for _ in 0..vertex_count {
                 vertices.push(read_geom_vertex(&mut r, s_idx as u8)?);
+            }
+            for &idx in &indices {
+                if usize::from(idx) >= vertices.len() {
+                    return Err(FormatError::InvalidData {
+                        context: "lbs.geom_blocks",
+                        detail: format!(
+                            "block {block_idx} stream {s_idx}: index {idx} out of bounds for {} vertices",
+                            vertices.len()
+                        ),
+                    });
+                }
             }
             streams[s_idx] = Some(LbsGeomStream {
                 stream_type: s_idx as u8,
@@ -955,6 +966,13 @@ fn parse_geom_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsGeomBlock>> {
                         ),
                     });
                 }
+            } else if prim_count > 0 {
+                return Err(FormatError::InvalidData {
+                    context: "lbs.render_chunk",
+                    detail: format!(
+                        "block {block_idx} stream {buffer_type}: draw of {prim_count} prims references absent stream"
+                    ),
+                });
             }
 
             render_chunks.push(LbsRenderChunk {
@@ -1004,6 +1022,28 @@ fn decode_simple_vertex_slice(
     stride: usize,
     vertex_count: usize,
 ) -> Result<Vec<LbsVertex>> {
+    if vertex_count == 0 {
+        return Ok(Vec::new());
+    }
+    if stride < 12 {
+        return Err(FormatError::InvalidData {
+            context: "lbs.vertex",
+            detail: format!("simple vertex stride {stride} < 12 bytes (flags={flags:#x})"),
+        });
+    }
+    let needed = vertex_count
+        .checked_mul(stride)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "lbs.vertex",
+            detail: format!("overflowing vertex slice ({vertex_count} * {stride})"),
+        })?;
+    if needed > raw.len() {
+        return Err(FormatError::UnexpectedEof {
+            offset: 0,
+            needed,
+            available: raw.len(),
+        });
+    }
     let mut r = Reader::new(raw);
     let mut vertices = Vec::with_capacity(vertex_count);
     for _ in 0..vertex_count {
@@ -1114,7 +1154,20 @@ fn parse_object_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsObjectMesh>> {
                 let vertices = if is_compressed {
                     Vec::new()
                 } else {
-                    decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count)?
+                    let verts =
+                        decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count)?;
+                    for &idx in &indices {
+                        if usize::from(idx) >= verts.len() {
+                            return Err(FormatError::InvalidData {
+                                context: "lbs.object_blocks",
+                                detail: format!(
+                                    "object mesh index {idx} out of bounds for {} vertices",
+                                    verts.len()
+                                ),
+                            });
+                        }
+                    }
+                    verts
                 };
 
                 let center = r.read_vec3()?;
@@ -1176,6 +1229,17 @@ fn read_simple_mesh(r: &mut Reader<'_>, with_center: bool) -> Result<LbsSimpleMe
         })?;
     let raw_verts = r.read_bytes(vbytes)?;
     let vertices = decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count)?;
+    for &idx in &indices {
+        if usize::from(idx) >= vertices.len() {
+            return Err(FormatError::InvalidData {
+                context: "lbs.simple_mesh",
+                detail: format!(
+                    "simple mesh index {idx} out of bounds for {} vertices",
+                    vertices.len()
+                ),
+            });
+        }
+    }
     Ok(LbsSimpleMesh {
         center_pos,
         flags,
@@ -1191,6 +1255,17 @@ fn parse_visible_objects_chunk(payload: &[u8]) -> Result<LbsVisibleObject> {
     let mut r = Reader::new(payload);
     let name = r.read_cstr()?;
     let count = r.read_u32()? as usize;
+    let min_bytes = count.checked_mul(36).ok_or_else(|| FormatError::InvalidData {
+        context: "lbs.visible_objects",
+        detail: format!("overflowing visible mesh count {count}"),
+    })?;
+    if min_bytes > r.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: r.pos(),
+            needed: min_bytes,
+            available: r.remaining(),
+        });
+    }
     let mut meshes = Vec::with_capacity(count);
     for _ in 0..count {
         meshes.push(read_simple_mesh(&mut r, true)?);
@@ -1207,16 +1282,53 @@ fn parse_visible_objects_chunk(payload: &[u8]) -> Result<LbsVisibleObject> {
 fn parse_interactive_objects_chunk(payload: &[u8]) -> Result<Vec<LbsInteractiveObject>> {
     let mut r = Reader::new(payload);
     let count = r.read_u32()? as usize;
+    let min_obj_bytes = count.checked_mul(10).ok_or_else(|| FormatError::InvalidData {
+        context: "lbs.interactive_objects",
+        detail: format!("overflowing interactive object count {count}"),
+    })?;
+    if min_obj_bytes > r.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: r.pos(),
+            needed: min_obj_bytes,
+            available: r.remaining(),
+        });
+    }
     let mut objects = Vec::with_capacity(count);
     for _ in 0..count {
         let name = r.read_cstr()?;
         let kind_byte = r.read_u8()?;
         let mesh_count = r.read_u32()? as usize;
+        let min_mesh_bytes = mesh_count
+            .checked_mul(24)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "lbs.interactive_objects",
+                detail: format!("overflowing mesh count {mesh_count}"),
+            })?;
+        if min_mesh_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: min_mesh_bytes,
+                available: r.remaining(),
+            });
+        }
         let mut meshes = Vec::with_capacity(mesh_count);
         for _ in 0..mesh_count {
             meshes.push(read_simple_mesh(&mut r, false)?);
         }
         let inst_count = r.read_u32()? as usize;
+        let inst_bytes = inst_count
+            .checked_mul(68)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "lbs.interactive_objects",
+                detail: format!("overflowing instance count {inst_count}"),
+            })?;
+        if inst_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: inst_bytes,
+                available: r.remaining(),
+            });
+        }
         let mut instances = Vec::with_capacity(inst_count);
         for _ in 0..inst_count {
             let id = r.read_u32()?;
