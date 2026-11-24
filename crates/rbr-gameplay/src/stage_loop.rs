@@ -17,6 +17,8 @@ use crate::pacenotes::{HudPaceNote, PaceNoteScheduler};
 pub const FALSE_START_PENALTY_S: f32 = 10.0;
 /// Penalty seconds for invoking Call-for-Help recovery back to the driveline.
 pub const CALL_FOR_HELP_PENALTY_S: f32 = 5.0;
+/// Penalty seconds per tyre replaced during a mid-stage roadside spare wheel change.
+pub const SPARE_TYRE_CHANGE_PENALTY_S: f32 = 90.0;
 /// Default rally start countdown duration (seconds; emits `3`, `2`, `1`, `GO!`).
 pub const DEFAULT_COUNTDOWN_S: f32 = 3.2;
 
@@ -76,6 +78,10 @@ pub enum StageEvent {
         total_time_s: f32,
     },
     CallForHelpReset {
+        penalty_s: f32,
+    },
+    SpareTyreChanged {
+        tyres_changed: u8,
         penalty_s: f32,
     },
     PaceNoteAudio {
@@ -371,6 +377,45 @@ impl StageSession {
             });
         }
         (pos, fwd, StageEvent::CallForHelpReset { penalty_s })
+    }
+
+    /// Records a mid-stage roadside spare-wheel change, applying `+90 s` per replaced tyre while
+    /// the stage clock is running and displaying a confirmation banner.
+    pub fn apply_spare_tyre_change(&mut self, tyres_changed: u8) -> StageEvent {
+        let count = tyres_changed.max(1);
+        let penalty_s = if matches!(self.phase, StagePhase::Running) {
+            let p = SPARE_TYRE_CHANGE_PENALTY_S * f32::from(count);
+            self.penalties_s += p;
+            p
+        } else {
+            0.0
+        };
+        let plural = if count == 1 { "TYRE" } else { "TYRES" };
+        self.banner = Some(StageBanner {
+            title: format!("{count} {plural} CHANGED"),
+            subtitle: if penalty_s > 0.0 {
+                format!("+{penalty_s:.0}S PENALTY")
+            } else {
+                "SPARE FITTED".to_string()
+            },
+            kind: BannerKind::Warning,
+            remaining_s: 2.8,
+        });
+        StageEvent::SpareTyreChanged {
+            tyres_changed: count,
+            penalty_s,
+        }
+    }
+
+    /// Displays a transient warning/info banner on the HUD (e.g., tyre change prerequisites or
+    /// manual clutch toggle confirmation).
+    pub fn show_notice(&mut self, title: impl Into<String>, subtitle: impl Into<String>, kind: BannerKind) {
+        self.banner = Some(StageBanner {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            kind,
+            remaining_s: 2.2,
+        });
     }
 
     /// Advances the stage loop by `dt` seconds given the latest vehicle state and driver inputs.

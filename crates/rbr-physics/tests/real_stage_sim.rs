@@ -719,6 +719,7 @@ fn ngp_camber_soil_blend_rolling_resistance_and_trail_braking_sat_invariants() {
                     radius: r,
                     pressure_pa: 200_000.0,
                     ambient_temp_k: 293.15,
+                    weather_wetness: 0.0,
                     tyre_heat_scale: 1.0,
                     camber_sin_left: 0.0,
                     inclination_sin_outward: inc_sin,
@@ -840,6 +841,7 @@ fn ngp_turbo_spool_als_and_na_response() {
                 clutch: 0.0,
                 auto_clutch: true,
                 dt,
+                ..rbr_physics::PowertrainStepInput::default()
             },
         );
         if step == 10 {
@@ -879,6 +881,7 @@ fn ngp_turbo_spool_als_and_na_response() {
                 clutch: 0.0,
                 auto_clutch: true,
                 dt,
+                ..rbr_physics::PowertrainStepInput::default()
             },
         );
         if step == 10 {
@@ -913,6 +916,7 @@ fn ngp_turbo_spool_als_and_na_response() {
             clutch: 0.0,
             auto_clutch: true,
             dt,
+            ..rbr_physics::PowertrainStepInput::default()
         };
         let _ = rbr_physics::step_powertrain(&wrc_with_als, &mut pt_turbo, &mut dmg_a, inp);
         let _ = rbr_physics::step_powertrain(&wrc_als, &mut pt_no_als, &mut dmg_b, inp);
@@ -968,6 +972,7 @@ fn ngp_active_vcu_diff_maps_torque_split_and_handbrake_release() {
             clutch: 0.0,
             auto_clutch: true,
             dt,
+            ..rbr_physics::PowertrainStepInput::default()
         },
     );
     let front_sum = out_wot.wheel_drive_torque[0] + out_wot.wheel_drive_torque[1];
@@ -999,6 +1004,7 @@ fn ngp_active_vcu_diff_maps_torque_split_and_handbrake_release() {
             clutch: 0.0,
             auto_clutch: true,
             dt,
+            ..rbr_physics::PowertrainStepInput::default()
         },
     );
     let lfb_center_lock = pt.center_diff_lock_nm;
@@ -1023,6 +1029,7 @@ fn ngp_active_vcu_diff_maps_torque_split_and_handbrake_release() {
             clutch: 0.0,
             auto_clutch: true,
             dt,
+            ..rbr_physics::PowertrainStepInput::default()
         },
     );
     assert_eq!(pt.center_diff_lock_nm, 0.0, "handbrake must release center diff lock");
@@ -1224,6 +1231,7 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
                 clutch: 1.0,
                 auto_clutch: false,
                 dt,
+                ..rbr_physics::PowertrainStepInput::default()
             },
         );
     }
@@ -1256,6 +1264,7 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
             clutch: 0.0,
             auto_clutch: true,
             dt,
+            ..rbr_physics::PowertrainStepInput::default()
         };
         let _ = rbr_physics::step_powertrain(&wrc, &mut pt_cool_ok, &mut dmg_ok, inp);
         let _ = rbr_physics::step_powertrain(&wrc, &mut pt_cool_bad, &mut dmg_bad, inp);
@@ -1338,6 +1347,7 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
             clutch: 0.0,
             auto_clutch: true,
             dt,
+            ..rbr_physics::PowertrainStepInput::default()
         },
     );
     assert_eq!(
@@ -2374,6 +2384,7 @@ fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
         clutch: 1.0,
         auto_clutch: false,
         dt,
+        ..PowertrainStepInput::default()
     };
     let out_cool = step_powertrain(&c3, &mut pt_cool, &mut d1, inp);
     let out_hot = step_powertrain(&c3, &mut pt_hot, &mut d2, inp);
@@ -2458,5 +2469,506 @@ fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
     assert!(
         (post_hub_camber - pre_hub_camber).abs() > 0.05 && baseline_camber_lf.is_finite(),
         "hub damage (-0.5) must visibly tilt LF spindle camber via 0x0053ab00: before={pre_hub_camber:.4} after={post_hub_camber:.4}"
+    );
+}
+
+#[test]
+fn p4p3_tyre_puncture_rim_handling_and_spare_wheel_change() {
+    use rbr_physics::{
+        ATMOSPHERIC_PRESSURE_PA, TyreCompound, TyrePunctureState, WheelId, flat_test_stage,
+    };
+
+    let stage = flat_test_stage(0);
+    let empty = rbr_formats::lsp::LspDocument::parse_str("").unwrap();
+    let cfg = CarPhysicsConfig::from_documents(
+        "p4p3_test_car".to_string(),
+        StageSurface::Tarmac,
+        &empty,
+        &empty,
+        None,
+        None,
+    )
+    .expect("default CarPhysicsConfig");
+    let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+    let dt = rbr_physics::vehicle::FIXED_DT;
+
+    // 1. Slow puncture bleeds pressure monotonically to Flat and collapses effective rolling radius onto the rim.
+    let mut sim_flat = VehicleSim::new(cfg.clone(), tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+    let mut sim_ok = VehicleSim::new(cfg, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..120 {
+        sim_flat.step_fixed(&stage, CarInputs::default(), dt);
+        sim_ok.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    let intact_radius = sim_flat.state.wheels[0].effective_radius_m;
+    let intact_pressure = sim_flat.state.wheels[0].tyre_pressure_pa;
+    sim_flat.inflict_puncture(WheelId::FrontLeft, false);
+    assert!(matches!(
+        sim_flat.state.wheels[0].puncture_state,
+        TyrePunctureState::SlowPuncture { .. }
+    ));
+    assert!(sim_flat.state.any_puncture);
+
+    // Roll at 15 m/s so tyre flex accelerates the leak cleanly to Flat within ~6 s.
+    sim_flat.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+    for w in &mut sim_flat.state.wheels {
+        w.angular_velocity = 15.0 / intact_radius;
+    }
+    let cruise = CarInputs {
+        throttle: 0.35,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..2_400 {
+        sim_flat.step_fixed(&stage, cruise, dt);
+    }
+    assert_eq!(
+        sim_flat.state.wheels[0].puncture_state,
+        TyrePunctureState::Flat,
+        "slow puncture should bleed to Flat, pressure={:.0} Pa",
+        sim_flat.state.wheels[0].tyre_pressure_pa
+    );
+    let flat_radius = sim_flat.state.wheels[0].effective_radius_m;
+    assert!(
+        sim_flat.state.wheels[0].tyre_pressure_pa <= ATMOSPHERIC_PRESSURE_PA + 25_000.0
+            && sim_flat.state.wheels[0].inflation_ratio < 0.15,
+        "flat tyre pressure should collapse near atmospheric: {:.0} Pa (infl={:.3})",
+        sim_flat.state.wheels[0].tyre_pressure_pa,
+        sim_flat.state.wheels[0].inflation_ratio
+    );
+    assert!(
+        flat_radius < intact_radius - 0.05 && flat_radius >= 0.22,
+        "flat rim radius must drop visibly by >5 cm: intact={intact_radius:.3}m -> flat={flat_radius:.3}m"
+    );
+
+    // 2. Rim-driving physics: asymmetric drag & corner drop pulls car left (+X) and slows harder vs intact car!
+    sim_flat.state.cog_pos_phys = Vec3::new(0.0, 0.0, sim_flat.state.cog_pos_phys.z);
+    sim_flat.state.orientation_phys = glam::Quat::IDENTITY;
+    sim_flat.state.linear_vel_phys = Vec3::new(0.0, -20.0, 0.0);
+    sim_flat.state.angular_vel_phys = Vec3::ZERO;
+    sim_ok.state.cog_pos_phys = Vec3::new(0.0, 0.0, sim_ok.state.cog_pos_phys.z);
+    sim_ok.state.orientation_phys = glam::Quat::IDENTITY;
+    sim_ok.state.linear_vel_phys = Vec3::new(0.0, -20.0, 0.0);
+    sim_ok.state.angular_vel_phys = Vec3::ZERO;
+    for i in 0..4 {
+        sim_flat.state.wheels[i].angular_velocity = 20.0 / sim_flat.state.wheels[i].effective_radius_m;
+        sim_ok.state.wheels[i].angular_velocity = 20.0 / sim_ok.state.wheels[i].effective_radius_m;
+    }
+    let coast = CarInputs {
+        clutch: 1.0,
+        manual_clutch: true,
+        auto_shift: false,
+        ..CarInputs::default()
+    };
+    for _ in 0..600 {
+        sim_flat.step_fixed(&stage, coast, dt);
+        sim_ok.step_fixed(&stage, coast, dt);
+    }
+    assert!(
+        sim_flat.state.speed_kmh < sim_ok.state.speed_kmh - 1.5,
+        "flat rim 5.8x rolling drag must decelerate faster than intact: flat={:.1} vs ok={:.1} km/h",
+        sim_flat.state.speed_kmh,
+        sim_ok.state.speed_kmh
+    );
+    assert!(
+        sim_flat.state.cog_pos_phys.x > sim_ok.state.cog_pos_phys.x + 0.25,
+        "left-front flat rim must pull car left (+X): flat_x={:.2} m vs ok_x={:.2} m",
+        sim_flat.state.cog_pos_phys.x,
+        sim_ok.state.cog_pos_phys.x
+    );
+
+    // 3. Roadside spare wheel change: rejected while moving, succeeds when stopped (< 4 km/h).
+    assert!(
+        sim_flat.state.speed_kmh > 10.0 && sim_flat.change_punctured_wheels().is_err(),
+        "spare wheel change must be rejected while moving at {:.1} km/h",
+        sim_flat.state.speed_kmh
+    );
+    let stop_in = CarInputs {
+        brake: 1.0,
+        clutch: 1.0,
+        manual_clutch: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..1_800 {
+        sim_flat.step_fixed(&stage, stop_in, dt);
+        if sim_flat.state.speed_kmh < 2.0 {
+            break;
+        }
+    }
+    assert!(
+        sim_flat.state.speed_kmh < 4.0,
+        "braking should bring car below 4 km/h, got {:.1} km/h",
+        sim_flat.state.speed_kmh
+    );
+    assert_eq!(sim_flat.state.spare_wheels_remaining, 2);
+    let changed = sim_flat
+        .change_punctured_wheels()
+        .expect("spare change should succeed when stopped");
+    assert_eq!(changed, 1);
+    assert_eq!(sim_flat.state.spare_wheels_remaining, 1);
+    assert!(!sim_flat.state.any_puncture);
+    assert_eq!(sim_flat.state.wheels[0].puncture_state, TyrePunctureState::Intact);
+    assert!(
+        (sim_flat.state.wheels[0].effective_radius_m - intact_radius).abs() < 1e-3
+            && (sim_flat.state.wheels[0].tyre_pressure_pa - intact_pressure).abs() < 15_000.0,
+        "spare tyre must restore radius ({:.3} vs {intact_radius:.3}) & pressure ({:.0} vs {intact_pressure:.0})",
+        sim_flat.state.wheels[0].effective_radius_m,
+        sim_flat.state.wheels[0].tyre_pressure_pa
+    );
+}
+
+#[test]
+fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
+    use rbr_physics::drivetrain::{
+        PowertrainState, PowertrainStepInput, RAD_PER_SEC_PER_RPM, VehicleDamageState,
+        step_powertrain,
+    };
+    use rbr_physics::{SurfaceMaterial, TyreCompound, TyreDynamicState, TyreStepInput, step_tyre_forces};
+
+    let empty = rbr_formats::lsp::LspDocument::parse_str("").unwrap();
+    let cfg = CarPhysicsConfig::from_documents(
+        "p4p3_mech".to_string(),
+        StageSurface::Tarmac,
+        &empty,
+        &empty,
+        None,
+        None,
+    )
+    .expect("default CarPhysicsConfig");
+    let dt = rbr_physics::vehicle::FIXED_DT;
+
+    // 1. Sustained clutch slipping heats clutch plate > 200 C (473 K), causes thermal fade & wears clutch_health.
+    let mut pt = PowertrainState::new(&cfg);
+    let mut dmg = VehicleDamageState::default();
+    pt.current_gear = 2;
+    pt.target_gear = 2;
+    for _ in 0..2_400 {
+        pt.engine_omega = 5_800.0 * RAD_PER_SEC_PER_RPM;
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt,
+            &mut dmg,
+            PowertrainStepInput {
+                wheel_omega: [2.0; 4],
+                car_speed_mps: 0.6,
+                throttle: 1.0,
+                clutch: 0.45,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+    }
+    assert!(
+        pt.clutch_temp_k > 475.0 && pt.clutch_thermal_fade > 0.10 && dmg.clutch_health < 0.95,
+        "sustained clutch slip must overheat ({:.1} K), fade ({:.3}), and wear clutch_health ({:.3})",
+        pt.clutch_temp_k,
+        pt.clutch_thermal_fade,
+        dmg.clutch_health
+    );
+    assert!(
+        dmg.clutch_damage_level() >= 1,
+        "RBR!0x00500e90 clutch damage level should trigger >= 1 (health={:.3})",
+        dmg.clutch_health
+    );
+
+    // 2. Unclutched H-shifter mismatch & forward Reverse slam crunch gearbox and wear gearbox_health.
+    let mut pt_gb = PowertrainState::new(&cfg);
+    let mut dmg_gb = VehicleDamageState::default();
+    pt_gb.current_gear = 4;
+    pt_gb.target_gear = 4;
+    pt_gb.engine_omega = 3_000.0 * RAD_PER_SEC_PER_RPM;
+    let _ = step_powertrain(
+        &cfg,
+        &mut pt_gb,
+        &mut dmg_gb,
+        PowertrainStepInput {
+            wheel_omega: [60.0; 4],
+            car_speed_mps: 19.0,
+            throttle: 0.5,
+            clutch: 0.0,
+            auto_clutch: false,
+            direct_gear: Some(0), // Slam Reverse while driving 19 m/s forward!
+            dt,
+            ..PowertrainStepInput::default()
+        },
+    );
+    assert!(
+        pt_gb.last_shift_crunched && dmg_gb.gearbox_health < 0.95 && pt_gb.current_gear != 0,
+        "high-speed forward Reverse slam must crunch gearbox (crunched={}, health={:.3}, gear={})",
+        pt_gb.last_shift_crunched,
+        dmg_gb.gearbox_health,
+        pt_gb.current_gear
+    );
+
+    // 3. Deep-water immersion (> 0.48 m) floods air intake -> hydrolock stall & permanent cylinder damage.
+    let mut pt_w = PowertrainState::new(&cfg);
+    let mut dmg_w = VehicleDamageState::default();
+    pt_w.engine_omega = 3_800.0 * RAD_PER_SEC_PER_RPM;
+    for _ in 0..900 {
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_w,
+            &mut dmg_w,
+            PowertrainStepInput {
+                wheel_omega: [25.0; 4],
+                car_speed_mps: 8.0,
+                water_depth_m: 0.75,
+                throttle: 0.85,
+                auto_clutch: true,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+    }
+    assert!(
+        dmg_w.hydrolocked && pt_w.stalled && dmg_w.cylinder_damage[0] > 0.3,
+        "0.75 m deep water must hydrolock engine: hydro={}, stalled={}, cyl0={:.2}, load={:.2}",
+        dmg_w.hydrolocked,
+        pt_w.stalled,
+        dmg_w.cylinder_damage[0],
+        pt_w.water_intake_load
+    );
+    // Ignition starter cannot restart a hydrolocked engine.
+    for _ in 0..300 {
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_w,
+            &mut dmg_w,
+            PowertrainStepInput {
+                clutch: 1.0,
+                auto_clutch: false,
+                ignition_starter: true,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+    }
+    assert!(pt_w.stalled, "hydrolocked engine must NOT restart with ignition starter");
+
+    // 4. Severe coolant overheat (> 130 C / 403.15 K) induces progressive cylinder wear (`RBR!0x0050d870`).
+    let mut pt_oh = PowertrainState::new(&cfg);
+    let mut dmg_oh = VehicleDamageState::default();
+    pt_oh.engine_coolant_temp_k = 415.0;
+    pt_oh.engine_temp_k = 425.0;
+    for _ in 0..600 {
+        pt_oh.engine_coolant_temp_k = 415.0;
+        pt_oh.engine_omega = 5_000.0 * RAD_PER_SEC_PER_RPM;
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_oh,
+            &mut dmg_oh,
+            PowertrainStepInput {
+                wheel_omega: [40.0; 4],
+                car_speed_mps: 14.0,
+                throttle: 0.9,
+                auto_clutch: true,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+    }
+    assert!(
+        dmg_oh.cylinder_damage.iter().all(|&c| c > 0.008),
+        "142 C coolant overheat must wear cylinders via RBR!0x0050d870: {:?}",
+        dmg_oh.cylinder_damage
+    );
+
+    // 5. Dynamic weather road_wetness (`NGP.dll!0x10089ee0` + `RBR!0x00531c70`):
+    //    dry slicks lose substantial grip in Heavy Rain (0.90) vs Dry (0.0), while wet compound retains grip!
+    let tarmac = SurfaceMaterial::synthetic_tarmac();
+    let mut slick = TyreCompound::default_for(StageSurface::Tarmac);
+    slick.wetness_design = 0.0;
+    slick.wet_slope[0] = -0.35;
+    let mut wet_tyre = slick.clone();
+    wet_tyre.wetness_design = 0.85;
+
+    let eval_lat = |tyre: &TyreCompound, weather_wetness: f32| -> f32 {
+        let mut st = TyreDynamicState::new(tyre.optimal_temp_k);
+        let r = tyre.outer_radius();
+        let mut omega = 28.0 / r;
+        let mut out = rbr_physics::TyreForces::default();
+        for _ in 0..120 {
+            out = step_tyre_forces(
+                &TyreStepInput {
+                    tyre,
+                    surface: &tarmac,
+                    normal_load_n: 4_000.0,
+                    v_long: 28.0,
+                    v_lat: -4.5,
+                    wheel_omega: omega,
+                    spin_angle: 0.0,
+                    spin_inertia: 1.5,
+                    drive_torque_nm: 0.0,
+                    brake_torque_max_nm: 0.0,
+                    radius: r,
+                    pressure_pa: 210_000.0,
+                    ambient_temp_k: 290.0,
+                    weather_wetness,
+                    tyre_heat_scale: 1.0,
+                    camber_sin_left: 0.0,
+                    inclination_sin_outward: 0.0,
+                    dt,
+                },
+                &mut st,
+            );
+            omega = out.next_wheel_omega;
+        }
+        out.force_lat
+    };
+    let slick_dry = eval_lat(&slick, 0.0);
+    let slick_rain = eval_lat(&slick, 0.90);
+    let wet_rain = eval_lat(&wet_tyre, 0.90);
+    assert!(
+        slick_dry > slick_rain * 1.25 && wet_rain > slick_rain * 1.15,
+        "weather road_wetness must penalize dry slick in rain ({slick_dry:.0} -> {slick_rain:.0} N) while wet tyre retains grip ({wet_rain:.0} N)"
+    );
+}
+
+#[test]
+fn p4p3_btb_moveable_ksh_prop_hshifter_manual_clutch_and_ignition_starter() {
+    use rbr_physics::{CollisionObjectKind, DynamicPropKind, TyreCompound, flat_test_stage};
+
+    let mut stage = flat_test_stage(0);
+    let prop_ext = Vec3::new(0.45, 0.35, 0.40);
+    stage.add_synthetic_oriented_box(
+        Vec3::new(0.0, -7.5, 0.40),
+        prop_ext,
+        0.0,
+        0,
+        CollisionObjectKind::BreakableProp {
+            prop_id: 901,
+            mass_kg: 32.0,
+            very_soft: false,
+        },
+    );
+    assert_eq!(stage.breakable_prop_spec_count(), 1);
+
+    let empty = rbr_formats::lsp::LspDocument::parse_str("").unwrap();
+    let cfg = CarPhysicsConfig::from_documents(
+        "p4p3_prop_hshift".to_string(),
+        StageSurface::Tarmac,
+        &empty,
+        &empty,
+        None,
+        None,
+    )
+    .expect("default CarPhysicsConfig");
+    let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+    let dt = rbr_physics::vehicle::FIXED_DT;
+
+    // 1. Knock BTB `CollisionModel=1 / Moveable=1` KSH prop -> spawns 6-DOF tumbling DynamicPropBody
+    //    preserving exact BreakablePropSpec geometry, launches, and settles cleanly on terrain!
+    let mut sim = VehicleSim::new(cfg.clone(), tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..90 {
+        sim.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    sim.state.linear_vel_phys = Vec3::new(0.0, -16.0, 0.0);
+    for w in &mut sim.state.wheels {
+        w.angular_velocity = 16.0 / w.effective_radius_m;
+    }
+    let drive = CarInputs {
+        throttle: 0.6,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..240 {
+        sim.step_fixed(&stage, drive, dt);
+    }
+    assert_eq!(
+        sim.state.broken_props_count, 1,
+        "driving into BTB moveable KSH prop must knock it loose"
+    );
+    assert_eq!(sim.dynamic_props.len(), 1);
+    let p = &sim.dynamic_props[0];
+    assert_eq!(p.kind, DynamicPropKind::BreakableProp);
+    assert!(
+        (p.half_extents - prop_ext).length() < 1e-4,
+        "spawned dynamic prop must preserve exact KSH colBox half_extents: {:?} vs {:?}",
+        p.half_extents,
+        prop_ext
+    );
+    // Let the knocked prop fly and settle on terrain.
+    for _ in 0..900 {
+        sim.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    assert!(
+        sim.dynamic_props[0].pos_phys.y < -10.0 && sim.dynamic_props[0].settled,
+        "knocked BTB prop should fly forward and settle: pos={:?} settled={}",
+        sim.dynamic_props[0].pos_phys,
+        sim.dynamic_props[0].settled
+    );
+
+    // 2. Manual clutch stall + direct H-shifter gates + 80 Nm Ignition Starter (`NGP.dll!0x10045770`).
+    let mut sim_m = VehicleSim::new(cfg, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..90 {
+        sim_m.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    // Select 3rd gear via direct H-shifter gate with clutch depressed.
+    let select_3rd = CarInputs {
+        clutch: 1.0,
+        manual_clutch: true,
+        auto_shift: false,
+        direct_gear: Some(4),
+        ..CarInputs::default()
+    };
+    for _ in 0..90 {
+        sim_m.step_fixed(&stage, select_3rd, dt);
+    }
+    assert_eq!(sim_m.state.gear_idx, 4, "H-shifter gate Some(4) must engage 3rd gear");
+
+    // Dump clutch at standstill in 3rd gear with brakes held -> stalls engine!
+    let stall_in = CarInputs {
+        brake: 1.0,
+        clutch: 0.0,
+        manual_clutch: true,
+        auto_shift: false,
+        direct_gear: Some(4),
+        ..CarInputs::default()
+    };
+    for _ in 0..360 {
+        sim_m.step_fixed(&stage, stall_in, dt);
+    }
+    assert!(
+        sim_m.state.stalled && sim_m.state.engine_rpm < 300.0,
+        "dumping manual clutch at standstill in 3rd gear must stall engine: stalled={} rpm={:.0}",
+        sim_m.state.stalled,
+        sim_m.state.engine_rpm
+    );
+
+    // Release H-shifter gate back to Neutral (`Some(1)`): engine must stay stalled WITHOUT starter!
+    let neutral_no_start = CarInputs {
+        clutch: 0.0,
+        manual_clutch: true,
+        auto_shift: false,
+        direct_gear: Some(1),
+        ignition_starter: false,
+        ..CarInputs::default()
+    };
+    for _ in 0..150 {
+        sim_m.step_fixed(&stage, neutral_no_start, dt);
+    }
+    assert_eq!(sim_m.state.gear_idx, 1, "H-shifter release Some(1) must select Neutral");
+    assert!(
+        sim_m.state.stalled,
+        "stalled engine in manual-clutch mode must NOT self-crank without ignition_starter"
+    );
+
+    // Hold Ignition Starter (`X` key -> `ignition_starter = true`) in Neutral -> 80 Nm starter cranks and fires!
+    let crank_in = CarInputs {
+        clutch: 0.0,
+        manual_clutch: true,
+        auto_shift: false,
+        direct_gear: Some(1),
+        ignition_starter: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..240 {
+        sim_m.step_fixed(&stage, crank_in, dt);
+    }
+    assert!(
+        !sim_m.state.stalled && sim_m.state.engine_rpm > 750.0,
+        "holding ignition_starter in Neutral must crank and restart engine: stalled={} rpm={:.0}",
+        sim_m.state.stalled,
+        sim_m.state.engine_rpm
     );
 }

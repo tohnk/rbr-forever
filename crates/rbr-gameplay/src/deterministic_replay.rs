@@ -174,6 +174,7 @@ pub fn simulate_rpl_deterministically(
                 handbrake: ctrl.handbrake,
                 clutch: ctrl.clutch,
                 auto_shift: false,
+                ..CarInputs::default()
             };
 
             for _ in 0..substeps_per_input {

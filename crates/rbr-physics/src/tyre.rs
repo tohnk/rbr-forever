@@ -18,8 +18,35 @@ pub const NGP_SLIP_DECAY_TABLE: [f32; 11] = [
 /// Reference inner-cavity gas temperature (40 °C) where live tyre pressure equals cold setup pressure.
 const REFERENCE_GAS_TEMP_K: f32 = 313.15;
 
-/// Persistent per-wheel carcass deflection, low-speed slip latch, and 8-sector thermal/wear state
-/// (`TyreState` struct at `in_ECX + 0x14` in `0x005360c0`, `0x00534480`, `0x005345a0`).
+/// Standard sea-level atmospheric floor for deflated / flat tyres (Pa, 0.0 bar gauge).
+pub const ATMOSPHERIC_PRESSURE_PA: f32 = 101_325.0;
+
+/// Puncture / deflation state for a single rally tyre (`CTyre::CState` pressure loss & rim driving).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TyrePunctureState {
+    /// Intact pressurized tyre.
+    Intact,
+    /// Slow puncture steadily bleeding air at `leak_rate_pa_s` Pa/s (accelerated while rolling).
+    SlowPuncture { leak_rate_pa_s: f32 },
+    /// Fully deflated tyre running on the alloy rim (`RimRadius ≈ 0.240 m`).
+    Flat,
+}
+
+impl TyrePunctureState {
+    #[must_use]
+    pub const fn is_punctured(self) -> bool {
+        !matches!(self, Self::Intact)
+    }
+
+    #[must_use]
+    pub const fn is_flat(self) -> bool {
+        matches!(self, Self::Flat)
+    }
+}
+
+/// Persistent per-wheel carcass deflection, low-speed slip latch, puncture/pressure state,
+/// and 8-sector thermal/wear state (`TyreState` struct at `in_ECX + 0x14` in `0x005360c0`,
+/// `0x00531500`, `0x00534480`, `0x005345a0`).
 #[derive(Debug, Clone, Copy)]
 pub struct TyreDynamicState {
     /// Lateral carcass deflection (`+0x40`, m; produces genuine tyre relaxation length).
@@ -44,6 +71,12 @@ pub struct TyreDynamicState {
     pub surface_temp_k: f32,
     /// Bulk tread core temperature (Kelvin; synced with `tread_temp_k`).
     pub core_temp_k: f32,
+    /// Current puncture / deflation status.
+    pub puncture_state: TyrePunctureState,
+    /// Cumulative pressure lost due to puncture bleed (Pa; `0.0` = intact).
+    pub pressure_loss_pa: f32,
+    /// Bare alloy rim radius (`RimRadius` from `tyres.lsp`, default `0.240 m`).
+    pub rim_radius_m: f32,
 }
 
 impl TyreDynamicState {
@@ -62,13 +95,74 @@ impl TyreDynamicState {
             gas_temp_k: REFERENCE_GAS_TEMP_K,
             surface_temp_k: init_temp,
             core_temp_k: init_temp,
+            puncture_state: TyrePunctureState::Intact,
+            pressure_loss_pa: 0.0,
+            rim_radius_m: 0.240,
         }
     }
 
-    /// Ideal-gas live inflation pressure (Pa) scaled from cold/setup `setup_pressure_pa`.
+    /// Ideal-gas live inflation pressure (Pa) scaled from cold/setup `setup_pressure_pa`,
+    /// reduced by any active puncture bleed down to atmospheric floor (`101_325 Pa`).
     #[must_use]
     pub fn live_pressure_pa(&self, setup_pressure_pa: f32) -> f32 {
-        setup_pressure_pa * (self.gas_temp_k / REFERENCE_GAS_TEMP_K).clamp(0.85, 1.35)
+        let nominal = setup_pressure_pa.max(ATMOSPHERIC_PRESSURE_PA);
+        if self.puncture_state == TyrePunctureState::Flat {
+            return ATMOSPHERIC_PRESSURE_PA;
+        }
+        let hot = nominal * (self.gas_temp_k / REFERENCE_GAS_TEMP_K).clamp(0.85, 1.35);
+        (hot - self.pressure_loss_pa).max(ATMOSPHERIC_PRESSURE_PA)
+    }
+
+    /// Normalized gauge inflation ratio in `[0.0, 1.0]` (`0.0` = completely flat on rim, `1.0` = full pressure).
+    #[must_use]
+    pub fn inflation_ratio(&self, setup_pressure_pa: f32) -> f32 {
+        let nominal_gauge = (setup_pressure_pa - ATMOSPHERIC_PRESSURE_PA).max(50_000.0);
+        let live_gauge = (self.live_pressure_pa(setup_pressure_pa) - ATMOSPHERIC_PRESSURE_PA).max(0.0);
+        (live_gauge / nominal_gauge).clamp(0.0, 1.0)
+    }
+
+    /// Effective rolling radius (m): collapses smoothly from `nominal_radius` (`~0.315 m`) down
+    /// to `rim_radius_m` (`~0.240 m`) as gauge inflation drops below `55%`.
+    #[must_use]
+    pub fn effective_radius(&self, nominal_radius: f32, setup_pressure_pa: f32) -> f32 {
+        let rim = self.rim_radius_m.clamp(0.18, nominal_radius - 0.02);
+        let infl = self.inflation_ratio(setup_pressure_pa);
+        if infl >= 0.55 {
+            nominal_radius
+        } else {
+            let t = (infl / 0.55).clamp(0.0, 1.0);
+            rim + (nominal_radius - rim) * t.sqrt()
+        }
+    }
+
+    /// Inflicts either a slow puncture (`~20-28 s` bleed to rim) or an instant blowout (`Flat`).
+    pub fn inflict_puncture(&mut self, rapid_blowout: bool, setup_pressure_pa: f32) {
+        if rapid_blowout {
+            self.puncture_state = TyrePunctureState::Flat;
+            self.pressure_loss_pa = (setup_pressure_pa * 1.4 - ATMOSPHERIC_PRESSURE_PA).max(150_000.0);
+        } else {
+            match self.puncture_state {
+                TyrePunctureState::Intact => {
+                    self.puncture_state = TyrePunctureState::SlowPuncture {
+                        leak_rate_pa_s: 5_200.0,
+                    };
+                    self.pressure_loss_pa = self.pressure_loss_pa.max(12_000.0);
+                }
+                TyrePunctureState::SlowPuncture { leak_rate_pa_s } => {
+                    self.puncture_state = TyrePunctureState::SlowPuncture {
+                        leak_rate_pa_s: (leak_rate_pa_s * 1.8).min(28_000.0),
+                    };
+                }
+                TyrePunctureState::Flat => {}
+            }
+        }
+    }
+
+    /// Replaces a punctured/worn tyre with a fresh spare wheel (`+90 s` mid-stage tyre change).
+    pub fn replace_with_spare(&mut self, optimal_temp_k: f32) {
+        let rim = self.rim_radius_m;
+        *self = Self::new(optimal_temp_k);
+        self.rim_radius_m = rim;
     }
 
     /// Clears transient carcass deflections when airborne or resetting the car (`0x005360c0` line 393).
@@ -112,6 +206,8 @@ pub struct TyreStepInput<'a> {
     pub pressure_pa: f32,
     /// Ambient air temperature (Kelvin; from ISA atmosphere, e.g. `293.15`).
     pub ambient_temp_k: f32,
+    /// Dynamic stage weather road wetness in `[0.0, 1.0]` (`NGP.dll!0x10089ee0`, `0x100666f0`).
+    pub weather_wetness: f32,
     /// NGP surface-class tyre performance / thermal scale (`TyrePerformancePct{T,G,S}_NGP / 100.0`).
     pub tyre_heat_scale: f32,
     /// Signed wheel camber `sin(inclination)` = `wheel_left_world.dot(contact_normal)`.
@@ -165,20 +261,48 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
 
     let tyre = input.tyre;
     let surface = input.surface;
-    let radius = input.radius.max(0.18);
     let dt = input.dt.clamp(1e-5, 0.05);
+    let v_total = input.v_long.hypot(input.v_lat);
+
+    // 0. Step slow-puncture air leak & catastrophic wear/overheat puncture checks.
+    state.rim_radius_m = tyre.rim_radius.clamp(0.18, input.radius.max(0.22) - 0.02);
+    if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } = state.puncture_state {
+        let flex_mult = 1.0 + 0.06 * v_total;
+        state.pressure_loss_pa += leak_rate_pa_s * flex_mult * dt;
+        if state.live_pressure_pa(input.pressure_pa) <= ATMOSPHERIC_PRESSURE_PA + 22_000.0 {
+            state.puncture_state = TyrePunctureState::Flat;
+        }
+    }
+    let avg_wear: f32 = state.sector_wear.iter().copied().sum::<f32>() * 0.125;
+    if state.puncture_state == TyrePunctureState::Intact
+        && (avg_wear >= 0.94 || state.carcass_temp_k >= 445.0)
+    {
+        state.inflict_puncture(false, input.pressure_pa);
+    }
+
+    let inflation = state.inflation_ratio(input.pressure_pa);
+    let radius = state
+        .effective_radius(input.radius.max(0.18), input.pressure_pa)
+        .max(0.18);
 
     // 1. Pressure-adjusted carcass stiffnesses (`0x005360c0` lines 263-272) using ideal-gas live pressure.
+    //    When flat on the rim (`inflation -> 0`), lateral sidewall stiffness softens sharply while
+    //    vertical rim contact becomes harsh.
     let live_pressure = state.live_pressure_pa(input.pressure_pa);
     let press_stiff = tyre.sample_pressure_stiffness(live_pressure);
-    let k_lat = (tyre.carcass_stiffness_lateral * press_stiff).max(20_000.0);
-    let k_vert = (tyre.carcass_stiffness_vertical * press_stiff).max(40_000.0);
+    let flat_lat_scale = 0.28 + 0.72 * inflation;
+    let flat_vert_scale = if inflation < 0.20 {
+        1.0 + (0.20 - inflation) * 4.0
+    } else {
+        1.0
+    };
+    let k_lat = (tyre.carcass_stiffness_lateral * press_stiff * flat_lat_scale).max(12_000.0);
+    let k_vert = (tyre.carcass_stiffness_vertical * press_stiff * flat_vert_scale).max(40_000.0);
 
     // Track active circumferential tread sector (`0..8`) from accumulated spin angle.
     let active_sec = ((input.spin_angle.rem_euclid(TAU) / TAU) * 8.0) as usize % 8;
     state.current_sector = active_sec as u32;
 
-    let v_total = input.v_long.hypot(input.v_lat);
     // Torsional carcass stiffness attenuation below 10 m/s (`0x005360c0` lines 280-289).
     let tors_vel_scale = ((v_total - 10.0) * 0.1).clamp(0.0, 1.0) * 0.9 + 0.1;
     let k_tors = (tyre.carcass_stiffness_torsional * press_stiff * tors_vel_scale).max(2_000.0);
@@ -225,14 +349,29 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         };
 
     // 4. Effective static & kinetic friction coefficients (`0x005360c0`, `0x005320c0`, `NGP!0x1005b6e0`,
-    // and NGP 7.5 inclination grip scale).
+    // NGP 7.5 inclination grip scale, dynamic weather wetness `NGP!0x10089ee0`, and flat-tyre rim loss).
     let v_kmh = (v_total * 3.6).min(200.0);
     let speed_grip_scale = 1.0 - (v_kmh / 200.0) * 0.025;
-    let surf_mult = tyre.surface_multiplier(surface);
+    let eff_wetness = surface.wetness.max(input.weather_wetness.clamp(0.0, 1.0));
+    let surf_mult = tyre.surface_multiplier_with_wetness(surface, input.weather_wetness);
     let temp_mult = 0.6 * tyre.sample_temp_grip(state.sector_temps_k[active_sec])
         + 0.4 * tyre.sample_temp_grip(state.tread_temp_k);
     let wear_mult = (1.0 - 0.18 * state.sector_wear[active_sec]).clamp(0.75, 1.0);
-    let base_scale = surf_mult * temp_mult * wear_mult * tyre.performance_scale * speed_grip_scale;
+    // Deflated / flat tyre grip collapse (alloy rim + folded sidewall retains ~32% peak grip).
+    let flat_grip_scale = 0.32 + 0.68 * inflation.sqrt();
+    // High-speed standing-water hydroplaning penalty when wet & worn above 75 km/h.
+    let hydro_excess = ((eff_wetness - 0.55) / 0.45).clamp(0.0, 1.0)
+        * ((v_kmh - 75.0) / 110.0).clamp(0.0, 1.0)
+        * (0.35 + 0.65 * (1.0 - tyre.wetness_design).clamp(0.0, 1.0))
+        * (0.5 + 0.5 * state.sector_wear[active_sec]);
+    let hydro_grip_scale = (1.0 - 0.42 * hydro_excess).clamp(0.55, 1.0);
+    let base_scale = surf_mult
+        * temp_mult
+        * wear_mult
+        * tyre.performance_scale
+        * speed_grip_scale
+        * flat_grip_scale
+        * hydro_grip_scale;
 
     let inclination_deg = input.inclination_sin_outward.clamp(-1.0, 1.0).asin().to_degrees();
     let (camber_grip_k, camber_scales_stiff) = ngp_inclination_grip_scale(inclination_deg);
@@ -336,9 +475,12 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
 
     // 7. Exact RBR rolling resistance torque (`0x00531ba0`):
     // `T_rr = -0.5 * contact_len * mat.rolling_resistance * Fz * w_dyn * sign(spin)`.
-    // (Note: NGP's `0x1005bcd0` inclination factor `0.1 * deg^2 + 1` scales thermal heat input
-    // ONLY and is restored before mechanical torque is applied to the wheel.)
-    let rr_torque_mag = 0.5 * contact_len * surface.rolling_resistance * fz * w_dyn;
+    // Running deflated/flat on the rim surges rolling drag up to `~5.8x` (pulling car toward flat side)
+    // and adds wet-film hydrodynamic drag on soaked roads.
+    let flat_rr_mult = 1.0 + 4.8 * (1.0 - inflation) * (1.0 - inflation);
+    let wet_rr_mult = 1.0 + 0.25 * eff_wetness;
+    let rr_torque_mag =
+        0.5 * contact_len * surface.rolling_resistance * flat_rr_mult * wet_rr_mult * fz * w_dyn;
     let roll_sign = (input.wheel_omega / 1.5).clamp(-1.0, 1.0);
     let rolling_resistance_torque = -rr_torque_mag * roll_sign;
     let rolling_resistance = rolling_resistance_torque / radius;
@@ -671,6 +813,7 @@ pub fn evaluate_tyre_forces(
         radius,
         pressure_pa: 200_000.0,
         ambient_temp_k: 293.15,
+        weather_wetness: 0.0,
         tyre_heat_scale: 1.0,
         camber_sin_left: 0.0,
         inclination_sin_outward: 0.0,

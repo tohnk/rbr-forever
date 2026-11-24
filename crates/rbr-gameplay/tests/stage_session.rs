@@ -139,6 +139,20 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
     assert!((res.penalties_s - 15.0).abs() < 1e-4); // 10s false start + 5s call for help
     assert_eq!(res.resets_count, 1);
     assert_eq!(format_stage_time(65.43), "01:05.43");
+
+    // Verify roadside spare tyre change applies exact +90 s penalty per tyre while Running.
+    session.reset();
+    session.phase = StagePhase::Running;
+    let ev = session.apply_spare_tyre_change(1);
+    assert!(matches!(
+        ev,
+        StageEvent::SpareTyreChanged {
+            tyres_changed: 1,
+            penalty_s
+        } if (penalty_s - 90.0).abs() < 1e-4
+    ));
+    assert!((session.penalties_s - 90.0).abs() < 1e-4);
+    assert!(session.banner.as_ref().is_some_and(|b| b.title.contains("TYRE CHANGED")));
 }
 
 #[test]

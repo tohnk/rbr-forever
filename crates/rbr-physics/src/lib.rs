@@ -33,7 +33,9 @@ pub use car_config::{
     PhysicsPackSummary, StrutKinematicsConfig, StrutPose, WheelConfig, list_physics_packs,
     resolve_physics_for_car,
 };
-pub use collision::{BrakeWallHit, ChassisHit, CollisionObjectKind, StageCollision, SurfaceHit};
+pub use collision::{
+    BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, StageCollision, SurfaceHit,
+};
 pub use drivetrain::{
     DrivetrainOutput, DrivetrainStepInput, NGP_REF_AIR_DENSITY, PowertrainState,
     PowertrainStepInput, VehicleDamageState, evaluate_brake_temp_cof, evaluate_engine_torque,
@@ -44,8 +46,8 @@ pub use surface::{
     StageSurface, SurfaceDatabase, SurfaceMaterial, SurfaceType, TyreCompound, WheelTyreOverride,
 };
 pub use tyre::{
-    TyreDynamicState, TyreForces, TyreStepInput, evaluate_tyre_forces, ngp_inclination_grip_scale,
-    step_tyre_forces, step_tyre_thermal,
+    ATMOSPHERIC_PRESSURE_PA, TyreDynamicState, TyreForces, TyrePunctureState, TyreStepInput,
+    evaluate_tyre_forces, ngp_inclination_grip_scale, step_tyre_forces, step_tyre_thermal,
 };
 pub use vehicle::{
     CarInputs, FIXED_DT, FfbSettings, VehicleSim, VehicleState, VehicleStateFingerprint, WheelId,

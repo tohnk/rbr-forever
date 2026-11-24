@@ -286,6 +286,8 @@ pub struct TyreCompound {
     pub index: usize,
     pub name: String,
     pub carcass_radius: f32,
+    /// Bare metal rim radius (`RimRadius` in `tyres.lsp`, default `0.240 m`) used when deflated/flat.
+    pub rim_radius: f32,
     pub tread_depth: f32,
     pub carcass_width: f32,
     pub tread_width: f32,
@@ -433,14 +435,24 @@ impl TyreCompound {
     }
 
     /// Computes RBR's surface-to-tyre compatibility multiplier (`SFric_T*` + `WetSlope_T* * water`),
-    /// accounting for tyre `wetness_design` (`0x005358f0` / `0x00533640`).
+    /// accounting for tyre `wetness_design` (`0x005358f0` / `0x00531c70`).
     ///
     /// Provenance: rbr_sse_non4gb:0x00531c70, rbr_sse_non4gb:0x005358f0
     #[must_use]
     pub fn surface_multiplier(&self, mat: &SurfaceMaterial) -> f32 {
+        self.surface_multiplier_with_wetness(mat, 0.0)
+    }
+
+    /// Computes RBR's surface-to-tyre compatibility multiplier blended with NGP's dynamic stage
+    /// `roadWetness` (`NGP.dll!0x10089ee0`, `0x10088370`, `0x100666f0`, `RBR!0x00531c70`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00531c70, ngp_dll:0x10089ee0, ngp_dll:0x100666f0
+    #[must_use]
+    pub fn surface_multiplier_with_wetness(&self, mat: &SurfaceMaterial, weather_wetness: f32) -> f32 {
         let idx = (mat.surface_type as usize).min(5);
         let base = self.surface_friction[idx];
-        let wet_diff = (mat.wetness - self.wetness_design).abs();
+        let eff_wetness = mat.wetness.max(weather_wetness.clamp(0.0, 1.0));
+        let wet_diff = (eff_wetness - self.wetness_design).abs();
         let wet_delta = self.wet_slope[idx] * wet_diff;
         (base + wet_delta).clamp(0.15, 1.35)
     }
@@ -454,6 +466,7 @@ impl TyreCompound {
                 index,
                 name: "(tarmac_dry)".to_string(),
                 carcass_radius: 0.305,
+                rim_radius: 0.240,
                 tread_depth: 0.01,
                 carcass_width: 0.25,
                 tread_width: 0.225,
@@ -492,6 +505,7 @@ impl TyreCompound {
                 index,
                 name: "(gravel_dry)".to_string(),
                 carcass_radius: 0.305,
+                rim_radius: 0.240,
                 tread_depth: 0.015,
                 carcass_width: 0.215,
                 tread_width: 0.195,
@@ -527,6 +541,7 @@ impl TyreCompound {
                 index,
                 name: "(snow)".to_string(),
                 carcass_radius: 0.305,
+                rim_radius: 0.240,
                 tread_depth: 0.015,
                 carcass_width: 0.185,
                 tread_width: 0.165,
@@ -1107,6 +1122,9 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
         carcass_radius: blk
             .field_f64("CarcassRadius")
             .unwrap_or(f64::from(fallback.carcass_radius)) as f32,
+        rim_radius: blk
+            .field_f64("RimRadius")
+            .unwrap_or(f64::from(fallback.rim_radius)) as f32,
         tread_depth: blk
             .field_f64("TreadDepth")
             .unwrap_or(f64::from(fallback.tread_depth)) as f32,

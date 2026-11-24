@@ -162,6 +162,24 @@ struct WaterVolumeEntry {
     max_xy: [f32; 2],
 }
 
+/// Exact geometry and physical metadata for a knockable/moveable trackside or BTB KSH prop
+/// (`rbr_rx.dll!0x1001dee0` `CollisionModel == 1 | Moveable == 1`, `.trk`, `.fnc`).
+#[derive(Debug, Clone, Copy)]
+pub struct BreakablePropSpec {
+    /// Center position in physics RH Z-up world space (m).
+    pub center_phys: Vec3,
+    /// Initial world orientation in physics RH Z-up space.
+    pub rot_phys: Quat,
+    /// Box half-extents `(half_x, half_y, half_z)` in physics RH Z-up space (m).
+    pub half_extents: Vec3,
+    /// Mass in kg (derived from `colBox` volume or `physics.lsp` `Solid`).
+    pub mass_kg: f32,
+    /// Linear RGB tint for live 6-DOF tumbling rendering.
+    pub color_rgb: [f32; 3],
+    /// `true` for narrow fence posts/stakes, `false` for bales/markers/boxes.
+    pub is_fence: bool,
+}
+
 /// Acceleration structure over a stage's `.col` root + subchunk BVHs (or BTB/RX triangle BVH),
 /// trackside object BVHs (`.trk`, `.fnc`, BTB `CollisionModel == 1|2`), `.col` brake walls,
 /// `.col` water volumes, and active surface material lookup.
@@ -172,6 +190,7 @@ pub struct StageCollision {
     material_set: Option<MaterialSet>,
     btb_bvh: Option<BtbCollisionBvh>,
     props_bvh: TracksideCollisionBvh,
+    breakable_props: HashMap<u32, BreakablePropSpec>,
     brake_wall: Option<BrakeWall>,
     water_volumes: Vec<WaterVolumeEntry>,
     surfaces: SurfaceDatabase,
@@ -292,6 +311,7 @@ impl StageCollision {
         let mut mesh_cache: HashMap<String, Option<XMesh>> = HashMap::new();
         let mut tris: Vec<BtbColTri> = Vec::with_capacity(65_536);
         let mut prop_tris: Vec<PropColTri> = Vec::with_capacity(8_192);
+        let mut breakable_props: HashMap<u32, BreakablePropSpec> = HashMap::new();
         let mut next_prop_id = 1u32;
         let mut prop_instances = 0usize;
 
@@ -408,6 +428,23 @@ impl StageCollision {
                     .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array()]);
 
                 let is_moveable = obj.collision_model == 1 || obj.moveable;
+                let local_size = (bmax - bmin).abs();
+                let box_vol = (local_size.x * local_size.y * local_size.z).max(0.01);
+                let prop_mass_kg = (box_vol * 95.0).clamp(6.0, 90.0);
+                let very_soft = prop_mass_kg < 25.0;
+                let half_extents_phys = Vec3::new(
+                    (local_size.x * 0.5).clamp(0.04, 2.0),
+                    (local_size.z * 0.5).clamp(0.04, 2.0),
+                    (local_size.y * 0.5).clamp(0.04, 2.0),
+                );
+                let low_stem = obj.file_stem.to_ascii_lowercase();
+                let color_rgb = if low_stem.contains("bale") || low_stem.contains("hay") {
+                    [0.78, 0.66, 0.28]
+                } else if low_stem.contains("cone") || low_stem.contains("sign") {
+                    [0.92, 0.36, 0.12]
+                } else {
+                    [0.72, 0.54, 0.32]
+                };
                 for raw_xf in &xforms {
                     let m = Mat4::from_cols_array(raw_xf);
                     let prop_id = next_prop_id;
@@ -416,8 +453,8 @@ impl StageCollision {
                     let kind = if is_moveable {
                         CollisionObjectKind::BreakableProp {
                             prop_id,
-                            mass_kg: 18.0,
-                            very_soft: true,
+                            mass_kg: prop_mass_kg,
+                            very_soft,
                         }
                     } else {
                         CollisionObjectKind::RigidProp
@@ -437,6 +474,22 @@ impl StageCollision {
                         let w = m.transform_point3(corners_btb[k]);
                         Vec3::new(w.x, w.z, w.y)
                     });
+                    if is_moveable {
+                        let center_phys = c.iter().copied().sum::<Vec3>() * 0.125;
+                        let fwd_btb = m.transform_vector3(Vec3::Z);
+                        let yaw_phys = fwd_btb.z.atan2(fwd_btb.x) - std::f32::consts::FRAC_PI_2;
+                        breakable_props.insert(
+                            prop_id,
+                            BreakablePropSpec {
+                                center_phys,
+                                rot_phys: Quat::from_rotation_z(yaw_phys),
+                                half_extents: half_extents_phys,
+                                mass_kg: prop_mass_kg,
+                                color_rgb,
+                                is_fence: half_extents_phys.x < 0.15 && half_extents_phys.y < 0.15,
+                            },
+                        );
+                    }
                     push_box_triangles(&c, 31, kind, prop_id, &mut prop_tris);
                 }
             }
@@ -450,6 +503,7 @@ impl StageCollision {
             material_set: None,
             btb_bvh: Some(btb_bvh),
             props_bvh,
+            breakable_props,
             brake_wall: None,
             water_volumes: Vec::new(),
             surfaces,
@@ -512,6 +566,7 @@ impl StageCollision {
             material_set,
             btb_bvh: None,
             props_bvh: TracksideCollisionBvh::default(),
+            breakable_props: HashMap::new(),
             brake_wall,
             water_volumes,
             surfaces,
@@ -557,6 +612,18 @@ impl StageCollision {
     #[must_use]
     pub fn prop_instance_count(&self) -> usize {
         self.props_bvh.instance_count
+    }
+
+    /// Looks up exact geometry/mass metadata for a moveable/breakable prop by `prop_id`.
+    #[must_use]
+    pub fn breakable_prop_spec(&self, prop_id: u32) -> Option<BreakablePropSpec> {
+        self.breakable_props.get(&prop_id).copied()
+    }
+
+    /// Number of registered dynamic/moveable BTB/KSH prop metadata entries.
+    #[must_use]
+    pub fn breakable_prop_spec_count(&self) -> usize {
+        self.breakable_props.len()
     }
 
     /// Number of decoded 2D `.col` brake-wall segments.
@@ -630,6 +697,28 @@ impl StageCollision {
             Vec3::new(hx, hy, hz),
         ];
         let corners: [Vec3; 8] = std::array::from_fn(|k| center + rot * local[k]);
+        if let CollisionObjectKind::BreakableProp {
+            prop_id: pid,
+            mass_kg,
+            very_soft,
+        } = kind
+        {
+            self.breakable_props.insert(
+                pid,
+                BreakablePropSpec {
+                    center_phys: center,
+                    rot_phys: rot,
+                    half_extents,
+                    mass_kg,
+                    color_rgb: if very_soft {
+                        [0.92, 0.42, 0.14]
+                    } else {
+                        [0.78, 0.66, 0.28]
+                    },
+                    is_fence: half_extents.x < 0.15 && half_extents.y < 0.15,
+                },
+            );
+        }
         push_box_triangles(&corners, surface_id, kind, prop_id, &mut self.props_bvh.tris);
         self.props_bvh.instance_count += 1;
         let tris = std::mem::take(&mut self.props_bvh.tris);

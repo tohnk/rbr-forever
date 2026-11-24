@@ -622,7 +622,9 @@ impl AudioEngine {
                         self.trigger_crowd_cheer(0.65);
                     }
                 }
-                StageEvent::FalseStart { .. } | StageEvent::CallForHelpReset { .. } => {
+                StageEvent::FalseStart { .. }
+                | StageEvent::CallForHelpReset { .. }
+                | StageEvent::SpareTyreChanged { .. } => {
                     self.play_one_shot(Arc::clone(&self.sfx.warning_chime), 0.75, 1.0);
                 }
                 StageEvent::SplitCrossed { .. } => {

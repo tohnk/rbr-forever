@@ -1489,6 +1489,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         virtual_mirror_active: mirror_on,
         digidash_layout: Some(Arc::clone(&digi)),
         minidash_layout: Some(Arc::clone(&mini)),
+        mechanical_alert: None,
         pacenote: Some(HudPacenoteDisplay {
             short_code: "L4".to_string(),
             label: "FOUR LEFT LONG".to_string(),

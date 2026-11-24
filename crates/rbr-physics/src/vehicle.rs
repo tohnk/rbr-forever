@@ -18,7 +18,10 @@ use crate::drivetrain::{
     step_powertrain,
 };
 use crate::surface::{SurfaceDatabase, SurfaceType, TyreCompound};
-use crate::tyre::{TyreDynamicState, TyreStepInput, step_tyre_forces, step_tyre_thermal};
+use crate::tyre::{
+    ATMOSPHERIC_PRESSURE_PA, TyreDynamicState, TyrePunctureState, TyreStepInput, step_tyre_forces,
+    step_tyre_thermal,
+};
 use crate::{body_to_render_mat4, orientation_from_forward_phys, phys_to_render};
 
 /// Internal physics integration timestep (300 Hz).
@@ -144,6 +147,14 @@ pub struct CarInputs {
     pub clutch: f32,
     /// Automatic sequential shifting when `true`.
     pub auto_shift: bool,
+    /// When `true`, disables automatic clutch assist so dropping the clutch at low speed stalls
+    /// the engine and requires holding [`Self::ignition_starter`] to crank (`NGP.dll!0x10045770`).
+    pub manual_clutch: bool,
+    /// Direct hardware H-shifter gate (`Some(0)` Reverse, `Some(1)` Neutral, `Some(2..=7)` Gears
+    /// 1..6; `None` for sequential/auto mode — `RBR!0x00537a80` `RPL_FLAG_DIRECT_GEAR`).
+    pub direct_gear: Option<usize>,
+    /// Ignition starter button held (`X` key; cranks 80 N·m starter motor `NGP.dll!0x10045770`).
+    pub ignition_starter: bool,
 }
 
 /// Per-wheel telemetry and visual animation state.
@@ -181,6 +192,12 @@ pub struct WheelState {
     pub brake_cof_live: f32,
     /// Live tyre inflation pressure (Pa), 8-sector temperatures/wear (K, 0..1), bulk tread & carcass temps (K).
     pub tyre_pressure_pa: f32,
+    /// Active puncture state (`Intact`, `SlowPuncture`, or `Flat` running on the rim).
+    pub puncture_state: TyrePunctureState,
+    /// Normalized gauge inflation ratio (`1.0` nominal .. `0.0` flat on the rim).
+    pub inflation_ratio: f32,
+    /// Live effective rolling radius (m; drops toward `RimRadius` when punctured/flat).
+    pub effective_radius_m: f32,
     pub tyre_surface_temp_k: f32,
     pub tyre_tread_temp_k: f32,
     pub tyre_carcass_temp_k: f32,
@@ -224,6 +241,9 @@ impl Default for WheelState {
             brake_wear: 0.0,
             brake_cof_live: 0.55,
             tyre_pressure_pa: 210_000.0,
+            puncture_state: TyrePunctureState::Intact,
+            inflation_ratio: 1.0,
+            effective_radius_m: 0.315,
             tyre_surface_temp_k: 338.15,
             tyre_tread_temp_k: 338.15,
             tyre_carcass_temp_k: 333.15,
@@ -290,6 +310,25 @@ pub struct VehicleState {
     pub footbrake_pressure_pa: f32,
     pub handbrake_pressure_pa: f32,
     pub stalled: bool,
+    /// Spare wheels carried onboard for mid-stage roadside puncture changes (`+90 s` per tyre).
+    pub spare_wheels_remaining: u8,
+    /// `true` while any of the 4 tyres is currently leaking or flat on the rim.
+    pub any_puncture: bool,
+    /// Live clutch friction plate temperature (K) and thermal grip fade (`0.0..=0.55`).
+    pub clutch_temp_k: f32,
+    pub clutch_thermal_fade: f32,
+    /// Live gearbox mechanical health (`1.0` healthy .. `0.0` destroyed).
+    pub gearbox_health: f32,
+    /// Deep-water air intake ingestion (`0.0..=1.0`; reaches `1.0` -> hydrolock stall).
+    pub water_intake_load: f32,
+    /// `true` once engine cylinders are water-locked from deep ford immersion (`> 0.48 m`).
+    pub hydrolocked: bool,
+    /// `true` while the 80 N·m ignition starter motor is actively cranking (`NGP.dll!0x10045770`).
+    pub starter_active: bool,
+    /// `true` on steps when an unclutched mismatch or high-speed Reverse shift crunched the dog-box.
+    pub last_shift_crunched: bool,
+    /// Active stage weather road wetness (`0.0` dry .. `1.0` soaked; `NGP.dll!0x10089ee0`).
+    pub road_wetness: f32,
     /// Mechanical, powertrain, aero, and damper damage state (`NGP!0x1004c830`, `0x100470f0`).
     pub damage: VehicleDamageState,
     /// Number of active rigid-body chassis contacts on the latest physics step.
@@ -361,6 +400,16 @@ impl Default for VehicleState {
             footbrake_pressure_pa: 0.0,
             handbrake_pressure_pa: 0.0,
             stalled: false,
+            spare_wheels_remaining: 2,
+            any_puncture: false,
+            clutch_temp_k: 333.15,
+            clutch_thermal_fade: 0.0,
+            gearbox_health: 1.0,
+            water_intake_load: 0.0,
+            hydrolocked: false,
+            starter_active: false,
+            last_shift_crunched: false,
+            road_wetness: 0.0,
             damage: VehicleDamageState::default(),
             body_contact_count: 0,
             last_impact_impulse_ns: 0.0,
@@ -486,6 +535,9 @@ pub struct VehicleSim {
     wiper_phase: f32,
     wiper_moving_up: bool,
     wiper_stroke_event: Option<bool>,
+    road_wetness: f32,
+    ambient_temp_offset_k: f32,
+    spare_wheels_remaining: u8,
     spawn_pos_phys: Vec3,
     spawn_fwd_phys: Vec3,
 }
@@ -505,8 +557,11 @@ impl VehicleSim {
         let wheel_tyres = std::array::from_fn(|i| {
             tyre.with_car_ngp_overrides(config.mass, &config.wheels[i].tyre_override)
         });
-        let tyre_states =
-            std::array::from_fn(|i| TyreDynamicState::new(wheel_tyres[i].optimal_temp_k));
+        let tyre_states = std::array::from_fn(|i| {
+            let mut ts = TyreDynamicState::new(wheel_tyres[i].optimal_temp_k);
+            ts.rim_radius_m = wheel_tyres[i].rim_radius;
+            ts
+        });
         let powertrain = PowertrainState::new(&config);
         let mut sim = Self {
             config,
@@ -529,11 +584,93 @@ impl VehicleSim {
             wiper_phase: 0.0,
             wiper_moving_up: false,
             wiper_stroke_event: None,
+            road_wetness: 0.0,
+            ambient_temp_offset_k: 0.0,
+            spare_wheels_remaining: 2,
             spawn_pos_phys: start_pos_phys,
             spawn_fwd_phys: start_fwd_phys,
         };
         sim.reset(stage);
         sim
+    }
+
+    /// Updates live dynamic stage weather road wetness (`0.0` dry .. `1.0` soaked;
+    /// `NGP.dll!0x10089ee0`) and ambient temperature offset relative to ISA (K).
+    pub fn set_weather_conditions(&mut self, road_wetness: f32, ambient_temp_offset_k: f32) {
+        self.road_wetness = road_wetness.clamp(0.0, 1.0);
+        self.ambient_temp_offset_k = ambient_temp_offset_k.clamp(-40.0, 30.0);
+        self.state.road_wetness = self.road_wetness;
+    }
+
+    /// Inflicts a slow puncture (`rapid_blowout = false`) or immediate rim blowout
+    /// (`rapid_blowout = true`) on `wheel`.
+    pub fn inflict_puncture(&mut self, wheel: WheelId, rapid_blowout: bool) {
+        let idx = wheel as usize;
+        let nom_p = self.config.wheels[idx].tyre_pressure_pa;
+        let nom_r = self.config.wheels[idx].radius;
+        self.tyre_states[idx].inflict_puncture(rapid_blowout, nom_p);
+        let ts = &self.tyre_states[idx];
+        let ws = &mut self.state.wheels[idx];
+        ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
+        ws.puncture_state = ts.puncture_state;
+        ws.inflation_ratio = ts.inflation_ratio(nom_p);
+        ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+        self.state.any_puncture = self
+            .tyre_states
+            .iter()
+            .any(|t| t.puncture_state != TyrePunctureState::Intact);
+    }
+
+    /// Performs a mid-stage roadside spare-wheel change (`P` key when stopped `< 4 km/h`).
+    ///
+    /// Replaces punctured/flat tyres (flattest first) up to [`VehicleState::spare_wheels_remaining`],
+    /// returning the number of tyres replaced (each incurs a `+90 s` rally time penalty in
+    /// `rbr-gameplay`).
+    pub fn change_punctured_wheels(&mut self) -> std::result::Result<u8, &'static str> {
+        if self.state.speed_kmh > 4.0 {
+            return Err("STOP CAR (<4 KM/H) TO CHANGE TYRE");
+        }
+        if self.spare_wheels_remaining == 0 {
+            return Err("NO SPARE WHEELS REMAINING");
+        }
+        let mut candidates: Vec<(usize, f32)> = (0..4)
+            .filter(|&i| self.tyre_states[i].puncture_state != TyrePunctureState::Intact)
+            .map(|i| {
+                (
+                    i,
+                    self.tyre_states[i].inflation_ratio(self.config.wheels[i].tyre_pressure_pa),
+                )
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Err("ALL TYRES INTACT");
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut changed = 0u8;
+        for (idx, _) in candidates {
+            if self.spare_wheels_remaining == 0 {
+                break;
+            }
+            let nom_p = self.config.wheels[idx].tyre_pressure_pa;
+            let nom_r = self.config.wheels[idx].radius;
+            self.tyre_states[idx].replace_with_spare(self.wheel_tyres[idx].optimal_temp_k);
+            self.tyre_states[idx].rim_radius_m = self.wheel_tyres[idx].rim_radius;
+            self.spare_wheels_remaining -= 1;
+            changed += 1;
+            let ts = &self.tyre_states[idx];
+            let ws = &mut self.state.wheels[idx];
+            ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
+            ws.puncture_state = ts.puncture_state;
+            ws.inflation_ratio = ts.inflation_ratio(nom_p);
+            ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+            ws.tyre_sector_wear = ts.sector_wear;
+        }
+        self.state.spare_wheels_remaining = self.spare_wheels_remaining;
+        self.state.any_puncture = self
+            .tyre_states
+            .iter()
+            .any(|t| t.puncture_state != TyrePunctureState::Intact);
+        Ok(changed)
     }
 
     /// Toggles vehicle headlights (front + rear tail lights) on/off (`HedgeHog3D.dll!0x10068e30`).
@@ -562,6 +699,9 @@ impl VehicleSim {
                 self.tyre
                     .with_car_ngp_overrides(self.config.mass, &self.config.wheels[i].tyre_override)
             });
+            for i in 0..4 {
+                self.tyre_states[i].rim_radius_m = self.wheel_tyres[i].rim_radius;
+            }
         }
     }
 
@@ -652,9 +792,11 @@ impl VehicleSim {
             self.knocked_props.clear();
             self.dynamic_props.clear();
             self.next_dynamic_prop_id = 1;
+            self.spare_wheels_remaining = 2;
         }
         for (i, ts) in self.tyre_states.iter_mut().enumerate() {
             *ts = TyreDynamicState::new(self.wheel_tyres[i].optimal_temp_k);
+            ts.rim_radius_m = self.wheel_tyres[i].rim_radius;
         }
         self.state = VehicleState {
             cog_pos_phys: cog_pos,
@@ -670,6 +812,16 @@ impl VehicleSim {
             engine_temp_k: self.powertrain.engine_temp_k,
             engine_coolant_temp_k: self.powertrain.engine_coolant_temp_k,
             radiator_coolant_temp_k: self.powertrain.radiator_coolant_temp_k,
+            spare_wheels_remaining: self.spare_wheels_remaining,
+            any_puncture: false,
+            clutch_temp_k: self.powertrain.clutch_temp_k,
+            clutch_thermal_fade: self.powertrain.clutch_thermal_fade,
+            gearbox_health: 1.0,
+            water_intake_load: self.powertrain.water_intake_load,
+            hydrolocked: false,
+            starter_active: false,
+            last_shift_crunched: false,
+            road_wetness: self.road_wetness,
             damage: VehicleDamageState::default(),
             headlights_on: self.headlights_on,
             wiper_active: self.wiper_active,
@@ -688,6 +840,9 @@ impl VehicleSim {
                     brake_wear: self.powertrain.brake_wear[i],
                     brake_cof_live: self.powertrain.brake_cof_live[i],
                     tyre_pressure_pa: ts.live_pressure_pa(w.tyre_pressure_pa),
+                    puncture_state: ts.puncture_state,
+                    inflation_ratio: ts.inflation_ratio(w.tyre_pressure_pa),
+                    effective_radius_m: ts.effective_radius(w.radius, w.tyre_pressure_pa),
                     tyre_surface_temp_k: ts.surface_temp_k,
                     tyre_tread_temp_k: ts.tread_temp_k,
                     tyre_carcass_temp_k: ts.carcass_temp_k,
@@ -802,6 +957,7 @@ impl VehicleSim {
             self.auto_shift_hold_s = (self.auto_shift_hold_s - dt).max(0.0);
         }
         if inputs.auto_shift
+            && inputs.direct_gear.is_none()
             && !self.powertrain.shift_in_progress()
             && self.state.shift_cooldown_s <= 0.0
             && self.auto_shift_hold_s <= 0.0
@@ -815,11 +971,12 @@ impl VehicleSim {
         let body_fwd = rot * Vec3::NEG_Y;
         let body_up = rot * Vec3::Z;
         let altitude_m = self.state.cog_pos_phys.z;
-        let (ambient_temp_k, _pressure_pa, air_density) = isa_atmosphere(altitude_m);
+        let (isa_temp_k, _pressure_pa, air_density) = isa_atmosphere(altitude_m);
+        let ambient_temp_k = (isa_temp_k + self.ambient_temp_offset_k).clamp(243.15, 325.0);
         let speed = self.state.linear_vel_phys.length();
 
-        // 1. Evaluate full NGP 7.5 powertrain, turbo/ALS, dog-box shift actuator, active VCU
-        //    differentials, two-layer brake thermal fade/wear, and engine cooling/damage.
+        // 1. Evaluate full NGP 7.5 powertrain, turbo/ALS, dog-box/H-shifter actuator, clutch
+        //    thermal/fade/wear, active VCU diffs, brake thermal fade, cooling, and hydrolock.
         let wheel_omegas = [
             self.state.wheels[0].angular_velocity,
             self.state.wheels[1].angular_velocity,
@@ -834,38 +991,49 @@ impl VehicleSim {
                 wheel_omega: wheel_omegas,
                 car_speed_mps: self.state.forward_speed_mps,
                 altitude_m,
+                ambient_temp_offset_k: self.ambient_temp_offset_k,
+                water_depth_m: self.state.water_depth_m,
                 throttle,
                 brake,
                 handbrake,
                 clutch: inputs.clutch.clamp(0.0, 1.0),
-                auto_clutch: true,
+                auto_clutch: !inputs.manual_clutch,
+                ignition_starter: inputs.ignition_starter,
+                direct_gear: inputs.direct_gear,
                 dt,
             },
         );
 
         // 2. Raycast all 4 wheels first so anti-roll bars see paired left/right compressions.
+        //    Effective rolling radius shrinks down to `RimRadius` when punctured/flat so the flat
+        //    corner visibly drops onto the rim and shifts static diagonal corner weights.
         let mut hits: [Option<crate::collision::SurfaceHit>; 4] = [None, None, None, None];
         let mut compressions = [0.0f32; 4];
         let mut comp_vels = [0.0f32; 4];
         let mut ray_origins = [Vec3::ZERO; 4];
+        let eff_radii: [f32; 4] = std::array::from_fn(|i| {
+            let wcfg = &self.config.wheels[i];
+            self.tyre_states[i].effective_radius(wcfg.radius, wcfg.tyre_pressure_pa)
+        });
 
         let bump_fade = ((speed - 1.0) / 3.0).clamp(0.0, 1.0);
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
+            let eff_r = eff_radii[i];
             let mount_vf = Vec3::new(wcfg.hub_xy_vf[0], wcfg.hub_xy_vf[1], wcfg.top_mount_vf.z);
             let mount_world = car_origin + rot * mount_vf;
             ray_origins[i] = mount_world;
 
-            // Cast slightly above top mount down to full droop + tyre radius so steep crests
-            // never miss the road surface.
+            // Cast slightly above top mount down to full droop + effective tyre radius so steep
+            // crests never miss the road surface.
             let cast_above = 0.20f32;
             let ray_start = mount_world + body_up * cast_above;
-            let ray_len = cast_above + wcfg.droop_strut_len + wcfg.radius;
+            let ray_len = cast_above + wcfg.droop_strut_len + eff_r;
             let ray_end = ray_start - body_up * ray_len;
 
             if let Some(hit) = stage.raycast_segment(ray_start, ray_end) {
                 let dist_from_mount = hit.t * ray_len - cast_above;
-                let strut_len = dist_from_mount - wcfg.radius;
+                let strut_len = dist_from_mount - eff_r;
                 let comp = (wcfg.droop_strut_len - strut_len).clamp(0.0, wcfg.max_travel + 0.08);
                 let prev_comp = self.state.wheels[i].compression;
                 let cvel = ((comp - prev_comp) / dt).clamp(-12.0, 12.0);
@@ -1104,7 +1272,8 @@ impl VehicleSim {
                         .clamp(0.0, 1.0);
                 }
 
-                // Strut top-mount vertical overload damage (`RBR!0x0053dd30` lines 333-341 -> `0x0053ab90`).
+                // Strut top-mount vertical overload damage (`RBR!0x0053dd30` lines 333-341 -> `0x0053ab90`)
+                // and pinch-flat tyre puncture trigger on extreme bottom-out slams.
                 if susp_force_along_strut > wcfg.top_mount_dmg_force_thresh_n {
                     let span = (wcfg.top_mount_dmg_force_max_n - wcfg.top_mount_dmg_force_thresh_n)
                         .max(1_000.0);
@@ -1113,6 +1282,11 @@ impl VehicleSim {
                     self.state.damage.top_mount_damage[i] = (self.state.damage.top_mount_damage[i]
                         + ratio * ratio * rbr_step_scale)
                         .clamp(0.0, 1.0);
+                    if susp_force_along_strut > wcfg.top_mount_dmg_force_thresh_n * 1.55 {
+                        self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
+                    } else if susp_force_along_strut > wcfg.top_mount_dmg_force_thresh_n * 1.15 {
+                        self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
+                    }
                 }
 
                 let align_cos = body_up.dot(hit.normal).clamp(0.1, 1.0);
@@ -1166,6 +1340,7 @@ impl VehicleSim {
                         radius: wcfg.radius,
                         pressure_pa: wcfg.tyre_pressure_pa,
                         ambient_temp_k,
+                        weather_wetness: self.road_wetness,
                         tyre_heat_scale,
                         camber_sin_left,
                         inclination_sin_outward,
@@ -1184,7 +1359,8 @@ impl VehicleSim {
                 total_force += f_tyre;
 
                 // Wheel lateral axle impact damage (`RBR!0x0053dd30` lines 345-357, `NGP!0x10187170`:
-                // 28,000..60,000 N with `3.125e-5` slope) and hub bending torque damage (`RBR!0x0053ac50`).
+                // 28,000..60,000 N with `3.125e-5` slope), sidewall rock/kerb puncture trigger, and
+                // hub bending torque damage (`RBR!0x0053ac50`).
                 let spin_axis_world = if wcfg.strut.valid {
                     (rot * pose.spin_axis_vf).normalize_or(body_left)
                 } else if wcfg.is_left {
@@ -1193,6 +1369,11 @@ impl VehicleSim {
                     -body_left
                 };
                 let f_axial_in = -f_tyre.dot(spin_axis_world);
+                if f_axial_in > 38_000.0 {
+                    self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
+                } else if f_axial_in > 22_000.0 {
+                    self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
+                }
                 if f_axial_in > 28_000.0 {
                     let axial_dmg = if f_axial_in <= 60_000.0 {
                         (f_axial_in - 28_000.0) * 3.125e-5
@@ -1256,8 +1437,18 @@ impl VehicleSim {
                 wstate.surface_name = hit.material.name.clone();
             } else {
                 // Airborne wheel: reset contact carcass deflection (`0x005360c0` line 393), spin freely,
-                // and keep convective cooling running across all 8 tyre sectors.
+                // continue slow puncture air leak, and keep convective cooling running across all 8 tyre sectors.
                 self.tyre_states[i].reset_contact();
+                if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } =
+                    self.tyre_states[i].puncture_state
+                {
+                    self.tyre_states[i].pressure_loss_pa += leak_rate_pa_s * dt;
+                    if self.tyre_states[i].live_pressure_pa(wcfg.tyre_pressure_pa)
+                        <= ATMOSPHERIC_PRESSURE_PA + 22_000.0
+                    {
+                        self.tyre_states[i].puncture_state = TyrePunctureState::Flat;
+                    }
+                }
                 let w_unbraked =
                     wstate.angular_velocity + (drv_out.wheel_drive_torque[i] / wcfg.spin_inertia) * dt;
                 let brake_delta = (drv_out.wheel_brake_torque_max[i] / wcfg.spin_inertia) * dt;
@@ -1301,13 +1492,16 @@ impl VehicleSim {
                 wstate.surface_name.clear();
             }
 
-            // Copy live brake & 8-sector tyre thermal state to observable `WheelState`.
+            // Copy live brake, puncture & 8-sector tyre thermal state to observable `WheelState`.
             let ts = &self.tyre_states[i];
             wstate.brake_surf_temp_k = self.powertrain.brake_surf_temp_k[i];
             wstate.brake_core_temp_k = self.powertrain.brake_core_temp_k[i];
             wstate.brake_wear = self.powertrain.brake_wear[i];
             wstate.brake_cof_live = self.powertrain.brake_cof_live[i];
             wstate.tyre_pressure_pa = ts.live_pressure_pa(wcfg.tyre_pressure_pa);
+            wstate.puncture_state = ts.puncture_state;
+            wstate.inflation_ratio = ts.inflation_ratio(wcfg.tyre_pressure_pa);
+            wstate.effective_radius_m = ts.effective_radius(wcfg.radius, wcfg.tyre_pressure_pa);
             wstate.tyre_surface_temp_k = ts.surface_temp_k;
             wstate.tyre_tread_temp_k = ts.tread_temp_k;
             wstate.tyre_carcass_temp_k = ts.carcass_temp_k;
@@ -1336,6 +1530,31 @@ impl VehicleSim {
             &mut self.dynamic_props,
             &mut self.next_dynamic_prop_id,
         );
+        // Heavy corner chassis/rock/kerb impacts can puncture the adjacent tyre.
+        for i in 0..4 {
+            let corner_imp = col_report.wheel_corner_impulses_ns[i];
+            if corner_imp > 9_500.0 {
+                let nom_p = self.config.wheels[i].tyre_pressure_pa;
+                let nom_r = self.config.wheels[i].radius;
+                self.tyre_states[i].inflict_puncture(true, nom_p);
+                let ts = &self.tyre_states[i];
+                let ws = &mut self.state.wheels[i];
+                ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
+                ws.puncture_state = ts.puncture_state;
+                ws.inflation_ratio = ts.inflation_ratio(nom_p);
+                ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+            } else if corner_imp > 5_500.0 {
+                let nom_p = self.config.wheels[i].tyre_pressure_pa;
+                let nom_r = self.config.wheels[i].radius;
+                self.tyre_states[i].inflict_puncture(false, nom_p);
+                let ts = &self.tyre_states[i];
+                let ws = &mut self.state.wheels[i];
+                ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
+                ws.puncture_state = ts.puncture_state;
+                ws.inflation_ratio = ts.inflation_ratio(nom_p);
+                ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+            }
+        }
         step_dynamic_props(&mut self.dynamic_props, stage, dt);
         self.state.body_contact_count = col_report.active_contacts;
         self.state.last_impact_impulse_ns = col_report.peak_impulse_ns;
@@ -1400,6 +1619,19 @@ impl VehicleSim {
         self.state.handbrake_pressure_pa =
             handbrake * self.config.drive.max_handbrake_pressure * self.config.drive.handbrake_percentage;
         self.state.stalled = self.powertrain.stalled;
+        self.state.spare_wheels_remaining = self.spare_wheels_remaining;
+        self.state.any_puncture = self
+            .tyre_states
+            .iter()
+            .any(|t| t.puncture_state != TyrePunctureState::Intact);
+        self.state.clutch_temp_k = self.powertrain.clutch_temp_k;
+        self.state.clutch_thermal_fade = self.powertrain.clutch_thermal_fade;
+        self.state.gearbox_health = self.state.damage.gearbox_health;
+        self.state.water_intake_load = self.powertrain.water_intake_load;
+        self.state.hydrolocked = self.state.damage.hydrolocked;
+        self.state.starter_active = inputs.ignition_starter && self.powertrain.stalled && !self.state.damage.hydrolocked;
+        self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        self.state.road_wetness = self.road_wetness;
 
         // 6. RBR 1.02 + NGP 7.5 steering force-feedback low-pass filter & output shaping
         //    (`RBR!0x004e7ff0`, `RBR!0x004e76c0`, `NGP.dll!0x1003f640`, `NGP.dll!0x100646b0`).

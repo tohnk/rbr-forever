@@ -300,6 +300,9 @@ pub struct HudState {
     pub digidash_layout: Option<Arc<DigidashLayout>>,
     /// Optional parsed `Misc/minidash_*.ini` layout (`RBR!0x00575ea0`).
     pub minidash_layout: Option<Arc<MinidashLayout>>,
+    /// High-priority bottom-left mechanical alert (puncture / tyre change prompt, stall / ignition
+    /// prompt, hydrolock, or overheating clutch).
+    pub mechanical_alert: Option<String>,
     pub pacenote: Option<HudPacenoteDisplay>,
     pub banner: Option<HudBannerDisplay>,
 }
@@ -527,7 +530,10 @@ impl HudRenderer {
                 HudDashMode::Minidash => draw_minidash_cluster(&mut b, hud, sw, sh, s),
                 HudDashMode::Off => {}
             }
-            if hud.dash_mode != HudDashMode::Off || hud.off_track {
+            if hud.dash_mode != HudDashMode::Off
+                || hud.off_track
+                || hud.mechanical_alert.is_some()
+            {
                 draw_bottom_left_status(&mut b, hud, sh, s);
             }
             if let Some(banner) = &hud.banner {
@@ -1122,12 +1128,29 @@ fn draw_pedal_and_steer_footer(
 fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sh: f32, s: f32) {
     let x = 18.0 * s;
     let y = sh - 36.0 * s;
+    let mut alert_y = y - 30.0 * s;
 
     if hud.off_track {
         let warn = "OFF TRACK - PRESS [F] CALL FOR HELP (+5S)";
         let ww = b.text_width(warn, 1.5 * s) + 20.0 * s;
-        b.rect(x, y - 30.0 * s, ww, 24.0 * s, srgb(210, 48, 32, 0.92));
-        b.text_shadow(x + 10.0 * s, y - 24.0 * s, warn, 1.5 * s, srgb(255, 255, 255, 1.0));
+        b.rect(x, alert_y, ww, 24.0 * s, srgb(210, 48, 32, 0.92));
+        b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, warn, 1.5 * s, srgb(255, 255, 255, 1.0));
+        alert_y -= 28.0 * s;
+    }
+
+    if let Some(alert) = &hud.mechanical_alert {
+        let aw = b.text_width(alert, 1.45 * s) + 20.0 * s;
+        let bg = if alert.contains("HYDROLOCK") || alert.contains("FLAT") || alert.contains("PUNCTURE") {
+            srgb(205, 44, 28, 0.92)
+        } else {
+            srgb(212, 132, 22, 0.92)
+        };
+        b.rect(x, alert_y, aw, 24.0 * s, bg);
+        b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, alert, 1.45 * s, srgb(255, 255, 255, 1.0));
+    }
+
+    if hud.dash_mode == HudDashMode::Off {
+        return;
     }
 
     let status = if hud.input_label == "RPL" {

@@ -48,7 +48,7 @@ use rbr_gameplay::{
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
-    SurfaceDatabase, SurfaceType, VehicleSim, phys_to_render, render_to_phys,
+    SurfaceDatabase, SurfaceType, TyrePunctureState, VehicleSim, phys_to_render, render_to_phys,
     resolve_physics_for_car,
 };
 use rbr_render::renderer::request_device;
@@ -358,6 +358,7 @@ struct DrivingRig {
     driveline_phys: Vec<Vec3>,
     tv_cam: TracksideTvCameraController,
     auto_shift: bool,
+    manual_clutch: bool,
     dash_mode: HudDashMode,
     virtual_mirror_enabled: bool,
     digidash_layout: Arc<DigidashLayout>,
@@ -664,6 +665,7 @@ fn build_driving_rig(
             driveline_phys,
             tv_cam,
             auto_shift: true,
+            manual_clutch: false,
             dash_mode: if cli.no_hud {
                 HudDashMode::Off
             } else {
@@ -1092,11 +1094,47 @@ fn build_hud_state(rig: &DrivingRig) -> HudState {
     let distance_driven_m = (sess.stage_length_m() - sess.distance_to_finish_m()).max(0.0);
     let warnings = HudWarnings {
         coolant_hot: engine_temp_c >= 108.0,
-        radiator: st.damage.radiator_damage > 0.25 || st.damage.engine_health < 0.70,
+        radiator: st.damage.radiator_damage > 0.25
+            || st.damage.engine_health < 0.70
+            || st.hydrolocked,
         headlights: st.headlights_on,
-        gearbox: st.damage.clutch_health < 0.65 || st.stalled,
+        gearbox: st.damage.clutch_health < 0.65
+            || st.gearbox_health < 0.70
+            || st.clutch_thermal_fade > 0.12
+            || st.stalled,
         turbo: st.damage.turbo_damage > 0.25 || st.turbo_spool > 0.92,
         handbrake: rig.last_inputs.handbrake > 0.20,
+    };
+    let mechanical_alert = if st.hydrolocked {
+        Some("ENGINE HYDROLOCKED - DEEP WATER IMMERSION!".to_string())
+    } else if st.any_puncture {
+        const LABELS: [&str; 4] = ["LF", "RF", "LB", "RB"];
+        let mut flat_tags = Vec::new();
+        for (i, w) in st.wheels.iter().enumerate() {
+            if w.puncture_state != TyrePunctureState::Intact {
+                flat_tags.push(LABELS[i]);
+            }
+        }
+        let tags = flat_tags.join("/");
+        if st.spare_wheels_remaining > 0 {
+            Some(format!(
+                "PUNCTURE [{tags}] - STOP (<4 KM/H) & PRESS [P] CHANGE TYRE (+90S) | SPARES:{}",
+                st.spare_wheels_remaining
+            ))
+        } else {
+            Some(format!("FLAT TYRE [{tags}] - NO SPARE WHEELS REMAINING!"))
+        }
+    } else if st.stalled {
+        Some("ENGINE STALLED - HOLD [X] IGNITION STARTER".to_string())
+    } else if st.clutch_thermal_fade > 0.15 {
+        Some(format!(
+            "CLUTCH OVERHEATING ({:.0}C) - RELEASE CLUTCH!",
+            st.clutch_temp_k - 273.15
+        ))
+    } else if st.water_intake_load > 0.25 {
+        Some("DEEP WATER - ENGINE INTAKE FLOODING!".to_string())
+    } else {
+        None
     };
     let (_, virtual_mirror_active) =
         resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled);
@@ -1130,6 +1168,7 @@ fn build_hud_state(rig: &DrivingRig) -> HudState {
         virtual_mirror_active,
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
+        mechanical_alert,
         pacenote,
         banner,
     }
@@ -1194,6 +1233,7 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         .1,
         digidash_layout: None,
         minidash_layout: None,
+        mechanical_alert: None,
         pacenote: None,
         banner,
     }
@@ -1580,7 +1620,25 @@ fn driveline_autopilot(rig: &DrivingRig) -> CarInputs {
         handbrake: 0.0,
         clutch: 0.0,
         auto_shift: true,
+        ..CarInputs::default()
     }
+}
+
+/// Maps a loaded [`TrackWeatherPreset`] into live physics `(road_wetness, ambient_temp_offset_k)`
+/// feeding tyre wetness friction (`RBR!0x00531c70`, `NGP.dll!0x10089ee0`) and engine cooling.
+fn weather_physics_conditions(preset: &TrackWeatherPreset) -> (f32, f32) {
+    let (min_wet, temp_off_k) = match preset.kind {
+        WeatherPresetKind::Clear => (0.0, 0.0),
+        WeatherPresetKind::PartlyCloudy => (0.0, -1.0),
+        WeatherPresetKind::Overcast => (0.10, -2.0),
+        WeatherPresetKind::LightFog => (0.22, -3.0),
+        WeatherPresetKind::HeavyFog => (0.35, -3.5),
+        WeatherPresetKind::LightRain => (0.48, -4.0),
+        WeatherPresetKind::HeavyRain => (0.90, -5.0),
+        WeatherPresetKind::LightSnow => (0.65, -14.0),
+        WeatherPresetKind::HeavySnow => (0.85, -18.0),
+    };
+    (preset.wetness.max(min_wet).clamp(0.0, 1.0), temp_off_k)
 }
 
 fn condition_wetness_factor(condition: &str) -> f32 {
@@ -1692,6 +1750,8 @@ fn build_scene_and_rig(
             let wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
             audio.set_environment_audio(rain_lvl, wind_lvl, 0.55);
         }
+        let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
+        built_rig.sim.set_weather_conditions(road_wet, temp_off_k);
         built_rig.weather_preset = weather_preset;
         chosen_tyre = auto_tyre;
         ghost_car_sgc = gcar;
@@ -1949,6 +2009,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     handbrake: q.handbrake,
                     clutch: q.clutch,
                     auto_shift: false,
+                    ..CarInputs::default()
                 };
                 rig.last_inputs = inp;
                 rig.sim.step_fixed_once(&rig.stage_collision, inp);
@@ -2545,13 +2606,19 @@ impl ViewerApp {
 
         let driving_keys = self.is_driving_controls_active();
         let auto_shift = self.rig.as_ref().is_none_or(|r| r.auto_shift);
+        let manual_clutch = self.rig.as_ref().is_some_and(|r| r.manual_clutch);
         let cur_speed_mps = self
             .rig
             .as_ref()
             .map_or(0.0, |r| r.sim.state.forward_speed_mps.abs());
-        let (inputs, pad_actions, pad_used) =
-            self.input_mgr
-                .poll(&self.keys_down, driving_keys, auto_shift, cur_speed_mps, dt);
+        let (inputs, pad_actions, pad_used) = self.input_mgr.poll(
+            &self.keys_down,
+            driving_keys,
+            auto_shift,
+            manual_clutch,
+            cur_speed_mps,
+            dt,
+        );
 
         if pad_actions.call_for_help {
             self.trigger_call_for_help();
@@ -3082,7 +3149,48 @@ impl ApplicationHandler for ViewerApp {
                                             rig.sim.set_wipers(
                                                 preset.kind.is_rain() || preset.kind.is_snow(),
                                             );
+                                            let (road_wet, temp_off_k) =
+                                                weather_physics_conditions(&preset);
+                                            rig.sim.set_weather_conditions(road_wet, temp_off_k);
                                             rig.weather_preset = preset;
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyK => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            rig.manual_clutch = !rig.manual_clutch;
+                                            let title = if rig.manual_clutch {
+                                                "MANUAL CLUTCH ON"
+                                            } else {
+                                                "AUTO CLUTCH ON"
+                                            };
+                                            rig.session.show_notice(
+                                                title,
+                                                "[SHIFT] CLUTCH  [X] IGNITION  [1-6/0/`] H-SHIFTER",
+                                                BannerKind::Split,
+                                            );
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyP => {
+                                        if let Some(rig) = self.rig.as_mut() {
+                                            match rig.sim.change_punctured_wheels() {
+                                                Ok(changed) => {
+                                                    let ev = rig
+                                                        .session
+                                                        .apply_spare_tyre_change(changed);
+                                                    if let Some(audio) = rig.audio.as_mut() {
+                                                        audio.handle_stage_events(&[ev]);
+                                                    }
+                                                }
+                                                Err(msg) => {
+                                                    rig.session.show_notice(
+                                                        "TYRE CHANGE",
+                                                        msg,
+                                                        BannerKind::Warning,
+                                                    );
+                                                }
+                                            }
                                         }
                                         return;
                                     }
@@ -3108,6 +3216,40 @@ impl ApplicationHandler for ViewerApp {
                                             && rig.cam_mode != DriveCameraMode::FreeFly
                                         {
                                             rig.sim.shift_down();
+                                            return;
+                                        }
+                                    }
+                                    KeyCode::Backquote
+                                    | KeyCode::Numpad0
+                                    | KeyCode::Digit0
+                                    | KeyCode::Digit1
+                                    | KeyCode::Digit2
+                                    | KeyCode::Digit3
+                                    | KeyCode::Digit4
+                                    | KeyCode::Digit5
+                                    | KeyCode::Digit6
+                                    | KeyCode::Numpad1
+                                    | KeyCode::Numpad2
+                                    | KeyCode::Numpad3
+                                    | KeyCode::Numpad4
+                                    | KeyCode::Numpad5
+                                    | KeyCode::Numpad6 => {
+                                        if let Some(rig) = self.rig.as_mut()
+                                            && !rig.auto_shift
+                                            && rig.cam_mode != DriveCameraMode::FreeFly
+                                        {
+                                            let gear_idx = match code {
+                                                KeyCode::Backquote | KeyCode::Numpad0 => 0,
+                                                KeyCode::Digit0 => 1,
+                                                KeyCode::Digit1 | KeyCode::Numpad1 => 2,
+                                                KeyCode::Digit2 | KeyCode::Numpad2 => 3,
+                                                KeyCode::Digit3 | KeyCode::Numpad3 => 4,
+                                                KeyCode::Digit4 | KeyCode::Numpad4 => 5,
+                                                KeyCode::Digit5 | KeyCode::Numpad5 => 6,
+                                                KeyCode::Digit6 | KeyCode::Numpad6 => 7,
+                                                _ => 1,
+                                            };
+                                            rig.sim.select_gear(gear_idx);
                                             return;
                                         }
                                     }

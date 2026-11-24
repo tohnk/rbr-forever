@@ -62,8 +62,13 @@ pub struct VehicleDamageState {
     pub oil_level: f32,
     /// Oil sump / oil-cooler puncture severity in `[0.0, 1.0]` (drains sump via `RBR!0x00518b20`).
     pub oil_sump_damage: f32,
-    /// Clutch plate health in `[0.1, 1.0]` (scales maximum clutch torque capacity).
+    /// Clutch plate health in `[0.1, 1.0]` (scales maximum clutch torque capacity;
+    /// `NRepair::CClutchDamage` `RBR!0x00500e90` thresholds: `0.95 / 0.80 / 0.60 / 0.40`).
     pub clutch_health: f32,
+    /// Gearbox dog-ring & synchro health in `[0.15, 1.0]` (worn by unclutched crunches & missed shifts).
+    pub gearbox_health: f32,
+    /// `true` once deep-water intake ingestion (`water_depth_m > 0.48 m`) has hydrolocked the engine.
+    pub hydrolocked: bool,
     /// Front & rear aero wing damage stage (`0` = intact 100%, `1` = damaged 50%, `2` = detached 0%).
     pub aero_front_damage: u8,
     pub aero_rear_damage: u8,
@@ -100,6 +105,8 @@ impl Default for VehicleDamageState {
             oil_level: 1.0,
             oil_sump_damage: 0.0,
             clutch_health: 1.0,
+            gearbox_health: 1.0,
+            hydrolocked: false,
             aero_front_damage: 0,
             aero_rear_damage: 0,
             damper_fade: [0.0; 4],
@@ -186,15 +193,35 @@ impl VehicleDamageState {
             .max(
                 self.panel_detached.iter().filter(|&&d| d).count() as f32 / 7.0,
             );
-        (eng * 0.25
-            + cyl * 0.15
-            + self.radiator_damage * 0.15
+        (eng * 0.24
+            + cyl * 0.14
+            + self.radiator_damage * 0.14
             + self.turbo_damage * 0.10
-            + self.oil_sump_damage * 0.10
+            + self.oil_sump_damage * 0.09
             + (1.0 - self.clutch_health.clamp(0.0, 1.0)) * 0.05
+            + (1.0 - self.gearbox_health.clamp(0.0, 1.0)) * 0.04
             + susp * 0.12
             + body * 0.08)
             .clamp(0.0, 1.0)
+    }
+
+    /// Exact `NRepair::CClutchDamage` (`RBR!0x00500e90`) 4-tier clutch damage severity (`0` intact .. `4` fried).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00500e90
+    #[must_use]
+    pub fn clutch_damage_level(&self) -> u8 {
+        let h = self.clutch_health;
+        if h < 0.40 {
+            4
+        } else if h < 0.60 {
+            3
+        } else if h < 0.80 {
+            2
+        } else if h < 0.95 {
+            1
+        } else {
+            0
+        }
     }
 
     /// Maps an RBR `repair.ini` part name (e.g. `HeadGasket`, `Radiator`, `Turbo`, `Bodywork`,
@@ -308,6 +335,7 @@ impl VehicleDamageState {
         if low.contains("headgasket") || low.contains("engine") || low.contains("block") {
             self.engine_health = 1.0;
             self.cylinder_damage = [0.0; 4];
+            self.hydrolocked = false;
         } else if low.contains("cylinder") {
             if low.contains('1') || low.contains("00") {
                 self.cylinder_damage[0] = 0.0;
@@ -329,6 +357,7 @@ impl VehicleDamageState {
             self.oil_level = 1.0;
         } else if low.contains("clutch") || low.contains("gear") || low.contains("diff") {
             self.clutch_health = 1.0;
+            self.gearbox_health = 1.0;
         } else if let Some(wi) = wheel_index_from_part_name(&low) {
             self.damper_fade[wi] = 0.0;
             self.top_mount_damage[wi] = 0.0;
@@ -426,6 +455,14 @@ pub struct PowertrainState {
     pub center_diff_lock_nm: f32,
     pub front_diff_lock_nm: f32,
     pub rear_diff_lock_nm: f32,
+    /// Live clutch friction-disc temperature (Kelvin; `> 473 K` causes thermal slip fade & wear).
+    pub clutch_temp_k: f32,
+    /// Transient thermal clutch friction retention factor in `[0.45, 1.0]`.
+    pub clutch_thermal_fade: f32,
+    /// Deep-water air-intake ingestion accumulation in `[0.0, 1.0]` (`>= 0.45` sputters, `>= 1.0` hydrolocks).
+    pub water_intake_load: f32,
+    /// Set `true` for the frame when an unclutched manual shift crunches the gearbox.
+    pub last_shift_crunched: bool,
     /// Consecutive steps with engine omega below stall threshold (`NGP!0x1004b9d0` 107-sample ring).
     pub low_rpm_steps: u32,
     pub stalled: bool,
@@ -465,6 +502,10 @@ impl PowertrainState {
             center_diff_lock_nm: 0.0,
             front_diff_lock_nm: 0.0,
             rear_diff_lock_nm: 0.0,
+            clutch_temp_k: 313.15,
+            clutch_thermal_fade: 1.0,
+            water_intake_load: 0.0,
+            last_shift_crunched: false,
             low_rpm_steps: 0,
             stalled: false,
             starter_active: false,
@@ -1028,25 +1069,62 @@ fn step_engine_cooling(
     state.radiator_coolant_temp_k =
         (state.radiator_coolant_temp_k + ((q_circ - q_rad_to_air) / c_rad) * dt).clamp(ambient_temp_k, 430.0);
 
-    // 4. Severe overheat damage above 120 °C (`393.15 K`, `0x00518b20` lines 251-262).
+    // 4. Severe overheat damage above 120 °C (`393.15 K`, `RBR!0x00518b20`, `0x0050d870`).
     if state.engine_coolant_temp_k > 393.15 {
         let excess = (state.engine_coolant_temp_k - 393.15) / 40.0;
         damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
+        // `RBR!0x0050d870`: severe sustained coolant overheat under load accumulates cylinder wear.
+        if state.engine_coolant_temp_k > 398.15 && engine_torque_nm > 60.0 {
+            let load_frac = (engine_torque_nm / cfg.engine.max_torque_nm.max(100.0)).clamp(0.0, 1.0);
+            let cyl_rate = excess * excess * load_frac * 0.035 * dt;
+            for cyl in &mut damage.cylinder_damage {
+                *cyl = (*cyl + cyl_rate).clamp(0.0, 1.0);
+            }
+        }
     }
 }
 
-/// Inputs to one full Pillar 2 powertrain, active diff, brake thermal, and cooling step.
+/// Inputs to one full Pillar 2/3 powertrain, active diff, brake thermal, cooling, and hydrolock step.
 #[derive(Debug, Clone, Copy)]
 pub struct PowertrainStepInput {
     pub wheel_omega: [f32; 4],
     pub car_speed_mps: f32,
     pub altitude_m: f32,
+    /// Weather / time-of-day ambient temperature delta relative to ISA baseline (K).
+    pub ambient_temp_offset_k: f32,
+    /// Submerged water depth under chassis floor from `.col` water volumes (m; `> 0.48 m` risks hydrolock).
+    pub water_depth_m: f32,
     pub throttle: f32,
     pub brake: f32,
     pub handbrake: f32,
     pub clutch: f32,
     pub auto_clutch: bool,
+    /// Ignition starter button held (`NGP.dll!0x10045770`, `RBR!0x004c28c0`).
+    pub ignition_starter: bool,
+    /// Direct H-shifter gear gate (`Some(0)` Reverse, `Some(1)` Neutral, `Some(2..=7)` Gears 1..6;
+    /// `None` for sequential/automatic mode — `RBR!0x00537a80` `RPL_FLAG_DIRECT_GEAR`).
+    pub direct_gear: Option<usize>,
     pub dt: f32,
+}
+
+impl Default for PowertrainStepInput {
+    fn default() -> Self {
+        Self {
+            wheel_omega: [0.0; 4],
+            car_speed_mps: 0.0,
+            altitude_m: 0.0,
+            ambient_temp_offset_k: 0.0,
+            water_depth_m: 0.0,
+            throttle: 0.0,
+            brake: 0.0,
+            handbrake: 0.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            ignition_starter: false,
+            direct_gear: None,
+            dt: 1.0 / 300.0,
+        }
+    }
 }
 
 /// Advances the full NGP 7.5 powertrain, turbo/ALS, dog-box shift actuator, clutch lock/slip,
@@ -1063,18 +1141,78 @@ pub fn step_powertrain(
     let throttle = input.throttle.clamp(0.0, 1.0);
     let brake = input.brake.clamp(0.0, 1.0);
     let handbrake = input.handbrake.clamp(0.0, 1.0);
-    let (ambient_temp_k, _pressure_pa, air_density) = isa_atmosphere(input.altitude_m);
+    let (isa_temp_k, _pressure_pa, air_density_base) = isa_atmosphere(input.altitude_m);
+    let ambient_temp_k = (isa_temp_k + input.ambient_temp_offset_k).clamp(243.15, 325.0);
+    let air_density = air_density_base * (isa_temp_k / ambient_temp_k);
     let density_ratio = (air_density / NGP_REF_AIR_DENSITY).clamp(0.55, 1.25);
 
-    // 1. Sequential dog-box shift actuator (`RBR!0x00508570`) + 50 ms torque cut (`0x00537160`).
+    // Driven axle speed (needed early for H-shifter crunch check as well as clutch coupling).
+    let omega_front = 0.5 * (input.wheel_omega[0] + input.wheel_omega[1]);
+    let omega_rear = 0.5 * (input.wheel_omega[2] + input.wheel_omega[3]);
+    let omega_driven = match cfg.drive.drivetrain {
+        DrivetrainType::Fwd => omega_front,
+        DrivetrainType::Rwd => omega_rear,
+        DrivetrainType::Awd => {
+            let r_share = cfg.drive.center_torque_split_rear;
+            (1.0 - r_share) * omega_front + r_share * omega_rear
+        }
+    };
+
+    // 1. Direct H-shifter gate (`RBR!0x00537a80` `RPL_FLAG_DIRECT_GEAR`) + sequential dog-box
+    //    shift actuator (`RBR!0x00508570`) + missed-shift gearbox wear & 50 ms torque cut (`0x00537160`).
+    state.last_shift_crunched = false;
+    if let Some(req_raw) = input.direct_gear {
+        let max_gear = cfg.drive.gear_ratios.len().saturating_sub(1);
+        let req_gear = req_raw.min(max_gear);
+        if req_gear != state.target_gear {
+            // Prevent slamming Reverse while rolling forward > 3 m/s -> crunches gearbox & drops to Neutral!
+            if req_gear == 0 && input.car_speed_mps > 3.0 {
+                damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
+                state.last_shift_crunched = true;
+                state.target_gear = 1;
+                state.current_gear = 1;
+                state.gear_engaged = false;
+                state.shift_timer_s = 0.0;
+            } else {
+                // Unclutched manual H-shifter gate change with high shaft speed mismatch crunches
+                // dog-rings/synchros and wears `gearbox_health`.
+                if !input.auto_clutch && req_gear >= 2 && input.clutch < 0.45 {
+                    let target_shaft = omega_driven * cfg.drive.total_ratio(req_gear);
+                    let mismatch = (state.engine_omega - target_shaft).abs();
+                    if mismatch > 110.0 {
+                        let severity = ((mismatch - 110.0) / 350.0).clamp(0.05, 1.0);
+                        damage.gearbox_health =
+                            (damage.gearbox_health - severity * 0.06).clamp(0.15, 1.0);
+                        state.last_shift_crunched = true;
+                    }
+                }
+                state.request_shift(req_gear);
+            }
+        }
+    }
+
     if state.torque_cut_timer_s > 0.0 {
         state.torque_cut_timer_s = (state.torque_cut_timer_s - dt).max(0.0);
     }
     if state.current_gear != state.target_gear {
-        let t_dis = cfg.drive.gear_disengage_time_s;
-        let t_total = t_dis + cfg.drive.gear_engage_time_s;
+        let gb_wear_slow = 1.0 + 1.8 * (1.0 - damage.gearbox_health.clamp(0.15, 1.0));
+        let t_dis = cfg.drive.gear_disengage_time_s * gb_wear_slow;
+        let t_total = (cfg.drive.gear_disengage_time_s + cfg.drive.gear_engage_time_s) * gb_wear_slow;
         state.shift_timer_s += dt;
         if state.shift_timer_s >= t_total {
+            // Unclutched manual sequential/H shift into gear under heavy mismatch can also wear gearbox.
+            if !input.auto_clutch
+                && state.target_gear >= 2
+                && input.clutch < 0.35
+                && !state.last_shift_crunched
+            {
+                let target_shaft = omega_driven * cfg.drive.total_ratio(state.target_gear);
+                let mismatch = (state.engine_omega - target_shaft).abs();
+                if mismatch > 140.0 {
+                    damage.gearbox_health = (damage.gearbox_health - 0.025).clamp(0.15, 1.0);
+                    state.last_shift_crunched = true;
+                }
+            }
             state.current_gear = state.target_gear;
             state.gear_engaged = true;
             state.shift_timer_s = 0.0;
@@ -1085,18 +1223,55 @@ pub fn step_powertrain(
         state.gear_engaged = true;
     }
 
-    // 2. Over-rev engine mechanical damage (`NGP!0x1004b9d0` lines 567-588) & oil gallery
-    //    network (`RBR!0x0050d410`, `0x0050e9f0`, `0x00518b20`, `0x0050e660`, `0x0050ecf0`).
+    // 2. Over-rev engine mechanical damage (`NGP!0x1004b9d0` lines 567-588), deep-water intake
+    //    hydrolock (`RBR!0x004fb110`, `0x00518610`), and oil gallery network.
     let rev_limit = cfg.engine.rpm_limit * RAD_PER_SEC_PER_RPM;
     if state.engine_omega.abs() > rev_limit * 1.05 {
         damage.engine_health = (damage.engine_health - 0.05 * dt).clamp(0.0, 1.0);
     }
+    const INTAKE_WATER_DEPTH_M: f32 = 0.48;
+    if input.water_depth_m > INTAKE_WATER_DEPTH_M {
+        let excess_depth = (input.water_depth_m - INTAKE_WATER_DEPTH_M).clamp(0.0, 1.2);
+        let running_factor = if state.engine_omega > 40.0 && !state.stalled {
+            0.35 + 1.45 * throttle
+        } else {
+            0.08
+        };
+        let speed_splash = 1.0 + input.car_speed_mps.abs() * 0.08;
+        state.water_intake_load =
+            (state.water_intake_load + excess_depth * running_factor * speed_splash * 1.65 * dt)
+                .clamp(0.0, 1.2);
+        if state.water_intake_load >= 1.0 && !damage.hydrolocked {
+            damage.hydrolocked = true;
+            state.stalled = true;
+            state.low_rpm_steps = 120;
+            state.engine_omega *= 0.15;
+            damage.engine_health = (damage.engine_health - 0.45).clamp(0.0, 1.0);
+            for cyl in &mut damage.cylinder_damage {
+                *cyl = (*cyl + 0.35).clamp(0.0, 1.0);
+            }
+        }
+    } else if state.water_intake_load > 0.0 {
+        // Slowly drains/evaporates water mist from intake tract once clear of deep water.
+        state.water_intake_load = (state.water_intake_load - 0.22 * dt).max(0.0);
+    }
+    let water_sputter_mult = if state.water_intake_load >= 1.0 || damage.hydrolocked {
+        0.0
+    } else if state.water_intake_load > 0.45 {
+        (1.0 - (state.water_intake_load - 0.45) / 0.55).clamp(0.15, 1.0)
+    } else {
+        1.0
+    };
+
     let oil_friction_drag_nm = step_engine_oil_network(cfg, state, damage, dt);
     let engine_alive = damage.engine_health >= 0.101
         && damage.oil_level >= 0.10
+        && !damage.hydrolocked
         && damage.cylinder_damage.iter().filter(|&&d| d > 0.7).count() < 3;
 
-    // 3. Stall ring & NGP starter motor (`NGP!0x1004b9d0` lines 620-634 & `0x10045770`).
+    // 3. Stall ring & NGP starter motor (`NGP!0x1004b9d0` lines 620-634, `0x10045770`, `RBR!0x004c28c0`).
+    //    In manual-clutch mode (`!auto_clutch`), a stalled engine requires holding the Ignition
+    //    Starter button (`ignition_starter = true`) to crank at `80 Nm` (`0x10045770`).
     let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
     let stall_omega = idle_omega * 0.5;
     if state.engine_omega < stall_omega {
@@ -1106,12 +1281,21 @@ pub fn step_powertrain(
         }
     } else {
         state.low_rpm_steps = 0;
-        state.stalled = false;
+        if engine_alive {
+            state.stalled = false;
+        }
     }
-    let starter_torque = if engine_alive && state.stalled && (throttle > 0.10 || input.auto_clutch) {
+    let wants_crank = if input.auto_clutch {
+        input.ignition_starter || throttle > 0.10 || state.stalled
+    } else {
+        input.ignition_starter
+    };
+    let starter_torque = if engine_alive && state.stalled && wants_crank {
         state.starter_active = true;
-        let taper = (1.0 - (state.engine_omega / (idle_omega * 0.75).max(1.0))).clamp(0.0, 1.0);
-        80.0 * taper.max(0.25)
+        // Exact `NGP.dll!0x10045770` 80 N·m cranking motor (ensuring positive cranking margin over
+        // high-displacement engine compression drag so every pack cleanly reaches `stall_omega`).
+        let drag_est = 0.1 * cfg.engine.max_torque_nm * if cfg.engine.is_turbo { 0.5 } else { 1.0 };
+        80.0_f32.max(drag_est + 32.0)
     } else {
         state.starter_active = false;
         0.0
@@ -1127,9 +1311,9 @@ pub fn step_powertrain(
         0.62
     };
 
-    // 5. Net flywheel torque (`NGP!0x1004b9d0` + `0x1004c830`).
+    // 5. Net flywheel torque (`NGP!0x1004b9d0` + `0x1004c830` + water intake sputter).
     let health_mult = if engine_alive {
-        damage.engine_power_multiplier()
+        damage.engine_power_multiplier() * water_sputter_mult
     } else {
         0.0
     };
@@ -1166,18 +1350,7 @@ pub fn step_powertrain(
     };
     let engine_torque_nm = raw_engine_torque_nm - oil_friction_drag_nm * drag_dir;
 
-    // 6. Driven axle omega & RBR auto-clutch assist (`RBR!0x005375b0`: 200..275 rad/s ramp).
-    let omega_front = 0.5 * (input.wheel_omega[0] + input.wheel_omega[1]);
-    let omega_rear = 0.5 * (input.wheel_omega[2] + input.wheel_omega[3]);
-    let omega_driven = match cfg.drive.drivetrain {
-        DrivetrainType::Fwd => omega_front,
-        DrivetrainType::Rwd => omega_rear,
-        DrivetrainType::Awd => {
-            let r_share = cfg.drive.center_torque_split_rear;
-            (1.0 - r_share) * omega_front + r_share * omega_rear
-        }
-    };
-
+    // 6. RBR auto-clutch assist (`RBR!0x005375b0`: 200..275 rad/s ramp).
     let ratio = cfg.drive.total_ratio(state.current_gear);
     let shaft_omega = omega_driven * ratio;
     let mut eff_clutch = input.clutch.clamp(0.0, 1.0);
@@ -1233,9 +1406,20 @@ pub fn step_powertrain(
     let mut gearbox_out_torque = 0.0f32;
     let engaged = state.gear_engaged && ratio.abs() > 1e-4 && clutch_engage > 0.01;
 
+    let mut clutch_slip_power_w = 0.0f32;
+    // Thermal clutch fade fraction above 200 °C (`473.15 K`): `0.0` cool -> up to `0.55` faded.
+    let fade_frac = if state.clutch_temp_k > 473.15 {
+        (0.55 * ((state.clutch_temp_k - 473.15) / 180.0).clamp(0.0, 1.0)).clamp(0.0, 0.55)
+    } else {
+        0.0
+    };
+    state.clutch_thermal_fade = fade_frac;
+    let thermal_cap_mult = 1.0 - fade_frac;
+
     if engaged {
         let clutch_capacity = (cfg.engine.max_torque_nm * 2.4).max(320.0)
             * damage.clutch_health.clamp(0.1, 1.0)
+            * thermal_cap_mult
             * clutch_engage;
         let omega_slip = state.engine_omega - shaft_omega;
 
@@ -1271,16 +1455,20 @@ pub fn step_powertrain(
         } else {
             0
         };
+        if omega_slip.abs() > 4.0 {
+            clutch_slip_power_w = (clutch_torque * omega_slip).abs();
+        }
 
         let alpha_eng = (engine_torque_nm - clutch_torque) / i_eng_total;
-        state.engine_omega = (state.engine_omega + alpha_eng * dt).clamp(
-            if engine_alive && !state.stalled {
-                idle_omega * 0.65
-            } else {
-                0.0
-            },
-            rev_limit * 1.12,
-        );
+        // In manual-clutch mode (`!auto_clutch`), allow the clutch load to lug engine RPM down to
+        // `0.0` so dropping the clutch at low speed genuinely stalls the engine (`NGP!0x1004b9d0`)!
+        let min_eng_omega = if engine_alive && !state.stalled && input.auto_clutch {
+            idle_omega * 0.65
+        } else {
+            0.0
+        };
+        state.engine_omega =
+            (state.engine_omega + alpha_eng * dt).clamp(min_eng_omega, rev_limit * 1.12);
 
         let raw_out = clutch_torque * ratio;
         gearbox_out_torque = if clutch_torque > 0.0 {
@@ -1299,6 +1487,21 @@ pub fn step_powertrain(
             },
             rev_limit * 1.08,
         );
+    }
+
+    // 7b. Clutch disc thermal ODE & permanent slip wear (`NGP.dll!0x100452e0`, `RBR!0x00500e90`).
+    let inertia_scale = ((cfg.drive.gearbox_inertia_in + cfg.drive.gearbox_inertia_out) / 0.2)
+        .clamp(0.4, 2.5);
+    let c_clutch = 3_800.0 * inertia_scale;
+    let h_cool_clutch = 42.0 + 1.8 * input.car_speed_mps.abs();
+    let q_cool_clutch = h_cool_clutch * (state.clutch_temp_k - ambient_temp_k);
+    state.clutch_temp_k =
+        (state.clutch_temp_k + ((clutch_slip_power_w - q_cool_clutch) / c_clutch) * dt)
+            .clamp(ambient_temp_k, 720.0);
+    if state.clutch_temp_k > 473.15 && clutch_slip_power_w > 1_500.0 {
+        let hot_factor = ((state.clutch_temp_k - 473.15) / 150.0).clamp(0.05, 2.0);
+        let wear = (clutch_slip_power_w * 2.4e-7 * hot_factor * dt) / inertia_scale;
+        damage.clutch_health = (damage.clutch_health - wear).clamp(0.10, 1.0);
     }
 
     // 8. VCU Active Differential lock map evaluation (`RBR!0x005376e0` + `NGP!0x10048e00`):
@@ -1502,14 +1705,12 @@ pub fn step_drivetrain(cfg: &CarPhysicsConfig, input: DrivetrainStepInput) -> Dr
         &mut damage,
         PowertrainStepInput {
             wheel_omega: input.wheel_omega,
-            car_speed_mps: 0.0,
-            altitude_m: 0.0,
             throttle: input.throttle,
             brake: input.brake,
             handbrake: input.handbrake,
             clutch: input.clutch,
-            auto_clutch: true,
             dt: input.dt,
+            ..PowertrainStepInput::default()
         },
     )
 }

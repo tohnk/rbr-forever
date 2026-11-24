@@ -275,6 +275,8 @@ pub struct ChassisStepReport {
     pub water_depth_m: f32,
     pub brake_wall_active: bool,
     pub spectator_zone_hit: bool,
+    /// Peak impact impulse (N·s) accumulated near each wheel corner `[LF, RF, LB, RB]`.
+    pub wheel_corner_impulses_ns: [f32; 4],
 }
 
 /// Generates the 20-point 3D rally chassis hull contact grid in car `_VF` space from
@@ -792,6 +794,13 @@ pub fn step_chassis_collision(
                 if j_n > 0.0 {
                     rep.peak_impulse_ns = rep.peak_impulse_ns.max(j_n);
                     rep.total_impulse_ns += j_n;
+                    match zone {
+                        DamageZone::FrontLeft => rep.wheel_corner_impulses_ns[0] += j_n,
+                        DamageZone::FrontRight => rep.wheel_corner_impulses_ns[1] += j_n,
+                        DamageZone::RearLeft => rep.wheel_corner_impulses_ns[2] += j_n,
+                        DamageZone::RearRight => rep.wheel_corner_impulses_ns[3] += j_n,
+                        _ => {}
+                    }
                     let detached = apply_zone_impact_damage(zone, j_n, dmg);
                     spawn_detached_panels(detached, *lin_v, *ang_v, dyn_props, next_id);
                 }
@@ -866,6 +875,13 @@ pub fn step_chassis_collision(
                     *ang_v += delta_w * ANGULAR_IMPULSE_SCALE;
                     rep.peak_impulse_ns = rep.peak_impulse_ns.max(j_n);
                     rep.total_impulse_ns += j_n;
+                    match zone {
+                        DamageZone::FrontLeft => rep.wheel_corner_impulses_ns[0] += j_n,
+                        DamageZone::FrontRight => rep.wheel_corner_impulses_ns[1] += j_n,
+                        DamageZone::RearLeft => rep.wheel_corner_impulses_ns[2] += j_n,
+                        DamageZone::RearRight => rep.wheel_corner_impulses_ns[3] += j_n,
+                        _ => {}
+                    }
                     let detached = apply_zone_impact_damage(zone, j_n, dmg);
                     spawn_detached_panels(detached, *lin_v, *ang_v, dyn_props, next_id);
                 }
@@ -889,13 +905,16 @@ pub fn step_chassis_collision(
                     if knocked.insert(prop_id) {
                         rep.broken_props_delta += 1;
                         // Spawn a live 6-DOF tumbling rigid body so the struck fence post or
-                        // trackside prop visibly flies, tumbles, bounces, and settles!
+                        // BTB `CollisionModel=1 / Moveable=1` KSH prop visibly flies, tumbles,
+                        // bounces, and settles with exact box geometry and orientation!
                         let id = *next_id;
                         *next_id = next_id.wrapping_add(1);
-                        let is_post = very_soft || prop_mass <= 45.0;
+                        let spec_opt = stage.breakable_prop_spec(prop_id);
+                        let eff_mass = spec_opt.map_or(prop_mass, |s| s.mass_kg).max(6.0);
+                        let is_post = spec_opt.map_or(very_soft || prop_mass <= 45.0, |s| s.is_fence);
                         let launch_dir = (-normal).normalize_or(Vec3::Y);
                         let car_spd = lin_v.length();
-                        let launch_spd = (car_spd * 0.85 + (j_n / prop_mass.max(8.0)).min(14.0))
+                        let launch_spd = (car_spd * 0.85 + (j_n / eff_mass.max(8.0)).min(14.0))
                             .clamp(3.0, 26.0);
                         let up_kick = (2.4 + car_spd * 0.14).clamp(2.2, 6.0);
                         let lateral = Vec3::Z.cross(launch_dir).normalize_or(Vec3::X);
@@ -909,26 +928,43 @@ pub fn step_chassis_collision(
                             -launch_dir.x * 7.5 + 3.0,
                             side_bias * 5.0,
                         );
-                        let (kind, half_extents, color_rgb) = if is_post {
-                            (
-                                DynamicPropKind::FencePost,
-                                Vec3::new(0.07, 0.07, 0.55),
-                                [0.58, 0.42, 0.25],
-                            )
-                        } else {
-                            (
-                                DynamicPropKind::BreakableProp,
-                                Vec3::new(0.26, 0.26, 0.38),
-                                [0.85, 0.32, 0.16],
-                            )
-                        };
+                        let (kind, pos_phys, rot_phys, half_extents, color_rgb) =
+                            if let Some(spec) = spec_opt {
+                                (
+                                    if spec.is_fence {
+                                        DynamicPropKind::FencePost
+                                    } else {
+                                        DynamicPropKind::BreakableProp
+                                    },
+                                    spec.center_phys,
+                                    spec.rot_phys,
+                                    spec.half_extents,
+                                    spec.color_rgb,
+                                )
+                            } else if is_post {
+                                (
+                                    DynamicPropKind::FencePost,
+                                    contact_pos + Vec3::Z * 0.45,
+                                    Quat::IDENTITY,
+                                    Vec3::new(0.07, 0.07, 0.55),
+                                    [0.58, 0.42, 0.25],
+                                )
+                            } else {
+                                (
+                                    DynamicPropKind::BreakableProp,
+                                    contact_pos + Vec3::Z * 0.38,
+                                    Quat::IDENTITY,
+                                    Vec3::new(0.26, 0.26, 0.38),
+                                    [0.85, 0.32, 0.16],
+                                )
+                            };
                         push_dynamic_prop(
                             dyn_props,
                             DynamicPropBody {
                                 id,
                                 kind,
-                                pos_phys: contact_pos + Vec3::Z * half_extents.z.min(0.45),
-                                rot_phys: Quat::IDENTITY,
+                                pos_phys,
+                                rot_phys,
                                 vel_phys: prop_vel,
                                 ang_vel_phys: prop_ang,
                                 half_extents,
@@ -1265,6 +1301,7 @@ mod tests {
             handbrake: 0.0,
             clutch: 0.0,
             auto_shift: false,
+            ..CarInputs::default()
         };
         for _ in 0..120 {
             sim.step_fixed(&stage, inputs, 1.0 / 300.0);
@@ -1281,12 +1318,8 @@ mod tests {
         sim.shift_down();
         sim.shift_down();
         let rev_in = CarInputs {
-            throttle: 0.0,
-            brake: 0.0,
-            steer: 0.0,
-            handbrake: 0.0,
-            clutch: 0.0,
             auto_shift: false,
+            ..CarInputs::default()
         };
         for _ in 0..180 {
             sim.step_fixed(&stage, rev_in, 1.0 / 300.0);

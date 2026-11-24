@@ -1004,8 +1004,44 @@ impl CarPhysicsConfig {
     /// physics configuration (suspension springs, 4-way dampers, ARBs, alignment, NGP bumpstops,
     /// hydraulic brake pressures, handbrake, differential maps/preload, and tyre pressures).
     ///
-    /// Provenance: rbr_sse_non4gb:0x0048de30, ngp_dll:0x100599d0
+    /// Provenance: rbr_sse_non4gb:0x0048de30, ngp_dll:0x100599d0, ngp_dll:0x10006610, ngp_dll:0x100452e0, ngp_dll:0x1005d0d0
     pub fn apply_setup(&mut self, setup: &rbr_formats::setup::CarSetupDoc) {
+        use rbr_formats::setup::{CarSetupRanges, NgpDiffTopology, validate_ngp_setup_bounds};
+
+        let topo_for = |dt: DiffType| match dt {
+            DiffType::Active => NgpDiffTopology::Active,
+            DiffType::Open | DiffType::None => NgpDiffTopology::Open,
+            DiffType::Mechanical | DiffType::Viscous | DiffType::Spool => {
+                NgpDiffTopology::Mechanical
+            }
+        };
+        let mut validated = setup.clone();
+        let center_topo = if self.drive.drivetrain == DrivetrainType::Awd {
+            topo_for(self.drive.center_diff.kind)
+        } else {
+            NgpDiffTopology::Open
+        };
+        let front_topo = if matches!(self.drive.drivetrain, DrivetrainType::Awd | DrivetrainType::Fwd)
+        {
+            topo_for(self.drive.front_diff.kind)
+        } else {
+            NgpDiffTopology::Open
+        };
+        let rear_topo = if matches!(self.drive.drivetrain, DrivetrainType::Awd | DrivetrainType::Rwd)
+        {
+            topo_for(self.drive.rear_diff.kind)
+        } else {
+            NgpDiffTopology::Open
+        };
+        let _ = validate_ngp_setup_bounds(
+            &mut validated,
+            &CarSetupRanges::default(),
+            center_topo,
+            front_topo,
+            rear_topo,
+        );
+        let setup = &validated;
+
         self.max_steering_lock = setup.max_steering_lock.clamp(0.25, 2.0);
         self.front_arb_stiffness = setup.front_roll_bar_stiffness.max(0.0);
         self.rear_arb_stiffness = setup.rear_roll_bar_stiffness.max(0.0);

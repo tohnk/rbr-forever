@@ -1510,6 +1510,112 @@ fn strip_inline_comment(s: &str) -> &str {
     s
 }
 
+/// Road wetness tier decoded by NGP 7.5 `TrackWeatherParser` (`NGP.dll!0x10089ee0`, `0x100666f0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoadWetness {
+    Dry,
+    Damp,
+    Wet,
+}
+
+impl RoadWetness {
+    /// Returns the normalized NGP surface water factor (`0.0` dry, `0.45` damp, `0.90` wet)
+    /// feeding `CTyre` wetness grip (`RBR!0x00531c70`).
+    #[must_use]
+    pub const fn water_factor(self) -> f32 {
+        match self {
+            Self::Dry => 0.0,
+            Self::Damp => 0.45,
+            Self::Wet => 0.90,
+        }
+    }
+}
+
+/// Decoded `Maps/TrackSettings.ini` weather entry (`NGP.dll!0x10089ee0`, `0x10087290`, `0x100666f0`, `0x100d27d0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackWeatherEntry {
+    pub section: String,
+    pub map_id: u32,
+    pub time_of_day: String,
+    pub tint_set: String,
+    pub sky: String,
+    pub conditions: String,
+    pub road_wetness: RoadWetness,
+    pub good_weather: bool,
+}
+
+/// Parses `Maps/TrackSettings.ini` sections following `NGP.dll!0x10089ee0`
+/// (`rbr::legacy::support::TrackWeatherParser::readTrackSettings`) and `0x100d27d0`.
+///
+/// Section headers follow `<map_id><time_char>_<tintSet>_<sky>[_<conditions>]` (e.g.
+/// `01m_crisp_clear`, `41n_wet_heavyrain`, `10d_hazy_lightsnow`).
+///
+/// Provenance: ngp_dll:0x10089ee0, ngp_dll:0x10087290, ngp_dll:0x100666f0, ngp_dll:0x100d27d0
+#[must_use]
+pub fn parse_track_settings_weather(doc: &IniDoc) -> Vec<TrackWeatherEntry> {
+    let mut out = Vec::new();
+    for sec in doc.sections.keys() {
+        let parts: Vec<&str> = sec.split('_').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let head = parts[0];
+        let digits: String = head.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(map_id) = digits.parse::<u32>() else {
+            continue;
+        };
+        let suffix = &head[digits.len()..];
+        let time_of_day = match suffix.to_ascii_lowercase().as_str() {
+            "m" => "morning",
+            "e" => "evening",
+            "n" => "noon",
+            _ => "default",
+        }
+        .to_string();
+        let tint_set = parts[1].to_ascii_lowercase();
+        let sky = parts[2].to_ascii_lowercase();
+        let conditions = if parts.len() >= 4 {
+            parts[3..].join("_").to_ascii_lowercase()
+        } else if sky.contains("rain") || sky.contains("snow") || sky.contains("fog") {
+            sky.clone()
+        } else {
+            "normal".to_string()
+        };
+
+        let combined = format!("{tint_set}_{sky}_{conditions}");
+        let road_wetness = if combined.contains("heavyrain")
+            || combined.contains("wet")
+            || combined.contains("heavysnow")
+        {
+            RoadWetness::Wet
+        } else if combined.contains("lightrain")
+            || combined.contains("rain")
+            || combined.contains("damp")
+            || combined.contains("lightsnow")
+            || combined.contains("heavyfog")
+        {
+            RoadWetness::Damp
+        } else {
+            RoadWetness::Dry
+        };
+        let good_weather = road_wetness == RoadWetness::Dry
+            && !combined.contains("heavycloud")
+            && !combined.contains("fog");
+
+        out.push(TrackWeatherEntry {
+            section: sec.clone(),
+            map_id,
+            time_of_day,
+            tint_set,
+            sky,
+            conditions,
+            road_wetness,
+            good_weather,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1756,5 +1862,45 @@ Size = 0.30
         assert_eq!(explicit[0].id, 16);
         assert!((explicit[0].size - 0.30).abs() < 1e-5);
         assert_eq!(explicit[0].kind, CarLightKind::Brake);
+    }
+
+    #[test]
+    fn parses_ngp_track_settings_weather_entries() {
+        let synth = IniDoc::parse_str(
+            r#"
+[01m_crisp_clear]
+AmbientRed = 0.5
+[41n_wet_heavyrain]
+AmbientRed = 0.3
+[10e_hazy_lightrain]
+AmbientRed = 0.4
+"#,
+        );
+        let entries = parse_track_settings_weather(&synth);
+        assert_eq!(entries.len(), 3);
+        let clear = entries.iter().find(|e| e.map_id == 1).unwrap();
+        assert_eq!(clear.road_wetness, RoadWetness::Dry);
+        assert!(clear.good_weather);
+        let heavy = entries.iter().find(|e| e.map_id == 41).unwrap();
+        assert_eq!(heavy.road_wetness, RoadWetness::Wet);
+        assert!(!heavy.good_weather);
+        let light = entries.iter().find(|e| e.map_id == 10).unwrap();
+        assert_eq!(light.road_wetness, RoadWetness::Damp);
+
+        // Corpus check against shipped `Maps/TrackSettings.ini` when present.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps/TrackSettings.ini");
+        if path.exists() {
+            let bytes = std::fs::read(&path).expect("read TrackSettings.ini");
+            let doc = IniDoc::parse_bytes(&bytes);
+            let parsed = parse_track_settings_weather(&doc);
+            assert!(
+                parsed.len() >= 100,
+                "expected >=100 TrackSettings.ini weather entries, got {}",
+                parsed.len()
+            );
+            assert!(parsed.iter().any(|e| e.road_wetness == RoadWetness::Dry));
+            assert!(parsed.iter().any(|e| e.road_wetness != RoadWetness::Dry));
+        }
     }
 }

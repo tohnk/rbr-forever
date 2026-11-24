@@ -26,6 +26,41 @@ pub struct PadActions {
     pub toggle_auto_shift: bool,
 }
 
+/// Continuous hardware H-shifter gate state tracker (`RBR!0x00537a80` `RPL_FLAG_DIRECT_GEAR`).
+///
+/// Tracks discrete physical gear-gate microswitches (`0`=Reverse, `2..=7`=Gears 1..6): while any
+/// gate is engaged, outputs `Some(gate)`; once all gates release back to the spring-centered
+/// neutral gate after a gate was previously engaged, outputs `Some(1)` (Neutral). Remains `None`
+/// while unused so sequential / automatic shifting is never overridden.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HShifterGateTracker {
+    engaged: bool,
+    active_gate: Option<usize>,
+}
+
+impl HShifterGateTracker {
+    /// Updates the tracker from a live hardware gate reading (`Some(0)` or `Some(2..=7)` when in
+    /// a physical gate, `None` when in the center neutral channel).
+    pub fn update(&mut self, held_gate: Option<usize>) -> Option<usize> {
+        if let Some(gate) = held_gate {
+            self.engaged = true;
+            self.active_gate = Some(gate);
+            Some(gate)
+        } else if self.engaged {
+            self.active_gate = Some(1);
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Resets the tracker (e.g. when switching back to sequential/automatic mode).
+    pub fn reset(&mut self) {
+        self.engaged = false;
+        self.active_gate = None;
+    }
+}
+
 /// Manages optional `gilrs` HID state and produces merged [`CarInputs`] each frame using RBR's
 /// authentic `PC_InputFilter.ini` & `input.ini` steering filter (`RBR!0x0048b310`, `0x0048af90`,
 /// `0x0048a4e0`).
@@ -40,6 +75,8 @@ pub struct InputManager {
     kb_steer_state: f32,
     /// Filtered analog gamepad stick steering state (`-1.0` right .. `+1.0` left).
     pad_steer_state: f32,
+    /// Continuous USB H-shifter gate state tracker (auto-returns to Neutral on release).
+    hshifter: HShifterGateTracker,
     /// Active force-feedback effect handle and update rate-limiter.
     ff_effect: Option<Effect>,
     last_ff_update: Instant,
@@ -67,6 +104,7 @@ impl InputManager {
                 settings,
                 kb_steer_state: 0.0,
                 pad_steer_state: 0.0,
+                hshifter: HShifterGateTracker::default(),
                 ff_effect: None,
                 last_ff_update: now,
             };
@@ -87,6 +125,7 @@ impl InputManager {
                     settings,
                     kb_steer_state: 0.0,
                     pad_steer_state: 0.0,
+                    hshifter: HShifterGateTracker::default(),
                     ff_effect: None,
                     last_ff_update: now,
                 }
@@ -100,6 +139,7 @@ impl InputManager {
                     settings,
                     kb_steer_state: 0.0,
                     pad_steer_state: 0.0,
+                    hshifter: HShifterGateTracker::default(),
                     ff_effect: None,
                     last_ff_update: now,
                 }
@@ -195,13 +235,14 @@ impl InputManager {
         }
     }
 
-    /// Polls pending HID events and merges analog controller axes/triggers with speed-sensitive
-    /// digital keyboard steering filtering.
+    /// Polls pending HID events and merges analog controller axes/triggers, hardware H-shifter
+    /// gates, manual clutch, ignition starter, and speed-sensitive digital keyboard steering.
     pub fn poll(
         &mut self,
         keys_down: &HashSet<KeyCode>,
         driving_keys_active: bool,
         auto_shift: bool,
+        manual_clutch: bool,
         speed_mps: f32,
         dt: f32,
     ) -> (CarInputs, PadActions, bool) {
@@ -211,6 +252,8 @@ impl InputManager {
         let mut pad_brake = 0.0f32;
         let mut pad_handbrake = 0.0f32;
         let mut pad_clutch = 0.0f32;
+        let mut pad_ignition = false;
+        let mut pad_hshifter_gate: Option<usize> = None;
         let mut pad_used = false;
 
         let dt_clamped = dt.clamp(0.0, 0.05);
@@ -293,6 +336,12 @@ impl InputManager {
                     pad_used = true;
                 }
 
+                // Ignition starter: RightThumb click on pad/wheel.
+                if gp.is_pressed(Button::RightThumb) {
+                    pad_ignition = true;
+                    pad_used = true;
+                }
+
                 // Optional clutch on right stick Y pull.
                 let ry = gp.value(Axis::RightStickY);
                 if ry < -0.15 {
@@ -300,7 +349,44 @@ impl InputManager {
                     pad_used = true;
                 }
             }
+
+            // Secondary USB H-shifter HID device detection (Logitech/Thrustmaster/Fanatec shifters
+            // enumerate as a second gamepad whose held buttons correspond to gates 1..6 + Reverse).
+            if !auto_shift {
+                for (_, gp) in gilrs.gamepads() {
+                    if !gp.is_connected() {
+                        continue;
+                    }
+                    let name_low = gp.name().to_ascii_lowercase();
+                    if name_low.contains("shifter") || name_low.contains("th8") || name_low.contains("g27") || name_low.contains("g29") || name_low.contains("g920") {
+                        let gate_buttons = [
+                            (Button::C, 0usize),           // Reverse
+                            (Button::South, 2usize),       // 1st
+                            (Button::East, 3usize),        // 2nd
+                            (Button::North, 4usize),       // 3rd
+                            (Button::West, 5usize),        // 4th
+                            (Button::LeftTrigger, 6usize), // 5th
+                            (Button::RightTrigger, 7usize),// 6th
+                        ];
+                        for (btn, gate) in gate_buttons {
+                            if gp.is_pressed(btn) {
+                                pad_hshifter_gate = Some(gate);
+                                pad_used = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
+        if auto_shift {
+            self.hshifter.reset();
+        }
+        let direct_gear = if auto_shift {
+            None
+        } else {
+            self.hshifter.update(pad_hshifter_gate)
+        };
 
         // Keyboard controls (merged cleanly with gamepad/wheel).
         let kb_throttle = if driving_keys_active
@@ -343,6 +429,12 @@ impl InputManager {
         } else {
             0.0
         };
+        let kb_clutch = if driving_keys_active && keys_down.contains(&KeyCode::ShiftLeft) {
+            1.0
+        } else {
+            0.0
+        };
+        let kb_ignition = driving_keys_active && keys_down.contains(&KeyCode::KeyX);
 
         let inputs = CarInputs {
             throttle: pad_throttle.max(kb_throttle),
@@ -353,8 +445,11 @@ impl InputManager {
                 pad_steer
             },
             handbrake: pad_handbrake.max(kb_handbrake),
-            clutch: pad_clutch,
+            clutch: pad_clutch.max(kb_clutch),
             auto_shift,
+            manual_clutch,
+            direct_gear,
+            ignition_starter: pad_ignition || kb_ignition,
         };
 
         (inputs, actions, pad_used)
@@ -387,4 +482,21 @@ fn apply_deadzone(raw: f32, deadzone: f32) -> f32 {
     }
     let norm = ((mag - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
     norm.copysign(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hshifter_gate_tracker_holds_gate_and_returns_to_neutral_on_release() {
+        let mut tr = HShifterGateTracker::default();
+        assert_eq!(tr.update(None), None);
+        assert_eq!(tr.update(Some(4)), Some(4)); // 3rd gear engaged
+        assert_eq!(tr.update(None), Some(1)); // Released back to Neutral
+        assert_eq!(tr.update(Some(0)), Some(0)); // Reverse engaged
+        assert_eq!(tr.update(None), Some(1)); // Released back to Neutral
+        tr.reset();
+        assert_eq!(tr.update(None), None);
+    }
 }

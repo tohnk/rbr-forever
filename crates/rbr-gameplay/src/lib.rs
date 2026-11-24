@@ -30,7 +30,8 @@ pub use rally::{
 pub use replay_session::{ReplayPlayer, ReplayPose, ReplayRecorder};
 pub use school::{RallySchoolCurriculum, RallySchoolLesson, SchoolMedal};
 pub use stage_loop::{
-    BannerKind, StageBanner, StageEvent, StagePhase, StageResult, StageSession, format_stage_time,
+    BannerKind, SPARE_TYRE_CHANGE_PENALTY_S, StageBanner, StageEvent, StagePhase, StageResult,
+    StageSession, format_stage_time,
 };
 pub use telemetry::{
     NGP_DEFAULT_UDP_ADDR, NGP_TELEMETRY_PACKET_SIZE, NgpTelemetryPacket, UdpTelemetryBroadcaster,

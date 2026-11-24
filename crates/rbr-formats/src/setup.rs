@@ -773,6 +773,126 @@ fn write_diff_curve(out: &mut String, prefix: &str, curve: &[f32; 11]) {
     }
 }
 
+/// Exact NGP 7.5 setup parameter validator & clamper (`NGP.dll!0x10006610`).
+///
+/// Forces `*val = 0.0` when `min == 0.0 && max == 0.0`, tolerates `FLT_EPSILON` (`1.1920929e-7`)
+/// boundary slack without flagging an error, and returns `true` if already in range (`false` if clamped).
+///
+/// Provenance: ngp_dll:0x10006610
+pub fn clamp_ngp_setup_param(val: &mut f32, min: f32, max: f32) -> bool {
+    const EPS: f32 = 1.192_092_9e-7;
+    let v = *val;
+    if min == 0.0 && max == 0.0 {
+        if v != 0.0 {
+            *val = 0.0;
+            return false;
+        }
+        return true;
+    }
+    if v < min {
+        if (min - v).abs() < EPS {
+            return true;
+        }
+        *val = min;
+        return false;
+    }
+    if v > max {
+        if (v - max).abs() < EPS {
+            return true;
+        }
+        *val = max;
+        return false;
+    }
+    true
+}
+
+/// NGP 7.5 drivetrain-topology differential mode (`NGP.dll!0x1005d0d0` `local_1c/20/28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NgpDiffTopology {
+    /// Active electronically controlled VCU diff (all 11 knots + speed/LFB active).
+    Active = 1,
+    /// Mechanical / viscous / passive LSD (only knot 0 preload active; knots 1..10 zeroed).
+    Mechanical = 0,
+    /// Open differential (all 11 knots zeroed).
+    Open = 2,
+}
+
+/// Validates and clamps a [`CarSetupDoc`] using exact NGP 7.5 rules (`NGP.dll!0x10006610`,
+/// `0x100452e0`, `0x1005d0d0`), returning the number of out-of-range parameters reset.
+///
+/// Provenance: ngp_dll:0x10006610, ngp_dll:0x100452e0, ngp_dll:0x1005d0d0, ngp_dll:0x100daf30
+pub fn validate_ngp_setup_bounds(
+    setup: &mut CarSetupDoc,
+    ranges: &CarSetupRanges,
+    center_topo: NgpDiffTopology,
+    front_topo: NgpDiffTopology,
+    rear_topo: NgpDiffTopology,
+) -> usize {
+    let mut resets = 0usize;
+    let mut check = |v: &mut f32, lo: f32, hi: f32| {
+        if !clamp_ngp_setup_param(v, lo, hi) {
+            resets += 1;
+        }
+    };
+    check(
+        &mut setup.center_diff_max_torque,
+        ranges.center_diff_torque.min,
+        ranges.center_diff_torque.max,
+    );
+    check(
+        &mut setup.front_diff_max_torque,
+        ranges.front_diff_torque.min,
+        ranges.front_diff_torque.max,
+    );
+    check(
+        &mut setup.rear_diff_max_torque,
+        ranges.rear_diff_torque.min,
+        ranges.rear_diff_torque.max,
+    );
+    check(
+        &mut setup.max_brake_pressure_front,
+        ranges.front_brake_pressure.min,
+        ranges.front_brake_pressure.max,
+    );
+    check(
+        &mut setup.max_brake_pressure_rear,
+        ranges.rear_brake_pressure.min,
+        ranges.rear_brake_pressure.max,
+    );
+    check(&mut setup.handbrake_pct_ngp, 0.0, 1.0);
+    if setup.handbrake_pct_ngp <= 0.0 {
+        setup.handbrake_pct_ngp = 1.0;
+    }
+    check(&mut setup.center_diff_handbrake_release, 0.0, 1.0);
+    check(&mut setup.left_foot_brake_threshold, 0.0, 1.0);
+
+    // Exact `NGP.dll!0x1005d0d0` drivetrain-topology diff map clamping:
+    // - Active: all 11 knots valid in [0.0, 1.0]
+    // - Mechanical: knot 0 valid in [0.0, 1.0], knots 1..10 forced to 0.0
+    // - Open: all 11 knots forced to 0.0
+    let mut clamp_map = |curve: &mut [f32; 11], topo: NgpDiffTopology| {
+        for (k, val) in curve.iter_mut().enumerate() {
+            let (lo, hi) = match topo {
+                NgpDiffTopology::Active => (0.0, 1.0),
+                NgpDiffTopology::Mechanical => {
+                    if k == 0 { (0.0, 1.0) } else { (0.0, 0.0) }
+                }
+                NgpDiffTopology::Open => (0.0, 0.0),
+            };
+            if !clamp_ngp_setup_param(val, lo, hi) {
+                resets += 1;
+            }
+        }
+    };
+    clamp_map(&mut setup.center_diff_throttle, center_topo);
+    clamp_map(&mut setup.center_diff_brake, center_topo);
+    clamp_map(&mut setup.front_diff_throttle, front_topo);
+    clamp_map(&mut setup.front_diff_brake, front_topo);
+    clamp_map(&mut setup.rear_diff_throttle, rear_topo);
+    clamp_map(&mut setup.rear_diff_brake, rear_topo);
+    resets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,5 +919,37 @@ mod tests {
         assert!((reparsed.max_brake_pressure_front - setup.max_brake_pressure_front).abs() < 1.0);
         assert!((reparsed.corners[0].spring_stiffness - setup.corners[0].spring_stiffness).abs() < 1e-2);
         assert_eq!(reparsed.tyre_compound_idx, setup.tyre_compound_idx);
+    }
+
+    #[test]
+    fn ngp_setup_validator_clamps_ranges_and_enforces_diff_topology() {
+        let mut x = 1.0 + 5.0e-8;
+        assert!(clamp_ngp_setup_param(&mut x, 0.0, 1.0), "within FLT_EPSILON passes");
+        let mut y = 1.5;
+        assert!(!clamp_ngp_setup_param(&mut y, 0.0, 1.0));
+        assert_eq!(y, 1.0);
+        let mut z = 0.25;
+        assert!(!clamp_ngp_setup_param(&mut z, 0.0, 0.0), "min==max==0 forces zero");
+        assert_eq!(z, 0.0);
+
+        let mut setup = CarSetupDoc {
+            handbrake_pct_ngp: 2.5,
+            center_diff_throttle: [0.5; 11],
+            rear_diff_throttle: [0.4; 11],
+            ..CarSetupDoc::default()
+        };
+        let ranges = CarSetupRanges::default();
+        let resets = validate_ngp_setup_bounds(
+            &mut setup,
+            &ranges,
+            NgpDiffTopology::Mechanical,
+            NgpDiffTopology::Active,
+            NgpDiffTopology::Open,
+        );
+        assert!(resets >= 11);
+        assert_eq!(setup.handbrake_pct_ngp, 1.0);
+        assert_eq!(setup.center_diff_throttle[0], 0.5);
+        assert_eq!(setup.center_diff_throttle[5], 0.0);
+        assert_eq!(setup.rear_diff_throttle[0], 0.0);
     }
 }
