@@ -6262,6 +6262,40 @@ mod tests {
                                 "unrelated hard-linked CyrOther must remain Gravel"
                             );
                         }
+                        // Also test the aliased Cyrillic Gravel query (hard-link `CyrGravel_ᲀ.col`
+                        // to `CyrSnow2.col`, observe `CyrSnow2` with `.mat`, then query `CyrGravel_В`
+                        // — fails on the old comparator without Cyrillic ᲀ/В folding!).
+                        let cyr_gravel_col = cyr_dir.join("CyrGravel_\u{1C80}.col");
+                        let cyr_snow2_col = cyr_dir.join("CyrSnow2.col");
+                        let _ = std::fs::remove_file(&cyr_gravel_col);
+                        let _ = std::fs::remove_file(&cyr_snow2_col);
+                        symlink(&shared_geom, &cyr_gravel_col).unwrap();
+                        if std::fs::hard_link(&cyr_gravel_col, &cyr_snow2_col).is_ok()
+                            && cyr_dir.join("CyrGravel_\u{0412}.col").is_file()
+                        {
+                            let cyr_snow2_mat = cyr_dir.join("CyrSnow2.mat");
+                            std::fs::copy(game_root.join("Maps/track-13_O.mat"), &cyr_snow2_mat)
+                                .unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/CyrillicReal/CyrSnow2",
+                                "dry",
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/CyrillicReal/CyrGravel_\u{0412}",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "aliased Cyrillic Gravel query CyrGravel_В must stay Gravel"
+                            );
+                        }
 
                         // Round 25 Finding #2: ASCII case-only rename of regular `.col` file
                         // (`RealRename/Track_portable.col` -> `RealRename/track_Portable.col`)
@@ -6294,6 +6328,184 @@ mod tests {
                                     )
                                     .is_none(),
                                 "case-only rename Track_portable.col -> track_Portable.col after Active symlink & .mat removal must STILL block Gravel override"
+                            );
+                        }
+
+                        // Round 26 Finding: moving an observed historical target dir aside and
+                        // replacing its old path with a symlink to an UNRELATED Gravel stage must
+                        // NOT block the unrelated Gravel stage (for classic, BTB, or classic->BTB)!
+                        let storage_real = rec_root.join("StageStorage/RealHist");
+                        let storage_aside = rec_root.join("StageStorage/RealHistAside");
+                        let unrelated_hist = rec_root.join("Maps/UnrelatedHist");
+                        let _ = std::fs::remove_dir_all(&storage_aside);
+                        for d in [&storage_real, &unrelated_hist] {
+                            let _ = std::fs::create_dir_all(d);
+                        }
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.col"),
+                            storage_real.join("Track_hist.col"),
+                        )
+                        .unwrap();
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.mat"),
+                            storage_real.join("Track_hist.mat"),
+                        )
+                        .unwrap();
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.col"),
+                            unrelated_hist.join("Track_hist.col"),
+                        )
+                        .unwrap();
+                        let active_hist = rec_root.join("Maps/ActiveHist");
+                        let _ = std::fs::remove_file(&active_hist);
+                        symlink(&storage_real, &active_hist).unwrap();
+                        let _ = rec_menu.garage_setup_override_for(
+                            &car_sgc,
+                            "Maps/ActiveHist/Track_hist",
+                            "dry",
+                        );
+                        std::fs::remove_file(&active_hist).unwrap();
+                        std::fs::remove_file(storage_real.join("Track_hist.mat")).unwrap();
+                        std::fs::rename(&storage_real, &storage_aside).unwrap();
+                        symlink(&unrelated_hist, &storage_real).unwrap();
+                        assert!(
+                            matches!(
+                                rec_menu.garage_setup_override_for(
+                                    &car_sgc,
+                                    "Maps/UnrelatedHist/Track_hist",
+                                    "dry",
+                                ),
+                                Some(super::LaunchSetupOverride::Garage {
+                                    surface: rbr_physics::StageSurface::Gravel,
+                                    ..
+                                })
+                            ),
+                            "replacing moved historical RealHist dir with symlink to UnrelatedHist must NOT block UnrelatedHist Gravel override"
+                        );
+                        // Also verify classic stem with extensionless symlink to an unrelated
+                        // no-track.ini BTB stage does NOT block the unrelated BTB stage!
+                        let shipped_bareyo = game_root.join("RX_CONTENT/Tracks/Bareyo");
+                        if shipped_bareyo.join("objectlist.ini").is_file() {
+                            let unrel_btb = rec_root.join("RX_CONTENT/Tracks/UnrelatedBtbNoIni");
+                            let _ = std::fs::create_dir_all(&unrel_btb);
+                            for f in ["objectlist.ini", "materials.ini"] {
+                                if shipped_bareyo.join(f).is_file() {
+                                    std::fs::copy(shipped_bareyo.join(f), unrel_btb.join(f))
+                                        .unwrap();
+                                }
+                            }
+                            let classic_to_btb_dir = rec_root.join("Maps/ClassicToBtb");
+                            let _ = std::fs::create_dir_all(&classic_to_btb_dir);
+                            std::fs::copy(
+                                game_root.join("Maps/track-13_O.col"),
+                                classic_to_btb_dir.join("StageX.col"),
+                            )
+                            .unwrap();
+                            std::fs::copy(
+                                game_root.join("Maps/track-13_O.mat"),
+                                classic_to_btb_dir.join("StageX.mat"),
+                            )
+                            .unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/ClassicToBtb/StageX",
+                                "dry",
+                            );
+                            let _ = std::fs::remove_file(classic_to_btb_dir.join("StageX"));
+                            symlink(&unrel_btb, classic_to_btb_dir.join("StageX")).unwrap();
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "UnrelatedBtbNoIni",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "classic stage redirected via extensionless symlink to UnrelatedBtbNoIni must NOT block UnrelatedBtbNoIni Gravel override"
+                            );
+
+                            // Also verify BTB historical snapshot moved aside and replaced by a
+                            // symlink to UnrelatedBtbNoIni does NOT block UnrelatedBtbNoIni!
+                            let old_btb = rec_root.join("StageStorage/OldBtbHist");
+                            let old_btb_aside = rec_root.join("StageStorage/OldBtbHistAside");
+                            let active_btb = rec_root.join("RX_CONTENT/Tracks/ActiveBtbHist");
+                            let _ = std::fs::remove_dir_all(&old_btb_aside);
+                            let _ = std::fs::create_dir_all(&old_btb);
+                            for f in ["objectlist.ini", "materials.ini"] {
+                                if shipped_bareyo.join(f).is_file() {
+                                    std::fs::copy(shipped_bareyo.join(f), old_btb.join(f))
+                                        .unwrap();
+                                }
+                            }
+                            std::fs::write(old_btb.join("track.ini"), "[INFO]\nphysics=snow\n")
+                                .unwrap();
+                            let _ = std::fs::remove_file(&active_btb);
+                            symlink(&old_btb, &active_btb).unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "RX_CONTENT/Tracks/ActiveBtbHist",
+                                "dry",
+                            );
+                            std::fs::remove_file(&active_btb).unwrap();
+                            std::fs::rename(&old_btb, &old_btb_aside).unwrap();
+                            symlink(&unrel_btb, &old_btb).unwrap();
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "UnrelatedBtbNoIni",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "replacing moved historical BTB dir with symlink to UnrelatedBtbNoIni must NOT block UnrelatedBtbNoIni Gravel override"
+                            );
+                        }
+
+                        // Verify case-only ancestor directory + filename rename on case-insensitive
+                        // volumes STILL blocks Gravel override via historical snapshot chain check.
+                        let anc_outer = rec_root.join("StageStorage/AncCaseOuter");
+                        let anc_inner = anc_outer.join("InnerCase");
+                        let _ = std::fs::create_dir_all(&anc_inner);
+                        let anc_col = anc_inner.join("Track_anc.col");
+                        let anc_mat = anc_inner.join("Track_anc.mat");
+                        std::fs::copy(game_root.join("Maps/track-13_O.col"), &anc_col).unwrap();
+                        std::fs::copy(game_root.join("Maps/track-13_O.mat"), &anc_mat).unwrap();
+                        let active_anc = rec_root.join("Maps/ActiveAncCase");
+                        let _ = std::fs::remove_file(&active_anc);
+                        symlink(&anc_inner, &active_anc).unwrap();
+                        let _ = rec_menu.garage_setup_override_for(
+                            &car_sgc,
+                            "Maps/ActiveAncCase/Track_anc",
+                            "dry",
+                        );
+                        if anc_inner.join("track_anc.col").is_file() {
+                            std::fs::remove_file(&active_anc).unwrap();
+                            std::fs::remove_file(&anc_mat).unwrap();
+                            let anc_tmp_col = anc_inner.join("tmp_anc.col");
+                            let anc_ren_col = anc_inner.join("track_Anc.col");
+                            std::fs::rename(&anc_col, &anc_tmp_col).unwrap();
+                            std::fs::rename(&anc_tmp_col, &anc_ren_col).unwrap();
+                            let anc_tmp_outer = rec_root.join("StageStorage/anc_case_tmp");
+                            let anc_low_outer = rec_root.join("StageStorage/anccaseouter");
+                            std::fs::rename(&anc_outer, &anc_tmp_outer).unwrap();
+                            std::fs::rename(&anc_tmp_outer, &anc_low_outer).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "StageStorage/anccaseouter/InnerCase/track_Anc",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "ancestor directory + filename case-only rename after symlink & .mat removal must STILL block Gravel override"
                             );
                         }
                     }

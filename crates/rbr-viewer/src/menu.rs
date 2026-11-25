@@ -171,16 +171,23 @@ pub struct LauncherMenu {
     /// `(car_folder, car_sgc_rel, stage_spec_opt, condition_idx)` for which the currently loaded
     /// `setup_doc` / `setup_identity` / `setup_surface` was authoritatively verified.
     setup_selection_context: Option<(String, String, Option<String>, usize)>,
-    /// Canonical and logical stage base paths previously observed with explicit surface metadata
-    /// (`.mat` or BTB `track.ini` `[INFO].physics`). Persists across stage/car/weather changes and
-    /// resets so losing a stage's surface sidecar is never mistaken for a genuine `.col`-only
-    /// Gravel default.
-    stages_expecting_explicit_surface: RefCell<HashSet<PathBuf>>,
-    /// Every observed stage base path (`stable_path`) paired with its observation-time boolean
-    /// mask of which `..` positions traversed real non-symlink directories. On a `DefaultFallback`
-    /// fast-set miss, live OS canonicalization matches any equivalent spelling that currently
-    /// resolves to the same target stage without aliasing unrelated symlink-isolated stages.
-    stages_expecting_recorded_bases: RefCell<Vec<(PathBuf, Vec<bool>)>>,
+    /// Canonical and logical stage base paths paired with stage kind (`is_btb`) previously
+    /// observed with explicit surface metadata (`.mat` or BTB `track.ini` `[INFO].physics`).
+    /// Persists across stage/car/weather changes and resets so losing a stage's surface sidecar is
+    /// never mistaken for a genuine `.col`-only Gravel default, without ever cross-matching
+    /// classic and BTB stages.
+    stages_expecting_explicit_surface: RefCell<HashSet<(PathBuf, bool)>>,
+    /// Every observed stage base route (`stable_path`, `obs_mask`, `was_btb`). On a
+    /// `DefaultFallback` fast-set miss, live OS canonicalization matches equivalent spellings that
+    /// currently resolve to the same target stage of the same stage kind (`was_btb == q_is_btb`).
+    stages_expecting_recorded_bases: RefCell<Vec<(PathBuf, Vec<bool>, bool)>>,
+    /// Historical canonical classic stage snapshots `(canon_parent, stem_name)` kept separate from
+    /// observed logical routes so case-only renames in the same physical non-symlink directory
+    /// still match without ever following a new symlink placed where an old directory used to live.
+    stages_expecting_classic_snapshots: RefCell<Vec<(PathBuf, std::ffi::OsString)>>,
+    /// Historical canonical BTB stage directory snapshots, revalidated only for case-only renames
+    /// of that non-symlink BTB directory in its original parent.
+    stages_expecting_btb_snapshots: RefCell<Vec<PathBuf>>,
     pub selected_setup_row: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
@@ -296,20 +303,28 @@ impl LauncherMenu {
 
         let mut stages_expecting_explicit_surface = HashSet::new();
         let mut stages_expecting_recorded_bases = Vec::new();
+        let mut stages_expecting_classic_snapshots = Vec::new();
+        let mut stages_expecting_btb_snapshots = Vec::new();
         for st in &catalog.stages {
             let stage_base = resolve_menu_stage_base(game_root, &st.spec);
             if stage_base_has_explicit_sidecar(&stage_base) {
                 let lookup = stage_expectation_keys(&stage_base);
                 for key in lookup.keys.into_iter().chain(lookup.ambiguous_aliases) {
-                    stages_expecting_explicit_surface.insert(key);
+                    stages_expecting_explicit_surface.insert((key, lookup.is_btb));
                 }
                 if !stages_expecting_recorded_bases.contains(&lookup.recorded_entry) {
                     stages_expecting_recorded_bases.push(lookup.recorded_entry);
                 }
                 for ck in lookup.canonical_keys {
-                    let canon_entry = (ck, Vec::new());
-                    if !stages_expecting_recorded_bases.contains(&canon_entry) {
-                        stages_expecting_recorded_bases.push(canon_entry);
+                    if lookup.is_btb {
+                        if !stages_expecting_btb_snapshots.contains(&ck) {
+                            stages_expecting_btb_snapshots.push(ck);
+                        }
+                    } else if let (Some(parent), Some(name)) = (ck.parent(), ck.file_name()) {
+                        let snap = (parent.to_path_buf(), name.to_os_string());
+                        if !stages_expecting_classic_snapshots.contains(&snap) {
+                            stages_expecting_classic_snapshots.push(snap);
+                        }
                     }
                 }
             }
@@ -355,6 +370,8 @@ impl LauncherMenu {
             setup_selection_context: None,
             stages_expecting_explicit_surface: RefCell::new(stages_expecting_explicit_surface),
             stages_expecting_recorded_bases: RefCell::new(stages_expecting_recorded_bases),
+            stages_expecting_classic_snapshots: RefCell::new(stages_expecting_classic_snapshots),
+            stages_expecting_btb_snapshots: RefCell::new(stages_expecting_btb_snapshots),
             selected_setup_row: 0,
             input_filter,
             ffb_settings,
@@ -435,19 +452,33 @@ impl LauncherMenu {
     fn record_stage_expectation_entries(&self, lookup: &StageExpectationLookup) {
         let mut set = self.stages_expecting_explicit_surface.borrow_mut();
         for key in lookup.keys.iter().chain(lookup.ambiguous_aliases.iter()) {
-            set.insert(key.clone());
+            set.insert((key.clone(), lookup.is_btb));
         }
         drop(set);
         let mut recorded = self.stages_expecting_recorded_bases.borrow_mut();
         if !recorded.contains(&lookup.recorded_entry) {
             recorded.push(lookup.recorded_entry.clone());
         }
-        // Also retain observed canonical stems so case-only renames on case-insensitive volumes
-        // still match via live canonicalization even after an observed directory symlink is removed.
-        for ck in &lookup.canonical_keys {
-            let canon_entry = (ck.clone(), Vec::new());
-            if !recorded.contains(&canon_entry) {
-                recorded.push(canon_entry);
+        drop(recorded);
+        // Keep historical canonical snapshots separate from live logical routes: they are only
+        // revalidated inside the same physical non-symlink directory for case-only renames, and
+        // never follow symlinks placed where a removed/moved directory used to live.
+        if lookup.is_btb {
+            let mut btb_snaps = self.stages_expecting_btb_snapshots.borrow_mut();
+            for ck in &lookup.canonical_keys {
+                if !btb_snaps.contains(ck) {
+                    btb_snaps.push(ck.clone());
+                }
+            }
+        } else {
+            let mut classic_snaps = self.stages_expecting_classic_snapshots.borrow_mut();
+            for ck in &lookup.canonical_keys {
+                if let (Some(parent), Some(name)) = (ck.parent(), ck.file_name()) {
+                    let snap = (parent.to_path_buf(), name.to_os_string());
+                    if !classic_snaps.contains(&snap) {
+                        classic_snaps.push(snap);
+                    }
+                }
             }
         }
     }
@@ -459,14 +490,16 @@ impl LauncherMenu {
         query_canonical_keys: &[PathBuf],
         query_ambiguous_aliases: &[PathBuf],
     ) -> bool {
+        let q_is_btb = rbr_formats::btb::is_btb_stage_dir(query_stage_base);
         let set = self.stages_expecting_explicit_surface.borrow();
-        if query_keys.iter().any(|k| set.contains(k))
-            || query_ambiguous_aliases.iter().any(|k| set.contains(k))
+        if query_keys.iter().any(|k| set.contains(&(k.clone(), q_is_btb)))
+            || query_ambiguous_aliases
+                .iter()
+                .any(|k| set.contains(&(k.clone(), q_is_btb)))
         {
             return true;
         }
         drop(set);
-        let q_is_btb = rbr_formats::btb::is_btb_stage_dir(query_stage_base);
         let q_canon_parent = (!q_is_btb)
             .then(|| {
                 query_canonical_keys
@@ -483,8 +516,13 @@ impl LauncherMenu {
                     || query_ambiguous_aliases.iter().any(|alias| alias == resolved)
             })
         };
+
+        // 1. Revalidate observed logical routes of the same stage kind (`was_btb == q_is_btb`).
         let recorded = self.stages_expecting_recorded_bases.borrow();
-        for (stable_path, obs_mask) in recorded.iter() {
+        for (stable_path, obs_mask, was_btb) in recorded.iter() {
+            if *was_btb != q_is_btb {
+                continue;
+            }
             let live_residual = normalize_for_live_canonical(stable_path, obs_mask);
             if query_keys.iter().any(|k| k == &live_residual) {
                 return true;
@@ -507,6 +545,43 @@ impl LauncherMenu {
                 .is_some_and(|keys| matches_query(&keys))
             {
                 return true;
+            }
+        }
+        drop(recorded);
+
+        // 2. Revalidate historical canonical snapshots ONLY through real non-symlink directories
+        //    at every path component (preserving case-only renames at any depth on case-insensitive
+        //    volumes without ever following a symlink placed where a moved/deleted directory lived).
+        if q_is_btb {
+            let btb_snaps = self.stages_expecting_btb_snapshots.borrow();
+            for snap_dir in btb_snaps.iter() {
+                if query_canonical_keys.iter().any(|q| {
+                    snap_dir == q
+                        || (path_is_non_symlink_dir_chain(snap_dir)
+                            && fs::canonicalize(snap_dir).ok().as_deref() == Some(q.as_path()))
+                }) {
+                    return true;
+                }
+            }
+        } else if let Some(q_parent) = q_canon_parent.as_deref() {
+            let classic_snaps = self.stages_expecting_classic_snapshots.borrow();
+            for (snap_parent, snap_stem) in classic_snaps.iter() {
+                let same_non_symlink_dir = snap_parent.as_path() == q_parent
+                    || (path_is_non_symlink_dir_chain(snap_parent)
+                        && fs::canonicalize(snap_parent).ok().as_deref() == Some(q_parent));
+                if !same_non_symlink_dir {
+                    continue;
+                }
+                let (mut exact_bases, ambiguous_aliases) =
+                    canonical_classic_entry_keys(q_parent, snap_stem);
+                for alias in ambiguous_aliases {
+                    if !exact_bases.contains(&alias) {
+                        exact_bases.push(alias);
+                    }
+                }
+                if matches_query(&exact_bases) {
+                    return true;
+                }
             }
         }
         false
@@ -4236,6 +4311,17 @@ fn canonical_classic_entry_keys(
     (vec![base], fallback_ambiguous)
 }
 
+fn path_is_non_symlink_dir_chain(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if !fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    !cur.as_os_str().is_empty()
+}
+
 fn stage_canonical_keys_cached(
     stage_base: &Path,
     required_classic_parent: Option<&Path>,
@@ -4294,12 +4380,14 @@ fn stage_canonical_keys_with_aliases(stage_base: &Path) -> (Vec<PathBuf>, Vec<Pa
 
 struct StageExpectationLookup {
     keys: Vec<PathBuf>,
-    recorded_entry: (PathBuf, Vec<bool>),
+    recorded_entry: (PathBuf, Vec<bool>, bool),
     canonical_keys: Vec<PathBuf>,
     ambiguous_aliases: Vec<PathBuf>,
+    is_btb: bool,
 }
 
 fn stage_expectation_keys(stage_base: &Path) -> StageExpectationLookup {
+    let is_btb = rbr_formats::btb::is_btb_stage_dir(stage_base);
     let stable = normalize_stable_path(stage_base);
     let (collapsed, obs_mask) = normalize_path_with_parent_mask(stage_base, None);
     let (canonical_keys, ambiguous_aliases) = stage_canonical_keys_with_aliases(stage_base);
@@ -4315,9 +4403,10 @@ fn stage_expectation_keys(stage_base: &Path) -> StageExpectationLookup {
     }
     StageExpectationLookup {
         keys,
-        recorded_entry: (stable, obs_mask),
+        recorded_entry: (stable, obs_mask, is_btb),
         canonical_keys,
         ambiguous_aliases,
+        is_btb,
     }
 }
 
