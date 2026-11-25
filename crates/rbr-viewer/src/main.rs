@@ -5806,6 +5806,89 @@ mod tests {
                         );
                     }
 
+                    // Round 21 Finding #1: Unicode case aliases (e.g. Greek `ς` vs `Σ` on APFS)
+                    // must NOT be dropped by a `to_lowercase()` pre-filter after mount retarget!
+                    let uni_with_mat = rec_root.join("Maps/UniWithMat");
+                    let uni_no_mat = rec_root.join("Maps/UniNoMat");
+                    for d in [&uni_with_mat, &uni_no_mat] {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        uni_with_mat.join("TRACK-993_ςn.col"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.mat"),
+                        uni_with_mat.join("TRACK-993_ςn.mat"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        uni_no_mat.join("track-993_ΣN.col"),
+                    )
+                    .unwrap();
+                    let uni_mount = rec_root.join("Maps/UnicodeMount");
+                    let _ = std::fs::remove_file(&uni_mount);
+                    symlink(&uni_with_mat, &uni_mount).unwrap();
+                    let _ = rec_menu.garage_setup_override_for(
+                        &car_sgc,
+                        "Maps/UnicodeMount/TRACK-993_ςn",
+                        "dry",
+                    );
+                    std::fs::remove_file(&uni_mount).unwrap();
+                    symlink(&uni_no_mat, &uni_mount).unwrap();
+                    if uni_mount.join("TRACK-993_ςn.col").is_file() {
+                        assert!(
+                            rec_menu
+                                .garage_setup_override_for(
+                                    &car_sgc,
+                                    "Maps/UnicodeMount/track-993_ΣN",
+                                    "dry",
+                                )
+                                .is_none(),
+                            "Unicode case alias (ς vs Σ) on APFS must NOT authorize Gravel override after mount retarget"
+                        );
+                    }
+
+                    // Round 21 Finding #2: hard-linked symlink names (`HardSnow.col` hard-linked
+                    // to `HardGravel.col`, only `HardSnow.mat` exists) must stay distinct stages!
+                    let hl_dir = rec_root.join("Maps/HardLinkSymlinks");
+                    let _ = std::fs::create_dir_all(&hl_dir);
+                    let shared_geom = hl_dir.join("shared_geom.col");
+                    std::fs::copy(game_root.join("Maps/track-13_O.col"), &shared_geom).unwrap();
+                    let hl_snow_col = hl_dir.join("HardSnow.col");
+                    let hl_gravel_col = hl_dir.join("HardGravel.col");
+                    let _ = std::fs::remove_file(&hl_snow_col);
+                    let _ = std::fs::remove_file(&hl_gravel_col);
+                    symlink(&shared_geom, &hl_snow_col).unwrap();
+                    if std::fs::hard_link(&hl_snow_col, &hl_gravel_col).is_ok() {
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.mat"),
+                            hl_dir.join("HardSnow.mat"),
+                        )
+                        .unwrap();
+                        let _ = rec_menu.garage_setup_override_for(
+                            &car_sgc,
+                            "Maps/HardLinkSymlinks/HardSnow",
+                            "dry",
+                        );
+                        assert!(
+                            matches!(
+                                rec_menu.garage_setup_override_for(
+                                    &car_sgc,
+                                    "Maps/HardLinkSymlinks/HardGravel",
+                                    "dry",
+                                ),
+                                Some(super::LaunchSetupOverride::Garage {
+                                    surface: rbr_physics::StageSurface::Gravel,
+                                    ..
+                                })
+                            ),
+                            "hard-linked symlink HardGravel.col must remain distinct from HardSnow.col"
+                        );
+                    }
+
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
                     //     its explicit-sidecar expectation even after the broken link is removed:
                     //     Hotseat must NOT apply Gravel and Garage must NOT overwrite Gravel save!

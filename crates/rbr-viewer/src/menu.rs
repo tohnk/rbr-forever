@@ -453,28 +453,30 @@ impl LauncherMenu {
             return true;
         }
         drop(set);
-        let q_name_low = query_canonical
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase());
         let q_is_btb = rbr_formats::btb::is_btb_stage_dir(query_stage_base);
+        let q_canon_parent = (!q_is_btb)
+            .then(|| query_canonical.parent().map(Path::to_path_buf))
+            .flatten();
+        let mut parent_cache: std::collections::HashMap<PathBuf, Option<PathBuf>> =
+            std::collections::HashMap::new();
         let recorded = self.stages_expecting_recorded_bases.borrow();
         for (stable_path, obs_mask) in recorded.iter() {
-            if !q_is_btb
-                && stable_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_lowercase())
-                    != q_name_low
-            {
-                continue;
-            }
             let live_residual = normalize_for_live_canonical(stable_path, obs_mask);
             if query_keys.iter().any(|k| k == &live_residual) {
                 return true;
             }
-            if stage_canonical_key(&live_residual) == query_canonical {
+            if stage_canonical_key_cached(&live_residual, q_canon_parent.as_deref(), &mut parent_cache)
+                .is_some_and(|c| c == query_canonical)
+            {
                 return true;
             }
-            if stable_path != &live_residual && stage_canonical_key(stable_path) == query_canonical
+            if stable_path != &live_residual
+                && stage_canonical_key_cached(
+                    stable_path,
+                    q_canon_parent.as_deref(),
+                    &mut parent_cache,
+                )
+                .is_some_and(|c| c == query_canonical)
             {
                 return true;
             }
@@ -3999,17 +4001,37 @@ fn canonical_classic_entry_base(canon_parent: &Path, stem_name: &std::ffi::OsStr
         } else {
             // Sidecar/col itself is a symlink: resolve its exact on-disk entry name inside
             // `canon_parent` (for case-insensitive volumes) without following the file symlink
-            // into a shared target file.
+            // into a shared target file and without merging distinct hard-linked symlink names.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 let target_id = (lmeta.dev(), lmeta.ino());
+                let wanted_name = candidate.file_name();
                 if let Ok(entries) = fs::read_dir(canon_parent) {
+                    let mut same_inode_names = Vec::new();
                     for entry in entries.flatten() {
                         if let Ok(em) = entry.metadata()
                             && (em.dev(), em.ino()) == target_id
                         {
-                            return canon_parent.join(entry.file_name()).with_extension("");
+                            let fname = entry.file_name();
+                            if wanted_name == Some(fname.as_os_str()) {
+                                return canon_parent.join(fname).with_extension("");
+                            }
+                            same_inode_names.push(fname);
+                        }
+                    }
+                    if same_inode_names.len() == 1 {
+                        return canon_parent.join(&same_inode_names[0]).with_extension("");
+                    }
+                    if let Some(wanted_low) = wanted_name.map(|n| n.to_string_lossy().to_lowercase())
+                    {
+                        let mut case_matches = same_inode_names
+                            .iter()
+                            .filter(|n| n.to_string_lossy().to_lowercase() == wanted_low);
+                        if let Some(first) = case_matches.next()
+                            && case_matches.next().is_none()
+                        {
+                            return canon_parent.join(first).with_extension("");
                         }
                     }
                 }
@@ -4018,6 +4040,35 @@ fn canonical_classic_entry_base(canon_parent: &Path, stem_name: &std::ffi::OsStr
         }
     }
     base
+}
+
+fn stage_canonical_key_cached(
+    stage_base: &Path,
+    required_classic_parent: Option<&Path>,
+    parent_cache: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    if rbr_formats::btb::is_btb_stage_dir(stage_base) {
+        if required_classic_parent.is_some() {
+            return None;
+        }
+        return Some(
+            fs::canonicalize(stage_base)
+                .unwrap_or_else(|_| normalize_path_with_parent_mask(stage_base, None).0),
+        );
+    }
+    let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name()) else {
+        return Some(normalize_path_with_parent_mask(stage_base, None).0);
+    };
+    let canon_parent = parent_cache
+        .entry(parent.to_path_buf())
+        .or_insert_with(|| fs::canonicalize(parent).ok())
+        .clone()?;
+    if let Some(req_parent) = required_classic_parent
+        && canon_parent.as_path() != req_parent
+    {
+        return None;
+    }
+    Some(canonical_classic_entry_base(&canon_parent, name))
 }
 
 fn stage_canonical_key(stage_base: &Path) -> PathBuf {
