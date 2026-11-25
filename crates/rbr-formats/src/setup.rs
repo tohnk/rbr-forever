@@ -116,6 +116,13 @@ pub struct CarSetupRanges {
     pub center_diff_torque: RangeSpec,
     pub front_diff_torque: RangeSpec,
     pub rear_diff_torque: RangeSpec,
+    /// NGP 7.5 diff lock map bounds (`*DiffMapLockPct{Min,Max}_NGP / 100.0`, `NGP.dll!0x1005d0d0`).
+    pub center_diff_lock_min: f32,
+    pub center_diff_lock_max: f32,
+    pub front_diff_lock_min: f32,
+    pub front_diff_lock_max: f32,
+    pub rear_diff_lock_min: f32,
+    pub rear_diff_lock_max: f32,
     pub bumpstop_stiffness_front: RangeSpec,
     pub bumpstop_damping_bump_front: RangeSpec,
     pub bumpstop_damping_rebound_front: RangeSpec,
@@ -140,6 +147,12 @@ impl Default for CarSetupRanges {
             center_diff_torque: RangeSpec::new(0.0, 6_000.0, 50.0),
             front_diff_torque: RangeSpec::new(0.0, 500.0, 10.0),
             rear_diff_torque: RangeSpec::new(0.0, 500.0, 10.0),
+            center_diff_lock_min: 0.0,
+            center_diff_lock_max: 1.0,
+            front_diff_lock_min: 0.0,
+            front_diff_lock_max: 1.0,
+            rear_diff_lock_min: 0.0,
+            rear_diff_lock_max: 1.0,
             bumpstop_stiffness_front: RangeSpec::new(50_000.0, 600_000.0, 5_000.0),
             bumpstop_damping_bump_front: RangeSpec::new(2_000.0, 60_000.0, 500.0),
             bumpstop_damping_rebound_front: RangeSpec::new(2_000.0, 60_000.0, 500.0),
@@ -185,6 +198,20 @@ impl CarSetupRanges {
                 read_range(drv, "CenterDiffTorque", ranges.center_diff_torque);
             ranges.front_diff_torque = read_range(drv, "FrontDiffTorque", ranges.front_diff_torque);
             ranges.rear_diff_torque = read_range(drv, "RearDiffTorque", ranges.rear_diff_torque);
+            let read_lock_bounds = |prefix: &str| -> (f32, f32) {
+                let lo = drv
+                    .field_f64(&format!("{prefix}DiffMapLockPctMin_NGP"))
+                    .and_then(finite_f32)
+                    .map_or(0.0, |v| (v * 0.01).clamp(0.0, 1.0));
+                let hi = drv
+                    .field_f64(&format!("{prefix}DiffMapLockPctMax_NGP"))
+                    .and_then(finite_f32)
+                    .map_or(1.0, |v| (v * 0.01).clamp(lo, 1.0));
+                (lo, hi)
+            };
+            (ranges.center_diff_lock_min, ranges.center_diff_lock_max) = read_lock_bounds("Center");
+            (ranges.front_diff_lock_min, ranges.front_diff_lock_max) = read_lock_bounds("Front");
+            (ranges.rear_diff_lock_min, ranges.rear_diff_lock_max) = read_lock_bounds("Rear");
             // NGP 7.5 per-axle bumpstop bounds (`NGP.dll!0x100599d0`).
             let bs_stiff = read_range_suffixed(
                 drv,
@@ -225,7 +252,8 @@ impl CarSetupRanges {
             }
             if let Some(wh) = root.sub_block(&format!("WheelOptions{suf}")) {
                 if let Some(n) = wh.field_i64("nTopMountPositions") {
-                    c.top_mount_slots = n.clamp(1, 16) as u32;
+                    // `nTopMountPositions` is the maximum zero-based slot index (`0` = 1 slot, `6` = 7 slots).
+                    c.top_mount_slots = (n.clamp(0, 15) + 1) as u32;
                 }
                 c.steering_rod_length = read_range(wh, "SteeringRod", c.steering_rod_length);
                 c.wheel_axis_inclination =
@@ -349,10 +377,20 @@ pub struct CarSetupDoc {
     pub left_foot_brake_threshold: f32,
     pub center_diff_throttle: [f32; 11],
     pub center_diff_brake: [f32; 11],
+    pub center_diff_speed_vel: [f32; 11],
+    pub center_diff_speed_factor: [f32; 11],
+    pub lf_center_diff_throttle: [f32; 11],
+    pub lf_center_diff_brake: [f32; 11],
+    pub lf_center_diff_speed_vel: [f32; 11],
+    pub lf_center_diff_speed_factor: [f32; 11],
     pub front_diff_throttle: [f32; 11],
     pub front_diff_brake: [f32; 11],
+    pub front_diff_speed_vel: [f32; 11],
+    pub front_diff_speed_factor: [f32; 11],
     pub rear_diff_throttle: [f32; 11],
     pub rear_diff_brake: [f32; 11],
+    pub rear_diff_speed_vel: [f32; 11],
+    pub rear_diff_speed_factor: [f32; 11],
     /// `[LF, RF, LB, RB]`.
     pub corners: [CornerSetup; 4],
     /// Tyre compound index (`0` = dry/normal, `1` = intermediate, `2` = wet, `3` = gravel, `4` = snow).
@@ -386,10 +424,20 @@ impl Default for CarSetupDoc {
             left_foot_brake_threshold: 0.2,
             center_diff_throttle: [0.0, 0.05, 0.08, 0.12, 0.18, 0.25, 0.35, 0.45, 0.60, 0.80, 1.0],
             center_diff_brake: [0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 0.70, 1.0, 1.0, 1.0, 1.0],
+            center_diff_speed_vel: [0.0, 5.56, 11.1, 16.7, 22.2, 27.8, 33.3, 38.9, 44.4, 50.0, 55.6],
+            center_diff_speed_factor: [0.0; 11],
+            lf_center_diff_throttle: [0.0; 11],
+            lf_center_diff_brake: [0.0; 11],
+            lf_center_diff_speed_vel: [0.0, 5.56, 11.1, 16.7, 22.2, 27.8, 33.3, 38.9, 44.4, 50.0, 55.6],
+            lf_center_diff_speed_factor: [0.0; 11],
             front_diff_throttle: [0.35; 11],
             front_diff_brake: [0.20; 11],
+            front_diff_speed_vel: [0.0, 5.56, 11.1, 16.7, 22.2, 27.8, 33.3, 38.9, 44.4, 50.0, 55.6],
+            front_diff_speed_factor: [0.0; 11],
             rear_diff_throttle: [0.40; 11],
             rear_diff_brake: [0.25; 11],
+            rear_diff_speed_vel: [0.0, 5.56, 11.1, 16.7, 22.2, 27.8, 33.3, 38.9, 44.4, 50.0, 55.6],
+            rear_diff_speed_factor: [0.0; 11],
             corners: [CornerSetup::default(); 4],
             tyre_compound_idx: 0,
         }
@@ -490,10 +538,28 @@ impl CarSetupDoc {
             }
             read_diff_curve(vcu, "CenterDiffThrottle", &mut s.center_diff_throttle);
             read_diff_curve(vcu, "CenterDiffBrake", &mut s.center_diff_brake);
+            read_diff_curve(vcu, "CenterSpeedMapVelocity", &mut s.center_diff_speed_vel);
+            read_diff_curve(vcu, "CenterSpeedMapFactor", &mut s.center_diff_speed_factor);
+            read_diff_curve(vcu, "LFCenterDiffThrottle", &mut s.lf_center_diff_throttle);
+            read_diff_curve(vcu, "LFCenterDiffBrake", &mut s.lf_center_diff_brake);
+            read_diff_curve(
+                vcu,
+                "LFCenterSpeedMapVelocity",
+                &mut s.lf_center_diff_speed_vel,
+            );
+            read_diff_curve(
+                vcu,
+                "LFCenterSpeedMapFactor",
+                &mut s.lf_center_diff_speed_factor,
+            );
             read_diff_curve(vcu, "FrontDiffThrottle", &mut s.front_diff_throttle);
             read_diff_curve(vcu, "FrontDiffBrake", &mut s.front_diff_brake);
+            read_diff_curve(vcu, "FrontSpeedMapVelocity", &mut s.front_diff_speed_vel);
+            read_diff_curve(vcu, "FrontSpeedMapFactor", &mut s.front_diff_speed_factor);
             read_diff_curve(vcu, "RearDiffThrottle", &mut s.rear_diff_throttle);
             read_diff_curve(vcu, "RearDiffBrake", &mut s.rear_diff_brake);
+            read_diff_curve(vcu, "RearSpeedMapVelocity", &mut s.rear_diff_speed_vel);
+            read_diff_curve(vcu, "RearSpeedMapFactor", &mut s.rear_diff_speed_factor);
         }
 
         let suffixes = ["LF", "RF", "LB", "RB"];
@@ -741,10 +807,28 @@ impl CarSetupDoc {
         ));
         write_diff_curve(&mut s, "CenterDiffThrottle", &self.center_diff_throttle);
         write_diff_curve(&mut s, "CenterDiffBrake", &self.center_diff_brake);
+        write_diff_curve(&mut s, "CenterSpeedMapVelocity", &self.center_diff_speed_vel);
+        write_diff_curve(&mut s, "CenterSpeedMapFactor", &self.center_diff_speed_factor);
+        write_diff_curve(&mut s, "LFCenterDiffThrottle", &self.lf_center_diff_throttle);
+        write_diff_curve(&mut s, "LFCenterDiffBrake", &self.lf_center_diff_brake);
+        write_diff_curve(
+            &mut s,
+            "LFCenterSpeedMapVelocity",
+            &self.lf_center_diff_speed_vel,
+        );
+        write_diff_curve(
+            &mut s,
+            "LFCenterSpeedMapFactor",
+            &self.lf_center_diff_speed_factor,
+        );
         write_diff_curve(&mut s, "FrontDiffThrottle", &self.front_diff_throttle);
         write_diff_curve(&mut s, "FrontDiffBrake", &self.front_diff_brake);
+        write_diff_curve(&mut s, "FrontSpeedMapVelocity", &self.front_diff_speed_vel);
+        write_diff_curve(&mut s, "FrontSpeedMapFactor", &self.front_diff_speed_factor);
         write_diff_curve(&mut s, "RearDiffThrottle", &self.rear_diff_throttle);
         write_diff_curve(&mut s, "RearDiffBrake", &self.rear_diff_brake);
+        write_diff_curve(&mut s, "RearSpeedMapVelocity", &self.rear_diff_speed_vel);
+        write_diff_curve(&mut s, "RearSpeedMapFactor", &self.rear_diff_speed_factor);
         s.push_str("   )\n");
 
         let suffixes = ["LF", "RF", "LB", "RB"];
@@ -964,30 +1048,83 @@ pub fn validate_ngp_setup_bounds(
         );
     }
 
-    // Exact `NGP.dll!0x1005d0d0` drivetrain-topology diff map clamping:
-    // - Active: all 11 knots valid in [0.0, 1.0]
-    // - Mechanical: knot 0 valid in [0.0, 1.0], knots 1..10 forced to 0.0
-    // - Open: all 11 knots forced to 0.0
-    let mut clamp_map = |curve: &mut [f32; 11], topo: NgpDiffTopology| {
+    // Per-corner tyre pressure bounds (`NGP.dll!0x1005ab90 -> 0x10006610`).
+    for i in 0..4 {
+        check(
+            &mut setup.corners[i].tyre_pressure_pa,
+            ranges.corners[i].tyre_pressure.min,
+            ranges.corners[i].tyre_pressure.max,
+        );
+    }
+
+    // Exact `NGP.dll!0x1005d0d0` drivetrain-topology diff map clamping with car-specific
+    // `*DiffMapLockPct{Min,Max}_NGP` bounds clamped per knot BEFORE interpolation:
+    // - Active: all 11 knots of throttle/brake/speed/LFB maps valid in `[lock_min, lock_max]`
+    // - Mechanical: knot 0 of throttle/brake valid in `[lock_min, lock_max]`, knots 1..10 &
+    //   all speed/LFB knots forced to `0.0`
+    // - Open: all 11 knots of every map forced to `0.0`
+    fn clamp_tb_map(curve: &mut [f32; 11], topo: NgpDiffTopology, min_l: f32, max_l: f32) -> usize {
+        let mut count = 0usize;
+        let min_c = min_l.clamp(0.0, 1.0);
+        let max_c = max_l.clamp(min_c, 1.0);
         for (k, val) in curve.iter_mut().enumerate() {
             let (lo, hi) = match topo {
-                NgpDiffTopology::Active => (0.0, 1.0),
+                NgpDiffTopology::Active => (min_c, max_c),
                 NgpDiffTopology::Mechanical => {
-                    if k == 0 { (0.0, 1.0) } else { (0.0, 0.0) }
+                    if k == 0 { (min_c, max_c) } else { (0.0, 0.0) }
                 }
                 NgpDiffTopology::Open => (0.0, 0.0),
             };
             if !clamp_ngp_setup_param(val, lo, hi) {
-                resets += 1;
+                count += 1;
             }
         }
-    };
-    clamp_map(&mut setup.center_diff_throttle, center_topo);
-    clamp_map(&mut setup.center_diff_brake, center_topo);
-    clamp_map(&mut setup.front_diff_throttle, front_topo);
-    clamp_map(&mut setup.front_diff_brake, front_topo);
-    clamp_map(&mut setup.rear_diff_throttle, rear_topo);
-    clamp_map(&mut setup.rear_diff_brake, rear_topo);
+        count
+    }
+    fn clamp_active_only_map(
+        curve: &mut [f32; 11],
+        topo: NgpDiffTopology,
+        min_l: f32,
+        max_l: f32,
+    ) -> usize {
+        let mut count = 0usize;
+        let min_c = min_l.clamp(0.0, 1.0);
+        let max_c = max_l.clamp(min_c, 1.0);
+        let (lo, hi) = match topo {
+            NgpDiffTopology::Active => (min_c, max_c),
+            NgpDiffTopology::Mechanical | NgpDiffTopology::Open => (0.0, 0.0),
+        };
+        for val in curve.iter_mut() {
+            if !clamp_ngp_setup_param(val, lo, hi) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    let (c_lo, c_hi) = (ranges.center_diff_lock_min, ranges.center_diff_lock_max);
+    let (f_lo, f_hi) = (ranges.front_diff_lock_min, ranges.front_diff_lock_max);
+    let (r_lo, r_hi) = (ranges.rear_diff_lock_min, ranges.rear_diff_lock_max);
+
+    resets += clamp_tb_map(&mut setup.center_diff_throttle, center_topo, c_lo, c_hi);
+    resets += clamp_tb_map(&mut setup.center_diff_brake, center_topo, c_lo, c_hi);
+    resets += clamp_active_only_map(&mut setup.center_diff_speed_factor, center_topo, c_lo, c_hi);
+    resets += clamp_active_only_map(&mut setup.lf_center_diff_throttle, center_topo, c_lo, c_hi);
+    resets += clamp_active_only_map(&mut setup.lf_center_diff_brake, center_topo, c_lo, c_hi);
+    resets += clamp_active_only_map(
+        &mut setup.lf_center_diff_speed_factor,
+        center_topo,
+        c_lo,
+        c_hi,
+    );
+
+    resets += clamp_tb_map(&mut setup.front_diff_throttle, front_topo, f_lo, f_hi);
+    resets += clamp_tb_map(&mut setup.front_diff_brake, front_topo, f_lo, f_hi);
+    resets += clamp_active_only_map(&mut setup.front_diff_speed_factor, front_topo, f_lo, f_hi);
+
+    resets += clamp_tb_map(&mut setup.rear_diff_throttle, rear_topo, r_lo, r_hi);
+    resets += clamp_tb_map(&mut setup.rear_diff_brake, rear_topo, r_lo, r_hi);
+    resets += clamp_active_only_map(&mut setup.rear_diff_speed_factor, rear_topo, r_lo, r_hi);
     resets
 }
 

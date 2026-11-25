@@ -266,8 +266,11 @@ impl SurfaceMaterial {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WheelTyreOverride {
     pub performance: Option<f32>,
+    /// Positive multiplier scaling all four pressure lookup knots (`TyreDef+0xfc`, `NGP!0x1005add4`).
+    pub pressure_func_ftr: Option<f32>,
     pub carcass_radius: Option<f32>,
     pub tread_depth: Option<f32>,
+    pub carcass_thickness: Option<f32>,
     pub carcass_width: Option<f32>,
     pub tread_width: Option<f32>,
     pub sidewall_height: Option<f32>,
@@ -289,6 +292,8 @@ pub struct TyreCompound {
     /// Bare metal rim radius (`RimRadius` in `tyres.lsp`, default `0.240 m`) used when deflated/flat.
     pub rim_radius: f32,
     pub tread_depth: f32,
+    /// Structural carcass thickness (`CarcassThickness` in `tyres.lsp`, default `0.005 m`).
+    pub carcass_thickness: f32,
     pub carcass_width: f32,
     pub tread_width: f32,
     pub tread_coverage: f32,
@@ -299,6 +304,11 @@ pub struct TyreCompound {
     pub carcass_stiffness_lateral: f32,
     pub carcass_stiffness_torsional: f32,
     pub carcass_stiffness_vertical: f32,
+    /// Geometry-derived thermal masses (kg) and internal air cavity volume (m³) (`NGP!0x1005b053–0x1005b166`).
+    pub mass_skin_kg: f32,
+    pub mass_tread_kg: f32,
+    pub mass_carcass_kg: f32,
+    pub gas_volume_m3: f32,
     /// Per-car tyre grip/stiffness performance multiplier (`Performance_NGP`, default `1.0`).
     pub performance_scale: f32,
     /// Nominal operating temperature in Kelvin (`NGP.dll!0x1005ab90` lines 185-208).
@@ -307,12 +317,13 @@ pub struct TyreCompound {
     pub surface_friction: [f32; 6],
     /// Wetness slope per surface type (`WetSlope_T0..T5`).
     pub wet_slope: [f32; 6],
-    /// Inflation pressure knots (Pa, `[0, 150k, 300k, 500k]`) and stiffness factors (`StfFct_P0..3`).
+    /// Inflation pressure knots (Pa, `[0, 150k, 300k, 500k] * PressureFuncFtr`) and stiffness factors (`StfFct_P0..3`).
     pub pressure_knots_pa: [f32; 4],
     pub stiffness_pressure_factor: [f32; 4],
-    /// Exact NGP 7.5 temperature knots (Kelvin) and rubber friction multipliers (`RubMyFct_T0..7`).
+    /// Exact NGP 7.5 temperature knots (Kelvin), rubber friction (`RubMyFct_T0..7`), and wear (`RubWear_T0..7`).
     pub temp_knots_k: [f32; 8],
     pub rubber_grip_temp_factor: [f32; 8],
+    pub rubber_wear_temp_factor: [f32; 8],
     /// Exact load knots (N, `[0, 2k, 3k, 4k, 5k, 6k, 9k, 20k] * mass_scale`).
     pub load_knots_n: [f32; 8],
     /// Cornering stiffness across 8 load bins (`CrnStf_L0..L7`, N/rad).
@@ -330,8 +341,38 @@ pub struct TyreCompound {
 }
 
 impl TyreCompound {
-    /// Applies NGP 7.5 car-mass scaling (`NGP.dll!0x100b7f20` / `0x1005ab90`), `Performance_NGP`,
-    /// and per-wheel geometry overrides (`CarcassRadius_NGP`, `TreadWidth_NGP`, etc.).
+    /// Recomputes geometry-derived skin, bulk tread, carcass thermal masses (kg) and internal
+    /// cavity air volume (m³), matching `NGP.dll!0x1005b053–0x1005b166`.
+    ///
+    /// Provenance: ngp_dll:0x1005ab90
+    pub fn recompute_thermal_masses(&mut self) {
+        use std::f32::consts::PI;
+        let r_carc = self.carcass_radius.max(0.10);
+        let tread_d = self.tread_depth.max(0.001);
+        let r_out = r_carc + tread_d;
+        let two_t_carc = (2.0 * self.carcass_thickness.max(0.001)).min(r_carc * 0.5);
+        let r_inner = (r_carc - two_t_carc).max(0.05);
+        let r_rim_side = (r_out - self.sidewall_height.max(0.02)).clamp(0.05, r_inner - 0.002);
+        let w_tread = self.tread_width.max(0.05);
+        let w_carc = self.carcass_width.max(0.05);
+        let w_avg = 0.5 * (w_tread + w_carc);
+        let cov = self.tread_coverage.clamp(0.05, 1.5);
+
+        let ring_gas_area = PI * (r_inner * r_inner - r_rim_side * r_rim_side).max(1e-4);
+        self.gas_volume_m3 = (ring_gas_area * w_avg).max(1e-4);
+
+        let v_tread = PI * w_tread * cov * (r_out * r_out - r_carc * r_carc).max(1e-5);
+        let m_tread_total = v_tread * 950.0;
+        self.mass_skin_kg = (m_tread_total * 0.05 * 0.125).max(1e-3);
+        self.mass_tread_kg = (m_tread_total * 0.95).max(0.1);
+
+        let v_carc = PI * w_tread * (r_carc * r_carc - r_inner * r_inner).max(1e-5)
+            + two_t_carc * ring_gas_area;
+        self.mass_carcass_kg = (v_carc * 1645.0).max(0.5);
+    }
+
+    /// Applies NGP 7.5 car-mass scaling (`NGP.dll!0x100b7f20` / `0x1005ab90`), `PressureFuncFtr_NGP`,
+    /// `Performance_NGP`, and per-wheel geometry overrides (`CarcassRadius_NGP`, `TreadWidth_NGP`, etc.).
     ///
     /// Provenance: ngp_dll:0x1005ab90, ngp_dll:0x100b7f20, ngp_dll:0x100b8080
     #[must_use]
@@ -339,7 +380,11 @@ impl TyreCompound {
         let mut out = self.clone();
 
         // NGP.dll!0x100b7f20: `scale = 0.000714 / InverseMass = car_mass * 0.000714`
-        let mass_scale = (car_mass_kg * NGP_TYRE_REF_INV_MASS).clamp(0.45, 1.80);
+        let mass_scale = if car_mass_kg.is_finite() && car_mass_kg > 0.0 {
+            (car_mass_kg * NGP_TYRE_REF_INV_MASS).clamp(0.25, 2.50)
+        } else {
+            1.0
+        };
         for i in 0..8 {
             out.load_knots_n[i] *= mass_scale;
             out.cornering_stiffness[i] *= mass_scale;
@@ -349,61 +394,96 @@ impl TyreCompound {
         out.carcass_stiffness_torsional *= mass_scale;
         out.carcass_stiffness_vertical *= mass_scale;
 
-        // NGP.dll!0x1005ab90 lines 72-94: `perf = Performance_NGP`, stiffness *= perf^2.
-        let perf = ov.performance.unwrap_or(out.performance_scale).clamp(0.5, 1.5);
+        // NGP.dll!0x1005add4-0x1005adf6: multiply all 4 pressure knots by positive `TyreDef+0xfc`.
+        if let Some(k) = ov.pressure_func_ftr
+            && k.is_finite()
+            && k > 0.0
+        {
+            for p in &mut out.pressure_knots_pa {
+                *p *= k;
+            }
+        }
+
+        // NGP.dll!0x1005adf6-0x1005af37: positive `Performance_NGP` scales stiffness by `perf^2`;
+        // nonpositive values (`<= 0.0`) fall back to `1.0` without scaling.
+        let raw_perf = ov.performance.unwrap_or(out.performance_scale);
+        let perf = if raw_perf.is_finite() && raw_perf > 0.0 {
+            raw_perf
+        } else {
+            1.0
+        };
         out.performance_scale = perf;
-        let perf_sq = perf * perf;
-        for i in 0..8 {
-            out.cornering_stiffness[i] *= perf_sq;
-            out.traction_stiffness[i] *= perf_sq;
+        if raw_perf.is_finite() && raw_perf > 0.0 {
+            let perf_sq = perf * perf;
+            for i in 0..8 {
+                out.cornering_stiffness[i] *= perf_sq;
+                out.traction_stiffness[i] *= perf_sq;
+            }
         }
 
         if let Some(v) = ov.carcass_radius
+            && v.is_finite()
             && v > 0.1
         {
             out.carcass_radius = v;
         }
         if let Some(v) = ov.tread_depth
+            && v.is_finite()
             && v > 0.0
         {
             out.tread_depth = v;
         }
+        if let Some(v) = ov.carcass_thickness
+            && v.is_finite()
+            && v > 0.0
+            && (v - 0.005).abs() > f32::EPSILON
+        {
+            out.carcass_thickness = v;
+        }
         if let Some(v) = ov.carcass_width
+            && v.is_finite()
             && v > 0.05
         {
             out.carcass_width = v;
         }
         if let Some(v) = ov.tread_width
+            && v.is_finite()
             && v > 0.05
         {
             out.tread_width = v;
         }
         if let Some(v) = ov.sidewall_height
+            && v.is_finite()
             && v > 0.02
         {
             out.sidewall_height = v;
         }
         if let Some(v) = ov.tread_coverage
+            && v.is_finite()
             && v > 0.1
         {
             out.tread_coverage = v;
         }
         if let Some(v) = ov.carcass_stiffness_lateral
+            && v.is_finite()
             && v > 1_000.0
         {
             out.carcass_stiffness_lateral = v;
         }
         if let Some(v) = ov.carcass_stiffness_torsional
+            && v.is_finite()
             && v > 1_000.0
         {
             out.carcass_stiffness_torsional = v;
         }
         if let Some(v) = ov.carcass_stiffness_vertical
+            && v.is_finite()
             && v > 1_000.0
         {
             out.carcass_stiffness_vertical = v;
         }
 
+        out.recompute_thermal_masses();
         out
     }
 
@@ -434,19 +514,26 @@ impl TyreCompound {
             .clamp(0.45, 1.15)
     }
 
+    /// Interpolates rubber temperature wear multiplier (`RubWear_T0..7`) against NGP Kelvin knots
+    /// (`RBR!0x0053436e–0x0053439c`).
+    #[must_use]
+    pub fn sample_temp_wear(&self, temp_k: f32) -> f32 {
+        interp_nonuniform(&self.temp_knots_k, &self.rubber_wear_temp_factor, temp_k).max(0.0)
+    }
+
     /// Computes RBR's surface-to-tyre compatibility multiplier (`SFric_T*` + `WetSlope_T* * water`),
-    /// accounting for tyre `wetness_design` (`0x005358f0` / `0x00531c70`).
+    /// accounting for tyre `wetness_design` (`0x005358f0`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x00531c70, rbr_sse_non4gb:0x005358f0
+    /// Provenance: rbr_sse_non4gb:0x005358f0
     #[must_use]
     pub fn surface_multiplier(&self, mat: &SurfaceMaterial) -> f32 {
         self.surface_multiplier_with_wetness(mat, 0.0)
     }
 
     /// Computes RBR's surface-to-tyre compatibility multiplier blended with NGP's dynamic stage
-    /// `roadWetness` (`NGP.dll!0x10089ee0`, `0x10088370`, `0x100666f0`, `RBR!0x00531c70`).
+    /// `roadWetness` (`NGP.dll!0x10089ee0`, `0x10088370`, `0x100666f0`, `RBR!0x005358f0`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x00531c70, ngp_dll:0x10089ee0, ngp_dll:0x100666f0
+    /// Provenance: rbr_sse_non4gb:0x005358f0, ngp_dll:0x10089ee0, ngp_dll:0x100666f0
     #[must_use]
     pub fn surface_multiplier_with_wetness(&self, mat: &SurfaceMaterial, weather_wetness: f32) -> f32 {
         let idx = (mat.surface_type as usize).min(5);
@@ -461,13 +548,14 @@ impl TyreCompound {
     pub fn default_for(surface: StageSurface) -> Self {
         let index = surface.default_tyre_index();
         let (temp_knots_k, optimal_temp_k) = ngp_temperature_profile(index);
-        match surface {
+        let mut out = match surface {
             StageSurface::Tarmac => Self {
                 index,
                 name: "(tarmac_dry)".to_string(),
                 carcass_radius: 0.305,
                 rim_radius: 0.240,
                 tread_depth: 0.01,
+                carcass_thickness: 0.005,
                 carcass_width: 0.25,
                 tread_width: 0.225,
                 tread_coverage: 0.83,
@@ -478,6 +566,10 @@ impl TyreCompound {
                 carcass_stiffness_lateral: 410_000.0,
                 carcass_stiffness_torsional: 80_000.0,
                 carcass_stiffness_vertical: 250_000.0,
+                mass_skin_kg: 0.0216,
+                mass_tread_kg: 3.283,
+                mass_carcass_kg: 7.707,
+                gas_volume_m3: 0.01054,
                 performance_scale: 1.0,
                 optimal_temp_k,
                 surface_friction: [0.8, 0.8, 1.0, 0.2, 0.8, 0.7],
@@ -486,6 +578,7 @@ impl TyreCompound {
                 stiffness_pressure_factor: [0.5, 0.9, 1.1, 1.5],
                 temp_knots_k,
                 rubber_grip_temp_factor: [0.65, 0.97, 0.993, 1.0, 0.90, 0.78, 0.70, 0.65],
+                rubber_wear_temp_factor: [0.5, 0.9, 1.0, 1.07, 1.2, 3.0, 10.0, 10.0],
                 load_knots_n: RBR_LOAD_KNOTS_N,
                 cornering_stiffness: [
                     55_000.0, 60_623.0, 65_787.0, 70_692.0, 74_037.0, 78_459.0, 82_000.0, 86_000.0,
@@ -507,6 +600,7 @@ impl TyreCompound {
                 carcass_radius: 0.305,
                 rim_radius: 0.240,
                 tread_depth: 0.015,
+                carcass_thickness: 0.005,
                 carcass_width: 0.215,
                 tread_width: 0.195,
                 tread_coverage: 0.65,
@@ -517,6 +611,10 @@ impl TyreCompound {
                 carcass_stiffness_lateral: 300_000.0,
                 carcass_stiffness_torsional: 65_000.0,
                 carcass_stiffness_vertical: 210_000.0,
+                mass_skin_kg: 0.0216,
+                mass_tread_kg: 3.283,
+                mass_carcass_kg: 7.707,
+                gas_volume_m3: 0.01054,
                 performance_scale: 1.0,
                 optimal_temp_k,
                 surface_friction: [1.0, 1.0, 0.7, 0.4, 0.95, 0.75],
@@ -525,6 +623,7 @@ impl TyreCompound {
                 stiffness_pressure_factor: [0.5, 0.9, 1.1, 1.5],
                 temp_knots_k,
                 rubber_grip_temp_factor: [0.65, 0.97, 0.993, 1.0, 0.90, 0.78, 0.70, 0.65],
+                rubber_wear_temp_factor: [0.5, 0.8, 1.0, 1.4, 2.0, 4.0, 10.0, 10.0],
                 load_knots_n: RBR_LOAD_KNOTS_N,
                 cornering_stiffness: [
                     38_000.0, 42_000.0, 46_000.0, 50_000.0, 54_000.0, 58_000.0, 62_000.0, 65_000.0,
@@ -543,6 +642,7 @@ impl TyreCompound {
                 carcass_radius: 0.305,
                 rim_radius: 0.240,
                 tread_depth: 0.015,
+                carcass_thickness: 0.005,
                 carcass_width: 0.185,
                 tread_width: 0.165,
                 tread_coverage: 0.60,
@@ -553,6 +653,10 @@ impl TyreCompound {
                 carcass_stiffness_lateral: 260_000.0,
                 carcass_stiffness_torsional: 55_000.0,
                 carcass_stiffness_vertical: 200_000.0,
+                mass_skin_kg: 0.0216,
+                mass_tread_kg: 3.283,
+                mass_carcass_kg: 7.707,
+                gas_volume_m3: 0.01054,
                 performance_scale: 1.0,
                 optimal_temp_k,
                 surface_friction: [0.9, 0.8, 0.6, 1.0, 0.8, 0.75],
@@ -561,6 +665,7 @@ impl TyreCompound {
                 stiffness_pressure_factor: [0.5, 0.9, 1.1, 1.5],
                 temp_knots_k,
                 rubber_grip_temp_factor: [0.65, 0.97, 0.993, 1.0, 0.90, 0.78, 0.70, 0.65],
+                rubber_wear_temp_factor: [0.1, 0.8, 1.0, 2.0, 3.0, 4.0, 10.0, 10.0],
                 load_knots_n: RBR_LOAD_KNOTS_N,
                 cornering_stiffness: [
                     32_000.0, 36_000.0, 40_000.0, 44_000.0, 48_000.0, 51_000.0, 54_000.0, 58_000.0,
@@ -573,7 +678,9 @@ impl TyreCompound {
                 peak_slip_angle: [0.26, 0.25, 0.23, 0.22, 0.21, 0.20, 0.19, 0.18],
                 peak_slip_ratio: [0.20, 0.19, 0.18, 0.17, 0.16, 0.15, 0.14, 0.13],
             },
-        }
+        };
+        out.recompute_thermal_masses();
+        out
     }
 }
 
@@ -1083,9 +1190,13 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
     }
 
     let mut rubber_grip_temp_factor = fallback.rubber_grip_temp_factor;
-    for (t, dst) in rubber_grip_temp_factor.iter_mut().enumerate() {
+    let mut rubber_wear_temp_factor = fallback.rubber_wear_temp_factor;
+    for t in 0..8 {
         if let Some(v) = blk.field_f64(&format!("RubMyFct_T{t}")) {
-            *dst = v as f32;
+            rubber_grip_temp_factor[t] = v as f32;
+        }
+        if let Some(v) = blk.field_f64(&format!("RubWear_T{t}")) {
+            rubber_wear_temp_factor[t] = v as f32;
         }
     }
 
@@ -1116,7 +1227,7 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
         }
     }
 
-    TyreCompound {
+    let mut out = TyreCompound {
         index,
         name: blk.header.to_string(),
         carcass_radius: blk
@@ -1128,6 +1239,9 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
         tread_depth: blk
             .field_f64("TreadDepth")
             .unwrap_or(f64::from(fallback.tread_depth)) as f32,
+        carcass_thickness: blk
+            .field_f64("CarcassThickness")
+            .unwrap_or(f64::from(fallback.carcass_thickness)) as f32,
         carcass_width: blk
             .field_f64("CarcassWidth")
             .unwrap_or(f64::from(fallback.carcass_width)) as f32,
@@ -1161,6 +1275,10 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
             .field_f64("CarcassStiffnessVertical")
             .unwrap_or(f64::from(fallback.carcass_stiffness_vertical))
             as f32,
+        mass_skin_kg: fallback.mass_skin_kg,
+        mass_tread_kg: fallback.mass_tread_kg,
+        mass_carcass_kg: fallback.mass_carcass_kg,
+        gas_volume_m3: fallback.gas_volume_m3,
         performance_scale: 1.0,
         optimal_temp_k,
         surface_friction,
@@ -1169,6 +1287,7 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
         stiffness_pressure_factor,
         temp_knots_k,
         rubber_grip_temp_factor,
+        rubber_wear_temp_factor,
         load_knots_n: RBR_LOAD_KNOTS_N,
         cornering_stiffness,
         traction_stiffness,
@@ -1176,5 +1295,7 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
         traction_grip_factor,
         peak_slip_angle,
         peak_slip_ratio,
-    }
+    };
+    out.recompute_thermal_masses();
+    out
 }

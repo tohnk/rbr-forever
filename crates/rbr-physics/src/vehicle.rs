@@ -663,6 +663,11 @@ impl VehicleSim {
             ws.puncture_state = ts.puncture_state;
             ws.inflation_ratio = ts.inflation_ratio(nom_p);
             ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+            ws.tyre_surface_temp_k = ts.surface_temp_k;
+            ws.tyre_tread_temp_k = ts.tread_temp_k;
+            ws.tyre_carcass_temp_k = ts.carcass_temp_k;
+            ws.tyre_current_sector = ts.current_sector;
+            ws.tyre_sector_temps_k = ts.sector_temps_k;
             ws.tyre_sector_wear = ts.sector_wear;
         }
         self.state.spare_wheels_remaining = self.spare_wheels_remaining;
@@ -702,6 +707,15 @@ impl VehicleSim {
             for i in 0..4 {
                 self.tyre_states[i].rim_radius_m = self.wheel_tyres[i].rim_radius;
             }
+        }
+        for i in 0..4 {
+            let nom_p = self.config.wheels[i].tyre_pressure_pa;
+            let nom_r = self.config.wheels[i].radius;
+            let ts = &self.tyre_states[i];
+            let ws = &mut self.state.wheels[i];
+            ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
+            ws.inflation_ratio = ts.inflation_ratio(nom_p);
+            ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
         }
     }
 
@@ -793,11 +807,21 @@ impl VehicleSim {
             self.dynamic_props.clear();
             self.next_dynamic_prop_id = 1;
             self.spare_wheels_remaining = 2;
+            for (i, ts) in self.tyre_states.iter_mut().enumerate() {
+                *ts = TyreDynamicState::new(self.wheel_tyres[i].optimal_temp_k);
+                ts.rim_radius_m = self.wheel_tyres[i].rim_radius;
+            }
+        } else {
+            // Call-for-Help / pose-only recovery resets transient carcass contact deflection
+            // while preserving tyre puncture, wear, and thermal state.
+            for ts in &mut self.tyre_states {
+                ts.reset_contact();
+            }
         }
-        for (i, ts) in self.tyre_states.iter_mut().enumerate() {
-            *ts = TyreDynamicState::new(self.wheel_tyres[i].optimal_temp_k);
-            ts.rim_radius_m = self.wheel_tyres[i].rim_radius;
-        }
+        let any_puncture = self
+            .tyre_states
+            .iter()
+            .any(|t| t.puncture_state != TyrePunctureState::Intact);
         self.state = VehicleState {
             cog_pos_phys: cog_pos,
             car_origin_phys: car_origin,
@@ -813,7 +837,7 @@ impl VehicleSim {
             engine_coolant_temp_k: self.powertrain.engine_coolant_temp_k,
             radiator_coolant_temp_k: self.powertrain.radiator_coolant_temp_k,
             spare_wheels_remaining: self.spare_wheels_remaining,
-            any_puncture: false,
+            any_puncture,
             clutch_temp_k: self.powertrain.clutch_temp_k,
             clutch_thermal_fade: self.powertrain.clutch_thermal_fade,
             gearbox_health: 1.0,
@@ -1004,9 +1028,28 @@ impl VehicleSim {
             },
         );
 
-        // 2. Raycast all 4 wheels first so anti-roll bars see paired left/right compressions.
-        //    Effective rolling radius shrinks down to `RimRadius` when punctured/flat so the flat
-        //    corner visibly drops onto the rim and shifts static diagonal corner weights.
+        // 2. Build damaged strut kinematics once per wheel, solve the 3D McPherson hub XY
+        //    (`RBR!0x0053b900 -> 0x0053dee1 / 0x0053d5ea`), and raycast all 4 wheels first so
+        //    anti-roll bars see paired left/right compressions. Effective rolling radius shrinks
+        //    down to `RimRadius` when punctured/flat so the flat corner visibly drops onto the
+        //    rim and shifts static diagonal corner weights.
+        let damaged_struts: [crate::car_config::StrutKinematicsConfig; 4] =
+            std::array::from_fn(|i| {
+                let wcfg = &self.config.wheels[i];
+                let mut s = wcfg.strut;
+                let top_dmg = self.state.damage.top_mount_damage[i].clamp(0.0, 1.0);
+                if top_dmg > 0.0 {
+                    s.top_mount_vf += wcfg.top_mount_deform_up_axis_vf
+                        * (wcfg.top_mount_max_deform_up * top_dmg)
+                        + wcfg.top_mount_deform_side_axis_vf
+                            * (wcfg.top_mount_max_deform_side * top_dmg);
+                }
+                let hub_dmg = self.state.damage.hub_damage[i].clamp(-1.0, 1.0);
+                if hub_dmg.abs() > 0.0 {
+                    s.wheel_axis_inclination += hub_dmg * wcfg.axis_inclination_dmg_angle_rad;
+                }
+                s
+            });
         let mut hits: [Option<crate::collision::SurfaceHit>; 4] = [None, None, None, None];
         let mut compressions = [0.0f32; 4];
         let mut comp_vels = [0.0f32; 4];
@@ -1020,7 +1063,15 @@ impl VehicleSim {
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
             let eff_r = eff_radii[i];
-            let mount_vf = Vec3::new(wcfg.hub_xy_vf[0], wcfg.hub_xy_vf[1], wcfg.top_mount_vf.z);
+            let prev_travel = (wcfg.outer_droop_pos - self.state.wheels[i].compression)
+                .clamp(wcfg.inner_bump_pos - 0.04, wcfg.outer_droop_pos + 0.04);
+            let (hub_x, hub_y) = if damaged_struts[i].valid {
+                let pre_pose = damaged_struts[i].solve(prev_travel, rack_pos);
+                (pre_pose.hub_vf.x, pre_pose.hub_vf.y)
+            } else {
+                (wcfg.hub_xy_vf[0], wcfg.hub_xy_vf[1])
+            };
+            let mount_vf = Vec3::new(hub_x, hub_y, damaged_struts[i].top_mount_vf.z);
             let mount_world = car_origin + rot * mount_vf;
             ray_origins[i] = mount_world;
 
@@ -1117,22 +1168,8 @@ impl VehicleSim {
             let wcfg = &self.config.wheels[i];
             let strut_travel = (wcfg.outer_droop_pos - compressions[i])
                 .clamp(wcfg.inner_bump_pos - 0.04, wcfg.outer_droop_pos + 0.04);
-            // Apply strut top-mount deformation (`RBR!0x0053ab90`) and wheel hub inclination tilt
-            // (`RBR!0x0053ab00`) directly inside the 3D McPherson strut kinematics solver.
-            let mut damaged_strut = wcfg.strut;
-            let top_dmg = self.state.damage.top_mount_damage[i].clamp(0.0, 1.0);
-            if top_dmg > 0.0 {
-                damaged_strut.top_mount_vf +=
-                    wcfg.top_mount_deform_up_axis_vf * (wcfg.top_mount_max_deform_up * top_dmg)
-                        + wcfg.top_mount_deform_side_axis_vf
-                            * (wcfg.top_mount_max_deform_side * top_dmg);
-            }
             let hub_dmg = self.state.damage.hub_damage[i].clamp(-1.0, 1.0);
-            if hub_dmg.abs() > 0.0 {
-                damaged_strut.wheel_axis_inclination +=
-                    hub_dmg * wcfg.axis_inclination_dmg_angle_rad;
-            }
-            let pose = damaged_strut.solve(strut_travel, rack_pos);
+            let pose = damaged_struts[i].solve(strut_travel, rack_pos);
 
             let (steer_angle, camber_angle, wheel_fwd_body, wheel_left_body) = if wcfg.strut.valid {
                 (
@@ -1165,83 +1202,18 @@ impl VehicleSim {
             wstate.visual_jounce_z = (compressions[i] - static_comp).clamp(-0.18, 0.22);
 
             if let Some(hit) = &hits[i] {
-                let comp = compressions[i];
                 let cvel = comp_vels[i];
 
-                // Exact C0-continuous helper + main spring (`0x0052e090` lines 315-327):
-                // Below `helper_travel`, helper and main spring compress in series (`k_series`);
-                // above `helper_travel`, helper is coil-bound at `f_bind = helper_travel * k_series`
-                // and only the main spring compresses further (zero step discontinuity!).
-                let (f_spring, helper_active) =
-                    if wcfg.helper_stiffness > 1.0 && wcfg.helper_travel > 1e-4 {
-                        let k_series = (wcfg.spring_stiffness * wcfg.helper_stiffness)
-                            / (wcfg.spring_stiffness + wcfg.helper_stiffness);
-                        if comp < wcfg.helper_travel {
-                            (comp * k_series, true)
-                        } else {
-                            (
-                                wcfg.helper_travel * k_series
-                                    + (comp - wcfg.helper_travel) * wcfg.spring_stiffness,
-                                false,
-                            )
-                        }
-                    } else {
-                        (comp * wcfg.spring_stiffness, false)
-                    };
-
-                // 4-way low-speed / high-speed damper (`NGP.dll!0x10059fe0`) with exact
-                // `RBR!0x0052dbd0` asymmetric damper fade factors (`0.7 / 0.3 / 0.8 / 0.4`).
+                // Exact RBR 1.02 + NGP 7.5 spring (`SpringLength` + helper series/coil-bind),
+                // 4-way damper (with gated HS rebound & asymmetric fade), and native bumpstop /
+                // outer-droop stop (`RBR!0x0052e090`, `0x0052dbd0`, `NGP!0x100599d0`, `0x10059fe0`).
                 let fade = self.state.damage.damper_fade[i].clamp(0.0, 1.0);
-                let f_damper = if cvel >= 0.0 {
-                    let ls_c = wcfg.damp_bump_ls * (1.0 - 0.7 * fade);
-                    let hs_c = wcfg.damp_bump_hs * (1.0 - 0.8 * fade);
-                    let low = cvel.min(wcfg.bump_hs_break) * ls_c;
-                    let high = (cvel - wcfg.bump_hs_break).max(0.0) * hs_c;
-                    low + high
-                } else {
-                    let ls_c = wcfg.damp_rebound_ls * (1.0 - 0.3 * fade);
-                    let hs_c = wcfg.damp_rebound_hs * (1.0 - 0.4 * fade);
-                    let ext = -cvel;
-                    let low = ext.min(wcfg.rebound_hs_break) * ls_c;
-                    let high = (ext - wcfg.rebound_hs_break).max(0.0) * hs_c;
-                    -(low + high)
-                };
-
-                // Progressive bumpstop (`NGP.dll!0x10059fe0` lines 36-52):
-                // Within `0 < pen <= bumpstop_range` (5 cm), stiffness scales linearly by `t = pen / range`
-                // and damping scales by `sqrt(t)` (rebound multiplied by `bumpstop_rebound_scale`);
-                // past `bumpstop_range` (hard bottom-out), stiffness is full `1.0` and bump damping
-                // reverts to stock RBR `0.3 * bumpstop_damping` (`RBR!0x0052e090` line 90).
-                let mut f_bumpstop_spring = 0.0f32;
-                let mut f_bumpstop_damp = 0.0f32;
-                let bump_start = (wcfg.max_travel - wcfg.bumpstop_range).max(0.02);
-                if comp > bump_start {
-                    let pen = comp - bump_start;
-                    let range = wcfg.bumpstop_range.max(0.01);
-                    let in_prog_zone = pen <= range;
-                    let frac = if wcfg.progressive_bumpstop && in_prog_zone {
-                        (pen / range).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    let k_bs = wcfg.bumpstop_stiffness * frac;
-                    let c_bs = if in_prog_zone {
-                        wcfg.bumpstop_damping
-                            * frac.sqrt()
-                            * if cvel < 0.0 {
-                                wcfg.bumpstop_rebound_scale
-                            } else {
-                                1.0
-                            }
-                    } else if cvel >= 0.0 {
-                        wcfg.bumpstop_damping * 0.3
-                    } else {
-                        wcfg.bumpstop_damping * wcfg.bumpstop_rebound_scale
-                    };
-                    f_bumpstop_spring = (pen * k_bs).max(0.0);
-                    f_bumpstop_damp = cvel * c_bs;
-                }
-                let f_bumpstop = (f_bumpstop_spring + f_bumpstop_damp).max(0.0);
+                let se = wcfg.evaluate_suspension(strut_travel, -cvel, fade);
+                let f_spring = se.spring_force_n;
+                let helper_active = se.helper_active;
+                let f_damper = se.damper_force_n;
+                let f_bumpstop_spring = se.bumpstop_spring_n;
+                let f_bumpstop = se.bumpstop_spring_n + se.bumpstop_damp_n;
 
                 // Tyre cannot pull the road upward (unilateral contact constraint).
                 // Apply smooth symmetric surface micro-roughness (`BumpFrequency`/`BumpAmplitude`)
@@ -1264,7 +1236,7 @@ impl VehicleSim {
                 // `NGP!0x100599d0`): triggers when `f_bumpstop_spring + f_damper > 27000 * mass_scale`,
                 // normalized by `dt * 100.0` to match RBR's 100 Hz accumulation rate at 300 Hz substeps.
                 let rbr_step_scale = (dt * 100.0).min(1.0);
-                let damper_impact_load = f_bumpstop_spring + f_damper;
+                let damper_impact_load = f_bumpstop_spring.max(0.0) + f_damper;
                 if damper_impact_load > damper_fade_thresh_n {
                     let excess = (damper_impact_load - damper_fade_thresh_n) * damper_fade_inv_span;
                     self.state.damage.damper_fade[i] = (self.state.damage.damper_fade[i]
@@ -1316,10 +1288,13 @@ impl VehicleSim {
                 let v_long = vel_patch.dot(wheel_fwd);
                 let v_lat = vel_patch.dot(wheel_left);
 
-                let tyre_heat_scale = match hit.material.surface_type {
-                    SurfaceType::Tarmac => self.config.drive.tyre_perf_pct_tarmac * 0.01,
-                    SurfaceType::Snow => self.config.drive.tyre_perf_pct_snow * 0.01,
-                    _ => self.config.drive.tyre_perf_pct_gravel * 0.01,
+                // Exact `NGP.dll!0x1005b869–0x1005b938`: `TyrePerformancePct{T,G,S}_NGP` applies
+                // ONLY to matching `(SurfaceType, tyre.index)` pairs.
+                let tyre_heat_scale = match (hit.material.surface_type, self.wheel_tyres[i].index) {
+                    (SurfaceType::Tarmac, 0..=2) => self.config.drive.tyre_perf_pct_tarmac * 0.01,
+                    (SurfaceType::Gravel, 3..=5) => self.config.drive.tyre_perf_pct_gravel * 0.01,
+                    (SurfaceType::Snow, 6) => self.config.drive.tyre_perf_pct_snow * 0.01,
+                    _ => 0.0,
                 };
 
                 // Evaluate exact RBR 1.02 + NGP 7.5 coupled tyre & wheel-spin model (L-stable
@@ -1353,9 +1328,10 @@ impl VehicleSim {
                 wstate.spin_angle = (wstate.spin_angle + wstate.angular_velocity * dt)
                     .rem_euclid(std::f32::consts::TAU);
 
-                // Apply tyre traction, rolling resistance, lateral cornering forces, and self-aligning torque.
-                let f_tyre =
-                    wheel_fwd * (tf.force_long + tf.rolling_resistance) + wheel_left * tf.force_lat;
+                // Apply tyre longitudinal and lateral contact forces (`RBR!0x005366d4..0x005366fb`:
+                // rolling resistance acts as wheel-spin torque inside `step_tyre_forces` and already
+                // manifests in `tf.force_long`, so it is NOT added a second time here).
+                let f_tyre = wheel_fwd * tf.force_long + wheel_left * tf.force_lat;
                 total_force += f_tyre;
 
                 // Wheel lateral axle impact damage (`RBR!0x0053dd30` lines 345-357, `NGP!0x10187170`:

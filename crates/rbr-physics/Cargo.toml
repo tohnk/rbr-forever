@@ -12,3 +12,6 @@ workspace = true
 glam = "0.29"
 rbr-formats = { path = "../rbr-formats" }
 thiserror = "2"
+
+[dev-dependencies]
+proptest = "1"
