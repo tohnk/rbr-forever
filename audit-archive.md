@@ -1,0 +1,15 @@
+# RSF RBR Reconstruction — Audit Archive
+
+Updated: 2026-11-25  
+Active plan: [plan.md](plan.md) · Implementation archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Core RE workflow: [workflow.md](workflow.md) · Auditor workflow: [reviewer-workflow.md](reviewer-workflow.md)
+
+---
+
+Lightweight ledger of completed audit passes (which crates/modules were audited, at which merge commit, with which verification oracles, and any deferred gap/divergence IDs). Individual bug fixes and regression tests live in git history and the workspace test suites rather than here.
+
+## Phase 5 — Post–Phase 4 Correctness & Binary-Fidelity Audits
+
+| Pass / Section | Scope (Crates / Modules) | Closed At | Auditor & Oracles Run | Deferred / Divergences |
+| --- | --- | --- | --- | --- |
+| **Section 0 — Baseline & 2-Way CodeQL Refresh** | Workspace Phase 4 baseline + 2-way CodeQL map (`ours.sqlite` ↔ `index.sqlite`) | `c5df23f` / `b79a5f4` (2026-11-24) | `cargo test --workspace --release` (`125/125`), `clippy` (`0`), `build_map.py` (`426` symbols, `0` unresolved), `build_codeql_map.py` | — |
+| **Section 1 — `rbr-formats`** | All 27 format/parser modules (30 `.rs` files in `crates/rbr-formats/`) + `.rpl`/replay/ghost viewer wiring (`crates/rbr-viewer/src/{main,menu}.rs`) | `f2039ba` (2026-11-25) | `openai/gpt-6.2-sol#max` (initial audit + 2 rounds + 4-round sign-off, 0 filter errors); `cargo-fuzz` (10/10 targets clean, ~2.93M execs, corpus-seeded from `out/rbr_game/`), `Miri` (`39/39` unit tests), `cargo test --workspace --release` (`142/142`), `clippy` (`0`), `build_map.py` (`0` unresolved) | `GAP-RPL-V8-DAMAGE-TREE` |

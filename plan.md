@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Plan & Roadmap
 
 Updated: 2026-11-24  
-Procedures, RE Methodology & Verification Gates: [workflow.md](workflow.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md)
+Procedures, RE Methodology & Verification Gates: [workflow.md](workflow.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
 
 ---
 

@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Engineering & Reverse-Engineering Workflow
 
 Updated: 2026-11-23  
-Goals & Roadmap: [plan.md](plan.md) · Phase 1 Archive: [plan-archive.md](plan-archive.md)
+Goals & Roadmap: [plan.md](plan.md) · Implementation Archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
 
 This document defines the repeatable procedures, provenance conventions, SQLite map workflows, and verification gates followed across every phase and pillar of the reconstruction.
 

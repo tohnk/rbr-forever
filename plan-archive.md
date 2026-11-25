@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Completed Phases Archive
 
 Archived: 2026-11-24  
-Active plan: [plan.md](plan.md) · Workflow & Verification Gates: [workflow.md](workflow.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md)
+Active plan: [plan.md](plan.md) · Audit archive: [audit-archive.md](audit-archive.md) · Workflow & Verification Gates: [workflow.md](workflow.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md)
 
 ---
 
