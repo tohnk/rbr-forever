@@ -6210,6 +6210,92 @@ mod tests {
                                 "retargeting DesMount to hard-linked Track_𐐀 must block Gravel override on exact DeseretNow/Track_𐐀"
                             );
                         }
+
+                        // Round 25 Finding #1: Cyrillic rounded ve `ᲀ` (U+1C80) vs `В` (U+0412)
+                        // on hard-linked symlinks (both Snow expectation retention AND unrelated
+                        // Gravel hard-link isolation).
+                        let cyr_dir = rec_root.join("Maps/CyrillicReal");
+                        let _ = std::fs::create_dir_all(&cyr_dir);
+                        let cyr_col = cyr_dir.join("Track_\u{0412}.col");
+                        let cyr_other = cyr_dir.join("CyrOther.col");
+                        let _ = std::fs::remove_file(&cyr_col);
+                        let _ = std::fs::remove_file(&cyr_other);
+                        symlink(&shared_geom, &cyr_col).unwrap();
+                        if std::fs::hard_link(&cyr_col, &cyr_other).is_ok()
+                            && cyr_dir.join("Track_\u{1C80}.col").is_file()
+                        {
+                            let cyr_mat = cyr_dir.join("TRACK_\u{0432}.mat");
+                            std::fs::copy(game_root.join("Maps/track-13_O.mat"), &cyr_mat)
+                                .unwrap();
+                            let cyr_active = rec_root.join("Maps/CyrillicActive");
+                            let _ = std::fs::remove_file(&cyr_active);
+                            symlink(&cyr_dir, &cyr_active).unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/CyrillicActive/Track_\u{1C80}",
+                                "dry",
+                            );
+                            std::fs::remove_file(&cyr_active).unwrap();
+                            std::fs::remove_file(&cyr_mat).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/CyrillicReal/Track_\u{0412}",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "Cyrillic ᲀ -> В expectation must survive symlink + .mat removal"
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/CyrillicReal/CyrOther",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "unrelated hard-linked CyrOther must remain Gravel"
+                            );
+                        }
+
+                        // Round 25 Finding #2: ASCII case-only rename of regular `.col` file
+                        // (`RealRename/Track_portable.col` -> `RealRename/track_Portable.col`)
+                        // after removing the observed symlink `ActiveRename` and `.mat` sidecar!
+                        let real_ren = rec_root.join("Maps/RealRename");
+                        let _ = std::fs::create_dir_all(&real_ren);
+                        let ren_col = real_ren.join("Track_portable.col");
+                        let ren_mat = real_ren.join("TRACK_PORTABLE.mat");
+                        std::fs::copy(game_root.join("Maps/track-13_O.col"), &ren_col).unwrap();
+                        std::fs::copy(game_root.join("Maps/track-13_O.mat"), &ren_mat).unwrap();
+                        if real_ren.join("track_Portable.col").is_file() {
+                            let active_ren = rec_root.join("Maps/ActiveRename");
+                            let _ = std::fs::remove_file(&active_ren);
+                            symlink(&real_ren, &active_ren).unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/ActiveRename/Track_portable",
+                                "dry",
+                            );
+                            std::fs::rename(&ren_col, real_ren.join("track_Portable.col"))
+                                .unwrap();
+                            std::fs::remove_file(&active_ren).unwrap();
+                            std::fs::remove_file(&ren_mat).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/RealRename/track_Portable",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "case-only rename Track_portable.col -> track_Portable.col after Active symlink & .mat removal must STILL block Gravel override"
+                            );
+                        }
                     }
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain

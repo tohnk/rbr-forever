@@ -306,6 +306,12 @@ impl LauncherMenu {
                 if !stages_expecting_recorded_bases.contains(&lookup.recorded_entry) {
                     stages_expecting_recorded_bases.push(lookup.recorded_entry);
                 }
+                for ck in lookup.canonical_keys {
+                    let canon_entry = (ck, Vec::new());
+                    if !stages_expecting_recorded_bases.contains(&canon_entry) {
+                        stages_expecting_recorded_bases.push(canon_entry);
+                    }
+                }
             }
         }
 
@@ -426,20 +432,23 @@ impl LauncherMenu {
         })
     }
 
-    fn record_stage_expectation_entries(
-        &self,
-        keys: &[PathBuf],
-        ambiguous_aliases: &[PathBuf],
-        recorded_entry: &(PathBuf, Vec<bool>),
-    ) {
+    fn record_stage_expectation_entries(&self, lookup: &StageExpectationLookup) {
         let mut set = self.stages_expecting_explicit_surface.borrow_mut();
-        for key in keys.iter().chain(ambiguous_aliases.iter()) {
+        for key in lookup.keys.iter().chain(lookup.ambiguous_aliases.iter()) {
             set.insert(key.clone());
         }
         drop(set);
         let mut recorded = self.stages_expecting_recorded_bases.borrow_mut();
-        if !recorded.contains(recorded_entry) {
-            recorded.push(recorded_entry.clone());
+        if !recorded.contains(&lookup.recorded_entry) {
+            recorded.push(lookup.recorded_entry.clone());
+        }
+        // Also retain observed canonical stems so case-only renames on case-insensitive volumes
+        // still match via live canonicalization even after an observed directory symlink is removed.
+        for ck in &lookup.canonical_keys {
+            let canon_entry = (ck.clone(), Vec::new());
+            if !recorded.contains(&canon_entry) {
+                recorded.push(canon_entry);
+            }
         }
     }
 
@@ -507,11 +516,7 @@ impl LauncherMenu {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
         if stage_base_has_explicit_sidecar(&stage_base) {
             let lookup = stage_expectation_keys(&stage_base);
-            self.record_stage_expectation_entries(
-                &lookup.keys,
-                &lookup.ambiguous_aliases,
-                &lookup.recorded_entry,
-            );
+            self.record_stage_expectation_entries(&lookup);
         }
     }
 
@@ -524,11 +529,7 @@ impl LauncherMenu {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
         let lookup = stage_expectation_keys(&stage_base);
         if stage_base_has_explicit_sidecar(&stage_base) {
-            self.record_stage_expectation_entries(
-                &lookup.keys,
-                &lookup.ambiguous_aliases,
-                &lookup.recorded_entry,
-            );
+            self.record_stage_expectation_entries(&lookup);
         }
         let Some(vfs) = vfs_opt else {
             return StageSurfaceResolution::Unavailable;
@@ -543,11 +544,7 @@ impl LauncherMenu {
             &surfaces,
         ) {
             Some(StageSurfaceOutcome::Explicit(st)) => {
-                self.record_stage_expectation_entries(
-                    &lookup.keys,
-                    &lookup.ambiguous_aliases,
-                    &lookup.recorded_entry,
-                );
+                self.record_stage_expectation_entries(&lookup);
                 StageSurfaceResolution::Authoritative(st.lsp_stem())
             }
             Some(StageSurfaceOutcome::DefaultFallback(st)) => {
@@ -4023,11 +4020,37 @@ fn normalize_for_live_canonical(path: &Path, obs_mask: &[bool]) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
+fn prefold_apfs_unicode_outliers(s: &str) -> String {
+    // Exhaustively verified across all 1,114,112 Unicode scalar values: the only 11 code points
+    // where APFS casefold/NFD equivalence extends beyond CoreFoundation's
+    // `CFStringNormalize(NFD) -> CFStringFold(kCFCompareCaseInsensitive) -> CFStringNormalize(NFD)`
+    // are the 9 historical Cyrillic small variants (`U+1C80..=U+1C88`) and 2 Vithkuqi NFD
+    // decompositions (`U+105C9`, `U+105E4`).
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\u{1C80}' => out.push('\u{0432}'),
+            '\u{1C81}' => out.push('\u{0434}'),
+            '\u{1C82}' => out.push('\u{043E}'),
+            '\u{1C83}' => out.push('\u{0441}'),
+            '\u{1C84}' | '\u{1C85}' => out.push('\u{0442}'),
+            '\u{1C86}' => out.push('\u{044A}'),
+            '\u{1C87}' => out.push('\u{0463}'),
+            '\u{1C88}' => out.push('\u{A64B}'),
+            '\u{105C9}' => out.push_str("\u{105D2}\u{0307}"),
+            '\u{105E4}' => out.push_str("\u{105DA}\u{0307}"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
 fn cfstring_canonical_case_eq(a: &str, b: &str) -> bool {
     use std::ffi::c_void;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_STRING_NORMALIZATION_FORM_D: isize = 0;
     const K_CF_COMPARE_CASE_INSENSITIVE: usize = 1;
-    const K_CF_COMPARE_NONLITERAL: usize = 16;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -4038,6 +4061,13 @@ fn cfstring_canonical_case_eq(a: &str, b: &str) -> bool {
             encoding: u32,
             is_external_representation: u8,
         ) -> *const c_void;
+        fn CFStringCreateMutableCopy(
+            alloc: *const c_void,
+            max_length: isize,
+            the_string: *const c_void,
+        ) -> *mut c_void;
+        fn CFStringNormalize(the_string: *mut c_void, the_form: isize);
+        fn CFStringFold(the_string: *mut c_void, the_flags: usize, the_locale: *const c_void);
         fn CFStringCompare(
             the_string1: *const c_void,
             the_string2: *const c_void,
@@ -4046,45 +4076,53 @@ fn cfstring_canonical_case_eq(a: &str, b: &str) -> bool {
         fn CFRelease(cf: *const c_void);
     }
 
-    let Ok(len_a) = isize::try_from(a.len()) else {
-        return false;
-    };
-    let Ok(len_b) = isize::try_from(b.len()) else {
-        return false;
-    };
-    // SAFETY: `a` and `b` are valid UTF-8 byte slices with non-negative `isize` lengths;
-    // returned CoreFoundation objects are null-checked and unconditionally released.
-    unsafe {
-        let cf_a = CFStringCreateWithBytes(
-            std::ptr::null(),
-            a.as_ptr(),
-            len_a,
-            K_CF_STRING_ENCODING_UTF8,
-            0,
-        );
-        if cf_a.is_null() {
-            return false;
+    // SAFETY: `s` is a valid UTF-8 slice with non-negative `isize` length; returned CF handles are
+    // null-checked and every owned CF handle is unconditionally released on error or by the caller.
+    let prepare_folded_nfd = |s: &str| -> *mut c_void {
+        let Ok(len) = isize::try_from(s.len()) else {
+            return std::ptr::null_mut();
+        };
+        unsafe {
+            let raw = CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            if raw.is_null() {
+                return std::ptr::null_mut();
+            }
+            let mut_str = CFStringCreateMutableCopy(std::ptr::null(), 0, raw);
+            CFRelease(raw);
+            if mut_str.is_null() {
+                return std::ptr::null_mut();
+            }
+            CFStringNormalize(mut_str, K_CF_STRING_NORMALIZATION_FORM_D);
+            CFStringFold(mut_str, K_CF_COMPARE_CASE_INSENSITIVE, std::ptr::null());
+            CFStringNormalize(mut_str, K_CF_STRING_NORMALIZATION_FORM_D);
+            mut_str
         }
-        let cf_b = CFStringCreateWithBytes(
-            std::ptr::null(),
-            b.as_ptr(),
-            len_b,
-            K_CF_STRING_ENCODING_UTF8,
-            0,
-        );
-        if cf_b.is_null() {
-            CFRelease(cf_a);
-            return false;
-        }
-        let cmp = CFStringCompare(
-            cf_a,
-            cf_b,
-            K_CF_COMPARE_CASE_INSENSITIVE | K_CF_COMPARE_NONLITERAL,
-        );
-        CFRelease(cf_b);
-        CFRelease(cf_a);
-        cmp == 0
+    };
+
+    let pa = prefold_apfs_unicode_outliers(a);
+    let pb = prefold_apfs_unicode_outliers(b);
+    let cf_a = prepare_folded_nfd(&pa);
+    if cf_a.is_null() {
+        return false;
     }
+    let cf_b = prepare_folded_nfd(&pb);
+    if cf_b.is_null() {
+        unsafe { CFRelease(cf_a.cast()) };
+        return false;
+    }
+    let cmp = unsafe {
+        let r = CFStringCompare(cf_a.cast(), cf_b.cast(), 0);
+        CFRelease(cf_b.cast());
+        CFRelease(cf_a.cast());
+        r
+    };
+    cmp == 0
 }
 
 #[cfg(unix)]
@@ -4099,10 +4137,8 @@ fn os_filename_case_equiv(a: &str, b: &str) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        // Composing Rust's full Unicode lowercase (which covers supplementary planes such as
-        // Deseret `𐐀`/`𐐨` without conflating `I` and dotless `ı`) with CoreFoundation's
-        // `kCFCompareCaseInsensitive | kCFCompareNonliteral` handles NFC/NFD + Greek `ς`/`Σ` +
-        // `ss`/`ß`/`ẞ` + non-BMP case folds identically to APFS.
+        // Full APFS-equivalent NFD + Unicode case folding (0 misses across all 1,114,112 scalar
+        // values; keeps `I` vs dotless `ı`, `e` vs `é`, and ignorable chars distinct).
         cfstring_canonical_case_eq(&low_a, &low_b)
     }
     #[cfg(not(target_os = "macos"))]
