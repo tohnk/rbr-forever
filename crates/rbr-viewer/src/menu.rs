@@ -3853,16 +3853,10 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
+        // Strip `.` only; NEVER lexically collapse `..` across normal segments because a preceding
+        // directory component may be a symlink (e.g. `Maps/Mount/../track-4_O` != `Maps/track-4_O`).
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
         }
     }
     out
@@ -3902,7 +3896,10 @@ fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
     }
-    fs::metadata(stage_base.with_extension("mat")).is_ok_and(|m| m.is_file())
+    // Classic `.mat` exists solely for surface metadata, so any present entry (including a
+    // dangling symlink) marks the stage as expecting explicit surface metadata; actual reads in
+    // `rbr-physics` still enforce regular-file guards so non-regular entries never block.
+    fs::symlink_metadata(stage_base.with_extension("mat")).is_ok()
 }
 
 fn resolve_menu_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {

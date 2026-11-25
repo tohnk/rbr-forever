@@ -5548,6 +5548,8 @@ mod tests {
 
                     // 4. Non-regular `.mat` (POSIX FIFO without writer) must NOT block `[4]` /
                     //    `resolve_stage_surface_detailed` / `load_stage`, and must fail closed!
+                    //    Run each check inside a bounded watchdog that unblocks and panics promptly
+                    //    if a regression ever blocks on the FIFO.
                     let fifo_base = rec_root.join("Maps/fifo_stage");
                     std::fs::copy(
                         game_root.join("Maps/track-13_O.col"),
@@ -5561,32 +5563,155 @@ mod tests {
                         .status()
                         .expect("spawn mkfifo");
                     assert!(mkfifo_status.success(), "mkfifo failed");
-                    let t_fifo = std::time::Instant::now();
-                    assert_eq!(
-                        rbr_physics::StageCollision::resolve_stage_surface_detailed(
-                            &fifo_base,
-                            "dry",
-                            "new",
-                            &full_db,
-                        ),
-                        None,
-                        "FIFO .mat must fail closed without blocking"
-                    );
-                    assert!(
-                        rbr_physics::StageCollision::load_stage(
-                            &fifo_base,
-                            "dry",
-                            "new",
-                            full_db.clone(),
-                        )
-                        .is_err(),
-                        "load_stage on FIFO .mat must return Err without blocking"
-                    );
-                    assert!(
-                        t_fifo.elapsed().as_secs_f32() < 1.0,
-                        "FIFO .mat check must complete immediately"
-                    );
+                    let run_bounded_fifo = |label: &str,
+                                            fifo_path: &std::path::Path,
+                                            work: Box<dyn FnOnce() -> bool + Send>| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let worker = std::thread::spawn(move || {
+                            let ok = work();
+                            let _ = tx.send(ok);
+                        });
+                        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                            Ok(ok) => {
+                                worker.join().unwrap();
+                                assert!(ok, "{label}: expected fail-closed result on FIFO .mat");
+                            }
+                            Err(_) => {
+                                let _ = std::fs::OpenOptions::new().write(true).open(fifo_path);
+                                let _ = worker.join();
+                                let _ = std::fs::remove_file(fifo_path);
+                                panic!("{label}: blocked on FIFO .mat for >2s!");
+                            }
+                        }
+                    };
+                    {
+                        let fb = fifo_base.clone();
+                        let db = full_db.clone();
+                        run_bounded_fifo(
+                            "resolve_stage_surface_detailed",
+                            &fifo_mat,
+                            Box::new(move || {
+                                rbr_physics::StageCollision::resolve_stage_surface_detailed(
+                                    &fb, "dry", "new", &db,
+                                )
+                                .is_none()
+                            }),
+                        );
+                    }
+                    {
+                        let fb = fifo_base.clone();
+                        let db = full_db.clone();
+                        run_bounded_fifo(
+                            "StageCollision::load_stage",
+                            &fifo_mat,
+                            Box::new(move || {
+                                rbr_physics::StageCollision::load_stage(&fb, "dry", "new", db)
+                                    .is_err()
+                            }),
+                        );
+                    }
                     let _ = std::fs::remove_file(&fifo_mat);
+
+                    // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
+                    //     its explicit-sidecar expectation even after the broken link is removed:
+                    //     Hotseat must NOT apply Gravel and Garage must NOT overwrite Gravel save!
+                    let dangling_classic_base = rec_root.join("Maps/dangling_classic_snow");
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        dangling_classic_base.with_extension("col"),
+                    )
+                    .unwrap();
+                    let dangling_classic_mat = dangling_classic_base.with_extension("mat");
+                    let _ = std::fs::remove_file(&dangling_classic_mat);
+                    symlink(
+                        rec_root.join("Maps/nonexistent_snow_target.mat"),
+                        &dangling_classic_mat,
+                    )
+                    .unwrap();
+                    rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                        spec: "Maps/dangling_classic_snow".to_string(),
+                        display_name: "Dangling Classic".to_string(),
+                        surface_hint: "GRAVEL".to_string(),
+                        length_km: 1.0,
+                        kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+                    });
+                    let dangling_classic_idx = rec_menu.catalog.stages.len() - 1;
+                    rec_menu.selected_stage = dangling_classic_idx;
+                    assert!(!rec_menu.reload_setup_for_selected_car());
+                    assert!(rec_menu.selected_setup_identity().is_none());
+                    // Capture Hotseat on the dangling-mat stage, switch Garage to Gravel, then remove the broken link:
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit2, false);
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyH, false);
+                    rec_menu.selected_stage = 1; // Gravel `track-4_O`
+                    assert!(rec_menu.reload_setup_for_selected_car());
+                    assert_eq!(rec_menu.setup_surface, "gravel");
+                    std::fs::remove_file(&dangling_classic_mat).unwrap();
+                    let dc_hs_cmd = rec_menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+                    match dc_hs_cmd {
+                        super::MenuCommand::LaunchDrive { setup_override, .. } => {
+                            assert!(
+                                setup_override.is_none(),
+                                "removing dangling classic .mat must NOT authorize Gravel Hotseat override"
+                            );
+                        }
+                        other => panic!("expected dangling classic Hotseat LaunchDrive, got {other:?}"),
+                    }
+                    rec_menu.open = true;
+                    rec_menu.active_hotseat = None;
+                    // Returning to that stage in Garage must STILL fail closed (no Gravel load/save!):
+                    rec_menu.selected_stage = dangling_classic_idx;
+                    assert!(
+                        !rec_menu.reload_setup_for_selected_car(),
+                        "removing dangling classic .mat must keep Garage failed closed"
+                    );
+                    assert!(rec_menu.selected_setup_identity().is_none());
+
+                    // 4c. `..` across a symlink (`Maps/Mount/../col_only_alias` where `Mount` ->
+                    //     `Outdoor/Branch`) must NOT lexically collapse onto unrelated
+                    //     `Maps/col_only_alias` and poison its legitimate `.col`-only Gravel default!
+                    let outdoor_root = rec_root.join("Outdoor");
+                    let outdoor_branch = outdoor_root.join("Branch");
+                    let _ = std::fs::create_dir_all(&outdoor_branch);
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        outdoor_root.join("col_only_alias.col"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.mat"),
+                        outdoor_root.join("col_only_alias.mat"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        rec_root.join("Maps/col_only_alias.col"),
+                    )
+                    .unwrap();
+                    let mount_sym = rec_root.join("Maps/Mount");
+                    let _ = std::fs::remove_file(&mount_sym);
+                    symlink(&outdoor_branch, &mount_sym).unwrap();
+                    // Resolve the unrelated `Maps/Mount/../col_only_alias` (which has `.mat` in Outdoor/):
+                    rec_menu.selected_stage = 1; // Gravel `track-4_O`
+                    assert!(rec_menu.reload_setup_for_selected_car());
+                    let _ = rec_menu.garage_setup_override_for(
+                        &car_sgc,
+                        "Maps/Mount/../col_only_alias",
+                        "dry",
+                    );
+                    // Unrelated genuine `.col`-only `Maps/col_only_alias` MUST still resolve Gravel!
+                    rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                        spec: "Maps/col_only_alias".to_string(),
+                        display_name: "Col Alias".to_string(),
+                        surface_hint: "GRAVEL".to_string(),
+                        length_km: 1.0,
+                        kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+                    });
+                    rec_menu.selected_stage = rec_menu.catalog.stages.len() - 1;
+                    assert!(
+                        rec_menu.reload_setup_for_selected_car(),
+                        "symlink parent-dir `Maps/Mount/../col_only_alias` must NOT poison unrelated `Maps/col_only_alias`"
+                    );
+                    assert_eq!(rec_menu.setup_surface, "gravel");
 
                     // 5. BTB stage starting with a dangling `track.ini` symlink must NOT record
                     //    an explicit expectation; repairing it to a valid no-key `[INFO]` INI
