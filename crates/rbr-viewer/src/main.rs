@@ -5604,6 +5604,49 @@ mod tests {
                             .is_none(),
                         "replacing real dir before `..` with symlink to .col-only target must NOT authorize Gravel override"
                     );
+                    // Composed real-dir `..` segments: observe `Maps/KeepDir/../CompPlain/../CompStage/track-889_N`,
+                    // replace `CompPlain` with symlink to a `.col`-only target while `KeepDir` stays real,
+                    // then query the shorter equivalent spelling `Maps/CompPlain/../CompStage/track-889_N`:
+                    let keep_dir = rec_root.join("Maps/KeepDir");
+                    let comp_plain = rec_root.join("Maps/CompPlain");
+                    let comp_stage = rec_root.join("Maps/CompStage");
+                    let comp_out_branch = rec_root.join("OutdoorComp/Branch");
+                    let comp_out_stage = rec_root.join("OutdoorComp/CompStage");
+                    for d in [&keep_dir, &comp_plain, &comp_stage, &comp_out_branch, &comp_out_stage] {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        comp_stage.join("track-889_N.col"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.mat"),
+                        comp_stage.join("track-889_N.mat"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        comp_out_stage.join("track-889_N.col"),
+                    )
+                    .unwrap();
+                    let _ = rec_menu.garage_setup_override_for(
+                        &car_sgc,
+                        "Maps/KeepDir/../CompPlain/../CompStage/track-889_N",
+                        "dry",
+                    );
+                    std::fs::remove_dir(&comp_plain).unwrap();
+                    symlink(&comp_out_branch, &comp_plain).unwrap();
+                    assert!(
+                        rec_menu
+                            .garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/CompPlain/../CompStage/track-889_N",
+                                "dry",
+                            )
+                            .is_none(),
+                        "omitting unchanged real KeepDir/.. after CompPlain swap must NOT authorize Gravel override"
+                    );
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
                     //     its explicit-sidecar expectation even after the broken link is removed:

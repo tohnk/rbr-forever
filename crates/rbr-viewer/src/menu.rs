@@ -171,10 +171,17 @@ pub struct LauncherMenu {
     /// `(car_folder, car_sgc_rel, stage_spec_opt, condition_idx)` for which the currently loaded
     /// `setup_doc` / `setup_identity` / `setup_surface` was authoritatively verified.
     setup_selection_context: Option<(String, String, Option<String>, usize)>,
-    /// Canonical stage base paths previously observed with explicit surface metadata (`.mat` or
-    /// BTB `track.ini` `[INFO].physics`). Persists across stage/car/weather changes and resets so
-    /// losing a stage's surface sidecar is never mistaken for a genuine `.col`-only Gravel default.
+    /// Canonical and logical stage base paths previously observed with explicit surface metadata
+    /// (`.mat` or BTB `track.ini` `[INFO].physics`). Persists across stage/car/weather changes and
+    /// resets so losing a stage's surface sidecar is never mistaken for a genuine `.col`-only
+    /// Gravel default.
     stages_expecting_explicit_surface: RefCell<HashSet<PathBuf>>,
+    /// Observed stage paths that collapsed at least one real non-symlink `dir/..` segment at
+    /// observation time, paired with the boolean mask of which `..` positions were real
+    /// directories when observed. Re-evaluating only those positions under the current filesystem
+    /// keeps arbitrary subsets of unchanged real `dir/..` segments equivalent without aliasing
+    /// paths whose `..` traversed a symlink at observation time.
+    stages_expecting_collapsed_parents: RefCell<Vec<(PathBuf, Vec<bool>)>>,
     pub selected_setup_row: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
@@ -289,11 +296,18 @@ impl LauncherMenu {
         let (input_filter, ffb_settings) = load_saved_controls(&saves_dir.join("controls.ini"));
 
         let mut stages_expecting_explicit_surface = HashSet::new();
+        let mut stages_expecting_collapsed_parents = Vec::new();
         for st in &catalog.stages {
             let stage_base = resolve_menu_stage_base(game_root, &st.spec);
             if stage_base_has_explicit_sidecar(&stage_base) {
-                for key in stage_expectation_keys(&stage_base) {
+                let (keys, parent_entry) = stage_expectation_keys(&stage_base);
+                for key in keys {
                     stages_expecting_explicit_surface.insert(key);
+                }
+                if let Some(entry) = parent_entry
+                    && !stages_expecting_collapsed_parents.contains(&entry)
+                {
+                    stages_expecting_collapsed_parents.push(entry);
                 }
             }
         }
@@ -337,6 +351,7 @@ impl LauncherMenu {
             selected_stage_surface_cache: None,
             setup_selection_context: None,
             stages_expecting_explicit_surface: RefCell::new(stages_expecting_explicit_surface),
+            stages_expecting_collapsed_parents: RefCell::new(stages_expecting_collapsed_parents),
             selected_setup_row: 0,
             input_filter,
             ffb_settings,
@@ -414,13 +429,44 @@ impl LauncherMenu {
         })
     }
 
+    fn record_stage_expectation_entries(
+        &self,
+        keys: &[PathBuf],
+        parent_entry: Option<&(PathBuf, Vec<bool>)>,
+    ) {
+        let mut set = self.stages_expecting_explicit_surface.borrow_mut();
+        for key in keys {
+            set.insert(key.clone());
+        }
+        if let Some(entry) = parent_entry {
+            let mut parents = self.stages_expecting_collapsed_parents.borrow_mut();
+            if !parents.contains(entry) {
+                parents.push(entry.clone());
+            }
+        }
+    }
+
+    fn stage_matches_recorded_expectation(&self, query_keys: &[PathBuf]) -> bool {
+        let set = self.stages_expecting_explicit_surface.borrow();
+        if query_keys.iter().any(|k| set.contains(k)) {
+            return true;
+        }
+        drop(set);
+        let parents = self.stages_expecting_collapsed_parents.borrow();
+        for (stable_path, obs_mask) in parents.iter() {
+            let current_residual = normalize_path_with_parent_mask(stable_path, Some(obs_mask)).0;
+            if query_keys.iter().any(|k| k == &current_residual) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn record_stage_sidecar_expectation(&self, stage_spec: &str) {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
         if stage_base_has_explicit_sidecar(&stage_base) {
-            let mut set = self.stages_expecting_explicit_surface.borrow_mut();
-            for key in stage_expectation_keys(&stage_base) {
-                set.insert(key);
-            }
+            let (keys, parent_entry) = stage_expectation_keys(&stage_base);
+            self.record_stage_expectation_entries(&keys, parent_entry.as_ref());
         }
     }
 
@@ -431,12 +477,9 @@ impl LauncherMenu {
         vfs_opt: Option<&RbrVfs>,
     ) -> StageSurfaceResolution {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
-        let stage_keys = stage_expectation_keys(&stage_base);
+        let (stage_keys, parent_entry) = stage_expectation_keys(&stage_base);
         if stage_base_has_explicit_sidecar(&stage_base) {
-            let mut set = self.stages_expecting_explicit_surface.borrow_mut();
-            for key in &stage_keys {
-                set.insert(key.clone());
-            }
+            self.record_stage_expectation_entries(&stage_keys, parent_entry.as_ref());
         }
         let Some(vfs) = vfs_opt else {
             return StageSurfaceResolution::Unavailable;
@@ -451,15 +494,11 @@ impl LauncherMenu {
             &surfaces,
         ) {
             Some(StageSurfaceOutcome::Explicit(st)) => {
-                let mut set = self.stages_expecting_explicit_surface.borrow_mut();
-                for key in stage_keys {
-                    set.insert(key);
-                }
+                self.record_stage_expectation_entries(&stage_keys, parent_entry.as_ref());
                 StageSurfaceResolution::Authoritative(st.lsp_stem())
             }
             Some(StageSurfaceOutcome::DefaultFallback(st)) => {
-                let set = self.stages_expecting_explicit_surface.borrow();
-                if stage_keys.iter().any(|k| set.contains(k)) {
+                if self.stage_matches_recorded_expectation(&stage_keys) {
                     StageSurfaceResolution::Unavailable
                 } else {
                     StageSurfaceResolution::Authoritative(st.lsp_stem())
@@ -3860,34 +3899,43 @@ fn normalize_stable_path(path: &Path) -> PathBuf {
     out
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+fn normalize_path_with_parent_mask(
+    path: &Path,
+    allowed_mask: Option<&[bool]>,
+) -> (PathBuf, Vec<bool>) {
     use std::path::Component;
     let mut out = PathBuf::new();
+    let mut collapsed_mask = Vec::new();
+    let mut parent_idx = 0usize;
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                // Collapse `..` ONLY when the preceding component is a confirmed physical
-                // non-symlink directory (`lstat` -> `is_dir() == true`, which is `false` for
-                // symlinks even when they point to directories). That keeps `Maps/Plain/../Mount`
-                // equivalent to `Maps/Mount` without aliasing `Maps/Mount/../other` across symlinks.
-                if matches!(out.components().next_back(), Some(Component::Normal(_)))
+                let allowed = allowed_mask
+                    .is_none_or(|mask| mask.get(parent_idx).copied().unwrap_or(false));
+                parent_idx += 1;
+                // Collapse `..` ONLY when allowed by the observation mask AND the preceding
+                // component is a confirmed physical non-symlink directory (`lstat` -> `is_dir()`).
+                if allowed
+                    && matches!(out.components().next_back(), Some(Component::Normal(_)))
                     && fs::symlink_metadata(&out).is_ok_and(|m| m.is_dir())
                 {
                     out.pop();
+                    collapsed_mask.push(true);
                 } else {
                     out.push(comp.as_os_str());
+                    collapsed_mask.push(false);
                 }
             }
             other => out.push(other.as_os_str()),
         }
     }
-    out
+    (out, collapsed_mask)
 }
 
-fn stage_expectation_keys(stage_base: &Path) -> Vec<PathBuf> {
+fn stage_expectation_keys(stage_base: &Path) -> (Vec<PathBuf>, Option<(PathBuf, Vec<bool>)>) {
     let stable = normalize_stable_path(stage_base);
-    let collapsed = normalize_lexical_path(stage_base);
+    let (collapsed, obs_mask) = normalize_path_with_parent_mask(stage_base, None);
     let canonical = if stage_base.is_dir() {
         fs::canonicalize(stage_base).unwrap_or_else(|_| collapsed.clone())
     } else if let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name())
@@ -3897,6 +3945,10 @@ fn stage_expectation_keys(stage_base: &Path) -> Vec<PathBuf> {
     } else {
         collapsed.clone()
     };
+    let parent_entry = obs_mask
+        .iter()
+        .any(|&did_collapse| did_collapse)
+        .then(|| (stable.clone(), obs_mask));
     let mut keys = Vec::with_capacity(3);
     keys.push(stable);
     if !keys.contains(&collapsed) {
@@ -3905,7 +3957,7 @@ fn stage_expectation_keys(stage_base: &Path) -> Vec<PathBuf> {
     if !keys.contains(&canonical) {
         keys.push(canonical);
     }
-    keys
+    (keys, parent_entry)
 }
 
 fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
