@@ -531,6 +531,13 @@ pub fn apply_zone_impact_damage(
         dmg.record_zone_deform(z, next);
     };
 
+    let prev_z1 = damage.deform_zones[1];
+    let prev_z2 = damage.deform_zones[2];
+    let prev_z3 = damage.deform_zones[3];
+    let prev_z4 = damage.deform_zones[4];
+    let prev_aero_front = damage.aero_front_damage;
+    let prev_aero_rear = damage.aero_rear_damage;
+
     match zone {
         DamageZone::FrontCenter => {
             damage.radiator_damage = (damage.radiator_damage + sev * 0.95).clamp(0.0, 1.0);
@@ -650,39 +657,79 @@ pub fn apply_zone_impact_damage(
     }
 
     // Evaluate panel detachment thresholds (`RBR!0x0046b160`, `0x004ec040`, `0x004ec070`).
+    // Require a relevant zone impact that either crosses the cumulative threshold freshly or
+    // delivers a substantial new hit (`def_level >= threshold * 0.5`), so individually repaired
+    // panels in Service Park are not immediately re-detached by unrelated hits (e.g. a roof tap)
+    // reading pre-existing unrepaired `deform_zones` from an earlier stage.
     let mut try_detach = |panel: SgcDetachablePanelKind, cond: bool| {
         if cond && !damage.panel_detached[panel.index()] {
             damage.panel_detached[panel.index()] = true;
             newly_detached.push(panel);
         }
     };
+    let hit_front = matches!(
+        zone,
+        DamageZone::FrontCenter | DamageZone::FrontLeft | DamageZone::FrontRight
+    );
+    let hit_rear = matches!(
+        zone,
+        DamageZone::RearCenter | DamageZone::RearLeft | DamageZone::RearRight
+    );
+    let hit_left = matches!(
+        zone,
+        DamageZone::SideLeft | DamageZone::FrontLeft | DamageZone::RearLeft
+    );
+    let hit_right = matches!(
+        zone,
+        DamageZone::SideRight | DamageZone::FrontRight | DamageZone::RearRight
+    );
+    let zone_triggered = |prev: f32, curr: f32, impact_lvl: f32, thresh: f32| -> bool {
+        curr >= thresh && (prev < thresh || impact_lvl >= thresh * 0.5)
+    };
+    let left_impact_lvl = if zone == DamageZone::SideLeft {
+        def_level
+    } else {
+        def_neighbor
+    };
+    let right_impact_lvl = if zone == DamageZone::SideRight {
+        def_level
+    } else {
+        def_neighbor
+    };
     try_detach(
         SgcDetachablePanelKind::FrontBumper,
-        damage.deform_zones[1] >= 0.45 || damage.aero_front_damage >= 2,
+        hit_front
+            && (zone_triggered(prev_z1, damage.deform_zones[1], def_level, 0.45)
+                || (damage.aero_front_damage >= 2
+                    && (prev_aero_front < 2 || impulse_ns > 5_000.0))),
     );
     try_detach(
         SgcDetachablePanelKind::Bonnet,
-        damage.deform_zones[1] >= 0.72,
+        hit_front && zone_triggered(prev_z1, damage.deform_zones[1], def_level, 0.72),
     );
     try_detach(
         SgcDetachablePanelKind::RearBumper,
-        damage.deform_zones[2] >= 0.45 || damage.aero_rear_damage >= 2,
+        hit_rear
+            && (zone_triggered(prev_z2, damage.deform_zones[2], def_level, 0.45)
+                || (damage.aero_rear_damage >= 2 && (prev_aero_rear < 2 || impulse_ns > 5_000.0))),
     );
     try_detach(
         SgcDetachablePanelKind::RearWing,
-        damage.deform_zones[2] >= 0.62 || damage.aero_rear_damage >= 2,
+        hit_rear
+            && (zone_triggered(prev_z2, damage.deform_zones[2], def_level, 0.62)
+                || (damage.aero_rear_damage >= 2 && (prev_aero_rear < 2 || impulse_ns > 5_000.0))),
     );
     try_detach(
         SgcDetachablePanelKind::Exhaust,
-        damage.deform_zones[2] >= 0.68,
+        hit_rear && zone_triggered(prev_z2, damage.deform_zones[2], def_level, 0.68),
     );
     try_detach(
         SgcDetachablePanelKind::DoorLeft,
-        damage.deform_zones[4] >= 0.78,
+        hit_left && zone_triggered(prev_z4, damage.deform_zones[4], left_impact_lvl, 0.78),
     );
     try_detach(
         SgcDetachablePanelKind::DoorRight,
-        damage.deform_zones[3] >= 0.78,
+        hit_right && zone_triggered(prev_z3, damage.deform_zones[3], right_impact_lvl, 0.78),
     );
 
     newly_detached

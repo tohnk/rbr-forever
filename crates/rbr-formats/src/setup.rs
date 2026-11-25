@@ -499,6 +499,11 @@ pub struct CarSetupPresence {
     pub has_vcu_block: bool,
     pub center_diff_handbrake_release: bool,
     pub left_foot_brake_threshold: bool,
+    /// `true` when `from_lsp` parsed an incomplete (1- or 2-key) front/rear NGP bumpstop triplet
+    /// from a `.lsp` file; cold-load rules (`NGP.dll!0x100599d0`) ignore incomplete file triplets
+    /// rather than merging them against a previously loaded setup. Cleared by interactive Garage edits.
+    pub front_bumpstop_partial_import: bool,
+    pub rear_bumpstop_partial_import: bool,
     pub corners: [CornerSetupPresence; 4],
 }
 
@@ -528,6 +533,8 @@ impl CarSetupPresence {
             has_vcu_block: true,
             center_diff_handbrake_release: true,
             left_foot_brake_threshold: true,
+            front_bumpstop_partial_import: false,
+            rear_bumpstop_partial_import: false,
             corners: [CornerSetupPresence::all(); 4],
         }
     }
@@ -551,6 +558,8 @@ impl CarSetupPresence {
             has_vcu_block: false,
             center_diff_handbrake_release: false,
             left_foot_brake_threshold: false,
+            front_bumpstop_partial_import: false,
+            rear_bumpstop_partial_import: false,
             corners: [CornerSetupPresence::none(); 4],
         }
     }
@@ -760,6 +769,14 @@ impl CarSetupDoc {
             s.bumpstop_damping_rebound_rear_ngp = drv
                 .field_f64("BumpStopDampingReboundRear_NGP")
                 .and_then(finite_f32);
+            let front_bs_count = usize::from(s.bumpstop_stiffness_front_ngp.is_some())
+                + usize::from(s.bumpstop_damping_bump_front_ngp.is_some())
+                + usize::from(s.bumpstop_damping_rebound_front_ngp.is_some());
+            let rear_bs_count = usize::from(s.bumpstop_stiffness_rear_ngp.is_some())
+                + usize::from(s.bumpstop_damping_bump_rear_ngp.is_some())
+                + usize::from(s.bumpstop_damping_rebound_rear_ngp.is_some());
+            s.present.front_bumpstop_partial_import = front_bs_count == 1 || front_bs_count == 2;
+            s.present.rear_bumpstop_partial_import = rear_bs_count == 1 || rear_bs_count == 2;
             s.high_speed_break_rebound_front_ngp = drv
                 .field_f64("HighSpeedBreakReboundFront_NGP")
                 .and_then(finite_f32);
@@ -867,16 +884,12 @@ impl CarSetupDoc {
                     c.damping_rebound = v;
                     cp.damping_rebound = true;
                 }
-                let parsed_brk = sd.field_f64("BumpHighSpeedBreak").and_then(finite_f32);
-                if let Some(v) = parsed_brk {
+                if let Some(v) = sd.field_f64("BumpHighSpeedBreak").and_then(finite_f32) {
                     c.bump_high_speed_break = v;
                     cp.bump_high_speed_break = true;
                 }
                 if let Some(v) = sd.field_f64("DampingBumpHighSpeed").and_then(finite_f32) {
                     c.damping_bump_high_speed = v;
-                    cp.damping_bump_high_speed = true;
-                } else if parsed_brk.is_some_and(|v| v <= 0.0) {
-                    c.damping_bump_high_speed = 0.0;
                     cp.damping_bump_high_speed = true;
                 }
             }

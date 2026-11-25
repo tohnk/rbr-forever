@@ -709,6 +709,22 @@ impl VehicleSim {
         tyre_override: Option<TyreCompound>,
     ) {
         self.config.apply_setup(setup);
+        let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
+        if self.powertrain.current_gear > max_gear || self.powertrain.target_gear > max_gear {
+            let clamped_cur = self.powertrain.current_gear.min(max_gear);
+            let clamped_tgt = self.powertrain.target_gear.min(max_gear);
+            self.powertrain.current_gear = clamped_cur;
+            self.powertrain.target_gear = clamped_tgt;
+            if clamped_cur == clamped_tgt {
+                self.powertrain.gear_engaged = true;
+                self.powertrain.shift_timer_s = 0.0;
+                self.powertrain.torque_cut_timer_s = 0.0;
+            }
+            self.auto_shift_redline_floor = None;
+        }
+        self.state.gear_idx = self.powertrain.current_gear;
+        self.state.target_gear = self.powertrain.target_gear;
+        self.state.gear_engaged = self.powertrain.gear_engaged;
         if let Some(tyre) = tyre_override {
             self.tyre = tyre;
             self.wheel_tyres = std::array::from_fn(|i| {
@@ -1107,11 +1123,47 @@ impl VehicleSim {
         }
         if !inputs.auto_shift || inputs.direct_gear.is_some() {
             self.auto_shift_redline_floor = None;
-        } else if !self.powertrain.shift_in_progress()
-            && self.state.shift_cooldown_s <= 0.0
-            && self.auto_shift_hold_s <= 0.0
-        {
-            self.update_auto_shift(throttle, brake);
+        } else {
+            // Observe latch-clearing inputs (deceleration, throttle lift, braking, or clean
+            // acceleration above overlap) on EVERY tick — including during shift cooldown/hold —
+            // without bypassing shift timing timers.
+            if let Some((latched_gear, v_up)) = self.auto_shift_redline_floor {
+                let matches_latched = self.powertrain.current_gear == latched_gear
+                    || self.powertrain.target_gear == latched_gear;
+                let v_fwd = self.state.forward_speed_mps;
+                let recovery_speed = (v_up * 0.90).min(v_up - 3.0).max(0.0);
+                let cleared_by_rpm = if self.powertrain.current_gear == latched_gear {
+                    let ratio = self.config.drive.total_ratio(latched_gear).abs();
+                    let ground_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
+                        * ratio
+                        * crate::drivetrain::RPM_PER_RAD_PER_SEC;
+                    let down_rpm = self
+                        .config
+                        .engine
+                        .downshift_rpm
+                        .get(latched_gear)
+                        .copied()
+                        .filter(|&r| r > 1500.0)
+                        .unwrap_or(self.config.engine.rpm_limit * 0.52);
+                    ground_rpm >= down_rpm + 250.0
+                } else {
+                    false
+                };
+                if !matches_latched
+                    || v_fwd <= recovery_speed
+                    || brake > 0.35
+                    || throttle < 0.15
+                    || cleared_by_rpm
+                {
+                    self.auto_shift_redline_floor = None;
+                }
+            }
+            if !self.powertrain.shift_in_progress()
+                && self.state.shift_cooldown_s <= 0.0
+                && self.auto_shift_hold_s <= 0.0
+            {
+                self.update_auto_shift(throttle, brake);
+            }
         }
 
         let rot = self.state.orientation_phys;

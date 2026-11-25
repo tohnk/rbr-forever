@@ -1815,3 +1815,297 @@ fn round3_aston_redline_upshift_inhibits_sustained_slip_hunting_and_recovers_on_
         "after slowing to 35.34 m/s, auto-shift must recover downshift back to 5th"
     );
 }
+
+#[test]
+fn round4_gear_count_shrink_reconciles_live_actuator_and_drives_cleanly() {
+    let cfg = base_cfg();
+    let stage = flat_test_stage(0);
+    let mut sim = VehicleSim::new(
+        cfg,
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    // Engage 6th gear (index 7 in 8-entry table).
+    sim.powertrain.current_gear = 7;
+    sim.powertrain.target_gear = 7;
+    sim.powertrain.gear_engaged = true;
+    sim.state.gear_idx = 7;
+    sim.state.target_gear = 7;
+
+    let mut shorter = sim.config.extract_setup();
+    shorter.number_of_gears = Some(5);
+    sim.apply_setup(&shorter, None);
+
+    assert_eq!(sim.config.drive.gear_ratios.len(), 5);
+    assert_eq!(sim.powertrain.current_gear, 4);
+    assert_eq!(sim.powertrain.target_gear, 4);
+    assert!(sim.powertrain.gear_engaged);
+    assert_eq!(sim.state.gear_idx, 4);
+    assert!(sim.config.drive.total_ratio(sim.powertrain.current_gear) > 0.1);
+
+    for _ in 0..300 {
+        sim.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                ..CarInputs::default()
+            },
+        );
+    }
+    assert!(
+        sim.state.forward_speed_mps > 2.0,
+        "car must accelerate cleanly after live gear-count shrink (got {} m/s)",
+        sim.state.forward_speed_mps
+    );
+}
+
+#[test]
+fn round4_repaired_panels_survive_unrelated_roof_impact_and_detach_on_new_relevant_hit() {
+    use rbr_formats::sgc::SgcDetachablePanelKind;
+    use rbr_physics::{DamageZone, apply_zone_impact_damage};
+
+    let mut dmg = VehicleDamageState::default();
+    let _ = apply_zone_impact_damage(DamageZone::SideLeft, 9_000.0, &mut dmg);
+    let _ = apply_zone_impact_damage(DamageZone::RearCenter, 9_000.0, &mut dmg);
+    assert!(dmg.is_panel_detached(SgcDetachablePanelKind::DoorLeft));
+    assert!(dmg.is_panel_detached(SgcDetachablePanelKind::Exhaust));
+    assert!(dmg.deform_zones[4] >= 0.78);
+    assert!(dmg.deform_zones[2] >= 0.68);
+
+    // Repair LeftDoor and Exhaust individually (WITHOUT repairing Bodywork / deform_zones).
+    dmg.repair_part("LeftDoor");
+    dmg.repair_part("exhaust");
+    assert!(!dmg.is_panel_detached(SgcDetachablePanelKind::DoorLeft));
+    assert!(!dmg.is_panel_detached(SgcDetachablePanelKind::Exhaust));
+
+    // Unrelated 600 N·s roof hit must NOT re-detach LeftDoor or Exhaust from old deform_zones!
+    let detached_roof = apply_zone_impact_damage(DamageZone::Roof, 600.0, &mut dmg);
+    assert!(!detached_roof.contains(&SgcDetachablePanelKind::DoorLeft));
+    assert!(!detached_roof.contains(&SgcDetachablePanelKind::Exhaust));
+    assert!(!dmg.is_panel_detached(SgcDetachablePanelKind::DoorLeft));
+    assert!(!dmg.is_panel_detached(SgcDetachablePanelKind::Exhaust));
+
+    // Tiny glancing SideLeft graze (600 N·s) must also not immediately pop a freshly bolted door.
+    let _ = apply_zone_impact_damage(DamageZone::SideLeft, 600.0, &mut dmg);
+    assert!(!dmg.is_panel_detached(SgcDetachablePanelKind::DoorLeft));
+
+    // A fresh heavy SideLeft crash DOES detach the repaired door.
+    let detached_heavy = apply_zone_impact_damage(DamageZone::SideLeft, 9_000.0, &mut dmg);
+    assert!(detached_heavy.contains(&SgcDetachablePanelKind::DoorLeft));
+    assert!(dmg.is_panel_detached(SgcDetachablePanelKind::DoorLeft));
+}
+
+#[test]
+fn round4_held_rejected_reverse_keeps_precedence_over_sequential_shift_up() {
+    let cfg = base_cfg();
+    let stage = flat_test_stage(0);
+    let mut sim = VehicleSim::new(
+        cfg,
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    let held_r = CarInputs {
+        direct_gear: Some(0),
+        ..CarInputs::default()
+    };
+    for _ in 0..60 {
+        sim.state.forward_speed_mps = 3.1;
+        sim.step_fixed_once(&stage, held_r);
+    }
+    assert_eq!((sim.powertrain.current_gear, sim.powertrain.target_gear, sim.powertrain.gear_engaged), (1, 1, true));
+    assert!((sim.damage().gearbox_health - 0.92).abs() < 1e-5);
+
+    // Queue sequential shift_up while Reverse H-gate stays continuously held at +3.1 m/s.
+    sim.shift_up();
+    for _ in 0..60 {
+        sim.state.forward_speed_mps = 3.1;
+        sim.step_fixed_once(&stage, held_r);
+    }
+    assert_eq!(
+        (sim.powertrain.current_gear, sim.powertrain.target_gear, sim.powertrain.gear_engaged),
+        (1, 1, true),
+        "held rejected Reverse gate must override sequential shift_up and remain in Neutral"
+    );
+    assert!(
+        (sim.damage().gearbox_health - 0.92).abs() < 1e-5,
+        "continuous held Reverse must not double-charge wear (got {})",
+        sim.damage().gearbox_health
+    );
+}
+
+#[test]
+fn round4_partial_bumpstop_import_zero_hs_break_and_overflow_num_gears_parity() {
+    // 1. Abarth incomplete 1-of-3 bumpstop file import must match cold load (265000, not 180000).
+    let abarth_dir = Path::new("../../out/rbr_game/Physics/Abarth Grande Punto S2000");
+    if abarth_dir.exists() {
+        let load = |p: &Path| LspDocument::parse_bytes(&std::fs::read(p).unwrap()).unwrap();
+        let c = load(&abarth_dir.join("common.lsp"));
+        let s = load(&abarth_dir.join("gravel.lsp"));
+        let r = load(&abarth_dir.join("r_gravel.lsp"));
+        let full = load(&abarth_dir.join("setups/d_gravel.lsp"));
+        let partial_bs = parse_doc(r#"(("CarSetup" Drive (":-D" BumpStopStiffnessFront_NGP 180000)))"#);
+
+        let cold = CarPhysicsConfig::from_documents(
+            "AbCold".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&partial_bs),
+        ).unwrap();
+        let mut live = CarPhysicsConfig::from_documents(
+            "AbLive".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full),
+        ).unwrap();
+        let doc = CarSetupDoc::from_lsp(&partial_bs, "partial_bs").unwrap();
+        assert!(doc.present.front_bumpstop_partial_import);
+        let materialized = live.materialize_setup(&doc);
+        live.apply_setup(&doc);
+        assert!((cold.wheels[0].bumpstop_stiffness - 265_000.0).abs() < 1.0);
+        assert!((live.wheels[0].bumpstop_stiffness - cold.wheels[0].bumpstop_stiffness).abs() < 1.0);
+
+        let saved_lsp = parse_doc(&materialized.to_lsp_string());
+        let saved_cold = CarPhysicsConfig::from_documents(
+            "AbSaved".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&saved_lsp),
+        ).unwrap();
+        assert!((saved_cold.wheels[0].bumpstop_stiffness - cold.wheels[0].bumpstop_stiffness).abs() < 1.0);
+    }
+
+    // 2. Citroen C2 R2 Max: BumpHighSpeedBreak=0.0 (clamps to 0.30) with omitted DampingBumpHighSpeed
+    //    must keep present.damping_bump_high_speed = false and derive 5040.0 (matching cold load).
+    let c2_dir = Path::new("../../out/rbr_game/Physics/Citroen C2 R2 Max");
+    if c2_dir.exists() {
+        let load = |p: &Path| LspDocument::parse_bytes(&std::fs::read(p).unwrap()).unwrap();
+        let c = load(&c2_dir.join("common.lsp"));
+        let s = load(&c2_dir.join("gravel.lsp"));
+        let r = load(&c2_dir.join("r_gravel.lsp"));
+        let full = load(&c2_dir.join("setups/d_gravel.lsp"));
+        let zero_brk = parse_doc(
+            r#"(("CarSetup" SpringDamperLF (":-D" DampingBump 7000 BumpHighSpeedBreak 0.0)))"#,
+        );
+
+        let cold = CarPhysicsConfig::from_documents(
+            "C2Cold".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&zero_brk),
+        ).unwrap();
+        let mut live = CarPhysicsConfig::from_documents(
+            "C2Live".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full),
+        ).unwrap();
+        let doc = CarSetupDoc::from_lsp(&zero_brk, "zero_brk").unwrap();
+        assert!(!doc.present.corners[0].damping_bump_high_speed);
+        let saved_txt = doc.to_lsp_string();
+        assert!(!saved_txt.contains("DampingBumpHighSpeed"));
+        live.apply_setup(&doc);
+        assert!((cold.wheels[0].damp_bump_hs - 5040.0).abs() < 1.0);
+        assert!((live.wheels[0].damp_bump_hs - cold.wheels[0].damp_bump_hs).abs() < 1.0);
+    }
+
+    // 3. Audi 200 quattro GrpA (5-speed, base 7 gears): NumberOfGears=1e39 overflows f32 and must
+    //    fall back identically to 7 gears on both cold load and live apply_setup.
+    let audi_dir = Path::new("../../out/rbr_game/Physics/Audi 200 quattro GrpA");
+    if audi_dir.exists() {
+        let load = |p: &Path| LspDocument::parse_bytes(&std::fs::read(p).unwrap()).unwrap();
+        let c = load(&audi_dir.join("common.lsp"));
+        let s = load(&audi_dir.join("gravel.lsp"));
+        let r = load(&audi_dir.join("r_gravel.lsp"));
+        let full = load(&audi_dir.join("setups/d_gravel.lsp"));
+        let huge_ng = parse_doc(r#"(("CarSetup" Drive (":-D" NumberOfGears 1e39)))"#);
+
+        let cold = CarPhysicsConfig::from_documents(
+            "AudiColdNg".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&huge_ng),
+        ).unwrap();
+        let mut live = CarPhysicsConfig::from_documents(
+            "AudiLiveNg".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full),
+        ).unwrap();
+        live.apply_setup(&CarSetupDoc::from_lsp(&huge_ng, "huge_ng").unwrap());
+        assert_eq!(cold.drive.num_gears, 7);
+        assert_eq!(live.drive.num_gears, 7);
+    }
+}
+
+#[test]
+fn round4_redline_latch_observes_early_lift_and_brake_during_hold_cooldown() {
+    let mut cfg = base_cfg();
+    cfg.drive.gear_ratios = vec![-12.0, 0.0, 14.0, 10.5, 8.0, 6.6, 5.6, 4.8];
+    cfg.engine.rpm_limit = 8500.0;
+    cfg.engine.upshift_rpm = [0.0, 0.0, 7800.0, 7800.0, 7800.0, 7800.0, 7800.0, 8400.0];
+    cfg.engine.downshift_rpm = [0.0, 0.0, 0.0, 4200.0, 5000.0, 5800.0, 6200.0, 6740.0];
+    cfg.eff_wheel_radius = 0.315;
+    cfg.drive.upshift_delay_s = 0.35;
+    cfg.drive.downshift_delay_s = 0.35;
+    let stage = flat_test_stage(0);
+    let v_slip = 7450.0 / (5.6 * (60.0 / std::f32::consts::TAU)) * 0.315;
+
+    for mode in ["early_lift", "early_brake"] {
+        let mut sim = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Gravel),
+            &stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim.powertrain.current_gear = 6;
+        sim.powertrain.target_gear = 6;
+        sim.powertrain.gear_engaged = true;
+
+        // Tick 0: redline protection upshifts 5 -> 6 and starts 350 ms hold timer.
+        sim.state.forward_speed_mps = v_slip;
+        sim.state.engine_rpm = 7450.0 * 1.13;
+        sim.powertrain.engine_omega = (7450.0 * 1.13) * (std::f32::consts::TAU / 60.0);
+        sim.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+        );
+        assert_eq!(sim.powertrain.target_gear, 7);
+
+        // Next 30 ticks (~100 ms, well inside 350 ms hold): lift throttle or press brake.
+        for _ in 0..30 {
+            sim.state.forward_speed_mps = v_slip;
+            sim.state.engine_rpm = 6385.7;
+            sim.powertrain.engine_omega = 6385.7 * (std::f32::consts::TAU / 60.0);
+            let inputs = if mode == "early_lift" {
+                CarInputs {
+                    throttle: 0.0,
+                    brake: 0.0,
+                    auto_shift: true,
+                    ..CarInputs::default()
+                }
+            } else {
+                CarInputs {
+                    throttle: 1.0,
+                    brake: 0.6,
+                    auto_shift: true,
+                    ..CarInputs::default()
+                }
+            };
+            sim.step_fixed_once(&stage, inputs);
+            // Must NOT bypass the 350 ms hold timer!
+            assert_eq!(sim.powertrain.target_gear, 7, "{mode}: must respect shift hold timer");
+        }
+
+        // Return to WOT and let the 350 ms hold expire: cleared latch must allow downshift to 5th!
+        let mut downshifted = false;
+        for _ in 0..120 {
+            sim.state.forward_speed_mps = v_slip;
+            sim.state.engine_rpm = 6385.7;
+            sim.powertrain.engine_omega = 6385.7 * (std::f32::consts::TAU / 60.0);
+            sim.step_fixed_once(
+                &stage,
+                CarInputs {
+                    throttle: 1.0,
+                    auto_shift: true,
+                    ..CarInputs::default()
+                },
+            );
+            if sim.powertrain.target_gear == 6 {
+                downshifted = true;
+                break;
+            }
+        }
+        assert!(
+            downshifted,
+            "{mode}: 100 ms input during 350 ms hold must clear redline latch so downshift occurs after hold"
+        );
+    }
+}

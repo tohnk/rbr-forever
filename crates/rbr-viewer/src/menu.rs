@@ -141,6 +141,7 @@ pub struct LauncherMenu {
     pub setup_doc: CarSetupDoc,
     pub setup_ranges: CarSetupRanges,
     pub setup_car_key: String,
+    pub setup_pack_name: String,
     pub setup_surface: String,
     pub selected_setup_row: usize,
 
@@ -286,6 +287,7 @@ impl LauncherMenu {
             setup_doc: CarSetupDoc::default(),
             setup_ranges: CarSetupRanges::default(),
             setup_car_key: String::new(),
+            setup_pack_name: String::new(),
             setup_surface: "gravel".to_string(),
             selected_setup_row: 0,
             input_filter,
@@ -310,6 +312,24 @@ impl LauncherMenu {
     }
 
     /// Synchronizes Garage `.lsp` setup and `r_*.lsp` ranges to the currently selected car & stage surface.
+    /// Returns `(physics_pack_name, surface)` for the car currently selected in the Garage so live
+    /// setup application & feedback are strictly gated to a matching active rig.
+    #[must_use]
+    pub fn selected_setup_identity(&self) -> Option<(String, StageSurface)> {
+        let surf_enum = match self.setup_surface.as_str() {
+            "tarmac" => StageSurface::Tarmac,
+            "snow" => StageSurface::Snow,
+            _ => StageSurface::Gravel,
+        };
+        if !self.setup_pack_name.is_empty() {
+            return Some((self.setup_pack_name.clone(), surf_enum));
+        }
+        let car = self.current_car()?;
+        let (pack_name, _) =
+            resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None).ok()?;
+        Some((pack_name, surf_enum))
+    }
+
     pub fn reload_setup_for_selected_car(&mut self) {
         let Some(car) = self.current_car().cloned() else {
             return;
@@ -338,6 +358,7 @@ impl LauncherMenu {
             && let Ok((pack_name, src)) =
                 resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
         {
+            self.setup_pack_name = pack_name.clone();
             let surf_enum = match surf {
                 "tarmac" => StageSurface::Tarmac,
                 "snow" => StageSurface::Snow,
@@ -351,16 +372,15 @@ impl LauncherMenu {
             if let Ok(cfg) = CarPhysicsConfig::load(&vfs, &pack_name, &src, surf_enum)
                 .or_else(|_| CarPhysicsConfig::load(&vfs, &pack_name, &src, StageSurface::Gravel))
             {
-                // Materialize inherited car defaults so Garage displays and edits true live values.
+                // Materialize inherited car defaults without step-grid quantization so Garage
+                // displays and saves exact cold-loaded car values until the user nudges a row.
                 self.setup_doc = cfg.extract_setup();
             } else if let Ok(d) = CarSetupDoc::load_default_for_car(&src, &vfs, surf)
                 .or_else(|_| CarSetupDoc::load_default_for_car(&src, &vfs, "gravel"))
             {
                 self.setup_doc = d;
+                self.setup_doc.clamp_to_ranges(&self.setup_ranges);
             }
-            // If user previously saved a custom `.lsp` for this car+surface, prefer loading it?
-            // Keep default loaded so `[L]` loads saved setup explicitly without surprising defaults.
-            self.setup_doc.clamp_to_ranges(&self.setup_ranges);
         }
     }
 
@@ -1165,6 +1185,7 @@ impl LauncherMenu {
                 let path = self.saved_setup_path();
                 match CarSetupDoc::load_from_file(&path) {
                     Ok(mut loaded) => {
+                        let mut materialized = false;
                         if let Some(car) = self.current_car().cloned()
                             && let Ok(vfs) = RbrVfs::open_game_root(&self.game_root)
                             && let Ok((pack_name, src)) = resolve_physics_for_car(
@@ -1173,6 +1194,7 @@ impl LauncherMenu {
                                 None,
                             )
                         {
+                            self.setup_pack_name = pack_name.clone();
                             let surf_enum = match self.setup_surface.as_str() {
                                 "tarmac" => StageSurface::Tarmac,
                                 "snow" => StageSurface::Snow,
@@ -1190,9 +1212,12 @@ impl LauncherMenu {
                                     })
                             {
                                 loaded = cfg.materialize_setup(&loaded);
+                                materialized = true;
                             }
                         }
-                        loaded.clamp_to_ranges(&self.setup_ranges);
+                        if !materialized {
+                            loaded.clamp_to_ranges(&self.setup_ranges);
+                        }
                         self.setup_doc = loaded;
                         self.status_message = Some(format!("LOADED SETUP: {}", path.display()));
                         return MenuCommand::ApplyLiveSetup {
@@ -1327,6 +1352,7 @@ impl LauncherMenu {
             13 => {
                 let cur = s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0);
                 s.bumpstop_stiffness_front_ngp = Some(r.bumpstop_stiffness_front.nudge(cur, delta));
+                s.present.front_bumpstop_partial_import = false;
             }
             14 => {
                 let v = r.corners[0]

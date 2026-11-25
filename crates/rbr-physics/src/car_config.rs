@@ -1646,9 +1646,18 @@ impl CarPhysicsConfig {
                 .into_iter()
                 .flatten()
                 .any(|v| !v.is_finite() || v <= 0.0);
-            if opt_k.is_none() && opt_cb.is_none() && opt_cr.is_none() {
-                // Setup omits all 3 axle bumpstop override keys: reset to car's `common.lsp` /
-                // `<surface>.lsp` defaults (`base_wheel_bumpstops`) to match cold loading.
+            let partial_file_import = if w.is_front {
+                raw_setup.present.front_bumpstop_partial_import
+            } else {
+                raw_setup.present.rear_bumpstop_partial_import
+            };
+            let incomplete_triplet = opt_k.is_none() || opt_cb.is_none() || opt_cr.is_none();
+            if (opt_k.is_none() && opt_cb.is_none() && opt_cr.is_none())
+                || (partial_file_import && incomplete_triplet)
+            {
+                // File import omitted all 3 axle bumpstop override keys OR authored an incomplete
+                // 1–2 key triplet (`NGP.dll!0x100599d0` requires all 3 positive keys in a file):
+                // reset to the car's `common.lsp` / `<surface>.lsp` defaults to match cold loading.
                 let (bk, bcb, bscale) = self.base_wheel_bumpstops[i];
                 w.bumpstop_stiffness = bk;
                 w.bumpstop_damping = bcb;
@@ -3094,9 +3103,20 @@ fn parse_drive(
         }
     }
 
-    let num_gears = f64_drv("NumberOfGears")
-        .or_else(|| drive_opts.and_then(|b| b.field_f64("Gears")))
-        .and_then(finite_f32)
+    let f32_drv_layer = |key: &str| -> Option<f32> {
+        drive_setup
+            .and_then(|b| b.field_f64(key))
+            .and_then(finite_f32)
+            .or_else(|| drive_surf.and_then(|b| b.field_f64(key)).and_then(finite_f32))
+            .or_else(|| drive_common.and_then(|b| b.field_f64(key)).and_then(finite_f32))
+            .or_else(|| drive_opts.and_then(|b| b.field_f64(key)).and_then(finite_f32))
+    };
+    let num_gears = f32_drv_layer("NumberOfGears")
+        .or_else(|| {
+            drive_opts
+                .and_then(|b| b.field_f64("Gears"))
+                .and_then(finite_f32)
+        })
         .unwrap_or(8.0)
         .round()
         .clamp(4.0, 8.0) as usize;

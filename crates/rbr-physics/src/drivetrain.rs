@@ -720,13 +720,18 @@ impl PowertrainState {
     }
 
     /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral,
-    /// charging the `-0.08` gearbox crunch at most once per held/queued attempt and leaving Neutral
-    /// settling identical between queued and held requests.
+    /// debouncing `-0.08` crunch wear while continuously held AND maintaining held gate precedence
+    /// if another command queued a different gear while Reverse stayed held.
     fn reject_reverse_shift(&mut self, damage: &mut VehicleDamageState, held_gate: bool) {
         let already_rejected = held_gate && self.last_rejected_gear == Some(0);
         if !already_rejected {
             damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
             self.last_shift_crunched = true;
+        }
+        // Always enforce Neutral if this is a fresh rejection OR another command (such as
+        // `shift_up()`) moved `current_gear`/`target_gear` away from Neutral while Reverse stayed
+        // held, without resetting `shift_timer_s` when Neutral is already settling.
+        if !already_rejected || self.current_gear != 1 || self.target_gear != 1 {
             self.target_gear = 1;
             self.current_gear = 1;
             self.gear_engaged = false;
@@ -1595,6 +1600,15 @@ pub fn step_powertrain(
 
     // 1. Direct H-shifter gate (`RBR!0x00537a80` `RPL_FLAG_DIRECT_GEAR`) + sequential dog-box
     //    shift actuator (`RBR!0x00508570`) + missed-shift gearbox wear & 50 ms torque cut (`0x00537160`).
+    let max_gear_idx = cfg.drive.gear_ratios.len().saturating_sub(1);
+    if state.current_gear > max_gear_idx || state.target_gear > max_gear_idx {
+        state.current_gear = state.current_gear.min(max_gear_idx);
+        state.target_gear = state.target_gear.min(max_gear_idx);
+        if state.current_gear == state.target_gear {
+            state.gear_engaged = true;
+            state.shift_timer_s = 0.0;
+        }
+    }
     state.last_shift_crunched = false;
     if let Some(req_raw) = input.direct_gear {
         let _ = state.admit_gear_request(

@@ -2633,8 +2633,15 @@ impl ViewerApp {
             MenuCommand::Quit => event_loop.exit(),
             MenuCommand::ApplyLiveSetup { setup } => {
                 if let Some(rig) = self.rig.as_mut() {
-                    rig.sim.apply_setup(&setup, None);
-                    self.menu.setup_doc = rig.sim.config.extract_setup();
+                    let matches_rig = self.menu.selected_setup_identity().is_some_and(
+                        |(pack_name, surf)| {
+                            rig.sim.config.name == pack_name && rig.sim.config.surface == surf
+                        },
+                    );
+                    if matches_rig {
+                        rig.sim.apply_setup(&setup, None);
+                        self.menu.setup_doc = rig.sim.config.extract_setup();
+                    }
                 }
             }
             MenuCommand::ApplyLiveControls {
@@ -4326,5 +4333,100 @@ mod tests {
                 assert_eq!(player_col.water_volume_count(), expected_volumes);
             }
         }
+    }
+
+    #[test]
+    fn garage_identity_gating_and_no_quantize_on_reload() {
+        let game_root = std::path::PathBuf::from("../../out/rbr_game");
+        if !game_root
+            .join("Physics/Abarth Grande Punto S2000/common.lsp")
+            .is_file()
+        {
+            return;
+        }
+        let saves_dir = std::env::temp_dir().join(format!(
+            "rbr_test_garage_saves_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&saves_dir);
+        let mut menu = crate::menu::LauncherMenu::new(
+            &game_root,
+            saves_dir.clone(),
+            None,
+            None,
+            "gravel",
+            false,
+            true,
+        );
+        let Some(abarth_idx) = menu.catalog.cars.iter().position(|c| {
+            c.display_name.contains("Grande Punto")
+                || c.folder_name.to_ascii_lowercase().contains("punto")
+        }) else {
+            return;
+        };
+        menu.selected_car = abarth_idx;
+        menu.setup_car_key.clear();
+        menu.reload_setup_for_selected_car();
+        let id = menu
+            .selected_setup_identity()
+            .expect("selected setup identity");
+        assert!(
+            id.0.contains("Punto") || id.0.contains("Abarth"),
+            "unexpected pack identity: {:?}",
+            id
+        );
+        assert_ne!(id.0, "Audi 200 quattro GrpA");
+
+        // Write a sparse setup to the Garage save slot, press [L] to load it, and confirm
+        // inherited WheelAxisInclination matches cold load verbatim (no step-grid quantization)!
+        let sparse_txt = r#"(("CarSetup" SpringDamperLF (":-D" DampingBump 7000)))"#;
+        let save_path = menu.saved_setup_path();
+        if let Some(parent) = save_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&save_path, sparse_txt).expect("write sparse setup");
+        menu.active_tab = rbr_render::MenuTab::Garage;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyL, false);
+
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).unwrap();
+        let (_, src) = rbr_physics::resolve_physics_for_car(
+            &game_root,
+            Some(&menu.catalog.cars[abarth_idx].sgc_rel_path),
+            None,
+        )
+        .unwrap();
+        let surf_stem = menu.setup_surface.as_str();
+        let surf_enum = match surf_stem {
+            "tarmac" => rbr_physics::StageSurface::Tarmac,
+            "snow" => rbr_physics::StageSurface::Snow,
+            _ => rbr_physics::StageSurface::Gravel,
+        };
+        let load_lsp = |f: &str| {
+            rbr_formats::lsp::LspDocument::parse_bytes(&src.read_file(&vfs, f).unwrap()).unwrap()
+        };
+        let cold = rbr_physics::CarPhysicsConfig::from_documents(
+            id.0.clone(),
+            surf_enum,
+            &load_lsp("common.lsp"),
+            &load_lsp(&format!("{surf_stem}.lsp")),
+            Some(&load_lsp(&format!("r_{surf_stem}.lsp"))),
+            Some(&rbr_formats::lsp::LspDocument::parse_str(sparse_txt).unwrap()),
+        )
+        .unwrap();
+        let incl = menu.setup_doc.corners[0].wheel_axis_inclination;
+        assert!(
+            (incl - cold.wheels[0].strut.wheel_axis_inclination).abs() < 1e-6,
+            "Garage [L] must match cold WheelAxisInclination without quantization ({incl} vs {})",
+            cold.wheels[0].strut.wheel_axis_inclination
+        );
+        assert!(
+            (menu.setup_doc.corners[0].damping_bump_high_speed - cold.wheels[0].damp_bump_hs).abs()
+                < 1e-3
+        );
+        assert_eq!(
+            menu.setup_doc.bumpstop_stiffness_front_ngp,
+            Some(cold.wheels[0].bumpstop_stiffness)
+        );
+        let _ = std::fs::remove_dir_all(&saves_dir);
     }
 }
