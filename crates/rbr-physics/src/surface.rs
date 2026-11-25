@@ -340,6 +340,15 @@ pub struct TyreCompound {
     pub peak_slip_ratio: [f32; 8],
 }
 
+#[inline]
+fn sanitize_geom(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
 impl TyreCompound {
     /// Recomputes geometry-derived skin, bulk tread, carcass thermal masses (kg) and internal
     /// cavity air volume (m³), matching `NGP.dll!0x1005b053–0x1005b166`.
@@ -347,18 +356,20 @@ impl TyreCompound {
     /// Provenance: ngp_dll:0x1005ab90
     pub fn recompute_thermal_masses(&mut self) {
         use std::f32::consts::PI;
-        let r_carc = self.carcass_radius.max(0.10);
-        let tread_d = self.tread_depth.max(0.001);
+        let r_carc = sanitize_geom(self.carcass_radius, 0.30, 0.10, 2.0);
+        let tread_d = sanitize_geom(self.tread_depth, 0.01, 0.001, 0.25);
         let r_out = r_carc + tread_d;
-        let two_t_carc = (2.0 * self.carcass_thickness.max(0.001)).min(r_carc * 0.5);
+        let carc_t = sanitize_geom(self.carcass_thickness, 0.005, 0.001, 0.25);
+        let two_t_carc = (2.0 * carc_t).min(r_carc * 0.5);
         let r_inner = (r_carc - two_t_carc).max(0.05);
         let hi_rim = (r_inner - 0.002).max(0.01);
         let lo_rim = 0.05f32.min(hi_rim);
-        let r_rim_side = (r_out - self.sidewall_height.max(0.02)).clamp(lo_rim, hi_rim);
-        let w_tread = self.tread_width.max(0.05);
-        let w_carc = self.carcass_width.max(0.05);
+        let sw = sanitize_geom(self.sidewall_height, 0.11, 0.02, 1.5);
+        let r_rim_side = (r_out - sw).clamp(lo_rim, hi_rim);
+        let w_tread = sanitize_geom(self.tread_width, 0.20, 0.05, 2.0);
+        let w_carc = sanitize_geom(self.carcass_width, 0.22, 0.05, 2.0);
         let w_avg = 0.5 * (w_tread + w_carc);
-        let cov = self.tread_coverage.clamp(0.05, 1.5);
+        let cov = sanitize_geom(self.tread_coverage, 0.85, 0.05, 1.5);
 
         let ring_gas_area = PI * (r_inner * r_inner - r_rim_side * r_rim_side).max(1e-4);
         self.gas_volume_m3 = (ring_gas_area * w_avg).max(1e-4);
@@ -427,62 +438,62 @@ impl TyreCompound {
             && v.is_finite()
             && v > 0.1
         {
-            out.carcass_radius = v;
+            out.carcass_radius = v.min(2.0);
         }
         if let Some(v) = ov.tread_depth
             && v.is_finite()
             && v > 0.0
         {
-            out.tread_depth = v;
+            out.tread_depth = v.clamp(0.001, 0.25);
         }
         if let Some(v) = ov.carcass_thickness
             && v.is_finite()
             && v > 0.0
             && (v - 0.005).abs() > f32::EPSILON
         {
-            out.carcass_thickness = v;
+            out.carcass_thickness = v.clamp(0.001, 0.25);
         }
         if let Some(v) = ov.carcass_width
             && v.is_finite()
             && v > 0.05
         {
-            out.carcass_width = v;
+            out.carcass_width = v.min(2.0);
         }
         if let Some(v) = ov.tread_width
             && v.is_finite()
             && v > 0.05
         {
-            out.tread_width = v;
+            out.tread_width = v.min(2.0);
         }
         if let Some(v) = ov.sidewall_height
             && v.is_finite()
             && v > 0.02
         {
-            out.sidewall_height = v;
+            out.sidewall_height = v.min(1.5);
         }
         if let Some(v) = ov.tread_coverage
             && v.is_finite()
             && v > 0.1
         {
-            out.tread_coverage = v;
+            out.tread_coverage = v.min(1.5);
         }
         if let Some(v) = ov.carcass_stiffness_lateral
             && v.is_finite()
             && v > 1_000.0
         {
-            out.carcass_stiffness_lateral = v;
+            out.carcass_stiffness_lateral = v.min(1.0e8);
         }
         if let Some(v) = ov.carcass_stiffness_torsional
             && v.is_finite()
             && v > 1_000.0
         {
-            out.carcass_stiffness_torsional = v;
+            out.carcass_stiffness_torsional = v.min(1.0e8);
         }
         if let Some(v) = ov.carcass_stiffness_vertical
             && v.is_finite()
             && v > 1_000.0
         {
-            out.carcass_stiffness_vertical = v;
+            out.carcass_stiffness_vertical = v.min(1.0e8);
         }
 
         out.recompute_thermal_masses();
@@ -1232,30 +1243,62 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
     let mut out = TyreCompound {
         index,
         name: blk.header.to_string(),
-        carcass_radius: blk
-            .field_f64("CarcassRadius")
-            .unwrap_or(f64::from(fallback.carcass_radius)) as f32,
-        rim_radius: blk
-            .field_f64("RimRadius")
-            .unwrap_or(f64::from(fallback.rim_radius)) as f32,
-        tread_depth: blk
-            .field_f64("TreadDepth")
-            .unwrap_or(f64::from(fallback.tread_depth)) as f32,
-        carcass_thickness: blk
-            .field_f64("CarcassThickness")
-            .unwrap_or(f64::from(fallback.carcass_thickness)) as f32,
-        carcass_width: blk
-            .field_f64("CarcassWidth")
-            .unwrap_or(f64::from(fallback.carcass_width)) as f32,
-        tread_width: blk
-            .field_f64("TreadWidth")
-            .unwrap_or(f64::from(fallback.tread_width)) as f32,
-        tread_coverage: blk
-            .field_f64("TreadCoverage")
-            .unwrap_or(f64::from(fallback.tread_coverage)) as f32,
-        sidewall_height: blk
-            .field_f64("SideWallHeight")
-            .unwrap_or(f64::from(fallback.sidewall_height)) as f32,
+        carcass_radius: sanitize_geom(
+            blk.field_f64("CarcassRadius")
+                .unwrap_or(f64::from(fallback.carcass_radius)) as f32,
+            fallback.carcass_radius,
+            0.10,
+            2.0,
+        ),
+        rim_radius: sanitize_geom(
+            blk.field_f64("RimRadius")
+                .unwrap_or(f64::from(fallback.rim_radius)) as f32,
+            fallback.rim_radius,
+            0.05,
+            1.8,
+        ),
+        tread_depth: sanitize_geom(
+            blk.field_f64("TreadDepth")
+                .unwrap_or(f64::from(fallback.tread_depth)) as f32,
+            fallback.tread_depth,
+            0.001,
+            0.25,
+        ),
+        carcass_thickness: sanitize_geom(
+            blk.field_f64("CarcassThickness")
+                .unwrap_or(f64::from(fallback.carcass_thickness)) as f32,
+            fallback.carcass_thickness,
+            0.001,
+            0.25,
+        ),
+        carcass_width: sanitize_geom(
+            blk.field_f64("CarcassWidth")
+                .unwrap_or(f64::from(fallback.carcass_width)) as f32,
+            fallback.carcass_width,
+            0.05,
+            2.0,
+        ),
+        tread_width: sanitize_geom(
+            blk.field_f64("TreadWidth")
+                .unwrap_or(f64::from(fallback.tread_width)) as f32,
+            fallback.tread_width,
+            0.05,
+            2.0,
+        ),
+        tread_coverage: sanitize_geom(
+            blk.field_f64("TreadCoverage")
+                .unwrap_or(f64::from(fallback.tread_coverage)) as f32,
+            fallback.tread_coverage,
+            0.05,
+            1.5,
+        ),
+        sidewall_height: sanitize_geom(
+            blk.field_f64("SideWallHeight")
+                .unwrap_or(f64::from(fallback.sidewall_height)) as f32,
+            fallback.sidewall_height,
+            0.02,
+            1.5,
+        ),
         pressure_ratio: blk
             .field_f64("PressureRatio")
             .unwrap_or(f64::from(fallback.pressure_ratio)) as f32,
@@ -1265,18 +1308,27 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
         wetness_design: blk
             .field_f64("WetnessDesign")
             .unwrap_or(f64::from(fallback.wetness_design)) as f32,
-        carcass_stiffness_lateral: blk
-            .field_f64("CarcassStiffnessLateral")
-            .unwrap_or(f64::from(fallback.carcass_stiffness_lateral))
-            as f32,
-        carcass_stiffness_torsional: blk
-            .field_f64("CarcassStiffnessTorsional")
-            .unwrap_or(f64::from(fallback.carcass_stiffness_torsional))
-            as f32,
-        carcass_stiffness_vertical: blk
-            .field_f64("CarcassStiffnessVertical")
-            .unwrap_or(f64::from(fallback.carcass_stiffness_vertical))
-            as f32,
+        carcass_stiffness_lateral: sanitize_geom(
+            blk.field_f64("CarcassStiffnessLateral")
+                .unwrap_or(f64::from(fallback.carcass_stiffness_lateral)) as f32,
+            fallback.carcass_stiffness_lateral,
+            1_000.0,
+            1.0e8,
+        ),
+        carcass_stiffness_torsional: sanitize_geom(
+            blk.field_f64("CarcassStiffnessTorsional")
+                .unwrap_or(f64::from(fallback.carcass_stiffness_torsional)) as f32,
+            fallback.carcass_stiffness_torsional,
+            1_000.0,
+            1.0e8,
+        ),
+        carcass_stiffness_vertical: sanitize_geom(
+            blk.field_f64("CarcassStiffnessVertical")
+                .unwrap_or(f64::from(fallback.carcass_stiffness_vertical)) as f32,
+            fallback.carcass_stiffness_vertical,
+            1_000.0,
+            1.0e8,
+        ),
         mass_skin_kg: fallback.mass_skin_kg,
         mass_tread_kg: fallback.mass_tread_kg,
         mass_carcass_kg: fallback.mass_carcass_kg,

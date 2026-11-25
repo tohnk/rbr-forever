@@ -429,7 +429,11 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let pen = (fz_in / k_vert).clamp(0.002, radius * 0.28);
     let half_len = ((2.0 * radius - pen) * pen).max(1e-5).sqrt();
     let contact_len = 2.0 * half_len;
-    let tread_w = tyre.tread_width.max(0.10);
+    let tread_w = if tyre.tread_width.is_finite() {
+        tyre.tread_width.clamp(0.10, 2.0)
+    } else {
+        0.20
+    };
     let contact_area = (contact_len * tread_w).max(1e-4);
     let contact_pressure_init = fz_in / contact_area;
 
@@ -439,8 +443,12 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let inclination_cos = (1.0 - input.camber_sin_left * input.camber_sin_left)
         .max(0.25)
         .sqrt();
-    let deflect_ratio =
-        (state.carcass_deflect_lat.abs() / tyre.sidewall_height.max(0.02)).clamp(0.0, 1.0);
+    let sw_h = if tyre.sidewall_height.is_finite() {
+        tyre.sidewall_height.clamp(0.02, 1.5)
+    } else {
+        0.11
+    };
+    let deflect_ratio = (state.carcass_deflect_lat.abs() / sw_h).clamp(0.0, 1.0);
     let (sink_depth, raw_mu_s, raw_mu_k, plow_lat, plow_vert) =
         if surface.soil_thickness > 1e-4 && surface.sink_factor > 0.0 {
             let sink =
@@ -922,16 +930,25 @@ pub fn step_tyre_thermal(
     // `NGP!0x1004d360`: ambient shifts 1.02's `293.14 K` reference air to live ISA air temp.
     let t_air_surf = 298.15 - 293.14 + t_amb;
     let t_road_contact = 303.0 - 293.14 + t_amb;
-    let tread_w = tyre.tread_width.max(0.12);
-    let r_outer = radius.max(0.20);
-    let r_rim = (r_outer - tyre.sidewall_height.max(0.04)).max(0.14);
+    let tread_w = if tyre.tread_width.is_finite() {
+        tyre.tread_width.clamp(0.12, 2.0)
+    } else {
+        0.20
+    };
+    let r_outer = radius.clamp(0.20, 2.25);
+    let sw_h = if tyre.sidewall_height.is_finite() {
+        tyre.sidewall_height.clamp(0.04, 1.5)
+    } else {
+        0.11
+    };
+    let r_rim = (r_outer - sw_h).clamp(0.14, r_outer - 0.01);
     let r_sidewall_mid = 0.5 * (r_rim + r_outer);
 
     // Effective convective airflow velocity:
     // - Tread surface sectors (`RBR!0x00534480` + `NGP!0x1004d430`): `(clamp(v*0.1, 0, 1)*0.5 + 1)*30`
     //   (`30..45 W/(m²·K)`).
     // - Carcass sidewalls (`NGP!0x1004d480`): `20 + 6 * max(|v_car|, |omega| * r_mid)^0.78`.
-    let v_eff_side = v_car.abs().max(wheel_omega.abs() * r_sidewall_mid);
+    let v_eff_side = v_car.abs().max(wheel_omega.abs() * r_sidewall_mid).min(500.0);
     let v_pow_side = v_eff_side.powf(0.78);
 
     // Circumferential tread & sidewall areas (`0x1004d3b0`, `0x1004d480`, `0x1004d5c0`).
@@ -947,12 +964,52 @@ pub fn step_tyre_thermal(
     let wet_term = 2.0 + wet_boost;
     let h_sec_air = ((v_car.abs() * 0.1).clamp(0.0, 1.0) * 0.5 + 1.0) * 30.0;
     let h_side_air = 20.0 + 6.0 * v_pow_side;
-    let c_sec = (tyre.mass_skin_kg * 1_700.0).max(20.0);
-    let c_tread = (tyre.mass_tread_kg * 1_700.0).max(1_000.0);
-    let c_carcass = (tyre.mass_carcass_kg * 1_500.0).max(2_500.0);
-    let gas_mass_kg = (200_000.0 * tyre.gas_volume_m3)
-        / (AIR_GAS_CONSTANT_J_KG_K * state.init_gas_temp_k.clamp(250.0, 420.0));
-    let c_gas = (gas_mass_kg * 718.0).max(12.0);
+    let c_sec = if tyre.mass_skin_kg.is_finite() {
+        (tyre.mass_skin_kg * 1_700.0).clamp(20.0, 1.0e7)
+    } else {
+        85.0
+    };
+    let c_tread = if tyre.mass_tread_kg.is_finite() {
+        (tyre.mass_tread_kg * 1_700.0).clamp(1_000.0, 1.0e8)
+    } else {
+        5_000.0
+    };
+    let c_carcass = if tyre.mass_carcass_kg.is_finite() {
+        (tyre.mass_carcass_kg * 1_500.0).clamp(2_500.0, 1.0e8)
+    } else {
+        10_000.0
+    };
+    let gas_vol = if tyre.gas_volume_m3.is_finite() {
+        tyre.gas_volume_m3.clamp(1e-4, 50.0)
+    } else {
+        0.03
+    };
+    let init_gas_t = if state.init_gas_temp_k.is_finite() {
+        state.init_gas_temp_k.clamp(250.0, 420.0)
+    } else {
+        338.15
+    };
+    let gas_mass_kg = (200_000.0 * gas_vol) / (AIR_GAS_CONSTANT_J_KG_K * init_gas_t);
+    let c_gas = (gas_mass_kg * 718.0).clamp(12.0, 1.0e7);
+
+    let max_t = if tyre.temp_knots_k[7].is_finite() {
+        (tyre.temp_knots_k[7] + 30.0).clamp(460.0, 900.0)
+    } else {
+        460.0
+    };
+    let sanitize_temp = |t: f32, hi: f32| -> f32 {
+        if t.is_finite() {
+            t.clamp(t_amb, hi)
+        } else {
+            t_amb
+        }
+    };
+    for t in &mut state.sector_temps_k {
+        *t = sanitize_temp(*t, max_t);
+    }
+    state.tread_temp_k = sanitize_temp(state.tread_temp_k, max_t);
+    state.carcass_temp_k = sanitize_temp(state.carcass_temp_k, max_t);
+    state.gas_temp_k = sanitize_temp(state.gas_temp_k, max_t.min(430.0));
 
     // Exact RBR `0x00534090` + NGP frictional heat partition & hot/wet surface damping:
     // 70% near-surface (90% kept on skin, 10% passed down with 20% returned), 30% deeper
@@ -968,8 +1025,8 @@ pub fn step_tyre_thermal(
     let p_carc_in = p_deeper * 0.40;
 
     let t_tread_old = state.tread_temp_k;
-    let hot = (((0.5 * (t_tread_old + state.sector_temps_k[active_sec]) - 273.15) - 40.0) * 0.0125)
-        .clamp(0.0, 1.0);
+    let t_sec_active = state.sector_temps_k[active_sec];
+    let hot = (((0.5 * (t_tread_old + t_sec_active) - 273.15) - 40.0) * 0.0125).clamp(0.0, 1.0);
     let wet_damping = 1.0 / (wet_term / k_rubber + 1.0);
     let surf_factor = (1.0 - 0.6 * hot) * wet_damping;
     let q_surf_in = surf_factor * p_surf_kept + p_returned;
@@ -977,16 +1034,18 @@ pub fn step_tyre_thermal(
     // Contact-patch heat conduction into the road (`RBR!0x0053425f–0x00534290`:
     // `h_road = (1500 + 4500 * hot) * (1 + wet_boost)` W/(m²·K), no attenuation factor).
     let q_road_loss = if contact_area_m2 > 1e-5 {
+        let area_c = contact_area_m2.min(2.0);
         let h_road = (1_500.0 + 4_500.0 * hot) * (1.0 + wet_boost);
-        let raw_q = (state.sector_temps_k[active_sec] - t_road_contact) * h_road * contact_area_m2;
-        let max_q_no_overshoot =
-            (state.sector_temps_k[active_sec] - t_road_contact).abs() * (c_sec / dt);
-        raw_q.clamp(-max_q_no_overshoot, max_q_no_overshoot)
+        let raw_q = (t_sec_active - t_road_contact) * h_road * area_c;
+        let max_q_no_overshoot = (t_sec_active - t_road_contact).abs() * (c_sec / dt);
+        if raw_q.is_finite() && max_q_no_overshoot.is_finite() && max_q_no_overshoot >= 0.0 {
+            raw_q.clamp(-max_q_no_overshoot, max_q_no_overshoot)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
-
-    let max_t = (tyre.temp_knots_k[7] + 30.0).max(460.0);
 
     // 1. Update all 8 circumferential tread surface sectors (`0x00534480`).
     let mut q_sec_to_tread_total = 0.0f32;
@@ -1001,8 +1060,8 @@ pub fn step_tyre_thermal(
         // 1 mm skin conduction (`* 1000.0`, `0x00534480` line 19 & `NGP!0x1004d3f0`).
         let q_to_tread = (t_s - t_tread_old) * 1_000.0 * k_rubber * area_sec;
         q_sec_to_tread_total += q_to_tread;
-        state.sector_temps_k[s] =
-            (t_s + ((q_in - q_air - q_to_tread) / c_sec) * dt).clamp(t_amb, max_t);
+        let next = t_s + ((q_in - q_air - q_to_tread) / c_sec) * dt;
+        state.sector_temps_k[s] = sanitize_temp(next, max_t);
     }
 
     // 2. Bulk tread <-> carcass <-> cavity gas & sidewalls (`0x005345a0` + `0x1004d480` + `0x1004d5c0`).
@@ -1010,14 +1069,19 @@ pub fn step_tyre_thermal(
     let q_carc_to_gas = (state.carcass_temp_k - state.gas_temp_k) * 30.0 * area_inner;
     let q_carc_to_air = (state.carcass_temp_k - t_air_surf) * h_side_air * area_sidewall;
 
-    state.tread_temp_k = (t_tread_old
-        + ((q_sec_to_tread_total + p_tread_in - q_tread_to_carc) / c_tread) * dt)
-        .clamp(t_amb, max_t);
-    state.carcass_temp_k = (state.carcass_temp_k
-        + ((q_tread_to_carc + p_carc_in - q_carc_to_gas - q_carc_to_air) / c_carcass) * dt)
-        .clamp(t_amb, max_t);
-    state.gas_temp_k =
-        (state.gas_temp_k + (q_carc_to_gas / c_gas) * dt).clamp(t_amb, max_t.min(430.0));
+    state.tread_temp_k = sanitize_temp(
+        t_tread_old + ((q_sec_to_tread_total + p_tread_in - q_tread_to_carc) / c_tread) * dt,
+        max_t,
+    );
+    state.carcass_temp_k = sanitize_temp(
+        state.carcass_temp_k
+            + ((q_tread_to_carc + p_carc_in - q_carc_to_gas - q_carc_to_air) / c_carcass) * dt,
+        max_t,
+    );
+    state.gas_temp_k = sanitize_temp(
+        state.gas_temp_k + (q_carc_to_gas / c_gas) * dt,
+        max_t.min(430.0),
+    );
 
     state.surface_temp_k = state.sector_temps_k[active_sec];
     state.core_temp_k = state.tread_temp_k;

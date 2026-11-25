@@ -1320,7 +1320,7 @@ impl CarPhysicsConfig {
 
         self.drive.max_brake_pressure_front = setup.max_brake_pressure_front.max(100_000.0);
         self.drive.max_brake_pressure_rear = setup.max_brake_pressure_rear.max(100_000.0);
-        self.drive.handbrake_percentage = setup.handbrake_pct_ngp.clamp(0.05, 1.0);
+        self.drive.handbrake_percentage = normalize_handbrake_pct(setup.handbrake_pct_ngp);
         self.engine.als_enabled = self.engine.is_turbo && (setup.engine_features_ngp & 1) != 0;
 
         let corner_weight_n = self.mass * 9.81 * 0.25;
@@ -1347,8 +1347,8 @@ impl CarPhysicsConfig {
             w.strut_platform_height = c.strut_platform_height.clamp(-0.10, 0.20);
             w.damp_bump_ls = c.damping_bump.clamp(100.0, 25_000.0);
             w.damp_rebound_ls = c.damping_rebound.clamp(100.0, 25_000.0);
-            w.damp_bump_hs = c.damping_bump_high_speed.clamp(100.0, 25_000.0);
-            w.bump_hs_break = c.bump_high_speed_break.clamp(0.01, 2.0);
+            w.damp_bump_hs = c.damping_bump_high_speed.clamp(0.0, 25_000.0);
+            w.bump_hs_break = c.bump_high_speed_break.clamp(0.0, 2.0);
 
             // Per-axle high-speed rebound (`NGP.dll!0x100599d0` lines 171-176):
             // Enabled ONLY when `(Features_NGP & 0x10000) != 0` and both axle keys are positive.
@@ -1363,25 +1363,20 @@ impl CarPhysicsConfig {
                     setup.high_speed_damping_rebound_rear_ngp,
                 )
             };
-            if (self.features_ngp & 0x10000) != 0 {
-                if let (Some(brk), Some(damp)) = (hs_reb_brk_opt, hs_reb_damp_opt)
-                    && brk.is_finite()
-                    && damp.is_finite()
-                    && brk > 0.0
-                    && damp > 0.0
-                {
-                    let brk_lo = cr.bump_high_speed_break.min.min(cr.bump_high_speed_break.max);
-                    let brk_hi = cr.bump_high_speed_break.min.max(cr.bump_high_speed_break.max);
-                    let damp_lo = cr.damping_bump_high_speed.min.min(cr.damping_bump_high_speed.max);
-                    let damp_hi = cr.damping_bump_high_speed.min.max(cr.damping_bump_high_speed.max);
-                    w.hs_rebound_enabled = true;
-                    w.rebound_hs_break = brk.clamp(brk_lo, brk_hi);
-                    w.damp_rebound_hs = damp.clamp(damp_lo, damp_hi);
-                } else if hs_reb_brk_opt.is_some() || hs_reb_damp_opt.is_some() {
-                    w.hs_rebound_enabled = false;
-                    w.rebound_hs_break = 0.0;
-                    w.damp_rebound_hs = 0.0;
-                }
+            if (self.features_ngp & 0x10000) != 0
+                && let (Some(brk), Some(damp)) = (hs_reb_brk_opt, hs_reb_damp_opt)
+                && brk.is_finite()
+                && damp.is_finite()
+                && brk > 0.0
+                && damp > 0.0
+            {
+                let brk_lo = cr.bump_high_speed_break.min.min(cr.bump_high_speed_break.max);
+                let brk_hi = cr.bump_high_speed_break.min.max(cr.bump_high_speed_break.max);
+                let damp_lo = cr.damping_bump_high_speed.min.min(cr.damping_bump_high_speed.max);
+                let damp_hi = cr.damping_bump_high_speed.min.max(cr.damping_bump_high_speed.max);
+                w.hs_rebound_enabled = true;
+                w.rebound_hs_break = brk.clamp(brk_lo, brk_hi);
+                w.damp_rebound_hs = damp.clamp(damp_lo, damp_hi);
             } else {
                 w.hs_rebound_enabled = false;
                 w.rebound_hs_break = 0.0;
@@ -1520,6 +1515,40 @@ impl CarPhysicsConfig {
             && self.drive.bumpstop_damping_max >= self.drive.bumpstop_damping_min
             && self.drive.bumpstop_damping_step > 0.0;
 
+        let extract_axle_hs = |w0: &WheelConfig,
+                               w1: &WheelConfig,
+                               r0: &rbr_formats::setup::CornerRanges|
+         -> (Option<f32>, Option<f32>) {
+            if !(w0.hs_rebound_enabled || w1.hs_rebound_enabled) {
+                return (None, None);
+            }
+            let pick = |v0: f32, v1: f32, spec: rbr_formats::setup::RangeSpec| -> f32 {
+                let lo = spec.min.min(spec.max);
+                let hi = spec.min.max(spec.max);
+                if ((v0 - hi).abs() < 1e-6 && v1 > v0) || ((v0 - lo).abs() < 1e-6 && v1 < v0) {
+                    v1
+                } else {
+                    v0
+                }
+            };
+            (
+                Some(pick(
+                    w0.rebound_hs_break,
+                    w1.rebound_hs_break,
+                    r0.bump_high_speed_break,
+                )),
+                Some(pick(
+                    w0.damp_rebound_hs,
+                    w1.damp_rebound_hs,
+                    r0.damping_bump_high_speed,
+                )),
+            )
+        };
+        let (hs_reb_brk_f, hs_reb_damp_f) =
+            extract_axle_hs(&self.wheels[0], &self.wheels[1], &self.setup_ranges.corners[0]);
+        let (hs_reb_brk_r, hs_reb_damp_r) =
+            extract_axle_hs(&self.wheels[2], &self.wheels[3], &self.setup_ranges.corners[2]);
+
         CarSetupDoc {
             name: self.name.clone(),
             max_steering_lock: self.max_steering_lock,
@@ -1544,18 +1573,10 @@ impl CarPhysicsConfig {
             bumpstop_damping_rebound_rear_ngp: has_bs_ranges.then_some(
                 self.wheels[2].bumpstop_damping * self.wheels[2].bumpstop_rebound_scale,
             ),
-            high_speed_break_rebound_front_ngp: self.wheels[0]
-                .hs_rebound_enabled
-                .then_some(self.wheels[0].rebound_hs_break),
-            high_speed_damping_rebound_front_ngp: self.wheels[0]
-                .hs_rebound_enabled
-                .then_some(self.wheels[0].damp_rebound_hs),
-            high_speed_break_rebound_rear_ngp: self.wheels[2]
-                .hs_rebound_enabled
-                .then_some(self.wheels[2].rebound_hs_break),
-            high_speed_damping_rebound_rear_ngp: self.wheels[2]
-                .hs_rebound_enabled
-                .then_some(self.wheels[2].damp_rebound_hs),
+            high_speed_break_rebound_front_ngp: hs_reb_brk_f,
+            high_speed_damping_rebound_front_ngp: hs_reb_damp_f,
+            high_speed_break_rebound_rear_ngp: hs_reb_brk_r,
+            high_speed_damping_rebound_rear_ngp: hs_reb_damp_r,
             engine_features_ngp: u32::from(self.engine.als_enabled),
             center_diff_handbrake_release: self.drive.center_diff_handbrake_release,
             left_foot_brake_threshold: self.drive.left_foot_brake_threshold,
@@ -2226,6 +2247,17 @@ fn parse_engine(
     }
 }
 
+/// Normalizes `HandbrakePercentage_NGP` identically to `NGP.dll!0x100452e0/0x10045546`:
+/// nonpositive or non-finite values fall back to `1.0`; values in `(0.0, 1.0]` are kept exact.
+#[inline]
+fn normalize_handbrake_pct(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        1.0
+    } else {
+        v.min(1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct BumpstopAxleOverride {
     stiffness: Option<f32>,
@@ -2446,9 +2478,8 @@ fn parse_drive(
     let max_handbrake_pressure = f64_drv("MaxHandbrakePressure")
         .unwrap_or(8_000_000.0)
         .max(500_000.0) as f32;
-    let handbrake_percentage = f64_drv("HandbrakePercentage_NGP")
-        .unwrap_or(1.0)
-        .clamp(0.05, 1.0) as f32;
+    let handbrake_percentage =
+        normalize_handbrake_pct(f64_drv("HandbrakePercentage_NGP").unwrap_or(1.0) as f32);
     let brake_pad_cof = f64_drv("MidBrakeTempCOF_NGP")
         .or_else(|| f64_drv("LowBrakeTempCOF_NGP"))
         .unwrap_or(0.55)
@@ -2886,14 +2917,18 @@ fn parse_wheel(
         .and_then(|b| b.field_f64("DampingBump"))
         .unwrap_or(3800.0)
         .clamp(100.0, 25_000.0) as f32;
-    let damp_bump_hs = sd_setup
-        .and_then(|b| b.field_f64("DampingBumpHighSpeed"))
-        .unwrap_or(f64::from(damp_bump_ls * 0.72))
-        .clamp(100.0, 25_000.0) as f32;
     let bump_hs_break = sd_setup
         .and_then(|b| b.field_f64("BumpHighSpeedBreak"))
         .unwrap_or(0.30)
-        .clamp(0.01, 2.0) as f32;
+        .clamp(0.0, 2.0) as f32;
+    let damp_bump_hs = sd_setup
+        .and_then(|b| b.field_f64("DampingBumpHighSpeed"))
+        .unwrap_or(if bump_hs_break <= 0.0 {
+            0.0
+        } else {
+            f64::from(damp_bump_ls * 0.72)
+        })
+        .clamp(0.0, 25_000.0) as f32;
     let damp_rebound_ls = sd_setup
         .and_then(|b| b.field_f64("DampingRebound"))
         .unwrap_or(4200.0)
