@@ -128,7 +128,45 @@ impl Default for VehicleDamageState {
     }
 }
 
+/// Canonical damage/repair channel modeled in [`VehicleDamageState`].
+///
+/// Using a single mapping for reporting ([`VehicleDamageState::part_damage_01`]), repairing
+/// ([`VehicleDamageState::repair_part`]), and Service Park job generation prevents double-charging
+/// a single damage field across multiple `repair.ini` entries and keeps per-corner suspension
+/// repairs isolated to their own subsystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepairChannel {
+    EngineBlock,
+    Cylinder(usize),
+    Turbo,
+    OilSystem,
+    Radiator,
+    Gearbox,
+    Clutch,
+    Damper(usize),
+    TopMount(usize),
+    WheelHub(usize),
+    FrontBumper,
+    RearBumper,
+    Bonnet,
+    RearWing,
+    Windshield,
+    Headlights,
+    Bodywork,
+}
+
 impl VehicleDamageState {
+    /// Returns `true` if the engine is mechanically capable of running or cranking
+    /// (`RBR!0x0050ecf0`, `NGP!0x1004b9d0`: block health `>= 0.101`, oil `>= 0.10`,
+    /// not hydrolocked, and fewer than 3 dead cylinders `> 0.7`).
+    #[must_use]
+    pub fn is_engine_alive(&self) -> bool {
+        self.engine_health >= 0.101
+            && self.oil_level >= 0.10
+            && !self.hydrolocked
+            && self.cylinder_damage.iter().filter(|&&d| d > 0.7).count() < 3
+    }
+
     /// Accumulates plastic deformation in zone `zone` (`1..64`) per `RBR!0x004edee0`:
     /// takes the monotonic maximum `clamp(level, 0..1)` and bumps `deform_revision` if raised.
     ///
@@ -239,196 +277,244 @@ impl VehicleDamageState {
         }
     }
 
+    /// Maps an RBR `repair.ini` or fallback part name onto its canonical modeled [`RepairChannel`].
+    ///
+    /// Shipped auxiliary entries without independent state in [`VehicleDamageState`] (such as
+    /// `gear_act`, `water_pump`, `intercooler`, `oil_pump`, `turbo_hosing`, `exhaust`, `bonnetlock`,
+    /// `wheel_*`, `steeringrod_*`) return `None` so Service Park never bills the same modeled
+    /// damage channel twice.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0
+    #[must_use]
+    pub fn repair_channel_for_part(part_name: &str) -> Option<RepairChannel> {
+        let low = part_name.trim().to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "headgasket" | "engine" | "engineblock" | "engine_block" | "block"
+        ) {
+            return Some(RepairChannel::EngineBlock);
+        }
+        if low.starts_with("cylinder") {
+            // Check 0-based `00..03` BEFORE single-digit `1..4` so `Cylinder01` maps to index 1, not 0.
+            let idx = if low.contains("00") {
+                0
+            } else if low.contains("01") {
+                1
+            } else if low.contains("02") {
+                2
+            } else if low.contains("03") {
+                3
+            } else if low.contains('1') {
+                0
+            } else if low.contains('2') {
+                1
+            } else if low.contains('3') {
+                2
+            } else if low.contains('4') {
+                3
+            } else {
+                return Some(RepairChannel::EngineBlock);
+            };
+            return Some(RepairChannel::Cylinder(idx));
+        }
+        if low == "turbo" {
+            return Some(RepairChannel::Turbo);
+        }
+        if matches!(low.as_str(), "oilcooler" | "oilsump" | "oil_sump" | "oil") {
+            return Some(RepairChannel::OilSystem);
+        }
+        if low == "radiator" {
+            return Some(RepairChannel::Radiator);
+        }
+        if low == "gearbox" {
+            return Some(RepairChannel::Gearbox);
+        }
+        if low == "clutch" {
+            return Some(RepairChannel::Clutch);
+        }
+        if let Some(wi) = wheel_index_from_part_name(&low) {
+            if low.contains("damper") || low.contains("shock") || low.contains("spring") {
+                return Some(RepairChannel::Damper(wi));
+            }
+            if low.contains("topmount") || low.contains("mount") || low.contains("strut") {
+                return Some(RepairChannel::TopMount(wi));
+            }
+            if low.contains("hub") || low.contains("axle") {
+                return Some(RepairChannel::WheelHub(wi));
+            }
+            return None;
+        }
+        if matches!(low.as_str(), "frontbumper" | "bumper_f" | "fbumper") {
+            return Some(RepairChannel::FrontBumper);
+        }
+        if matches!(low.as_str(), "rearbumper" | "bumper_b" | "rbumper") {
+            return Some(RepairChannel::RearBumper);
+        }
+        if matches!(low.as_str(), "bonnet" | "hood") {
+            return Some(RepairChannel::Bonnet);
+        }
+        if matches!(low.as_str(), "rearwing" | "wing" | "spoiler") {
+            return Some(RepairChannel::RearWing);
+        }
+        if matches!(low.as_str(), "windshield" | "windscreen" | "glass") {
+            return Some(RepairChannel::Windshield);
+        }
+        if matches!(low.as_str(), "headlight" | "headlights" | "lamp") {
+            return Some(RepairChannel::Headlights);
+        }
+        if matches!(low.as_str(), "bodywork" | "body" | "chassis") {
+            return Some(RepairChannel::Bodywork);
+        }
+        None
+    }
+
+    /// Returns the live damage severity in `[0.0, 1.0]` for a canonical [`RepairChannel`].
+    #[must_use]
+    pub fn channel_damage_01(&self, channel: RepairChannel) -> f32 {
+        match channel {
+            RepairChannel::EngineBlock => {
+                if self.hydrolocked {
+                    return 1.0;
+                }
+                let cyl_avg = self.cylinder_damage.iter().copied().sum::<f32>() * 0.25;
+                (1.0 - self.engine_health).max(cyl_avg).clamp(0.0, 1.0)
+            }
+            RepairChannel::Cylinder(idx) => self.cylinder_damage[idx].clamp(0.0, 1.0),
+            RepairChannel::Turbo => self.turbo_damage.clamp(0.0, 1.0),
+            RepairChannel::OilSystem => self
+                .oil_sump_damage
+                .max((1.0 - self.oil_level).clamp(0.0, 1.0))
+                .clamp(0.0, 1.0),
+            RepairChannel::Radiator => self.radiator_damage.clamp(0.0, 1.0),
+            RepairChannel::Gearbox => (1.0 - self.gearbox_health).clamp(0.0, 1.0),
+            RepairChannel::Clutch => (1.0 - self.clutch_health).clamp(0.0, 1.0),
+            RepairChannel::Damper(wi) => self.damper_fade[wi].clamp(0.0, 1.0),
+            RepairChannel::TopMount(wi) => self.top_mount_damage[wi].clamp(0.0, 1.0),
+            RepairChannel::WheelHub(wi) => self.wheel_axial_damage[wi]
+                .max(self.hub_damage[wi].abs())
+                .clamp(0.0, 1.0),
+            RepairChannel::FrontBumper => {
+                if self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] {
+                    1.0
+                } else {
+                    (self.aero_front_damage as f32 * 0.5).clamp(0.0, 1.0)
+                }
+            }
+            RepairChannel::RearBumper => {
+                if self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            RepairChannel::Bonnet => {
+                if self.panel_detached[SgcDetachablePanelKind::Bonnet.index()] {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            RepairChannel::RearWing => {
+                if self.panel_detached[SgcDetachablePanelKind::RearWing.index()] {
+                    1.0
+                } else {
+                    (self.aero_rear_damage as f32 * 0.5).clamp(0.0, 1.0)
+                }
+            }
+            RepairChannel::Windshield => self.windshield_damage.clamp(0.0, 1.0),
+            RepairChannel::Headlights => self.headlight_damage[0]
+                .max(self.headlight_damage[1])
+                .clamp(0.0, 1.0),
+            RepairChannel::Bodywork => self
+                .deform_zones
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max)
+                .clamp(0.0, 1.0),
+        }
+    }
+
+    /// Repairs a single canonical [`RepairChannel`] without clearing unrelated subsystems.
+    pub fn repair_channel(&mut self, channel: RepairChannel) {
+        match channel {
+            RepairChannel::EngineBlock => {
+                self.engine_health = 1.0;
+                self.cylinder_damage = [0.0; 4];
+                self.hydrolocked = false;
+            }
+            RepairChannel::Cylinder(idx) => {
+                self.cylinder_damage[idx] = 0.0;
+            }
+            RepairChannel::Turbo => {
+                self.turbo_damage = 0.0;
+            }
+            RepairChannel::OilSystem => {
+                self.oil_sump_damage = 0.0;
+                self.oil_level = 1.0;
+            }
+            RepairChannel::Radiator => {
+                self.radiator_damage = 0.0;
+            }
+            RepairChannel::Gearbox => {
+                self.gearbox_health = 1.0;
+            }
+            RepairChannel::Clutch => {
+                self.clutch_health = 1.0;
+            }
+            RepairChannel::Damper(wi) => {
+                self.damper_fade[wi] = 0.0;
+            }
+            RepairChannel::TopMount(wi) => {
+                self.top_mount_damage[wi] = 0.0;
+            }
+            RepairChannel::WheelHub(wi) => {
+                self.wheel_axial_damage[wi] = 0.0;
+                self.hub_damage[wi] = 0.0;
+            }
+            RepairChannel::FrontBumper => {
+                self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] = false;
+                self.aero_front_damage = 0;
+            }
+            RepairChannel::RearBumper => {
+                self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] = false;
+            }
+            RepairChannel::Bonnet => {
+                self.panel_detached[SgcDetachablePanelKind::Bonnet.index()] = false;
+            }
+            RepairChannel::RearWing => {
+                self.panel_detached[SgcDetachablePanelKind::RearWing.index()] = false;
+                self.aero_rear_damage = 0;
+            }
+            RepairChannel::Windshield => {
+                self.windshield_damage = 0.0;
+            }
+            RepairChannel::Headlights => {
+                self.headlight_damage = [0.0; 2];
+            }
+            RepairChannel::Bodywork => {
+                self.deform_zones = [0.0; 64];
+                self.deform_revision = self.deform_revision.wrapping_add(1);
+            }
+        }
+    }
+
     /// Maps an RBR `repair.ini` part name (e.g. `HeadGasket`, `Radiator`, `Turbo`, `Bodywork`,
-    /// `FrontBumper`, `DamperLF`, `SuspensionRF`, `Clutch`, `Windshield`) to its live damage level
-    /// in `[0.0, 1.0]`.
+    /// `FrontBumper`, `damper_LF`, `TopMount_LR`, `gearbox`, `clutch`, `Windshield`) to its live
+    /// damage level in `[0.0, 1.0]`.
     ///
     /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0
     #[must_use]
     pub fn part_damage_01(&self, part_name: &str) -> f32 {
-        let low = part_name.to_ascii_lowercase();
-        if low.contains("headgasket") || low.contains("engine") || low.contains("block") {
-            if self.hydrolocked {
-                return 1.0;
-            }
-            let cyl_avg = self.cylinder_damage.iter().copied().sum::<f32>() * 0.25;
-            return (1.0 - self.engine_health).max(cyl_avg).clamp(0.0, 1.0);
-        }
-        if low.contains("cylinder") {
-            // Check 0-based `00..03` BEFORE single-digit `1..4` so `Cylinder01` maps to index 1, not 0.
-            if low.contains("00") {
-                return self.cylinder_damage[0].clamp(0.0, 1.0);
-            }
-            if low.contains("01") {
-                return self.cylinder_damage[1].clamp(0.0, 1.0);
-            }
-            if low.contains("02") {
-                return self.cylinder_damage[2].clamp(0.0, 1.0);
-            }
-            if low.contains("03") {
-                return self.cylinder_damage[3].clamp(0.0, 1.0);
-            }
-            if low.contains('1') {
-                return self.cylinder_damage[0].clamp(0.0, 1.0);
-            }
-            if low.contains('2') {
-                return self.cylinder_damage[1].clamp(0.0, 1.0);
-            }
-            if low.contains('3') {
-                return self.cylinder_damage[2].clamp(0.0, 1.0);
-            }
-            if low.contains('4') {
-                return self.cylinder_damage[3].clamp(0.0, 1.0);
-            }
-            return self.cylinder_damage.iter().copied().fold(0.0, f32::max).clamp(0.0, 1.0);
-        }
-        if low.contains("turbo") || low.contains("exhaust") {
-            return self.turbo_damage.clamp(0.0, 1.0);
-        }
-        // Match `oil` / `sump` BEFORE `cool` so shipped `oilcooler` routes to the oil channel, not radiator.
-        if low.contains("oil") || low.contains("sump") {
-            return self
-                .oil_sump_damage
-                .max((1.0 - self.oil_level).clamp(0.0, 1.0))
-                .clamp(0.0, 1.0);
-        }
-        if low.contains("radiator") || low.contains("cool") || low.contains("water") {
-            return self.radiator_damage.clamp(0.0, 1.0);
-        }
-        if low.contains("gear") {
-            return (1.0 - self.gearbox_health).clamp(0.0, 1.0);
-        }
-        if low.contains("clutch") {
-            return (1.0 - self.clutch_health).clamp(0.0, 1.0);
-        }
-        if let Some(wi) = wheel_index_from_part_name(&low) {
-            if low.contains("damper") || low.contains("shock") || low.contains("spring") {
-                return self.damper_fade[wi].clamp(0.0, 1.0);
-            }
-            if low.contains("mount") || low.contains("strut") {
-                return self.top_mount_damage[wi].clamp(0.0, 1.0);
-            }
-            if low.contains("hub") || low.contains("axle") || low.contains("wheel") || low.contains("steer") {
-                return self.wheel_axial_damage[wi]
-                    .max(self.hub_damage[wi].abs())
-                    .clamp(0.0, 1.0);
-            }
-            return self.damper_fade[wi]
-                .max(self.top_mount_damage[wi])
-                .max(self.wheel_axial_damage[wi])
-                .max(self.hub_damage[wi].abs())
-                .clamp(0.0, 1.0);
-        }
-        if low.contains("frontbumper") || low.contains("bumper_f") || low.contains("fbumper") {
-            return if self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] {
-                1.0
-            } else {
-                (self.aero_front_damage as f32 * 0.5).clamp(0.0, 1.0)
-            };
-        }
-        if low.contains("rearbumper") || low.contains("bumper_b") || low.contains("rbumper") {
-            return if self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] {
-                1.0
-            } else {
-                0.0
-            };
-        }
-        if low.contains("bonnet") || low.contains("hood") {
-            return if self.panel_detached[SgcDetachablePanelKind::Bonnet.index()] {
-                1.0
-            } else {
-                0.0
-            };
-        }
-        if low.contains("wing") || low.contains("spoiler") {
-            return if self.panel_detached[SgcDetachablePanelKind::RearWing.index()] {
-                1.0
-            } else {
-                (self.aero_rear_damage as f32 * 0.5).clamp(0.0, 1.0)
-            };
-        }
-        if low.contains("windshield") || low.contains("windscreen") || low.contains("glass") {
-            return self.windshield_damage.clamp(0.0, 1.0);
-        }
-        if low.contains("headlight") || low.contains("lamp") {
-            return self.headlight_damage[0].max(self.headlight_damage[1]).clamp(0.0, 1.0);
-        }
-        if low.contains("body") || low.contains("chassis") {
-            return self
-                .deform_zones
-                .iter()
-                .copied()
-                .fold(self.windshield_damage, f32::max);
-        }
-        0.0
+        Self::repair_channel_for_part(part_name)
+            .map_or(0.0, |ch| self.channel_damage_01(ch))
     }
 
     /// Repairs the subsystem corresponding to an RBR `repair.ini` part name in the Service Park.
     ///
     /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0
     pub fn repair_part(&mut self, part_name: &str) {
-        let low = part_name.to_ascii_lowercase();
-        if low.contains("headgasket") || low.contains("engine") || low.contains("block") {
-            self.engine_health = 1.0;
-            self.cylinder_damage = [0.0; 4];
-            self.hydrolocked = false;
-        } else if low.contains("cylinder") {
-            if low.contains("00") {
-                self.cylinder_damage[0] = 0.0;
-            } else if low.contains("01") {
-                self.cylinder_damage[1] = 0.0;
-            } else if low.contains("02") {
-                self.cylinder_damage[2] = 0.0;
-            } else if low.contains("03") {
-                self.cylinder_damage[3] = 0.0;
-            } else if low.contains('1') {
-                self.cylinder_damage[0] = 0.0;
-            } else if low.contains('2') {
-                self.cylinder_damage[1] = 0.0;
-            } else if low.contains('3') {
-                self.cylinder_damage[2] = 0.0;
-            } else if low.contains('4') {
-                self.cylinder_damage[3] = 0.0;
-            } else {
-                self.cylinder_damage = [0.0; 4];
-            }
-        } else if low.contains("turbo") || low.contains("exhaust") {
-            self.turbo_damage = 0.0;
-        } else if low.contains("oil") || low.contains("sump") {
-            self.oil_sump_damage = 0.0;
-            self.oil_level = 1.0;
-        } else if low.contains("radiator") || low.contains("cool") || low.contains("water") {
-            self.radiator_damage = 0.0;
-        } else if low.contains("gear") {
-            self.gearbox_health = 1.0;
-        } else if low.contains("clutch") {
-            self.clutch_health = 1.0;
-        } else if let Some(wi) = wheel_index_from_part_name(&low) {
-            self.damper_fade[wi] = 0.0;
-            self.top_mount_damage[wi] = 0.0;
-            self.wheel_axial_damage[wi] = 0.0;
-            self.hub_damage[wi] = 0.0;
-        } else if low.contains("frontbumper") || low.contains("bumper_f") || low.contains("fbumper") {
-            self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] = false;
-            self.aero_front_damage = 0;
-            self.headlight_damage = [0.0; 2];
-        } else if low.contains("headlight") || low.contains("lamp") {
-            self.headlight_damage = [0.0; 2];
-        } else if low.contains("rearbumper") || low.contains("bumper_b") || low.contains("rbumper") {
-            self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] = false;
-        } else if low.contains("bonnet") || low.contains("hood") {
-            self.panel_detached[SgcDetachablePanelKind::Bonnet.index()] = false;
-        } else if low.contains("wing") || low.contains("spoiler") {
-            self.panel_detached[SgcDetachablePanelKind::RearWing.index()] = false;
-            self.aero_rear_damage = 0;
-        } else if low.contains("windshield") || low.contains("windscreen") || low.contains("glass") {
-            self.windshield_damage = 0.0;
-        } else if low.contains("body") || low.contains("chassis") {
-            self.deform_zones = [0.0; 64];
-            self.panel_detached = [false; 7];
-            self.windshield_damage = 0.0;
-            self.headlight_damage = [0.0; 2];
-            self.deform_revision = self.deform_revision.wrapping_add(1);
+        if let Some(ch) = Self::repair_channel_for_part(part_name) {
+            self.repair_channel(ch);
         }
     }
 }
@@ -591,12 +677,29 @@ impl PowertrainState {
         self.torque_cut_timer_s = 0.05;
     }
 
+    /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral,
+    /// charging the `-0.08` gearbox crunch at most once per held/queued attempt.
+    fn reject_reverse_shift(&mut self, damage: &mut VehicleDamageState, held_gate: bool) {
+        let already_rejected = held_gate && self.last_rejected_gear == Some(0);
+        if !already_rejected {
+            damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
+            self.last_shift_crunched = true;
+        }
+        self.last_rejected_gear = if held_gate { Some(0) } else { None };
+        self.target_gear = 1;
+        self.current_gear = 1;
+        self.gear_engaged = false;
+        self.shift_timer_s = 0.0;
+        self.shift_crunch_charged = false;
+    }
+
     /// Unified gear-request admission check shared by held H-shifter (`direct_gear`) and queued
     /// sequential/direct APIs (`select_gear`, `shift_down`).
     ///
     /// Rejects slamming Reverse while moving forward above `3.0 m/s` (charging crunch once per
-    /// held/queued rejection and dropping to Neutral) and applies unclutched H-shift mismatch
-    /// crunch at most once per shift.
+    /// held/queued rejection and dropping to Neutral), never treats holding an already-engaged
+    /// gear as a new shift request, and applies unclutched H-shift mismatch crunch at most once
+    /// per shift.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_gear_request(
         &mut self,
@@ -611,23 +714,23 @@ impl PowertrainState {
     ) -> bool {
         let max_gear = cfg.drive.gear_ratios.len().saturating_sub(1);
         let req_gear = req_raw.min(max_gear);
+        // Holding or re-requesting an already-engaged gear is never a new shift attempt (in
+        // particular, rolling forward past 3 m/s while already engaged in Reverse must not eject
+        // Reverse or charge crunch wear).
+        if req_gear == self.current_gear
+            && self.gear_engaged
+            && self.target_gear == self.current_gear
+        {
+            self.last_rejected_gear = None;
+            return true;
+        }
         let speed = if car_speed_mps.is_finite() {
             car_speed_mps
         } else {
             0.0
         };
         if req_gear == 0 && speed > 3.0 {
-            let already_rejected = held_gate && self.last_rejected_gear == Some(0);
-            if !already_rejected {
-                damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
-                self.last_shift_crunched = true;
-            }
-            self.last_rejected_gear = if held_gate { Some(0) } else { None };
-            self.target_gear = 1;
-            self.current_gear = 1;
-            self.gear_engaged = false;
-            self.shift_timer_s = 0.0;
-            self.shift_crunch_charged = false;
+            self.reject_reverse_shift(damage, held_gate);
             return false;
         }
         self.last_rejected_gear = None;
@@ -923,9 +1026,11 @@ pub fn step_brakes_and_thermal(
 
         // 3. Exact NGP 7.5 two-layer rotor thermal ODE (`NGP!0x10046930`):
         //    `h_conv = (max(|v_car|, v_disc)^0.78 + 1.0) * BrakeConvFtr`
-        //    Preserve light shipped rotors (`c_surf >= 5 J/K`) and substep automatically whenever
-        //    an explicit Euler step would exceed the linear conduction/convection stability limit
-        //    (at 300 Hz / 10 ms normal configs, `n_sub == 1`, matching `NGP!0x10046930` verbatim).
+        //    At normal simulation timesteps (`max_rate * dt <= 0.45`, covering 300 Hz & 10 ms on
+        //    shipped rotors), execute the exact 1-step explicit Euler matching `NGP!0x10046930`.
+        //    Whenever `max_rate * dt > 0.45` (large `dt` or ultra-light rotors), use unconditionally
+        //    stable 2x2 implicit backward Euler (M-matrix with exact secant radiative conductance
+        //    `k_rad * (T_a + T_s) * (T_a^2 + T_s^2)`) so cooling is strictly monotonic for all `dt`.
         let v_air = car_speed_abs.max(v_disc);
         let h_conv = (v_air.powf(0.78) + 1.0) * bt.conv_factor;
         let q_heat_in = torque * omega_abs * bt.heat_abs_ratio;
@@ -934,29 +1039,55 @@ pub fn step_brakes_and_thermal(
         let c_surf = (c_total * bt.layer_mass_pct).max(5.0);
         let c_core = (c_total * (1.0 - bt.layer_mass_pct)).max(20.0);
 
-        let stiff_surf = (bt.plate_area * (h_conv + bt.int_convec)) / c_surf;
-        let stiff_core = (bt.vent_area * h_conv + bt.plate_area * bt.int_convec) / c_core;
+        let g_cond = f64::from(bt.plate_area) * f64::from(bt.int_convec);
+        let g_conv_s = f64::from(bt.plate_area) * f64::from(h_conv);
+        let g_conv_c = f64::from(bt.vent_area) * f64::from(h_conv);
+        let k_rad = f64::from(bt.plate_area) * BRAKE_RADIATION_COEFF;
+        let t_a = f64::from(amb_k);
+        let t_s0 = f64::from(t_surf).max(0.0);
+        let g_rad_0 = k_rad * (t_a + t_s0) * (t_a * t_a + t_s0 * t_s0);
+        let stiff_surf = (g_conv_s + g_cond + g_rad_0) / f64::from(c_surf);
+        let stiff_core = (g_conv_c + g_cond) / f64::from(c_core);
         let max_rate = stiff_surf.max(stiff_core);
-        let n_sub = if max_rate * dt > 0.45 {
-            ((max_rate * dt / 0.35).ceil() as usize).clamp(2, 64)
-        } else {
-            1
-        };
-        let sub_dt = dt / n_sub as f32;
-        let t_air4 = f64::from(amb_k).powi(4);
         let temp_floor = (amb_k - 5.0).min(1_400.0);
-        for _ in 0..n_sub {
+
+        if max_rate * f64::from(dt) <= 0.45 {
+            let t_air4 = t_a.powi(4);
             let q_cond = bt.plate_area * bt.int_convec * (t_core - t_surf);
             let q_conv_surf = bt.plate_area * h_conv * (amb_k - t_surf);
             let t_surf4 = f64::from(t_surf).powi(4);
-            let q_rad_surf =
-                ((t_air4 - t_surf4) * f64::from(bt.plate_area) * BRAKE_RADIATION_COEFF) as f32;
+            let q_rad_surf = ((t_air4 - t_surf4) * k_rad) as f32;
             let q_conv_core = h_conv * bt.vent_area * (amb_k - t_core);
 
-            let dt_surf = ((q_heat_in + q_conv_surf + q_cond + q_rad_surf) / c_surf) * sub_dt;
-            let dt_core = ((q_conv_core - q_cond) / c_core) * sub_dt;
+            let dt_surf = ((q_heat_in + q_conv_surf + q_cond + q_rad_surf) / c_surf) * dt;
+            let dt_core = ((q_conv_core - q_cond) / c_core) * dt;
             t_surf = (t_surf + dt_surf).clamp(temp_floor, 1_500.0);
             t_core = (t_core + dt_core).clamp(temp_floor, 1_400.0);
+        } else {
+            let n_sub = ((dt / 0.025).ceil() as usize).clamp(1, 10);
+            let h = f64::from(dt) / n_sub as f64;
+            let inv_cs = h / f64::from(c_surf);
+            let inv_cc = h / f64::from(c_core);
+            let q_in = f64::from(q_heat_in);
+            let mut ts = f64::from(t_surf);
+            let mut tc = f64::from(t_core);
+            let a12 = -inv_cs * g_cond;
+            let a21 = -inv_cc * g_cond;
+            let a22 = 1.0 + inv_cc * (g_conv_c + g_cond);
+            for _ in 0..n_sub {
+                let ts_pos = ts.max(0.0);
+                let g_rad = k_rad * (t_a + ts_pos) * (t_a * t_a + ts_pos * ts_pos);
+                let a11 = 1.0 + inv_cs * (g_conv_s + g_rad + g_cond);
+                let b1 = ts + inv_cs * (q_in + (g_conv_s + g_rad) * t_a);
+                let b2 = tc + inv_cc * (g_conv_c * t_a);
+                let det = a11 * a22 - a12 * a21;
+                let next_ts = (a22 * b1 - a12 * b2) / det;
+                let next_tc = (a11 * b2 - a21 * b1) / det;
+                ts = next_ts.clamp(f64::from(temp_floor), 1_500.0);
+                tc = next_tc.clamp(f64::from(temp_floor), 1_400.0);
+            }
+            t_surf = ts as f32;
+            t_core = tc as f32;
         }
         state.brake_surf_temp_k[i] = t_surf;
         state.brake_core_temp_k[i] = t_core;
@@ -1440,6 +1571,15 @@ pub fn step_powertrain(
     if state.torque_cut_timer_s > 0.0 {
         state.torque_cut_timer_s = (state.torque_cut_timer_s - dt).max(0.0);
     }
+    // Enforce identical forward-speed Reverse lockout for pending queued shifts (`select_gear(0)` /
+    // `shift_down`) and held H-shifter gates (`direct_gear = Some(0)`) if forward speed exceeds
+    // `3.0 m/s` before Reverse engages, without ejecting an already-engaged Reverse gear.
+    if state.target_gear == 0
+        && (state.current_gear != 0 || !state.gear_engaged)
+        && car_speed_mps > 3.0
+    {
+        state.reject_reverse_shift(damage, input.direct_gear == Some(0));
+    }
     if state.current_gear != state.target_gear || !state.gear_engaged {
         // When a rejected reverse attempt dropped us to Neutral while the gate is still held,
         // stay cleanly in Neutral instead of immediately re-engaging.
@@ -1518,10 +1658,7 @@ pub fn step_powertrain(
     };
 
     let oil_friction_drag_nm = step_engine_oil_network(cfg, state, damage, dt);
-    let engine_alive = damage.engine_health >= 0.101
-        && damage.oil_level >= 0.10
-        && !damage.hydrolocked
-        && damage.cylinder_damage.iter().filter(|&&d| d > 0.7).count() < 3;
+    let engine_alive = damage.is_engine_alive();
     if damage.hydrolocked {
         state.stalled = true;
         state.low_rpm_steps = state.low_rpm_steps.max(107);

@@ -38,9 +38,9 @@ pub use collision::{
 };
 pub use drivetrain::{
     DrivetrainOutput, DrivetrainStepInput, NGP_REF_AIR_DENSITY, PowertrainState,
-    PowertrainStepInput, VehicleDamageState, evaluate_brake_temp_cof, evaluate_engine_torque,
-    evaluate_engine_torque_full, isa_atmosphere, step_brakes_and_thermal, step_drivetrain,
-    step_powertrain,
+    PowertrainStepInput, RepairChannel, VehicleDamageState, evaluate_brake_temp_cof,
+    evaluate_engine_torque, evaluate_engine_torque_full, isa_atmosphere, step_brakes_and_thermal,
+    step_drivetrain, step_powertrain,
 };
 pub use surface::{
     StageSurface, SurfaceDatabase, SurfaceMaterial, SurfaceType, TyreCompound, WheelTyreOverride,

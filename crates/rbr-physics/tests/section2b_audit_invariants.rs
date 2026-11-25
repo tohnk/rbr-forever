@@ -554,17 +554,20 @@ fn setup_serialization_preserves_exact_thresholds_and_enforces_gear_roles_and_pa
 
 #[test]
 fn service_park_damage_channels_are_isolated_and_zero_based_cylinders_map_bijectively() {
-    // Gearbox-only damage reports gearbox/gear_act, NOT clutch or diffs.
+    // Gearbox-only damage reports canonical `gearbox` ONLY (NOT `gear_act`, clutch, or diffs),
+    // preventing Service Park from billing gearbox damage twice.
     let mut dmg_gb = VehicleDamageState {
         gearbox_health: 0.25,
         ..VehicleDamageState::default()
     };
     assert!((dmg_gb.part_damage_01("gearbox") - 0.75).abs() < 1e-5);
-    assert!((dmg_gb.part_damage_01("gear_act") - 0.75).abs() < 1e-5);
+    assert_eq!(dmg_gb.part_damage_01("gear_act"), 0.0);
     assert_eq!(dmg_gb.part_damage_01("clutch"), 0.0);
     assert_eq!(dmg_gb.part_damage_01("FrontDiff"), 0.0);
     assert_eq!(dmg_gb.part_damage_01("CenterDiff"), 0.0);
     assert_eq!(dmg_gb.part_damage_01("RearDiff"), 0.0);
+    dmg_gb.repair_part("gear_act");
+    assert!((dmg_gb.gearbox_health - 0.25).abs() < 1e-5, "unmodeled gear_act must not clear gearbox");
 
     // Clutch-only damage reports clutch ONLY.
     let mut dmg_cl = VehicleDamageState {
@@ -580,17 +583,38 @@ fn service_park_damage_channels_are_isolated_and_zero_based_cylinders_map_biject
     dmg_gb.repair_part("gearbox");
     assert_eq!(dmg_gb.gearbox_health, 1.0);
 
-    // oilcooler maps to oil channel (NOT radiator)!
+    // oilcooler maps to oil channel ONLY; radiator maps to radiator ONLY (no water_pump/intercooler/oil_pump duplicates).
     let mut dmg_oil = VehicleDamageState {
         oil_sump_damage: 0.60,
         radiator_damage: 0.50,
         ..VehicleDamageState::default()
     };
     assert!((dmg_oil.part_damage_01("oilcooler") - 0.60).abs() < 1e-5);
+    assert_eq!(dmg_oil.part_damage_01("oil_pump"), 0.0);
     assert!((dmg_oil.part_damage_01("radiator") - 0.50).abs() < 1e-5);
+    assert_eq!(dmg_oil.part_damage_01("water_pump"), 0.0);
+    assert_eq!(dmg_oil.part_damage_01("intercooler"), 0.0);
     dmg_oil.repair_part("oilcooler");
     assert_eq!(dmg_oil.oil_sump_damage, 0.0);
     assert!((dmg_oil.radiator_damage - 0.50).abs() < 1e-5, "repairing oilcooler must not clear radiator");
+
+    // Per-corner suspension sub-channels are isolated: repairing TopMount_LR must NOT clear damper_LB or HubLB!
+    let mut dmg_corner = VehicleDamageState::default();
+    dmg_corner.top_mount_damage[2] = 0.45;
+    dmg_corner.damper_fade[2] = 0.65;
+    dmg_corner.wheel_axial_damage[2] = 0.35;
+    assert!((dmg_corner.part_damage_01("TopMount_LR") - 0.45).abs() < 1e-5);
+    assert!((dmg_corner.part_damage_01("damper_LB") - 0.65).abs() < 1e-5);
+    assert!((dmg_corner.part_damage_01("HubLB") - 0.35).abs() < 1e-5);
+    dmg_corner.repair_part("TopMount_LR");
+    assert_eq!(dmg_corner.top_mount_damage[2], 0.0);
+    assert!((dmg_corner.damper_fade[2] - 0.65).abs() < 1e-5, "TopMount_LR repair must not clear damper_LB");
+    assert!((dmg_corner.wheel_axial_damage[2] - 0.35).abs() < 1e-5, "TopMount_LR repair must not clear HubLB");
+    dmg_corner.repair_part("damper_LB");
+    assert_eq!(dmg_corner.damper_fade[2], 0.0);
+    assert!((dmg_corner.wheel_axial_damage[2] - 0.35).abs() < 1e-5);
+    dmg_corner.repair_part("HubLB");
+    assert_eq!(dmg_corner.wheel_axial_damage[2], 0.0);
 
     // 0-based Cylinder00..03 map to indices 0..3.
     let mut dmg_cyl = VehicleDamageState {
@@ -925,19 +949,592 @@ proptest! {
 
     #[test]
     fn prop_active_diff_map_is_finite_and_bounded(
-        throttle in -2.0f32..3.0,
-        brake in -2.0f32..3.0,
-        speed in -100.0f32..150.0,
-        lo in 0.0f32..0.5,
-        span in 0.0f32..0.5,
+        throttle in prop_oneof![-2.0f32..3.0, Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY)],
+        brake in prop_oneof![-2.0f32..3.0, Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY)],
+        speed in prop_oneof![-100.0f32..150.0, Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY)],
+        lo in prop_oneof![-0.5f32..1.5, Just(f32::NAN), Just(f32::INFINITY)],
+        hi in prop_oneof![-0.5f32..1.5, Just(f32::NAN), Just(f32::INFINITY)],
+        k0 in prop_oneof![-50.0f32..120.0, Just(f32::NAN), Just(f32::INFINITY)],
+        k5 in prop_oneof![-50.0f32..120.0, Just(f32::NAN), Just(f32::INFINITY)],
+        k10 in prop_oneof![-50.0f32..120.0, Just(f32::NAN), Just(f32::INFINITY)],
+        y_bad in prop_oneof![-5.0f32..5.0, Just(f32::NAN), Just(f32::INFINITY)],
     ) {
-        let map = ActiveDiffMap {
+        let mut map = ActiveDiffMap {
             lock_min: lo,
-            lock_max: lo + span,
-            ..ActiveDiffMap::default()
+            lock_max: hi,
+            throttle_lock: [y_bad, 0.2, y_bad, 0.4, 0.5, y_bad, 0.7, 0.8, y_bad, 1.0, y_bad],
+            brake_lock: [0.1, y_bad, 0.3, y_bad, 0.5, 0.6, y_bad, 0.8, 0.9, y_bad, 1.0],
+            speed_knots_mps: [k0, 20.0, 5.0, k5, -10.0, k5, 30.0, 15.0, 40.0, 35.0, k10],
+            speed_lock: [y_bad, 0.1, 0.2, y_bad, 0.4, 0.5, y_bad, 0.7, 0.8, 0.9, y_bad],
         };
+        let eff_lo = if lo.is_finite() { lo.clamp(0.0, 1.0) } else { 0.0 };
+        let eff_hi = if hi.is_finite() { hi.clamp(eff_lo, 1.0) } else { 1.0 };
+
+        // Even BEFORE sanitize_speed_knots(), evaluate() must be finite and within [eff_lo, eff_hi].
         let v = map.evaluate(throttle, brake, speed);
         prop_assert!(v.is_finite());
-        prop_assert!(v >= lo - 1e-6 && v <= lo + span + 1e-6);
+        prop_assert!(v >= eff_lo - 1e-6 && v <= eff_hi + 1e-6);
+
+        // sanitize_speed_knots() must leave all 11 speed knots finite, non-negative, and monotonic.
+        map.sanitize_speed_knots();
+        for w in map.speed_knots_mps.windows(2) {
+            prop_assert!(w[0].is_finite() && w[1].is_finite());
+            prop_assert!(w[0] >= 0.0 && w[1] >= w[0]);
+        }
+        let v2 = map.evaluate(throttle, brake, speed);
+        prop_assert!(v2.is_finite());
+        prop_assert!(v2 >= eff_lo - 1e-6 && v2 <= eff_hi + 1e-6);
     }
+}
+
+#[test]
+fn round2_gear_table_rejects_overflow_empty_roles_and_caps_ninth_gear() {
+    let common = parse_doc("((\"PhysicsEngine\"))");
+    let surf = parse_doc("((\"PhysicsEngine\"))");
+
+    // 1. Overflowing effective ratio (`GearList03 = (1, 2e38)` * FD * DG = Inf) must never be
+    //    published on cold load or hot apply, and manual-clutch ticks must remain finite.
+    let overflow_range = parse_doc(
+        r#"(("CarOptions"
+            DriveOptions (":-D"
+                Gears 8
+                FinalDriveOptionsMin 9 FinalDriveOptionsMax 9
+                DropGearOptionsMin 10 DropGearOptionsMax 10
+                GearList01Pinion 10 GearList01Gear -32
+                GearList02Pinion 0 GearList02Gear 0
+                GearList03Pinion 1 GearList03Gear 2e38
+                GearList04Pinion 13 GearList04Gear 31
+                GearList05Pinion 15 GearList05Gear 29
+                GearList06Pinion 17 GearList06Gear 26
+                GearList07Pinion 19 GearList07Gear 23
+                GearList08Pinion 21 GearList08Gear 20
+                GearList09Pinion 13 GearList09Gear 47
+                GearList10Pinion 20 GearList10Gear 18
+            )))"#,
+    );
+    let select_slot3 = parse_doc(
+        r#"(("CarSetup"
+            Drive (":-D" GearId0 1 GearId1 2 GearId2 3 GearId3 4 GearId4 5 GearId5 6 GearId6 7 GearId7 8 FinalDriveId 9 DropGearId 10)))"#,
+    );
+    let mut cfg_cold = CarPhysicsConfig::from_documents(
+        "OverflowCold".into(),
+        StageSurface::Gravel,
+        &common,
+        &surf,
+        Some(&overflow_range),
+        Some(&select_slot3),
+    )
+    .expect("other legal forward slots exist so cold load sanitizes cleanly without Inf");
+    assert!(cfg_cold.drive.gear_ratios.iter().all(|r| r.is_finite()));
+    assert!(cfg_cold.drive.gear_ratios[2] > 0.1 && cfg_cold.drive.gear_ratios[2] <= 200.0);
+    assert_ne!(cfg_cold.drive.gear_ids[2], 3, "overflowing slot 3 must not be selected");
+
+    let mut pt = PowertrainState::new(&cfg_cold);
+    let mut dmg = VehicleDamageState::default();
+    let out = step_powertrain(
+        &cfg_cold,
+        &mut pt,
+        &mut dmg,
+        PowertrainStepInput {
+            auto_clutch: false,
+            throttle: 0.5,
+            wheel_omega: [20.0; 4],
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    assert!(out.engine_rpm.is_finite());
+    assert!(out.wheel_drive_torque.iter().all(|t| t.is_finite()));
+
+    // Hot apply requesting overflowing slot 3 must retain prior valid 1st ratio.
+    let prev_1st = cfg_cold.drive.gear_ratios[2];
+    let mut bad_hot = cfg_cold.extract_setup();
+    bad_hot.gear_ids[2] = 3;
+    cfg_cold.apply_setup(&bad_hot);
+    assert!((cfg_cold.drive.gear_ratios[2] - prev_1st).abs() < 1e-6);
+
+    // 2. Empty Reverse role (only reverse slot made positive) -> cold load returns Err!
+    let no_rev_range = parse_doc(
+        r#"(("CarOptions"
+            DriveOptions (":-D"
+                Gears 8
+                FinalDriveOptionsMin 9 FinalDriveOptionsMax 9
+                DropGearOptionsMin 10 DropGearOptionsMax 10
+                GearList01Pinion 10 GearList01Gear 32
+                GearList02Pinion 0 GearList02Gear 0
+                GearList03Pinion 11 GearList03Gear 34
+                GearList09Pinion 13 GearList09Gear 47
+                GearList10Pinion 20 GearList10Gear 18
+            )))"#,
+    );
+    assert!(
+        CarPhysicsConfig::from_documents(
+            "NoRev".into(), StageSurface::Gravel, &common, &surf, Some(&no_rev_range), Some(&select_slot3),
+        )
+        .is_err(),
+        "pack with no negative Reverse ratio must be rejected on cold load"
+    );
+
+    // 3. Declared FinalDriveOptions 99..=99 (no legal FD candidate) -> cold load returns Err!
+    let bad_fd_range = parse_doc(
+        r#"(("CarOptions"
+            DriveOptions (":-D"
+                Gears 8
+                FinalDriveOptionsMin 99 FinalDriveOptionsMax 99
+                DropGearOptionsMin 10 DropGearOptionsMax 10
+                GearList01Pinion 10 GearList01Gear -32
+                GearList02Pinion 0 GearList02Gear 0
+                GearList03Pinion 11 GearList03Gear 34
+                GearList09Pinion 13 GearList09Gear 47
+                GearList10Pinion 20 GearList10Gear 18
+            )))"#,
+    );
+    assert!(
+        CarPhysicsConfig::from_documents(
+            "NoFd".into(), StageSurface::Gravel, &common, &surf, Some(&bad_fd_range), Some(&select_slot3),
+        )
+        .is_err(),
+        "pack with no legal FinalDrive candidate in declared range must be rejected on cold load"
+    );
+
+    // 4. Gears = 9 must cap to 8 (matching `gear_ids: [u32; 8]`), never reading FD slot 9 as 9th gear!
+    let nine_gear_range = parse_doc(
+        r#"(("CarOptions"
+            DriveOptions (":-D"
+                Gears 9
+                FinalDriveOptionsMin 9 FinalDriveOptionsMax 9
+                DropGearOptionsMin 10 DropGearOptionsMax 10
+                GearList01Pinion 10 GearList01Gear -32
+                GearList02Pinion 0 GearList02Gear 0
+                GearList03Pinion 11 GearList03Gear 34
+                GearList04Pinion 13 GearList04Gear 31
+                GearList05Pinion 15 GearList05Gear 29
+                GearList06Pinion 17 GearList06Gear 26
+                GearList07Pinion 19 GearList07Gear 23
+                GearList08Pinion 21 GearList08Gear 20
+                GearList09Pinion 13 GearList09Gear 47
+                GearList10Pinion 20 GearList10Gear 18
+            )))"#,
+    );
+    let nine_cfg = CarPhysicsConfig::from_documents(
+        "NineCap".into(),
+        StageSurface::Gravel,
+        &common,
+        &surf,
+        Some(&nine_gear_range),
+        Some(&select_slot3),
+    )
+    .expect("9-gear request caps cleanly to 8 supported gears");
+    assert_eq!(nine_cfg.drive.num_gears, 8);
+    assert_eq!(nine_cfg.drive.gear_ratios.len(), 8);
+    assert!(nine_cfg.drive.gear_ratios[0] < 0.0);
+    assert_eq!(nine_cfg.drive.gear_ratios[1], 0.0);
+}
+
+#[test]
+fn round2_reverse_lockout_parity_pending_and_already_engaged() {
+    let cfg = base_cfg();
+
+    // Case A: Request Reverse at rest (0 m/s), then accelerate to 3.1 m/s BEFORE engagement completes.
+    // BOTH queued (`select_gear`/direct=None) and held (`direct_gear=Some(0)`) must drop to Neutral
+    // and charge -0.08 gearbox wear identically.
+    let mut pt_queued = PowertrainState::new(&cfg);
+    let mut dmg_queued = VehicleDamageState::default();
+    assert!(pt_queued.admit_gear_request(&cfg, &mut dmg_queued, 0, 0.0, 0.0, 1.0, true, false));
+    assert_eq!((pt_queued.current_gear, pt_queued.target_gear, pt_queued.gear_engaged), (2, 0, true));
+    for _ in 0..30 {
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_queued,
+            &mut dmg_queued,
+            PowertrainStepInput {
+                car_speed_mps: 3.1,
+                direct_gear: None,
+                dt: FIXED_DT,
+                ..PowertrainStepInput::default()
+            },
+        );
+    }
+
+    let mut pt_held = PowertrainState::new(&cfg);
+    let mut dmg_held = VehicleDamageState::default();
+    let _ = step_powertrain(
+        &cfg,
+        &mut pt_held,
+        &mut dmg_held,
+        PowertrainStepInput {
+            car_speed_mps: 0.0,
+            direct_gear: Some(0),
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    assert_eq!((pt_held.current_gear, pt_held.target_gear), (2, 0));
+    for _ in 0..30 {
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_held,
+            &mut dmg_held,
+            PowertrainStepInput {
+                car_speed_mps: 3.1,
+                direct_gear: Some(0),
+                dt: FIXED_DT,
+                ..PowertrainStepInput::default()
+            },
+        );
+    }
+
+    assert_eq!(pt_queued.current_gear, 1, "queued pending reverse must drop to Neutral past 3 m/s");
+    assert_eq!(pt_queued.target_gear, 1);
+    assert_eq!(pt_held.current_gear, 1, "held pending reverse must drop to Neutral past 3 m/s");
+    assert_eq!(pt_held.target_gear, 1);
+    assert!((dmg_queued.gearbox_health - 0.92).abs() < 1e-5);
+    assert!((dmg_held.gearbox_health - 0.92).abs() < 1e-5);
+
+    // Case B: Reverse ALREADY engaged `(0, 0, true)`, car rolls forward past 3.0 m/s (e.g. slope).
+    // NEITHER queued (`direct_gear=None`) NOR held (`direct_gear=Some(0)`) may eject Reverse or charge wear!
+    for held in [false, true] {
+        let mut pt = PowertrainState::new(&cfg);
+        let mut dmg = VehicleDamageState::default();
+        pt.current_gear = 0;
+        pt.target_gear = 0;
+        pt.gear_engaged = true;
+        for _ in 0..30 {
+            let _ = step_powertrain(
+                &cfg,
+                &mut pt,
+                &mut dmg,
+                PowertrainStepInput {
+                    car_speed_mps: 3.5,
+                    direct_gear: held.then_some(0),
+                    dt: FIXED_DT,
+                    ..PowertrainStepInput::default()
+                },
+            );
+        }
+        assert_eq!(
+            (pt.current_gear, pt.target_gear, pt.gear_engaged),
+            (0, 0, true),
+            "already-engaged Reverse must not be ejected at 3.5 m/s (held={held})"
+        );
+        assert_eq!(
+            dmg.gearbox_health, 1.0,
+            "already-engaged Reverse must not charge crunch wear (held={held})"
+        );
+    }
+}
+
+#[test]
+fn round2_campaign_launch_and_restart_agree_for_all_dead_engine_causes() {
+    let cfg = base_cfg();
+    let stage = flat_test_stage(0);
+    let cases = [
+        (
+            "hydrolocked",
+            VehicleDamageState {
+                hydrolocked: true,
+                ..VehicleDamageState::default()
+            },
+        ),
+        (
+            "oilless",
+            VehicleDamageState {
+                oil_level: 0.0,
+                ..VehicleDamageState::default()
+            },
+        ),
+        (
+            "dead_block",
+            VehicleDamageState {
+                engine_health: 0.05,
+                ..VehicleDamageState::default()
+            },
+        ),
+        (
+            "three_dead_cylinders",
+            VehicleDamageState {
+                cylinder_damage: [0.85, 0.85, 0.85, 0.0],
+                ..VehicleDamageState::default()
+            },
+        ),
+    ];
+
+    for (label, dmg) in cases {
+        let mut sim = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Gravel),
+            &stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim.set_stage_start_damage(dmg);
+        let launch_pre = (
+            sim.state.engine_rpm,
+            sim.state.stalled,
+            sim.powertrain.engine_omega,
+            sim.powertrain.stalled,
+            sim.state.starter_active,
+            sim.powertrain.starter_active,
+        );
+        assert_eq!(
+            launch_pre,
+            (0.0, true, 0.0, true, false, false),
+            "{label}: dead engine must launch at 0 RPM, stalled, no starter"
+        );
+        sim.step_fixed_once(&stage, CarInputs::default());
+        let launch_post = (
+            sim.state.engine_rpm,
+            sim.state.stalled,
+            sim.powertrain.engine_omega,
+            sim.powertrain.stalled,
+            sim.state.starter_active,
+            sim.powertrain.starter_active,
+        );
+
+        sim.reset(&stage);
+        let restart_pre = (
+            sim.state.engine_rpm,
+            sim.state.stalled,
+            sim.powertrain.engine_omega,
+            sim.powertrain.stalled,
+            sim.state.starter_active,
+            sim.powertrain.starter_active,
+        );
+        sim.step_fixed_once(&stage, CarInputs::default());
+        let restart_post = (
+            sim.state.engine_rpm,
+            sim.state.stalled,
+            sim.powertrain.engine_omega,
+            sim.powertrain.stalled,
+            sim.state.starter_active,
+            sim.powertrain.starter_active,
+        );
+
+        assert_eq!(launch_pre, restart_pre, "{label}: launch vs restart pre-tick diverged");
+        assert_eq!(launch_post, restart_post, "{label}: launch vs restart post-tick diverged");
+    }
+}
+
+#[test]
+fn round2_sparse_setup_import_matches_cold_load_and_preserves_explicit_zero() {
+    // 1. Synthetic car with non-default common.lsp VCU thresholds (HB=1.0, LFB=0.0).
+    let common = parse_doc(
+        r#"(("PhysicsEngine" DefManager (("Car" ("CAR_ROOT"
+            ControlUnit ("CU"
+                CenterDiffHandbrakeRelease 1.0
+                LeftFootBrakeThreshold 0.0
+            )
+            Drive ("D"
+                DriveType 0
+                CenterDiffMaxTorque 4000.0
+            ))))))"#,
+    );
+    let empty_surf = parse_doc("((\"PhysicsEngine\"))");
+    let stripped_vcu = parse_doc(
+        r#"(("CarSetup"
+            VehicleControlUnit (":-D" CenterDiffThrottle_00 0.50)))"#,
+    );
+    let cold_stripped = CarPhysicsConfig::from_documents(
+        "SynthSparse".into(),
+        StageSurface::Gravel,
+        &common,
+        &empty_surf,
+        None,
+        Some(&stripped_vcu),
+    )
+    .unwrap();
+    let mut hot_stripped = CarPhysicsConfig::from_documents(
+        "SynthSparse".into(),
+        StageSurface::Gravel,
+        &common,
+        &empty_surf,
+        None,
+        None,
+    )
+    .unwrap();
+    let sparse_doc = CarSetupDoc::from_lsp(&stripped_vcu, "stripped").unwrap();
+    assert!(!sparse_doc.present.center_diff_handbrake_release);
+    assert!(!sparse_doc.present.left_foot_brake_threshold);
+    hot_stripped.apply_setup(&sparse_doc);
+    assert_eq!(
+        hot_stripped.drive.center_diff_handbrake_release,
+        cold_stripped.drive.center_diff_handbrake_release
+    );
+    assert_eq!(hot_stripped.drive.center_diff_handbrake_release, 1.0);
+    assert_eq!(
+        hot_stripped.drive.left_foot_brake_threshold,
+        cold_stripped.drive.left_foot_brake_threshold
+    );
+    assert_eq!(hot_stripped.drive.left_foot_brake_threshold, 0.0);
+
+    // Explicit `0.0` in setup must NOT be conflated with omission!
+    let explicit_zero = parse_doc(
+        r#"(("CarSetup"
+            VehicleControlUnit (":-D"
+                CenterDiffHandbrakeRelease 0.0
+                LeftFootBrakeThreshold 0.0
+            )))"#,
+    );
+    let zero_doc = CarSetupDoc::from_lsp(&explicit_zero, "explicit_zero").unwrap();
+    assert!(zero_doc.present.center_diff_handbrake_release);
+    assert!(zero_doc.present.left_foot_brake_threshold);
+    hot_stripped.apply_setup(&zero_doc);
+    assert_eq!(hot_stripped.drive.center_diff_handbrake_release, 0.0);
+    assert_eq!(hot_stripped.drive.left_foot_brake_threshold, 0.0);
+
+    // 2. Real shipped Audi 200 quattro GrpA: stripping VCU thresholds from d_gravel.lsp must
+    //    produce identical HB release (1.0), LFB (0.0), and rear axle torque at hb=0.75 cold vs hot.
+    let audi_dir = Path::new("../../out/rbr_game/Physics/Audi 200 quattro GrpA");
+    if audi_dir.exists() {
+        let load = |p: &Path| LspDocument::parse_bytes(&std::fs::read(p).unwrap()).unwrap();
+        let c = load(&audi_dir.join("common.lsp"));
+        let s = load(&audi_dir.join("gravel.lsp"));
+        let r = load(&audi_dir.join("r_gravel.lsp"));
+        let full_setup_txt = std::fs::read_to_string(audi_dir.join("setups/d_gravel.lsp")).unwrap();
+        let stripped_txt: String = full_setup_txt
+            .lines()
+            .filter(|l| {
+                !l.contains("CenterDiffHandbrakeRelease") && !l.contains("LeftFootBrakeThreshold")
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let full_lsp = parse_doc(&full_setup_txt);
+        let stripped_lsp = parse_doc(&stripped_txt);
+
+        let cold = CarPhysicsConfig::from_documents(
+            "Audi200".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&stripped_lsp),
+        ).unwrap();
+        let mut hot = CarPhysicsConfig::from_documents(
+            "Audi200".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full_lsp),
+        ).unwrap();
+        let imported = CarSetupDoc::from_lsp(&stripped_lsp, "stripped").unwrap();
+        hot.apply_setup(&imported);
+
+        assert_eq!(hot.drive.center_diff_handbrake_release, cold.drive.center_diff_handbrake_release);
+        assert_eq!(hot.drive.left_foot_brake_threshold, cold.drive.left_foot_brake_threshold);
+        assert_eq!(hot.drive.center_diff_handbrake_release, 1.0);
+        assert_eq!(hot.drive.left_foot_brake_threshold, 0.0);
+
+        let step_probe = |cfg: &CarPhysicsConfig| {
+            let mut pt = PowertrainState::new(cfg);
+            pt.engine_omega = 500.0;
+            step_powertrain(
+                cfg,
+                &mut pt,
+                &mut VehicleDamageState::default(),
+                PowertrainStepInput {
+                    throttle: 1.0,
+                    handbrake: 0.75,
+                    wheel_omega: [40.0, 40.0, 20.0, 20.0],
+                    car_speed_mps: 15.0,
+                    auto_clutch: false,
+                    dt: FIXED_DT,
+                    ..PowertrainStepInput::default()
+                },
+            )
+        };
+        let out_cold = step_probe(&cold);
+        let out_hot = step_probe(&hot);
+        assert!(out_cold.wheel_drive_torque[2] > 500.0, "Audi HB=1.0 must keep rear coupled at 0.75 HB");
+        assert!(
+            (out_hot.wheel_drive_torque[2] - out_cold.wheel_drive_torque[2]).abs() < 1e-3,
+            "cold vs hot rear torque diverged: {} vs {}",
+            out_cold.wheel_drive_torque[2],
+            out_hot.wheel_drive_torque[2]
+        );
+    }
+}
+
+#[test]
+fn round2_brake_thermal_implicit_solver_cools_monotonically_at_dt_025() {
+    let mut cfg = base_cfg();
+    for w in &mut cfg.wheels {
+        w.brake_thermal = BrakeThermalWheelConfig {
+            mass_kg: 0.5,
+            conv_factor: 120.0,
+            layer_mass_pct: 0.03,
+            spec_heat: 250.0,
+            heat_abs_ratio: 0.75,
+            plate_area: 0.30,
+            vent_area: 0.0,
+            int_convec: 5_000.0,
+        };
+    }
+    for (t0, speed) in [(294.0f32, 110.0f32), (294.0, 800.0), (1300.0, 110.0)] {
+        let mut pt = PowertrainState::new(&cfg);
+        pt.brake_surf_temp_k = [t0; 4];
+        pt.brake_core_temp_k = [t0; 4];
+        let mut prev_max = t0;
+        for step in 0..8 {
+            let _ = step_brakes_and_thermal(
+                &cfg,
+                &mut pt,
+                [speed / 0.3; 4],
+                speed,
+                293.15,
+                0.0,
+                0.0,
+                0.25,
+            );
+            let ts = pt.brake_surf_temp_k[0];
+            let tc = pt.brake_core_temp_k[0];
+            assert!(
+                ts.is_finite() && tc.is_finite(),
+                "non-finite brake temps at t0={t0}, v={speed}, step={step}"
+            );
+            assert!(
+                ts >= 293.15 - 1e-4 && tc >= 293.15 - 1e-4,
+                "unbraked cooling undershot ambient: ts={ts}, tc={tc}"
+            );
+            assert!(
+                ts <= prev_max + 1e-4 && tc <= prev_max + 1e-4,
+                "unbraked light rotor heated up at dt=0.25, v={speed}, t0={t0}, step={step}: ts={ts}, tc={tc}, prev_max={prev_max}"
+            );
+            prev_max = ts.max(tc);
+        }
+        assert!(
+            (pt.brake_surf_temp_k[0] - 293.15).abs() < 1.0,
+            "should settle near ambient 293.15 K (got {})",
+            pt.brake_surf_temp_k[0]
+        );
+    }
+}
+
+#[test]
+fn round2_auto_shift_downshift_headroom_prevents_5th_6th_hunting_under_slip() {
+    let mut cfg = base_cfg();
+    // Aston Martin Vantage RGT-like 5th/6th overlap (`r5=5.6`, `r6=4.8`, `up5=7800`, `down6=6740`).
+    cfg.drive.gear_ratios = vec![-12.0, 0.0, 14.0, 10.5, 8.0, 6.6, 5.6, 4.8];
+    cfg.engine.rpm_limit = 8200.0;
+    cfg.engine.upshift_rpm = [0.0, 0.0, 7800.0, 7800.0, 7800.0, 7800.0, 7800.0, 8100.0];
+    cfg.engine.downshift_rpm = [0.0, 0.0, 0.0, 4200.0, 5000.0, 5800.0, 6200.0, 6740.0];
+    cfg.eff_wheel_radius = 0.315;
+    let stage = flat_test_stage(0);
+    let mut sim = VehicleSim::new(
+        cfg,
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    // Start in 6th gear (index 7) at the exact speed where 5th ground RPM is 7800 and 6th is 6686 <= 6740.
+    let v_fwd = 7800.0 / (5.6 * (60.0 / std::f32::consts::TAU)) * 0.315;
+    sim.powertrain.current_gear = 7;
+    sim.powertrain.target_gear = 7;
+    sim.powertrain.gear_engaged = true;
+    sim.powertrain.engine_omega = 6686.0 * (std::f32::consts::TAU / 60.0);
+    sim.state.forward_speed_mps = v_fwd;
+    sim.state.engine_rpm = 6686.0;
+    sim.step_fixed_once(
+        &stage,
+        CarInputs {
+            throttle: 1.0,
+            auto_shift: true,
+            ..CarInputs::default()
+        },
+    );
+    assert_eq!(
+        sim.powertrain.target_gear, 7,
+        "auto-shift must not downshift from 6th into 5th when 5th would immediately hit upshift/redline"
+    );
 }

@@ -130,11 +130,19 @@ impl ServiceParkSession {
         damage_level: usize,
     ) -> Self {
         let mut items = Vec::new();
+        let mut covered_channels = Vec::new();
         if let Some(t) = tree {
             for part in t.all_parts() {
-                let d = damage.part_damage_01(&part.name);
+                let Some(ch) = VehicleDamageState::repair_channel_for_part(&part.name) else {
+                    continue;
+                };
+                if covered_channels.contains(&ch) {
+                    continue;
+                }
+                let d = damage.channel_damage_01(ch);
                 if d > 0.01 {
                     let time_s = part.scaled_repair_time_s(d, skill_tier, damage_level);
+                    covered_channels.push(ch);
                     items.push(ServiceRepairItem {
                         part_name: part.name.clone(),
                         physics_id: part.physics_id,
@@ -146,34 +154,50 @@ impl ServiceParkSession {
                 }
             }
         }
-        // Fallback standard subsystem list if `repair.ini` didn't cover every damaged channel
-        // or no `repair.ini` was available.
+        // Fallback standard subsystem list for any modeled damaged channel not covered by
+        // `repair.ini` (or when no `repair.ini` is available). Deduplicated by canonical
+        // `RepairChannel` so no modeled channel is ever billed twice.
         let fallback_parts = [
-            ("EngineBlock", 10, 10, 320.0f32),
-            ("Radiator", 11, 9, 150.0),
-            ("Turbo", 12, 8, 220.0),
+            ("EngineBlock", 23, 10, 320.0f32),
+            ("Radiator", 10, 9, 150.0),
+            ("Turbo", 20, 8, 220.0),
             ("OilSump", 13, 9, 180.0),
-            ("Clutch", 14, 7, 240.0),
-            ("DamperLF", 20, 7, 130.0),
-            ("DamperRF", 21, 7, 130.0),
-            ("DamperLB", 22, 7, 130.0),
-            ("DamperRB", 23, 7, 130.0),
+            ("Gearbox", 30, 8, 280.0),
+            ("Clutch", 32, 7, 240.0),
+            ("DamperLF", 101, 7, 130.0),
+            ("DamperRF", 121, 7, 130.0),
+            ("DamperLB", 141, 7, 130.0),
+            ("DamperRB", 161, 7, 130.0),
+            ("TopMount_LF", 110, 6, 120.0),
+            ("TopMount_RF", 130, 6, 120.0),
+            ("TopMount_LR", 150, 6, 120.0),
+            ("TopMount_RR", 170, 6, 120.0),
+            ("HubLF", 111, 6, 140.0),
+            ("HubRF", 131, 6, 140.0),
+            ("HubLB", 151, 6, 140.0),
+            ("HubRB", 171, 6, 140.0),
             ("FrontBumper", 50, 2, 110.0),
             ("RearBumper", 51, 2, 110.0),
+            ("Bonnet", 44, 3, 120.0),
             ("RearWing", 52, 4, 120.0),
+            ("Windshield", 28, 5, 110.0),
+            ("Headlights", 53, 3, 90.0),
             ("Bodywork", 29, 3, 210.0),
         ];
         for (name, pid, imp, base_s) in fallback_parts {
-            let d = damage.part_damage_01(name);
-            if d > 0.01
-                && !items
-                    .iter()
-                    .any(|it| it.part_name.eq_ignore_ascii_case(name))
-            {
+            let Some(ch) = VehicleDamageState::repair_channel_for_part(name) else {
+                continue;
+            };
+            if covered_channels.contains(&ch) {
+                continue;
+            }
+            let d = damage.channel_damage_01(ch);
+            if d > 0.01 {
                 let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
                     [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
                 let dmg_mul = rbr_formats::season::REPAIR_DAMAGE_MULTIPLIERS
                     [damage_level.min(rbr_formats::season::REPAIR_DAMAGE_MULTIPLIERS.len() - 1)];
+                covered_channels.push(ch);
                 items.push(ServiceRepairItem {
                     part_name: name.to_string(),
                     physics_id: pid,
@@ -863,6 +887,82 @@ mod tests {
         assert!(dmg.turbo_damage < 1e-4);
         assert!(dmg.damper_fade[0] < 1e-4);
         assert!((dmg.engine_health - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn service_park_bills_each_channel_once_offers_gearbox_fallback_and_isolates_top_mount() {
+        // 1. No-tree fallback must offer a Gearbox repair job and restore gearbox_health.
+        let mut dmg_gb = VehicleDamageState {
+            gearbox_health: 0.50,
+            ..VehicleDamageState::default()
+        };
+        let sp_no_tree = ServiceParkSession::from_damage(
+            "Fallback".to_string(),
+            0,
+            None,
+            &dmg_gb,
+            30,
+            2,
+            1,
+        );
+        assert_eq!(sp_no_tree.items.len(), 1);
+        assert!(sp_no_tree.items[0].part_name.eq_ignore_ascii_case("Gearbox"));
+        let _ = sp_no_tree.apply_repairs(&mut dmg_gb);
+        assert_eq!(dmg_gb.gearbox_health, 1.0);
+
+        // 2. Shipped repair tree (or synthetic equivalent) must never double-charge gearbox/gear_act,
+        //    radiator/water_pump/intercooler, oilcooler/oil_pump, HeadGasket/EngineBlock, or
+        //    damper_LB/DamperLB, and selecting only TopMount_LR must leave damper_LB untouched.
+        let abarth_repair = std::path::Path::new("../../out/rbr_game/Physics/Abarth Grande Punto S2000/repair.ini");
+        let tree = if abarth_repair.exists() {
+            rbr_formats::season::RepairPartTree::parse_bytes(&std::fs::read(abarth_repair).unwrap()).unwrap()
+        } else {
+            let synthetic = concat!(
+                "9\n",
+                "{ 10 9 radiator 50.0 0.0 0.0 100.0 0.0 0.0 }\n",
+                "{ 11 8 water_pump 40.0 0.0 0.0 80.0 0.0 0.0 }\n",
+                "{ 22 6 intercooler 40.0 0.0 0.0 80.0 0.0 0.0 }\n",
+                "{ 12 8 oil_pump 40.0 0.0 0.0 80.0 0.0 0.0 }\n",
+                "{ 13 8 oilcooler 50.0 0.0 0.0 90.0 0.0 0.0 }\n",
+                "{ 30 9 gearbox 200.0 0.0 0.0 300.0 0.0 0.0 }\n",
+                "{ 31 7 gear_act 60.0 0.0 0.0 120.0 0.0 0.0 }\n",
+                "{ 141 7 damper_LB 40.0 0.0 0.0 80.0 0.0 0.0 }\n",
+                "{ 150 6 TopMount_LR 30.0 0.0 0.0 60.0 0.0 0.0 }\n",
+            );
+            rbr_formats::season::RepairPartTree::parse_bytes(synthetic.as_bytes()).unwrap()
+        };
+
+        // Gearbox-only damage -> exactly 1 job (`gearbox`).
+        let gb_only = VehicleDamageState { gearbox_health: 0.50, ..VehicleDamageState::default() };
+        let sp_gb = ServiceParkSession::from_damage("T".into(), 0, Some(&tree), &gb_only, 30, 2, 1);
+        assert_eq!(sp_gb.items.len(), 1, "expected 1 gearbox job, got {:?}", sp_gb.items);
+        assert_eq!(sp_gb.items[0].part_name, "gearbox");
+
+        // Radiator-only damage -> exactly 1 job (`radiator`).
+        let rad_only = VehicleDamageState { radiator_damage: 0.60, ..VehicleDamageState::default() };
+        let sp_rad = ServiceParkSession::from_damage("T".into(), 0, Some(&tree), &rad_only, 30, 2, 1);
+        assert_eq!(sp_rad.items.len(), 1, "expected 1 radiator job, got {:?}", sp_rad.items);
+        assert_eq!(sp_rad.items[0].part_name, "radiator");
+
+        // Oil-only damage -> exactly 1 job (`oilcooler`).
+        let oil_only = VehicleDamageState { oil_sump_damage: 0.60, ..VehicleDamageState::default() };
+        let sp_oil = ServiceParkSession::from_damage("T".into(), 0, Some(&tree), &oil_only, 30, 2, 1);
+        assert_eq!(sp_oil.items.len(), 1, "expected 1 oil job, got {:?}", sp_oil.items);
+        assert_eq!(sp_oil.items[0].part_name, "oilcooler");
+
+        // TopMount_LR + damper_LB -> 2 distinct jobs; repairing only TopMount_LR preserves damper_LB!
+        let mut corner_dmg = VehicleDamageState::default();
+        corner_dmg.top_mount_damage[2] = 0.45;
+        corner_dmg.damper_fade[2] = 0.65;
+        let mut sp_corner =
+            ServiceParkSession::from_damage("T".into(), 0, Some(&tree), &corner_dmg, 30, 2, 1);
+        assert_eq!(sp_corner.items.len(), 2, "expected 2 corner jobs, got {:?}", sp_corner.items);
+        for item in &mut sp_corner.items {
+            item.selected = item.part_name.eq_ignore_ascii_case("TopMount_LR");
+        }
+        let _ = sp_corner.apply_repairs(&mut corner_dmg);
+        assert_eq!(corner_dmg.top_mount_damage[2], 0.0);
+        assert!((corner_dmg.damper_fade[2] - 0.65).abs() < 1e-5);
     }
 
     #[test]

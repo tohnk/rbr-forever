@@ -733,13 +733,17 @@ impl VehicleSim {
         self.state.oil_level = damage.oil_level;
         self.state.gearbox_health = damage.gearbox_health;
         self.state.hydrolocked = damage.hydrolocked;
-        if damage.hydrolocked {
+        if !damage.hydrolocked {
+            self.powertrain.water_intake_load = 0.0;
+        }
+        if !damage.is_engine_alive() {
+            self.powertrain.engine_omega = 0.0;
             self.powertrain.stalled = true;
             self.powertrain.low_rpm_steps = self.powertrain.low_rpm_steps.max(120);
             self.powertrain.starter_active = false;
-        } else {
-            self.powertrain.water_intake_load = 0.0;
         }
+        self.state.engine_rpm =
+            self.powertrain.engine_omega * crate::drivetrain::RPM_PER_RAD_PER_SEC;
         self.state.water_intake_load = self.powertrain.water_intake_load;
         self.state.stalled = self.powertrain.stalled;
         self.state.starter_active = self.powertrain.starter_active;
@@ -828,15 +832,7 @@ impl VehicleSim {
         } else {
             self.state.damage
         };
-        let engine_alive = target_damage.engine_health >= 0.101
-            && target_damage.oil_level >= 0.10
-            && !target_damage.hydrolocked
-            && target_damage
-                .cylinder_damage
-                .iter()
-                .filter(|&&d| d > 0.7)
-                .count()
-                < 3;
+        let engine_alive = target_damage.is_engine_alive();
 
         if reset_sim_time {
             self.powertrain = PowertrainState::new(&self.config);
@@ -1868,6 +1864,25 @@ impl VehicleSim {
                 false
             };
 
+            let downshift_has_headroom = if cur_gear > 2 {
+                let prev_ratio = self.config.drive.total_ratio(cur_gear - 1).abs();
+                let projected_prev_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
+                    * prev_ratio
+                    * crate::drivetrain::RPM_PER_RAD_PER_SEC;
+                let prev_up_rpm = self
+                    .config
+                    .engine
+                    .upshift_rpm
+                    .get(cur_gear - 1)
+                    .copied()
+                    .filter(|&r| r > 2000.0)
+                    .unwrap_or(self.config.engine.rpm_limit * 0.93);
+                projected_prev_rpm
+                    <= (prev_up_rpm - 200.0).min(self.config.engine.rpm_limit * 0.95)
+            } else {
+                false
+            };
+
             if cur_gear < max_gear
                 && rpm >= up_rpm
                 && ground_rpm >= up_rpm * 0.58
@@ -1878,7 +1893,11 @@ impl VehicleSim {
                 self.state.target_gear = cur_gear + 1;
                 self.state.shift_cooldown_s = shift_window;
                 self.auto_shift_hold_s = self.config.drive.upshift_delay_s;
-            } else if cur_gear > 2 && rpm <= down_rpm && ground_rpm <= down_rpm * 1.05 {
+            } else if cur_gear > 2
+                && rpm <= down_rpm
+                && ground_rpm <= down_rpm * 1.05
+                && downshift_has_headroom
+            {
                 self.powertrain.request_shift(cur_gear - 1);
                 self.state.target_gear = cur_gear - 1;
                 self.state.shift_cooldown_s = shift_window;

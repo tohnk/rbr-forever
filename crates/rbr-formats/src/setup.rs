@@ -209,7 +209,7 @@ impl CarSetupRanges {
 
         if let Some(drv) = root.sub_block("DriveOptions") {
             if let Some(g) = drv.field_i64("Gears") {
-                ranges.gear_count = g.clamp(4, 12) as u32;
+                ranges.gear_count = g.clamp(4, 8) as u32;
             }
             let read_opt_pair = |min_key: &str, max_key: &str| -> (u32, u32) {
                 match (drv.field_i64(min_key), drv.field_i64(max_key)) {
@@ -409,6 +409,153 @@ impl Default for CornerSetup {
     }
 }
 
+/// Tracks which per-corner fields were explicitly present when parsed from `.lsp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CornerSetupPresence {
+    pub spring_length: bool,
+    pub spring_stiffness: bool,
+    pub helper_spring_min_length: bool,
+    pub helper_spring_length: bool,
+    pub helper_spring_stiffness: bool,
+    pub damping_bump: bool,
+    pub damping_rebound: bool,
+    pub bump_high_speed_break: bool,
+    pub damping_bump_high_speed: bool,
+    pub top_mount_slot: bool,
+    pub steering_rod_length: bool,
+    pub strut_platform_height: bool,
+    pub wheel_axis_inclination: bool,
+    pub tyre_pressure_pa: bool,
+}
+
+impl Default for CornerSetupPresence {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl CornerSetupPresence {
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            spring_length: true,
+            spring_stiffness: true,
+            helper_spring_min_length: true,
+            helper_spring_length: true,
+            helper_spring_stiffness: true,
+            damping_bump: true,
+            damping_rebound: true,
+            bump_high_speed_break: true,
+            damping_bump_high_speed: true,
+            top_mount_slot: true,
+            steering_rod_length: true,
+            strut_platform_height: true,
+            wheel_axis_inclination: true,
+            tyre_pressure_pa: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            spring_length: false,
+            spring_stiffness: false,
+            helper_spring_min_length: false,
+            helper_spring_length: false,
+            helper_spring_stiffness: false,
+            damping_bump: false,
+            damping_rebound: false,
+            bump_high_speed_break: false,
+            damping_bump_high_speed: false,
+            top_mount_slot: false,
+            steering_rod_length: false,
+            strut_platform_height: false,
+            wheel_axis_inclination: false,
+            tyre_pressure_pa: false,
+        }
+    }
+}
+
+/// Tracks which fields were explicitly present in a `.lsp` setup document parsed via
+/// [`CarSetupDoc::from_lsp`], allowing sparse setup imports to inherit omitted parameters from the
+/// car's `common.lsp` / `<surface>.lsp` defaults without conflating omission with explicit zero.
+///
+/// Defaults to all fields present (`true`) for programmatic construction and serialized setups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarSetupPresence {
+    pub max_steering_lock: bool,
+    pub front_roll_bar_stiffness: bool,
+    pub rear_roll_bar_stiffness: bool,
+    pub front_diff_max_torque: bool,
+    pub center_diff_max_torque: bool,
+    pub rear_diff_max_torque: bool,
+    pub max_brake_pressure_front: bool,
+    pub max_brake_pressure_rear: bool,
+    pub handbrake_pct_ngp: bool,
+    pub gear_ids: [bool; 8],
+    pub final_drive_id: bool,
+    pub drop_gear_id: bool,
+    pub engine_features_ngp: bool,
+    pub has_vcu_block: bool,
+    pub center_diff_handbrake_release: bool,
+    pub left_foot_brake_threshold: bool,
+    pub corners: [CornerSetupPresence; 4],
+}
+
+impl Default for CarSetupPresence {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl CarSetupPresence {
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            max_steering_lock: true,
+            front_roll_bar_stiffness: true,
+            rear_roll_bar_stiffness: true,
+            front_diff_max_torque: true,
+            center_diff_max_torque: true,
+            rear_diff_max_torque: true,
+            max_brake_pressure_front: true,
+            max_brake_pressure_rear: true,
+            handbrake_pct_ngp: true,
+            gear_ids: [true; 8],
+            final_drive_id: true,
+            drop_gear_id: true,
+            engine_features_ngp: true,
+            has_vcu_block: true,
+            center_diff_handbrake_release: true,
+            left_foot_brake_threshold: true,
+            corners: [CornerSetupPresence::all(); 4],
+        }
+    }
+
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            max_steering_lock: false,
+            front_roll_bar_stiffness: false,
+            rear_roll_bar_stiffness: false,
+            front_diff_max_torque: false,
+            center_diff_max_torque: false,
+            rear_diff_max_torque: false,
+            max_brake_pressure_front: false,
+            max_brake_pressure_rear: false,
+            handbrake_pct_ngp: false,
+            gear_ids: [false; 8],
+            final_drive_id: false,
+            drop_gear_id: false,
+            engine_features_ngp: false,
+            has_vcu_block: false,
+            center_diff_handbrake_release: false,
+            left_foot_brake_threshold: false,
+            corners: [CornerSetupPresence::none(); 4],
+        }
+    }
+}
+
 /// Complete editable and serializable RBR / NGP 7.5 Car Setup (`setups/d_*.lsp` & saved `.lsp`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarSetupDoc {
@@ -458,6 +605,8 @@ pub struct CarSetupDoc {
     pub corners: [CornerSetup; 4],
     /// Tyre compound index (`0` = dry/normal, `1` = intermediate, `2` = wet, `3` = gravel, `4` = snow).
     pub tyre_compound_idx: u8,
+    /// Presence flags recorded by [`Self::from_lsp`] so sparse setups inherit omitted keys from car defaults.
+    pub present: CarSetupPresence,
 }
 
 impl Default for CarSetupDoc {
@@ -507,6 +656,7 @@ impl Default for CarSetupDoc {
             rear_diff_speed_factor: [0.0; 11],
             corners: [CornerSetup::default(); 4],
             tyre_compound_idx: 0,
+            present: CarSetupPresence::all(),
         }
     }
 }
@@ -522,50 +672,63 @@ impl CarSetupDoc {
         })?;
         let mut s = Self {
             name: name.to_string(),
+            present: CarSetupPresence::none(),
             ..Self::default()
         };
 
         if let Some(car) = root.sub_block("Car") {
             if let Some(v) = car.field_f64("MaxSteeringLock").and_then(finite_f32) {
                 s.max_steering_lock = v;
+                s.present.max_steering_lock = true;
             }
             if let Some(v) = car.field_f64("FrontRollBarStiffness").and_then(finite_f32) {
                 s.front_roll_bar_stiffness = v;
+                s.present.front_roll_bar_stiffness = true;
             }
             if let Some(v) = car.field_f64("RearRollBarStiffness").and_then(finite_f32) {
                 s.rear_roll_bar_stiffness = v;
+                s.present.rear_roll_bar_stiffness = true;
             }
         }
 
         if let Some(drv) = root.sub_block("Drive") {
             if let Some(v) = drv.field_f64("FrontDiffMaxTorque").and_then(finite_f32) {
                 s.front_diff_max_torque = v;
+                s.present.front_diff_max_torque = true;
             }
             if let Some(v) = drv.field_f64("CenterDiffMaxTorque").and_then(finite_f32) {
                 s.center_diff_max_torque = v;
+                s.present.center_diff_max_torque = true;
             }
             if let Some(v) = drv.field_f64("RearDiffMaxTorque").and_then(finite_f32) {
                 s.rear_diff_max_torque = v;
+                s.present.rear_diff_max_torque = true;
             }
             if let Some(v) = drv.field_f64("MaxBrakePressureFront").and_then(finite_f32) {
                 s.max_brake_pressure_front = v;
+                s.present.max_brake_pressure_front = true;
             }
             if let Some(v) = drv.field_f64("MaxBrakePressureRear").and_then(finite_f32) {
                 s.max_brake_pressure_rear = v;
+                s.present.max_brake_pressure_rear = true;
             }
             if let Some(v) = drv.field_f64("HandbrakePercentage_NGP").and_then(finite_f32) {
                 s.handbrake_pct_ngp = v;
+                s.present.handbrake_pct_ngp = true;
             }
             for i in 0..8 {
                 if let Some(v) = drv.field_i64(&format!("GearId{i}")) {
                     s.gear_ids[i] = saturating_u32(v);
+                    s.present.gear_ids[i] = true;
                 }
             }
             if let Some(v) = drv.field_i64("FinalDriveId") {
                 s.final_drive_id = saturating_u32(v);
+                s.present.final_drive_id = true;
             }
             if let Some(v) = drv.field_i64("DropGearId") {
                 s.drop_gear_id = saturating_u32(v);
+                s.present.drop_gear_id = true;
             }
             s.bumpstop_stiffness_front_ngp = drv
                 .field_f64("BumpStopStiffnessFront_NGP")
@@ -603,9 +766,11 @@ impl CarSetupDoc {
             && let Some(v) = eng.field_i64("Features_NGP")
         {
             s.engine_features_ngp = saturating_u32(v);
+            s.present.engine_features_ngp = true;
         }
 
         if let Some(vcu) = root.sub_block("VehicleControlUnit") {
+            s.present.has_vcu_block = true;
             // When a `VehicleControlUnit` block is authored in a setup `.lsp`, absent knots default
             // to `0.0` (matching direct physics loading in `rbr_physics::car_config::parse_drive`).
             s.center_diff_throttle = [0.0; 11];
@@ -625,9 +790,11 @@ impl CarSetupDoc {
                 .and_then(finite_f32)
             {
                 s.center_diff_handbrake_release = v;
+                s.present.center_diff_handbrake_release = true;
             }
             if let Some(v) = vcu.field_f64("LeftFootBrakeThreshold").and_then(finite_f32) {
                 s.left_foot_brake_threshold = v;
+                s.present.left_foot_brake_threshold = true;
             }
             read_diff_curve(vcu, "CenterDiffThrottle", &mut s.center_diff_throttle);
             read_diff_curve(vcu, "CenterDiffBrake", &mut s.center_diff_brake);
@@ -658,58 +825,75 @@ impl CarSetupDoc {
         let suffixes = ["LF", "RF", "LB", "RB"];
         for (i, suf) in suffixes.iter().enumerate() {
             let mut c = s.corners[i];
+            let mut cp = s.present.corners[i];
             if let Some(sd) = root.sub_block(&format!("SpringDamper{suf}")) {
                 if let Some(v) = sd.field_f64("SpringLength").and_then(finite_f32) {
                     c.spring_length = v;
+                    cp.spring_length = true;
                 }
                 if let Some(v) = sd.field_f64("SpringStiffness").and_then(finite_f32) {
                     c.spring_stiffness = v;
+                    cp.spring_stiffness = true;
                 }
                 if let Some(v) = sd.field_f64("HelperSpringMinLength").and_then(finite_f32) {
                     c.helper_spring_min_length = v;
+                    cp.helper_spring_min_length = true;
                 }
                 if let Some(v) = sd.field_f64("HelperSpringLength").and_then(finite_f32) {
                     c.helper_spring_length = v;
+                    cp.helper_spring_length = true;
                 }
                 if let Some(v) = sd.field_f64("HelperSpringStiffness").and_then(finite_f32) {
                     c.helper_spring_stiffness = v;
+                    cp.helper_spring_stiffness = true;
                 }
                 if let Some(v) = sd.field_f64("DampingBump").and_then(finite_f32) {
                     c.damping_bump = v;
+                    cp.damping_bump = true;
                 }
                 if let Some(v) = sd.field_f64("DampingRebound").and_then(finite_f32) {
                     c.damping_rebound = v;
+                    cp.damping_rebound = true;
                 }
                 let parsed_brk = sd.field_f64("BumpHighSpeedBreak").and_then(finite_f32);
                 if let Some(v) = parsed_brk {
                     c.bump_high_speed_break = v;
+                    cp.bump_high_speed_break = true;
                 }
                 if let Some(v) = sd.field_f64("DampingBumpHighSpeed").and_then(finite_f32) {
                     c.damping_bump_high_speed = v;
+                    cp.damping_bump_high_speed = true;
                 } else if parsed_brk.is_some_and(|v| v <= 0.0) {
                     c.damping_bump_high_speed = 0.0;
+                    cp.damping_bump_high_speed = true;
                 }
             }
             if let Some(wh) = root.sub_block(&format!("Wheel{suf}")) {
                 if let Some(v) = wh.field_i64("TopMountSlot") {
                     c.top_mount_slot = saturating_u32(v);
+                    cp.top_mount_slot = true;
                 }
                 if let Some(v) = wh.field_f64("SteeringRodLength").and_then(finite_f32) {
                     c.steering_rod_length = v;
+                    cp.steering_rod_length = true;
                 }
                 if let Some(v) = wh.field_f64("StrutPlatformHeight").and_then(finite_f32) {
                     c.strut_platform_height = v;
+                    cp.strut_platform_height = true;
                 }
                 if let Some(v) = wh.field_f64("WheelAxisInclination").and_then(finite_f32) {
                     c.wheel_axis_inclination = v;
+                    cp.wheel_axis_inclination = true;
                 }
             }
             if let Some(ty) = root.sub_block(&format!("Tyre{suf}"))
                 && let Some(v) = ty.field_f64("Pressure").and_then(finite_f32)
             {
                 c.tyre_pressure_pa = v;
+                cp.tyre_pressure_pa = true;
             }
             s.corners[i] = c;
+            s.present.corners[i] = cp;
         }
 
         if let Some(v) = root.field_i64("TyreCompoundIdx") {
