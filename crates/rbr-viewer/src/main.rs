@@ -5994,6 +5994,98 @@ mod tests {
                                 "unrelated hard-linked sibling GravelNfc must stay Gravel"
                             );
                         }
+
+                        // Round 23 Finding #1: reverse NFC/NFD direction (record Snow through NFD
+                        // `TrackRev_e\u{0301}` first, remove `.mat`, then query exact NFC `TrackRev_é`!)
+                        let hl_rev_col = hl_dir.join("TrackRev_\u{00e9}.col");
+                        let hl_rev_other = hl_dir.join("GravelRevNfc.col");
+                        let _ = std::fs::remove_file(&hl_rev_col);
+                        let _ = std::fs::remove_file(&hl_rev_other);
+                        symlink(&shared_geom, &hl_rev_col).unwrap();
+                        if std::fs::hard_link(&hl_rev_col, &hl_rev_other).is_ok()
+                            && hl_dir.join("TrackRev_e\u{0301}.col").is_file()
+                        {
+                            let hl_rev_mat = hl_dir.join("TrackRev_\u{00e9}.mat");
+                            std::fs::copy(game_root.join("Maps/track-13_O.mat"), &hl_rev_mat)
+                                .unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/HardLinkSymlinks/TrackRev_e\u{0301}",
+                                "dry",
+                            );
+                            std::fs::remove_file(&hl_rev_mat).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/HardLinkSymlinks/TrackRev_\u{00e9}",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "recording via NFD TrackRev_e\\u0301 must block exact NFC TrackRev_é after .mat removal"
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/HardLinkSymlinks/GravelRevNfc",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "unrelated sibling GravelRevNfc must remain Gravel"
+                            );
+                        }
+
+                        // Round 23 Finding #2: `Track_I` vs dotless `Track_ı` (`U+0131`) — APFS
+                        // keeps them distinct! Recording Snow through `track_i` (or `track_i_e\u{0301}`)
+                        // must bind to `Track_I` (NOT conflate with `Track_ı`), block `Track_I` after
+                        // `.mat` removal, and keep distinct `Track_ı` as Gravel!
+                        let hl_i_col = hl_dir.join("Track_I_\u{00e9}.col");
+                        let hl_dotless_col = hl_dir.join("Track_\u{0131}_\u{00e9}.col");
+                        let _ = std::fs::remove_file(&hl_i_col);
+                        let _ = std::fs::remove_file(&hl_dotless_col);
+                        symlink(&shared_geom, &hl_i_col).unwrap();
+                        if std::fs::hard_link(&hl_i_col, &hl_dotless_col).is_ok()
+                            && hl_dir.join("track_i_e\u{0301}.col").is_file()
+                        {
+                            let hl_i_mat = hl_dir.join("Track_I_\u{00e9}.mat");
+                            std::fs::copy(game_root.join("Maps/track-13_O.mat"), &hl_i_mat)
+                                .unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/HardLinkSymlinks/track_i_e\u{0301}",
+                                "dry",
+                            );
+                            std::fs::remove_file(&hl_i_mat).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/HardLinkSymlinks/Track_I_\u{00e9}",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "recording via track_i_e\\u0301 must block Track_I_é after .mat removal"
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/HardLinkSymlinks/Track_\u{0131}_\u{00e9}",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "distinct dotless Track_ı_é sibling must remain Gravel"
+                            );
+                        }
                     }
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain

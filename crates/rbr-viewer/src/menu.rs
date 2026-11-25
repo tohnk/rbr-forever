@@ -299,8 +299,9 @@ impl LauncherMenu {
         for st in &catalog.stages {
             let stage_base = resolve_menu_stage_base(game_root, &st.spec);
             if stage_base_has_explicit_sidecar(&stage_base) {
-                let (keys, recorded_entry, _, _) = stage_expectation_keys(&stage_base);
-                for key in keys {
+                let (keys, recorded_entry, _, ambiguous_aliases) =
+                    stage_expectation_keys(&stage_base);
+                for key in keys.into_iter().chain(ambiguous_aliases) {
                     stages_expecting_explicit_surface.insert(key);
                 }
                 if !stages_expecting_recorded_bases.contains(&recorded_entry) {
@@ -429,10 +430,11 @@ impl LauncherMenu {
     fn record_stage_expectation_entries(
         &self,
         keys: &[PathBuf],
+        ambiguous_aliases: &[PathBuf],
         recorded_entry: &(PathBuf, Vec<bool>),
     ) {
         let mut set = self.stages_expecting_explicit_surface.borrow_mut();
-        for key in keys {
+        for key in keys.iter().chain(ambiguous_aliases.iter()) {
             set.insert(key.clone());
         }
         drop(set);
@@ -498,8 +500,8 @@ impl LauncherMenu {
     fn record_stage_sidecar_expectation(&self, stage_spec: &str) {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
         if stage_base_has_explicit_sidecar(&stage_base) {
-            let (keys, recorded_entry, _, _) = stage_expectation_keys(&stage_base);
-            self.record_stage_expectation_entries(&keys, &recorded_entry);
+            let (keys, recorded_entry, _, ambiguous_aliases) = stage_expectation_keys(&stage_base);
+            self.record_stage_expectation_entries(&keys, &ambiguous_aliases, &recorded_entry);
         }
     }
 
@@ -513,7 +515,11 @@ impl LauncherMenu {
         let (stage_keys, recorded_entry, query_canonical, query_ambiguous_aliases) =
             stage_expectation_keys(&stage_base);
         if stage_base_has_explicit_sidecar(&stage_base) {
-            self.record_stage_expectation_entries(&stage_keys, &recorded_entry);
+            self.record_stage_expectation_entries(
+                &stage_keys,
+                &query_ambiguous_aliases,
+                &recorded_entry,
+            );
         }
         let Some(vfs) = vfs_opt else {
             return StageSurfaceResolution::Unavailable;
@@ -528,7 +534,11 @@ impl LauncherMenu {
             &surfaces,
         ) {
             Some(StageSurfaceOutcome::Explicit(st)) => {
-                self.record_stage_expectation_entries(&stage_keys, &recorded_entry);
+                self.record_stage_expectation_entries(
+                    &stage_keys,
+                    &query_ambiguous_aliases,
+                    &recorded_entry,
+                );
                 StageSurfaceResolution::Authoritative(st.lsp_stem())
             }
             Some(StageSurfaceOutcome::DefaultFallback(st)) => {
@@ -4008,6 +4018,7 @@ fn cfstring_canonical_case_eq(a: &str, b: &str) -> bool {
     use std::ffi::c_void;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CF_COMPARE_CASE_INSENSITIVE: usize = 1;
+    const K_CF_COMPARE_NONLITERAL: usize = 16;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -4056,7 +4067,11 @@ fn cfstring_canonical_case_eq(a: &str, b: &str) -> bool {
             CFRelease(cf_a);
             return false;
         }
-        let cmp = CFStringCompare(cf_a, cf_b, K_CF_COMPARE_CASE_INSENSITIVE);
+        let cmp = CFStringCompare(
+            cf_a,
+            cf_b,
+            K_CF_COMPARE_CASE_INSENSITIVE | K_CF_COMPARE_NONLITERAL,
+        );
         CFRelease(cf_b);
         CFRelease(cf_a);
         cmp == 0
@@ -4065,44 +4080,50 @@ fn cfstring_canonical_case_eq(a: &str, b: &str) -> bool {
 
 #[cfg(unix)]
 fn os_filename_case_equiv(a: &str, b: &str) -> bool {
-    if a == b
-        || a.to_lowercase() == b.to_lowercase()
-        || a.to_uppercase() == b.to_uppercase()
-        || a.to_uppercase().to_lowercase() == b.to_uppercase().to_lowercase()
-    {
+    if a == b {
         return true;
     }
     #[cfg(target_os = "macos")]
     {
-        if cfstring_canonical_case_eq(a, b) {
-            return true;
-        }
+        // On macOS, delegate canonical NFC/NFD + Unicode case folding directly to CoreFoundation
+        // (`kCFCompareCaseInsensitive | kCFCompareNonliteral`), which matches APFS without
+        // conflating `I` and dotless `ı`.
+        cfstring_canonical_case_eq(a, b)
     }
-    false
+    #[cfg(not(target_os = "macos"))]
+    {
+        a.to_lowercase() == b.to_lowercase()
+    }
 }
 
 /// Resolves the canonical on-disk classic stage base `(resolved_base, ambiguous_hardlinked_aliases)`.
-/// `ambiguous_hardlinked_aliases` is non-empty ONLY when the `.col`/`.mat` entry is a hard-linked
-/// symlink whose non-exact query spelling could not be uniquely matched to one hard-linked name.
+/// `ambiguous_hardlinked_aliases` is non-empty ONLY when all existing `.col`/`.mat` entries are
+/// hard-linked symlinks whose non-exact query spelling could not be uniquely matched to one entry.
 fn canonical_classic_entry_base(
     canon_parent: &Path,
     stem_name: &std::ffi::OsStr,
 ) -> (PathBuf, Vec<PathBuf>) {
     let base = canon_parent.join(stem_name);
+    // Pass 1: prefer any regular (non-symlink) `.col` or `.mat` file first so the OS kernel's
+    // `fs::canonicalize` directly returns the exact on-disk casing with zero ambiguity.
+    for ext in ["col", "mat"] {
+        let candidate = base.with_extension(ext);
+        if let Ok(lmeta) = fs::symlink_metadata(&candidate)
+            && !lmeta.file_type().is_symlink()
+            && let Ok(canon_file) = fs::canonicalize(&candidate)
+        {
+            return (canon_file.with_extension(""), Vec::new());
+        }
+    }
+    // Pass 2: every existing `.col`/`.mat` entry is itself a symlink. Resolve its exact on-disk
+    // entry name inside `canon_parent` without following the symlink into a shared geometry file
+    // and without merging distinct hard-linked symlink names.
     for ext in ["col", "mat"] {
         let candidate = base.with_extension(ext);
         let Ok(lmeta) = fs::symlink_metadata(&candidate) else {
             continue;
         };
-        if !lmeta.file_type().is_symlink() {
-            if let Ok(canon_file) = fs::canonicalize(&candidate) {
-                return (canon_file.with_extension(""), Vec::new());
-            }
-        } else {
-            // Sidecar/col itself is a symlink: resolve its exact on-disk entry name inside
-            // `canon_parent` (for case-insensitive/Unicode-normalizing volumes) without following
-            // the file symlink into a shared target file and without merging distinct hard-linked
-            // symlink names.
+        if lmeta.file_type().is_symlink() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -4139,8 +4160,8 @@ fn canonical_classic_entry_base(
                     }
                     if !same_inode_names.is_empty() {
                         // Query matched a hard-linked symlink via an exotic OS-level alias that
-                        // did not uniquely map to one entry: fail closed on lookup by exposing
-                        // all hard-linked siblings sharing this exact symlink inode.
+                        // did not uniquely map to one entry: fail closed by exposing all
+                        // hard-linked siblings sharing this exact symlink inode.
                         let aliases = same_inode_names
                             .into_iter()
                             .map(|fname| canon_parent.join(fname).with_extension(""))
