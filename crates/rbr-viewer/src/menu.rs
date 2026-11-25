@@ -4034,21 +4034,60 @@ fn rebased_shorter_relative_to_cwd(path: &Path, cwd: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
-    let cwd_count = cwd.components().count();
-    for ancestor in cwd.ancestors() {
-        if let Ok(suffix) = path.strip_prefix(ancestor) {
-            let mut rel = PathBuf::new();
-            for _ in ancestor.components().count()..cwd_count {
-                rel.push("..");
+    let path_comps: Vec<std::path::Component<'_>> = path.components().collect();
+    let cwd_comps: Vec<std::path::Component<'_>> = cwd.components().collect();
+    let mut shared = 0usize;
+    let mut p_prefix = PathBuf::new();
+    let mut c_prefix = PathBuf::new();
+    for (&pc, &cc) in path_comps.iter().zip(cwd_comps.iter()) {
+        p_prefix.push(pc.as_os_str());
+        c_prefix.push(cc.as_os_str());
+        let same = if pc == cc {
+            true
+        } else if let (std::path::Component::Normal(pn), std::path::Component::Normal(cn)) =
+            (pc, cc)
+            && os_filename_case_equiv(&pn.to_string_lossy(), &cn.to_string_lossy())
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                match (
+                    fs::symlink_metadata(&p_prefix),
+                    fs::symlink_metadata(&c_prefix),
+                ) {
+                    (Ok(mp), Ok(mc)) => {
+                        mp.is_dir() && mc.is_dir() && mp.dev() == mc.dev() && mp.ino() == mc.ino()
+                    }
+                    _ => false,
+                }
             }
-            rel.push(suffix);
-            if !rel.as_os_str().is_empty() && rel.as_os_str().len() < path.as_os_str().len() {
-                return Some(rel);
+            #[cfg(not(unix))]
+            {
+                false
             }
+        } else {
+            false
+        };
+        if !same {
             break;
         }
+        shared += 1;
     }
-    None
+    if shared == 0 {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for _ in shared..cwd_comps.len() {
+        rel.push("..");
+    }
+    for comp in &path_comps[shared..] {
+        rel.push(comp.as_os_str());
+    }
+    if !rel.as_os_str().is_empty() && rel.as_os_str().len() < path.as_os_str().len() {
+        Some(rel)
+    } else {
+        None
+    }
 }
 
 fn symlink_metadata_lexical(path: &Path) -> std::io::Result<fs::Metadata> {

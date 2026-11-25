@@ -7642,7 +7642,7 @@ mod tests {
                 }
                 p
             };
-            let menu = super::LauncherMenu::new(
+            let mut menu = super::LauncherMenu::new(
                 &root_rel,
                 std::path::PathBuf::from("../saves"),
                 Some("Maps/track-4_O"),
@@ -7765,6 +7765,86 @@ mod tests {
                     "btb={btb}: untouched direct stage outside cwd must remain Gravel"
                 );
             }
+            // Round 32 Finding: case-only rename of a long shared ancestor above `cwd` on
+            // case-insensitive volumes must still rebase `../game/...` under `PATH_MAX` when
+            // comparing case-folded route variants (`Hop` vs `hOP`) for both classic and BTB.
+            if let Ok(cur_launch) = std::env::current_dir()
+                && let Some(cur_anc) = cur_launch.parent()
+                && let Some(anc_name) = cur_anc.file_name().and_then(|n| n.to_str())
+                && anc_name != anc_name.to_ascii_lowercase()
+                && cur_anc
+                    .with_file_name(anc_name.to_ascii_lowercase())
+                    .is_dir()
+            {
+                let to_spec = |p: &std::path::Path| {
+                    p.strip_prefix(&root_rel)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                };
+                let mut pairs = Vec::new();
+                for btb in [false, true] {
+                    if btb && !shipped_bareyo.join("objectlist.ini").is_file() {
+                        continue;
+                    }
+                    let tag = if btb { "CaseAncBtb" } else { "CaseAncCls" };
+                    let parent = extend_rel(root_rel.join(format!("Maps/Sib{tag}")), 994);
+                    let detour = parent.join("D");
+                    let hop = parent.join("Hop");
+                    std::fs::create_dir_all(&detour).unwrap();
+                    let snow = root_rel.join(format!("Snow{tag}"));
+                    let gravel = root_rel.join(format!("Gravel{tag}"));
+                    let stage_at = |d: &std::path::Path| {
+                        if btb {
+                            d.to_path_buf()
+                        } else {
+                            d.join("Track")
+                        }
+                    };
+                    for (d, exp) in [(&snow, true), (&gravel, false)] {
+                        std::fs::create_dir_all(d.join("Branch")).unwrap();
+                        make_stage(&stage_at(d), btb, exp);
+                    }
+                    symlink(std::fs::canonicalize(snow.join("Branch")).unwrap(), &hop).unwrap();
+                    let obs = stage_at(&parent.join("D/../Hop/.."));
+                    let folded = stage_at(&parent.join("hOP/.."));
+                    let _ = menu.garage_setup_override_for(car_sgc, &to_spec(&obs), "dry");
+                    let gravel_stage = stage_at(&gravel);
+                    pairs.push((btb, hop, gravel, gravel_stage, folded));
+                }
+                let tmp_anc = cur_anc.with_file_name("__r33_case_anc_tmp__");
+                let low_anc = cur_anc.with_file_name(anc_name.to_ascii_lowercase());
+                std::fs::rename(cur_anc, &tmp_anc).unwrap();
+                std::fs::rename(&tmp_anc, &low_anc).unwrap();
+                // Refresh the Garage pack identity to the post-rename path while retaining the
+                // pre-rename recorded stage expectations, so the Gravel control is non-vacuous.
+                menu.setup_car_key.clear();
+                assert!(menu.reload_setup_for_selected_car());
+                for (btb, hop, gravel, gravel_stage, folded) in pairs {
+                    std::fs::remove_file(&hop).unwrap();
+                    symlink(std::fs::canonicalize(gravel.join("Branch")).unwrap(), &hop).unwrap();
+                    assert!(
+                        menu.garage_setup_override_for(car_sgc, &to_spec(&folded), "dry")
+                            .is_none(),
+                        "btb={btb}: case-only rename of shared cwd ancestor must still block case-folded hOP route near PATH_MAX"
+                    );
+                    assert!(
+                        matches!(
+                            menu.garage_setup_override_for(
+                                car_sgc,
+                                &to_spec(&gravel_stage),
+                                "dry",
+                            ),
+                            Some(super::LaunchSetupOverride::Garage {
+                                surface: rbr_physics::StageSurface::Gravel,
+                                ..
+                            })
+                        ),
+                        "btb={btb}: unrelated Gravel stage after shared ancestor case rename must remain Gravel"
+                    );
+                }
+            }
             let _ = std::fs::remove_dir_all(&root_rel);
             let _ = std::fs::remove_dir_all("../saves");
             return;
@@ -7777,11 +7857,12 @@ mod tests {
         }
         let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).expect("open game_root");
         let phys_lsp = vfs.read("physics/physics.lsp").expect("physics.lsp");
-        let base_rel = std::path::PathBuf::from(format!(
-            "../../out/test_r32_cwd_{}",
-            std::process::id()
-        ));
+        let anc_seg = format!("{}_{}", "CaseAnc".repeat(12), std::process::id());
+        let base_rel = std::path::PathBuf::from("../../out").join(&anc_seg);
+        let base_rel_low =
+            std::path::PathBuf::from("../../out").join(anc_seg.to_ascii_lowercase());
         let _ = std::fs::remove_dir_all(&base_rel);
+        let _ = std::fs::remove_dir_all(&base_rel_low);
         let launch_dir = base_rel.join("launch");
         let fix_game = base_rel.join("game");
         std::fs::create_dir_all(&launch_dir).unwrap();
@@ -7809,6 +7890,7 @@ mod tests {
             .status()
             .expect("spawn cwd-sibling subprocess");
         let _ = std::fs::remove_dir_all(&base_rel);
+        let _ = std::fs::remove_dir_all(&base_rel_low);
         assert!(
             status.success(),
             "cwd-sibling near-PATH_MAX subprocess failed: {status}"
