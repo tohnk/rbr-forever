@@ -4765,7 +4765,100 @@ mod tests {
                 "malformed snow.lsp [L] must NOT fall back to Gravel or emit ApplyLiveSetup"
             );
             assert!(broken_menu.selected_setup_identity().is_none());
+
+            // 6. Round 11 Finding #2: two valid cars with lossy-colliding punctuation
+            //    (`audit-punto` vs `audit.punto`) must get distinct persistent save slots so
+            //    saving one never overwrites or cross-loads into the other, and ambiguous legacy
+            //    `audit_punto_gravel.lsp` is never silently adopted.
+            let col_root = saves_dir.join("slug_collision_root");
+            let col_saves = saves_dir.join("slug_collision_saves");
+            for (folder, bump_k) in [("audit-punto", 270_000u32), ("audit.punto", 410_000u32)] {
+                let pdir = col_root.join("Physics").join(folder);
+                copy_pack(&pdir, bump_k);
+                let cdir = col_root.join("Cars").join(folder);
+                let _ = std::fs::create_dir_all(&cdir);
+                std::fs::write(cdir.join(format!("{folder}.sgc")), b"").unwrap();
+            }
+            // Drop an ambiguous legacy filename that must NOT be silently read by either car.
+            let _ = std::fs::create_dir_all(col_saves.join("setups"));
+            std::fs::copy(
+                pack_b.join("setups/d_gravel.lsp"),
+                col_saves.join("setups").join("audit_punto_gravel.lsp"),
+            )
+            .unwrap();
+            let mut col_menu = super::LauncherMenu::new(
+                &col_root,
+                col_saves.clone(),
+                None,
+                None,
+                "gravel",
+                false,
+                true,
+            );
+            let idx_dash = col_menu
+                .catalog
+                .cars
+                .iter()
+                .position(|c| c.folder_name == "audit-punto")
+                .expect("audit-punto car");
+            let idx_dot = col_menu
+                .catalog
+                .cars
+                .iter()
+                .position(|c| c.folder_name == "audit.punto")
+                .expect("audit.punto car");
+            col_menu.selected_car = idx_dash;
+            assert!(col_menu.reload_setup_for_selected_car());
+            let slot_dash = col_menu.saved_setup_path();
+            col_menu.active_tab = super::MenuTab::Garage;
+            // Loading before saving must NOT adopt legacy `audit_punto_gravel.lsp`!
+            assert!(matches!(
+                col_menu.handle_key(winit::keyboard::KeyCode::KeyL, false),
+                super::MenuCommand::None
+            ));
+            // Nudge row 13 on `audit-punto` (270k -> 272.5k) and save [F].
+            col_menu.selected_setup_row = 13;
+            let _ = col_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+            assert_eq!(col_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(272_500.0));
+            let _ = col_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+
+            // Switch to `audit.punto` (410k) and save [F]: must use a distinct path!
+            col_menu.selected_car = idx_dot;
+            assert!(col_menu.reload_setup_for_selected_car());
+            let slot_dot = col_menu.saved_setup_path();
+            assert_ne!(
+                slot_dash, slot_dot,
+                "audit-punto and audit.punto must have distinct persistent save slot paths"
+            );
+            assert_eq!(col_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(410_000.0));
+            let _ = col_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+
+            // Switch back to `audit-punto`, press [L]: must restore 272,500 (NOT 410,000)!
+            col_menu.selected_car = idx_dash;
+            assert!(col_menu.reload_setup_for_selected_car());
+            let _ = col_menu.handle_key(winit::keyboard::KeyCode::KeyL, false);
+            assert_eq!(
+                col_menu.setup_doc.bumpstop_stiffness_front_ngp,
+                Some(272_500.0),
+                "saving audit.punto must not overwrite audit-punto's saved setup"
+            );
         }
+
+        // Round 11 Finding #1: Garage redraw (`to_overlay_state`) uses cached stage surface with
+        // ZERO per-frame `RbrVfs` reindexing (24 warmed snapshots complete in well under 100 ms,
+        // vs ~3000 ms if VFS were reopened per redraw).
+        menu.active_tab = super::MenuTab::Garage;
+        let _ = menu.to_overlay_state(); // warm
+        let t0 = std::time::Instant::now();
+        for _ in 0..24 {
+            let overlay = menu.to_overlay_state();
+            assert!(overlay.panel.is_some());
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            elapsed_ms < 250.0,
+            "24 Garage overlay redraws took {elapsed_ms:.1} ms (expected O(1) cached lookup without VFS reindex)"
+        );
 
         // Verify Garage resolves the EXACT same surface as StageCollision::load_stage for stages
         // whose catalog surface_hint disagrees with the real `.mat` dominant surface (track-13..15_O
