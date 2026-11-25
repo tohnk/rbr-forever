@@ -1264,24 +1264,27 @@ impl CarPhysicsConfig {
     ) -> Result<Self> {
         let name = name.into();
         let stem = surface.lsp_stem();
+        // Resolve symlinks & relative path segments BEFORE reading so the captured source identity
+        // permanently matches the exact directory whose physics files were loaded.
+        let resolved_source = source.canonicalized();
 
-        let common_bytes = source
+        let common_bytes = resolved_source
             .read_file(vfs, "common.lsp")
             .map_err(|_| PhysicsError::MissingAsset(format!("{name}/common.lsp")))?;
-        let surf_bytes = source
+        let surf_bytes = resolved_source
             .read_file(vfs, &format!("{stem}.lsp"))
-            .or_else(|_| source.read_file(vfs, "gravel.lsp"))
-            .or_else(|_| source.read_file(vfs, "tarmac.lsp"))
+            .or_else(|_| resolved_source.read_file(vfs, "gravel.lsp"))
+            .or_else(|_| resolved_source.read_file(vfs, "tarmac.lsp"))
             .map_err(|_| PhysicsError::MissingAsset(format!("{name}/{stem}.lsp")))?;
-        let range_bytes = source
+        let range_bytes = resolved_source
             .read_file(vfs, &format!("r_{stem}.lsp"))
-            .or_else(|_| source.read_file(vfs, "r_gravel.lsp"))
-            .or_else(|_| source.read_file(vfs, "r_tarmac.lsp"))
+            .or_else(|_| resolved_source.read_file(vfs, "r_gravel.lsp"))
+            .or_else(|_| resolved_source.read_file(vfs, "r_tarmac.lsp"))
             .ok();
-        let setup_bytes = source
+        let setup_bytes = resolved_source
             .read_file(vfs, &format!("setups/d_{stem}.lsp"))
-            .or_else(|_| source.read_file(vfs, "setups/d_gravel.lsp"))
-            .or_else(|_| source.read_file(vfs, "setups/d_tarmac.lsp"))
+            .or_else(|_| resolved_source.read_file(vfs, "setups/d_gravel.lsp"))
+            .or_else(|_| resolved_source.read_file(vfs, "setups/d_tarmac.lsp"))
             .ok();
 
         let common_doc = LspDocument::parse_bytes(&common_bytes)?;
@@ -1303,7 +1306,7 @@ impl CarPhysicsConfig {
             range_doc.as_ref(),
             setup_doc.as_ref(),
         )?;
-        cfg.source = Some(source.clone());
+        cfg.source = Some(resolved_source);
         Ok(cfg)
     }
 

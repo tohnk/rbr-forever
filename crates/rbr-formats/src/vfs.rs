@@ -274,19 +274,28 @@ pub enum CarPhysicsSource {
 }
 
 impl CarPhysicsSource {
-    /// Returns `true` when two physics sources resolve to the same underlying `physics.rbz` folder
-    /// or filesystem directory (canonicalizing existing directories so distinct same-named
-    /// `--physics` directories never collide while relative/absolute paths to the same pack match).
+    /// Resolves filesystem symlinks and relative segments at load/capture time so configs and
+    /// cached Garage setups retain the exact underlying pack directory they actually read, even if
+    /// a symlink along the selector path is later retargeted.
+    #[must_use]
+    pub fn canonicalized(&self) -> Self {
+        match self {
+            Self::Vfs { folder } => Self::Vfs {
+                folder: folder.to_ascii_lowercase(),
+            },
+            Self::Directory(dir) => {
+                Self::Directory(fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
+            }
+        }
+    }
+
+    /// Returns `true` when two captured physics sources refer to the exact same `physics.rbz`
+    /// folder or directory path without re-resolving symlinks at comparison time.
     #[must_use]
     pub fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Vfs { folder: a }, Self::Vfs { folder: b }) => a.eq_ignore_ascii_case(b),
-            (Self::Directory(a), Self::Directory(b)) => {
-                match (fs::canonicalize(a), fs::canonicalize(b)) {
-                    (Ok(ca), Ok(cb)) => ca == cb,
-                    _ => a == b,
-                }
-            }
+            (Self::Directory(a), Self::Directory(b)) => a == b,
             _ => false,
         }
     }

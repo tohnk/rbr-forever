@@ -349,7 +349,7 @@ impl LauncherMenu {
         let car = self.current_car()?;
         let (pack_name, src) =
             resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None).ok()?;
-        Some((pack_name, src, surf_enum))
+        Some((pack_name, src.canonicalized(), surf_enum))
     }
 
     /// Resolves the destination `(physics_pack_name, CarPhysicsSource, StageSurface)` for
@@ -363,8 +363,9 @@ impl LauncherMenu {
         condition: &str,
     ) -> Option<LaunchSetupOverride> {
         let (_garage_pack, garage_src, garage_surf) = self.selected_setup_identity()?;
-        let (_dest_pack, dest_src) =
+        let (_dest_pack, dest_src_raw) =
             resolve_physics_for_car(&self.game_root, Some(car_sgc), None).ok()?;
+        let dest_src = dest_src_raw.canonicalized();
         if !dest_src.same_source(&garage_src) {
             return None;
         }
@@ -377,7 +378,7 @@ impl LauncherMenu {
             return None;
         }
         Some(LaunchSetupOverride::Garage {
-            source: dest_src,
+            source: garage_src,
             surface: dest_surf,
             setup: Box::new(self.setup_doc.clone()),
         })
@@ -422,21 +423,27 @@ impl LauncherMenu {
             && let Ok((pack_name, src)) =
                 resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
         {
+            // Canonicalize at Garage load time so later symlink retargeting cannot relabel the
+            // cached setup document to a different pack directory.
+            let canonical_src = src.canonicalized();
             self.setup_pack_name = pack_name.clone();
-            self.setup_source = Some(src.clone());
+            self.setup_source = Some(canonical_src.clone());
             let surf_enum = match surf {
                 "tarmac" => StageSurface::Tarmac,
                 "snow" => StageSurface::Snow,
                 _ => StageSurface::Gravel,
             };
-            if let Ok(r) = CarSetupRanges::load_for_car(&src, vfs, surf)
-                .or_else(|_| CarSetupRanges::load_for_car(&src, vfs, "gravel"))
+            if let Ok(r) = CarSetupRanges::load_for_car(&canonical_src, vfs, surf)
+                .or_else(|_| CarSetupRanges::load_for_car(&canonical_src, vfs, "gravel"))
             {
                 self.setup_ranges = r;
             }
-            if let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
-                .or_else(|_| CarPhysicsConfig::load(vfs, &pack_name, &src, StageSurface::Gravel))
+            if let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &canonical_src, surf_enum)
+                .or_else(|_| {
+                    CarPhysicsConfig::load(vfs, &pack_name, &canonical_src, StageSurface::Gravel)
+                })
             {
+                self.setup_source = cfg.source.clone().or(Some(canonical_src));
                 self.setup_ranges = cfg.setup_ranges.clone();
                 self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
                 self.setup_front_bumpstop_fallback = (
@@ -449,8 +456,8 @@ impl LauncherMenu {
                 self.setup_doc = cfg.extract_setup();
             } else {
                 self.setup_bumpstop_supported = false;
-                if let Ok(d) = CarSetupDoc::load_default_for_car(&src, vfs, surf)
-                    .or_else(|_| CarSetupDoc::load_default_for_car(&src, vfs, "gravel"))
+                if let Ok(d) = CarSetupDoc::load_default_for_car(&canonical_src, vfs, surf)
+                    .or_else(|_| CarSetupDoc::load_default_for_car(&canonical_src, vfs, "gravel"))
                 {
                     self.setup_doc = d;
                     self.setup_doc.clamp_to_ranges(&self.setup_ranges);
@@ -1233,28 +1240,32 @@ impl LauncherMenu {
                 self.selected_setup_row = (self.selected_setup_row + 1).min(GARAGE_ROWS - 1);
             }
             KeyCode::ArrowLeft | KeyCode::KeyA => {
-                self.nudge_setup_row(self.selected_setup_row, -1);
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.nudge_setup_row(self.selected_setup_row, -1) {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
             }
             KeyCode::ArrowRight | KeyCode::KeyD => {
-                self.nudge_setup_row(self.selected_setup_row, 1);
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.nudge_setup_row(self.selected_setup_row, 1) {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
             }
             KeyCode::PageUp => {
-                self.nudge_setup_row(self.selected_setup_row, -5);
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.nudge_setup_row(self.selected_setup_row, -5) {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
             }
             KeyCode::PageDown => {
-                self.nudge_setup_row(self.selected_setup_row, 5);
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.nudge_setup_row(self.selected_setup_row, 5) {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
             }
             KeyCode::KeyF => {
                 // Save authentic RBR `.lsp` setup to disk!
@@ -1281,24 +1292,26 @@ impl LauncherMenu {
                                 None,
                             )
                         {
+                            let canonical_src = src.canonicalized();
                             self.setup_pack_name = pack_name.clone();
-                            self.setup_source = Some(src.clone());
+                            self.setup_source = Some(canonical_src.clone());
                             let surf_enum = match self.setup_surface.as_str() {
                                 "tarmac" => StageSurface::Tarmac,
                                 "snow" => StageSurface::Snow,
                                 _ => StageSurface::Gravel,
                             };
                             if let Ok(mut cfg) =
-                                CarPhysicsConfig::load(&vfs, &pack_name, &src, surf_enum)
+                                CarPhysicsConfig::load(&vfs, &pack_name, &canonical_src, surf_enum)
                                     .or_else(|_| {
                                         CarPhysicsConfig::load(
                                             &vfs,
                                             &pack_name,
-                                            &src,
+                                            &canonical_src,
                                             StageSurface::Gravel,
                                         )
                                     })
                             {
+                                self.setup_source = cfg.source.clone().or(Some(canonical_src));
                                 let loaded_name = loaded.name.clone();
                                 let loaded_tyre_idx = loaded.tyre_compound_idx;
                                 cfg.apply_setup(&loaded);
@@ -1355,7 +1368,7 @@ impl LauncherMenu {
         MenuCommand::None
     }
 
-    fn nudge_setup_row(&mut self, row: usize, delta: i32) {
+    fn nudge_setup_row(&mut self, row: usize, delta: i32) -> bool {
         let r = &self.setup_ranges;
         let s = &mut self.setup_doc;
         match row {
@@ -1481,6 +1494,8 @@ impl LauncherMenu {
                         ));
                     }
                     s.present.front_bumpstop_file_invalid = false;
+                } else {
+                    return false;
                 }
             }
             14 => {
@@ -1496,8 +1511,9 @@ impl LauncherMenu {
                 s.engine_features_ngp ^= 1;
                 s.present.engine_features_ngp = true;
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn handle_controls_key(&mut self, code: KeyCode) -> MenuCommand {

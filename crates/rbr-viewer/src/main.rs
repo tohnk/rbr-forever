@@ -4513,7 +4513,18 @@ mod tests {
         menu.setup_doc.bumpstop_stiffness_front_ngp = None;
         menu.setup_bumpstop_supported = false;
         menu.selected_setup_row = 13;
-        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        for key in [
+            winit::keyboard::KeyCode::ArrowLeft,
+            winit::keyboard::KeyCode::ArrowRight,
+            winit::keyboard::KeyCode::PageUp,
+            winit::keyboard::KeyCode::PageDown,
+        ] {
+            let cmd = menu.handle_key(key, false);
+            assert!(
+                matches!(cmd, super::MenuCommand::None),
+                "disabled FIXED row nudge ({key:?}) must emit MenuCommand::None so live --setup is untouched"
+            );
+        }
         assert_eq!(
             menu.setup_doc.bumpstop_stiffness_front_ngp, None,
             "Garage must refuse to edit/save bumpstop override when physics does not support it"
@@ -4521,20 +4532,53 @@ mod tests {
         menu.setup_car_key.clear();
         menu.reload_setup_for_selected_car();
 
-        // Round 7 Finding #2: same-named `--physics` directory must NOT match the installed pack
-        // source even when both share the exact same pack name and surface!
+        // Round 7/8 Finding #2: same-named `--physics` directory AND symlink retargeting after
+        // load must NOT match the installed pack source!
         let alt_pack_dir = saves_dir.join("alt_override").join("Abarth Grande Punto S2000");
         let _ = std::fs::create_dir_all(&alt_pack_dir);
-        let alt_src = rbr_formats::vfs::CarPhysicsSource::Directory(alt_pack_dir.clone());
+        let alt_src =
+            rbr_formats::vfs::CarPhysicsSource::Directory(alt_pack_dir.clone()).canonicalized();
         let (_, installed_src, _) = menu.selected_setup_identity().expect("installed id");
         assert!(
             !installed_src.same_source(&alt_src),
             "distinct same-named --physics directory must not match installed pack source"
         );
         assert!(
-            installed_src.same_source(&src),
+            installed_src.same_source(&src.canonicalized()),
             "canonicalized identical pack directory must match itself"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Create a symlink initially pointing to `alt_pack_dir`, capture its canonical source,
+            // then retarget the symlink to the installed pack: the captured source MUST still point
+            // to `alt_pack_dir` and NOT match `installed_src`!
+            let link_path = saves_dir.join("symlink_pack");
+            let _ = std::fs::remove_file(&link_path);
+            symlink(&alt_pack_dir, &link_path).expect("create initial symlink");
+            let captured_before =
+                rbr_formats::vfs::CarPhysicsSource::Directory(link_path.clone()).canonicalized();
+            let _ = std::fs::remove_file(&link_path);
+            let installed_dir = match &installed_src {
+                rbr_formats::vfs::CarPhysicsSource::Directory(d) => d.clone(),
+                _ => panic!("expected Directory source for Abarth"),
+            };
+            symlink(&installed_dir, &link_path).expect("retarget symlink");
+            let captured_after =
+                rbr_formats::vfs::CarPhysicsSource::Directory(link_path.clone()).canonicalized();
+            assert!(
+                !captured_before.same_source(&installed_src),
+                "retargeting symlink after capture must not relabel captured source to installed pack"
+            );
+            assert!(
+                captured_after.same_source(&installed_src),
+                "symlink pointing to installed pack at capture time must match installed pack"
+            );
+            assert!(
+                !captured_before.same_source(&captured_after),
+                "pre- and post-retarget captures must remain distinct"
+            );
+        }
 
         // Verify Garage resolves the EXACT same surface as StageCollision::load_stage for stages
         // whose catalog surface_hint disagrees with the real `.mat` dominant surface (track-13..15_O
