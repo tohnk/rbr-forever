@@ -5560,6 +5560,50 @@ mod tests {
                             .is_none(),
                         "equivalent Maps/Plain/../SnowMounted/track-777_N must not bypass retargeted mount expectation"
                     );
+                    // Replacing a real directory before `..` with a symlink to a `.col`-only target
+                    // must STILL honor the recorded expectation for that exact spelling!
+                    let swap_plain = rec_root.join("Maps/SwapPlain");
+                    let swap_outdoor_branch = rec_root.join("OutdoorSwap/Branch");
+                    let swap_outdoor_target = rec_root.join("OutdoorSwap/SwapStageDir");
+                    let swap_real_stage = rec_root.join("Maps/SwapStageDir");
+                    let _ = std::fs::create_dir_all(&swap_plain);
+                    let _ = std::fs::create_dir_all(&swap_outdoor_branch);
+                    let _ = std::fs::create_dir_all(&swap_outdoor_target);
+                    let _ = std::fs::create_dir_all(&swap_real_stage);
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        swap_real_stage.join("track-888_N.col"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.mat"),
+                        swap_real_stage.join("track-888_N.mat"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        swap_outdoor_target.join("track-888_N.col"),
+                    )
+                    .unwrap();
+                    // Observe `Maps/SwapPlain/../SwapStageDir/track-888_N` while `SwapPlain` is a real dir with Snow `.mat`:
+                    let _ = rec_menu.garage_setup_override_for(
+                        &car_sgc,
+                        "Maps/SwapPlain/../SwapStageDir/track-888_N",
+                        "dry",
+                    );
+                    // Replace `SwapPlain` dir with symlink -> `OutdoorSwap/Branch` (where `../SwapStageDir` has `.col` only):
+                    std::fs::remove_dir(&swap_plain).unwrap();
+                    symlink(&swap_outdoor_branch, &swap_plain).unwrap();
+                    assert!(
+                        rec_menu
+                            .garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/SwapPlain/../SwapStageDir/track-888_N",
+                                "dry",
+                            )
+                            .is_none(),
+                        "replacing real dir before `..` with symlink to .col-only target must NOT authorize Gravel override"
+                    );
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
                     //     its explicit-sidecar expectation even after the broken link is removed:

@@ -3849,6 +3849,17 @@ enum SelectionSurfaceKey {
     NoCar,
 }
 
+fn normalize_stable_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -3875,21 +3886,26 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 }
 
 fn stage_expectation_keys(stage_base: &Path) -> Vec<PathBuf> {
-    let logical = normalize_lexical_path(stage_base);
+    let stable = normalize_stable_path(stage_base);
+    let collapsed = normalize_lexical_path(stage_base);
     let canonical = if stage_base.is_dir() {
-        fs::canonicalize(stage_base).unwrap_or_else(|_| logical.clone())
+        fs::canonicalize(stage_base).unwrap_or_else(|_| collapsed.clone())
     } else if let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name())
         && let Ok(canon_parent) = fs::canonicalize(parent)
     {
         canon_parent.join(name)
     } else {
-        logical.clone()
+        collapsed.clone()
     };
-    if canonical == logical {
-        vec![logical]
-    } else {
-        vec![logical, canonical]
+    let mut keys = Vec::with_capacity(3);
+    keys.push(stable);
+    if !keys.contains(&collapsed) {
+        keys.push(collapsed);
     }
+    if !keys.contains(&canonical) {
+        keys.push(canonical);
+    }
+    keys
 }
 
 fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
