@@ -4030,13 +4030,33 @@ fn normalize_stable_path(path: &Path) -> PathBuf {
     out
 }
 
+fn rebased_shorter_relative_to_cwd(path: &Path, cwd: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let cwd_count = cwd.components().count();
+    for ancestor in cwd.ancestors() {
+        if let Ok(suffix) = path.strip_prefix(ancestor) {
+            let mut rel = PathBuf::new();
+            for _ in ancestor.components().count()..cwd_count {
+                rel.push("..");
+            }
+            rel.push(suffix);
+            if !rel.as_os_str().is_empty() && rel.as_os_str().len() < path.as_os_str().len() {
+                return Some(rel);
+            }
+            break;
+        }
+    }
+    None
+}
+
 fn symlink_metadata_lexical(path: &Path) -> std::io::Result<fs::Metadata> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(m),
         Err(err) => {
             if let Ok(cwd) = std::env::current_dir()
-                && let Ok(rel) = path.strip_prefix(&cwd)
-                && !rel.as_os_str().is_empty()
+                && let Some(rel) = rebased_shorter_relative_to_cwd(path, &cwd)
             {
                 fs::symlink_metadata(rel)
             } else {

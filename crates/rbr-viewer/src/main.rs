@@ -7624,4 +7624,194 @@ mod tests {
             "FIFO sidecar subprocess exited with failure: {st}"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_sibling_outside_cwd_under_path_max_subprocess() {
+        use std::os::unix::fs::symlink;
+        const ENV_FLAG: &str = "RBR_CWD_SIBLING_SUBPROC";
+        if std::env::var_os(ENV_FLAG).is_some() {
+            let root_rel = std::path::PathBuf::from("../game");
+            let shipped = std::path::PathBuf::from("../../../out/rbr_game");
+            let car_sgc = "Cars/ProbeCwd/ProbeCwd.sgc";
+            let extend_rel = |mut p: std::path::PathBuf, target_len: usize| {
+                while p.as_os_str().len() < target_len {
+                    let rem = target_len - p.as_os_str().len();
+                    let seg = if rem == 102 { 99 } else { (rem - 1).min(100) };
+                    p.push("d".repeat(seg));
+                }
+                p
+            };
+            let menu = super::LauncherMenu::new(
+                &root_rel,
+                std::path::PathBuf::from("../saves"),
+                Some("Maps/track-4_O"),
+                Some(car_sgc),
+                "dry",
+                false,
+                true,
+            );
+            assert!(matches!(
+                menu.selected_setup_identity(),
+                Some((_, _, rbr_physics::StageSurface::Gravel))
+            ));
+            let shipped_bareyo = shipped.join("RX_CONTENT/Tracks/Bareyo");
+            let make_stage = |dir: &std::path::Path, btb: bool, explicit: bool| {
+                if btb {
+                    let _ = std::fs::create_dir_all(dir);
+                    for f in ["objectlist.ini", "materials.ini"] {
+                        std::fs::copy(shipped_bareyo.join(f), dir.join(f)).unwrap();
+                    }
+                    if explicit {
+                        std::fs::write(dir.join("track.ini"), "[INFO]\nphysics=snow\n").unwrap();
+                    }
+                } else {
+                    if let Some(p) = dir.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    std::fs::copy(shipped.join("Maps/track-13_O.col"), dir.with_extension("col"))
+                        .unwrap();
+                    if explicit {
+                        std::fs::copy(
+                            shipped.join("Maps/track-13_O.mat"),
+                            dir.with_extension("mat"),
+                        )
+                        .unwrap();
+                    }
+                }
+            };
+            for btb in [false, true] {
+                if btb && !shipped_bareyo.join("objectlist.ini").is_file() {
+                    continue;
+                }
+                let tag = if btb { "Btb" } else { "Cls" };
+                let parent = extend_rel(root_rel.join(format!("Maps/Sib{tag}")), 994);
+                let detour = parent.join("D");
+                let hop = parent.join("Hop");
+                std::fs::create_dir_all(&detour).unwrap();
+                let snow = root_rel.join(format!("Snow{tag}"));
+                let gravel = root_rel.join(format!("Gravel{tag}"));
+                let stage_at = |d: &std::path::Path| {
+                    if btb {
+                        d.to_path_buf()
+                    } else {
+                        d.join("Track")
+                    }
+                };
+                for (d, exp) in [(&snow, true), (&gravel, false)] {
+                    std::fs::create_dir_all(d.join("Branch")).unwrap();
+                    make_stage(&stage_at(d), btb, exp);
+                }
+                symlink(std::fs::canonicalize(snow.join("Branch")).unwrap(), &hop).unwrap();
+                let obs = stage_at(&parent.join("D/../Hop/.."));
+                let partial = stage_at(&parent.join("Hop/.."));
+                let direct = stage_at(&gravel);
+                let to_spec = |p: &std::path::Path| {
+                    p.strip_prefix(&root_rel)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                };
+                let _ = menu.garage_setup_override_for(car_sgc, &to_spec(&obs), "dry");
+                std::fs::remove_file(&hop).unwrap();
+                symlink(std::fs::canonicalize(gravel.join("Branch")).unwrap(), &hop).unwrap();
+                assert!(
+                    menu.garage_setup_override_for(car_sgc, &to_spec(&obs), "dry")
+                        .is_none(),
+                    "btb={btb}: exact ../ sibling route near PATH_MAX must fail closed"
+                );
+                assert!(
+                    menu.garage_setup_override_for(car_sgc, &to_spec(&partial), "dry")
+                        .is_none(),
+                    "btb={btb}: partial ../ sibling route near PATH_MAX must fail closed"
+                );
+                assert!(
+                    matches!(
+                        menu.garage_setup_override_for(car_sgc, &to_spec(&direct), "dry"),
+                        Some(super::LaunchSetupOverride::Garage {
+                            surface: rbr_physics::StageSurface::Gravel,
+                            ..
+                        })
+                    ),
+                    "btb={btb}: unrelated Gravel stage must remain Gravel"
+                );
+
+                // Also test nested query detour `Outer/Inner/../../Jump/Inner/../..` outside cwd:
+                let nparent = extend_rel(root_rel.join(format!("Maps/Nest{tag}")), 970);
+                std::fs::create_dir_all(nparent.join("Outer/Inner")).unwrap();
+                let jump = nparent.join("Jump");
+                symlink(std::fs::canonicalize(snow.join("Branch")).unwrap(), &jump).unwrap();
+                let nobs = stage_at(&nparent.join("Jump/.."));
+                let nested = stage_at(&nparent.join("Outer/Inner/../../Jump/Inner/../.."));
+                let ndirect = stage_at(&nparent);
+                let _ = menu.garage_setup_override_for(car_sgc, &to_spec(&nobs), "dry");
+                std::fs::remove_file(&jump).unwrap();
+                std::fs::create_dir_all(jump.join("Inner")).unwrap();
+                make_stage(&ndirect, btb, false);
+                assert!(
+                    menu.garage_setup_override_for(car_sgc, &to_spec(&nested), "dry")
+                        .is_none(),
+                    "btb={btb}: nested ../ sibling query near PATH_MAX must fail closed"
+                );
+                assert!(
+                    matches!(
+                        menu.garage_setup_override_for(car_sgc, &to_spec(&ndirect), "dry"),
+                        Some(super::LaunchSetupOverride::Garage {
+                            surface: rbr_physics::StageSurface::Gravel,
+                            ..
+                        })
+                    ),
+                    "btb={btb}: untouched direct stage outside cwd must remain Gravel"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root_rel);
+            let _ = std::fs::remove_dir_all("../saves");
+            return;
+        }
+
+        let game_root = std::path::PathBuf::from("../../out/rbr_game");
+        let punto = game_root.join("Physics/Abarth Grande Punto S2000");
+        if !game_root.join("Maps/track-4_O.col").is_file() || !punto.join("gravel.lsp").is_file() {
+            return;
+        }
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).expect("open game_root");
+        let phys_lsp = vfs.read("physics/physics.lsp").expect("physics.lsp");
+        let base_rel = std::path::PathBuf::from(format!(
+            "../../out/test_r32_cwd_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_rel);
+        let launch_dir = base_rel.join("launch");
+        let fix_game = base_rel.join("game");
+        std::fs::create_dir_all(&launch_dir).unwrap();
+        std::fs::create_dir_all(fix_game.join("Physics/ProbeCwd/setups")).unwrap();
+        std::fs::create_dir_all(fix_game.join("Cars/ProbeCwd")).unwrap();
+        std::fs::create_dir_all(fix_game.join("Maps")).unwrap();
+        std::fs::write(fix_game.join("Physics/physics.lsp"), &phys_lsp).unwrap();
+        for f in ["common.lsp", "gravel.lsp", "r_gravel.lsp", "setups/d_gravel.lsp"] {
+            std::fs::copy(punto.join(f), fix_game.join("Physics/ProbeCwd").join(f)).unwrap();
+        }
+        std::fs::write(fix_game.join("Cars/ProbeCwd/ProbeCwd.sgc"), []).unwrap();
+        for ext in ["col", "lbs"] {
+            let p = format!("Maps/track-4_O.{ext}");
+            std::fs::copy(game_root.join(&p), fix_game.join(&p)).unwrap();
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .current_dir(&launch_dir)
+            .args([
+                "--exact",
+                "tests::relative_sibling_outside_cwd_under_path_max_subprocess",
+                "--nocapture",
+            ])
+            .env(ENV_FLAG, "1")
+            .status()
+            .expect("spawn cwd-sibling subprocess");
+        let _ = std::fs::remove_dir_all(&base_rel);
+        assert!(
+            status.success(),
+            "cwd-sibling near-PATH_MAX subprocess failed: {status}"
+        );
+    }
 }
