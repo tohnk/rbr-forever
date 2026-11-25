@@ -5647,6 +5647,66 @@ mod tests {
                             .is_none(),
                         "omitting unchanged real KeepDir/.. after CompPlain swap must NOT authorize Gravel override"
                     );
+                    // Mixed partial drop + symlink-to-real `Mount/..` (Round 19 repro):
+                    // Observe `Maps/KeepA/../KeepB/../PlainM/../MountM/../track-890_N` where
+                    // `Maps/MountM` is a symlink -> `OrigBranch` (`Orig/track-890_N` has Snow `.mat`).
+                    // Replace ONLY `PlainM` with symlink -> `NowRoot/Branch` where `NowRoot/MountM`
+                    // is a real dir and `NowRoot/track-890_N` has `.col` only. Dropping only `KeepA/..`
+                    // (`Maps/KeepB/../PlainM/../MountM/../track-890_N`) must STILL match via live OS
+                    // canonicalization and refuse Gravel override!
+                    let keep_a = rec_root.join("Maps/KeepA");
+                    let keep_b = rec_root.join("Maps/KeepB");
+                    let plain_m = rec_root.join("Maps/PlainM");
+                    let orig_root = rec_root.join("OrigMixed");
+                    let orig_branch = orig_root.join("Branch");
+                    let now_root = rec_root.join("NowMixed");
+                    let now_branch = now_root.join("Branch");
+                    let now_mount = now_root.join("MountM");
+                    for d in [
+                        &keep_a,
+                        &keep_b,
+                        &plain_m,
+                        &orig_branch,
+                        &now_branch,
+                        &now_mount,
+                    ] {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        orig_root.join("track-890_N.col"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.mat"),
+                        orig_root.join("track-890_N.mat"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        now_root.join("track-890_N.col"),
+                    )
+                    .unwrap();
+                    let mount_m = rec_root.join("Maps/MountM");
+                    let _ = std::fs::remove_file(&mount_m);
+                    symlink(&orig_branch, &mount_m).unwrap();
+                    let _ = rec_menu.garage_setup_override_for(
+                        &car_sgc,
+                        "Maps/KeepA/../KeepB/../PlainM/../MountM/../track-890_N",
+                        "dry",
+                    );
+                    std::fs::remove_dir(&plain_m).unwrap();
+                    symlink(&now_branch, &plain_m).unwrap();
+                    assert!(
+                        rec_menu
+                            .garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/KeepB/../PlainM/../MountM/../track-890_N",
+                                "dry",
+                            )
+                            .is_none(),
+                        "dropping only KeepA/.. after PlainM swap with NowMixed/MountM real dir must NOT authorize Gravel override"
+                    );
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
                     //     its explicit-sidecar expectation even after the broken link is removed:
