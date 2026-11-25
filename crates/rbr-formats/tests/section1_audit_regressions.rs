@@ -600,19 +600,42 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
         100,
         Some("((\"CarSetup\" Car (\"Car\" MaxSteeringLock 0.75)))".to_string()),
     );
-    // Dry road materials (`weather_mode == 0`) with wet-only `.col` water active must round-trip.
+    // Dry road materials (native `+0x38` = 0) with wet-only `.col` water active must round-trip
+    // via tagged `RBRX` trailer without clobbering native `+0x40` (`metadata_words[5]`, e.g. 15.0).
+    rpl.metadata_words[5] = 15.0f32.to_bits();
     rpl.set_wet_water_override(true);
     let mut bytes = rpl.encode_v8();
     assert!(bytes.windows(4).any(|w| w == b"PTSC"));
+    assert!(bytes.ends_with(&[b'R', b'B', b'R', b'X', 1, 0, 0, 0, 3, 0, 0, 0]));
     let parsed = RplReplayFile::parse(&bytes).expect("valid v8 rpl");
     assert_eq!(parsed.total_frames, 2);
     assert_eq!(parsed.condition_name(), "dry");
     assert!(parsed.wet_water_active());
+    assert_eq!(parsed.metadata_words[5], 15.0f32.to_bits());
     assert!(parsed.embedded_setup_lsp.is_some());
 
-    // Damp road materials (`weather_mode == 1`) with wet-only water inactive must round-trip.
-    let mut damp_rpl = rec.finish("DampTest", 20, 0, 1, 0, 100, None);
-    damp_rpl.set_wet_water_override(false);
+    // Native stock presets (`RBR!0x00499bae -> 0x0049975a`):
+    // - stage 22 preset: `+0x24 = 3`, `+0x38 = 2` (Wet), `+0x40 = 20.0f32` -> wet & wet-water on.
+    // - stage 33 preset: `+0x24 = 1`, `+0x38 = 0` (Dry), `+0x40 = 20.0f32` -> dry & wet-water off.
+    let mut stage22 = rec.finish("Stage22Wet", 22, 0, 3, 0, 100, None);
+    stage22.set_wetness_mode(2);
+    stage22.metadata_words[5] = 20.0f32.to_bits();
+    let p22 = RplReplayFile::parse(&stage22.encode_v8()).expect("stage 22 native preset");
+    assert_eq!(p22.condition_name(), "wet");
+    assert!(p22.wet_water_active());
+    assert_eq!(p22.metadata_words[5], 20.0f32.to_bits());
+
+    let mut stage33 = rec.finish("Stage33Dry", 33, 0, 1, 0, 100, None);
+    stage33.set_wetness_mode(0);
+    stage33.metadata_words[5] = 20.0f32.to_bits();
+    let p33 = RplReplayFile::parse(&stage33.encode_v8()).expect("stage 33 native preset");
+    assert_eq!(p33.condition_name(), "dry");
+    assert!(!p33.wet_water_active());
+    assert_eq!(p33.metadata_words[5], 20.0f32.to_bits());
+
+    // Damp road materials (`+0x38 = 1`) with wet-only water inactive.
+    let mut damp_rpl = rec.finish("DampTest", 20, 0, 0, 0, 100, None);
+    damp_rpl.set_wetness_mode(1);
     let parsed_damp = RplReplayFile::parse(&damp_rpl.encode_v8()).expect("valid damp v8 rpl");
     assert_eq!(parsed_damp.condition_name(), "damp");
     assert!(!parsed_damp.wet_water_active());

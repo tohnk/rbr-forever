@@ -845,6 +845,14 @@ fn load_rpl_file_or_rbz(
     .into())
 }
 
+fn resolve_rpl_condition<'a>(cli: &'a CliArgs, rpl: &RplReplayFile) -> &'a str {
+    if cli.condition_explicit {
+        cli.condition.as_str()
+    } else {
+        rpl.condition_name()
+    }
+}
+
 fn resimulate_rpl_to_recording(
     cli: &CliArgs,
     rpl: &RplReplayFile,
@@ -872,11 +880,7 @@ fn resimulate_rpl_to_recording(
     let vfs = RbrVfs::open_game_root(&cli.game_root)?;
     let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
-    let rpl_condition = if cli.condition_explicit {
-        cli.condition.as_str()
-    } else {
-        rpl.condition_name()
-    };
+    let rpl_condition = resolve_rpl_condition(cli, rpl);
     let mut stage_collision =
         StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.clone())?;
     if cli.condition_explicit || cli.weather.is_some() {
@@ -963,19 +967,24 @@ fn build_replay_scene_and_rig(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
-    let rec = if is_rpl {
+    let (rec, resolved_condition) = if is_rpl {
         let rpl = load_rpl_file_or_rbz(&cli.game_root, replay_path)?;
-        resimulate_rpl_to_recording(cli, &rpl, &label)?
+        let cond = resolve_rpl_condition(cli, &rpl).to_string();
+        (resimulate_rpl_to_recording(cli, &rpl, &label)?, cond)
     } else {
-        ReplayRecording::load_any_from_file(replay_path)?
+        (
+            ReplayRecording::load_any_from_file(replay_path)?,
+            cli.condition.clone(),
+        )
     };
-    build_replay_scene_from_recording(cli, rec, &label)
+    build_replay_scene_from_recording(cli, rec, &label, &resolved_condition)
 }
 
 fn build_replay_scene_from_recording(
     cli: &CliArgs,
     mut rec: ReplayRecording,
     label: &str,
+    stage_condition: &str,
 ) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
     // Resolve `stage-<id>` / `car-slot-<n>` placeholders emitted by standalone `.gho` files!
     if let Some(id_str) = rec.header.stage_spec.strip_prefix("stage-")
@@ -1016,7 +1025,7 @@ fn build_replay_scene_from_recording(
     );
 
     let mut stage_opts = StageLoadOptions::new(&rec.header.stage_spec);
-    stage_opts.condition.clone_from(&cli.condition);
+    stage_opts.condition = stage_condition.to_string();
     let mut scene = load_stage(&cli.game_root, &stage_opts)?;
 
     let mut car_opts = CarLoadOptions::new(&rec.header.car_path);
@@ -1914,7 +1923,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (scene, mut rrig) = build_replay_scene_and_rig(&cli, &rpl_path)?;
         if let Some(out_path) = &cli.screenshot {
             let mut renderer = Renderer::new_headless(&scene)?;
-            let mid_t = (rrig.player.duration_s() * 0.25).clamp(1.0, rrig.player.duration_s());
+            let dur = rrig.player.duration_s().max(0.0);
+            let mid_t = (dur * 0.25).clamp(1.0_f32.min(dur), dur);
             rrig.player.time_s = mid_t;
             let pose = rrig
                 .player
@@ -2159,7 +2169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .and_then(|p| fs::read_to_string(p).ok());
                 let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
-                let weather_mode = if cli.condition.eq_ignore_ascii_case("wet") {
+                let wetness_mode = if cli.condition.eq_ignore_ascii_case("wet") {
                     2
                 } else if cli.condition.eq_ignore_ascii_case("damp") {
                     1
@@ -2170,12 +2180,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &rig.session.stage_name,
                     stage_id,
                     0,
-                    weather_mode,
+                    0,
                     0,
                     300,
                     setup_lsp,
                 );
-                rpl.set_wet_water_override(rig.stage_collision.wet_weather_active());
+                rpl.set_wetness_mode(wetness_mode);
+                if rig.stage_collision.wet_weather_active() != (wetness_mode == 2) {
+                    rpl.set_wet_water_override(rig.stage_collision.wet_weather_active());
+                }
                 let bytes = rpl.encode_v8();
                 fs::write(rpl_out, &bytes)?;
                 eprintln!(
@@ -2666,7 +2679,12 @@ impl ViewerApp {
                 self.school_tracker = None;
                 let mut rcli = self.cli.clone();
                 rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
-                match build_replay_scene_from_recording(&rcli, *recording, &label) {
+                match build_replay_scene_from_recording(
+                    &rcli,
+                    *recording,
+                    &label,
+                    &rcli.condition,
+                ) {
                     Ok((new_scene, new_rrig)) => {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
@@ -2688,6 +2706,7 @@ impl ViewerApp {
                 let mut rcli = self.cli.clone();
                 rcli.stage = None;
                 rcli.car = None;
+                let resolved_cond = resolve_rpl_condition(&rcli, &rpl).to_string();
                 match resimulate_rpl_to_recording(&rcli, &rpl, &label) {
                     Ok(rec) => {
                         if as_ghost {
@@ -2699,7 +2718,7 @@ impl ViewerApp {
                             let drive_cmd = MenuCommand::LaunchDrive {
                                 stage_spec,
                                 car_sgc,
-                                condition: self.cli.condition.clone(),
+                                condition: resolved_cond,
                                 countdown: self.menu.countdown_enabled,
                                 ghost_replay: None,
                                 ghost_recording: Some(Box::new(rec)),
@@ -2712,7 +2731,12 @@ impl ViewerApp {
                             self.pause_menu_open = false;
                             self.school_tracker = None;
                             rcli.tv_cam = true;
-                            match build_replay_scene_from_recording(&rcli, rec, &label) {
+                            match build_replay_scene_from_recording(
+                                &rcli,
+                                rec,
+                                &label,
+                                &resolved_cond,
+                            ) {
                                 Ok((new_scene, new_rrig)) => {
                                     self.camera =
                                         Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
