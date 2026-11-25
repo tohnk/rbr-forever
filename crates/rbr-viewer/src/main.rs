@@ -90,6 +90,7 @@ struct CliArgs {
     setup_path: Option<PathBuf>,
     tyre: Option<TyreKind>,
     condition: String,
+    condition_explicit: bool,
     weather: Option<WeatherPresetKind>,
     night_dusk: f32,
     camera: CameraPreset,
@@ -131,6 +132,7 @@ fn parse_args() -> Result<CliArgs, String> {
             setup_path: None,
             tyre: None,
             condition: "dry".to_string(),
+            condition_explicit: false,
             weather: None,
             night_dusk: 0.0,
             camera: CameraPreset::Start,
@@ -163,6 +165,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut setup_path = None;
     let mut tyre = None;
     let mut condition = "dry".to_string();
+    let mut condition_explicit = false;
     let mut weather = None;
     let mut night_dusk = 0.0f32;
     let mut camera = CameraPreset::Start;
@@ -196,7 +199,10 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("--setup requires a .lsp file path")?,
                 ));
             }
-            "--condition" => condition = args.next().ok_or("--condition requires a value")?,
+            "--condition" => {
+                condition = args.next().ok_or("--condition requires a value")?;
+                condition_explicit = true;
+            }
             "--weather" => {
                 let v = args.next().ok_or("--weather requires a value")?;
                 let parsed = WeatherPresetKind::parse_name(&v).ok_or_else(|| {
@@ -317,6 +323,7 @@ fn parse_args() -> Result<CliArgs, String> {
         setup_path,
         tyre,
         condition,
+        condition_explicit,
         weather,
         night_dusk,
         camera,
@@ -865,13 +872,21 @@ fn resimulate_rpl_to_recording(
     let vfs = RbrVfs::open_game_root(&cli.game_root)?;
     let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
-    let rpl_condition = if rpl.weather_mode == 2 {
-        "wet"
-    } else {
+    let rpl_condition = if cli.condition_explicit {
         cli.condition.as_str()
+    } else {
+        rpl.condition_name()
     };
-    let stage_collision =
+    let mut stage_collision =
         StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.clone())?;
+    if cli.condition_explicit || cli.weather.is_some() {
+        stage_collision.set_wet_weather_active(
+            rpl_condition.eq_ignore_ascii_case("wet")
+                || matches!(cli.weather, Some(WeatherPresetKind::HeavyRain)),
+        );
+    } else {
+        stage_collision.set_wet_weather_active(rpl.wet_water_active());
+    }
     let dominant = stage_collision.dominant_surface();
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
@@ -2144,14 +2159,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .and_then(|p| fs::read_to_string(p).ok());
                 let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
-                let weather_mode = if rig.stage_collision.wet_weather_active() {
+                let weather_mode = if cli.condition.eq_ignore_ascii_case("wet") {
                     2
                 } else if cli.condition.eq_ignore_ascii_case("damp") {
                     1
                 } else {
                     0
                 };
-                let rpl = rpl_recorder.finish(
+                let mut rpl = rpl_recorder.finish(
                     &rig.session.stage_name,
                     stage_id,
                     0,
@@ -2160,6 +2175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     300,
                     setup_lsp,
                 );
+                rpl.set_wet_water_override(rig.stage_collision.wet_weather_active());
                 let bytes = rpl.encode_v8();
                 fs::write(rpl_out, &bytes)?;
                 eprintln!(

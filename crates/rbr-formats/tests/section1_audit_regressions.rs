@@ -591,7 +591,7 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
     let mut rec = RplInputRecorder::new();
     rec.push_frame(RplControlFrame { throttle: 1.0, ..Default::default() }, [0.0; 3]);
     rec.push_frame(RplControlFrame { throttle: 1.0, ..Default::default() }, [1.0, 0.0, 0.0]);
-    let rpl = rec.finish(
+    let mut rpl = rec.finish(
         "Test",
         41,
         0,
@@ -600,11 +600,22 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
         100,
         Some("((\"CarSetup\" Car (\"Car\" MaxSteeringLock 0.75)))".to_string()),
     );
+    // Dry road materials (`weather_mode == 0`) with wet-only `.col` water active must round-trip.
+    rpl.set_wet_water_override(true);
     let mut bytes = rpl.encode_v8();
     assert!(bytes.windows(4).any(|w| w == b"PTSC"));
     let parsed = RplReplayFile::parse(&bytes).expect("valid v8 rpl");
     assert_eq!(parsed.total_frames, 2);
+    assert_eq!(parsed.condition_name(), "dry");
+    assert!(parsed.wet_water_active());
     assert!(parsed.embedded_setup_lsp.is_some());
+
+    // Damp road materials (`weather_mode == 1`) with wet-only water inactive must round-trip.
+    let mut damp_rpl = rec.finish("DampTest", 20, 0, 1, 0, 100, None);
+    damp_rpl.set_wet_water_override(false);
+    let parsed_damp = RplReplayFile::parse(&damp_rpl.encode_v8()).expect("valid damp v8 rpl");
+    assert_eq!(parsed_damp.condition_name(), "damp");
+    assert!(!parsed_damp.wet_water_active());
 
     // Flip a payload byte -> v8 CRC mismatch must fail.
     let mut bad_crc = bytes.clone();
@@ -735,6 +746,39 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
         car_name: "Impreza".to_string(),
         replay_path: None,
     });
+    // Escaped-header collision & ASCII case-folding collision must never merge or lose a PB.
+    book.submit(StageRecord {
+        stage_spec: "RX_CONTENT/Tracks/Ridge;Sprint".to_string(),
+        best_time_s: 59.0,
+        split1_s: None,
+        split2_s: None,
+        car_name: "Car A".to_string(),
+        replay_path: None,
+    });
+    book.submit(StageRecord {
+        stage_spec: "RX_CONTENT/Tracks/Ridge_Sprint#80ce9635".to_string(),
+        best_time_s: 71.0,
+        split1_s: None,
+        split2_s: None,
+        car_name: "Car B".to_string(),
+        replay_path: None,
+    });
+    book.submit(StageRecord {
+        stage_spec: "Maps/CaseStage".to_string(),
+        best_time_s: 42.0,
+        split1_s: None,
+        split2_s: None,
+        car_name: "Upper".to_string(),
+        replay_path: None,
+    });
+    book.submit(StageRecord {
+        stage_spec: "maps/casestage".to_string(),
+        best_time_s: 43.0,
+        split1_s: None,
+        split2_s: None,
+        car_name: "Lower".to_string(),
+        replay_path: None,
+    });
     book.save(&rec_path).unwrap();
     let loaded_book = StageRecordBook::load(&rec_path);
     let loaded = loaded_book
@@ -751,6 +795,18 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
         Some("  saves/a;b\".rbrrpl  ")
     );
     assert!(loaded_book.get("  Tracks/Padded;Spec  ").is_some());
+    let ridge_semi = loaded_book
+        .get("RX_CONTENT/Tracks/Ridge;Sprint")
+        .expect("Ridge;Sprint preserved");
+    let ridge_hash = loaded_book
+        .get("RX_CONTENT/Tracks/Ridge_Sprint#80ce9635")
+        .expect("Ridge_Sprint#80ce9635 preserved");
+    assert_eq!(ridge_semi.car_name, "Car A");
+    assert!((ridge_semi.best_time_s - 59.0).abs() < 1e-3);
+    assert_eq!(ridge_hash.car_name, "Car B");
+    assert!((ridge_hash.best_time_s - 71.0).abs() < 1e-3);
+    assert_eq!(loaded_book.get("Maps/CaseStage").unwrap().car_name, "Upper");
+    assert_eq!(loaded_book.get("maps/casestage").unwrap().car_name, "Lower");
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 

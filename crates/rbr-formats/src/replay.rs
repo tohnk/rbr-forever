@@ -392,28 +392,51 @@ impl StageRecordBook {
         {
             fs::create_dir_all(parent)?;
         }
+        let is_plain_header = |spec: &str| -> bool {
+            !spec.is_empty()
+                && spec.trim() == spec
+                && !spec.to_ascii_lowercase().starts_with("__rbr_rec_")
+                && !spec
+                    .chars()
+                    .any(|c| matches!(c, '[' | ']' | '\r' | '\n' | ';' | '"'))
+        };
+        // Count ASCII-case-folded plain headers so case-colliding specs (e.g. `Maps/A` vs `maps/a`)
+        // also receive unique escaped headers instead of merging inside `IniDoc`.
+        let mut plain_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for rec in self.records.values() {
+            if is_plain_header(&rec.stage_spec) {
+                *plain_counts
+                    .entry(rec.stage_spec.to_ascii_lowercase())
+                    .or_insert(0) += 1;
+            }
+        }
+        let mut used_headers: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(self.records.len());
+        let mut esc_seq: usize = 0;
+
         let mut out = String::new();
         for rec in self.records.values() {
-            let needs_escape = rec.stage_spec.trim() != rec.stage_spec
-                || rec
-                    .stage_spec
-                    .chars()
-                    .any(|c| matches!(c, '[' | ']' | '\r' | '\n' | ';' | '"'));
-            if needs_escape {
-                let safe: String = rec
-                    .stage_spec
-                    .trim()
-                    .chars()
-                    .map(|c| match c {
-                        '[' | ']' | '\r' | '\n' | ';' | '"' => '_',
-                        other => other,
-                    })
-                    .collect();
-                let hash = rbr_crc32(rec.stage_spec.as_bytes());
-                out.push_str(&format!("[{safe}#{hash:08x}]\n"));
-                out.push_str(&format!("stage_spec_pct = {}\n", pct_encode_utf8(&rec.stage_spec)));
-            } else {
+            let low = rec.stage_spec.to_ascii_lowercase();
+            let use_plain = is_plain_header(&rec.stage_spec)
+                && plain_counts.get(&low).copied().unwrap_or(0) == 1
+                && used_headers.insert(low);
+            if use_plain {
                 out.push_str(&format!("[{}]\n", rec.stage_spec));
+            } else {
+                let hash = rbr_crc32(rec.stage_spec.as_bytes());
+                let header = loop {
+                    let cand = format!("__rbr_rec_{esc_seq}_{hash:08x}");
+                    esc_seq += 1;
+                    if used_headers.insert(cand.clone()) {
+                        break cand;
+                    }
+                };
+                out.push_str(&format!("[{header}]\n"));
+                out.push_str(&format!(
+                    "stage_spec_pct = {}\n",
+                    pct_encode_utf8(&rec.stage_spec)
+                ));
             }
             out.push_str(&format!("best_time_s = {:.3}\n", rec.best_time_s));
             if let Some(s1) = rec.split1_s {
@@ -1406,6 +1429,34 @@ impl RplReplayFile {
             tagged
         } else {
             100
+        }
+    }
+
+    /// Stage material condition selector derived from `weather_mode` (`0` = dry, `1` = damp,
+    /// `2` = wet).
+    #[must_use]
+    pub const fn condition_name(&self) -> &'static str {
+        match self.weather_mode {
+            2 => "wet",
+            1 => "damp",
+            _ => "dry",
+        }
+    }
+
+    /// Records explicit `.col` v4 wet-only water activation independently from road material
+    /// condition in `metadata_words[5]` (`1` = active, `2` = inactive; stock `0` follows
+    /// `weather_mode == 2`).
+    pub fn set_wet_water_override(&mut self, active: bool) {
+        self.metadata_words[5] = if active { 1 } else { 2 };
+    }
+
+    /// Returns whether `.col` v4 wet-only water volumes should be active during playback.
+    #[must_use]
+    pub const fn wet_water_active(&self) -> bool {
+        match self.metadata_words[5] {
+            1 => true,
+            2 => false,
+            _ => self.weather_mode == 2,
         }
     }
 
