@@ -1037,6 +1037,12 @@ pub struct CarPhysicsConfig {
     /// without any `CarSetup` overlay, used by [`Self::apply_setup`] to resolve omitted fields
     /// in sparse setup imports identically to cold loading.
     base_setup_defaults: Box<rbr_formats::setup::CarSetupDoc>,
+    /// Car baseline gear count (`common.lsp` / `<surface>.lsp` / `DriveOptions -> Gears`) used when
+    /// an imported setup omits `Drive -> NumberOfGears`.
+    base_num_gears: usize,
+    /// Per-wheel `(bumpstop_stiffness, bumpstop_damping, bumpstop_rebound_scale)` from
+    /// `common.lsp` / `<surface>.lsp` without any `CarSetup` bumpstop override.
+    base_wheel_bumpstops: [(f32, f32, f32); 4],
 }
 
 /// Discovery record for one physics pack (either custom under `Physics/` or stock inside `physics.rbz`).
@@ -1408,7 +1414,24 @@ impl CarPhysicsConfig {
                     vc.bump_high_speed_break = bc.bump_high_speed_break;
                 }
                 if !cp.damping_bump_high_speed {
-                    vc.damping_bump_high_speed = bc.damping_bump_high_speed;
+                    // Match cold `parse_wheel` dependent default (`0.72 * DampingBump` when break > 0,
+                    // `0.0` when break <= 0) after clamping `damping_bump` and `bump_high_speed_break`.
+                    let cr = self.setup_ranges.corners[i];
+                    let mut eff_ls = vc.damping_bump;
+                    let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                        &mut eff_ls,
+                        cr.damping_bump.min,
+                        cr.damping_bump.max,
+                    );
+                    eff_ls = eff_ls.clamp(0.0, 1_000_000.0);
+                    let mut eff_brk = vc.bump_high_speed_break;
+                    let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                        &mut eff_brk,
+                        cr.bump_high_speed_break.min,
+                        cr.bump_high_speed_break.max,
+                    );
+                    eff_brk = eff_brk.clamp(0.0, 100.0);
+                    vc.damping_bump_high_speed = if eff_brk <= 0.0 { 0.0 } else { eff_ls * 0.72 };
                 }
                 if !cp.top_mount_slot {
                     vc.top_mount_slot = bc.top_mount_slot;
@@ -1497,10 +1520,13 @@ impl CarPhysicsConfig {
         self.drive.rear_diff.active_map.speed_lock = setup.rear_diff_speed_factor;
         enforce_diff_map_topology(&mut self.drive.rear_diff, rear_topo);
 
+        let target_num_gears = setup
+            .number_of_gears
+            .map_or(self.base_num_gears, |g| (g as usize).clamp(4, 8));
         if let Ok(validated_gears) = validate_and_rebuild_gear_config(
             &self.drive.gear_table,
             &self.setup_ranges,
-            self.drive.num_gears,
+            target_num_gears,
             setup.gear_ids,
             setup.final_drive_id,
             setup.drop_gear_id,
@@ -1508,6 +1534,7 @@ impl CarPhysicsConfig {
             Some(self.drive.final_drive_id),
             Some(self.drive.drop_gear_id),
         ) {
+            self.drive.num_gears = target_num_gears;
             self.drive.gear_ids = validated_gears.gear_ids;
             self.drive.final_drive_id = validated_gears.final_drive_id;
             self.drive.drop_gear_id = validated_gears.drop_gear_id;
@@ -1619,10 +1646,14 @@ impl CarPhysicsConfig {
                 .into_iter()
                 .flatten()
                 .any(|v| !v.is_finite() || v <= 0.0);
-            if has_bs_ranges
-                && !any_explicit_invalid
-                && (opt_k.is_some() || opt_cb.is_some() || opt_cr.is_some())
-            {
+            if opt_k.is_none() && opt_cb.is_none() && opt_cr.is_none() {
+                // Setup omits all 3 axle bumpstop override keys: reset to car's `common.lsp` /
+                // `<surface>.lsp` defaults (`base_wheel_bumpstops`) to match cold loading.
+                let (bk, bcb, bscale) = self.base_wheel_bumpstops[i];
+                w.bumpstop_stiffness = bk;
+                w.bumpstop_damping = bcb;
+                w.bumpstop_rebound_scale = bscale;
+            } else if has_bs_ranges && !any_explicit_invalid {
                 let cur_k = w.bumpstop_stiffness;
                 let cur_cb = w.bumpstop_damping;
                 let cur_cr = w.bumpstop_damping * w.bumpstop_rebound_scale;
@@ -1681,6 +1712,22 @@ impl CarPhysicsConfig {
         };
         self.rack_sign_for_left = rack_sign_for_left;
         self.max_steer_angle_rad = max_steer_angle_rad;
+    }
+
+    /// Materializes a potentially sparse [`rbr_formats::setup::CarSetupDoc`] against this car's
+    /// cold defaults and range bounds, returning a fully populated setup document safe for
+    /// interactive Garage editing and saving without losing inherited `common.lsp` parameters.
+    #[must_use]
+    pub fn materialize_setup(
+        &self,
+        setup: &rbr_formats::setup::CarSetupDoc,
+    ) -> rbr_formats::setup::CarSetupDoc {
+        let mut scratch = self.clone();
+        scratch.apply_setup(setup);
+        let mut out = scratch.extract_setup();
+        out.name = setup.name.clone();
+        out.tyre_compound_idx = setup.tyre_compound_idx;
+        out
     }
 
     /// Extracts the current live configuration back into an editable [`rbr_formats::setup::CarSetupDoc`].
@@ -1768,6 +1815,8 @@ impl CarPhysicsConfig {
             gear_ids: self.drive.gear_ids,
             final_drive_id: self.drive.final_drive_id,
             drop_gear_id: self.drive.drop_gear_id,
+            number_of_gears: (self.drive.num_gears != self.base_num_gears)
+                .then_some(self.drive.num_gears as u32),
             bumpstop_stiffness_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_stiffness),
             bumpstop_damping_bump_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_damping),
             bumpstop_damping_rebound_front_ngp: has_bs_ranges.then_some(
@@ -1825,14 +1874,33 @@ impl CarPhysicsConfig {
             range_doc,
             setup_doc,
         )?;
-        let base_defaults = if setup_doc.is_some() {
-            Self::from_documents_inner(name, surface, common_doc, surf_doc, range_doc, None)
-                .map(|base| base.extract_setup())
-                .unwrap_or_else(|_| cfg.extract_setup())
+        let (base_defaults, base_num_gears, base_wheel_bumpstops) = if setup_doc.is_some() {
+            match Self::from_documents_inner(name, surface, common_doc, surf_doc, range_doc, None) {
+                Ok(base) => {
+                    let bs = std::array::from_fn(|i| {
+                        let w = &base.wheels[i];
+                        (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
+                    });
+                    (base.extract_setup(), base.drive.num_gears, bs)
+                }
+                Err(_) => {
+                    let bs = std::array::from_fn(|i| {
+                        let w = &cfg.wheels[i];
+                        (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
+                    });
+                    (cfg.extract_setup(), cfg.drive.num_gears, bs)
+                }
+            }
         } else {
-            cfg.extract_setup()
+            let bs = std::array::from_fn(|i| {
+                let w = &cfg.wheels[i];
+                (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
+            });
+            (cfg.extract_setup(), cfg.drive.num_gears, bs)
         };
         cfg.base_setup_defaults = Box::new(base_defaults);
+        cfg.base_num_gears = base_num_gears;
+        cfg.base_wheel_bumpstops = base_wheel_bumpstops;
         Ok(cfg)
     }
 
@@ -2087,6 +2155,8 @@ impl CarPhysicsConfig {
             setup_ranges,
             features_ngp,
             base_setup_defaults: Box::new(rbr_formats::setup::CarSetupDoc::default()),
+            base_num_gears: 8,
+            base_wheel_bumpstops: [(240_000.0, 14_000.0, 1.0); 4],
         };
         cfg.recompute_steering_calibration();
         Ok(cfg)
@@ -2273,7 +2343,10 @@ fn validate_and_rebuild_gear_config(
         }
     };
 
-    // 1. Final Drive selection & validation within declared range.
+    // 1. Collect all individually legal Final Drive candidates in priority order (requested ->
+    //    previous -> remaining declared range slots) and evaluate whole-table viability before
+    //    committing, so an individually valid FD slot whose product overflows a gear role never
+    //    prevents falling back to another legal FD/DG combination.
     let (fd_lo, fd_hi) = ranges.final_drive_options;
     let fd_valid = |slot: u32| -> bool {
         slot >= fd_lo
@@ -2281,26 +2354,29 @@ fn validate_and_rebuild_gear_config(
             && ratio_gop(slot)
                 .is_some_and(|r| r.abs() >= MIN_FD_DG_RATIO && r.abs() <= MAX_FD_DG_RATIO)
     };
-    let final_drive_id = if fd_valid(cand_fd_id) {
-        cand_fd_id
-    } else if let Some(prev) = prev_fd_id.filter(|&s| fd_valid(s)) {
-        prev
-    } else if fd_lo <= max_slot && fd_lo <= fd_hi {
-        (fd_lo..=fd_hi.min(max_slot))
-            .find(|&s| fd_valid(s))
-            .ok_or_else(|| {
-                format!("no legal FinalDrive slot in declared range {fd_lo}..={fd_hi}")
-            })?
-    } else {
+    let mut fd_candidates: Vec<u32> = Vec::new();
+    if fd_valid(cand_fd_id) {
+        fd_candidates.push(cand_fd_id);
+    }
+    if let Some(prev) = prev_fd_id.filter(|&s| fd_valid(s))
+        && !fd_candidates.contains(&prev)
+    {
+        fd_candidates.push(prev);
+    }
+    if fd_lo <= max_slot && fd_lo <= fd_hi {
+        for s in fd_lo..=fd_hi.min(max_slot) {
+            if fd_valid(s) && !fd_candidates.contains(&s) {
+                fd_candidates.push(s);
+            }
+        }
+    }
+    if fd_candidates.is_empty() {
         return Err(format!(
             "no legal FinalDrive slot in declared range {fd_lo}..={fd_hi}"
         ));
-    };
-    let final_drive_ratio = ratio_gop(final_drive_id)
-        .ok_or_else(|| format!("invalid FinalDrive ratio at slot {final_drive_id}"))?
-        .abs();
+    }
 
-    // 2. Drop Gear selection & validation within declared range (optional if undeclared & absent).
+    // 2. Collect all individually legal Drop Gear candidates in priority order.
     let (dg_lo, dg_hi) = ranges.drop_gear_options;
     let dg_valid = |slot: u32| -> bool {
         slot >= dg_lo
@@ -2308,125 +2384,162 @@ fn validate_and_rebuild_gear_config(
             && ratio_pog(slot)
                 .is_some_and(|r| r.abs() >= MIN_FD_DG_RATIO && r.abs() <= MAX_FD_DG_RATIO)
     };
-    let (drop_gear_id, drop_gear_ratio, dg_slot_reserved) = if dg_valid(cand_dg_id) {
-        (
-            cand_dg_id,
-            ratio_pog(cand_dg_id).unwrap_or(1.0).abs(),
-            true,
-        )
-    } else if let Some(prev) = prev_dg_id.filter(|&s| dg_valid(s)) {
-        (prev, ratio_pog(prev).unwrap_or(1.0).abs(), true)
-    } else if has_dg_range {
-        let found = if dg_lo <= max_slot && dg_lo <= dg_hi {
-            (dg_lo..=dg_hi.min(max_slot)).find(|&s| dg_valid(s))
-        } else {
-            None
+    let mut dg_candidates: Vec<(u32, f32, bool)> = Vec::new();
+    let mut push_dg = |slot: u32| {
+        if dg_valid(slot) && !dg_candidates.iter().any(|&(id, _, _)| id == slot) {
+            dg_candidates.push((slot, ratio_pog(slot).unwrap_or(1.0).abs(), true));
+        }
+    };
+    push_dg(cand_dg_id);
+    if let Some(prev) = prev_dg_id {
+        push_dg(prev);
+    }
+    if has_dg_range && dg_lo <= max_slot && dg_lo <= dg_hi {
+        for s in dg_lo..=dg_hi.min(max_slot) {
+            push_dg(s);
+        }
+    }
+    if dg_candidates.is_empty() {
+        if has_dg_range {
+            return Err(format!(
+                "no legal DropGear slot in declared range {dg_lo}..={dg_hi}"
+            ));
+        }
+        dg_candidates.push((cand_dg_id, 1.0, false));
+    }
+
+    // 3. Try `(fd, dg)` combinations in priority order and accept the first combination that
+    //    yields a complete, finite, role-valid gear table (Reverse < 0, Neutral == 0, Forward > 0).
+    let mut last_err = String::from("no viable gear table combination found");
+    for &final_drive_id in &fd_candidates {
+        let Some(final_drive_ratio) = ratio_gop(final_drive_id).map(f32::abs) else {
+            continue;
         };
-        let slot = found.ok_or_else(|| {
-            format!("no legal DropGear slot in declared range {dg_lo}..={dg_hi}")
-        })?;
-        (slot, ratio_pog(slot).unwrap_or(1.0).abs(), true)
-    } else {
-        (cand_dg_id, 1.0, false)
-    };
+        for &(drop_gear_id, drop_gear_ratio, dg_slot_reserved) in &dg_candidates {
+            let fd_dg_prod = final_drive_ratio * drop_gear_ratio;
+            if !fd_dg_prod.is_finite() || fd_dg_prod <= 0.0 {
+                last_err = "non-finite final-drive * drop-gear product".to_string();
+                continue;
+            }
 
-    let fd_dg_prod = final_drive_ratio * drop_gear_ratio;
-    if !fd_dg_prod.is_finite() || fd_dg_prod <= 0.0 {
-        return Err("non-finite final-drive * drop-gear product".to_string());
-    }
+            let is_fd_or_dg_slot = |slot: u32| -> bool {
+                let in_fd = has_fd_range && slot >= fd_lo && slot <= fd_hi;
+                let in_dg = has_dg_range && slot >= dg_lo && slot <= dg_hi;
+                in_fd
+                    || in_dg
+                    || slot == final_drive_id
+                    || (dg_slot_reserved && slot == drop_gear_id)
+            };
 
-    let is_fd_or_dg_slot = |slot: u32| -> bool {
-        let in_fd = has_fd_range && slot >= fd_lo && slot <= fd_hi;
-        let in_dg = has_dg_range && slot >= dg_lo && slot <= dg_hi;
-        in_fd || in_dg || slot == final_drive_id || (dg_slot_reserved && slot == drop_gear_id)
-    };
+            let eff_ratio = |slot: u32| -> Option<f32> {
+                let raw = ratio_gop(slot)?;
+                let eff = raw * fd_dg_prod;
+                (eff.is_finite()
+                    && eff.abs() >= MIN_EFF_GEAR_RATIO
+                    && eff.abs() <= MAX_EFF_GEAR_RATIO)
+                    .then_some(eff)
+            };
 
-    let eff_ratio = |slot: u32| -> Option<f32> {
-        let raw = ratio_gop(slot)?;
-        let eff = raw * fd_dg_prod;
-        (eff.is_finite()
-            && eff.abs() >= MIN_EFF_GEAR_RATIO
-            && eff.abs() <= MAX_EFF_GEAR_RATIO)
-            .then_some(eff)
-    };
+            let mut gear_ids = cand_gear_ids;
 
-    let mut gear_ids = cand_gear_ids;
+            // Slot 0 = Reverse (strictly negative, finite effective ratio).
+            let rev_valid = |slot: u32| -> bool {
+                !is_fd_or_dg_slot(slot)
+                    && eff_ratio(slot).is_some_and(|e| e <= -MIN_EFF_GEAR_RATIO)
+            };
+            if !rev_valid(gear_ids[0]) {
+                if let Some(prev) = prev_gear_ids.map(|p| p[0]).filter(|&s| rev_valid(s)) {
+                    gear_ids[0] = prev;
+                } else if let Some(s) = (0..=max_slot).find(|&s| rev_valid(s)) {
+                    gear_ids[0] = s;
+                } else {
+                    last_err = "no legal Reverse gear slot in DriveOptions gear table".to_string();
+                    continue;
+                }
+            }
 
-    // 3. Slot 0 = Reverse (must produce a strictly negative, finite effective ratio).
-    let rev_valid = |slot: u32| -> bool {
-        !is_fd_or_dg_slot(slot) && eff_ratio(slot).is_some_and(|e| e <= -MIN_EFF_GEAR_RATIO)
-    };
-    if !rev_valid(gear_ids[0]) {
-        if let Some(prev) = prev_gear_ids.map(|p| p[0]).filter(|&s| rev_valid(s)) {
-            gear_ids[0] = prev;
-        } else if let Some(s) = (0..=max_slot).find(|&s| rev_valid(s)) {
-            gear_ids[0] = s;
-        } else {
-            return Err("no legal Reverse gear slot in DriveOptions gear table".to_string());
-        }
-    }
+            // Slot 1 = Neutral (effective ratio is always exact 0.0; sanitize selector to a zero slot).
+            let neutral_valid = |slot: u32| -> bool {
+                gear_table
+                    .get(slot as usize)
+                    .is_some_and(|&(p, g)| p.abs() <= 1e-4 || g.abs() <= 1e-4)
+            };
+            if !neutral_valid(gear_ids[1]) {
+                if let Some(prev) = prev_gear_ids.map(|p| p[1]).filter(|&s| neutral_valid(s)) {
+                    gear_ids[1] = prev;
+                } else if neutral_valid(2) {
+                    gear_ids[1] = 2;
+                } else if let Some(s) = (0..=max_slot).find(|&s| neutral_valid(s)) {
+                    gear_ids[1] = s;
+                }
+            }
 
-    // 4. Slot 1 = Neutral (effective ratio is always exact 0.0; sanitize selector to a zero slot).
-    let neutral_valid = |slot: u32| -> bool {
-        gear_table
-            .get(slot as usize)
-            .is_some_and(|&(p, g)| p.abs() <= 1e-4 || g.abs() <= 1e-4)
-    };
-    if !neutral_valid(gear_ids[1]) {
-        if let Some(prev) = prev_gear_ids.map(|p| p[1]).filter(|&s| neutral_valid(s)) {
-            gear_ids[1] = prev;
-        } else if neutral_valid(2) {
-            gear_ids[1] = 2;
-        } else if let Some(s) = (0..=max_slot).find(|&s| neutral_valid(s)) {
-            gear_ids[1] = s;
-        }
-    }
+            // Slots 2..num_gears = Forward gears (strictly positive, finite effective ratio).
+            let fwd_valid = |slot: u32| -> bool {
+                !is_fd_or_dg_slot(slot)
+                    && eff_ratio(slot).is_some_and(|e| e >= MIN_EFF_GEAR_RATIO)
+            };
+            let mut all_fwd_ok = true;
+            for g in 2..num_gears {
+                if !fwd_valid(gear_ids[g]) {
+                    if let Some(prev) = prev_gear_ids.map(|p| p[g]).filter(|&s| fwd_valid(s)) {
+                        gear_ids[g] = prev;
+                    } else if let Some(s) = (0..=max_slot).find(|&s| fwd_valid(s)) {
+                        gear_ids[g] = s;
+                    } else {
+                        last_err = format!(
+                            "no legal forward gear slot for gear index {g} in DriveOptions gear table"
+                        );
+                        all_fwd_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !all_fwd_ok {
+                continue;
+            }
 
-    // 5. Slots 2..num_gears = Forward gears (strictly positive, finite effective ratio outside FD/DG).
-    let fwd_valid = |slot: u32| -> bool {
-        !is_fd_or_dg_slot(slot) && eff_ratio(slot).is_some_and(|e| e >= MIN_EFF_GEAR_RATIO)
-    };
-    for g in 2..num_gears {
-        if !fwd_valid(gear_ids[g]) {
-            if let Some(prev) = prev_gear_ids.map(|p| p[g]).filter(|&s| fwd_valid(s)) {
-                gear_ids[g] = prev;
-            } else if let Some(s) = (0..=max_slot).find(|&s| fwd_valid(s)) {
-                gear_ids[g] = s;
-            } else {
-                return Err(format!(
-                    "no legal forward gear slot for gear index {g} in DriveOptions gear table"
-                ));
+            // Build and verify the complete effective table before publishing.
+            let mut gear_ratios = Vec::with_capacity(num_gears);
+            let mut table_ok = true;
+            for (g, &slot) in gear_ids.iter().enumerate().take(num_gears) {
+                if g == 1 {
+                    gear_ratios.push(0.0);
+                    continue;
+                }
+                let Some(eff) = eff_ratio(slot) else {
+                    last_err = format!(
+                        "effective gear ratio overflow/invalid at gear index {g} (slot {slot})"
+                    );
+                    table_ok = false;
+                    break;
+                };
+                if g == 0 && !(-MAX_EFF_GEAR_RATIO..=-MIN_EFF_GEAR_RATIO).contains(&eff) {
+                    last_err = format!("invalid effective Reverse gear ratio {eff}");
+                    table_ok = false;
+                    break;
+                }
+                if g >= 2 && !(MIN_EFF_GEAR_RATIO..=MAX_EFF_GEAR_RATIO).contains(&eff) {
+                    last_err = format!("invalid effective forward gear ratio {eff} at index {g}");
+                    table_ok = false;
+                    break;
+                }
+                gear_ratios.push(eff);
+            }
+            if table_ok {
+                return Ok(ValidatedGearConfig {
+                    gear_ids,
+                    final_drive_id,
+                    drop_gear_id,
+                    final_drive_ratio,
+                    drop_gear_ratio,
+                    gear_ratios,
+                });
             }
         }
     }
 
-    // 6. Build and verify the complete effective table before publishing.
-    let mut gear_ratios = Vec::with_capacity(num_gears);
-    for (g, &slot) in gear_ids.iter().enumerate().take(num_gears) {
-        if g == 1 {
-            gear_ratios.push(0.0);
-            continue;
-        }
-        let eff = eff_ratio(slot).ok_or_else(|| {
-            format!("effective gear ratio overflow/invalid at gear index {g} (slot {slot})")
-        })?;
-        if g == 0 && !(-MAX_EFF_GEAR_RATIO..=-MIN_EFF_GEAR_RATIO).contains(&eff) {
-            return Err(format!("invalid effective Reverse gear ratio {eff}"));
-        }
-        if g >= 2 && !(MIN_EFF_GEAR_RATIO..=MAX_EFF_GEAR_RATIO).contains(&eff) {
-            return Err(format!("invalid effective forward gear ratio {eff} at index {g}"));
-        }
-        gear_ratios.push(eff);
-    }
-
-    Ok(ValidatedGearConfig {
-        gear_ids,
-        final_drive_id,
-        drop_gear_id,
-        final_drive_ratio,
-        drop_gear_ratio,
-        gear_ratios,
-    })
+    Err(last_err)
 }
 
 /// Recomputes all wheel fields derived from setup parameters (`top_mount_vf`, `strut.top_mount_vf`,

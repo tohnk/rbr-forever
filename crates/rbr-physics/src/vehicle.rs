@@ -525,6 +525,9 @@ pub struct VehicleSim {
     gravity_z: f32,
     smoothed_steer: f32,
     auto_shift_hold_s: f32,
+    /// Records `(target_gear, upshift_speed_mps)` after a redline-protection upshift under wheelspin
+    /// so auto-shift does not immediately hunt back down until forward speed drops with hysteresis.
+    auto_shift_redline_floor: Option<(usize, f32)>,
     accum_dt: f32,
     knocked_props: BTreeSet<u32>,
     /// Active 6-DOF tumbling breakable trackside props and detached car body panels.
@@ -576,6 +579,7 @@ impl VehicleSim {
             gravity_z,
             smoothed_steer: 0.0,
             auto_shift_hold_s: 0.0,
+            auto_shift_redline_floor: None,
             accum_dt: 0.0,
             knocked_props: BTreeSet::new(),
             dynamic_props: Vec::new(),
@@ -877,6 +881,7 @@ impl VehicleSim {
         self.ffb_torque_filtered = 0.0;
         self.smoothed_steer = 0.0;
         self.auto_shift_hold_s = 0.0;
+        self.auto_shift_redline_floor = None;
         self.accum_dt = 0.0;
         if reset_sim_time {
             self.knocked_props.clear();
@@ -962,6 +967,7 @@ impl VehicleSim {
 
     /// Requests a manual upshift via RBR's dog-box shift actuator (clamped to top gear).
     pub fn shift_up(&mut self) {
+        self.auto_shift_redline_floor = None;
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         let base = self.powertrain.target_gear;
         if base < max_gear {
@@ -990,6 +996,7 @@ impl VehicleSim {
     ///
     /// Provenance: rbr_sse_non4gb:0x00537a80
     pub fn select_gear(&mut self, gear_idx: usize) {
+        self.auto_shift_redline_floor = None;
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         let target = gear_idx.min(max_gear);
         let omega_front = 0.5
@@ -1098,9 +1105,9 @@ impl VehicleSim {
         if self.auto_shift_hold_s > 0.0 {
             self.auto_shift_hold_s = (self.auto_shift_hold_s - dt).max(0.0);
         }
-        if inputs.auto_shift
-            && inputs.direct_gear.is_none()
-            && !self.powertrain.shift_in_progress()
+        if !inputs.auto_shift || inputs.direct_gear.is_some() {
+            self.auto_shift_redline_floor = None;
+        } else if !self.powertrain.shift_in_progress()
             && self.state.shift_cooldown_s <= 0.0
             && self.auto_shift_hold_s <= 0.0
         {
@@ -1843,7 +1850,7 @@ impl VehicleSim {
                 .filter(|&r| r > 1500.0)
                 .unwrap_or(self.config.engine.rpm_limit * 0.52);
 
-            let upshift_clears_next_downshift = if cur_gear < max_gear {
+            let (upshift_clears_next_downshift, redline_override) = if cur_gear < max_gear {
                 let next_ratio = self.config.drive.total_ratio(cur_gear + 1).abs();
                 let projected_next_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
                     * next_ratio
@@ -1858,10 +1865,11 @@ impl VehicleSim {
                     .unwrap_or(0.0);
                 // Prevent overlap hunting (e.g. Aston Vantage RGT 5th->6th landing below 6th's
                 // downshift threshold) while still allowing redline protection upshift.
-                projected_next_rpm >= next_down_rpm + 150.0
-                    || rpm >= self.config.engine.rpm_limit * 0.99
+                let clears_normally = projected_next_rpm >= next_down_rpm + 150.0;
+                let hit_redline = rpm >= self.config.engine.rpm_limit * 0.99;
+                (clears_normally || hit_redline, !clears_normally && hit_redline)
             } else {
-                false
+                (false, false)
             };
 
             let downshift_has_headroom = if cur_gear > 2 {
@@ -1883,21 +1891,47 @@ impl VehicleSim {
                 false
             };
 
+            // If we just upshifted into `cur_gear` via redline protection under sustained wheelspin,
+            // inhibit an immediate WOT downshift back into the slipping gear until road speed drops
+            // with hysteresis (<= 90% and >= 3 m/s lower), or the driver brakes / lifts off throttle.
+            let mut redline_downshift_inhibited = false;
+            if let Some((latched_gear, v_up)) = self.auto_shift_redline_floor {
+                if latched_gear != cur_gear {
+                    self.auto_shift_redline_floor = None;
+                } else {
+                    let recovery_speed = (v_up * 0.90).min(v_up - 3.0).max(0.0);
+                    if v_fwd <= recovery_speed
+                        || ground_rpm >= down_rpm + 250.0
+                        || brake > 0.35
+                        || throttle < 0.15
+                    {
+                        self.auto_shift_redline_floor = None;
+                    } else {
+                        redline_downshift_inhibited = true;
+                    }
+                }
+            }
+
             if cur_gear < max_gear
                 && rpm >= up_rpm
                 && ground_rpm >= up_rpm * 0.58
                 && throttle > 0.25
                 && upshift_clears_next_downshift
             {
-                self.powertrain.request_shift(cur_gear + 1);
-                self.state.target_gear = cur_gear + 1;
+                let next_gear = cur_gear + 1;
+                self.auto_shift_redline_floor =
+                    redline_override.then_some((next_gear, v_fwd.max(0.0)));
+                self.powertrain.request_shift(next_gear);
+                self.state.target_gear = next_gear;
                 self.state.shift_cooldown_s = shift_window;
                 self.auto_shift_hold_s = self.config.drive.upshift_delay_s;
             } else if cur_gear > 2
                 && rpm <= down_rpm
                 && ground_rpm <= down_rpm * 1.05
                 && downshift_has_headroom
+                && !redline_downshift_inhibited
             {
+                self.auto_shift_redline_floor = None;
                 self.powertrain.request_shift(cur_gear - 1);
                 self.state.target_gear = cur_gear - 1;
                 self.state.shift_cooldown_s = shift_window;

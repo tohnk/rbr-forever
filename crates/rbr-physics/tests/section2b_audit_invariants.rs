@@ -1538,3 +1538,280 @@ fn round2_auto_shift_downshift_headroom_prevents_5th_6th_hunting_under_slip() {
         "auto-shift must not downshift from 6th into 5th when 5th would immediately hit upshift/redline"
     );
 }
+
+#[test]
+fn round3_sparse_roundtrip_partial_import_and_number_of_gears_match_cold_load() {
+    // 1. Sparse Audi 200 setup round-trips via to_lsp_string() -> from_lsp() without inventing
+    //    default HB=0.5 / LFB=0.2, and materialize_setup() populates inherited defaults cleanly.
+    let audi_dir = Path::new("../../out/rbr_game/Physics/Audi 200 quattro GrpA");
+    if audi_dir.exists() {
+        let load = |p: &Path| LspDocument::parse_bytes(&std::fs::read(p).unwrap()).unwrap();
+        let c = load(&audi_dir.join("common.lsp"));
+        let s = load(&audi_dir.join("gravel.lsp"));
+        let r = load(&audi_dir.join("r_gravel.lsp"));
+        let full_setup = load(&audi_dir.join("setups/d_gravel.lsp"));
+        let sparse_lsp = parse_doc(r#"(("CarSetup" Drive (":-D" MaxBrakePressureFront 4620000)))"#);
+
+        let cold = CarPhysicsConfig::from_documents(
+            "AudiCold".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&sparse_lsp),
+        ).unwrap();
+        let base_car = CarPhysicsConfig::from_documents(
+            "AudiBase".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full_setup),
+        ).unwrap();
+
+        let sparse_doc = CarSetupDoc::from_lsp(&sparse_lsp, "sparse").unwrap();
+        let saved_txt = sparse_doc.to_lsp_string();
+        assert!(!saved_txt.contains("CenterDiffHandbrakeRelease"));
+        assert!(!saved_txt.contains("LeftFootBrakeThreshold"));
+        let reloaded = CarSetupDoc::from_lsp(&parse_doc(&saved_txt), "reloaded").unwrap();
+        assert!(!reloaded.present.center_diff_handbrake_release);
+        assert!(!reloaded.present.left_foot_brake_threshold);
+
+        let mut rt_car = base_car.clone();
+        rt_car.apply_setup(&reloaded);
+        assert_eq!(rt_car.drive.center_diff_handbrake_release, cold.drive.center_diff_handbrake_release);
+        assert_eq!(rt_car.drive.center_diff_handbrake_release, 1.0);
+        assert_eq!(rt_car.drive.left_foot_brake_threshold, 0.0);
+        assert_eq!(rt_car.wheels[0].spring_stiffness, cold.wheels[0].spring_stiffness);
+
+        // Materializing for Garage editing populates true inherited values and marks all present.
+        let mat = base_car.materialize_setup(&sparse_doc);
+        assert_eq!(mat.center_diff_handbrake_release, 1.0);
+        assert_eq!(mat.left_foot_brake_threshold, 0.0);
+        assert!(mat.present.max_brake_pressure_front);
+        let mut mat_car = base_car.clone();
+        mat_car.apply_setup(&mat);
+        assert_eq!(mat_car.drive.center_diff_handbrake_release, 1.0);
+    }
+
+    // 2. Partial Abarth import (`SpringDamperLF DampingBump 7000`, omitting HS damping & bumpstops)
+    //    must match cold load on LS damping, dependent 0.72*LS HS damping, and base bumpstop K,
+    //    and `Drive NumberOfGears 5` must match cold load (`5` slots) both cold and live.
+    let abarth_dir = Path::new("../../out/rbr_game/Physics/Abarth Grande Punto S2000");
+    if abarth_dir.exists() {
+        let load = |p: &Path| LspDocument::parse_bytes(&std::fs::read(p).unwrap()).unwrap();
+        let c = load(&abarth_dir.join("common.lsp"));
+        let s = load(&abarth_dir.join("gravel.lsp"));
+        let r = load(&abarth_dir.join("r_gravel.lsp"));
+        let full_setup = load(&abarth_dir.join("setups/d_gravel.lsp"));
+
+        let partial_lsp = parse_doc(r#"(("CarSetup" SpringDamperLF (":-D" DampingBump 7000)))"#);
+        let cold_p = CarPhysicsConfig::from_documents(
+            "AbarthCold".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&partial_lsp),
+        ).unwrap();
+        let mut live_p = CarPhysicsConfig::from_documents(
+            "AbarthLive".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full_setup),
+        ).unwrap();
+        let partial_doc = CarSetupDoc::from_lsp(&partial_lsp, "partial").unwrap();
+        live_p.apply_setup(&partial_doc);
+
+        assert!((live_p.wheels[0].damp_bump_ls - cold_p.wheels[0].damp_bump_ls).abs() < 1e-3);
+        assert!(
+            (live_p.wheels[0].damp_bump_hs - cold_p.wheels[0].damp_bump_hs).abs() < 1e-3,
+            "dependent HS damping mismatch: live={} vs cold={}",
+            live_p.wheels[0].damp_bump_hs,
+            cold_p.wheels[0].damp_bump_hs
+        );
+        assert!(
+            (live_p.wheels[0].bumpstop_stiffness - cold_p.wheels[0].bumpstop_stiffness).abs() < 1e-3,
+            "omitted bumpstop stiffness mismatch: live={} vs cold={}",
+            live_p.wheels[0].bumpstop_stiffness,
+            cold_p.wheels[0].bumpstop_stiffness
+        );
+
+        let five_gear_lsp = parse_doc(r#"(("CarSetup" Drive (":-D" NumberOfGears 5)))"#);
+        let cold_5 = CarPhysicsConfig::from_documents(
+            "Abarth5Cold".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&five_gear_lsp),
+        ).unwrap();
+        let mut live_5 = CarPhysicsConfig::from_documents(
+            "Abarth5Live".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full_setup),
+        ).unwrap();
+        live_5.apply_setup(&CarSetupDoc::from_lsp(&five_gear_lsp, "5g").unwrap());
+        assert_eq!(cold_5.drive.num_gears, 5);
+        assert_eq!(live_5.drive.num_gears, 5);
+        assert_eq!(live_5.drive.gear_ratios.len(), 5);
+    }
+}
+
+#[test]
+fn round3_cancel_outgoing_reverse_and_neutral_settling_parity() {
+    let cfg = base_cfg();
+
+    // 1. Cancelling an outgoing shift from engaged Reverse (`(0, 1, true)`) at +3.1 m/s must keep
+    //    Reverse engaged cleanly with ZERO crunch for both queued and held gates.
+    for held in [false, true] {
+        let mut pt = PowertrainState::new(&cfg);
+        let mut dmg = VehicleDamageState::default();
+        pt.current_gear = 0;
+        pt.target_gear = 1;
+        pt.gear_engaged = true;
+        pt.shift_timer_s = 0.005;
+        let ok = pt.admit_gear_request(&cfg, &mut dmg, 0, 3.1, 0.0, 0.0, true, held);
+        assert!(ok, "cancelling outgoing shift from engaged Reverse must succeed (held={held})");
+        assert_eq!((pt.current_gear, pt.target_gear, pt.gear_engaged), (0, 0, true));
+        assert_eq!(dmg.gearbox_health, 1.0);
+        assert!(!pt.last_shift_crunched);
+    }
+
+    // 2. Rejected pending Reverse shift at +3.000001 m/s must settle to IDENTICAL Neutral
+    //    `(1, 1, true, 0.92)` for both queued (`direct_gear = None`) and held (`direct_gear = Some(0)`).
+    let mut pt_q = PowertrainState::new(&cfg);
+    let mut dmg_q = VehicleDamageState::default();
+    assert!(pt_q.admit_gear_request(&cfg, &mut dmg_q, 0, 0.0, 0.0, 1.0, true, false));
+
+    let mut pt_h = PowertrainState::new(&cfg);
+    let mut dmg_h = VehicleDamageState::default();
+    let _ = step_powertrain(
+        &cfg,
+        &mut pt_h,
+        &mut dmg_h,
+        PowertrainStepInput {
+            car_speed_mps: 0.0,
+            direct_gear: Some(0),
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+
+    for _ in 0..60 {
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_q,
+            &mut dmg_q,
+            PowertrainStepInput {
+                car_speed_mps: 3.000_001,
+                direct_gear: None,
+                dt: FIXED_DT,
+                ..PowertrainStepInput::default()
+            },
+        );
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_h,
+            &mut dmg_h,
+            PowertrainStepInput {
+                car_speed_mps: 3.000_001,
+                direct_gear: Some(0),
+                dt: FIXED_DT,
+                ..PowertrainStepInput::default()
+            },
+        );
+    }
+    assert_eq!((pt_q.current_gear, pt_q.target_gear, pt_q.gear_engaged), (1, 1, true));
+    assert_eq!((pt_h.current_gear, pt_h.target_gear, pt_h.gear_engaged), (1, 1, true));
+    assert!((dmg_q.gearbox_health - 0.92).abs() < 1e-5);
+    assert!((dmg_h.gearbox_health - 0.92).abs() < 1e-5);
+}
+
+#[test]
+fn round3_gear_fallback_searches_whole_table_viability_across_fd_candidates() {
+    let common = parse_doc("((\"PhysicsEngine\"))");
+    let surf = parse_doc("((\"PhysicsEngine\"))");
+    // FD slot 9 has ratio 10.0 (individually legal in [0.2, 20], but Reverse -22 * 10 = -220 > 200!).
+    // FD slot 10 has ratio 2.0 (Reverse -22 * 2 = -44, all forward gears finite and legal!).
+    let range = parse_doc(
+        r#"(("CarOptions"
+            DriveOptions (":-D"
+                Gears 8
+                FinalDriveOptionsMin 9 FinalDriveOptionsMax 10
+                GearList01Pinion 1 GearList01Gear -22
+                GearList02Pinion 0 GearList02Gear 0
+                GearList03Pinion 1 GearList03Gear 6
+                GearList04Pinion 1 GearList04Gear 4
+                GearList05Pinion 1 GearList05Gear 3
+                GearList06Pinion 1 GearList06Gear 2
+                GearList07Pinion 2 GearList07Gear 3
+                GearList08Pinion 1 GearList08Gear 1
+                GearList09Pinion 1 GearList09Gear 10
+                GearList10Pinion 1 GearList10Gear 2
+            )))"#,
+    );
+    for fd_req in [9, 999] {
+        let setup = parse_doc(&format!(
+            r#"(("CarSetup" Drive (":-D" GearId0 1 GearId1 2 GearId2 3 GearId3 4 GearId4 5 GearId5 6 GearId6 7 GearId7 8 FinalDriveId {fd_req})))"#
+        ));
+        let cfg = CarPhysicsConfig::from_documents(
+            "FdSearch".into(), StageSurface::Gravel, &common, &surf, Some(&range), Some(&setup),
+        )
+        .expect("must fall back to viable FD slot 10 when slot 9 overflows Reverse");
+        assert_eq!(cfg.drive.final_drive_id, 10);
+        assert!((cfg.drive.gear_ratios[0] - (-44.0)).abs() < 1e-4);
+        assert!((cfg.drive.gear_ratios[2] - 12.0).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn round3_aston_redline_upshift_inhibits_sustained_slip_hunting_and_recovers_on_decel() {
+    let mut cfg = base_cfg();
+    cfg.drive.gear_ratios = vec![-12.0, 0.0, 14.0, 10.5, 8.0, 6.6, 5.6, 4.8];
+    cfg.engine.rpm_limit = 8500.0;
+    cfg.engine.upshift_rpm = [0.0, 0.0, 7800.0, 7800.0, 7800.0, 7800.0, 7800.0, 8400.0];
+    cfg.engine.downshift_rpm = [0.0, 0.0, 0.0, 4200.0, 5000.0, 5800.0, 6200.0, 6740.0];
+    cfg.eff_wheel_radius = 0.315;
+    cfg.drive.upshift_delay_s = 0.05;
+    cfg.drive.downshift_delay_s = 0.05;
+    let stage = flat_test_stage(0);
+    let mut sim = VehicleSim::new(
+        cfg,
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+
+    // Exact Sol repro: v = 43.884 m/s (rpm5_ground = 7450, rpm6_ground = 6385.7 <= 6740),
+    // 13% wheelspin in 5th pushes rpm to 8418.5 >= 8500 * 0.99 (8415), no slip in 6th.
+    let v_slip = 7450.0 / (5.6 * (60.0 / std::f32::consts::TAU)) * 0.315;
+    sim.powertrain.current_gear = 6;
+    sim.powertrain.target_gear = 6;
+    sim.powertrain.gear_engaged = true;
+    let mut transitions = Vec::new();
+    let mut last_target = 6usize;
+    for _ in 0..180 {
+        let cur = sim.powertrain.current_gear;
+        let rpm = if cur == 6 { 7450.0 * 1.13 } else { 6385.7 };
+        sim.state.forward_speed_mps = v_slip;
+        sim.state.engine_rpm = rpm;
+        sim.powertrain.engine_omega = rpm * (std::f32::consts::TAU / 60.0);
+        sim.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+        );
+        if sim.powertrain.target_gear != last_target {
+            last_target = sim.powertrain.target_gear;
+            transitions.push(last_target);
+        }
+    }
+    assert_eq!(
+        transitions,
+        vec![7],
+        "redline upshift under sustained 13% slip must stay in 6th instead of hunting 5->6->5"
+    );
+
+    // Downshift recovery: once road speed falls below hysteresis floor (35.34 m/s), must downshift!
+    let v_slow = 6000.0 / (5.6 * (60.0 / std::f32::consts::TAU)) * 0.315;
+    for _ in 0..90 {
+        sim.state.forward_speed_mps = v_slow;
+        sim.state.engine_rpm = 5142.9;
+        sim.powertrain.engine_omega = 5142.9 * (std::f32::consts::TAU / 60.0);
+        sim.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+        );
+        if sim.powertrain.target_gear == 6 {
+            break;
+        }
+    }
+    assert_eq!(
+        sim.powertrain.target_gear, 6,
+        "after slowing to 35.34 m/s, auto-shift must recover downshift back to 5th"
+    );
+}

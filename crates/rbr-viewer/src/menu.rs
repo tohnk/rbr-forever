@@ -19,7 +19,7 @@ use rbr_gameplay::{
     format_stage_time,
 };
 use rbr_physics::{
-    FfbSettings, StageSurface, VehicleDamageState, resolve_physics_for_car,
+    CarPhysicsConfig, FfbSettings, StageSurface, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
     MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
@@ -335,15 +335,25 @@ impl LauncherMenu {
         self.setup_surface = surf.to_string();
 
         if let Ok(vfs) = RbrVfs::open_game_root(&self.game_root)
-            && let Ok((_pack_name, src)) =
+            && let Ok((pack_name, src)) =
                 resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
         {
+            let surf_enum = match surf {
+                "tarmac" => StageSurface::Tarmac,
+                "snow" => StageSurface::Snow,
+                _ => StageSurface::Gravel,
+            };
             if let Ok(r) = CarSetupRanges::load_for_car(&src, &vfs, surf)
                 .or_else(|_| CarSetupRanges::load_for_car(&src, &vfs, "gravel"))
             {
                 self.setup_ranges = r;
             }
-            if let Ok(d) = CarSetupDoc::load_default_for_car(&src, &vfs, surf)
+            if let Ok(cfg) = CarPhysicsConfig::load(&vfs, &pack_name, &src, surf_enum)
+                .or_else(|_| CarPhysicsConfig::load(&vfs, &pack_name, &src, StageSurface::Gravel))
+            {
+                // Materialize inherited car defaults so Garage displays and edits true live values.
+                self.setup_doc = cfg.extract_setup();
+            } else if let Ok(d) = CarSetupDoc::load_default_for_car(&src, &vfs, surf)
                 .or_else(|_| CarSetupDoc::load_default_for_car(&src, &vfs, "gravel"))
             {
                 self.setup_doc = d;
@@ -1155,6 +1165,33 @@ impl LauncherMenu {
                 let path = self.saved_setup_path();
                 match CarSetupDoc::load_from_file(&path) {
                     Ok(mut loaded) => {
+                        if let Some(car) = self.current_car().cloned()
+                            && let Ok(vfs) = RbrVfs::open_game_root(&self.game_root)
+                            && let Ok((pack_name, src)) = resolve_physics_for_car(
+                                &self.game_root,
+                                Some(&car.sgc_rel_path),
+                                None,
+                            )
+                        {
+                            let surf_enum = match self.setup_surface.as_str() {
+                                "tarmac" => StageSurface::Tarmac,
+                                "snow" => StageSurface::Snow,
+                                _ => StageSurface::Gravel,
+                            };
+                            if let Ok(cfg) =
+                                CarPhysicsConfig::load(&vfs, &pack_name, &src, surf_enum)
+                                    .or_else(|_| {
+                                        CarPhysicsConfig::load(
+                                            &vfs,
+                                            &pack_name,
+                                            &src,
+                                            StageSurface::Gravel,
+                                        )
+                                    })
+                            {
+                                loaded = cfg.materialize_setup(&loaded);
+                            }
+                        }
                         loaded.clamp_to_ranges(&self.setup_ranges);
                         self.setup_doc = loaded;
                         self.status_message = Some(format!("LOADED SETUP: {}", path.display()));
@@ -1197,6 +1234,8 @@ impl LauncherMenu {
                     .nudge(s.corners[0].spring_stiffness, delta);
                 s.corners[0].spring_stiffness = v;
                 s.corners[1].spring_stiffness = v;
+                s.present.corners[0].spring_stiffness = true;
+                s.present.corners[1].spring_stiffness = true;
             }
             1 => {
                 let v = r.corners[2]
@@ -1204,6 +1243,8 @@ impl LauncherMenu {
                     .nudge(s.corners[2].spring_stiffness, delta);
                 s.corners[2].spring_stiffness = v;
                 s.corners[3].spring_stiffness = v;
+                s.present.corners[2].spring_stiffness = true;
+                s.present.corners[3].spring_stiffness = true;
             }
             2 => {
                 let v = r.corners[0]
@@ -1211,6 +1252,8 @@ impl LauncherMenu {
                     .nudge(s.corners[0].damping_bump, delta);
                 s.corners[0].damping_bump = v;
                 s.corners[1].damping_bump = v;
+                s.present.corners[0].damping_bump = true;
+                s.present.corners[1].damping_bump = true;
             }
             3 => {
                 let v = r.corners[0]
@@ -1218,6 +1261,8 @@ impl LauncherMenu {
                     .nudge(s.corners[0].damping_rebound, delta);
                 s.corners[0].damping_rebound = v;
                 s.corners[1].damping_rebound = v;
+                s.present.corners[0].damping_rebound = true;
+                s.present.corners[1].damping_rebound = true;
             }
             4 => {
                 let v = r.corners[2]
@@ -1225,6 +1270,8 @@ impl LauncherMenu {
                     .nudge(s.corners[2].damping_bump, delta);
                 s.corners[2].damping_bump = v;
                 s.corners[3].damping_bump = v;
+                s.present.corners[2].damping_bump = true;
+                s.present.corners[3].damping_bump = true;
             }
             5 => {
                 let v = r.corners[2]
@@ -1232,15 +1279,19 @@ impl LauncherMenu {
                     .nudge(s.corners[2].damping_rebound, delta);
                 s.corners[2].damping_rebound = v;
                 s.corners[3].damping_rebound = v;
+                s.present.corners[2].damping_rebound = true;
+                s.present.corners[3].damping_rebound = true;
             }
             6 => {
                 s.front_roll_bar_stiffness = r
                     .front_roll_bar
                     .nudge(s.front_roll_bar_stiffness, delta);
+                s.present.front_roll_bar_stiffness = true;
             }
             7 => {
                 s.rear_roll_bar_stiffness =
                     r.rear_roll_bar.nudge(s.rear_roll_bar_stiffness, delta);
+                s.present.rear_roll_bar_stiffness = true;
             }
             8 => {
                 let v = r.corners[0]
@@ -1248,24 +1299,30 @@ impl LauncherMenu {
                     .nudge(s.corners[0].wheel_axis_inclination, delta * 3);
                 s.corners[0].wheel_axis_inclination = v;
                 s.corners[1].wheel_axis_inclination = v;
+                s.present.corners[0].wheel_axis_inclination = true;
+                s.present.corners[1].wheel_axis_inclination = true;
             }
             9 => {
                 s.max_brake_pressure_front = r
                     .front_brake_pressure
                     .nudge(s.max_brake_pressure_front, delta * 5);
+                s.present.max_brake_pressure_front = true;
             }
             10 => {
                 s.max_brake_pressure_rear = r
                     .rear_brake_pressure
                     .nudge(s.max_brake_pressure_rear, delta * 5);
+                s.present.max_brake_pressure_rear = true;
             }
             11 => {
                 s.handbrake_pct_ngp = r.handbrake_pct.nudge(s.handbrake_pct_ngp, delta * 2);
+                s.present.handbrake_pct_ngp = true;
             }
             12 => {
                 s.center_diff_max_torque = r
                     .center_diff_torque
                     .nudge(s.center_diff_max_torque, delta * 5);
+                s.present.center_diff_max_torque = true;
             }
             13 => {
                 let cur = s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0);
@@ -1275,12 +1332,14 @@ impl LauncherMenu {
                 let v = r.corners[0]
                     .tyre_pressure
                     .nudge(s.corners[0].tyre_pressure_pa, delta * 5);
-                for c in &mut s.corners {
-                    c.tyre_pressure_pa = v;
+                for i in 0..4 {
+                    s.corners[i].tyre_pressure_pa = v;
+                    s.present.corners[i].tyre_pressure_pa = true;
                 }
             }
             15 => {
                 s.engine_features_ngp ^= 1;
+                s.present.engine_features_ngp = true;
             }
             _ => {}
         }

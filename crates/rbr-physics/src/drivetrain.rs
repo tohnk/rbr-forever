@@ -150,6 +150,9 @@ pub enum RepairChannel {
     RearBumper,
     Bonnet,
     RearWing,
+    LeftDoor,
+    RightDoor,
+    Exhaust,
     Windshield,
     Headlights,
     Bodywork,
@@ -356,6 +359,15 @@ impl VehicleDamageState {
         if matches!(low.as_str(), "rearwing" | "wing" | "spoiler") {
             return Some(RepairChannel::RearWing);
         }
+        if matches!(low.as_str(), "leftdoor" | "doorleft" | "door_l" | "ldoor") {
+            return Some(RepairChannel::LeftDoor);
+        }
+        if matches!(low.as_str(), "rightdoor" | "doorright" | "door_r" | "rdoor") {
+            return Some(RepairChannel::RightDoor);
+        }
+        if low == "exhaust" {
+            return Some(RepairChannel::Exhaust);
+        }
         if matches!(low.as_str(), "windshield" | "windscreen" | "glass") {
             return Some(RepairChannel::Windshield);
         }
@@ -421,6 +433,27 @@ impl VehicleDamageState {
                     (self.aero_rear_damage as f32 * 0.5).clamp(0.0, 1.0)
                 }
             }
+            RepairChannel::LeftDoor => {
+                if self.panel_detached[SgcDetachablePanelKind::DoorLeft.index()] {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            RepairChannel::RightDoor => {
+                if self.panel_detached[SgcDetachablePanelKind::DoorRight.index()] {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            RepairChannel::Exhaust => {
+                if self.panel_detached[SgcDetachablePanelKind::Exhaust.index()] {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
             RepairChannel::Windshield => self.windshield_damage.clamp(0.0, 1.0),
             RepairChannel::Headlights => self.headlight_damage[0]
                 .max(self.headlight_damage[1])
@@ -484,6 +517,15 @@ impl VehicleDamageState {
             RepairChannel::RearWing => {
                 self.panel_detached[SgcDetachablePanelKind::RearWing.index()] = false;
                 self.aero_rear_damage = 0;
+            }
+            RepairChannel::LeftDoor => {
+                self.panel_detached[SgcDetachablePanelKind::DoorLeft.index()] = false;
+            }
+            RepairChannel::RightDoor => {
+                self.panel_detached[SgcDetachablePanelKind::DoorRight.index()] = false;
+            }
+            RepairChannel::Exhaust => {
+                self.panel_detached[SgcDetachablePanelKind::Exhaust.index()] = false;
             }
             RepairChannel::Windshield => {
                 self.windshield_damage = 0.0;
@@ -678,28 +720,29 @@ impl PowertrainState {
     }
 
     /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral,
-    /// charging the `-0.08` gearbox crunch at most once per held/queued attempt.
+    /// charging the `-0.08` gearbox crunch at most once per held/queued attempt and leaving Neutral
+    /// settling identical between queued and held requests.
     fn reject_reverse_shift(&mut self, damage: &mut VehicleDamageState, held_gate: bool) {
         let already_rejected = held_gate && self.last_rejected_gear == Some(0);
         if !already_rejected {
             damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
             self.last_shift_crunched = true;
+            self.target_gear = 1;
+            self.current_gear = 1;
+            self.gear_engaged = false;
+            self.shift_timer_s = 0.0;
+            self.shift_crunch_charged = false;
         }
         self.last_rejected_gear = if held_gate { Some(0) } else { None };
-        self.target_gear = 1;
-        self.current_gear = 1;
-        self.gear_engaged = false;
-        self.shift_timer_s = 0.0;
-        self.shift_crunch_charged = false;
     }
 
     /// Unified gear-request admission check shared by held H-shifter (`direct_gear`) and queued
     /// sequential/direct APIs (`select_gear`, `shift_down`).
     ///
-    /// Rejects slamming Reverse while moving forward above `3.0 m/s` (charging crunch once per
-    /// held/queued rejection and dropping to Neutral), never treats holding an already-engaged
-    /// gear as a new shift request, and applies unclutched H-shift mismatch crunch at most once
-    /// per shift.
+    /// Cancels an outgoing pre-disengagement shift back to the currently engaged gear without
+    /// crunch or Reverse lockout, rejects slamming Reverse while moving forward above `3.0 m/s`
+    /// (charging crunch once per held/queued rejection and dropping to Neutral), and applies
+    /// unclutched H-shift mismatch crunch at most once per shift.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_gear_request(
         &mut self,
@@ -714,14 +757,14 @@ impl PowertrainState {
     ) -> bool {
         let max_gear = cfg.drive.gear_ratios.len().saturating_sub(1);
         let req_gear = req_raw.min(max_gear);
-        // Holding or re-requesting an already-engaged gear is never a new shift attempt (in
-        // particular, rolling forward past 3 m/s while already engaged in Reverse must not eject
-        // Reverse or charge crunch wear).
-        if req_gear == self.current_gear
-            && self.gear_engaged
-            && self.target_gear == self.current_gear
-        {
+        // Holding an already-engaged gear OR cancelling an outgoing shift before disengagement
+        // (`current_gear == req_gear && gear_engaged`) keeps the engaged gear cleanly with zero
+        // crunch and never trips the Reverse forward-speed lockout.
+        if req_gear == self.current_gear && self.gear_engaged {
             self.last_rejected_gear = None;
+            if self.target_gear != self.current_gear {
+                self.request_shift(req_gear);
+            }
             return true;
         }
         let speed = if car_speed_mps.is_finite() {
@@ -1581,37 +1624,35 @@ pub fn step_powertrain(
         state.reject_reverse_shift(damage, input.direct_gear == Some(0));
     }
     if state.current_gear != state.target_gear || !state.gear_engaged {
-        // When a rejected reverse attempt dropped us to Neutral while the gate is still held,
-        // stay cleanly in Neutral instead of immediately re-engaging.
-        if state.last_rejected_gear.is_none() {
-            let gb_wear_slow = 1.0 + 1.8 * (1.0 - damage.gearbox_health.clamp(0.15, 1.0));
-            let t_dis = cfg.drive.gear_disengage_time_s * gb_wear_slow;
-            let t_total =
-                (cfg.drive.gear_disengage_time_s + cfg.drive.gear_engage_time_s) * gb_wear_slow;
-            state.shift_timer_s += dt;
-            if state.shift_timer_s >= t_total {
-                // Unclutched manual sequential/H shift into gear under heavy mismatch can wear gearbox
-                // (skipped if admission already charged crunch for this shift).
-                if !input.auto_clutch
-                    && state.current_gear != state.target_gear
-                    && state.target_gear >= 2
-                    && clutch_in < 0.35
-                    && !state.shift_crunch_charged
-                {
-                    let target_shaft = omega_driven * cfg.drive.total_ratio(state.target_gear);
-                    let mismatch = (state.engine_omega - target_shaft).abs();
-                    if mismatch > 140.0 {
-                        damage.gearbox_health = (damage.gearbox_health - 0.025).clamp(0.15, 1.0);
-                        state.last_shift_crunched = true;
-                    }
+        // Settle both queued and held rejected-Reverse drops into Neutral identically (`last_rejected_gear`
+        // only latches crunch wear so a held gate doesn't re-charge wear every tick).
+        let gb_wear_slow = 1.0 + 1.8 * (1.0 - damage.gearbox_health.clamp(0.15, 1.0));
+        let t_dis = cfg.drive.gear_disengage_time_s * gb_wear_slow;
+        let t_total =
+            (cfg.drive.gear_disengage_time_s + cfg.drive.gear_engage_time_s) * gb_wear_slow;
+        state.shift_timer_s += dt;
+        if state.shift_timer_s >= t_total {
+            // Unclutched manual sequential/H shift into gear under heavy mismatch can wear gearbox
+            // (skipped if admission already charged crunch for this shift).
+            if !input.auto_clutch
+                && state.current_gear != state.target_gear
+                && state.target_gear >= 2
+                && clutch_in < 0.35
+                && !state.shift_crunch_charged
+            {
+                let target_shaft = omega_driven * cfg.drive.total_ratio(state.target_gear);
+                let mismatch = (state.engine_omega - target_shaft).abs();
+                if mismatch > 140.0 {
+                    damage.gearbox_health = (damage.gearbox_health - 0.025).clamp(0.15, 1.0);
+                    state.last_shift_crunched = true;
                 }
-                state.current_gear = state.target_gear;
-                state.gear_engaged = true;
-                state.shift_timer_s = 0.0;
-                state.shift_crunch_charged = false;
-            } else if state.shift_timer_s >= t_dis {
-                state.gear_engaged = false;
             }
+            state.current_gear = state.target_gear;
+            state.gear_engaged = true;
+            state.shift_timer_s = 0.0;
+            state.shift_crunch_charged = false;
+        } else if state.shift_timer_s >= t_dis {
+            state.gear_engaged = false;
         }
     } else {
         state.gear_engaged = true;

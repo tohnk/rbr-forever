@@ -2634,6 +2634,7 @@ impl ViewerApp {
             MenuCommand::ApplyLiveSetup { setup } => {
                 if let Some(rig) = self.rig.as_mut() {
                     rig.sim.apply_setup(&setup, None);
+                    self.menu.setup_doc = rig.sim.config.extract_setup();
                 }
             }
             MenuCommand::ApplyLiveControls {

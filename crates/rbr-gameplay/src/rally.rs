@@ -180,6 +180,9 @@ impl ServiceParkSession {
             ("RearBumper", 51, 2, 110.0),
             ("Bonnet", 44, 3, 120.0),
             ("RearWing", 52, 4, 120.0),
+            ("LeftDoor", 40, 2, 110.0),
+            ("RightDoor", 42, 2, 110.0),
+            ("Exhaust", 46, 2, 100.0),
             ("Windshield", 28, 5, 110.0),
             ("Headlights", 53, 3, 90.0),
             ("Bodywork", 29, 3, 210.0),
@@ -963,6 +966,37 @@ mod tests {
         let _ = sp_corner.apply_repairs(&mut corner_dmg);
         assert_eq!(corner_dmg.top_mount_damage[2], 0.0);
         assert!((corner_dmg.damper_fade[2] - 0.65).abs() < 1e-5);
+
+        // 3. Detached LeftDoor, RightDoor, and Exhaust must each appear as isolated repair jobs
+        //    both WITH a shipped repair tree and WITHOUT a tree (no-tree fallback), and repairing
+        //    all offered jobs must reattach all 7 panels (without Bodywork hiding them).
+        use rbr_formats::sgc::SgcDetachablePanelKind;
+        for use_tree in [true, false] {
+            let mut panel_dmg = VehicleDamageState::default();
+            panel_dmg.panel_detached[SgcDetachablePanelKind::DoorLeft.index()] = true;
+            panel_dmg.panel_detached[SgcDetachablePanelKind::DoorRight.index()] = true;
+            panel_dmg.panel_detached[SgcDetachablePanelKind::Exhaust.index()] = true;
+            let sp_panels = ServiceParkSession::from_damage(
+                "Panels".into(),
+                0,
+                use_tree.then_some(&tree),
+                &panel_dmg,
+                30,
+                2,
+                1,
+            );
+            assert_eq!(
+                sp_panels.items.len(),
+                3,
+                "use_tree={use_tree}: expected 3 isolated panel jobs, got {:?}",
+                sp_panels.items
+            );
+            let _ = sp_panels.apply_repairs(&mut panel_dmg);
+            assert!(
+                panel_dmg.panel_detached.iter().all(|&d| !d),
+                "use_tree={use_tree}: all detached doors/exhaust must reattach after repair"
+            );
+        }
     }
 
     #[test]
