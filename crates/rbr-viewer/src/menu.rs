@@ -19,7 +19,8 @@ use rbr_gameplay::{
     format_stage_time,
 };
 use rbr_physics::{
-    CarPhysicsConfig, FfbSettings, StageSurface, VehicleDamageState, resolve_physics_for_car,
+    CarPhysicsConfig, FfbSettings, StageCollision, StageSurface, SurfaceDatabase,
+    VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
     MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
@@ -334,19 +335,30 @@ impl LauncherMenu {
         let Some(car) = self.current_car().cloned() else {
             return;
         };
-        let surf = self
-            .current_stage()
-            .map(|s| {
-                let h = s.surface_hint.to_ascii_lowercase();
-                if h.contains("tarmac") {
-                    "tarmac"
-                } else if h.contains("snow") {
-                    "snow"
-                } else {
-                    "gravel"
-                }
-            })
-            .unwrap_or("gravel");
+        let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+        let resolved_stage_surf = self.current_stage().and_then(|s| {
+            let vfs = vfs_opt.as_ref()?;
+            let surfaces = SurfaceDatabase::load_from_vfs(vfs).ok()?;
+            let stage_base = resolve_menu_stage_base(&self.game_root, &s.spec);
+            let cond = CONDITIONS[self.condition_idx % CONDITIONS.len()];
+            StageCollision::resolve_stage_surface(&stage_base, cond, "new", &surfaces)
+        });
+        let surf = if let Some(st) = resolved_stage_surf {
+            st.lsp_stem()
+        } else {
+            self.current_stage()
+                .map(|s| {
+                    let h = s.surface_hint.to_ascii_lowercase();
+                    if h.contains("tarmac") {
+                        "tarmac"
+                    } else if h.contains("snow") {
+                        "snow"
+                    } else {
+                        "gravel"
+                    }
+                })
+                .unwrap_or("gravel")
+        };
         let key = format!("{}::{surf}", car.folder_name);
         if self.setup_car_key == key {
             return;
@@ -354,7 +366,7 @@ impl LauncherMenu {
         self.setup_car_key = key;
         self.setup_surface = surf.to_string();
 
-        if let Ok(vfs) = RbrVfs::open_game_root(&self.game_root)
+        if let Some(vfs) = vfs_opt.as_ref()
             && let Ok((pack_name, src)) =
                 resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
         {
@@ -364,19 +376,19 @@ impl LauncherMenu {
                 "snow" => StageSurface::Snow,
                 _ => StageSurface::Gravel,
             };
-            if let Ok(r) = CarSetupRanges::load_for_car(&src, &vfs, surf)
-                .or_else(|_| CarSetupRanges::load_for_car(&src, &vfs, "gravel"))
+            if let Ok(r) = CarSetupRanges::load_for_car(&src, vfs, surf)
+                .or_else(|_| CarSetupRanges::load_for_car(&src, vfs, "gravel"))
             {
                 self.setup_ranges = r;
             }
-            if let Ok(cfg) = CarPhysicsConfig::load(&vfs, &pack_name, &src, surf_enum)
-                .or_else(|_| CarPhysicsConfig::load(&vfs, &pack_name, &src, StageSurface::Gravel))
+            if let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
+                .or_else(|_| CarPhysicsConfig::load(vfs, &pack_name, &src, StageSurface::Gravel))
             {
                 // Materialize inherited car defaults without step-grid quantization so Garage
                 // displays and saves exact cold-loaded car values until the user nudges a row.
                 self.setup_doc = cfg.extract_setup();
-            } else if let Ok(d) = CarSetupDoc::load_default_for_car(&src, &vfs, surf)
-                .or_else(|_| CarSetupDoc::load_default_for_car(&src, &vfs, "gravel"))
+            } else if let Ok(d) = CarSetupDoc::load_default_for_car(&src, vfs, surf)
+                .or_else(|_| CarSetupDoc::load_default_for_car(&src, vfs, "gravel"))
             {
                 self.setup_doc = d;
                 self.setup_doc.clamp_to_ranges(&self.setup_ranges);
@@ -841,6 +853,7 @@ impl LauncherMenu {
             }
             KeyCode::KeyV => {
                 self.condition_idx = (self.condition_idx + 1) % CONDITIONS.len();
+                self.reload_setup_for_selected_car();
                 MenuCommand::None
             }
             KeyCode::KeyP => {
@@ -1352,7 +1365,7 @@ impl LauncherMenu {
             13 => {
                 let cur = s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0);
                 s.bumpstop_stiffness_front_ngp = Some(r.bumpstop_stiffness_front.nudge(cur, delta));
-                s.present.front_bumpstop_partial_import = false;
+                s.present.front_bumpstop_file_invalid = false;
             }
             14 => {
                 let v = r.corners[0]
@@ -3274,6 +3287,21 @@ fn parse_track_id_from_spec(spec: &str) -> u32 {
         }
     }
     spec.parse::<u32>().unwrap_or(0)
+}
+
+fn resolve_menu_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
+    if let Some(btb) = rbr_formats::btb::resolve_btb_stage_dir(game_root, stage_stem) {
+        return btb;
+    }
+    let p = PathBuf::from(stage_stem);
+    if p.is_absolute() {
+        return p.with_extension("");
+    }
+    let direct = game_root.join(stage_stem).with_extension("");
+    if direct.with_extension("col").is_file() {
+        return direct;
+    }
+    game_root.join("Maps").join(stage_stem).with_extension("")
 }
 
 #[allow(dead_code)]

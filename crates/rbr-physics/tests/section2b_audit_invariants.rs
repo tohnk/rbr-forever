@@ -1956,7 +1956,7 @@ fn round4_partial_bumpstop_import_zero_hs_break_and_overflow_num_gears_parity() 
             "AbLive".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full),
         ).unwrap();
         let doc = CarSetupDoc::from_lsp(&partial_bs, "partial_bs").unwrap();
-        assert!(doc.present.front_bumpstop_partial_import);
+        assert!(doc.present.front_bumpstop_file_invalid);
         let materialized = live.materialize_setup(&doc);
         live.apply_setup(&doc);
         assert!((cold.wheels[0].bumpstop_stiffness - 265_000.0).abs() < 1.0);
@@ -1967,6 +1967,38 @@ fn round4_partial_bumpstop_import_zero_hs_break_and_overflow_num_gears_parity() 
             "AbSaved".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&saved_lsp),
         ).unwrap();
         assert!((saved_cold.wheels[0].bumpstop_stiffness - cold.wheels[0].bumpstop_stiffness).abs() < 1.0);
+
+        // Complete 3-key bumpstop triplets with any zero or negative value must also match cold load
+        // (`265000 / 20000`) on direct live apply AND materialize -> save -> cold reload!
+        for bad_bs_src in [
+            r#"(("CarSetup" Drive (":-D" BumpStopStiffnessFront_NGP 180000 BumpStopDampingBumpFront_NGP 0 BumpStopDampingReboundFront_NGP 21500)))"#,
+            r#"(("CarSetup" Drive (":-D" BumpStopStiffnessFront_NGP 0 BumpStopDampingBumpFront_NGP 20500 BumpStopDampingReboundFront_NGP 21500)))"#,
+            r#"(("CarSetup" Drive (":-D" BumpStopStiffnessFront_NGP 180000 BumpStopDampingBumpFront_NGP 20500 BumpStopDampingReboundFront_NGP -100)))"#,
+        ] {
+            let bad_lsp = parse_doc(bad_bs_src);
+            let bad_cold = CarPhysicsConfig::from_documents(
+                "AbBadCold".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&bad_lsp),
+            ).unwrap();
+            let mut bad_live = CarPhysicsConfig::from_documents(
+                "AbBadLive".into(), StageSurface::Gravel, &c, &s, Some(&r), Some(&full),
+            ).unwrap();
+            let bad_doc = CarSetupDoc::from_lsp(&bad_lsp, "bad_bs").unwrap();
+            assert!(bad_doc.present.front_bumpstop_file_invalid);
+            let bad_mat = bad_live.materialize_setup(&bad_doc);
+            bad_live.apply_setup(&bad_doc);
+            assert!((bad_live.wheels[0].bumpstop_stiffness - bad_cold.wheels[0].bumpstop_stiffness).abs() < 1.0);
+            assert!((bad_live.wheels[0].bumpstop_damping - bad_cold.wheels[0].bumpstop_damping).abs() < 1.0);
+            let bad_saved_cold = CarPhysicsConfig::from_documents(
+                "AbBadSaved".into(),
+                StageSurface::Gravel,
+                &c,
+                &s,
+                Some(&r),
+                Some(&parse_doc(&bad_mat.to_lsp_string())),
+            ).unwrap();
+            assert!((bad_saved_cold.wheels[0].bumpstop_stiffness - bad_cold.wheels[0].bumpstop_stiffness).abs() < 1.0);
+            assert!((bad_saved_cold.wheels[0].bumpstop_damping - bad_cold.wheels[0].bumpstop_damping).abs() < 1.0);
+        }
     }
 
     // 2. Citroen C2 R2 Max: BumpHighSpeedBreak=0.0 (clamps to 0.30) with omitted DampingBumpHighSpeed
@@ -2108,4 +2140,82 @@ fn round4_redline_latch_observes_early_lift_and_brake_during_hold_cooldown() {
             "{mode}: 100 ms input during 350 ms hold must clear redline latch so downshift occurs after hold"
         );
     }
+}
+
+#[test]
+fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_charge() {
+    let cfg = base_cfg();
+    let stage = flat_test_stage(0);
+    let held_r = CarInputs {
+        direct_gear: Some(0),
+        ..CarInputs::default()
+    };
+
+    // With Reverse continuously held at +3.1 m/s, queued Neutral, 1st, shift_up, and shift_down
+    // must NEVER clear the held-gate latch or charge extra wear beyond the initial -0.08 (0.92);
+    // physically releasing and re-pressing Reverse MUST charge -0.08 once (0.84).
+    for cmd_kind in ["shift_up", "shift_down", "select_1st", "select_neutral"] {
+        let mut sim = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Gravel),
+            &stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        for _ in 0..60 {
+            sim.state.forward_speed_mps = 3.1;
+            sim.step_fixed_once(&stage, held_r);
+        }
+        assert!((sim.damage().gearbox_health - 0.92).abs() < 1e-5);
+
+        sim.state.forward_speed_mps = 3.1;
+        match cmd_kind {
+            "shift_up" => sim.shift_up(),
+            "shift_down" => sim.shift_down(),
+            "select_1st" => sim.select_gear(2),
+            "select_neutral" => sim.select_gear(1),
+            _ => unreachable!(),
+        }
+        for _ in 0..60 {
+            sim.state.forward_speed_mps = 3.1;
+            sim.step_fixed_once(&stage, held_r);
+        }
+        assert_eq!(
+            (sim.powertrain.current_gear, sim.powertrain.target_gear, sim.powertrain.gear_engaged),
+            (1, 1, true),
+            "{cmd_kind}: held Reverse must remain settled in Neutral"
+        );
+        assert!(
+            (sim.damage().gearbox_health - 0.92).abs() < 1e-5,
+            "{cmd_kind}: queued command must not re-charge continuously held Reverse (got {})",
+            sim.damage().gearbox_health
+        );
+
+        // Physically release H-shifter gate for one tick, then re-slam Reverse -> charges -0.08 once!
+        sim.state.forward_speed_mps = 3.1;
+        sim.step_fixed_once(&stage, CarInputs::default());
+        for _ in 0..60 {
+            sim.state.forward_speed_mps = 3.1;
+            sim.step_fixed_once(&stage, held_r);
+        }
+        assert!(
+            (sim.damage().gearbox_health - 0.84).abs() < 1e-5,
+            "{cmd_kind}: physical release + repress must charge -0.08 once (got {})",
+            sim.damage().gearbox_health
+        );
+    }
+
+    // Standalone queued Reverse attempts (no held H-shifter gate) still charge each attempt!
+    let mut sim_q = VehicleSim::new(
+        cfg,
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    sim_q.state.forward_speed_mps = 3.1;
+    sim_q.select_gear(0);
+    assert!((sim_q.damage().gearbox_health - 0.92).abs() < 1e-5);
+    sim_q.select_gear(0);
+    assert!((sim_q.damage().gearbox_health - 0.84).abs() < 1e-5);
 }

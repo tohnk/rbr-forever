@@ -4427,6 +4427,39 @@ mod tests {
             menu.setup_doc.bumpstop_stiffness_front_ngp,
             Some(cold.wheels[0].bumpstop_stiffness)
         );
+
+        // Verify Garage resolves the EXACT same surface as StageCollision::load_stage for stages
+        // whose catalog surface_hint disagrees with the real `.mat` dominant surface (track-13..15_O
+        // Snow vs GRAVEL hint, track-4_O Gravel vs TARMAC hint).
+        let surfaces = rbr_physics::SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+        for spec in ["Maps/track-13_O", "Maps/track-14_O", "Maps/track-15_O", "Maps/track-4_O"] {
+            if let Some(st_idx) = menu
+                .catalog
+                .stages
+                .iter()
+                .position(|s| s.spec.eq_ignore_ascii_case(spec))
+            {
+                menu.selected_stage = st_idx;
+                menu.setup_car_key.clear();
+                menu.reload_setup_for_selected_car();
+                let stage_base = super::resolve_stage_base(&game_root, spec);
+                let real_surf = rbr_physics::StageCollision::load_stage(
+                    &stage_base,
+                    "dry",
+                    "new",
+                    surfaces.clone(),
+                )
+                .unwrap()
+                .dominant_surface();
+                assert_eq!(
+                    menu.setup_surface,
+                    real_surf.lsp_stem(),
+                    "{spec}: Garage surface '{}' disagreed with real stage surface {:?}",
+                    menu.setup_surface,
+                    real_surf
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&saves_dir);
     }
 }

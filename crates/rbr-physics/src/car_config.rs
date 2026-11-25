@@ -1646,18 +1646,18 @@ impl CarPhysicsConfig {
                 .into_iter()
                 .flatten()
                 .any(|v| !v.is_finite() || v <= 0.0);
-            let partial_file_import = if w.is_front {
-                raw_setup.present.front_bumpstop_partial_import
+            let file_invalid_triplet = if w.is_front {
+                raw_setup.present.front_bumpstop_file_invalid
             } else {
-                raw_setup.present.rear_bumpstop_partial_import
+                raw_setup.present.rear_bumpstop_file_invalid
             };
             let incomplete_triplet = opt_k.is_none() || opt_cb.is_none() || opt_cr.is_none();
             if (opt_k.is_none() && opt_cb.is_none() && opt_cr.is_none())
-                || (partial_file_import && incomplete_triplet)
+                || (file_invalid_triplet && (incomplete_triplet || any_explicit_invalid))
             {
-                // File import omitted all 3 axle bumpstop override keys OR authored an incomplete
-                // 1–2 key triplet (`NGP.dll!0x100599d0` requires all 3 positive keys in a file):
-                // reset to the car's `common.lsp` / `<surface>.lsp` defaults to match cold loading.
+                // File import omitted axle bumpstop keys OR authored an incomplete/non-positive
+                // triplet (`NGP.dll!0x100599d0` requires all 3 positive keys in a file): reset to
+                // the car's `common.lsp` / `<surface>.lsp` defaults to match cold loading.
                 let (bk, bcb, bscale) = self.base_wheel_bumpstops[i];
                 w.bumpstop_stiffness = bk;
                 w.bumpstop_damping = bcb;

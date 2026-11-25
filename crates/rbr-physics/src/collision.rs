@@ -218,6 +218,45 @@ impl Clone for TopNode {
 }
 
 impl StageCollision {
+    /// Resolves the canonical [`StageSurface`] (`Tarmac` / `Gravel` / `Snow`) for a classic or
+    /// BTB/RX stage using the exact same `.mat` / BTB metadata rules as [`Self::load_stage`],
+    /// without loading `.col`/`.trk`/`.fnc` geometry or building BVHs.
+    #[must_use]
+    pub fn resolve_stage_surface(
+        stage_base_path: &Path,
+        weather: &str,
+        wear: &str,
+        surfaces: &SurfaceDatabase,
+    ) -> Option<StageSurface> {
+        if is_btb_stage_dir(stage_base_path) {
+            let btb = BtbStage::load_metadata(stage_base_path).ok()?;
+            return Some(match btb.info.physics.as_str() {
+                "tarmac" | "asphalt" => StageSurface::Tarmac,
+                "snow" | "ice" => StageSurface::Snow,
+                _ => StageSurface::Gravel,
+            });
+        }
+        let col_path = stage_base_path.with_extension("col");
+        let mat_path = stage_base_path.with_extension("mat");
+        if !col_path.is_file() && !mat_path.is_file() {
+            return None;
+        }
+        let mat = if mat_path.is_file() {
+            fs::read(&mat_path)
+                .ok()
+                .and_then(|raw| MatFile::parse(&raw).ok())
+        } else {
+            None
+        };
+        let material_set = mat.as_ref().and_then(|m| {
+            m.find_set(weather, wear)
+                .or_else(|| m.find_set("dry", "new"))
+                .or_else(|| m.sets.first())
+                .cloned()
+        });
+        Some(detect_dominant_surface(material_set.as_ref(), surfaces))
+    }
+
     /// Loads `<stage_stem>.col` and sibling `<stage_stem>.mat` (or a BTB/RX stage directory under
     /// `RX_CONTENT/Tracks/<stage>/`) along with `SurfaceDatabase`.
     pub fn load_stage(

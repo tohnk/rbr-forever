@@ -720,17 +720,18 @@ impl PowertrainState {
     }
 
     /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral,
-    /// debouncing `-0.08` crunch wear while continuously held AND maintaining held gate precedence
-    /// if another command queued a different gear while Reverse stayed held.
+    /// debouncing `-0.08` crunch wear while the physical H-shifter Reverse gate remains continuously
+    /// held (`last_rejected_gear == Some(0)`) and maintaining held-gate precedence without letting
+    /// queued commands clear or re-charge the held-gate latch.
     fn reject_reverse_shift(&mut self, damage: &mut VehicleDamageState, held_gate: bool) {
-        let already_rejected = held_gate && self.last_rejected_gear == Some(0);
+        let already_rejected = self.last_rejected_gear == Some(0);
         if !already_rejected {
             damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
             self.last_shift_crunched = true;
         }
         // Always enforce Neutral if this is a fresh rejection OR another command (such as
-        // `shift_up()`) moved `current_gear`/`target_gear` away from Neutral while Reverse stayed
-        // held, without resetting `shift_timer_s` when Neutral is already settling.
+        // `shift_up()` / `select_gear(2)`) moved `current_gear`/`target_gear` away from Neutral
+        // while Reverse stayed held, without resetting `shift_timer_s` when Neutral is already settling.
         if !already_rejected || self.current_gear != 1 || self.target_gear != 1 {
             self.target_gear = 1;
             self.current_gear = 1;
@@ -738,7 +739,11 @@ impl PowertrainState {
             self.shift_timer_s = 0.0;
             self.shift_crunch_charged = false;
         }
-        self.last_rejected_gear = if held_gate { Some(0) } else { None };
+        // Only physical held-gate ticks own `last_rejected_gear`; queued commands (`held_gate = false`)
+        // neither latch nor clear a physically held Reverse gate.
+        if held_gate {
+            self.last_rejected_gear = Some(0);
+        }
     }
 
     /// Unified gear-request admission check shared by held H-shifter (`direct_gear`) and queued
@@ -766,7 +771,9 @@ impl PowertrainState {
         // (`current_gear == req_gear && gear_engaged`) keeps the engaged gear cleanly with zero
         // crunch and never trips the Reverse forward-speed lockout.
         if req_gear == self.current_gear && self.gear_engaged {
-            self.last_rejected_gear = None;
+            if held_gate {
+                self.last_rejected_gear = None;
+            }
             if self.target_gear != self.current_gear {
                 self.request_shift(req_gear);
             }
@@ -781,7 +788,9 @@ impl PowertrainState {
             self.reject_reverse_shift(damage, held_gate);
             return false;
         }
-        self.last_rejected_gear = None;
+        if held_gate {
+            self.last_rejected_gear = None;
+        }
         if req_gear != self.target_gear {
             let mut crunched = false;
             if held_gate && !auto_clutch && req_gear >= 2 && clutch < 0.45 {
