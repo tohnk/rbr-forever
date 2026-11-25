@@ -519,8 +519,6 @@ impl LauncherMenu {
                     .map(Path::to_path_buf)
             })
             .flatten();
-        let mut parent_cache: std::collections::HashMap<PathBuf, Option<PathBuf>> =
-            std::collections::HashMap::new();
         let matches_query = |resolved_keys: &[PathBuf]| -> bool {
             resolved_keys.iter().any(|resolved| {
                 query_canonical_keys.iter().any(|q| q == resolved)
@@ -528,32 +526,27 @@ impl LauncherMenu {
             })
         };
 
-        // 1. Revalidate observed logical routes of the same stage kind (`was_btb == q_is_btb`).
+        // 1. Revalidate observed logical routes of the same stage kind (`was_btb == q_is_btb`)
+        //    strictly by logical route equivalence (collapsing real non-symlink `dir/..` pairs and
+        //    matching same-inode case/NFD spellings) — NEVER dereferencing symlinks to transfer an
+        //    archived expectation onto an unrelated stage.
         let recorded = self.stages_expecting_recorded_bases.borrow();
         for (stable_path, obs_mask, was_btb) in recorded.iter() {
             if *was_btb != q_is_btb {
                 continue;
             }
             let live_residual = normalize_for_live_canonical(stable_path, obs_mask);
-            if query_logical_keys.iter().any(|k| k == &live_residual) {
-                return true;
-            }
-            if stage_canonical_keys_cached(
-                &live_residual,
-                q_canon_parent.as_deref(),
-                &mut parent_cache,
-            )
-            .is_some_and(|keys| matches_query(&keys))
-            {
-                return true;
-            }
-            if stable_path != &live_residual
-                && stage_canonical_keys_cached(
-                    stable_path,
-                    q_canon_parent.as_deref(),
-                    &mut parent_cache,
-                )
-                .is_some_and(|keys| matches_query(&keys))
+            let live_collapsed = normalize_path_with_parent_mask(&live_residual, None).0;
+            let matches_logical = |cand: &Path| -> bool {
+                query_logical_keys
+                    .iter()
+                    .any(|q| logical_routes_same_entries(cand, q, q_is_btb))
+            };
+            if matches_logical(&live_residual)
+                || (live_collapsed != live_residual && matches_logical(&live_collapsed))
+                || (stable_path != &live_residual
+                    && stable_path != &live_collapsed
+                    && matches_logical(stable_path))
             {
                 return true;
             }
@@ -4333,43 +4326,66 @@ fn path_is_non_symlink_dir_chain(path: &Path) -> bool {
     !cur.as_os_str().is_empty()
 }
 
-fn stage_canonical_keys_cached(
-    stage_base: &Path,
-    required_classic_parent: Option<&Path>,
-    parent_cache: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
-) -> Option<Vec<PathBuf>> {
-    if rbr_formats::btb::is_btb_stage_dir(stage_base) {
-        if required_classic_parent.is_some() {
-            return None;
+fn logical_routes_same_entries(a: &Path, b: &Path, is_btb: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_comps: Vec<std::path::Component<'_>> = a.components().collect();
+    let b_comps: Vec<std::path::Component<'_>> = b.components().collect();
+    if a_comps.len() != b_comps.len() {
+        return false;
+    }
+    let mut a_prefix = PathBuf::new();
+    let mut b_prefix = PathBuf::new();
+    let last_idx = a_comps.len().saturating_sub(1);
+    for (idx, (ac, bc)) in a_comps.into_iter().zip(b_comps).enumerate() {
+        a_prefix.push(ac.as_os_str());
+        b_prefix.push(bc.as_os_str());
+        if ac == bc {
+            continue;
         }
-        return Some(vec![
-            fs::canonicalize(stage_base)
-                .unwrap_or_else(|_| normalize_path_with_parent_mask(stage_base, None).0),
-        ]);
-    }
-    let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name()) else {
-        return Some(vec![normalize_path_with_parent_mask(stage_base, None).0]);
-    };
-    let canon_parent = parent_cache
-        .entry(parent.to_path_buf())
-        .or_insert_with(|| fs::canonicalize(parent).ok())
-        .clone()?;
-    if let Some(req_parent) = required_classic_parent
-        && canon_parent.as_path() != req_parent
-    {
-        return None;
-    }
-    let (mut exact_bases, ambiguous_aliases) = canonical_classic_entry_keys(&canon_parent, name);
-    for alias in ambiguous_aliases {
-        if !exact_bases.contains(&alias) {
-            exact_bases.push(alias);
+        let (std::path::Component::Normal(an), std::path::Component::Normal(bn)) = (ac, bc) else {
+            return false;
+        };
+        if !os_filename_case_equiv(&an.to_string_lossy(), &bn.to_string_lossy()) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same_lstat = |p1: &Path, p2: &Path| -> bool {
+                match (fs::symlink_metadata(p1), fs::symlink_metadata(p2)) {
+                    (Ok(m1), Ok(m2)) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
+                    _ => false,
+                }
+            };
+            if idx < last_idx || is_btb {
+                if !same_lstat(&a_prefix, &b_prefix) {
+                    return false;
+                }
+            } else {
+                let matches_entry = ["col", "mat"].iter().any(|ext| {
+                    same_lstat(&a_prefix.with_extension(ext), &b_prefix.with_extension(ext))
+                });
+                if !matches_entry {
+                    return false;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (idx, last_idx, is_btb);
+            return false;
         }
     }
-    Some(exact_bases)
+    true
 }
 
-fn stage_canonical_keys_with_aliases(stage_base: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    if rbr_formats::btb::is_btb_stage_dir(stage_base) {
+fn stage_canonical_keys_with_aliases(
+    stage_base: &Path,
+    is_btb: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if is_btb {
         return (
             vec![
                 fs::canonicalize(stage_base)
@@ -4401,7 +4417,7 @@ fn stage_expectation_keys(stage_base: &Path) -> StageExpectationLookup {
     let is_btb = rbr_formats::btb::is_btb_stage_dir(stage_base);
     let stable = normalize_stable_path(stage_base);
     let (collapsed, obs_mask) = normalize_path_with_parent_mask(stage_base, None);
-    let (canonical_keys, ambiguous_aliases) = stage_canonical_keys_with_aliases(stage_base);
+    let (canonical_keys, ambiguous_aliases) = stage_canonical_keys_with_aliases(stage_base, is_btb);
     let mut logical_keys = Vec::with_capacity(2);
     logical_keys.push(stable.clone());
     if collapsed != stable {

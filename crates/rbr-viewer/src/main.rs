@@ -6127,12 +6127,18 @@ mod tests {
                             );
                         }
 
-                        // Round 24 Findings #2 & #3: non-BMP Deseret case fold (`𐐀` U+10400 vs
-                        // `𐐨` U+10428) on hard-linked symlinks:
+                        // Round 24/25/28 non-BMP Deseret case fold (`𐐀` U+10400 vs `𐐨` U+10428)
+                        // on hard-linked symlinks + mount-retarget archive isolation:
                         // (a) Observing `DesSnow` must NOT block unrelated `Track_𐐨` alias of `Track_𐐀.col`.
-                        // (b) Observing `DesMount/Track_𐐨` with Snow `.mat`, retargeting `DesMount`
-                        //     to a dir with hard-linked `Track_𐐀.col` without `.mat`, and querying
-                        //     that dir by exact `Track_𐐀` must block Gravel override!
+                        // (b) Observing `DesMount/Track_𐐨` (`DesMount -> DeseretOld`, Snow) and
+                        //     retargeting `DesMount -> DeseretNow` (unrelated Gravel stage with
+                        //     hard-linked `Track_𐐀.col`, no `.mat`):
+                        //     - Querying the observed route `Maps/DesMount/Track_𐐀` (Deseret case
+                        //       alias of `Track_𐐨` on the same symlink route) must STILL fail closed;
+                        //     - Querying the untouched unrelated Gravel stage directly at
+                        //       `Maps/DeseretNow/Track_𐐀` must stay Gravel (no contamination);
+                        //     - Removing `DeseretOld/Track_𐐨.mat` while `DeseretOld` stays its
+                        //       original physical directory still blocks `Maps/DeseretOld/Track_𐐀`.
                         let des_dir = rec_root.join("Maps/DeseretHard");
                         let des_now = rec_root.join("Maps/DeseretNow");
                         for d in [&des_dir, &des_now] {
@@ -6203,11 +6209,36 @@ mod tests {
                                 rec_menu
                                     .garage_setup_override_for(
                                         &car_sgc,
-                                        "Maps/DeseretNow/Track_\u{10400}",
+                                        "Maps/DesMount/Track_\u{10400}",
                                         "dry",
                                     )
                                     .is_none(),
-                                "retargeting DesMount to hard-linked Track_𐐀 must block Gravel override on exact DeseretNow/Track_𐐀"
+                                "retargeting DesMount to hard-linked Track_𐐀 must still fail closed on the observed route DesMount/Track_𐐀"
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/DeseretNow/Track_\u{10400}",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "retargeting DesMount must NOT contaminate the untouched unrelated Gravel stage DeseretNow/Track_𐐀"
+                            );
+                            std::fs::remove_file(des_old.join("Track_\u{10428}.mat")).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/DeseretOld/Track_\u{10400}",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "removing .mat from original physical DeseretOld must still fail closed on Deseret alias DeseretOld/Track_𐐀"
                             );
                         }
 
@@ -6534,6 +6565,236 @@ mod tests {
                                     )
                                     .is_none(),
                                 "ancestor directory + filename case-only rename after symlink & .mat removal must STILL block Gravel override"
+                            );
+                        }
+
+                        // Round 28 Findings #1 & #2:
+                        // 1. Keeping an observed alias (`ActiveKeep -> Storage/ArchivedKeep`) while
+                        //    `ArchivedKeep` is moved aside and replaced with a symlink to an
+                        //    unrelated Gravel stage must still fail closed on `ActiveKeep` while
+                        //    keeping BOTH the unrelated stage's own path and the replaced path
+                        //    authorized for Gravel (classic AND BTB, plus cataloged BTB direct).
+                        let keep_arch_c = rec_root.join("StageStorage/ArchivedKeepC");
+                        let keep_aside_c = rec_root.join("StageStorage/ArchivedKeepCAside");
+                        let keep_unrel_c = rec_root.join("StageStorage/UnrelatedKeepC");
+                        let _ = std::fs::remove_dir_all(&keep_aside_c);
+                        for d in [&keep_arch_c, &keep_unrel_c] {
+                            let _ = std::fs::create_dir_all(d);
+                        }
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.col"),
+                            keep_arch_c.join("TrackKeep.col"),
+                        )
+                        .unwrap();
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.mat"),
+                            keep_arch_c.join("TrackKeep.mat"),
+                        )
+                        .unwrap();
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.col"),
+                            keep_unrel_c.join("TrackKeep.col"),
+                        )
+                        .unwrap();
+                        let active_keep_c = rec_root.join("Maps/ActiveKeepC");
+                        let _ = std::fs::remove_file(&active_keep_c);
+                        symlink(&keep_arch_c, &active_keep_c).unwrap();
+                        let _ = rec_menu.garage_setup_override_for(
+                            &car_sgc,
+                            "Maps/ActiveKeepC/TrackKeep",
+                            "dry",
+                        );
+                        std::fs::remove_file(keep_arch_c.join("TrackKeep.mat")).unwrap();
+                        std::fs::rename(&keep_arch_c, &keep_aside_c).unwrap();
+                        symlink(&keep_unrel_c, &keep_arch_c).unwrap();
+                        assert!(
+                            rec_menu
+                                .garage_setup_override_for(
+                                    &car_sgc,
+                                    "Maps/ActiveKeepC/TrackKeep",
+                                    "dry",
+                                )
+                                .is_none(),
+                            "kept observed classic alias ActiveKeepC/TrackKeep must still fail closed"
+                        );
+                        for ok_spec in [
+                            "StageStorage/UnrelatedKeepC/TrackKeep",
+                            "StageStorage/ArchivedKeepC/TrackKeep",
+                        ] {
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(&car_sgc, ok_spec, "dry"),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "kept classic alias must NOT poison unrelated Gravel stage via {ok_spec}"
+                            );
+                        }
+
+                        if shipped_bareyo.join("objectlist.ini").is_file() {
+                            let keep_arch_b = rec_root.join("StageStorage/ArchivedKeepB");
+                            let keep_aside_b = rec_root.join("StageStorage/ArchivedKeepBAside");
+                            let keep_unrel_b = rec_root.join("StageStorage/UnrelatedKeepB");
+                            let _ = std::fs::remove_dir_all(&keep_aside_b);
+                            for d in [&keep_arch_b, &keep_unrel_b] {
+                                let _ = std::fs::create_dir_all(d);
+                                for f in ["objectlist.ini", "materials.ini"] {
+                                    if shipped_bareyo.join(f).is_file() {
+                                        std::fs::copy(shipped_bareyo.join(f), d.join(f)).unwrap();
+                                    }
+                                }
+                            }
+                            std::fs::write(
+                                keep_arch_b.join("track.ini"),
+                                "[INFO]\nphysics=snow\n",
+                            )
+                            .unwrap();
+                            let active_keep_b = rec_root.join("RX_CONTENT/Tracks/ActiveKeepB");
+                            let _ = std::fs::remove_file(&active_keep_b);
+                            symlink(&keep_arch_b, &active_keep_b).unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "RX_CONTENT/Tracks/ActiveKeepB",
+                                "dry",
+                            );
+                            std::fs::remove_file(keep_arch_b.join("track.ini")).unwrap();
+                            std::fs::rename(&keep_arch_b, &keep_aside_b).unwrap();
+                            symlink(&keep_unrel_b, &keep_arch_b).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "RX_CONTENT/Tracks/ActiveKeepB",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "kept observed BTB alias ActiveKeepB must still fail closed"
+                            );
+                            for ok_spec in [
+                                "StageStorage/UnrelatedKeepB",
+                                "StageStorage/ArchivedKeepB",
+                            ] {
+                                assert!(
+                                    matches!(
+                                        rec_menu.garage_setup_override_for(
+                                            &car_sgc,
+                                            ok_spec,
+                                            "dry",
+                                        ),
+                                        Some(super::LaunchSetupOverride::Garage {
+                                            surface: rbr_physics::StageSurface::Gravel,
+                                            ..
+                                        })
+                                    ),
+                                    "kept BTB alias must NOT poison unrelated Gravel BTB stage via {ok_spec}"
+                                );
+                            }
+
+                            // 2. Dotted BTB alias (`Route.v2 -> Archive`) removed while `Archive` is
+                            //    repointed at BTB `Route/` beside classic `Route.col` must NEVER
+                            //    reinterpret the vanished `Route.v2` through `Route.col`.
+                            let dot_arch = rec_root.join("StageStorage/DotBtbArch");
+                            let dot_aside = rec_root.join("StageStorage/DotBtbArchAside");
+                            let dot_sib = rec_root.join("RX_CONTENT/Tracks/DotRoute");
+                            let dot_obs = rec_root.join("RX_CONTENT/Tracks/DotRoute.v2");
+                            let _ = std::fs::remove_dir_all(&dot_aside);
+                            let _ = std::fs::remove_file(&dot_obs);
+                            for d in [&dot_arch, &dot_sib] {
+                                let _ = std::fs::create_dir_all(d);
+                                for f in ["objectlist.ini", "materials.ini"] {
+                                    if shipped_bareyo.join(f).is_file() {
+                                        std::fs::copy(shipped_bareyo.join(f), d.join(f)).unwrap();
+                                    }
+                                }
+                            }
+                            std::fs::write(dot_arch.join("track.ini"), "[INFO]\nphysics=snow\n")
+                                .unwrap();
+                            std::fs::copy(
+                                game_root.join("Maps/track-13_O.col"),
+                                dot_sib.with_extension("col"),
+                            )
+                            .unwrap();
+                            symlink(&dot_arch, &dot_obs).unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "RX_CONTENT/Tracks/DotRoute.v2",
+                                "dry",
+                            );
+                            std::fs::remove_file(&dot_obs).unwrap();
+                            std::fs::remove_file(dot_arch.join("track.ini")).unwrap();
+                            std::fs::rename(&dot_arch, &dot_aside).unwrap();
+                            symlink(&dot_sib, &dot_arch).unwrap();
+                            for ok_spec in [
+                                "RX_CONTENT/Tracks/DotRoute",
+                                "StageStorage/DotBtbArch",
+                            ] {
+                                assert!(
+                                    matches!(
+                                        rec_menu.garage_setup_override_for(
+                                            &car_sgc,
+                                            ok_spec,
+                                            "dry",
+                                        ),
+                                        Some(super::LaunchSetupOverride::Garage {
+                                            surface: rbr_physics::StageSurface::Gravel,
+                                            ..
+                                        })
+                                    ),
+                                    "vanished dotted BTB route DotRoute.v2 must NOT reinterpret through DotRoute.col and block {ok_spec}"
+                                );
+                            }
+
+                            // 3. Directly observed/cataloged BTB folder moved aside and replaced by
+                            //    a symlink to an unrelated Gravel BTB folder must still fail closed
+                            //    on the old direct spelling while leaving the unrelated folder's
+                            //    own path authorized for Gravel.
+                            let cat_arch = rec_root.join("RX_CONTENT/Tracks/ArchivedCatBtb");
+                            let cat_aside = rec_root.join("StageStorage/ArchivedCatBtbAside");
+                            let cat_gen = rec_root.join("RX_CONTENT/Tracks/GenuineCatBtb");
+                            let _ = std::fs::remove_dir_all(&cat_aside);
+                            for d in [&cat_arch, &cat_gen] {
+                                let _ = std::fs::create_dir_all(d);
+                                for f in ["objectlist.ini", "materials.ini"] {
+                                    if shipped_bareyo.join(f).is_file() {
+                                        std::fs::copy(shipped_bareyo.join(f), d.join(f)).unwrap();
+                                    }
+                                }
+                            }
+                            std::fs::write(cat_arch.join("track.ini"), "[INFO]\nphysics=snow\n")
+                                .unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "RX_CONTENT/Tracks/ArchivedCatBtb",
+                                "dry",
+                            );
+                            std::fs::remove_file(cat_arch.join("track.ini")).unwrap();
+                            std::fs::rename(&cat_arch, &cat_aside).unwrap();
+                            symlink(&cat_gen, &cat_arch).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "RX_CONTENT/Tracks/ArchivedCatBtb",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "directly observed ArchivedCatBtb spelling must still fail closed"
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "RX_CONTENT/Tracks/GenuineCatBtb",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "directly observed ArchivedCatBtb replaced by symlink must NOT contaminate GenuineCatBtb direct path"
                             );
                         }
                     }
