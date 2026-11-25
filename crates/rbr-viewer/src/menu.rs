@@ -171,11 +171,11 @@ pub struct LauncherMenu {
     /// `(car_folder, car_sgc_rel, stage_spec_opt, condition_idx)` for which the currently loaded
     /// `setup_doc` / `setup_identity` / `setup_surface` was authoritatively verified.
     setup_selection_context: Option<(String, String, Option<String>, usize)>,
-    /// Canonical and logical stage base paths paired with stage kind (`is_btb`) previously
-    /// observed with explicit surface metadata (`.mat` or BTB `track.ini` `[INFO].physics`).
-    /// Persists across stage/car/weather changes and resets so losing a stage's surface sidecar is
-    /// never mistaken for a genuine `.col`-only Gravel default, without ever cross-matching
-    /// classic and BTB stages.
+    /// Observed logical stage base routes (`stable`, safely-collapsed) paired with stage kind
+    /// (`is_btb`) previously observed with explicit surface metadata (`.mat` or BTB `track.ini`
+    /// `[INFO].physics`). Kept strictly separate from historical canonical target snapshots so
+    /// moving an old canonical target aside and replacing it with a symlink to an unrelated stage
+    /// never poisons the unrelated stage even when queried through the replacement symlink.
     stages_expecting_explicit_surface: RefCell<HashSet<(PathBuf, bool)>>,
     /// Every observed stage base route (`stable_path`, `obs_mask`, `was_btb`). On a
     /// `DefaultFallback` fast-set miss, live OS canonicalization matches equivalent spellings that
@@ -309,13 +309,17 @@ impl LauncherMenu {
             let stage_base = resolve_menu_stage_base(game_root, &st.spec);
             if stage_base_has_explicit_sidecar(&stage_base) {
                 let lookup = stage_expectation_keys(&stage_base);
-                for key in lookup.keys.into_iter().chain(lookup.ambiguous_aliases) {
+                for key in lookup.logical_keys {
                     stages_expecting_explicit_surface.insert((key, lookup.is_btb));
                 }
                 if !stages_expecting_recorded_bases.contains(&lookup.recorded_entry) {
                     stages_expecting_recorded_bases.push(lookup.recorded_entry);
                 }
-                for ck in lookup.canonical_keys {
+                for ck in lookup
+                    .canonical_keys
+                    .into_iter()
+                    .chain(lookup.ambiguous_aliases)
+                {
                     if lookup.is_btb {
                         if !stages_expecting_btb_snapshots.contains(&ck) {
                             stages_expecting_btb_snapshots.push(ck);
@@ -451,7 +455,7 @@ impl LauncherMenu {
 
     fn record_stage_expectation_entries(&self, lookup: &StageExpectationLookup) {
         let mut set = self.stages_expecting_explicit_surface.borrow_mut();
-        for key in lookup.keys.iter().chain(lookup.ambiguous_aliases.iter()) {
+        for key in &lookup.logical_keys {
             set.insert((key.clone(), lookup.is_btb));
         }
         drop(set);
@@ -461,18 +465,26 @@ impl LauncherMenu {
         }
         drop(recorded);
         // Keep historical canonical snapshots separate from live logical routes: they are only
-        // revalidated inside the same physical non-symlink directory for case-only renames, and
-        // never follow symlinks placed where a removed/moved directory used to live.
+        // revalidated inside real non-symlink directories for case-only renames, and never follow
+        // symlinks placed where a removed/moved directory used to live.
         if lookup.is_btb {
             let mut btb_snaps = self.stages_expecting_btb_snapshots.borrow_mut();
-            for ck in &lookup.canonical_keys {
+            for ck in lookup
+                .canonical_keys
+                .iter()
+                .chain(lookup.ambiguous_aliases.iter())
+            {
                 if !btb_snaps.contains(ck) {
                     btb_snaps.push(ck.clone());
                 }
             }
         } else {
             let mut classic_snaps = self.stages_expecting_classic_snapshots.borrow_mut();
-            for ck in &lookup.canonical_keys {
+            for ck in lookup
+                .canonical_keys
+                .iter()
+                .chain(lookup.ambiguous_aliases.iter())
+            {
                 if let (Some(parent), Some(name)) = (ck.parent(), ck.file_name()) {
                     let snap = (parent.to_path_buf(), name.to_os_string());
                     if !classic_snaps.contains(&snap) {
@@ -486,16 +498,15 @@ impl LauncherMenu {
     fn stage_matches_recorded_expectation(
         &self,
         query_stage_base: &Path,
-        query_keys: &[PathBuf],
+        query_logical_keys: &[PathBuf],
         query_canonical_keys: &[PathBuf],
         query_ambiguous_aliases: &[PathBuf],
     ) -> bool {
         let q_is_btb = rbr_formats::btb::is_btb_stage_dir(query_stage_base);
         let set = self.stages_expecting_explicit_surface.borrow();
-        if query_keys.iter().any(|k| set.contains(&(k.clone(), q_is_btb)))
-            || query_ambiguous_aliases
-                .iter()
-                .any(|k| set.contains(&(k.clone(), q_is_btb)))
+        if query_logical_keys
+            .iter()
+            .any(|k| set.contains(&(k.clone(), q_is_btb)))
         {
             return true;
         }
@@ -524,7 +535,7 @@ impl LauncherMenu {
                 continue;
             }
             let live_residual = normalize_for_live_canonical(stable_path, obs_mask);
-            if query_keys.iter().any(|k| k == &live_residual) {
+            if query_logical_keys.iter().any(|k| k == &live_residual) {
                 return true;
             }
             if stage_canonical_keys_cached(
@@ -625,7 +636,7 @@ impl LauncherMenu {
             Some(StageSurfaceOutcome::DefaultFallback(st)) => {
                 if self.stage_matches_recorded_expectation(
                     &stage_base,
-                    &lookup.keys,
+                    &lookup.logical_keys,
                     &lookup.canonical_keys,
                     &lookup.ambiguous_aliases,
                 ) {
@@ -4379,7 +4390,7 @@ fn stage_canonical_keys_with_aliases(stage_base: &Path) -> (Vec<PathBuf>, Vec<Pa
 }
 
 struct StageExpectationLookup {
-    keys: Vec<PathBuf>,
+    logical_keys: Vec<PathBuf>,
     recorded_entry: (PathBuf, Vec<bool>, bool),
     canonical_keys: Vec<PathBuf>,
     ambiguous_aliases: Vec<PathBuf>,
@@ -4391,18 +4402,13 @@ fn stage_expectation_keys(stage_base: &Path) -> StageExpectationLookup {
     let stable = normalize_stable_path(stage_base);
     let (collapsed, obs_mask) = normalize_path_with_parent_mask(stage_base, None);
     let (canonical_keys, ambiguous_aliases) = stage_canonical_keys_with_aliases(stage_base);
-    let mut keys = Vec::with_capacity(2 + canonical_keys.len());
-    keys.push(stable.clone());
-    if !keys.contains(&collapsed) {
-        keys.push(collapsed);
-    }
-    for ck in &canonical_keys {
-        if !keys.contains(ck) {
-            keys.push(ck.clone());
-        }
+    let mut logical_keys = Vec::with_capacity(2);
+    logical_keys.push(stable.clone());
+    if collapsed != stable {
+        logical_keys.push(collapsed);
     }
     StageExpectationLookup {
-        keys,
+        logical_keys,
         recorded_entry: (stable, obs_mask, is_btb),
         canonical_keys,
         ambiguous_aliases,

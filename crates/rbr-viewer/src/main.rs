@@ -6382,6 +6382,20 @@ mod tests {
                             ),
                             "replacing moved historical RealHist dir with symlink to UnrelatedHist must NOT block UnrelatedHist Gravel override"
                         );
+                        assert!(
+                            matches!(
+                                rec_menu.garage_setup_override_for(
+                                    &car_sgc,
+                                    "StageStorage/RealHist/Track_hist",
+                                    "dry",
+                                ),
+                                Some(super::LaunchSetupOverride::Garage {
+                                    surface: rbr_physics::StageSurface::Gravel,
+                                    ..
+                                })
+                            ),
+                            "querying UnrelatedHist through replacement symlink at moved historical RealHist path must NOT hit fast-set historical key"
+                        );
                         // Also verify classic stem with extensionless symlink to an unrelated
                         // no-track.ini BTB stage does NOT block the unrelated BTB stage!
                         let shipped_bareyo = game_root.join("RX_CONTENT/Tracks/Bareyo");
@@ -6466,6 +6480,20 @@ mod tests {
                                     })
                                 ),
                                 "replacing moved historical BTB dir with symlink to UnrelatedBtbNoIni must NOT block UnrelatedBtbNoIni Gravel override"
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "StageStorage/OldBtbHist",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "querying UnrelatedBtbNoIni through replacement symlink at moved historical OldBtbHist path must NOT hit fast-set historical key"
                             );
                         }
 
