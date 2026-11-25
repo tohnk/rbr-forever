@@ -7813,8 +7813,12 @@ mod tests {
                     let gravel_stage = stage_at(&gravel);
                     pairs.push((btb, hop, gravel, gravel_stage, folded));
                 }
-                let tmp_anc = cur_anc.with_file_name("__r33_case_anc_tmp__");
+                let tmp_anc = cur_anc.with_file_name(format!(
+                    "__r33_case_anc_tmp_{}__",
+                    std::process::id()
+                ));
                 let low_anc = cur_anc.with_file_name(anc_name.to_ascii_lowercase());
+                let _ = std::fs::remove_dir_all(&tmp_anc);
                 std::fs::rename(cur_anc, &tmp_anc).unwrap();
                 std::fs::rename(&tmp_anc, &low_anc).unwrap();
                 // Refresh the Garage pack identity to the post-rename path while retaining the
