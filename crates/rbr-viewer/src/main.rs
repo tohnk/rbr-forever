@@ -5545,72 +5545,21 @@ mod tests {
                     }
                     rec_menu.open = true;
                     rec_menu.active_hotseat = None;
-
-                    // 4. Non-regular `.mat` (POSIX FIFO without writer) must NOT block `[4]` /
-                    //    `resolve_stage_surface_detailed` / `load_stage`, and must fail closed!
-                    //    Run each check inside a bounded watchdog that unblocks and panics promptly
-                    //    if a regression ever blocks on the FIFO.
-                    let fifo_base = rec_root.join("Maps/fifo_stage");
-                    std::fs::copy(
-                        game_root.join("Maps/track-13_O.col"),
-                        fifo_base.with_extension("col"),
-                    )
-                    .unwrap();
-                    let fifo_mat = fifo_base.with_extension("mat");
-                    let _ = std::fs::remove_file(&fifo_mat);
-                    let mkfifo_status = std::process::Command::new("mkfifo")
-                        .arg(&fifo_mat)
-                        .status()
-                        .expect("spawn mkfifo");
-                    assert!(mkfifo_status.success(), "mkfifo failed");
-                    let run_bounded_fifo = |label: &str,
-                                            fifo_path: &std::path::Path,
-                                            work: Box<dyn FnOnce() -> bool + Send>| {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let worker = std::thread::spawn(move || {
-                            let ok = work();
-                            let _ = tx.send(ok);
-                        });
-                        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                            Ok(ok) => {
-                                worker.join().unwrap();
-                                assert!(ok, "{label}: expected fail-closed result on FIFO .mat");
-                            }
-                            Err(_) => {
-                                let _ = std::fs::OpenOptions::new().write(true).open(fifo_path);
-                                let _ = worker.join();
-                                let _ = std::fs::remove_file(fifo_path);
-                                panic!("{label}: blocked on FIFO .mat for >2s!");
-                            }
-                        }
-                    };
-                    {
-                        let fb = fifo_base.clone();
-                        let db = full_db.clone();
-                        run_bounded_fifo(
-                            "resolve_stage_surface_detailed",
-                            &fifo_mat,
-                            Box::new(move || {
-                                rbr_physics::StageCollision::resolve_stage_surface_detailed(
-                                    &fb, "dry", "new", &db,
-                                )
-                                .is_none()
-                            }),
-                        );
-                    }
-                    {
-                        let fb = fifo_base.clone();
-                        let db = full_db.clone();
-                        run_bounded_fifo(
-                            "StageCollision::load_stage",
-                            &fifo_mat,
-                            Box::new(move || {
-                                rbr_physics::StageCollision::load_stage(&fb, "dry", "new", db)
-                                    .is_err()
-                            }),
-                        );
-                    }
-                    let _ = std::fs::remove_file(&fifo_mat);
+                    // Equivalent `..` spelling through a real non-symlink directory (`Maps/Plain/..`)
+                    // must STILL match the recorded `Maps/SnowMounted/track-777_N` expectation after
+                    // symlink retargeting!
+                    let plain_dir = rec_root.join("Maps/Plain");
+                    let _ = std::fs::create_dir_all(&plain_dir);
+                    assert!(
+                        rec_menu
+                            .garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/Plain/../SnowMounted/track-777_N",
+                                "dry",
+                            )
+                            .is_none(),
+                        "equivalent Maps/Plain/../SnowMounted/track-777_N must not bypass retargeted mount expectation"
+                    );
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
                     //     its explicit-sidecar expectation even after the broken link is removed:
@@ -5919,5 +5868,114 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&saves_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_sidecar_nonblocking_subprocess() {
+        const ENV_ROOT: &str = "RBR_FIFO_SUBPROC_ROOT";
+        if let Some(root_os) = std::env::var_os(ENV_ROOT) {
+            let root = std::path::PathBuf::from(root_os);
+            let stage_base = root.join("Maps/fifo_stage");
+            let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&root).expect("open fifo root vfs");
+            let db = rbr_physics::SurfaceDatabase::load_from_vfs(&vfs).expect("load surface db");
+            assert_eq!(
+                rbr_physics::StageCollision::resolve_stage_surface_detailed(
+                    &stage_base,
+                    "dry",
+                    "new",
+                    &db,
+                ),
+                None,
+                "FIFO .mat must fail closed without blocking"
+            );
+            assert!(
+                rbr_physics::StageCollision::load_stage(&stage_base, "dry", "new", db).is_err(),
+                "StageCollision::load_stage on FIFO .mat must return Err without blocking"
+            );
+            let mut menu = super::LauncherMenu::new(
+                &root,
+                root.join("saves"),
+                None,
+                None,
+                "dry",
+                false,
+                true,
+            );
+            menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                spec: "Maps/fifo_stage".to_string(),
+                display_name: "FIFO Stage".to_string(),
+                surface_hint: "GRAVEL".to_string(),
+                length_km: 1.0,
+                kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+            });
+            menu.selected_stage = menu.catalog.stages.len() - 1;
+            assert!(
+                !menu.reload_setup_for_selected_car(),
+                "Garage reload on FIFO .mat must fail closed without blocking"
+            );
+            assert!(menu.selected_setup_identity().is_none());
+            return;
+        }
+
+        let game_root = std::path::PathBuf::from("../../out/rbr_game");
+        if !game_root.join("Maps/track-13_O.col").is_file() {
+            return;
+        }
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).expect("open game_root");
+        let phys_lsp = vfs
+            .read("physics/physics.lsp")
+            .expect("physics/physics.lsp in shipped vfs");
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "rbr_test_fifo_subproc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(tmp_root.join("Physics")).unwrap();
+        std::fs::create_dir_all(tmp_root.join("Maps")).unwrap();
+        std::fs::write(tmp_root.join("Physics/physics.lsp"), &phys_lsp).unwrap();
+        std::fs::copy(
+            game_root.join("Maps/track-13_O.col"),
+            tmp_root.join("Maps/fifo_stage.col"),
+        )
+        .unwrap();
+        let fifo_mat = tmp_root.join("Maps/fifo_stage.mat");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_mat)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::fifo_sidecar_nonblocking_subprocess",
+                "--nocapture",
+            ])
+            .env(ENV_ROOT, &tmp_root)
+            .spawn()
+            .expect("spawn FIFO probe subprocess");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let child_status = loop {
+            match child.try_wait().expect("poll FIFO probe subprocess") {
+                Some(st) => break Some(st),
+                None if std::time::Instant::now() >= deadline => break None,
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        let Some(st) = child_status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            panic!("FIFO sidecar subprocess hung past 3s deadline and was killed");
+        };
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        assert!(
+            st.success(),
+            "FIFO sidecar subprocess exited with failure: {st}"
+        );
     }
 }

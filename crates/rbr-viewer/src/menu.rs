@@ -3853,10 +3853,22 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
-        // Strip `.` only; NEVER lexically collapse `..` across normal segments because a preceding
-        // directory component may be a symlink (e.g. `Maps/Mount/../track-4_O` != `Maps/track-4_O`).
-        if !matches!(comp, Component::CurDir) {
-            out.push(comp.as_os_str());
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Collapse `..` ONLY when the preceding component is a confirmed physical
+                // non-symlink directory (`lstat` -> `is_dir() == true`, which is `false` for
+                // symlinks even when they point to directories). That keeps `Maps/Plain/../Mount`
+                // equivalent to `Maps/Mount` without aliasing `Maps/Mount/../other` across symlinks.
+                if matches!(out.components().next_back(), Some(Component::Normal(_)))
+                    && fs::symlink_metadata(&out).is_ok_and(|m| m.is_dir())
+                {
+                    out.pop();
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
     out
