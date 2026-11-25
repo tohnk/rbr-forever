@@ -1333,17 +1333,62 @@ fn r2_zero_hs_bump_thermal_overflow_range_keys_asymmetric_rebound_and_handbrake(
     let ev_m02 = w_plat.evaluate_suspension(0.20, -0.20, 0.0);
     assert!((ev_m02.damper_force_n - 1_074.0).abs() < 1e-2);
 
-    // 4d. Garage import (`clamp_to_ranges`) must NOT snap valid sub-grid HS rebound (`0.004`) to `0.0`.
+    // 4d. Garage import (`clamp_to_ranges`) must NOT snap valid sub-grid HS rebound (`0.004`)
+    //     or sub-grid `BumpHighSpeedBreak` (`0.0004`) to `0.0`.
     let mut s_sub = c3.extract_setup();
     s_sub.high_speed_break_rebound_front_ngp = Some(0.004);
+    s_sub.corners[0].bump_high_speed_break = 0.0004;
     s_sub.clamp_to_ranges(&c3.setup_ranges);
     assert!(
         (s_sub.high_speed_break_rebound_front_ngp.unwrap() - 0.004).abs() < 1e-6,
         "garage import must preserve valid sub-grid HS rebound break 0.004, got {:?}",
         s_sub.high_speed_break_rebound_front_ngp
     );
+    assert!(
+        (s_sub.corners[0].bump_high_speed_break - 0.0004).abs() < 1e-6,
+        "garage import must preserve valid sub-grid bump HS break 0.0004, got {}",
+        s_sub.corners[0].bump_high_speed_break
+    );
     let mut c3_sub = c3.clone();
     c3_sub.apply_setup(&s_sub);
     assert!(c3_sub.wheels[0].hs_rebound_enabled);
     assert!((c3_sub.wheels[0].evaluate_suspension(0.20, 0.5, 0.0).damper_force_n + 2_480.0).abs() < 1.0);
+    assert!((c3_sub.wheels[0].evaluate_suspension(0.20, -1.0, 0.0).damper_force_n - 4_130.0).abs() < 1.0);
+
+    // 4e. Round-4 stress edge cases: inverted strut (`inner > outer`) never panics, extreme
+    //     `Performance_NGP=1e20` stays finite, `HelperSpringStiffness=1e38` stays finite on live
+    //     `apply_setup`, and `DampBumpHiSpeedMin=Max=0` HS rebound matches native on both paths.
+    let ov_perf = WheelTyreOverride {
+        performance: Some(1.0e20),
+        ..WheelTyreOverride::default()
+    };
+    let perf_tyre = base_tyre.with_car_ngp_overrides(1_300.0, &ov_perf);
+    assert!(perf_tyre.cornering_stiffness.iter().all(|v| v.is_finite()));
+    assert!(perf_tyre.traction_stiffness.iter().all(|v| v.is_finite()));
+
+    let mut c3_inv = c3.clone();
+    c3_inv.wheels[0].inner_bump_pos = 0.50;
+    c3_inv.wheels[0].outer_droop_pos = 0.32;
+    let mut sim_inv = VehicleSim::new(c3_inv, base_tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..4 {
+        sim_inv.step_fixed_once(&stage, CarInputs::default());
+        assert!(sim_inv.state.cog_pos_phys.is_finite());
+    }
+
+    let mut c3_help = c3.clone();
+    c3_help.setup_ranges.corners[0].helper_spring_stiffness.max = 1.0e38;
+    let mut s_help = c3_help.extract_setup();
+    s_help.corners[0].helper_spring_stiffness = 1.0e38;
+    c3_help.apply_setup(&s_help);
+    assert!(c3_help.wheels[0].evaluate_suspension(0.20, 0.0, 0.0).spring_force_n.is_finite());
+
+    let mut c3_zero_hs = c3.clone();
+    c3_zero_hs.setup_ranges.corners[0].damping_bump_high_speed = rbr_formats::setup::RangeSpec::new(0.0, 0.0, 0.0);
+    c3_zero_hs.setup_ranges.corners[1].damping_bump_high_speed = rbr_formats::setup::RangeSpec::new(0.0, 0.0, 0.0);
+    let mut s_zhs = c3_zero_hs.extract_setup();
+    s_zhs.high_speed_break_rebound_front_ngp = Some(0.30);
+    s_zhs.high_speed_damping_rebound_front_ngp = Some(4_960.0);
+    c3_zero_hs.apply_setup(&s_zhs);
+    assert!(c3_zero_hs.wheels[0].hs_rebound_enabled && c3_zero_hs.wheels[0].damp_rebound_hs == 0.0);
+    assert!((c3_zero_hs.wheels[0].evaluate_suspension(0.20, 1.0, 0.0).damper_force_n + 1_737.0).abs() < 1.0);
 }

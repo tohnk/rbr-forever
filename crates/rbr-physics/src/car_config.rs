@@ -1252,6 +1252,7 @@ impl CarPhysicsConfig {
     pub fn apply_setup(&mut self, setup: &rbr_formats::setup::CarSetupDoc) {
         use rbr_formats::setup::validate_ngp_setup_bounds;
 
+        let raw_setup = setup;
         let mut validated = setup.clone();
         let center_topo = diff_topology_for(
             self.drive.drivetrain,
@@ -1349,44 +1350,50 @@ impl CarPhysicsConfig {
         for (i, w) in self.wheels.iter_mut().enumerate() {
             let c = setup.corners[i];
             let cr = self.setup_ranges.corners[i];
-            w.spring_length = c.spring_length.clamp(0.05, 0.80);
-            w.spring_stiffness = c.spring_stiffness.clamp(1_000.0, 250_000.0);
-            w.helper_spring_length = c.helper_spring_length.clamp(0.0, 0.30);
-            w.helper_stiffness = c.helper_spring_stiffness.max(0.0);
+            w.spring_length = c.spring_length.clamp(0.0, 2.0);
+            w.spring_stiffness = c.spring_stiffness.clamp(0.0, 1_000_000.0);
+            w.helper_spring_length = c.helper_spring_length.clamp(0.0, 2.0);
+            w.helper_stiffness = c.helper_spring_stiffness.clamp(0.0, 1_000_000.0);
             w.top_mount_slot = c.top_mount_slot;
             w.strut_platform_height = c.strut_platform_height.clamp(-0.10, 0.20);
-            w.damp_bump_ls = c.damping_bump.clamp(0.0, 25_000.0);
-            w.damp_rebound_ls = c.damping_rebound.clamp(0.0, 25_000.0);
-            w.damp_bump_hs = c.damping_bump_high_speed.clamp(0.0, 25_000.0);
-            w.bump_hs_break = c.bump_high_speed_break.clamp(0.0, 2.0);
+            w.damp_bump_ls = c.damping_bump.clamp(0.0, 1_000_000.0);
+            w.damp_rebound_ls = c.damping_rebound.clamp(0.0, 1_000_000.0);
+            w.damp_bump_hs = c.damping_bump_high_speed.clamp(0.0, 1_000_000.0);
+            w.bump_hs_break = c.bump_high_speed_break.clamp(0.0, 100.0);
 
-            // Per-axle high-speed rebound (`NGP.dll!0x100599d0` lines 171-176):
-            // Enabled ONLY when `(Features_NGP & 0x10000) != 0` and both axle keys are positive.
+            // Per-axle high-speed rebound (`NGP.dll!0x10059ce6–0x10059d56`):
+            // Check raw setup values `> 0.0` FIRST, then clamp per corner via `0x10006610`.
             let (hs_reb_brk_opt, hs_reb_damp_opt) = if w.is_front {
                 (
-                    setup.high_speed_break_rebound_front_ngp,
-                    setup.high_speed_damping_rebound_front_ngp,
+                    raw_setup.high_speed_break_rebound_front_ngp,
+                    raw_setup.high_speed_damping_rebound_front_ngp,
                 )
             } else {
                 (
-                    setup.high_speed_break_rebound_rear_ngp,
-                    setup.high_speed_damping_rebound_rear_ngp,
+                    raw_setup.high_speed_break_rebound_rear_ngp,
+                    raw_setup.high_speed_damping_rebound_rear_ngp,
                 )
             };
             if (self.features_ngp & 0x10000) != 0
-                && let (Some(brk), Some(damp)) = (hs_reb_brk_opt, hs_reb_damp_opt)
+                && let (Some(mut brk), Some(mut damp)) = (hs_reb_brk_opt, hs_reb_damp_opt)
                 && brk.is_finite()
                 && damp.is_finite()
                 && brk > 0.0
                 && damp > 0.0
             {
-                let brk_lo = cr.bump_high_speed_break.min.min(cr.bump_high_speed_break.max);
-                let brk_hi = cr.bump_high_speed_break.min.max(cr.bump_high_speed_break.max);
-                let damp_lo = cr.damping_bump_high_speed.min.min(cr.damping_bump_high_speed.max);
-                let damp_hi = cr.damping_bump_high_speed.min.max(cr.damping_bump_high_speed.max);
+                let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                    &mut brk,
+                    cr.bump_high_speed_break.min,
+                    cr.bump_high_speed_break.max,
+                );
+                let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                    &mut damp,
+                    cr.damping_bump_high_speed.min,
+                    cr.damping_bump_high_speed.max,
+                );
                 w.hs_rebound_enabled = true;
-                w.rebound_hs_break = brk.clamp(brk_lo, brk_hi);
-                w.damp_rebound_hs = damp.clamp(damp_lo, damp_hi);
+                w.rebound_hs_break = brk.clamp(0.0, 100.0);
+                w.damp_rebound_hs = damp.clamp(0.0, 1_000_000.0);
             } else {
                 w.hs_rebound_enabled = false;
                 w.rebound_hs_break = 0.0;
@@ -2909,26 +2916,26 @@ fn parse_wheel(
     let spring_length = clamp_sd_range(
         finite_f32_opt(sd_setup.and_then(|b| b.field_f64("SpringLength"))).unwrap_or(0.260),
         corner_ranges.spring_length,
-        0.05,
-        0.80,
+        0.0,
+        2.0,
     );
     let spring_stiffness = clamp_sd_range(
         finite_f32_opt(sd_setup.and_then(|b| b.field_f64("SpringStiffness"))).unwrap_or(36_000.0),
         corner_ranges.spring_stiffness,
-        1_000.0,
-        250_000.0,
+        0.0,
+        1_000_000.0,
     );
     let helper_stiffness = clamp_sd_range(
         finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringStiffness"))).unwrap_or(0.0),
         corner_ranges.helper_spring_stiffness,
         0.0,
-        250_000.0,
+        1_000_000.0,
     );
     let helper_length = clamp_sd_range(
         finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringLength"))).unwrap_or(0.06),
         corner_ranges.helper_spring_length,
         0.0,
-        0.30,
+        2.0,
     );
     let helper_min_length = finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringMinLength")))
         .unwrap_or(helper_length * 0.4)
@@ -2939,13 +2946,15 @@ fn parse_wheel(
             .and_then(|b| b.field_f64("InnerBumpRubberPos"))
             .or_else(|| w_opt.and_then(|b| b.field_f64("InnerBumpRubberPos"))),
     )
-    .unwrap_or(0.15);
+    .unwrap_or(0.15)
+    .clamp(0.01, 0.80);
     let outer_droop = finite_f32_opt(
         sd_def
             .and_then(|b| b.field_f64("OuterBumpRubberPos"))
             .or_else(|| w_opt.and_then(|b| b.field_f64("OuterBumpRubberPos"))),
     )
-    .unwrap_or(0.34);
+    .unwrap_or(0.34)
+    .clamp(inner_bump + 0.05, 1.20);
     let droop_stiffness = finite_f32_opt(sd_def.and_then(|b| b.field_f64("DroopStiffness")))
         .unwrap_or(600_000.0)
         .clamp(50_000.0, 1_200_000.0);
@@ -2956,13 +2965,13 @@ fn parse_wheel(
         finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingBump"))).unwrap_or(3800.0),
         corner_ranges.damping_bump,
         0.0,
-        25_000.0,
+        1_000_000.0,
     );
     let bump_hs_break = clamp_sd_range(
         finite_f32_opt(sd_setup.and_then(|b| b.field_f64("BumpHighSpeedBreak"))).unwrap_or(0.30),
         corner_ranges.bump_high_speed_break,
         0.0,
-        2.0,
+        100.0,
     );
     let damp_bump_hs = clamp_sd_range(
         finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingBumpHighSpeed"))).unwrap_or(
@@ -2974,42 +2983,36 @@ fn parse_wheel(
         ),
         corner_ranges.damping_bump_high_speed,
         0.0,
-        25_000.0,
+        1_000_000.0,
     );
     let damp_rebound_ls = clamp_sd_range(
         finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingRebound"))).unwrap_or(4200.0),
         corner_ranges.damping_rebound,
         0.0,
-        25_000.0,
+        1_000_000.0,
     );
 
-    // Exact `NGP.dll!0x100599d0` lines 171-176: high-speed rebound is enabled ONLY when
-    // `(Features_NGP & 0x10000) != 0` and both rebound HS break & damping keys are positive.
-    // Otherwise rebound remains single-slope (`damp_rebound_ls`) at all velocities.
+    // Exact `NGP.dll!0x10059ce6–0x10059d56`: high-speed rebound is enabled ONLY when
+    // `(Features_NGP & 0x10000) != 0` and both raw axle keys are positive; then each corner
+    // clamps break & damping via `0x10006610`.
     let (rebound_hs_break_opt, damp_rebound_hs_opt) = hs_rebound;
     let hs_rebound_enabled = (features_ngp & 0x10000) != 0
-        && rebound_hs_break_opt.is_some_and(|v| v > 0.0)
-        && damp_rebound_hs_opt.is_some_and(|v| v > 0.0);
+        && rebound_hs_break_opt.is_some_and(|v| v.is_finite() && v > 0.0)
+        && damp_rebound_hs_opt.is_some_and(|v| v.is_finite() && v > 0.0);
     let (rebound_hs_break, damp_rebound_hs) = if hs_rebound_enabled {
-        let brk_lo = corner_ranges
-            .bump_high_speed_break
-            .min
-            .min(corner_ranges.bump_high_speed_break.max);
-        let brk_hi = corner_ranges
-            .bump_high_speed_break
-            .min
-            .max(corner_ranges.bump_high_speed_break.max);
-        let damp_lo = corner_ranges
-            .damping_bump_high_speed
-            .min
-            .min(corner_ranges.damping_bump_high_speed.max);
-        let damp_hi = corner_ranges
-            .damping_bump_high_speed
-            .min
-            .max(corner_ranges.damping_bump_high_speed.max);
-        let brk = rebound_hs_break_opt.unwrap_or(0.0).clamp(brk_lo, brk_hi);
-        let damp = damp_rebound_hs_opt.unwrap_or(0.0).clamp(damp_lo, damp_hi);
-        (brk, damp)
+        let mut brk = rebound_hs_break_opt.unwrap_or(0.0);
+        let mut damp = damp_rebound_hs_opt.unwrap_or(0.0);
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(
+            &mut brk,
+            corner_ranges.bump_high_speed_break.min,
+            corner_ranges.bump_high_speed_break.max,
+        );
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(
+            &mut damp,
+            corner_ranges.damping_bump_high_speed.min,
+            corner_ranges.damping_bump_high_speed.max,
+        );
+        (brk.clamp(0.0, 100.0), damp.clamp(0.0, 1_000_000.0))
     } else {
         (0.0, 0.0)
     };

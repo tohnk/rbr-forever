@@ -806,9 +806,10 @@ impl CarSetupDoc {
             c.damping_bump_high_speed = cr
                 .damping_bump_high_speed
                 .clamp_and_snap(c.damping_bump_high_speed);
+            // Preserve valid sub-grid positive `BumpHighSpeedBreak` (`0.0004` must not snap to `0.0`).
             c.bump_high_speed_break = cr
                 .bump_high_speed_break
-                .clamp_and_snap(c.bump_high_speed_break);
+                .clamp_bounds(c.bump_high_speed_break);
             c.steering_rod_length = cr.steering_rod_length.clamp_and_snap(c.steering_rod_length);
             c.wheel_axis_inclination = cr
                 .wheel_axis_inclination

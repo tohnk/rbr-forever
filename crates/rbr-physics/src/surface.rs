@@ -421,7 +421,7 @@ impl TyreCompound {
         // nonpositive values (`<= 0.0`) fall back to `1.0` without scaling.
         let raw_perf = ov.performance.unwrap_or(out.performance_scale);
         let perf = if raw_perf.is_finite() && raw_perf > 0.0 {
-            raw_perf
+            raw_perf.min(10.0)
         } else {
             1.0
         };

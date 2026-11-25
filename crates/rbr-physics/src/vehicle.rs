@@ -1063,8 +1063,10 @@ impl VehicleSim {
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
             let eff_r = eff_radii[i];
+            let t_lo = wcfg.inner_bump_pos.min(wcfg.outer_droop_pos) - 0.04;
+            let t_hi = wcfg.inner_bump_pos.max(wcfg.outer_droop_pos) + 0.04;
             let prev_travel = (wcfg.outer_droop_pos - self.state.wheels[i].compression)
-                .clamp(wcfg.inner_bump_pos - 0.04, wcfg.outer_droop_pos + 0.04);
+                .clamp(t_lo, t_hi);
             let (hub_x, hub_y) = if damaged_struts[i].valid {
                 let pre_pose = damaged_struts[i].solve(prev_travel, rack_pos);
                 (pre_pose.hub_vf.x, pre_pose.hub_vf.y)
@@ -1166,8 +1168,9 @@ impl VehicleSim {
 
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
-            let strut_travel = (wcfg.outer_droop_pos - compressions[i])
-                .clamp(wcfg.inner_bump_pos - 0.04, wcfg.outer_droop_pos + 0.04);
+            let t_lo = wcfg.inner_bump_pos.min(wcfg.outer_droop_pos) - 0.04;
+            let t_hi = wcfg.inner_bump_pos.max(wcfg.outer_droop_pos) + 0.04;
+            let strut_travel = (wcfg.outer_droop_pos - compressions[i]).clamp(t_lo, t_hi);
             let hub_dmg = self.state.damage.hub_damage[i].clamp(-1.0, 1.0);
             let pose = damaged_struts[i].solve(strut_travel, rack_pos);
 
