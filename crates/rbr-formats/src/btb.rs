@@ -210,6 +210,23 @@ impl BtbStage {
                 detail: format!("not a valid BTB stage directory: {}", dir.display()),
             });
         }
+        for req in [
+            "objectlist.ini",
+            "materials.ini",
+            "settings.ini",
+            "spawn.ini",
+            "driveline.ini",
+            "pacenotes.ini",
+            "mat.ini",
+        ] {
+            let p = dir.join(req);
+            if fs::symlink_metadata(&p).is_ok() && !fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+                return Err(FormatError::InvalidData {
+                    context: "btb",
+                    detail: format!("non-regular BTB metadata file: {}", p.display()),
+                });
+            }
+        }
 
         let info = load_track_info(dir);
         let sun_dir = load_sun_dir(dir);
@@ -395,6 +412,14 @@ fn load_track_info(dir: &Path) -> BtbTrackInfo {
         .to_string();
     let track_ini_path = dir.join("track.ini");
     let exists = fs::symlink_metadata(&track_ini_path).is_ok();
+    if exists && !fs::metadata(&track_ini_path).is_ok_and(|m| m.is_file()) {
+        return BtbTrackInfo {
+            name: fallback_name,
+            physics: "gravel".to_string(),
+            physics_source: BtbPhysicsSource::Unreadable,
+            ..Default::default()
+        };
+    }
     let bytes = match fs::read(&track_ini_path) {
         Ok(b) => b,
         Err(_) => {

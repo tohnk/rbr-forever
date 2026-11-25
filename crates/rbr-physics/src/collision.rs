@@ -277,6 +277,9 @@ impl StageCollision {
         let col_path = stage_base_path.with_extension("col");
         let mat_path = stage_base_path.with_extension("mat");
         if fs::symlink_metadata(&mat_path).is_ok() {
+            if !fs::metadata(&mat_path).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
             let raw = fs::read(&mat_path).ok()?;
             let mat = MatFile::parse(&raw).ok()?;
             let material_set = mat
@@ -325,7 +328,13 @@ impl StageCollision {
         let col = ColFile::parse(&fs::read(&col_path)?)?;
 
         let mat_path = stage_base_path.with_extension("mat");
-        let mat = if mat_path.is_file() {
+        let mat = if fs::symlink_metadata(&mat_path).is_ok() {
+            if !fs::metadata(&mat_path).is_ok_and(|m| m.is_file()) {
+                return Err(PhysicsError::InvalidData(format!(
+                    "non-regular .mat sidecar: {}",
+                    mat_path.display()
+                )));
+            }
             Some(MatFile::parse(&fs::read(&mat_path)?)?)
         } else {
             None
@@ -1546,6 +1555,17 @@ fn intersect_segment_triangle(
     Some((t, b1.clamp(0.0, 1.0), b2.clamp(0.0, 1.0), e1.cross(e2)))
 }
 
+#[inline]
+const fn classify_surface_votes(tarmac: usize, gravel: usize, snow: usize) -> StageSurface {
+    if snow >= tarmac && snow >= gravel && snow > 0 {
+        StageSurface::Snow
+    } else if tarmac > gravel {
+        StageSurface::Tarmac
+    } else {
+        StageSurface::Gravel
+    }
+}
+
 fn detect_dominant_surface_strict(
     set: &MaterialSet,
     surfaces: &SurfaceDatabase,
@@ -1554,21 +1574,19 @@ fn detect_dominant_surface_strict(
     if lower_name.contains("arctic") || lower_name.contains("snow") {
         return Some(StageSurface::Snow);
     }
-    let mut nonzero_cells = 0usize;
-    let mut known_cells = 0usize;
     let mut tarmac = 0usize;
     let mut gravel = 0usize;
     let mut snow = 0usize;
+    let mut unknown = 0usize;
     for tile in &set.maps {
         for &cell in &tile.cells {
             if cell == 0 {
                 continue;
             }
-            nonzero_cells += 1;
             let Some(mat) = surfaces.get_material(cell) else {
+                unknown += 1;
                 continue;
             };
-            known_cells += 1;
             match mat.surface_type {
                 SurfaceType::Tarmac => tarmac += 1,
                 SurfaceType::Snow => snow += 1,
@@ -1577,16 +1595,22 @@ fn detect_dominant_surface_strict(
             }
         }
     }
-    if nonzero_cells > 0 && known_cells == 0 {
+    let winner = classify_surface_votes(tarmac, gravel, snow);
+    if unknown > 0 {
+        // Reject authority whenever unknown material IDs could change the winner under ANY
+        // category assignment, which also ensures exact parity with `detect_dominant_surface`
+        // (whose fallback classifies unknown IDs as Gravel).
+        if classify_surface_votes(tarmac + unknown, gravel, snow) != winner
+            || classify_surface_votes(tarmac, gravel + unknown, snow) != winner
+            || classify_surface_votes(tarmac, gravel, snow + unknown) != winner
+        {
+            return None;
+        }
+    }
+    if detect_dominant_surface(Some(set), surfaces) != winner {
         return None;
     }
-    Some(if snow >= tarmac && snow >= gravel && snow > 0 {
-        StageSurface::Snow
-    } else if tarmac > gravel {
-        StageSurface::Tarmac
-    } else {
-        StageSurface::Gravel
-    })
+    Some(winner)
 }
 
 fn detect_dominant_surface(

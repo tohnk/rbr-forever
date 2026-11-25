@@ -163,10 +163,11 @@ pub struct LauncherMenu {
     pub setup_surface: String,
     pub setup_front_bumpstop_fallback: (f32, f32, f32),
     pub setup_bumpstop_supported: bool,
-    /// Cached `(stage_spec_opt, condition_idx, resolved_surface_stem)` for the currently selected
+    /// Cached `(stage_spec_opt, condition_idx, cached_stage_surface)` for the currently selected
     /// stage & condition, stored separately from `setup_surface` / `setup_identity` of the last
-    /// successfully loaded setup so Garage redraws and mouse hit-testing never reopen `RbrVfs`.
-    selected_stage_surface_cache: Option<(Option<String>, usize, &'static str)>,
+    /// successfully loaded setup so Garage redraws and mouse hit-testing never reopen `RbrVfs`
+    /// while accurately surfacing `Unavailable` even when an unchanged-selection draft is preserved.
+    selected_stage_surface_cache: Option<(Option<String>, usize, CachedStageSurface)>,
     /// `(car_folder, car_sgc_rel, stage_spec_opt, condition_idx)` for which the currently loaded
     /// `setup_doc` / `setup_identity` / `setup_surface` was authoritatively verified.
     setup_selection_context: Option<(String, String, Option<String>, usize)>,
@@ -291,7 +292,9 @@ impl LauncherMenu {
         for st in &catalog.stages {
             let stage_base = resolve_menu_stage_base(game_root, &st.spec);
             if stage_base_has_explicit_sidecar(&stage_base) {
-                stages_expecting_explicit_surface.insert(stage_expectation_key(&stage_base));
+                for key in stage_expectation_keys(&stage_base) {
+                    stages_expecting_explicit_surface.insert(key);
+                }
             }
         }
 
@@ -414,9 +417,10 @@ impl LauncherMenu {
     fn record_stage_sidecar_expectation(&self, stage_spec: &str) {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
         if stage_base_has_explicit_sidecar(&stage_base) {
-            self.stages_expecting_explicit_surface
-                .borrow_mut()
-                .insert(stage_expectation_key(&stage_base));
+            let mut set = self.stages_expecting_explicit_surface.borrow_mut();
+            for key in stage_expectation_keys(&stage_base) {
+                set.insert(key);
+            }
         }
     }
 
@@ -427,11 +431,12 @@ impl LauncherMenu {
         vfs_opt: Option<&RbrVfs>,
     ) -> StageSurfaceResolution {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
-        let stage_key = stage_expectation_key(&stage_base);
+        let stage_keys = stage_expectation_keys(&stage_base);
         if stage_base_has_explicit_sidecar(&stage_base) {
-            self.stages_expecting_explicit_surface
-                .borrow_mut()
-                .insert(stage_key.clone());
+            let mut set = self.stages_expecting_explicit_surface.borrow_mut();
+            for key in &stage_keys {
+                set.insert(key.clone());
+            }
         }
         let Some(vfs) = vfs_opt else {
             return StageSurfaceResolution::Unavailable;
@@ -446,17 +451,15 @@ impl LauncherMenu {
             &surfaces,
         ) {
             Some(StageSurfaceOutcome::Explicit(st)) => {
-                self.stages_expecting_explicit_surface
-                    .borrow_mut()
-                    .insert(stage_key);
+                let mut set = self.stages_expecting_explicit_surface.borrow_mut();
+                for key in stage_keys {
+                    set.insert(key);
+                }
                 StageSurfaceResolution::Authoritative(st.lsp_stem())
             }
             Some(StageSurfaceOutcome::DefaultFallback(st)) => {
-                if self
-                    .stages_expecting_explicit_surface
-                    .borrow()
-                    .contains(&stage_key)
-                {
+                let set = self.stages_expecting_explicit_surface.borrow();
+                if stage_keys.iter().any(|k| set.contains(k)) {
                     StageSurfaceResolution::Unavailable
                 } else {
                     StageSurfaceResolution::Authoritative(st.lsp_stem())
@@ -528,6 +531,11 @@ impl LauncherMenu {
             StageSurfaceResolution::Authoritative(s) => s,
             StageSurfaceResolution::NoStageDefault => "gravel",
             StageSurfaceResolution::Unavailable => {
+                self.selected_stage_surface_cache = Some((
+                    stage_spec,
+                    self.condition_idx,
+                    CachedStageSurface::Unavailable,
+                ));
                 if !self.setup_car_key.is_empty()
                     && self.setup_identity.is_some()
                     && cur_ctx.is_some()
@@ -539,11 +547,14 @@ impl LauncherMenu {
                 self.setup_identity = None;
                 self.setup_selection_context = None;
                 self.setup_bumpstop_supported = false;
-                self.selected_stage_surface_cache = None;
                 return false;
             }
         };
-        self.selected_stage_surface_cache = Some((stage_spec, self.condition_idx, surf));
+        self.selected_stage_surface_cache = Some((
+            stage_spec,
+            self.condition_idx,
+            CachedStageSurface::Resolved(surf),
+        ));
 
         let Some(car) = cur_car else {
             self.setup_car_key.clear();
@@ -719,7 +730,7 @@ impl LauncherMenu {
     #[must_use]
     pub fn saved_setup_path(&self) -> PathBuf {
         let stage_spec = self.current_stage().map(|s| s.spec.as_str());
-        let surf = if let Some((cached_spec, cached_cond, cached_surf)) =
+        let surf = if let Some((cached_spec, cached_cond, CachedStageSurface::Resolved(cached_surf))) =
             &self.selected_stage_surface_cache
             && cached_spec.as_deref() == stage_spec
             && *cached_cond == self.condition_idx
@@ -1440,11 +1451,14 @@ impl LauncherMenu {
                 // Save authentic RBR `.lsp` setup to disk ONLY when the selected stage surface
                 // resolves authoritatively and matches the loaded Garage car & identity.
                 let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+                let stage_spec = self.current_stage().map(|s| s.spec.clone());
                 match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
                     SelectionSurfaceKey::Resolved(key, surf) => {
-                        let stage_spec = self.current_stage().map(|s| s.spec.clone());
-                        self.selected_stage_surface_cache =
-                            Some((stage_spec, self.condition_idx, surf));
+                        self.selected_stage_surface_cache = Some((
+                            stage_spec,
+                            self.condition_idx,
+                            CachedStageSurface::Resolved(surf),
+                        ));
                         if self.setup_identity.is_none() || key != self.setup_car_key {
                             self.status_message = Some(
                                 "SAVE REFUSED: NO VALID SETUP LOADED FOR SELECTED CAR".to_string(),
@@ -1463,6 +1477,11 @@ impl LauncherMenu {
                         }
                     }
                     SelectionSurfaceKey::SurfaceUnavailable => {
+                        self.selected_stage_surface_cache = Some((
+                            stage_spec,
+                            self.condition_idx,
+                            CachedStageSurface::Unavailable,
+                        ));
                         self.status_message =
                             Some("SAVE REFUSED: STAGE SURFACE UNAVAILABLE".to_string());
                     }
@@ -1475,9 +1494,15 @@ impl LauncherMenu {
             }
             KeyCode::KeyL => {
                 let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+                let stage_spec = self.current_stage().map(|s| s.spec.clone());
                 let (key, surf) = match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
                     SelectionSurfaceKey::Resolved(key, surf) => (key, surf),
                     SelectionSurfaceKey::SurfaceUnavailable => {
+                        self.selected_stage_surface_cache = Some((
+                            stage_spec,
+                            self.condition_idx,
+                            CachedStageSurface::Unavailable,
+                        ));
                         self.status_message =
                             Some("LOAD FAILED: STAGE SURFACE UNAVAILABLE".to_string());
                         return MenuCommand::None;
@@ -1488,9 +1513,11 @@ impl LauncherMenu {
                         return MenuCommand::None;
                     }
                 };
-                let stage_spec = self.current_stage().map(|s| s.spec.clone());
-                self.selected_stage_surface_cache =
-                    Some((stage_spec.clone(), self.condition_idx, surf));
+                self.selected_stage_surface_cache = Some((
+                    stage_spec.clone(),
+                    self.condition_idx,
+                    CachedStageSurface::Resolved(surf),
+                ));
                 let path = self.saved_setup_path_for_surface(surf);
                 match CarSetupDoc::load_from_file(&path) {
                     Ok(mut loaded) => {
@@ -2931,8 +2958,9 @@ impl LauncherMenu {
         let car_name = self.current_car().map_or("CAR", |c| c.display_name.as_str());
         let stage_spec = self.current_stage().map(|st| st.spec.as_str());
         let cached_surface = self.selected_stage_surface_cache.as_ref().and_then(
-            |(spec, cond, surf)| {
-                (spec.as_deref() == stage_spec && *cond == self.condition_idx).then_some(*surf)
+            |(spec, cond, state)| match (spec.as_deref() == stage_spec && *cond == self.condition_idx, state) {
+                (true, CachedStageSurface::Resolved(surf)) => Some(*surf),
+                _ => None,
             },
         );
         let surface_known = self.current_stage().is_none() || cached_surface.is_some();
@@ -3293,35 +3321,77 @@ impl LauncherMenu {
                 tone: slot_tone,
             },
             MenuDetailLine {
-                left: "ALL EDITS ARE VALIDATED AGAINST".to_string(),
+                left: if surface_known {
+                    "ALL EDITS ARE VALIDATED AGAINST".to_string()
+                } else {
+                    "STAGE SURFACE UNAVAILABLE — DRAFT".to_string()
+                },
                 right: String::new(),
-                tone: MenuTone::Muted,
+                tone: if surface_known {
+                    MenuTone::Muted
+                } else {
+                    MenuTone::Warning
+                },
             },
             MenuDetailLine {
-                left: "CAR R_*.LSP MIN/MAX/STEP RANGES".to_string(),
+                left: if surface_known {
+                    "CAR R_*.LSP MIN/MAX/STEP RANGES".to_string()
+                } else {
+                    "PRESERVED; [F]/[L] DISK I/O PAUSED.".to_string()
+                },
                 right: String::new(),
-                tone: MenuTone::Muted,
+                tone: if surface_known {
+                    MenuTone::Muted
+                } else {
+                    MenuTone::Warning
+                },
             },
             MenuDetailLine {
-                left: "AND APPLIED LIVE TO NGP PHYSICS!".to_string(),
+                left: if surface_known {
+                    "AND APPLIED LIVE TO NGP PHYSICS!".to_string()
+                } else {
+                    "RESTORE STAGE ASSETS TO SAVE/LOAD.".to_string()
+                },
                 right: String::new(),
-                tone: MenuTone::Good,
+                tone: if surface_known {
+                    MenuTone::Good
+                } else {
+                    MenuTone::Muted
+                },
             },
         ];
 
         MenuPanelView {
-            header_right: format!("GARAGE // R_{}.LSP BOUNDS", self.setup_surface.to_ascii_uppercase()),
+            header_right: if surface_known {
+                format!(
+                    "GARAGE // R_{}.LSP BOUNDS",
+                    self.setup_surface.to_ascii_uppercase()
+                )
+            } else {
+                format!(
+                    "GARAGE // R_{}.LSP (SURFACE UNAVAILABLE)",
+                    self.setup_surface.to_ascii_uppercase()
+                )
+            },
             left_title: "CAR SETUP PARAMETERS (.LSP)".to_string(),
             left_rows,
             selected_row: self.selected_setup_row,
             right_title: "LIVE SETUP TELEMETRY & .LSP I/O".to_string(),
             right_lines,
             right_gauge: None,
-            footer_summary: format!(
-                "CAR: {}  |  SURFACE: {}  |  BRAKE BIAS: {bias_f:.1}% F",
-                car_name.to_ascii_uppercase(),
-                self.setup_surface.to_ascii_uppercase()
-            ),
+            footer_summary: if surface_known {
+                format!(
+                    "CAR: {}  |  SURFACE: {}  |  BRAKE BIAS: {bias_f:.1}% F",
+                    car_name.to_ascii_uppercase(),
+                    self.setup_surface.to_ascii_uppercase()
+                )
+            } else {
+                format!(
+                    "CAR: {}  |  SURFACE: {} (UNAVAILABLE)  |  BRAKE BIAS: {bias_f:.1}% F",
+                    car_name.to_ascii_uppercase(),
+                    self.setup_surface.to_ascii_uppercase()
+                )
+            },
             footer_actions:
                 "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
                     .to_string(),
@@ -3761,6 +3831,12 @@ fn parse_track_id_from_spec(spec: &str) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedStageSurface {
+    Resolved(&'static str),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StageSurfaceResolution {
     Authoritative(&'static str),
     NoStageDefault,
@@ -3773,26 +3849,51 @@ enum SelectionSurfaceKey {
     NoCar,
 }
 
-fn stage_expectation_key(stage_base: &Path) -> PathBuf {
-    if stage_base.is_dir() {
-        return fs::canonicalize(stage_base).unwrap_or_else(|_| stage_base.to_path_buf());
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
-    if let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name())
+    out
+}
+
+fn stage_expectation_keys(stage_base: &Path) -> Vec<PathBuf> {
+    let logical = normalize_lexical_path(stage_base);
+    let canonical = if stage_base.is_dir() {
+        fs::canonicalize(stage_base).unwrap_or_else(|_| logical.clone())
+    } else if let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name())
         && let Ok(canon_parent) = fs::canonicalize(parent)
     {
-        return canon_parent.join(name);
+        canon_parent.join(name)
+    } else {
+        logical.clone()
+    };
+    if canonical == logical {
+        vec![logical]
+    } else {
+        vec![logical, canonical]
     }
-    stage_base.to_path_buf()
 }
 
 fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
     if rbr_formats::btb::is_btb_stage_dir(stage_base) {
         let track_ini = stage_base.join("track.ini");
-        if fs::symlink_metadata(&track_ini).is_err() {
+        if !fs::metadata(&track_ini).is_ok_and(|m| m.is_file()) {
             return false;
         }
         let Ok(bytes) = fs::read(&track_ini) else {
-            return true;
+            return false;
         };
         let doc = IniDoc::parse_bytes(&bytes);
         return doc
@@ -3801,28 +3902,26 @@ fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
     }
-    fs::symlink_metadata(stage_base.with_extension("mat")).is_ok()
+    fs::metadata(stage_base.with_extension("mat")).is_ok_and(|m| m.is_file())
 }
 
 fn resolve_menu_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
     if let Some(btb) = rbr_formats::btb::resolve_btb_stage_dir(game_root, stage_stem) {
         return btb;
     }
-    let p = PathBuf::from(stage_stem);
+    let norm_stem = stage_stem.replace('\\', "/");
+    let p = PathBuf::from(&norm_stem);
     if p.is_absolute() {
         return p.with_extension("");
     }
-    let direct = game_root.join(stage_stem).with_extension("");
+    let direct = game_root.join(&norm_stem).with_extension("");
     if direct.with_extension("col").is_file()
         || fs::symlink_metadata(direct.with_extension("mat")).is_ok()
-        || stage_stem
-            .replace('\\', "/")
-            .to_ascii_lowercase()
-            .starts_with("maps/")
+        || norm_stem.to_ascii_lowercase().starts_with("maps/")
     {
         return direct;
     }
-    game_root.join("Maps").join(stage_stem).with_extension("")
+    game_root.join("Maps").join(&norm_stem).with_extension("")
 }
 
 #[allow(dead_code)]

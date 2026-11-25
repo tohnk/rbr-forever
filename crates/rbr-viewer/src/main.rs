@@ -5334,6 +5334,306 @@ mod tests {
                     assert_eq!(rec_menu.setup_surface, "tarmac");
                     assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, edited_tarmac_bump);
                 }
+
+                // (d) Round 15 regressions:
+                // 1. Partial `physics.lsp` missing one material ID (ID 37) must NOT flip a
+                //    200x Tarmac + 56x Gravel tile to Gravel or overwrite the Gravel save;
+                //    inverse mix (16x Tarmac + 240x unknown ID 254) must also fail closed rather
+                //    than disagreeing with `StageCollision::load_stage`!
+                let make_single_tile_mat = |cells: [u8; 256]| -> Vec<u8> {
+                    let mut buf = Vec::new();
+                    buf.extend_from_slice(&1u32.to_le_bytes());
+                    buf.extend_from_slice(b"standard dry new\0");
+                    buf.extend_from_slice(&1u32.to_le_bytes());
+                    buf.extend_from_slice(&16u32.to_le_bytes());
+                    buf.extend_from_slice(&16u32.to_le_bytes());
+                    buf.extend_from_slice(&cells);
+                    buf
+                };
+                let mut mix_tarmac = [1u8; 256];
+                for c in mix_tarmac.iter_mut().take(200) {
+                    *c = 37;
+                }
+                let partial_base = rec_root.join("Maps/partial_db_stage");
+                std::fs::copy(
+                    game_root.join("Maps/track-13_O.col"),
+                    partial_base.with_extension("col"),
+                )
+                .unwrap();
+                std::fs::write(
+                    partial_base.with_extension("mat"),
+                    make_single_tile_mat(mix_tarmac),
+                )
+                .unwrap();
+                let full_vfs = rbr_formats::vfs::RbrVfs::open_game_root(&rec_root).unwrap();
+                let full_db = rbr_physics::SurfaceDatabase::load_from_vfs(&full_vfs).unwrap();
+                assert_eq!(
+                    rbr_physics::StageCollision::resolve_stage_surface_detailed(
+                        &partial_base,
+                        "dry",
+                        "new",
+                        &full_db,
+                    ),
+                    Some(rbr_physics::StageSurfaceOutcome::Explicit(
+                        rbr_physics::StageSurface::Tarmac
+                    )),
+                    "200x ID 37 + 56x ID 1 must resolve Explicit(Tarmac) with full physics.lsp"
+                );
+                // Strip only `; id 37` binding from `physics.lsp` copy:
+                let phys_text = rbr_formats::reader::decode_latin1(&physics_lsp_bytes);
+                let stripped_phys = phys_text.replace("; id 37", "; id_removed_37");
+                assert_ne!(stripped_phys, phys_text, "expected `; id 37` in shipped physics.lsp");
+                std::fs::write(&rec_phys_lsp, stripped_phys.as_bytes()).unwrap();
+                let partial_vfs = rbr_formats::vfs::RbrVfs::open_game_root(&rec_root).unwrap();
+                let partial_db = rbr_physics::SurfaceDatabase::load_from_vfs(&partial_vfs).unwrap();
+                assert!(partial_db.material_count() > 100);
+                assert_eq!(
+                    rbr_physics::StageCollision::resolve_stage_surface_detailed(
+                        &partial_base,
+                        "dry",
+                        "new",
+                        &partial_db,
+                    ),
+                    None,
+                    "losing material ID 37 must fail closed instead of authorizing Gravel"
+                );
+                // Inverse mix: 16x Tarmac ID 37 + 240x unknown ID 254 against full DB must also fail closed!
+                std::fs::write(&rec_phys_lsp, &physics_lsp_bytes).unwrap();
+                let mut mix_unknown = [254u8; 256];
+                for c in mix_unknown.iter_mut().take(16) {
+                    *c = 37;
+                }
+                std::fs::write(
+                    partial_base.with_extension("mat"),
+                    make_single_tile_mat(mix_unknown),
+                )
+                .unwrap();
+                assert_eq!(
+                    rbr_physics::StageCollision::resolve_stage_surface_detailed(
+                        &partial_base,
+                        "dry",
+                        "new",
+                        &full_db,
+                    ),
+                    None,
+                    "16x Tarmac + 240x unknown ID 254 must fail closed instead of diverging from driving loader"
+                );
+
+                // 2. Preserved-draft outage slot badge: saved Snow + unsaved edit + remove `.mat`
+                //    + `[F]` / Garage re-entry must show `SAVED .LSP SLOT == UNAVAILABLE` (not stale
+                //    `PRESENT`) while keeping the edited Snow draft intact, and restore `PRESENT`
+                //    once `.mat` returns!
+                rec_menu.selected_stage = 0; // Snow `track-13_O` (already saved above!)
+                rec_menu.setup_car_key.clear();
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(rec_menu.setup_surface, "snow");
+                rec_menu.active_tab = super::MenuTab::Garage;
+                rec_menu.selected_setup_row = 13;
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(272_500.0));
+                std::fs::remove_file(&track13_mat).unwrap();
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                let preserved_outage_panel = rec_menu
+                    .to_overlay_state()
+                    .panel
+                    .expect("preserved draft outage panel");
+                let preserved_slot = preserved_outage_panel
+                    .right_lines
+                    .iter()
+                    .find(|l| l.left == "SAVED .LSP SLOT")
+                    .expect("SAVED .LSP SLOT");
+                assert_eq!(
+                    preserved_slot.right, "UNAVAILABLE",
+                    "preserved draft during outage after [F] must display UNAVAILABLE slot badge, not stale PRESENT"
+                );
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(272_500.0));
+                let reentered_panel = rec_menu
+                    .to_overlay_state()
+                    .panel
+                    .expect("reentered outage panel");
+                assert_eq!(
+                    reentered_panel
+                        .right_lines
+                        .iter()
+                        .find(|l| l.left == "SAVED .LSP SLOT")
+                        .unwrap()
+                        .right,
+                    "UNAVAILABLE",
+                    "re-entering Garage during outage must keep UNAVAILABLE slot badge"
+                );
+                std::fs::write(&track13_mat, &track13_mat_bytes).unwrap();
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(272_500.0));
+                assert_eq!(
+                    rec_menu
+                        .to_overlay_state()
+                        .panel
+                        .unwrap()
+                        .right_lines
+                        .iter()
+                        .find(|l| l.left == "SAVED .LSP SLOT")
+                        .unwrap()
+                        .right,
+                    "PRESENT",
+                    "restoring .mat must restore PRESENT slot badge while preserving Snow draft"
+                );
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::symlink;
+
+                    // 3. Hotseat captured through directory symlink: retargeting the symlink to a
+                    //    directory without `.mat` must STILL honor the logical stage expectation
+                    //    and refuse to queue a Gravel override onto the Snow Hotseat destination!
+                    let dir_with_mat = rec_root.join("Maps/SnowRealWithMat");
+                    let dir_without_mat = rec_root.join("Maps/SnowRealNoMat");
+                    let _ = std::fs::create_dir_all(&dir_with_mat);
+                    let _ = std::fs::create_dir_all(&dir_without_mat);
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        dir_with_mat.join("track-777_N.col"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.mat"),
+                        dir_with_mat.join("track-777_N.mat"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        dir_without_mat.join("track-777_N.col"),
+                    )
+                    .unwrap();
+                    let sym_dir = rec_root.join("Maps/SnowMounted");
+                    let _ = std::fs::remove_file(&sym_dir);
+                    symlink(&dir_with_mat, &sym_dir).unwrap();
+                    rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                        spec: "Maps/SnowMounted/track-777_N".to_string(),
+                        display_name: "Snow Mounted".to_string(),
+                        surface_hint: "GRAVEL".to_string(),
+                        length_km: 1.0,
+                        kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+                    });
+                    rec_menu.selected_stage = rec_menu.catalog.stages.len() - 1;
+                    assert!(rec_menu.reload_setup_for_selected_car());
+                    assert_eq!(rec_menu.setup_surface, "snow");
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit2, false);
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyH, false);
+                    // Switch Garage to Gravel `track-4_O`, then repoint symlink to dir without `.mat`:
+                    rec_menu.selected_stage = 1;
+                    assert!(rec_menu.reload_setup_for_selected_car());
+                    assert_eq!(rec_menu.setup_surface, "gravel");
+                    std::fs::remove_file(&sym_dir).unwrap();
+                    symlink(&dir_without_mat, &sym_dir).unwrap();
+                    let sym_hs_cmd = rec_menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+                    match sym_hs_cmd {
+                        super::MenuCommand::LaunchDrive {
+                            stage_spec,
+                            setup_override,
+                            ..
+                        } => {
+                            assert_eq!(stage_spec, "Maps/SnowMounted/track-777_N");
+                            assert!(
+                                setup_override.is_none(),
+                                "retargeting Snow symlink to .mat-less dir must NOT apply Gravel override"
+                            );
+                        }
+                        other => panic!("expected symlink Hotseat LaunchDrive, got {other:?}"),
+                    }
+                    rec_menu.open = true;
+                    rec_menu.active_hotseat = None;
+
+                    // 4. Non-regular `.mat` (POSIX FIFO without writer) must NOT block `[4]` /
+                    //    `resolve_stage_surface_detailed` / `load_stage`, and must fail closed!
+                    let fifo_base = rec_root.join("Maps/fifo_stage");
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        fifo_base.with_extension("col"),
+                    )
+                    .unwrap();
+                    let fifo_mat = fifo_base.with_extension("mat");
+                    let _ = std::fs::remove_file(&fifo_mat);
+                    let mkfifo_status = std::process::Command::new("mkfifo")
+                        .arg(&fifo_mat)
+                        .status()
+                        .expect("spawn mkfifo");
+                    assert!(mkfifo_status.success(), "mkfifo failed");
+                    let t_fifo = std::time::Instant::now();
+                    assert_eq!(
+                        rbr_physics::StageCollision::resolve_stage_surface_detailed(
+                            &fifo_base,
+                            "dry",
+                            "new",
+                            &full_db,
+                        ),
+                        None,
+                        "FIFO .mat must fail closed without blocking"
+                    );
+                    assert!(
+                        rbr_physics::StageCollision::load_stage(
+                            &fifo_base,
+                            "dry",
+                            "new",
+                            full_db.clone(),
+                        )
+                        .is_err(),
+                        "load_stage on FIFO .mat must return Err without blocking"
+                    );
+                    assert!(
+                        t_fifo.elapsed().as_secs_f32() < 1.0,
+                        "FIFO .mat check must complete immediately"
+                    );
+                    let _ = std::fs::remove_file(&fifo_mat);
+
+                    // 5. BTB stage starting with a dangling `track.ini` symlink must NOT record
+                    //    an explicit expectation; repairing it to a valid no-key `[INFO]` INI
+                    //    must cleanly recover `DefaultFallback(Gravel)`!
+                    let shipped_bareyo = game_root.join("RX_CONTENT/Tracks/Bareyo");
+                    if shipped_bareyo.join("objectlist.ini").is_file() {
+                        let btb_dangling = rec_root.join("RX_CONTENT/Tracks/DanglingBtb");
+                        let _ = std::fs::create_dir_all(&btb_dangling);
+                        for f in ["objectlist.ini", "materials.ini"] {
+                            if shipped_bareyo.join(f).is_file() {
+                                std::fs::copy(shipped_bareyo.join(f), btb_dangling.join(f))
+                                    .unwrap();
+                            }
+                        }
+                        let dangling_ini = btb_dangling.join("track.ini");
+                        let missing_target = btb_dangling.join("missing_target.ini");
+                        let _ = std::fs::remove_file(&dangling_ini);
+                        let _ = std::fs::remove_file(&missing_target);
+                        symlink(&missing_target, &dangling_ini).unwrap();
+                        rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                            spec: "DanglingBtb".to_string(),
+                            display_name: "Dangling BTB".to_string(),
+                            surface_hint: "GRAVEL".to_string(),
+                            length_km: 1.0,
+                            kind: rbr_formats::catalog::StageFormatKind::BtbRx,
+                        });
+                        rec_menu.selected_stage = rec_menu.catalog.stages.len() - 1;
+                        assert!(
+                            !rec_menu.reload_setup_for_selected_car(),
+                            "dangling BTB track.ini must fail closed"
+                        );
+                        assert!(rec_menu.selected_setup_identity().is_none());
+                        // Repair target with valid `[INFO]` and no `physics` key:
+                        std::fs::write(&missing_target, b"[INFO]\nname = Dangling BTB\n").unwrap();
+                        rec_menu.active_tab = super::MenuTab::Garage;
+                        let r_cmd = rec_menu.handle_key(winit::keyboard::KeyCode::KeyR, false);
+                        assert!(
+                            matches!(r_cmd, super::MenuCommand::ApplyLiveSetup { .. }),
+                            "repaired no-key BTB track.ini must recover DefaultFallback(Gravel) on [R]"
+                        );
+                        assert_eq!(rec_menu.setup_surface, "gravel");
+                        assert!(matches!(
+                            rec_menu.selected_setup_identity(),
+                            Some((_, _, rbr_physics::StageSurface::Gravel))
+                        ));
+                    }
+                }
             }
         }
 
