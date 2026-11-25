@@ -90,6 +90,8 @@ struct CliArgs {
     setup_path: Option<PathBuf>,
     tyre: Option<TyreKind>,
     condition: String,
+    condition_explicit: bool,
+    wet_water_override: Option<bool>,
     weather: Option<WeatherPresetKind>,
     night_dusk: f32,
     camera: CameraPreset,
@@ -131,6 +133,8 @@ fn parse_args() -> Result<CliArgs, String> {
             setup_path: None,
             tyre: None,
             condition: "dry".to_string(),
+            condition_explicit: false,
+            wet_water_override: None,
             weather: None,
             night_dusk: 0.0,
             camera: CameraPreset::Start,
@@ -163,6 +167,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut setup_path = None;
     let mut tyre = None;
     let mut condition = "dry".to_string();
+    let mut condition_explicit = false;
     let mut weather = None;
     let mut night_dusk = 0.0f32;
     let mut camera = CameraPreset::Start;
@@ -196,7 +201,10 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("--setup requires a .lsp file path")?,
                 ));
             }
-            "--condition" => condition = args.next().ok_or("--condition requires a value")?,
+            "--condition" => {
+                condition = args.next().ok_or("--condition requires a value")?;
+                condition_explicit = true;
+            }
             "--weather" => {
                 let v = args.next().ok_or("--weather requires a value")?;
                 let parsed = WeatherPresetKind::parse_name(&v).ok_or_else(|| {
@@ -317,6 +325,8 @@ fn parse_args() -> Result<CliArgs, String> {
         setup_path,
         tyre,
         condition,
+        condition_explicit,
+        wet_water_override: None,
         weather,
         night_dusk,
         camera,
@@ -517,8 +527,11 @@ fn build_driving_rig(
     let stage_base = resolve_stage_base(&cli.game_root, stage_stem);
     let vfs = RbrVfs::open_game_root(&cli.game_root)?;
     let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
-    let stage_collision =
+    let mut stage_collision =
         StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.clone())?;
+    if let Some(wet_override) = cli.wet_water_override {
+        stage_collision.set_wet_weather_active(wet_override);
+    }
     let dominant = stage_collision.dominant_surface();
     let tyre_kind = cli.tyre.unwrap_or_else(|| stage_surface_to_tyre(dominant));
 
@@ -838,6 +851,74 @@ fn load_rpl_file_or_rbz(
     .into())
 }
 
+fn resolve_rpl_condition<'a>(cli: &'a CliArgs, rpl: &RplReplayFile) -> &'a str {
+    if cli.condition_explicit {
+        cli.condition.as_str()
+    } else {
+        rpl.condition_name()
+    }
+}
+
+fn resolve_rpl_wet_water(cli: &CliArgs, rpl: &RplReplayFile) -> bool {
+    let rpl_condition = resolve_rpl_condition(cli, rpl);
+    if cli.condition_explicit || cli.weather.is_some() {
+        rpl_condition.eq_ignore_ascii_case("wet")
+            || matches!(cli.weather, Some(WeatherPresetKind::HeavyRain))
+    } else {
+        rpl.wet_water_active()
+    }
+}
+
+fn resolve_drive_wet_water(cli: &CliArgs, weather_preset: &TrackWeatherPreset) -> bool {
+    cli.wet_water_override.unwrap_or_else(|| {
+        cli.condition.eq_ignore_ascii_case("wet")
+            || matches!(weather_preset.kind, WeatherPresetKind::HeavyRain)
+    })
+}
+
+fn apply_launch_drive_to_cli(
+    base_cli: &CliArgs,
+    stage_spec: String,
+    car_sgc: String,
+    condition: String,
+    wet_water_override: Option<bool>,
+    countdown: bool,
+    ghost_replay: Option<PathBuf>,
+) -> CliArgs {
+    let mut next_cli = base_cli.clone();
+    next_cli.stage = Some(stage_spec);
+    next_cli.car = Some(car_sgc);
+    next_cli.condition = condition;
+    next_cli.wet_water_override = wet_water_override;
+    next_cli.no_countdown = !countdown;
+    next_cli.drive = true;
+    next_cli.ghost_path = ghost_replay;
+    next_cli
+}
+
+fn build_rpl_ghost_drive_command(
+    rcli: &CliArgs,
+    rpl: &RplReplayFile,
+    rec: ReplayRecording,
+    player_car_sgc: String,
+    countdown: bool,
+    setup_doc: CarSetupDoc,
+) -> MenuCommand {
+    let resolved_cond = resolve_rpl_condition(rcli, rpl).to_string();
+    let resolved_wet_water = resolve_rpl_wet_water(rcli, rpl);
+    MenuCommand::LaunchDrive {
+        stage_spec: rec.header.stage_spec.clone(),
+        car_sgc: player_car_sgc,
+        condition: resolved_cond,
+        wet_water_override: Some(resolved_wet_water),
+        countdown,
+        ghost_replay: None,
+        ghost_recording: Some(Box::new(rec)),
+        setup_override: Some(Box::new(setup_doc)),
+        initial_damage: None,
+    }
+}
+
 fn resimulate_rpl_to_recording(
     cli: &CliArgs,
     rpl: &RplReplayFile,
@@ -865,13 +946,10 @@ fn resimulate_rpl_to_recording(
     let vfs = RbrVfs::open_game_root(&cli.game_root)?;
     let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
-    let rpl_condition = if rpl.weather_mode == 2 {
-        "wet"
-    } else {
-        cli.condition.as_str()
-    };
-    let stage_collision =
+    let rpl_condition = resolve_rpl_condition(cli, rpl);
+    let mut stage_collision =
         StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.clone())?;
+    stage_collision.set_wet_weather_active(resolve_rpl_wet_water(cli, rpl));
     let dominant = stage_collision.dominant_surface();
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
@@ -948,19 +1026,24 @@ fn build_replay_scene_and_rig(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
-    let rec = if is_rpl {
+    let (rec, resolved_condition) = if is_rpl {
         let rpl = load_rpl_file_or_rbz(&cli.game_root, replay_path)?;
-        resimulate_rpl_to_recording(cli, &rpl, &label)?
+        let cond = resolve_rpl_condition(cli, &rpl).to_string();
+        (resimulate_rpl_to_recording(cli, &rpl, &label)?, cond)
     } else {
-        ReplayRecording::load_any_from_file(replay_path)?
+        (
+            ReplayRecording::load_any_from_file(replay_path)?,
+            cli.condition.clone(),
+        )
     };
-    build_replay_scene_from_recording(cli, rec, &label)
+    build_replay_scene_from_recording(cli, rec, &label, &resolved_condition)
 }
 
 fn build_replay_scene_from_recording(
     cli: &CliArgs,
     mut rec: ReplayRecording,
     label: &str,
+    stage_condition: &str,
 ) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
     // Resolve `stage-<id>` / `car-slot-<n>` placeholders emitted by standalone `.gho` files!
     if let Some(id_str) = rec.header.stage_spec.strip_prefix("stage-")
@@ -1001,7 +1084,7 @@ fn build_replay_scene_from_recording(
     );
 
     let mut stage_opts = StageLoadOptions::new(&rec.header.stage_spec);
-    stage_opts.condition.clone_from(&cli.condition);
+    stage_opts.condition = stage_condition.to_string();
     let mut scene = load_stage(&cli.game_root, &stage_opts)?;
 
     let mut car_opts = CarLoadOptions::new(&rec.header.car_path);
@@ -1803,10 +1886,9 @@ fn build_scene_and_rig(
         }
         let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
         built_rig.sim.set_weather_conditions(road_wet, temp_off_k);
-        built_rig.stage_collision.set_wet_weather_active(
-            cli.condition.eq_ignore_ascii_case("wet")
-                || matches!(weather_preset.kind, WeatherPresetKind::HeavyRain),
-        );
+        built_rig
+            .stage_collision
+            .set_wet_weather_active(resolve_drive_wet_water(cli, &weather_preset));
         built_rig.weather_preset = weather_preset;
         chosen_tyre = auto_tyre;
         ghost_car_sgc = gcar;
@@ -1899,7 +1981,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (scene, mut rrig) = build_replay_scene_and_rig(&cli, &rpl_path)?;
         if let Some(out_path) = &cli.screenshot {
             let mut renderer = Renderer::new_headless(&scene)?;
-            let mid_t = (rrig.player.duration_s() * 0.25).clamp(1.0, rrig.player.duration_s());
+            let dur = rrig.player.duration_s().max(0.0);
+            let mid_t = (dur * 0.25).clamp(1.0_f32.min(dur), dur);
             rrig.player.time_s = mid_t;
             let pose = rrig
                 .player
@@ -2144,22 +2227,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .and_then(|p| fs::read_to_string(p).ok());
                 let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
-                let weather_mode = if rig.stage_collision.wet_weather_active() {
+                let wetness_mode = if cli.condition.eq_ignore_ascii_case("wet") {
                     2
                 } else if cli.condition.eq_ignore_ascii_case("damp") {
                     1
                 } else {
                     0
                 };
-                let rpl = rpl_recorder.finish(
+                let mut rpl = rpl_recorder.finish(
                     &rig.session.stage_name,
                     stage_id,
                     0,
-                    weather_mode,
+                    0,
                     0,
                     300,
                     setup_lsp,
                 );
+                rpl.set_wetness_mode(wetness_mode);
+                if rig.stage_collision.wet_weather_active() != (wetness_mode == 2) {
+                    rpl.set_wet_water_override(rig.stage_collision.wet_weather_active());
+                }
                 let bytes = rpl.encode_v8();
                 fs::write(rpl_out, &bytes)?;
                 eprintln!(
@@ -2574,6 +2661,7 @@ impl ViewerApp {
                 stage_spec,
                 car_sgc,
                 condition,
+                wet_water_override,
                 countdown,
                 ghost_replay,
                 ghost_recording,
@@ -2586,13 +2674,15 @@ impl ViewerApp {
                 self.stage_results_dismissed = false;
                 self.prev_cam_eye = None;
 
-                let mut next_cli = self.cli.clone();
-                next_cli.stage = Some(stage_spec);
-                next_cli.car = Some(car_sgc.clone());
-                next_cli.condition = condition;
-                next_cli.no_countdown = !countdown;
-                next_cli.drive = true;
-                next_cli.ghost_path = ghost_replay;
+                let next_cli = apply_launch_drive_to_cli(
+                    &self.cli,
+                    stage_spec,
+                    car_sgc.clone(),
+                    condition,
+                    wet_water_override,
+                    countdown,
+                    ghost_replay,
+                );
                 let voice_pack = self.menu.active_voice_pack_id();
                 let pn_style = self.menu.active_pacenote_style();
                 let pn_lead = self.menu.pacenote_lead_s;
@@ -2650,7 +2740,12 @@ impl ViewerApp {
                 self.school_tracker = None;
                 let mut rcli = self.cli.clone();
                 rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
-                match build_replay_scene_from_recording(&rcli, *recording, &label) {
+                match build_replay_scene_from_recording(
+                    &rcli,
+                    *recording,
+                    &label,
+                    &rcli.condition,
+                ) {
                     Ok((new_scene, new_rrig)) => {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
@@ -2672,31 +2767,34 @@ impl ViewerApp {
                 let mut rcli = self.cli.clone();
                 rcli.stage = None;
                 rcli.car = None;
+                let resolved_cond = resolve_rpl_condition(&rcli, &rpl).to_string();
                 match resimulate_rpl_to_recording(&rcli, &rpl, &label) {
                     Ok(rec) => {
                         if as_ghost {
-                            let stage_spec = rec.header.stage_spec.clone();
                             let car_sgc = self.menu.current_car().map_or_else(
                                 || rec.header.car_path.clone(),
                                 |c| c.sgc_rel_path.clone(),
                             );
-                            let drive_cmd = MenuCommand::LaunchDrive {
-                                stage_spec,
+                            let drive_cmd = build_rpl_ghost_drive_command(
+                                &rcli,
+                                &rpl,
+                                rec,
                                 car_sgc,
-                                condition: self.cli.condition.clone(),
-                                countdown: self.menu.countdown_enabled,
-                                ghost_replay: None,
-                                ghost_recording: Some(Box::new(rec)),
-                                setup_override: Some(Box::new(self.menu.setup_doc.clone())),
-                                initial_damage: None,
-                            };
+                                self.menu.countdown_enabled,
+                                self.menu.setup_doc.clone(),
+                            );
                             self.execute_menu_command(drive_cmd, event_loop);
                         } else {
                             self.menu_audio = None;
                             self.pause_menu_open = false;
                             self.school_tracker = None;
                             rcli.tv_cam = true;
-                            match build_replay_scene_from_recording(&rcli, rec, &label) {
+                            match build_replay_scene_from_recording(
+                                &rcli,
+                                rec,
+                                &label,
+                                &resolved_cond,
+                            ) {
                                 Ok((new_scene, new_rrig)) => {
                                     self.camera =
                                         Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
@@ -3995,5 +4093,237 @@ mod tests {
         assert!(mgr.matches_action(BindAction::CallForHelp, KeyCode::KeyU));
         assert!(!mgr.matches_action(BindAction::CallForHelp, KeyCode::KeyF));
         assert!(mgr.matches_action(BindAction::ShiftUp, KeyCode::KeyO));
+    }
+
+    fn test_cli_args(game_root: std::path::PathBuf) -> super::CliArgs {
+        super::CliArgs {
+            game_root,
+            stage: None,
+            car: None,
+            physics: None,
+            setup_path: None,
+            tyre: None,
+            condition: "dry".to_string(),
+            condition_explicit: false,
+            wet_water_override: None,
+            weather: None,
+            night_dusk: 0.0,
+            camera: super::CameraPreset::Start,
+            tv_cam: false,
+            drive: false,
+            free_cam: false,
+            open_menu: false,
+            menu_tab: None,
+            drive_test_secs: None,
+            record_replay: None,
+            replay_path: None,
+            ghost_path: None,
+            verify_determinism: false,
+            saves_dir: std::path::PathBuf::from("out/saves"),
+            no_audio: true,
+            no_hud: true,
+            no_countdown: true,
+            telemetry_udp: None,
+            list_inputs: false,
+            width: 1280,
+            height: 720,
+            screenshot: None,
+        }
+    }
+
+    #[test]
+    fn rpl_ghost_launch_preserves_wet_water_override_parity() {
+        use rbr_formats::ini::WeatherPresetKind;
+        use rbr_formats::replay::{
+            ReplayHeader, ReplayRecording, RplControlFrame, RplInputRecorder, RplReplayFile,
+        };
+        use rbr_formats::setup::CarSetupDoc;
+
+        let make_rpl = |wetness_mode: u32, rbrx_override: Option<bool>| -> RplReplayFile {
+            let mut rec = RplInputRecorder::new();
+            rec.push_frame(
+                RplControlFrame {
+                    steer: 0.0,
+                    throttle: 0.8,
+                    brake: 0.0,
+                    handbrake: 0.0,
+                    clutch: 0.0,
+                    flags: 0,
+                    aux_flags: 0,
+                    misc_byte: 0,
+                    direct_gear: 0,
+                },
+                [0.0, 0.0, 0.0],
+            );
+            let mut rpl = rec.finish("test_stage", 20, 0, 0, 0, 300, None);
+            rpl.set_wetness_mode(wetness_mode);
+            if let Some(ov) = rbrx_override {
+                rpl.set_wet_water_override(ov);
+            }
+            RplReplayFile::parse(&rpl.encode_v8()).expect("encode/parse v8 rpl")
+        };
+
+        let base_rec = || ReplayRecording {
+            header: ReplayHeader {
+                stage_spec: "Maps/track-20_N".to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                physics_pack: "default".to_string(),
+                stage_time_s: 0.0,
+                penalties_s: 0.0,
+                sample_hz: 60.0,
+            },
+            frames: Vec::new(),
+        };
+
+        let cases = [
+            // (wetness_mode, rbrx, cli_cond_explicit, cli_cond, cli_weather, expected_cond, expected_wet_water)
+            (0, Some(true), false, "dry", None, "dry", true),
+            (2, Some(false), false, "dry", None, "wet", false),
+            (2, None, false, "dry", None, "wet", true),
+            (1, None, false, "dry", None, "damp", false),
+            (0, None, false, "dry", None, "dry", false),
+            (0, Some(true), true, "dry", None, "dry", false),
+            (0, None, false, "dry", Some(WeatherPresetKind::HeavyRain), "dry", true),
+            (2, Some(false), false, "dry", Some(WeatherPresetKind::Clear), "wet", true),
+        ];
+
+        for (wet_mode, rbrx, cond_exp, cli_cond, cli_weather, exp_cond, exp_wet) in cases {
+            let rpl = make_rpl(wet_mode, rbrx);
+            let mut cli = test_cli_args(std::path::PathBuf::from("out/rbr_game"));
+            cli.condition = cli_cond.to_string();
+            cli.condition_explicit = cond_exp;
+            cli.weather = cli_weather;
+
+            let ghost_cond = super::resolve_rpl_condition(&cli, &rpl);
+            let ghost_wet = super::resolve_rpl_wet_water(&cli, &rpl);
+            assert_eq!(ghost_cond, exp_cond);
+            assert_eq!(ghost_wet, exp_wet);
+
+            let cmd = super::build_rpl_ghost_drive_command(
+                &cli,
+                &rpl,
+                base_rec(),
+                "Cars/XSARA/XSARA.sgc".to_string(),
+                true,
+                CarSetupDoc::default(),
+            );
+            let super::MenuCommand::LaunchDrive {
+                stage_spec,
+                car_sgc,
+                condition,
+                wet_water_override,
+                countdown,
+                ghost_replay,
+                ..
+            } = cmd
+            else {
+                panic!("expected MenuCommand::LaunchDrive");
+            };
+            let next_cli = super::apply_launch_drive_to_cli(
+                &cli,
+                stage_spec,
+                car_sgc,
+                condition,
+                wet_water_override,
+                countdown,
+                ghost_replay,
+            );
+            assert_eq!(next_cli.condition, ghost_cond);
+            assert_eq!(next_cli.wet_water_override, Some(ghost_wet));
+
+            let weather_preset = super::resolve_stage_weather_preset(
+                &next_cli.game_root,
+                "Maps/track-20_N",
+                next_cli.weather,
+                &next_cli.condition,
+                false,
+            );
+            assert_eq!(
+                super::resolve_drive_wet_water(&next_cli, &weather_preset),
+                ghost_wet,
+                "player and ghost wet-water state diverged for case ({wet_mode}, {rbrx:?}, {cond_exp}, {cli_cond}, {cli_weather:?})"
+            );
+        }
+
+        // Shipped-stage collision check: dry + RBRX(true) must activate all 25 water volumes
+        // on Maps/track-20_N for BOTH ghost and player, and wet + RBRX(false) must keep 9.
+        let game_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        if game_root.join("Maps/track-20_N.col").exists() {
+            let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).expect("open vfs");
+            let surfaces = rbr_physics::SurfaceDatabase::load_from_vfs(&vfs).expect("load surfaces");
+            let stage_base = super::resolve_stage_base(&game_root, "Maps/track-20_N");
+            for (wet_mode, rbrx, expected_volumes) in [
+                (0u32, Some(true), 25usize),
+                (2u32, Some(false), 9usize),
+                (0u32, None, 9usize),
+                (2u32, None, 25usize),
+            ] {
+                let rpl = make_rpl(wet_mode, rbrx);
+                let cli = test_cli_args(game_root.clone());
+                let ghost_cond = super::resolve_rpl_condition(&cli, &rpl);
+                let ghost_wet = super::resolve_rpl_wet_water(&cli, &rpl);
+                let mut ghost_col = rbr_physics::StageCollision::load_stage(
+                    &stage_base,
+                    ghost_cond,
+                    "new",
+                    surfaces.clone(),
+                )
+                .expect("load ghost stage collision");
+                ghost_col.set_wet_weather_active(ghost_wet);
+
+                let cmd = super::build_rpl_ghost_drive_command(
+                    &cli,
+                    &rpl,
+                    base_rec(),
+                    "Cars/XSARA/XSARA.sgc".to_string(),
+                    true,
+                    CarSetupDoc::default(),
+                );
+                let super::MenuCommand::LaunchDrive {
+                    stage_spec,
+                    car_sgc,
+                    condition,
+                    wet_water_override,
+                    countdown,
+                    ghost_replay,
+                    ..
+                } = cmd
+                else {
+                    panic!("expected MenuCommand::LaunchDrive");
+                };
+                let next_cli = super::apply_launch_drive_to_cli(
+                    &cli,
+                    stage_spec,
+                    car_sgc,
+                    condition,
+                    wet_water_override,
+                    countdown,
+                    ghost_replay,
+                );
+                let weather_preset = super::resolve_stage_weather_preset(
+                    &next_cli.game_root,
+                    "Maps/track-20_N",
+                    next_cli.weather,
+                    &next_cli.condition,
+                    false,
+                );
+                let mut player_col = rbr_physics::StageCollision::load_stage(
+                    &stage_base,
+                    &next_cli.condition,
+                    "new",
+                    surfaces.clone(),
+                )
+                .expect("load player stage collision");
+                player_col.set_wet_weather_active(super::resolve_drive_wet_water(
+                    &next_cli,
+                    &weather_preset,
+                ));
+
+                assert_eq!(ghost_col.wet_weather_active(), player_col.wet_weather_active());
+                assert_eq!(ghost_col.water_volume_count(), expected_volumes);
+                assert_eq!(player_col.water_volume_count(), expected_volumes);
+            }
+        }
     }
 }

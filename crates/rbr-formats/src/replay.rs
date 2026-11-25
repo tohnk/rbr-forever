@@ -392,28 +392,51 @@ impl StageRecordBook {
         {
             fs::create_dir_all(parent)?;
         }
+        let is_plain_header = |spec: &str| -> bool {
+            !spec.is_empty()
+                && spec.trim() == spec
+                && !spec.to_ascii_lowercase().starts_with("__rbr_rec_")
+                && !spec
+                    .chars()
+                    .any(|c| matches!(c, '[' | ']' | '\r' | '\n' | ';' | '"'))
+        };
+        // Count ASCII-case-folded plain headers so case-colliding specs (e.g. `Maps/A` vs `maps/a`)
+        // also receive unique escaped headers instead of merging inside `IniDoc`.
+        let mut plain_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for rec in self.records.values() {
+            if is_plain_header(&rec.stage_spec) {
+                *plain_counts
+                    .entry(rec.stage_spec.to_ascii_lowercase())
+                    .or_insert(0) += 1;
+            }
+        }
+        let mut used_headers: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(self.records.len());
+        let mut esc_seq: usize = 0;
+
         let mut out = String::new();
         for rec in self.records.values() {
-            let needs_escape = rec.stage_spec.trim() != rec.stage_spec
-                || rec
-                    .stage_spec
-                    .chars()
-                    .any(|c| matches!(c, '[' | ']' | '\r' | '\n' | ';' | '"'));
-            if needs_escape {
-                let safe: String = rec
-                    .stage_spec
-                    .trim()
-                    .chars()
-                    .map(|c| match c {
-                        '[' | ']' | '\r' | '\n' | ';' | '"' => '_',
-                        other => other,
-                    })
-                    .collect();
-                let hash = rbr_crc32(rec.stage_spec.as_bytes());
-                out.push_str(&format!("[{safe}#{hash:08x}]\n"));
-                out.push_str(&format!("stage_spec_pct = {}\n", pct_encode_utf8(&rec.stage_spec)));
-            } else {
+            let low = rec.stage_spec.to_ascii_lowercase();
+            let use_plain = is_plain_header(&rec.stage_spec)
+                && plain_counts.get(&low).copied().unwrap_or(0) == 1
+                && used_headers.insert(low);
+            if use_plain {
                 out.push_str(&format!("[{}]\n", rec.stage_spec));
+            } else {
+                let hash = rbr_crc32(rec.stage_spec.as_bytes());
+                let header = loop {
+                    let cand = format!("__rbr_rec_{esc_seq}_{hash:08x}");
+                    esc_seq += 1;
+                    if used_headers.insert(cand.clone()) {
+                        break cand;
+                    }
+                };
+                out.push_str(&format!("[{header}]\n"));
+                out.push_str(&format!(
+                    "stage_spec_pct = {}\n",
+                    pct_encode_utf8(&rec.stage_spec)
+                ));
             }
             out.push_str(&format!("best_time_s = {:.3}\n", rec.best_time_s));
             if let Some(s1) = rec.split1_s {
@@ -1180,9 +1203,12 @@ impl RplInputRecorder {
             packets: self.packets.clone(),
             has_damage_block: true,
             embedded_setup_lsp,
+            wet_water_override: None,
         }
     }
 }
+
+const RBRX_MAGIC: &[u8; 4] = b"RBRX";
 
 /// Parsed authentic RBR `CReplayManager` `.rpl` deterministic input replay (`RBR!0x0049a2b0` /
 /// `0x00499b60` / `0x0049a970`).
@@ -1194,13 +1220,21 @@ pub struct RplReplayFile {
     pub name: String,
     pub stage_id: u32,
     pub car_slot: u32,
+    /// Native weather/sky preset ID at file offset `+0x24` (`RBR!0x00499ac3 -> 0x004a92d0`).
     pub weather_mode: u32,
     pub surface_mode: u32,
+    /// Native replay weather/environment words at file offsets `+0x2c..+0x40`:
+    /// - `[3]` (`+0x38`): Dry/Damp/Wet enum (`0`/`1`/`2`, `RBR!0x00499bae -> 0x0049975a / 0x004a93c0`).
+    /// - `[4]` (`+0x3c`): native `RainAmount` (`f32`), or clean-room `input_hz` in `30..=600`.
+    /// - `[5]` (`+0x40`): native weather float (`RBR!0x004a9230`, e.g. `15.0` in `demo1.rpl`).
     pub metadata_words: [u32; 6],
     pub total_frames: u32,
     pub packets: Vec<RplInputPacket>,
     pub has_damage_block: bool,
     pub embedded_setup_lsp: Option<String>,
+    /// Optional explicit `.col` v4 wet-only water activation override stored in a trailing
+    /// `RBRX` extension block (leaving all native header fields untouched).
+    pub wet_water_override: Option<bool>,
 }
 
 impl RplReplayFile {
@@ -1312,7 +1346,8 @@ impl RplReplayFile {
 
         let tail = &data[r.pos()..declared_len];
         let has_damage_block = tail.starts_with(DMGH_MAGIC);
-        let embedded_setup_lsp = extract_embedded_car_setup_lsp(tail);
+        let (embedded_setup_lsp, setup_end) = extract_embedded_car_setup_lsp(tail);
+        let wet_water_override = extract_rbrx_wet_water_override(&tail[setup_end..]);
 
         Ok(Self {
             checksum,
@@ -1328,14 +1363,16 @@ impl RplReplayFile {
             packets,
             has_damage_block,
             embedded_setup_lsp,
+            wet_water_override,
         })
     }
 
     /// Encodes a version-8 RBR `.rpl` replay stream (`RBR!0x0049a970`).
     ///
     /// Note: emits RBR's v8 header, RLE packets, minimal `HGMD` v3 header, the 6 replay-info
-    /// DWORDs (`RBR!0x0049a970` `+0x14..+0x28`), and optional `PTSC` (`CSTP`) length-framed
-    /// `CarSetup` LSP text. Full retail component-damage tree serialization (`0x00567930`) is
+    /// DWORDs (`RBR!0x0049a970` `+0x14..+0x28`), optional `PTSC` (`CSTP`) length-framed
+    /// `CarSetup` LSP text, and (only when `wet_water_override` is `Some`) a trailing 12-byte
+    /// `RBRX` extension block. Full retail component-damage tree serialization (`0x00567930`) is
     /// tracked separately as a partial-fidelity gap.
     ///
     /// Provenance: rbr_sse_non4gb:0x0049a970
@@ -1382,6 +1419,12 @@ impl RplReplayFile {
             out.extend_from_slice(lsp_bytes);
             out.push(0);
         }
+        if let Some(active) = self.wet_water_override {
+            let flags: u32 = 1 | if active { 2 } else { 0 };
+            out.extend_from_slice(RBRX_MAGIC);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+        }
 
         let total_size = out.len() as u32;
         out[4..8].copy_from_slice(&total_size.to_le_bytes());
@@ -1409,6 +1452,47 @@ impl RplReplayFile {
         }
     }
 
+    /// Native Dry/Damp/Wet enum at file offset `+0x38` (`metadata_words[3]`, clamped to `0..=2`
+    /// per `RBR!0x00499bae -> 0x0049975a / 0x004a93c0`).
+    #[must_use]
+    pub const fn wetness_mode(&self) -> u32 {
+        let w = self.metadata_words[3];
+        if w > 2 { 2 } else { w }
+    }
+
+    /// Sets the native Dry/Damp/Wet enum at file offset `+0x38` (`metadata_words[3]`: `0` = dry,
+    /// `1` = damp, `2` = wet).
+    pub fn set_wetness_mode(&mut self, wetness: u32) {
+        self.metadata_words[3] = wetness.min(2);
+    }
+
+    /// Stage material condition selector derived from native `+0x38` wetness (`0` = dry,
+    /// `1` = damp, `2` = wet).
+    #[must_use]
+    pub const fn condition_name(&self) -> &'static str {
+        match self.wetness_mode() {
+            2 => "wet",
+            1 => "damp",
+            _ => "dry",
+        }
+    }
+
+    /// Records an explicit `.col` v4 wet-only water activation override in a tagged `RBRX`
+    /// trailer, without modifying any native header words (including `+0x40` / `metadata_words[5]`).
+    pub fn set_wet_water_override(&mut self, active: bool) {
+        self.wet_water_override = Some(active);
+    }
+
+    /// Returns whether `.col` v4 wet-only water volumes should be active during playback
+    /// (`wet_water_override` if tagged, else native `+0x38` wetness `== 2` per `RBR!0x004fdff0`).
+    #[must_use]
+    pub const fn wet_water_active(&self) -> bool {
+        match self.wet_water_override {
+            Some(v) => v,
+            None => self.wetness_mode() == 2,
+        }
+    }
+
     /// Expands all RLE packets into a flat per-tick sequence of decoded [`RplControlFrame`]s
     /// (with one-shot event flags applied on the first tick of a packet), capped to
     /// `MAX_RPL_EXPANDED_FRAMES`.
@@ -1432,7 +1516,7 @@ impl RplReplayFile {
     }
 }
 
-fn extract_embedded_car_setup_lsp(tail: &[u8]) -> Option<String> {
+fn extract_embedded_car_setup_lsp(tail: &[u8]) -> (Option<String>, usize) {
     // Prefer native `PTSC` (`CSTP`) length-framed setup block when present (matches `demo1.rpl`
     // and `RBR!0x00547890`).
     if let Some(pos) = tail.windows(4).position(|w| w == CSTP_MAGIC)
@@ -1446,11 +1530,13 @@ fn extract_embedded_car_setup_lsp(tail: &[u8]) -> Option<String> {
         {
             let slice = &tail[start..start + len];
             let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-            return Some(decode_latin1(&slice[..end]));
+            return (Some(decode_latin1(&slice[..end])), start + len);
         }
     }
     let needle = b"((\"CarSetup\"";
-    let start = tail.windows(needle.len()).position(|w| w == needle)?;
+    let Some(start) = tail.windows(needle.len()).position(|w| w == needle) else {
+        return (None, 0);
+    };
     let slice = &tail[start..];
     // Find balanced closing `))` or NUL terminator.
     let mut depth = 0i32;
@@ -1475,7 +1561,24 @@ fn extract_embedded_car_setup_lsp(tail: &[u8]) -> Option<String> {
             }
         }
     }
-    Some(decode_latin1(&slice[..end]))
+    (Some(decode_latin1(&slice[..end])), start + end)
+}
+
+fn extract_rbrx_wet_water_override(after_setup: &[u8]) -> Option<bool> {
+    if after_setup.len() < 12 {
+        return None;
+    }
+    let blk = &after_setup[after_setup.len() - 12..];
+    if &blk[0..4] != RBRX_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(blk[4..8].try_into().unwrap());
+    let flags = u32::from_le_bytes(blk[8..12].try_into().unwrap());
+    if ver == 1 && (flags & 1) != 0 {
+        Some((flags & 2) != 0)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
