@@ -34,7 +34,8 @@ pub use car_config::{
     list_physics_packs, resolve_physics_for_car,
 };
 pub use collision::{
-    BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, StageCollision, SurfaceHit,
+    BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, StageCollision,
+    StageSurfaceOutcome, SurfaceHit,
 };
 pub use drivetrain::{
     DrivetrainOutput, DrivetrainStepInput, NGP_REF_AIR_DENSITY, PowertrainState,

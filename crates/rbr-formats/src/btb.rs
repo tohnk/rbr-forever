@@ -24,11 +24,24 @@ use crate::ini::IniDoc;
 use crate::lbs::LbsDrivelinePoint;
 use crate::{FormatError, Result};
 
+/// Provenance of [`BtbTrackInfo::physics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BtbPhysicsSource {
+    /// `[INFO].physics` was present and non-empty in a readable `track.ini`.
+    Explicit,
+    /// `track.ini` was absent, or lacked `[INFO]` / a non-empty `physics` key (defaulted to `"gravel"`).
+    #[default]
+    DefaultFallback,
+    /// `track.ini` existed on disk but could not be read.
+    Unreadable,
+}
+
 /// `[INFO]` metadata from `track.ini`.
 #[derive(Debug, Clone, Default)]
 pub struct BtbTrackInfo {
     pub name: String,
     pub physics: String,
+    pub physics_source: BtbPhysicsSource,
     pub length_km: f32,
     pub author: String,
     pub comment: String,
@@ -380,30 +393,47 @@ fn load_track_info(dir: &Path) -> BtbTrackInfo {
         .and_then(|n| n.to_str())
         .unwrap_or("BTB Stage")
         .to_string();
-    let Ok(bytes) = fs::read(dir.join("track.ini")) else {
-        return BtbTrackInfo {
-            name: fallback_name,
-            physics: "gravel".to_string(),
-            ..Default::default()
-        };
+    let track_ini_path = dir.join("track.ini");
+    let exists = fs::symlink_metadata(&track_ini_path).is_ok();
+    let bytes = match fs::read(&track_ini_path) {
+        Ok(b) => b,
+        Err(_) => {
+            return BtbTrackInfo {
+                name: fallback_name,
+                physics: "gravel".to_string(),
+                physics_source: if exists {
+                    BtbPhysicsSource::Unreadable
+                } else {
+                    BtbPhysicsSource::DefaultFallback
+                },
+                ..Default::default()
+            };
+        }
     };
     let doc = IniDoc::parse_bytes(&bytes);
     let Some(sec) = doc.section("INFO") else {
         return BtbTrackInfo {
             name: fallback_name,
             physics: "gravel".to_string(),
+            physics_source: BtbPhysicsSource::DefaultFallback,
             ..Default::default()
         };
+    };
+    let (physics, physics_source) = match sec
+        .get_unquoted("physics")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => (raw.to_ascii_lowercase(), BtbPhysicsSource::Explicit),
+        None => ("gravel".to_string(), BtbPhysicsSource::DefaultFallback),
     };
     BtbTrackInfo {
         name: sec
             .get_unquoted("name")
             .filter(|s| !s.is_empty())
             .map_or(fallback_name, str::to_string),
-        physics: sec
-            .get_unquoted("physics")
-            .unwrap_or("gravel")
-            .to_ascii_lowercase(),
+        physics,
+        physics_source,
         length_km: sec.get_unquoted("length").and_then(parse_btb_f32).unwrap_or(0.0),
         author: sec.get_unquoted("author").unwrap_or("").to_string(),
         comment: sec.get_unquoted("comment").unwrap_or("").to_string(),

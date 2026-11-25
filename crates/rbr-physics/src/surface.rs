@@ -785,6 +785,12 @@ impl SurfaceDatabase {
             }
         }
 
+        if materials.is_empty() {
+            return Err(PhysicsError::InvalidData(
+                "Physics/physics.lsp yielded zero surface materials".to_string(),
+            ));
+        }
+
         Ok(Self {
             gravity_z,
             materials,
@@ -796,6 +802,11 @@ impl SurfaceDatabase {
     /// Inserts or replaces a surface material entry (useful for synthetic test stages).
     pub fn insert_material(&mut self, mat: SurfaceMaterial) {
         self.materials.insert(mat.id, mat);
+    }
+
+    #[must_use]
+    pub fn get_material(&self, id: u8) -> Option<&SurfaceMaterial> {
+        self.materials.get(&id)
     }
 
     #[must_use]

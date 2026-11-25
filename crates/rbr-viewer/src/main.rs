@@ -5088,6 +5088,252 @@ mod tests {
                     rec_menu.selected_setup_identity().is_none(),
                     "changing weather during surface outage must fail closed"
                 );
+                // Display check (Round 13 Low finding): when identity is cleared during an outage,
+                // Garage panel must show UNAVAILABLE across parameter rows, bounds header, and
+                // saved slot badge — never stale setup values, R_SNOW.LSP, or NONE YET!
+                rec_menu.active_tab = super::MenuTab::Garage;
+                let unavail_panel = rec_menu
+                    .to_overlay_state()
+                    .panel
+                    .expect("garage panel during outage");
+                assert_eq!(unavail_panel.header_right, "GARAGE // SETUP UNAVAILABLE");
+                assert_eq!(unavail_panel.left_rows[0].value_text, "UNAVAILABLE");
+                assert_eq!(unavail_panel.left_rows[13].value_text, "UNAVAILABLE");
+                let slot_line = unavail_panel
+                    .right_lines
+                    .iter()
+                    .find(|l| l.left == "SAVED .LSP SLOT")
+                    .expect("SAVED .LSP SLOT line");
+                assert_eq!(
+                    slot_line.right, "UNAVAILABLE",
+                    "outage with unknown surface must display UNAVAILABLE slot badge, not NONE YET or PRESENT"
+                );
+                assert!(
+                    unavail_panel
+                        .right_lines
+                        .iter()
+                        .all(|l| !l.right.contains("R_SNOW")),
+                    "invalidated Garage panel must not display stale R_SNOW.LSP"
+                );
+
+                // (c) Round 14: Stage metadata outages (classic `.mat` removed while `.col` stays,
+                //     malformed 0-byte `.mat`, Hotseat captured on Snow then `.mat` removed, empty
+                //     `physics.lsp`, BTB `track.ini` / `[INFO].physics` removed, plus `.col`-only
+                //     and `.mat`-only positive baselines).
+                std::fs::write(&rec_phys_lsp, &physics_lsp_bytes).unwrap();
+                rec_menu.condition_idx = 0; // dry
+                rec_menu.selected_stage = 0; // Snow `track-13_O`
+                rec_menu.setup_car_key.clear();
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(rec_menu.setup_surface, "snow");
+                // Edit Snow draft to 275,000 N/m (unsaved vs Gravel's 272,500 N/m).
+                rec_menu.active_tab = super::MenuTab::Garage;
+                rec_menu.selected_setup_row = 13;
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(275_000.0));
+
+                // Remove ONLY `track-13_O.mat` while `track-13_O.col` stays in place!
+                let track13_mat = rec_root.join("Maps/track-13_O.mat");
+                let track13_mat_bytes = std::fs::read(&track13_mat).unwrap();
+                std::fs::remove_file(&track13_mat).unwrap();
+
+                // Re-enter Garage: must preserve 275k Snow draft (NOT fall back to Gravel 270k!).
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                assert_eq!(rec_menu.setup_surface, "snow");
+                assert_eq!(
+                    rec_menu.setup_doc.bumpstop_stiffness_front_ngp,
+                    Some(275_000.0),
+                    "removing .mat with .col present must preserve Snow draft on unchanged selection"
+                );
+                // [F] and [L] must refuse and leave Gravel save at 272,500 N/m!
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                assert_eq!(
+                    rbr_formats::setup::CarSetupDoc::load_from_file(&gravel_save_path)
+                        .unwrap()
+                        .bumpstop_stiffness_front_ngp,
+                    Some(272_500.0),
+                    "[F] after .mat vanishes must NOT overwrite Gravel save"
+                );
+                assert!(matches!(
+                    rec_menu.handle_key(winit::keyboard::KeyCode::KeyL, false),
+                    super::MenuCommand::None
+                ));
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(275_000.0));
+
+                // Malformed (0-byte) `.mat` present with `.col`: must also return Unavailable,
+                // preserve draft on re-entry, and refuse [F]/[L]/[R]!
+                std::fs::write(&track13_mat, b"").unwrap();
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                assert_eq!(rec_menu.setup_surface, "snow");
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(275_000.0));
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                assert_eq!(
+                    rbr_formats::setup::CarSetupDoc::load_from_file(&gravel_save_path)
+                        .unwrap()
+                        .bumpstop_stiffness_front_ngp,
+                    Some(272_500.0)
+                );
+                // [R] with malformed `.mat` must fail closed (MenuCommand::None, identity=None),
+                // never emitting ApplyLiveSetup for Gravel!
+                assert!(matches!(
+                    rec_menu.handle_key(winit::keyboard::KeyCode::KeyR, false),
+                    super::MenuCommand::None
+                ));
+                assert!(rec_menu.selected_setup_identity().is_none());
+
+                // Restore `.mat`: reload recovers Snow!
+                std::fs::write(&track13_mat, &track13_mat_bytes).unwrap();
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(rec_menu.setup_surface, "snow");
+
+                // Hotseat captured on Snow `track-13_O`, then Garage switched to Gravel `track-4_O`
+                // while healthy, then Snow `.mat` removed -> Hotseat launch MUST NOT queue a Gravel
+                // override for the Snow destination!
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit2, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyH, false);
+                rec_menu.selected_stage = 1; // Gravel `track-4_O`
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(rec_menu.setup_surface, "gravel");
+                std::fs::remove_file(&track13_mat).unwrap();
+                let hs_cmd = rec_menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+                match hs_cmd {
+                    super::MenuCommand::LaunchDrive {
+                        stage_spec,
+                        setup_override,
+                        ..
+                    } => {
+                        assert_eq!(stage_spec, "Maps/track-13_O");
+                        assert!(
+                            setup_override.is_none(),
+                            "Hotseat captured on Snow must NOT receive a Gravel override after .mat disappears"
+                        );
+                    }
+                    other => panic!("expected Hotseat LaunchDrive, got {other:?}"),
+                }
+                rec_menu.open = true;
+                rec_menu.active_hotseat = None;
+                std::fs::write(&track13_mat, &track13_mat_bytes).unwrap();
+
+                // Empty (0-byte) `physics.lsp` with no NGP overlay must fail SurfaceDatabase load
+                // rather than classifying Tarmac/Snow tiles as Gravel!
+                std::fs::write(&rec_phys_lsp, b"").unwrap();
+                let empty_vfs = rbr_formats::vfs::RbrVfs::open_game_root(&rec_root).unwrap();
+                assert!(
+                    rbr_physics::SurfaceDatabase::load_from_vfs(&empty_vfs).is_err(),
+                    "0-byte physics.lsp without NGP overlay must fail SurfaceDatabase::load_from_vfs"
+                );
+                std::fs::write(&rec_phys_lsp, &physics_lsp_bytes).unwrap();
+
+                // Genuine `.col`-only classic stage (never had `.mat`) keeps Gravel default, and
+                // `.mat`-only stage path resolves Snow without double-prefixing `Maps/Maps/...`.
+                std::fs::copy(
+                    game_root.join("Maps/track-13_O.col"),
+                    rec_root.join("Maps/genuine_col_only.col"),
+                )
+                .unwrap();
+                std::fs::copy(
+                    game_root.join("Maps/track-13_O.mat"),
+                    rec_root.join("Maps/genuine_mat_only.mat"),
+                )
+                .unwrap();
+                rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                    spec: "Maps/genuine_col_only".to_string(),
+                    display_name: "Col Only".to_string(),
+                    surface_hint: "GRAVEL".to_string(),
+                    length_km: 1.0,
+                    kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+                });
+                rec_menu.selected_stage = rec_menu.catalog.stages.len() - 1;
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(rec_menu.setup_surface, "gravel");
+                rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                    spec: "Maps/genuine_mat_only".to_string(),
+                    display_name: "Mat Only".to_string(),
+                    surface_hint: "GRAVEL".to_string(),
+                    length_km: 1.0,
+                    kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+                });
+                rec_menu.selected_stage = rec_menu.catalog.stages.len() - 1;
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(
+                    rec_menu.setup_surface, "snow",
+                    ".mat-only classic stage path must resolve authoritatively without double Maps/ prefix"
+                );
+
+                // Shipped BTB `Bareyo` (`physics = tarmac`): removing `track.ini` OR stripping
+                // `[INFO].physics` must preserve the Tarmac draft on unchanged selection and refuse
+                // [F] so the Gravel save stays 272,500 N/m!
+                let shipped_bareyo = game_root.join("RX_CONTENT/Tracks/Bareyo");
+                if shipped_bareyo.join("track.ini").is_file()
+                    && shipped_bareyo.join("objectlist.ini").is_file()
+                {
+                    let btb_dir = rec_root.join("RX_CONTENT/Tracks/Bareyo");
+                    let _ = std::fs::create_dir_all(&btb_dir);
+                    for f in ["track.ini", "objectlist.ini", "materials.ini"] {
+                        if shipped_bareyo.join(f).is_file() {
+                            std::fs::copy(shipped_bareyo.join(f), btb_dir.join(f)).unwrap();
+                        }
+                    }
+                    for f in ["tarmac.lsp", "r_tarmac.lsp", "setups/d_tarmac.lsp"] {
+                        std::fs::copy(installed_dir.join(f), rec_pack.join(f)).unwrap();
+                    }
+                    rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                        spec: "Bareyo".to_string(),
+                        display_name: "Bareyo".to_string(),
+                        surface_hint: "TARMAC".to_string(),
+                        length_km: 7.5,
+                        kind: rbr_formats::catalog::StageFormatKind::BtbRx,
+                    });
+                    rec_menu.selected_stage = rec_menu.catalog.stages.len() - 1;
+                    assert!(rec_menu.reload_setup_for_selected_car());
+                    assert_eq!(rec_menu.setup_surface, "tarmac");
+                    rec_menu.active_tab = super::MenuTab::Garage;
+                    rec_menu.selected_setup_row = 13;
+                    let orig_tarmac_bump = rec_menu.setup_doc.bumpstop_stiffness_front_ngp;
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                    let edited_tarmac_bump = rec_menu.setup_doc.bumpstop_stiffness_front_ngp;
+                    assert_ne!(edited_tarmac_bump, orig_tarmac_bump);
+
+                    let btb_track_ini = btb_dir.join("track.ini");
+                    let track_ini_bytes = std::fs::read(&btb_track_ini).unwrap();
+                    // (1) Remove `track.ini` entirely:
+                    std::fs::remove_file(&btb_track_ini).unwrap();
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                    assert_eq!(rec_menu.setup_surface, "tarmac");
+                    assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, edited_tarmac_bump);
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                    assert_eq!(
+                        rbr_formats::setup::CarSetupDoc::load_from_file(&gravel_save_path)
+                            .unwrap()
+                            .bumpstop_stiffness_front_ngp,
+                        Some(272_500.0),
+                        "removing Bareyo track.ini + [F] must NOT overwrite Gravel save"
+                    );
+                    // (2) Strip `[INFO].physics` only:
+                    std::fs::write(&btb_track_ini, b"[INFO]\nname = Bareyo\n").unwrap();
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                    assert_eq!(rec_menu.setup_surface, "tarmac");
+                    assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, edited_tarmac_bump);
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                    assert_eq!(
+                        rbr_formats::setup::CarSetupDoc::load_from_file(&gravel_save_path)
+                            .unwrap()
+                            .bumpstop_stiffness_front_ngp,
+                        Some(272_500.0),
+                        "stripping Bareyo [INFO].physics + [F] must NOT overwrite Gravel save"
+                    );
+                    // Restore `track.ini`: Tarmac draft stays preserved!
+                    std::fs::write(&btb_track_ini, &track_ini_bytes).unwrap();
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                    let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                    assert_eq!(rec_menu.setup_surface, "tarmac");
+                    assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, edited_tarmac_bump);
+                }
             }
         }
 
