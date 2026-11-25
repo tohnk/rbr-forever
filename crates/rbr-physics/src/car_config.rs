@@ -1043,6 +1043,12 @@ pub struct CarPhysicsConfig {
     /// Per-wheel `(bumpstop_stiffness, bumpstop_damping, bumpstop_rebound_scale)` from
     /// `common.lsp` / `<surface>.lsp` without any `CarSetup` bumpstop override.
     base_wheel_bumpstops: [(f32, f32, f32); 4],
+    /// Whether the front/rear axle currently uses an explicit NGP axle bumpstop override
+    /// (as opposed to inheriting per-wheel `BumpRubberStiffness` / `DampingBumpRubber` defaults).
+    pub front_bumpstop_override_active: bool,
+    pub rear_bumpstop_override_active: bool,
+    base_front_bumpstop_override_active: bool,
+    base_rear_bumpstop_override_active: bool,
 }
 
 /// Discovery record for one physics pack (either custom under `Physics/` or stock inside `physics.rbz`).
@@ -1562,6 +1568,8 @@ impl CarPhysicsConfig {
             && bs_c_min > 0.0
             && bs_c_max >= bs_c_min
             && bs_c_step > 0.0;
+        let mut next_front_bs_active = self.front_bumpstop_override_active;
+        let mut next_rear_bs_active = self.rear_bumpstop_override_active;
         for (i, w) in self.wheels.iter_mut().enumerate() {
             let c = setup.corners[i];
             let cr = self.setup_ranges.corners[i];
@@ -1627,7 +1635,8 @@ impl CarPhysicsConfig {
 
             // Per-axle NGP bumpstop override (`NGP.dll!0x10059d61–0x10059ea5`):
             // Requires all 6 positive range settings; explicit `Some(v)` with `v <= 0.0` rejects
-            // the axle override and retains live values, while absent (`None`) keys merge from live
+            // the axle override (resetting to base defaults on file import, or retaining live
+            // values on programmatic live edits), while absent (`None`) keys merge from live
             // values for partial garage edits. Preserves full uncapped `Cr / Cb` ratio.
             let (opt_k, opt_cb, opt_cr) = if w.is_front {
                 (
@@ -1657,11 +1666,17 @@ impl CarPhysicsConfig {
             {
                 // File import omitted axle bumpstop keys OR authored an incomplete/non-positive
                 // triplet (`NGP.dll!0x100599d0` requires all 3 positive keys in a file): reset to
-                // the car's `common.lsp` / `<surface>.lsp` defaults to match cold loading.
+                // the car's `common.lsp` / `<surface>.lsp` defaults to match cold loading, and
+                // restore base override-active status so inheritance is preserved through Garage.
                 let (bk, bcb, bscale) = self.base_wheel_bumpstops[i];
                 w.bumpstop_stiffness = bk;
                 w.bumpstop_damping = bcb;
                 w.bumpstop_rebound_scale = bscale;
+                if w.is_front {
+                    next_front_bs_active = self.base_front_bumpstop_override_active;
+                } else {
+                    next_rear_bs_active = self.base_rear_bumpstop_override_active;
+                }
             } else if has_bs_ranges && !any_explicit_invalid {
                 let cur_k = w.bumpstop_stiffness;
                 let cur_cb = w.bumpstop_damping;
@@ -1676,11 +1691,18 @@ impl CarPhysicsConfig {
                     w.bumpstop_stiffness = k_clamped;
                     w.bumpstop_damping = cb_clamped;
                     w.bumpstop_rebound_scale = (cr_clamped / cb_clamped).max(1e-4);
+                    if w.is_front {
+                        next_front_bs_active = true;
+                    } else {
+                        next_rear_bs_active = true;
+                    }
                 }
             }
 
             recompute_wheel_derived(w, corner_weight_n);
         }
+        self.front_bumpstop_override_active = next_front_bs_active;
+        self.rear_bumpstop_override_active = next_rear_bs_active;
 
         self.recompute_steering_calibration();
     }
@@ -1826,16 +1848,19 @@ impl CarPhysicsConfig {
             drop_gear_id: self.drive.drop_gear_id,
             number_of_gears: (self.drive.num_gears != self.base_num_gears)
                 .then_some(self.drive.num_gears as u32),
-            bumpstop_stiffness_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_stiffness),
-            bumpstop_damping_bump_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_damping),
-            bumpstop_damping_rebound_front_ngp: has_bs_ranges.then_some(
-                self.wheels[0].bumpstop_damping * self.wheels[0].bumpstop_rebound_scale,
-            ),
-            bumpstop_stiffness_rear_ngp: has_bs_ranges.then_some(self.wheels[2].bumpstop_stiffness),
-            bumpstop_damping_bump_rear_ngp: has_bs_ranges.then_some(self.wheels[2].bumpstop_damping),
-            bumpstop_damping_rebound_rear_ngp: has_bs_ranges.then_some(
-                self.wheels[2].bumpstop_damping * self.wheels[2].bumpstop_rebound_scale,
-            ),
+            bumpstop_stiffness_front_ngp: (has_bs_ranges && self.front_bumpstop_override_active)
+                .then_some(self.wheels[0].bumpstop_stiffness),
+            bumpstop_damping_bump_front_ngp: (has_bs_ranges && self.front_bumpstop_override_active)
+                .then_some(self.wheels[0].bumpstop_damping),
+            bumpstop_damping_rebound_front_ngp: (has_bs_ranges
+                && self.front_bumpstop_override_active)
+                .then_some(self.wheels[0].bumpstop_damping * self.wheels[0].bumpstop_rebound_scale),
+            bumpstop_stiffness_rear_ngp: (has_bs_ranges && self.rear_bumpstop_override_active)
+                .then_some(self.wheels[2].bumpstop_stiffness),
+            bumpstop_damping_bump_rear_ngp: (has_bs_ranges && self.rear_bumpstop_override_active)
+                .then_some(self.wheels[2].bumpstop_damping),
+            bumpstop_damping_rebound_rear_ngp: (has_bs_ranges && self.rear_bumpstop_override_active)
+                .then_some(self.wheels[2].bumpstop_damping * self.wheels[2].bumpstop_rebound_scale),
             high_speed_break_rebound_front_ngp: hs_reb_brk_f,
             high_speed_damping_rebound_front_ngp: hs_reb_damp_f,
             high_speed_break_rebound_rear_ngp: hs_reb_brk_r,
@@ -1883,21 +1908,39 @@ impl CarPhysicsConfig {
             range_doc,
             setup_doc,
         )?;
-        let (base_defaults, base_num_gears, base_wheel_bumpstops) = if setup_doc.is_some() {
+        let (
+            base_defaults,
+            base_num_gears,
+            base_wheel_bumpstops,
+            base_front_bs_active,
+            base_rear_bs_active,
+        ) = if setup_doc.is_some() {
             match Self::from_documents_inner(name, surface, common_doc, surf_doc, range_doc, None) {
                 Ok(base) => {
                     let bs = std::array::from_fn(|i| {
                         let w = &base.wheels[i];
                         (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
                     });
-                    (base.extract_setup(), base.drive.num_gears, bs)
+                    (
+                        base.extract_setup(),
+                        base.drive.num_gears,
+                        bs,
+                        base.front_bumpstop_override_active,
+                        base.rear_bumpstop_override_active,
+                    )
                 }
                 Err(_) => {
                     let bs = std::array::from_fn(|i| {
                         let w = &cfg.wheels[i];
                         (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
                     });
-                    (cfg.extract_setup(), cfg.drive.num_gears, bs)
+                    (
+                        cfg.extract_setup(),
+                        cfg.drive.num_gears,
+                        bs,
+                        cfg.front_bumpstop_override_active,
+                        cfg.rear_bumpstop_override_active,
+                    )
                 }
             }
         } else {
@@ -1905,11 +1948,19 @@ impl CarPhysicsConfig {
                 let w = &cfg.wheels[i];
                 (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
             });
-            (cfg.extract_setup(), cfg.drive.num_gears, bs)
+            (
+                cfg.extract_setup(),
+                cfg.drive.num_gears,
+                bs,
+                cfg.front_bumpstop_override_active,
+                cfg.rear_bumpstop_override_active,
+            )
         };
         cfg.base_setup_defaults = Box::new(base_defaults);
         cfg.base_num_gears = base_num_gears;
         cfg.base_wheel_bumpstops = base_wheel_bumpstops;
+        cfg.base_front_bumpstop_override_active = base_front_bs_active;
+        cfg.base_rear_bumpstop_override_active = base_rear_bs_active;
         Ok(cfg)
     }
 
@@ -2139,6 +2190,21 @@ impl CarPhysicsConfig {
             rear_wing_vf,
         };
 
+        let has_bs_ranges = drive.bumpstop_stiffness_min > 0.0
+            && drive.bumpstop_stiffness_max >= drive.bumpstop_stiffness_min
+            && drive.bumpstop_stiffness_step > 0.0
+            && drive.bumpstop_damping_min > 0.0
+            && drive.bumpstop_damping_max >= drive.bumpstop_damping_min
+            && drive.bumpstop_damping_step > 0.0;
+        let bs_triplet_valid = |ov: BumpstopAxleOverride| {
+            matches!(
+                (ov.stiffness, ov.damping_bump, ov.damping_rebound),
+                (Some(k), Some(cb), Some(cr)) if k.is_finite() && cb.is_finite() && cr.is_finite() && k > 0.0 && cb > 0.0 && cr > 0.0
+            )
+        };
+        let front_bumpstop_override_active = has_bs_ranges && bs_triplet_valid(bumpstop_front);
+        let rear_bumpstop_override_active = has_bs_ranges && bs_triplet_valid(bumpstop_rear);
+
         let mut cfg = Self {
             name,
             surface,
@@ -2166,6 +2232,10 @@ impl CarPhysicsConfig {
             base_setup_defaults: Box::new(rbr_formats::setup::CarSetupDoc::default()),
             base_num_gears: 8,
             base_wheel_bumpstops: [(240_000.0, 14_000.0, 1.0); 4],
+            front_bumpstop_override_active,
+            rear_bumpstop_override_active,
+            base_front_bumpstop_override_active: front_bumpstop_override_active,
+            base_rear_bumpstop_override_active: rear_bumpstop_override_active,
         };
         cfg.recompute_steering_calibration();
         Ok(cfg)
@@ -3295,16 +3365,46 @@ fn parse_drive(
         .and_then(finite_f32)
         .unwrap_or(0.0)
         .max(0.0);
-    let bumpstop_front = BumpstopAxleOverride {
-        stiffness: f64_drv("BumpStopStiffnessFront_NGP").and_then(finite_f32),
-        damping_bump: f64_drv("BumpStopDampingBumpFront_NGP").and_then(finite_f32),
-        damping_rebound: f64_drv("BumpStopDampingReboundFront_NGP").and_then(finite_f32),
+    // Resolve axle bumpstop overrides atomically per layer (`drive_setup -> drive_surf ->
+    // drive_common -> drive_opts`) so an incomplete or non-positive triplet in a higher layer
+    // neither mixes keys across layers nor masks a valid triplet in a lower layer, matching
+    // `apply_setup` / `NGP.dll!0x100599d0`.
+    let resolve_axle_bumpstop_layer = |blk: Option<LspBlock<'_>>,
+                                       k_key: &str,
+                                       cb_key: &str,
+                                       cr_key: &str|
+     -> Option<BumpstopAxleOverride> {
+        let b = blk?;
+        let k = b.field_f64(k_key).and_then(finite_f32)?;
+        let cb = b.field_f64(cb_key).and_then(finite_f32)?;
+        let cr = b.field_f64(cr_key).and_then(finite_f32)?;
+        if k > 0.0 && cb > 0.0 && cr > 0.0 {
+            Some(BumpstopAxleOverride {
+                stiffness: Some(k),
+                damping_bump: Some(cb),
+                damping_rebound: Some(cr),
+            })
+        } else {
+            None
+        }
     };
-    let bumpstop_rear = BumpstopAxleOverride {
-        stiffness: f64_drv("BumpStopStiffnessRear_NGP").and_then(finite_f32),
-        damping_bump: f64_drv("BumpStopDampingBumpRear_NGP").and_then(finite_f32),
-        damping_rebound: f64_drv("BumpStopDampingReboundRear_NGP").and_then(finite_f32),
+    let resolve_axle_bumpstop = |k_key: &str, cb_key: &str, cr_key: &str| -> BumpstopAxleOverride {
+        resolve_axle_bumpstop_layer(drive_setup, k_key, cb_key, cr_key)
+            .or_else(|| resolve_axle_bumpstop_layer(drive_surf, k_key, cb_key, cr_key))
+            .or_else(|| resolve_axle_bumpstop_layer(drive_common, k_key, cb_key, cr_key))
+            .or_else(|| resolve_axle_bumpstop_layer(drive_opts, k_key, cb_key, cr_key))
+            .unwrap_or_default()
     };
+    let bumpstop_front = resolve_axle_bumpstop(
+        "BumpStopStiffnessFront_NGP",
+        "BumpStopDampingBumpFront_NGP",
+        "BumpStopDampingReboundFront_NGP",
+    );
+    let bumpstop_rear = resolve_axle_bumpstop(
+        "BumpStopStiffnessRear_NGP",
+        "BumpStopDampingBumpRear_NGP",
+        "BumpStopDampingReboundRear_NGP",
+    );
 
     // `NGP.dll!0x1005b869–0x1005b938`: `TyrePerformancePct{T,G,S}_NGP` is `0` when omitted or
     // disabled (leaving stiffness unscaled) and positive (e.g. `90..115`) when active.

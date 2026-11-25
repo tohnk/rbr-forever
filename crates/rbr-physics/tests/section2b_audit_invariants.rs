@@ -2207,7 +2207,7 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
 
     // Standalone queued Reverse attempts (no held H-shifter gate) still charge each attempt!
     let mut sim_q = VehicleSim::new(
-        cfg,
+        cfg.clone(),
         TyreCompound::default_for(StageSurface::Gravel),
         &stage,
         Vec3::ZERO,
@@ -2218,4 +2218,249 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
     assert!((sim_q.damage().gearbox_health - 0.92).abs() < 1e-5);
     sim_q.select_gear(0);
     assert!((sim_q.damage().gearbox_health - 0.84).abs() < 1e-5);
+    sim_q.select_gear(0);
+    assert!((sim_q.damage().gearbox_health - 0.76).abs() < 1e-5);
+
+    // Round 6 Finding #2A: boundary speed flutter (`3.01 -> 3.00 -> 3.01` repeated 10x) under an
+    // unbroken physical Reverse hold (no release, no engagement) must charge `-0.08` ONLY ONCE.
+    let mut sim_flut = VehicleSim::new(
+        cfg.clone(),
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    for _ in 0..12 {
+        sim_flut.state.forward_speed_mps = 3.01;
+        sim_flut.step_fixed_once(&stage, held_r);
+        sim_flut.state.forward_speed_mps = 3.00;
+        sim_flut.step_fixed_once(&stage, held_r);
+    }
+    sim_flut.state.forward_speed_mps = 3.01;
+    sim_flut.step_fixed_once(&stage, held_r);
+    assert!(
+        (sim_flut.damage().gearbox_health - 0.92).abs() < 1e-5,
+        "unbroken held Reverse speed flutter must stay at 0.92, got {}",
+        sim_flut.damage().gearbox_health
+    );
+
+    // Releasing the physical shifter mid-pending-shift after prior held rejection must not double-charge.
+    sim_flut.state.forward_speed_mps = 3.00;
+    sim_flut.step_fixed_once(&stage, held_r);
+    sim_flut.state.forward_speed_mps = 3.01;
+    sim_flut.step_fixed_once(&stage, CarInputs::default());
+    assert!(
+        (sim_flut.damage().gearbox_health - 0.92).abs() < 1e-5,
+        "releasing held Reverse mid-pending-shift must not double-charge, got {}",
+        sim_flut.damage().gearbox_health
+    );
+
+    // Round 6 Finding #2B: pending held Reverse at 3.00 + queued `select_gear(0)` at 3.01 + next
+    // held Reverse tick at 3.01 must charge `-0.08` ONLY ONCE (`0.92`, not `0.84`).
+    let mut sim_mix = VehicleSim::new(
+        cfg.clone(),
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    sim_mix.state.forward_speed_mps = 3.00;
+    sim_mix.step_fixed_once(&stage, held_r);
+    assert!((sim_mix.damage().gearbox_health - 1.0).abs() < 1e-5);
+    sim_mix.state.forward_speed_mps = 3.01;
+    sim_mix.select_gear(0);
+    assert!((sim_mix.damage().gearbox_health - 0.92).abs() < 1e-5);
+    sim_mix.state.forward_speed_mps = 3.01;
+    sim_mix.step_fixed_once(&stage, held_r);
+    assert!(
+        (sim_mix.damage().gearbox_health - 0.92).abs() < 1e-5,
+        "queued Reverse + next held Reverse tick on active hold must not double-charge, got {}",
+        sim_mix.damage().gearbox_health
+    );
+
+    // Same-tick queued `select_gear(0)` followed immediately by held Reverse tick (no prior hold)
+    // also arbitrates to a single `-0.08` charge.
+    let mut sim_same = VehicleSim::new(
+        cfg,
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    sim_same.state.forward_speed_mps = 3.01;
+    sim_same.select_gear(0);
+    sim_same.state.forward_speed_mps = 3.01;
+    sim_same.step_fixed_once(&stage, held_r);
+    assert!(
+        (sim_same.damage().gearbox_health - 0.92).abs() < 1e-5,
+        "same-tick queued + held Reverse must arbitrate to single -0.08, got {}",
+        sim_same.damage().gearbox_health
+    );
+}
+
+#[test]
+fn round6_bumpstop_layer_atomicity_and_garage_inheritance_preservation() {
+    let ab_dir = Path::new("../../out/rbr_game/Physics/Abarth Grande Punto S2000");
+    if !ab_dir.exists() {
+        return;
+    }
+    let common_raw = std::fs::read_to_string(ab_dir.join("common.lsp")).unwrap();
+    let surf_raw = std::fs::read_to_string(ab_dir.join("gravel.lsp")).unwrap();
+    let range_raw = std::fs::read_to_string(ab_dir.join("r_gravel.lsp")).unwrap();
+    let full_raw = std::fs::read_to_string(ab_dir.join("setups/d_gravel.lsp")).unwrap();
+
+    // 1. Layered `common.lsp` Drive triplet (300k / 21k / 25k): partial 1-key user setup AND
+    //    complete 3-key user setup with zero damping must resolve identically cold vs live to 300k.
+    let common_with_drive_bs = common_raw.replacen(
+        "(\"Drive\"",
+        "(\"Drive\"\n\t  BumpStopStiffnessFront_NGP 300000\n\t  BumpStopDampingBumpFront_NGP 21000\n\t  BumpStopDampingReboundFront_NGP 25000",
+        1,
+    );
+    assert_ne!(common_with_drive_bs, common_raw);
+    let c_layer = parse_doc(&common_with_drive_bs);
+    let s_doc = parse_doc(&surf_raw);
+    let r_doc = parse_doc(&range_raw);
+    let full_doc = parse_doc(&full_raw);
+    for (label, txt) in [
+        (
+            "missing_2_keys",
+            r#"(("CarSetup" Drive (":-D" BumpStopStiffnessFront_NGP 180000)))"#,
+        ),
+        (
+            "zero_bump_damping",
+            r#"(("CarSetup" Drive (":-D" BumpStopStiffnessFront_NGP 180000 BumpStopDampingBumpFront_NGP 0 BumpStopDampingReboundFront_NGP 21500)))"#,
+        ),
+    ] {
+        let user_lsp = parse_doc(txt);
+        let cold = CarPhysicsConfig::from_documents(
+            "AbLayerCold".into(),
+            StageSurface::Gravel,
+            &c_layer,
+            &s_doc,
+            Some(&r_doc),
+            Some(&user_lsp),
+        )
+        .unwrap();
+        let mut live = CarPhysicsConfig::from_documents(
+            "AbLayerLive".into(),
+            StageSurface::Gravel,
+            &c_layer,
+            &s_doc,
+            Some(&r_doc),
+            Some(&full_doc),
+        )
+        .unwrap();
+        let parsed = CarSetupDoc::from_lsp(&user_lsp, label).unwrap();
+        live.apply_setup(&parsed);
+        assert!(
+            (cold.wheels[0].bumpstop_stiffness - 300_000.0).abs() < 1.0,
+            "{label}: cold expected 300000, got {}",
+            cold.wheels[0].bumpstop_stiffness
+        );
+        assert!(
+            (live.wheels[0].bumpstop_stiffness - cold.wheels[0].bumpstop_stiffness).abs() < 1.0,
+            "{label}: live ({}) != cold ({})",
+            live.wheels[0].bumpstop_stiffness,
+            cold.wheels[0].bumpstop_stiffness
+        );
+        assert!(
+            (live.wheels[0].bumpstop_damping - cold.wheels[0].bumpstop_damping).abs() < 1.0,
+            "{label}: live damp ({}) != cold ({})",
+            live.wheels[0].bumpstop_damping,
+            cold.wheels[0].bumpstop_damping
+        );
+    }
+
+    // 2. Asymmetric LF=290k / RF=265k inherited per-wheel defaults must be preserved through
+    //    Garage materialization, live apply, and `.lsp` save/reload when no explicit override exists.
+    let c_base = parse_doc(&common_raw);
+    let mut asym_surf = surf_raw.clone();
+    // Replace only the first `BumpRubberStiffness` occurrence (CAR_WHEEL_LF) with 290000.
+    let needle = "BumpRubberStiffness";
+    let pos = asym_surf.find(needle).expect("gravel.lsp BumpRubberStiffness");
+    let line_end = asym_surf[pos..].find('\n').map_or(asym_surf.len(), |n| pos + n);
+    asym_surf.replace_range(pos..line_end, "BumpRubberStiffness\t\t290000");
+    let s_asym = parse_doc(&asym_surf);
+    let bad_triplet = parse_doc(
+        r#"(("CarSetup" Drive (":-D" BumpStopStiffnessFront_NGP 180000 BumpStopDampingBumpFront_NGP 0 BumpStopDampingReboundFront_NGP 21500)))"#,
+    );
+    let asym_cold = CarPhysicsConfig::from_documents(
+        "AsymCold".into(),
+        StageSurface::Gravel,
+        &c_base,
+        &s_asym,
+        Some(&r_doc),
+        Some(&bad_triplet),
+    )
+    .unwrap();
+    assert!((asym_cold.wheels[0].bumpstop_stiffness - 290_000.0).abs() < 1.0);
+    assert!((asym_cold.wheels[1].bumpstop_stiffness - 265_000.0).abs() < 1.0);
+    assert!(!asym_cold.front_bumpstop_override_active);
+
+    let asym_base_full = CarPhysicsConfig::from_documents(
+        "AsymLive".into(),
+        StageSurface::Gravel,
+        &c_base,
+        &s_asym,
+        Some(&r_doc),
+        Some(&full_doc),
+    )
+    .unwrap();
+    let bad_doc = CarSetupDoc::from_lsp(&bad_triplet, "bad").unwrap();
+    let mat = asym_base_full.materialize_setup(&bad_doc);
+    assert_eq!(mat.bumpstop_stiffness_front_ngp, None);
+    let mut mat_live = asym_base_full.clone();
+    mat_live.apply_setup(&mat);
+    assert!((mat_live.wheels[0].bumpstop_stiffness - 290_000.0).abs() < 1.0);
+    assert!((mat_live.wheels[1].bumpstop_stiffness - 265_000.0).abs() < 1.0);
+    let mat_saved_cold = CarPhysicsConfig::from_documents(
+        "AsymSaved".into(),
+        StageSurface::Gravel,
+        &c_base,
+        &s_asym,
+        Some(&r_doc),
+        Some(&parse_doc(&mat.to_lsp_string())),
+    )
+    .unwrap();
+    assert!((mat_saved_cold.wheels[0].bumpstop_stiffness - 290_000.0).abs() < 1.0);
+    assert!((mat_saved_cold.wheels[1].bumpstop_stiffness - 265_000.0).abs() < 1.0);
+
+    // 3. Lower adjustment max (`BumpStopStiffnessMax_NGP = 200000`) with inherited 265k default:
+    //    materialized live apply and save/reload must keep 265k unclamped until explicitly edited.
+    let low_max_range = range_raw.replacen("750000", "200000", 1);
+    let r_low = parse_doc(&low_max_range);
+    let low_cold = CarPhysicsConfig::from_documents(
+        "LowMaxCold".into(),
+        StageSurface::Gravel,
+        &c_base,
+        &s_doc,
+        Some(&r_low),
+        Some(&bad_triplet),
+    )
+    .unwrap();
+    assert!((low_cold.wheels[0].bumpstop_stiffness - 265_000.0).abs() < 1.0);
+    let low_full = CarPhysicsConfig::from_documents(
+        "LowMaxLive".into(),
+        StageSurface::Gravel,
+        &c_base,
+        &s_doc,
+        Some(&r_low),
+        Some(&full_doc),
+    )
+    .unwrap();
+    let low_mat = low_full.materialize_setup(&bad_doc);
+    assert_eq!(low_mat.bumpstop_stiffness_front_ngp, None);
+    let mut low_mat_live = low_full.clone();
+    low_mat_live.apply_setup(&low_mat);
+    assert!((low_mat_live.wheels[0].bumpstop_stiffness - 265_000.0).abs() < 1.0);
+    let low_saved_cold = CarPhysicsConfig::from_documents(
+        "LowMaxSaved".into(),
+        StageSurface::Gravel,
+        &c_base,
+        &s_doc,
+        Some(&r_low),
+        Some(&parse_doc(&low_mat.to_lsp_string())),
+    )
+    .unwrap();
+    assert!((low_saved_cold.wheels[0].bumpstop_stiffness - 265_000.0).abs() < 1.0);
 }

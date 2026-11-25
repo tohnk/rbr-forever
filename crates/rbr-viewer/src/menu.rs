@@ -30,6 +30,18 @@ use winit::keyboard::KeyCode;
 
 use crate::input::key_code_name;
 
+/// Distinguishes a Garage setup override (bound to a specific `(physics_pack_name, StageSurface)`)
+/// from an authored mode setup (e.g. Rally School `Physics/school/*.lsp`).
+#[derive(Debug, Clone)]
+pub enum LaunchSetupOverride {
+    Garage {
+        pack_name: String,
+        surface: StageSurface,
+        setup: Box<CarSetupDoc>,
+    },
+    Authored(Box<CarSetupDoc>),
+}
+
 /// Result of handling a keypress inside the native multi-tab UI.
 #[derive(Debug, Clone)]
 pub enum MenuCommand {
@@ -43,7 +55,7 @@ pub enum MenuCommand {
         countdown: bool,
         ghost_replay: Option<PathBuf>,
         ghost_recording: Option<Box<ReplayRecording>>,
-        setup_override: Option<Box<CarSetupDoc>>,
+        setup_override: Option<LaunchSetupOverride>,
         initial_damage: Option<Box<VehicleDamageState>>,
     },
     LaunchReplay {
@@ -144,6 +156,7 @@ pub struct LauncherMenu {
     pub setup_car_key: String,
     pub setup_pack_name: String,
     pub setup_surface: String,
+    pub setup_front_bumpstop_fallback: (f32, f32, f32),
     pub selected_setup_row: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
@@ -290,6 +303,7 @@ impl LauncherMenu {
             setup_car_key: String::new(),
             setup_pack_name: String::new(),
             setup_surface: "gravel".to_string(),
+            setup_front_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
             selected_setup_row: 0,
             input_filter,
             ffb_settings,
@@ -329,6 +343,35 @@ impl LauncherMenu {
         let (pack_name, _) =
             resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None).ok()?;
         Some((pack_name, surf_enum))
+    }
+
+    /// Resolves the destination `(physics_pack_name, StageSurface)` for `(car_sgc, stage_spec,
+    /// condition)` and returns `Some(LaunchSetupOverride::Garage { ... })` only when the Garage's
+    /// active setup identity matches both destination pack name and resolved destination surface.
+    #[must_use]
+    pub fn garage_setup_override_for(
+        &self,
+        car_sgc: &str,
+        stage_spec: &str,
+        condition: &str,
+    ) -> Option<LaunchSetupOverride> {
+        let (garage_pack, garage_surf) = self.selected_setup_identity()?;
+        let (dest_pack, _) = resolve_physics_for_car(&self.game_root, Some(car_sgc), None).ok()?;
+        if dest_pack != garage_pack {
+            return None;
+        }
+        let vfs = RbrVfs::open_game_root(&self.game_root).ok()?;
+        let surfaces = SurfaceDatabase::load_from_vfs(&vfs).ok()?;
+        let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
+        let dest_surf = StageCollision::resolve_stage_surface(&stage_base, condition, "new", &surfaces)?;
+        if dest_surf != garage_surf {
+            return None;
+        }
+        Some(LaunchSetupOverride::Garage {
+            pack_name: dest_pack,
+            surface: dest_surf,
+            setup: Box::new(self.setup_doc.clone()),
+        })
     }
 
     pub fn reload_setup_for_selected_car(&mut self) {
@@ -384,6 +427,11 @@ impl LauncherMenu {
             if let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
                 .or_else(|_| CarPhysicsConfig::load(vfs, &pack_name, &src, StageSurface::Gravel))
             {
+                self.setup_front_bumpstop_fallback = (
+                    cfg.wheels[0].bumpstop_stiffness,
+                    cfg.wheels[0].bumpstop_damping,
+                    cfg.wheels[0].bumpstop_damping * cfg.wheels[0].bumpstop_rebound_scale,
+                );
                 // Materialize inherited car defaults without step-grid quantization so Garage
                 // displays and saves exact cold-loaded car values until the user nudges a row.
                 self.setup_doc = cfg.extract_setup();
@@ -880,7 +928,8 @@ impl LauncherMenu {
                     };
                     let condition = CONDITIONS[self.condition_idx].to_string();
                     let countdown = self.countdown_enabled;
-                    let setup_override = Some(Box::new(self.setup_doc.clone()));
+                    let setup_override =
+                        self.garage_setup_override_for(&car_sgc, &stage_spec, &condition);
                     self.open = false;
                     MenuCommand::LaunchDrive {
                         stage_spec,
@@ -919,6 +968,11 @@ impl LauncherMenu {
                     let stage_spec = hs.stage_spec.clone();
                     let condition = hs.condition.clone();
                     if let Some(car) = self.current_car().cloned() {
+                        let setup_override = self.garage_setup_override_for(
+                            &car.sgc_rel_path,
+                            &stage_spec,
+                            &condition,
+                        );
                         self.active_run_mode = ActiveRunMode::Hotseat;
                         self.open = false;
                         return MenuCommand::LaunchDrive {
@@ -929,7 +983,7 @@ impl LauncherMenu {
                             countdown: self.countdown_enabled,
                             ghost_replay: None,
                             ghost_recording: None,
-                            setup_override: Some(Box::new(self.setup_doc.clone())),
+                            setup_override,
                             initial_damage: None,
                         };
                     }
@@ -1061,6 +1115,11 @@ impl LauncherMenu {
                 {
                     let damage = camp.persistent_damage;
                     let car_sgc = car.sgc_rel_path.clone();
+                    let setup_override = self.garage_setup_override_for(
+                        &car_sgc,
+                        &st.stage_spec,
+                        &st.condition,
+                    );
                     self.active_run_mode = ActiveRunMode::RallyCampaign;
                     self.open = false;
                     return MenuCommand::LaunchDrive {
@@ -1071,7 +1130,7 @@ impl LauncherMenu {
                         countdown: self.countdown_enabled,
                         ghost_replay: None,
                         ghost_recording: None,
-                        setup_override: Some(Box::new(self.setup_doc.clone())),
+                        setup_override,
                         initial_damage: Some(Box::new(damage)),
                     };
                 }
@@ -1112,7 +1171,7 @@ impl LauncherMenu {
                 .ok()
                 .and_then(|b| LspDocument::parse_bytes(&b).ok())
                 .and_then(|d| CarSetupDoc::from_lsp(&d, &lesson.code).ok())
-                .map(Box::new);
+                .map(|doc| LaunchSetupOverride::Authored(Box::new(doc)));
 
                 // Load authentic instructor `.gho` ghost from `ghosts.rbz` when Ghost is enabled!
                 let ghost_recording = if self.ghost_enabled {
@@ -1225,6 +1284,12 @@ impl LauncherMenu {
                                     })
                             {
                                 loaded = cfg.materialize_setup(&loaded);
+                                self.setup_front_bumpstop_fallback = (
+                                    cfg.wheels[0].bumpstop_stiffness,
+                                    cfg.wheels[0].bumpstop_damping,
+                                    cfg.wheels[0].bumpstop_damping
+                                        * cfg.wheels[0].bumpstop_rebound_scale,
+                                );
                                 materialized = true;
                             }
                         }
@@ -1363,9 +1428,31 @@ impl LauncherMenu {
                 s.present.center_diff_max_torque = true;
             }
             13 => {
-                let cur = s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0);
-                s.bumpstop_stiffness_front_ngp = Some(r.bumpstop_stiffness_front.nudge(cur, delta));
-                s.present.front_bumpstop_file_invalid = false;
+                let has_bs_ranges = r.bumpstop_stiffness_front.min > 0.0
+                    && r.bumpstop_stiffness_front.max >= r.bumpstop_stiffness_front.min
+                    && r.bumpstop_stiffness_front.step > 0.0
+                    && r.bumpstop_damping_bump_front.min > 0.0
+                    && r.bumpstop_damping_bump_front.max >= r.bumpstop_damping_bump_front.min
+                    && r.bumpstop_damping_bump_front.step > 0.0;
+                if has_bs_ranges {
+                    let (def_k, def_cb, def_cr) = self.setup_front_bumpstop_fallback;
+                    let cur = s.bumpstop_stiffness_front_ngp.unwrap_or(def_k);
+                    s.bumpstop_stiffness_front_ngp =
+                        Some(r.bumpstop_stiffness_front.nudge(cur, delta));
+                    if s.bumpstop_damping_bump_front_ngp.is_none() {
+                        s.bumpstop_damping_bump_front_ngp = Some(def_cb.clamp(
+                            r.bumpstop_damping_bump_front.min,
+                            r.bumpstop_damping_bump_front.max,
+                        ));
+                    }
+                    if s.bumpstop_damping_rebound_front_ngp.is_none() {
+                        s.bumpstop_damping_rebound_front_ngp = Some(def_cr.clamp(
+                            r.bumpstop_damping_rebound_front.min,
+                            r.bumpstop_damping_rebound_front.max,
+                        ));
+                    }
+                    s.present.front_bumpstop_file_invalid = false;
+                }
             }
             14 => {
                 let v = r.corners[0]
@@ -1606,16 +1693,22 @@ impl LauncherMenu {
                             if let (Some(st), Some(car)) =
                                 (self.current_stage().cloned(), self.current_car().cloned())
                             {
+                                let condition = CONDITIONS[self.condition_idx].to_string();
+                                let setup_override = self.garage_setup_override_for(
+                                    &car.sgc_rel_path,
+                                    &st.spec,
+                                    &condition,
+                                );
                                 self.open = false;
                                 return MenuCommand::LaunchDrive {
                                     stage_spec: st.spec,
                                     car_sgc: car.sgc_rel_path,
-                                    condition: CONDITIONS[self.condition_idx].to_string(),
+                                    condition,
                                     wet_water_override: None,
                                     countdown: self.countdown_enabled,
                                     ghost_replay: Some(p),
                                     ghost_recording: None,
-                                    setup_override: Some(Box::new(self.setup_doc.clone())),
+                                    setup_override,
                                     initial_damage: None,
                                 };
                             }
@@ -1638,6 +1731,11 @@ impl LauncherMenu {
                                 let rec = gho.to_replay_recording(&stage_spec, &car_sgc);
                                 self.open = false;
                                 if as_ghost {
+                                    let setup_override = self.garage_setup_override_for(
+                                        &car_sgc,
+                                        &stage_spec,
+                                        "dry",
+                                    );
                                     return MenuCommand::LaunchDrive {
                                         stage_spec,
                                         car_sgc,
@@ -1646,7 +1744,7 @@ impl LauncherMenu {
                                         countdown: self.countdown_enabled,
                                         ghost_replay: None,
                                         ghost_recording: Some(Box::new(rec)),
-                                        setup_override: Some(Box::new(self.setup_doc.clone())),
+                                        setup_override,
                                         initial_damage: None,
                                     };
                                 }
@@ -2740,11 +2838,15 @@ impl LauncherMenu {
             },
             MenuPanelRow {
                 label: "FRONT BUMPSTOP (NGP)".to_string(),
-                value_text: format!("{:.0} N/M", s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0)),
+                value_text: match s.bumpstop_stiffness_front_ngp {
+                    Some(v) => format!("{v:.0} N/M"),
+                    None => format!("{:.0} N/M (DEF)", self.setup_front_bumpstop_fallback.0),
+                },
                 badge: None,
                 badge_tone: MenuTone::Warning,
                 bar_01: Some(norm(
-                    s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0),
+                    s.bumpstop_stiffness_front_ngp
+                        .unwrap_or(self.setup_front_bumpstop_fallback.0),
                     r.bumpstop_stiffness_front.min,
                     r.bumpstop_stiffness_front.max,
                 )),

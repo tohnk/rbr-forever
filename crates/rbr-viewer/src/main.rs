@@ -70,7 +70,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::input::InputManager;
-use crate::menu::{ActiveRunMode, LauncherMenu, MenuCommand};
+use crate::menu::{ActiveRunMode, LaunchSetupOverride, LauncherMenu, MenuCommand};
 
 const PAUSE_MENU_ITEMS: [&str; 6] = [
     "RESUME STAGE",
@@ -902,7 +902,7 @@ fn build_rpl_ghost_drive_command(
     rec: ReplayRecording,
     player_car_sgc: String,
     countdown: bool,
-    setup_doc: CarSetupDoc,
+    setup_override: Option<LaunchSetupOverride>,
 ) -> MenuCommand {
     let resolved_cond = resolve_rpl_condition(rcli, rpl).to_string();
     let resolved_wet_water = resolve_rpl_wet_water(rcli, rpl);
@@ -914,7 +914,7 @@ fn build_rpl_ghost_drive_command(
         countdown,
         ghost_replay: None,
         ghost_recording: Some(Box::new(rec)),
-        setup_override: Some(Box::new(setup_doc)),
+        setup_override,
         initial_damage: None,
     }
 }
@@ -2698,8 +2698,23 @@ impl ViewerApp {
                     Ok((mut new_scene, mut new_rig)) => {
                         if let Some(rig) = new_rig.as_mut() {
                             rig.sim.ffb_settings = self.menu.ffb_settings;
-                            if let Some(setup) = setup_override {
-                                rig.sim.apply_setup(&setup, None);
+                            if let Some(setup_ov) = setup_override {
+                                match setup_ov {
+                                    LaunchSetupOverride::Authored(setup) => {
+                                        rig.sim.apply_setup(&setup, None);
+                                    }
+                                    LaunchSetupOverride::Garage {
+                                        pack_name,
+                                        surface,
+                                        setup,
+                                    } => {
+                                        if rig.sim.config.name == pack_name
+                                            && rig.sim.config.surface == surface
+                                        {
+                                            rig.sim.apply_setup(&setup, None);
+                                        }
+                                    }
+                                }
                             }
                             if let Some(dmg) = initial_damage {
                                 rig.sim.set_stage_start_damage(*dmg);
@@ -2783,13 +2798,18 @@ impl ViewerApp {
                                 || rec.header.car_path.clone(),
                                 |c| c.sgc_rel_path.clone(),
                             );
+                            let setup_override = self.menu.garage_setup_override_for(
+                                &car_sgc,
+                                &rec.header.stage_spec,
+                                &resolved_cond,
+                            );
                             let drive_cmd = build_rpl_ghost_drive_command(
                                 &rcli,
                                 &rpl,
                                 rec,
                                 car_sgc,
                                 self.menu.countdown_enabled,
-                                self.menu.setup_doc.clone(),
+                                setup_override,
                             );
                             self.execute_menu_command(drive_cmd, event_loop);
                         } else {
@@ -4145,7 +4165,6 @@ mod tests {
         use rbr_formats::replay::{
             ReplayHeader, ReplayRecording, RplControlFrame, RplInputRecorder, RplReplayFile,
         };
-        use rbr_formats::setup::CarSetupDoc;
 
         let make_rpl = |wetness_mode: u32, rbrx_override: Option<bool>| -> RplReplayFile {
             let mut rec = RplInputRecorder::new();
@@ -4213,7 +4232,7 @@ mod tests {
                 base_rec(),
                 "Cars/XSARA/XSARA.sgc".to_string(),
                 true,
-                CarSetupDoc::default(),
+                None,
             );
             let super::MenuCommand::LaunchDrive {
                 stage_spec,
@@ -4286,7 +4305,7 @@ mod tests {
                     base_rec(),
                     "Cars/XSARA/XSARA.sgc".to_string(),
                     true,
-                    CarSetupDoc::default(),
+                    None,
                 );
                 let super::MenuCommand::LaunchDrive {
                     stage_spec,
@@ -4423,10 +4442,15 @@ mod tests {
             (menu.setup_doc.corners[0].damping_bump_high_speed - cold.wheels[0].damp_bump_hs).abs()
                 < 1e-3
         );
-        assert_eq!(
-            menu.setup_doc.bumpstop_stiffness_front_ngp,
-            Some(cold.wheels[0].bumpstop_stiffness)
-        );
+        // Sparse import omits bumpstops, so materialized Garage setup preserves inheritance (`None`)
+        // instead of turning per-wheel defaults into an explicit axle triplet.
+        assert_eq!(menu.setup_doc.bumpstop_stiffness_front_ngp, None);
+        assert_eq!(menu.setup_doc.bumpstop_damping_bump_front_ngp, None);
+        assert_eq!(menu.setup_doc.bumpstop_damping_rebound_front_ngp, None);
+        let mut live_check = cold.clone();
+        live_check.apply_setup(&menu.setup_doc);
+        assert!((live_check.wheels[0].bumpstop_stiffness - cold.wheels[0].bumpstop_stiffness).abs() < 1e-3);
+        assert!((live_check.wheels[1].bumpstop_stiffness - cold.wheels[1].bumpstop_stiffness).abs() < 1e-3);
 
         // Verify Garage resolves the EXACT same surface as StageCollision::load_stage for stages
         // whose catalog surface_hint disagrees with the real `.mat` dominant surface (track-13..15_O
@@ -4458,6 +4482,114 @@ mod tests {
                     menu.setup_surface,
                     real_surf
                 );
+            }
+        }
+
+        // Championship, Hotseat, and Ghost launches must NOT apply a mismatched Garage surface
+        // override (e.g. Garage on Snow `track-13_O` launching Gravel `track-32_M` / `rb_22.gho`),
+        // while matching-surface launches DO carry the Garage override and Rally School keeps its
+        // authored `Physics/school/*.lsp` override independent of Garage surface.
+        if let Some(snow_idx) = menu
+            .catalog
+            .stages
+            .iter()
+            .position(|s| s.spec.eq_ignore_ascii_case("Maps/track-13_O"))
+        {
+            menu.selected_stage = snow_idx;
+            menu.setup_car_key.clear();
+            menu.reload_setup_for_selected_car();
+            assert_eq!(menu.setup_surface, "snow");
+
+            // Championship rally #0 starts on Gravel (`track-32_M`): Snow Garage setup must be omitted.
+            menu.active_tab = super::MenuTab::Rally;
+            menu.active_campaign = None;
+            menu.active_hotseat = None;
+            menu.selected_rally_idx = 0;
+            let champ_cmd = menu.handle_key(super::KeyCode::Enter, false);
+            if let super::MenuCommand::LaunchDrive {
+                stage_spec,
+                setup_override,
+                ..
+            } = champ_cmd
+            {
+                let dest_base = super::resolve_stage_base(&game_root, &stage_spec);
+                let dest_surf = rbr_physics::StageCollision::resolve_stage_surface(
+                    &dest_base, "dry", "new", &surfaces,
+                )
+                .unwrap();
+                if dest_surf != rbr_physics::StageSurface::Snow {
+                    assert!(
+                        setup_override.is_none(),
+                        "Championship launch to {stage_spec} ({dest_surf:?}) must omit Snow Garage override"
+                    );
+                }
+            } else {
+                panic!("expected LaunchDrive from Championship Enter");
+            }
+
+            // Hotseat captured on Snow (`track-13_O`), then user switches SingleStage to Gravel (`track-4_O`):
+            // launching Hotseat (Snow) while Garage holds Gravel must omit the Gravel Garage override.
+            menu.active_campaign = None;
+            menu.active_hotseat = None;
+            menu.active_tab = super::MenuTab::Rally;
+            let _ = menu.handle_key(super::KeyCode::KeyH, false);
+            if let Some(gravel_idx) = menu
+                .catalog
+                .stages
+                .iter()
+                .position(|s| s.spec.eq_ignore_ascii_case("Maps/track-4_O"))
+            {
+                menu.selected_stage = gravel_idx;
+                menu.setup_car_key.clear();
+                menu.reload_setup_for_selected_car();
+                assert_eq!(menu.setup_surface, "gravel");
+                let hs_cmd = menu.handle_key(super::KeyCode::Enter, false);
+                if let super::MenuCommand::LaunchDrive {
+                    setup_override, ..
+                } = hs_cmd
+                {
+                    assert!(
+                        setup_override.is_none(),
+                        "Hotseat Snow destination must omit Gravel Garage override"
+                    );
+                } else {
+                    panic!("expected LaunchDrive from Hotseat Enter");
+                }
+                menu.active_hotseat = None;
+            }
+
+            // Ghost launch helper: Gravel Garage launching Snow `track-13_O` -> None;
+            // Gravel Garage launching Gravel `track-22_N` -> Some(LaunchSetupOverride::Garage { Gravel }).
+            let car_sgc = menu.current_car().unwrap().sgc_rel_path.clone();
+            assert!(
+                menu.garage_setup_override_for(&car_sgc, "Maps/track-13_O", "dry")
+                    .is_none()
+            );
+            assert!(matches!(
+                menu.garage_setup_override_for(&car_sgc, "Maps/track-22_N", "dry"),
+                Some(super::LaunchSetupOverride::Garage {
+                    surface: rbr_physics::StageSurface::Gravel,
+                    ..
+                })
+            ));
+
+            // Rally School keeps its authored `Physics/school/*.lsp` override even when Garage is Snow.
+            menu.selected_stage = snow_idx;
+            menu.setup_car_key.clear();
+            menu.reload_setup_for_selected_car();
+            menu.active_tab = super::MenuTab::School;
+            menu.selected_lesson = 0;
+            let school_cmd = menu.handle_key(super::KeyCode::Enter, false);
+            if let super::MenuCommand::LaunchDrive {
+                setup_override, ..
+            } = school_cmd
+            {
+                assert!(
+                    matches!(setup_override, Some(super::LaunchSetupOverride::Authored(_))),
+                    "Rally School must keep LaunchSetupOverride::Authored"
+                );
+            } else {
+                panic!("expected LaunchDrive from School Enter");
             }
         }
         let _ = std::fs::remove_dir_all(&saves_dir);

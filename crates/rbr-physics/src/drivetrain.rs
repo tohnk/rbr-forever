@@ -639,6 +639,13 @@ pub struct PowertrainState {
     pub last_shift_crunched: bool,
     /// Currently held rejected direct gear gate (prevents charging crunch every tick while held).
     pub last_rejected_gear: Option<usize>,
+    /// Physical H-shifter gate observed on the most recent `step_powertrain` tick (`None` when
+    /// released or sequential-only). Owned exclusively by physical-gate admission/ticks and resets.
+    pub held_direct_gear: Option<usize>,
+    /// Set when a queued `select_gear(0)` / `shift_down()` call charges Reverse lockout wear before
+    /// the next physics tick so same-tick held `direct_gear = Some(0)` arbitration does not
+    /// double-charge wear. Cleared at the end of every `step_powertrain` tick and on reset.
+    pub queued_reverse_rejected_pending_tick: bool,
     /// True once the active in-flight shift has already incurred an unclutched crunch charge.
     pub shift_crunch_charged: bool,
     /// Consecutive steps with engine omega below stall threshold (`NGP!0x1004b9d0` 107-sample ring).
@@ -685,6 +692,8 @@ impl PowertrainState {
             water_intake_load: 0.0,
             last_shift_crunched: false,
             last_rejected_gear: None,
+            held_direct_gear: None,
+            queued_reverse_rejected_pending_tick: false,
             shift_crunch_charged: false,
             low_rpm_steps: 0,
             stalled: false,
@@ -720,9 +729,9 @@ impl PowertrainState {
     }
 
     /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral,
-    /// debouncing `-0.08` crunch wear while the physical H-shifter Reverse gate remains continuously
-    /// held (`last_rejected_gear == Some(0)`) and maintaining held-gate precedence without letting
-    /// queued commands clear or re-charge the held-gate latch.
+    /// debouncing `-0.08` crunch wear across an unbroken physical H-shifter Reverse hold
+    /// (`last_rejected_gear == Some(0)`), arbitrating same-tick queued+held Reverse requests without
+    /// double-charging, and preserving independent charges for standalone queued Reverse commands.
     fn reject_reverse_shift(&mut self, damage: &mut VehicleDamageState, held_gate: bool) {
         let already_rejected = self.last_rejected_gear == Some(0);
         if !already_rejected {
@@ -739,10 +748,10 @@ impl PowertrainState {
             self.shift_timer_s = 0.0;
             self.shift_crunch_charged = false;
         }
-        // Only physical held-gate ticks own `last_rejected_gear`; queued commands (`held_gate = false`)
-        // neither latch nor clear a physically held Reverse gate.
-        if held_gate {
+        if held_gate || self.held_direct_gear == Some(0) {
             self.last_rejected_gear = Some(0);
+        } else {
+            self.queued_reverse_rejected_pending_tick = true;
         }
     }
 
@@ -751,8 +760,9 @@ impl PowertrainState {
     ///
     /// Cancels an outgoing pre-disengagement shift back to the currently engaged gear without
     /// crunch or Reverse lockout, rejects slamming Reverse while moving forward above `3.0 m/s`
-    /// (charging crunch once per held/queued rejection and dropping to Neutral), and applies
-    /// unclutched H-shift mismatch crunch at most once per shift.
+    /// (charging crunch at most once per unbroken physical hold or same-tick queued+held pair, and
+    /// once per standalone queued Reverse attempt), and applies unclutched H-shift mismatch crunch
+    /// at most once per shift.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_gear_request(
         &mut self,
@@ -767,6 +777,15 @@ impl PowertrainState {
     ) -> bool {
         let max_gear = cfg.drive.gear_ratios.len().saturating_sub(1);
         let req_gear = req_raw.min(max_gear);
+        if held_gate {
+            self.held_direct_gear = Some(req_gear);
+            if req_gear != 0 {
+                self.last_rejected_gear = None;
+            } else if self.queued_reverse_rejected_pending_tick {
+                self.last_rejected_gear = Some(0);
+            }
+            self.queued_reverse_rejected_pending_tick = false;
+        }
         // Holding an already-engaged gear OR cancelling an outgoing shift before disengagement
         // (`current_gear == req_gear && gear_engaged`) keeps the engaged gear cleanly with zero
         // crunch and never trips the Reverse forward-speed lockout.
@@ -788,9 +807,10 @@ impl PowertrainState {
             self.reject_reverse_shift(damage, held_gate);
             return false;
         }
-        if held_gate {
-            self.last_rejected_gear = None;
-        }
+        // Only moving the physical gate off Reverse (handled above) or completing engagement into
+        // Reverse disarms `last_rejected_gear`. Admitting a pending shift into Reverse when speed
+        // briefly dips `<= 3.0 m/s` keeps the latch armed until Reverse actually engages or the
+        // gate is physically released, preventing boundary flutter from charging wear repeatedly.
         if req_gear != self.target_gear {
             let mut crunched = false;
             if held_gate && !auto_clutch && req_gear >= 2 && clutch < 0.45 {
@@ -1619,7 +1639,8 @@ pub fn step_powertrain(
         }
     }
     state.last_shift_crunched = false;
-    if let Some(req_raw) = input.direct_gear {
+    let cur_held_direct = input.direct_gear.map(|g| g.min(max_gear_idx));
+    if let Some(req_raw) = cur_held_direct {
         let _ = state.admit_gear_request(
             cfg,
             damage,
@@ -1630,8 +1651,6 @@ pub fn step_powertrain(
             input.auto_clutch,
             true,
         );
-    } else {
-        state.last_rejected_gear = None;
     }
 
     if state.torque_cut_timer_s > 0.0 {
@@ -1644,8 +1663,16 @@ pub fn step_powertrain(
         && (state.current_gear != 0 || !state.gear_engaged)
         && car_speed_mps > 3.0
     {
-        state.reject_reverse_shift(damage, input.direct_gear == Some(0));
+        state.reject_reverse_shift(damage, cur_held_direct == Some(0));
     }
+    // Update physical-hold tracking after enforcing any pending Reverse shift so releasing a
+    // previously charged held Reverse mid-shift above 3 m/s never double-charges, and clear the
+    // same-tick queued-rejection arbitration flag before the next tick.
+    state.held_direct_gear = cur_held_direct;
+    if cur_held_direct != Some(0) {
+        state.last_rejected_gear = None;
+    }
+    state.queued_reverse_rejected_pending_tick = false;
     if state.current_gear != state.target_gear || !state.gear_engaged {
         // Settle both queued and held rejected-Reverse drops into Neutral identically (`last_rejected_gear`
         // only latches crunch wear so a held gate doesn't re-charge wear every tick).
@@ -1674,6 +1701,9 @@ pub fn step_powertrain(
             state.gear_engaged = true;
             state.shift_timer_s = 0.0;
             state.shift_crunch_charged = false;
+            if state.current_gear == 0 {
+                state.last_rejected_gear = None;
+            }
         } else if state.shift_timer_s >= t_dis {
             state.gear_engaged = false;
         }
