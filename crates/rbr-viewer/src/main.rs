@@ -6921,6 +6921,7 @@ mod tests {
                                 std::process::id()
                             ));
                             let rel_root_abs = cwd.join(&rel_root_rel);
+                            let _ = std::fs::remove_dir_all(&rel_root_rel);
                             let _ = std::fs::remove_dir_all(&rel_root_abs);
                             let _ = std::fs::create_dir_all(rel_root_abs.join("Physics"));
                             let _ = std::fs::create_dir_all(rel_root_abs.join("Maps"));
@@ -7083,6 +7084,125 @@ mod tests {
                                     "unrelated direct BTB StageStorage/RelAbsBtbGravel must remain Gravel"
                                 );
                             }
+
+                            // Round 30 Finding: valid relative stage paths near macOS `PATH_MAX`
+                            // (1,024 bytes) whose anchored absolute spelling exceeds `PATH_MAX`
+                            // must still classify BTB and record real `D/..` masks accurately.
+                            let extend_rel = |mut p: std::path::PathBuf, target_len: usize| {
+                                while p.as_os_str().len() < target_len {
+                                    let rem = target_len - p.as_os_str().len();
+                                    let seg = if rem == 102 { 99 } else { (rem - 1).min(100) };
+                                    p.push("d".repeat(seg));
+                                }
+                                p
+                            };
+                            if shipped_bareyo.join("objectlist.ini").is_file() {
+                                let long_btb_rel = extend_rel(rel_root_rel.join("Maps"), 1000);
+                                if std::fs::create_dir_all(&long_btb_rel).is_ok() {
+                                    for f in ["objectlist.ini", "materials.ini"] {
+                                        if shipped_bareyo.join(f).is_file() {
+                                            std::fs::copy(
+                                                shipped_bareyo.join(f),
+                                                long_btb_rel.join(f),
+                                            )
+                                            .unwrap();
+                                        }
+                                    }
+                                    let long_ini = long_btb_rel.join("track.ini");
+                                    std::fs::write(&long_ini, "[INFO]\nphysics=snow\n").unwrap();
+                                    let long_btb_spec = long_btb_rel
+                                        .strip_prefix(&rel_root_rel)
+                                        .unwrap()
+                                        .to_str()
+                                        .unwrap()
+                                        .to_owned();
+                                    let _ = rel_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        &long_btb_spec,
+                                        "dry",
+                                    );
+                                    std::fs::remove_file(&long_ini).unwrap();
+                                    assert!(
+                                        rel_menu
+                                            .garage_setup_override_for(
+                                                &car_sgc,
+                                                &long_btb_spec,
+                                                "dry",
+                                            )
+                                            .is_none(),
+                                        "long relative BTB path near PATH_MAX must retain BTB expectation after removing track.ini"
+                                    );
+                                }
+                            }
+                            let long_cls_parent = extend_rel(rel_root_rel.join("Maps/ClsLong"), 994);
+                            let long_detour = long_cls_parent.join("D");
+                            let long_hop = long_cls_parent.join("Hop");
+                            if std::fs::create_dir_all(&long_detour).is_ok() {
+                                let lp_snow = rel_root_abs.join("StageStorage/LongSnow");
+                                let lp_gravel = rel_root_abs.join("StageStorage/LongGravel");
+                                for (dir, with_mat) in [(&lp_snow, true), (&lp_gravel, false)] {
+                                    let _ = std::fs::create_dir_all(dir.join("Branch"));
+                                    std::fs::copy(
+                                        game_root.join("Maps/track-13_O.col"),
+                                        dir.join("TrackL.col"),
+                                    )
+                                    .unwrap();
+                                    if with_mat {
+                                        std::fs::copy(
+                                            game_root.join("Maps/track-13_O.mat"),
+                                            dir.join("TrackL.mat"),
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                                symlink(lp_snow.join("Branch"), &long_hop).unwrap();
+                                let obs_spec = long_cls_parent
+                                    .join("D/../Hop/../TrackL")
+                                    .strip_prefix(&rel_root_rel)
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap()
+                                    .to_owned();
+                                let short_spec = long_cls_parent
+                                    .join("Hop/../TrackL")
+                                    .strip_prefix(&rel_root_rel)
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap()
+                                    .to_owned();
+                                let _ = rel_menu.garage_setup_override_for(
+                                    &car_sgc, &obs_spec, "dry",
+                                );
+                                std::fs::remove_file(&long_hop).unwrap();
+                                symlink(lp_gravel.join("Branch"), &long_hop).unwrap();
+                                assert!(
+                                    rel_menu
+                                        .garage_setup_override_for(&car_sgc, &obs_spec, "dry")
+                                        .is_none(),
+                                    "long relative classic D/../Hop/../TrackL must fail closed after Hop repoint"
+                                );
+                                assert!(
+                                    rel_menu
+                                        .garage_setup_override_for(&car_sgc, &short_spec, "dry")
+                                        .is_none(),
+                                    "long relative classic partial Hop/../TrackL must also fail closed after Hop repoint"
+                                );
+                                assert!(
+                                    matches!(
+                                        rel_menu.garage_setup_override_for(
+                                            &car_sgc,
+                                            "StageStorage/LongGravel/TrackL",
+                                            "dry",
+                                        ),
+                                        Some(super::LaunchSetupOverride::Garage {
+                                            surface: rbr_physics::StageSurface::Gravel,
+                                            ..
+                                        })
+                                    ),
+                                    "unrelated StageStorage/LongGravel/TrackL must remain Gravel"
+                                );
+                            }
+                            let _ = std::fs::remove_dir_all(&rel_root_rel);
                             let _ = std::fs::remove_dir_all(&rel_root_abs);
                         }
                     }

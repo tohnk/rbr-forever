@@ -4030,6 +4030,22 @@ fn normalize_stable_path(path: &Path) -> PathBuf {
     out
 }
 
+fn symlink_metadata_lexical(path: &Path) -> std::io::Result<fs::Metadata> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(m),
+        Err(err) => {
+            if let Ok(cwd) = std::env::current_dir()
+                && let Ok(rel) = path.strip_prefix(&cwd)
+                && !rel.as_os_str().is_empty()
+            {
+                fs::symlink_metadata(rel)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 fn normalize_path_with_parent_mask(
     path: &Path,
     allowed_mask: Option<&[bool]>,
@@ -4049,7 +4065,7 @@ fn normalize_path_with_parent_mask(
                 // component is a confirmed physical non-symlink directory (`lstat` -> `is_dir()`).
                 if allowed
                     && matches!(out.components().next_back(), Some(Component::Normal(_)))
-                    && fs::symlink_metadata(&out).is_ok_and(|m| m.is_dir())
+                    && symlink_metadata_lexical(&out).is_ok_and(|m| m.is_dir())
                 {
                     out.pop();
                     collapsed_mask.push(true);
@@ -4076,7 +4092,7 @@ fn normalize_for_live_canonical(path: &Path, obs_mask: &[bool]) -> PathBuf {
                 parent_idx += 1;
                 // Collapse `..` when it was a real non-symlink dir at observation time AND is
                 // either still a real dir OR has since been deleted (not replaced by a symlink).
-                let is_still_real_or_deleted = match fs::symlink_metadata(&out) {
+                let is_still_real_or_deleted = match symlink_metadata_lexical(&out) {
                     Ok(meta) => meta.is_dir(),
                     Err(_) => true,
                 };
@@ -4316,7 +4332,7 @@ fn path_is_non_symlink_dir_chain(path: &Path) -> bool {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp);
-        if !fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
+        if !symlink_metadata_lexical(&cur).is_ok_and(|m| m.is_dir()) {
             return false;
         }
     }
@@ -4344,7 +4360,7 @@ fn logical_component_same_entry(
     {
         use std::os::unix::fs::MetadataExt;
         let same_lstat = |p1: &Path, p2: &Path| -> bool {
-            match (fs::symlink_metadata(p1), fs::symlink_metadata(p2)) {
+            match (symlink_metadata_lexical(p1), symlink_metadata_lexical(p2)) {
                 (Ok(m1), Ok(m2)) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
                 _ => false,
             }
@@ -4442,7 +4458,7 @@ fn query_aligns_with_recorded_route(q_path: &Path, cand_path: &Path, is_btb: boo
             Component::Normal(_) => {
                 let prev = norm_cur.clone();
                 norm_cur.push(comp.as_os_str());
-                let is_real_dir = fs::symlink_metadata(&norm_cur).is_ok_and(|m| m.is_dir());
+                let is_real_dir = symlink_metadata_lexical(&norm_cur).is_ok_and(|m| m.is_dir());
                 stack.push((idx, prev, is_real_dir));
             }
             other => {
@@ -4496,13 +4512,14 @@ fn anchor_stage_base(stage_base: &Path) -> PathBuf {
 
 fn stage_canonical_keys_with_aliases(
     stage_base: &Path,
+    anchored: &Path,
     is_btb: bool,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if is_btb {
         return (
             vec![
                 fs::canonicalize(stage_base)
-                    .unwrap_or_else(|_| normalize_path_with_parent_mask(stage_base, None).0),
+                    .unwrap_or_else(|_| normalize_path_with_parent_mask(anchored, None).0),
             ],
             Vec::new(),
         );
@@ -4513,7 +4530,7 @@ fn stage_canonical_keys_with_aliases(
         return canonical_classic_entry_keys(&canon_parent, name);
     }
     (
-        vec![normalize_path_with_parent_mask(stage_base, None).0],
+        vec![normalize_path_with_parent_mask(anchored, None).0],
         Vec::new(),
     )
 }
@@ -4527,11 +4544,15 @@ struct StageExpectationLookup {
 }
 
 fn stage_expectation_keys(stage_base: &Path) -> StageExpectationLookup {
+    // Keep filesystem probes on the caller's I/O path (or cwd-stripped fallback in
+    // `symlink_metadata_lexical`) so valid relative paths near `PATH_MAX` never fail with
+    // `ENAMETOOLONG` after lexical anchoring.
+    let is_btb = rbr_formats::btb::is_btb_stage_dir(stage_base);
     let anchored = anchor_stage_base(stage_base);
-    let is_btb = rbr_formats::btb::is_btb_stage_dir(&anchored);
     let stable = normalize_stable_path(&anchored);
     let (collapsed, obs_mask) = normalize_path_with_parent_mask(&anchored, None);
-    let (canonical_keys, ambiguous_aliases) = stage_canonical_keys_with_aliases(&anchored, is_btb);
+    let (canonical_keys, ambiguous_aliases) =
+        stage_canonical_keys_with_aliases(stage_base, &anchored, is_btb);
     let mut logical_keys = Vec::with_capacity(2);
     logical_keys.push(stable.clone());
     if collapsed != stable {
