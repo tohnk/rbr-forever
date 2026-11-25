@@ -1,6 +1,6 @@
 # RSF RBR Reconstruction — Plan & Roadmap
 
-Updated: 2026-11-24  
+Updated: 2026-11-25  
 Procedures, RE Methodology & Verification Gates: [workflow.md](workflow.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
 
 ---
@@ -31,7 +31,7 @@ Systematically audit every crate bottom-up for bugs, crashes/OOMs/UB, state leak
 | --- | --- | --- | --- |
 | **0. Baseline & 2-Way CodeQL Refresh** | Phase 4 Pillar 4 verified, committed & tagged `phase-4-complete` (`c5df23f`) on `main`; refresh 2-way CodeQL map (`ours.sqlite` ↔ `index.sqlite`). | Full workspace release tests (`125/125`), Clippy (`0` warnings), `build_map.py` (`426` symbols, `0` unresolved), `build_codeql_map.py` | done |
 | **1. `rbr-formats`** | All 27 format/parser modules (30 `.rs` files; high priority: `fmod_studio.rs`, `btb.rs`, `col.rs`, `lbs.rs`, `ini.rs`, `sgc.rs`, `sgs.rs`, `sga.rs`, `bnk.rs`, `xfile.rs`, `replay.rs`, `profile.rs`). | Corpus-seeded `cargo-fuzz` from `out/rbr_game/` (10/10 targets clean, ~2.93M execs) + Miri (`39/39`) + GPT-6.2 Sol audit & clean sign-off (`f2039ba`, 4 sign-off rounds / 0 filter errors, `142/142` workspace tests, `0` Clippy warnings, `GAP-RPL-V8-DAMAGE-TREE` tracked) | done |
-| **2a. `rbr-physics` (Tyres, Surfaces, Suspension)** | `tyre.rs`, `surface.rs`, `car_config.rs` | Unicorn x86-32 leaf differential fuzzing (`NGP.dll` / `RichardBurnsRally_SSE.exe`) + `proptest` left/right symmetry, finiteness, bounds | pending |
+| **2a. `rbr-physics` (Tyres, Surfaces, Suspension)** | `tyre.rs`, `surface.rs`, `car_config.rs`, `rbr-formats/src/setup.rs`, `vehicle.rs` strut/wheel contact integration | Live-crate Unicorn x86-32 differential (`0/3,008` `RBR!0x005334d0`, `0/784` `NGP!0x10059fe0+RBR!0x0052e090`, `0/64` `NGP!0x100599d0`) + `proptest` left/right symmetry, finiteness, bounds + GPT-6.2 Sol 4-round audit (`734d09a`, `159/159` workspace tests, `0` Clippy warnings) | done |
 | **2b. `rbr-physics` (Drivetrain, Thermal, Damage)** | `drivetrain.rs`, turbo/ALS, active diffs, brakes, thermal ODEs, wear/hydrolock/punctures | Unicorn x86-32 leaf differential fuzzing + `proptest` ODE stability, monotonic damage/wear, finiteness | pending |
 | **2c. `rbr-physics` (Collision, Props, Vehicle Tick)** | `collision.rs`, `body_collision.rs`, `vehicle.rs`, KSH breakable props | Unicorn leaf math differential checks + `proptest` resting-contact/depenetration energy bounds, deterministic stage reset | pending |
 | **3. `rbr-audio`** | `decoder.rs`, `engine_synth.rs`, `fmod_synth.rs`, `mixer.rs`, `lib.rs` | Parameter-sweep DSP fuzzing (`rpm`, `load`, `turbo`, `distance`, `cone_angle`, rapid shifts, corrupt buffers), finite bounds, RT callback allocation audit, FMOD/reflection/Doppler verification | pending |
