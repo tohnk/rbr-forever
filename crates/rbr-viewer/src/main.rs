@@ -4722,15 +4722,17 @@ mod tests {
             // 5. Malformed `snow.lsp` with valid `gravel.lsp`: reloading/importing for Snow must
             //    NOT fall back to `StageSurface::Gravel` or publish a Gravel identity!
             std::fs::write(broken_pack.join("snow.lsp"), b"((broken_unbalanced_lsp").unwrap();
+            let physics_lsp_bytes = vfs
+                .read("physics/physics.lsp")
+                .expect("physics/physics.lsp in shipped vfs");
+            std::fs::write(broken_root.join("Physics/physics.lsp"), &physics_lsp_bytes).unwrap();
             let snow_root_stage = broken_root.join("Maps");
             let _ = std::fs::create_dir_all(&snow_root_stage);
-            // Copy real Snow stage track-13_O .col/.mat to verify Snow selection stays strictly Snow.
-            if game_root.join("Maps/track-13_O.mat").is_file() {
-                std::fs::copy(
-                    game_root.join("Maps/track-13_O.mat"),
-                    snow_root_stage.join("track-13_O.mat"),
-                )
-                .unwrap();
+            // Copy real Snow stage track-13_O .col/.mat to verify Snow selection resolves authoritatively.
+            for ext in ["col", "mat"] {
+                let src_f = game_root.join(format!("Maps/track-13_O.{ext}"));
+                assert!(src_f.is_file(), "expected shipped {}", src_f.display());
+                std::fs::copy(&src_f, snow_root_stage.join(format!("track-13_O.{ext}"))).unwrap();
             }
             let snow_cfg_res = rbr_physics::CarPhysicsConfig::load(
                 &vfs,
@@ -4742,11 +4744,12 @@ mod tests {
                 snow_cfg_res.is_err(),
                 "malformed snow.lsp must fail Snow load cleanly"
             );
-            // Set a synthetic Snow stage in `broken_menu` so resolved surface is Snow, then press [R] & [L]:
+            // Set a synthetic Snow stage in `broken_menu` (with conflicting GRAVEL hint to prove
+            // authoritative `.mat` resolution) so resolved surface is Snow, then press [R] & [L]:
             broken_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
                 spec: "Maps/track-13_O".to_string(),
                 display_name: "Snow Test".to_string(),
-                surface_hint: "SNOW".to_string(),
+                surface_hint: "GRAVEL".to_string(),
                 length_km: 1.0,
                 kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
             });
@@ -4758,6 +4761,15 @@ mod tests {
             );
             assert!(broken_menu.selected_setup_identity().is_none());
             let snow_slot = broken_menu.saved_setup_path();
+            assert!(
+                snow_slot
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("_snow.lsp"),
+                "authoritative track-13_O slot must target _snow.lsp, got {}",
+                snow_slot.display()
+            );
             std::fs::copy(pack_b.join("setups/d_gravel.lsp"), &snow_slot).unwrap();
             let snow_l_cmd = broken_menu.handle_key(winit::keyboard::KeyCode::KeyL, false);
             assert!(
@@ -4843,21 +4855,27 @@ mod tests {
                 "saving audit.punto must not overwrite audit-punto's saved setup"
             );
 
-            // 7. Round 12 recovery: if `Maps/track-13_O` (Snow with GRAVEL catalog hint) first
-            //    reloads while `Physics/physics.lsp` is unavailable (falling back to gravel hint),
-            //    restoring `physics.lsp` and reloading Garage must recover Snow immediately so
-            //    `[F]` save and `garage_setup_override_for` work for Snow!
-            if game_root.join("Maps/track-13_O.mat").is_file()
-                && game_root.join("Physics/physics.lsp").is_file()
+            // 7. Round 12/13 forward AND reverse `physics.lsp` outage behavior on real shipped
+            //    `Maps/track-13_O` (Snow `.mat` with conflicting GRAVEL catalog hint) and
+            //    `Maps/track-4_O` (Gravel `.mat` with conflicting TARMAC hint):
+            //    - Forward outage: starting without `physics.lsp` fails closed (never falls back
+            //      to Gravel hint), and restoring `physics.lsp` recovers Snow on Garage reload.
+            //    - Reverse outage: an existing Snow draft (275k) is preserved across Garage tab
+            //      re-entry during a transient `physics.lsp` outage, `[F]`/`[L]` are refused so
+            //      an existing Gravel save (272.5k) is NEVER overwritten, and restoring
+            //      `physics.lsp` preserves the 275k Snow draft for Garage, `[F]`, and launch.
             {
                 let rec_root = saves_dir.join("surface_recovery_root");
                 let rec_saves = saves_dir.join("surface_recovery_saves");
                 let _ = std::fs::create_dir_all(rec_root.join("Maps"));
-                std::fs::copy(
-                    game_root.join("Maps/track-13_O.mat"),
-                    rec_root.join("Maps/track-13_O.mat"),
-                )
-                .unwrap();
+                for stem in ["track-13_O", "track-4_O"] {
+                    for ext in ["col", "mat"] {
+                        let src_f = game_root.join(format!("Maps/{stem}.{ext}"));
+                        assert!(src_f.is_file(), "expected shipped {}", src_f.display());
+                        std::fs::copy(&src_f, rec_root.join(format!("Maps/{stem}.{ext}")))
+                            .unwrap();
+                    }
+                }
                 let rec_pack = rec_root.join("Physics").join("RecPunto");
                 let _ = std::fs::create_dir_all(rec_pack.join("setups"));
                 for f in [
@@ -4880,49 +4898,196 @@ mod tests {
                     rec_saves,
                     None,
                     None,
-                    "gravel",
+                    "dry",
                     false,
                     true,
                 );
-                rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
-                    spec: "Maps/track-13_O".to_string(),
-                    display_name: "Track 13".to_string(),
-                    surface_hint: "GRAVEL".to_string(),
-                    length_km: 1.0,
-                    kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
-                });
-                rec_menu.selected_stage = rec_menu.catalog.stages.len() - 1;
-                // First reload while `Physics/physics.lsp` is absent -> falls back to GRAVEL hint.
-                assert!(rec_menu.reload_setup_for_selected_car());
-                assert_eq!(rec_menu.setup_surface, "gravel");
+                rec_menu.catalog.stages = vec![
+                    rbr_formats::catalog::CatalogStage {
+                        spec: "Maps/track-13_O".to_string(),
+                        display_name: "Track 13".to_string(),
+                        surface_hint: "GRAVEL".to_string(),
+                        length_km: 1.0,
+                        kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+                    },
+                    rbr_formats::catalog::CatalogStage {
+                        spec: "Maps/track-4_O".to_string(),
+                        display_name: "Track 4".to_string(),
+                        surface_hint: "TARMAC".to_string(),
+                        length_km: 1.0,
+                        kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+                    },
+                ];
+                rec_menu.selected_stage = 0; // Snow `track-13_O`
 
-                // Restore `Physics/physics.lsp` -> explicit Garage reload MUST recover Snow!
-                std::fs::copy(
-                    game_root.join("Physics/physics.lsp"),
-                    rec_root.join("Physics/physics.lsp"),
-                )
-                .unwrap();
-                assert!(rec_menu.reload_setup_for_selected_car());
-                assert_eq!(
-                    rec_menu.setup_surface, "snow",
-                    "restoring physics.lsp must recover Snow on Garage reload without sticking on cached gravel hint"
+                // (a) Forward outage: `Physics/physics.lsp` is absent -> must fail closed (never
+                //     substitute GRAVEL catalog hint as an authoritative setup or allow [F]/[L]).
+                assert!(
+                    !rec_menu.reload_setup_for_selected_car(),
+                    "missing physics.lsp on a selected stage must fail closed instead of adopting catalog hint"
                 );
+                assert!(rec_menu.selected_setup_identity().is_none());
                 rec_menu.active_tab = super::MenuTab::Garage;
-                rec_menu.selected_setup_row = 13;
-                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
                 let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
                 assert!(
-                    rec_menu.saved_setup_path().is_file(),
-                    "[F] save must succeed after Snow recovery"
+                    rec_menu
+                        .status_message
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("UNAVAILABLE"),
+                    "[F] during surface outage must refuse save: {:?}",
+                    rec_menu.status_message
+                );
+                assert!(matches!(
+                    rec_menu.handle_key(winit::keyboard::KeyCode::KeyL, false),
+                    super::MenuCommand::None
+                ));
+
+                // Restore `Physics/physics.lsp` -> explicit Garage reload MUST recover Snow!
+                let rec_phys_lsp = rec_root.join("Physics/physics.lsp");
+                std::fs::write(&rec_phys_lsp, &physics_lsp_bytes).unwrap();
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                assert_eq!(
+                    rec_menu.setup_surface, "snow",
+                    "restoring physics.lsp must recover Snow on Garage entry"
+                );
+                assert!(matches!(
+                    rec_menu.selected_setup_identity(),
+                    Some((_, _, rbr_physics::StageSurface::Snow))
+                ));
+                rec_menu.selected_setup_row = 13;
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(272_500.0));
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                let snow_save_path = rec_menu.saved_setup_path();
+                assert!(
+                    snow_save_path.is_file()
+                        && snow_save_path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .ends_with("_snow.lsp"),
+                    "[F] save must target Snow slot after recovery: {}",
+                    snow_save_path.display()
                 );
                 let car_sgc = rec_menu.current_car().unwrap().sgc_rel_path.clone();
                 assert!(matches!(
                     rec_menu.garage_setup_override_for(&car_sgc, "Maps/track-13_O", "dry"),
                     Some(super::LaunchSetupOverride::Garage {
                         surface: rbr_physics::StageSurface::Snow,
+                        ref setup,
                         ..
-                    })
+                    }) if setup.bumpstop_stiffness_front_ngp == Some(272_500.0)
                 ));
+
+                // (b) Reverse outage: save Gravel setup at 272,500 N/m on `track-4_O`, switch to
+                //     Snow `track-13_O` and edit draft to 275,000 N/m, then remove `physics.lsp`.
+                rec_menu.selected_stage = 1; // Gravel `track-4_O`
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(rec_menu.setup_surface, "gravel");
+                rec_menu.selected_setup_row = 13;
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(272_500.0));
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                let gravel_save_path = rec_menu.saved_setup_path();
+                assert!(
+                    gravel_save_path.is_file()
+                        && gravel_save_path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .ends_with("_gravel.lsp")
+                );
+
+                // Switch back to Snow `track-13_O` and edit draft to 275,000 N/m (unsaved).
+                rec_menu.selected_stage = 0;
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(rec_menu.setup_surface, "snow");
+                rec_menu.selected_setup_row = 13;
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                assert_eq!(rec_menu.setup_doc.bumpstop_stiffness_front_ngp, Some(275_000.0));
+
+                // Remove `physics.lsp` and re-enter Garage with selection unchanged!
+                std::fs::remove_file(&rec_phys_lsp).unwrap();
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                assert_eq!(
+                    rec_menu.setup_surface, "snow",
+                    "reverse outage on unchanged selection must keep Snow surface"
+                );
+                assert_eq!(
+                    rec_menu.setup_doc.bumpstop_stiffness_front_ngp,
+                    Some(275_000.0),
+                    "reverse outage on unchanged selection must preserve edited 275k Snow draft"
+                );
+                assert!(matches!(
+                    rec_menu.selected_setup_identity(),
+                    Some((_, _, rbr_physics::StageSurface::Snow))
+                ));
+
+                // Pressing [F] or [L] during the outage must refuse and leave Gravel save untouched!
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                let gravel_saved_doc =
+                    rbr_formats::setup::CarSetupDoc::load_from_file(&gravel_save_path).unwrap();
+                assert_eq!(
+                    gravel_saved_doc.bumpstop_stiffness_front_ngp,
+                    Some(272_500.0),
+                    "[F] during reverse outage must NOT overwrite existing Gravel save"
+                );
+                assert!(matches!(
+                    rec_menu.handle_key(winit::keyboard::KeyCode::KeyL, false),
+                    super::MenuCommand::None
+                ));
+                assert_eq!(
+                    rec_menu.setup_doc.bumpstop_stiffness_front_ngp,
+                    Some(275_000.0),
+                    "[L] during reverse outage must keep in-memory 275k Snow draft"
+                );
+
+                // Restore `physics.lsp` and re-enter Garage: Snow draft 275k MUST still be live
+                // and emitted in the launch override!
+                std::fs::write(&rec_phys_lsp, &physics_lsp_bytes).unwrap();
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit4, false);
+                assert_eq!(rec_menu.setup_surface, "snow");
+                assert_eq!(
+                    rec_menu.setup_doc.bumpstop_stiffness_front_ngp,
+                    Some(275_000.0),
+                    "restoring physics.lsp must preserve edited 275k Snow draft"
+                );
+                assert!(matches!(
+                    rec_menu.garage_setup_override_for(&car_sgc, "Maps/track-13_O", "dry"),
+                    Some(super::LaunchSetupOverride::Garage {
+                        surface: rbr_physics::StageSurface::Snow,
+                        ref setup,
+                        ..
+                    }) if setup.bumpstop_stiffness_front_ngp == Some(275_000.0)
+                ));
+                // Saving now writes 275k to Snow without touching Gravel (still 272.5k).
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                assert_eq!(
+                    rbr_formats::setup::CarSetupDoc::load_from_file(&snow_save_path)
+                        .unwrap()
+                        .bumpstop_stiffness_front_ngp,
+                    Some(275_000.0)
+                );
+                assert_eq!(
+                    rbr_formats::setup::CarSetupDoc::load_from_file(&gravel_save_path)
+                        .unwrap()
+                        .bumpstop_stiffness_front_ngp,
+                    Some(272_500.0)
+                );
+
+                // Changing weather condition during an outage must NOT keep stale Snow identity.
+                std::fs::remove_file(&rec_phys_lsp).unwrap();
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::Digit1, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyV, false);
+                assert!(
+                    rec_menu.selected_setup_identity().is_none(),
+                    "changing weather during surface outage must fail closed"
+                );
             }
         }
 

@@ -165,6 +165,9 @@ pub struct LauncherMenu {
     /// stage & condition, stored separately from `setup_surface` / `setup_identity` of the last
     /// successfully loaded setup so Garage redraws and mouse hit-testing never reopen `RbrVfs`.
     selected_stage_surface_cache: Option<(Option<String>, usize, &'static str)>,
+    /// `(car_folder, car_sgc_rel, stage_spec_opt, condition_idx)` for which the currently loaded
+    /// `setup_doc` / `setup_identity` / `setup_surface` was authoritatively verified.
+    setup_selection_context: Option<(String, String, Option<String>, usize)>,
     pub selected_setup_row: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
@@ -315,6 +318,7 @@ impl LauncherMenu {
             setup_front_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
             setup_bumpstop_supported: false,
             selected_stage_surface_cache: None,
+            setup_selection_context: None,
             selected_setup_row: 0,
             input_filter,
             ffb_settings,
@@ -399,48 +403,90 @@ impl LauncherMenu {
             .unwrap_or("gravel")
     }
 
-    fn resolved_stage_surface_stem(&self, vfs_opt: Option<&RbrVfs>) -> &'static str {
-        let resolved_stage_surf = self.current_stage().and_then(|s| {
-            let vfs = vfs_opt?;
-            let surfaces = SurfaceDatabase::load_from_vfs(vfs).ok()?;
-            let stage_base = resolve_menu_stage_base(&self.game_root, &s.spec);
-            let cond = CONDITIONS[self.condition_idx % CONDITIONS.len()];
-            StageCollision::resolve_stage_surface(&stage_base, cond, "new", &surfaces)
-        });
-        if let Some(st) = resolved_stage_surf {
-            st.lsp_stem()
-        } else {
-            self.stage_hint_surface_stem()
+    fn resolve_stage_surface_strict(&self, vfs_opt: Option<&RbrVfs>) -> StageSurfaceResolution {
+        let Some(stage) = self.current_stage() else {
+            return StageSurfaceResolution::NoStageDefault;
+        };
+        let Some(vfs) = vfs_opt else {
+            return StageSurfaceResolution::Unavailable;
+        };
+        let Ok(surfaces) = SurfaceDatabase::load_from_vfs(vfs) else {
+            return StageSurfaceResolution::Unavailable;
+        };
+        let stage_base = resolve_menu_stage_base(&self.game_root, &stage.spec);
+        let cond = CONDITIONS[self.condition_idx % CONDITIONS.len()];
+        match StageCollision::resolve_stage_surface(&stage_base, cond, "new", &surfaces) {
+            Some(st) => StageSurfaceResolution::Authoritative(st.lsp_stem()),
+            None => StageSurfaceResolution::Unavailable,
         }
     }
 
-    fn current_selection_setup_key(&self, vfs_opt: Option<&RbrVfs>) -> Option<(String, &'static str)> {
-        let car = self.current_car()?;
-        let surf = self.resolved_stage_surface_stem(vfs_opt);
-        Some((format!("{}::{}::{surf}", car.folder_name, car.sgc_rel_path), surf))
+    fn current_selection_setup_key_strict(
+        &self,
+        vfs_opt: Option<&RbrVfs>,
+    ) -> SelectionSurfaceKey {
+        let Some(car) = self.current_car() else {
+            return SelectionSurfaceKey::NoCar;
+        };
+        let surf = match self.resolve_stage_surface_strict(vfs_opt) {
+            StageSurfaceResolution::Authoritative(s) => s,
+            StageSurfaceResolution::NoStageDefault => "gravel",
+            StageSurfaceResolution::Unavailable => return SelectionSurfaceKey::SurfaceUnavailable,
+        };
+        SelectionSurfaceKey::Resolved(format!("{}::{}::{surf}", car.folder_name, car.sgc_rel_path), surf)
     }
 
     /// Atomically reloads the Garage setup document, ranges, bumpstop support, and 4-file backing
     /// identity for the currently selected car & stage surface. Returns `true` on success; on
-    /// failure clears `setup_identity` and `setup_car_key` without relabeling any previous setup
-    /// and without falling back to a different `StageSurface`.
+    /// transient surface-resolution outages preserves an already-verified draft only when the
+    /// `(car, stage, condition)` selection is unchanged and no explicit reset occurred, and never
+    /// substitutes a catalog hint as an authoritative setup or save slot.
     pub fn reload_setup_for_selected_car(&mut self) -> bool {
         let stage_spec = self.current_stage().map(|s| s.spec.clone());
+        let cur_car = self.current_car().cloned();
+        let cur_ctx = cur_car.as_ref().map(|c| {
+            (
+                c.folder_name.clone(),
+                c.sgc_rel_path.clone(),
+                stage_spec.clone(),
+                self.condition_idx,
+            )
+        });
         let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
         // Always resolve the stage surface fresh during explicit reloads (reusing `vfs_opt` below)
         // so recovering a temporarily missing `physics.lsp` / `.mat` never gets stuck on a stale
-        // catalog hint; `selected_stage_surface_cache` is strictly for zero-VFS UI display.
-        let surf = self.resolved_stage_surface_stem(vfs_opt.as_ref());
+        // cache; `selected_stage_surface_cache` is strictly for zero-VFS UI display.
+        let surf = match self.resolve_stage_surface_strict(vfs_opt.as_ref()) {
+            StageSurfaceResolution::Authoritative(s) => s,
+            StageSurfaceResolution::NoStageDefault => "gravel",
+            StageSurfaceResolution::Unavailable => {
+                if !self.setup_car_key.is_empty()
+                    && self.setup_identity.is_some()
+                    && cur_ctx.is_some()
+                    && self.setup_selection_context == cur_ctx
+                {
+                    return true;
+                }
+                self.setup_car_key.clear();
+                self.setup_identity = None;
+                self.setup_selection_context = None;
+                self.setup_bumpstop_supported = false;
+                self.selected_stage_surface_cache = None;
+                return false;
+            }
+        };
         self.selected_stage_surface_cache = Some((stage_spec, self.condition_idx, surf));
 
-        let Some(car) = self.current_car().cloned() else {
+        let Some(car) = cur_car else {
             self.setup_car_key.clear();
             self.setup_identity = None;
+            self.setup_selection_context = None;
             self.setup_bumpstop_supported = false;
             return false;
         };
         let key = format!("{}::{}::{surf}", car.folder_name, car.sgc_rel_path);
         if self.setup_car_key == key && self.setup_identity.is_some() {
+            self.setup_selection_context = cur_ctx;
             return true;
         }
 
@@ -459,6 +505,7 @@ impl LauncherMenu {
             self.setup_surface = surf.to_string();
             self.setup_pack_name = pack_name;
             self.setup_identity = Some(identity);
+            self.setup_selection_context = cur_ctx;
             self.setup_ranges = cfg.setup_ranges.clone();
             self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
             self.setup_front_bumpstop_fallback = (
@@ -475,6 +522,7 @@ impl LauncherMenu {
         // Load failed: never relabel the previous car's `setup_doc` as the newly selected car.
         self.setup_car_key.clear();
         self.setup_identity = None;
+        self.setup_selection_context = None;
         self.setup_bumpstop_supported = false;
         false
     }
@@ -1314,44 +1362,60 @@ impl LauncherMenu {
                 }
             }
             KeyCode::KeyF => {
-                // Save authentic RBR `.lsp` setup to disk ONLY when the cached Garage document
-                // holds a valid loaded identity matching the currently selected car & surface.
+                // Save authentic RBR `.lsp` setup to disk ONLY when the selected stage surface
+                // resolves authoritatively and matches the loaded Garage car & identity.
                 let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
-                let current_sel = self.current_selection_setup_key(vfs_opt.as_ref());
-                if let Some((_, surf)) = current_sel {
-                    let stage_spec = self.current_stage().map(|s| s.spec.clone());
-                    self.selected_stage_surface_cache = Some((stage_spec, self.condition_idx, surf));
-                }
-                if self.setup_identity.is_none()
-                    || current_sel
-                        .as_ref()
-                        .is_none_or(|(key, _)| key != &self.setup_car_key)
-                {
-                    self.status_message = Some(
-                        "SAVE REFUSED: NO VALID SETUP LOADED FOR SELECTED CAR".to_string(),
-                    );
-                } else if let Some((_, surf)) = current_sel {
-                    let path = self.saved_setup_path_for_surface(surf);
-                    match self.setup_doc.save_to_file(&path) {
-                        Ok(()) => {
-                            self.status_message =
-                                Some(format!("SAVED SETUP: {}", path.display()));
+                match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
+                    SelectionSurfaceKey::Resolved(key, surf) => {
+                        let stage_spec = self.current_stage().map(|s| s.spec.clone());
+                        self.selected_stage_surface_cache =
+                            Some((stage_spec, self.condition_idx, surf));
+                        if self.setup_identity.is_none() || key != self.setup_car_key {
+                            self.status_message = Some(
+                                "SAVE REFUSED: NO VALID SETUP LOADED FOR SELECTED CAR".to_string(),
+                            );
+                        } else {
+                            let path = self.saved_setup_path_for_surface(surf);
+                            match self.setup_doc.save_to_file(&path) {
+                                Ok(()) => {
+                                    self.status_message =
+                                        Some(format!("SAVED SETUP: {}", path.display()));
+                                }
+                                Err(e) => {
+                                    self.status_message = Some(format!("SAVE FAILED: {e}"));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            self.status_message = Some(format!("SAVE FAILED: {e}"));
-                        }
+                    }
+                    SelectionSurfaceKey::SurfaceUnavailable => {
+                        self.status_message =
+                            Some("SAVE REFUSED: STAGE SURFACE UNAVAILABLE".to_string());
+                    }
+                    SelectionSurfaceKey::NoCar => {
+                        self.status_message = Some(
+                            "SAVE REFUSED: NO VALID SETUP LOADED FOR SELECTED CAR".to_string(),
+                        );
                     }
                 }
             }
             KeyCode::KeyL => {
                 let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
-                let Some((key, surf)) = self.current_selection_setup_key(vfs_opt.as_ref()) else {
-                    self.status_message =
-                        Some("LOAD FAILED: NO CAR SELECTED".to_string());
-                    return MenuCommand::None;
+                let (key, surf) = match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
+                    SelectionSurfaceKey::Resolved(key, surf) => (key, surf),
+                    SelectionSurfaceKey::SurfaceUnavailable => {
+                        self.status_message =
+                            Some("LOAD FAILED: STAGE SURFACE UNAVAILABLE".to_string());
+                        return MenuCommand::None;
+                    }
+                    SelectionSurfaceKey::NoCar => {
+                        self.status_message =
+                            Some("LOAD FAILED: NO CAR SELECTED".to_string());
+                        return MenuCommand::None;
+                    }
                 };
                 let stage_spec = self.current_stage().map(|s| s.spec.clone());
-                self.selected_stage_surface_cache = Some((stage_spec, self.condition_idx, surf));
+                self.selected_stage_surface_cache =
+                    Some((stage_spec.clone(), self.condition_idx, surf));
                 let path = self.saved_setup_path_for_surface(surf);
                 match CarSetupDoc::load_from_file(&path) {
                     Ok(mut loaded) => {
@@ -1383,6 +1447,12 @@ impl LauncherMenu {
                             self.setup_car_key = key;
                             self.setup_pack_name = pack_name;
                             self.setup_identity = Some(identity);
+                            self.setup_selection_context = Some((
+                                car.folder_name,
+                                car.sgc_rel_path,
+                                stage_spec,
+                                self.condition_idx,
+                            ));
                             self.setup_surface = surf.to_string();
                             self.setup_ranges = cfg.setup_ranges.clone();
                             self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
@@ -1411,6 +1481,7 @@ impl LauncherMenu {
             }
             KeyCode::KeyR => {
                 self.setup_car_key.clear();
+                self.setup_selection_context = None;
                 self.selected_stage_surface_cache = None;
                 if self.reload_setup_for_selected_car() {
                     self.status_message = Some("RESET TO CAR DEFAULT D_*.LSP SETUP".to_string());
@@ -2998,7 +3069,15 @@ impl LauncherMenu {
 
         let car_name = self.current_car().map_or("CAR", |c| c.display_name.as_str());
         let bias_f = s.brake_bias_front() * 100.0;
-        let saved_exists = self.saved_setup_path().is_file();
+        let stage_spec = self.current_stage().map(|st| st.spec.as_str());
+        let surface_known = self.current_stage().is_none()
+            || self
+                .selected_stage_surface_cache
+                .as_ref()
+                .is_some_and(|(spec, cond, _)| {
+                    spec.as_deref() == stage_spec && *cond == self.condition_idx
+                });
+        let saved_exists = surface_known && self.saved_setup_path().is_file();
         let right_lines = vec![
             MenuDetailLine {
                 left: car_name.to_ascii_uppercase(),
@@ -3509,6 +3588,19 @@ fn parse_track_id_from_spec(spec: &str) -> u32 {
     spec.parse::<u32>().unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageSurfaceResolution {
+    Authoritative(&'static str),
+    NoStageDefault,
+    Unavailable,
+}
+
+enum SelectionSurfaceKey {
+    Resolved(String, &'static str),
+    SurfaceUnavailable,
+    NoCar,
+}
+
 fn resolve_menu_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
     if let Some(btb) = rbr_formats::btb::resolve_btb_stage_dir(game_root, stage_stem) {
         return btb;
@@ -3518,7 +3610,7 @@ fn resolve_menu_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
         return p.with_extension("");
     }
     let direct = game_root.join(stage_stem).with_extension("");
-    if direct.with_extension("col").is_file() {
+    if direct.with_extension("col").is_file() || direct.with_extension("mat").is_file() {
         return direct;
     }
     game_root.join("Maps").join(stage_stem).with_extension("")
