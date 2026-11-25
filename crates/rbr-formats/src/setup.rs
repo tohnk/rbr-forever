@@ -195,8 +195,18 @@ impl CarSetupRanges {
             context: "r_*.lsp",
             detail: "missing root block in range .lsp".to_string(),
         })?;
+        // NGP 7.5 per-axle bumpstop bounds (`NGP.dll!0x10059d61–0x10059dc1`):
+        // Default to `0` whenever `DriveOptions` or its `BumpStop*_NGP` bounds are absent so
+        // missing `DriveOptions` blocks never leak generic UI defaults that physics rejects.
+        let zero_bs = RangeSpec::new(0.0, 0.0, 0.0);
         let mut ranges = Self {
             surface: surface.to_string(),
+            bumpstop_stiffness_front: zero_bs,
+            bumpstop_damping_bump_front: zero_bs,
+            bumpstop_damping_rebound_front: zero_bs,
+            bumpstop_stiffness_rear: zero_bs,
+            bumpstop_damping_bump_rear: zero_bs,
+            bumpstop_damping_rebound_rear: zero_bs,
             ..Self::default()
         };
 

@@ -646,6 +646,10 @@ pub struct PowertrainState {
     /// the next physics tick so same-tick held `direct_gear = Some(0)` arbitration does not
     /// double-charge wear. Cleared at the end of every `step_powertrain` tick and on reset.
     pub queued_reverse_rejected_pending_tick: bool,
+    /// True when the currently pending Reverse shift (`target_gear == 0`) originated from an
+    /// already-charged Reverse hold so releasing the physical gate at `<= 3.0 m/s` and crossing
+    /// `> 3.0 m/s` on a later tick without any new Reverse request does not double-charge wear.
+    pub pending_reverse_wear_charged: bool,
     /// True once the active in-flight shift has already incurred an unclutched crunch charge.
     pub shift_crunch_charged: bool,
     /// Consecutive steps with engine omega below stall threshold (`NGP!0x1004b9d0` 107-sample ring).
@@ -694,6 +698,7 @@ impl PowertrainState {
             last_rejected_gear: None,
             held_direct_gear: None,
             queued_reverse_rejected_pending_tick: false,
+            pending_reverse_wear_charged: false,
             shift_crunch_charged: false,
             low_rpm_steps: 0,
             stalled: false,
@@ -709,6 +714,9 @@ impl PowertrainState {
     ///
     /// Provenance: rbr_sse_non4gb:0x00508570, rbr_sse_non4gb:0x00537160
     pub fn request_shift(&mut self, target_gear: usize) {
+        if target_gear != 0 {
+            self.pending_reverse_wear_charged = false;
+        }
         if target_gear == self.target_gear {
             return;
         }
@@ -730,10 +738,18 @@ impl PowertrainState {
 
     /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral,
     /// debouncing `-0.08` crunch wear across an unbroken physical H-shifter Reverse hold
-    /// (`last_rejected_gear == Some(0)`), arbitrating same-tick queued+held Reverse requests without
-    /// double-charging, and preserving independent charges for standalone queued Reverse commands.
-    fn reject_reverse_shift(&mut self, damage: &mut VehicleDamageState, held_gate: bool) {
-        let already_rejected = self.last_rejected_gear == Some(0);
+    /// (`last_rejected_gear == Some(0)`), honoring `pending_reverse_wear_charged` for passive
+    /// post-release speed crossings of an already-charged pending Reverse shift, arbitrating
+    /// same-tick queued+held Reverse requests without double-charging, and preserving independent
+    /// charges for standalone queued or fresh post-release Reverse requests.
+    fn reject_reverse_shift(
+        &mut self,
+        damage: &mut VehicleDamageState,
+        held_gate: bool,
+        pending_passive: bool,
+    ) {
+        let already_rejected = self.last_rejected_gear == Some(0)
+            || (pending_passive && self.pending_reverse_wear_charged);
         if !already_rejected {
             damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
             self.last_shift_crunched = true;
@@ -748,9 +764,10 @@ impl PowertrainState {
             self.shift_timer_s = 0.0;
             self.shift_crunch_charged = false;
         }
+        self.pending_reverse_wear_charged = false;
         if held_gate || self.held_direct_gear == Some(0) {
             self.last_rejected_gear = Some(0);
-        } else {
+        } else if !pending_passive {
             self.queued_reverse_rejected_pending_tick = true;
         }
     }
@@ -777,6 +794,7 @@ impl PowertrainState {
     ) -> bool {
         let max_gear = cfg.drive.gear_ratios.len().saturating_sub(1);
         let req_gear = req_raw.min(max_gear);
+        let prev_held = self.held_direct_gear;
         if held_gate {
             self.held_direct_gear = Some(req_gear);
             if req_gear != 0 {
@@ -796,6 +814,9 @@ impl PowertrainState {
             if self.target_gear != self.current_gear {
                 self.request_shift(req_gear);
             }
+            if req_gear == 0 {
+                self.pending_reverse_wear_charged = false;
+            }
             return true;
         }
         let speed = if car_speed_mps.is_finite() {
@@ -804,13 +825,14 @@ impl PowertrainState {
             0.0
         };
         if req_gear == 0 && speed > 3.0 {
-            self.reject_reverse_shift(damage, held_gate);
+            self.reject_reverse_shift(damage, held_gate, false);
             return false;
         }
         // Only moving the physical gate off Reverse (handled above) or completing engagement into
         // Reverse disarms `last_rejected_gear`. Admitting a pending shift into Reverse when speed
-        // briefly dips `<= 3.0 m/s` keeps the latch armed until Reverse actually engages or the
-        // gate is physically released, preventing boundary flutter from charging wear repeatedly.
+        // briefly dips `<= 3.0 m/s` keeps the latch armed AND tags the pending Reverse shift with
+        // `pending_reverse_wear_charged` so releasing the gate at `<= 3.0` and passively crossing
+        // `> 3.0` later does not double-charge wear, while a fresh post-release request still pays.
         if req_gear != self.target_gear {
             let mut crunched = false;
             if held_gate && !auto_clutch && req_gear >= 2 && clutch < 0.45 {
@@ -826,6 +848,15 @@ impl PowertrainState {
             }
             self.request_shift(req_gear);
             self.shift_crunch_charged = crunched;
+        }
+        if req_gear == 0 {
+            if self.last_rejected_gear == Some(0) {
+                self.pending_reverse_wear_charged = true;
+            } else if !held_gate || prev_held != Some(0) {
+                self.pending_reverse_wear_charged = false;
+            }
+        } else {
+            self.pending_reverse_wear_charged = false;
         }
         true
     }
@@ -1663,7 +1694,7 @@ pub fn step_powertrain(
         && (state.current_gear != 0 || !state.gear_engaged)
         && car_speed_mps > 3.0
     {
-        state.reject_reverse_shift(damage, cur_held_direct == Some(0));
+        state.reject_reverse_shift(damage, cur_held_direct == Some(0), true);
     }
     // Update physical-hold tracking after enforcing any pending Reverse shift so releasing a
     // previously charged held Reverse mid-shift above 3 m/s never double-charges, and clear the
@@ -1703,6 +1734,7 @@ pub fn step_powertrain(
             state.shift_crunch_charged = false;
             if state.current_gear == 0 {
                 state.last_rejected_gear = None;
+                state.pending_reverse_wear_charged = false;
             }
         } else if state.shift_timer_s >= t_dis {
             state.gear_engaged = false;

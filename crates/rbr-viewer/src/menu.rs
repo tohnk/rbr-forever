@@ -13,7 +13,7 @@ use rbr_formats::profile::{BindAction, ControlBindings, DriverProfile};
 use rbr_formats::replay::{GhoGhostFile, ReplayRecording, RplReplayFile, StageRecord, StageRecordBook};
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
-use rbr_formats::vfs::{RbrVfs, list_rbz_entries, read_rbz_entry};
+use rbr_formats::vfs::{CarPhysicsSource, RbrVfs, list_rbz_entries, read_rbz_entry};
 use rbr_gameplay::{
     HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageResult,
     format_stage_time,
@@ -30,12 +30,12 @@ use winit::keyboard::KeyCode;
 
 use crate::input::key_code_name;
 
-/// Distinguishes a Garage setup override (bound to a specific `(physics_pack_name, StageSurface)`)
+/// Distinguishes a Garage setup override (bound to a specific `(CarPhysicsSource, StageSurface)`)
 /// from an authored mode setup (e.g. Rally School `Physics/school/*.lsp`).
 #[derive(Debug, Clone)]
 pub enum LaunchSetupOverride {
     Garage {
-        pack_name: String,
+        source: CarPhysicsSource,
         surface: StageSurface,
         setup: Box<CarSetupDoc>,
     },
@@ -155,8 +155,10 @@ pub struct LauncherMenu {
     pub setup_ranges: CarSetupRanges,
     pub setup_car_key: String,
     pub setup_pack_name: String,
+    pub setup_source: Option<CarPhysicsSource>,
     pub setup_surface: String,
     pub setup_front_bumpstop_fallback: (f32, f32, f32),
+    pub setup_bumpstop_supported: bool,
     pub selected_setup_row: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
@@ -302,8 +304,10 @@ impl LauncherMenu {
             setup_ranges: CarSetupRanges::default(),
             setup_car_key: String::new(),
             setup_pack_name: String::new(),
+            setup_source: None,
             setup_surface: "gravel".to_string(),
             setup_front_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
+            setup_bumpstop_supported: false,
             selected_setup_row: 0,
             input_filter,
             ffb_settings,
@@ -327,27 +331,30 @@ impl LauncherMenu {
     }
 
     /// Synchronizes Garage `.lsp` setup and `r_*.lsp` ranges to the currently selected car & stage surface.
-    /// Returns `(physics_pack_name, surface)` for the car currently selected in the Garage so live
-    /// setup application & feedback are strictly gated to a matching active rig.
+    /// Returns `(physics_pack_name, physics_source, surface)` for the car currently selected in the
+    /// Garage so live setup application, launch overrides, and feedback are strictly gated to a
+    /// matching active rig (distinguishing same-named `--physics` directories by resolved source).
     #[must_use]
-    pub fn selected_setup_identity(&self) -> Option<(String, StageSurface)> {
+    pub fn selected_setup_identity(&self) -> Option<(String, CarPhysicsSource, StageSurface)> {
         let surf_enum = match self.setup_surface.as_str() {
             "tarmac" => StageSurface::Tarmac,
             "snow" => StageSurface::Snow,
             _ => StageSurface::Gravel,
         };
-        if !self.setup_pack_name.is_empty() {
-            return Some((self.setup_pack_name.clone(), surf_enum));
+        if !self.setup_pack_name.is_empty()
+            && let Some(src) = &self.setup_source
+        {
+            return Some((self.setup_pack_name.clone(), src.clone(), surf_enum));
         }
         let car = self.current_car()?;
-        let (pack_name, _) =
+        let (pack_name, src) =
             resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None).ok()?;
-        Some((pack_name, surf_enum))
+        Some((pack_name, src, surf_enum))
     }
 
-    /// Resolves the destination `(physics_pack_name, StageSurface)` for `(car_sgc, stage_spec,
-    /// condition)` and returns `Some(LaunchSetupOverride::Garage { ... })` only when the Garage's
-    /// active setup identity matches both destination pack name and resolved destination surface.
+    /// Resolves the destination `(physics_pack_name, CarPhysicsSource, StageSurface)` for
+    /// `(car_sgc, stage_spec, condition)` and returns `Some(LaunchSetupOverride::Garage { ... })`
+    /// only when the Garage's active setup identity matches both destination source and surface.
     #[must_use]
     pub fn garage_setup_override_for(
         &self,
@@ -355,20 +362,22 @@ impl LauncherMenu {
         stage_spec: &str,
         condition: &str,
     ) -> Option<LaunchSetupOverride> {
-        let (garage_pack, garage_surf) = self.selected_setup_identity()?;
-        let (dest_pack, _) = resolve_physics_for_car(&self.game_root, Some(car_sgc), None).ok()?;
-        if dest_pack != garage_pack {
+        let (_garage_pack, garage_src, garage_surf) = self.selected_setup_identity()?;
+        let (_dest_pack, dest_src) =
+            resolve_physics_for_car(&self.game_root, Some(car_sgc), None).ok()?;
+        if !dest_src.same_source(&garage_src) {
             return None;
         }
         let vfs = RbrVfs::open_game_root(&self.game_root).ok()?;
         let surfaces = SurfaceDatabase::load_from_vfs(&vfs).ok()?;
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
-        let dest_surf = StageCollision::resolve_stage_surface(&stage_base, condition, "new", &surfaces)?;
+        let dest_surf =
+            StageCollision::resolve_stage_surface(&stage_base, condition, "new", &surfaces)?;
         if dest_surf != garage_surf {
             return None;
         }
         Some(LaunchSetupOverride::Garage {
-            pack_name: dest_pack,
+            source: dest_src,
             surface: dest_surf,
             setup: Box::new(self.setup_doc.clone()),
         })
@@ -414,6 +423,7 @@ impl LauncherMenu {
                 resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
         {
             self.setup_pack_name = pack_name.clone();
+            self.setup_source = Some(src.clone());
             let surf_enum = match surf {
                 "tarmac" => StageSurface::Tarmac,
                 "snow" => StageSurface::Snow,
@@ -427,6 +437,8 @@ impl LauncherMenu {
             if let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
                 .or_else(|_| CarPhysicsConfig::load(vfs, &pack_name, &src, StageSurface::Gravel))
             {
+                self.setup_ranges = cfg.setup_ranges.clone();
+                self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
                 self.setup_front_bumpstop_fallback = (
                     cfg.wheels[0].bumpstop_stiffness,
                     cfg.wheels[0].bumpstop_damping,
@@ -435,11 +447,14 @@ impl LauncherMenu {
                 // Materialize inherited car defaults without step-grid quantization so Garage
                 // displays and saves exact cold-loaded car values until the user nudges a row.
                 self.setup_doc = cfg.extract_setup();
-            } else if let Ok(d) = CarSetupDoc::load_default_for_car(&src, vfs, surf)
-                .or_else(|_| CarSetupDoc::load_default_for_car(&src, vfs, "gravel"))
-            {
-                self.setup_doc = d;
-                self.setup_doc.clamp_to_ranges(&self.setup_ranges);
+            } else {
+                self.setup_bumpstop_supported = false;
+                if let Ok(d) = CarSetupDoc::load_default_for_car(&src, vfs, surf)
+                    .or_else(|_| CarSetupDoc::load_default_for_car(&src, vfs, "gravel"))
+                {
+                    self.setup_doc = d;
+                    self.setup_doc.clamp_to_ranges(&self.setup_ranges);
+                }
             }
         }
     }
@@ -1267,12 +1282,13 @@ impl LauncherMenu {
                             )
                         {
                             self.setup_pack_name = pack_name.clone();
+                            self.setup_source = Some(src.clone());
                             let surf_enum = match self.setup_surface.as_str() {
                                 "tarmac" => StageSurface::Tarmac,
                                 "snow" => StageSurface::Snow,
                                 _ => StageSurface::Gravel,
                             };
-                            if let Ok(cfg) =
+                            if let Ok(mut cfg) =
                                 CarPhysicsConfig::load(&vfs, &pack_name, &src, surf_enum)
                                     .or_else(|_| {
                                         CarPhysicsConfig::load(
@@ -1283,14 +1299,26 @@ impl LauncherMenu {
                                         )
                                     })
                             {
-                                loaded = cfg.materialize_setup(&loaded);
+                                let loaded_name = loaded.name.clone();
+                                let loaded_tyre_idx = loaded.tyre_compound_idx;
+                                cfg.apply_setup(&loaded);
+                                self.setup_ranges = cfg.setup_ranges.clone();
+                                self.setup_bumpstop_supported =
+                                    cfg.supports_ngp_bumpstop_overrides();
+                                // Seed Garage display and first interactive edit from the effective
+                                // post-import wheel bumpstop values (not pre-import stock `d_*.lsp`).
                                 self.setup_front_bumpstop_fallback = (
                                     cfg.wheels[0].bumpstop_stiffness,
                                     cfg.wheels[0].bumpstop_damping,
                                     cfg.wheels[0].bumpstop_damping
                                         * cfg.wheels[0].bumpstop_rebound_scale,
                                 );
+                                loaded = cfg.extract_setup();
+                                loaded.name = loaded_name;
+                                loaded.tyre_compound_idx = loaded_tyre_idx;
                                 materialized = true;
+                            } else {
+                                self.setup_bumpstop_supported = false;
                             }
                         }
                         if !materialized {
@@ -1428,7 +1456,8 @@ impl LauncherMenu {
                 s.present.center_diff_max_torque = true;
             }
             13 => {
-                let has_bs_ranges = r.bumpstop_stiffness_front.min > 0.0
+                let has_bs_ranges = self.setup_bumpstop_supported
+                    && r.bumpstop_stiffness_front.min > 0.0
                     && r.bumpstop_stiffness_front.max >= r.bumpstop_stiffness_front.min
                     && r.bumpstop_stiffness_front.step > 0.0
                     && r.bumpstop_damping_bump_front.min > 0.0
@@ -2838,18 +2867,24 @@ impl LauncherMenu {
             },
             MenuPanelRow {
                 label: "FRONT BUMPSTOP (NGP)".to_string(),
-                value_text: match s.bumpstop_stiffness_front_ngp {
-                    Some(v) => format!("{v:.0} N/M"),
-                    None => format!("{:.0} N/M (DEF)", self.setup_front_bumpstop_fallback.0),
+                value_text: if !self.setup_bumpstop_supported {
+                    format!("{:.0} N/M (FIXED)", self.setup_front_bumpstop_fallback.0)
+                } else {
+                    match s.bumpstop_stiffness_front_ngp {
+                        Some(v) => format!("{v:.0} N/M"),
+                        None => format!("{:.0} N/M (DEF)", self.setup_front_bumpstop_fallback.0),
+                    }
                 },
                 badge: None,
                 badge_tone: MenuTone::Warning,
-                bar_01: Some(norm(
-                    s.bumpstop_stiffness_front_ngp
-                        .unwrap_or(self.setup_front_bumpstop_fallback.0),
-                    r.bumpstop_stiffness_front.min,
-                    r.bumpstop_stiffness_front.max,
-                )),
+                bar_01: self.setup_bumpstop_supported.then(|| {
+                    norm(
+                        s.bumpstop_stiffness_front_ngp
+                            .unwrap_or(self.setup_front_bumpstop_fallback.0),
+                        r.bumpstop_stiffness_front.min,
+                        r.bumpstop_stiffness_front.max,
+                    )
+                }),
                 checked: None,
             },
             MenuPanelRow {

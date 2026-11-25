@@ -2634,12 +2634,26 @@ impl ViewerApp {
             MenuCommand::ApplyLiveSetup { setup } => {
                 if let Some(rig) = self.rig.as_mut() {
                     let matches_rig = self.menu.selected_setup_identity().is_some_and(
-                        |(pack_name, surf)| {
-                            rig.sim.config.name == pack_name && rig.sim.config.surface == surf
+                        |(_pack_name, src, surf)| {
+                            rig.sim
+                                .config
+                                .source
+                                .as_ref()
+                                .is_some_and(|rig_src| rig_src.same_source(&src))
+                                && rig.sim.config.surface == surf
                         },
                     );
                     if matches_rig {
                         rig.sim.apply_setup(&setup, None);
+                        self.menu.setup_ranges = rig.sim.config.setup_ranges.clone();
+                        self.menu.setup_bumpstop_supported =
+                            rig.sim.config.supports_ngp_bumpstop_overrides();
+                        self.menu.setup_front_bumpstop_fallback = (
+                            rig.sim.config.wheels[0].bumpstop_stiffness,
+                            rig.sim.config.wheels[0].bumpstop_damping,
+                            rig.sim.config.wheels[0].bumpstop_damping
+                                * rig.sim.config.wheels[0].bumpstop_rebound_scale,
+                        );
                         self.menu.setup_doc = rig.sim.config.extract_setup();
                     }
                 }
@@ -2704,11 +2718,16 @@ impl ViewerApp {
                                         rig.sim.apply_setup(&setup, None);
                                     }
                                     LaunchSetupOverride::Garage {
-                                        pack_name,
+                                        source,
                                         surface,
                                         setup,
                                     } => {
-                                        if rig.sim.config.name == pack_name
+                                        if rig
+                                            .sim
+                                            .config
+                                            .source
+                                            .as_ref()
+                                            .is_some_and(|rig_src| rig_src.same_source(&source))
                                             && rig.sim.config.surface == surface
                                         {
                                             rig.sim.apply_setup(&setup, None);
@@ -4443,14 +4462,79 @@ mod tests {
                 < 1e-3
         );
         // Sparse import omits bumpstops, so materialized Garage setup preserves inheritance (`None`)
-        // instead of turning per-wheel defaults into an explicit axle triplet.
+        // instead of turning per-wheel defaults into an explicit axle triplet, AND seeds row 13's
+        // display & first edit from the post-import inherited values (265k/20k/20k, not stock 270k).
         assert_eq!(menu.setup_doc.bumpstop_stiffness_front_ngp, None);
         assert_eq!(menu.setup_doc.bumpstop_damping_bump_front_ngp, None);
         assert_eq!(menu.setup_doc.bumpstop_damping_rebound_front_ngp, None);
+        assert!(
+            (menu.setup_front_bumpstop_fallback.0 - cold.wheels[0].bumpstop_stiffness).abs() < 1.0,
+            "Garage post-import fallback K ({}) must match inherited cold K ({})",
+            menu.setup_front_bumpstop_fallback.0,
+            cold.wheels[0].bumpstop_stiffness
+        );
+        assert!(
+            (menu.setup_front_bumpstop_fallback.1 - cold.wheels[0].bumpstop_damping).abs() < 1.0,
+            "Garage post-import fallback Cb ({}) must match inherited cold Cb ({})",
+            menu.setup_front_bumpstop_fallback.1,
+            cold.wheels[0].bumpstop_damping
+        );
         let mut live_check = cold.clone();
         live_check.apply_setup(&menu.setup_doc);
         assert!((live_check.wheels[0].bumpstop_stiffness - cold.wheels[0].bumpstop_stiffness).abs() < 1e-3);
         assert!((live_check.wheels[1].bumpstop_stiffness - cold.wheels[1].bumpstop_stiffness).abs() < 1e-3);
+
+        // First right nudge on Row 13 must step from post-import inherited 265k/20k/20k -> 267.5k/20k/20k!
+        menu.selected_setup_row = 13;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        assert_eq!(
+            menu.setup_doc.bumpstop_stiffness_front_ngp,
+            Some(cold.wheels[0].bumpstop_stiffness + menu.setup_ranges.bumpstop_stiffness_front.step)
+        );
+        assert_eq!(
+            menu.setup_doc.bumpstop_damping_bump_front_ngp,
+            Some(cold.wheels[0].bumpstop_damping)
+        );
+        assert_eq!(
+            menu.setup_doc.bumpstop_damping_rebound_front_ngp,
+            Some(cold.wheels[0].bumpstop_damping * cold.wheels[0].bumpstop_rebound_scale)
+        );
+
+        // Round 7 Finding #4: missing `DriveOptions` disables NGP bumpstop editing & saving so
+        // Garage cannot emit an unapplicable override.
+        let no_drv_opts = rbr_formats::lsp::LspDocument::parse_str(
+            r#"(("CarSetupOptions" CarOptions (":-D" MaxSteeringLockRange 0.5 2.0 0.05)))"#,
+        )
+        .unwrap();
+        let ranges_no_drv =
+            rbr_formats::setup::CarSetupRanges::from_lsp(&no_drv_opts, "gravel").unwrap();
+        assert_eq!(ranges_no_drv.bumpstop_stiffness_front.max, 0.0);
+        assert_eq!(ranges_no_drv.bumpstop_damping_bump_front.max, 0.0);
+        menu.setup_doc.bumpstop_stiffness_front_ngp = None;
+        menu.setup_bumpstop_supported = false;
+        menu.selected_setup_row = 13;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        assert_eq!(
+            menu.setup_doc.bumpstop_stiffness_front_ngp, None,
+            "Garage must refuse to edit/save bumpstop override when physics does not support it"
+        );
+        menu.setup_car_key.clear();
+        menu.reload_setup_for_selected_car();
+
+        // Round 7 Finding #2: same-named `--physics` directory must NOT match the installed pack
+        // source even when both share the exact same pack name and surface!
+        let alt_pack_dir = saves_dir.join("alt_override").join("Abarth Grande Punto S2000");
+        let _ = std::fs::create_dir_all(&alt_pack_dir);
+        let alt_src = rbr_formats::vfs::CarPhysicsSource::Directory(alt_pack_dir.clone());
+        let (_, installed_src, _) = menu.selected_setup_identity().expect("installed id");
+        assert!(
+            !installed_src.same_source(&alt_src),
+            "distinct same-named --physics directory must not match installed pack source"
+        );
+        assert!(
+            installed_src.same_source(&src),
+            "canonicalized identical pack directory must match itself"
+        );
 
         // Verify Garage resolves the EXACT same surface as StageCollision::load_stage for stages
         // whose catalog surface_hint disagrees with the real `.mat` dominant surface (track-13..15_O

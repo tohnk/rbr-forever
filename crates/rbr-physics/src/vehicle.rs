@@ -883,6 +883,7 @@ impl VehicleSim {
             self.powertrain.last_rejected_gear = None;
             self.powertrain.held_direct_gear = None;
             self.powertrain.queued_reverse_rejected_pending_tick = false;
+            self.powertrain.pending_reverse_wear_charged = false;
             self.powertrain.shift_crunch_charged = false;
             self.powertrain.starter_active = false;
             if engine_alive {

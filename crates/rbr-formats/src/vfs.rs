@@ -274,6 +274,23 @@ pub enum CarPhysicsSource {
 }
 
 impl CarPhysicsSource {
+    /// Returns `true` when two physics sources resolve to the same underlying `physics.rbz` folder
+    /// or filesystem directory (canonicalizing existing directories so distinct same-named
+    /// `--physics` directories never collide while relative/absolute paths to the same pack match).
+    #[must_use]
+    pub fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Vfs { folder: a }, Self::Vfs { folder: b }) => a.eq_ignore_ascii_case(b),
+            (Self::Directory(a), Self::Directory(b)) => {
+                match (fs::canonicalize(a), fs::canonicalize(b)) {
+                    (Ok(ca), Ok(cb)) => ca == cb,
+                    _ => a == b,
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn read_file(&self, vfs: &RbrVfs, filename: &str) -> Result<Vec<u8>> {
         match self {
             Self::Vfs { folder } => vfs.read(&format!("physics/{folder}/{filename}")),

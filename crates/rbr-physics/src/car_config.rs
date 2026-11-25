@@ -994,6 +994,9 @@ impl Default for ChassisBoundsConfig {
 #[derive(Debug, Clone)]
 pub struct CarPhysicsConfig {
     pub name: String,
+    /// Resolved physics pack source (`Directory` or `Vfs`) when loaded via [`Self::load`],
+    /// used to distinguish same-named `--physics` overrides from installed packs.
+    pub source: Option<CarPhysicsSource>,
     pub surface: StageSurface,
     /// Total sprung vehicle mass (kg) (`1.0 / InverseMass`).
     pub mass: f32,
@@ -1292,14 +1295,29 @@ impl CarPhysicsConfig {
             .map(LspDocument::parse_bytes)
             .transpose()?;
 
-        Self::from_documents(
+        let mut cfg = Self::from_documents(
             name,
             surface,
             &common_doc,
             &surf_doc,
             range_doc.as_ref(),
             setup_doc.as_ref(),
-        )
+        )?;
+        cfg.source = Some(source.clone());
+        Ok(cfg)
+    }
+
+    /// Returns `true` when this car's loaded `DriveOptions` provides all 6 valid positive NGP
+    /// per-axle bumpstop bounds (`BumpStopStiffness{Min,Max,Step}_NGP` and
+    /// `BumpStopDamping{Min,Max,Step}_NGP`).
+    #[must_use]
+    pub fn supports_ngp_bumpstop_overrides(&self) -> bool {
+        self.drive.bumpstop_stiffness_min > 0.0
+            && self.drive.bumpstop_stiffness_max >= self.drive.bumpstop_stiffness_min
+            && self.drive.bumpstop_stiffness_step > 0.0
+            && self.drive.bumpstop_damping_min > 0.0
+            && self.drive.bumpstop_damping_max >= self.drive.bumpstop_damping_min
+            && self.drive.bumpstop_damping_step > 0.0
     }
 
     /// Applies an editable/loaded [`rbr_formats::setup::CarSetupDoc`] directly onto this live
@@ -2207,6 +2225,7 @@ impl CarPhysicsConfig {
 
         let mut cfg = Self {
             name,
+            source: None,
             surface,
             mass,
             inertia_diag,

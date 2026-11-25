@@ -2244,15 +2244,49 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
         sim_flut.damage().gearbox_health
     );
 
-    // Releasing the physical shifter mid-pending-shift after prior held rejection must not double-charge.
+    // Releasing the physical shifter mid-pending-shift after prior held rejection must not double-charge,
+    // both when releasing at `> 3.0` AND when releasing at `<= 3.0` before crossing `> 3.0` on a later tick!
     sim_flut.state.forward_speed_mps = 3.00;
     sim_flut.step_fixed_once(&stage, held_r);
     sim_flut.state.forward_speed_mps = 3.01;
     sim_flut.step_fixed_once(&stage, CarInputs::default());
     assert!(
         (sim_flut.damage().gearbox_health - 0.92).abs() < 1e-5,
-        "releasing held Reverse mid-pending-shift must not double-charge, got {}",
+        "releasing held Reverse mid-pending-shift at 3.01 must not double-charge, got {}",
         sim_flut.damage().gearbox_health
+    );
+
+    // Round 7 Finding #1: `(3.01, R) -> (3.00, R) -> (3.00, None) -> (3.01, None)` must stay at
+    // `0.92` (no new Reverse request), while a subsequent fresh queued `select_gear(0)` at `3.01`
+    // charges independently to `0.84`.
+    let mut sim_rel = VehicleSim::new(
+        cfg.clone(),
+        TyreCompound::default_for(StageSurface::Gravel),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    sim_rel.state.forward_speed_mps = 3.01;
+    sim_rel.step_fixed_once(&stage, held_r);
+    assert!((sim_rel.damage().gearbox_health - 0.92).abs() < 1e-5);
+    sim_rel.state.forward_speed_mps = 3.00;
+    sim_rel.step_fixed_once(&stage, held_r);
+    sim_rel.state.forward_speed_mps = 3.00;
+    sim_rel.step_fixed_once(&stage, CarInputs::default());
+    sim_rel.state.forward_speed_mps = 3.01;
+    sim_rel.step_fixed_once(&stage, CarInputs::default());
+    assert!(
+        (sim_rel.damage().gearbox_health - 0.92).abs() < 1e-5,
+        "releasing held Reverse at 3.00 then crossing 3.01 passively must not double-charge, got {}",
+        sim_rel.damage().gearbox_health
+    );
+    // Fresh queued Reverse request after release still charges independently!
+    sim_rel.state.forward_speed_mps = 3.01;
+    sim_rel.select_gear(0);
+    assert!(
+        (sim_rel.damage().gearbox_health - 0.84).abs() < 1e-5,
+        "fresh queued Reverse after release must charge independently, got {}",
+        sim_rel.damage().gearbox_health
     );
 
     // Round 6 Finding #2B: pending held Reverse at 3.00 + queued `select_gear(0)` at 3.01 + next
