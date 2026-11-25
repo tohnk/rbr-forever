@@ -4842,6 +4842,88 @@ mod tests {
                 Some(272_500.0),
                 "saving audit.punto must not overwrite audit-punto's saved setup"
             );
+
+            // 7. Round 12 recovery: if `Maps/track-13_O` (Snow with GRAVEL catalog hint) first
+            //    reloads while `Physics/physics.lsp` is unavailable (falling back to gravel hint),
+            //    restoring `physics.lsp` and reloading Garage must recover Snow immediately so
+            //    `[F]` save and `garage_setup_override_for` work for Snow!
+            if game_root.join("Maps/track-13_O.mat").is_file()
+                && game_root.join("Physics/physics.lsp").is_file()
+            {
+                let rec_root = saves_dir.join("surface_recovery_root");
+                let rec_saves = saves_dir.join("surface_recovery_saves");
+                let _ = std::fs::create_dir_all(rec_root.join("Maps"));
+                std::fs::copy(
+                    game_root.join("Maps/track-13_O.mat"),
+                    rec_root.join("Maps/track-13_O.mat"),
+                )
+                .unwrap();
+                let rec_pack = rec_root.join("Physics").join("RecPunto");
+                let _ = std::fs::create_dir_all(rec_pack.join("setups"));
+                for f in [
+                    "common.lsp",
+                    "gravel.lsp",
+                    "snow.lsp",
+                    "r_gravel.lsp",
+                    "r_snow.lsp",
+                    "setups/d_gravel.lsp",
+                    "setups/d_snow.lsp",
+                ] {
+                    std::fs::copy(installed_dir.join(f), rec_pack.join(f)).unwrap();
+                }
+                let rec_car_dir = rec_root.join("Cars").join("RecPunto");
+                let _ = std::fs::create_dir_all(&rec_car_dir);
+                std::fs::write(rec_car_dir.join("RecPunto.sgc"), b"").unwrap();
+
+                let mut rec_menu = super::LauncherMenu::new(
+                    &rec_root,
+                    rec_saves,
+                    None,
+                    None,
+                    "gravel",
+                    false,
+                    true,
+                );
+                rec_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                    spec: "Maps/track-13_O".to_string(),
+                    display_name: "Track 13".to_string(),
+                    surface_hint: "GRAVEL".to_string(),
+                    length_km: 1.0,
+                    kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+                });
+                rec_menu.selected_stage = rec_menu.catalog.stages.len() - 1;
+                // First reload while `Physics/physics.lsp` is absent -> falls back to GRAVEL hint.
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(rec_menu.setup_surface, "gravel");
+
+                // Restore `Physics/physics.lsp` -> explicit Garage reload MUST recover Snow!
+                std::fs::copy(
+                    game_root.join("Physics/physics.lsp"),
+                    rec_root.join("Physics/physics.lsp"),
+                )
+                .unwrap();
+                assert!(rec_menu.reload_setup_for_selected_car());
+                assert_eq!(
+                    rec_menu.setup_surface, "snow",
+                    "restoring physics.lsp must recover Snow on Garage reload without sticking on cached gravel hint"
+                );
+                rec_menu.active_tab = super::MenuTab::Garage;
+                rec_menu.selected_setup_row = 13;
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+                let _ = rec_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+                assert!(
+                    rec_menu.saved_setup_path().is_file(),
+                    "[F] save must succeed after Snow recovery"
+                );
+                let car_sgc = rec_menu.current_car().unwrap().sgc_rel_path.clone();
+                assert!(matches!(
+                    rec_menu.garage_setup_override_for(&car_sgc, "Maps/track-13_O", "dry"),
+                    Some(super::LaunchSetupOverride::Garage {
+                        surface: rbr_physics::StageSurface::Snow,
+                        ..
+                    })
+                ));
+            }
         }
 
         // Round 11 Finding #1: Garage redraw (`to_overlay_state`) uses cached stage surface with

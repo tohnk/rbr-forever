@@ -426,21 +426,12 @@ impl LauncherMenu {
     /// and without falling back to a different `StageSurface`.
     pub fn reload_setup_for_selected_car(&mut self) -> bool {
         let stage_spec = self.current_stage().map(|s| s.spec.clone());
-        let cached_surf = self
-            .selected_stage_surface_cache
-            .as_ref()
-            .filter(|(spec, cond, _)| *spec == stage_spec && *cond == self.condition_idx)
-            .map(|(_, _, surf)| *surf);
-
-        let mut vfs_opt: Option<RbrVfs> = None;
-        let surf = if let Some(s) = cached_surf {
-            s
-        } else {
-            vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
-            let s = self.resolved_stage_surface_stem(vfs_opt.as_ref());
-            self.selected_stage_surface_cache = Some((stage_spec, self.condition_idx, s));
-            s
-        };
+        let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+        // Always resolve the stage surface fresh during explicit reloads (reusing `vfs_opt` below)
+        // so recovering a temporarily missing `physics.lsp` / `.mat` never gets stuck on a stale
+        // catalog hint; `selected_stage_surface_cache` is strictly for zero-VFS UI display.
+        let surf = self.resolved_stage_surface_stem(vfs_opt.as_ref());
+        self.selected_stage_surface_cache = Some((stage_spec, self.condition_idx, surf));
 
         let Some(car) = self.current_car().cloned() else {
             self.setup_car_key.clear();
@@ -453,9 +444,6 @@ impl LauncherMenu {
             return true;
         }
 
-        if vfs_opt.is_none() {
-            vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
-        }
         let surf_enum = match surf {
             "tarmac" => StageSurface::Tarmac,
             "snow" => StageSurface::Snow,
