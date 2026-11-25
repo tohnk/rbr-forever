@@ -5887,6 +5887,113 @@ mod tests {
                             ),
                             "hard-linked symlink HardGravel.col must remain distinct from HardSnow.col"
                         );
+
+                        // Round 22: Unicode case alias (`TRACK-993_ςn` vs `track-993_ΣN`) and
+                        // NFC/NFD (`Track_é` vs `Track_e\u{0301}`) on hard-linked `.col` symlinks
+                        // must inherit recorded Snow expectation while keeping unrelated hard-linked
+                        // `GravelLink.col` (and `GRAVELLINK`) distinct!
+                        let hl_uni_col = hl_dir.join("TRACK-993_ςn.col");
+                        let hl_uni_other = hl_dir.join("GravelLink.col");
+                        let _ = std::fs::remove_file(&hl_uni_col);
+                        let _ = std::fs::remove_file(&hl_uni_other);
+                        symlink(&shared_geom, &hl_uni_col).unwrap();
+                        if std::fs::hard_link(&hl_uni_col, &hl_uni_other).is_ok() {
+                            let hl_uni_mat = hl_dir.join("TRACK-993_ςn.mat");
+                            std::fs::copy(game_root.join("Maps/track-13_O.mat"), &hl_uni_mat)
+                                .unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/HardLinkSymlinks/TRACK-993_ςn",
+                                "dry",
+                            );
+                            std::fs::remove_file(&hl_uni_mat).unwrap();
+                            if hl_dir.join("track-993_ΣN.col").is_file() {
+                                assert!(
+                                    rec_menu
+                                        .garage_setup_override_for(
+                                            &car_sgc,
+                                            "Maps/HardLinkSymlinks/track-993_ΣN",
+                                            "dry",
+                                        )
+                                        .is_none(),
+                                    "Unicode case alias of hard-linked .col symlink must inherit Snow expectation"
+                                );
+                            }
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/HardLinkSymlinks/GravelLink",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "unrelated hard-linked sibling GravelLink must stay Gravel"
+                            );
+                            if hl_dir.join("GRAVELLINK.col").is_file() {
+                                assert!(
+                                    matches!(
+                                        rec_menu.garage_setup_override_for(
+                                            &car_sgc,
+                                            "Maps/HardLinkSymlinks/GRAVELLINK",
+                                            "dry",
+                                        ),
+                                        Some(super::LaunchSetupOverride::Garage {
+                                            surface: rbr_physics::StageSurface::Gravel,
+                                            ..
+                                        })
+                                    ),
+                                    "case alias of unrelated hard-linked sibling GRAVELLINK must stay Gravel"
+                                );
+                            }
+                        }
+
+                        // NFC/NFD (`Track_é` vs `Track_e\u{0301}`) on hard-linked `.col` symlinks:
+                        let hl_nfc_col = hl_dir.join("Track_\u{00e9}.col");
+                        let hl_nfc_other = hl_dir.join("GravelNfc.col");
+                        let _ = std::fs::remove_file(&hl_nfc_col);
+                        let _ = std::fs::remove_file(&hl_nfc_other);
+                        symlink(&shared_geom, &hl_nfc_col).unwrap();
+                        if std::fs::hard_link(&hl_nfc_col, &hl_nfc_other).is_ok() {
+                            let hl_nfc_mat = hl_dir.join("Track_\u{00e9}.mat");
+                            std::fs::copy(game_root.join("Maps/track-13_O.mat"), &hl_nfc_mat)
+                                .unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/HardLinkSymlinks/Track_\u{00e9}",
+                                "dry",
+                            );
+                            std::fs::remove_file(&hl_nfc_mat).unwrap();
+                            if hl_dir.join("Track_e\u{0301}.col").is_file() {
+                                assert!(
+                                    rec_menu
+                                        .garage_setup_override_for(
+                                            &car_sgc,
+                                            "Maps/HardLinkSymlinks/Track_e\u{0301}",
+                                            "dry",
+                                        )
+                                        .is_none(),
+                                    "NFD alias of NFC hard-linked .col symlink must inherit Snow expectation"
+                                );
+                            }
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/HardLinkSymlinks/GravelNfc",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "unrelated hard-linked sibling GravelNfc must stay Gravel"
+                            );
+                        }
                     }
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
