@@ -538,6 +538,7 @@ pub struct VehicleSim {
     road_wetness: f32,
     ambient_temp_offset_k: f32,
     spare_wheels_remaining: u8,
+    stage_start_damage: VehicleDamageState,
     spawn_pos_phys: Vec3,
     spawn_fwd_phys: Vec3,
 }
@@ -587,6 +588,7 @@ impl VehicleSim {
             road_wetness: 0.0,
             ambient_temp_offset_k: 0.0,
             spare_wheels_remaining: 2,
+            stage_start_damage: VehicleDamageState::default(),
             spawn_pos_phys: start_pos_phys,
             spawn_fwd_phys: start_fwd_phys,
         };
@@ -596,10 +598,15 @@ impl VehicleSim {
 
     /// Updates live dynamic stage weather road wetness (`0.0` dry .. `1.0` soaked;
     /// `NGP.dll!0x10089ee0`) and ambient temperature offset relative to ISA (K).
+    /// Non-finite inputs are rejected without mutating existing weather state.
     pub fn set_weather_conditions(&mut self, road_wetness: f32, ambient_temp_offset_k: f32) {
-        self.road_wetness = road_wetness.clamp(0.0, 1.0);
-        self.ambient_temp_offset_k = ambient_temp_offset_k.clamp(-40.0, 30.0);
-        self.state.road_wetness = self.road_wetness;
+        if road_wetness.is_finite() {
+            self.road_wetness = road_wetness.clamp(0.0, 1.0);
+            self.state.road_wetness = self.road_wetness;
+        }
+        if ambient_temp_offset_k.is_finite() {
+            self.ambient_temp_offset_k = ambient_temp_offset_k.clamp(-40.0, 30.0);
+        }
     }
 
     /// Inflicts a slow puncture (`rapid_blowout = false`) or immediate rim blowout
@@ -627,7 +634,7 @@ impl VehicleSim {
     /// returning the number of tyres replaced (each incurs a `+90 s` rally time penalty in
     /// `rbr-gameplay`).
     pub fn change_punctured_wheels(&mut self) -> std::result::Result<u8, &'static str> {
-        if self.state.speed_kmh > 4.0 {
+        if !self.state.speed_kmh.is_finite() || self.state.speed_kmh >= 4.0 {
             return Err("STOP CAR (<4 KM/H) TO CHANGE TYRE");
         }
         if self.spare_wheels_remaining == 0 {
@@ -719,11 +726,31 @@ impl VehicleSim {
         }
     }
 
-    /// Replaces the live vehicle damage state (e.g. carrying persistent damage between stages in
-    /// a multi-stage rally or applying Service Park repairs).
+    /// Replaces the live vehicle damage state (e.g. applying Service Park repairs or injecting
+    /// damage in tests), keeping all published `VehicleState` & `PowertrainState` fields in sync.
     pub fn set_damage(&mut self, damage: VehicleDamageState) {
         self.state.damage = damage;
         self.state.oil_level = damage.oil_level;
+        self.state.gearbox_health = damage.gearbox_health;
+        self.state.hydrolocked = damage.hydrolocked;
+        if damage.hydrolocked {
+            self.powertrain.stalled = true;
+            self.powertrain.low_rpm_steps = self.powertrain.low_rpm_steps.max(120);
+            self.powertrain.starter_active = false;
+        } else {
+            self.powertrain.water_intake_load = 0.0;
+        }
+        self.state.water_intake_load = self.powertrain.water_intake_load;
+        self.state.stalled = self.powertrain.stalled;
+        self.state.starter_active = self.powertrain.starter_active;
+    }
+
+    /// Sets the incoming rally stage baseline damage snapshot AND applies it live, so full stage
+    /// restarts ([`Self::reset`]) restore the incoming campaign baseline rather than repairing the
+    /// car to pristine or keeping crash damage from the aborted attempt.
+    pub fn set_stage_start_damage(&mut self, damage: VehicleDamageState) {
+        self.stage_start_damage = damage;
+        self.set_damage(damage);
     }
 
     /// Snapshots the live vehicle mechanical & body damage state for rally persistence.
@@ -796,8 +823,61 @@ impl VehicleSim {
         } else {
             self.state.sim_time_s
         };
+        let target_damage = if reset_sim_time {
+            self.stage_start_damage
+        } else {
+            self.state.damage
+        };
+        let engine_alive = target_damage.engine_health >= 0.101
+            && target_damage.oil_level >= 0.10
+            && !target_damage.hydrolocked
+            && target_damage
+                .cylinder_damage
+                .iter()
+                .filter(|&&d| d > 0.7)
+                .count()
+                < 3;
 
-        self.powertrain = PowertrainState::new(&self.config);
+        if reset_sim_time {
+            self.powertrain = PowertrainState::new(&self.config);
+            if !engine_alive {
+                self.powertrain.engine_omega = 0.0;
+                self.powertrain.stalled = true;
+                self.powertrain.low_rpm_steps = 120;
+            }
+        } else {
+            // Call-for-Help / pose-only recovery resets transient kinematics, shift actuator, and
+            // turbo boost while preserving persistent brake wear/temps, engine cooling, clutch
+            // thermal state, water intake load, and all mechanical/body damage.
+            self.powertrain.turbo_spool = 0.0;
+            self.powertrain.turbo_rpm = 0.0;
+            self.powertrain.boost_bar = 0.0;
+            self.powertrain.clutch_slip_dir = 0;
+            self.powertrain.clutch_engagement = 1.0;
+            self.powertrain.current_gear = 2;
+            self.powertrain.target_gear = 2;
+            self.powertrain.shift_timer_s = 0.0;
+            self.powertrain.gear_engaged = true;
+            self.powertrain.torque_cut_timer_s = 0.0;
+            self.powertrain.auto_clutch_pedal = 0.0;
+            self.powertrain.center_diff_lock_nm = 0.0;
+            self.powertrain.front_diff_lock_nm = 0.0;
+            self.powertrain.rear_diff_lock_nm = 0.0;
+            self.powertrain.last_shift_crunched = false;
+            self.powertrain.last_rejected_gear = None;
+            self.powertrain.shift_crunch_charged = false;
+            self.powertrain.starter_active = false;
+            if engine_alive {
+                self.powertrain.engine_omega =
+                    self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+                self.powertrain.stalled = false;
+                self.powertrain.low_rpm_steps = 0;
+            } else {
+                self.powertrain.engine_omega = 0.0;
+                self.powertrain.stalled = true;
+                self.powertrain.low_rpm_steps = 120;
+            }
+        }
         self.ffb_torque_filtered = 0.0;
         self.smoothed_steer = 0.0;
         self.auto_shift_hold_s = 0.0;
@@ -826,27 +906,31 @@ impl VehicleSim {
             cog_pos_phys: cog_pos,
             car_origin_phys: car_origin,
             orientation_phys: rot,
-            engine_rpm: self.config.engine.idle_rpm,
+            engine_rpm: self.powertrain.engine_omega * crate::drivetrain::RPM_PER_RAD_PER_SEC,
             turbo_spool: self.powertrain.turbo_spool,
             turbo_rpm: self.powertrain.turbo_rpm,
             boost_bar: self.powertrain.boost_bar,
+            clutch_engagement: self.powertrain.clutch_engagement,
             gear_idx: self.powertrain.current_gear,
             target_gear: self.powertrain.target_gear,
             gear_engaged: self.powertrain.gear_engaged,
             engine_temp_k: self.powertrain.engine_temp_k,
             engine_coolant_temp_k: self.powertrain.engine_coolant_temp_k,
             radiator_coolant_temp_k: self.powertrain.radiator_coolant_temp_k,
+            oil_level: target_damage.oil_level,
+            oil_pressure_pa: self.powertrain.oil_pressure_pa,
+            stalled: self.powertrain.stalled,
             spare_wheels_remaining: self.spare_wheels_remaining,
             any_puncture,
             clutch_temp_k: self.powertrain.clutch_temp_k,
             clutch_thermal_fade: self.powertrain.clutch_thermal_fade,
-            gearbox_health: 1.0,
+            gearbox_health: target_damage.gearbox_health,
             water_intake_load: self.powertrain.water_intake_load,
-            hydrolocked: false,
-            starter_active: false,
+            hydrolocked: target_damage.hydrolocked,
+            starter_active: self.powertrain.starter_active,
             last_shift_crunched: false,
             road_wetness: self.road_wetness,
-            damage: VehicleDamageState::default(),
+            damage: target_damage,
             headlights_on: self.headlights_on,
             wiper_active: self.wiper_active,
             wiper_angle_rad: 0.5 * (1.0 - self.wiper_phase.cos()) * 1.10,
@@ -893,27 +977,54 @@ impl VehicleSim {
         }
     }
 
-    /// Requests a manual downshift via RBR's dog-box shift actuator (down to Reverse = `0`).
+    /// Requests a manual downshift via RBR's dog-box shift actuator (down to Reverse = `0`,
+    /// subject to the shared forward-speed reverse lockout in [`PowertrainState::admit_gear_request`]).
     pub fn shift_down(&mut self) {
         let base = self.powertrain.target_gear;
         if base > 0 {
-            self.powertrain.request_shift(base - 1);
-            self.state.target_gear = self.powertrain.target_gear;
-            self.state.shift_cooldown_s =
-                (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
-                    .max(self.config.drive.shift_latency_s);
+            self.select_gear(base - 1);
         }
     }
 
     /// Direct H-shifter gear selection (`0`=R, `1`=N, `2`=1st..top gear; `RBR!0x00537a80` -> `0x00506840`).
     ///
+    /// Routes through [`PowertrainState::admit_gear_request`] so queued keyboard/replay gear requests
+    /// enforce the exact same forward-speed Reverse lockout and shift-cancellation rules as held
+    /// `CarInputs::direct_gear`.
+    ///
     /// Provenance: rbr_sse_non4gb:0x00537a80
     pub fn select_gear(&mut self, gear_idx: usize) {
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         let target = gear_idx.min(max_gear);
-        if target != self.powertrain.target_gear {
-            self.powertrain.request_shift(target);
-            self.state.target_gear = self.powertrain.target_gear;
+        let omega_front = 0.5
+            * (self.state.wheels[0].angular_velocity + self.state.wheels[1].angular_velocity);
+        let omega_rear = 0.5
+            * (self.state.wheels[2].angular_velocity + self.state.wheels[3].angular_velocity);
+        let omega_driven = match self.config.drive.drivetrain {
+            crate::car_config::DrivetrainType::Fwd => omega_front,
+            crate::car_config::DrivetrainType::Rwd => omega_rear,
+            crate::car_config::DrivetrainType::Awd => {
+                let r = self.config.drive.center_torque_split_rear;
+                (1.0 - r) * omega_front + r * omega_rear
+            }
+        };
+        let prev_target = self.powertrain.target_gear;
+        let admitted = self.powertrain.admit_gear_request(
+            &self.config,
+            &mut self.state.damage,
+            target,
+            self.state.forward_speed_mps,
+            omega_driven,
+            0.0,
+            true,
+            false,
+        );
+        self.state.gear_idx = self.powertrain.current_gear;
+        self.state.target_gear = self.powertrain.target_gear;
+        self.state.gear_engaged = self.powertrain.gear_engaged;
+        self.state.gearbox_health = self.state.damage.gearbox_health;
+        self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        if admitted && self.powertrain.target_gear != prev_target {
             self.state.shift_cooldown_s =
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
                     .max(self.config.drive.shift_latency_s);
@@ -927,7 +1038,11 @@ impl VehicleSim {
     }
 
     /// Advances simulation by `frame_dt` seconds using fixed 300 Hz substeps.
+    /// Non-finite or non-positive `frame_dt` values are rejected without mutating `accum_dt`.
     pub fn update(&mut self, stage: &StageCollision, inputs: CarInputs, frame_dt: f32) {
+        if !frame_dt.is_finite() || frame_dt <= 0.0 {
+            return;
+        }
         let clamped_dt = frame_dt.clamp(0.0, 0.05);
         self.accum_dt += clamped_dt;
         let mut steps = 0usize;
@@ -955,13 +1070,20 @@ impl VehicleSim {
     }
 
     /// Advances simulation by exactly one fixed timestep `dt` (seconds).
+    /// Non-finite or non-positive `dt` values are rejected cleanly without mutating state.
     ///
     /// Provenance: rbr_sse_non4gb:0x004ea720, rbr_sse_non4gb:0x004e9930, rbr_sse_non4gb:0x004ea300, rbr_sse_non4gb:0x004e7dc0, rbr_sse_non4gb:0x004e7ff0, rbr_sse_non4gb:0x0052e090, rbr_sse_non4gb:0x0052dbd0, rbr_sse_non4gb:0x0053dd30, rbr_sse_non4gb:0x0053ab90, rbr_sse_non4gb:0x0053ab00, rbr_sse_non4gb:0x0053ac50, ngp_dll:0x100599d0, ngp_dll:0x10059fe0, ngp_dll:0x100b7f20, ngp_dll:0x100470f0
     pub fn step_fixed(&mut self, stage: &StageCollision, inputs: CarInputs, dt: f32) {
-        let throttle = inputs.throttle.clamp(0.0, 1.0);
-        let brake = inputs.brake.clamp(0.0, 1.0);
-        let handbrake = inputs.handbrake.clamp(0.0, 1.0);
-        let target_steer = inputs.steer.clamp(-1.0, 1.0);
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.min(0.05);
+        let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let throttle = finite_or_zero(inputs.throttle).clamp(0.0, 1.0);
+        let brake = finite_or_zero(inputs.brake).clamp(0.0, 1.0);
+        let handbrake = finite_or_zero(inputs.handbrake).clamp(0.0, 1.0);
+        let target_steer = finite_or_zero(inputs.steer).clamp(-1.0, 1.0);
+        let clutch_in = finite_or_zero(inputs.clutch).clamp(0.0, 1.0);
 
         // Rate-limited steering rack response (RBR `0x004e9930` enforces up to 20.0/s;
         // 6.5/s gives crisp real-rally rack speed while avoiding 1-substep impulses).
@@ -1020,7 +1142,7 @@ impl VehicleSim {
                 throttle,
                 brake,
                 handbrake,
-                clutch: inputs.clutch.clamp(0.0, 1.0),
+                clutch: clutch_in,
                 auto_clutch: !inputs.manual_clutch,
                 ignition_starter: inputs.ignition_starter,
                 direct_gear: inputs.direct_gear,
@@ -1608,7 +1730,7 @@ impl VehicleSim {
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.water_intake_load = self.powertrain.water_intake_load;
         self.state.hydrolocked = self.state.damage.hydrolocked;
-        self.state.starter_active = inputs.ignition_starter && self.powertrain.stalled && !self.state.damage.hydrolocked;
+        self.state.starter_active = self.powertrain.starter_active;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
         self.state.road_wetness = self.road_wetness;
 
@@ -1691,8 +1813,9 @@ impl VehicleSim {
             self.auto_shift_hold_s = 0.35;
             return;
         }
-        // Only auto-drop to 1st when coming to a stop under brakes (manual shift_down engages Reverse).
-        if brake > 0.5 && throttle < 0.05 && v_fwd < 2.0 && cur_gear > 2 {
+        // Only auto-drop to 1st when coming to a stop under brakes (use speed magnitude so
+        // braking while rolling backwards never commands 1st gear; manual shift_down engages Reverse).
+        if brake > 0.5 && throttle < 0.05 && v_fwd.abs() < 2.0 && cur_gear > 2 {
             self.powertrain.request_shift(2);
             self.state.target_gear = 2;
             self.state.shift_cooldown_s = shift_window;
@@ -1724,10 +1847,32 @@ impl VehicleSim {
                 .filter(|&r| r > 1500.0)
                 .unwrap_or(self.config.engine.rpm_limit * 0.52);
 
+            let upshift_clears_next_downshift = if cur_gear < max_gear {
+                let next_ratio = self.config.drive.total_ratio(cur_gear + 1).abs();
+                let projected_next_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
+                    * next_ratio
+                    * crate::drivetrain::RPM_PER_RAD_PER_SEC;
+                let next_down_rpm = self
+                    .config
+                    .engine
+                    .downshift_rpm
+                    .get(cur_gear + 1)
+                    .copied()
+                    .filter(|&r| r > 1500.0)
+                    .unwrap_or(0.0);
+                // Prevent overlap hunting (e.g. Aston Vantage RGT 5th->6th landing below 6th's
+                // downshift threshold) while still allowing redline protection upshift.
+                projected_next_rpm >= next_down_rpm + 150.0
+                    || rpm >= self.config.engine.rpm_limit * 0.99
+            } else {
+                false
+            };
+
             if cur_gear < max_gear
                 && rpm >= up_rpm
                 && ground_rpm >= up_rpm * 0.58
                 && throttle > 0.25
+                && upshift_clears_next_downshift
             {
                 self.powertrain.request_shift(cur_gear + 1);
                 self.state.target_gear = cur_gear + 1;

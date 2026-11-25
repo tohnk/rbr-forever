@@ -2694,7 +2694,7 @@ impl ViewerApp {
                                 rig.sim.apply_setup(&setup, None);
                             }
                             if let Some(dmg) = initial_damage {
-                                rig.sim.set_damage(*dmg);
+                                rig.sim.set_stage_start_damage(*dmg);
                             }
                             if let Some(grec) = ghost_recording {
                                 rig.ghost = Some(ReplayPlayer::new(*grec, false));

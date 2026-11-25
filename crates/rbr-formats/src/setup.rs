@@ -145,6 +145,10 @@ pub struct CarSetupRanges {
     pub bumpstop_damping_bump_rear: RangeSpec,
     pub bumpstop_damping_rebound_rear: RangeSpec,
     pub gear_count: u32,
+    /// Legal `(min, max)` slot indices for `FinalDriveId` from `FinalDriveOptions{Min,Max}`.
+    pub final_drive_options: (u32, u32),
+    /// Legal `(min, max)` slot indices for `DropGearId` from `DropGearOptions{Min,Max}`.
+    pub drop_gear_options: (u32, u32),
     /// `[LF, RF, LB, RB]`.
     pub corners: [CornerRanges; 4],
 }
@@ -175,6 +179,8 @@ impl Default for CarSetupRanges {
             bumpstop_damping_bump_rear: RangeSpec::new(2_000.0, 60_000.0, 500.0),
             bumpstop_damping_rebound_rear: RangeSpec::new(2_000.0, 60_000.0, 500.0),
             gear_count: 8,
+            final_drive_options: (0, u32::MAX),
+            drop_gear_options: (0, u32::MAX),
             corners: [CornerRanges::default(); 4],
         }
     }
@@ -205,6 +211,24 @@ impl CarSetupRanges {
             if let Some(g) = drv.field_i64("Gears") {
                 ranges.gear_count = g.clamp(4, 12) as u32;
             }
+            let read_opt_pair = |min_key: &str, max_key: &str| -> (u32, u32) {
+                match (drv.field_i64(min_key), drv.field_i64(max_key)) {
+                    (Some(lo), Some(hi)) => {
+                        let a = saturating_u32(lo);
+                        let b = saturating_u32(hi);
+                        (a.min(b), a.max(b))
+                    }
+                    (Some(lo), None) => {
+                        let a = saturating_u32(lo);
+                        (a, a)
+                    }
+                    (None, Some(hi)) => (0, saturating_u32(hi)),
+                    (None, None) => (0, u32::MAX),
+                }
+            };
+            ranges.final_drive_options =
+                read_opt_pair("FinalDriveOptionsMin", "FinalDriveOptionsMax");
+            ranges.drop_gear_options = read_opt_pair("DropGearOptionsMin", "DropGearOptionsMax");
             ranges.front_brake_pressure =
                 read_range(drv, "FrontBrakePressure", ranges.front_brake_pressure);
             ranges.rear_brake_pressure =
@@ -293,6 +317,10 @@ impl CarSetupRanges {
 fn finite_f32(v: f64) -> Option<f32> {
     let f = v as f32;
     f.is_finite().then_some(f)
+}
+
+fn saturating_u32(v: i64) -> u32 {
+    v.clamp(0, i64::from(u32::MAX)) as u32
 }
 
 fn read_range(blk: LspBlock<'_>, stem: &str, fallback: RangeSpec) -> RangeSpec {
@@ -530,14 +558,14 @@ impl CarSetupDoc {
             }
             for i in 0..8 {
                 if let Some(v) = drv.field_i64(&format!("GearId{i}")) {
-                    s.gear_ids[i] = v.max(0) as u32;
+                    s.gear_ids[i] = saturating_u32(v);
                 }
             }
             if let Some(v) = drv.field_i64("FinalDriveId") {
-                s.final_drive_id = v.max(0) as u32;
+                s.final_drive_id = saturating_u32(v);
             }
             if let Some(v) = drv.field_i64("DropGearId") {
-                s.drop_gear_id = v.max(0) as u32;
+                s.drop_gear_id = saturating_u32(v);
             }
             s.bumpstop_stiffness_front_ngp = drv
                 .field_f64("BumpStopStiffnessFront_NGP")
@@ -574,10 +602,24 @@ impl CarSetupDoc {
         if let Some(eng) = root.sub_block("Engine")
             && let Some(v) = eng.field_i64("Features_NGP")
         {
-            s.engine_features_ngp = v.max(0) as u32;
+            s.engine_features_ngp = saturating_u32(v);
         }
 
         if let Some(vcu) = root.sub_block("VehicleControlUnit") {
+            // When a `VehicleControlUnit` block is authored in a setup `.lsp`, absent knots default
+            // to `0.0` (matching direct physics loading in `rbr_physics::car_config::parse_drive`).
+            s.center_diff_throttle = [0.0; 11];
+            s.center_diff_brake = [0.0; 11];
+            s.center_diff_speed_factor = [0.0; 11];
+            s.lf_center_diff_throttle = [0.0; 11];
+            s.lf_center_diff_brake = [0.0; 11];
+            s.lf_center_diff_speed_factor = [0.0; 11];
+            s.front_diff_throttle = [0.0; 11];
+            s.front_diff_brake = [0.0; 11];
+            s.front_diff_speed_factor = [0.0; 11];
+            s.rear_diff_throttle = [0.0; 11];
+            s.rear_diff_brake = [0.0; 11];
+            s.rear_diff_speed_factor = [0.0; 11];
             if let Some(v) = vcu
                 .field_f64("CenterDiffHandbrakeRelease")
                 .and_then(finite_f32)
@@ -650,7 +692,7 @@ impl CarSetupDoc {
             }
             if let Some(wh) = root.sub_block(&format!("Wheel{suf}")) {
                 if let Some(v) = wh.field_i64("TopMountSlot") {
-                    c.top_mount_slot = v.max(0) as u32;
+                    c.top_mount_slot = saturating_u32(v);
                 }
                 if let Some(v) = wh.field_f64("SteeringRodLength").and_then(finite_f32) {
                     c.steering_rod_length = v;
@@ -918,11 +960,11 @@ impl CarSetupDoc {
 
         s.push_str("  VehicleControlUnit\n  (\":-D\"\n");
         s.push_str(&format!(
-            "   CenterDiffHandbrakeRelease\t{:.4}\n",
+            "   CenterDiffHandbrakeRelease\t{}\n",
             self.center_diff_handbrake_release
         ));
         s.push_str(&format!(
-            "   LeftFootBrakeThreshold\t\t{:.4}\n",
+            "   LeftFootBrakeThreshold\t\t{}\n",
             self.left_foot_brake_threshold
         ));
         write_diff_curve(&mut s, "CenterDiffThrottle", &self.center_diff_throttle);
@@ -1020,8 +1062,8 @@ impl CarSetupDoc {
 
 fn read_diff_curve(vcu: LspBlock<'_>, prefix: &str, out: &mut [f32; 11]) {
     for (i, slot) in out.iter_mut().enumerate() {
-        if let Some(v) = vcu.field_f64(&format!("{prefix}_{i:02}")) {
-            *slot = v as f32;
+        if let Some(v) = vcu.field_f64(&format!("{prefix}_{i:02}")).and_then(finite_f32) {
+            *slot = v;
         }
     }
 }
