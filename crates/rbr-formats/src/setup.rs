@@ -212,19 +212,11 @@ impl CarSetupRanges {
             (ranges.center_diff_lock_min, ranges.center_diff_lock_max) = read_lock_bounds("Center");
             (ranges.front_diff_lock_min, ranges.front_diff_lock_max) = read_lock_bounds("Front");
             (ranges.rear_diff_lock_min, ranges.rear_diff_lock_max) = read_lock_bounds("Rear");
-            // NGP 7.5 per-axle bumpstop bounds (`NGP.dll!0x100599d0`).
-            let bs_stiff = read_range_suffixed(
-                drv,
-                "BumpStopStiffness",
-                "_NGP",
-                ranges.bumpstop_stiffness_front,
-            );
-            let bs_damp = read_range_suffixed(
-                drv,
-                "BumpStopDamping",
-                "_NGP",
-                ranges.bumpstop_damping_bump_front,
-            );
+            // NGP 7.5 per-axle bumpstop bounds (`NGP.dll!0x10059d61–0x10059dc1`):
+            // Default to `0` when absent in `r_*.lsp` (stock cars have no NGP bumpstop overrides).
+            let zero_spec = RangeSpec::new(0.0, 0.0, 0.0);
+            let bs_stiff = read_range_suffixed(drv, "BumpStopStiffness", "_NGP", zero_spec);
+            let bs_damp = read_range_suffixed(drv, "BumpStopDamping", "_NGP", zero_spec);
             ranges.bumpstop_stiffness_front = bs_stiff;
             ranges.bumpstop_stiffness_rear = bs_stiff;
             ranges.bumpstop_damping_bump_front = bs_damp;
@@ -372,6 +364,10 @@ pub struct CarSetupDoc {
     pub bumpstop_stiffness_rear_ngp: Option<f32>,
     pub bumpstop_damping_bump_rear_ngp: Option<f32>,
     pub bumpstop_damping_rebound_rear_ngp: Option<f32>,
+    pub high_speed_break_rebound_front_ngp: Option<f32>,
+    pub high_speed_damping_rebound_front_ngp: Option<f32>,
+    pub high_speed_break_rebound_rear_ngp: Option<f32>,
+    pub high_speed_damping_rebound_rear_ngp: Option<f32>,
     pub engine_features_ngp: u32,
     pub center_diff_handbrake_release: f32,
     pub left_foot_brake_threshold: f32,
@@ -409,7 +405,7 @@ impl Default for CarSetupDoc {
             rear_diff_max_torque: 120.0,
             max_brake_pressure_front: 4_570_000.0,
             max_brake_pressure_rear: 3_730_000.0,
-            handbrake_pct_ngp: 0.57,
+            handbrake_pct_ngp: 1.0,
             gear_ids: [1, 2, 3, 4, 5, 6, 7, 8],
             final_drive_id: 9,
             drop_gear_id: 11,
@@ -419,6 +415,10 @@ impl Default for CarSetupDoc {
             bumpstop_stiffness_rear_ngp: Some(230_000.0),
             bumpstop_damping_bump_rear_ngp: Some(17_500.0),
             bumpstop_damping_rebound_rear_ngp: Some(19_000.0),
+            high_speed_break_rebound_front_ngp: None,
+            high_speed_damping_rebound_front_ngp: None,
+            high_speed_break_rebound_rear_ngp: None,
+            high_speed_damping_rebound_rear_ngp: None,
             engine_features_ngp: 0,
             center_diff_handbrake_release: 0.5,
             left_foot_brake_threshold: 0.2,
@@ -517,6 +517,18 @@ impl CarSetupDoc {
                 .and_then(finite_f32);
             s.bumpstop_damping_rebound_rear_ngp = drv
                 .field_f64("BumpStopDampingReboundRear_NGP")
+                .and_then(finite_f32);
+            s.high_speed_break_rebound_front_ngp = drv
+                .field_f64("HighSpeedBreakReboundFront_NGP")
+                .and_then(finite_f32);
+            s.high_speed_damping_rebound_front_ngp = drv
+                .field_f64("HighSpeedDampingReboundFront_NGP")
+                .and_then(finite_f32);
+            s.high_speed_break_rebound_rear_ngp = drv
+                .field_f64("HighSpeedBreakReboundRear_NGP")
+                .and_then(finite_f32);
+            s.high_speed_damping_rebound_rear_ngp = drv
+                .field_f64("HighSpeedDampingReboundRear_NGP")
                 .and_then(finite_f32);
         }
 
@@ -665,23 +677,59 @@ impl CarSetupDoc {
             .rear_brake_pressure
             .clamp_and_snap(self.max_brake_pressure_rear);
         self.handbrake_pct_ngp = r.handbrake_pct.clamp_and_snap(self.handbrake_pct_ngp);
-        if let Some(v) = &mut self.bumpstop_stiffness_front_ngp {
-            *v = r.bumpstop_stiffness_front.clamp_and_snap(*v);
+        if r.bumpstop_stiffness_front.min > 0.0 && r.bumpstop_stiffness_front.max >= r.bumpstop_stiffness_front.min {
+            if let Some(v) = &mut self.bumpstop_stiffness_front_ngp
+                && *v > 0.0
+            {
+                *v = r.bumpstop_stiffness_front.clamp_and_snap(*v);
+            }
+            if let Some(v) = &mut self.bumpstop_stiffness_rear_ngp
+                && *v > 0.0
+            {
+                *v = r.bumpstop_stiffness_rear.clamp_and_snap(*v);
+            }
         }
-        if let Some(v) = &mut self.bumpstop_damping_bump_front_ngp {
-            *v = r.bumpstop_damping_bump_front.clamp_and_snap(*v);
+        if r.bumpstop_damping_bump_front.min > 0.0 && r.bumpstop_damping_bump_front.max >= r.bumpstop_damping_bump_front.min {
+            if let Some(v) = &mut self.bumpstop_damping_bump_front_ngp
+                && *v > 0.0
+            {
+                *v = r.bumpstop_damping_bump_front.clamp_and_snap(*v);
+            }
+            if let Some(v) = &mut self.bumpstop_damping_rebound_front_ngp
+                && *v > 0.0
+            {
+                *v = r.bumpstop_damping_rebound_front.clamp_and_snap(*v);
+            }
+            if let Some(v) = &mut self.bumpstop_damping_bump_rear_ngp
+                && *v > 0.0
+            {
+                *v = r.bumpstop_damping_bump_rear.clamp_and_snap(*v);
+            }
+            if let Some(v) = &mut self.bumpstop_damping_rebound_rear_ngp
+                && *v > 0.0
+            {
+                *v = r.bumpstop_damping_rebound_rear.clamp_and_snap(*v);
+            }
         }
-        if let Some(v) = &mut self.bumpstop_damping_rebound_front_ngp {
-            *v = r.bumpstop_damping_rebound_front.clamp_and_snap(*v);
+        if let Some(v) = &mut self.high_speed_break_rebound_front_ngp
+            && *v > 0.0
+        {
+            *v = r.corners[0].bump_high_speed_break.clamp_and_snap(*v);
         }
-        if let Some(v) = &mut self.bumpstop_stiffness_rear_ngp {
-            *v = r.bumpstop_stiffness_rear.clamp_and_snap(*v);
+        if let Some(v) = &mut self.high_speed_damping_rebound_front_ngp
+            && *v > 0.0
+        {
+            *v = r.corners[0].damping_bump_high_speed.clamp_and_snap(*v);
         }
-        if let Some(v) = &mut self.bumpstop_damping_bump_rear_ngp {
-            *v = r.bumpstop_damping_bump_rear.clamp_and_snap(*v);
+        if let Some(v) = &mut self.high_speed_break_rebound_rear_ngp
+            && *v > 0.0
+        {
+            *v = r.corners[2].bump_high_speed_break.clamp_and_snap(*v);
         }
-        if let Some(v) = &mut self.bumpstop_damping_rebound_rear_ngp {
-            *v = r.bumpstop_damping_rebound_rear.clamp_and_snap(*v);
+        if let Some(v) = &mut self.high_speed_damping_rebound_rear_ngp
+            && *v > 0.0
+        {
+            *v = r.corners[2].damping_bump_high_speed.clamp_and_snap(*v);
         }
         for i in 0..4 {
             let cr = r.corners[i];
@@ -789,6 +837,18 @@ impl CarSetupDoc {
         }
         if let Some(v) = self.bumpstop_damping_rebound_rear_ngp {
             s.push_str(&format!("   BumpStopDampingReboundRear_NGP\t{v:.0}\n"));
+        }
+        if let Some(v) = self.high_speed_break_rebound_front_ngp {
+            s.push_str(&format!("   HighSpeedBreakReboundFront_NGP\t{v:.4}\n"));
+        }
+        if let Some(v) = self.high_speed_damping_rebound_front_ngp {
+            s.push_str(&format!("   HighSpeedDampingReboundFront_NGP\t{v:.1}\n"));
+        }
+        if let Some(v) = self.high_speed_break_rebound_rear_ngp {
+            s.push_str(&format!("   HighSpeedBreakReboundRear_NGP\t{v:.4}\n"));
+        }
+        if let Some(v) = self.high_speed_damping_rebound_rear_ngp {
+            s.push_str(&format!("   HighSpeedDampingReboundRear_NGP\t{v:.1}\n"));
         }
         s.push_str("   )\n");
 
@@ -1004,47 +1064,106 @@ pub fn validate_ngp_setup_bounds(
     }
     check(&mut setup.center_diff_handbrake_release, 0.0, 1.0);
     check(&mut setup.left_foot_brake_threshold, 0.0, 1.0);
-    // Per-axle NGP bumpstop bounds (`NGP.dll!0x100599d0`).
-    if let Some(v) = &mut setup.bumpstop_stiffness_front_ngp {
+    // Per-axle NGP bumpstop bounds (`NGP.dll!0x10059d61–0x10059ea5`):
+    // Only validate/clamp strictly positive setup values when positive range settings are present;
+    // never promote an explicit `<= 0.0` value up to `min` (native rejects nonpositive triplets).
+    let has_bs_stiff_range = ranges.bumpstop_stiffness_front.min > 0.0
+        && ranges.bumpstop_stiffness_front.max >= ranges.bumpstop_stiffness_front.min
+        && ranges.bumpstop_stiffness_front.step > 0.0;
+    let has_bs_damp_range = ranges.bumpstop_damping_bump_front.min > 0.0
+        && ranges.bumpstop_damping_bump_front.max >= ranges.bumpstop_damping_bump_front.min
+        && ranges.bumpstop_damping_bump_front.step > 0.0;
+    if has_bs_stiff_range && has_bs_damp_range {
+        if let Some(v) = &mut setup.bumpstop_stiffness_front_ngp
+            && *v > 0.0
+        {
+            check(
+                v,
+                ranges.bumpstop_stiffness_front.min,
+                ranges.bumpstop_stiffness_front.max,
+            );
+        }
+        if let Some(v) = &mut setup.bumpstop_stiffness_rear_ngp
+            && *v > 0.0
+        {
+            check(
+                v,
+                ranges.bumpstop_stiffness_rear.min,
+                ranges.bumpstop_stiffness_rear.max,
+            );
+        }
+        if let Some(v) = &mut setup.bumpstop_damping_bump_front_ngp
+            && *v > 0.0
+        {
+            check(
+                v,
+                ranges.bumpstop_damping_bump_front.min,
+                ranges.bumpstop_damping_bump_front.max,
+            );
+        }
+        if let Some(v) = &mut setup.bumpstop_damping_rebound_front_ngp
+            && *v > 0.0
+        {
+            check(
+                v,
+                ranges.bumpstop_damping_rebound_front.min,
+                ranges.bumpstop_damping_rebound_front.max,
+            );
+        }
+        if let Some(v) = &mut setup.bumpstop_damping_bump_rear_ngp
+            && *v > 0.0
+        {
+            check(
+                v,
+                ranges.bumpstop_damping_bump_rear.min,
+                ranges.bumpstop_damping_bump_rear.max,
+            );
+        }
+        if let Some(v) = &mut setup.bumpstop_damping_rebound_rear_ngp
+            && *v > 0.0
+        {
+            check(
+                v,
+                ranges.bumpstop_damping_rebound_rear.min,
+                ranges.bumpstop_damping_rebound_rear.max,
+            );
+        }
+    }
+    // Per-axle NGP high-speed rebound bounds (`NGP.dll!0x100599d0`):
+    if let Some(v) = &mut setup.high_speed_break_rebound_front_ngp
+        && *v > 0.0
+    {
         check(
             v,
-            ranges.bumpstop_stiffness_front.min,
-            ranges.bumpstop_stiffness_front.max,
+            ranges.corners[0].bump_high_speed_break.min,
+            ranges.corners[0].bump_high_speed_break.max,
         );
     }
-    if let Some(v) = &mut setup.bumpstop_stiffness_rear_ngp {
+    if let Some(v) = &mut setup.high_speed_damping_rebound_front_ngp
+        && *v > 0.0
+    {
         check(
             v,
-            ranges.bumpstop_stiffness_rear.min,
-            ranges.bumpstop_stiffness_rear.max,
+            ranges.corners[0].damping_bump_high_speed.min,
+            ranges.corners[0].damping_bump_high_speed.max,
         );
     }
-    if let Some(v) = &mut setup.bumpstop_damping_bump_front_ngp {
+    if let Some(v) = &mut setup.high_speed_break_rebound_rear_ngp
+        && *v > 0.0
+    {
         check(
             v,
-            ranges.bumpstop_damping_bump_front.min,
-            ranges.bumpstop_damping_bump_front.max,
+            ranges.corners[2].bump_high_speed_break.min,
+            ranges.corners[2].bump_high_speed_break.max,
         );
     }
-    if let Some(v) = &mut setup.bumpstop_damping_rebound_front_ngp {
+    if let Some(v) = &mut setup.high_speed_damping_rebound_rear_ngp
+        && *v > 0.0
+    {
         check(
             v,
-            ranges.bumpstop_damping_rebound_front.min,
-            ranges.bumpstop_damping_rebound_front.max,
-        );
-    }
-    if let Some(v) = &mut setup.bumpstop_damping_bump_rear_ngp {
-        check(
-            v,
-            ranges.bumpstop_damping_bump_rear.min,
-            ranges.bumpstop_damping_bump_rear.max,
-        );
-    }
-    if let Some(v) = &mut setup.bumpstop_damping_rebound_rear_ngp {
-        check(
-            v,
-            ranges.bumpstop_damping_rebound_rear.min,
-            ranges.bumpstop_damping_rebound_rear.max,
+            ranges.corners[2].damping_bump_high_speed.min,
+            ranges.corners[2].damping_bump_high_speed.max,
         );
     }
 

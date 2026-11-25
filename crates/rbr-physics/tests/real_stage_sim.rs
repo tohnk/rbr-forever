@@ -1305,8 +1305,10 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
     let fl = &sim_t.state.wheels[0];
     let max_sec_t = fl.tyre_sector_temps_k.iter().copied().fold(0.0f32, f32::max);
     let total_wear: f32 = fl.tyre_sector_wear.iter().sum();
+    // With native `RBR!0x0053425f` road cooling (no `0.12` attenuation), the 303 K road cools
+    // the thin skin layer (`~+4 K`) while bulk tread heats strongly (`~+17 K`).
     assert!(
-        max_sec_t > init_tread + 5.0 && fl.tyre_tread_temp_k > init_tread + 0.5,
+        max_sec_t > init_tread + 2.0 && fl.tyre_tread_temp_k > init_tread + 2.0,
         "sustained cornering slide must heat tyre surface ({max_sec_t:.1} K) and tread ({:.1} K) above init ({init_tread:.1} K)",
         fl.tyre_tread_temp_k
     );

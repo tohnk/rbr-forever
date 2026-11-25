@@ -794,15 +794,18 @@ impl WheelConfig {
             (f_main_alone, false)
         };
 
-        // 2. 4-way low/high-speed damper (`RBR!0x0052e090` lines 40-76 + `NGP!0x100599d0` / `0x10059fe0`)
-        //    with exact `RBR!0x0052dbd0` asymmetric fade (`0.7 / 0.8 / 0.3 / 0.4`).
+        // 2. Exact NGP 7.5 4-way damper slope switch (`NGP.dll!0x1005a1b3–0x1005a259` ->
+        //    `RBR!0x0052e090`) with `RBR!0x0052dbd0` asymmetric fade (`0.7 / 0.8 / 0.3 / 0.4`).
+        //    At or beyond the breakpoint (`ext_rate <= -bump_hs_break` or
+        //    `ext_rate >= rebound_hs_break`), NGP replaces the low-speed coefficient with the
+        //    high-speed coefficient and zeros the breakpoint before calling `0x0052e090`,
+        //    leaving `damper_offset_n = 0.0`.
         let fade = damper_fade.clamp(0.0, 1.0);
         let (damper_offset_n, damper_coeff_ns_m) = if ext_rate < 0.0 {
             let ls_c = self.damp_bump_ls * (1.0 - 0.7 * fade);
             let hs_c = self.damp_bump_hs * (1.0 - 0.8 * fade);
-            if self.bump_hs_break > 0.0 && ext_rate < -self.bump_hs_break {
-                let offset = (hs_c - ls_c) * (-self.bump_hs_break);
-                (offset, hs_c)
+            if self.bump_hs_break > 0.0 && ext_rate <= -self.bump_hs_break && hs_c > 0.0 {
+                (0.0, hs_c)
             } else {
                 (0.0, ls_c)
             }
@@ -812,10 +815,9 @@ impl WheelConfig {
             if self.hs_rebound_enabled
                 && self.rebound_hs_break > 0.0
                 && hs_c > 0.0
-                && ext_rate > self.rebound_hs_break
+                && ext_rate >= self.rebound_hs_break
             {
-                let offset = (hs_c - ls_c) * self.rebound_hs_break;
-                (offset, hs_c)
+                (0.0, hs_c)
             } else {
                 (0.0, ls_c)
             }
@@ -844,8 +846,9 @@ impl WheelConfig {
             let c_bs_base = self.bumpstop_damping * frac.sqrt();
             let f_bs_spring = (pen * k_bs).max(0.0);
             let f_bs_damp = if ext_rate < 0.0 {
-                // In the NGP progressive zone (`0x1005a170`), NGP divides by 0.3 before `0x0052e20b`
-                // multiplies by 0.3 -> full `c_bs_base`; beyond it, raw `0x0052e20b` applies `0.3 * c_bs_base`.
+                // In `0x1005a0c8..0x1005a18a` (`0 < pen <= prog_range`), NGP divides by 0.3 before
+                // `0x0052e20b` multiplies by 0.3 -> full `c_bs_base`; beyond it, raw `0x0052e20b`
+                // applies `0.3 * c_bs_base`.
                 let c_bump = if in_prog_zone {
                     c_bs_base
                 } else {
@@ -853,7 +856,7 @@ impl WheelConfig {
                 };
                 -ext_rate * c_bump
             } else {
-                let c_reb = if in_prog_zone {
+                let c_reb = if in_prog_zone && self.bumpstop_rebound_scale > 0.0 {
                     c_bs_base * self.bumpstop_rebound_scale
                 } else {
                     c_bs_base
@@ -1323,16 +1326,22 @@ impl CarPhysicsConfig {
         let corner_weight_n = self.mass * 9.81 * 0.25;
         let bs_k_min = self.drive.bumpstop_stiffness_min;
         let bs_k_max = self.drive.bumpstop_stiffness_max;
+        let bs_k_step = self.drive.bumpstop_stiffness_step;
         let bs_c_min = self.drive.bumpstop_damping_min;
         let bs_c_max = self.drive.bumpstop_damping_max;
+        let bs_c_step = self.drive.bumpstop_damping_step;
+        let has_bs_ranges = bs_k_min > 0.0
+            && bs_k_max >= bs_k_min
+            && bs_k_step > 0.0
+            && bs_c_min > 0.0
+            && bs_c_max >= bs_c_min
+            && bs_c_step > 0.0;
         for (i, w) in self.wheels.iter_mut().enumerate() {
             let c = setup.corners[i];
             let cr = self.setup_ranges.corners[i];
             w.spring_length = c.spring_length.clamp(0.05, 0.80);
             w.spring_stiffness = c.spring_stiffness.clamp(1_000.0, 250_000.0);
             w.helper_spring_length = c.helper_spring_length.clamp(0.0, 0.30);
-            w.helper_spring_min_length =
-                c.helper_spring_min_length.clamp(0.0, w.helper_spring_length);
             w.helper_stiffness = c.helper_spring_stiffness.max(0.0);
             w.top_mount_slot = c.top_mount_slot;
             w.strut_platform_height = c.strut_platform_height.clamp(-0.10, 0.20);
@@ -1340,6 +1349,45 @@ impl CarPhysicsConfig {
             w.damp_rebound_ls = c.damping_rebound.clamp(100.0, 25_000.0);
             w.damp_bump_hs = c.damping_bump_high_speed.clamp(100.0, 25_000.0);
             w.bump_hs_break = c.bump_high_speed_break.clamp(0.01, 2.0);
+
+            // Per-axle high-speed rebound (`NGP.dll!0x100599d0` lines 171-176):
+            // Enabled ONLY when `(Features_NGP & 0x10000) != 0` and both axle keys are positive.
+            let (hs_reb_brk_opt, hs_reb_damp_opt) = if w.is_front {
+                (
+                    setup.high_speed_break_rebound_front_ngp,
+                    setup.high_speed_damping_rebound_front_ngp,
+                )
+            } else {
+                (
+                    setup.high_speed_break_rebound_rear_ngp,
+                    setup.high_speed_damping_rebound_rear_ngp,
+                )
+            };
+            if (self.features_ngp & 0x10000) != 0 {
+                if let (Some(brk), Some(damp)) = (hs_reb_brk_opt, hs_reb_damp_opt)
+                    && brk.is_finite()
+                    && damp.is_finite()
+                    && brk > 0.0
+                    && damp > 0.0
+                {
+                    let brk_lo = cr.bump_high_speed_break.min.min(cr.bump_high_speed_break.max);
+                    let brk_hi = cr.bump_high_speed_break.min.max(cr.bump_high_speed_break.max);
+                    let damp_lo = cr.damping_bump_high_speed.min.min(cr.damping_bump_high_speed.max);
+                    let damp_hi = cr.damping_bump_high_speed.min.max(cr.damping_bump_high_speed.max);
+                    w.hs_rebound_enabled = true;
+                    w.rebound_hs_break = brk.clamp(brk_lo, brk_hi);
+                    w.damp_rebound_hs = damp.clamp(damp_lo, damp_hi);
+                } else if hs_reb_brk_opt.is_some() || hs_reb_damp_opt.is_some() {
+                    w.hs_rebound_enabled = false;
+                    w.rebound_hs_break = 0.0;
+                    w.damp_rebound_hs = 0.0;
+                }
+            } else {
+                w.hs_rebound_enabled = false;
+                w.rebound_hs_break = 0.0;
+                w.damp_rebound_hs = 0.0;
+            }
+
             let p_lo = cr.tyre_pressure.min.min(cr.tyre_pressure.max);
             let p_hi = cr.tyre_pressure.min.max(cr.tyre_pressure.max);
             w.tyre_pressure_pa = if p_hi > 0.0 {
@@ -1350,6 +1398,10 @@ impl CarPhysicsConfig {
             w.strut.steer_rod_len = c.steering_rod_length.max(0.10);
             w.strut.wheel_axis_inclination = c.wheel_axis_inclination.clamp(-0.35, 0.35);
 
+            // Per-axle NGP bumpstop override (`NGP.dll!0x10059d61–0x10059ea5`):
+            // Requires all 6 positive range settings; explicit `Some(v)` with `v <= 0.0` rejects
+            // the axle override and retains live values, while absent (`None`) keys merge from live
+            // values for partial garage edits. Preserves full uncapped `Cr / Cb` ratio.
             let (opt_k, opt_cb, opt_cr) = if w.is_front {
                 (
                     setup.bumpstop_stiffness_front_ngp,
@@ -1363,7 +1415,14 @@ impl CarPhysicsConfig {
                     setup.bumpstop_damping_rebound_rear_ngp,
                 )
             };
-            if opt_k.is_some() || opt_cb.is_some() || opt_cr.is_some() {
+            let any_explicit_invalid = [opt_k, opt_cb, opt_cr]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_finite() || v <= 0.0);
+            if has_bs_ranges
+                && !any_explicit_invalid
+                && (opt_k.is_some() || opt_cb.is_some() || opt_cr.is_some())
+            {
                 let cur_k = w.bumpstop_stiffness;
                 let cur_cb = w.bumpstop_damping;
                 let cur_cr = w.bumpstop_damping * w.bumpstop_rebound_scale;
@@ -1371,24 +1430,12 @@ impl CarPhysicsConfig {
                 let merged_cb = opt_cb.unwrap_or(cur_cb);
                 let merged_cr = opt_cr.unwrap_or(cur_cr);
                 if merged_k > 0.0 && merged_cb > 0.0 && merged_cr > 0.0 {
-                    let k_clamped = if bs_k_min > 0.0 && bs_k_max >= bs_k_min {
-                        merged_k.clamp(bs_k_min, bs_k_max)
-                    } else {
-                        merged_k.clamp(10_000.0, 800_000.0)
-                    };
-                    let cb_clamped = if bs_c_min > 0.0 && bs_c_max >= bs_c_min {
-                        merged_cb.clamp(bs_c_min, bs_c_max)
-                    } else {
-                        merged_cb.clamp(500.0, 80_000.0)
-                    };
-                    let cr_clamped = if bs_c_min > 0.0 && bs_c_max >= bs_c_min {
-                        merged_cr.clamp(bs_c_min, bs_c_max)
-                    } else {
-                        merged_cr.clamp(500.0, 80_000.0)
-                    };
+                    let k_clamped = merged_k.clamp(bs_k_min, bs_k_max);
+                    let cb_clamped = merged_cb.clamp(bs_c_min, bs_c_max);
+                    let cr_clamped = merged_cr.clamp(bs_c_min, bs_c_max);
                     w.bumpstop_stiffness = k_clamped;
                     w.bumpstop_damping = cb_clamped;
-                    w.bumpstop_rebound_scale = (cr_clamped / cb_clamped.max(1.0)).clamp(0.2, 3.0);
+                    w.bumpstop_rebound_scale = (cr_clamped / cb_clamped).max(1e-4);
                 }
             }
 
@@ -1466,6 +1513,12 @@ impl CarPhysicsConfig {
             .center_diff
             .lf_active_map
             .unwrap_or_default();
+        let has_bs_ranges = self.drive.bumpstop_stiffness_min > 0.0
+            && self.drive.bumpstop_stiffness_max >= self.drive.bumpstop_stiffness_min
+            && self.drive.bumpstop_stiffness_step > 0.0
+            && self.drive.bumpstop_damping_min > 0.0
+            && self.drive.bumpstop_damping_max >= self.drive.bumpstop_damping_min
+            && self.drive.bumpstop_damping_step > 0.0;
 
         CarSetupDoc {
             name: self.name.clone(),
@@ -1481,16 +1534,28 @@ impl CarPhysicsConfig {
             gear_ids: self.drive.gear_ids,
             final_drive_id: self.drive.final_drive_id,
             drop_gear_id: self.drive.drop_gear_id,
-            bumpstop_stiffness_front_ngp: Some(self.wheels[0].bumpstop_stiffness),
-            bumpstop_damping_bump_front_ngp: Some(self.wheels[0].bumpstop_damping),
-            bumpstop_damping_rebound_front_ngp: Some(
+            bumpstop_stiffness_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_stiffness),
+            bumpstop_damping_bump_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_damping),
+            bumpstop_damping_rebound_front_ngp: has_bs_ranges.then_some(
                 self.wheels[0].bumpstop_damping * self.wheels[0].bumpstop_rebound_scale,
             ),
-            bumpstop_stiffness_rear_ngp: Some(self.wheels[2].bumpstop_stiffness),
-            bumpstop_damping_bump_rear_ngp: Some(self.wheels[2].bumpstop_damping),
-            bumpstop_damping_rebound_rear_ngp: Some(
+            bumpstop_stiffness_rear_ngp: has_bs_ranges.then_some(self.wheels[2].bumpstop_stiffness),
+            bumpstop_damping_bump_rear_ngp: has_bs_ranges.then_some(self.wheels[2].bumpstop_damping),
+            bumpstop_damping_rebound_rear_ngp: has_bs_ranges.then_some(
                 self.wheels[2].bumpstop_damping * self.wheels[2].bumpstop_rebound_scale,
             ),
+            high_speed_break_rebound_front_ngp: self.wheels[0]
+                .hs_rebound_enabled
+                .then_some(self.wheels[0].rebound_hs_break),
+            high_speed_damping_rebound_front_ngp: self.wheels[0]
+                .hs_rebound_enabled
+                .then_some(self.wheels[0].damp_rebound_hs),
+            high_speed_break_rebound_rear_ngp: self.wheels[2]
+                .hs_rebound_enabled
+                .then_some(self.wheels[2].rebound_hs_break),
+            high_speed_damping_rebound_rear_ngp: self.wheels[2]
+                .hs_rebound_enabled
+                .then_some(self.wheels[2].damp_rebound_hs),
             engine_features_ngp: u32::from(self.engine.als_enabled),
             center_diff_handbrake_release: self.drive.center_diff_handbrake_release,
             left_foot_brake_threshold: self.drive.left_foot_brake_threshold,
@@ -1662,8 +1727,10 @@ impl CarPhysicsConfig {
         let bumpstop_limits = (
             drive.bumpstop_stiffness_min,
             drive.bumpstop_stiffness_max,
+            drive.bumpstop_stiffness_step,
             drive.bumpstop_damping_min,
             drive.bumpstop_damping_max,
+            drive.bumpstop_damping_step,
         );
 
         for (idx, (def_name, setup_w_key, setup_sd_key, opt_w_key, setup_tyre_key, brake_tag, is_front, is_left)) in
@@ -1902,7 +1969,9 @@ fn recompute_wheel_derived(w: &mut WheelConfig, corner_weight_n: f32) {
     w.strut.top_mount_vf = w.top_mount_vf;
     w.strut.strut_dim_z_eff = w.strut_dim_z + w.strut_platform_height;
 
-    w.helper_spring_min_length = w.helper_spring_min_length.clamp(0.0, w.helper_spring_length);
+    // Exact `NGP.dll!0x10059a94–0x10059ab4`: helper solid height is always derived as
+    // `0.4 * HelperSpringLength` (ignoring stale authored `HelperSpringMinLength` values).
+    w.helper_spring_min_length = (w.helper_spring_length * 0.4).clamp(0.0, w.helper_spring_length);
     w.helper_stroke = (w.helper_spring_length - w.helper_spring_min_length).max(0.0);
     w.helper_travel = if w.helper_stiffness > 1.0 && w.helper_stroke > 1e-4 {
         (w.helper_stroke * (1.0 + w.helper_stiffness / w.spring_stiffness)).clamp(0.0, 0.25)
@@ -2370,16 +2439,16 @@ fn parse_drive(
 
     let max_brake_pressure_front = f64_drv("MaxBrakePressureFront")
         .unwrap_or(4_500_000.0)
-        .max(500_000.0) as f32;
+        .max(100_000.0) as f32;
     let max_brake_pressure_rear = f64_drv("MaxBrakePressureRear")
         .unwrap_or(2_200_000.0)
-        .max(250_000.0) as f32;
+        .max(100_000.0) as f32;
     let max_handbrake_pressure = f64_drv("MaxHandbrakePressure")
         .unwrap_or(8_000_000.0)
         .max(500_000.0) as f32;
     let handbrake_percentage = f64_drv("HandbrakePercentage_NGP")
-        .unwrap_or(0.65)
-        .clamp(0.1, 1.5) as f32;
+        .unwrap_or(1.0)
+        .clamp(0.05, 1.0) as f32;
     let brake_pad_cof = f64_drv("MidBrakeTempCOF_NGP")
         .or_else(|| f64_drv("LowBrakeTempCOF_NGP"))
         .unwrap_or(0.55)
@@ -2595,7 +2664,7 @@ fn parse_wheel(
     progressive_bumpstop: bool,
     hs_rebound: (Option<f32>, Option<f32>),
     bs_override: BumpstopAxleOverride,
-    bs_limits: (f32, f32, f32, f32),
+    bs_limits: (f32, f32, f32, f32, f32, f32),
     corner_ranges: &rbr_formats::setup::CornerRanges,
 ) -> WheelConfig {
     let sd_def = w_def.and_then(|b| b.sub_block("SpringDamper"));
@@ -2874,37 +2943,36 @@ fn parse_wheel(
         .unwrap_or(1.0)
         .clamp(0.2, 3.0) as f32;
 
-    // Exact NGP 7.5 per-axle bumpstop setup override (`NGP.dll!0x100599d0`):
-    // When range bounds (`BumpStopStiffness{Min,Max}_NGP`, `BumpStopDamping{Min,Max}_NGP`) and
-    // per-axle setup keys (`BumpStopStiffness{Front,Rear}_NGP`, `BumpStopDamping{Bump,Rebound}{Front,Rear}_NGP`)
-    // are positive, clamp to range and set `bumpstop_rebound_scale = damp_rebound / damp_bump`.
-    let (bs_k_min, bs_k_max, bs_c_min, bs_c_max) = bs_limits;
-    if let (Some(k_ov), Some(cb_ov), Some(cr_ov)) = (
-        bs_override.stiffness,
-        bs_override.damping_bump,
-        bs_override.damping_rebound,
-    ) && k_ov > 0.0
+    // Exact NGP 7.5 per-axle bumpstop setup override (`NGP.dll!0x10059d61–0x10059ea5`):
+    // Requires ALL 6 range bounds (`BumpStopStiffness{Min,Max,Step}_NGP`,
+    // `BumpStopDamping{Min,Max,Step}_NGP`) and ALL 3 axle setup keys strictly `> 0.0`.
+    // Clamps each to its range and preserves the full `damp_rebound / damp_bump` ratio.
+    let (bs_k_min, bs_k_max, bs_k_step, bs_c_min, bs_c_max, bs_c_step) = bs_limits;
+    let has_bs_ranges = bs_k_min > 0.0
+        && bs_k_max >= bs_k_min
+        && bs_k_step > 0.0
+        && bs_c_min > 0.0
+        && bs_c_max >= bs_c_min
+        && bs_c_step > 0.0;
+    if has_bs_ranges
+        && let (Some(k_ov), Some(cb_ov), Some(cr_ov)) = (
+            bs_override.stiffness,
+            bs_override.damping_bump,
+            bs_override.damping_rebound,
+        )
+        && k_ov.is_finite()
+        && cb_ov.is_finite()
+        && cr_ov.is_finite()
+        && k_ov > 0.0
         && cb_ov > 0.0
         && cr_ov > 0.0
     {
-        let k_clamped = if bs_k_min > 0.0 && bs_k_max >= bs_k_min {
-            k_ov.clamp(bs_k_min, bs_k_max)
-        } else {
-            k_ov.clamp(20_000.0, 800_000.0)
-        };
-        let cb_clamped = if bs_c_min > 0.0 && bs_c_max >= bs_c_min {
-            cb_ov.clamp(bs_c_min, bs_c_max)
-        } else {
-            cb_ov.clamp(1_000.0, 80_000.0)
-        };
-        let cr_clamped = if bs_c_min > 0.0 && bs_c_max >= bs_c_min {
-            cr_ov.clamp(bs_c_min, bs_c_max)
-        } else {
-            cr_ov.clamp(1_000.0, 80_000.0)
-        };
+        let k_clamped = k_ov.clamp(bs_k_min, bs_k_max);
+        let cb_clamped = cb_ov.clamp(bs_c_min, bs_c_max);
+        let cr_clamped = cr_ov.clamp(bs_c_min, bs_c_max);
         bumpstop_stiffness = k_clamped;
         bumpstop_damping = cb_clamped;
-        bumpstop_rebound_scale = (cr_clamped / cb_clamped).clamp(0.2, 3.0);
+        bumpstop_rebound_scale = (cr_clamped / cb_clamped).max(1e-4);
     }
 
     // Strut top-mount impact deformation axes & damage thresholds (`RBR!0x0053dd30`, `0x0053ab90`, `0x0053ac50`).

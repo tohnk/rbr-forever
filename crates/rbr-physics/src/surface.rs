@@ -352,7 +352,9 @@ impl TyreCompound {
         let r_out = r_carc + tread_d;
         let two_t_carc = (2.0 * self.carcass_thickness.max(0.001)).min(r_carc * 0.5);
         let r_inner = (r_carc - two_t_carc).max(0.05);
-        let r_rim_side = (r_out - self.sidewall_height.max(0.02)).clamp(0.05, r_inner - 0.002);
+        let hi_rim = (r_inner - 0.002).max(0.01);
+        let lo_rim = 0.05f32.min(hi_rim);
+        let r_rim_side = (r_out - self.sidewall_height.max(0.02)).clamp(lo_rim, hi_rim);
         let w_tread = self.tread_width.max(0.05);
         let w_carc = self.carcass_width.max(0.05);
         let w_avg = 0.5 * (w_tread + w_carc);

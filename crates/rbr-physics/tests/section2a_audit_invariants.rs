@@ -412,9 +412,44 @@ fn t1_t2_live_apply_setup_reload_parity_and_330_config_lossless_extract() {
             );
             for (ci, (a, e)) in actual.corners.iter().zip(extract.corners.iter()).enumerate() {
                 assert!((a.spring_length - e.spring_length).abs() < 1e-5, "{} {surface:?} c{ci} spring_length", p.name);
-                assert!((a.helper_spring_min_length - e.helper_spring_min_length).abs() < 1e-5, "{} {surface:?} c{ci} helper_min", p.name);
+                // `NGP.dll!0x10059a94–0x10059ab4`: helper solid height is derived as `0.4 * helper_spring_length`.
+                let expected_hmin = (a.helper_spring_length.clamp(0.0, 0.30) * 0.4).clamp(0.0, a.helper_spring_length);
+                assert!((expected_hmin - e.helper_spring_min_length).abs() < 1e-5, "{} {surface:?} c{ci} helper_min", p.name);
                 assert!((a.strut_platform_height - e.strut_platform_height).abs() < 1e-5, "{} {surface:?} c{ci} platform", p.name);
                 assert_eq!(a.top_mount_slot, e.top_mount_slot, "{} {surface:?} c{ci} top_mount_slot", p.name);
+            }
+            // Full extract -> serialize -> reload round-trip preserves HS rebound & bumpstops & handbrake.
+            let common_doc = LspDocument::parse_bytes(&p.source.read_file(&vfs, "common.lsp").unwrap()).unwrap();
+            let surf_stem = surface.lsp_stem();
+            let surf_bytes = p
+                .source
+                .read_file(&vfs, &format!("{surf_stem}.lsp"))
+                .or_else(|_| p.source.read_file(&vfs, "gravel.lsp"))
+                .or_else(|_| p.source.read_file(&vfs, "tarmac.lsp"))
+                .unwrap();
+            let surf_doc = LspDocument::parse_bytes(&surf_bytes).unwrap();
+            let range_bytes = p
+                .source
+                .read_file(&vfs, &format!("r_{surf_stem}.lsp"))
+                .or_else(|_| p.source.read_file(&vfs, "r_gravel.lsp"))
+                .or_else(|_| p.source.read_file(&vfs, "r_tarmac.lsp"))
+                .ok();
+            let range_doc = range_bytes.as_deref().map(|b| LspDocument::parse_bytes(b).unwrap());
+            let rt_doc = LspDocument::parse_str(&extract.to_lsp_string()).unwrap();
+            let reloaded = CarPhysicsConfig::from_documents(
+                p.name.clone(),
+                surface,
+                &common_doc,
+                &surf_doc,
+                range_doc.as_ref(),
+                Some(&rt_doc),
+            )
+            .unwrap();
+            assert!((cfg.drive.handbrake_percentage - reloaded.drive.handbrake_percentage).abs() < 1e-3, "{} {surface:?} handbrake", p.name);
+            for ci in 0..4 {
+                assert_eq!(cfg.wheels[ci].hs_rebound_enabled, reloaded.wheels[ci].hs_rebound_enabled, "{} {surface:?} c{ci} hs_reb_en", p.name);
+                assert!((cfg.wheels[ci].rebound_hs_break - reloaded.wheels[ci].rebound_hs_break).abs() < 1e-4, "{} {surface:?} c{ci} hs_reb_brk", p.name);
+                assert!((cfg.wheels[ci].damp_rebound_hs - reloaded.wheels[ci].damp_rebound_hs).abs() < 1.0, "{} {surface:?} c{ci} hs_reb_c", p.name);
             }
             checked_configs += 1;
         }
@@ -647,20 +682,209 @@ fn t2_driven_slip_symmetry_and_single_counted_rolling_resistance() {
     assert!((a.force_long + b.force_long).abs() < 2.0, "0.5 vs 1.5 slip force should be symmetric");
     assert!((c.slip_ratio - 1.0).abs() < 1e-5, "ratio 2.0 must reach full slide kappa=1.0");
 
-    // Steady free-rolling wheel at 25 m/s: `force_long` ALREADY equals `rolling_resistance` (`~ -31.4 N`),
-    // proving callers must not add `rolling_resistance` a second time.
-    let mut st = TyreDynamicState::new(tyre.optimal_temp_k);
-    let mut inp = TyreStepInput { v_lat: 0.0, ..base_tyre_input(&tyre, &surface) };
-    let mut out = TyreForces::default();
-    for _ in 0..300 {
-        out = step_tyre_forces(&inp, &mut st);
-        inp.wheel_omega = out.next_wheel_omega;
+    // Vehicle-level rolling-resistance check (`vehicle.rs` force accumulation):
+    // Disable aero drag and 3D static toe/camber scrub, place the gearbox in Neutral so
+    // `wheel_drive_torque == 0`, and compare 1 s coast deceleration between two pure dry-tarmac
+    // surfaces with different `rolling_resistance` (`flat_test_stage(0)` synthetic tarmac `rr=0.04`
+    // vs NGP `NewTarmac_Dry` surface 0). The differential `d(dv_1s) / d(sum RR_i / m)` equals `1.0`
+    // with single-counted rolling resistance (`RBR!0x005366d4`) and `2.0` if double-counted.
+    let root = game_root();
+    if root.join("physics.rbz").is_file() {
+        let vfs = RbrVfs::open_game_root(root).unwrap();
+        let db_ngp = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+        let (_, polo_src) = resolve_physics_for_car(root, None, Some("VW Polo GTI R5")).unwrap();
+        let mut polo = CarPhysicsConfig::load(&vfs, "VW Polo GTI R5", &polo_src, StageSurface::Tarmac).unwrap();
+        polo.drag_coeff = 0.0;
+        polo.front_downforce_150kmh = 0.0;
+        polo.rear_downforce_150kmh = 0.0;
+        for w in &mut polo.wheels {
+            w.strut.valid = false;
+        }
+        let tyre_t = db_ngp.tyre_for_surface(StageSurface::Tarmac);
+        let coast = CarInputs { clutch: 1.0, manual_clutch: true, auto_shift: false, direct_gear: Some(1), ..CarInputs::default() };
+
+        let measure_coast = |stage: &StageCollision, mat: &SurfaceMaterial| -> (f32, f32) {
+            let mut sim = VehicleSim::new(polo.clone(), tyre_t.clone(), stage, Vec3::ZERO, Vec3::NEG_Y);
+            sim.powertrain.current_gear = 1;
+            sim.powertrain.target_gear = 1;
+            for _ in 0..150 {
+                sim.step_fixed_once(stage, coast);
+            }
+            sim.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+            sim.state.angular_vel_phys = Vec3::ZERO;
+            for i in 0..4 {
+                sim.state.wheels[i].angular_velocity = 25.0 / polo.wheels[i].radius;
+            }
+            for _ in 0..150 {
+                sim.step_fixed_once(stage, coast);
+            }
+            let mut expected_rr_n = 0.0f32;
+            for i in 0..4 {
+                let fz = sim.state.wheels[i].normal_load;
+                let w_tyre = tyre_t.with_car_ngp_overrides(polo.mass, &polo.wheels[i].tyre_override);
+                let mut st_tmp = TyreDynamicState::new(w_tyre.optimal_temp_k);
+                let tf = step_tyre_forces(
+                    &TyreStepInput {
+                        tyre: &w_tyre,
+                        surface: mat,
+                        normal_load_n: fz,
+                        v_long: 25.0,
+                        v_lat: 0.0,
+                        wheel_omega: 25.0 / polo.wheels[i].radius,
+                        spin_angle: 0.0,
+                        spin_inertia: polo.wheels[i].spin_inertia,
+                        drive_torque_nm: 0.0,
+                        brake_torque_max_nm: 0.0,
+                        radius: polo.wheels[i].radius,
+                        pressure_pa: polo.wheels[i].tyre_pressure_pa,
+                        ambient_temp_k: 293.15,
+                        weather_wetness: 0.0,
+                        tyre_heat_scale: 1.0,
+                        camber_sin_left: 0.0,
+                        inclination_sin_outward: 0.0,
+                        dt: FIXED_DT,
+                    },
+                    &mut st_tmp,
+                );
+                expected_rr_n += tf.rolling_resistance.abs();
+            }
+            let v0 = -sim.state.linear_vel_phys.y;
+            for _ in 0..300 {
+                sim.step_fixed_once(stage, coast);
+            }
+            let v1 = -sim.state.linear_vel_phys.y;
+            (v0 - v1, expected_rr_n / polo.mass)
+        };
+
+        let stage_syn = flat_test_stage(0);
+        let mat_syn = SurfaceDatabase::default().material(0).clone();
+        let mat_ngp = db_ngp.material(0).clone();
+        let stage_ngp = flat_test_stage_with_surfaces(0, db_ngp);
+        let (dv_syn, exp_syn) = measure_coast(&stage_syn, &mat_syn);
+        let (dv_ngp, exp_ngp) = measure_coast(&stage_ngp, &mat_ngp);
+        let d_actual = (dv_syn - dv_ngp).abs();
+        let d_expected = (exp_syn - exp_ngp).abs();
+        assert!(d_expected > 0.03, "surfaces must differ in rolling resistance");
+        let slope = d_actual / d_expected;
+        assert!(
+            (0.85..=1.15).contains(&slope),
+            "vehicle rolling-resistance slope d(dv)/d(RR/m) must be 1.0x (0.85..1.15), got {slope:.3} (d_actual={d_actual:.4}, d_expected={d_expected:.4}, syn={dv_syn:.4}/{exp_syn:.4}, ngp={dv_ngp:.4}/{exp_ngp:.4})"
+        );
     }
+}
+
+#[test]
+fn r1_audit_regressions_tyre_clamp_ngp_damper_helper_bumpstop_cooling_and_wear_order() {
+    // 1. Reversed clamp guard in `TyreCompound::recompute_thermal_masses` (`CarcassRadius=0.100, CarcassThickness=0.025`).
+    let mut tiny = TyreCompound::default_for(StageSurface::Tarmac);
+    tiny.carcass_radius = 0.100;
+    tiny.carcass_thickness = 0.025;
+    tiny.recompute_thermal_masses();
+    assert!(tiny.gas_volume_m3.is_finite() && tiny.gas_volume_m3 > 0.0);
+    assert!(tiny.mass_carcass_kg.is_finite() && tiny.mass_carcass_kg > 0.0);
+
+    // 2. Exact NGP damper slope switch (`NGP!0x1005a1b3–0x1005a259`, offset=0, `>=` at breakpoint).
+    let root = game_root();
+    if root.join("physics.rbz").is_file() {
+        let vfs = RbrVfs::open_game_root(root).unwrap();
+        let (_, polo_src) = resolve_physics_for_car(root, None, Some("VW Polo GTI R5")).unwrap();
+        let polo = CarPhysicsConfig::load(&vfs, "VW Polo GTI R5", &polo_src, StageSurface::Tarmac).unwrap();
+        let se_polo_bump = polo.wheels[0].evaluate_suspension(0.225, -1.0, 0.0);
+        assert_eq!(se_polo_bump.damper_offset_n, 0.0);
+        assert!((se_polo_bump.damper_force_n - 4_470.0).abs() < 1.0, "Polo LF -1 m/s bump must be 4470 N, got {}", se_polo_bump.damper_force_n);
+
+        if let Some(c3_pack) = list_physics_packs(root).into_iter().find(|p| p.name.contains("C3 WRC")) {
+            let c3 = CarPhysicsConfig::load(&vfs, &c3_pack.name, &c3_pack.source, StageSurface::Tarmac).unwrap();
+            let se_c3_brk = c3.wheels[0].evaluate_suspension(0.24, 0.30, 0.0);
+            assert_eq!(se_c3_brk.damper_offset_n, 0.0);
+            assert!((se_c3_brk.damper_force_n + 1_488.0).abs() < 1.0, "C3 WRC LF at +0.30 m/s rebound breakpoint must be -1488 N, got {}", se_c3_brk.damper_force_n);
+        }
+
+        // 3. HelperSpringMinLength derived as `0.4 * HelperSpringLength` (`NGP!0x10059a94–0x10059ab4`).
+        let mut polo_edit = polo.clone();
+        let mut s = polo_edit.extract_setup();
+        s.corners[0].helper_spring_length = 0.110;
+        s.corners[0].helper_spring_min_length = 0.032; // stale old min length
+        polo_edit.apply_setup(&s);
+        assert!((polo_edit.wheels[0].helper_spring_min_length - 0.044).abs() < 1e-5);
+        let se_h = polo_edit.wheels[0].evaluate_suspension(0.20, 0.0, 0.0);
+        assert!(!se_h.helper_active, "at 0.20 m travel with H_len=0.11, H_min=0.044 must coil-bind");
+        assert!((se_h.spring_force_n - 3_302.4).abs() < 2.0, "expected ~3302.4 N, got {}", se_h.spring_force_n);
+
+        // 4. Bumpstop validation: explicit K=0 rejected (retains 270k); valid Cb=5000, Cr=50000 retains Cr/Cb=10;
+        //    stock car without bumpstop ranges rejects NGP bumpstop override.
+        let mut s_zero = polo.extract_setup();
+        s_zero.bumpstop_stiffness_front_ngp = Some(0.0);
+        let mut polo_zero = polo.clone();
+        polo_zero.apply_setup(&s_zero);
+        assert!((polo_zero.wheels[0].bumpstop_stiffness - 270_000.0).abs() < 1.0, "explicit K=0 must retain 270000");
+
+        let mut s_ratio = polo.extract_setup();
+        s_ratio.bumpstop_damping_bump_front_ngp = Some(5_000.0);
+        s_ratio.bumpstop_damping_rebound_front_ngp = Some(50_000.0);
+        let mut polo_ratio = polo.clone();
+        polo_ratio.apply_setup(&s_ratio);
+        assert!((polo_ratio.wheels[0].bumpstop_rebound_scale - 10.0).abs() < 1e-3, "valid Cr/Cb=10 must not be truncated");
+
+        let (_, xsara_src) = resolve_physics_for_car(root, None, Some("c_xsara")).unwrap();
+        let mut xsara = CarPhysicsConfig::load(&vfs, "Citroen Xsara WRC (stock)", &xsara_src, StageSurface::Tarmac).unwrap();
+        let k_orig = xsara.wheels[0].bumpstop_stiffness;
+        let mut s_xs = xsara.extract_setup();
+        s_xs.bumpstop_stiffness_front_ngp = Some(275_000.0);
+        s_xs.bumpstop_damping_bump_front_ngp = Some(15_000.0);
+        s_xs.bumpstop_damping_rebound_front_ngp = Some(20_000.0);
+        xsara.apply_setup(&s_xs);
+        assert!((xsara.wheels[0].bumpstop_stiffness - k_orig).abs() < 1.0, "stock car without BS ranges must ignore NGP BS override");
+    }
+
+    // 5. Road cooling matches native `RBR!0x0053425f` (`~0.288 K` dry, `~0.981 K` wet at c_sec=85, A=0.024, dt=0.01).
+    let mut t_cool = TyreCompound::default_for(StageSurface::Tarmac);
+    t_cool.mass_skin_kg = 85.0 / 1_700.0; // exact c_sec = 85 J/K
+    let cool_delta = |wet: f32| {
+        let mut st_no = TyreDynamicState::new(338.15);
+        let mut st_yes = TyreDynamicState::new(338.15);
+        step_tyre_thermal(&t_cool, &mut st_no, 0, 0.315, 0.0, wet, 25.0, 80.0, 0.0, 0.0, 293.14, 1.0, 0.01);
+        step_tyre_thermal(&t_cool, &mut st_yes, 0, 0.315, 0.024, wet, 25.0, 80.0, 0.0, 0.0, 293.14, 1.0, 0.01);
+        st_no.surface_temp_k - st_yes.surface_temp_k
+    };
+    let d_dry = cool_delta(0.0);
+    let d_wet = cool_delta(0.8);
+    assert!((d_dry - 0.2884).abs() < 0.01, "dry road cooling expected ~0.288 K, got {d_dry:.4} K");
+    assert!((d_wet - 0.9807).abs() < 0.02, "wet road cooling expected ~0.981 K, got {d_wet:.4} K");
+
+    // 6. Locked-wheel wear samples pre-heat temperature bracket (`RBR!0x0053645e -> 0x0053436e`).
+    let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+    let surf = SurfaceMaterial::synthetic_tarmac();
+    let mut st_lock = TyreDynamicState::new(382.8);
+    let pre_rub_wear = tyre.sample_temp_wear(st_lock.sector_temps_k[0]);
+    let inp_lock = TyreStepInput {
+        v_long: 50.0,
+        v_lat: 0.0,
+        wheel_omega: 0.0,
+        brake_torque_max_nm: 20_000.0,
+        ..base_tyre_input(&tyre, &surf)
+    };
+    let _ = step_tyre_forces(&inp_lock, &mut st_lock);
+    // At 382.8 K, native road cooling exceeds hot-damped skin heating, shifting the active sector
+    // downward just like Unicorn `RBR!0x00534090` (`382.8 -> ~382.55 K`); wear must still sample
+    // the pre-step temperature bracket (`RubWear_T(382.8)`), NOT the post-step temperature.
     assert!(
-        (out.force_long - out.rolling_resistance).abs() < 0.5,
-        "steady free-rolling force_long ({}) must match single rolling_resistance ({})",
-        out.force_long,
-        out.rolling_resistance
+        (st_lock.surface_temp_k - 382.8).abs() > 0.05,
+        "locked wheel at 382.8 K must shift active sector temp across RubWear slope, got {}",
+        st_lock.surface_temp_k
+    );
+    let post_rub_wear = tyre.sample_temp_wear(st_lock.surface_temp_k);
+    assert!((post_rub_wear - pre_rub_wear).abs() > 0.01, "test should cross RubWear slope");
+    // Expected wear matches pre-heat RubWear bracket (within contact pressure precision).
+    let pen = (2_900.0f32 / tyre.carcass_stiffness_vertical).clamp(0.002, 0.315 * 0.28);
+    let area = 2.0 * ((2.0 * 0.315 - pen) * pen).sqrt() * tyre.tread_width;
+    let p_contact = 2_900.0 / area;
+    let pred_pre = p_contact * 1.0 * pre_rub_wear * 50.0 * FIXED_DT * 1.8e-8;
+    let pred_post = p_contact * 1.0 * post_rub_wear * 50.0 * FIXED_DT * 1.8e-8;
+    assert!(
+        (st_lock.sector_wear[0] - pred_pre).abs() < (st_lock.sector_wear[0] - pred_post).abs(),
+        "wear ({}) must follow pre-heat bracket ({pred_pre}) rather than post-heat ({pred_post})",
+        st_lock.sector_wear[0]
     );
 }
 

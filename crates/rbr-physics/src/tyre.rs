@@ -783,10 +783,24 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let aligning_torque_mz =
         -forward_sign * pneumatic_trail_m * force_lat + w_dyn * next_deflect_lat * force_long;
 
-    // 11. Full 8-sector tyre surface, bulk tread, carcass, cavity-gas thermal ODE & native
-    //     post-peak mechanical wear (`RBR!0x00534090`, `0x00534480`, `0x005345a0`,
-    //     `NGP!0x1004d330..0x1004d5c0`, `0x1005bcd0`).
+    // 11. Native post-peak mechanical wear (`RBR!0x0053645e–0x00536482 -> 0x00534324–0x00534465`)
+    //     sampled against the pre-heat contact-sector temperature bracket BEFORE advancing the
+    //     8-sector thermal ODE (`RBR!0x00534090`, `0x00534480`, `0x005345a0`, `NGP!0x1004d330..0x1004d5c0`).
     let v_slip_long_final = next_wheel_omega * radius - input.v_long;
+    let norm_slip_low = if state.static_sliding { 2.0 } else { 0.0 };
+    let norm_slip_combined =
+        w_low * norm_slip_low + w_dyn * norm_slip_lat_dyn.max(norm_slip_long_dyn);
+    step_tyre_wear(
+        tyre,
+        state,
+        active_sec,
+        contact_pressure,
+        norm_slip_combined,
+        v_slip_lat,
+        v_slip_long_final,
+        dt,
+    );
+
     let camber_deg_clamped = inclination_deg.abs().min(10.0);
     let camber_heat_scale = 0.1 * camber_deg_clamped * camber_deg_clamped + 1.0;
     let rolling_heat_power = (rolling_resistance_torque * next_wheel_omega).abs() * camber_heat_scale;
@@ -804,21 +818,6 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         rolling_heat_power,
         input.ambient_temp_k,
         1.0,
-        dt,
-    );
-
-    // Exact `RBR!0x00536666–0x005366cc` combined normalized slip in `[0, 2]` driving `0x00534324` wear.
-    let norm_slip_low = if state.static_sliding { 2.0 } else { 0.0 };
-    let norm_slip_combined =
-        w_low * norm_slip_low + w_dyn * norm_slip_lat_dyn.max(norm_slip_long_dyn);
-    step_tyre_wear(
-        tyre,
-        state,
-        active_sec,
-        contact_pressure,
-        norm_slip_combined,
-        v_slip_lat,
-        v_slip_long_final,
         dt,
     );
 
@@ -975,10 +974,14 @@ pub fn step_tyre_thermal(
     let surf_factor = (1.0 - 0.6 * hot) * wet_damping;
     let q_surf_in = surf_factor * p_surf_kept + p_returned;
 
-    // Contact-patch heat conduction into the road (`0x00534090`: `1500 + 4500 * hot`, wet-boosted).
+    // Contact-patch heat conduction into the road (`RBR!0x0053425f–0x00534290`:
+    // `h_road = (1500 + 4500 * hot) * (1 + wet_boost)` W/(m²·K), no attenuation factor).
     let q_road_loss = if contact_area_m2 > 1e-5 {
-        let h_road = (1_500.0 + 4_500.0 * hot) * (1.0 + wet_boost) * 0.12;
-        (state.sector_temps_k[active_sec] - t_road_contact) * h_road * contact_area_m2
+        let h_road = (1_500.0 + 4_500.0 * hot) * (1.0 + wet_boost);
+        let raw_q = (state.sector_temps_k[active_sec] - t_road_contact) * h_road * contact_area_m2;
+        let max_q_no_overshoot =
+            (state.sector_temps_k[active_sec] - t_road_contact).abs() * (c_sec / dt);
+        raw_q.clamp(-max_q_no_overshoot, max_q_no_overshoot)
     } else {
         0.0
     };
