@@ -299,13 +299,12 @@ impl LauncherMenu {
         for st in &catalog.stages {
             let stage_base = resolve_menu_stage_base(game_root, &st.spec);
             if stage_base_has_explicit_sidecar(&stage_base) {
-                let (keys, recorded_entry, _, ambiguous_aliases) =
-                    stage_expectation_keys(&stage_base);
-                for key in keys.into_iter().chain(ambiguous_aliases) {
+                let lookup = stage_expectation_keys(&stage_base);
+                for key in lookup.keys.into_iter().chain(lookup.ambiguous_aliases) {
                     stages_expecting_explicit_surface.insert(key);
                 }
-                if !stages_expecting_recorded_bases.contains(&recorded_entry) {
-                    stages_expecting_recorded_bases.push(recorded_entry);
+                if !stages_expecting_recorded_bases.contains(&lookup.recorded_entry) {
+                    stages_expecting_recorded_bases.push(lookup.recorded_entry);
                 }
             }
         }
@@ -448,7 +447,7 @@ impl LauncherMenu {
         &self,
         query_stage_base: &Path,
         query_keys: &[PathBuf],
-        query_canonical: &Path,
+        query_canonical_keys: &[PathBuf],
         query_ambiguous_aliases: &[PathBuf],
     ) -> bool {
         let set = self.stages_expecting_explicit_surface.borrow();
@@ -460,13 +459,20 @@ impl LauncherMenu {
         drop(set);
         let q_is_btb = rbr_formats::btb::is_btb_stage_dir(query_stage_base);
         let q_canon_parent = (!q_is_btb)
-            .then(|| query_canonical.parent().map(Path::to_path_buf))
+            .then(|| {
+                query_canonical_keys
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+            })
             .flatten();
         let mut parent_cache: std::collections::HashMap<PathBuf, Option<PathBuf>> =
             std::collections::HashMap::new();
-        let matches_query = |resolved: &Path| -> bool {
-            resolved == query_canonical
-                || query_ambiguous_aliases.iter().any(|alias| alias == resolved)
+        let matches_query = |resolved_keys: &[PathBuf]| -> bool {
+            resolved_keys.iter().any(|resolved| {
+                query_canonical_keys.iter().any(|q| q == resolved)
+                    || query_ambiguous_aliases.iter().any(|alias| alias == resolved)
+            })
         };
         let recorded = self.stages_expecting_recorded_bases.borrow();
         for (stable_path, obs_mask) in recorded.iter() {
@@ -474,22 +480,22 @@ impl LauncherMenu {
             if query_keys.iter().any(|k| k == &live_residual) {
                 return true;
             }
-            if stage_canonical_key_cached(
+            if stage_canonical_keys_cached(
                 &live_residual,
                 q_canon_parent.as_deref(),
                 &mut parent_cache,
             )
-            .is_some_and(|c| matches_query(&c))
+            .is_some_and(|keys| matches_query(&keys))
             {
                 return true;
             }
             if stable_path != &live_residual
-                && stage_canonical_key_cached(
+                && stage_canonical_keys_cached(
                     stable_path,
                     q_canon_parent.as_deref(),
                     &mut parent_cache,
                 )
-                .is_some_and(|c| matches_query(&c))
+                .is_some_and(|keys| matches_query(&keys))
             {
                 return true;
             }
@@ -500,8 +506,12 @@ impl LauncherMenu {
     fn record_stage_sidecar_expectation(&self, stage_spec: &str) {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
         if stage_base_has_explicit_sidecar(&stage_base) {
-            let (keys, recorded_entry, _, ambiguous_aliases) = stage_expectation_keys(&stage_base);
-            self.record_stage_expectation_entries(&keys, &ambiguous_aliases, &recorded_entry);
+            let lookup = stage_expectation_keys(&stage_base);
+            self.record_stage_expectation_entries(
+                &lookup.keys,
+                &lookup.ambiguous_aliases,
+                &lookup.recorded_entry,
+            );
         }
     }
 
@@ -512,13 +522,12 @@ impl LauncherMenu {
         vfs_opt: Option<&RbrVfs>,
     ) -> StageSurfaceResolution {
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
-        let (stage_keys, recorded_entry, query_canonical, query_ambiguous_aliases) =
-            stage_expectation_keys(&stage_base);
+        let lookup = stage_expectation_keys(&stage_base);
         if stage_base_has_explicit_sidecar(&stage_base) {
             self.record_stage_expectation_entries(
-                &stage_keys,
-                &query_ambiguous_aliases,
-                &recorded_entry,
+                &lookup.keys,
+                &lookup.ambiguous_aliases,
+                &lookup.recorded_entry,
             );
         }
         let Some(vfs) = vfs_opt else {
@@ -535,18 +544,18 @@ impl LauncherMenu {
         ) {
             Some(StageSurfaceOutcome::Explicit(st)) => {
                 self.record_stage_expectation_entries(
-                    &stage_keys,
-                    &query_ambiguous_aliases,
-                    &recorded_entry,
+                    &lookup.keys,
+                    &lookup.ambiguous_aliases,
+                    &lookup.recorded_entry,
                 );
                 StageSurfaceResolution::Authoritative(st.lsp_stem())
             }
             Some(StageSurfaceOutcome::DefaultFallback(st)) => {
                 if self.stage_matches_recorded_expectation(
                     &stage_base,
-                    &stage_keys,
-                    &query_canonical,
-                    &query_ambiguous_aliases,
+                    &lookup.keys,
+                    &lookup.canonical_keys,
+                    &lookup.ambiguous_aliases,
                 ) {
                     StageSurfaceResolution::Unavailable
                 } else {
@@ -4083,115 +4092,130 @@ fn os_filename_case_equiv(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
+    let low_a = a.to_lowercase();
+    let low_b = b.to_lowercase();
+    if low_a == low_b {
+        return true;
+    }
     #[cfg(target_os = "macos")]
     {
-        // On macOS, delegate canonical NFC/NFD + Unicode case folding directly to CoreFoundation
-        // (`kCFCompareCaseInsensitive | kCFCompareNonliteral`), which matches APFS without
-        // conflating `I` and dotless `ı`.
-        cfstring_canonical_case_eq(a, b)
+        // Composing Rust's full Unicode lowercase (which covers supplementary planes such as
+        // Deseret `𐐀`/`𐐨` without conflating `I` and dotless `ı`) with CoreFoundation's
+        // `kCFCompareCaseInsensitive | kCFCompareNonliteral` handles NFC/NFD + Greek `ς`/`Σ` +
+        // `ss`/`ß`/`ẞ` + non-BMP case folds identically to APFS.
+        cfstring_canonical_case_eq(&low_a, &low_b)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        a.to_lowercase() == b.to_lowercase()
+        false
     }
 }
 
-/// Resolves the canonical on-disk classic stage base `(resolved_base, ambiguous_hardlinked_aliases)`.
-/// `ambiguous_hardlinked_aliases` is non-empty ONLY when all existing `.col`/`.mat` entries are
-/// hard-linked symlinks whose non-exact query spelling could not be uniquely matched to one entry.
-fn canonical_classic_entry_base(
+/// Resolves all canonical on-disk classic stage stems `(exact_bases, ambiguous_hardlinked_aliases)`.
+/// Collects both `.col` and `.mat` stems so differently-cased `.col`/`.mat` pairs never drop the
+/// `.col` key when `.mat` is later removed, and only falls back to `ambiguous_hardlinked_aliases`
+/// when neither `.col` nor `.mat` resolves unambiguously.
+fn canonical_classic_entry_keys(
     canon_parent: &Path,
     stem_name: &std::ffi::OsStr,
-) -> (PathBuf, Vec<PathBuf>) {
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let base = canon_parent.join(stem_name);
-    // Pass 1: prefer any regular (non-symlink) `.col` or `.mat` file first so the OS kernel's
-    // `fs::canonicalize` directly returns the exact on-disk casing with zero ambiguity.
-    for ext in ["col", "mat"] {
-        let candidate = base.with_extension(ext);
-        if let Ok(lmeta) = fs::symlink_metadata(&candidate)
-            && !lmeta.file_type().is_symlink()
-            && let Ok(canon_file) = fs::canonicalize(&candidate)
-        {
-            return (canon_file.with_extension(""), Vec::new());
+    let mut exact_bases: Vec<PathBuf> = Vec::new();
+    let mut fallback_ambiguous: Vec<PathBuf> = Vec::new();
+    let push_unique = |vec: &mut Vec<PathBuf>, p: PathBuf| {
+        if !vec.contains(&p) {
+            vec.push(p);
         }
-    }
-    // Pass 2: every existing `.col`/`.mat` entry is itself a symlink. Resolve its exact on-disk
-    // entry name inside `canon_parent` without following the symlink into a shared geometry file
-    // and without merging distinct hard-linked symlink names.
+    };
+
     for ext in ["col", "mat"] {
         let candidate = base.with_extension(ext);
         let Ok(lmeta) = fs::symlink_metadata(&candidate) else {
             continue;
         };
-        if lmeta.file_type().is_symlink() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let target_id = (lmeta.dev(), lmeta.ino());
-                let wanted_name = candidate.file_name();
-                if let Ok(entries) = fs::read_dir(canon_parent) {
-                    let mut same_inode_names = Vec::new();
-                    for entry in entries.flatten() {
-                        if let Ok(em) = entry.metadata()
-                            && (em.dev(), em.ino()) == target_id
-                        {
-                            let fname = entry.file_name();
-                            if wanted_name == Some(fname.as_os_str()) {
-                                return (canon_parent.join(fname).with_extension(""), Vec::new());
-                            }
-                            same_inode_names.push(fname);
+        if !lmeta.file_type().is_symlink() {
+            if let Ok(canon_file) = fs::canonicalize(&candidate) {
+                push_unique(&mut exact_bases, canon_file.with_extension(""));
+            }
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let target_id = (lmeta.dev(), lmeta.ino());
+            let wanted_name = candidate.file_name();
+            if let Ok(entries) = fs::read_dir(canon_parent) {
+                let mut same_inode_names = Vec::new();
+                let mut exact_hit = None;
+                for entry in entries.flatten() {
+                    if let Ok(em) = entry.metadata()
+                        && (em.dev(), em.ino()) == target_id
+                    {
+                        let fname = entry.file_name();
+                        if wanted_name == Some(fname.as_os_str()) {
+                            exact_hit = Some(canon_parent.join(&fname).with_extension(""));
+                            break;
                         }
-                    }
-                    if same_inode_names.len() == 1 {
-                        return (
-                            canon_parent.join(&same_inode_names[0]).with_extension(""),
-                            Vec::new(),
-                        );
-                    }
-                    if let Some(wanted_str) = wanted_name.map(|n| n.to_string_lossy()) {
-                        let mut equiv_matches = same_inode_names.iter().filter(|n| {
-                            os_filename_case_equiv(&n.to_string_lossy(), &wanted_str)
-                        });
-                        if let Some(first) = equiv_matches.next()
-                            && equiv_matches.next().is_none()
-                        {
-                            return (canon_parent.join(first).with_extension(""), Vec::new());
-                        }
-                    }
-                    if !same_inode_names.is_empty() {
-                        // Query matched a hard-linked symlink via an exotic OS-level alias that
-                        // did not uniquely map to one entry: fail closed by exposing all
-                        // hard-linked siblings sharing this exact symlink inode.
-                        let aliases = same_inode_names
-                            .into_iter()
-                            .map(|fname| canon_parent.join(fname).with_extension(""))
-                            .collect();
-                        return (base, aliases);
+                        same_inode_names.push(fname);
                     }
                 }
+                if let Some(hit) = exact_hit {
+                    push_unique(&mut exact_bases, hit);
+                    continue;
+                }
+                if same_inode_names.len() == 1 {
+                    push_unique(
+                        &mut exact_bases,
+                        canon_parent.join(&same_inode_names[0]).with_extension(""),
+                    );
+                    continue;
+                }
+                if let Some(wanted_str) = wanted_name.map(|n| n.to_string_lossy()) {
+                    let mut equiv_matches = same_inode_names.iter().filter(|n| {
+                        os_filename_case_equiv(&n.to_string_lossy(), &wanted_str)
+                    });
+                    if let Some(first) = equiv_matches.next()
+                        && equiv_matches.next().is_none()
+                    {
+                        push_unique(
+                            &mut exact_bases,
+                            canon_parent.join(first).with_extension(""),
+                        );
+                        continue;
+                    }
+                }
+                for fname in same_inode_names {
+                    push_unique(
+                        &mut fallback_ambiguous,
+                        canon_parent.join(fname).with_extension(""),
+                    );
+                }
             }
-            return (base, Vec::new());
         }
     }
-    (base, Vec::new())
+
+    if !exact_bases.is_empty() {
+        return (exact_bases, Vec::new());
+    }
+    (vec![base], fallback_ambiguous)
 }
 
-fn stage_canonical_key_cached(
+fn stage_canonical_keys_cached(
     stage_base: &Path,
     required_classic_parent: Option<&Path>,
     parent_cache: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
-) -> Option<PathBuf> {
+) -> Option<Vec<PathBuf>> {
     if rbr_formats::btb::is_btb_stage_dir(stage_base) {
         if required_classic_parent.is_some() {
             return None;
         }
-        return Some(
+        return Some(vec![
             fs::canonicalize(stage_base)
                 .unwrap_or_else(|_| normalize_path_with_parent_mask(stage_base, None).0),
-        );
+        ]);
     }
     let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name()) else {
-        return Some(normalize_path_with_parent_mask(stage_base, None).0);
+        return Some(vec![normalize_path_with_parent_mask(stage_base, None).0]);
     };
     let canon_parent = parent_cache
         .entry(parent.to_path_buf())
@@ -4202,40 +4226,63 @@ fn stage_canonical_key_cached(
     {
         return None;
     }
-    Some(canonical_classic_entry_base(&canon_parent, name).0)
+    let (mut exact_bases, ambiguous_aliases) = canonical_classic_entry_keys(&canon_parent, name);
+    for alias in ambiguous_aliases {
+        if !exact_bases.contains(&alias) {
+            exact_bases.push(alias);
+        }
+    }
+    Some(exact_bases)
 }
 
-fn stage_canonical_key_with_aliases(stage_base: &Path) -> (PathBuf, Vec<PathBuf>) {
+fn stage_canonical_keys_with_aliases(stage_base: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if rbr_formats::btb::is_btb_stage_dir(stage_base) {
         return (
-            fs::canonicalize(stage_base)
-                .unwrap_or_else(|_| normalize_path_with_parent_mask(stage_base, None).0),
+            vec![
+                fs::canonicalize(stage_base)
+                    .unwrap_or_else(|_| normalize_path_with_parent_mask(stage_base, None).0),
+            ],
             Vec::new(),
         );
     }
     if let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name())
         && let Ok(canon_parent) = fs::canonicalize(parent)
     {
-        return canonical_classic_entry_base(&canon_parent, name);
+        return canonical_classic_entry_keys(&canon_parent, name);
     }
-    (normalize_path_with_parent_mask(stage_base, None).0, Vec::new())
+    (
+        vec![normalize_path_with_parent_mask(stage_base, None).0],
+        Vec::new(),
+    )
 }
 
-fn stage_expectation_keys(
-    stage_base: &Path,
-) -> (Vec<PathBuf>, (PathBuf, Vec<bool>), PathBuf, Vec<PathBuf>) {
+struct StageExpectationLookup {
+    keys: Vec<PathBuf>,
+    recorded_entry: (PathBuf, Vec<bool>),
+    canonical_keys: Vec<PathBuf>,
+    ambiguous_aliases: Vec<PathBuf>,
+}
+
+fn stage_expectation_keys(stage_base: &Path) -> StageExpectationLookup {
     let stable = normalize_stable_path(stage_base);
     let (collapsed, obs_mask) = normalize_path_with_parent_mask(stage_base, None);
-    let (canonical, ambiguous_aliases) = stage_canonical_key_with_aliases(stage_base);
-    let mut keys = Vec::with_capacity(3);
+    let (canonical_keys, ambiguous_aliases) = stage_canonical_keys_with_aliases(stage_base);
+    let mut keys = Vec::with_capacity(2 + canonical_keys.len());
     keys.push(stable.clone());
     if !keys.contains(&collapsed) {
         keys.push(collapsed);
     }
-    if !keys.contains(&canonical) {
-        keys.push(canonical.clone());
+    for ck in &canonical_keys {
+        if !keys.contains(ck) {
+            keys.push(ck.clone());
+        }
     }
-    (keys, (stable, obs_mask), canonical, ambiguous_aliases)
+    StageExpectationLookup {
+        keys,
+        recorded_entry: (stable, obs_mask),
+        canonical_keys,
+        ambiguous_aliases,
+    }
 }
 
 fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {

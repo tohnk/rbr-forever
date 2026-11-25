@@ -6086,6 +6086,130 @@ mod tests {
                                 "distinct dotless Track_ı_é sibling must remain Gravel"
                             );
                         }
+
+                        // Round 24 Finding #1: differently-cased hard-linked `.col` symlink
+                        // (`RealPort/Track_portable.col`) + regular `.mat` (`RealPort/TRACK_PORTABLE.mat`)
+                        // observed through `Maps/ActivePort -> RealPort`. Removing both `ActivePort`
+                        // and `TRACK_PORTABLE.mat`, then querying `Maps/RealPort/Track_portable`,
+                        // must STILL honor the recorded Snow expectation!
+                        let real_port = rec_root.join("Maps/RealPort");
+                        let _ = std::fs::create_dir_all(&real_port);
+                        let port_col = real_port.join("Track_portable.col");
+                        let port_other = real_port.join("OtherPort.col");
+                        let _ = std::fs::remove_file(&port_col);
+                        let _ = std::fs::remove_file(&port_other);
+                        symlink(&shared_geom, &port_col).unwrap();
+                        if std::fs::hard_link(&port_col, &port_other).is_ok()
+                            && real_port.join("TRACK_PORTABLE.col").is_file()
+                        {
+                            let port_mat = real_port.join("TRACK_PORTABLE.mat");
+                            std::fs::copy(game_root.join("Maps/track-13_O.mat"), &port_mat)
+                                .unwrap();
+                            let active_port = rec_root.join("Maps/ActivePort");
+                            let _ = std::fs::remove_file(&active_port);
+                            symlink(&real_port, &active_port).unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/ActivePort/Track_portable",
+                                "dry",
+                            );
+                            std::fs::remove_file(&active_port).unwrap();
+                            std::fs::remove_file(&port_mat).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/RealPort/Track_portable",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "differently-cased .col/.mat must preserve .col key after symlink and .mat removal"
+                            );
+                        }
+
+                        // Round 24 Findings #2 & #3: non-BMP Deseret case fold (`𐐀` U+10400 vs
+                        // `𐐨` U+10428) on hard-linked symlinks:
+                        // (a) Observing `DesSnow` must NOT block unrelated `Track_𐐨` alias of `Track_𐐀.col`.
+                        // (b) Observing `DesMount/Track_𐐨` with Snow `.mat`, retargeting `DesMount`
+                        //     to a dir with hard-linked `Track_𐐀.col` without `.mat`, and querying
+                        //     that dir by exact `Track_𐐀` must block Gravel override!
+                        let des_dir = rec_root.join("Maps/DeseretHard");
+                        let des_now = rec_root.join("Maps/DeseretNow");
+                        for d in [&des_dir, &des_now] {
+                            let _ = std::fs::create_dir_all(d);
+                        }
+                        let des_gravel_col = des_dir.join("Track_\u{10400}.col");
+                        let des_snow_col = des_dir.join("DesSnow.col");
+                        let _ = std::fs::remove_file(&des_gravel_col);
+                        let _ = std::fs::remove_file(&des_snow_col);
+                        symlink(&shared_geom, &des_gravel_col).unwrap();
+                        if std::fs::hard_link(&des_gravel_col, &des_snow_col).is_ok()
+                            && des_dir.join("Track_\u{10428}.col").is_file()
+                        {
+                            let des_snow_mat = des_dir.join("DesSnow.mat");
+                            std::fs::copy(game_root.join("Maps/track-13_O.mat"), &des_snow_mat)
+                                .unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/DeseretHard/DesSnow",
+                                "dry",
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/DeseretHard/Track_\u{10428}",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "Deseret alias Track_𐐨 of unrelated Gravel hard-link must stay Gravel"
+                            );
+                        }
+                        let des_old = rec_root.join("Maps/DeseretOld");
+                        let _ = std::fs::create_dir_all(&des_old);
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.col"),
+                            des_old.join("Track_\u{10428}.col"),
+                        )
+                        .unwrap();
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.mat"),
+                            des_old.join("Track_\u{10428}.mat"),
+                        )
+                        .unwrap();
+                        let des_now_col = des_now.join("Track_\u{10400}.col");
+                        let des_now_other = des_now.join("DesNowOther.col");
+                        let _ = std::fs::remove_file(&des_now_col);
+                        let _ = std::fs::remove_file(&des_now_other);
+                        symlink(&shared_geom, &des_now_col).unwrap();
+                        if std::fs::hard_link(&des_now_col, &des_now_other).is_ok()
+                            && des_now.join("Track_\u{10428}.col").is_file()
+                        {
+                            let des_mount = rec_root.join("Maps/DesMount");
+                            let _ = std::fs::remove_file(&des_mount);
+                            symlink(&des_old, &des_mount).unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/DesMount/Track_\u{10428}",
+                                "dry",
+                            );
+                            std::fs::remove_file(&des_mount).unwrap();
+                            symlink(&des_now, &des_mount).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/DeseretNow/Track_\u{10400}",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "retargeting DesMount to hard-linked Track_𐐀 must block Gravel override on exact DeseretNow/Track_𐐀"
+                            );
+                        }
                     }
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
