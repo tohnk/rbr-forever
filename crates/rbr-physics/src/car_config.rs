@@ -1266,42 +1266,20 @@ impl CarPhysicsConfig {
     ) -> Result<Self> {
         let name = name.into();
         let stem = surface.lsp_stem();
-        // Resolve symlinks & per-file backing origins BEFORE reading so the captured identity
-        // permanently matches the exact loose files and/or `.rbz` entries whose bytes were loaded.
         let resolved_source = source.canonicalized();
-
-        let (common_bytes, common_origin) = resolved_source
-            .read_file_with_origin(vfs, "common.lsp")
-            .map_err(|_| PhysicsError::MissingAsset(format!("{name}/common.lsp")))?;
-        let (surf_bytes, surf_origin) = resolved_source
-            .read_file_with_origin(vfs, &format!("{stem}.lsp"))
-            .or_else(|_| resolved_source.read_file_with_origin(vfs, "gravel.lsp"))
-            .or_else(|_| resolved_source.read_file_with_origin(vfs, "tarmac.lsp"))
+        let loaded = resolved_source
+            .load_pack_files(vfs, stem)
             .map_err(|_| PhysicsError::MissingAsset(format!("{name}/{stem}.lsp")))?;
-        let (range_bytes, range_origin) = match resolved_source
-            .read_file_with_origin(vfs, &format!("r_{stem}.lsp"))
-            .or_else(|_| resolved_source.read_file_with_origin(vfs, "r_gravel.lsp"))
-            .or_else(|_| resolved_source.read_file_with_origin(vfs, "r_tarmac.lsp"))
-        {
-            Ok((b, o)) => (Some(b), Some(o)),
-            Err(_) => (None, None),
-        };
-        let (setup_bytes, setup_origin) = match resolved_source
-            .read_file_with_origin(vfs, &format!("setups/d_{stem}.lsp"))
-            .or_else(|_| resolved_source.read_file_with_origin(vfs, "setups/d_gravel.lsp"))
-            .or_else(|_| resolved_source.read_file_with_origin(vfs, "setups/d_tarmac.lsp"))
-        {
-            Ok((b, o)) => (Some(b), Some(o)),
-            Err(_) => (None, None),
-        };
 
-        let common_doc = LspDocument::parse_bytes(&common_bytes)?;
-        let surf_doc = LspDocument::parse_bytes(&surf_bytes)?;
-        let range_doc = range_bytes
+        let common_doc = LspDocument::parse_bytes(&loaded.common_bytes)?;
+        let surf_doc = LspDocument::parse_bytes(&loaded.surface_bytes)?;
+        let range_doc = loaded
+            .range_bytes
             .as_deref()
             .map(LspDocument::parse_bytes)
             .transpose()?;
-        let setup_doc = setup_bytes
+        let setup_doc = loaded
+            .setup_bytes
             .as_deref()
             .map(LspDocument::parse_bytes)
             .transpose()?;
@@ -1315,12 +1293,7 @@ impl CarPhysicsConfig {
             setup_doc.as_ref(),
         )?;
         cfg.source = Some(resolved_source);
-        cfg.identity = Some(CarPhysicsIdentity {
-            common: common_origin,
-            surface: surf_origin,
-            range: range_origin,
-            default_setup: setup_origin,
-        });
+        cfg.identity = Some(loaded.identity);
         Ok(cfg)
     }
 

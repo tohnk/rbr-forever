@@ -156,44 +156,36 @@ impl RbrVfs {
         self.locate(rel_path).is_some()
     }
 
-    /// Resolves the canonical backing origin (loose file or `.rbz` archive entry) for `rel_path`
-    /// without reading file contents.
-    #[must_use]
-    pub fn resolve_origin(&self, rel_path: &str) -> Option<ResolvedFileOrigin> {
-        match self.locate(rel_path)? {
-            VfsEntry::Loose(path) => Some(ResolvedFileOrigin::Loose(
-                fs::canonicalize(&path).unwrap_or(path),
-            )),
-            VfsEntry::Rbz {
-                archive_path,
-                entry_name,
-            } => Some(ResolvedFileOrigin::Archive {
-                archive_path: fs::canonicalize(&archive_path).unwrap_or(archive_path),
-                entry_name: normalize_rel_path(&entry_name),
-            }),
-        }
-    }
-
-    /// Reads the full bytes of `rel_path` alongside its canonical backing origin captured BEFORE
-    /// reading (loose overrides `.rbz`, case-insensitive).
+    /// Reads the full bytes of `rel_path` alongside its canonical backing origin and content
+    /// fingerprint captured BEFORE/FROM the exact bytes read (loose overrides `.rbz`,
+    /// case-insensitive lookup while preserving the exact archive member name read).
     pub fn read_with_origin(&self, rel_path: &str) -> Result<(Vec<u8>, ResolvedFileOrigin)> {
         match self.locate(rel_path) {
             Some(VfsEntry::Loose(path)) => {
                 let canon = fs::canonicalize(&path).unwrap_or(path);
                 let bytes = fs::read(&canon)?;
-                Ok((bytes, ResolvedFileOrigin::Loose(canon)))
+                let fingerprint = ContentFingerprint::of_bytes(&bytes);
+                Ok((
+                    bytes,
+                    ResolvedFileOrigin::Loose {
+                        path: canon,
+                        fingerprint,
+                    },
+                ))
             }
             Some(VfsEntry::Rbz {
                 archive_path,
                 entry_name,
             }) => {
                 let canon_archive = fs::canonicalize(&archive_path).unwrap_or(archive_path);
-                let bytes = read_rbz_entry(&canon_archive, &entry_name)?;
+                let (bytes, actual_name) = read_rbz_entry_with_name(&canon_archive, &entry_name)?;
+                let fingerprint = ContentFingerprint::of_bytes(&bytes);
                 Ok((
                     bytes,
                     ResolvedFileOrigin::Archive {
                         archive_path: canon_archive,
-                        entry_name: normalize_rel_path(&entry_name),
+                        entry_name: actual_name,
+                        fingerprint,
                     },
                 ))
             }
@@ -263,13 +255,14 @@ pub(crate) fn read_zip_entry_bounded<R: Read>(
     Ok(buf)
 }
 
-/// Reads a single named entry out of a `.rbz` ZIP archive (case-insensitive fallback).
-pub fn read_rbz_entry(archive_path: &Path, entry_name: &str) -> Result<Vec<u8>> {
+fn read_rbz_entry_with_name(archive_path: &Path, entry_name: &str) -> Result<(Vec<u8>, String)> {
     let file = File::open(archive_path)?;
     let mut zip = ZipArchive::new(file)?;
     if let Ok(mut entry) = zip.by_name(entry_name) {
+        let actual_name = entry.name().to_string();
         let sz = entry.size();
-        return read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, entry_name);
+        let bytes = read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, &actual_name)?;
+        return Ok((bytes, actual_name));
     }
 
     let want = normalize_rel_path(entry_name);
@@ -283,8 +276,15 @@ pub fn read_rbz_entry(archive_path: &Path, entry_name: &str) -> Result<Vec<u8>> 
     }
     let idx = found_idx.ok_or_else(|| FormatError::NotFound(entry_name.to_string()))?;
     let mut entry = zip.by_index(idx)?;
+    let actual_name = entry.name().to_string();
     let sz = entry.size();
-    read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, entry_name)
+    let bytes = read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, &actual_name)?;
+    Ok((bytes, actual_name))
+}
+
+/// Reads a single named entry out of a `.rbz` ZIP archive (case-insensitive fallback).
+pub fn read_rbz_entry(archive_path: &Path, entry_name: &str) -> Result<Vec<u8>> {
+    read_rbz_entry_with_name(archive_path, entry_name).map(|(bytes, _)| bytes)
 }
 
 /// Lists all non-directory entry names inside a `.rbz` ZIP archive.
@@ -301,30 +301,77 @@ pub fn list_rbz_entries(archive_path: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Canonical backing origin of one resolved physics `.lsp` file at load/capture time.
+/// Deterministic 128-bit content fingerprint `(len, hash_a, hash_b)` computed over the exact bytes
+/// read from a physics `.lsp` file, distinguishing same-path file replacements and distinct archive
+/// member contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentFingerprint {
+    pub len: u64,
+    pub hash_a: u64,
+    pub hash_b: u64,
+}
+
+impl ContentFingerprint {
+    #[must_use]
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        for (idx, &b) in bytes.iter().enumerate() {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 ^= u64::from(b).wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            h2 = h2.rotate_left(13).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self {
+            len: bytes.len() as u64,
+            hash_a: h1,
+            hash_b: h2,
+        }
+    }
+}
+
+/// Canonical backing origin and content fingerprint of one physics `.lsp` file actually read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedFileOrigin {
-    /// Loose file on disk (canonicalized at capture time so symlink retargets cannot relabel it).
-    Loose(PathBuf),
-    /// Entry inside a `.rbz` archive (canonicalized archive path + normalized lowercase entry name).
+    /// Loose file on disk (canonicalized path + exact content fingerprint of bytes read).
+    Loose {
+        path: PathBuf,
+        fingerprint: ContentFingerprint,
+    },
+    /// Entry inside a `.rbz` archive (canonicalized archive path + exact verbatim archive member
+    /// name actually opened + content fingerprint of bytes read).
     Archive {
         archive_path: PathBuf,
         entry_name: String,
+        fingerprint: ContentFingerprint,
     },
 }
 
 /// Exact 4-file backing provenance captured when loading a car's physics pack for a given surface
 /// (`common`, `surface`, `range`, `default_setup`).
 ///
-/// Captures per-file canonical origins across both standalone `Directory` packs and stock `Vfs`
-/// packs (preserving per-file loose-over-archive precedence), so symlink retargeting, loose VFS
-/// overlays, or same-named `--physics` directories cannot cross-apply setups to a different pack.
+/// Captures per-file canonical origins, verbatim archive member names, and content fingerprints
+/// across both standalone `Directory` packs and stock `Vfs` packs (preserving per-file
+/// loose-over-archive precedence and read-error fallbacks), so symlink retargeting, in-place file
+/// replacement, case-distinct archive members, or same-named `--physics` directories cannot
+/// cross-apply setups to a different pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarPhysicsIdentity {
     pub common: ResolvedFileOrigin,
     pub surface: ResolvedFileOrigin,
     pub range: Option<ResolvedFileOrigin>,
     pub default_setup: Option<ResolvedFileOrigin>,
+}
+
+/// Constituent `.lsp` file bytes + exact captured [`CarPhysicsIdentity`] produced by the shared
+/// 4-file pack loader ([`CarPhysicsSource::load_pack_files`]).
+#[derive(Debug, Clone)]
+pub struct LoadedPackFiles {
+    pub common_bytes: Vec<u8>,
+    pub surface_bytes: Vec<u8>,
+    pub range_bytes: Option<Vec<u8>>,
+    pub setup_bytes: Option<Vec<u8>>,
+    pub identity: CarPhysicsIdentity,
 }
 
 /// Abstraction for loading car physics `.lsp` files from either `physics.rbz`
@@ -402,47 +449,8 @@ impl CarPhysicsSource {
         }
     }
 
-    /// Resolves the canonical backing origin of `filename` for this source without reading bytes.
-    #[must_use]
-    pub fn resolve_file_origin(&self, vfs: &RbrVfs, filename: &str) -> Option<ResolvedFileOrigin> {
-        match self {
-            Self::Vfs { folder } => vfs.resolve_origin(&format!("physics/{folder}/{filename}")),
-            Self::Directory(dir) => {
-                resolve_file_in_dir_case_insensitive(dir, filename).map(ResolvedFileOrigin::Loose)
-            }
-        }
-    }
-
-    /// Resolves the exact 4-file [`CarPhysicsIdentity`] (`common`, `surface`, `range`,
-    /// `default_setup`) using the exact same fallback precedence as `CarPhysicsConfig::load`.
-    #[must_use]
-    pub fn resolve_pack_identity(
-        &self,
-        vfs: &RbrVfs,
-        surface_stem: &str,
-    ) -> Option<CarPhysicsIdentity> {
-        let common = self.resolve_file_origin(vfs, "common.lsp")?;
-        let surface = self
-            .resolve_file_origin(vfs, &format!("{surface_stem}.lsp"))
-            .or_else(|| self.resolve_file_origin(vfs, "gravel.lsp"))
-            .or_else(|| self.resolve_file_origin(vfs, "tarmac.lsp"))?;
-        let range = self
-            .resolve_file_origin(vfs, &format!("r_{surface_stem}.lsp"))
-            .or_else(|| self.resolve_file_origin(vfs, "r_gravel.lsp"))
-            .or_else(|| self.resolve_file_origin(vfs, "r_tarmac.lsp"));
-        let default_setup = self
-            .resolve_file_origin(vfs, &format!("setups/d_{surface_stem}.lsp"))
-            .or_else(|| self.resolve_file_origin(vfs, "setups/d_gravel.lsp"))
-            .or_else(|| self.resolve_file_origin(vfs, "setups/d_tarmac.lsp"));
-        Some(CarPhysicsIdentity {
-            common,
-            surface,
-            range,
-            default_setup,
-        })
-    }
-
-    /// Reads `filename` alongside its canonical backing origin captured BEFORE reading.
+    /// Reads `filename` alongside its canonical backing origin and content fingerprint captured
+    /// from the exact bytes read.
     pub fn read_file_with_origin(
         &self,
         vfs: &RbrVfs,
@@ -457,9 +465,70 @@ impl CarPhysicsSource {
                     ));
                 };
                 let bytes = fs::read(&canon)?;
-                Ok((bytes, ResolvedFileOrigin::Loose(canon)))
+                let fingerprint = ContentFingerprint::of_bytes(&bytes);
+                Ok((
+                    bytes,
+                    ResolvedFileOrigin::Loose {
+                        path: canon,
+                        fingerprint,
+                    },
+                ))
             }
         }
+    }
+
+    /// Loads all 4 constituent physics `.lsp` files (`common`, `surface`, optional `range`,
+    /// optional `default_setup`) using the canonical read-fallback precedence (`<stem>` -> `gravel`
+    /// -> `tarmac`, advancing on read/CRC failure), returning both the bytes and the exact
+    /// [`CarPhysicsIdentity`] of the files actually read.
+    pub fn load_pack_files(&self, vfs: &RbrVfs, surface_stem: &str) -> Result<LoadedPackFiles> {
+        let resolved = self.canonicalized();
+        let (common_bytes, common) = resolved.read_file_with_origin(vfs, "common.lsp")?;
+        let (surface_bytes, surface) = resolved
+            .read_file_with_origin(vfs, &format!("{surface_stem}.lsp"))
+            .or_else(|_| resolved.read_file_with_origin(vfs, "gravel.lsp"))
+            .or_else(|_| resolved.read_file_with_origin(vfs, "tarmac.lsp"))?;
+        let (range_bytes, range) = match resolved
+            .read_file_with_origin(vfs, &format!("r_{surface_stem}.lsp"))
+            .or_else(|_| resolved.read_file_with_origin(vfs, "r_gravel.lsp"))
+            .or_else(|_| resolved.read_file_with_origin(vfs, "r_tarmac.lsp"))
+        {
+            Ok((b, o)) => (Some(b), Some(o)),
+            Err(_) => (None, None),
+        };
+        let (setup_bytes, default_setup) = match resolved
+            .read_file_with_origin(vfs, &format!("setups/d_{surface_stem}.lsp"))
+            .or_else(|_| resolved.read_file_with_origin(vfs, "setups/d_gravel.lsp"))
+            .or_else(|_| resolved.read_file_with_origin(vfs, "setups/d_tarmac.lsp"))
+        {
+            Ok((b, o)) => (Some(b), Some(o)),
+            Err(_) => (None, None),
+        };
+        Ok(LoadedPackFiles {
+            common_bytes,
+            surface_bytes,
+            range_bytes,
+            setup_bytes,
+            identity: CarPhysicsIdentity {
+                common,
+                surface,
+                range,
+                default_setup,
+            },
+        })
+    }
+
+    /// Resolves the exact 4-file [`CarPhysicsIdentity`] using the exact same read-fallback logic
+    /// as [`Self::load_pack_files`] and `CarPhysicsConfig::load`.
+    #[must_use]
+    pub fn resolve_pack_identity(
+        &self,
+        vfs: &RbrVfs,
+        surface_stem: &str,
+    ) -> Option<CarPhysicsIdentity> {
+        self.load_pack_files(vfs, surface_stem)
+            .ok()
+            .map(|loaded| loaded.identity)
     }
 
     pub fn read_file(&self, vfs: &RbrVfs, filename: &str) -> Result<Vec<u8>> {

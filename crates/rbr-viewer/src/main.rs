@@ -2718,7 +2718,8 @@ impl ViewerApp {
                                         surface,
                                         setup,
                                     } => {
-                                        if rig.sim.config.identity.as_ref() == Some(&identity)
+                                        if rig.sim.config.identity.as_ref()
+                                            == Some(identity.as_ref())
                                             && rig.sim.config.surface == surface
                                         {
                                             rig.sim.apply_setup(&setup, None);
@@ -4632,9 +4633,9 @@ mod tests {
             );
 
             // 3. Failed Garage reset (`KeyR`) on a broken pack (common.lsp only, missing gravel.lsp
-            //    & setups/d_gravel.lsp) must emit MenuCommand::None, clear setup_identity (never
-            //    relabeling the prior car's setup doc to the broken pack), and never synthesize an
-            //    identity from `current_car()`.
+            //    & setups/d_gravel.lsp) must emit MenuCommand::None, clear setup_identity, refuse
+            //    `KeyF` save so an existing save for that car is NOT overwritten, and after repair
+            //    `KeyL` must commit `setup_car_key` so Single Stage Enter preserves the imported doc!
             let broken_root = saves_dir.join("broken_reset_root");
             let broken_pack = broken_root.join("Physics").join("BrokenPack");
             let _ = std::fs::create_dir_all(&broken_pack);
@@ -4645,16 +4646,21 @@ mod tests {
                 b"",
             )
             .unwrap();
+            let broken_saves = saves_dir.join("broken_saves");
             let mut broken_menu = super::LauncherMenu::new(
                 &broken_root,
-                saves_dir.join("broken_saves"),
+                broken_saves.clone(),
                 None,
                 None,
                 "gravel",
                 false,
                 true,
             );
-            // Seed prior cached setup doc from Pack A, then press [R] on BrokenPack -> must fail cleanly!
+            // Pre-populate an existing 410k save slot for BrokenPack, seed stale 270k doc from A,
+            // then press [R] and [F] while BrokenPack is broken: [F] must NOT clobber the 410k file!
+            let broken_slot = broken_menu.saved_setup_path();
+            let _ = std::fs::create_dir_all(broken_slot.parent().unwrap());
+            std::fs::copy(pack_b.join("setups/d_gravel.lsp"), &broken_slot).unwrap();
             broken_menu.setup_doc = cfg_a.extract_setup();
             broken_menu.active_tab = super::MenuTab::Garage;
             let r_cmd = broken_menu.handle_key(winit::keyboard::KeyCode::KeyR, false);
@@ -4666,6 +4672,99 @@ mod tests {
                 broken_menu.selected_setup_identity().is_none(),
                 "failed Garage reload must clear identity and never synthesize from current_car()"
             );
+            let _ = broken_menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+            let slot_after_f =
+                rbr_formats::setup::CarSetupDoc::load_from_file(&broken_slot).unwrap();
+            assert_eq!(
+                slot_after_f.bumpstop_stiffness_front_ngp,
+                Some(410_000.0),
+                "failed Garage reload must refuse [F] save and leave existing 410k slot untouched"
+            );
+
+            // Repair BrokenPack -> [L] imports 410k AND commits `setup_car_key` -> Single Stage
+            // `reload_setup_for_selected_car()` keeps the imported 410k setup instead of reverting!
+            copy_pack(&broken_pack, 270_000);
+            let l_cmd = broken_menu.handle_key(winit::keyboard::KeyCode::KeyL, false);
+            assert!(
+                matches!(l_cmd, super::MenuCommand::ApplyLiveSetup { .. }),
+                "repaired pack [L] must emit ApplyLiveSetup"
+            );
+            assert_eq!(
+                broken_menu.setup_doc.bumpstop_stiffness_front_ngp,
+                Some(410_000.0)
+            );
+            assert!(!broken_menu.setup_car_key.is_empty());
+            assert!(broken_menu.reload_setup_for_selected_car());
+            assert_eq!(
+                broken_menu.setup_doc.bumpstop_stiffness_front_ngp,
+                Some(410_000.0),
+                "Single Stage start after [L] repair import must retain imported 410k setup"
+            );
+
+            // 4. Atomic same-path replacement of `setups/d_gravel.lsp` (270k -> 410k) must change
+            //    `CarPhysicsIdentity` via content fingerprint!
+            let id_before_replace = rbr_formats::vfs::CarPhysicsSource::Directory(broken_pack.clone())
+                .resolve_pack_identity(&vfs, "gravel")
+                .unwrap();
+            std::fs::copy(
+                pack_b.join("setups/d_gravel.lsp"),
+                broken_pack.join("setups/d_gravel.lsp"),
+            )
+            .unwrap();
+            let id_after_replace = rbr_formats::vfs::CarPhysicsSource::Directory(broken_pack.clone())
+                .resolve_pack_identity(&vfs, "gravel")
+                .unwrap();
+            assert_ne!(
+                id_before_replace, id_after_replace,
+                "same-path replacement of d_gravel.lsp must produce a distinct CarPhysicsIdentity"
+            );
+
+            // 5. Malformed `snow.lsp` with valid `gravel.lsp`: reloading/importing for Snow must
+            //    NOT fall back to `StageSurface::Gravel` or publish a Gravel identity!
+            std::fs::write(broken_pack.join("snow.lsp"), b"((broken_unbalanced_lsp").unwrap();
+            let snow_root_stage = broken_root.join("Maps");
+            let _ = std::fs::create_dir_all(&snow_root_stage);
+            // Copy real Snow stage track-13_O .col/.mat to verify Snow selection stays strictly Snow.
+            if game_root.join("Maps/track-13_O.mat").is_file() {
+                std::fs::copy(
+                    game_root.join("Maps/track-13_O.mat"),
+                    snow_root_stage.join("track-13_O.mat"),
+                )
+                .unwrap();
+            }
+            let snow_cfg_res = rbr_physics::CarPhysicsConfig::load(
+                &vfs,
+                "BrokenPack",
+                &rbr_formats::vfs::CarPhysicsSource::Directory(broken_pack.clone()),
+                rbr_physics::StageSurface::Snow,
+            );
+            assert!(
+                snow_cfg_res.is_err(),
+                "malformed snow.lsp must fail Snow load cleanly"
+            );
+            // Set a synthetic Snow stage in `broken_menu` so resolved surface is Snow, then press [R] & [L]:
+            broken_menu.catalog.stages.push(rbr_formats::catalog::CatalogStage {
+                spec: "Maps/track-13_O".to_string(),
+                display_name: "Snow Test".to_string(),
+                surface_hint: "SNOW".to_string(),
+                length_km: 1.0,
+                kind: rbr_formats::catalog::StageFormatKind::ClassicLbs,
+            });
+            broken_menu.selected_stage = broken_menu.catalog.stages.len() - 1;
+            let snow_r_cmd = broken_menu.handle_key(winit::keyboard::KeyCode::KeyR, false);
+            assert!(
+                matches!(snow_r_cmd, super::MenuCommand::None),
+                "malformed snow.lsp [R] must NOT fall back to Gravel or emit ApplyLiveSetup"
+            );
+            assert!(broken_menu.selected_setup_identity().is_none());
+            let snow_slot = broken_menu.saved_setup_path();
+            std::fs::copy(pack_b.join("setups/d_gravel.lsp"), &snow_slot).unwrap();
+            let snow_l_cmd = broken_menu.handle_key(winit::keyboard::KeyCode::KeyL, false);
+            assert!(
+                matches!(snow_l_cmd, super::MenuCommand::None),
+                "malformed snow.lsp [L] must NOT fall back to Gravel or emit ApplyLiveSetup"
+            );
+            assert!(broken_menu.selected_setup_identity().is_none());
         }
 
         // Verify Garage resolves the EXACT same surface as StageCollision::load_stage for stages

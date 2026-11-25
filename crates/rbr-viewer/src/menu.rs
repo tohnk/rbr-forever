@@ -35,7 +35,7 @@ use crate::input::key_code_name;
 #[derive(Debug, Clone)]
 pub enum LaunchSetupOverride {
     Garage {
-        identity: CarPhysicsIdentity,
+        identity: Box<CarPhysicsIdentity>,
         surface: StageSurface,
         setup: Box<CarSetupDoc>,
     },
@@ -371,31 +371,21 @@ impl LauncherMenu {
             return None;
         }
         Some(LaunchSetupOverride::Garage {
-            identity: garage_id,
+            identity: Box::new(garage_id),
             surface: dest_surf,
             setup: Box::new(self.setup_doc.clone()),
         })
     }
 
-    /// Atomically reloads the Garage setup document, ranges, bumpstop support, and 4-file backing
-    /// identity for the currently selected car & stage surface. Returns `true` on success; on
-    /// failure clears `setup_identity` and `setup_car_key` without relabeling any previous setup.
-    pub fn reload_setup_for_selected_car(&mut self) -> bool {
-        let Some(car) = self.current_car().cloned() else {
-            self.setup_car_key.clear();
-            self.setup_identity = None;
-            self.setup_bumpstop_supported = false;
-            return false;
-        };
-        let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+    fn resolved_stage_surface_stem(&self, vfs_opt: Option<&RbrVfs>) -> &'static str {
         let resolved_stage_surf = self.current_stage().and_then(|s| {
-            let vfs = vfs_opt.as_ref()?;
+            let vfs = vfs_opt?;
             let surfaces = SurfaceDatabase::load_from_vfs(vfs).ok()?;
             let stage_base = resolve_menu_stage_base(&self.game_root, &s.spec);
             let cond = CONDITIONS[self.condition_idx % CONDITIONS.len()];
             StageCollision::resolve_stage_surface(&stage_base, cond, "new", &surfaces)
         });
-        let surf = if let Some(st) = resolved_stage_surf {
+        if let Some(st) = resolved_stage_surf {
             st.lsp_stem()
         } else {
             self.current_stage()
@@ -410,7 +400,28 @@ impl LauncherMenu {
                     }
                 })
                 .unwrap_or("gravel")
+        }
+    }
+
+    fn current_selection_setup_key(&self, vfs_opt: Option<&RbrVfs>) -> Option<(String, &'static str)> {
+        let car = self.current_car()?;
+        let surf = self.resolved_stage_surface_stem(vfs_opt);
+        Some((format!("{}::{surf}", car.folder_name), surf))
+    }
+
+    /// Atomically reloads the Garage setup document, ranges, bumpstop support, and 4-file backing
+    /// identity for the currently selected car & stage surface. Returns `true` on success; on
+    /// failure clears `setup_identity` and `setup_car_key` without relabeling any previous setup
+    /// and without falling back to a different `StageSurface`.
+    pub fn reload_setup_for_selected_car(&mut self) -> bool {
+        let Some(car) = self.current_car().cloned() else {
+            self.setup_car_key.clear();
+            self.setup_identity = None;
+            self.setup_bumpstop_supported = false;
+            return false;
         };
+        let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+        let surf = self.resolved_stage_surface_stem(vfs_opt.as_ref());
         let key = format!("{}::{surf}", car.folder_name);
         if self.setup_car_key == key && self.setup_identity.is_some() {
             return true;
@@ -425,11 +436,10 @@ impl LauncherMenu {
             && let Ok((pack_name, src)) =
                 resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
             && let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
-                .or_else(|_| CarPhysicsConfig::load(vfs, &pack_name, &src, StageSurface::Gravel))
             && let Some(identity) = cfg.identity.clone()
         {
             self.setup_car_key = key;
-            self.setup_surface = cfg.surface.lsp_stem().to_string();
+            self.setup_surface = surf.to_string();
             self.setup_pack_name = pack_name;
             self.setup_identity = Some(identity);
             self.setup_ranges = cfg.setup_ranges.clone();
@@ -573,6 +583,12 @@ impl LauncherMenu {
 
     #[must_use]
     pub fn saved_setup_path(&self) -> PathBuf {
+        let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+        let surf = self.resolved_stage_surface_stem(vfs_opt.as_ref());
+        self.saved_setup_path_for_surface(surf)
+    }
+
+    fn saved_setup_path_for_surface(&self, surface_stem: &str) -> PathBuf {
         let car_slug = self
             .current_car()
             .map_or("car", |c| c.folder_name.as_str())
@@ -581,7 +597,7 @@ impl LauncherMenu {
             .collect::<String>();
         self.saves_dir
             .join("setups")
-            .join(format!("{car_slug}_{}.lsp", self.setup_surface))
+            .join(format!("{car_slug}_{surface_stem}.lsp"))
     }
 
     #[must_use]
@@ -1254,43 +1270,55 @@ impl LauncherMenu {
                 }
             }
             KeyCode::KeyF => {
-                // Save authentic RBR `.lsp` setup to disk!
-                let path = self.saved_setup_path();
-                match self.setup_doc.save_to_file(&path) {
-                    Ok(()) => {
-                        self.status_message = Some(format!("SAVED SETUP: {}", path.display()));
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("SAVE FAILED: {e}"));
+                // Save authentic RBR `.lsp` setup to disk ONLY when the cached Garage document
+                // holds a valid loaded identity matching the currently selected car & surface.
+                let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+                let current_sel = self.current_selection_setup_key(vfs_opt.as_ref());
+                if self.setup_identity.is_none()
+                    || current_sel
+                        .as_ref()
+                        .is_none_or(|(key, _)| key != &self.setup_car_key)
+                {
+                    self.status_message = Some(
+                        "SAVE REFUSED: NO VALID SETUP LOADED FOR SELECTED CAR".to_string(),
+                    );
+                } else if let Some((_, surf)) = current_sel {
+                    let path = self.saved_setup_path_for_surface(surf);
+                    match self.setup_doc.save_to_file(&path) {
+                        Ok(()) => {
+                            self.status_message =
+                                Some(format!("SAVED SETUP: {}", path.display()));
+                        }
+                        Err(e) => {
+                            self.status_message = Some(format!("SAVE FAILED: {e}"));
+                        }
                     }
                 }
             }
             KeyCode::KeyL => {
-                let path = self.saved_setup_path();
+                let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+                let Some((key, surf)) = self.current_selection_setup_key(vfs_opt.as_ref()) else {
+                    self.status_message =
+                        Some("LOAD FAILED: NO CAR SELECTED".to_string());
+                    return MenuCommand::None;
+                };
+                let path = self.saved_setup_path_for_surface(surf);
                 match CarSetupDoc::load_from_file(&path) {
                     Ok(mut loaded) => {
-                        let surf_enum = match self.setup_surface.as_str() {
+                        let surf_enum = match surf {
                             "tarmac" => StageSurface::Tarmac,
                             "snow" => StageSurface::Snow,
                             _ => StageSurface::Gravel,
                         };
                         if let Some(car) = self.current_car().cloned()
-                            && let Ok(vfs) = RbrVfs::open_game_root(&self.game_root)
+                            && let Some(vfs) = vfs_opt.as_ref()
                             && let Ok((pack_name, src)) = resolve_physics_for_car(
                                 &self.game_root,
                                 Some(&car.sgc_rel_path),
                                 None,
                             )
                             && let Ok(mut cfg) =
-                                CarPhysicsConfig::load(&vfs, &pack_name, &src, surf_enum)
-                                    .or_else(|_| {
-                                        CarPhysicsConfig::load(
-                                            &vfs,
-                                            &pack_name,
-                                            &src,
-                                            StageSurface::Gravel,
-                                        )
-                                    })
+                                CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
                             && let Some(identity) = cfg.identity.clone()
                         {
                             let loaded_name = loaded.name.clone();
@@ -1300,10 +1328,12 @@ impl LauncherMenu {
                             loaded.name = loaded_name;
                             loaded.tyre_compound_idx = loaded_tyre_idx;
 
-                            // Atomically publish materialized setup & exact 4-file backing identity.
+                            // Atomically publish materialized setup, selection key, surface, and
+                            // exact 4-file backing identity (never falling back across surfaces).
+                            self.setup_car_key = key;
                             self.setup_pack_name = pack_name;
                             self.setup_identity = Some(identity);
-                            self.setup_surface = cfg.surface.lsp_stem().to_string();
+                            self.setup_surface = surf.to_string();
                             self.setup_ranges = cfg.setup_ranges.clone();
                             self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
                             self.setup_front_bumpstop_fallback = (
