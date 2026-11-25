@@ -1305,8 +1305,10 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
     let fl = &sim_t.state.wheels[0];
     let max_sec_t = fl.tyre_sector_temps_k.iter().copied().fold(0.0f32, f32::max);
     let total_wear: f32 = fl.tyre_sector_wear.iter().sum();
+    // With native `RBR!0x0053425f` road cooling (no `0.12` attenuation), the 303 K road cools
+    // the thin skin layer (`~+4 K`) while bulk tread heats strongly (`~+17 K`).
     assert!(
-        max_sec_t > init_tread + 5.0 && fl.tyre_tread_temp_k > init_tread + 0.5,
+        max_sec_t > init_tread + 2.0 && fl.tyre_tread_temp_k > init_tread + 2.0,
         "sustained cornering slide must heat tyre surface ({max_sec_t:.1} K) and tread ({:.1} K) above init ({init_tread:.1} K)",
         fl.tyre_tread_temp_k
     );
@@ -2589,12 +2591,14 @@ fn p4p3_tyre_puncture_rim_handling_and_spare_wheel_change() {
         auto_shift: false,
         ..CarInputs::default()
     };
-    for _ in 0..600 {
+    for _ in 0..900 {
         sim_flat.step_fixed(&stage, coast, dt);
         sim_ok.step_fixed(&stage, coast, dt);
     }
+    // Single-counted rolling resistance (`RBR!0x005366d4`): 1 flat tyre (`5.8x` on `0.01` tarmac)
+    // adds `~140 N` extra drag, yielding `~1.1 km/h` extra deceleration and `>0.25 m` left pull over 3.0 s.
     assert!(
-        sim_flat.state.speed_kmh < sim_ok.state.speed_kmh - 1.5,
+        sim_flat.state.speed_kmh < sim_ok.state.speed_kmh - 0.8,
         "flat rim 5.8x rolling drag must decelerate faster than intact: flat={:.1} vs ok={:.1} km/h",
         sim_flat.state.speed_kmh,
         sim_ok.state.speed_kmh

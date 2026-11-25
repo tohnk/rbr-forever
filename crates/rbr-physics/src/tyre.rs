@@ -7,7 +7,7 @@
 
 use std::f32::consts::TAU;
 
-use crate::surface::{SurfaceMaterial, TyreCompound};
+use crate::surface::{SurfaceMaterial, SurfaceType, TyreCompound};
 
 /// NGP 7.5 rev 779 11-knot post-peak friction decay curve (`NGP.dll!0x10161a24..30` patched into
 /// `0x00535310` at `0x535317, 0x535337, 0x535346, 0x53536a`).
@@ -15,8 +15,8 @@ pub const NGP_SLIP_DECAY_TABLE: [f32; 11] = [
     1.0, 0.95, 0.875, 0.775, 0.65, 0.50, 0.35, 0.20, 0.10, 0.05, 0.0,
 ];
 
-/// Reference inner-cavity gas temperature (40 °C) where live tyre pressure equals cold setup pressure.
-const REFERENCE_GAS_TEMP_K: f32 = 313.15;
+/// Dry-air specific gas constant `R_air` (J/(kg·K), `NGP.dll!0x1005b367` `0x438f8000` -> `0x100b8040`).
+const AIR_GAS_CONSTANT_J_KG_K: f32 = 287.0;
 
 /// Standard sea-level atmospheric floor for deflated / flat tyres (Pa, 0.0 bar gauge).
 pub const ATMOSPHERIC_PRESSURE_PA: f32 = 101_325.0;
@@ -67,6 +67,8 @@ pub struct TyreDynamicState {
     pub carcass_temp_k: f32,
     /// Internal air cavity temperature (Kelvin; `+0x64` in `0x005345a0`, drives live pressure).
     pub gas_temp_k: f32,
+    /// Initial cavity gas reference temperature (Kelvin; compound `optimal_temp_k` from `NGP!0x1005b35d`).
+    pub init_gas_temp_k: f32,
     /// Live contact-sector surface temperature (Kelvin; synced with `sector_temps_k[current_sector]`).
     pub surface_temp_k: f32,
     /// Bulk tread core temperature (Kelvin; synced with `tread_temp_k`).
@@ -82,7 +84,13 @@ pub struct TyreDynamicState {
 impl TyreDynamicState {
     #[must_use]
     pub fn new(optimal_temp_k: f32) -> Self {
-        let init_temp = optimal_temp_k.clamp(285.0, 390.0);
+        let init_temp = if optimal_temp_k.is_finite() {
+            optimal_temp_k.clamp(285.0, 390.0)
+        } else {
+            338.15
+        };
+        // `NGP.dll!0x1005b35d–0x1005b3c8`: initializes all 8 skin sectors, bulk tread, carcass,
+        // and internal gas cavity to the compound's nominal operating temperature `optimal_temp_k`.
         Self {
             carcass_deflect_lat: 0.0,
             carcass_deflect_tors: 0.0,
@@ -91,8 +99,9 @@ impl TyreDynamicState {
             sector_temps_k: [init_temp; 8],
             sector_wear: [0.0; 8],
             tread_temp_k: init_temp,
-            carcass_temp_k: (init_temp - 5.0).max(293.15),
-            gas_temp_k: REFERENCE_GAS_TEMP_K,
+            carcass_temp_k: init_temp,
+            gas_temp_k: init_temp,
+            init_gas_temp_k: init_temp,
             surface_temp_k: init_temp,
             core_temp_k: init_temp,
             puncture_state: TyrePunctureState::Intact,
@@ -101,23 +110,48 @@ impl TyreDynamicState {
         }
     }
 
-    /// Ideal-gas live inflation pressure (Pa) scaled from cold/setup `setup_pressure_pa`,
-    /// reduced by any active puncture bleed down to atmospheric floor (`101_325 Pa`).
+    /// Ideal-gas live inflation pressure (Pa) scaled from `setup_pressure_pa` at `init_gas_temp_k`
+    /// (`NGP.dll!0x1005b36e -> 0x100b8040`), reduced by any active puncture bleed down to
+    /// atmospheric floor (`101_325 Pa`).
     #[must_use]
     pub fn live_pressure_pa(&self, setup_pressure_pa: f32) -> f32 {
-        let nominal = setup_pressure_pa.max(ATMOSPHERIC_PRESSURE_PA);
+        let nominal = if setup_pressure_pa.is_finite() {
+            setup_pressure_pa.max(ATMOSPHERIC_PRESSURE_PA)
+        } else {
+            ATMOSPHERIC_PRESSURE_PA
+        };
         if self.puncture_state == TyrePunctureState::Flat {
             return ATMOSPHERIC_PRESSURE_PA;
         }
-        let hot = nominal * (self.gas_temp_k / REFERENCE_GAS_TEMP_K).clamp(0.85, 1.35);
-        (hot - self.pressure_loss_pa).max(ATMOSPHERIC_PRESSURE_PA)
+        let ref_t = if self.init_gas_temp_k.is_finite() {
+            self.init_gas_temp_k.clamp(250.0, 420.0)
+        } else {
+            338.15
+        };
+        let gas_t = if self.gas_temp_k.is_finite() {
+            self.gas_temp_k
+        } else {
+            ref_t
+        };
+        let loss = if self.pressure_loss_pa.is_finite() {
+            self.pressure_loss_pa.max(0.0)
+        } else {
+            0.0
+        };
+        let hot = nominal * (gas_t / ref_t).clamp(0.75, 1.45);
+        (hot - loss).max(ATMOSPHERIC_PRESSURE_PA)
     }
 
     /// Normalized gauge inflation ratio in `[0.0, 1.0]` (`0.0` = completely flat on rim, `1.0` = full pressure).
     #[must_use]
     pub fn inflation_ratio(&self, setup_pressure_pa: f32) -> f32 {
-        let nominal_gauge = (setup_pressure_pa - ATMOSPHERIC_PRESSURE_PA).max(50_000.0);
-        let live_gauge = (self.live_pressure_pa(setup_pressure_pa) - ATMOSPHERIC_PRESSURE_PA).max(0.0);
+        let setup_p = if setup_pressure_pa.is_finite() {
+            setup_pressure_pa
+        } else {
+            ATMOSPHERIC_PRESSURE_PA
+        };
+        let nominal_gauge = (setup_p - ATMOSPHERIC_PRESSURE_PA).max(50_000.0);
+        let live_gauge = (self.live_pressure_pa(setup_p) - ATMOSPHERIC_PRESSURE_PA).max(0.0);
         (live_gauge / nominal_gauge).clamp(0.0, 1.0)
     }
 
@@ -125,13 +159,25 @@ impl TyreDynamicState {
     /// to `rim_radius_m` (`~0.240 m`) as gauge inflation drops below `55%`.
     #[must_use]
     pub fn effective_radius(&self, nominal_radius: f32, setup_pressure_pa: f32) -> f32 {
-        let rim = self.rim_radius_m.clamp(0.18, nominal_radius - 0.02);
-        let infl = self.inflation_ratio(setup_pressure_pa);
-        if infl >= 0.55 {
+        let nom = if nominal_radius.is_finite() && nominal_radius > 0.05 {
             nominal_radius
         } else {
+            0.315
+        };
+        let hi = (nom - 0.02).max(0.05);
+        let lo = 0.18f32.min(hi);
+        let rim_raw = if self.rim_radius_m.is_finite() {
+            self.rim_radius_m
+        } else {
+            lo
+        };
+        let rim = rim_raw.clamp(lo, hi);
+        let infl = self.inflation_ratio(setup_pressure_pa);
+        if infl >= 0.55 {
+            nom
+        } else {
             let t = (infl / 0.55).clamp(0.0, 1.0);
-            rim + (nominal_radius - rim) * t.sqrt()
+            rim + (nom - rim) * t.sqrt()
         }
     }
 
@@ -208,7 +254,9 @@ pub struct TyreStepInput<'a> {
     pub ambient_temp_k: f32,
     /// Dynamic stage weather road wetness in `[0.0, 1.0]` (`NGP.dll!0x10089ee0`, `0x100666f0`).
     pub weather_wetness: f32,
-    /// NGP surface-class tyre performance / thermal scale (`TyrePerformancePct{T,G,S}_NGP / 100.0`).
+    /// NGP surface-class tyre stiffness performance ratio (`TyrePerformancePct{T,G,S}_NGP / 100.0`;
+    /// `0.0` = disabled -> `1.0`). When surface and compound classes match (`NGP!0x1005b869–0x1005b938`),
+    /// scales cornering & traction stiffness by `scale²` without scaling thermal heat input.
     pub tyre_heat_scale: f32,
     /// Signed wheel camber `sin(inclination)` = `wheel_left_world.dot(contact_normal)`.
     /// Positive when top of wheel leans right (`-wheel_left`), biasing lateral thrust rightward (`-wheel_left`).
@@ -253,19 +301,95 @@ pub struct TyreForces {
 ///
 /// Provenance: rbr_sse_non4gb:0x005360c0, rbr_sse_non4gb:0x00535310, rbr_sse_non4gb:0x005351a0, rbr_sse_non4gb:0x005338a0, rbr_sse_non4gb:0x00532b60, rbr_sse_non4gb:0x00531ba0, rbr_sse_non4gb:0x005320c0, rbr_sse_non4gb:0x00533640, rbr_sse_non4gb:0x00533760, rbr_sse_non4gb:0x005346f0, rbr_sse_non4gb:0x00535d60, ngp_dll:0x1005b520, ngp_dll:0x1005b6e0, ngp_dll:0x1005bcd0
 pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState) -> TyreForces {
-    let fz = input.normal_load_n;
-    if fz <= 1.0 {
-        state.reset_contact();
-        return TyreForces::default();
+    // Reject non-finite or non-positive step parameters BEFORE mutating persistent tyre state.
+    let all_finite = input.normal_load_n.is_finite()
+        && input.v_long.is_finite()
+        && input.v_lat.is_finite()
+        && input.wheel_omega.is_finite()
+        && input.spin_angle.is_finite()
+        && input.spin_inertia.is_finite()
+        && input.drive_torque_nm.is_finite()
+        && input.brake_torque_max_nm.is_finite()
+        && input.radius.is_finite()
+        && input.pressure_pa.is_finite()
+        && input.ambient_temp_k.is_finite()
+        && input.weather_wetness.is_finite()
+        && input.tyre_heat_scale.is_finite()
+        && input.camber_sin_left.is_finite()
+        && input.inclination_sin_outward.is_finite()
+        && input.dt.is_finite();
+    if !all_finite || input.dt <= 0.0 || input.radius <= 0.0 {
+        return TyreForces {
+            next_wheel_omega: if input.wheel_omega.is_finite() {
+                input.wheel_omega.clamp(-250.0, 280.0)
+            } else {
+                0.0
+            },
+            ..TyreForces::default()
+        };
     }
 
     let tyre = input.tyre;
     let surface = input.surface;
     let dt = input.dt.clamp(1e-5, 0.05);
     let v_total = input.v_long.hypot(input.v_lat);
+    let r_nom = input.radius.max(0.08);
+    let rim_hi = (r_nom - 0.02).max(0.05);
+    let rim_lo = 0.18f32.min(rim_hi);
+    state.rim_radius_m = if tyre.rim_radius.is_finite() {
+        tyre.rim_radius.clamp(rim_lo, rim_hi)
+    } else {
+        rim_lo
+    };
+
+    // Track active circumferential tread sector (`0..8`) from accumulated spin angle.
+    let active_sec = ((input.spin_angle.rem_euclid(TAU) / TAU) * 8.0) as usize % 8;
+    state.current_sector = active_sec as u32;
+
+    // Near-zero grounded normal load (`<= 1.0 N`): clear contact forces & carcass deflections,
+    // while continuing free wheel-spin inertia, slow-puncture bleed, and convective cooling just
+    // like an airborne wheel (`vehicle.rs` airborne path).
+    let fz_in = input.normal_load_n;
+    if fz_in <= 1.0 {
+        state.reset_contact();
+        if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } = state.puncture_state {
+            state.pressure_loss_pa += leak_rate_pa_s * dt;
+            if state.live_pressure_pa(input.pressure_pa) <= ATMOSPHERIC_PRESSURE_PA + 22_000.0 {
+                state.puncture_state = TyrePunctureState::Flat;
+            }
+        }
+        let i_w = input.spin_inertia.max(0.4);
+        let w_unbraked = input.wheel_omega + (input.drive_torque_nm / i_w) * dt;
+        let brake_delta = (input.brake_torque_max_nm.max(0.0) / i_w) * dt;
+        let next_wheel_omega = if w_unbraked.abs() <= brake_delta {
+            0.0
+        } else {
+            w_unbraked - w_unbraked.signum() * brake_delta
+        }
+        .clamp(-250.0, 280.0);
+        let radius = state.effective_radius(r_nom, input.pressure_pa).max(0.08);
+        step_tyre_thermal(
+            tyre,
+            state,
+            active_sec,
+            radius,
+            0.0,
+            0.0,
+            v_total,
+            next_wheel_omega,
+            0.0,
+            0.0,
+            input.ambient_temp_k,
+            1.0,
+            dt,
+        );
+        return TyreForces {
+            next_wheel_omega,
+            ..TyreForces::default()
+        };
+    }
 
     // 0. Step slow-puncture air leak & catastrophic wear/overheat puncture checks.
-    state.rim_radius_m = tyre.rim_radius.clamp(0.18, input.radius.max(0.22) - 0.02);
     if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } = state.puncture_state {
         let flex_mult = 1.0 + 0.06 * v_total;
         state.pressure_loss_pa += leak_rate_pa_s * flex_mult * dt;
@@ -281,9 +405,7 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     }
 
     let inflation = state.inflation_ratio(input.pressure_pa);
-    let radius = state
-        .effective_radius(input.radius.max(0.18), input.pressure_pa)
-        .max(0.18);
+    let radius = state.effective_radius(r_nom, input.pressure_pa).max(0.08);
 
     // 1. Pressure-adjusted carcass stiffnesses (`0x005360c0` lines 263-272) using ideal-gas live pressure.
     //    When flat on the rim (`inflation -> 0`), lateral sidewall stiffness softens sharply while
@@ -299,34 +421,38 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let k_lat = (tyre.carcass_stiffness_lateral * press_stiff * flat_lat_scale).max(12_000.0);
     let k_vert = (tyre.carcass_stiffness_vertical * press_stiff * flat_vert_scale).max(40_000.0);
 
-    // Track active circumferential tread sector (`0..8`) from accumulated spin angle.
-    let active_sec = ((input.spin_angle.rem_euclid(TAU) / TAU) * 8.0) as usize % 8;
-    state.current_sector = active_sec as u32;
-
     // Torsional carcass stiffness attenuation below 10 m/s (`0x005360c0` lines 280-289).
     let tors_vel_scale = ((v_total - 10.0) * 0.1).clamp(0.0, 1.0) * 0.9 + 0.1;
     let k_tors = (tyre.carcass_stiffness_torsional * press_stiff * tors_vel_scale).max(2_000.0);
 
     // 2. Contact patch geometry (`0x005358f0`): vertical deflection -> half-length `a = sqrt((2R - pen) * pen)`.
-    let pen = (fz / k_vert).clamp(0.002, radius * 0.28);
+    let pen = (fz_in / k_vert).clamp(0.002, radius * 0.28);
     let half_len = ((2.0 * radius - pen) * pen).max(1e-5).sqrt();
     let contact_len = 2.0 * half_len;
-    let tread_w = tyre.tread_width.max(0.10);
+    let tread_w = if tyre.tread_width.is_finite() {
+        tyre.tread_width.clamp(0.10, 2.0)
+    } else {
+        0.20
+    };
     let contact_area = (contact_len * tread_w).max(1e-4);
-    let contact_pressure = fz / contact_area;
+    let contact_pressure_init = fz_in / contact_area;
 
-    // 3. Loose-soil sinkage, solid-vs-soil friction blend (`0x005351a0`), and lateral gravel/snow
-    // plowing resistance (`0x005338a0`).
+    // 3. Loose-soil sinkage, solid-vs-soil friction blend (`0x005351a0` dispatches four contact-solve
+    //    branches; here blended continuously by sink fraction), and exact `0x005338a0` lateral +
+    //    vertical soil plowing reactions (`plow_vert` adds to `Fz` before friction lookup).
     let inclination_cos = (1.0 - input.camber_sin_left * input.camber_sin_left)
         .max(0.25)
         .sqrt();
-    let deflect_ratio =
-        (state.carcass_deflect_lat.abs() / tyre.sidewall_height.max(0.02)).clamp(0.0, 1.0);
-    let (sink_depth, raw_mu_s, raw_mu_k, plow_lat) =
+    let sw_h = if tyre.sidewall_height.is_finite() {
+        tyre.sidewall_height.clamp(0.02, 1.5)
+    } else {
+        0.11
+    };
+    let deflect_ratio = (state.carcass_deflect_lat.abs() / sw_h).clamp(0.0, 1.0);
+    let (sink_depth, raw_mu_s, raw_mu_k, plow_lat, plow_vert) =
         if surface.soil_thickness > 1e-4 && surface.sink_factor > 0.0 {
-            let sink = (contact_pressure * surface.sink_factor).clamp(0.0, surface.soil_thickness);
-            // `0x005351a0`: `t = sink / soil_thickness` blends from loose surface soil (`t = 0`)
-            // down to the firm base layer once punched through (`t = 1`).
+            let sink =
+                (contact_pressure_init * surface.sink_factor).clamp(0.0, surface.soil_thickness);
             let base_frac = (sink / surface.soil_thickness).clamp(0.0, 1.0);
             let mu_s = if surface.grip_static_soil > 0.01 {
                 surface.grip_static_soil * (1.0 - base_frac) + surface.grip_static * base_frac
@@ -338,18 +464,25 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
             } else {
                 surface.grip_kinetic
             };
-            // Exact `0x005338a0`: lateral soil plowing wedge `-rho * L * sink * v_lat * |v_lat| * (1 - d/h) * cos(camber)`.
+            // Exact `0x005338a0` (`s2a_005338a0.asm` lines 60-104):
+            // `raw = -rho * L * sink * v_lat * |v_lat|`;
+            // `lat_share = (1 - d/h) * cos(camber)`, `vert_share = 1 - lat_share`;
+            // `plow_lat = raw * lat_share`, `plow_vert = |raw| * vert_share` (added to `Fz`).
             let side_area = contact_len * sink;
-            let lat_share = (1.0 - deflect_ratio) * inclination_cos;
-            let plow = (-input.v_lat * input.v_lat.abs() * surface.soil_density * side_area * lat_share)
-                .clamp(-fz * 0.45, fz * 0.45);
-            (sink, mu_s, mu_k, plow)
+            let raw_plow = -input.v_lat * input.v_lat.abs() * surface.soil_density * side_area;
+            let lat_share = ((1.0 - deflect_ratio) * inclination_cos).clamp(0.0, 1.0);
+            let plow_l = (raw_plow * lat_share).clamp(-fz_in * 0.45, fz_in * 0.45);
+            let plow_v = (raw_plow.abs() * (1.0 - lat_share)).clamp(0.0, fz_in * 0.45);
+            (sink, mu_s, mu_k, plow_l, plow_v)
         } else {
-            (0.0, surface.grip_static, surface.grip_kinetic, 0.0)
+            (0.0, surface.grip_static, surface.grip_kinetic, 0.0, 0.0)
         };
+    let fz = fz_in + plow_vert;
+    let contact_pressure = fz / contact_area;
 
     // 4. Effective static & kinetic friction coefficients (`0x005360c0`, `0x005320c0`, `NGP!0x1005b6e0`,
-    // NGP 7.5 inclination grip scale, dynamic weather wetness `NGP!0x10089ee0`, and flat-tyre rim loss).
+    //    NGP 7.5 inclination grip scale `NGP!0x1005bec0`, dynamic weather wetness `NGP!0x10089ee0`,
+    //    and flat-tyre rim loss).
     let v_kmh = (v_total * 3.6).min(200.0);
     let speed_grip_scale = 1.0 - (v_kmh / 200.0) * 0.025;
     let eff_wetness = surface.wetness.max(input.weather_wetness.clamp(0.0, 1.0));
@@ -384,17 +517,35 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let mu_s_long = (raw_mu_s * base_scale * load_mu_long).clamp(0.05, 2.10);
     let mu_k_long = (raw_mu_k * base_scale * load_mu_long).clamp(0.04, mu_s_long);
 
+    // Exact `NGP.dll!0x1005b869–0x1005b938`: `TyrePerformancePct{T,G,S}_NGP` scales both
+    // cornering and traction stiffness tables by `(pct / 100)^2` ONLY for matching
+    // `(SurfaceType, tyre.index)` pairs when `pct > 0`.
+    let perf_class_matches = matches!(
+        (surface.surface_type, tyre.index),
+        (SurfaceType::Tarmac, 0..=2) | (SurfaceType::Gravel, 3..=5) | (SurfaceType::Snow, 6)
+    );
+    let ngp_perf_stiff_scale = if perf_class_matches && input.tyre_heat_scale > 0.0 {
+        input.tyre_heat_scale * input.tyre_heat_scale
+    } else {
+        1.0
+    };
+
     let crn_stiff_scale = if camber_scales_stiff { camber_grip_k } else { 1.0 };
-    let crn_stiff =
-        (tyre.sample_load_curve(&tyre.cornering_stiffness, fz) * press_stiff * crn_stiff_scale)
-            .max(5_000.0);
-    let trct_stiff = (tyre.sample_load_curve(&tyre.traction_stiffness, fz) * press_stiff).max(5_000.0);
+    let crn_stiff = (tyre.sample_load_curve(&tyre.cornering_stiffness, fz)
+        * press_stiff
+        * ngp_perf_stiff_scale
+        * crn_stiff_scale)
+        .max(5_000.0);
+    let trct_stiff = (tyre.sample_load_curve(&tyre.traction_stiffness, fz)
+        * press_stiff
+        * ngp_perf_stiff_scale)
+        .max(5_000.0);
 
     // NGP 7.5 `0x1005b520` patched full-slide slip bounds (`4.25 * SlpPkCrn` capped at `1.0`, `1.0` long).
     let s_peak_lat = tyre.sample_load_curve(&tyre.peak_slip_angle, fz).clamp(0.06, 0.55);
-    let s_slide_lat = (4.25 * s_peak_lat).min(1.0).max(s_peak_lat + 0.05);
+    let s_slide_lat = (4.25 * s_peak_lat).min(1.0);
     let s_peak_long = tyre.sample_load_curve(&tyre.peak_slip_ratio, fz).clamp(0.06, 0.50);
-    let s_slide_long = 1.0f32.max(s_peak_long + 0.05);
+    let s_slide_long = 1.0f32;
 
     // 5. Low-speed static vs rolling dynamic blend weights (`0x005346f0`: smooth ramp across 1..2 m/s).
     let v_wheel = input.wheel_omega * radius;
@@ -402,91 +553,28 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let w_dyn = (v_blend_ref - 1.0).clamp(0.0, 1.0);
     let w_low = 1.0 - w_dyn;
 
-    // 6. Dynamic rolling brush-cubic + NGP 11-knot decay target force (`0x00535310` + `0x005334d0`).
-    let v_slip_lat = input.v_lat;
-    let v_slip_long = v_wheel - input.v_long;
-    let v_slip_mag = v_slip_lat.hypot(v_slip_long);
-    // `0x00533640`: kinetic velocity direction cosines so full slide stays strictly on friction circle.
-    let (k_dir_lat, k_dir_long) = if v_slip_mag > 1e-3 {
-        (v_slip_lat.abs() / v_slip_mag, v_slip_long.abs() / v_slip_mag)
-    } else {
-        (1.0, 1.0)
-    };
-    let mu_k_lat_proj = mu_k_lat * k_dir_lat;
-    let mu_k_long_proj = mu_k_long * k_dir_long;
-
-    let v_ref_lat = v_total.max(0.5);
-    let v_ref_long = input.v_long.abs().max(v_wheel.abs()).max(0.5);
-
-    // Camber thrust (`0x00535310` line 113-114): `0.10 * sin(camber)` lateral slip bias.
-    let s_lat_signed = (v_slip_lat / v_ref_lat + 0.10 * input.camber_sin_left).clamp(-1.0, 1.0);
-    let s_long_signed = (v_slip_long / v_ref_long).clamp(-1.0, 1.0);
-    let slip_angle = (-input.v_lat / input.v_long.abs().max(1.0)).atan();
-
-    let abs_lat = s_lat_signed.abs();
-    let abs_long = s_long_signed.abs();
-
-    // `0x00535310` lines 143-188: combined-slip direction normalization in `[0, 2]` peak/slide space.
-    let f_lat = if abs_lat < s_peak_lat {
-        abs_lat / s_peak_lat
-    } else if abs_lat < s_slide_lat {
-        1.0 + (abs_lat - s_peak_lat) / (s_slide_lat - s_peak_lat)
-    } else {
-        2.0
-    };
-    let f_long = if abs_long < s_peak_long {
-        abs_long / s_peak_long
-    } else if abs_long < s_slide_long {
-        1.0 + (abs_long - s_peak_long) / (s_slide_long - s_peak_long)
-    } else {
-        2.0
-    };
-
-    let f_mag = f_lat.hypot(f_long);
-    let (mu_s_lat_c, s_pk_lat_c) = if f_mag > 0.01 {
-        let dir_lat = f_lat / f_mag;
-        let ms_lat = (mu_s_lat * dir_lat).max(mu_k_lat_proj);
-        let sp_lat = s_slide_lat - (s_slide_lat - s_peak_lat) * dir_lat;
-        (ms_lat, sp_lat)
-    } else {
-        (mu_s_lat, s_peak_lat)
-    };
-
-    // Pneumatic trail bounds (`0x00535310` lines 189-201).
-    let sink_t = (sink_depth * 33.333_336).clamp(0.0, 1.0);
-    let trail0 = 0.333_333_34 - 0.083_333_34 * sink_t;
-    let trail1 = 0.05 - 0.15 * sink_t;
-
-    let (mu_lat_eval, trail_frac) = eval_rbr_slip_curve(
-        abs_lat,
-        s_pk_lat_c,
-        s_slide_lat,
-        mu_s_lat_c,
-        mu_k_lat_proj,
-        crn_stiff,
-        fz,
-        trail0,
-        trail1,
-    );
-
-    // Dynamic target lateral contact force (+ lateral soil plowing `0x00535d60` line 197).
-    let f_lat_dyn_target = -s_lat_signed.signum() * mu_lat_eval * fz + plow_lat;
-    let pneumatic_trail_m = 0.5 * contact_len * trail_frac * w_dyn;
-
-    // 7. Exact RBR rolling resistance torque (`0x00531ba0`):
+    // 6. Exact RBR rolling resistance torque (`0x00531ba0`):
     // `T_rr = -0.5 * contact_len * mat.rolling_resistance * Fz * w_dyn * sign(spin)`.
-    // Running deflated/flat on the rim surges rolling drag up to `~5.8x` (pulling car toward flat side)
-    // and adds wet-film hydrodynamic drag on soaked roads.
+    // Enters the wheel-spin torque balance ONCE (`0x005366d4–0x005366fb`); callers must NOT add
+    // `rolling_resistance` a second time on top of `force_long`.
     let flat_rr_mult = 1.0 + 4.8 * (1.0 - inflation) * (1.0 - inflation);
     let wet_rr_mult = 1.0 + 0.25 * eff_wetness;
     let rr_torque_mag =
         0.5 * contact_len * surface.rolling_resistance * flat_rr_mult * wet_rr_mult * fz * w_dyn;
-    let roll_sign = (input.wheel_omega / 1.5).clamp(-1.0, 1.0);
+    let roll_sign = if input.wheel_omega > 1e-4 {
+        1.0
+    } else if input.wheel_omega < -1e-4 {
+        -1.0
+    } else {
+        0.0
+    };
     let rolling_resistance_torque = -rr_torque_mag * roll_sign;
     let rolling_resistance = rolling_resistance_torque / radius;
 
-    // 8. Coupled Backward-Euler torsional carcass + wheel-spin solver (`0x005360c0` + `0x00535d60`
-    // + `0x00533760` + `0x005322e0`), L-stable at 300 Hz for arbitrary carcass stiffnesses:
+    // 7. Coupled Backward-Euler torsional carcass + wheel-spin trial prediction (`0x005360c0` +
+    //    `0x00535d60` + `0x00533760` + `0x005322e0`), computed BEFORE combined-slip direction
+    //    splitting so high drive/brake torques share the exact same friction circle with lateral
+    //    cornering forces even on the first substep from zero initial slip.
     let i_w = input.spin_inertia.max(0.4);
     let omega_eq = input.v_long / radius;
     let c_belt = 1.4 * (k_tors * i_w).sqrt();
@@ -506,30 +594,88 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let theta_try = state.carcass_deflect_tors + (omega_eq - omega_try) * dt;
     let t_road_elastic = -k_tors * theta_try - c_belt * (omega_eq - omega_try);
 
-    // Evaluate longitudinal friction envelope at the predicted slip `omega_try` (blending static
-    // low-speed Coulomb cap `0x00533760` and dynamic RBR brush-cubic envelope `0x00535310`).
-    let v_wheel_try = omega_try * radius;
-    let v_slip_long_try = v_wheel_try - input.v_long;
-    let v_ref_long_try = input.v_long.abs().max(v_wheel_try.abs()).max(0.5);
-    let abs_long_try = (v_slip_long_try / v_ref_long_try).abs().clamp(0.0, 1.0);
-    let f_long_try_norm = if abs_long_try < s_peak_long {
-        abs_long_try / s_peak_long
-    } else if abs_long_try < s_slide_long {
-        1.0 + (abs_long_try - s_peak_long) / (s_slide_long - s_peak_long)
+    // 8. Dynamic rolling brush-cubic + NGP 11-knot decay combined-slip evaluation (`0x00535310` + `0x005334d0`).
+    let v_slip_lat = input.v_lat;
+    let v_slip_long = v_wheel - input.v_long;
+    let v_slip_long_try = omega_try * radius - input.v_long;
+    let v_slip_long_eff = if v_slip_long_try.abs() > v_slip_long.abs() {
+        v_slip_long_try
+    } else {
+        v_slip_long
+    };
+    let v_slip_mag = v_slip_lat.hypot(v_slip_long_eff);
+    // `0x00533640`: kinetic velocity direction cosines so full slide stays strictly on friction circle.
+    let (k_dir_lat, k_dir_long) = if v_slip_mag > 1e-3 {
+        (v_slip_lat.abs() / v_slip_mag, v_slip_long_eff.abs() / v_slip_mag)
+    } else {
+        (1.0, 1.0)
+    };
+    let mu_k_lat_proj = mu_k_lat * k_dir_lat;
+    let mu_k_long_proj = mu_k_long * k_dir_long;
+
+    let v_ref_lat = v_total.max(0.5);
+    // Exact `RBR!0x00535310` lines 107-123: ground-speed-referenced longitudinal slip ratio
+    // (`(v_wheel - v_long) / |v_long|`), with a 0.5 m/s low-speed denominator guard for standstill.
+    let v_ref_long = input.v_long.abs().max(0.5);
+
+    // Camber thrust (`0x00535310` line 113-114): `0.10 * sin(camber)` lateral slip bias.
+    let s_lat_signed = (v_slip_lat / v_ref_lat + 0.10 * input.camber_sin_left).clamp(-1.0, 1.0);
+    let s_long_signed = (v_slip_long / v_ref_long).clamp(-1.0, 1.0);
+    let slip_angle = (-input.v_lat / input.v_long.abs().max(1.0)).atan();
+
+    let abs_lat = s_lat_signed.abs();
+    let abs_long = s_long_signed.abs();
+    let abs_long_try = (v_slip_long_try / v_ref_long).abs().clamp(0.0, 1.0);
+    let abs_long_eff = abs_long.max(abs_long_try);
+
+    // `0x00535310` lines 143-188: combined-slip direction normalization in `[0, 2]` peak/slide space,
+    // shared symmetrically by both lateral and longitudinal envelopes.
+    let f_lat = if abs_lat < s_peak_lat {
+        abs_lat / s_peak_lat
+    } else if abs_lat < s_slide_lat {
+        1.0 + (abs_lat - s_peak_lat) / (s_slide_lat - s_peak_lat)
     } else {
         2.0
     };
-    let f_mag_try = f_lat.hypot(f_long_try_norm);
-    let (mu_s_long_env, s_pk_long_env) = if f_mag_try > 0.01 {
-        let dir_long = f_long_try_norm / f_mag_try;
-        let ms = (mu_s_long * dir_long).max(mu_k_long_proj);
-        let sp = s_slide_long - (s_slide_long - s_peak_long) * dir_long;
-        (ms, sp)
+    let f_long = if abs_long_eff < s_peak_long {
+        abs_long_eff / s_peak_long
+    } else if abs_long_eff < s_slide_long {
+        1.0 + (abs_long_eff - s_peak_long) / (s_slide_long - s_peak_long)
     } else {
-        (mu_s_long, s_peak_long)
+        2.0
     };
-    let (mu_long_env_dyn, _) = eval_rbr_slip_curve(
-        abs_long_try.max(abs_long),
+
+    let f_mag = f_lat.hypot(f_long);
+    let (mu_s_lat_c, s_pk_lat_c, mu_s_long_env, s_pk_long_env) = if f_mag > 0.01 {
+        let dir_lat = f_lat / f_mag;
+        let dir_long = f_long / f_mag;
+        let ms_lat = (mu_s_lat * dir_lat).max(mu_k_lat_proj);
+        let sp_lat = s_slide_lat - (s_slide_lat - s_peak_lat) * dir_lat;
+        let ms_long = (mu_s_long * dir_long).max(mu_k_long_proj);
+        let sp_long = s_slide_long - (s_slide_long - s_peak_long) * dir_long;
+        (ms_lat, sp_lat, ms_long, sp_long)
+    } else {
+        (mu_s_lat, s_peak_lat, mu_s_long, s_peak_long)
+    };
+
+    // Pneumatic trail bounds (`0x00535310` lines 189-201).
+    let sink_t = (sink_depth * 33.333_336).clamp(0.0, 1.0);
+    let trail0 = 0.333_333_34 - 0.083_333_34 * sink_t;
+    let trail1 = 0.05 - 0.15 * sink_t;
+
+    let (mu_lat_eval, trail_frac, norm_slip_lat_dyn) = eval_rbr_slip_curve(
+        abs_lat,
+        s_pk_lat_c,
+        s_slide_lat,
+        mu_s_lat_c,
+        mu_k_lat_proj,
+        crn_stiff,
+        fz,
+        trail0,
+        trail1,
+    );
+    let (mu_long_env_dyn, _, norm_slip_long_dyn) = eval_rbr_slip_curve(
+        abs_long_eff,
         s_pk_long_env,
         s_slide_long,
         mu_s_long_env,
@@ -539,12 +685,7 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         trail0,
         trail1,
     );
-    // Low-speed static Coulomb limit (`0x00533760`) uses `mu_s_long` (before slide) / `mu_k_long` (sliding).
-    let mu_low_cap = if state.static_sliding {
-        mu_k_long
-    } else {
-        mu_s_long
-    };
+
     // Ensure full peak traction/braking envelope is available during elastic buildup, while post-peak
     // sliding decays cleanly along the NGP 11-knot curve (`mu_long_env_dyn`).
     let mu_long_cap_dyn = if abs_long_try <= s_pk_long_env {
@@ -552,55 +693,92 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     } else {
         mu_long_env_dyn
     };
-    let t_road_max = (fz * (mu_low_cap * w_low + mu_long_cap_dyn * w_dyn) * radius).max(0.0);
 
-    let (next_wheel_omega, next_deflect_tors, force_long) = if t_road_elastic.abs() <= t_road_max {
-        state.static_sliding = false;
-        let f_l = (t_road_elastic / radius).clamp(-fz * 2.2, fz * 2.2);
-        (omega_try.clamp(-250.0, 280.0), theta_try, f_l)
+    // Enforce combined Coulomb friction ellipse across dynamic `(mu_long_cap_dyn, mu_lat_eval)`
+    // before adding separate loose-soil hydrodynamic plowing (`plow_lat`).
+    let dyn_ell = (mu_long_cap_dyn / mu_s_long.max(1e-4)).hypot(mu_lat_eval / mu_s_lat.max(1e-4));
+    let (mu_long_cap_dyn, mu_lat_eval) = if dyn_ell > 1.0 {
+        (mu_long_cap_dyn / dyn_ell, mu_lat_eval / dyn_ell)
     } else {
-        state.static_sliding = w_low > 0.1;
-        let t_clamped = t_road_elastic.clamp(-t_road_max, t_road_max);
-        let f_l = (t_clamped / radius).clamp(-fz * 2.2, fz * 2.2);
-        let theta_clamped = (-t_clamped / k_tors).clamp(-0.35, 0.35);
-        let w_unbraked = input.wheel_omega
-            + ((input.drive_torque_nm + rolling_resistance_torque - t_clamped) / i_w) * dt;
-        let brake_delta = (t_brk / i_w) * dt;
-        let w_next = if w_unbraked.abs() <= brake_delta {
-            0.0
-        } else {
-            w_unbraked - w_unbraked.signum() * brake_delta
-        };
-        (w_next.clamp(-250.0, 280.0), theta_clamped, f_l)
+        (mu_long_cap_dyn, mu_lat_eval)
     };
+
+    // Dynamic target lateral contact force (+ lateral soil plowing `0x00535d60` line 197).
+    let f_lat_dyn_target = -s_lat_signed.signum() * mu_lat_eval * fz + plow_lat;
+    let pneumatic_trail_m = 0.5 * contact_len * trail_frac * w_dyn;
+
+    // Shared low-speed static friction budget (`RBR!0x00533760`): combine raw longitudinal demand,
+    // raw lateral carcass spring, and low-speed lateral damping inside one shared friction circle/
+    // ellipse so combined low-speed force NEVER exceeds the tyre's friction budget.
+    let raw_deflect_lat = state.carcass_deflect_lat + input.v_lat * dt;
+    let mu_lat_low_lim = if state.static_sliding {
+        mu_k_lat
+    } else {
+        mu_s_lat
+    };
+    let mu_long_low_lim = if state.static_sliding {
+        mu_k_long
+    } else {
+        mu_s_long
+    };
+    let (low_deflect_lat, f_lat_low, f_long_cap_low, low_sliding) = if w_low > 1e-4 {
+        let f_long_low_raw = t_road_elastic / radius;
+        let f_lat_low_raw = -k_lat * raw_deflect_lat * inclination_cos - input.v_lat * 1_200.0;
+        let lim_long = (fz * mu_long_low_lim).max(1e-3);
+        let lim_lat = (fz * mu_lat_low_lim).max(1e-3);
+        let norm_low = (f_long_low_raw / lim_long).hypot(f_lat_low_raw / lim_lat);
+        if norm_low > 1.0 {
+            let scale = 1.0 / norm_low;
+            (
+                raw_deflect_lat * scale,
+                f_lat_low_raw * scale,
+                f_long_low_raw.abs() * scale,
+                true,
+            )
+        } else {
+            (raw_deflect_lat, f_lat_low_raw, lim_long, false)
+        }
+    } else {
+        (0.0, 0.0, fz * mu_long_low_lim, false)
+    };
+
+    let t_road_max = (f_long_cap_low * w_low + fz * mu_long_cap_dyn * w_dyn).max(0.0) * radius;
+
+    let (next_wheel_omega, next_deflect_tors, force_long) =
+        if t_road_elastic.abs() <= t_road_max && !(w_low > 0.1 && low_sliding) {
+            state.static_sliding = false;
+            let f_l = (t_road_elastic / radius).clamp(-fz * 2.2, fz * 2.2);
+            (omega_try.clamp(-250.0, 280.0), theta_try, f_l)
+        } else {
+            state.static_sliding = w_low > 0.1;
+            let t_clamped = t_road_elastic.clamp(-t_road_max, t_road_max);
+            let f_l = (t_clamped / radius).clamp(-fz * 2.2, fz * 2.2);
+            let theta_clamped = (-t_clamped / k_tors).clamp(-0.35, 0.35);
+            let w_unbraked = input.wheel_omega
+                + ((input.drive_torque_nm + rolling_resistance_torque - t_clamped) / i_w) * dt;
+            let brake_delta = (t_brk / i_w) * dt;
+            let w_next = if w_unbraked.abs() <= brake_delta {
+                0.0
+            } else {
+                w_unbraked - w_unbraked.signum() * brake_delta
+            };
+            (w_next.clamp(-250.0, 280.0), theta_clamped, f_l)
+        };
     state.carcass_deflect_tors = next_deflect_tors;
 
     // 9. Lateral carcass spring-damper integration (`0x00535d60` + `0x005322e0` + `0x00533760`):
-    let raw_deflect_lat = state.carcass_deflect_lat + input.v_lat * dt;
     let dyn_deflect_lat = clamp_carcass_deflection(f_lat_dyn_target, k_lat, raw_deflect_lat);
-    let low_deflect_lat = if w_low > 1e-4 {
-        let f_lat_limit = fz * mu_s_lat;
-        let f_lat_try = -k_lat * raw_deflect_lat;
-        if f_lat_try.abs() <= f_lat_limit {
-            raw_deflect_lat
-        } else {
-            raw_deflect_lat * (f_lat_limit / f_lat_try.abs().max(1e-3)).min(1.0)
-        }
-    } else {
-        0.0
-    };
     let next_deflect_lat = low_deflect_lat * w_low + dyn_deflect_lat * w_dyn;
     state.carcass_deflect_lat = next_deflect_lat;
 
-    let mut force_lat = -k_lat * next_deflect_lat * inclination_cos;
+    let f_lat_dyn = -k_lat * dyn_deflect_lat * inclination_cos;
+    let mut force_lat = f_lat_low * w_low + f_lat_dyn * w_dyn;
     if w_low > 0.0 {
         let v_slip_omega_now = (next_wheel_omega * radius - input.v_long) / radius;
         if force_lat * input.v_lat > 0.0 {
             let atten = (1.0 - 5.0 * v_slip_omega_now * v_slip_omega_now).clamp(0.6, 1.0);
             force_lat *= atten * w_low + w_dyn;
         }
-        // Gentle low-speed lateral damping so parked tyres settle dead-still.
-        force_lat -= input.v_lat * 1_200.0 * w_low;
     }
     let force_lat = force_lat.clamp(-fz * 2.2, fz * 2.2);
 
@@ -613,9 +791,24 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let aligning_torque_mz =
         -forward_sign * pneumatic_trail_m * force_lat + w_dyn * next_deflect_lat * force_long;
 
-    // 11. Full 8-sector tyre surface, bulk tread, carcass & cavity-gas thermal model
-    //     (`RBR!0x00534090`, `0x00534480`, `0x005345a0` + `NGP!0x1004d330..0x1004d5c0`, `0x1005bcd0`).
+    // 11. Native post-peak mechanical wear (`RBR!0x0053645e–0x00536482 -> 0x00534324–0x00534465`)
+    //     sampled against the pre-heat contact-sector temperature bracket BEFORE advancing the
+    //     8-sector thermal ODE (`RBR!0x00534090`, `0x00534480`, `0x005345a0`, `NGP!0x1004d330..0x1004d5c0`).
     let v_slip_long_final = next_wheel_omega * radius - input.v_long;
+    let norm_slip_low = if state.static_sliding { 2.0 } else { 0.0 };
+    let norm_slip_combined =
+        w_low * norm_slip_low + w_dyn * norm_slip_lat_dyn.max(norm_slip_long_dyn);
+    step_tyre_wear(
+        tyre,
+        state,
+        active_sec,
+        contact_pressure,
+        norm_slip_combined,
+        v_slip_lat,
+        v_slip_long_final,
+        dt,
+    );
+
     let camber_deg_clamped = inclination_deg.abs().min(10.0);
     let camber_heat_scale = 0.1 * camber_deg_clamped * camber_deg_clamped + 1.0;
     let rolling_heat_power = (rolling_resistance_torque * next_wheel_omega).abs() * camber_heat_scale;
@@ -626,19 +819,17 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         active_sec,
         radius,
         contact_area,
-        surface.wetness,
+        eff_wetness,
         v_total,
         next_wheel_omega,
         slip_power,
         rolling_heat_power,
         input.ambient_temp_k,
-        input.tyre_heat_scale,
+        1.0,
         dt,
     );
 
-    let final_slip_ratio =
-        ((next_wheel_omega * radius - input.v_long) / input.v_long.abs().max((next_wheel_omega * radius).abs()).max(0.5))
-            .clamp(-1.0, 1.0);
+    let final_slip_ratio = ((next_wheel_omega * radius - input.v_long) / v_ref_long).clamp(-1.0, 1.0);
 
     TyreForces {
         force_long,
@@ -655,8 +846,51 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     }
 }
 
-/// Advances the 8-sector tyre surface, bulk tread, carcass, inner cavity gas, and per-sector wear
-/// thermal ODE (`RBR!0x00534090`, `0x00534480`, `0x005345a0`, `NGP!0x1004d330..0x1004d5c0`).
+/// Advances per-sector mechanical tread wear matching `RBR!0x00534324–0x00534465`:
+/// active only when `v_slip_lat² + v_slip_long² > 0.4` and post-peak `norm_slip > 1.0`,
+/// accumulating `contact_pressure * clamp(norm_slip - 1, 0, 1) * RubWear_T(T_skin) * |v_slip| * dt * 1.8e-8`.
+///
+/// Provenance: rbr_sse_non4gb:0x00534090
+#[allow(clippy::too_many_arguments)]
+pub fn step_tyre_wear(
+    tyre: &TyreCompound,
+    state: &mut TyreDynamicState,
+    active_sec: usize,
+    contact_pressure_pa: f32,
+    norm_slip: f32,
+    v_slip_lat: f32,
+    v_slip_long: f32,
+    dt: f32,
+) {
+    if !contact_pressure_pa.is_finite()
+        || !norm_slip.is_finite()
+        || !v_slip_lat.is_finite()
+        || !v_slip_long.is_finite()
+        || !dt.is_finite()
+        || dt <= 0.0
+        || contact_pressure_pa <= 0.0
+    {
+        return;
+    }
+    let active_sec = active_sec % 8;
+    let v_slip_sq = v_slip_lat * v_slip_lat + v_slip_long * v_slip_long;
+    if v_slip_sq <= 0.4 {
+        return;
+    }
+    let wear_slip = (norm_slip - 1.0).clamp(0.0, 1.0);
+    if wear_slip <= 0.0 {
+        return;
+    }
+    let rub_wear = tyre.sample_temp_wear(state.sector_temps_k[active_sec]);
+    let v_slip_mag = v_slip_sq.sqrt();
+    let dw = contact_pressure_pa * wear_slip * rub_wear * v_slip_mag * dt.clamp(1e-5, 0.05) * 1.8e-8;
+    if dw.is_finite() && dw > 0.0 {
+        state.sector_wear[active_sec] = (state.sector_wear[active_sec] + dw).clamp(0.0, 1.0);
+    }
+}
+
+/// Advances the 8-sector tyre surface, bulk tread, carcass, and inner cavity gas thermal ODE
+/// (`RBR!0x00534090`, `0x00534480`, `0x005345a0`, `NGP!0x1004d330..0x1004d5c0`).
 ///
 /// Provenance: rbr_sse_non4gb:0x00534090, rbr_sse_non4gb:0x00534480, rbr_sse_non4gb:0x005345a0, ngp_dll:0x1004d330, ngp_dll:0x1004d360, ngp_dll:0x1004d3b0, ngp_dll:0x1004d3f0, ngp_dll:0x1004d430, ngp_dll:0x1004d480, ngp_dll:0x1004d5c0
 #[allow(clippy::too_many_arguments)]
@@ -675,21 +909,46 @@ pub fn step_tyre_thermal(
     tyre_heat_scale: f32,
     dt: f32,
 ) {
+    let inputs_ok = radius.is_finite()
+        && contact_area_m2.is_finite()
+        && surface_wetness.is_finite()
+        && v_car.is_finite()
+        && wheel_omega.is_finite()
+        && slip_power_w.is_finite()
+        && rolling_heat_w.is_finite()
+        && ambient_temp_k.is_finite()
+        && tyre_heat_scale.is_finite()
+        && dt.is_finite()
+        && dt > 0.0;
+    if !inputs_ok {
+        return;
+    }
+
+    let active_sec = active_sec % 8;
     let dt = dt.clamp(1e-5, 0.05);
     let t_amb = ambient_temp_k.clamp(220.0, 340.0);
     // `NGP!0x1004d360`: ambient shifts 1.02's `293.14 K` reference air to live ISA air temp.
     let t_air_surf = 298.15 - 293.14 + t_amb;
     let t_road_contact = 303.0 - 293.14 + t_amb;
-    let tread_w = tyre.tread_width.max(0.12);
-    let r_outer = radius.max(0.20);
-    let r_rim = (r_outer - tyre.sidewall_height.max(0.04)).max(0.14);
+    let tread_w = if tyre.tread_width.is_finite() {
+        tyre.tread_width.clamp(0.12, 2.0)
+    } else {
+        0.20
+    };
+    let r_outer = radius.clamp(0.20, 2.25);
+    let sw_h = if tyre.sidewall_height.is_finite() {
+        tyre.sidewall_height.clamp(0.04, 1.5)
+    } else {
+        0.11
+    };
+    let r_rim = (r_outer - sw_h).clamp(0.14, r_outer - 0.01);
     let r_sidewall_mid = 0.5 * (r_rim + r_outer);
 
     // Effective convective airflow velocity:
     // - Tread surface sectors (`RBR!0x00534480` + `NGP!0x1004d430`): `(clamp(v*0.1, 0, 1)*0.5 + 1)*30`
     //   (`30..45 W/(m²·K)`).
     // - Carcass sidewalls (`NGP!0x1004d480`): `20 + 6 * max(|v_car|, |omega| * r_mid)^0.78`.
-    let v_eff_side = v_car.abs().max(wheel_omega.abs() * r_sidewall_mid);
+    let v_eff_side = v_car.abs().max(wheel_omega.abs() * r_sidewall_mid).min(500.0);
     let v_pow_side = v_eff_side.powf(0.78);
 
     // Circumferential tread & sidewall areas (`0x1004d3b0`, `0x1004d480`, `0x1004d5c0`).
@@ -698,22 +957,65 @@ pub fn step_tyre_thermal(
     let area_sidewall = (r_outer * r_outer - r_rim * r_rim).max(0.02) * TAU;
     let area_inner = area_sidewall + r_rim * TAU * tread_w;
 
-    // Thermal conductances & capacities (rubber `k ≈ 0.22 W/(m·K)`, `c_p ≈ 1700 J/(kg·K)`).
+    // Thermal conductances & geometry-derived heat capacities (`NGP!0x1005b053–0x1005b166`
+    // + `NGP!0x100b8040` cavity gas mass, rubber `k ≈ 0.22 W/(m·K)`, `c_p ≈ 1700 J/(kg·K)`).
     let k_rubber = 0.22f32;
     let wet_boost = surface_wetness.clamp(0.0, 1.0) * 3.0;
     let wet_term = 2.0 + wet_boost;
     let h_sec_air = ((v_car.abs() * 0.1).clamp(0.0, 1.0) * 0.5 + 1.0) * 30.0;
     let h_side_air = 20.0 + 6.0 * v_pow_side;
-    let c_sec = 85.0f32;
-    let c_tread = 3_800.0f32;
-    let c_carcass = 9_500.0f32;
-    let c_gas = 140.0f32;
+    let c_sec = if tyre.mass_skin_kg.is_finite() {
+        (tyre.mass_skin_kg * 1_700.0).clamp(20.0, 1.0e7)
+    } else {
+        85.0
+    };
+    let c_tread = if tyre.mass_tread_kg.is_finite() {
+        (tyre.mass_tread_kg * 1_700.0).clamp(1_000.0, 1.0e8)
+    } else {
+        5_000.0
+    };
+    let c_carcass = if tyre.mass_carcass_kg.is_finite() {
+        (tyre.mass_carcass_kg * 1_500.0).clamp(2_500.0, 1.0e8)
+    } else {
+        10_000.0
+    };
+    let gas_vol = if tyre.gas_volume_m3.is_finite() {
+        tyre.gas_volume_m3.clamp(1e-4, 50.0)
+    } else {
+        0.03
+    };
+    let init_gas_t = if state.init_gas_temp_k.is_finite() {
+        state.init_gas_temp_k.clamp(250.0, 420.0)
+    } else {
+        338.15
+    };
+    let gas_mass_kg = (200_000.0 * gas_vol) / (AIR_GAS_CONSTANT_J_KG_K * init_gas_t);
+    let c_gas = (gas_mass_kg * 718.0).clamp(12.0, 1.0e7);
+
+    let max_t = if tyre.temp_knots_k[7].is_finite() {
+        (tyre.temp_knots_k[7] + 30.0).clamp(460.0, 900.0)
+    } else {
+        460.0
+    };
+    let sanitize_temp = |t: f32, hi: f32| -> f32 {
+        if t.is_finite() {
+            t.clamp(t_amb, hi)
+        } else {
+            t_amb
+        }
+    };
+    for t in &mut state.sector_temps_k {
+        *t = sanitize_temp(*t, max_t);
+    }
+    state.tread_temp_k = sanitize_temp(state.tread_temp_k, max_t);
+    state.carcass_temp_k = sanitize_temp(state.carcass_temp_k, max_t);
+    state.gas_temp_k = sanitize_temp(state.gas_temp_k, max_t.min(430.0));
 
     // Exact RBR `0x00534090` + NGP frictional heat partition & hot/wet surface damping:
     // 70% near-surface (90% kept on skin, 10% passed down with 20% returned), 30% deeper
     // (60% bulk tread, 40% carcass); NGP hot threshold is 40 °C (`HOT_ABOVE = 40.0`).
     let heat_scale = tyre_heat_scale.clamp(0.4, 2.0);
-    let p_fric = ((0.5 * rolling_heat_w + slip_power_w) * heat_scale).min(90_000.0);
+    let p_fric = ((0.5 * rolling_heat_w.max(0.0) + slip_power_w.max(0.0)) * heat_scale).min(90_000.0);
     let p_near = p_fric * 0.70;
     let p_deeper = p_fric * 0.30;
     let p_passed = p_near * 0.10;
@@ -723,21 +1025,27 @@ pub fn step_tyre_thermal(
     let p_carc_in = p_deeper * 0.40;
 
     let t_tread_old = state.tread_temp_k;
-    let hot = (((0.5 * (t_tread_old + state.sector_temps_k[active_sec]) - 273.15) - 40.0) * 0.0125)
-        .clamp(0.0, 1.0);
+    let t_sec_active = state.sector_temps_k[active_sec];
+    let hot = (((0.5 * (t_tread_old + t_sec_active) - 273.15) - 40.0) * 0.0125).clamp(0.0, 1.0);
     let wet_damping = 1.0 / (wet_term / k_rubber + 1.0);
     let surf_factor = (1.0 - 0.6 * hot) * wet_damping;
     let q_surf_in = surf_factor * p_surf_kept + p_returned;
 
-    // Contact-patch heat conduction into the road (`0x00534090`: `1500 + 4500 * hot`, wet-boosted).
+    // Contact-patch heat conduction into the road (`RBR!0x0053425f–0x00534290`:
+    // `h_road = (1500 + 4500 * hot) * (1 + wet_boost)` W/(m²·K), no attenuation factor).
     let q_road_loss = if contact_area_m2 > 1e-5 {
-        let h_road = (1_500.0 + 4_500.0 * hot) * (1.0 + wet_boost) * 0.12;
-        (state.sector_temps_k[active_sec] - t_road_contact) * h_road * contact_area_m2
+        let area_c = contact_area_m2.min(2.0);
+        let h_road = (1_500.0 + 4_500.0 * hot) * (1.0 + wet_boost);
+        let raw_q = (t_sec_active - t_road_contact) * h_road * area_c;
+        let max_q_no_overshoot = (t_sec_active - t_road_contact).abs() * (c_sec / dt);
+        if raw_q.is_finite() && max_q_no_overshoot.is_finite() && max_q_no_overshoot >= 0.0 {
+            raw_q.clamp(-max_q_no_overshoot, max_q_no_overshoot)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
-
-    let max_t = (tyre.temp_knots_k[7] + 30.0).max(460.0);
 
     // 1. Update all 8 circumferential tread surface sectors (`0x00534480`).
     let mut q_sec_to_tread_total = 0.0f32;
@@ -752,8 +1060,8 @@ pub fn step_tyre_thermal(
         // 1 mm skin conduction (`* 1000.0`, `0x00534480` line 19 & `NGP!0x1004d3f0`).
         let q_to_tread = (t_s - t_tread_old) * 1_000.0 * k_rubber * area_sec;
         q_sec_to_tread_total += q_to_tread;
-        state.sector_temps_k[s] =
-            (t_s + ((q_in - q_air - q_to_tread) / c_sec) * dt).clamp(t_amb, max_t);
+        let next = t_s + ((q_in - q_air - q_to_tread) / c_sec) * dt;
+        state.sector_temps_k[s] = sanitize_temp(next, max_t);
     }
 
     // 2. Bulk tread <-> carcass <-> cavity gas & sidewalls (`0x005345a0` + `0x1004d480` + `0x1004d5c0`).
@@ -761,25 +1069,19 @@ pub fn step_tyre_thermal(
     let q_carc_to_gas = (state.carcass_temp_k - state.gas_temp_k) * 30.0 * area_inner;
     let q_carc_to_air = (state.carcass_temp_k - t_air_surf) * h_side_air * area_sidewall;
 
-    state.tread_temp_k = (t_tread_old
-        + ((q_sec_to_tread_total + p_tread_in - q_tread_to_carc) / c_tread) * dt)
-        .clamp(t_amb, max_t);
-    state.carcass_temp_k = (state.carcass_temp_k
-        + ((q_tread_to_carc + p_carc_in - q_carc_to_gas - q_carc_to_air) / c_carcass) * dt)
-        .clamp(t_amb, max_t);
-    state.gas_temp_k =
-        (state.gas_temp_k + (q_carc_to_gas / c_gas) * dt).clamp(t_amb, max_t.min(430.0));
-
-    // 3. Per-sector mechanical wear from contact-patch sliding work.
-    if slip_power_w > 50.0 {
-        let temp_wear_factor = if state.sector_temps_k[active_sec] > tyre.optimal_temp_k + 25.0 {
-            1.6
-        } else {
-            1.0
-        };
-        let dw = slip_power_w * dt * 1.2e-9 * temp_wear_factor;
-        state.sector_wear[active_sec] = (state.sector_wear[active_sec] + dw).clamp(0.0, 1.0);
-    }
+    state.tread_temp_k = sanitize_temp(
+        t_tread_old + ((q_sec_to_tread_total + p_tread_in - q_tread_to_carc) / c_tread) * dt,
+        max_t,
+    );
+    state.carcass_temp_k = sanitize_temp(
+        state.carcass_temp_k
+            + ((q_tread_to_carc + p_carc_in - q_carc_to_gas - q_carc_to_air) / c_carcass) * dt,
+        max_t,
+    );
+    state.gas_temp_k = sanitize_temp(
+        state.gas_temp_k + (q_carc_to_gas / c_gas) * dt,
+        max_t.min(430.0),
+    );
 
     state.surface_temp_k = state.sector_temps_k[active_sec];
     state.core_temp_k = state.tread_temp_k;
@@ -833,9 +1135,12 @@ pub fn evaluate_tyre_forces(
 /// Positive `deg` (top leans outward under body roll) loses `1%/deg` up to `+5°` and
 /// `1.25%/deg` past `+5°`. Returns `(grip_scale, also_scale_cornering_stiffness)`.
 ///
-/// Provenance: ngp_dll:0x1005bcd0
+/// Provenance: ngp_dll:0x1005bec0
 #[must_use]
 pub fn ngp_inclination_grip_scale(deg: f32) -> (f32, bool) {
+    if !deg.is_finite() {
+        return (1.0, false);
+    }
     if deg >= 0.0 {
         let d = deg.min(45.0);
         let extra = if d > 5.0 { 0.0025 * (d - 5.0) } else { 0.0 };
@@ -854,13 +1159,14 @@ pub fn ngp_inclination_grip_scale(deg: f32) -> (f32, bool) {
     }
 }
 
-/// Exact port of `RichardBurnsRally_SSE.exe!0x005334d0` (C1 Hermite cubic rising slip curve
-/// + NGP 7.5 11-knot post-peak friction decay `0x005325f0` + pneumatic trail fraction).
+/// Exact port of `RichardBurnsRally_SSE.exe!0x005334d0` (C1 Hermite cubic rising slip curve,
+/// NGP 7.5 11-knot post-peak friction decay `0x005325f0`, pneumatic trail fraction, and
+/// normalized slip in `[0, 2]`).
 ///
 /// Provenance: rbr_sse_non4gb:0x005334d0, rbr_sse_non4gb:0x005325f0
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn eval_rbr_slip_curve(
+pub fn eval_rbr_slip_curve(
     slip: f32,
     mut s_peak: f32,
     s_slide: f32,
@@ -870,32 +1176,46 @@ fn eval_rbr_slip_curve(
     fz: f32,
     trail0: f32,
     trail1: f32,
-) -> (f32, f32) {
-    if mu_peak <= 1e-6 || fz <= 1e-3 {
-        return (0.0, 0.0);
+) -> (f32, f32, f32) {
+    if !slip.is_finite()
+        || !s_peak.is_finite()
+        || !s_slide.is_finite()
+        || !mu_peak.is_finite()
+        || !mu_kinetic.is_finite()
+        || !stiffness.is_finite()
+        || !fz.is_finite()
+        || mu_peak <= 1e-6
+        || fz <= 1e-3
+        || stiffness <= 1e-3
+    {
+        return (0.0, 0.0, 0.0);
     }
 
-    // `0x005334d0` lines 11-14: clamp `s_peak` into `[1.2, 3.6] * (mu_peak * Fz / stiffness)`
-    // so the C1 Hermite cubic `k*u + (3-2k)*u^2 + (k-2)*u^3` stays strictly monotone on `[0, 1]`.
-    let min_pk = ((mu_peak * fz) / stiffness.max(1.0)) * 1.2;
+    // Exact `0x005334d0` lines 6-16: clamp `s_peak` into `[1.2, 3.6] * (mu_peak * Fz / stiffness)`
+    // with NO artificial floor, and preserve the supplied `s_slide` boundary verbatim (at `k = 3.6`,
+    // the native cubic reaches `1.00521 * mu_peak` near `u = 8/9`, and when `s_peak >= s_slide`
+    // any `slip >= s_peak` immediately takes the kinetic branch at `0x005335af`).
+    let min_pk = ((mu_peak * fz) / stiffness) * 1.2;
     let max_pk = min_pk * 3.0;
-    s_peak = s_peak.clamp(min_pk.max(0.01), max_pk.max(0.02));
-    let s_slide_eff = s_slide.max(s_peak + 0.02);
+    if !min_pk.is_finite() || min_pk <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    s_peak = s_peak.clamp(min_pk, max_pk);
 
     if slip < s_peak {
         let u = (slip / s_peak).clamp(0.0, 1.0);
         let k = (s_peak * stiffness) / (mu_peak * fz);
         let mu = (((3.0 - 2.0 * k) + (k - 2.0) * u) * u * u + k * u) * mu_peak;
         let trail = (1.0 - u) * trail0 + u * trail1;
-        (mu.max(0.0), trail)
-    } else if slip < s_slide_eff {
-        let t = ((slip - s_peak) / (s_slide_eff - s_peak)).clamp(0.0, 1.0);
+        (mu.max(0.0), trail, u)
+    } else if slip < s_slide {
+        let t = ((slip - s_peak) / (s_slide - s_peak)).clamp(0.0, 1.0);
         let decay = sample_ngp_decay(t);
         let mu = mu_kinetic + (mu_peak - mu_kinetic) * decay;
         let trail = decay * trail1;
-        (mu.max(0.0), trail)
+        (mu.max(0.0), trail, 1.0 + t)
     } else {
-        (mu_kinetic.max(0.0), 0.0)
+        (mu_kinetic.max(0.0), 0.0, 2.0)
     }
 }
 

@@ -79,42 +79,77 @@ impl Default for ActiveDiffMap {
 }
 
 impl ActiveDiffMap {
-    /// Evaluates the VCU active differential lock fraction in `[lock_min, lock_max]`.
+    /// Clamps every knot in `throttle_lock`, `brake_lock`, and `speed_lock` to
+    /// `[self.lock_min, self.lock_max]` in place (`NGP.dll!0x1005d0d0`).
+    pub fn clamp_knots_to_bounds(&mut self) {
+        let lo = self.lock_min.clamp(0.0, 1.0);
+        let hi = self.lock_max.clamp(lo, 1.0);
+        for v in &mut self.throttle_lock {
+            *v = v.clamp(lo, hi);
+        }
+        for v in &mut self.brake_lock {
+            *v = v.clamp(lo, hi);
+        }
+        for v in &mut self.speed_lock {
+            *v = v.clamp(lo, hi);
+        }
+    }
+
+    /// Evaluates the VCU active differential lock fraction (`RBR!0x005376e0`), clamping each
+    /// knot to `[lock_min, lock_max]` before piecewise-linear interpolation (`NGP.dll!0x1005d0d0`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x005376e0
+    /// Provenance: rbr_sse_non4gb:0x005376e0, ngp_dll:0x1005d0d0
     #[must_use]
     pub fn evaluate(&self, throttle: f32, brake: f32, speed_mps: f32) -> f32 {
-        let t_lock = sample_uniform_11(&self.throttle_lock, throttle);
-        let b_lock = sample_uniform_11(&self.brake_lock, brake);
-        let s_lock = sample_nonuniform_11(&self.speed_knots_mps, &self.speed_lock, speed_mps.abs());
-        t_lock.max(b_lock).max(s_lock).clamp(self.lock_min, self.lock_max)
+        let lo = self.lock_min.clamp(0.0, 1.0);
+        let hi = self.lock_max.clamp(lo, 1.0);
+        let t_lock = sample_uniform_11_clamped(&self.throttle_lock, throttle, lo, hi);
+        let b_lock = sample_uniform_11_clamped(&self.brake_lock, brake, lo, hi);
+        let s_lock = sample_nonuniform_11_clamped(
+            &self.speed_knots_mps,
+            &self.speed_lock,
+            speed_mps.abs(),
+            lo,
+            hi,
+        );
+        t_lock.max(b_lock).max(s_lock)
     }
 }
 
 #[inline]
-fn sample_uniform_11(table: &[f32; 11], x01: f32) -> f32 {
+fn sample_uniform_11_clamped(table: &[f32; 11], x01: f32, lo: f32, hi: f32) -> f32 {
     let u = x01.clamp(0.0, 1.0) * 10.0;
     let idx = (u.floor() as usize).min(9);
     let frac = u - idx as f32;
-    table[idx] * (1.0 - frac) + table[idx + 1] * frac
+    let y0 = table[idx].clamp(lo, hi);
+    let y1 = table[idx + 1].clamp(lo, hi);
+    y0 * (1.0 - frac) + y1 * frac
 }
 
 #[inline]
-fn sample_nonuniform_11(xs: &[f32; 11], ys: &[f32; 11], x: f32) -> f32 {
+fn sample_nonuniform_11_clamped(
+    xs: &[f32; 11],
+    ys: &[f32; 11],
+    x: f32,
+    lo: f32,
+    hi: f32,
+) -> f32 {
     if x <= xs[0] {
-        return ys[0];
+        return ys[0].clamp(lo, hi);
     }
     for i in 0..10 {
         if x <= xs[i + 1] {
             let span = xs[i + 1] - xs[i];
+            let y0 = ys[i].clamp(lo, hi);
             if span <= 1e-5 {
-                return ys[i];
+                return y0;
             }
+            let y1 = ys[i + 1].clamp(lo, hi);
             let frac = ((x - xs[i]) / span).clamp(0.0, 1.0);
-            return ys[i] * (1.0 - frac) + ys[i + 1] * frac;
+            return y0 * (1.0 - frac) + y1 * frac;
         }
     }
-    ys[10]
+    ys[10].clamp(lo, hi)
 }
 
 /// Configuration for one differential (center, front, or rear).
@@ -355,6 +390,13 @@ pub struct DriveConfig {
     /// Overall gear ratios (gear * final_drive * drop_gear):
     /// index `0` = Reverse (negative), `1` = Neutral (`0.0`), `2..` = forward gears 1..N (positive).
     pub gear_ratios: Vec<f32>,
+    /// Raw `GearList00..23` `(pinion, gear)` teeth pairs from `DriveOptions` for live ratio rebuilds.
+    pub gear_table: Vec<(f32, f32)>,
+    /// Authored/selected gear option indices (`GearId0..7`, `FinalDriveId`, `DropGearId`).
+    pub gear_ids: [u32; 8],
+    pub final_drive_id: u32,
+    pub drop_gear_id: u32,
+    pub num_gears: usize,
     pub final_drive_ratio: f32,
     pub drop_gear_ratio: f32,
     pub gearbox_inertia_in: f32,
@@ -609,6 +651,14 @@ impl StrutKinematicsConfig {
 pub struct WheelConfig {
     /// Nominal strut top-mount attachment in car `_VF` space (`+X` left, `-Y` forward, `+Z` up).
     pub top_mount_vf: Vec3,
+    /// Available top-mount slot coordinates (`vecTopMount00..07` from `WheelOptions*`).
+    pub top_mount_slots: [Vec3; 8],
+    pub top_mount_slot_count: u8,
+    /// Selected top-mount slot index (`TopMountSlot`).
+    pub top_mount_slot: u32,
+    /// Unshifted base `StrutDimZ` (m) and setup `StrutPlatformHeight` (m).
+    pub strut_dim_z: f32,
+    pub strut_platform_height: f32,
     /// Nominal wheel hub horizontal position `(x, y)` in car `_VF` space.
     pub hub_xy_vf: [f32; 2],
     /// Nominal resting hub height in car `_VF` space (at 1G static load).
@@ -639,25 +689,32 @@ pub struct WheelConfig {
     pub is_steered: bool,
     pub is_front: bool,
     pub is_left: bool,
-    /// Main spring rate (N/m), helper spring rate (N/m), helper stroke before coil-bind (m),
-    /// and total series compression at coil-bind (m) (`0x0052e090` lines 315-327).
+    /// Main spring free length (`SpringLength`, m), helper spring free & coil-bound lengths (m),
+    /// main/helper spring rates (N/m), helper stroke before coil-bind (m), and total series
+    /// compression at coil-bind (m) (`RBR!0x0052e090`).
+    pub spring_length: f32,
+    pub helper_spring_min_length: f32,
+    pub helper_spring_length: f32,
     pub spring_stiffness: f32,
     pub helper_stiffness: f32,
     pub helper_stroke: f32,
     pub helper_travel: f32,
-    /// Progressive bumpstop engagement distance from full bump (m), stiffness (N/m), damping (N·s/m).
+    /// Progressive bumpstop engagement distance (`0.05 - platform_height`, m), stiffness (N/m), damping (N·s/m).
     pub bumpstop_range: f32,
     pub bumpstop_stiffness: f32,
     pub bumpstop_damping: f32,
     pub bumpstop_rebound_scale: f32,
     pub progressive_bumpstop: bool,
-    /// 4-way low/high-speed bump & rebound dampers (`NGP.dll!0x10059fe0`).
+    /// 4-way low/high-speed bump & rebound dampers (`NGP.dll!0x100599d0` / `0x10059fe0`).
     pub damp_bump_ls: f32,
     pub damp_bump_hs: f32,
     pub bump_hs_break: f32,
     pub damp_rebound_ls: f32,
     pub damp_rebound_hs: f32,
     pub rebound_hs_break: f32,
+    /// True ONLY when `(Features_NGP & 0x10000) != 0` and both high-speed rebound break & damping
+    /// are positive (`NGP.dll!0x100599d0` lines 171-176).
+    pub hs_rebound_enabled: bool,
     /// Brake caliper piston area (m²), effective rotor radius (m), and thermal geometry (`NGP.dll!0x10046930`).
     pub brake_piston_area: f32,
     pub brake_radius_eff: f32,
@@ -675,6 +732,171 @@ pub struct WheelConfig {
     /// Wheel hub bending-torque damage threshold & saturation (`HubDamageTorqueThreshold_NGP`, `HubDamageMaxTorque_NGP`; `RBR!0x0053ac50`).
     pub hub_dmg_torque_thresh_nm: f32,
     pub hub_dmg_torque_max_nm: f32,
+}
+
+/// Output of one suspension spring / 4-way damper / bumpstop evaluation (`RBR!0x0052e090`,
+/// `RBR!0x0052dbd0`, `NGP.dll!0x10059fe0`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SuspensionEval {
+    /// Spring force along strut axis (N; positive pushes chassis up).
+    pub spring_force_n: f32,
+    /// True while main and helper springs are acting in series (before helper coil-bind).
+    pub helper_active: bool,
+    /// Damper force along strut axis (N; positive resists bump compression, negative resists rebound).
+    pub damper_force_n: f32,
+    /// High-speed damper offset term matching `RBR!0x0052e090` output 2 (N).
+    pub damper_offset_n: f32,
+    /// Effective damper slope `C` matching `RBR!0x0052e090` output 3 (N·s/m).
+    pub damper_coeff_ns_m: f32,
+    /// Bumpstop / outer-droop rubber spring force (N; positive on inner bumpstop, negative on outer droop stop).
+    pub bumpstop_spring_n: f32,
+    /// Bumpstop / outer-droop rubber damping force (N).
+    pub bumpstop_damp_n: f32,
+}
+
+impl WheelConfig {
+    /// Evaluates exact RBR 1.02 + NGP 7.5 spring (`SpringLength` + helper series/coil-bind),
+    /// 4-way damper (with gated high-speed rebound & asymmetric fade), and native bumpstop /
+    /// outer-droop stop (`cpos = strut_travel + strut_platform_height`).
+    ///
+    /// - `strut_travel`: RBR strut length coordinate (`InnerBumpRubberPos..OuterBumpRubberPos`, m).
+    /// - `ext_rate`: extension velocity (`d(strut_travel)/dt`, m/s; negative = bump/compressing,
+    ///   positive = rebound/extending).
+    /// - `damper_fade`: damper damage fade in `[0.0, 1.0]`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0052e090, rbr_sse_non4gb:0x0052dbd0, ngp_dll:0x100599d0, ngp_dll:0x10059fe0
+    #[must_use]
+    pub fn evaluate_suspension(
+        &self,
+        strut_travel: f32,
+        ext_rate: f32,
+        damper_fade: f32,
+    ) -> SuspensionEval {
+        // 1. Exact `RBR!0x0052e090` lines 14-39: series helper + main spring with `SpringLength`.
+        let f_main_alone =
+            (self.spring_length - (strut_travel - self.helper_spring_min_length)) * self.spring_stiffness;
+        let (spring_force_n, helper_active) = if self.helper_stiffness > 1.0
+            && self.helper_spring_length > self.helper_spring_min_length + 1e-6
+        {
+            let f_helper_bind =
+                (self.helper_spring_length - self.helper_spring_min_length) * self.helper_stiffness;
+            if f_helper_bind > f_main_alone {
+                let k_series = (self.spring_stiffness * self.helper_stiffness)
+                    / (self.spring_stiffness + self.helper_stiffness);
+                (
+                    k_series * (self.helper_spring_length + self.spring_length - strut_travel),
+                    true,
+                )
+            } else {
+                (f_main_alone, false)
+            }
+        } else {
+            (f_main_alone, false)
+        };
+
+        // 2. Exact NGP 7.5 4-way damper slope switch (`NGP.dll!0x1005a1b3–0x1005a259` ->
+        //    `RBR!0x0052e090`) with `RBR!0x0052dbd0` asymmetric fade (`0.7 / 0.8 / 0.3 / 0.4`).
+        //    At or beyond the breakpoint (`ext_rate <= -bump_hs_break` or
+        //    `ext_rate >= rebound_hs_break`), NGP replaces the low-speed coefficient with the
+        //    high-speed coefficient and zeros the breakpoint before calling `0x0052e090`,
+        //    leaving `damper_offset_n = 0.0`.
+        let fade = damper_fade.clamp(0.0, 1.0);
+        let (damper_offset_n, damper_coeff_ns_m) = if ext_rate < 0.0 {
+            let ls_c = self.damp_bump_ls * (1.0 - 0.7 * fade);
+            let hs_c = self.damp_bump_hs * (1.0 - 0.8 * fade);
+            if self.bump_hs_break > 0.0 && ext_rate <= -self.bump_hs_break && hs_c > 0.0 {
+                (0.0, hs_c)
+            } else if self.bump_hs_break > 0.0 && ext_rate < -self.bump_hs_break {
+                // Exact `NGP!0x1005a228 -> RBR!0x0052e162` fallthrough when `hs_c <= 0.0`:
+                // continuous piecewise-linear plateau `offset = (ls_c - hs_c) * break`, `slope = hs_c`.
+                ((ls_c - hs_c) * self.bump_hs_break, hs_c)
+            } else {
+                (0.0, ls_c)
+            }
+        } else {
+            let ls_c = self.damp_rebound_ls * (1.0 - 0.3 * fade);
+            let hs_c = self.damp_rebound_hs * (1.0 - 0.4 * fade);
+            if self.hs_rebound_enabled
+                && self.rebound_hs_break > 0.0
+                && ext_rate >= self.rebound_hs_break
+                && hs_c > 0.0
+            {
+                (0.0, hs_c)
+            } else if self.hs_rebound_enabled
+                && self.rebound_hs_break > 0.0
+                && ext_rate > self.rebound_hs_break
+            {
+                // Exact `NGP!0x1005a248 -> RBR!0x0052e19c` fallthrough when `hs_c <= 0.0`.
+                ((hs_c - ls_c) * self.rebound_hs_break, hs_c)
+            } else {
+                (0.0, ls_c)
+            }
+        };
+        let damper_force_n = damper_offset_n - damper_coeff_ns_m * ext_rate;
+
+        // 3. Exact native bumpstop & outer-droop stop (`RBR!0x0053e51e`, `0x0052e1dd–0x0052e283`,
+        //    `NGP!0x10059fe0` lines 39-105): contact coordinate is `cpos = strut_travel + platform_height`.
+        let cpos = strut_travel + self.strut_platform_height;
+        let (bumpstop_spring_n, bumpstop_damp_n) = if cpos < self.inner_bump_pos {
+            let pen = self.inner_bump_pos - cpos;
+            let prog_range = if self.strut_platform_height >= 0.0
+                && self.strut_platform_height <= 0.05
+            {
+                (0.05 - self.strut_platform_height).max(0.0)
+            } else {
+                0.0
+            };
+            let in_prog_zone = pen > 0.0 && prog_range > 0.0 && pen <= prog_range;
+            let frac = if self.progressive_bumpstop && in_prog_zone {
+                (pen / prog_range).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let k_bs = self.bumpstop_stiffness * frac;
+            let c_bs_base = self.bumpstop_damping * frac.sqrt();
+            let f_bs_spring = (pen * k_bs).max(0.0);
+            let f_bs_damp = if ext_rate < 0.0 {
+                // In `0x1005a0c8..0x1005a18a` (`0 < pen <= prog_range`), NGP divides by 0.3 before
+                // `0x0052e20b` multiplies by 0.3 -> full `c_bs_base`; beyond it, raw `0x0052e20b`
+                // applies `0.3 * c_bs_base`.
+                let c_bump = if in_prog_zone {
+                    c_bs_base
+                } else {
+                    c_bs_base * 0.3
+                };
+                -ext_rate * c_bump
+            } else {
+                let c_reb = if in_prog_zone && self.bumpstop_rebound_scale > 0.0 {
+                    c_bs_base * self.bumpstop_rebound_scale
+                } else {
+                    c_bs_base
+                };
+                -(ext_rate * c_reb).min(f_bs_spring)
+            };
+            (f_bs_spring, f_bs_damp)
+        } else if cpos > self.outer_droop_pos {
+            let pen_droop = cpos - self.outer_droop_pos;
+            let f_droop_spring = -pen_droop * self.droop_stiffness;
+            let f_droop_damp = if ext_rate > 0.0 {
+                -ext_rate * (self.bumpstop_damping * 0.3)
+            } else {
+                (-ext_rate * self.bumpstop_damping).min(pen_droop * self.droop_stiffness)
+            };
+            (f_droop_spring, f_droop_damp)
+        } else {
+            (0.0, 0.0)
+        };
+
+        SuspensionEval {
+            spring_force_n,
+            helper_active,
+            damper_force_n,
+            damper_offset_n,
+            damper_coeff_ns_m,
+            bumpstop_spring_n,
+            bumpstop_damp_n,
+        }
+    }
 }
 
 /// Car rigid-body collision envelope in car `_VF` space (`+X` left, `-Y` forward, `+Z` up),
@@ -757,6 +979,10 @@ pub struct CarPhysicsConfig {
     pub wheels: [WheelConfig; 4],
     pub engine: EngineConfig,
     pub drive: DriveConfig,
+    /// Legal garage & NGP validation ranges parsed from `r_<surface>.lsp`.
+    pub setup_ranges: rbr_formats::setup::CarSetupRanges,
+    /// Raw NGP drivetrain/suspension feature bitfield from `DriveOptions -> Features_NGP`.
+    pub features_ngp: u32,
 }
 
 /// Discovery record for one physics pack (either custom under `Physics/` or stock inside `physics.rbz`).
@@ -881,25 +1107,35 @@ pub fn resolve_physics_for_car(
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
 
-        // Exact stock RBR visual folder -> preferred NGP 7 pack aliases so e.g. `Cars/xsara`
-        // selects the AWD `Citroen Xsara WRC 2006` rather than alphabetical `Citroen Xsara Kit Car`.
-        let preferred_alias = match folder_stem.as_str() {
-            "xsara" => Some("citroen xsara wrc"),
-            "accent" => Some("hyundai accent wrc"),
-            "lancer_evo_vii" => Some("mitsubishi lancer evo vii"),
-            "peugeot_206" => Some("peugeot 206 wrc"),
-            "subaru00" => Some("subaru impreza wrc2000"),
-            "subaru03" => Some("subaru impreza wrc2003"),
-            "corolla" => Some("toyota corolla wrc"),
-            "zr" => Some("mg zr"),
-            _ => None,
+        // Exact stock RBR visual folder -> preferred NGP 7 or stock pack aliases so e.g.
+        // `Cars/xsara` selects AWD Xsara WRC and `Cars/impreza00`/`Cars/impreza03` resolve to
+        // Subaru Impreza 2000/2003 rather than falling back to Citroen Xsara.
+        let preferred_aliases: &[&str] = match folder_stem.as_str() {
+            "xsara" => &["citroen xsara wrc", "c_xsara"],
+            "accent" => &["hyundai accent wrc", "h_accent"],
+            "lancer_evo_vii" => &["mitsubishi lancer evo vii", "m_lancer"],
+            "peugeot_206" => &["peugeot 206 wrc", "p_206"],
+            "impreza00" | "subaru00" => &[
+                "subaru impreza wrc2000",
+                "subaru impreza 2000",
+                "s_i2000",
+            ],
+            "impreza03" | "subaru03" => &[
+                "subaru impreza wrc2003",
+                "subaru impreza 2003",
+                "s_i2003",
+            ],
+            "corolla" => &["toyota corolla wrc", "t_coroll"],
+            "zr" => &["mg zr", "mg_zr"],
+            _ => &[],
         };
-        if let Some(alias) = preferred_alias
-            && let Some(p) = packs
-                .iter()
-                .find(|p| p.name.to_ascii_lowercase().contains(alias))
-        {
-            return Ok((p.name.clone(), p.source.clone()));
+        for alias in preferred_aliases {
+            if let Some(p) = packs.iter().find(|p| {
+                p.name.to_ascii_lowercase().contains(alias)
+                    || matches!(&p.source, CarPhysicsSource::Vfs { folder } if folder.eq_ignore_ascii_case(alias))
+            }) {
+                return Ok((p.name.clone(), p.source.clone()));
+            }
         }
 
         let mut best: Option<(usize, &PhysicsPackSummary)> = None;
@@ -1001,77 +1237,52 @@ impl CarPhysicsConfig {
     }
 
     /// Applies an editable/loaded [`rbr_formats::setup::CarSetupDoc`] directly onto this live
-    /// physics configuration (suspension springs, 4-way dampers, ARBs, alignment, NGP bumpstops,
-    /// hydraulic brake pressures, handbrake, differential maps/preload, and tyre pressures).
+    /// physics configuration (suspension springs, helper geometry, top-mount slots, platform height,
+    /// 4-way dampers, ARBs, alignment, NGP bumpstops, gear/final/drop ratios, hydraulic brake
+    /// pressures, handbrake, differential maps/preload, and tyre pressures), recomputing all derived
+    /// strut, droop, and steering-calibration parameters identically to [`Self::from_documents`].
+    ///
+    /// **Bumpstop partial-edit policy:** Whereas initial `.lsp` loading in [`Self::from_documents`]
+    /// follows native `NGP.dll!0x100599d0` (requiring all 3 positive axle keys to override the `.lsp`
+    /// defaults), live garage edits via `apply_setup` merge any `Some(...)` bumpstop fields with the
+    /// axle's currently active `(stiffness, damp_bump, damp_rebound)` triplet, clamp against
+    /// `self.setup_ranges`, and apply the merged triplet whenever all 3 values are positive.
     ///
     /// Provenance: rbr_sse_non4gb:0x0048de30, ngp_dll:0x100599d0, ngp_dll:0x10006610, ngp_dll:0x100452e0, ngp_dll:0x1005d0d0
     pub fn apply_setup(&mut self, setup: &rbr_formats::setup::CarSetupDoc) {
-        use rbr_formats::setup::{
-            CarSetupRanges, NgpDiffTopology, RangeSpec, validate_ngp_setup_bounds,
-        };
+        use rbr_formats::setup::validate_ngp_setup_bounds;
 
-        let topo_for = |dt: DiffType| match dt {
-            DiffType::Active => NgpDiffTopology::Active,
-            DiffType::Open | DiffType::None => NgpDiffTopology::Open,
-            DiffType::Mechanical | DiffType::Viscous | DiffType::Spool => {
-                NgpDiffTopology::Mechanical
-            }
-        };
+        let raw_setup = setup;
         let mut validated = setup.clone();
-        let center_topo = if self.drive.drivetrain == DrivetrainType::Awd {
-            topo_for(self.drive.center_diff.kind)
-        } else {
-            NgpDiffTopology::Open
-        };
-        let front_topo = if matches!(self.drive.drivetrain, DrivetrainType::Awd | DrivetrainType::Fwd)
-        {
-            topo_for(self.drive.front_diff.kind)
-        } else {
-            NgpDiffTopology::Open
-        };
-        let rear_topo = if matches!(self.drive.drivetrain, DrivetrainType::Awd | DrivetrainType::Rwd)
-        {
-            topo_for(self.drive.rear_diff.kind)
-        } else {
-            NgpDiffTopology::Open
-        };
-        let mut ranges = CarSetupRanges::default();
-        if self.drive.bumpstop_stiffness_max > 0.0 {
-            let min = self.drive.bumpstop_stiffness_min.max(0.0);
-            let max = self.drive.bumpstop_stiffness_max.max(min);
-            let step = if self.drive.bumpstop_stiffness_step > 0.0 {
-                self.drive.bumpstop_stiffness_step
-            } else {
-                ranges.bumpstop_stiffness_front.step
-            };
-            let spec = RangeSpec::new(min, max, step);
-            ranges.bumpstop_stiffness_front = spec;
-            ranges.bumpstop_stiffness_rear = spec;
-        }
-        if self.drive.bumpstop_damping_max > 0.0 {
-            let min = self.drive.bumpstop_damping_min.max(0.0);
-            let max = self.drive.bumpstop_damping_max.max(min);
-            let step = if self.drive.bumpstop_damping_step > 0.0 {
-                self.drive.bumpstop_damping_step
-            } else {
-                ranges.bumpstop_damping_bump_front.step
-            };
-            let spec = RangeSpec::new(min, max, step);
-            ranges.bumpstop_damping_bump_front = spec;
-            ranges.bumpstop_damping_rebound_front = spec;
-            ranges.bumpstop_damping_bump_rear = spec;
-            ranges.bumpstop_damping_rebound_rear = spec;
-        }
+        let center_topo = diff_topology_for(
+            self.drive.drivetrain,
+            true,
+            false,
+            self.drive.center_diff.kind,
+        );
+        let front_topo = diff_topology_for(
+            self.drive.drivetrain,
+            false,
+            true,
+            self.drive.front_diff.kind,
+        );
+        let rear_topo = diff_topology_for(
+            self.drive.drivetrain,
+            false,
+            false,
+            self.drive.rear_diff.kind,
+        );
+
         let _ = validate_ngp_setup_bounds(
             &mut validated,
-            &ranges,
+            &self.setup_ranges,
             center_topo,
             front_topo,
             rear_topo,
         );
         let setup = &validated;
 
-        self.max_steering_lock = setup.max_steering_lock.clamp(0.25, 2.0);
+        self.max_steering_lock = setup.max_steering_lock.abs().clamp(0.25, 2.0);
         self.front_arb_stiffness = setup.front_roll_bar_stiffness.max(0.0);
         self.rear_arb_stiffness = setup.rear_roll_bar_stiffness.max(0.0);
 
@@ -1081,57 +1292,207 @@ impl CarPhysicsConfig {
         self.drive.center_diff_handbrake_release =
             setup.center_diff_handbrake_release.clamp(0.0, 1.0);
         self.drive.left_foot_brake_threshold = setup.left_foot_brake_threshold.clamp(0.0, 1.0);
+
         self.drive.center_diff.active_map.throttle_lock = setup.center_diff_throttle;
         self.drive.center_diff.active_map.brake_lock = setup.center_diff_brake;
+        self.drive.center_diff.active_map.speed_knots_mps = setup.center_diff_speed_vel;
+        self.drive.center_diff.active_map.speed_lock = setup.center_diff_speed_factor;
+        let lf_center = self
+            .drive
+            .center_diff
+            .lf_active_map
+            .get_or_insert_with(|| ActiveDiffMap {
+                lock_min: self.drive.center_diff.active_map.lock_min,
+                lock_max: self.drive.center_diff.active_map.lock_max,
+                ..ActiveDiffMap::default()
+            });
+        lf_center.throttle_lock = setup.lf_center_diff_throttle;
+        lf_center.brake_lock = setup.lf_center_diff_brake;
+        lf_center.speed_knots_mps = setup.lf_center_diff_speed_vel;
+        lf_center.speed_lock = setup.lf_center_diff_speed_factor;
+        enforce_diff_map_topology(&mut self.drive.center_diff, center_topo);
+
         self.drive.front_diff.active_map.throttle_lock = setup.front_diff_throttle;
         self.drive.front_diff.active_map.brake_lock = setup.front_diff_brake;
+        self.drive.front_diff.active_map.speed_knots_mps = setup.front_diff_speed_vel;
+        self.drive.front_diff.active_map.speed_lock = setup.front_diff_speed_factor;
+        enforce_diff_map_topology(&mut self.drive.front_diff, front_topo);
+
         self.drive.rear_diff.active_map.throttle_lock = setup.rear_diff_throttle;
         self.drive.rear_diff.active_map.brake_lock = setup.rear_diff_brake;
-        self.drive.front_diff.lock_accel = setup.front_diff_throttle[0].clamp(0.0, 0.99);
-        self.drive.front_diff.lock_decel = setup.front_diff_brake[0].clamp(0.0, 0.99);
-        self.drive.rear_diff.lock_accel = setup.rear_diff_throttle[0].clamp(0.0, 0.99);
-        self.drive.rear_diff.lock_decel = setup.rear_diff_brake[0].clamp(0.0, 0.99);
+        self.drive.rear_diff.active_map.speed_knots_mps = setup.rear_diff_speed_vel;
+        self.drive.rear_diff.active_map.speed_lock = setup.rear_diff_speed_factor;
+        enforce_diff_map_topology(&mut self.drive.rear_diff, rear_topo);
+
+        self.drive.gear_ids = setup.gear_ids;
+        self.drive.final_drive_id = setup.final_drive_id;
+        self.drive.drop_gear_id = setup.drop_gear_id;
+        rebuild_gear_ratios(&mut self.drive);
 
         self.drive.max_brake_pressure_front = setup.max_brake_pressure_front.max(100_000.0);
         self.drive.max_brake_pressure_rear = setup.max_brake_pressure_rear.max(100_000.0);
-        self.drive.handbrake_percentage = setup.handbrake_pct_ngp.clamp(0.05, 1.0);
-        self.engine.als_enabled = (setup.engine_features_ngp & 1) != 0;
+        self.drive.handbrake_percentage = normalize_handbrake_pct(setup.handbrake_pct_ngp);
+        self.engine.als_enabled = self.engine.is_turbo && (setup.engine_features_ngp & 1) != 0;
 
+        let corner_weight_n = self.mass * 9.81 * 0.25;
+        let bs_k_min = self.drive.bumpstop_stiffness_min;
+        let bs_k_max = self.drive.bumpstop_stiffness_max;
+        let bs_k_step = self.drive.bumpstop_stiffness_step;
+        let bs_c_min = self.drive.bumpstop_damping_min;
+        let bs_c_max = self.drive.bumpstop_damping_max;
+        let bs_c_step = self.drive.bumpstop_damping_step;
+        let has_bs_ranges = bs_k_min > 0.0
+            && bs_k_max >= bs_k_min
+            && bs_k_step > 0.0
+            && bs_c_min > 0.0
+            && bs_c_max >= bs_c_min
+            && bs_c_step > 0.0;
         for (i, w) in self.wheels.iter_mut().enumerate() {
             let c = setup.corners[i];
-            w.spring_stiffness = c.spring_stiffness.max(1_000.0);
-            w.helper_stiffness = c.helper_spring_stiffness.max(0.0);
-            w.helper_stroke = (c.helper_spring_length - c.helper_spring_min_length).max(0.0);
-            w.damp_bump_ls = c.damping_bump.max(100.0);
-            w.damp_rebound_ls = c.damping_rebound.max(100.0);
-            w.damp_bump_hs = c.damping_bump_high_speed.max(100.0);
-            w.bump_hs_break = c.bump_high_speed_break.clamp(0.01, 2.0);
-            w.tyre_pressure_pa = c.tyre_pressure_pa.clamp(100_000.0, 450_000.0);
+            let cr = self.setup_ranges.corners[i];
+            w.spring_length = c.spring_length.clamp(0.0, 2.0);
+            w.spring_stiffness = c.spring_stiffness.clamp(0.0, 1_000_000.0);
+            w.helper_spring_length = c.helper_spring_length.clamp(0.0, 2.0);
+            w.helper_stiffness = c.helper_spring_stiffness.clamp(0.0, 1_000_000.0);
+            w.top_mount_slot = c.top_mount_slot;
+            w.strut_platform_height = c.strut_platform_height.clamp(-0.10, 0.20);
+            w.damp_bump_ls = c.damping_bump.clamp(0.0, 1_000_000.0);
+            w.damp_rebound_ls = c.damping_rebound.clamp(0.0, 1_000_000.0);
+            w.damp_bump_hs = c.damping_bump_high_speed.clamp(0.0, 1_000_000.0);
+            w.bump_hs_break = c.bump_high_speed_break.clamp(0.0, 100.0);
+
+            // Per-axle high-speed rebound (`NGP.dll!0x10059ce6–0x10059d56`):
+            // Check raw setup values `> 0.0` FIRST, then clamp per corner via `0x10006610`.
+            let (hs_reb_brk_opt, hs_reb_damp_opt) = if w.is_front {
+                (
+                    raw_setup.high_speed_break_rebound_front_ngp,
+                    raw_setup.high_speed_damping_rebound_front_ngp,
+                )
+            } else {
+                (
+                    raw_setup.high_speed_break_rebound_rear_ngp,
+                    raw_setup.high_speed_damping_rebound_rear_ngp,
+                )
+            };
+            if (self.features_ngp & 0x10000) != 0
+                && let (Some(mut brk), Some(mut damp)) = (hs_reb_brk_opt, hs_reb_damp_opt)
+                && brk.is_finite()
+                && damp.is_finite()
+                && brk > 0.0
+                && damp > 0.0
+            {
+                let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                    &mut brk,
+                    cr.bump_high_speed_break.min,
+                    cr.bump_high_speed_break.max,
+                );
+                let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                    &mut damp,
+                    cr.damping_bump_high_speed.min,
+                    cr.damping_bump_high_speed.max,
+                );
+                w.hs_rebound_enabled = true;
+                w.rebound_hs_break = brk.clamp(0.0, 100.0);
+                w.damp_rebound_hs = damp.clamp(0.0, 1_000_000.0);
+            } else {
+                w.hs_rebound_enabled = false;
+                w.rebound_hs_break = 0.0;
+                w.damp_rebound_hs = 0.0;
+            }
+
+            let p_lo = cr.tyre_pressure.min.min(cr.tyre_pressure.max);
+            let p_hi = cr.tyre_pressure.min.max(cr.tyre_pressure.max);
+            w.tyre_pressure_pa = if p_hi > 0.0 {
+                c.tyre_pressure_pa.clamp(p_lo, p_hi)
+            } else {
+                c.tyre_pressure_pa.clamp(100_000.0, 450_000.0)
+            };
             w.strut.steer_rod_len = c.steering_rod_length.max(0.10);
             w.strut.wheel_axis_inclination = c.wheel_axis_inclination.clamp(-0.35, 0.35);
 
-            if w.is_front {
-                if let Some(k) = setup.bumpstop_stiffness_front_ngp {
-                    w.bumpstop_stiffness = k.max(10_000.0);
-                }
-                if let Some(d) = setup.bumpstop_damping_bump_front_ngp {
-                    w.bumpstop_damping = d.max(500.0);
-                    if let Some(dr) = setup.bumpstop_damping_rebound_front_ngp {
-                        w.bumpstop_rebound_scale = (dr / d.max(1.0)).clamp(0.2, 3.0);
-                    }
-                }
+            // Per-axle NGP bumpstop override (`NGP.dll!0x10059d61–0x10059ea5`):
+            // Requires all 6 positive range settings; explicit `Some(v)` with `v <= 0.0` rejects
+            // the axle override and retains live values, while absent (`None`) keys merge from live
+            // values for partial garage edits. Preserves full uncapped `Cr / Cb` ratio.
+            let (opt_k, opt_cb, opt_cr) = if w.is_front {
+                (
+                    setup.bumpstop_stiffness_front_ngp,
+                    setup.bumpstop_damping_bump_front_ngp,
+                    setup.bumpstop_damping_rebound_front_ngp,
+                )
             } else {
-                if let Some(k) = setup.bumpstop_stiffness_rear_ngp {
-                    w.bumpstop_stiffness = k.max(10_000.0);
-                }
-                if let Some(d) = setup.bumpstop_damping_bump_rear_ngp {
-                    w.bumpstop_damping = d.max(500.0);
-                    if let Some(dr) = setup.bumpstop_damping_rebound_rear_ngp {
-                        w.bumpstop_rebound_scale = (dr / d.max(1.0)).clamp(0.2, 3.0);
-                    }
+                (
+                    setup.bumpstop_stiffness_rear_ngp,
+                    setup.bumpstop_damping_bump_rear_ngp,
+                    setup.bumpstop_damping_rebound_rear_ngp,
+                )
+            };
+            let any_explicit_invalid = [opt_k, opt_cb, opt_cr]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_finite() || v <= 0.0);
+            if has_bs_ranges
+                && !any_explicit_invalid
+                && (opt_k.is_some() || opt_cb.is_some() || opt_cr.is_some())
+            {
+                let cur_k = w.bumpstop_stiffness;
+                let cur_cb = w.bumpstop_damping;
+                let cur_cr = w.bumpstop_damping * w.bumpstop_rebound_scale;
+                let merged_k = opt_k.unwrap_or(cur_k);
+                let merged_cb = opt_cb.unwrap_or(cur_cb);
+                let merged_cr = opt_cr.unwrap_or(cur_cr);
+                if merged_k > 0.0 && merged_cb > 0.0 && merged_cr > 0.0 {
+                    let k_clamped = merged_k.clamp(bs_k_min, bs_k_max);
+                    let cb_clamped = merged_cb.clamp(bs_c_min, bs_c_max);
+                    let cr_clamped = merged_cr.clamp(bs_c_min, bs_c_max);
+                    w.bumpstop_stiffness = k_clamped;
+                    w.bumpstop_damping = cb_clamped;
+                    w.bumpstop_rebound_scale = (cr_clamped / cb_clamped).max(1e-4);
                 }
             }
+
+            recompute_wheel_derived(w, corner_weight_n);
         }
+
+        self.recompute_steering_calibration();
+    }
+
+    /// Recomputes `rack_sign_for_left` and `max_steer_angle_rad` from the current front strut
+    /// geometry and `max_steering_lock` / `steering_rack_ratio`.
+    fn recompute_steering_calibration(&mut self) {
+        let rack_travel = self.max_steering_lock * self.steering_rack_ratio.abs();
+        let (rack_sign_for_left, max_steer_angle_rad) = if self.wheels[0].strut.valid
+            && rack_travel > 0.005
+        {
+            let mid_travel = 0.5 * (self.wheels[0].inner_bump_pos + self.wheels[0].outer_droop_pos);
+            let pose_pos = self.wheels[0].strut.solve(mid_travel, rack_travel);
+            let pose_neg = self.wheels[0].strut.solve(mid_travel, -rack_travel);
+            let sign_for_left = if pose_pos.steer_angle_rad >= pose_neg.steer_angle_rad {
+                1.0
+            } else {
+                -1.0
+            };
+            let full_left_angle = if sign_for_left > 0.0 {
+                pose_pos.steer_angle_rad.abs()
+            } else {
+                pose_neg.steer_angle_rad.abs()
+            };
+            (sign_for_left, full_left_angle.clamp(0.10, 0.90))
+        } else {
+            let steer_arm =
+                (0.5 * (self.wheels[0].steer_arm_radius_m + self.wheels[1].steer_arm_radius_m))
+                    .clamp(0.08, 0.25);
+            let fallback_angle = if rack_travel > 0.01 {
+                (rack_travel / steer_arm).clamp(0.10, 0.78).asin()
+            } else {
+                0.54
+            }
+            .clamp(0.10, 0.80);
+            let sign = if self.steering_rack_ratio >= 0.0 { -1.0 } else { 1.0 };
+            (sign, fallback_angle)
+        };
+        self.rack_sign_for_left = rack_sign_for_left;
+        self.max_steer_angle_rad = max_steer_angle_rad;
     }
 
     /// Extracts the current live configuration back into an editable [`rbr_formats::setup::CarSetupDoc`].
@@ -1142,22 +1503,68 @@ impl CarPhysicsConfig {
         let mut corners = [CornerSetup::default(); 4];
         for (i, w) in self.wheels.iter().enumerate() {
             corners[i] = CornerSetup {
-                spring_length: 0.30,
+                spring_length: w.spring_length,
                 spring_stiffness: w.spring_stiffness,
-                helper_spring_min_length: 0.025,
-                helper_spring_length: 0.025 + w.helper_stroke,
+                helper_spring_min_length: w.helper_spring_min_length,
+                helper_spring_length: w.helper_spring_length,
                 helper_spring_stiffness: w.helper_stiffness,
                 damping_bump: w.damp_bump_ls,
                 damping_rebound: w.damp_rebound_ls,
                 bump_high_speed_break: w.bump_hs_break,
                 damping_bump_high_speed: w.damp_bump_hs,
-                top_mount_slot: 3,
+                top_mount_slot: w.top_mount_slot,
                 steering_rod_length: w.strut.steer_rod_len,
-                strut_platform_height: 0.025,
+                strut_platform_height: w.strut_platform_height,
                 wheel_axis_inclination: w.strut.wheel_axis_inclination,
                 tyre_pressure_pa: w.tyre_pressure_pa,
             };
         }
+
+        let lf_map = self
+            .drive
+            .center_diff
+            .lf_active_map
+            .unwrap_or_default();
+        let has_bs_ranges = self.drive.bumpstop_stiffness_min > 0.0
+            && self.drive.bumpstop_stiffness_max >= self.drive.bumpstop_stiffness_min
+            && self.drive.bumpstop_stiffness_step > 0.0
+            && self.drive.bumpstop_damping_min > 0.0
+            && self.drive.bumpstop_damping_max >= self.drive.bumpstop_damping_min
+            && self.drive.bumpstop_damping_step > 0.0;
+
+        let extract_axle_hs = |w0: &WheelConfig,
+                               w1: &WheelConfig,
+                               r0: &rbr_formats::setup::CornerRanges|
+         -> (Option<f32>, Option<f32>) {
+            if !(w0.hs_rebound_enabled || w1.hs_rebound_enabled) {
+                return (None, None);
+            }
+            let pick = |v0: f32, v1: f32, spec: rbr_formats::setup::RangeSpec| -> f32 {
+                let lo = spec.min.min(spec.max);
+                let hi = spec.min.max(spec.max);
+                if ((v0 - hi).abs() < 1e-6 && v1 > v0) || ((v0 - lo).abs() < 1e-6 && v1 < v0) {
+                    v1
+                } else {
+                    v0
+                }
+            };
+            (
+                Some(pick(
+                    w0.rebound_hs_break,
+                    w1.rebound_hs_break,
+                    r0.bump_high_speed_break,
+                )),
+                Some(pick(
+                    w0.damp_rebound_hs,
+                    w1.damp_rebound_hs,
+                    r0.damping_bump_high_speed,
+                )),
+            )
+        };
+        let (hs_reb_brk_f, hs_reb_damp_f) =
+            extract_axle_hs(&self.wheels[0], &self.wheels[1], &self.setup_ranges.corners[0]);
+        let (hs_reb_brk_r, hs_reb_damp_r) =
+            extract_axle_hs(&self.wheels[2], &self.wheels[3], &self.setup_ranges.corners[2]);
 
         CarSetupDoc {
             name: self.name.clone(),
@@ -1170,25 +1577,42 @@ impl CarPhysicsConfig {
             max_brake_pressure_front: self.drive.max_brake_pressure_front,
             max_brake_pressure_rear: self.drive.max_brake_pressure_rear,
             handbrake_pct_ngp: self.drive.handbrake_percentage,
-            bumpstop_stiffness_front_ngp: Some(self.wheels[0].bumpstop_stiffness),
-            bumpstop_damping_bump_front_ngp: Some(self.wheels[0].bumpstop_damping),
-            bumpstop_damping_rebound_front_ngp: Some(
+            gear_ids: self.drive.gear_ids,
+            final_drive_id: self.drive.final_drive_id,
+            drop_gear_id: self.drive.drop_gear_id,
+            bumpstop_stiffness_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_stiffness),
+            bumpstop_damping_bump_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_damping),
+            bumpstop_damping_rebound_front_ngp: has_bs_ranges.then_some(
                 self.wheels[0].bumpstop_damping * self.wheels[0].bumpstop_rebound_scale,
             ),
-            bumpstop_stiffness_rear_ngp: Some(self.wheels[2].bumpstop_stiffness),
-            bumpstop_damping_bump_rear_ngp: Some(self.wheels[2].bumpstop_damping),
-            bumpstop_damping_rebound_rear_ngp: Some(
+            bumpstop_stiffness_rear_ngp: has_bs_ranges.then_some(self.wheels[2].bumpstop_stiffness),
+            bumpstop_damping_bump_rear_ngp: has_bs_ranges.then_some(self.wheels[2].bumpstop_damping),
+            bumpstop_damping_rebound_rear_ngp: has_bs_ranges.then_some(
                 self.wheels[2].bumpstop_damping * self.wheels[2].bumpstop_rebound_scale,
             ),
+            high_speed_break_rebound_front_ngp: hs_reb_brk_f,
+            high_speed_damping_rebound_front_ngp: hs_reb_damp_f,
+            high_speed_break_rebound_rear_ngp: hs_reb_brk_r,
+            high_speed_damping_rebound_rear_ngp: hs_reb_damp_r,
             engine_features_ngp: u32::from(self.engine.als_enabled),
             center_diff_handbrake_release: self.drive.center_diff_handbrake_release,
             left_foot_brake_threshold: self.drive.left_foot_brake_threshold,
             center_diff_throttle: self.drive.center_diff.active_map.throttle_lock,
             center_diff_brake: self.drive.center_diff.active_map.brake_lock,
+            center_diff_speed_vel: self.drive.center_diff.active_map.speed_knots_mps,
+            center_diff_speed_factor: self.drive.center_diff.active_map.speed_lock,
+            lf_center_diff_throttle: lf_map.throttle_lock,
+            lf_center_diff_brake: lf_map.brake_lock,
+            lf_center_diff_speed_vel: lf_map.speed_knots_mps,
+            lf_center_diff_speed_factor: lf_map.speed_lock,
             front_diff_throttle: self.drive.front_diff.active_map.throttle_lock,
             front_diff_brake: self.drive.front_diff.active_map.brake_lock,
+            front_diff_speed_vel: self.drive.front_diff.active_map.speed_knots_mps,
+            front_diff_speed_factor: self.drive.front_diff.active_map.speed_lock,
             rear_diff_throttle: self.drive.rear_diff.active_map.throttle_lock,
             rear_diff_brake: self.drive.rear_diff.active_map.brake_lock,
+            rear_diff_speed_vel: self.drive.rear_diff.active_map.speed_knots_mps,
+            rear_diff_speed_factor: self.drive.rear_diff.active_map.speed_lock,
             corners,
             ..CarSetupDoc::default()
         }
@@ -1305,16 +1729,28 @@ impl CarPhysicsConfig {
             drive_opts,
         );
 
-        let (drive, progressive_bumpstops, hs_rebound_front, hs_rebound_rear, bumpstop_front, bumpstop_rear) =
-            parse_drive(
-                drive_common,
-                drive_surf,
-                drive_opts,
-                drive_setup,
-                ctrl_common,
-                ctrl_surf,
-                vcu_setup,
-            );
+        let setup_ranges = range_doc
+            .and_then(|d| rbr_formats::setup::CarSetupRanges::from_lsp(d, surface.lsp_stem()).ok())
+            .unwrap_or_default();
+
+        let parsed_drive = parse_drive(
+            drive_common,
+            drive_surf,
+            drive_opts,
+            drive_setup,
+            ctrl_common,
+            ctrl_surf,
+            vcu_setup,
+        );
+        let ParsedDrive {
+            drive,
+            features_ngp,
+            progressive_bumpstops,
+            hs_rebound_front,
+            hs_rebound_rear,
+            bumpstop_front,
+            bumpstop_rear,
+        } = parsed_drive;
 
         // Parse 4 wheels: LF, RF, LB, RB.
         let wheel_specs = [
@@ -1325,18 +1761,18 @@ impl CarPhysicsConfig {
         ];
 
         let corner_weight_n = mass * 9.81 * 0.25;
-        let mut steer_arm_accum = 0.0f32;
-        let mut steer_arm_count = 0usize;
         let mut wheels_vec = Vec::with_capacity(4);
         let bumpstop_limits = (
             drive.bumpstop_stiffness_min,
             drive.bumpstop_stiffness_max,
+            drive.bumpstop_stiffness_step,
             drive.bumpstop_damping_min,
             drive.bumpstop_damping_max,
+            drive.bumpstop_damping_step,
         );
 
-        for (def_name, setup_w_key, setup_sd_key, opt_w_key, setup_tyre_key, brake_tag, is_front, is_left) in
-            wheel_specs
+        for (idx, (def_name, setup_w_key, setup_sd_key, opt_w_key, setup_tyre_key, brake_tag, is_front, is_left)) in
+            wheel_specs.into_iter().enumerate()
         {
             let w_def = find_def("Wheel", def_name);
             let w_setup = setup_root.and_then(|r| r.sub_block(setup_w_key));
@@ -1353,7 +1789,7 @@ impl CarPhysicsConfig {
             } else {
                 bumpstop_rear
             };
-            let (wheel, steer_arm) = parse_wheel(
+            let wheel = parse_wheel(
                 w_def,
                 w_setup,
                 sd_setup,
@@ -1367,54 +1803,17 @@ impl CarPhysicsConfig {
                 is_left,
                 eff_wheel_radius,
                 corner_weight_n,
+                features_ngp,
                 progressive_bumpstops,
                 hs_reb,
                 bs_override,
                 bumpstop_limits,
+                &setup_ranges.corners[idx],
             );
-            if is_front && steer_arm > 0.03 {
-                steer_arm_accum += steer_arm;
-                steer_arm_count += 1;
-            }
             wheels_vec.push(wheel);
         }
 
         let wheels: [WheelConfig; 4] = [wheels_vec[0], wheels_vec[1], wheels_vec[2], wheels_vec[3]];
-
-        // Calibrate steering rack polarity directly against the 3D LF strut kinematics so
-        // `steer > 0` (`+1.0` = full left) ALWAYS steers the front wheels toward `+X` left,
-        // regardless of front-steer vs rear-steer tie-rod layout or stock SteeringRackRatio sign.
-        let rack_travel = max_steering_lock * steering_rack_ratio.abs();
-        let (rack_sign_for_left, max_steer_angle_rad) = if wheels[0].strut.valid && rack_travel > 0.005 {
-            let mid_travel = 0.5 * (wheels[0].inner_bump_pos + wheels[0].outer_droop_pos);
-            let pose_pos = wheels[0].strut.solve(mid_travel, rack_travel);
-            let pose_neg = wheels[0].strut.solve(mid_travel, -rack_travel);
-            let sign_for_left = if pose_pos.steer_angle_rad >= pose_neg.steer_angle_rad {
-                1.0
-            } else {
-                -1.0
-            };
-            let full_left_angle = if sign_for_left > 0.0 {
-                pose_pos.steer_angle_rad.abs()
-            } else {
-                pose_neg.steer_angle_rad.abs()
-            };
-            (sign_for_left, full_left_angle.clamp(0.32, 0.80))
-        } else {
-            let steer_arm = if steer_arm_count > 0 {
-                steer_arm_accum / steer_arm_count as f32
-            } else {
-                0.115
-            };
-            let fallback_angle = if rack_travel > 0.01 {
-                (rack_travel / steer_arm).clamp(0.35, 0.72).asin()
-            } else {
-                0.54
-            }
-            .clamp(0.38, 0.74);
-            let sign = if steering_rack_ratio >= 0.0 { -1.0 } else { 1.0 };
-            (sign, fallback_angle)
-        };
 
         // Derive authentic rally chassis collision envelope from `MountedBody` definitions
         // (`CAR_BUMPER_F`, `CAR_BUMPER_B`, `CAR_WING` in `common.lsp`) and wheel track geometry.
@@ -1447,7 +1846,7 @@ impl CarPhysicsConfig {
             rear_wing_vf,
         };
 
-        Ok(Self {
+        let mut cfg = Self {
             name,
             surface,
             mass,
@@ -1457,8 +1856,8 @@ impl CarPhysicsConfig {
             eff_wheel_radius,
             max_steering_lock,
             steering_rack_ratio,
-            rack_sign_for_left,
-            max_steer_angle_rad,
+            rack_sign_for_left: 1.0,
+            max_steer_angle_rad: 0.54,
             ffb_sensitivity_ngp,
             front_area,
             drag_coeff,
@@ -1469,8 +1868,174 @@ impl CarPhysicsConfig {
             wheels,
             engine,
             drive,
-        })
+            setup_ranges,
+            features_ngp,
+        };
+        cfg.recompute_steering_calibration();
+        Ok(cfg)
     }
+}
+
+fn diff_topology_for(
+    drivetrain: DrivetrainType,
+    is_center: bool,
+    is_front: bool,
+    kind: DiffType,
+) -> rbr_formats::setup::NgpDiffTopology {
+    use rbr_formats::setup::NgpDiffTopology;
+    let active_axle = if is_center {
+        drivetrain == DrivetrainType::Awd
+    } else if is_front {
+        matches!(drivetrain, DrivetrainType::Awd | DrivetrainType::Fwd)
+    } else {
+        matches!(drivetrain, DrivetrainType::Awd | DrivetrainType::Rwd)
+    };
+    if !active_axle {
+        return NgpDiffTopology::Open;
+    }
+    match kind {
+        DiffType::Active => NgpDiffTopology::Active,
+        DiffType::Open | DiffType::None => NgpDiffTopology::Open,
+        DiffType::Mechanical | DiffType::Viscous | DiffType::Spool => NgpDiffTopology::Mechanical,
+    }
+}
+
+/// Enforces `NGP.dll!0x1005d0d0` drivetrain-topology and `*DiffMapLockPct{Min,Max}_NGP` knot
+/// clamping on a differential's active/LFB maps and syncs `lock_accel`/`lock_decel` from knot 0.
+fn enforce_diff_map_topology(
+    diff: &mut DiffConfig,
+    topo: rbr_formats::setup::NgpDiffTopology,
+) {
+    use rbr_formats::setup::NgpDiffTopology;
+    let lo = diff.active_map.lock_min.clamp(0.0, 1.0);
+    let hi = diff.active_map.lock_max.clamp(lo, 1.0);
+    match topo {
+        NgpDiffTopology::Active => {
+            diff.active_map.clamp_knots_to_bounds();
+            if let Some(lf) = &mut diff.lf_active_map {
+                lf.lock_min = lo;
+                lf.lock_max = hi;
+                lf.clamp_knots_to_bounds();
+            }
+        }
+        NgpDiffTopology::Mechanical => {
+            diff.active_map.throttle_lock[0] = diff.active_map.throttle_lock[0].clamp(lo, hi);
+            diff.active_map.brake_lock[0] = diff.active_map.brake_lock[0].clamp(lo, hi);
+            for k in 1..11 {
+                diff.active_map.throttle_lock[k] = 0.0;
+                diff.active_map.brake_lock[k] = 0.0;
+            }
+            diff.active_map.speed_lock = [0.0; 11];
+            if let Some(lf) = &mut diff.lf_active_map {
+                lf.lock_min = lo;
+                lf.lock_max = hi;
+                lf.throttle_lock = [0.0; 11];
+                lf.brake_lock = [0.0; 11];
+                lf.speed_lock = [0.0; 11];
+            }
+        }
+        NgpDiffTopology::Open => {
+            diff.active_map.throttle_lock = [0.0; 11];
+            diff.active_map.brake_lock = [0.0; 11];
+            diff.active_map.speed_lock = [0.0; 11];
+            if let Some(lf) = &mut diff.lf_active_map {
+                lf.lock_min = lo;
+                lf.lock_max = hi;
+                lf.throttle_lock = [0.0; 11];
+                lf.brake_lock = [0.0; 11];
+                lf.speed_lock = [0.0; 11];
+            }
+        }
+    }
+    diff.lock_accel = diff.active_map.throttle_lock[0].clamp(0.0, 0.99);
+    diff.lock_decel = diff.active_map.brake_lock[0].clamp(0.0, 0.99);
+}
+
+/// Rebuilds `final_drive_ratio`, `drop_gear_ratio`, and `gear_ratios` from `drive.gear_table`,
+/// `drive.gear_ids`, `drive.final_drive_id`, `drive.drop_gear_id`, and `drive.num_gears`.
+fn rebuild_gear_ratios(drive: &mut DriveConfig) {
+    let ratio_gear_over_pinion = |slot: usize| -> f32 {
+        drive
+            .gear_table
+            .get(slot)
+            .map_or(0.0, |&(p, g)| if p.abs() > 1e-4 { g / p } else { 0.0 })
+    };
+    let ratio_pinion_over_gear = |slot: usize| -> f32 {
+        drive
+            .gear_table
+            .get(slot)
+            .map_or(1.0, |&(p, g)| if g.abs() > 1e-4 { p / g } else { 1.0 })
+    };
+
+    let mut final_drive_ratio = ratio_gear_over_pinion(drive.final_drive_id as usize).abs();
+    if final_drive_ratio < 0.2 {
+        final_drive_ratio = 3.9;
+    }
+    let mut drop_gear_ratio = ratio_pinion_over_gear(drive.drop_gear_id as usize).abs();
+    if drop_gear_ratio < 0.2 {
+        drop_gear_ratio = 1.0;
+    }
+
+    let num_gears = drive.num_gears.clamp(4, 9);
+    let mut gear_ratios = Vec::with_capacity(num_gears);
+    for g in 0..num_gears {
+        let slot = drive
+            .gear_ids
+            .get(g)
+            .copied()
+            .map_or(g + 1, |id| id as usize);
+        let raw_ratio = ratio_gear_over_pinion(slot);
+        gear_ratios.push(raw_ratio * final_drive_ratio * drop_gear_ratio);
+    }
+    let has_valid_forward = gear_ratios.get(2).is_some_and(|&r| r > 2.0);
+    if !has_valid_forward {
+        gear_ratios = vec![-12.0, 0.0, 12.5, 8.8, 6.6, 5.2, 4.3, 3.7];
+    }
+    drive.final_drive_ratio = final_drive_ratio;
+    drive.drop_gear_ratio = drop_gear_ratio;
+    drive.gear_ratios = gear_ratios;
+}
+
+/// Recomputes all wheel fields derived from setup parameters (`top_mount_vf`, `strut.top_mount_vf`,
+/// `strut.strut_dim_z_eff`, `helper_stroke`, `helper_travel`, `bumpstop_range`, and 1G equilibrium
+/// `droop_strut_len` under `RBR!0x0052e090`). Shared by [`parse_wheel`] and [`CarPhysicsConfig::apply_setup`].
+fn recompute_wheel_derived(w: &mut WheelConfig, corner_weight_n: f32) {
+    let slot_count = (w.top_mount_slot_count as usize).clamp(1, 8);
+    let clamped_slot = (w.top_mount_slot as usize).min(slot_count - 1);
+    w.top_mount_slot = clamped_slot as u32;
+    w.top_mount_vf = w.top_mount_slots[clamped_slot];
+    w.strut.top_mount_vf = w.top_mount_vf;
+    w.strut.strut_dim_z_eff = w.strut_dim_z + w.strut_platform_height;
+
+    // Exact `NGP.dll!0x10059a94–0x10059ab4`: helper solid height is always derived as
+    // `0.4 * HelperSpringLength` (ignoring stale authored `HelperSpringMinLength` values).
+    w.helper_spring_min_length = (w.helper_spring_length * 0.4).clamp(0.0, w.helper_spring_length);
+    w.helper_stroke = (w.helper_spring_length - w.helper_spring_min_length).max(0.0);
+    w.helper_travel = if w.helper_stiffness > 1.0 && w.helper_stroke > 1e-4 {
+        (w.helper_stroke * (1.0 + w.helper_stiffness / w.spring_stiffness)).clamp(0.0, 0.25)
+    } else {
+        0.0
+    };
+
+    w.bumpstop_range = if w.strut_platform_height >= 0.0 && w.strut_platform_height <= 0.05 {
+        (0.05 - w.strut_platform_height).max(0.0)
+    } else {
+        0.0
+    };
+
+    // Exact 1G equilibrium `strut_travel` under `RBR!0x0052e090` (`SpringLength` + helper series
+    // + coil-bind) so resting ride height tracks live changes to `spring_length`, `spring_stiffness`,
+    // `helper_*`, and `top_mount_vf.z`.
+    let f_bind = w.helper_stroke * w.helper_stiffness;
+    let static_travel_1g = if w.helper_stiffness > 1.0 && w.helper_stroke > 1e-6 && corner_weight_n < f_bind {
+        let k_series =
+            (w.spring_stiffness * w.helper_stiffness) / (w.spring_stiffness + w.helper_stiffness);
+        w.spring_length + w.helper_spring_length - corner_weight_n / k_series
+    } else {
+        w.spring_length + w.helper_spring_min_length - corner_weight_n / w.spring_stiffness
+    };
+    let static_sag = (w.outer_droop_pos - static_travel_1g).clamp(0.02, w.max_travel * 0.85);
+    w.droop_strut_len = (w.top_mount_vf.z - w.static_hub_z_vf + static_sag).clamp(0.28, 0.90);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1699,11 +2264,32 @@ fn parse_engine(
     }
 }
 
+/// Normalizes `HandbrakePercentage_NGP` identically to `NGP.dll!0x100452e0/0x10045546`:
+/// nonpositive or non-finite values fall back to `1.0`; values in `(0.0, 1.0]` are kept exact.
+#[inline]
+fn normalize_handbrake_pct(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        1.0
+    } else {
+        v.min(1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct BumpstopAxleOverride {
     stiffness: Option<f32>,
     damping_bump: Option<f32>,
     damping_rebound: Option<f32>,
+}
+
+struct ParsedDrive {
+    drive: DriveConfig,
+    features_ngp: u32,
+    progressive_bumpstops: bool,
+    hs_rebound_front: (Option<f32>, Option<f32>),
+    hs_rebound_rear: (Option<f32>, Option<f32>),
+    bumpstop_front: BumpstopAxleOverride,
+    bumpstop_rear: BumpstopAxleOverride,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1715,14 +2301,7 @@ fn parse_drive(
     ctrl_common: Option<LspBlock<'_>>,
     ctrl_surf: Option<LspBlock<'_>>,
     vcu_setup: Option<LspBlock<'_>>,
-) -> (
-    DriveConfig,
-    bool,
-    (f32, f32),
-    (f32, f32),
-    BumpstopAxleOverride,
-    BumpstopAxleOverride,
-) {
+) -> ParsedDrive {
     let f64_drv = |key: &str| -> Option<f64> {
         drive_setup
             .and_then(|b| b.field_f64(key))
@@ -1741,6 +2320,7 @@ fn parse_drive(
     let features_ngp = drive_opts
         .and_then(|b| b.field_f64("Features_NGP"))
         .map(|v| v.round() as u32);
+    let features_ngp_raw = features_ngp.unwrap_or(0);
 
     let (drivetrain, center_kind, front_kind, rear_kind, progressive_bumpstops) =
         if let Some(feat) = features_ngp {
@@ -1796,11 +2376,13 @@ fn parse_drive(
             .map_or(default, |v| v as f32)
     };
 
-    let parse_active_map = |prefix: &str, opt_prefix: &str| -> ActiveDiffMap {
+    let parse_active_map = |prefix: &str, opt_prefix: &str, def_t0: f32, def_b0: f32| -> ActiveDiffMap {
         let mut m = ActiveDiffMap::default();
         for i in 0..11 {
-            m.throttle_lock[i] = vcu_f(&format!("{prefix}DiffThrottle_{i:02}"), 0.0).clamp(0.0, 1.0);
-            m.brake_lock[i] = vcu_f(&format!("{prefix}DiffBrake_{i:02}"), 0.0).clamp(0.0, 1.0);
+            let t_def = if i == 0 && vcu_setup.is_none() { def_t0 } else { 0.0 };
+            let b_def = if i == 0 && vcu_setup.is_none() { def_b0 } else { 0.0 };
+            m.throttle_lock[i] = vcu_f(&format!("{prefix}DiffThrottle_{i:02}"), t_def).clamp(0.0, 1.0);
+            m.brake_lock[i] = vcu_f(&format!("{prefix}DiffBrake_{i:02}"), b_def).clamp(0.0, 1.0);
             m.speed_knots_mps[i] =
                 vcu_f(&format!("{prefix}SpeedMapVelocity_{i:02}"), m.speed_knots_mps[i]).max(0.0);
             m.speed_lock[i] = vcu_f(&format!("{prefix}SpeedMapFactor_{i:02}"), 0.0).clamp(0.0, 1.0);
@@ -1814,35 +2396,47 @@ fn parse_drive(
         m
     };
 
-    let center_active_map = parse_active_map("Center", "Center");
-    let lf_center_map = parse_active_map("LFCenter", "Center");
-    let front_active_map = parse_active_map("Front", "Front");
-    let rear_active_map = parse_active_map("Rear", "Rear");
+    let center_active_map = parse_active_map("Center", "Center", 0.35, 0.25);
+    let lf_center_map = parse_active_map("LFCenter", "Center", 0.0, 0.0);
+    let front_active_map = parse_active_map("Front", "Front", 0.30, 0.20);
+    let rear_active_map = parse_active_map("Rear", "Rear", 0.45, 0.30);
 
-    let center_diff = DiffConfig {
+    let mut center_diff = DiffConfig {
         kind: center_kind,
         preload_torque: f64_drv("CenterDiffMaxTorque").unwrap_or(0.0).max(0.0) as f32,
-        lock_accel: vcu_f("CenterDiffThrottle_00", 0.35).clamp(0.0, 0.99),
-        lock_decel: vcu_f("CenterDiffBrake_00", 0.25).clamp(0.0, 0.99),
+        lock_accel: 0.0,
+        lock_decel: 0.0,
         active_map: center_active_map,
         lf_active_map: Some(lf_center_map),
     };
-    let front_diff = DiffConfig {
+    enforce_diff_map_topology(
+        &mut center_diff,
+        diff_topology_for(drivetrain, true, false, center_kind),
+    );
+    let mut front_diff = DiffConfig {
         kind: front_kind,
         preload_torque: f64_drv("FrontDiffMaxTorque").unwrap_or(0.0).max(0.0) as f32,
-        lock_accel: vcu_f("FrontDiffThrottle_00", 0.30).clamp(0.0, 0.99),
-        lock_decel: vcu_f("FrontDiffBrake_00", 0.20).clamp(0.0, 0.99),
+        lock_accel: 0.0,
+        lock_decel: 0.0,
         active_map: front_active_map,
         lf_active_map: None,
     };
-    let rear_diff = DiffConfig {
+    enforce_diff_map_topology(
+        &mut front_diff,
+        diff_topology_for(drivetrain, false, true, front_kind),
+    );
+    let mut rear_diff = DiffConfig {
         kind: rear_kind,
         preload_torque: f64_drv("RearDiffMaxTorque").unwrap_or(0.0).max(0.0) as f32,
-        lock_accel: vcu_f("RearDiffThrottle_00", 0.45).clamp(0.0, 0.99),
-        lock_decel: vcu_f("RearDiffBrake_00", 0.30).clamp(0.0, 0.99),
+        lock_accel: 0.0,
+        lock_decel: 0.0,
         active_map: rear_active_map,
         lf_active_map: None,
     };
+    enforce_diff_map_topology(
+        &mut rear_diff,
+        diff_topology_for(drivetrain, false, false, rear_kind),
+    );
 
     // `TorqueSplit_NGP` applies when `Features_NGP & 0xF == 7` (AWD with torque split):
     // `NGP!0x10045920` assigns `split` to rear wheels and `1 - split` to front wheels.
@@ -1854,7 +2448,7 @@ fn parse_drive(
         0.50
     };
 
-    // Parse GearList00..24 (Pinion, Gear) from DriveOptions.
+    // Parse GearList00..23 (Pinion, Gear) from DriveOptions.
     let mut gear_table: Vec<(f32, f32)> = Vec::new();
     if let Some(opts) = drive_opts {
         for i in 0..24 {
@@ -1874,65 +2468,35 @@ fn parse_drive(
         .round()
         .clamp(4.0, 9.0) as usize;
 
-    let ratio_gear_over_pinion = |slot: usize| -> f32 {
-        gear_table
-            .get(slot)
-            .map_or(0.0, |&(p, g)| if p.abs() > 1e-4 { g / p } else { 0.0 })
-    };
-    let ratio_pinion_over_gear = |slot: usize| -> f32 {
-        gear_table
-            .get(slot)
-            .map_or(1.0, |&(p, g)| if g.abs() > 1e-4 { p / g } else { 1.0 })
-    };
-
     let final_drive_id = f64_drv("FinalDriveId")
         .or_else(|| drive_opts.and_then(|b| b.field_f64("FinalDriveOptionsMin")))
         .unwrap_or(9.0)
-        .round() as usize;
+        .round()
+        .max(0.0) as u32;
     let drop_gear_id = f64_drv("DropGearId")
         .or_else(|| drive_opts.and_then(|b| b.field_f64("DropGearOptionsMin")))
-        .unwrap_or(10.0)
-        .round() as usize;
+        .unwrap_or(11.0)
+        .round()
+        .max(0.0) as u32;
 
-    let mut final_drive_ratio = ratio_gear_over_pinion(final_drive_id).abs();
-    if final_drive_ratio < 0.2 {
-        final_drive_ratio = 3.9;
-    }
-    let mut drop_gear_ratio = ratio_pinion_over_gear(drop_gear_id).abs();
-    if drop_gear_ratio < 0.2 {
-        drop_gear_ratio = 1.0;
-    }
-
-    let mut gear_ratios = Vec::with_capacity(num_gears);
-    for g in 0..num_gears {
-        let slot = f64_drv(&format!("GearId{g}")).map(|v| v.round() as usize);
-        let raw_ratio = if let Some(s) = slot {
-            ratio_gear_over_pinion(s)
-        } else {
-            // Standard slot order if GearId is omitted: slot 1=R, 2=N, 3..=1st..6th
-            ratio_gear_over_pinion(g + 1)
-        };
-        gear_ratios.push(raw_ratio * final_drive_ratio * drop_gear_ratio);
-    }
-
-    // Sanity fallback if gear table was missing (e.g. incomplete custom pack).
-    let has_valid_forward = gear_ratios.get(2).is_some_and(|&r| r > 2.0);
-    if !has_valid_forward {
-        gear_ratios = vec![-12.0, 0.0, 12.5, 8.8, 6.6, 5.2, 4.3, 3.7];
+    let mut gear_ids = [1u32, 2, 3, 4, 5, 6, 7, 8];
+    for (g, slot_out) in gear_ids.iter_mut().enumerate() {
+        if let Some(v) = f64_drv(&format!("GearId{g}")) {
+            *slot_out = v.round().max(0.0) as u32;
+        }
     }
 
     let max_brake_pressure_front = f64_drv("MaxBrakePressureFront")
         .unwrap_or(4_500_000.0)
-        .max(500_000.0) as f32;
+        .max(100_000.0) as f32;
     let max_brake_pressure_rear = f64_drv("MaxBrakePressureRear")
         .unwrap_or(2_200_000.0)
-        .max(250_000.0) as f32;
+        .max(100_000.0) as f32;
     let max_handbrake_pressure = f64_drv("MaxHandbrakePressure")
         .unwrap_or(8_000_000.0)
         .max(500_000.0) as f32;
-    let handbrake_percentage = f64_drv("HandbrakePercentage_NGP")
-        .unwrap_or(0.65)
-        .clamp(0.1, 1.5) as f32;
+    let handbrake_percentage =
+        normalize_handbrake_pct(f64_drv("HandbrakePercentage_NGP").unwrap_or(1.0) as f32);
     let brake_pad_cof = f64_drv("MidBrakeTempCOF_NGP")
         .or_else(|| f64_drv("LowBrakeTempCOF_NGP"))
         .unwrap_or(0.55)
@@ -1945,12 +2509,12 @@ fn parse_drive(
         .unwrap_or(0.0027) as f32;
 
     let hs_rebound_front = (
-        f64_drv("HighSpeedBreakReboundFront_NGP").unwrap_or(0.30) as f32,
-        f64_drv("HighSpeedDampingReboundFront_NGP").unwrap_or(0.0) as f32,
+        f64_drv("HighSpeedBreakReboundFront_NGP").map(|v| v as f32),
+        f64_drv("HighSpeedDampingReboundFront_NGP").map(|v| v as f32),
     );
     let hs_rebound_rear = (
-        f64_drv("HighSpeedBreakReboundRear_NGP").unwrap_or(0.30) as f32,
-        f64_drv("HighSpeedDampingReboundRear_NGP").unwrap_or(0.0) as f32,
+        f64_drv("HighSpeedBreakReboundRear_NGP").map(|v| v as f32),
+        f64_drv("HighSpeedDampingReboundRear_NGP").map(|v| v as f32),
     );
 
     // Parse NGP 7.5 brake temperature fade & wear curves (`RBR!0x00504060` + `0x00503f60`).
@@ -2062,27 +2626,34 @@ fn parse_drive(
         damping_rebound: f64_drv("BumpStopDampingReboundRear_NGP").map(|v| v as f32),
     };
 
+    // `NGP.dll!0x1005b869–0x1005b938`: `TyrePerformancePct{T,G,S}_NGP` is `0` when omitted or
+    // disabled (leaving stiffness unscaled) and positive (e.g. `90..115`) when active.
     let tyre_perf_pct_tarmac = drive_opts
         .and_then(|b| b.field_f64("TyrePerformancePctT_NGP"))
-        .map_or(100.0, |v| (v as f32).clamp(50.0, 150.0));
+        .map_or(100.0, |v| (v as f32).clamp(0.0, 200.0));
     let tyre_perf_pct_gravel = drive_opts
         .and_then(|b| b.field_f64("TyrePerformancePctG_NGP"))
-        .map_or(100.0, |v| (v as f32).clamp(50.0, 150.0));
+        .map_or(100.0, |v| (v as f32).clamp(0.0, 200.0));
     let tyre_perf_pct_snow = drive_opts
         .and_then(|b| b.field_f64("TyrePerformancePctS_NGP"))
-        .map_or(100.0, |v| (v as f32).clamp(50.0, 150.0));
+        .map_or(100.0, |v| (v as f32).clamp(0.0, 200.0));
 
-    let cfg = DriveConfig {
+    let mut cfg = DriveConfig {
         drivetrain,
         center_diff,
         front_diff,
         rear_diff,
         center_torque_split_rear,
-        center_diff_handbrake_release: vcu_f("CenterDiffHandbrakeRelease", 0.5).clamp(0.05, 1.0),
-        left_foot_brake_threshold: vcu_f("LeftFootBrakeThreshold", 0.2).clamp(0.05, 0.95),
-        gear_ratios,
-        final_drive_ratio,
-        drop_gear_ratio,
+        center_diff_handbrake_release: vcu_f("CenterDiffHandbrakeRelease", 0.5).clamp(0.0, 1.0),
+        left_foot_brake_threshold: vcu_f("LeftFootBrakeThreshold", 0.2).clamp(0.0, 1.0),
+        gear_ratios: Vec::new(),
+        gear_table,
+        gear_ids,
+        final_drive_id,
+        drop_gear_id,
+        num_gears,
+        final_drive_ratio: 3.9,
+        drop_gear_ratio: 1.0,
         gearbox_inertia_in: f64_drv("GearBoxInertiaIn").unwrap_or(0.02) as f32,
         gearbox_inertia_out: f64_drv("GearBoxInertiaOut").unwrap_or(0.01) as f32,
         shift_latency_s: f64_drv("ShiftLatency_NGP").unwrap_or(0.10).clamp(0.02, 0.45) as f32,
@@ -2109,15 +2680,17 @@ fn parse_drive(
         tyre_perf_pct_gravel,
         tyre_perf_pct_snow,
     };
+    rebuild_gear_ratios(&mut cfg);
 
-    (
-        cfg,
+    ParsedDrive {
+        drive: cfg,
+        features_ngp: features_ngp_raw,
         progressive_bumpstops,
         hs_rebound_front,
         hs_rebound_rear,
         bumpstop_front,
         bumpstop_rear,
-    )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2135,32 +2708,53 @@ fn parse_wheel(
     is_left: bool,
     eff_wheel_radius: f32,
     corner_weight_n: f32,
+    features_ngp: u32,
     progressive_bumpstop: bool,
-    hs_rebound: (f32, f32),
+    hs_rebound: (Option<f32>, Option<f32>),
     bs_override: BumpstopAxleOverride,
-    bs_limits: (f32, f32, f32, f32),
-) -> (WheelConfig, f32) {
+    bs_limits: (f32, f32, f32, f32, f32, f32),
+    corner_ranges: &rbr_formats::setup::CornerRanges,
+) -> WheelConfig {
     let sd_def = w_def.and_then(|b| b.sub_block("SpringDamper"));
     let tyre_def = w_def.and_then(|b| b.sub_block("Tyre"));
 
     let sign_x = if is_left { 1.0f32 } else { -1.0f32 };
     let default_y = if is_front { -2.45f32 } else { 0.0f32 };
 
+    let fallback_top = w_def
+        .and_then(|b| b.field_vec3("vecTopMount_VF"))
+        .map_or(Vec3::new(sign_x * 0.55, default_y, 0.70), |v| {
+            Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32)
+        });
+    let mut top_mount_slots = [fallback_top; 8];
+    let mut top_mount_slot_count = 0usize;
+    if let Some(opt) = w_opt {
+        // In RBR `r_*.lsp` (`WheelOptions*`), `nTopMountPositions` is the maximum zero-based
+        // slot index (e.g. `0` = 1 slot `vecTopMount00`, `6` = 7 slots `vecTopMount00..06`).
+        let declared_count = opt
+            .field_i64("nTopMountPositions")
+            .map_or(8usize, |n| (n.clamp(0, 7) as usize) + 1);
+        for s in 0..8 {
+            if let Some(v) = opt.field_vec3(&format!("vecTopMount{s:02}")) {
+                top_mount_slots[s] = Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32);
+                top_mount_slot_count = top_mount_slot_count.max(s + 1);
+            } else if s > 0 && top_mount_slot_count > 0 {
+                top_mount_slots[s] = top_mount_slots[0];
+            }
+        }
+        if top_mount_slot_count > 0 {
+            top_mount_slot_count = top_mount_slot_count.max(declared_count).min(8);
+        }
+    }
+    if top_mount_slot_count == 0 {
+        top_mount_slot_count = 1;
+    }
     let slot = w_setup
         .and_then(|b| b.field_f64("TopMountSlot"))
         .unwrap_or(0.0)
         .round()
-        .clamp(0.0, 7.0) as usize;
-    let top_mount_raw = w_opt
-        .and_then(|b| b.field_vec3(&format!("vecTopMount{slot:02}")))
-        .or_else(|| w_opt.and_then(|b| b.field_vec3("vecTopMount00")))
-        .or_else(|| w_def.and_then(|b| b.field_vec3("vecTopMount_VF")))
-        .unwrap_or([f64::from(sign_x * 0.55), f64::from(default_y), 0.70]);
-    let top_mount_vf = Vec3::new(
-        top_mount_raw[0] as f32,
-        top_mount_raw[1] as f32,
-        top_mount_raw[2] as f32,
-    );
+        .clamp(0.0, (top_mount_slot_count - 1) as f64) as usize;
+    let top_mount_vf = top_mount_slots[slot];
 
     let joint_mount = w_def
         .and_then(|b| b.field_vec3("vecJointMount_VF"))
@@ -2219,7 +2813,8 @@ fn parse_wheel(
         .unwrap_or(0.465) as f32;
     let platform_height = w_setup
         .and_then(|b| b.field_f64("StrutPlatformHeight"))
-        .unwrap_or(0.0) as f32;
+        .unwrap_or(0.0)
+        .clamp(-0.10, 0.20) as f32;
     let wheel_axis_inclination = w_setup
         .and_then(|b| b.field_f64("WheelAxisInclination"))
         .or_else(|| {
@@ -2244,127 +2839,182 @@ fn parse_wheel(
 
     let steer_arm = rod_mount_sf.map_or(0.115f32, |v| v.y.abs());
 
-    let hub_offset = tyre_def
-        .and_then(|b| b.field_f64("HubOffset_NGP"))
-        .or_else(|| tyre_def.and_then(|b| b.field_f64("HubOffset")))
-        .unwrap_or(0.0) as f32;
+    let finite_f32_opt = |v: Option<f64>| -> Option<f32> {
+        v.map(|x| x as f32).filter(|x| x.is_finite())
+    };
+    let hub_offset = finite_f32_opt(
+        tyre_def
+            .and_then(|b| b.field_f64("HubOffset_NGP"))
+            .or_else(|| tyre_def.and_then(|b| b.field_f64("HubOffset"))),
+    )
+    .unwrap_or(0.0);
 
     let tyre_override = WheelTyreOverride {
-        performance: tyre_def.and_then(|b| b.field_f64("Performance_NGP")).map(|v| v as f32),
-        carcass_radius: tyre_def.and_then(|b| b.field_f64("CarcassRadius_NGP")).map(|v| v as f32),
-        tread_depth: tyre_def.and_then(|b| b.field_f64("TreadDepth_NGP")).map(|v| v as f32),
-        carcass_width: tyre_def.and_then(|b| b.field_f64("CarcassWidth_NGP")).map(|v| v as f32),
-        tread_width: tyre_def.and_then(|b| b.field_f64("TreadWidth_NGP")).map(|v| v as f32),
-        sidewall_height: tyre_def.and_then(|b| b.field_f64("SideWallHeight_NGP")).map(|v| v as f32),
-        tread_coverage: tyre_def.and_then(|b| b.field_f64("TreadCoverage_NGP")).map(|v| v as f32),
-        carcass_stiffness_lateral: tyre_def
-            .and_then(|b| b.field_f64("CarcassStiffnessLateral_NGP"))
-            .map(|v| v as f32),
-        carcass_stiffness_torsional: tyre_def
-            .and_then(|b| b.field_f64("CarcassStiffnessTorsional_NGP"))
-            .map(|v| v as f32),
-        carcass_stiffness_vertical: tyre_def
-            .and_then(|b| b.field_f64("CarcassStiffnessVertical_NGP"))
-            .map(|v| v as f32),
+        performance: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("Performance_NGP"))),
+        pressure_func_ftr: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("PressureFuncFtr_NGP")),
+        ),
+        carcass_radius: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("CarcassRadius_NGP"))),
+        tread_depth: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("TreadDepth_NGP"))),
+        carcass_thickness: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("CarcassThickness_NGP")),
+        ),
+        carcass_width: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("CarcassWidth_NGP"))),
+        tread_width: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("TreadWidth_NGP"))),
+        sidewall_height: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("SideWallHeight_NGP"))),
+        tread_coverage: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("TreadCoverage_NGP"))),
+        carcass_stiffness_lateral: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("CarcassStiffnessLateral_NGP")),
+        ),
+        carcass_stiffness_torsional: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("CarcassStiffnessTorsional_NGP")),
+        ),
+        carcass_stiffness_vertical: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("CarcassStiffnessVertical_NGP")),
+        ),
         hub_offset: Some(hub_offset),
     };
-    let tyre_pressure_pa = tyre_setup
-        .and_then(|b| b.field_f64("Pressure"))
-        .unwrap_or(200_000.0)
-        .clamp(120_000.0, 380_000.0) as f32;
+    let raw_pressure = finite_f32_opt(tyre_setup.and_then(|b| b.field_f64("Pressure")))
+        .unwrap_or(200_000.0);
+    let p_lo = corner_ranges.tyre_pressure.min.min(corner_ranges.tyre_pressure.max);
+    let p_hi = corner_ranges.tyre_pressure.min.max(corner_ranges.tyre_pressure.max);
+    let tyre_pressure_pa = if p_hi > 0.0 {
+        raw_pressure.clamp(p_lo, p_hi)
+    } else {
+        raw_pressure.clamp(120_000.0, 380_000.0)
+    };
 
-    let carcass_r = tyre_override.carcass_radius;
-    let tread_d = tyre_override.tread_depth.unwrap_or(0.01);
+    let eff_r = if eff_wheel_radius.is_finite() {
+        eff_wheel_radius.clamp(0.22, 0.44)
+    } else {
+        0.315
+    };
+    let carcass_r = tyre_override
+        .carcass_radius
+        .filter(|&v| v.is_finite() && v > 0.1)
+        .map(|v| v.min(2.0));
+    let tread_d = tyre_override
+        .tread_depth
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map_or(0.01, |v| v.clamp(0.001, 0.25));
     let radius = carcass_r
-        .map_or(eff_wheel_radius, |cr| cr + tread_d)
+        .map_or(eff_r, |cr| cr + tread_d)
         .clamp(0.22, 0.44);
 
-    let inv_w_mass = w_def
-        .and_then(|b| b.field_f64("InverseMass"))
-        .unwrap_or(1.0 / 32.0)
-        .max(1e-4) as f32;
+    let inv_w_mass = finite_f32_opt(w_def.and_then(|b| b.field_f64("InverseMass")))
+        .filter(|&v| v > 1e-4)
+        .unwrap_or(1.0 / 32.0);
     let unsprung_mass = (1.0 / inv_w_mass).clamp(12.0, 70.0);
     // Thin-ring + hub rotational inertia approximation: ~0.65 * m_wheel * r^2
     let spin_inertia = (0.65 * unsprung_mass * radius * radius).clamp(0.7, 3.2);
 
-    let spring_stiffness = sd_setup
-        .and_then(|b| b.field_f64("SpringStiffness"))
-        .unwrap_or(36_000.0)
-        .clamp(10_000.0, 150_000.0) as f32;
-    let helper_stiffness = sd_setup
-        .and_then(|b| b.field_f64("HelperSpringStiffness"))
-        .unwrap_or(0.0)
-        .max(0.0) as f32;
-    let helper_length = sd_setup
-        .and_then(|b| b.field_f64("HelperSpringLength"))
-        .unwrap_or(0.06)
-        .clamp(0.0, 0.25) as f32;
-    let helper_min_length = sd_setup
-        .and_then(|b| b.field_f64("HelperSpringMinLength"))
-        .unwrap_or(f64::from(helper_length * 0.4))
-        .clamp(0.0, f64::from(helper_length)) as f32;
-    let helper_stroke = (helper_length - helper_min_length).max(0.0);
-    // Exact `0x0052e090` coil-bind point: helper reaches solid height when series force equals
-    // `helper_stroke * helper_stiffness`, which occurs at total compression `helper_stroke * (1 + k_h / k_m)`.
-    let helper_travel = if helper_stiffness > 1.0 && helper_stroke > 1e-4 {
-        (helper_stroke * (1.0 + helper_stiffness / spring_stiffness)).clamp(0.0, 0.25)
-    } else {
-        0.0
+    // Exact `NGP.dll!0x100599d0–0x10059bc0` corner SpringDamper bounds enforcement via `0x10006610`.
+    let clamp_sd_range = |mut v: f32, spec: rbr_formats::setup::RangeSpec, lo: f32, hi: f32| -> f32 {
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(&mut v, spec.min, spec.max);
+        v.clamp(lo, hi)
     };
+    let spring_length = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("SpringLength"))).unwrap_or(0.260),
+        corner_ranges.spring_length,
+        0.0,
+        2.0,
+    );
+    let spring_stiffness = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("SpringStiffness"))).unwrap_or(36_000.0),
+        corner_ranges.spring_stiffness,
+        0.0,
+        1_000_000.0,
+    );
+    let helper_stiffness = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringStiffness"))).unwrap_or(0.0),
+        corner_ranges.helper_spring_stiffness,
+        0.0,
+        1_000_000.0,
+    );
+    let helper_length = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringLength"))).unwrap_or(0.06),
+        corner_ranges.helper_spring_length,
+        0.0,
+        2.0,
+    );
+    let helper_min_length = finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringMinLength")))
+        .unwrap_or(helper_length * 0.4)
+        .clamp(0.0, helper_length);
 
-    let inner_bump = sd_def
-        .and_then(|b| b.field_f64("InnerBumpRubberPos"))
-        .or_else(|| w_opt.and_then(|b| b.field_f64("InnerBumpRubberPos")))
-        .unwrap_or(0.15) as f32;
-    let outer_droop = sd_def
-        .and_then(|b| b.field_f64("OuterBumpRubberPos"))
-        .or_else(|| w_opt.and_then(|b| b.field_f64("OuterBumpRubberPos")))
-        .unwrap_or(0.34) as f32;
-    let droop_stiffness = sd_def
-        .and_then(|b| b.field_f64("DroopStiffness"))
+    let inner_bump = finite_f32_opt(
+        sd_def
+            .and_then(|b| b.field_f64("InnerBumpRubberPos"))
+            .or_else(|| w_opt.and_then(|b| b.field_f64("InnerBumpRubberPos"))),
+    )
+    .unwrap_or(0.15)
+    .clamp(0.01, 0.80);
+    let outer_droop = finite_f32_opt(
+        sd_def
+            .and_then(|b| b.field_f64("OuterBumpRubberPos"))
+            .or_else(|| w_opt.and_then(|b| b.field_f64("OuterBumpRubberPos"))),
+    )
+    .unwrap_or(0.34)
+    .clamp(inner_bump + 0.05, 1.20);
+    let droop_stiffness = finite_f32_opt(sd_def.and_then(|b| b.field_f64("DroopStiffness")))
         .unwrap_or(600_000.0)
-        .clamp(50_000.0, 1_200_000.0) as f32;
+        .clamp(50_000.0, 1_200_000.0);
     let max_travel = (outer_droop - inner_bump).clamp(0.12, 0.34);
-
-    // Static ride height places the tyre contact patch at z = 0 in `_VF` car space
-    // (`static_hub_z_vf = radius`), computing exact static sag through the C0-continuous
-    // helper + main spring curve (`0x0052e090`).
-    let f_bind = helper_stroke * helper_stiffness;
-    let static_sag = if helper_travel > 1e-4 && helper_stiffness > 1.0 {
-        let k_series = (spring_stiffness * helper_stiffness) / (spring_stiffness + helper_stiffness);
-        if corner_weight_n <= f_bind {
-            corner_weight_n / k_series
-        } else {
-            helper_travel + (corner_weight_n - f_bind) / spring_stiffness
-        }
-    } else {
-        corner_weight_n / spring_stiffness
-    }
-    .clamp(0.03, max_travel * 0.65);
     let static_hub_z_vf = radius;
-    let droop_strut_len = (top_mount_vf.z - static_hub_z_vf + static_sag).clamp(0.28, 0.85);
 
-    let damp_bump_ls = sd_setup
-        .and_then(|b| b.field_f64("DampingBump"))
-        .unwrap_or(3800.0)
-        .clamp(600.0, 18_000.0) as f32;
-    let damp_bump_hs = sd_setup
-        .and_then(|b| b.field_f64("DampingBumpHighSpeed"))
-        .unwrap_or(f64::from(damp_bump_ls * 0.72))
-        .clamp(500.0, 18_000.0) as f32;
-    let bump_hs_break = sd_setup
-        .and_then(|b| b.field_f64("BumpHighSpeedBreak"))
-        .unwrap_or(0.30)
-        .clamp(0.05, 1.5) as f32;
-    let damp_rebound_ls = sd_setup
-        .and_then(|b| b.field_f64("DampingRebound"))
-        .unwrap_or(4200.0)
-        .clamp(600.0, 18_000.0) as f32;
-    let (rebound_hs_break, damp_rebound_hs_raw) = hs_rebound;
-    let damp_rebound_hs = if damp_rebound_hs_raw > 200.0 {
-        damp_rebound_hs_raw.clamp(500.0, 18_000.0)
+    let damp_bump_ls = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingBump"))).unwrap_or(3800.0),
+        corner_ranges.damping_bump,
+        0.0,
+        1_000_000.0,
+    );
+    let bump_hs_break = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("BumpHighSpeedBreak"))).unwrap_or(0.30),
+        corner_ranges.bump_high_speed_break,
+        0.0,
+        100.0,
+    );
+    let damp_bump_hs = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingBumpHighSpeed"))).unwrap_or(
+            if bump_hs_break <= 0.0 {
+                0.0
+            } else {
+                damp_bump_ls * 0.72
+            },
+        ),
+        corner_ranges.damping_bump_high_speed,
+        0.0,
+        1_000_000.0,
+    );
+    let damp_rebound_ls = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingRebound"))).unwrap_or(4200.0),
+        corner_ranges.damping_rebound,
+        0.0,
+        1_000_000.0,
+    );
+
+    // Exact `NGP.dll!0x10059ce6–0x10059d56`: high-speed rebound is enabled ONLY when
+    // `(Features_NGP & 0x10000) != 0` and both raw axle keys are positive; then each corner
+    // clamps break & damping via `0x10006610`.
+    let (rebound_hs_break_opt, damp_rebound_hs_opt) = hs_rebound;
+    let hs_rebound_enabled = (features_ngp & 0x10000) != 0
+        && rebound_hs_break_opt.is_some_and(|v| v.is_finite() && v > 0.0)
+        && damp_rebound_hs_opt.is_some_and(|v| v.is_finite() && v > 0.0);
+    let (rebound_hs_break, damp_rebound_hs) = if hs_rebound_enabled {
+        let mut brk = rebound_hs_break_opt.unwrap_or(0.0);
+        let mut damp = damp_rebound_hs_opt.unwrap_or(0.0);
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(
+            &mut brk,
+            corner_ranges.bump_high_speed_break.min,
+            corner_ranges.bump_high_speed_break.max,
+        );
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(
+            &mut damp,
+            corner_ranges.damping_bump_high_speed.min,
+            corner_ranges.damping_bump_high_speed.max,
+        );
+        (brk.clamp(0.0, 100.0), damp.clamp(0.0, 1_000_000.0))
     } else {
-        damp_rebound_ls * 0.75
+        (0.0, 0.0)
     };
 
     let mut bumpstop_stiffness = sd_def
@@ -2380,37 +3030,36 @@ fn parse_wheel(
         .unwrap_or(1.0)
         .clamp(0.2, 3.0) as f32;
 
-    // Exact NGP 7.5 per-axle bumpstop setup override (`NGP.dll!0x100599d0`):
-    // When range bounds (`BumpStopStiffness{Min,Max}_NGP`, `BumpStopDamping{Min,Max}_NGP`) and
-    // per-axle setup keys (`BumpStopStiffness{Front,Rear}_NGP`, `BumpStopDamping{Bump,Rebound}{Front,Rear}_NGP`)
-    // are positive, clamp to range and set `bumpstop_rebound_scale = damp_rebound / damp_bump`.
-    let (bs_k_min, bs_k_max, bs_c_min, bs_c_max) = bs_limits;
-    if let (Some(k_ov), Some(cb_ov), Some(cr_ov)) = (
-        bs_override.stiffness,
-        bs_override.damping_bump,
-        bs_override.damping_rebound,
-    ) && k_ov > 0.0
+    // Exact NGP 7.5 per-axle bumpstop setup override (`NGP.dll!0x10059d61–0x10059ea5`):
+    // Requires ALL 6 range bounds (`BumpStopStiffness{Min,Max,Step}_NGP`,
+    // `BumpStopDamping{Min,Max,Step}_NGP`) and ALL 3 axle setup keys strictly `> 0.0`.
+    // Clamps each to its range and preserves the full `damp_rebound / damp_bump` ratio.
+    let (bs_k_min, bs_k_max, bs_k_step, bs_c_min, bs_c_max, bs_c_step) = bs_limits;
+    let has_bs_ranges = bs_k_min > 0.0
+        && bs_k_max >= bs_k_min
+        && bs_k_step > 0.0
+        && bs_c_min > 0.0
+        && bs_c_max >= bs_c_min
+        && bs_c_step > 0.0;
+    if has_bs_ranges
+        && let (Some(k_ov), Some(cb_ov), Some(cr_ov)) = (
+            bs_override.stiffness,
+            bs_override.damping_bump,
+            bs_override.damping_rebound,
+        )
+        && k_ov.is_finite()
+        && cb_ov.is_finite()
+        && cr_ov.is_finite()
+        && k_ov > 0.0
         && cb_ov > 0.0
         && cr_ov > 0.0
     {
-        let k_clamped = if bs_k_min > 0.0 && bs_k_max >= bs_k_min {
-            k_ov.clamp(bs_k_min, bs_k_max)
-        } else {
-            k_ov.clamp(20_000.0, 800_000.0)
-        };
-        let cb_clamped = if bs_c_min > 0.0 && bs_c_max >= bs_c_min {
-            cb_ov.clamp(bs_c_min, bs_c_max)
-        } else {
-            cb_ov.clamp(1_000.0, 80_000.0)
-        };
-        let cr_clamped = if bs_c_min > 0.0 && bs_c_max >= bs_c_min {
-            cr_ov.clamp(bs_c_min, bs_c_max)
-        } else {
-            cr_ov.clamp(1_000.0, 80_000.0)
-        };
+        let k_clamped = k_ov.clamp(bs_k_min, bs_k_max);
+        let cb_clamped = cb_ov.clamp(bs_c_min, bs_c_max);
+        let cr_clamped = cr_ov.clamp(bs_c_min, bs_c_max);
         bumpstop_stiffness = k_clamped;
         bumpstop_damping = cb_clamped;
-        bumpstop_rebound_scale = (cr_clamped / cb_clamped).clamp(0.2, 3.0);
+        bumpstop_rebound_scale = (cr_clamped / cb_clamped).max(1e-4);
     }
 
     // Strut top-mount impact deformation axes & damage thresholds (`RBR!0x0053dd30`, `0x0053ab90`, `0x0053ac50`).
@@ -2528,60 +3177,68 @@ fn parse_wheel(
         hub_offset,
     };
 
-    (
-        WheelConfig {
-            top_mount_vf,
-            hub_xy_vf: [hub_x, hub_y],
-            static_hub_z_vf,
-            droop_strut_len,
-            max_travel,
-            inner_bump_pos: inner_bump,
-            outer_droop_pos: outer_droop,
-            droop_stiffness,
-            strut,
-            steer_arm_radius_m: if steer_arm > 0.03 {
-                steer_arm.clamp(0.08, 0.25)
-            } else {
-                0.14
-            },
-            radius,
-            tyre_pressure_pa,
-            tyre_override,
-            unsprung_mass,
-            spin_inertia,
-            is_steered,
-            is_front,
-            is_left,
-            spring_stiffness,
-            helper_stiffness,
-            helper_stroke,
-            helper_travel,
-            bumpstop_range: 0.045,
-            bumpstop_stiffness,
-            bumpstop_damping,
-            bumpstop_rebound_scale,
-            progressive_bumpstop,
-            damp_bump_ls,
-            damp_bump_hs,
-            bump_hs_break,
-            damp_rebound_ls,
-            damp_rebound_hs,
-            rebound_hs_break: rebound_hs_break.clamp(0.05, 1.5),
-            brake_piston_area,
-            brake_radius_eff,
-            brake_thermal,
-            top_mount_deform_up_axis_vf,
-            top_mount_deform_side_axis_vf,
-            top_mount_max_deform_up,
-            top_mount_max_deform_side,
-            top_mount_dmg_force_thresh_n,
-            top_mount_dmg_force_max_n,
-            axis_inclination_dmg_angle_rad,
-            hub_dmg_torque_thresh_nm,
-            hub_dmg_torque_max_nm,
+    let mut wheel = WheelConfig {
+        top_mount_vf,
+        top_mount_slots,
+        top_mount_slot_count: top_mount_slot_count as u8,
+        top_mount_slot: slot as u32,
+        strut_dim_z,
+        strut_platform_height: platform_height,
+        hub_xy_vf: [hub_x, hub_y],
+        static_hub_z_vf,
+        droop_strut_len: 0.45,
+        max_travel,
+        inner_bump_pos: inner_bump,
+        outer_droop_pos: outer_droop,
+        droop_stiffness,
+        strut,
+        steer_arm_radius_m: if steer_arm > 0.03 {
+            steer_arm.clamp(0.08, 0.25)
+        } else {
+            0.14
         },
-        steer_arm,
-    )
+        radius,
+        tyre_pressure_pa,
+        tyre_override,
+        unsprung_mass,
+        spin_inertia,
+        is_steered,
+        is_front,
+        is_left,
+        spring_length,
+        helper_spring_min_length: helper_min_length,
+        helper_spring_length: helper_length,
+        spring_stiffness,
+        helper_stiffness,
+        helper_stroke: 0.0,
+        helper_travel: 0.0,
+        bumpstop_range: 0.05,
+        bumpstop_stiffness,
+        bumpstop_damping,
+        bumpstop_rebound_scale,
+        progressive_bumpstop,
+        damp_bump_ls,
+        damp_bump_hs,
+        bump_hs_break,
+        damp_rebound_ls,
+        damp_rebound_hs,
+        rebound_hs_break,
+        hs_rebound_enabled,
+        brake_piston_area,
+        brake_radius_eff,
+        brake_thermal,
+        top_mount_deform_up_axis_vf,
+        top_mount_deform_side_axis_vf,
+        top_mount_max_deform_up,
+        top_mount_max_deform_side,
+        top_mount_dmg_force_thresh_n,
+        top_mount_dmg_force_max_n,
+        axis_inclination_dmg_angle_rad,
+        hub_dmg_torque_thresh_nm,
+        hub_dmg_torque_max_nm,
+    };
+    recompute_wheel_derived(&mut wheel, corner_weight_n);
+    wheel
 }
 
 fn read_pack_model_hint(dir: &Path) -> Option<String> {
