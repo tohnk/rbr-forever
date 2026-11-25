@@ -5707,6 +5707,104 @@ mod tests {
                             .is_none(),
                         "dropping only KeepA/.. after PlainM swap with NowMixed/MountM real dir must NOT authorize Gravel override"
                     );
+                    // Round 20 Finding #1: extensionless non-BTB directory symlink next to a
+                    // classic `.col` stage (`Maps/RecordedDir/track-992_N` -> empty dir
+                    // `Maps/OtherDir/track-992_N`) must NOT alias the unrelated classic stage
+                    // `Maps/OtherDir/track-992_N.col`!
+                    let rec_dir = rec_root.join("Maps/RecordedDir");
+                    let other_dir = rec_root.join("Maps/OtherDir");
+                    let other_empty_subdir = other_dir.join("track-992_N");
+                    for d in [&rec_dir, &other_dir, &other_empty_subdir] {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        rec_dir.join("track-992_N.col"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.mat"),
+                        rec_dir.join("track-992_N.mat"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        other_dir.join("track-992_N.col"),
+                    )
+                    .unwrap();
+                    // Observe `Maps/RecordedDir/track-992_N` with Snow `.mat`, then place an
+                    // extensionless symlink next to it pointing to `Maps/OtherDir/track-992_N`:
+                    let _ = rec_menu.garage_setup_override_for(
+                        &car_sgc,
+                        "Maps/RecordedDir/track-992_N",
+                        "dry",
+                    );
+                    let extless_link = rec_dir.join("track-992_N");
+                    let _ = std::fs::remove_file(&extless_link);
+                    symlink(&other_empty_subdir, &extless_link).unwrap();
+                    assert!(
+                        matches!(
+                            rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/OtherDir/track-992_N",
+                                "dry",
+                            ),
+                            Some(super::LaunchSetupOverride::Garage {
+                                surface: rbr_physics::StageSurface::Gravel,
+                                ..
+                            })
+                        ),
+                        "extensionless non-BTB dir symlink next to RecordedDir/track-992_N.col must NOT block unrelated OtherDir/track-992_N Gravel override"
+                    );
+
+                    // Round 20 Finding #2: on case-insensitive volumes (e.g. macOS APFS), a
+                    // case-variant stem (`Maps/CaseMount/TRACK-991_n`) resolving to the same
+                    // `.col` inode after retargeting `CaseMount` must STILL match the recorded
+                    // `Maps/CaseMount/track-991_N` Snow expectation!
+                    let case_with_mat = rec_root.join("Maps/CaseWithMat");
+                    let case_no_mat = rec_root.join("Maps/CaseNoMat");
+                    for d in [&case_with_mat, &case_no_mat] {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        case_with_mat.join("track-991_N.col"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.mat"),
+                        case_with_mat.join("track-991_N.mat"),
+                    )
+                    .unwrap();
+                    std::fs::copy(
+                        game_root.join("Maps/track-13_O.col"),
+                        case_no_mat.join("track-991_N.col"),
+                    )
+                    .unwrap();
+                    let case_mount = rec_root.join("Maps/CaseMount");
+                    let _ = std::fs::remove_file(&case_mount);
+                    symlink(&case_with_mat, &case_mount).unwrap();
+                    let _ = rec_menu.garage_setup_override_for(
+                        &car_sgc,
+                        "Maps/CaseMount/track-991_N",
+                        "dry",
+                    );
+                    std::fs::remove_file(&case_mount).unwrap();
+                    symlink(&case_no_mat, &case_mount).unwrap();
+                    // Only assert case-alias equivalence when the filesystem actually treats
+                    // `TRACK-991_n.col` as the same existing file as `track-991_N.col`.
+                    if case_mount.join("TRACK-991_n.col").is_file() {
+                        assert!(
+                            rec_menu
+                                .garage_setup_override_for(
+                                    &car_sgc,
+                                    "Maps/CaseMount/TRACK-991_n",
+                                    "dry",
+                                )
+                                .is_none(),
+                            "case-alias stem on case-insensitive volume must NOT authorize Gravel override after mount retarget"
+                        );
+                    }
 
                     // 4b. Classic stage first observed with a dangling `.mat` symlink must retain
                     //     its explicit-sidecar expectation even after the broken link is removed:

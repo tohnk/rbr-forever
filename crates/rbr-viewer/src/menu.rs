@@ -444,6 +444,7 @@ impl LauncherMenu {
 
     fn stage_matches_recorded_expectation(
         &self,
+        query_stage_base: &Path,
         query_keys: &[PathBuf],
         query_canonical: &Path,
     ) -> bool {
@@ -452,11 +453,18 @@ impl LauncherMenu {
             return true;
         }
         drop(set);
-        let q_name = query_canonical.file_name();
-        let q_is_dir = query_canonical.is_dir();
+        let q_name_low = query_canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase());
+        let q_is_btb = rbr_formats::btb::is_btb_stage_dir(query_stage_base);
         let recorded = self.stages_expecting_recorded_bases.borrow();
         for (stable_path, obs_mask) in recorded.iter() {
-            if !q_is_dir && stable_path.file_name() != q_name {
+            if !q_is_btb
+                && stable_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    != q_name_low
+            {
                 continue;
             }
             let live_residual = normalize_for_live_canonical(stable_path, obs_mask);
@@ -510,7 +518,8 @@ impl LauncherMenu {
                 StageSurfaceResolution::Authoritative(st.lsp_stem())
             }
             Some(StageSurfaceOutcome::DefaultFallback(st)) => {
-                if self.stage_matches_recorded_expectation(&stage_keys, &query_canonical) {
+                if self.stage_matches_recorded_expectation(&stage_base, &stage_keys, &query_canonical)
+                {
                     StageSurfaceResolution::Unavailable
                 } else {
                     StageSurfaceResolution::Authoritative(st.lsp_stem())
@@ -3976,15 +3985,50 @@ fn normalize_for_live_canonical(path: &Path, obs_mask: &[bool]) -> PathBuf {
     out
 }
 
+fn canonical_classic_entry_base(canon_parent: &Path, stem_name: &std::ffi::OsStr) -> PathBuf {
+    let base = canon_parent.join(stem_name);
+    for ext in ["col", "mat"] {
+        let candidate = base.with_extension(ext);
+        let Ok(lmeta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !lmeta.file_type().is_symlink() {
+            if let Ok(canon_file) = fs::canonicalize(&candidate) {
+                return canon_file.with_extension("");
+            }
+        } else {
+            // Sidecar/col itself is a symlink: resolve its exact on-disk entry name inside
+            // `canon_parent` (for case-insensitive volumes) without following the file symlink
+            // into a shared target file.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let target_id = (lmeta.dev(), lmeta.ino());
+                if let Ok(entries) = fs::read_dir(canon_parent) {
+                    for entry in entries.flatten() {
+                        if let Ok(em) = entry.metadata()
+                            && (em.dev(), em.ino()) == target_id
+                        {
+                            return canon_parent.join(entry.file_name()).with_extension("");
+                        }
+                    }
+                }
+            }
+            return base;
+        }
+    }
+    base
+}
+
 fn stage_canonical_key(stage_base: &Path) -> PathBuf {
-    if stage_base.is_dir() {
+    if rbr_formats::btb::is_btb_stage_dir(stage_base) {
         return fs::canonicalize(stage_base)
             .unwrap_or_else(|_| normalize_path_with_parent_mask(stage_base, None).0);
     }
     if let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name())
         && let Ok(canon_parent) = fs::canonicalize(parent)
     {
-        return canon_parent.join(name);
+        return canonical_classic_entry_base(&canon_parent, name);
     }
     normalize_path_with_parent_mask(stage_base, None).0
 }
