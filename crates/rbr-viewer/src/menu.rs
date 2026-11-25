@@ -1,6 +1,8 @@
 //! Multi-tab native GPU Launcher, Championship Rally & Service Park, Rally School,
 //! Car Setup Garage (`.lsp` + `r_*.lsp`), Controls/FFB Calibration, and Replay/Ghost Browser.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,13 +15,16 @@ use rbr_formats::profile::{BindAction, ControlBindings, DriverProfile};
 use rbr_formats::replay::{GhoGhostFile, ReplayRecording, RplReplayFile, StageRecord, StageRecordBook};
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
-use rbr_formats::vfs::{RbrVfs, list_rbz_entries, read_rbz_entry};
+use rbr_formats::vfs::{
+    CarPhysicsIdentity, ContentFingerprint, RbrVfs, list_rbz_entries, read_rbz_entry,
+};
 use rbr_gameplay::{
     HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageResult,
     format_stage_time,
 };
 use rbr_physics::{
-    FfbSettings, StageSurface, VehicleDamageState, resolve_physics_for_car,
+    CarPhysicsConfig, FfbSettings, StageCollision, StageSurface, StageSurfaceOutcome,
+    SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
     MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
@@ -28,6 +33,18 @@ use rbr_render::{
 use winit::keyboard::KeyCode;
 
 use crate::input::key_code_name;
+
+/// Distinguishes a Garage setup override (bound to an exact 4-file [`CarPhysicsIdentity`] and
+/// [`StageSurface`]) from an authored mode setup (e.g. Rally School `Physics/school/*.lsp`).
+#[derive(Debug, Clone)]
+pub enum LaunchSetupOverride {
+    Garage {
+        identity: Box<CarPhysicsIdentity>,
+        surface: StageSurface,
+        setup: Box<CarSetupDoc>,
+    },
+    Authored(Box<CarSetupDoc>),
+}
 
 /// Result of handling a keypress inside the native multi-tab UI.
 #[derive(Debug, Clone)]
@@ -42,7 +59,7 @@ pub enum MenuCommand {
         countdown: bool,
         ghost_replay: Option<PathBuf>,
         ghost_recording: Option<Box<ReplayRecording>>,
-        setup_override: Option<Box<CarSetupDoc>>,
+        setup_override: Option<LaunchSetupOverride>,
         initial_damage: Option<Box<VehicleDamageState>>,
     },
     LaunchReplay {
@@ -141,7 +158,36 @@ pub struct LauncherMenu {
     pub setup_doc: CarSetupDoc,
     pub setup_ranges: CarSetupRanges,
     pub setup_car_key: String,
+    pub setup_pack_name: String,
+    pub setup_identity: Option<CarPhysicsIdentity>,
     pub setup_surface: String,
+    pub setup_front_bumpstop_fallback: (f32, f32, f32),
+    pub setup_bumpstop_supported: bool,
+    /// Cached `(stage_spec_opt, condition_idx, cached_stage_surface)` for the currently selected
+    /// stage & condition, stored separately from `setup_surface` / `setup_identity` of the last
+    /// successfully loaded setup so Garage redraws and mouse hit-testing never reopen `RbrVfs`
+    /// while accurately surfacing `Unavailable` even when an unchanged-selection draft is preserved.
+    selected_stage_surface_cache: Option<(Option<String>, usize, CachedStageSurface)>,
+    /// `(car_folder, car_sgc_rel, stage_spec_opt, condition_idx)` for which the currently loaded
+    /// `setup_doc` / `setup_identity` / `setup_surface` was authoritatively verified.
+    setup_selection_context: Option<(String, String, Option<String>, usize)>,
+    /// Observed logical stage base routes (`stable`, safely-collapsed) paired with stage kind
+    /// (`is_btb`) previously observed with explicit surface metadata (`.mat` or BTB `track.ini`
+    /// `[INFO].physics`). Kept strictly separate from historical canonical target snapshots so
+    /// moving an old canonical target aside and replacing it with a symlink to an unrelated stage
+    /// never poisons the unrelated stage even when queried through the replacement symlink.
+    stages_expecting_explicit_surface: RefCell<HashSet<(PathBuf, bool)>>,
+    /// Every observed stage base route (`stable_path`, `obs_mask`, `was_btb`). On a
+    /// `DefaultFallback` fast-set miss, live OS canonicalization matches equivalent spellings that
+    /// currently resolve to the same target stage of the same stage kind (`was_btb == q_is_btb`).
+    stages_expecting_recorded_bases: RefCell<Vec<(PathBuf, Vec<bool>, bool)>>,
+    /// Historical canonical classic stage snapshots `(canon_parent, stem_name)` kept separate from
+    /// observed logical routes so case-only renames in the same physical non-symlink directory
+    /// still match without ever following a new symlink placed where an old directory used to live.
+    stages_expecting_classic_snapshots: RefCell<Vec<(PathBuf, std::ffi::OsString)>>,
+    /// Historical canonical BTB stage directory snapshots, revalidated only for case-only renames
+    /// of that non-symlink BTB directory in its original parent.
+    stages_expecting_btb_snapshots: RefCell<Vec<PathBuf>>,
     pub selected_setup_row: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
@@ -255,6 +301,39 @@ impl LauncherMenu {
 
         let (input_filter, ffb_settings) = load_saved_controls(&saves_dir.join("controls.ini"));
 
+        let mut stages_expecting_explicit_surface = HashSet::new();
+        let mut stages_expecting_recorded_bases = Vec::new();
+        let mut stages_expecting_classic_snapshots = Vec::new();
+        let mut stages_expecting_btb_snapshots = Vec::new();
+        for st in &catalog.stages {
+            let stage_base = resolve_menu_stage_base(game_root, &st.spec);
+            if stage_base_has_explicit_sidecar(&stage_base) {
+                let lookup = stage_expectation_keys(&stage_base);
+                for key in lookup.logical_keys {
+                    stages_expecting_explicit_surface.insert((key, lookup.is_btb));
+                }
+                if !stages_expecting_recorded_bases.contains(&lookup.recorded_entry) {
+                    stages_expecting_recorded_bases.push(lookup.recorded_entry);
+                }
+                for ck in lookup
+                    .canonical_keys
+                    .into_iter()
+                    .chain(lookup.ambiguous_aliases)
+                {
+                    if lookup.is_btb {
+                        if !stages_expecting_btb_snapshots.contains(&ck) {
+                            stages_expecting_btb_snapshots.push(ck);
+                        }
+                    } else if let (Some(parent), Some(name)) = (ck.parent(), ck.file_name()) {
+                        let snap = (parent.to_path_buf(), name.to_os_string());
+                        if !stages_expecting_classic_snapshots.contains(&snap) {
+                            stages_expecting_classic_snapshots.push(snap);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut menu = Self {
             open,
             active_tab: MenuTab::SingleStage,
@@ -286,7 +365,17 @@ impl LauncherMenu {
             setup_doc: CarSetupDoc::default(),
             setup_ranges: CarSetupRanges::default(),
             setup_car_key: String::new(),
+            setup_pack_name: String::new(),
+            setup_identity: None,
             setup_surface: "gravel".to_string(),
+            setup_front_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
+            setup_bumpstop_supported: false,
+            selected_stage_surface_cache: None,
+            setup_selection_context: None,
+            stages_expecting_explicit_surface: RefCell::new(stages_expecting_explicit_surface),
+            stages_expecting_recorded_bases: RefCell::new(stages_expecting_recorded_bases),
+            stages_expecting_classic_snapshots: RefCell::new(stages_expecting_classic_snapshots),
+            stages_expecting_btb_snapshots: RefCell::new(stages_expecting_btb_snapshots),
             selected_setup_row: 0,
             input_filter,
             ffb_settings,
@@ -310,12 +399,248 @@ impl LauncherMenu {
     }
 
     /// Synchronizes Garage `.lsp` setup and `r_*.lsp` ranges to the currently selected car & stage surface.
-    pub fn reload_setup_for_selected_car(&mut self) {
-        let Some(car) = self.current_car().cloned() else {
-            return;
+    /// Returns `(physics_pack_name, CarPhysicsIdentity, StageSurface)` for the Garage setup
+    /// currently loaded in `self.setup_doc`, or `None` when no valid pack identity is loaded.
+    /// Never synthesizes an identity from `self.current_car()` on a failed reload.
+    #[must_use]
+    pub fn selected_setup_identity(&self) -> Option<(String, CarPhysicsIdentity, StageSurface)> {
+        let identity = self.setup_identity.as_ref()?.clone();
+        let surf_enum = match self.setup_surface.as_str() {
+            "tarmac" => StageSurface::Tarmac,
+            "snow" => StageSurface::Snow,
+            _ => StageSurface::Gravel,
         };
-        let surf = self
-            .current_stage()
+        Some((self.setup_pack_name.clone(), identity, surf_enum))
+    }
+
+    /// Resolves the destination `(CarPhysicsIdentity, StageSurface)` for `(car_sgc, stage_spec,
+    /// condition)` and returns `Some(LaunchSetupOverride::Garage { ... })` only when the Garage's
+    /// captured 4-file identity and surface match the destination pack and strictly resolved surface.
+    #[must_use]
+    pub fn garage_setup_override_for(
+        &self,
+        car_sgc: &str,
+        stage_spec: &str,
+        condition: &str,
+    ) -> Option<LaunchSetupOverride> {
+        let (_garage_pack, garage_id, garage_surf) = self.selected_setup_identity()?;
+        let (_dest_pack, dest_src) =
+            resolve_physics_for_car(&self.game_root, Some(car_sgc), None).ok()?;
+        let vfs = RbrVfs::open_game_root(&self.game_root).ok()?;
+        let dest_stem = match self.resolve_stage_surface_for_spec(stage_spec, condition, Some(&vfs))
+        {
+            StageSurfaceResolution::Authoritative(s) => s,
+            StageSurfaceResolution::NoStageDefault | StageSurfaceResolution::Unavailable => {
+                return None;
+            }
+        };
+        let dest_surf = match dest_stem {
+            "tarmac" => StageSurface::Tarmac,
+            "snow" => StageSurface::Snow,
+            _ => StageSurface::Gravel,
+        };
+        if dest_surf != garage_surf {
+            return None;
+        }
+        let dest_id = dest_src.resolve_pack_identity(&vfs, dest_surf.lsp_stem())?;
+        if dest_id != garage_id {
+            return None;
+        }
+        Some(LaunchSetupOverride::Garage {
+            identity: Box::new(garage_id),
+            surface: dest_surf,
+            setup: Box::new(self.setup_doc.clone()),
+        })
+    }
+
+    fn record_stage_expectation_entries(&self, lookup: &StageExpectationLookup) {
+        let mut set = self.stages_expecting_explicit_surface.borrow_mut();
+        for key in &lookup.logical_keys {
+            set.insert((key.clone(), lookup.is_btb));
+        }
+        drop(set);
+        let mut recorded = self.stages_expecting_recorded_bases.borrow_mut();
+        if !recorded.contains(&lookup.recorded_entry) {
+            recorded.push(lookup.recorded_entry.clone());
+        }
+        drop(recorded);
+        // Keep historical canonical snapshots separate from live logical routes: they are only
+        // revalidated inside real non-symlink directories for case-only renames, and never follow
+        // symlinks placed where a removed/moved directory used to live.
+        if lookup.is_btb {
+            let mut btb_snaps = self.stages_expecting_btb_snapshots.borrow_mut();
+            for ck in lookup
+                .canonical_keys
+                .iter()
+                .chain(lookup.ambiguous_aliases.iter())
+            {
+                if !btb_snaps.contains(ck) {
+                    btb_snaps.push(ck.clone());
+                }
+            }
+        } else {
+            let mut classic_snaps = self.stages_expecting_classic_snapshots.borrow_mut();
+            for ck in lookup
+                .canonical_keys
+                .iter()
+                .chain(lookup.ambiguous_aliases.iter())
+            {
+                if let (Some(parent), Some(name)) = (ck.parent(), ck.file_name()) {
+                    let snap = (parent.to_path_buf(), name.to_os_string());
+                    if !classic_snaps.contains(&snap) {
+                        classic_snaps.push(snap);
+                    }
+                }
+            }
+        }
+    }
+
+    fn stage_matches_recorded_expectation(
+        &self,
+        query_stage_base: &Path,
+        query_logical_keys: &[PathBuf],
+        query_canonical_keys: &[PathBuf],
+        query_ambiguous_aliases: &[PathBuf],
+    ) -> bool {
+        let q_is_btb = rbr_formats::btb::is_btb_stage_dir(query_stage_base);
+        let set = self.stages_expecting_explicit_surface.borrow();
+        if query_logical_keys
+            .iter()
+            .any(|k| set.contains(&(k.clone(), q_is_btb)))
+        {
+            return true;
+        }
+        drop(set);
+        let q_canon_parent = (!q_is_btb)
+            .then(|| {
+                query_canonical_keys
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+            })
+            .flatten();
+        let matches_query = |resolved_keys: &[PathBuf]| -> bool {
+            resolved_keys.iter().any(|resolved| {
+                query_canonical_keys.iter().any(|q| q == resolved)
+                    || query_ambiguous_aliases.iter().any(|alias| alias == resolved)
+            })
+        };
+
+        // 1. Revalidate observed logical routes of the same stage kind (`was_btb == q_is_btb`)
+        //    strictly by logical route equivalence — collapsing `dir/..` on recorded routes ONLY
+        //    where `obs_mask` confirmed a real directory at observation time, and aligning queries
+        //    by skipping balanced currently-real `dir/..` detours in the query without ever
+        //    dereferencing symlinks into an unrelated stage directory.
+        let recorded = self.stages_expecting_recorded_bases.borrow();
+        for (stable_path, obs_mask, was_btb) in recorded.iter() {
+            if *was_btb != q_is_btb {
+                continue;
+            }
+            let live_residual = normalize_for_live_canonical(stable_path, obs_mask);
+            let matches_logical = |cand: &Path| -> bool {
+                query_logical_keys
+                    .iter()
+                    .any(|q| query_aligns_with_recorded_route(q, cand, q_is_btb))
+            };
+            if matches_logical(&live_residual)
+                || (stable_path != &live_residual && matches_logical(stable_path))
+            {
+                return true;
+            }
+        }
+        drop(recorded);
+
+        // 2. Revalidate historical canonical snapshots ONLY through real non-symlink directories
+        //    at every path component (preserving case-only renames at any depth on case-insensitive
+        //    volumes without ever following a symlink placed where a moved/deleted directory lived).
+        if q_is_btb {
+            let btb_snaps = self.stages_expecting_btb_snapshots.borrow();
+            for snap_dir in btb_snaps.iter() {
+                if query_canonical_keys.iter().any(|q| {
+                    snap_dir == q
+                        || (path_is_non_symlink_dir_chain(snap_dir)
+                            && fs::canonicalize(snap_dir).ok().as_deref() == Some(q.as_path()))
+                }) {
+                    return true;
+                }
+            }
+        } else if let Some(q_parent) = q_canon_parent.as_deref() {
+            let classic_snaps = self.stages_expecting_classic_snapshots.borrow();
+            for (snap_parent, snap_stem) in classic_snaps.iter() {
+                let same_non_symlink_dir = snap_parent.as_path() == q_parent
+                    || (path_is_non_symlink_dir_chain(snap_parent)
+                        && fs::canonicalize(snap_parent).ok().as_deref() == Some(q_parent));
+                if !same_non_symlink_dir {
+                    continue;
+                }
+                let (mut exact_bases, ambiguous_aliases) =
+                    canonical_classic_entry_keys(q_parent, snap_stem);
+                for alias in ambiguous_aliases {
+                    if !exact_bases.contains(&alias) {
+                        exact_bases.push(alias);
+                    }
+                }
+                if matches_query(&exact_bases) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_stage_sidecar_expectation(&self, stage_spec: &str) {
+        let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
+        if stage_base_has_explicit_sidecar(&stage_base) {
+            let lookup = stage_expectation_keys(&stage_base);
+            self.record_stage_expectation_entries(&lookup);
+        }
+    }
+
+    fn resolve_stage_surface_for_spec(
+        &self,
+        stage_spec: &str,
+        condition: &str,
+        vfs_opt: Option<&RbrVfs>,
+    ) -> StageSurfaceResolution {
+        let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
+        let lookup = stage_expectation_keys(&stage_base);
+        if stage_base_has_explicit_sidecar(&stage_base) {
+            self.record_stage_expectation_entries(&lookup);
+        }
+        let Some(vfs) = vfs_opt else {
+            return StageSurfaceResolution::Unavailable;
+        };
+        let Ok(surfaces) = SurfaceDatabase::load_from_vfs(vfs) else {
+            return StageSurfaceResolution::Unavailable;
+        };
+        match StageCollision::resolve_stage_surface_detailed(
+            &stage_base,
+            condition,
+            "new",
+            &surfaces,
+        ) {
+            Some(StageSurfaceOutcome::Explicit(st)) => {
+                self.record_stage_expectation_entries(&lookup);
+                StageSurfaceResolution::Authoritative(st.lsp_stem())
+            }
+            Some(StageSurfaceOutcome::DefaultFallback(st)) => {
+                if self.stage_matches_recorded_expectation(
+                    &stage_base,
+                    &lookup.logical_keys,
+                    &lookup.canonical_keys,
+                    &lookup.ambiguous_aliases,
+                ) {
+                    StageSurfaceResolution::Unavailable
+                } else {
+                    StageSurfaceResolution::Authoritative(st.lsp_stem())
+                }
+            }
+            None => StageSurfaceResolution::Unavailable,
+        }
+    }
+
+    fn stage_hint_surface_stem(&self) -> &'static str {
+        self.current_stage()
             .map(|s| {
                 let h = s.surface_hint.to_ascii_lowercase();
                 if h.contains("tarmac") {
@@ -326,32 +651,129 @@ impl LauncherMenu {
                     "gravel"
                 }
             })
-            .unwrap_or("gravel");
-        let key = format!("{}::{surf}", car.folder_name);
-        if self.setup_car_key == key {
-            return;
-        }
-        self.setup_car_key = key;
-        self.setup_surface = surf.to_string();
+            .unwrap_or("gravel")
+    }
 
-        if let Ok(vfs) = RbrVfs::open_game_root(&self.game_root)
-            && let Ok((_pack_name, src)) =
-                resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
-        {
-            if let Ok(r) = CarSetupRanges::load_for_car(&src, &vfs, surf)
-                .or_else(|_| CarSetupRanges::load_for_car(&src, &vfs, "gravel"))
-            {
-                self.setup_ranges = r;
+    fn resolve_stage_surface_strict(&self, vfs_opt: Option<&RbrVfs>) -> StageSurfaceResolution {
+        let Some(stage) = self.current_stage() else {
+            return StageSurfaceResolution::NoStageDefault;
+        };
+        let cond = CONDITIONS[self.condition_idx % CONDITIONS.len()];
+        self.resolve_stage_surface_for_spec(&stage.spec, cond, vfs_opt)
+    }
+
+    fn current_selection_setup_key_strict(
+        &self,
+        vfs_opt: Option<&RbrVfs>,
+    ) -> SelectionSurfaceKey {
+        let Some(car) = self.current_car() else {
+            return SelectionSurfaceKey::NoCar;
+        };
+        let surf = match self.resolve_stage_surface_strict(vfs_opt) {
+            StageSurfaceResolution::Authoritative(s) => s,
+            StageSurfaceResolution::NoStageDefault => "gravel",
+            StageSurfaceResolution::Unavailable => return SelectionSurfaceKey::SurfaceUnavailable,
+        };
+        SelectionSurfaceKey::Resolved(format!("{}::{}::{surf}", car.folder_name, car.sgc_rel_path), surf)
+    }
+
+    /// Atomically reloads the Garage setup document, ranges, bumpstop support, and 4-file backing
+    /// identity for the currently selected car & stage surface. Returns `true` on success; on
+    /// transient surface-resolution outages preserves an already-verified draft only when the
+    /// `(car, stage, condition)` selection is unchanged and no explicit reset occurred, and never
+    /// substitutes a catalog hint as an authoritative setup or save slot.
+    pub fn reload_setup_for_selected_car(&mut self) -> bool {
+        let stage_spec = self.current_stage().map(|s| s.spec.clone());
+        let cur_car = self.current_car().cloned();
+        let cur_ctx = cur_car.as_ref().map(|c| {
+            (
+                c.folder_name.clone(),
+                c.sgc_rel_path.clone(),
+                stage_spec.clone(),
+                self.condition_idx,
+            )
+        });
+        let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+        // Always resolve the stage surface fresh during explicit reloads (reusing `vfs_opt` below)
+        // so recovering a temporarily missing `physics.lsp` / `.mat` never gets stuck on a stale
+        // cache; `selected_stage_surface_cache` is strictly for zero-VFS UI display.
+        let surf = match self.resolve_stage_surface_strict(vfs_opt.as_ref()) {
+            StageSurfaceResolution::Authoritative(s) => s,
+            StageSurfaceResolution::NoStageDefault => "gravel",
+            StageSurfaceResolution::Unavailable => {
+                self.selected_stage_surface_cache = Some((
+                    stage_spec,
+                    self.condition_idx,
+                    CachedStageSurface::Unavailable,
+                ));
+                if !self.setup_car_key.is_empty()
+                    && self.setup_identity.is_some()
+                    && cur_ctx.is_some()
+                    && self.setup_selection_context == cur_ctx
+                {
+                    return true;
+                }
+                self.setup_car_key.clear();
+                self.setup_identity = None;
+                self.setup_selection_context = None;
+                self.setup_bumpstop_supported = false;
+                return false;
             }
-            if let Ok(d) = CarSetupDoc::load_default_for_car(&src, &vfs, surf)
-                .or_else(|_| CarSetupDoc::load_default_for_car(&src, &vfs, "gravel"))
-            {
-                self.setup_doc = d;
-            }
-            // If user previously saved a custom `.lsp` for this car+surface, prefer loading it?
-            // Keep default loaded so `[L]` loads saved setup explicitly without surprising defaults.
-            self.setup_doc.clamp_to_ranges(&self.setup_ranges);
+        };
+        self.selected_stage_surface_cache = Some((
+            stage_spec,
+            self.condition_idx,
+            CachedStageSurface::Resolved(surf),
+        ));
+
+        let Some(car) = cur_car else {
+            self.setup_car_key.clear();
+            self.setup_identity = None;
+            self.setup_selection_context = None;
+            self.setup_bumpstop_supported = false;
+            return false;
+        };
+        let key = format!("{}::{}::{surf}", car.folder_name, car.sgc_rel_path);
+        if self.setup_car_key == key && self.setup_identity.is_some() {
+            self.setup_selection_context = cur_ctx;
+            return true;
         }
+
+        let surf_enum = match surf {
+            "tarmac" => StageSurface::Tarmac,
+            "snow" => StageSurface::Snow,
+            _ => StageSurface::Gravel,
+        };
+        if let Some(vfs) = vfs_opt.as_ref()
+            && let Ok((pack_name, src)) =
+                resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
+            && let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
+            && let Some(identity) = cfg.identity.clone()
+        {
+            self.setup_car_key = key;
+            self.setup_surface = surf.to_string();
+            self.setup_pack_name = pack_name;
+            self.setup_identity = Some(identity);
+            self.setup_selection_context = cur_ctx;
+            self.setup_ranges = cfg.setup_ranges.clone();
+            self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
+            self.setup_front_bumpstop_fallback = (
+                cfg.wheels[0].bumpstop_stiffness,
+                cfg.wheels[0].bumpstop_damping,
+                cfg.wheels[0].bumpstop_damping * cfg.wheels[0].bumpstop_rebound_scale,
+            );
+            // Materialize inherited car defaults without step-grid quantization so Garage
+            // displays and saves exact cold-loaded car values until the user nudges a row.
+            self.setup_doc = cfg.extract_setup();
+            return true;
+        }
+
+        // Load failed: never relabel the previous car's `setup_doc` as the newly selected car.
+        self.setup_car_key.clear();
+        self.setup_identity = None;
+        self.setup_selection_context = None;
+        self.setup_bumpstop_supported = false;
+        false
     }
 
     /// Scans user replays (`out/saves/replays/`, `<game_root>/Replays/`) and shipped `ghosts.rbz`
@@ -473,17 +895,50 @@ impl LauncherMenu {
         self.saves_dir.join("records.ini")
     }
 
+    /// Returns the collision-free persistent save slot path for the currently selected car &
+    /// cached resolved stage surface without reopening `RbrVfs` (safe to call on every redraw).
     #[must_use]
     pub fn saved_setup_path(&self) -> PathBuf {
-        let car_slug = self
+        let stage_spec = self.current_stage().map(|s| s.spec.as_str());
+        let surf = if let Some((cached_spec, cached_cond, CachedStageSurface::Resolved(cached_surf))) =
+            &self.selected_stage_surface_cache
+            && cached_spec.as_deref() == stage_spec
+            && *cached_cond == self.condition_idx
+        {
+            *cached_surf
+        } else {
+            self.stage_hint_surface_stem()
+        };
+        self.saved_setup_path_for_surface(surf)
+    }
+
+    fn saved_setup_path_for_surface(&self, surface_stem: &str) -> PathBuf {
+        let (folder, sgc_rel) = self
             .current_car()
-            .map_or("car", |c| c.folder_name.as_str())
+            .map_or(("car", ""), |c| (c.folder_name.as_str(), c.sgc_rel_path.as_str()));
+        let car_slug: String = folder
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect::<String>();
-        self.saves_dir
-            .join("setups")
-            .join(format!("{car_slug}_{}.lsp", self.setup_surface))
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        // Append full 128-bit fingerprint of exact `(folder_name, sgc_rel_path)` so distinct cars
+        // with lossy-colliding punctuation or case differences (e.g. `audit-punto` vs `audit.punto`)
+        // never share or overwrite each other's persistent save slot.
+        let mut id_bytes = Vec::with_capacity(folder.len() + 1 + sgc_rel.len());
+        id_bytes.extend_from_slice(folder.as_bytes());
+        id_bytes.push(0);
+        id_bytes.extend_from_slice(sgc_rel.as_bytes());
+        let fp = ContentFingerprint::of_bytes(&id_bytes);
+        self.saves_dir.join("setups").join(format!(
+            "{car_slug}_{:016x}{:016x}_{surface_stem}.lsp",
+            fp.hash_a, fp.hash_b
+        ))
     }
 
     #[must_use]
@@ -811,6 +1266,7 @@ impl LauncherMenu {
             }
             KeyCode::KeyV => {
                 self.condition_idx = (self.condition_idx + 1) % CONDITIONS.len();
+                self.reload_setup_for_selected_car();
                 MenuCommand::None
             }
             KeyCode::KeyP => {
@@ -837,7 +1293,8 @@ impl LauncherMenu {
                     };
                     let condition = CONDITIONS[self.condition_idx].to_string();
                     let countdown = self.countdown_enabled;
-                    let setup_override = Some(Box::new(self.setup_doc.clone()));
+                    let setup_override =
+                        self.garage_setup_override_for(&car_sgc, &stage_spec, &condition);
                     self.open = false;
                     MenuCommand::LaunchDrive {
                         stage_spec,
@@ -876,6 +1333,11 @@ impl LauncherMenu {
                     let stage_spec = hs.stage_spec.clone();
                     let condition = hs.condition.clone();
                     if let Some(car) = self.current_car().cloned() {
+                        let setup_override = self.garage_setup_override_for(
+                            &car.sgc_rel_path,
+                            &stage_spec,
+                            &condition,
+                        );
                         self.active_run_mode = ActiveRunMode::Hotseat;
                         self.open = false;
                         return MenuCommand::LaunchDrive {
@@ -886,7 +1348,7 @@ impl LauncherMenu {
                             countdown: self.countdown_enabled,
                             ghost_replay: None,
                             ghost_recording: None,
-                            setup_override: Some(Box::new(self.setup_doc.clone())),
+                            setup_override,
                             initial_damage: None,
                         };
                     }
@@ -952,6 +1414,7 @@ impl LauncherMenu {
             }
             KeyCode::KeyH if self.active_campaign.is_none() => {
                 if let Some(st) = self.current_stage().cloned() {
+                    self.record_stage_sidecar_expectation(&st.spec);
                     let p1 = self.active_profile_name().to_string();
                     let p2 = self
                         .profiles
@@ -970,6 +1433,7 @@ impl LauncherMenu {
             }
             KeyCode::KeyB if self.active_campaign.is_none() => {
                 if let Some(st) = self.current_stage().cloned() {
+                    self.record_stage_sidecar_expectation(&st.spec);
                     let stage_id = parse_track_id_from_spec(&st.spec);
                     let rbc_target = self
                         .rbc_times
@@ -1012,12 +1476,22 @@ impl LauncherMenu {
                         self.ai_roster.clone(),
                         &player_name,
                     );
+                    if let Some(camp) = self.active_campaign.as_ref() {
+                        for st in &camp.itinerary {
+                            self.record_stage_sidecar_expectation(&st.stage_spec);
+                        }
+                    }
                 }
                 if let (Some(camp), Some(car)) = (self.active_campaign.as_ref(), self.current_car())
                     && let Some(st) = camp.current_stage().cloned()
                 {
                     let damage = camp.persistent_damage;
                     let car_sgc = car.sgc_rel_path.clone();
+                    let setup_override = self.garage_setup_override_for(
+                        &car_sgc,
+                        &st.stage_spec,
+                        &st.condition,
+                    );
                     self.active_run_mode = ActiveRunMode::RallyCampaign;
                     self.open = false;
                     return MenuCommand::LaunchDrive {
@@ -1028,7 +1502,7 @@ impl LauncherMenu {
                         countdown: self.countdown_enabled,
                         ghost_replay: None,
                         ghost_recording: None,
-                        setup_override: Some(Box::new(self.setup_doc.clone())),
+                        setup_override,
                         initial_damage: Some(Box::new(damage)),
                     };
                 }
@@ -1069,7 +1543,7 @@ impl LauncherMenu {
                 .ok()
                 .and_then(|b| LspDocument::parse_bytes(&b).ok())
                 .and_then(|d| CarSetupDoc::from_lsp(&d, &lesson.code).ok())
-                .map(Box::new);
+                .map(|doc| LaunchSetupOverride::Authored(Box::new(doc)));
 
                 // Load authentic instructor `.gho` ghost from `ghosts.rbz` when Ghost is enabled!
                 let ghost_recording = if self.ghost_enabled {
@@ -1116,51 +1590,160 @@ impl LauncherMenu {
                 self.selected_setup_row = (self.selected_setup_row + 1).min(GARAGE_ROWS - 1);
             }
             KeyCode::ArrowLeft | KeyCode::KeyA => {
-                self.nudge_setup_row(self.selected_setup_row, -1);
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, -1) {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
             }
             KeyCode::ArrowRight | KeyCode::KeyD => {
-                self.nudge_setup_row(self.selected_setup_row, 1);
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, 1) {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
             }
             KeyCode::PageUp => {
-                self.nudge_setup_row(self.selected_setup_row, -5);
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, -5) {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
             }
             KeyCode::PageDown => {
-                self.nudge_setup_row(self.selected_setup_row, 5);
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, 5) {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
             }
             KeyCode::KeyF => {
-                // Save authentic RBR `.lsp` setup to disk!
-                let path = self.saved_setup_path();
-                match self.setup_doc.save_to_file(&path) {
-                    Ok(()) => {
-                        self.status_message = Some(format!("SAVED SETUP: {}", path.display()));
+                // Save authentic RBR `.lsp` setup to disk ONLY when the selected stage surface
+                // resolves authoritatively and matches the loaded Garage car & identity.
+                let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+                let stage_spec = self.current_stage().map(|s| s.spec.clone());
+                match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
+                    SelectionSurfaceKey::Resolved(key, surf) => {
+                        self.selected_stage_surface_cache = Some((
+                            stage_spec,
+                            self.condition_idx,
+                            CachedStageSurface::Resolved(surf),
+                        ));
+                        if self.setup_identity.is_none() || key != self.setup_car_key {
+                            self.status_message = Some(
+                                "SAVE REFUSED: NO VALID SETUP LOADED FOR SELECTED CAR".to_string(),
+                            );
+                        } else {
+                            let path = self.saved_setup_path_for_surface(surf);
+                            match self.setup_doc.save_to_file(&path) {
+                                Ok(()) => {
+                                    self.status_message =
+                                        Some(format!("SAVED SETUP: {}", path.display()));
+                                }
+                                Err(e) => {
+                                    self.status_message = Some(format!("SAVE FAILED: {e}"));
+                                }
+                            }
+                        }
                     }
-                    Err(e) => {
-                        self.status_message = Some(format!("SAVE FAILED: {e}"));
+                    SelectionSurfaceKey::SurfaceUnavailable => {
+                        self.selected_stage_surface_cache = Some((
+                            stage_spec,
+                            self.condition_idx,
+                            CachedStageSurface::Unavailable,
+                        ));
+                        self.status_message =
+                            Some("SAVE REFUSED: STAGE SURFACE UNAVAILABLE".to_string());
+                    }
+                    SelectionSurfaceKey::NoCar => {
+                        self.status_message = Some(
+                            "SAVE REFUSED: NO VALID SETUP LOADED FOR SELECTED CAR".to_string(),
+                        );
                     }
                 }
             }
             KeyCode::KeyL => {
-                let path = self.saved_setup_path();
+                let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+                let stage_spec = self.current_stage().map(|s| s.spec.clone());
+                let (key, surf) = match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
+                    SelectionSurfaceKey::Resolved(key, surf) => (key, surf),
+                    SelectionSurfaceKey::SurfaceUnavailable => {
+                        self.selected_stage_surface_cache = Some((
+                            stage_spec,
+                            self.condition_idx,
+                            CachedStageSurface::Unavailable,
+                        ));
+                        self.status_message =
+                            Some("LOAD FAILED: STAGE SURFACE UNAVAILABLE".to_string());
+                        return MenuCommand::None;
+                    }
+                    SelectionSurfaceKey::NoCar => {
+                        self.status_message =
+                            Some("LOAD FAILED: NO CAR SELECTED".to_string());
+                        return MenuCommand::None;
+                    }
+                };
+                self.selected_stage_surface_cache = Some((
+                    stage_spec.clone(),
+                    self.condition_idx,
+                    CachedStageSurface::Resolved(surf),
+                ));
+                let path = self.saved_setup_path_for_surface(surf);
                 match CarSetupDoc::load_from_file(&path) {
                     Ok(mut loaded) => {
-                        loaded.clamp_to_ranges(&self.setup_ranges);
-                        self.setup_doc = loaded;
-                        self.status_message = Some(format!("LOADED SETUP: {}", path.display()));
-                        return MenuCommand::ApplyLiveSetup {
-                            setup: Box::new(self.setup_doc.clone()),
+                        let surf_enum = match surf {
+                            "tarmac" => StageSurface::Tarmac,
+                            "snow" => StageSurface::Snow,
+                            _ => StageSurface::Gravel,
                         };
+                        if let Some(car) = self.current_car().cloned()
+                            && let Some(vfs) = vfs_opt.as_ref()
+                            && let Ok((pack_name, src)) = resolve_physics_for_car(
+                                &self.game_root,
+                                Some(&car.sgc_rel_path),
+                                None,
+                            )
+                            && let Ok(mut cfg) =
+                                CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
+                            && let Some(identity) = cfg.identity.clone()
+                        {
+                            let loaded_name = loaded.name.clone();
+                            let loaded_tyre_idx = loaded.tyre_compound_idx;
+                            cfg.apply_setup(&loaded);
+                            loaded = cfg.extract_setup();
+                            loaded.name = loaded_name;
+                            loaded.tyre_compound_idx = loaded_tyre_idx;
+
+                            // Atomically publish materialized setup, selection key, surface, and
+                            // exact 4-file backing identity (never falling back across surfaces).
+                            self.setup_car_key = key;
+                            self.setup_pack_name = pack_name;
+                            self.setup_identity = Some(identity);
+                            self.setup_selection_context = Some((
+                                car.folder_name,
+                                car.sgc_rel_path,
+                                stage_spec,
+                                self.condition_idx,
+                            ));
+                            self.setup_surface = surf.to_string();
+                            self.setup_ranges = cfg.setup_ranges.clone();
+                            self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
+                            self.setup_front_bumpstop_fallback = (
+                                cfg.wheels[0].bumpstop_stiffness,
+                                cfg.wheels[0].bumpstop_damping,
+                                cfg.wheels[0].bumpstop_damping
+                                    * cfg.wheels[0].bumpstop_rebound_scale,
+                            );
+                            self.setup_doc = loaded;
+                            self.status_message = Some(format!("LOADED SETUP: {}", path.display()));
+                            return MenuCommand::ApplyLiveSetup {
+                                setup: Box::new(self.setup_doc.clone()),
+                            };
+                        }
+                        self.status_message = Some(format!(
+                            "LOAD FAILED: COULD NOT RESOLVE CAR PHYSICS FOR {}",
+                            path.display()
+                        ));
                     }
                     Err(_) => {
                         self.status_message =
@@ -1170,24 +1753,32 @@ impl LauncherMenu {
             }
             KeyCode::KeyR => {
                 self.setup_car_key.clear();
-                self.reload_setup_for_selected_car();
-                self.status_message = Some("RESET TO CAR DEFAULT D_*.LSP SETUP".to_string());
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                self.setup_selection_context = None;
+                self.selected_stage_surface_cache = None;
+                if self.reload_setup_for_selected_car() {
+                    self.status_message = Some("RESET TO CAR DEFAULT D_*.LSP SETUP".to_string());
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
+                self.status_message =
+                    Some("RESET FAILED: COULD NOT LOAD CAR DEFAULT SETUP".to_string());
             }
             KeyCode::Enter => {
                 self.open = false;
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.setup_identity.is_some() {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
+                return MenuCommand::CloseResume;
             }
             _ => {}
         }
         MenuCommand::None
     }
 
-    fn nudge_setup_row(&mut self, row: usize, delta: i32) {
+    fn nudge_setup_row(&mut self, row: usize, delta: i32) -> bool {
         let r = &self.setup_ranges;
         let s = &mut self.setup_doc;
         match row {
@@ -1197,6 +1788,8 @@ impl LauncherMenu {
                     .nudge(s.corners[0].spring_stiffness, delta);
                 s.corners[0].spring_stiffness = v;
                 s.corners[1].spring_stiffness = v;
+                s.present.corners[0].spring_stiffness = true;
+                s.present.corners[1].spring_stiffness = true;
             }
             1 => {
                 let v = r.corners[2]
@@ -1204,6 +1797,8 @@ impl LauncherMenu {
                     .nudge(s.corners[2].spring_stiffness, delta);
                 s.corners[2].spring_stiffness = v;
                 s.corners[3].spring_stiffness = v;
+                s.present.corners[2].spring_stiffness = true;
+                s.present.corners[3].spring_stiffness = true;
             }
             2 => {
                 let v = r.corners[0]
@@ -1211,6 +1806,8 @@ impl LauncherMenu {
                     .nudge(s.corners[0].damping_bump, delta);
                 s.corners[0].damping_bump = v;
                 s.corners[1].damping_bump = v;
+                s.present.corners[0].damping_bump = true;
+                s.present.corners[1].damping_bump = true;
             }
             3 => {
                 let v = r.corners[0]
@@ -1218,6 +1815,8 @@ impl LauncherMenu {
                     .nudge(s.corners[0].damping_rebound, delta);
                 s.corners[0].damping_rebound = v;
                 s.corners[1].damping_rebound = v;
+                s.present.corners[0].damping_rebound = true;
+                s.present.corners[1].damping_rebound = true;
             }
             4 => {
                 let v = r.corners[2]
@@ -1225,6 +1824,8 @@ impl LauncherMenu {
                     .nudge(s.corners[2].damping_bump, delta);
                 s.corners[2].damping_bump = v;
                 s.corners[3].damping_bump = v;
+                s.present.corners[2].damping_bump = true;
+                s.present.corners[3].damping_bump = true;
             }
             5 => {
                 let v = r.corners[2]
@@ -1232,15 +1833,19 @@ impl LauncherMenu {
                     .nudge(s.corners[2].damping_rebound, delta);
                 s.corners[2].damping_rebound = v;
                 s.corners[3].damping_rebound = v;
+                s.present.corners[2].damping_rebound = true;
+                s.present.corners[3].damping_rebound = true;
             }
             6 => {
                 s.front_roll_bar_stiffness = r
                     .front_roll_bar
                     .nudge(s.front_roll_bar_stiffness, delta);
+                s.present.front_roll_bar_stiffness = true;
             }
             7 => {
                 s.rear_roll_bar_stiffness =
                     r.rear_roll_bar.nudge(s.rear_roll_bar_stiffness, delta);
+                s.present.rear_roll_bar_stiffness = true;
             }
             8 => {
                 let v = r.corners[0]
@@ -1248,42 +1853,77 @@ impl LauncherMenu {
                     .nudge(s.corners[0].wheel_axis_inclination, delta * 3);
                 s.corners[0].wheel_axis_inclination = v;
                 s.corners[1].wheel_axis_inclination = v;
+                s.present.corners[0].wheel_axis_inclination = true;
+                s.present.corners[1].wheel_axis_inclination = true;
             }
             9 => {
                 s.max_brake_pressure_front = r
                     .front_brake_pressure
                     .nudge(s.max_brake_pressure_front, delta * 5);
+                s.present.max_brake_pressure_front = true;
             }
             10 => {
                 s.max_brake_pressure_rear = r
                     .rear_brake_pressure
                     .nudge(s.max_brake_pressure_rear, delta * 5);
+                s.present.max_brake_pressure_rear = true;
             }
             11 => {
                 s.handbrake_pct_ngp = r.handbrake_pct.nudge(s.handbrake_pct_ngp, delta * 2);
+                s.present.handbrake_pct_ngp = true;
             }
             12 => {
                 s.center_diff_max_torque = r
                     .center_diff_torque
                     .nudge(s.center_diff_max_torque, delta * 5);
+                s.present.center_diff_max_torque = true;
             }
             13 => {
-                let cur = s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0);
-                s.bumpstop_stiffness_front_ngp = Some(r.bumpstop_stiffness_front.nudge(cur, delta));
+                let has_bs_ranges = self.setup_bumpstop_supported
+                    && r.bumpstop_stiffness_front.min > 0.0
+                    && r.bumpstop_stiffness_front.max >= r.bumpstop_stiffness_front.min
+                    && r.bumpstop_stiffness_front.step > 0.0
+                    && r.bumpstop_damping_bump_front.min > 0.0
+                    && r.bumpstop_damping_bump_front.max >= r.bumpstop_damping_bump_front.min
+                    && r.bumpstop_damping_bump_front.step > 0.0;
+                if has_bs_ranges {
+                    let (def_k, def_cb, def_cr) = self.setup_front_bumpstop_fallback;
+                    let cur = s.bumpstop_stiffness_front_ngp.unwrap_or(def_k);
+                    s.bumpstop_stiffness_front_ngp =
+                        Some(r.bumpstop_stiffness_front.nudge(cur, delta));
+                    if s.bumpstop_damping_bump_front_ngp.is_none() {
+                        s.bumpstop_damping_bump_front_ngp = Some(def_cb.clamp(
+                            r.bumpstop_damping_bump_front.min,
+                            r.bumpstop_damping_bump_front.max,
+                        ));
+                    }
+                    if s.bumpstop_damping_rebound_front_ngp.is_none() {
+                        s.bumpstop_damping_rebound_front_ngp = Some(def_cr.clamp(
+                            r.bumpstop_damping_rebound_front.min,
+                            r.bumpstop_damping_rebound_front.max,
+                        ));
+                    }
+                    s.present.front_bumpstop_file_invalid = false;
+                } else {
+                    return false;
+                }
             }
             14 => {
                 let v = r.corners[0]
                     .tyre_pressure
                     .nudge(s.corners[0].tyre_pressure_pa, delta * 5);
-                for c in &mut s.corners {
-                    c.tyre_pressure_pa = v;
+                for i in 0..4 {
+                    s.corners[i].tyre_pressure_pa = v;
+                    s.present.corners[i].tyre_pressure_pa = true;
                 }
             }
             15 => {
                 s.engine_features_ngp ^= 1;
+                s.present.engine_features_ngp = true;
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn handle_controls_key(&mut self, code: KeyCode) -> MenuCommand {
@@ -1508,16 +2148,22 @@ impl LauncherMenu {
                             if let (Some(st), Some(car)) =
                                 (self.current_stage().cloned(), self.current_car().cloned())
                             {
+                                let condition = CONDITIONS[self.condition_idx].to_string();
+                                let setup_override = self.garage_setup_override_for(
+                                    &car.sgc_rel_path,
+                                    &st.spec,
+                                    &condition,
+                                );
                                 self.open = false;
                                 return MenuCommand::LaunchDrive {
                                     stage_spec: st.spec,
                                     car_sgc: car.sgc_rel_path,
-                                    condition: CONDITIONS[self.condition_idx].to_string(),
+                                    condition,
                                     wet_water_override: None,
                                     countdown: self.countdown_enabled,
                                     ghost_replay: Some(p),
                                     ghost_recording: None,
-                                    setup_override: Some(Box::new(self.setup_doc.clone())),
+                                    setup_override,
                                     initial_damage: None,
                                 };
                             }
@@ -1540,6 +2186,11 @@ impl LauncherMenu {
                                 let rec = gho.to_replay_recording(&stage_spec, &car_sgc);
                                 self.open = false;
                                 if as_ghost {
+                                    let setup_override = self.garage_setup_override_for(
+                                        &car_sgc,
+                                        &stage_spec,
+                                        "dry",
+                                    );
                                     return MenuCommand::LaunchDrive {
                                         stage_spec,
                                         car_sgc,
@@ -1548,7 +2199,7 @@ impl LauncherMenu {
                                         countdown: self.countdown_enabled,
                                         ghost_replay: None,
                                         ghost_recording: Some(Box::new(rec)),
-                                        setup_override: Some(Box::new(self.setup_doc.clone())),
+                                        setup_override,
                                         initial_damage: None,
                                     };
                                 }
@@ -2473,6 +3124,122 @@ impl LauncherMenu {
     }
 
     fn build_garage_panel(&self) -> MenuPanelView {
+        let has_valid_setup = self.setup_identity.is_some();
+        let car_name = self.current_car().map_or("CAR", |c| c.display_name.as_str());
+        let stage_spec = self.current_stage().map(|st| st.spec.as_str());
+        let cached_surface = self.selected_stage_surface_cache.as_ref().and_then(
+            |(spec, cond, state)| match (spec.as_deref() == stage_spec && *cond == self.condition_idx, state) {
+                (true, CachedStageSurface::Resolved(surf)) => Some(*surf),
+                _ => None,
+            },
+        );
+        let surface_known = self.current_stage().is_none() || cached_surface.is_some();
+        let (slot_text, slot_tone) = if !surface_known {
+            ("UNAVAILABLE".to_string(), MenuTone::Warning)
+        } else if self.saved_setup_path().is_file() {
+            ("PRESENT".to_string(), MenuTone::Good)
+        } else {
+            ("NONE YET".to_string(), MenuTone::Muted)
+        };
+
+        if !has_valid_setup {
+            let unavailable_row = |label: &str| MenuPanelRow {
+                label: label.to_string(),
+                value_text: "UNAVAILABLE".to_string(),
+                badge: None,
+                badge_tone: MenuTone::Muted,
+                bar_01: None,
+                checked: None,
+            };
+            let left_rows = vec![
+                unavailable_row("FRONT SPRING RATE"),
+                unavailable_row("REAR SPRING RATE"),
+                unavailable_row("FRONT DAMPER BUMP"),
+                unavailable_row("FRONT DAMPER REBOUND"),
+                unavailable_row("REAR DAMPER BUMP"),
+                unavailable_row("REAR DAMPER REBOUND"),
+                unavailable_row("FRONT ANTI-ROLL BAR"),
+                unavailable_row("REAR ANTI-ROLL BAR"),
+                unavailable_row("FRONT CAMBER INCL"),
+                unavailable_row("FRONT BRAKE PRESSURE"),
+                unavailable_row("REAR BRAKE PRESSURE"),
+                unavailable_row("HANDBRAKE PCT (NGP)"),
+                unavailable_row("CENTER DIFF TORQUE"),
+                unavailable_row("FRONT BUMPSTOP (NGP)"),
+                unavailable_row("TYRE PRESSURE (ALL)"),
+                unavailable_row("ANTI-LAG SYSTEM (ALS)"),
+            ];
+            let display_surface = if !surface_known {
+                "UNAVAILABLE".to_string()
+            } else {
+                cached_surface.unwrap_or("gravel").to_ascii_uppercase()
+            };
+            let right_lines = vec![
+                MenuDetailLine {
+                    left: car_name.to_ascii_uppercase(),
+                    right: "UNAVAILABLE".to_string(),
+                    tone: MenuTone::Warning,
+                },
+                MenuDetailLine {
+                    left: "BRAKE BIAS".to_string(),
+                    right: "UNAVAILABLE".to_string(),
+                    tone: MenuTone::Muted,
+                },
+                MenuDetailLine {
+                    left: "FRONT / REAR DIFF MAX".to_string(),
+                    right: "UNAVAILABLE".to_string(),
+                    tone: MenuTone::Muted,
+                },
+                MenuDetailLine {
+                    left: "MAX STEERING LOCK".to_string(),
+                    right: "UNAVAILABLE".to_string(),
+                    tone: MenuTone::Muted,
+                },
+                MenuDetailLine {
+                    left: "FINAL / DROP GEAR IDS".to_string(),
+                    right: "UNAVAILABLE".to_string(),
+                    tone: MenuTone::Muted,
+                },
+                MenuDetailLine {
+                    left: "SAVED .LSP SLOT".to_string(),
+                    right: slot_text,
+                    tone: slot_tone,
+                },
+                MenuDetailLine {
+                    left: "SETUP UNAVAILABLE FOR CURRENT".to_string(),
+                    right: String::new(),
+                    tone: MenuTone::Warning,
+                },
+                MenuDetailLine {
+                    left: "CAR / STAGE SURFACE SELECTION.".to_string(),
+                    right: String::new(),
+                    tone: MenuTone::Warning,
+                },
+                MenuDetailLine {
+                    left: "RESTORE MISSING ASSETS OR PRESS [R].".to_string(),
+                    right: String::new(),
+                    tone: MenuTone::Muted,
+                },
+            ];
+            return MenuPanelView {
+                header_right: "GARAGE // SETUP UNAVAILABLE".to_string(),
+                left_title: "CAR SETUP PARAMETERS (.LSP)".to_string(),
+                left_rows,
+                selected_row: self.selected_setup_row,
+                right_title: "LIVE SETUP TELEMETRY & .LSP I/O".to_string(),
+                right_lines,
+                right_gauge: None,
+                footer_summary: format!(
+                    "CAR: {}  |  SURFACE: {}  |  SETUP: UNAVAILABLE",
+                    car_name.to_ascii_uppercase(),
+                    display_surface
+                ),
+                footer_actions:
+                    "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
+                        .to_string(),
+            };
+        }
+
         let s = &self.setup_doc;
         let r = &self.setup_ranges;
         let norm = |v: f32, lo: f32, hi: f32| -> f32 {
@@ -2642,14 +3409,24 @@ impl LauncherMenu {
             },
             MenuPanelRow {
                 label: "FRONT BUMPSTOP (NGP)".to_string(),
-                value_text: format!("{:.0} N/M", s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0)),
+                value_text: if !self.setup_bumpstop_supported {
+                    format!("{:.0} N/M (FIXED)", self.setup_front_bumpstop_fallback.0)
+                } else {
+                    match s.bumpstop_stiffness_front_ngp {
+                        Some(v) => format!("{v:.0} N/M"),
+                        None => format!("{:.0} N/M (DEF)", self.setup_front_bumpstop_fallback.0),
+                    }
+                },
                 badge: None,
                 badge_tone: MenuTone::Warning,
-                bar_01: Some(norm(
-                    s.bumpstop_stiffness_front_ngp.unwrap_or(250_000.0),
-                    r.bumpstop_stiffness_front.min,
-                    r.bumpstop_stiffness_front.max,
-                )),
+                bar_01: self.setup_bumpstop_supported.then(|| {
+                    norm(
+                        s.bumpstop_stiffness_front_ngp
+                            .unwrap_or(self.setup_front_bumpstop_fallback.0),
+                        r.bumpstop_stiffness_front.min,
+                        r.bumpstop_stiffness_front.max,
+                    )
+                }),
                 checked: None,
             },
             MenuPanelRow {
@@ -2678,9 +3455,7 @@ impl LauncherMenu {
             },
         ];
 
-        let car_name = self.current_car().map_or("CAR", |c| c.display_name.as_str());
         let bias_f = s.brake_bias_front() * 100.0;
-        let saved_exists = self.saved_setup_path().is_file();
         let right_lines = vec![
             MenuDetailLine {
                 left: car_name.to_ascii_uppercase(),
@@ -2712,47 +3487,81 @@ impl LauncherMenu {
             },
             MenuDetailLine {
                 left: "SAVED .LSP SLOT".to_string(),
-                right: if saved_exists {
-                    "PRESENT".to_string()
+                right: slot_text,
+                tone: slot_tone,
+            },
+            MenuDetailLine {
+                left: if surface_known {
+                    "ALL EDITS ARE VALIDATED AGAINST".to_string()
                 } else {
-                    "NONE YET".to_string()
+                    "STAGE SURFACE UNAVAILABLE — DRAFT".to_string()
                 },
-                tone: if saved_exists {
+                right: String::new(),
+                tone: if surface_known {
+                    MenuTone::Muted
+                } else {
+                    MenuTone::Warning
+                },
+            },
+            MenuDetailLine {
+                left: if surface_known {
+                    "CAR R_*.LSP MIN/MAX/STEP RANGES".to_string()
+                } else {
+                    "PRESERVED; [F]/[L] DISK I/O PAUSED.".to_string()
+                },
+                right: String::new(),
+                tone: if surface_known {
+                    MenuTone::Muted
+                } else {
+                    MenuTone::Warning
+                },
+            },
+            MenuDetailLine {
+                left: if surface_known {
+                    "AND APPLIED LIVE TO NGP PHYSICS!".to_string()
+                } else {
+                    "RESTORE STAGE ASSETS TO SAVE/LOAD.".to_string()
+                },
+                right: String::new(),
+                tone: if surface_known {
                     MenuTone::Good
                 } else {
                     MenuTone::Muted
                 },
             },
-            MenuDetailLine {
-                left: "ALL EDITS ARE VALIDATED AGAINST".to_string(),
-                right: String::new(),
-                tone: MenuTone::Muted,
-            },
-            MenuDetailLine {
-                left: "CAR R_*.LSP MIN/MAX/STEP RANGES".to_string(),
-                right: String::new(),
-                tone: MenuTone::Muted,
-            },
-            MenuDetailLine {
-                left: "AND APPLIED LIVE TO NGP PHYSICS!".to_string(),
-                right: String::new(),
-                tone: MenuTone::Good,
-            },
         ];
 
         MenuPanelView {
-            header_right: format!("GARAGE // R_{}.LSP BOUNDS", self.setup_surface.to_ascii_uppercase()),
+            header_right: if surface_known {
+                format!(
+                    "GARAGE // R_{}.LSP BOUNDS",
+                    self.setup_surface.to_ascii_uppercase()
+                )
+            } else {
+                format!(
+                    "GARAGE // R_{}.LSP (SURFACE UNAVAILABLE)",
+                    self.setup_surface.to_ascii_uppercase()
+                )
+            },
             left_title: "CAR SETUP PARAMETERS (.LSP)".to_string(),
             left_rows,
             selected_row: self.selected_setup_row,
             right_title: "LIVE SETUP TELEMETRY & .LSP I/O".to_string(),
             right_lines,
             right_gauge: None,
-            footer_summary: format!(
-                "CAR: {}  |  SURFACE: {}  |  BRAKE BIAS: {bias_f:.1}% F",
-                car_name.to_ascii_uppercase(),
-                self.setup_surface.to_ascii_uppercase()
-            ),
+            footer_summary: if surface_known {
+                format!(
+                    "CAR: {}  |  SURFACE: {}  |  BRAKE BIAS: {bias_f:.1}% F",
+                    car_name.to_ascii_uppercase(),
+                    self.setup_surface.to_ascii_uppercase()
+                )
+            } else {
+                format!(
+                    "CAR: {}  |  SURFACE: {} (UNAVAILABLE)  |  BRAKE BIAS: {bias_f:.1}% F",
+                    car_name.to_ascii_uppercase(),
+                    self.setup_surface.to_ascii_uppercase()
+                )
+            },
             footer_actions:
                 "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
                     .to_string(),
@@ -3189,6 +3998,673 @@ fn parse_track_id_from_spec(spec: &str) -> u32 {
         }
     }
     spec.parse::<u32>().unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedStageSurface {
+    Resolved(&'static str),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageSurfaceResolution {
+    Authoritative(&'static str),
+    NoStageDefault,
+    Unavailable,
+}
+
+enum SelectionSurfaceKey {
+    Resolved(String, &'static str),
+    SurfaceUnavailable,
+    NoCar,
+}
+
+fn normalize_stable_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
+fn rebased_shorter_relative_to_cwd(path: &Path, cwd: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let path_comps: Vec<std::path::Component<'_>> = path.components().collect();
+    let cwd_comps: Vec<std::path::Component<'_>> = cwd.components().collect();
+    let mut shared = 0usize;
+    let mut p_prefix = PathBuf::new();
+    let mut c_prefix = PathBuf::new();
+    for (&pc, &cc) in path_comps.iter().zip(cwd_comps.iter()) {
+        p_prefix.push(pc.as_os_str());
+        c_prefix.push(cc.as_os_str());
+        let same = if pc == cc {
+            true
+        } else if let (std::path::Component::Normal(pn), std::path::Component::Normal(cn)) =
+            (pc, cc)
+            && os_filename_case_equiv(&pn.to_string_lossy(), &cn.to_string_lossy())
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                match (
+                    fs::symlink_metadata(&p_prefix),
+                    fs::symlink_metadata(&c_prefix),
+                ) {
+                    (Ok(mp), Ok(mc)) => {
+                        mp.is_dir() && mc.is_dir() && mp.dev() == mc.dev() && mp.ino() == mc.ino()
+                    }
+                    _ => false,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        } else {
+            false
+        };
+        if !same {
+            break;
+        }
+        shared += 1;
+    }
+    if shared == 0 {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for _ in shared..cwd_comps.len() {
+        rel.push("..");
+    }
+    for comp in &path_comps[shared..] {
+        rel.push(comp.as_os_str());
+    }
+    if !rel.as_os_str().is_empty() && rel.as_os_str().len() < path.as_os_str().len() {
+        Some(rel)
+    } else {
+        None
+    }
+}
+
+fn symlink_metadata_lexical(path: &Path) -> std::io::Result<fs::Metadata> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(m),
+        Err(err) => {
+            if let Ok(cwd) = std::env::current_dir()
+                && let Some(rel) = rebased_shorter_relative_to_cwd(path, &cwd)
+            {
+                fs::symlink_metadata(rel)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn normalize_path_with_parent_mask(
+    path: &Path,
+    allowed_mask: Option<&[bool]>,
+) -> (PathBuf, Vec<bool>) {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut collapsed_mask = Vec::new();
+    let mut parent_idx = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let allowed = allowed_mask
+                    .is_none_or(|mask| mask.get(parent_idx).copied().unwrap_or(false));
+                parent_idx += 1;
+                // Collapse `..` ONLY when allowed by the observation mask AND the preceding
+                // component is a confirmed physical non-symlink directory (`lstat` -> `is_dir()`).
+                if allowed
+                    && matches!(out.components().next_back(), Some(Component::Normal(_)))
+                    && symlink_metadata_lexical(&out).is_ok_and(|m| m.is_dir())
+                {
+                    out.pop();
+                    collapsed_mask.push(true);
+                } else {
+                    out.push(comp.as_os_str());
+                    collapsed_mask.push(false);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    (out, collapsed_mask)
+}
+
+fn normalize_for_live_canonical(path: &Path, obs_mask: &[bool]) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut parent_idx = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let was_real = obs_mask.get(parent_idx).copied().unwrap_or(false);
+                parent_idx += 1;
+                // Collapse `..` when it was a real non-symlink dir at observation time AND is
+                // either still a real dir OR has since been deleted (not replaced by a symlink).
+                let is_still_real_or_deleted = match symlink_metadata_lexical(&out) {
+                    Ok(meta) => meta.is_dir(),
+                    Err(_) => true,
+                };
+                if was_real
+                    && matches!(out.components().next_back(), Some(Component::Normal(_)))
+                    && is_still_real_or_deleted
+                {
+                    out.pop();
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn prefold_apfs_unicode_outliers(s: &str) -> String {
+    // Exhaustively verified across all 1,114,112 Unicode scalar values: the only 11 code points
+    // where APFS casefold/NFD equivalence extends beyond CoreFoundation's
+    // `CFStringNormalize(NFD) -> CFStringFold(kCFCompareCaseInsensitive) -> CFStringNormalize(NFD)`
+    // are the 9 historical Cyrillic small variants (`U+1C80..=U+1C88`) and 2 Vithkuqi NFD
+    // decompositions (`U+105C9`, `U+105E4`).
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\u{1C80}' => out.push('\u{0432}'),
+            '\u{1C81}' => out.push('\u{0434}'),
+            '\u{1C82}' => out.push('\u{043E}'),
+            '\u{1C83}' => out.push('\u{0441}'),
+            '\u{1C84}' | '\u{1C85}' => out.push('\u{0442}'),
+            '\u{1C86}' => out.push('\u{044A}'),
+            '\u{1C87}' => out.push('\u{0463}'),
+            '\u{1C88}' => out.push('\u{A64B}'),
+            '\u{105C9}' => out.push_str("\u{105D2}\u{0307}"),
+            '\u{105E4}' => out.push_str("\u{105DA}\u{0307}"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn cfstring_canonical_case_eq(a: &str, b: &str) -> bool {
+    use std::ffi::c_void;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_STRING_NORMALIZATION_FORM_D: isize = 0;
+    const K_CF_COMPARE_CASE_INSENSITIVE: usize = 1;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFStringCreateMutableCopy(
+            alloc: *const c_void,
+            max_length: isize,
+            the_string: *const c_void,
+        ) -> *mut c_void;
+        fn CFStringNormalize(the_string: *mut c_void, the_form: isize);
+        fn CFStringFold(the_string: *mut c_void, the_flags: usize, the_locale: *const c_void);
+        fn CFStringCompare(
+            the_string1: *const c_void,
+            the_string2: *const c_void,
+            compare_options: usize,
+        ) -> isize;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    // SAFETY: `s` is a valid UTF-8 slice with non-negative `isize` length; returned CF handles are
+    // null-checked and every owned CF handle is unconditionally released on error or by the caller.
+    let prepare_folded_nfd = |s: &str| -> *mut c_void {
+        let Ok(len) = isize::try_from(s.len()) else {
+            return std::ptr::null_mut();
+        };
+        unsafe {
+            let raw = CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            if raw.is_null() {
+                return std::ptr::null_mut();
+            }
+            let mut_str = CFStringCreateMutableCopy(std::ptr::null(), 0, raw);
+            CFRelease(raw);
+            if mut_str.is_null() {
+                return std::ptr::null_mut();
+            }
+            CFStringNormalize(mut_str, K_CF_STRING_NORMALIZATION_FORM_D);
+            CFStringFold(mut_str, K_CF_COMPARE_CASE_INSENSITIVE, std::ptr::null());
+            CFStringNormalize(mut_str, K_CF_STRING_NORMALIZATION_FORM_D);
+            mut_str
+        }
+    };
+
+    let pa = prefold_apfs_unicode_outliers(a);
+    let pb = prefold_apfs_unicode_outliers(b);
+    let cf_a = prepare_folded_nfd(&pa);
+    if cf_a.is_null() {
+        return false;
+    }
+    let cf_b = prepare_folded_nfd(&pb);
+    if cf_b.is_null() {
+        unsafe { CFRelease(cf_a.cast()) };
+        return false;
+    }
+    let cmp = unsafe {
+        let r = CFStringCompare(cf_a.cast(), cf_b.cast(), 0);
+        CFRelease(cf_b.cast());
+        CFRelease(cf_a.cast());
+        r
+    };
+    cmp == 0
+}
+
+fn os_filename_case_equiv(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let low_a = a.to_lowercase();
+    let low_b = b.to_lowercase();
+    if low_a == low_b {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Full APFS-equivalent NFD + Unicode case folding (0 misses across all 1,114,112 scalar
+        // values; keeps `I` vs dotless `ı`, `e` vs `é`, and ignorable chars distinct).
+        cfstring_canonical_case_eq(&low_a, &low_b)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Resolves all canonical on-disk classic stage stems `(exact_bases, ambiguous_hardlinked_aliases)`.
+/// Collects both `.col` and `.mat` stems so differently-cased `.col`/`.mat` pairs never drop the
+/// `.col` key when `.mat` is later removed, and only falls back to `ambiguous_hardlinked_aliases`
+/// when neither `.col` nor `.mat` resolves unambiguously.
+fn canonical_classic_entry_keys(
+    canon_parent: &Path,
+    stem_name: &std::ffi::OsStr,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let base = canon_parent.join(stem_name);
+    let mut exact_bases: Vec<PathBuf> = Vec::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut fallback_ambiguous: Vec<PathBuf> = Vec::new();
+    let push_unique = |vec: &mut Vec<PathBuf>, p: PathBuf| {
+        if !vec.contains(&p) {
+            vec.push(p);
+        }
+    };
+
+    for ext in ["col", "mat"] {
+        let candidate = base.with_extension(ext);
+        let Ok(lmeta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !lmeta.file_type().is_symlink() {
+            if let Ok(canon_file) = fs::canonicalize(&candidate) {
+                push_unique(&mut exact_bases, canon_file.with_extension(""));
+            }
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let target_id = (lmeta.dev(), lmeta.ino());
+            let wanted_name = candidate.file_name();
+            if let Ok(entries) = fs::read_dir(canon_parent) {
+                let mut same_inode_names = Vec::new();
+                let mut exact_hit = None;
+                for entry in entries.flatten() {
+                    if let Ok(em) = entry.metadata()
+                        && (em.dev(), em.ino()) == target_id
+                    {
+                        let fname = entry.file_name();
+                        if wanted_name == Some(fname.as_os_str()) {
+                            exact_hit = Some(canon_parent.join(&fname).with_extension(""));
+                            break;
+                        }
+                        same_inode_names.push(fname);
+                    }
+                }
+                if let Some(hit) = exact_hit {
+                    push_unique(&mut exact_bases, hit);
+                    continue;
+                }
+                if same_inode_names.len() == 1 {
+                    push_unique(
+                        &mut exact_bases,
+                        canon_parent.join(&same_inode_names[0]).with_extension(""),
+                    );
+                    continue;
+                }
+                if let Some(wanted_str) = wanted_name.map(|n| n.to_string_lossy()) {
+                    let mut equiv_matches = same_inode_names.iter().filter(|n| {
+                        os_filename_case_equiv(&n.to_string_lossy(), &wanted_str)
+                    });
+                    if let Some(first) = equiv_matches.next()
+                        && equiv_matches.next().is_none()
+                    {
+                        push_unique(
+                            &mut exact_bases,
+                            canon_parent.join(first).with_extension(""),
+                        );
+                        continue;
+                    }
+                }
+                for fname in same_inode_names {
+                    push_unique(
+                        &mut fallback_ambiguous,
+                        canon_parent.join(fname).with_extension(""),
+                    );
+                }
+            }
+        }
+    }
+
+    if !exact_bases.is_empty() {
+        return (exact_bases, Vec::new());
+    }
+    (vec![base], fallback_ambiguous)
+}
+
+fn path_is_non_symlink_dir_chain(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if !symlink_metadata_lexical(&cur).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    !cur.as_os_str().is_empty()
+}
+
+fn logical_component_same_entry(
+    a_prefix: &Path,
+    ac: std::path::Component<'_>,
+    b_prefix: &Path,
+    bc: std::path::Component<'_>,
+    is_btb: bool,
+    is_final: bool,
+) -> bool {
+    if ac == bc {
+        return true;
+    }
+    let (std::path::Component::Normal(an), std::path::Component::Normal(bn)) = (ac, bc) else {
+        return false;
+    };
+    if !os_filename_case_equiv(&an.to_string_lossy(), &bn.to_string_lossy()) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same_lstat = |p1: &Path, p2: &Path| -> bool {
+            match (symlink_metadata_lexical(p1), symlink_metadata_lexical(p2)) {
+                (Ok(m1), Ok(m2)) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
+                _ => false,
+            }
+        };
+        if !is_final || is_btb {
+            same_lstat(a_prefix, b_prefix)
+        } else {
+            ["col", "mat"].iter().any(|ext| {
+                same_lstat(&a_prefix.with_extension(ext), &b_prefix.with_extension(ext))
+            })
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a_prefix, b_prefix, is_btb, is_final);
+        false
+    }
+}
+
+fn logical_routes_same_entries(a: &Path, b: &Path, is_btb: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_comps: Vec<std::path::Component<'_>> = a.components().collect();
+    let b_comps: Vec<std::path::Component<'_>> = b.components().collect();
+    if a_comps.len() != b_comps.len() {
+        return false;
+    }
+    let mut a_prefix = PathBuf::new();
+    let mut b_prefix = PathBuf::new();
+    let last_idx = a_comps.len().saturating_sub(1);
+    for (idx, (ac, bc)) in a_comps.into_iter().zip(b_comps).enumerate() {
+        a_prefix.push(ac.as_os_str());
+        b_prefix.push(bc.as_os_str());
+        if !logical_component_same_entry(
+            &a_prefix,
+            ac,
+            &b_prefix,
+            bc,
+            is_btb,
+            idx == last_idx,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn query_aligns_with_recorded_route(q_path: &Path, cand_path: &Path, is_btb: bool) -> bool {
+    if logical_routes_same_entries(q_path, cand_path, is_btb) {
+        return true;
+    }
+    use std::path::Component;
+    let q_comps: Vec<Component<'_>> = q_path.components().collect();
+    let cand_comps: Vec<Component<'_>> = cand_path.components().collect();
+    if q_comps.len() <= cand_comps.len() {
+        return false;
+    }
+    let q_len = q_comps.len();
+    let cand_len = cand_comps.len();
+    let mut q_prefixes: Vec<PathBuf> = Vec::with_capacity(q_len);
+    let mut cur = PathBuf::new();
+    for comp in &q_comps {
+        cur.push(comp.as_os_str());
+        q_prefixes.push(cur.clone());
+    }
+    let mut cand_prefixes: Vec<PathBuf> = Vec::with_capacity(cand_len);
+    cur.clear();
+    for comp in &cand_comps {
+        cur.push(comp.as_os_str());
+        cand_prefixes.push(cur.clone());
+    }
+
+    // Record every collapsible balanced real-directory detour `[start_idx..=parent_idx]` in
+    // `q_comps` (`Dir/..` or nested `Outer/Inner/../..`) where every popped component is a
+    // confirmed physical non-symlink directory (`lstat` -> `is_dir()`).
+    let mut skip_targets: Vec<Vec<usize>> = vec![Vec::new(); q_len];
+    let mut stack: Vec<(usize, PathBuf, bool)> = Vec::new();
+    let mut norm_cur = PathBuf::new();
+    for (idx, comp) in q_comps.iter().enumerate() {
+        match comp {
+            Component::CurDir => {
+                skip_targets[idx].push(idx + 1);
+            }
+            Component::ParentDir => {
+                if let Some((start_idx, prev_path, true)) = stack.last().cloned() {
+                    stack.pop();
+                    norm_cur = prev_path;
+                    skip_targets[start_idx].push(idx + 1);
+                } else {
+                    norm_cur.push(comp.as_os_str());
+                    stack.push((idx, norm_cur.clone(), false));
+                }
+            }
+            Component::Normal(_) => {
+                let prev = norm_cur.clone();
+                norm_cur.push(comp.as_os_str());
+                let is_real_dir = symlink_metadata_lexical(&norm_cur).is_ok_and(|m| m.is_dir());
+                stack.push((idx, prev, is_real_dir));
+            }
+            other => {
+                norm_cur.push(other.as_os_str());
+                stack.clear();
+            }
+        }
+    }
+
+    let mut dp = vec![vec![false; cand_len + 1]; q_len + 1];
+    dp[q_len][cand_len] = true;
+    for qi in (0..=q_len).rev() {
+        for ci in (0..=cand_len).rev() {
+            if qi == q_len && ci == cand_len {
+                continue;
+            }
+            let mut ok = false;
+            if qi < q_len {
+                for &next_qi in &skip_targets[qi] {
+                    if dp[next_qi][ci] {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            if !ok && qi < q_len && ci < cand_len && dp[qi + 1][ci + 1] {
+                ok = logical_component_same_entry(
+                    &q_prefixes[qi],
+                    q_comps[qi],
+                    &cand_prefixes[ci],
+                    cand_comps[ci],
+                    is_btb,
+                    ci + 1 == cand_len,
+                );
+            }
+            dp[qi][ci] = ok;
+        }
+    }
+    dp[0][0]
+}
+
+fn anchor_stage_base(stage_base: &Path) -> PathBuf {
+    if stage_base.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(stage_base))
+            .unwrap_or_else(|_| stage_base.to_path_buf())
+    } else {
+        stage_base.to_path_buf()
+    }
+}
+
+fn stage_canonical_keys_with_aliases(
+    stage_base: &Path,
+    anchored: &Path,
+    is_btb: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if is_btb {
+        return (
+            vec![
+                fs::canonicalize(stage_base)
+                    .unwrap_or_else(|_| normalize_path_with_parent_mask(anchored, None).0),
+            ],
+            Vec::new(),
+        );
+    }
+    if let (Some(parent), Some(name)) = (stage_base.parent(), stage_base.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canonical_classic_entry_keys(&canon_parent, name);
+    }
+    (
+        vec![normalize_path_with_parent_mask(anchored, None).0],
+        Vec::new(),
+    )
+}
+
+struct StageExpectationLookup {
+    logical_keys: Vec<PathBuf>,
+    recorded_entry: (PathBuf, Vec<bool>, bool),
+    canonical_keys: Vec<PathBuf>,
+    ambiguous_aliases: Vec<PathBuf>,
+    is_btb: bool,
+}
+
+fn stage_expectation_keys(stage_base: &Path) -> StageExpectationLookup {
+    // Keep filesystem probes on the caller's I/O path (or cwd-stripped fallback in
+    // `symlink_metadata_lexical`) so valid relative paths near `PATH_MAX` never fail with
+    // `ENAMETOOLONG` after lexical anchoring.
+    let is_btb = rbr_formats::btb::is_btb_stage_dir(stage_base);
+    let anchored = anchor_stage_base(stage_base);
+    let stable = normalize_stable_path(&anchored);
+    let (collapsed, obs_mask) = normalize_path_with_parent_mask(&anchored, None);
+    let (canonical_keys, ambiguous_aliases) =
+        stage_canonical_keys_with_aliases(stage_base, &anchored, is_btb);
+    let mut logical_keys = Vec::with_capacity(2);
+    logical_keys.push(stable.clone());
+    if collapsed != stable {
+        logical_keys.push(collapsed);
+    }
+    StageExpectationLookup {
+        logical_keys,
+        recorded_entry: (stable, obs_mask, is_btb),
+        canonical_keys,
+        ambiguous_aliases,
+        is_btb,
+    }
+}
+
+fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
+    if rbr_formats::btb::is_btb_stage_dir(stage_base) {
+        let track_ini = stage_base.join("track.ini");
+        if !fs::metadata(&track_ini).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let Ok(bytes) = fs::read(&track_ini) else {
+            return false;
+        };
+        let doc = IniDoc::parse_bytes(&bytes);
+        return doc
+            .section("INFO")
+            .and_then(|sec| sec.get_unquoted("physics"))
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    }
+    // Classic `.mat` exists solely for surface metadata, so any present entry (including a
+    // dangling symlink) marks the stage as expecting explicit surface metadata; actual reads in
+    // `rbr-physics` still enforce regular-file guards so non-regular entries never block.
+    fs::symlink_metadata(stage_base.with_extension("mat")).is_ok()
+}
+
+fn resolve_menu_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
+    if let Some(btb) = rbr_formats::btb::resolve_btb_stage_dir(game_root, stage_stem) {
+        return btb;
+    }
+    let norm_stem = stage_stem.replace('\\', "/");
+    let p = PathBuf::from(&norm_stem);
+    if p.is_absolute() {
+        return p.with_extension("");
+    }
+    let direct = game_root.join(&norm_stem).with_extension("");
+    if direct.with_extension("col").is_file()
+        || fs::symlink_metadata(direct.with_extension("mat")).is_ok()
+        || norm_stem.to_ascii_lowercase().starts_with("maps/")
+    {
+        return direct;
+    }
+    game_root.join("Maps").join(&norm_stem).with_extension("")
 }
 
 #[allow(dead_code)]

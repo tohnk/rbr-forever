@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use glam::Vec3;
 use rbr_formats::lsp::{LspBlock, LspDocument};
-use rbr_formats::vfs::{CarPhysicsSource, RbrVfs};
+use rbr_formats::vfs::{CarPhysicsIdentity, CarPhysicsSource, RbrVfs};
 
 use crate::surface::{StageSurface, WheelTyreOverride};
 use crate::{PhysicsError, Result};
@@ -79,20 +79,43 @@ impl Default for ActiveDiffMap {
 }
 
 impl ActiveDiffMap {
+    /// Sanitizes `speed_knots_mps` in place so every knot is finite, non-negative, and
+    /// monotonically non-decreasing.
+    pub fn sanitize_speed_knots(&mut self) {
+        let mut prev = 0.0f32;
+        for v in &mut self.speed_knots_mps {
+            let finite = if v.is_finite() { v.max(0.0) } else { prev };
+            let clamped = finite.clamp(prev, 250.0);
+            *v = clamped;
+            prev = clamped;
+        }
+    }
+
     /// Clamps every knot in `throttle_lock`, `brake_lock`, and `speed_lock` to
     /// `[self.lock_min, self.lock_max]` in place (`NGP.dll!0x1005d0d0`).
     pub fn clamp_knots_to_bounds(&mut self) {
-        let lo = self.lock_min.clamp(0.0, 1.0);
-        let hi = self.lock_max.clamp(lo, 1.0);
+        let lo = if self.lock_min.is_finite() {
+            self.lock_min.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let hi = if self.lock_max.is_finite() {
+            self.lock_max.clamp(lo, 1.0)
+        } else {
+            1.0
+        };
+        self.lock_min = lo;
+        self.lock_max = hi;
         for v in &mut self.throttle_lock {
-            *v = v.clamp(lo, hi);
+            *v = if v.is_finite() { v.clamp(lo, hi) } else { lo };
         }
         for v in &mut self.brake_lock {
-            *v = v.clamp(lo, hi);
+            *v = if v.is_finite() { v.clamp(lo, hi) } else { lo };
         }
         for v in &mut self.speed_lock {
-            *v = v.clamp(lo, hi);
+            *v = if v.is_finite() { v.clamp(lo, hi) } else { lo };
         }
+        self.sanitize_speed_knots();
     }
 
     /// Evaluates the VCU active differential lock fraction (`RBR!0x005376e0`), clamping each
@@ -101,19 +124,33 @@ impl ActiveDiffMap {
     /// Provenance: rbr_sse_non4gb:0x005376e0, ngp_dll:0x1005d0d0
     #[must_use]
     pub fn evaluate(&self, throttle: f32, brake: f32, speed_mps: f32) -> f32 {
-        let lo = self.lock_min.clamp(0.0, 1.0);
-        let hi = self.lock_max.clamp(lo, 1.0);
-        let t_lock = sample_uniform_11_clamped(&self.throttle_lock, throttle, lo, hi);
-        let b_lock = sample_uniform_11_clamped(&self.brake_lock, brake, lo, hi);
-        let s_lock = sample_nonuniform_11_clamped(
-            &self.speed_knots_mps,
-            &self.speed_lock,
-            speed_mps.abs(),
-            lo,
-            hi,
-        );
+        let lo = if self.lock_min.is_finite() {
+            self.lock_min.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let hi = if self.lock_max.is_finite() {
+            self.lock_max.clamp(lo, 1.0)
+        } else {
+            1.0
+        };
+        let thr = if throttle.is_finite() { throttle } else { 0.0 };
+        let brk = if brake.is_finite() { brake } else { 0.0 };
+        let spd = if speed_mps.is_finite() {
+            speed_mps.abs()
+        } else {
+            0.0
+        };
+        let t_lock = sample_uniform_11_clamped(&self.throttle_lock, thr, lo, hi);
+        let b_lock = sample_uniform_11_clamped(&self.brake_lock, brk, lo, hi);
+        let s_lock = sample_nonuniform_11_clamped(&self.speed_knots_mps, &self.speed_lock, spd, lo, hi);
         t_lock.max(b_lock).max(s_lock)
     }
+}
+
+#[inline]
+fn clamp_knot(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { lo }
 }
 
 #[inline]
@@ -121,8 +158,8 @@ fn sample_uniform_11_clamped(table: &[f32; 11], x01: f32, lo: f32, hi: f32) -> f
     let u = x01.clamp(0.0, 1.0) * 10.0;
     let idx = (u.floor() as usize).min(9);
     let frac = u - idx as f32;
-    let y0 = table[idx].clamp(lo, hi);
-    let y1 = table[idx + 1].clamp(lo, hi);
+    let y0 = clamp_knot(table[idx], lo, hi);
+    let y1 = clamp_knot(table[idx + 1], lo, hi);
     y0 * (1.0 - frac) + y1 * frac
 }
 
@@ -134,22 +171,30 @@ fn sample_nonuniform_11_clamped(
     lo: f32,
     hi: f32,
 ) -> f32 {
-    if x <= xs[0] {
-        return ys[0].clamp(lo, hi);
+    let x0 = if xs[0].is_finite() { xs[0] } else { 0.0 };
+    if x <= x0 {
+        return clamp_knot(ys[0], lo, hi);
     }
+    let mut prev_x = x0;
     for i in 0..10 {
-        if x <= xs[i + 1] {
-            let span = xs[i + 1] - xs[i];
-            let y0 = ys[i].clamp(lo, hi);
+        let next_x = if xs[i + 1].is_finite() {
+            xs[i + 1].max(prev_x)
+        } else {
+            prev_x
+        };
+        if x <= next_x {
+            let span = next_x - prev_x;
+            let y0 = clamp_knot(ys[i], lo, hi);
             if span <= 1e-5 {
                 return y0;
             }
-            let y1 = ys[i + 1].clamp(lo, hi);
-            let frac = ((x - xs[i]) / span).clamp(0.0, 1.0);
+            let y1 = clamp_knot(ys[i + 1], lo, hi);
+            let frac = ((x - prev_x) / span).clamp(0.0, 1.0);
             return y0 * (1.0 - frac) + y1 * frac;
         }
+        prev_x = next_x;
     }
-    ys[10].clamp(lo, hi)
+    clamp_knot(ys[10], lo, hi)
 }
 
 /// Configuration for one differential (center, front, or rear).
@@ -335,6 +380,8 @@ pub struct EngineConfig {
     pub is_turbo: bool,
     /// Anti-Lag System (ALS) enabled in setup (`Setup Engine -> Features_NGP & 1 != 0`).
     pub als_enabled: bool,
+    /// Full setup `Engine -> Features_NGP` bitmask preserved losslessly across save/reload.
+    pub engine_features_ngp: u32,
     /// Shift ignition torque cut multiplier (`TorqueCut_NGP`, typically `0.30..0.50`).
     pub torque_cut: f32,
     /// Single-cylinder swept volume (`CylinderVolume_NGP`, m³) and intake tract area (`InletPipeArea_NGP`, m²).
@@ -354,6 +401,9 @@ impl EngineConfig {
     /// Evaluates full-throttle engine flywheel torque (N·m) at `rpm` via piecewise-linear interpolation.
     #[must_use]
     pub fn sample_full_torque_nm(&self, rpm: f32) -> f32 {
+        if !rpm.is_finite() {
+            return 0.0;
+        }
         if self.torque_curve.is_empty() {
             return self.max_torque_nm * 0.7;
         }
@@ -944,6 +994,11 @@ impl Default for ChassisBoundsConfig {
 #[derive(Debug, Clone)]
 pub struct CarPhysicsConfig {
     pub name: String,
+    /// Resolved physics pack source (`Directory` or `Vfs`) when loaded via [`Self::load`].
+    pub source: Option<CarPhysicsSource>,
+    /// Exact 4-file backing provenance captured at [`Self::load`] time (covering loose overlays,
+    /// `.rbz` archive entries, and symlinked directories).
+    pub identity: Option<CarPhysicsIdentity>,
     pub surface: StageSurface,
     /// Total sprung vehicle mass (kg) (`1.0 / InverseMass`).
     pub mass: f32,
@@ -983,6 +1038,22 @@ pub struct CarPhysicsConfig {
     pub setup_ranges: rbr_formats::setup::CarSetupRanges,
     /// Raw NGP drivetrain/suspension feature bitfield from `DriveOptions -> Features_NGP`.
     pub features_ngp: u32,
+    /// Baseline car defaults parsed from `common.lsp` + `<surface>.lsp` + `r_<surface>.lsp`
+    /// without any `CarSetup` overlay, used by [`Self::apply_setup`] to resolve omitted fields
+    /// in sparse setup imports identically to cold loading.
+    base_setup_defaults: Box<rbr_formats::setup::CarSetupDoc>,
+    /// Car baseline gear count (`common.lsp` / `<surface>.lsp` / `DriveOptions -> Gears`) used when
+    /// an imported setup omits `Drive -> NumberOfGears`.
+    base_num_gears: usize,
+    /// Per-wheel `(bumpstop_stiffness, bumpstop_damping, bumpstop_rebound_scale)` from
+    /// `common.lsp` / `<surface>.lsp` without any `CarSetup` bumpstop override.
+    base_wheel_bumpstops: [(f32, f32, f32); 4],
+    /// Whether the front/rear axle currently uses an explicit NGP axle bumpstop override
+    /// (as opposed to inheriting per-wheel `BumpRubberStiffness` / `DampingBumpRubber` defaults).
+    pub front_bumpstop_override_active: bool,
+    pub rear_bumpstop_override_active: bool,
+    base_front_bumpstop_override_active: bool,
+    base_rear_bumpstop_override_active: bool,
 }
 
 /// Discovery record for one physics pack (either custom under `Physics/` or stock inside `physics.rbz`).
@@ -1195,45 +1266,48 @@ impl CarPhysicsConfig {
     ) -> Result<Self> {
         let name = name.into();
         let stem = surface.lsp_stem();
-
-        let common_bytes = source
-            .read_file(vfs, "common.lsp")
-            .map_err(|_| PhysicsError::MissingAsset(format!("{name}/common.lsp")))?;
-        let surf_bytes = source
-            .read_file(vfs, &format!("{stem}.lsp"))
-            .or_else(|_| source.read_file(vfs, "gravel.lsp"))
-            .or_else(|_| source.read_file(vfs, "tarmac.lsp"))
+        let resolved_source = source.canonicalized();
+        let loaded = resolved_source
+            .load_pack_files(vfs, stem)
             .map_err(|_| PhysicsError::MissingAsset(format!("{name}/{stem}.lsp")))?;
-        let range_bytes = source
-            .read_file(vfs, &format!("r_{stem}.lsp"))
-            .or_else(|_| source.read_file(vfs, "r_gravel.lsp"))
-            .or_else(|_| source.read_file(vfs, "r_tarmac.lsp"))
-            .ok();
-        let setup_bytes = source
-            .read_file(vfs, &format!("setups/d_{stem}.lsp"))
-            .or_else(|_| source.read_file(vfs, "setups/d_gravel.lsp"))
-            .or_else(|_| source.read_file(vfs, "setups/d_tarmac.lsp"))
-            .ok();
 
-        let common_doc = LspDocument::parse_bytes(&common_bytes)?;
-        let surf_doc = LspDocument::parse_bytes(&surf_bytes)?;
-        let range_doc = range_bytes
+        let common_doc = LspDocument::parse_bytes(&loaded.common_bytes)?;
+        let surf_doc = LspDocument::parse_bytes(&loaded.surface_bytes)?;
+        let range_doc = loaded
+            .range_bytes
             .as_deref()
             .map(LspDocument::parse_bytes)
             .transpose()?;
-        let setup_doc = setup_bytes
+        let setup_doc = loaded
+            .setup_bytes
             .as_deref()
             .map(LspDocument::parse_bytes)
             .transpose()?;
 
-        Self::from_documents(
+        let mut cfg = Self::from_documents(
             name,
             surface,
             &common_doc,
             &surf_doc,
             range_doc.as_ref(),
             setup_doc.as_ref(),
-        )
+        )?;
+        cfg.source = Some(resolved_source);
+        cfg.identity = Some(loaded.identity);
+        Ok(cfg)
+    }
+
+    /// Returns `true` when this car's loaded `DriveOptions` provides all 6 valid positive NGP
+    /// per-axle bumpstop bounds (`BumpStopStiffness{Min,Max,Step}_NGP` and
+    /// `BumpStopDamping{Min,Max,Step}_NGP`).
+    #[must_use]
+    pub fn supports_ngp_bumpstop_overrides(&self) -> bool {
+        self.drive.bumpstop_stiffness_min > 0.0
+            && self.drive.bumpstop_stiffness_max >= self.drive.bumpstop_stiffness_min
+            && self.drive.bumpstop_stiffness_step > 0.0
+            && self.drive.bumpstop_damping_min > 0.0
+            && self.drive.bumpstop_damping_max >= self.drive.bumpstop_damping_min
+            && self.drive.bumpstop_damping_step > 0.0
     }
 
     /// Applies an editable/loaded [`rbr_formats::setup::CarSetupDoc`] directly onto this live
@@ -1254,6 +1328,142 @@ impl CarPhysicsConfig {
 
         let raw_setup = setup;
         let mut validated = setup.clone();
+        // Resolve any field omitted from a sparse `.lsp` setup import against this car's cold
+        // `common.lsp` / `<surface>.lsp` defaults (`base_setup_defaults`), preserving explicit
+        // `0.0` values whenever `present.<field>` is `true`.
+        {
+            let p = &setup.present;
+            let base = &self.base_setup_defaults;
+            if !p.max_steering_lock {
+                validated.max_steering_lock = base.max_steering_lock;
+            }
+            if !p.front_roll_bar_stiffness {
+                validated.front_roll_bar_stiffness = base.front_roll_bar_stiffness;
+            }
+            if !p.rear_roll_bar_stiffness {
+                validated.rear_roll_bar_stiffness = base.rear_roll_bar_stiffness;
+            }
+            if !p.front_diff_max_torque {
+                validated.front_diff_max_torque = base.front_diff_max_torque;
+            }
+            if !p.center_diff_max_torque {
+                validated.center_diff_max_torque = base.center_diff_max_torque;
+            }
+            if !p.rear_diff_max_torque {
+                validated.rear_diff_max_torque = base.rear_diff_max_torque;
+            }
+            if !p.max_brake_pressure_front {
+                validated.max_brake_pressure_front = base.max_brake_pressure_front;
+            }
+            if !p.max_brake_pressure_rear {
+                validated.max_brake_pressure_rear = base.max_brake_pressure_rear;
+            }
+            if !p.handbrake_pct_ngp {
+                validated.handbrake_pct_ngp = base.handbrake_pct_ngp;
+            }
+            for i in 0..8 {
+                if !p.gear_ids[i] {
+                    validated.gear_ids[i] = base.gear_ids[i];
+                }
+            }
+            if !p.final_drive_id {
+                validated.final_drive_id = base.final_drive_id;
+            }
+            if !p.drop_gear_id {
+                validated.drop_gear_id = base.drop_gear_id;
+            }
+            if !p.engine_features_ngp {
+                validated.engine_features_ngp = base.engine_features_ngp;
+            }
+            if !p.center_diff_handbrake_release {
+                validated.center_diff_handbrake_release = base.center_diff_handbrake_release;
+            }
+            if !p.left_foot_brake_threshold {
+                validated.left_foot_brake_threshold = base.left_foot_brake_threshold;
+            }
+            if !p.has_vcu_block {
+                validated.center_diff_throttle = base.center_diff_throttle;
+                validated.center_diff_brake = base.center_diff_brake;
+                validated.center_diff_speed_vel = base.center_diff_speed_vel;
+                validated.center_diff_speed_factor = base.center_diff_speed_factor;
+                validated.lf_center_diff_throttle = base.lf_center_diff_throttle;
+                validated.lf_center_diff_brake = base.lf_center_diff_brake;
+                validated.lf_center_diff_speed_vel = base.lf_center_diff_speed_vel;
+                validated.lf_center_diff_speed_factor = base.lf_center_diff_speed_factor;
+                validated.front_diff_throttle = base.front_diff_throttle;
+                validated.front_diff_brake = base.front_diff_brake;
+                validated.front_diff_speed_vel = base.front_diff_speed_vel;
+                validated.front_diff_speed_factor = base.front_diff_speed_factor;
+                validated.rear_diff_throttle = base.rear_diff_throttle;
+                validated.rear_diff_brake = base.rear_diff_brake;
+                validated.rear_diff_speed_vel = base.rear_diff_speed_vel;
+                validated.rear_diff_speed_factor = base.rear_diff_speed_factor;
+            }
+            for i in 0..4 {
+                let cp = &p.corners[i];
+                let bc = &base.corners[i];
+                let vc = &mut validated.corners[i];
+                if !cp.spring_length {
+                    vc.spring_length = bc.spring_length;
+                }
+                if !cp.spring_stiffness {
+                    vc.spring_stiffness = bc.spring_stiffness;
+                }
+                if !cp.helper_spring_min_length {
+                    vc.helper_spring_min_length = bc.helper_spring_min_length;
+                }
+                if !cp.helper_spring_length {
+                    vc.helper_spring_length = bc.helper_spring_length;
+                }
+                if !cp.helper_spring_stiffness {
+                    vc.helper_spring_stiffness = bc.helper_spring_stiffness;
+                }
+                if !cp.damping_bump {
+                    vc.damping_bump = bc.damping_bump;
+                }
+                if !cp.damping_rebound {
+                    vc.damping_rebound = bc.damping_rebound;
+                }
+                if !cp.bump_high_speed_break {
+                    vc.bump_high_speed_break = bc.bump_high_speed_break;
+                }
+                if !cp.damping_bump_high_speed {
+                    // Match cold `parse_wheel` dependent default (`0.72 * DampingBump` when break > 0,
+                    // `0.0` when break <= 0) after clamping `damping_bump` and `bump_high_speed_break`.
+                    let cr = self.setup_ranges.corners[i];
+                    let mut eff_ls = vc.damping_bump;
+                    let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                        &mut eff_ls,
+                        cr.damping_bump.min,
+                        cr.damping_bump.max,
+                    );
+                    eff_ls = eff_ls.clamp(0.0, 1_000_000.0);
+                    let mut eff_brk = vc.bump_high_speed_break;
+                    let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                        &mut eff_brk,
+                        cr.bump_high_speed_break.min,
+                        cr.bump_high_speed_break.max,
+                    );
+                    eff_brk = eff_brk.clamp(0.0, 100.0);
+                    vc.damping_bump_high_speed = if eff_brk <= 0.0 { 0.0 } else { eff_ls * 0.72 };
+                }
+                if !cp.top_mount_slot {
+                    vc.top_mount_slot = bc.top_mount_slot;
+                }
+                if !cp.steering_rod_length {
+                    vc.steering_rod_length = bc.steering_rod_length;
+                }
+                if !cp.strut_platform_height {
+                    vc.strut_platform_height = bc.strut_platform_height;
+                }
+                if !cp.wheel_axis_inclination {
+                    vc.wheel_axis_inclination = bc.wheel_axis_inclination;
+                }
+                if !cp.tyre_pressure_pa {
+                    vc.tyre_pressure_pa = bc.tyre_pressure_pa;
+                }
+            }
+        }
         let center_topo = diff_topology_for(
             self.drive.drivetrain,
             true,
@@ -1324,14 +1534,33 @@ impl CarPhysicsConfig {
         self.drive.rear_diff.active_map.speed_lock = setup.rear_diff_speed_factor;
         enforce_diff_map_topology(&mut self.drive.rear_diff, rear_topo);
 
-        self.drive.gear_ids = setup.gear_ids;
-        self.drive.final_drive_id = setup.final_drive_id;
-        self.drive.drop_gear_id = setup.drop_gear_id;
-        rebuild_gear_ratios(&mut self.drive);
+        let target_num_gears = setup
+            .number_of_gears
+            .map_or(self.base_num_gears, |g| (g as usize).clamp(4, 8));
+        if let Ok(validated_gears) = validate_and_rebuild_gear_config(
+            &self.drive.gear_table,
+            &self.setup_ranges,
+            target_num_gears,
+            setup.gear_ids,
+            setup.final_drive_id,
+            setup.drop_gear_id,
+            Some(self.drive.gear_ids),
+            Some(self.drive.final_drive_id),
+            Some(self.drive.drop_gear_id),
+        ) {
+            self.drive.num_gears = target_num_gears;
+            self.drive.gear_ids = validated_gears.gear_ids;
+            self.drive.final_drive_id = validated_gears.final_drive_id;
+            self.drive.drop_gear_id = validated_gears.drop_gear_id;
+            self.drive.final_drive_ratio = validated_gears.final_drive_ratio;
+            self.drive.drop_gear_ratio = validated_gears.drop_gear_ratio;
+            self.drive.gear_ratios = validated_gears.gear_ratios;
+        }
 
-        self.drive.max_brake_pressure_front = setup.max_brake_pressure_front.max(100_000.0);
-        self.drive.max_brake_pressure_rear = setup.max_brake_pressure_rear.max(100_000.0);
+        self.drive.max_brake_pressure_front = setup.max_brake_pressure_front.max(0.0);
+        self.drive.max_brake_pressure_rear = setup.max_brake_pressure_rear.max(0.0);
         self.drive.handbrake_percentage = normalize_handbrake_pct(setup.handbrake_pct_ngp);
+        self.engine.engine_features_ngp = setup.engine_features_ngp;
         self.engine.als_enabled = self.engine.is_turbo && (setup.engine_features_ngp & 1) != 0;
 
         let corner_weight_n = self.mass * 9.81 * 0.25;
@@ -1347,6 +1576,8 @@ impl CarPhysicsConfig {
             && bs_c_min > 0.0
             && bs_c_max >= bs_c_min
             && bs_c_step > 0.0;
+        let mut next_front_bs_active = self.front_bumpstop_override_active;
+        let mut next_rear_bs_active = self.rear_bumpstop_override_active;
         for (i, w) in self.wheels.iter_mut().enumerate() {
             let c = setup.corners[i];
             let cr = self.setup_ranges.corners[i];
@@ -1412,7 +1643,8 @@ impl CarPhysicsConfig {
 
             // Per-axle NGP bumpstop override (`NGP.dll!0x10059d61–0x10059ea5`):
             // Requires all 6 positive range settings; explicit `Some(v)` with `v <= 0.0` rejects
-            // the axle override and retains live values, while absent (`None`) keys merge from live
+            // the axle override (resetting to base defaults on file import, or retaining live
+            // values on programmatic live edits), while absent (`None`) keys merge from live
             // values for partial garage edits. Preserves full uncapped `Cr / Cb` ratio.
             let (opt_k, opt_cb, opt_cr) = if w.is_front {
                 (
@@ -1431,10 +1663,29 @@ impl CarPhysicsConfig {
                 .into_iter()
                 .flatten()
                 .any(|v| !v.is_finite() || v <= 0.0);
-            if has_bs_ranges
-                && !any_explicit_invalid
-                && (opt_k.is_some() || opt_cb.is_some() || opt_cr.is_some())
+            let file_invalid_triplet = if w.is_front {
+                raw_setup.present.front_bumpstop_file_invalid
+            } else {
+                raw_setup.present.rear_bumpstop_file_invalid
+            };
+            let incomplete_triplet = opt_k.is_none() || opt_cb.is_none() || opt_cr.is_none();
+            if (opt_k.is_none() && opt_cb.is_none() && opt_cr.is_none())
+                || (file_invalid_triplet && (incomplete_triplet || any_explicit_invalid))
             {
+                // File import omitted axle bumpstop keys OR authored an incomplete/non-positive
+                // triplet (`NGP.dll!0x100599d0` requires all 3 positive keys in a file): reset to
+                // the car's `common.lsp` / `<surface>.lsp` defaults to match cold loading, and
+                // restore base override-active status so inheritance is preserved through Garage.
+                let (bk, bcb, bscale) = self.base_wheel_bumpstops[i];
+                w.bumpstop_stiffness = bk;
+                w.bumpstop_damping = bcb;
+                w.bumpstop_rebound_scale = bscale;
+                if w.is_front {
+                    next_front_bs_active = self.base_front_bumpstop_override_active;
+                } else {
+                    next_rear_bs_active = self.base_rear_bumpstop_override_active;
+                }
+            } else if has_bs_ranges && !any_explicit_invalid {
                 let cur_k = w.bumpstop_stiffness;
                 let cur_cb = w.bumpstop_damping;
                 let cur_cr = w.bumpstop_damping * w.bumpstop_rebound_scale;
@@ -1448,11 +1699,18 @@ impl CarPhysicsConfig {
                     w.bumpstop_stiffness = k_clamped;
                     w.bumpstop_damping = cb_clamped;
                     w.bumpstop_rebound_scale = (cr_clamped / cb_clamped).max(1e-4);
+                    if w.is_front {
+                        next_front_bs_active = true;
+                    } else {
+                        next_rear_bs_active = true;
+                    }
                 }
             }
 
             recompute_wheel_derived(w, corner_weight_n);
         }
+        self.front_bumpstop_override_active = next_front_bs_active;
+        self.rear_bumpstop_override_active = next_rear_bs_active;
 
         self.recompute_steering_calibration();
     }
@@ -1493,6 +1751,22 @@ impl CarPhysicsConfig {
         };
         self.rack_sign_for_left = rack_sign_for_left;
         self.max_steer_angle_rad = max_steer_angle_rad;
+    }
+
+    /// Materializes a potentially sparse [`rbr_formats::setup::CarSetupDoc`] against this car's
+    /// cold defaults and range bounds, returning a fully populated setup document safe for
+    /// interactive Garage editing and saving without losing inherited `common.lsp` parameters.
+    #[must_use]
+    pub fn materialize_setup(
+        &self,
+        setup: &rbr_formats::setup::CarSetupDoc,
+    ) -> rbr_formats::setup::CarSetupDoc {
+        let mut scratch = self.clone();
+        scratch.apply_setup(setup);
+        let mut out = scratch.extract_setup();
+        out.name = setup.name.clone();
+        out.tyre_compound_idx = setup.tyre_compound_idx;
+        out
     }
 
     /// Extracts the current live configuration back into an editable [`rbr_formats::setup::CarSetupDoc`].
@@ -1580,21 +1854,26 @@ impl CarPhysicsConfig {
             gear_ids: self.drive.gear_ids,
             final_drive_id: self.drive.final_drive_id,
             drop_gear_id: self.drive.drop_gear_id,
-            bumpstop_stiffness_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_stiffness),
-            bumpstop_damping_bump_front_ngp: has_bs_ranges.then_some(self.wheels[0].bumpstop_damping),
-            bumpstop_damping_rebound_front_ngp: has_bs_ranges.then_some(
-                self.wheels[0].bumpstop_damping * self.wheels[0].bumpstop_rebound_scale,
-            ),
-            bumpstop_stiffness_rear_ngp: has_bs_ranges.then_some(self.wheels[2].bumpstop_stiffness),
-            bumpstop_damping_bump_rear_ngp: has_bs_ranges.then_some(self.wheels[2].bumpstop_damping),
-            bumpstop_damping_rebound_rear_ngp: has_bs_ranges.then_some(
-                self.wheels[2].bumpstop_damping * self.wheels[2].bumpstop_rebound_scale,
-            ),
+            number_of_gears: (self.drive.num_gears != self.base_num_gears)
+                .then_some(self.drive.num_gears as u32),
+            bumpstop_stiffness_front_ngp: (has_bs_ranges && self.front_bumpstop_override_active)
+                .then_some(self.wheels[0].bumpstop_stiffness),
+            bumpstop_damping_bump_front_ngp: (has_bs_ranges && self.front_bumpstop_override_active)
+                .then_some(self.wheels[0].bumpstop_damping),
+            bumpstop_damping_rebound_front_ngp: (has_bs_ranges
+                && self.front_bumpstop_override_active)
+                .then_some(self.wheels[0].bumpstop_damping * self.wheels[0].bumpstop_rebound_scale),
+            bumpstop_stiffness_rear_ngp: (has_bs_ranges && self.rear_bumpstop_override_active)
+                .then_some(self.wheels[2].bumpstop_stiffness),
+            bumpstop_damping_bump_rear_ngp: (has_bs_ranges && self.rear_bumpstop_override_active)
+                .then_some(self.wheels[2].bumpstop_damping),
+            bumpstop_damping_rebound_rear_ngp: (has_bs_ranges && self.rear_bumpstop_override_active)
+                .then_some(self.wheels[2].bumpstop_damping * self.wheels[2].bumpstop_rebound_scale),
             high_speed_break_rebound_front_ngp: hs_reb_brk_f,
             high_speed_damping_rebound_front_ngp: hs_reb_damp_f,
             high_speed_break_rebound_rear_ngp: hs_reb_brk_r,
             high_speed_damping_rebound_rear_ngp: hs_reb_damp_r,
-            engine_features_ngp: u32::from(self.engine.als_enabled),
+            engine_features_ngp: self.engine.engine_features_ngp,
             center_diff_handbrake_release: self.drive.center_diff_handbrake_release,
             left_foot_brake_threshold: self.drive.left_foot_brake_threshold,
             center_diff_throttle: self.drive.center_diff.active_map.throttle_lock,
@@ -1622,6 +1901,78 @@ impl CarPhysicsConfig {
     ///
     /// Provenance: ngp_dll:0x100599d0, ngp_dll:0x10042490, ngp_dll:0x10045920
     pub fn from_documents(
+        name: String,
+        surface: StageSurface,
+        common_doc: &LspDocument,
+        surf_doc: &LspDocument,
+        range_doc: Option<&LspDocument>,
+        setup_doc: Option<&LspDocument>,
+    ) -> Result<Self> {
+        let mut cfg = Self::from_documents_inner(
+            name.clone(),
+            surface,
+            common_doc,
+            surf_doc,
+            range_doc,
+            setup_doc,
+        )?;
+        let (
+            base_defaults,
+            base_num_gears,
+            base_wheel_bumpstops,
+            base_front_bs_active,
+            base_rear_bs_active,
+        ) = if setup_doc.is_some() {
+            match Self::from_documents_inner(name, surface, common_doc, surf_doc, range_doc, None) {
+                Ok(base) => {
+                    let bs = std::array::from_fn(|i| {
+                        let w = &base.wheels[i];
+                        (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
+                    });
+                    (
+                        base.extract_setup(),
+                        base.drive.num_gears,
+                        bs,
+                        base.front_bumpstop_override_active,
+                        base.rear_bumpstop_override_active,
+                    )
+                }
+                Err(_) => {
+                    let bs = std::array::from_fn(|i| {
+                        let w = &cfg.wheels[i];
+                        (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
+                    });
+                    (
+                        cfg.extract_setup(),
+                        cfg.drive.num_gears,
+                        bs,
+                        cfg.front_bumpstop_override_active,
+                        cfg.rear_bumpstop_override_active,
+                    )
+                }
+            }
+        } else {
+            let bs = std::array::from_fn(|i| {
+                let w = &cfg.wheels[i];
+                (w.bumpstop_stiffness, w.bumpstop_damping, w.bumpstop_rebound_scale)
+            });
+            (
+                cfg.extract_setup(),
+                cfg.drive.num_gears,
+                bs,
+                cfg.front_bumpstop_override_active,
+                cfg.rear_bumpstop_override_active,
+            )
+        };
+        cfg.base_setup_defaults = Box::new(base_defaults);
+        cfg.base_num_gears = base_num_gears;
+        cfg.base_wheel_bumpstops = base_wheel_bumpstops;
+        cfg.base_front_bumpstop_override_active = base_front_bs_active;
+        cfg.base_rear_bumpstop_override_active = base_rear_bs_active;
+        Ok(cfg)
+    }
+
+    fn from_documents_inner(
         name: String,
         surface: StageSurface,
         common_doc: &LspDocument,
@@ -1741,7 +2092,8 @@ impl CarPhysicsConfig {
             ctrl_common,
             ctrl_surf,
             vcu_setup,
-        );
+            &setup_ranges,
+        )?;
         let ParsedDrive {
             drive,
             features_ngp,
@@ -1846,8 +2198,25 @@ impl CarPhysicsConfig {
             rear_wing_vf,
         };
 
+        let has_bs_ranges = drive.bumpstop_stiffness_min > 0.0
+            && drive.bumpstop_stiffness_max >= drive.bumpstop_stiffness_min
+            && drive.bumpstop_stiffness_step > 0.0
+            && drive.bumpstop_damping_min > 0.0
+            && drive.bumpstop_damping_max >= drive.bumpstop_damping_min
+            && drive.bumpstop_damping_step > 0.0;
+        let bs_triplet_valid = |ov: BumpstopAxleOverride| {
+            matches!(
+                (ov.stiffness, ov.damping_bump, ov.damping_rebound),
+                (Some(k), Some(cb), Some(cr)) if k.is_finite() && cb.is_finite() && cr.is_finite() && k > 0.0 && cb > 0.0 && cr > 0.0
+            )
+        };
+        let front_bumpstop_override_active = has_bs_ranges && bs_triplet_valid(bumpstop_front);
+        let rear_bumpstop_override_active = has_bs_ranges && bs_triplet_valid(bumpstop_rear);
+
         let mut cfg = Self {
             name,
+            source: None,
+            identity: None,
             surface,
             mass,
             inertia_diag,
@@ -1870,6 +2239,13 @@ impl CarPhysicsConfig {
             drive,
             setup_ranges,
             features_ngp,
+            base_setup_defaults: Box::new(rbr_formats::setup::CarSetupDoc::default()),
+            base_num_gears: 8,
+            base_wheel_bumpstops: [(240_000.0, 14_000.0, 1.0); 4],
+            front_bumpstop_override_active,
+            rear_bumpstop_override_active,
+            base_front_bumpstop_override_active: front_bumpstop_override_active,
+            base_rear_bumpstop_override_active: rear_bumpstop_override_active,
         };
         cfg.recompute_steering_calibration();
         Ok(cfg)
@@ -1947,53 +2323,312 @@ fn enforce_diff_map_topology(
             }
         }
     }
+    diff.active_map.sanitize_speed_knots();
+    if let Some(lf) = &mut diff.lf_active_map {
+        lf.sanitize_speed_knots();
+    }
     diff.lock_accel = diff.active_map.throttle_lock[0].clamp(0.0, 0.99);
     diff.lock_decel = diff.active_map.brake_lock[0].clamp(0.0, 0.99);
 }
 
-/// Rebuilds `final_drive_ratio`, `drop_gear_ratio`, and `gear_ratios` from `drive.gear_table`,
-/// `drive.gear_ids`, `drive.final_drive_id`, `drive.drop_gear_id`, and `drive.num_gears`.
-fn rebuild_gear_ratios(drive: &mut DriveConfig) {
-    let ratio_gear_over_pinion = |slot: usize| -> f32 {
-        drive
-            .gear_table
-            .get(slot)
-            .map_or(0.0, |&(p, g)| if p.abs() > 1e-4 { g / p } else { 0.0 })
+#[inline]
+fn finite_f32(v: f64) -> Option<f32> {
+    let f = v as f32;
+    f.is_finite().then_some(f)
+}
+
+#[inline]
+fn saturating_u32_f64(v: f64) -> u32 {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else if v >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        v.round() as u32
+    }
+}
+
+/// Validated, complete gear-selector and effective-ratio bundle produced by
+/// [`validate_and_rebuild_gear_config`].
+struct ValidatedGearConfig {
+    gear_ids: [u32; 8],
+    final_drive_id: u32,
+    drop_gear_id: u32,
+    final_drive_ratio: f32,
+    drop_gear_ratio: f32,
+    gear_ratios: Vec<f32>,
+}
+
+/// Validates every selector against declared option ranges AND validates the complete effective
+/// `gear_ratios` table (`raw_ratio * final_drive_ratio * drop_gear_ratio`) before publishing it:
+/// - `num_gears` is capped to `4..=8` to match `gear_ids: [u32; 8]` (`GearId0..7`).
+/// - Final Drive and Drop Gear must lie inside declared option ranges with finite positive ratios
+///   in `[0.2, 20.0]`.
+/// - Reverse (`gear_ratios[0]`) must be strictly negative and finite in `[-200.0, -0.1]`.
+/// - Neutral (`gear_ratios[1]`) is always exact `0.0`.
+/// - Forward gears (`gear_ratios[2..num_gears]`) must be strictly positive and finite in
+///   `[0.1, 200.0]`, preventing product overflow (`Inf` -> `NaN` torque/RPM) and FD/DropGear aliasing.
+///
+/// Returns `Err` when an authored `DriveOptions` gear table / range spec has no legal candidate
+/// for a required role, allowing cold loads to reject the invalid pack and live `apply_setup` to
+/// retain the previous valid gear configuration untouched.
+#[allow(clippy::too_many_arguments)]
+fn validate_and_rebuild_gear_config(
+    gear_table: &[(f32, f32)],
+    ranges: &rbr_formats::setup::CarSetupRanges,
+    num_gears_raw: usize,
+    cand_gear_ids: [u32; 8],
+    cand_fd_id: u32,
+    cand_dg_id: u32,
+    prev_gear_ids: Option<[u32; 8]>,
+    prev_fd_id: Option<u32>,
+    prev_dg_id: Option<u32>,
+) -> std::result::Result<ValidatedGearConfig, String> {
+    const MIN_FD_DG_RATIO: f32 = 0.2;
+    const MAX_FD_DG_RATIO: f32 = 20.0;
+    const MIN_EFF_GEAR_RATIO: f32 = 0.1;
+    const MAX_EFF_GEAR_RATIO: f32 = 200.0;
+
+    let num_gears = num_gears_raw.clamp(4, 8);
+    let has_fd_range = ranges.final_drive_options.1 < u32::MAX;
+    let has_dg_range = ranges.drop_gear_options.1 < u32::MAX;
+
+    if gear_table.is_empty() && !has_fd_range && !has_dg_range {
+        let defaults = [-12.0f32, 0.0, 12.5, 8.8, 6.6, 5.2, 4.3, 3.7];
+        return Ok(ValidatedGearConfig {
+            gear_ids: cand_gear_ids,
+            final_drive_id: cand_fd_id,
+            drop_gear_id: cand_dg_id,
+            final_drive_ratio: 3.9,
+            drop_gear_ratio: 1.0,
+            gear_ratios: defaults[..num_gears].to_vec(),
+        });
+    }
+
+    let table_len = gear_table.len();
+    if table_len == 0 {
+        return Err(
+            "DriveOptions declared gear option ranges without any GearList entries".to_string(),
+        );
+    }
+    let max_slot = (table_len - 1) as u32;
+
+    let ratio_gop = |slot: u32| -> Option<f32> {
+        let &(p, g) = gear_table.get(slot as usize)?;
+        if p.is_finite() && g.is_finite() && p.abs() > 1e-4 {
+            let r = g / p;
+            r.is_finite().then_some(r)
+        } else {
+            None
+        }
     };
-    let ratio_pinion_over_gear = |slot: usize| -> f32 {
-        drive
-            .gear_table
-            .get(slot)
-            .map_or(1.0, |&(p, g)| if g.abs() > 1e-4 { p / g } else { 1.0 })
+    let ratio_pog = |slot: u32| -> Option<f32> {
+        let &(p, g) = gear_table.get(slot as usize)?;
+        if p.is_finite() && g.is_finite() && g.abs() > 1e-4 {
+            let r = p / g;
+            r.is_finite().then_some(r)
+        } else {
+            None
+        }
     };
 
-    let mut final_drive_ratio = ratio_gear_over_pinion(drive.final_drive_id as usize).abs();
-    if final_drive_ratio < 0.2 {
-        final_drive_ratio = 3.9;
+    // 1. Collect all individually legal Final Drive candidates in priority order (requested ->
+    //    previous -> remaining declared range slots) and evaluate whole-table viability before
+    //    committing, so an individually valid FD slot whose product overflows a gear role never
+    //    prevents falling back to another legal FD/DG combination.
+    let (fd_lo, fd_hi) = ranges.final_drive_options;
+    let fd_valid = |slot: u32| -> bool {
+        slot >= fd_lo
+            && slot <= fd_hi
+            && ratio_gop(slot)
+                .is_some_and(|r| r.abs() >= MIN_FD_DG_RATIO && r.abs() <= MAX_FD_DG_RATIO)
+    };
+    let mut fd_candidates: Vec<u32> = Vec::new();
+    if fd_valid(cand_fd_id) {
+        fd_candidates.push(cand_fd_id);
     }
-    let mut drop_gear_ratio = ratio_pinion_over_gear(drive.drop_gear_id as usize).abs();
-    if drop_gear_ratio < 0.2 {
-        drop_gear_ratio = 1.0;
+    if let Some(prev) = prev_fd_id.filter(|&s| fd_valid(s))
+        && !fd_candidates.contains(&prev)
+    {
+        fd_candidates.push(prev);
+    }
+    if fd_lo <= max_slot && fd_lo <= fd_hi {
+        for s in fd_lo..=fd_hi.min(max_slot) {
+            if fd_valid(s) && !fd_candidates.contains(&s) {
+                fd_candidates.push(s);
+            }
+        }
+    }
+    if fd_candidates.is_empty() {
+        return Err(format!(
+            "no legal FinalDrive slot in declared range {fd_lo}..={fd_hi}"
+        ));
     }
 
-    let num_gears = drive.num_gears.clamp(4, 9);
-    let mut gear_ratios = Vec::with_capacity(num_gears);
-    for g in 0..num_gears {
-        let slot = drive
-            .gear_ids
-            .get(g)
-            .copied()
-            .map_or(g + 1, |id| id as usize);
-        let raw_ratio = ratio_gear_over_pinion(slot);
-        gear_ratios.push(raw_ratio * final_drive_ratio * drop_gear_ratio);
+    // 2. Collect all individually legal Drop Gear candidates in priority order.
+    let (dg_lo, dg_hi) = ranges.drop_gear_options;
+    let dg_valid = |slot: u32| -> bool {
+        slot >= dg_lo
+            && slot <= dg_hi
+            && ratio_pog(slot)
+                .is_some_and(|r| r.abs() >= MIN_FD_DG_RATIO && r.abs() <= MAX_FD_DG_RATIO)
+    };
+    let mut dg_candidates: Vec<(u32, f32, bool)> = Vec::new();
+    let mut push_dg = |slot: u32| {
+        if dg_valid(slot) && !dg_candidates.iter().any(|&(id, _, _)| id == slot) {
+            dg_candidates.push((slot, ratio_pog(slot).unwrap_or(1.0).abs(), true));
+        }
+    };
+    push_dg(cand_dg_id);
+    if let Some(prev) = prev_dg_id {
+        push_dg(prev);
     }
-    let has_valid_forward = gear_ratios.get(2).is_some_and(|&r| r > 2.0);
-    if !has_valid_forward {
-        gear_ratios = vec![-12.0, 0.0, 12.5, 8.8, 6.6, 5.2, 4.3, 3.7];
+    if has_dg_range && dg_lo <= max_slot && dg_lo <= dg_hi {
+        for s in dg_lo..=dg_hi.min(max_slot) {
+            push_dg(s);
+        }
     }
-    drive.final_drive_ratio = final_drive_ratio;
-    drive.drop_gear_ratio = drop_gear_ratio;
-    drive.gear_ratios = gear_ratios;
+    if dg_candidates.is_empty() {
+        if has_dg_range {
+            return Err(format!(
+                "no legal DropGear slot in declared range {dg_lo}..={dg_hi}"
+            ));
+        }
+        dg_candidates.push((cand_dg_id, 1.0, false));
+    }
+
+    // 3. Try `(fd, dg)` combinations in priority order and accept the first combination that
+    //    yields a complete, finite, role-valid gear table (Reverse < 0, Neutral == 0, Forward > 0).
+    let mut last_err = String::from("no viable gear table combination found");
+    for &final_drive_id in &fd_candidates {
+        let Some(final_drive_ratio) = ratio_gop(final_drive_id).map(f32::abs) else {
+            continue;
+        };
+        for &(drop_gear_id, drop_gear_ratio, dg_slot_reserved) in &dg_candidates {
+            let fd_dg_prod = final_drive_ratio * drop_gear_ratio;
+            if !fd_dg_prod.is_finite() || fd_dg_prod <= 0.0 {
+                last_err = "non-finite final-drive * drop-gear product".to_string();
+                continue;
+            }
+
+            let is_fd_or_dg_slot = |slot: u32| -> bool {
+                let in_fd = has_fd_range && slot >= fd_lo && slot <= fd_hi;
+                let in_dg = has_dg_range && slot >= dg_lo && slot <= dg_hi;
+                in_fd
+                    || in_dg
+                    || slot == final_drive_id
+                    || (dg_slot_reserved && slot == drop_gear_id)
+            };
+
+            let eff_ratio = |slot: u32| -> Option<f32> {
+                let raw = ratio_gop(slot)?;
+                let eff = raw * fd_dg_prod;
+                (eff.is_finite()
+                    && eff.abs() >= MIN_EFF_GEAR_RATIO
+                    && eff.abs() <= MAX_EFF_GEAR_RATIO)
+                    .then_some(eff)
+            };
+
+            let mut gear_ids = cand_gear_ids;
+
+            // Slot 0 = Reverse (strictly negative, finite effective ratio).
+            let rev_valid = |slot: u32| -> bool {
+                !is_fd_or_dg_slot(slot)
+                    && eff_ratio(slot).is_some_and(|e| e <= -MIN_EFF_GEAR_RATIO)
+            };
+            if !rev_valid(gear_ids[0]) {
+                if let Some(prev) = prev_gear_ids.map(|p| p[0]).filter(|&s| rev_valid(s)) {
+                    gear_ids[0] = prev;
+                } else if let Some(s) = (0..=max_slot).find(|&s| rev_valid(s)) {
+                    gear_ids[0] = s;
+                } else {
+                    last_err = "no legal Reverse gear slot in DriveOptions gear table".to_string();
+                    continue;
+                }
+            }
+
+            // Slot 1 = Neutral (effective ratio is always exact 0.0; sanitize selector to a zero slot).
+            let neutral_valid = |slot: u32| -> bool {
+                gear_table
+                    .get(slot as usize)
+                    .is_some_and(|&(p, g)| p.abs() <= 1e-4 || g.abs() <= 1e-4)
+            };
+            if !neutral_valid(gear_ids[1]) {
+                if let Some(prev) = prev_gear_ids.map(|p| p[1]).filter(|&s| neutral_valid(s)) {
+                    gear_ids[1] = prev;
+                } else if neutral_valid(2) {
+                    gear_ids[1] = 2;
+                } else if let Some(s) = (0..=max_slot).find(|&s| neutral_valid(s)) {
+                    gear_ids[1] = s;
+                }
+            }
+
+            // Slots 2..num_gears = Forward gears (strictly positive, finite effective ratio).
+            let fwd_valid = |slot: u32| -> bool {
+                !is_fd_or_dg_slot(slot)
+                    && eff_ratio(slot).is_some_and(|e| e >= MIN_EFF_GEAR_RATIO)
+            };
+            let mut all_fwd_ok = true;
+            for g in 2..num_gears {
+                if !fwd_valid(gear_ids[g]) {
+                    if let Some(prev) = prev_gear_ids.map(|p| p[g]).filter(|&s| fwd_valid(s)) {
+                        gear_ids[g] = prev;
+                    } else if let Some(s) = (0..=max_slot).find(|&s| fwd_valid(s)) {
+                        gear_ids[g] = s;
+                    } else {
+                        last_err = format!(
+                            "no legal forward gear slot for gear index {g} in DriveOptions gear table"
+                        );
+                        all_fwd_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !all_fwd_ok {
+                continue;
+            }
+
+            // Build and verify the complete effective table before publishing.
+            let mut gear_ratios = Vec::with_capacity(num_gears);
+            let mut table_ok = true;
+            for (g, &slot) in gear_ids.iter().enumerate().take(num_gears) {
+                if g == 1 {
+                    gear_ratios.push(0.0);
+                    continue;
+                }
+                let Some(eff) = eff_ratio(slot) else {
+                    last_err = format!(
+                        "effective gear ratio overflow/invalid at gear index {g} (slot {slot})"
+                    );
+                    table_ok = false;
+                    break;
+                };
+                if g == 0 && !(-MAX_EFF_GEAR_RATIO..=-MIN_EFF_GEAR_RATIO).contains(&eff) {
+                    last_err = format!("invalid effective Reverse gear ratio {eff}");
+                    table_ok = false;
+                    break;
+                }
+                if g >= 2 && !(MIN_EFF_GEAR_RATIO..=MAX_EFF_GEAR_RATIO).contains(&eff) {
+                    last_err = format!("invalid effective forward gear ratio {eff} at index {g}");
+                    table_ok = false;
+                    break;
+                }
+                gear_ratios.push(eff);
+            }
+            if table_ok {
+                return Ok(ValidatedGearConfig {
+                    gear_ids,
+                    final_drive_id,
+                    drop_gear_id,
+                    final_drive_ratio,
+                    drop_gear_ratio,
+                    gear_ratios,
+                });
+            }
+        }
+    }
+
+    Err(last_err)
 }
 
 /// Recomputes all wheel fields derived from setup parameters (`top_mount_vf`, `strut.top_mount_vf`,
@@ -2065,19 +2700,25 @@ fn parse_engine(
 
     let rpm_limit = f64_ctrl("RPMLimit")
         .or_else(|| f64_eng("MaxRPM"))
+        .and_then(finite_f32)
         .unwrap_or(7500.0)
-        .clamp(4500.0, 12_000.0) as f32;
+        .clamp(4500.0, 12_000.0);
     let idle_rpm = f64_eng("IdleRPM_NGP")
         .or_else(|| f64_eng("IdleRPM"))
+        .and_then(finite_f32)
         .unwrap_or(1100.0)
-        .clamp(600.0, 2500.0) as f32;
-    let engine_brake_pct = f64_eng("BrakeCoefficient_NGP").unwrap_or(20.0) as f32;
+        .clamp(600.0, 2500.0);
+    let engine_brake_pct = f64_eng("BrakeCoefficient_NGP")
+        .and_then(finite_f32)
+        .unwrap_or(20.0);
     let engine_brake_coef = if engine_brake_pct > 1.0 {
         (engine_brake_pct / 100.0).clamp(0.05, 0.55)
     } else {
         engine_brake_pct.clamp(0.05, 0.55)
     };
-    let max_torque_ngp = f64_eng("MaxTorque_NGP").map(|v| v as f32);
+    let max_torque_ngp = f64_eng("MaxTorque_NGP")
+        .and_then(finite_f32)
+        .map(|v| v.clamp(50.0, 5_000.0));
 
     // 1. Prefer NGP arbitrary 16-knot torque curve (`Tq_00_RPM_NGP`..`Tq_15_RPM_NGP` + `Tq_00_NGP`..`Tq_15_NGP`).
     let mut curve: Vec<(f32, f32)> = Vec::new();
@@ -2085,9 +2726,12 @@ fn parse_engine(
         for i in 0..16 {
             let rpm_key = format!("Tq_{i:02}_RPM_NGP");
             let tq_key = format!("Tq_{i:02}_NGP");
-            if let (Some(r), Some(t)) = (f64_eng(&rpm_key), f64_eng(&tq_key)) {
-                let t_nm = if t <= 2.5 { t as f32 * peak_tq } else { t as f32 };
-                curve.push((r as f32, t_nm.max(0.0)));
+            if let (Some(r), Some(t)) = (
+                f64_eng(&rpm_key).and_then(finite_f32),
+                f64_eng(&tq_key).and_then(finite_f32),
+            ) {
+                let t_nm = if t <= 2.5 { t * peak_tq } else { t };
+                curve.push((r.clamp(0.0, 25_000.0), t_nm.clamp(0.0, 5_000.0)));
             }
         }
     }
@@ -2100,8 +2744,8 @@ fn parse_engine(
         for step in 0..=20 {
             let idx = step * 5;
             let key = format!("Tq{idx:02}");
-            if let Some(tq) = co.field_f64(&key) {
-                curve.push((step as f32 * 500.0, tq.max(0.0) as f32));
+            if let Some(tq) = co.field_f64(&key).and_then(finite_f32) {
+                curve.push((step as f32 * 500.0, tq.clamp(0.0, 5_000.0)));
             }
         }
     }
@@ -2113,8 +2757,8 @@ fn parse_engine(
         let mut max_ve = 0.0f32;
         let mut raw = Vec::new();
         for i in 0..16 {
-            if let Some(ve) = f64_eng(&format!("VE{i:02}")) {
-                let v = ve.max(0.0) as f32;
+            if let Some(ve) = f64_eng(&format!("VE{i:02}")).and_then(finite_f32) {
+                let v = ve.clamp(0.0, 10_000.0);
                 max_ve = max_ve.max(v);
                 raw.push((i as f32 * (rpm_limit / 14.0), v));
             }
@@ -2138,110 +2782,144 @@ fn parse_engine(
     curve.sort_by(|a, b| a.0.total_cmp(&b.0));
     let max_torque_nm = max_torque_ngp
         .unwrap_or_else(|| curve.iter().map(|&(_, t)| t).fold(0.0f32, f32::max))
-        .max(120.0);
+        .clamp(120.0, 5_000.0);
 
     let mut upshift_rpm = [0.0f32; 8];
     let mut downshift_rpm = [0.0f32; 8];
     for g in 0..8 {
-        upshift_rpm[g] = f64_ctrl(&format!("Gear{g}Upshift")).unwrap_or(0.0) as f32;
-        downshift_rpm[g] = f64_ctrl(&format!("Gear{g}Downshift")).unwrap_or(0.0) as f32;
+        upshift_rpm[g] = f64_ctrl(&format!("Gear{g}Upshift"))
+            .and_then(finite_f32)
+            .unwrap_or(0.0)
+            .clamp(0.0, 20_000.0);
+        downshift_rpm[g] = f64_ctrl(&format!("Gear{g}Downshift"))
+            .and_then(finite_f32)
+            .unwrap_or(0.0)
+            .clamp(0.0, 20_000.0);
     }
 
     let drivetrain_loss = drive_opts
         .and_then(|b| b.field_f64("DriveTrainLoss_NGP"))
-        .map_or(0.10, |pct| (pct / 100.0).clamp(0.0, 0.35) as f32);
+        .and_then(finite_f32)
+        .map_or(0.10, |pct| (pct / 100.0).clamp(0.0, 0.35));
 
     let inertia = drive_surf
         .and_then(|b| b.field_f64("EngineInertia"))
         .or_else(|| drive_common.and_then(|b| b.field_f64("EngineInertia")))
+        .and_then(finite_f32)
         .unwrap_or(0.18)
-        .clamp(0.06, 0.60) as f32;
+        .clamp(0.06, 0.60);
 
-    let engine_type_ngp = f64_eng("EngineType_NGP").map(|v| v.round() as u32);
+    let engine_type_ngp = f64_eng("EngineType_NGP").map(saturating_u32_f64);
     let is_turbo = match engine_type_ngp {
         Some(bits) => (bits & 1) != 0,
-        None => f64_eng("Turbo").is_some_and(|v| v.abs() > 0.5),
+        None => f64_eng("Turbo").is_some_and(|v| v.is_finite() && v.abs() > 0.5),
     };
-    let als_enabled = is_turbo
-        && engine_setup
-            .and_then(|b| b.field_f64("Features_NGP"))
-            .is_some_and(|v| (v.round() as u32 & 1) != 0);
+    let engine_features_ngp = engine_setup
+        .and_then(|b| b.field_f64("Features_NGP"))
+        .map_or(0, saturating_u32_f64);
+    let als_enabled = is_turbo && (engine_features_ngp & 1) != 0;
     let torque_cut = f64_eng("TorqueCut_NGP")
+        .and_then(finite_f32)
         .unwrap_or(0.50)
-        .clamp(0.05, 0.95) as f32;
+        .clamp(0.05, 0.95);
     let cylinder_volume_m3 = f64_eng("CylinderVolume_NGP")
+        .and_then(finite_f32)
         .unwrap_or(0.0005)
-        .clamp(0.0001, 0.0020) as f32;
+        .clamp(0.0001, 0.0020);
     let inlet_pipe_area_m2 = f64_eng("InletPipeArea_NGP")
+        .and_then(finite_f32)
         .unwrap_or(0.0020)
-        .clamp(0.0004, 0.015) as f32;
+        .clamp(0.0004, 0.015);
     let idle_speed_throttle = f64_eng("IdleSpeedThrottle_NGP")
+        .and_then(finite_f32)
         .unwrap_or(0.12)
-        .clamp(0.02, 0.45) as f32;
+        .clamp(0.02, 0.45);
 
     let th_def = EngineThermalConfig::default();
     let rad_mass_min = f64_eng("RadiatorCoolantMassLowerBound_NGP")
-        .map_or(th_def.radiator_coolant_mass_min_kg, |v| (v as f32).clamp(0.1, 10.0));
+        .and_then(finite_f32)
+        .map_or(th_def.radiator_coolant_mass_min_kg, |v| v.clamp(0.1, 15.0));
     let rad_mass_max = f64_eng("RadiatorCoolantMassUpperBound_NGP")
-        .map_or(th_def.radiator_coolant_mass_max_kg, |v| (v as f32).clamp(rad_mass_min, 20.0));
+        .and_then(finite_f32)
+        .map_or(th_def.radiator_coolant_mass_max_kg, |v| v.clamp(rad_mass_min, 35.0));
     let mut cyl_oil_max_pressure = th_def.cyl_oil_max_pressure;
     let mut cyl_oil_min_pressure = th_def.cyl_oil_min_pressure;
     let mut cyl_oil_min_flow_pct = th_def.cyl_oil_min_flow_pct;
     for i in 0..4 {
-        if let Some(v) = f64_eng(&format!("MaxOilGalleryFlowPressure_{i:02}_NGP")) {
-            cyl_oil_max_pressure[i] = (v as f32).max(1_000.0);
+        if let Some(v) = f64_eng(&format!("MaxOilGalleryFlowPressure_{i:02}_NGP")).and_then(finite_f32) {
+            cyl_oil_max_pressure[i] = v.clamp(1_000.0, 50_000_000.0);
         }
-        if let Some(v) = f64_eng(&format!("MinOilGalleryFlowPressure_{i:02}_NGP")) {
-            cyl_oil_min_pressure[i] = (v as f32).clamp(100.0, cyl_oil_max_pressure[i]);
+        if let Some(v) = f64_eng(&format!("MinOilGalleryFlowPressure_{i:02}_NGP")).and_then(finite_f32) {
+            cyl_oil_min_pressure[i] = v.clamp(100.0, cyl_oil_max_pressure[i]);
         }
-        if let Some(v) = f64_eng(&format!("MinOilFlowRatePercentage_{i:02}_NGP")) {
-            cyl_oil_min_flow_pct[i] = (v as f32).clamp(0.02, 0.50);
+        if let Some(v) = f64_eng(&format!("MinOilFlowRatePercentage_{i:02}_NGP")).and_then(finite_f32) {
+            cyl_oil_min_flow_pct[i] = v.clamp(0.02, 0.50);
         }
     }
     let turbo_oil_max_pressure = f64_eng("TurboMaxOilFlowPressure_NGP")
-        .map_or(th_def.turbo_oil_max_pressure, |v| (v as f32).max(1_000.0));
+        .and_then(finite_f32)
+        .map_or(th_def.turbo_oil_max_pressure, |v| v.clamp(1_000.0, 50_000_000.0));
     let turbo_oil_min_pressure = f64_eng("TurboMinOilFlowPressure_NGP")
-        .map_or(th_def.turbo_oil_min_pressure, |v| (v as f32).clamp(100.0, turbo_oil_max_pressure));
+        .and_then(finite_f32)
+        .map_or(th_def.turbo_oil_min_pressure, |v| {
+            v.clamp(100.0, turbo_oil_max_pressure)
+        });
     let thermal = EngineThermalConfig {
         dissipated_heat_fraction: f64_eng("DissipatedHeatFraction_NGP")
-            .map_or(th_def.dissipated_heat_fraction, |v| (v as f32).clamp(0.10, 0.65)),
+            .and_then(finite_f32)
+            .map_or(th_def.dissipated_heat_fraction, |v| v.clamp(0.10, 0.65)),
         engine_mass_kg: f64_eng("EngineMass_NGP")
-            .map_or(th_def.engine_mass_kg, |v| (v as f32).clamp(15.0, 180.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.engine_mass_kg, |v| v.clamp(5.0, 200.0)),
         heat_transfer_coeff: f64_eng("EngineHeatTransferCoefficient_NGP")
-            .map_or(th_def.heat_transfer_coeff, |v| (v as f32).clamp(500.0, 10_000.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.heat_transfer_coeff, |v| v.clamp(500.0, 10_000.0)),
         coolant_duct_area: f64_eng("EngineCoolantDuctArea_NGP")
-            .map_or(th_def.coolant_duct_area, |v| (v as f32).clamp(0.2, 3.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.coolant_duct_area, |v| v.clamp(0.1, 3.0)),
         engine_coolant_mass_kg: f64_eng("EngineCoolantHeatStateMassUpperBound_NGP")
-            .map_or(th_def.engine_coolant_mass_kg, |v| (v as f32).clamp(0.8, 12.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.engine_coolant_mass_kg, |v| v.clamp(0.4, 15.0)),
         thermostat_open_k: f64_eng("ThermostatOpeningTemperature_NGP")
-            .map_or(th_def.thermostat_open_k, |v| (v as f32).clamp(330.0, 380.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.thermostat_open_k, |v| v.clamp(330.0, 380.0)),
         water_pump_flow_kg_s: f64_eng("WaterPumpMassFlowRate_NGP")
-            .map_or(th_def.water_pump_flow_kg_s, |v| (v as f32).clamp(0.3, 8.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.water_pump_flow_kg_s, |v| v.clamp(0.3, 12.0)),
         radiator_coolant_mass_kg: f64_eng("RadiatorCoolantHeatStateMassUpperBound_NGP")
-            .map_or(rad_mass_max, |v| (v as f32).clamp(1.5, 18.0)),
+            .and_then(finite_f32)
+            .map_or(rad_mass_max, |v| v.clamp(0.5, 35.0)),
         radiator_coolant_mass_min_kg: rad_mass_min,
         radiator_coolant_mass_max_kg: rad_mass_max,
         radiator_area: f64_eng("RadiatorArea_NGP")
-            .map_or(th_def.radiator_area, |v| (v as f32).clamp(0.5, 6.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.radiator_area, |v| v.clamp(0.25, 6.0)),
         base_air_cooling: f64_eng("BaseAirCooling_NGP")
-            .map_or(th_def.base_air_cooling, |v| (v as f32).clamp(100.0, 3000.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.base_air_cooling, |v| v.clamp(100.0, 3000.0)),
         velocity_air_cooling: f64_eng("VelocityAirCooling_NGP")
-            .map_or(th_def.velocity_air_cooling, |v| (v as f32).clamp(5.0, 120.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.velocity_air_cooling, |v| v.clamp(5.0, 120.0)),
         oil_capacity_l: f64_eng("OilCapacity_NGP")
-            .map_or(th_def.oil_capacity_l, |v| (v as f32).clamp(2.0, 30.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.oil_capacity_l, |v| v.clamp(1.0, 30.0)),
         oil_pump_output: f64_eng("OilPumpOutput_NGP")
-            .map_or(th_def.oil_pump_output, |v| (v as f32).clamp(1e-5, 0.01)),
+            .and_then(finite_f32)
+            .map_or(th_def.oil_pump_output, |v| v.clamp(1e-5, 0.01)),
         cyl_oil_max_pressure,
         cyl_oil_min_pressure,
         cyl_oil_min_flow_pct,
         turbo_oil_max_pressure,
         turbo_oil_min_pressure,
         cyl_oil_friction_coeff: f64_eng("CylinderOilFrictionTorqueCoefficient_NGP")
-            .map_or(th_def.cyl_oil_friction_coeff, |v| (v as f32).clamp(0.0, 400.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.cyl_oil_friction_coeff, |v| v.clamp(0.0, 400.0)),
         high_temp_friction_coeff: f64_eng("HighTemperatureFrictionLossTorqueCoefficient_NGP")
-            .map_or(th_def.high_temp_friction_coeff, |v| (v as f32).clamp(0.0, 50.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.high_temp_friction_coeff, |v| v.clamp(0.0, 50.0)),
         friction_loss_temp_k: f64_eng("FrictionLossTemperatureThreshold_NGP")
-            .map_or(th_def.friction_loss_temp_k, |v| (v as f32).clamp(340.0, 460.0)),
+            .and_then(finite_f32)
+            .map_or(th_def.friction_loss_temp_k, |v| v.clamp(340.0, 460.0)),
     };
 
     EngineConfig {
@@ -2254,6 +2932,7 @@ fn parse_engine(
         inertia,
         is_turbo,
         als_enabled,
+        engine_features_ngp,
         torque_cut,
         cylinder_volume_m3,
         inlet_pipe_area_m2,
@@ -2301,25 +2980,28 @@ fn parse_drive(
     ctrl_common: Option<LspBlock<'_>>,
     ctrl_surf: Option<LspBlock<'_>>,
     vcu_setup: Option<LspBlock<'_>>,
-) -> ParsedDrive {
+    setup_ranges: &rbr_formats::setup::CarSetupRanges,
+) -> Result<ParsedDrive> {
     let f64_drv = |key: &str| -> Option<f64> {
         drive_setup
             .and_then(|b| b.field_f64(key))
-            .or_else(|| drive_surf.and_then(|b| b.field_f64(key)))
-            .or_else(|| drive_common.and_then(|b| b.field_f64(key)))
-            .or_else(|| drive_opts.and_then(|b| b.field_f64(key)))
+            .filter(|v| v.is_finite())
+            .or_else(|| drive_surf.and_then(|b| b.field_f64(key)).filter(|v| v.is_finite()))
+            .or_else(|| drive_common.and_then(|b| b.field_f64(key)).filter(|v| v.is_finite()))
+            .or_else(|| drive_opts.and_then(|b| b.field_f64(key)).filter(|v| v.is_finite()))
     };
     let f64_ctrl = |key: &str| -> Option<f64> {
         vcu_setup
             .and_then(|b| b.field_f64(key))
-            .or_else(|| ctrl_surf.and_then(|b| b.field_f64(key)))
-            .or_else(|| ctrl_common.and_then(|b| b.field_f64(key)))
+            .filter(|v| v.is_finite())
+            .or_else(|| ctrl_surf.and_then(|b| b.field_f64(key)).filter(|v| v.is_finite()))
+            .or_else(|| ctrl_common.and_then(|b| b.field_f64(key)).filter(|v| v.is_finite()))
             .or_else(|| f64_drv(key))
     };
 
     let features_ngp = drive_opts
         .and_then(|b| b.field_f64("Features_NGP"))
-        .map(|v| v.round() as u32);
+        .map(saturating_u32_f64);
     let features_ngp_raw = features_ngp.unwrap_or(0);
 
     let (drivetrain, center_kind, front_kind, rear_kind, progressive_bumpstops) =
@@ -2373,7 +3055,8 @@ fn parse_drive(
     let vcu_f = |key: &str, default: f32| -> f32 {
         vcu_setup
             .and_then(|b| b.field_f64(key))
-            .map_or(default, |v| v as f32)
+            .and_then(finite_f32)
+            .unwrap_or(default)
     };
 
     let parse_active_map = |prefix: &str, opt_prefix: &str, def_t0: f32, def_b0: f32| -> ActiveDiffMap {
@@ -2389,10 +3072,13 @@ fn parse_drive(
         }
         m.lock_min = drive_opts
             .and_then(|b| b.field_f64(&format!("{opt_prefix}DiffMapLockPctMin_NGP")))
-            .map_or(0.0, |v| (v as f32 / 100.0).clamp(0.0, 1.0));
+            .and_then(finite_f32)
+            .map_or(0.0, |v| (v / 100.0).clamp(0.0, 1.0));
         m.lock_max = drive_opts
             .and_then(|b| b.field_f64(&format!("{opt_prefix}DiffMapLockPctMax_NGP")))
-            .map_or(1.0, |v| (v as f32 / 100.0).clamp(m.lock_min, 1.0));
+            .and_then(finite_f32)
+            .map_or(1.0, |v| (v / 100.0).clamp(m.lock_min, 1.0));
+        m.sanitize_speed_knots();
         m
     };
 
@@ -2403,7 +3089,12 @@ fn parse_drive(
 
     let mut center_diff = DiffConfig {
         kind: center_kind,
-        preload_torque: f64_drv("CenterDiffMaxTorque").unwrap_or(0.0).max(0.0) as f32,
+        preload_torque: setup_ranges.center_diff_torque.clamp_bounds(
+            f64_drv("CenterDiffMaxTorque")
+                .and_then(finite_f32)
+                .unwrap_or(0.0)
+                .clamp(0.0, 20_000.0),
+        ),
         lock_accel: 0.0,
         lock_decel: 0.0,
         active_map: center_active_map,
@@ -2415,7 +3106,12 @@ fn parse_drive(
     );
     let mut front_diff = DiffConfig {
         kind: front_kind,
-        preload_torque: f64_drv("FrontDiffMaxTorque").unwrap_or(0.0).max(0.0) as f32,
+        preload_torque: setup_ranges.front_diff_torque.clamp_bounds(
+            f64_drv("FrontDiffMaxTorque")
+                .and_then(finite_f32)
+                .unwrap_or(0.0)
+                .clamp(0.0, 20_000.0),
+        ),
         lock_accel: 0.0,
         lock_decel: 0.0,
         active_map: front_active_map,
@@ -2427,7 +3123,12 @@ fn parse_drive(
     );
     let mut rear_diff = DiffConfig {
         kind: rear_kind,
-        preload_torque: f64_drv("RearDiffMaxTorque").unwrap_or(0.0).max(0.0) as f32,
+        preload_torque: setup_ranges.rear_diff_torque.clamp_bounds(
+            f64_drv("RearDiffMaxTorque")
+                .and_then(finite_f32)
+                .unwrap_or(0.0)
+                .clamp(0.0, 20_000.0),
+        ),
         lock_accel: 0.0,
         lock_decel: 0.0,
         active_map: rear_active_map,
@@ -2439,89 +3140,131 @@ fn parse_drive(
     );
 
     // `TorqueSplit_NGP` applies when `Features_NGP & 0xF == 7` (AWD with torque split):
+    // `NGP!0x100452e0` maps `< 0 -> 0.5`, `> 1 -> 1.0`, preserving `[0.0, 1.0]` exact;
     // `NGP!0x10045920` assigns `split` to rear wheels and `1 - split` to front wheels.
     let center_torque_split_rear = if features_ngp.is_some_and(|f| (f & 0xF) == 7) {
         drive_opts
             .and_then(|b| b.field_f64("TorqueSplit_NGP"))
-            .map_or(0.50, |v| (v as f32 / 100.0).clamp(0.10, 0.90))
+            .and_then(finite_f32)
+            .map_or(0.50, |v| {
+                let s = v / 100.0;
+                if s < 0.0 {
+                    0.50
+                } else {
+                    s.min(1.0)
+                }
+            })
     } else {
         0.50
     };
 
-    // Parse GearList00..23 (Pinion, Gear) from DriveOptions.
+    // Parse GearList00..23 (Pinion, Gear) from DriveOptions (only populate `gear_table` when
+    // at least one `GearList*` key is actually present in `DriveOptions`).
     let mut gear_table: Vec<(f32, f32)> = Vec::new();
     if let Some(opts) = drive_opts {
+        let mut parsed = Vec::with_capacity(24);
+        let mut has_any_gear_list = false;
         for i in 0..24 {
             let pk = format!("GearList{i:02}Pinion");
             let gk = format!("GearList{i:02}Gear");
-            if let (Some(p), Some(g)) = (opts.field_f64(&pk), opts.field_f64(&gk)) {
-                gear_table.push((p as f32, g as f32));
-            } else {
-                gear_table.push((0.0, 0.0));
+            let p_raw = opts.field_f64(&pk);
+            let g_raw = opts.field_f64(&gk);
+            if p_raw.is_some() || g_raw.is_some() {
+                has_any_gear_list = true;
             }
+            if let (Some(p), Some(g)) = (p_raw.and_then(finite_f32), g_raw.and_then(finite_f32)) {
+                parsed.push((p, g));
+            } else {
+                parsed.push((0.0, 0.0));
+            }
+        }
+        if has_any_gear_list {
+            gear_table = parsed;
         }
     }
 
-    let num_gears = f64_drv("NumberOfGears")
-        .or_else(|| drive_opts.and_then(|b| b.field_f64("Gears")))
+    let f32_drv_layer = |key: &str| -> Option<f32> {
+        drive_setup
+            .and_then(|b| b.field_f64(key))
+            .and_then(finite_f32)
+            .or_else(|| drive_surf.and_then(|b| b.field_f64(key)).and_then(finite_f32))
+            .or_else(|| drive_common.and_then(|b| b.field_f64(key)).and_then(finite_f32))
+            .or_else(|| drive_opts.and_then(|b| b.field_f64(key)).and_then(finite_f32))
+    };
+    let num_gears = f32_drv_layer("NumberOfGears")
+        .or_else(|| {
+            drive_opts
+                .and_then(|b| b.field_f64("Gears"))
+                .and_then(finite_f32)
+        })
         .unwrap_or(8.0)
         .round()
-        .clamp(4.0, 9.0) as usize;
+        .clamp(4.0, 8.0) as usize;
 
     let final_drive_id = f64_drv("FinalDriveId")
         .or_else(|| drive_opts.and_then(|b| b.field_f64("FinalDriveOptionsMin")))
-        .unwrap_or(9.0)
-        .round()
-        .max(0.0) as u32;
+        .map_or(9, saturating_u32_f64);
     let drop_gear_id = f64_drv("DropGearId")
         .or_else(|| drive_opts.and_then(|b| b.field_f64("DropGearOptionsMin")))
-        .unwrap_or(11.0)
-        .round()
-        .max(0.0) as u32;
+        .map_or(11, saturating_u32_f64);
 
     let mut gear_ids = [1u32, 2, 3, 4, 5, 6, 7, 8];
     for (g, slot_out) in gear_ids.iter_mut().enumerate() {
         if let Some(v) = f64_drv(&format!("GearId{g}")) {
-            *slot_out = v.round().max(0.0) as u32;
+            *slot_out = saturating_u32_f64(v);
         }
     }
 
-    let max_brake_pressure_front = f64_drv("MaxBrakePressureFront")
-        .unwrap_or(4_500_000.0)
-        .max(100_000.0) as f32;
-    let max_brake_pressure_rear = f64_drv("MaxBrakePressureRear")
-        .unwrap_or(2_200_000.0)
-        .max(100_000.0) as f32;
+    let max_brake_pressure_front = setup_ranges.front_brake_pressure.clamp_bounds(
+        f64_drv("MaxBrakePressureFront")
+            .and_then(finite_f32)
+            .unwrap_or(4_500_000.0)
+            .max(0.0),
+    );
+    let max_brake_pressure_rear = setup_ranges.rear_brake_pressure.clamp_bounds(
+        f64_drv("MaxBrakePressureRear")
+            .and_then(finite_f32)
+            .unwrap_or(2_200_000.0)
+            .max(0.0),
+    );
     let max_handbrake_pressure = f64_drv("MaxHandbrakePressure")
+        .and_then(finite_f32)
         .unwrap_or(8_000_000.0)
-        .max(500_000.0) as f32;
-    let handbrake_percentage =
-        normalize_handbrake_pct(f64_drv("HandbrakePercentage_NGP").unwrap_or(1.0) as f32);
+        .clamp(0.0, 25_000_000.0);
+    let handbrake_percentage = normalize_handbrake_pct(
+        f64_drv("HandbrakePercentage_NGP")
+            .and_then(finite_f32)
+            .unwrap_or(1.0),
+    );
     let brake_pad_cof = f64_drv("MidBrakeTempCOF_NGP")
         .or_else(|| f64_drv("LowBrakeTempCOF_NGP"))
+        .and_then(finite_f32)
         .unwrap_or(0.55)
-        .clamp(0.25, 0.90) as f32;
+        .clamp(0.25, 0.90);
     let front_brake_vel_slope = drive_opts
         .and_then(|b| b.field_f64("FrontBrakeVelSlope_NGP"))
-        .unwrap_or(0.0027) as f32;
+        .and_then(finite_f32)
+        .unwrap_or(0.0027)
+        .clamp(0.0, 0.1);
     let rear_brake_vel_slope = drive_opts
         .and_then(|b| b.field_f64("RearBrakeVelSlope_NGP"))
-        .unwrap_or(0.0027) as f32;
+        .and_then(finite_f32)
+        .unwrap_or(0.0027)
+        .clamp(0.0, 0.1);
 
     let hs_rebound_front = (
-        f64_drv("HighSpeedBreakReboundFront_NGP").map(|v| v as f32),
-        f64_drv("HighSpeedDampingReboundFront_NGP").map(|v| v as f32),
+        f64_drv("HighSpeedBreakReboundFront_NGP").and_then(finite_f32),
+        f64_drv("HighSpeedDampingReboundFront_NGP").and_then(finite_f32),
     );
     let hs_rebound_rear = (
-        f64_drv("HighSpeedBreakReboundRear_NGP").map(|v| v as f32),
-        f64_drv("HighSpeedDampingReboundRear_NGP").map(|v| v as f32),
+        f64_drv("HighSpeedBreakReboundRear_NGP").and_then(finite_f32),
+        f64_drv("HighSpeedDampingReboundRear_NGP").and_then(finite_f32),
     );
 
     // Parse NGP 7.5 brake temperature fade & wear curves (`RBR!0x00504060` + `0x00503f60`).
     let mut brake_fade = BrakeFadeConfig::default();
     let parse_micro_k = |key: &str, default_k: f32| -> f32 {
-        f64_drv(key).map_or(default_k, |v| {
-            let vf = v as f32;
+        f64_drv(key).and_then(finite_f32).map_or(default_k, |vf| {
             if vf > 10_000.0 {
                 (vf * 1.0e-6).clamp(200.0, 1800.0)
             } else {
@@ -2537,106 +3280,156 @@ fn parse_drive(
     brake_fade.wear_temp_low_k =
         parse_micro_k("BrakeTempWearThresholdLow_NGP", brake_fade.wear_temp_low_k);
     brake_fade.wear_factor = f64_drv("BrakeWearFactor_NGP")
-        .map_or(brake_fade.wear_factor, |v| (v as f32).max(0.0));
+        .and_then(finite_f32)
+        .map_or(brake_fade.wear_factor, |v| v.clamp(0.0, 1.0e-6));
     brake_fade.force_wear_factor = f64_drv("BrakeForceWearFactor_NGP")
-        .map_or(brake_fade.force_wear_factor, |v| (v as f32).max(0.0));
+        .and_then(finite_f32)
+        .map_or(brake_fade.force_wear_factor, |v| v.clamp(0.0, 10_000.0));
     brake_fade.cof_low = f64_drv("LowBrakeTempCOF_NGP")
-        .map_or(brake_fade.cof_low, |v| (v as f32).clamp(0.05, 0.95));
+        .and_then(finite_f32)
+        .map_or(brake_fade.cof_low, |v| v.clamp(0.05, 0.95));
     brake_fade.cof_mid = f64_drv("MidBrakeTempCOF_NGP")
-        .map_or(brake_fade.cof_mid, |v| (v as f32).clamp(0.10, 0.95));
+        .and_then(finite_f32)
+        .map_or(brake_fade.cof_mid, |v| v.clamp(0.10, 0.95));
     brake_fade.cof_high = f64_drv("HighBrakeTempCOF_NGP")
-        .map_or(brake_fade.cof_high, |v| (v as f32).clamp(0.01, 0.85));
+        .and_then(finite_f32)
+        .map_or(brake_fade.cof_high, |v| v.clamp(0.01, 0.85));
     brake_fade.cof_worn = f64_drv("WornBrakeCOF_NGP")
-        .map_or(brake_fade.cof_worn, |v| (v as f32).clamp(0.02, 0.60));
+        .and_then(finite_f32)
+        .map_or(brake_fade.cof_worn, |v| v.clamp(0.02, 0.60));
     if let Some(vals) = drive_surf
         .and_then(|b| b.field_values("BrakeWearLimit_NGP"))
         .or_else(|| drive_common.and_then(|b| b.field_values("BrakeWearLimit_NGP")))
     {
-        if let Some(lim) = vals.first().and_then(|v| v.as_f64())
+        if let Some(lim) = vals.first().and_then(|v| v.as_f64()).and_then(finite_f32)
             && lim > 1.0
         {
-            brake_fade.wear_limit = lim as f32;
+            brake_fade.wear_limit = lim;
         }
         // Three 10-knot unnamed curves immediately follow `BrakeWearLimit_NGP` in `common.lsp`:
         // `[1..11]` warm-up COF, `[11..21]` high-temp fade COF, `[21..31]` wear rate multiplier.
         if vals.len() >= 31 {
             for i in 0..10 {
-                if let Some(v) = vals[1 + i].as_f64() {
-                    brake_fade.warmup_curve[i] = v as f32;
+                if let Some(v) = vals[1 + i].as_f64().and_then(finite_f32) {
+                    brake_fade.warmup_curve[i] = v.clamp(0.0, 2.0);
                 }
-                if let Some(v) = vals[11 + i].as_f64() {
-                    brake_fade.fade_curve[i] = v as f32;
+                if let Some(v) = vals[11 + i].as_f64().and_then(finite_f32) {
+                    brake_fade.fade_curve[i] = v.clamp(0.0, 2.0);
                 }
-                if let Some(v) = vals[21 + i].as_f64() {
-                    brake_fade.wear_curve[i] = v as f32;
+                if let Some(v) = vals[21 + i].as_f64().and_then(finite_f32) {
+                    brake_fade.wear_curve[i] = v.clamp(0.0, 10_000.0);
                 }
             }
         }
     }
 
     let gear_disengage_time_s = f64_drv("GearActuatorDisengageTime_NGP")
+        .and_then(finite_f32)
         .unwrap_or(0.025)
-        .clamp(0.005, 0.15) as f32;
+        .clamp(0.005, 0.15);
     let gear_engage_time_s = f64_drv("GearActuatorEngageTime_NGP")
+        .and_then(finite_f32)
         .unwrap_or(0.050)
-        .clamp(0.010, 0.25) as f32;
+        .clamp(0.010, 0.25);
     let upshift_delay_s = f64_ctrl("UpShiftDelay_NGP")
+        .and_then(finite_f32)
         .unwrap_or(0.35)
-        .clamp(0.05, 1.5) as f32;
+        .clamp(0.05, 1.5);
     let downshift_delay_s = f64_ctrl("DownShiftDelay_NGP")
+        .and_then(finite_f32)
         .unwrap_or(0.35)
-        .clamp(0.05, 1.5) as f32;
+        .clamp(0.05, 1.5);
     let clutch_help_decrement = f64_ctrl("ClutchHelpDecrement_NGP")
+        .and_then(finite_f32)
         .unwrap_or(4.0)
-        .clamp(0.25, 25.0) as f32;
+        .clamp(0.25, 25.0);
 
     // Per-axle NGP bumpstop setup overrides & range bounds (`NGP.dll!0x100599d0`).
     let bumpstop_stiffness_min = drive_opts
         .and_then(|b| b.field_f64("BumpStopStiffnessMin_NGP"))
+        .and_then(finite_f32)
         .unwrap_or(0.0)
-        .max(0.0) as f32;
+        .max(0.0);
     let bumpstop_stiffness_max = drive_opts
         .and_then(|b| b.field_f64("BumpStopStiffnessMax_NGP"))
+        .and_then(finite_f32)
         .unwrap_or(0.0)
-        .max(0.0) as f32;
+        .max(0.0);
     let bumpstop_stiffness_step = drive_opts
         .and_then(|b| b.field_f64("BumpStopStiffnessStep_NGP"))
+        .and_then(finite_f32)
         .unwrap_or(0.0)
-        .max(0.0) as f32;
+        .max(0.0);
     let bumpstop_damping_min = drive_opts
         .and_then(|b| b.field_f64("BumpStopDampingMin_NGP"))
+        .and_then(finite_f32)
         .unwrap_or(0.0)
-        .max(0.0) as f32;
+        .max(0.0);
     let bumpstop_damping_max = drive_opts
         .and_then(|b| b.field_f64("BumpStopDampingMax_NGP"))
+        .and_then(finite_f32)
         .unwrap_or(0.0)
-        .max(0.0) as f32;
+        .max(0.0);
     let bumpstop_damping_step = drive_opts
         .and_then(|b| b.field_f64("BumpStopDampingStep_NGP"))
+        .and_then(finite_f32)
         .unwrap_or(0.0)
-        .max(0.0) as f32;
-    let bumpstop_front = BumpstopAxleOverride {
-        stiffness: f64_drv("BumpStopStiffnessFront_NGP").map(|v| v as f32),
-        damping_bump: f64_drv("BumpStopDampingBumpFront_NGP").map(|v| v as f32),
-        damping_rebound: f64_drv("BumpStopDampingReboundFront_NGP").map(|v| v as f32),
+        .max(0.0);
+    // Resolve axle bumpstop overrides atomically per layer (`drive_setup -> drive_surf ->
+    // drive_common -> drive_opts`) so an incomplete or non-positive triplet in a higher layer
+    // neither mixes keys across layers nor masks a valid triplet in a lower layer, matching
+    // `apply_setup` / `NGP.dll!0x100599d0`.
+    let resolve_axle_bumpstop_layer = |blk: Option<LspBlock<'_>>,
+                                       k_key: &str,
+                                       cb_key: &str,
+                                       cr_key: &str|
+     -> Option<BumpstopAxleOverride> {
+        let b = blk?;
+        let k = b.field_f64(k_key).and_then(finite_f32)?;
+        let cb = b.field_f64(cb_key).and_then(finite_f32)?;
+        let cr = b.field_f64(cr_key).and_then(finite_f32)?;
+        if k > 0.0 && cb > 0.0 && cr > 0.0 {
+            Some(BumpstopAxleOverride {
+                stiffness: Some(k),
+                damping_bump: Some(cb),
+                damping_rebound: Some(cr),
+            })
+        } else {
+            None
+        }
     };
-    let bumpstop_rear = BumpstopAxleOverride {
-        stiffness: f64_drv("BumpStopStiffnessRear_NGP").map(|v| v as f32),
-        damping_bump: f64_drv("BumpStopDampingBumpRear_NGP").map(|v| v as f32),
-        damping_rebound: f64_drv("BumpStopDampingReboundRear_NGP").map(|v| v as f32),
+    let resolve_axle_bumpstop = |k_key: &str, cb_key: &str, cr_key: &str| -> BumpstopAxleOverride {
+        resolve_axle_bumpstop_layer(drive_setup, k_key, cb_key, cr_key)
+            .or_else(|| resolve_axle_bumpstop_layer(drive_surf, k_key, cb_key, cr_key))
+            .or_else(|| resolve_axle_bumpstop_layer(drive_common, k_key, cb_key, cr_key))
+            .or_else(|| resolve_axle_bumpstop_layer(drive_opts, k_key, cb_key, cr_key))
+            .unwrap_or_default()
     };
+    let bumpstop_front = resolve_axle_bumpstop(
+        "BumpStopStiffnessFront_NGP",
+        "BumpStopDampingBumpFront_NGP",
+        "BumpStopDampingReboundFront_NGP",
+    );
+    let bumpstop_rear = resolve_axle_bumpstop(
+        "BumpStopStiffnessRear_NGP",
+        "BumpStopDampingBumpRear_NGP",
+        "BumpStopDampingReboundRear_NGP",
+    );
 
     // `NGP.dll!0x1005b869–0x1005b938`: `TyrePerformancePct{T,G,S}_NGP` is `0` when omitted or
     // disabled (leaving stiffness unscaled) and positive (e.g. `90..115`) when active.
     let tyre_perf_pct_tarmac = drive_opts
         .and_then(|b| b.field_f64("TyrePerformancePctT_NGP"))
-        .map_or(100.0, |v| (v as f32).clamp(0.0, 200.0));
+        .and_then(finite_f32)
+        .map_or(100.0, |v| v.clamp(0.0, 200.0));
     let tyre_perf_pct_gravel = drive_opts
         .and_then(|b| b.field_f64("TyrePerformancePctG_NGP"))
-        .map_or(100.0, |v| (v as f32).clamp(0.0, 200.0));
+        .and_then(finite_f32)
+        .map_or(100.0, |v| v.clamp(0.0, 200.0));
     let tyre_perf_pct_snow = drive_opts
         .and_then(|b| b.field_f64("TyrePerformancePctS_NGP"))
-        .map_or(100.0, |v| (v as f32).clamp(0.0, 200.0));
+        .and_then(finite_f32)
+        .map_or(100.0, |v| v.clamp(0.0, 200.0));
 
     let mut cfg = DriveConfig {
         drivetrain,
@@ -2644,8 +3437,14 @@ fn parse_drive(
         front_diff,
         rear_diff,
         center_torque_split_rear,
-        center_diff_handbrake_release: vcu_f("CenterDiffHandbrakeRelease", 0.5).clamp(0.0, 1.0),
-        left_foot_brake_threshold: vcu_f("LeftFootBrakeThreshold", 0.2).clamp(0.0, 1.0),
+        center_diff_handbrake_release: f64_ctrl("CenterDiffHandbrakeRelease")
+            .and_then(finite_f32)
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0),
+        left_foot_brake_threshold: f64_ctrl("LeftFootBrakeThreshold")
+            .and_then(finite_f32)
+            .unwrap_or(0.2)
+            .clamp(0.0, 1.0),
         gear_ratios: Vec::new(),
         gear_table,
         gear_ids,
@@ -2654,9 +3453,18 @@ fn parse_drive(
         num_gears,
         final_drive_ratio: 3.9,
         drop_gear_ratio: 1.0,
-        gearbox_inertia_in: f64_drv("GearBoxInertiaIn").unwrap_or(0.02) as f32,
-        gearbox_inertia_out: f64_drv("GearBoxInertiaOut").unwrap_or(0.01) as f32,
-        shift_latency_s: f64_drv("ShiftLatency_NGP").unwrap_or(0.10).clamp(0.02, 0.45) as f32,
+        gearbox_inertia_in: f64_drv("GearBoxInertiaIn")
+            .and_then(finite_f32)
+            .unwrap_or(0.02)
+            .clamp(0.002, 2.0),
+        gearbox_inertia_out: f64_drv("GearBoxInertiaOut")
+            .and_then(finite_f32)
+            .unwrap_or(0.01)
+            .clamp(0.002, 2.0),
+        shift_latency_s: f64_drv("ShiftLatency_NGP")
+            .and_then(finite_f32)
+            .unwrap_or(0.10)
+            .clamp(0.02, 0.45),
         gear_disengage_time_s,
         gear_engage_time_s,
         upshift_delay_s,
@@ -2680,9 +3488,26 @@ fn parse_drive(
         tyre_perf_pct_gravel,
         tyre_perf_pct_snow,
     };
-    rebuild_gear_ratios(&mut cfg);
+    let validated_gears = validate_and_rebuild_gear_config(
+        &cfg.gear_table,
+        setup_ranges,
+        cfg.num_gears,
+        cfg.gear_ids,
+        cfg.final_drive_id,
+        cfg.drop_gear_id,
+        None,
+        None,
+        None,
+    )
+    .map_err(PhysicsError::InvalidData)?;
+    cfg.gear_ids = validated_gears.gear_ids;
+    cfg.final_drive_id = validated_gears.final_drive_id;
+    cfg.drop_gear_id = validated_gears.drop_gear_id;
+    cfg.final_drive_ratio = validated_gears.final_drive_ratio;
+    cfg.drop_gear_ratio = validated_gears.drop_gear_ratio;
+    cfg.gear_ratios = validated_gears.gear_ratios;
 
-    ParsedDrive {
+    Ok(ParsedDrive {
         drive: cfg,
         features_ngp: features_ngp_raw,
         progressive_bumpstops,
@@ -2690,7 +3515,7 @@ fn parse_drive(
         hs_rebound_rear,
         bumpstop_front,
         bumpstop_rear,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3133,17 +3958,18 @@ fn parse_wheel(
         drive_surf
             .and_then(|b| b.field_f64(&key))
             .or_else(|| drive_common.and_then(|b| b.field_f64(&key)))
-            .map_or(default, |v| v as f32)
+            .and_then(finite_f32)
+            .unwrap_or(default)
     };
     let bt_def = BrakeThermalWheelConfig::default();
     let brake_thermal = BrakeThermalWheelConfig {
-        mass_kg: brake_f("BrakeMass", bt_def.mass_kg).clamp(2.5, 25.0),
+        mass_kg: brake_f("BrakeMass", bt_def.mass_kg).clamp(0.5, 30.0),
         conv_factor: brake_f("BrakeConvFtr", if is_front { 30.0 } else { 18.0 }).clamp(3.0, 120.0),
         layer_mass_pct: brake_f("BrakeLayerMassPct", bt_def.layer_mass_pct).clamp(0.03, 0.40),
         spec_heat: brake_f("BrakeSpecHeat", bt_def.spec_heat).clamp(250.0, 900.0),
         heat_abs_ratio: brake_f("BrakeHeatAbsRatio", bt_def.heat_abs_ratio).clamp(0.25, 0.98),
-        plate_area: brake_f("BrakePlateArea", bt_def.plate_area).clamp(0.02, 0.25),
-        vent_area: brake_f("BrakeVentArea", bt_def.vent_area).clamp(0.02, 0.30),
+        plate_area: brake_f("BrakePlateArea", bt_def.plate_area).clamp(0.01, 0.30),
+        vent_area: brake_f("BrakeVentArea", bt_def.vent_area).clamp(0.0, 0.35),
         int_convec: brake_f("BrakeIntConvec", bt_def.int_convec).clamp(200.0, 5000.0),
     };
 

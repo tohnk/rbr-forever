@@ -354,7 +354,7 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         state.reset_contact();
         if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } = state.puncture_state {
             state.pressure_loss_pa += leak_rate_pa_s * dt;
-            if state.live_pressure_pa(input.pressure_pa) <= ATMOSPHERIC_PRESSURE_PA + 22_000.0 {
+            if state.live_pressure_pa(input.pressure_pa) <= ATMOSPHERIC_PRESSURE_PA + 1_500.0 {
                 state.puncture_state = TyrePunctureState::Flat;
             }
         }
@@ -393,7 +393,7 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } = state.puncture_state {
         let flex_mult = 1.0 + 0.06 * v_total;
         state.pressure_loss_pa += leak_rate_pa_s * flex_mult * dt;
-        if state.live_pressure_pa(input.pressure_pa) <= ATMOSPHERIC_PRESSURE_PA + 22_000.0 {
+        if state.live_pressure_pa(input.pressure_pa) <= ATMOSPHERIC_PRESSURE_PA + 1_500.0 {
             state.puncture_state = TyrePunctureState::Flat;
         }
     }

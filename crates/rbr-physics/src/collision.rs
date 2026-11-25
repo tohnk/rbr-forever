@@ -217,7 +217,98 @@ impl Clone for TopNode {
     }
 }
 
+/// How a stage's dominant [`StageSurface`] was determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageSurfaceOutcome {
+    /// Determined from explicit readable stage surface metadata (classic `.mat` material map
+    /// backed by `SurfaceDatabase`, or BTB `track.ini` `[INFO].physics`).
+    Explicit(StageSurface),
+    /// Determined via default Gravel fallback because no surface sidecar exists (genuine
+    /// `.col`-only classic stage without `.mat`, or BTB stage without `track.ini` / `[INFO].physics`).
+    DefaultFallback(StageSurface),
+}
+
+impl StageSurfaceOutcome {
+    #[must_use]
+    pub const fn surface(self) -> StageSurface {
+        match self {
+            Self::Explicit(s) | Self::DefaultFallback(s) => s,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_explicit(self) -> bool {
+        matches!(self, Self::Explicit(_))
+    }
+}
+
 impl StageCollision {
+    /// Resolves the canonical [`StageSurface`] (`Tarmac` / `Gravel` / `Snow`) and provenance
+    /// (`Explicit` vs `DefaultFallback`) for a classic or BTB/RX stage without loading
+    /// `.col`/`.trk`/`.fnc` geometry or building BVHs.
+    ///
+    /// Returns `None` when stage assets are absent, an existing `.mat` / `track.ini` cannot be
+    /// read or parsed (matching [`Self::load_stage`]), an explicit BTB `[INFO].physics` value is
+    /// unrecognized, or non-zero `.mat` tile IDs cannot be classified by `surfaces`.
+    #[must_use]
+    pub fn resolve_stage_surface_detailed(
+        stage_base_path: &Path,
+        weather: &str,
+        wear: &str,
+        surfaces: &SurfaceDatabase,
+    ) -> Option<StageSurfaceOutcome> {
+        if is_btb_stage_dir(stage_base_path) {
+            let btb = BtbStage::load_metadata(stage_base_path).ok()?;
+            return match btb.info.physics_source {
+                rbr_formats::btb::BtbPhysicsSource::Unreadable => None,
+                rbr_formats::btb::BtbPhysicsSource::DefaultFallback => {
+                    Some(StageSurfaceOutcome::DefaultFallback(StageSurface::Gravel))
+                }
+                rbr_formats::btb::BtbPhysicsSource::Explicit => match btb.info.physics.as_str() {
+                    "tarmac" | "asphalt" => {
+                        Some(StageSurfaceOutcome::Explicit(StageSurface::Tarmac))
+                    }
+                    "snow" | "ice" => Some(StageSurfaceOutcome::Explicit(StageSurface::Snow)),
+                    "gravel" | "dirt" => Some(StageSurfaceOutcome::Explicit(StageSurface::Gravel)),
+                    _ => None,
+                },
+            };
+        }
+        let col_path = stage_base_path.with_extension("col");
+        let mat_path = stage_base_path.with_extension("mat");
+        if fs::symlink_metadata(&mat_path).is_ok() {
+            if !fs::metadata(&mat_path).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            let raw = fs::read(&mat_path).ok()?;
+            let mat = MatFile::parse(&raw).ok()?;
+            let material_set = mat
+                .find_set(weather, wear)
+                .or_else(|| mat.find_set("dry", "new"))
+                .or_else(|| mat.sets.first())?;
+            let surf = detect_dominant_surface_strict(material_set, surfaces)?;
+            return Some(StageSurfaceOutcome::Explicit(surf));
+        }
+        if !col_path.is_file() {
+            return None;
+        }
+        Some(StageSurfaceOutcome::DefaultFallback(StageSurface::Gravel))
+    }
+
+    /// Resolves the canonical [`StageSurface`] (`Tarmac` / `Gravel` / `Snow`) for a classic or
+    /// BTB/RX stage using the exact same `.mat` / BTB metadata rules as [`Self::load_stage`],
+    /// without loading `.col`/`.trk`/`.fnc` geometry or building BVHs.
+    #[must_use]
+    pub fn resolve_stage_surface(
+        stage_base_path: &Path,
+        weather: &str,
+        wear: &str,
+        surfaces: &SurfaceDatabase,
+    ) -> Option<StageSurface> {
+        Self::resolve_stage_surface_detailed(stage_base_path, weather, wear, surfaces)
+            .map(StageSurfaceOutcome::surface)
+    }
+
     /// Loads `<stage_stem>.col` and sibling `<stage_stem>.mat` (or a BTB/RX stage directory under
     /// `RX_CONTENT/Tracks/<stage>/`) along with `SurfaceDatabase`.
     pub fn load_stage(
@@ -237,7 +328,13 @@ impl StageCollision {
         let col = ColFile::parse(&fs::read(&col_path)?)?;
 
         let mat_path = stage_base_path.with_extension("mat");
-        let mat = if mat_path.is_file() {
+        let mat = if fs::symlink_metadata(&mat_path).is_ok() {
+            if !fs::metadata(&mat_path).is_ok_and(|m| m.is_file()) {
+                return Err(PhysicsError::InvalidData(format!(
+                    "non-regular .mat sidecar: {}",
+                    mat_path.display()
+                )));
+            }
             Some(MatFile::parse(&fs::read(&mat_path)?)?)
         } else {
             None
@@ -1456,6 +1553,64 @@ fn intersect_segment_triangle(
         return None;
     }
     Some((t, b1.clamp(0.0, 1.0), b2.clamp(0.0, 1.0), e1.cross(e2)))
+}
+
+#[inline]
+const fn classify_surface_votes(tarmac: usize, gravel: usize, snow: usize) -> StageSurface {
+    if snow >= tarmac && snow >= gravel && snow > 0 {
+        StageSurface::Snow
+    } else if tarmac > gravel {
+        StageSurface::Tarmac
+    } else {
+        StageSurface::Gravel
+    }
+}
+
+fn detect_dominant_surface_strict(
+    set: &MaterialSet,
+    surfaces: &SurfaceDatabase,
+) -> Option<StageSurface> {
+    let lower_name = set.name.to_ascii_lowercase();
+    if lower_name.contains("arctic") || lower_name.contains("snow") {
+        return Some(StageSurface::Snow);
+    }
+    let mut tarmac = 0usize;
+    let mut gravel = 0usize;
+    let mut snow = 0usize;
+    let mut unknown = 0usize;
+    for tile in &set.maps {
+        for &cell in &tile.cells {
+            if cell == 0 {
+                continue;
+            }
+            let Some(mat) = surfaces.get_material(cell) else {
+                unknown += 1;
+                continue;
+            };
+            match mat.surface_type {
+                SurfaceType::Tarmac => tarmac += 1,
+                SurfaceType::Snow => snow += 1,
+                SurfaceType::Gravel | SurfaceType::Dirt => gravel += 1,
+                SurfaceType::Grass | SurfaceType::RoughOrUndefined => {}
+            }
+        }
+    }
+    let winner = classify_surface_votes(tarmac, gravel, snow);
+    if unknown > 0 {
+        // Reject authority whenever unknown material IDs could change the winner under ANY
+        // category assignment, which also ensures exact parity with `detect_dominant_surface`
+        // (whose fallback classifies unknown IDs as Gravel).
+        if classify_surface_votes(tarmac + unknown, gravel, snow) != winner
+            || classify_surface_votes(tarmac, gravel + unknown, snow) != winner
+            || classify_surface_votes(tarmac, gravel, snow + unknown) != winner
+        {
+            return None;
+        }
+    }
+    if detect_dominant_surface(Some(set), surfaces) != winner {
+        return None;
+    }
+    Some(winner)
 }
 
 fn detect_dominant_surface(
