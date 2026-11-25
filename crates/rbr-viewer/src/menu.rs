@@ -527,26 +527,23 @@ impl LauncherMenu {
         };
 
         // 1. Revalidate observed logical routes of the same stage kind (`was_btb == q_is_btb`)
-        //    strictly by logical route equivalence (collapsing real non-symlink `dir/..` pairs and
-        //    matching same-inode case/NFD spellings) — NEVER dereferencing symlinks to transfer an
-        //    archived expectation onto an unrelated stage.
+        //    strictly by logical route equivalence — collapsing `dir/..` on recorded routes ONLY
+        //    where `obs_mask` confirmed a real directory at observation time, and aligning queries
+        //    by skipping balanced currently-real `dir/..` detours in the query without ever
+        //    dereferencing symlinks into an unrelated stage directory.
         let recorded = self.stages_expecting_recorded_bases.borrow();
         for (stable_path, obs_mask, was_btb) in recorded.iter() {
             if *was_btb != q_is_btb {
                 continue;
             }
             let live_residual = normalize_for_live_canonical(stable_path, obs_mask);
-            let live_collapsed = normalize_path_with_parent_mask(&live_residual, None).0;
             let matches_logical = |cand: &Path| -> bool {
                 query_logical_keys
                     .iter()
-                    .any(|q| logical_routes_same_entries(cand, q, q_is_btb))
+                    .any(|q| query_aligns_with_recorded_route(q, cand, q_is_btb))
             };
             if matches_logical(&live_residual)
-                || (live_collapsed != live_residual && matches_logical(&live_collapsed))
-                || (stable_path != &live_residual
-                    && stable_path != &live_collapsed
-                    && matches_logical(stable_path))
+                || (stable_path != &live_residual && matches_logical(stable_path))
             {
                 return true;
             }
@@ -4204,7 +4201,6 @@ fn cfstring_canonical_case_eq(a: &str, b: &str) -> bool {
     cmp == 0
 }
 
-#[cfg(unix)]
 fn os_filename_case_equiv(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -4236,6 +4232,7 @@ fn canonical_classic_entry_keys(
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let base = canon_parent.join(stem_name);
     let mut exact_bases: Vec<PathBuf> = Vec::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut fallback_ambiguous: Vec<PathBuf> = Vec::new();
     let push_unique = |vec: &mut Vec<PathBuf>, p: PathBuf| {
         if !vec.contains(&p) {
@@ -4326,6 +4323,47 @@ fn path_is_non_symlink_dir_chain(path: &Path) -> bool {
     !cur.as_os_str().is_empty()
 }
 
+fn logical_component_same_entry(
+    a_prefix: &Path,
+    ac: std::path::Component<'_>,
+    b_prefix: &Path,
+    bc: std::path::Component<'_>,
+    is_btb: bool,
+    is_final: bool,
+) -> bool {
+    if ac == bc {
+        return true;
+    }
+    let (std::path::Component::Normal(an), std::path::Component::Normal(bn)) = (ac, bc) else {
+        return false;
+    };
+    if !os_filename_case_equiv(&an.to_string_lossy(), &bn.to_string_lossy()) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same_lstat = |p1: &Path, p2: &Path| -> bool {
+            match (fs::symlink_metadata(p1), fs::symlink_metadata(p2)) {
+                (Ok(m1), Ok(m2)) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
+                _ => false,
+            }
+        };
+        if !is_final || is_btb {
+            same_lstat(a_prefix, b_prefix)
+        } else {
+            ["col", "mat"].iter().any(|ext| {
+                same_lstat(&a_prefix.with_extension(ext), &b_prefix.with_extension(ext))
+            })
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a_prefix, b_prefix, is_btb, is_final);
+        false
+    }
+}
+
 fn logical_routes_same_entries(a: &Path, b: &Path, is_btb: bool) -> bool {
     if a == b {
         return true;
@@ -4341,44 +4379,119 @@ fn logical_routes_same_entries(a: &Path, b: &Path, is_btb: bool) -> bool {
     for (idx, (ac, bc)) in a_comps.into_iter().zip(b_comps).enumerate() {
         a_prefix.push(ac.as_os_str());
         b_prefix.push(bc.as_os_str());
-        if ac == bc {
-            continue;
-        }
-        let (std::path::Component::Normal(an), std::path::Component::Normal(bn)) = (ac, bc) else {
-            return false;
-        };
-        if !os_filename_case_equiv(&an.to_string_lossy(), &bn.to_string_lossy()) {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let same_lstat = |p1: &Path, p2: &Path| -> bool {
-                match (fs::symlink_metadata(p1), fs::symlink_metadata(p2)) {
-                    (Ok(m1), Ok(m2)) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
-                    _ => false,
-                }
-            };
-            if idx < last_idx || is_btb {
-                if !same_lstat(&a_prefix, &b_prefix) {
-                    return false;
-                }
-            } else {
-                let matches_entry = ["col", "mat"].iter().any(|ext| {
-                    same_lstat(&a_prefix.with_extension(ext), &b_prefix.with_extension(ext))
-                });
-                if !matches_entry {
-                    return false;
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (idx, last_idx, is_btb);
+        if !logical_component_same_entry(
+            &a_prefix,
+            ac,
+            &b_prefix,
+            bc,
+            is_btb,
+            idx == last_idx,
+        ) {
             return false;
         }
     }
     true
+}
+
+fn query_aligns_with_recorded_route(q_path: &Path, cand_path: &Path, is_btb: bool) -> bool {
+    if logical_routes_same_entries(q_path, cand_path, is_btb) {
+        return true;
+    }
+    use std::path::Component;
+    let q_comps: Vec<Component<'_>> = q_path.components().collect();
+    let cand_comps: Vec<Component<'_>> = cand_path.components().collect();
+    if q_comps.len() <= cand_comps.len() {
+        return false;
+    }
+    let q_len = q_comps.len();
+    let cand_len = cand_comps.len();
+    let mut q_prefixes: Vec<PathBuf> = Vec::with_capacity(q_len);
+    let mut cur = PathBuf::new();
+    for comp in &q_comps {
+        cur.push(comp.as_os_str());
+        q_prefixes.push(cur.clone());
+    }
+    let mut cand_prefixes: Vec<PathBuf> = Vec::with_capacity(cand_len);
+    cur.clear();
+    for comp in &cand_comps {
+        cur.push(comp.as_os_str());
+        cand_prefixes.push(cur.clone());
+    }
+
+    // Record every collapsible balanced real-directory detour `[start_idx..=parent_idx]` in
+    // `q_comps` (`Dir/..` or nested `Outer/Inner/../..`) where every popped component is a
+    // confirmed physical non-symlink directory (`lstat` -> `is_dir()`).
+    let mut skip_targets: Vec<Vec<usize>> = vec![Vec::new(); q_len];
+    let mut stack: Vec<(usize, PathBuf, bool)> = Vec::new();
+    let mut norm_cur = PathBuf::new();
+    for (idx, comp) in q_comps.iter().enumerate() {
+        match comp {
+            Component::CurDir => {
+                skip_targets[idx].push(idx + 1);
+            }
+            Component::ParentDir => {
+                if let Some((start_idx, prev_path, true)) = stack.last().cloned() {
+                    stack.pop();
+                    norm_cur = prev_path;
+                    skip_targets[start_idx].push(idx + 1);
+                } else {
+                    norm_cur.push(comp.as_os_str());
+                    stack.push((idx, norm_cur.clone(), false));
+                }
+            }
+            Component::Normal(_) => {
+                let prev = norm_cur.clone();
+                norm_cur.push(comp.as_os_str());
+                let is_real_dir = fs::symlink_metadata(&norm_cur).is_ok_and(|m| m.is_dir());
+                stack.push((idx, prev, is_real_dir));
+            }
+            other => {
+                norm_cur.push(other.as_os_str());
+                stack.clear();
+            }
+        }
+    }
+
+    let mut dp = vec![vec![false; cand_len + 1]; q_len + 1];
+    dp[q_len][cand_len] = true;
+    for qi in (0..=q_len).rev() {
+        for ci in (0..=cand_len).rev() {
+            if qi == q_len && ci == cand_len {
+                continue;
+            }
+            let mut ok = false;
+            if qi < q_len {
+                for &next_qi in &skip_targets[qi] {
+                    if dp[next_qi][ci] {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            if !ok && qi < q_len && ci < cand_len && dp[qi + 1][ci + 1] {
+                ok = logical_component_same_entry(
+                    &q_prefixes[qi],
+                    q_comps[qi],
+                    &cand_prefixes[ci],
+                    cand_comps[ci],
+                    is_btb,
+                    ci + 1 == cand_len,
+                );
+            }
+            dp[qi][ci] = ok;
+        }
+    }
+    dp[0][0]
+}
+
+fn anchor_stage_base(stage_base: &Path) -> PathBuf {
+    if stage_base.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(stage_base))
+            .unwrap_or_else(|_| stage_base.to_path_buf())
+    } else {
+        stage_base.to_path_buf()
+    }
 }
 
 fn stage_canonical_keys_with_aliases(
@@ -4414,10 +4527,11 @@ struct StageExpectationLookup {
 }
 
 fn stage_expectation_keys(stage_base: &Path) -> StageExpectationLookup {
-    let is_btb = rbr_formats::btb::is_btb_stage_dir(stage_base);
-    let stable = normalize_stable_path(stage_base);
-    let (collapsed, obs_mask) = normalize_path_with_parent_mask(stage_base, None);
-    let (canonical_keys, ambiguous_aliases) = stage_canonical_keys_with_aliases(stage_base, is_btb);
+    let anchored = anchor_stage_base(stage_base);
+    let is_btb = rbr_formats::btb::is_btb_stage_dir(&anchored);
+    let stable = normalize_stable_path(&anchored);
+    let (collapsed, obs_mask) = normalize_path_with_parent_mask(&anchored, None);
+    let (canonical_keys, ambiguous_aliases) = stage_canonical_keys_with_aliases(&anchored, is_btb);
     let mut logical_keys = Vec::with_capacity(2);
     logical_keys.push(stable.clone());
     if collapsed != stable {

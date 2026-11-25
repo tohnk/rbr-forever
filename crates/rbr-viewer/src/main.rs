@@ -6796,6 +6796,294 @@ mod tests {
                                 ),
                                 "directly observed ArchivedCatBtb replaced by symlink must NOT contaminate GenuineCatBtb direct path"
                             );
+
+                            // Round 29 Finding #3 (BTB): replacing `symlink/..` (`Maps/JumpBtb`)
+                            // with a real directory must still fail closed on `Maps/JumpBtb/../TrackBtb`
+                            // while leaving the untouched separate `Maps/TrackBtb` authorized for Gravel.
+                            let jump_btb_snow = rec_root.join("StageStorage/JumpBtbSnow/TrackBtb");
+                            let jump_btb_branch = rec_root.join("StageStorage/JumpBtbSnow/Branch");
+                            let jump_btb_gravel = rec_root.join("Maps/TrackBtb");
+                            let jump_btb_link = rec_root.join("Maps/JumpBtb");
+                            let _ = std::fs::remove_dir_all(&jump_btb_link);
+                            let _ = std::fs::remove_file(&jump_btb_link);
+                            let _ = std::fs::create_dir_all(&jump_btb_branch);
+                            for d in [&jump_btb_snow, &jump_btb_gravel] {
+                                let _ = std::fs::create_dir_all(d);
+                                for f in ["objectlist.ini", "materials.ini"] {
+                                    if shipped_bareyo.join(f).is_file() {
+                                        std::fs::copy(shipped_bareyo.join(f), d.join(f)).unwrap();
+                                    }
+                                }
+                            }
+                            std::fs::write(
+                                jump_btb_snow.join("track.ini"),
+                                "[INFO]\nphysics=snow\n",
+                            )
+                            .unwrap();
+                            symlink(&jump_btb_branch, &jump_btb_link).unwrap();
+                            let _ = rec_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/JumpBtb/../TrackBtb",
+                                "dry",
+                            );
+                            std::fs::remove_file(&jump_btb_link).unwrap();
+                            std::fs::create_dir(&jump_btb_link).unwrap();
+                            assert!(
+                                rec_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/JumpBtb/../TrackBtb",
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "exact observed Maps/JumpBtb/../TrackBtb route must fail closed after JumpBtb becomes a real dir"
+                            );
+                            assert!(
+                                matches!(
+                                    rec_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "Maps/TrackBtb",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "replacing symlink/.. JumpBtb with real dir must NOT block separate Gravel BTB Maps/TrackBtb"
+                            );
+                        }
+
+                        // Round 29 Finding #3 (classic): replacing `symlink/..` (`Maps/JumpCls`)
+                        // with a real directory must fail closed on `Maps/JumpCls/../TrackCls`
+                        // while leaving the untouched separate `Maps/TrackCls` authorized for Gravel.
+                        let jump_cls_root = rec_root.join("StageStorage/JumpClsSnow");
+                        let jump_cls_branch = jump_cls_root.join("Branch");
+                        let jump_cls_link = rec_root.join("Maps/JumpCls");
+                        let _ = std::fs::remove_dir_all(&jump_cls_link);
+                        let _ = std::fs::remove_file(&jump_cls_link);
+                        let _ = std::fs::create_dir_all(&jump_cls_branch);
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.col"),
+                            jump_cls_root.join("TrackCls.col"),
+                        )
+                        .unwrap();
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.mat"),
+                            jump_cls_root.join("TrackCls.mat"),
+                        )
+                        .unwrap();
+                        std::fs::copy(
+                            game_root.join("Maps/track-13_O.col"),
+                            rec_root.join("Maps/TrackCls.col"),
+                        )
+                        .unwrap();
+                        symlink(&jump_cls_branch, &jump_cls_link).unwrap();
+                        let _ = rec_menu.garage_setup_override_for(
+                            &car_sgc,
+                            "Maps/JumpCls/../TrackCls",
+                            "dry",
+                        );
+                        std::fs::remove_file(&jump_cls_link).unwrap();
+                        std::fs::create_dir(&jump_cls_link).unwrap();
+                        assert!(
+                            rec_menu
+                                .garage_setup_override_for(
+                                    &car_sgc,
+                                    "Maps/JumpCls/../TrackCls",
+                                    "dry",
+                                )
+                                .is_none(),
+                            "exact observed Maps/JumpCls/../TrackCls route must fail closed after JumpCls becomes a real dir"
+                        );
+                        assert!(
+                            matches!(
+                                rec_menu.garage_setup_override_for(
+                                    &car_sgc,
+                                    "Maps/TrackCls",
+                                    "dry",
+                                ),
+                                Some(super::LaunchSetupOverride::Garage {
+                                    surface: rbr_physics::StageSurface::Gravel,
+                                    ..
+                                })
+                            ),
+                            "replacing symlink/.. JumpCls with real dir must NOT block separate Gravel classic Maps/TrackCls"
+                        );
+
+                        // Round 29 Finding #2: relative `game_root` observed via relative spec
+                        // must fail closed when queried via the equivalent absolute spec after
+                        // repointing the observed symlink alias (classic and BTB), while leaving
+                        // the unrelated target's own path authorized for Gravel.
+                        if let Ok(cwd) = std::env::current_dir() {
+                            let rel_root_rel = std::path::PathBuf::from(format!(
+                                "out/test_rel_abs_r30_{}",
+                                std::process::id()
+                            ));
+                            let rel_root_abs = cwd.join(&rel_root_rel);
+                            let _ = std::fs::remove_dir_all(&rel_root_abs);
+                            let _ = std::fs::create_dir_all(rel_root_abs.join("Physics"));
+                            let _ = std::fs::create_dir_all(rel_root_abs.join("Maps"));
+                            if let Ok(src_vfs) = rbr_formats::vfs::RbrVfs::open_game_root(&game_root)
+                                && let Ok(phys_bytes) = src_vfs.read("physics/physics.lsp")
+                            {
+                                std::fs::write(
+                                    rel_root_abs.join("Physics/physics.lsp"),
+                                    phys_bytes,
+                                )
+                                .unwrap();
+                            }
+                            let car_folder = rec_menu
+                                .current_car()
+                                .map(|c| c.folder_name.clone())
+                                .unwrap_or_default();
+                            let dst_car_pack = rel_root_abs.join("Physics").join(&car_folder);
+                            let _ = std::fs::create_dir_all(dst_car_pack.join("setups"));
+                            for rel_f in [
+                                "common.lsp",
+                                "gravel.lsp",
+                                "r_gravel.lsp",
+                                "setups/d_gravel.lsp",
+                            ] {
+                                std::fs::copy(installed_dir.join(rel_f), dst_car_pack.join(rel_f))
+                                    .unwrap();
+                            }
+                            let dst_sgc = rel_root_abs.join(&car_sgc);
+                            if let Some(p) = dst_sgc.parent() {
+                                let _ = std::fs::create_dir_all(p);
+                            }
+                            let _ = std::fs::write(&dst_sgc, []);
+                            for ext in ["col", "lbs"] {
+                                let rel_stage = format!("Maps/track-4_O.{ext}");
+                                std::fs::copy(
+                                    game_root.join(&rel_stage),
+                                    rel_root_abs.join(&rel_stage),
+                                )
+                                .unwrap();
+                            }
+                            let rel_menu = crate::menu::LauncherMenu::new(
+                                &rel_root_rel,
+                                rel_root_abs.join("saves"),
+                                Some("Maps/track-4_O"),
+                                Some(&car_sgc),
+                                "dry",
+                                false,
+                                true,
+                            );
+                            assert!(
+                                matches!(
+                                    rel_menu.selected_setup_identity(),
+                                    Some((_, _, rbr_physics::StageSurface::Gravel))
+                                ),
+                                "relative-root menu fixture must initialize a verified Gravel setup"
+                            );
+                            let rel_snow = rel_root_abs.join("StageStorage/RelAbsSnow");
+                            let rel_gravel = rel_root_abs.join("StageStorage/RelAbsGravel");
+                            let rel_alias = rel_root_abs.join("Maps/RelAbsAlias");
+                            for d in [&rel_snow, &rel_gravel] {
+                                let _ = std::fs::create_dir_all(d);
+                            }
+                            std::fs::copy(
+                                game_root.join("Maps/track-13_O.col"),
+                                rel_snow.join("TrackRA.col"),
+                            )
+                            .unwrap();
+                            std::fs::copy(
+                                game_root.join("Maps/track-13_O.mat"),
+                                rel_snow.join("TrackRA.mat"),
+                            )
+                            .unwrap();
+                            std::fs::copy(
+                                game_root.join("Maps/track-13_O.col"),
+                                rel_gravel.join("TrackRA.col"),
+                            )
+                            .unwrap();
+                            symlink(&rel_snow, &rel_alias).unwrap();
+                            let _ = rel_menu.garage_setup_override_for(
+                                &car_sgc,
+                                "Maps/RelAbsAlias/TrackRA",
+                                "dry",
+                            );
+                            std::fs::remove_file(&rel_alias).unwrap();
+                            symlink(&rel_gravel, &rel_alias).unwrap();
+                            let abs_spec = rel_alias.join("TrackRA");
+                            assert!(
+                                rel_menu
+                                    .garage_setup_override_for(
+                                        &car_sgc,
+                                        abs_spec.to_str().unwrap(),
+                                        "dry",
+                                    )
+                                    .is_none(),
+                                "absolute spelling of observed relative classic symlink route must fail closed after repoint"
+                            );
+                            assert!(
+                                matches!(
+                                    rel_menu.garage_setup_override_for(
+                                        &car_sgc,
+                                        "StageStorage/RelAbsGravel/TrackRA",
+                                        "dry",
+                                    ),
+                                    Some(super::LaunchSetupOverride::Garage {
+                                        surface: rbr_physics::StageSurface::Gravel,
+                                        ..
+                                    })
+                                ),
+                                "unrelated direct classic StageStorage/RelAbsGravel/TrackRA must remain Gravel"
+                            );
+                            if shipped_bareyo.join("objectlist.ini").is_file() {
+                                let rel_btb_snow = rel_root_abs.join("StageStorage/RelAbsBtbSnow");
+                                let rel_btb_gravel =
+                                    rel_root_abs.join("StageStorage/RelAbsBtbGravel");
+                                let rel_btb_alias = rel_root_abs.join("Maps/RelAbsBtbAlias");
+                                for d in [&rel_btb_snow, &rel_btb_gravel] {
+                                    let _ = std::fs::create_dir_all(d);
+                                    for f in ["objectlist.ini", "materials.ini"] {
+                                        if shipped_bareyo.join(f).is_file() {
+                                            std::fs::copy(shipped_bareyo.join(f), d.join(f))
+                                                .unwrap();
+                                        }
+                                    }
+                                }
+                                std::fs::write(
+                                    rel_btb_snow.join("track.ini"),
+                                    "[INFO]\nphysics=snow\n",
+                                )
+                                .unwrap();
+                                symlink(&rel_btb_snow, &rel_btb_alias).unwrap();
+                                let _ = rel_menu.garage_setup_override_for(
+                                    &car_sgc,
+                                    "Maps/RelAbsBtbAlias",
+                                    "dry",
+                                );
+                                std::fs::remove_file(&rel_btb_alias).unwrap();
+                                symlink(&rel_btb_gravel, &rel_btb_alias).unwrap();
+                                assert!(
+                                    rel_menu
+                                        .garage_setup_override_for(
+                                            &car_sgc,
+                                            rel_btb_alias.to_str().unwrap(),
+                                            "dry",
+                                        )
+                                        .is_none(),
+                                    "absolute spelling of observed relative BTB symlink route must fail closed after repoint"
+                                );
+                                assert!(
+                                    matches!(
+                                        rel_menu.garage_setup_override_for(
+                                            &car_sgc,
+                                            "StageStorage/RelAbsBtbGravel",
+                                            "dry",
+                                        ),
+                                        Some(super::LaunchSetupOverride::Garage {
+                                            surface: rbr_physics::StageSurface::Gravel,
+                                            ..
+                                        })
+                                    ),
+                                    "unrelated direct BTB StageStorage/RelAbsBtbGravel must remain Gravel"
+                                );
+                            }
+                            let _ = std::fs::remove_dir_all(&rel_root_abs);
                         }
                     }
 
