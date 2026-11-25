@@ -2634,12 +2634,8 @@ impl ViewerApp {
             MenuCommand::ApplyLiveSetup { setup } => {
                 if let Some(rig) = self.rig.as_mut() {
                     let matches_rig = self.menu.selected_setup_identity().is_some_and(
-                        |(_pack_name, src, surf)| {
-                            rig.sim
-                                .config
-                                .source
-                                .as_ref()
-                                .is_some_and(|rig_src| rig_src.same_source(&src))
+                        |(_pack_name, id, surf)| {
+                            rig.sim.config.identity.as_ref() == Some(&id)
                                 && rig.sim.config.surface == surf
                         },
                     );
@@ -2718,16 +2714,11 @@ impl ViewerApp {
                                         rig.sim.apply_setup(&setup, None);
                                     }
                                     LaunchSetupOverride::Garage {
-                                        source,
+                                        identity,
                                         surface,
                                         setup,
                                     } => {
-                                        if rig
-                                            .sim
-                                            .config
-                                            .source
-                                            .as_ref()
-                                            .is_some_and(|rig_src| rig_src.same_source(&source))
+                                        if rig.sim.config.identity.as_ref() == Some(&identity)
                                             && rig.sim.config.surface == surface
                                         {
                                             rig.sim.apply_setup(&setup, None);
@@ -4433,8 +4424,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let surf_stem = menu.setup_surface.as_str();
-        let surf_enum = match surf_stem {
+        let surf_stem = menu.setup_surface.clone();
+        let surf_enum = match surf_stem.as_str() {
             "tarmac" => rbr_physics::StageSurface::Tarmac,
             "snow" => rbr_physics::StageSurface::Snow,
             _ => rbr_physics::StageSurface::Gravel,
@@ -4532,51 +4523,148 @@ mod tests {
         menu.setup_car_key.clear();
         menu.reload_setup_for_selected_car();
 
-        // Round 7/8 Finding #2: same-named `--physics` directory AND symlink retargeting after
-        // load must NOT match the installed pack source!
+        // Round 7/8/9 Finding #2: same-named `--physics` directory, symlink retargeting (both
+        // standalone `Directory` AND loose stock `Vfs` overlay), and failed Garage reset must
+        // never relabel or cross-apply setups across distinct backing packs!
         let alt_pack_dir = saves_dir.join("alt_override").join("Abarth Grande Punto S2000");
         let _ = std::fs::create_dir_all(&alt_pack_dir);
-        let alt_src =
-            rbr_formats::vfs::CarPhysicsSource::Directory(alt_pack_dir.clone()).canonicalized();
-        let (_, installed_src, _) = menu.selected_setup_identity().expect("installed id");
+        let (_, installed_id, _) = menu.selected_setup_identity().expect("installed id");
+        let fresh_id = src
+            .resolve_pack_identity(&vfs, &surf_stem)
+            .expect("fresh pack identity");
+        assert_eq!(installed_id, fresh_id);
         assert!(
-            !installed_src.same_source(&alt_src),
-            "distinct same-named --physics directory must not match installed pack source"
-        );
-        assert!(
-            installed_src.same_source(&src.canonicalized()),
-            "canonicalized identical pack directory must match itself"
+            rbr_formats::vfs::CarPhysicsSource::Directory(alt_pack_dir.clone())
+                .resolve_pack_identity(&vfs, &surf_stem)
+                .is_none(),
+            "empty alt directory has no valid physics identity"
         );
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            // Create a symlink initially pointing to `alt_pack_dir`, capture its canonical source,
-            // then retarget the symlink to the installed pack: the captured source MUST still point
-            // to `alt_pack_dir` and NOT match `installed_src`!
-            let link_path = saves_dir.join("symlink_pack");
-            let _ = std::fs::remove_file(&link_path);
-            symlink(&alt_pack_dir, &link_path).expect("create initial symlink");
-            let captured_before =
-                rbr_formats::vfs::CarPhysicsSource::Directory(link_path.clone()).canonicalized();
-            let _ = std::fs::remove_file(&link_path);
-            let installed_dir = match &installed_src {
+            let installed_dir = match &src {
                 rbr_formats::vfs::CarPhysicsSource::Directory(d) => d.clone(),
                 _ => panic!("expected Directory source for Abarth"),
             };
-            symlink(&installed_dir, &link_path).expect("retarget symlink");
-            let captured_after =
-                rbr_formats::vfs::CarPhysicsSource::Directory(link_path.clone()).canonicalized();
+            // Build a real modified Pack B (410,000 N/m front bumpstop) from the installed Abarth pack.
+            let copy_pack = |dst: &std::path::Path, bump_k: u32| {
+                let _ = std::fs::create_dir_all(dst.join("setups"));
+                for f in ["common.lsp", "gravel.lsp", "r_gravel.lsp", "setups/d_gravel.lsp"] {
+                    let mut txt = std::fs::read_to_string(installed_dir.join(f)).unwrap();
+                    if f == "setups/d_gravel.lsp" {
+                        txt = txt.replace("270000", &bump_k.to_string());
+                    }
+                    std::fs::write(dst.join(f), txt).unwrap();
+                }
+            };
+            let pack_a = saves_dir.join("pack_a_270k");
+            let pack_b = saves_dir.join("pack_b_410k");
+            copy_pack(&pack_a, 270_000);
+            copy_pack(&pack_b, 410_000);
+
+            // 1. Directory `--physics` symlink retarget after rig load: rig keeps captured Pack B
+            //    identity (410k) and rejects Garage A (270k) even after alias points to Pack A!
+            let dir_link = saves_dir.join("dir_alias");
+            let _ = std::fs::remove_file(&dir_link);
+            symlink(&pack_b, &dir_link).unwrap();
+            let rig_b = rbr_physics::CarPhysicsConfig::load(
+                &vfs,
+                "Abarth Grande Punto S2000",
+                &rbr_formats::vfs::CarPhysicsSource::Directory(dir_link.clone()),
+                rbr_physics::StageSurface::Gravel,
+            )
+            .unwrap();
+            assert!((rig_b.wheels[0].bumpstop_stiffness - 410_000.0).abs() < 1.0);
+            let _ = std::fs::remove_file(&dir_link);
+            symlink(&pack_a, &dir_link).unwrap();
+            let cfg_a = rbr_physics::CarPhysicsConfig::load(
+                &vfs,
+                "Abarth Grande Punto S2000",
+                &rbr_formats::vfs::CarPhysicsSource::Directory(dir_link.clone()),
+                rbr_physics::StageSurface::Gravel,
+            )
+            .unwrap();
+            assert_ne!(
+                rig_b.identity, cfg_a.identity,
+                "retargeting Directory symlink after rig load must keep distinct backing identities"
+            );
+
+            // 2. Stock `Vfs` loose overlay (`Physics/c_xsara`) symlink retargeting:
+            //    loading `c_xsara` through a symlink to Pack A vs Pack B captures distinct per-file
+            //    `CarPhysicsIdentity` origins so neither queued LaunchDrive nor live KeyL cross-applies!
+            let fake_root = saves_dir.join("fake_vfs_root");
+            let _ = std::fs::create_dir_all(fake_root.join("Physics"));
+            let xsara_link = fake_root.join("Physics").join("c_xsara");
+            let _ = std::fs::remove_file(&xsara_link);
+            symlink(&pack_a, &xsara_link).unwrap();
+            let vfs_a = rbr_formats::vfs::RbrVfs::open_game_root(&fake_root).unwrap();
+            let xsara_src = rbr_formats::vfs::CarPhysicsSource::Vfs {
+                folder: "c_xsara".to_string(),
+            };
+            let vfs_cfg_a = rbr_physics::CarPhysicsConfig::load(
+                &vfs_a,
+                "Citroen Xsara WRC (stock)",
+                &xsara_src,
+                rbr_physics::StageSurface::Gravel,
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&xsara_link);
+            symlink(&pack_b, &xsara_link).unwrap();
+            let vfs_b = rbr_formats::vfs::RbrVfs::open_game_root(&fake_root).unwrap();
+            let vfs_cfg_b = rbr_physics::CarPhysicsConfig::load(
+                &vfs_b,
+                "Citroen Xsara WRC (stock)",
+                &xsara_src,
+                rbr_physics::StageSurface::Gravel,
+            )
+            .unwrap();
+            assert_ne!(
+                vfs_cfg_a.identity, vfs_cfg_b.identity,
+                "retargeting loose stock VFS symlink must produce distinct CarPhysicsIdentity"
+            );
+            assert_eq!(
+                xsara_src.resolve_pack_identity(&vfs_b, "gravel"),
+                vfs_cfg_b.identity
+            );
+            assert_ne!(
+                xsara_src.resolve_pack_identity(&vfs_b, "gravel"),
+                vfs_cfg_a.identity
+            );
+
+            // 3. Failed Garage reset (`KeyR`) on a broken pack (common.lsp only, missing gravel.lsp
+            //    & setups/d_gravel.lsp) must emit MenuCommand::None, clear setup_identity (never
+            //    relabeling the prior car's setup doc to the broken pack), and never synthesize an
+            //    identity from `current_car()`.
+            let broken_root = saves_dir.join("broken_reset_root");
+            let broken_pack = broken_root.join("Physics").join("BrokenPack");
+            let _ = std::fs::create_dir_all(&broken_pack);
+            std::fs::copy(pack_a.join("common.lsp"), broken_pack.join("common.lsp")).unwrap();
+            let _ = std::fs::create_dir_all(broken_root.join("Cars").join("BrokenPack"));
+            std::fs::write(
+                broken_root.join("Cars").join("BrokenPack").join("BrokenPack.sgc"),
+                b"",
+            )
+            .unwrap();
+            let mut broken_menu = super::LauncherMenu::new(
+                &broken_root,
+                saves_dir.join("broken_saves"),
+                None,
+                None,
+                "gravel",
+                false,
+                true,
+            );
+            // Seed prior cached setup doc from Pack A, then press [R] on BrokenPack -> must fail cleanly!
+            broken_menu.setup_doc = cfg_a.extract_setup();
+            broken_menu.active_tab = super::MenuTab::Garage;
+            let r_cmd = broken_menu.handle_key(winit::keyboard::KeyCode::KeyR, false);
             assert!(
-                !captured_before.same_source(&installed_src),
-                "retargeting symlink after capture must not relabel captured source to installed pack"
+                matches!(r_cmd, super::MenuCommand::None),
+                "failed Garage KeyR reset must emit MenuCommand::None"
             );
             assert!(
-                captured_after.same_source(&installed_src),
-                "symlink pointing to installed pack at capture time must match installed pack"
-            );
-            assert!(
-                !captured_before.same_source(&captured_after),
-                "pre- and post-retarget captures must remain distinct"
+                broken_menu.selected_setup_identity().is_none(),
+                "failed Garage reload must clear identity and never synthesize from current_car()"
             );
         }
 

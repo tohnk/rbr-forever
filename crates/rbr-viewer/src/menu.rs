@@ -13,7 +13,7 @@ use rbr_formats::profile::{BindAction, ControlBindings, DriverProfile};
 use rbr_formats::replay::{GhoGhostFile, ReplayRecording, RplReplayFile, StageRecord, StageRecordBook};
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
-use rbr_formats::vfs::{CarPhysicsSource, RbrVfs, list_rbz_entries, read_rbz_entry};
+use rbr_formats::vfs::{CarPhysicsIdentity, RbrVfs, list_rbz_entries, read_rbz_entry};
 use rbr_gameplay::{
     HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageResult,
     format_stage_time,
@@ -30,12 +30,12 @@ use winit::keyboard::KeyCode;
 
 use crate::input::key_code_name;
 
-/// Distinguishes a Garage setup override (bound to a specific `(CarPhysicsSource, StageSurface)`)
-/// from an authored mode setup (e.g. Rally School `Physics/school/*.lsp`).
+/// Distinguishes a Garage setup override (bound to an exact 4-file [`CarPhysicsIdentity`] and
+/// [`StageSurface`]) from an authored mode setup (e.g. Rally School `Physics/school/*.lsp`).
 #[derive(Debug, Clone)]
 pub enum LaunchSetupOverride {
     Garage {
-        source: CarPhysicsSource,
+        identity: CarPhysicsIdentity,
         surface: StageSurface,
         setup: Box<CarSetupDoc>,
     },
@@ -155,7 +155,7 @@ pub struct LauncherMenu {
     pub setup_ranges: CarSetupRanges,
     pub setup_car_key: String,
     pub setup_pack_name: String,
-    pub setup_source: Option<CarPhysicsSource>,
+    pub setup_identity: Option<CarPhysicsIdentity>,
     pub setup_surface: String,
     pub setup_front_bumpstop_fallback: (f32, f32, f32),
     pub setup_bumpstop_supported: bool,
@@ -304,7 +304,7 @@ impl LauncherMenu {
             setup_ranges: CarSetupRanges::default(),
             setup_car_key: String::new(),
             setup_pack_name: String::new(),
-            setup_source: None,
+            setup_identity: None,
             setup_surface: "gravel".to_string(),
             setup_front_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
             setup_bumpstop_supported: false,
@@ -331,30 +331,23 @@ impl LauncherMenu {
     }
 
     /// Synchronizes Garage `.lsp` setup and `r_*.lsp` ranges to the currently selected car & stage surface.
-    /// Returns `(physics_pack_name, physics_source, surface)` for the car currently selected in the
-    /// Garage so live setup application, launch overrides, and feedback are strictly gated to a
-    /// matching active rig (distinguishing same-named `--physics` directories by resolved source).
+    /// Returns `(physics_pack_name, CarPhysicsIdentity, StageSurface)` for the Garage setup
+    /// currently loaded in `self.setup_doc`, or `None` when no valid pack identity is loaded.
+    /// Never synthesizes an identity from `self.current_car()` on a failed reload.
     #[must_use]
-    pub fn selected_setup_identity(&self) -> Option<(String, CarPhysicsSource, StageSurface)> {
+    pub fn selected_setup_identity(&self) -> Option<(String, CarPhysicsIdentity, StageSurface)> {
+        let identity = self.setup_identity.as_ref()?.clone();
         let surf_enum = match self.setup_surface.as_str() {
             "tarmac" => StageSurface::Tarmac,
             "snow" => StageSurface::Snow,
             _ => StageSurface::Gravel,
         };
-        if !self.setup_pack_name.is_empty()
-            && let Some(src) = &self.setup_source
-        {
-            return Some((self.setup_pack_name.clone(), src.clone(), surf_enum));
-        }
-        let car = self.current_car()?;
-        let (pack_name, src) =
-            resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None).ok()?;
-        Some((pack_name, src.canonicalized(), surf_enum))
+        Some((self.setup_pack_name.clone(), identity, surf_enum))
     }
 
-    /// Resolves the destination `(physics_pack_name, CarPhysicsSource, StageSurface)` for
-    /// `(car_sgc, stage_spec, condition)` and returns `Some(LaunchSetupOverride::Garage { ... })`
-    /// only when the Garage's active setup identity matches both destination source and surface.
+    /// Resolves the destination `(CarPhysicsIdentity, StageSurface)` for `(car_sgc, stage_spec,
+    /// condition)` and returns `Some(LaunchSetupOverride::Garage { ... })` only when the Garage's
+    /// captured 4-file identity and surface match the destination pack and resolved surface.
     #[must_use]
     pub fn garage_setup_override_for(
         &self,
@@ -362,13 +355,9 @@ impl LauncherMenu {
         stage_spec: &str,
         condition: &str,
     ) -> Option<LaunchSetupOverride> {
-        let (_garage_pack, garage_src, garage_surf) = self.selected_setup_identity()?;
-        let (_dest_pack, dest_src_raw) =
+        let (_garage_pack, garage_id, garage_surf) = self.selected_setup_identity()?;
+        let (_dest_pack, dest_src) =
             resolve_physics_for_car(&self.game_root, Some(car_sgc), None).ok()?;
-        let dest_src = dest_src_raw.canonicalized();
-        if !dest_src.same_source(&garage_src) {
-            return None;
-        }
         let vfs = RbrVfs::open_game_root(&self.game_root).ok()?;
         let surfaces = SurfaceDatabase::load_from_vfs(&vfs).ok()?;
         let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
@@ -377,16 +366,26 @@ impl LauncherMenu {
         if dest_surf != garage_surf {
             return None;
         }
+        let dest_id = dest_src.resolve_pack_identity(&vfs, dest_surf.lsp_stem())?;
+        if dest_id != garage_id {
+            return None;
+        }
         Some(LaunchSetupOverride::Garage {
-            source: garage_src,
+            identity: garage_id,
             surface: dest_surf,
             setup: Box::new(self.setup_doc.clone()),
         })
     }
 
-    pub fn reload_setup_for_selected_car(&mut self) {
+    /// Atomically reloads the Garage setup document, ranges, bumpstop support, and 4-file backing
+    /// identity for the currently selected car & stage surface. Returns `true` on success; on
+    /// failure clears `setup_identity` and `setup_car_key` without relabeling any previous setup.
+    pub fn reload_setup_for_selected_car(&mut self) -> bool {
         let Some(car) = self.current_car().cloned() else {
-            return;
+            self.setup_car_key.clear();
+            self.setup_identity = None;
+            self.setup_bumpstop_supported = false;
+            return false;
         };
         let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
         let resolved_stage_surf = self.current_stage().and_then(|s| {
@@ -413,57 +412,44 @@ impl LauncherMenu {
                 .unwrap_or("gravel")
         };
         let key = format!("{}::{surf}", car.folder_name);
-        if self.setup_car_key == key {
-            return;
+        if self.setup_car_key == key && self.setup_identity.is_some() {
+            return true;
         }
-        self.setup_car_key = key;
-        self.setup_surface = surf.to_string();
 
+        let surf_enum = match surf {
+            "tarmac" => StageSurface::Tarmac,
+            "snow" => StageSurface::Snow,
+            _ => StageSurface::Gravel,
+        };
         if let Some(vfs) = vfs_opt.as_ref()
             && let Ok((pack_name, src)) =
                 resolve_physics_for_car(&self.game_root, Some(&car.sgc_rel_path), None)
+            && let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &src, surf_enum)
+                .or_else(|_| CarPhysicsConfig::load(vfs, &pack_name, &src, StageSurface::Gravel))
+            && let Some(identity) = cfg.identity.clone()
         {
-            // Canonicalize at Garage load time so later symlink retargeting cannot relabel the
-            // cached setup document to a different pack directory.
-            let canonical_src = src.canonicalized();
-            self.setup_pack_name = pack_name.clone();
-            self.setup_source = Some(canonical_src.clone());
-            let surf_enum = match surf {
-                "tarmac" => StageSurface::Tarmac,
-                "snow" => StageSurface::Snow,
-                _ => StageSurface::Gravel,
-            };
-            if let Ok(r) = CarSetupRanges::load_for_car(&canonical_src, vfs, surf)
-                .or_else(|_| CarSetupRanges::load_for_car(&canonical_src, vfs, "gravel"))
-            {
-                self.setup_ranges = r;
-            }
-            if let Ok(cfg) = CarPhysicsConfig::load(vfs, &pack_name, &canonical_src, surf_enum)
-                .or_else(|_| {
-                    CarPhysicsConfig::load(vfs, &pack_name, &canonical_src, StageSurface::Gravel)
-                })
-            {
-                self.setup_source = cfg.source.clone().or(Some(canonical_src));
-                self.setup_ranges = cfg.setup_ranges.clone();
-                self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
-                self.setup_front_bumpstop_fallback = (
-                    cfg.wheels[0].bumpstop_stiffness,
-                    cfg.wheels[0].bumpstop_damping,
-                    cfg.wheels[0].bumpstop_damping * cfg.wheels[0].bumpstop_rebound_scale,
-                );
-                // Materialize inherited car defaults without step-grid quantization so Garage
-                // displays and saves exact cold-loaded car values until the user nudges a row.
-                self.setup_doc = cfg.extract_setup();
-            } else {
-                self.setup_bumpstop_supported = false;
-                if let Ok(d) = CarSetupDoc::load_default_for_car(&canonical_src, vfs, surf)
-                    .or_else(|_| CarSetupDoc::load_default_for_car(&canonical_src, vfs, "gravel"))
-                {
-                    self.setup_doc = d;
-                    self.setup_doc.clamp_to_ranges(&self.setup_ranges);
-                }
-            }
+            self.setup_car_key = key;
+            self.setup_surface = cfg.surface.lsp_stem().to_string();
+            self.setup_pack_name = pack_name;
+            self.setup_identity = Some(identity);
+            self.setup_ranges = cfg.setup_ranges.clone();
+            self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
+            self.setup_front_bumpstop_fallback = (
+                cfg.wheels[0].bumpstop_stiffness,
+                cfg.wheels[0].bumpstop_damping,
+                cfg.wheels[0].bumpstop_damping * cfg.wheels[0].bumpstop_rebound_scale,
+            );
+            // Materialize inherited car defaults without step-grid quantization so Garage
+            // displays and saves exact cold-loaded car values until the user nudges a row.
+            self.setup_doc = cfg.extract_setup();
+            return true;
         }
+
+        // Load failed: never relabel the previous car's `setup_doc` as the newly selected car.
+        self.setup_car_key.clear();
+        self.setup_identity = None;
+        self.setup_bumpstop_supported = false;
+        false
     }
 
     /// Scans user replays (`out/saves/replays/`, `<game_root>/Replays/`) and shipped `ghosts.rbz`
@@ -1240,28 +1226,28 @@ impl LauncherMenu {
                 self.selected_setup_row = (self.selected_setup_row + 1).min(GARAGE_ROWS - 1);
             }
             KeyCode::ArrowLeft | KeyCode::KeyA => {
-                if self.nudge_setup_row(self.selected_setup_row, -1) {
+                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, -1) {
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
                     };
                 }
             }
             KeyCode::ArrowRight | KeyCode::KeyD => {
-                if self.nudge_setup_row(self.selected_setup_row, 1) {
+                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, 1) {
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
                     };
                 }
             }
             KeyCode::PageUp => {
-                if self.nudge_setup_row(self.selected_setup_row, -5) {
+                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, -5) {
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
                     };
                 }
             }
             KeyCode::PageDown => {
-                if self.nudge_setup_row(self.selected_setup_row, 5) {
+                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, 5) {
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
                     };
@@ -1283,7 +1269,11 @@ impl LauncherMenu {
                 let path = self.saved_setup_path();
                 match CarSetupDoc::load_from_file(&path) {
                     Ok(mut loaded) => {
-                        let mut materialized = false;
+                        let surf_enum = match self.setup_surface.as_str() {
+                            "tarmac" => StageSurface::Tarmac,
+                            "snow" => StageSurface::Snow,
+                            _ => StageSurface::Gravel,
+                        };
                         if let Some(car) = self.current_car().cloned()
                             && let Ok(vfs) = RbrVfs::open_game_root(&self.game_root)
                             && let Ok((pack_name, src)) = resolve_physics_for_car(
@@ -1291,57 +1281,47 @@ impl LauncherMenu {
                                 Some(&car.sgc_rel_path),
                                 None,
                             )
-                        {
-                            let canonical_src = src.canonicalized();
-                            self.setup_pack_name = pack_name.clone();
-                            self.setup_source = Some(canonical_src.clone());
-                            let surf_enum = match self.setup_surface.as_str() {
-                                "tarmac" => StageSurface::Tarmac,
-                                "snow" => StageSurface::Snow,
-                                _ => StageSurface::Gravel,
-                            };
-                            if let Ok(mut cfg) =
-                                CarPhysicsConfig::load(&vfs, &pack_name, &canonical_src, surf_enum)
+                            && let Ok(mut cfg) =
+                                CarPhysicsConfig::load(&vfs, &pack_name, &src, surf_enum)
                                     .or_else(|_| {
                                         CarPhysicsConfig::load(
                                             &vfs,
                                             &pack_name,
-                                            &canonical_src,
+                                            &src,
                                             StageSurface::Gravel,
                                         )
                                     })
-                            {
-                                self.setup_source = cfg.source.clone().or(Some(canonical_src));
-                                let loaded_name = loaded.name.clone();
-                                let loaded_tyre_idx = loaded.tyre_compound_idx;
-                                cfg.apply_setup(&loaded);
-                                self.setup_ranges = cfg.setup_ranges.clone();
-                                self.setup_bumpstop_supported =
-                                    cfg.supports_ngp_bumpstop_overrides();
-                                // Seed Garage display and first interactive edit from the effective
-                                // post-import wheel bumpstop values (not pre-import stock `d_*.lsp`).
-                                self.setup_front_bumpstop_fallback = (
-                                    cfg.wheels[0].bumpstop_stiffness,
-                                    cfg.wheels[0].bumpstop_damping,
-                                    cfg.wheels[0].bumpstop_damping
-                                        * cfg.wheels[0].bumpstop_rebound_scale,
-                                );
-                                loaded = cfg.extract_setup();
-                                loaded.name = loaded_name;
-                                loaded.tyre_compound_idx = loaded_tyre_idx;
-                                materialized = true;
-                            } else {
-                                self.setup_bumpstop_supported = false;
-                            }
+                            && let Some(identity) = cfg.identity.clone()
+                        {
+                            let loaded_name = loaded.name.clone();
+                            let loaded_tyre_idx = loaded.tyre_compound_idx;
+                            cfg.apply_setup(&loaded);
+                            loaded = cfg.extract_setup();
+                            loaded.name = loaded_name;
+                            loaded.tyre_compound_idx = loaded_tyre_idx;
+
+                            // Atomically publish materialized setup & exact 4-file backing identity.
+                            self.setup_pack_name = pack_name;
+                            self.setup_identity = Some(identity);
+                            self.setup_surface = cfg.surface.lsp_stem().to_string();
+                            self.setup_ranges = cfg.setup_ranges.clone();
+                            self.setup_bumpstop_supported = cfg.supports_ngp_bumpstop_overrides();
+                            self.setup_front_bumpstop_fallback = (
+                                cfg.wheels[0].bumpstop_stiffness,
+                                cfg.wheels[0].bumpstop_damping,
+                                cfg.wheels[0].bumpstop_damping
+                                    * cfg.wheels[0].bumpstop_rebound_scale,
+                            );
+                            self.setup_doc = loaded;
+                            self.status_message = Some(format!("LOADED SETUP: {}", path.display()));
+                            return MenuCommand::ApplyLiveSetup {
+                                setup: Box::new(self.setup_doc.clone()),
+                            };
                         }
-                        if !materialized {
-                            loaded.clamp_to_ranges(&self.setup_ranges);
-                        }
-                        self.setup_doc = loaded;
-                        self.status_message = Some(format!("LOADED SETUP: {}", path.display()));
-                        return MenuCommand::ApplyLiveSetup {
-                            setup: Box::new(self.setup_doc.clone()),
-                        };
+                        self.status_message = Some(format!(
+                            "LOAD FAILED: COULD NOT RESOLVE CAR PHYSICS FOR {}",
+                            path.display()
+                        ));
                     }
                     Err(_) => {
                         self.status_message =
@@ -1351,17 +1331,23 @@ impl LauncherMenu {
             }
             KeyCode::KeyR => {
                 self.setup_car_key.clear();
-                self.reload_setup_for_selected_car();
-                self.status_message = Some("RESET TO CAR DEFAULT D_*.LSP SETUP".to_string());
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.reload_setup_for_selected_car() {
+                    self.status_message = Some("RESET TO CAR DEFAULT D_*.LSP SETUP".to_string());
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
+                self.status_message =
+                    Some("RESET FAILED: COULD NOT LOAD CAR DEFAULT SETUP".to_string());
             }
             KeyCode::Enter => {
                 self.open = false;
-                return MenuCommand::ApplyLiveSetup {
-                    setup: Box::new(self.setup_doc.clone()),
-                };
+                if self.setup_identity.is_some() {
+                    return MenuCommand::ApplyLiveSetup {
+                        setup: Box::new(self.setup_doc.clone()),
+                    };
+                }
+                return MenuCommand::CloseResume;
             }
             _ => {}
         }

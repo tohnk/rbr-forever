@@ -156,16 +156,54 @@ impl RbrVfs {
         self.locate(rel_path).is_some()
     }
 
-    /// Reads the full bytes of `rel_path` (loose overrides `.rbz`, case-insensitive).
-    pub fn read(&self, rel_path: &str) -> Result<Vec<u8>> {
+    /// Resolves the canonical backing origin (loose file or `.rbz` archive entry) for `rel_path`
+    /// without reading file contents.
+    #[must_use]
+    pub fn resolve_origin(&self, rel_path: &str) -> Option<ResolvedFileOrigin> {
+        match self.locate(rel_path)? {
+            VfsEntry::Loose(path) => Some(ResolvedFileOrigin::Loose(
+                fs::canonicalize(&path).unwrap_or(path),
+            )),
+            VfsEntry::Rbz {
+                archive_path,
+                entry_name,
+            } => Some(ResolvedFileOrigin::Archive {
+                archive_path: fs::canonicalize(&archive_path).unwrap_or(archive_path),
+                entry_name: normalize_rel_path(&entry_name),
+            }),
+        }
+    }
+
+    /// Reads the full bytes of `rel_path` alongside its canonical backing origin captured BEFORE
+    /// reading (loose overrides `.rbz`, case-insensitive).
+    pub fn read_with_origin(&self, rel_path: &str) -> Result<(Vec<u8>, ResolvedFileOrigin)> {
         match self.locate(rel_path) {
-            Some(VfsEntry::Loose(path)) => Ok(fs::read(path)?),
+            Some(VfsEntry::Loose(path)) => {
+                let canon = fs::canonicalize(&path).unwrap_or(path);
+                let bytes = fs::read(&canon)?;
+                Ok((bytes, ResolvedFileOrigin::Loose(canon)))
+            }
             Some(VfsEntry::Rbz {
                 archive_path,
                 entry_name,
-            }) => read_rbz_entry(&archive_path, &entry_name),
+            }) => {
+                let canon_archive = fs::canonicalize(&archive_path).unwrap_or(archive_path);
+                let bytes = read_rbz_entry(&canon_archive, &entry_name)?;
+                Ok((
+                    bytes,
+                    ResolvedFileOrigin::Archive {
+                        archive_path: canon_archive,
+                        entry_name: normalize_rel_path(&entry_name),
+                    },
+                ))
+            }
             None => Err(FormatError::NotFound(rel_path.to_string())),
         }
+    }
+
+    /// Reads the full bytes of `rel_path` (loose overrides `.rbz`, case-insensitive).
+    pub fn read(&self, rel_path: &str) -> Result<Vec<u8>> {
+        self.read_with_origin(rel_path).map(|(bytes, _)| bytes)
     }
 
     /// Resolves a texture path using an optional RSF `TextureFilenameMap*.ini` remap before reading.
@@ -263,6 +301,32 @@ pub fn list_rbz_entries(archive_path: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Canonical backing origin of one resolved physics `.lsp` file at load/capture time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedFileOrigin {
+    /// Loose file on disk (canonicalized at capture time so symlink retargets cannot relabel it).
+    Loose(PathBuf),
+    /// Entry inside a `.rbz` archive (canonicalized archive path + normalized lowercase entry name).
+    Archive {
+        archive_path: PathBuf,
+        entry_name: String,
+    },
+}
+
+/// Exact 4-file backing provenance captured when loading a car's physics pack for a given surface
+/// (`common`, `surface`, `range`, `default_setup`).
+///
+/// Captures per-file canonical origins across both standalone `Directory` packs and stock `Vfs`
+/// packs (preserving per-file loose-over-archive precedence), so symlink retargeting, loose VFS
+/// overlays, or same-named `--physics` directories cannot cross-apply setups to a different pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarPhysicsIdentity {
+    pub common: ResolvedFileOrigin,
+    pub surface: ResolvedFileOrigin,
+    pub range: Option<ResolvedFileOrigin>,
+    pub default_setup: Option<ResolvedFileOrigin>,
+}
+
 /// Abstraction for loading car physics `.lsp` files from either `physics.rbz`
 /// or a loose `Physics/<car>/` (or custom RSF NGP car pack) directory.
 #[derive(Debug, Clone)]
@@ -271,6 +335,44 @@ pub enum CarPhysicsSource {
     Vfs { folder: String },
     /// Load directly from a standalone car physics directory (e.g. an RSF NGP car pack folder).
     Directory(PathBuf),
+}
+
+fn resolve_file_in_dir_case_insensitive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let mut cur = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let segments: Vec<&str> = filename
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        let want = seg.to_ascii_lowercase();
+        let is_last = idx + 1 == segments.len();
+        let mut next = None;
+        if let Ok(entries) = fs::read_dir(&cur) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let matches_kind = if is_last {
+                    path.is_file()
+                } else {
+                    path.is_dir()
+                };
+                if matches_kind
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase() == want)
+                {
+                    next = Some(path);
+                    break;
+                }
+            }
+        }
+        cur = next?;
+    }
+    if cur.is_file() {
+        Some(fs::canonicalize(&cur).unwrap_or(cur))
+    } else {
+        None
+    }
 }
 
 impl CarPhysicsSource {
@@ -300,56 +402,68 @@ impl CarPhysicsSource {
         }
     }
 
-    pub fn read_file(&self, vfs: &RbrVfs, filename: &str) -> Result<Vec<u8>> {
+    /// Resolves the canonical backing origin of `filename` for this source without reading bytes.
+    #[must_use]
+    pub fn resolve_file_origin(&self, vfs: &RbrVfs, filename: &str) -> Option<ResolvedFileOrigin> {
         match self {
-            Self::Vfs { folder } => vfs.read(&format!("physics/{folder}/{filename}")),
+            Self::Vfs { folder } => vfs.resolve_origin(&format!("physics/{folder}/{filename}")),
             Self::Directory(dir) => {
-                // Walk path segments case-insensitively so nested paths like
-                // `"setups/d_tarmac.lsp"` resolve cleanly on both case-sensitive and
-                // case-insensitive filesystems.
-                let mut cur = dir.clone();
-                let segments: Vec<&str> = filename
-                    .split(['/', '\\'])
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                for (idx, seg) in segments.iter().enumerate() {
-                    let want = seg.to_ascii_lowercase();
-                    let is_last = idx + 1 == segments.len();
-                    let mut next = None;
-                    if let Ok(entries) = fs::read_dir(&cur) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            let matches_kind = if is_last {
-                                path.is_file()
-                            } else {
-                                path.is_dir()
-                            };
-                            if matches_kind
-                                && path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.to_ascii_lowercase() == want)
-                            {
-                                next = Some(path);
-                                break;
-                            }
-                        }
-                    }
-                    let Some(found) = next else {
-                        return Err(FormatError::NotFound(
-                            dir.join(filename).to_string_lossy().into_owned(),
-                        ));
-                    };
-                    cur = found;
-                }
-                if cur.is_file() {
-                    return Ok(fs::read(cur)?);
-                }
-                Err(FormatError::NotFound(
-                    dir.join(filename).to_string_lossy().into_owned(),
-                ))
+                resolve_file_in_dir_case_insensitive(dir, filename).map(ResolvedFileOrigin::Loose)
             }
         }
+    }
+
+    /// Resolves the exact 4-file [`CarPhysicsIdentity`] (`common`, `surface`, `range`,
+    /// `default_setup`) using the exact same fallback precedence as `CarPhysicsConfig::load`.
+    #[must_use]
+    pub fn resolve_pack_identity(
+        &self,
+        vfs: &RbrVfs,
+        surface_stem: &str,
+    ) -> Option<CarPhysicsIdentity> {
+        let common = self.resolve_file_origin(vfs, "common.lsp")?;
+        let surface = self
+            .resolve_file_origin(vfs, &format!("{surface_stem}.lsp"))
+            .or_else(|| self.resolve_file_origin(vfs, "gravel.lsp"))
+            .or_else(|| self.resolve_file_origin(vfs, "tarmac.lsp"))?;
+        let range = self
+            .resolve_file_origin(vfs, &format!("r_{surface_stem}.lsp"))
+            .or_else(|| self.resolve_file_origin(vfs, "r_gravel.lsp"))
+            .or_else(|| self.resolve_file_origin(vfs, "r_tarmac.lsp"));
+        let default_setup = self
+            .resolve_file_origin(vfs, &format!("setups/d_{surface_stem}.lsp"))
+            .or_else(|| self.resolve_file_origin(vfs, "setups/d_gravel.lsp"))
+            .or_else(|| self.resolve_file_origin(vfs, "setups/d_tarmac.lsp"));
+        Some(CarPhysicsIdentity {
+            common,
+            surface,
+            range,
+            default_setup,
+        })
+    }
+
+    /// Reads `filename` alongside its canonical backing origin captured BEFORE reading.
+    pub fn read_file_with_origin(
+        &self,
+        vfs: &RbrVfs,
+        filename: &str,
+    ) -> Result<(Vec<u8>, ResolvedFileOrigin)> {
+        match self {
+            Self::Vfs { folder } => vfs.read_with_origin(&format!("physics/{folder}/{filename}")),
+            Self::Directory(dir) => {
+                let Some(canon) = resolve_file_in_dir_case_insensitive(dir, filename) else {
+                    return Err(FormatError::NotFound(
+                        dir.join(filename).to_string_lossy().into_owned(),
+                    ));
+                };
+                let bytes = fs::read(&canon)?;
+                Ok((bytes, ResolvedFileOrigin::Loose(canon)))
+            }
+        }
+    }
+
+    pub fn read_file(&self, vfs: &RbrVfs, filename: &str) -> Result<Vec<u8>> {
+        self.read_file_with_origin(vfs, filename).map(|(b, _)| b)
     }
 }
 
