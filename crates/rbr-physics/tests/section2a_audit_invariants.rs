@@ -1032,8 +1032,20 @@ fn t2_thermal_masses_initial_gas_wet_cooling_soil_plow_and_native_wear() {
 #[test]
 fn r2_zero_hs_bump_thermal_overflow_range_keys_asymmetric_rebound_and_handbrake() {
     // 1. Extreme tyre geometry (`TreadWidth = 1e38`) must never overflow thermal masses or panic
-    //    in `step_tyre_thermal` / `step_tyre_forces` on tick 1 or tick 2+.
+    //    in `step_tyre_thermal` / `step_tyre_forces` on tick 1 or tick 2+, including width-only
+    //    `with_car_ngp_overrides` and `TyreType00` LSP parsing (bounds must clamp `tread_width`).
     let base_tyre = TyreCompound::default_for(StageSurface::Tarmac);
+    let ov_width_only = WheelTyreOverride {
+        tread_width: Some(1.0e38),
+        ..WheelTyreOverride::default()
+    };
+    let width_only_tyre = base_tyre.with_car_ngp_overrides(1_300.0, &ov_width_only);
+    assert!(
+        width_only_tyre.tread_width <= 2.0 && width_only_tyre.mass_skin_kg.is_finite(),
+        "width-only override must bound tread_width ({}) and skin mass ({})",
+        width_only_tyre.tread_width,
+        width_only_tyre.mass_skin_kg
+    );
     let ov_huge = WheelTyreOverride {
         tread_width: Some(1.0e38),
         carcass_width: Some(1.0e38),
@@ -1041,6 +1053,7 @@ fn r2_zero_hs_bump_thermal_overflow_range_keys_asymmetric_rebound_and_handbrake(
         ..WheelTyreOverride::default()
     };
     let huge_tyre = base_tyre.with_car_ngp_overrides(1_300.0, &ov_huge);
+    assert!(huge_tyre.tread_width <= 2.0);
     assert!(huge_tyre.mass_skin_kg.is_finite() && huge_tyre.mass_skin_kg > 0.0);
     assert!(huge_tyre.mass_tread_kg.is_finite() && huge_tyre.mass_tread_kg > 0.0);
     assert!(huge_tyre.mass_carcass_kg.is_finite() && huge_tyre.mass_carcass_kg > 0.0);
@@ -1182,12 +1195,22 @@ fn r2_zero_hs_bump_thermal_overflow_range_keys_asymmetric_rebound_and_handbrake(
     assert!((c3_asym2.wheels[0].rebound_hs_break - 0.4).abs() < 1e-5);
     assert!((c3_asym2.wheels[1].rebound_hs_break - 0.65).abs() < 1e-5);
 
-    // 3d. `HandbrakePercentage_NGP`: `0.0 -> 1.0` and `0.02 -> 0.02` across strict `from_documents`,
-    //     live `apply_setup`, and `clamp_to_ranges` (`NGP!0x100452e0/0x10045546`).
+    // 3d. `HandbrakePercentage_NGP`: `-1/0/NaN -> 1.0`, valid positives (`0.0004`, `0.004`, `0.02`,
+    //     `0.024`, `0.71`) preserved exact across strict `from_documents`, `validate_ngp_setup_bounds`,
+    //     live `apply_setup`, garage `clamp_to_ranges`, AND `to_lsp_string -> from_lsp` reload!
     let common_doc = LspDocument::parse_bytes(&c3_pack.source.read_file(&vfs, "common.lsp").unwrap()).unwrap();
     let surf_doc = LspDocument::parse_bytes(&c3_pack.source.read_file(&vfs, "tarmac.lsp").unwrap()).unwrap();
     let range_doc = LspDocument::parse_bytes(&c3_pack.source.read_file(&vfs, "r_tarmac.lsp").unwrap()).unwrap();
-    for (raw, expected) in [(0.0f32, 1.0f32), (0.02f32, 0.02f32), (0.71f32, 0.71f32), (1.5f32, 1.0f32)] {
+    for (raw, expected) in [
+        (-1.0f32, 1.0f32),
+        (0.0f32, 1.0f32),
+        (0.0004f32, 0.0004f32),
+        (0.004f32, 0.004f32),
+        (0.02f32, 0.02f32),
+        (0.024f32, 0.024f32),
+        (0.71f32, 0.71f32),
+        (1.5f32, 1.0f32),
+    ] {
         let mut s_hb = c3.extract_setup();
         s_hb.handbrake_pct_ngp = raw;
         let lsp_doc = LspDocument::parse_bytes(s_hb.to_lsp_string().as_bytes()).unwrap();
@@ -1204,8 +1227,123 @@ fn r2_zero_hs_bump_thermal_overflow_range_keys_asymmetric_rebound_and_handbrake(
         live.apply_setup(&s_hb);
         let mut garage = s_hb.clone();
         garage.clamp_to_ranges(&c3.setup_ranges);
-        assert!((strict.drive.handbrake_percentage - expected).abs() < 1e-5, "raw={raw} strict={}", strict.drive.handbrake_percentage);
-        assert!((live.drive.handbrake_percentage - expected).abs() < 1e-5, "raw={raw} live={}", live.drive.handbrake_percentage);
-        assert!((garage.handbrake_pct_ngp - expected).abs() < 1e-5, "raw={raw} garage={}", garage.handbrake_pct_ngp);
+        let reloaded = CarSetupDoc::from_lsp(
+            &LspDocument::parse_bytes(live.extract_setup().to_lsp_string().as_bytes()).unwrap(),
+            "hb_rt",
+        )
+        .unwrap();
+        assert!((strict.drive.handbrake_percentage - expected).abs() < 1e-6, "raw={raw} strict={}", strict.drive.handbrake_percentage);
+        assert!((live.drive.handbrake_percentage - expected).abs() < 1e-6, "raw={raw} live={}", live.drive.handbrake_percentage);
+        assert!((garage.handbrake_pct_ngp - expected).abs() < 1e-6, "raw={raw} garage={}", garage.handbrake_pct_ngp);
+        assert!((reloaded.handbrake_pct_ngp - expected).abs() < 1e-6, "raw={raw} reloaded={}", reloaded.handbrake_pct_ngp);
     }
+    let mut s_nan = c3.extract_setup();
+    s_nan.handbrake_pct_ngp = f32::NAN;
+    let _ = rbr_formats::setup::validate_ngp_setup_bounds(
+        &mut s_nan,
+        &c3.setup_ranges,
+        rbr_formats::setup::NgpDiffTopology::Active,
+        rbr_formats::setup::NgpDiffTopology::Mechanical,
+        rbr_formats::setup::NgpDiffTopology::Mechanical,
+    );
+    assert_eq!(s_nan.handbrake_pct_ngp, 1.0, "NaN handbrake must validate to 1.0");
+
+    // 4. Round-3 edge regressions:
+    // 4a. Inf/-Inf tyre geometry overrides (`CarcassRadius_NGP=1e39`, `TreadDepth_NGP=-1e39`) must
+    //     never produce `NaN` wheel radius/inertia or `NaN` spin_angle in `VehicleSim`.
+    let surf_str = String::from_utf8_lossy(&c3_pack.source.read_file(&vfs, "tarmac.lsp").unwrap()).into_owned();
+    let mut injected = surf_str;
+    if let Some(pos) = injected.find("CarcassRadius_NGP") {
+        let line_end = injected[pos..].find('\n').map_or(injected.len(), |d| pos + d);
+        injected.replace_range(pos..line_end, "CarcassRadius_NGP 1e39\n    TreadDepth_NGP -1e39");
+    } else {
+        panic!("expected CarcassRadius_NGP in C3 tarmac.lsp");
+    }
+    let extreme_surf_doc = LspDocument::parse_bytes(injected.as_bytes()).unwrap();
+    let c3_extreme = CarPhysicsConfig::from_documents(
+        "c3_extreme_rad".into(),
+        StageSurface::Tarmac,
+        &common_doc,
+        &extreme_surf_doc,
+        Some(&range_doc),
+        None,
+    )
+    .unwrap();
+    assert!(c3_extreme.wheels[0].radius.is_finite() && c3_extreme.wheels[0].radius >= 0.22);
+    assert!(c3_extreme.wheels[0].spin_inertia.is_finite() && c3_extreme.wheels[0].spin_inertia >= 0.7);
+    let stage = flat_test_stage(0);
+    let mut sim_ext = VehicleSim::new(
+        c3_extreme,
+        TyreCompound::default_for(StageSurface::Tarmac),
+        &stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    for _ in 0..4 {
+        sim_ext.step_fixed_once(&stage, CarInputs::default());
+        assert!(sim_ext.state.cog_pos_phys.is_finite() && sim_ext.state.linear_vel_phys.is_finite());
+        for w in &sim_ext.state.wheels {
+            assert!(w.spin_angle.is_finite() && w.angular_velocity.is_finite());
+        }
+    }
+
+    // 4b. DS3 LF edited dampers must obey authored `r_tarmac.lsp` limits (`5100/6960/0/0`) on BOTH
+    //     strict `from_documents` AND live `apply_setup` (`NGP.dll!0x10059b15–0x10059bc0`).
+    let ds3_common = LspDocument::parse_bytes(&ds3_pack.source.read_file(&vfs, "common.lsp").unwrap()).unwrap();
+    let ds3_surf = LspDocument::parse_bytes(&ds3_pack.source.read_file(&vfs, "tarmac.lsp").unwrap()).unwrap();
+    let ds3_range = LspDocument::parse_bytes(&ds3_pack.source.read_file(&vfs, "r_tarmac.lsp").unwrap()).unwrap();
+    let mut s_ds3_bad = ds3.extract_setup();
+    s_ds3_bad.corners[0].damping_bump = 3_000.0;
+    s_ds3_bad.corners[0].damping_rebound = 4_000.0;
+    s_ds3_bad.corners[0].damping_bump_high_speed = 2_000.0;
+    s_ds3_bad.corners[0].bump_high_speed_break = 0.20;
+    let ds3_bad_lsp = LspDocument::parse_bytes(s_ds3_bad.to_lsp_string().as_bytes()).unwrap();
+    let ds3_strict = CarPhysicsConfig::from_documents(
+        "ds3_bad".into(),
+        StageSurface::Tarmac,
+        &ds3_common,
+        &ds3_surf,
+        Some(&ds3_range),
+        Some(&ds3_bad_lsp),
+    )
+    .unwrap();
+    let mut ds3_live = ds3.clone();
+    ds3_live.apply_setup(&s_ds3_bad);
+    for (tag, cfg) in [("strict", &ds3_strict), ("live", &ds3_live)] {
+        let w = &cfg.wheels[0];
+        assert_eq!(w.damp_bump_ls, 5_100.0, "{tag} DS3 LF damp_bump_ls");
+        assert_eq!(w.damp_rebound_ls, 6_960.0, "{tag} DS3 LF damp_rebound_ls");
+        assert_eq!(w.damp_bump_hs, 0.0, "{tag} DS3 LF damp_bump_hs");
+        assert_eq!(w.bump_hs_break, 0.0, "{tag} DS3 LF bump_hs_break");
+        assert!((w.evaluate_suspension(0.20, -1.0, 0.0).damper_force_n - 5_100.0).abs() < 1e-2);
+        assert!((w.evaluate_suspension(0.20, 1.0, 0.0).damper_force_n + 6_960.0).abs() < 1e-2);
+    }
+
+    // 4c. Zero HS bump coefficient with positive breakpoint falls through to `RBR!0x0052e162`
+    //     plateau (`5370 * 0.30 = 1611 N` at `-1.0 m/s`, `1611 N` at `-0.3 m/s`, `1074 N` at `-0.2 m/s`).
+    let mut w_plat = c3.wheels[0];
+    w_plat.damp_bump_ls = 5_370.0;
+    w_plat.damp_bump_hs = 0.0;
+    w_plat.bump_hs_break = 0.30;
+    let ev_m1 = w_plat.evaluate_suspension(0.20, -1.0, 0.0);
+    assert!((ev_m1.damper_force_n - 1_611.0).abs() < 1e-2, "zero HS bump at -1.0 m/s must plateau at 1611 N, got {}", ev_m1.damper_force_n);
+    assert!((ev_m1.damper_offset_n - 1_611.0).abs() < 1e-2 && ev_m1.damper_coeff_ns_m == 0.0);
+    let ev_m03 = w_plat.evaluate_suspension(0.20, -0.30, 0.0);
+    assert!((ev_m03.damper_force_n - 1_611.0).abs() < 1e-2 && ev_m03.damper_offset_n == 0.0);
+    let ev_m02 = w_plat.evaluate_suspension(0.20, -0.20, 0.0);
+    assert!((ev_m02.damper_force_n - 1_074.0).abs() < 1e-2);
+
+    // 4d. Garage import (`clamp_to_ranges`) must NOT snap valid sub-grid HS rebound (`0.004`) to `0.0`.
+    let mut s_sub = c3.extract_setup();
+    s_sub.high_speed_break_rebound_front_ngp = Some(0.004);
+    s_sub.clamp_to_ranges(&c3.setup_ranges);
+    assert!(
+        (s_sub.high_speed_break_rebound_front_ngp.unwrap() - 0.004).abs() < 1e-6,
+        "garage import must preserve valid sub-grid HS rebound break 0.004, got {:?}",
+        s_sub.high_speed_break_rebound_front_ngp
+    );
+    let mut c3_sub = c3.clone();
+    c3_sub.apply_setup(&s_sub);
+    assert!(c3_sub.wheels[0].hs_rebound_enabled);
+    assert!((c3_sub.wheels[0].evaluate_suspension(0.20, 0.5, 0.0).damper_force_n + 2_480.0).abs() < 1.0);
 }

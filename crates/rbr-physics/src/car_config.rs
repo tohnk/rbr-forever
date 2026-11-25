@@ -806,6 +806,10 @@ impl WheelConfig {
             let hs_c = self.damp_bump_hs * (1.0 - 0.8 * fade);
             if self.bump_hs_break > 0.0 && ext_rate <= -self.bump_hs_break && hs_c > 0.0 {
                 (0.0, hs_c)
+            } else if self.bump_hs_break > 0.0 && ext_rate < -self.bump_hs_break {
+                // Exact `NGP!0x1005a228 -> RBR!0x0052e162` fallthrough when `hs_c <= 0.0`:
+                // continuous piecewise-linear plateau `offset = (ls_c - hs_c) * break`, `slope = hs_c`.
+                ((ls_c - hs_c) * self.bump_hs_break, hs_c)
             } else {
                 (0.0, ls_c)
             }
@@ -814,10 +818,16 @@ impl WheelConfig {
             let hs_c = self.damp_rebound_hs * (1.0 - 0.4 * fade);
             if self.hs_rebound_enabled
                 && self.rebound_hs_break > 0.0
-                && hs_c > 0.0
                 && ext_rate >= self.rebound_hs_break
+                && hs_c > 0.0
             {
                 (0.0, hs_c)
+            } else if self.hs_rebound_enabled
+                && self.rebound_hs_break > 0.0
+                && ext_rate > self.rebound_hs_break
+            {
+                // Exact `NGP!0x1005a248 -> RBR!0x0052e19c` fallthrough when `hs_c <= 0.0`.
+                ((hs_c - ls_c) * self.rebound_hs_break, hs_c)
             } else {
                 (0.0, ls_c)
             }
@@ -1345,8 +1355,8 @@ impl CarPhysicsConfig {
             w.helper_stiffness = c.helper_spring_stiffness.max(0.0);
             w.top_mount_slot = c.top_mount_slot;
             w.strut_platform_height = c.strut_platform_height.clamp(-0.10, 0.20);
-            w.damp_bump_ls = c.damping_bump.clamp(100.0, 25_000.0);
-            w.damp_rebound_ls = c.damping_rebound.clamp(100.0, 25_000.0);
+            w.damp_bump_ls = c.damping_bump.clamp(0.0, 25_000.0);
+            w.damp_rebound_ls = c.damping_rebound.clamp(0.0, 25_000.0);
             w.damp_bump_hs = c.damping_bump_high_speed.clamp(0.0, 25_000.0);
             w.bump_hs_break = c.bump_high_speed_break.clamp(0.0, 2.0);
 
@@ -2822,39 +2832,43 @@ fn parse_wheel(
 
     let steer_arm = rod_mount_sf.map_or(0.115f32, |v| v.y.abs());
 
-    let hub_offset = tyre_def
-        .and_then(|b| b.field_f64("HubOffset_NGP"))
-        .or_else(|| tyre_def.and_then(|b| b.field_f64("HubOffset")))
-        .unwrap_or(0.0) as f32;
+    let finite_f32_opt = |v: Option<f64>| -> Option<f32> {
+        v.map(|x| x as f32).filter(|x| x.is_finite())
+    };
+    let hub_offset = finite_f32_opt(
+        tyre_def
+            .and_then(|b| b.field_f64("HubOffset_NGP"))
+            .or_else(|| tyre_def.and_then(|b| b.field_f64("HubOffset"))),
+    )
+    .unwrap_or(0.0);
 
     let tyre_override = WheelTyreOverride {
-        performance: tyre_def.and_then(|b| b.field_f64("Performance_NGP")).map(|v| v as f32),
-        pressure_func_ftr: tyre_def
-            .and_then(|b| b.field_f64("PressureFuncFtr_NGP"))
-            .map(|v| v as f32),
-        carcass_radius: tyre_def.and_then(|b| b.field_f64("CarcassRadius_NGP")).map(|v| v as f32),
-        tread_depth: tyre_def.and_then(|b| b.field_f64("TreadDepth_NGP")).map(|v| v as f32),
-        carcass_thickness: tyre_def
-            .and_then(|b| b.field_f64("CarcassThickness_NGP"))
-            .map(|v| v as f32),
-        carcass_width: tyre_def.and_then(|b| b.field_f64("CarcassWidth_NGP")).map(|v| v as f32),
-        tread_width: tyre_def.and_then(|b| b.field_f64("TreadWidth_NGP")).map(|v| v as f32),
-        sidewall_height: tyre_def.and_then(|b| b.field_f64("SideWallHeight_NGP")).map(|v| v as f32),
-        tread_coverage: tyre_def.and_then(|b| b.field_f64("TreadCoverage_NGP")).map(|v| v as f32),
-        carcass_stiffness_lateral: tyre_def
-            .and_then(|b| b.field_f64("CarcassStiffnessLateral_NGP"))
-            .map(|v| v as f32),
-        carcass_stiffness_torsional: tyre_def
-            .and_then(|b| b.field_f64("CarcassStiffnessTorsional_NGP"))
-            .map(|v| v as f32),
-        carcass_stiffness_vertical: tyre_def
-            .and_then(|b| b.field_f64("CarcassStiffnessVertical_NGP"))
-            .map(|v| v as f32),
+        performance: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("Performance_NGP"))),
+        pressure_func_ftr: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("PressureFuncFtr_NGP")),
+        ),
+        carcass_radius: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("CarcassRadius_NGP"))),
+        tread_depth: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("TreadDepth_NGP"))),
+        carcass_thickness: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("CarcassThickness_NGP")),
+        ),
+        carcass_width: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("CarcassWidth_NGP"))),
+        tread_width: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("TreadWidth_NGP"))),
+        sidewall_height: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("SideWallHeight_NGP"))),
+        tread_coverage: finite_f32_opt(tyre_def.and_then(|b| b.field_f64("TreadCoverage_NGP"))),
+        carcass_stiffness_lateral: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("CarcassStiffnessLateral_NGP")),
+        ),
+        carcass_stiffness_torsional: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("CarcassStiffnessTorsional_NGP")),
+        ),
+        carcass_stiffness_vertical: finite_f32_opt(
+            tyre_def.and_then(|b| b.field_f64("CarcassStiffnessVertical_NGP")),
+        ),
         hub_offset: Some(hub_offset),
     };
-    let raw_pressure = tyre_setup
-        .and_then(|b| b.field_f64("Pressure"))
-        .unwrap_or(200_000.0) as f32;
+    let raw_pressure = finite_f32_opt(tyre_setup.and_then(|b| b.field_f64("Pressure")))
+        .unwrap_or(200_000.0);
     let p_lo = corner_ranges.tyre_pressure.min.min(corner_ranges.tyre_pressure.max);
     let p_hi = corner_ranges.tyre_pressure.min.max(corner_ranges.tyre_pressure.max);
     let tyre_pressure_pa = if p_hi > 0.0 {
@@ -2863,76 +2877,111 @@ fn parse_wheel(
         raw_pressure.clamp(120_000.0, 380_000.0)
     };
 
-    let carcass_r = tyre_override.carcass_radius;
-    let tread_d = tyre_override.tread_depth.unwrap_or(0.01);
+    let eff_r = if eff_wheel_radius.is_finite() {
+        eff_wheel_radius.clamp(0.22, 0.44)
+    } else {
+        0.315
+    };
+    let carcass_r = tyre_override
+        .carcass_radius
+        .filter(|&v| v.is_finite() && v > 0.1)
+        .map(|v| v.min(2.0));
+    let tread_d = tyre_override
+        .tread_depth
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map_or(0.01, |v| v.clamp(0.001, 0.25));
     let radius = carcass_r
-        .map_or(eff_wheel_radius, |cr| cr + tread_d)
+        .map_or(eff_r, |cr| cr + tread_d)
         .clamp(0.22, 0.44);
 
-    let inv_w_mass = w_def
-        .and_then(|b| b.field_f64("InverseMass"))
-        .unwrap_or(1.0 / 32.0)
-        .max(1e-4) as f32;
+    let inv_w_mass = finite_f32_opt(w_def.and_then(|b| b.field_f64("InverseMass")))
+        .filter(|&v| v > 1e-4)
+        .unwrap_or(1.0 / 32.0);
     let unsprung_mass = (1.0 / inv_w_mass).clamp(12.0, 70.0);
     // Thin-ring + hub rotational inertia approximation: ~0.65 * m_wheel * r^2
     let spin_inertia = (0.65 * unsprung_mass * radius * radius).clamp(0.7, 3.2);
 
-    let spring_length = sd_setup
-        .and_then(|b| b.field_f64("SpringLength"))
-        .unwrap_or(0.260)
-        .clamp(0.05, 0.80) as f32;
-    let spring_stiffness = sd_setup
-        .and_then(|b| b.field_f64("SpringStiffness"))
-        .unwrap_or(36_000.0)
-        .clamp(1_000.0, 250_000.0) as f32;
-    let helper_stiffness = sd_setup
-        .and_then(|b| b.field_f64("HelperSpringStiffness"))
-        .unwrap_or(0.0)
-        .max(0.0) as f32;
-    let helper_length = sd_setup
-        .and_then(|b| b.field_f64("HelperSpringLength"))
-        .unwrap_or(0.06)
-        .clamp(0.0, 0.30) as f32;
-    let helper_min_length = sd_setup
-        .and_then(|b| b.field_f64("HelperSpringMinLength"))
-        .unwrap_or(f64::from(helper_length * 0.4))
-        .clamp(0.0, f64::from(helper_length)) as f32;
+    // Exact `NGP.dll!0x100599d0–0x10059bc0` corner SpringDamper bounds enforcement via `0x10006610`.
+    let clamp_sd_range = |mut v: f32, spec: rbr_formats::setup::RangeSpec, lo: f32, hi: f32| -> f32 {
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(&mut v, spec.min, spec.max);
+        v.clamp(lo, hi)
+    };
+    let spring_length = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("SpringLength"))).unwrap_or(0.260),
+        corner_ranges.spring_length,
+        0.05,
+        0.80,
+    );
+    let spring_stiffness = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("SpringStiffness"))).unwrap_or(36_000.0),
+        corner_ranges.spring_stiffness,
+        1_000.0,
+        250_000.0,
+    );
+    let helper_stiffness = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringStiffness"))).unwrap_or(0.0),
+        corner_ranges.helper_spring_stiffness,
+        0.0,
+        250_000.0,
+    );
+    let helper_length = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringLength"))).unwrap_or(0.06),
+        corner_ranges.helper_spring_length,
+        0.0,
+        0.30,
+    );
+    let helper_min_length = finite_f32_opt(sd_setup.and_then(|b| b.field_f64("HelperSpringMinLength")))
+        .unwrap_or(helper_length * 0.4)
+        .clamp(0.0, helper_length);
 
-    let inner_bump = sd_def
-        .and_then(|b| b.field_f64("InnerBumpRubberPos"))
-        .or_else(|| w_opt.and_then(|b| b.field_f64("InnerBumpRubberPos")))
-        .unwrap_or(0.15) as f32;
-    let outer_droop = sd_def
-        .and_then(|b| b.field_f64("OuterBumpRubberPos"))
-        .or_else(|| w_opt.and_then(|b| b.field_f64("OuterBumpRubberPos")))
-        .unwrap_or(0.34) as f32;
-    let droop_stiffness = sd_def
-        .and_then(|b| b.field_f64("DroopStiffness"))
+    let inner_bump = finite_f32_opt(
+        sd_def
+            .and_then(|b| b.field_f64("InnerBumpRubberPos"))
+            .or_else(|| w_opt.and_then(|b| b.field_f64("InnerBumpRubberPos"))),
+    )
+    .unwrap_or(0.15);
+    let outer_droop = finite_f32_opt(
+        sd_def
+            .and_then(|b| b.field_f64("OuterBumpRubberPos"))
+            .or_else(|| w_opt.and_then(|b| b.field_f64("OuterBumpRubberPos"))),
+    )
+    .unwrap_or(0.34);
+    let droop_stiffness = finite_f32_opt(sd_def.and_then(|b| b.field_f64("DroopStiffness")))
         .unwrap_or(600_000.0)
-        .clamp(50_000.0, 1_200_000.0) as f32;
+        .clamp(50_000.0, 1_200_000.0);
     let max_travel = (outer_droop - inner_bump).clamp(0.12, 0.34);
     let static_hub_z_vf = radius;
 
-    let damp_bump_ls = sd_setup
-        .and_then(|b| b.field_f64("DampingBump"))
-        .unwrap_or(3800.0)
-        .clamp(100.0, 25_000.0) as f32;
-    let bump_hs_break = sd_setup
-        .and_then(|b| b.field_f64("BumpHighSpeedBreak"))
-        .unwrap_or(0.30)
-        .clamp(0.0, 2.0) as f32;
-    let damp_bump_hs = sd_setup
-        .and_then(|b| b.field_f64("DampingBumpHighSpeed"))
-        .unwrap_or(if bump_hs_break <= 0.0 {
-            0.0
-        } else {
-            f64::from(damp_bump_ls * 0.72)
-        })
-        .clamp(0.0, 25_000.0) as f32;
-    let damp_rebound_ls = sd_setup
-        .and_then(|b| b.field_f64("DampingRebound"))
-        .unwrap_or(4200.0)
-        .clamp(100.0, 25_000.0) as f32;
+    let damp_bump_ls = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingBump"))).unwrap_or(3800.0),
+        corner_ranges.damping_bump,
+        0.0,
+        25_000.0,
+    );
+    let bump_hs_break = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("BumpHighSpeedBreak"))).unwrap_or(0.30),
+        corner_ranges.bump_high_speed_break,
+        0.0,
+        2.0,
+    );
+    let damp_bump_hs = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingBumpHighSpeed"))).unwrap_or(
+            if bump_hs_break <= 0.0 {
+                0.0
+            } else {
+                damp_bump_ls * 0.72
+            },
+        ),
+        corner_ranges.damping_bump_high_speed,
+        0.0,
+        25_000.0,
+    );
+    let damp_rebound_ls = clamp_sd_range(
+        finite_f32_opt(sd_setup.and_then(|b| b.field_f64("DampingRebound"))).unwrap_or(4200.0),
+        corner_ranges.damping_rebound,
+        0.0,
+        25_000.0,
+    );
 
     // Exact `NGP.dll!0x100599d0` lines 171-176: high-speed rebound is enabled ONLY when
     // `(Features_NGP & 0x10000) != 0` and both rebound HS break & damping keys are positive.
