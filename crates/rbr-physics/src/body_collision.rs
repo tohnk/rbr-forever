@@ -195,11 +195,7 @@ pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision,
         }
 
         let prev_pos = body.pos_phys;
-        let rot0 = if body.rot_phys.is_finite() && body.rot_phys.length_squared() > 1e-12 {
-            body.rot_phys.normalize()
-        } else {
-            Quat::IDENTITY
-        };
+        let rot0 = crate::collision::normalize_quat_or_identity(body.rot_phys);
 
         body.vel_phys.z += gravity_z * dt;
         // Mild aerodynamic drag on flying panels/posts.
@@ -210,8 +206,9 @@ pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision,
         let w = body.ang_vel_phys;
         let dq = Quat::from_xyzw(w.x * 0.5 * dt, w.y * 0.5 * dt, w.z * 0.5 * dt, 0.0) * rot0;
         let next_rot = rot0 + dq;
-        body.rot_phys = if next_rot.is_finite() && next_rot.length_squared() > 1e-12 {
-            next_rot.normalize()
+        let next_lsq = next_rot.length_squared();
+        body.rot_phys = if next_lsq.is_finite() && next_lsq > 1e-12 {
+            next_rot * next_lsq.sqrt().recip()
         } else {
             rot0
         };
@@ -1236,16 +1233,36 @@ pub fn step_chassis_collision(
         *total_torque += r.cross(f_rest);
     }
 
-    // Phase 2b: Bendable foliage & breakable props (solved simultaneously from shared velocity).
+    // Phase 2b: Bendable foliage & coupled simultaneous breakable-prop solver.
+    // Each distinct `prop_id` is modeled as an independent rigid mass (`v_prop` starting at 0)
+    // coupled to the car through Projected Simultaneous Jacobi so unrelated props never dilute
+    // each other's impulse, L/R symmetry is preserved, and knockdown is evaluated per prop.
+    struct PropSolveState {
+        prop_id: u32,
+        mass_kg: f32,
+        inv_mass: f32,
+        very_soft: bool,
+        vel: Vec3,
+        total_jn: f32,
+        min_vn: f32,
+        max_pen: f32,
+        max_pen_normal: Vec3,
+        rep_normal: Vec3,
+        rep_pos: Vec3,
+    }
+    struct BreakContactWork {
+        idx: usize,
+        prop_slot: usize,
+        r: Vec3,
+        normal: Vec3,
+        v_n_target: f32,
+        k_eff: f32,
+        jn_acc: f32,
+    }
     let v_pre_break = *linear_vel;
     let w_pre_break = *angular_vel;
-    let mut break_sum_imp = Vec3::ZERO;
-    let mut break_sum_ang_imp = Vec3::ZERO;
-    let mut break_events: Vec<(usize, u32, f32, bool, f32, f32)> = Vec::new();
-    let break_contact_count = contacts
-        .iter()
-        .filter(|c| matches!(c.hit.object_kind, CollisionObjectKind::BreakableProp { .. }))
-        .count();
+    let mut prop_states: Vec<PropSolveState> = Vec::new();
+    let mut break_work: Vec<BreakContactWork> = Vec::new();
 
     for (idx, c) in contacts.iter().enumerate() {
         let normal = c.hit.surface.normal;
@@ -1278,26 +1295,55 @@ pub fn step_chassis_collision(
                 report.active_contacts += 1;
                 let v_c = v_pre_break + w_pre_break.cross(r);
                 let v_n = v_c.dot(normal);
-                let r_x_n = r.cross(normal);
-                let k_car = (inv_mass
-                    + ANGULAR_IMPULSE_SCALE
-                        * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-                            .cross(r)
-                            .dot(normal))
-                .max(MIN_INV_EFF_RED_MASS);
-                let inv_m_eff = k_car + 1.0 / prop_mass.max(1.0);
-                let weight = 1.0 / (break_contact_count.max(1) as f32);
-                let j_n = if v_n < -0.05 {
-                    ((-(1.0 + 0.08) * v_n / inv_m_eff).max(0.0)) * weight
+                let prop_slot = if let Some(slot) =
+                    prop_states.iter().position(|ps| ps.prop_id == prop_id)
+                {
+                    if v_n < prop_states[slot].min_vn {
+                        prop_states[slot].min_vn = v_n;
+                        prop_states[slot].rep_normal = normal;
+                        prop_states[slot].rep_pos = c.hit.surface.position;
+                    }
+                    if c.pen > prop_states[slot].max_pen {
+                        prop_states[slot].max_pen = c.pen;
+                        prop_states[slot].max_pen_normal = normal;
+                    }
+                    slot
                 } else {
-                    0.0
+                    let slot = prop_states.len();
+                    prop_states.push(PropSolveState {
+                        prop_id,
+                        mass_kg: prop_mass,
+                        inv_mass: 1.0 / prop_mass.max(1.0),
+                        very_soft,
+                        vel: Vec3::ZERO,
+                        total_jn: 0.0,
+                        min_vn: v_n,
+                        max_pen: c.pen,
+                        max_pen_normal: normal,
+                        rep_normal: normal,
+                        rep_pos: c.hit.surface.position,
+                    });
+                    slot
                 };
-                if j_n > 0.0 {
-                    let imp = normal * j_n;
-                    break_sum_imp += imp;
-                    break_sum_ang_imp += r.cross(imp);
+                if v_n < -0.05 {
+                    let r_x_n = r.cross(normal);
+                    let k_car = (inv_mass
+                        + ANGULAR_IMPULSE_SCALE
+                            * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                                .cross(r)
+                                .dot(normal))
+                    .max(MIN_INV_EFF_RED_MASS);
+                    let k_eff = k_car + prop_states[prop_slot].inv_mass;
+                    break_work.push(BreakContactWork {
+                        idx,
+                        prop_slot,
+                        r,
+                        normal,
+                        v_n_target: -0.08 * v_n,
+                        k_eff,
+                        jn_acc: 0.0,
+                    });
                 }
-                break_events.push((idx, prop_id, prop_mass, very_soft, j_n, v_n));
             }
             CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. } => {
                 // Handled via solid OBB/sphere overlap in Phase 2c below.
@@ -1306,28 +1352,109 @@ pub fn step_chassis_collision(
         }
     }
 
-    if break_sum_imp != Vec3::ZERO || break_sum_ang_imp != Vec3::ZERO {
-        *linear_vel += break_sum_imp * inv_mass;
-        let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, break_sum_ang_imp);
-        *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
+    if break_work.len() == 1 {
+        let bc = &mut break_work[0];
+        let v_c = *linear_vel + angular_vel.cross(bc.r);
+        let v_n = v_c.dot(bc.normal);
+        let j_n = ((bc.v_n_target - v_n) / bc.k_eff).max(0.0);
+        bc.jn_acc = j_n;
+        if j_n > 0.0 {
+            let imp = bc.normal * j_n;
+            *linear_vel += imp * inv_mass;
+            let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, bc.r.cross(imp));
+            *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
+            let ps = &mut prop_states[bc.prop_slot];
+            ps.vel -= imp * ps.inv_mass;
+        }
+    } else if break_work.len() > 1 {
+        let omega = 1.0 / (break_work.len() as f32);
+        const BREAK_JACOBI_ITERS: usize = 24;
+        let mut prop_dv = vec![Vec3::ZERO; prop_states.len()];
+        for _ in 0..BREAK_JACOBI_ITERS {
+            let v_cur = *linear_vel;
+            let w_cur = *angular_vel;
+            let mut sum_imp = Vec3::ZERO;
+            let mut sum_ang_imp = Vec3::ZERO;
+            prop_dv.fill(Vec3::ZERO);
+            for bc in &mut break_work {
+                let ps = &prop_states[bc.prop_slot];
+                let v_rel = (v_cur + w_cur.cross(bc.r)) - ps.vel;
+                let v_n = v_rel.dot(bc.normal);
+                let djn_raw = (bc.v_n_target - v_n) / bc.k_eff;
+                let jn_new = (bc.jn_acc + djn_raw * omega).max(0.0);
+                let djn = jn_new - bc.jn_acc;
+                bc.jn_acc = jn_new;
+                if djn != 0.0 {
+                    let dimp = bc.normal * djn;
+                    sum_imp += dimp;
+                    sum_ang_imp += bc.r.cross(dimp);
+                    prop_dv[bc.prop_slot] -= dimp * ps.inv_mass;
+                }
+            }
+            *linear_vel += sum_imp * inv_mass;
+            let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, sum_ang_imp);
+            *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
+            for (ps, dv) in prop_states.iter_mut().zip(prop_dv.iter()) {
+                ps.vel += *dv;
+            }
+            if sum_imp.length_squared() < 1e-4 && sum_ang_imp.length_squared() < 1e-4 {
+                break;
+            }
+        }
     }
 
-    for (idx, prop_id, prop_mass, very_soft, j_n, v_n) in break_events {
-        let c = &contacts[idx];
-        let normal = c.hit.surface.normal;
-        let contact_pos = c.hit.surface.position;
+    let mut break_zone_impulses = [0.0f32; 10];
+    for bc in &break_work {
+        let j_n = bc.jn_acc;
         if j_n > 0.0 {
-            report.peak_impulse_ns = report.peak_impulse_ns.max(j_n);
+            prop_states[bc.prop_slot].total_jn += j_n;
             report.total_impulse_ns += j_n;
-            match c.zone {
+            let zone = contacts[bc.idx].zone;
+            let z_idx = match zone {
+                DamageZone::FrontLeft => 0,
+                DamageZone::FrontCenter => 1,
+                DamageZone::FrontRight => 2,
+                DamageZone::SideLeft => 3,
+                DamageZone::SideRight => 4,
+                DamageZone::RearLeft => 5,
+                DamageZone::RearCenter => 6,
+                DamageZone::RearRight => 7,
+                DamageZone::Roof => 8,
+                DamageZone::Underbody => 9,
+            };
+            break_zone_impulses[z_idx] += j_n;
+            match zone {
                 DamageZone::FrontLeft => report.wheel_corner_impulses_ns[0] += j_n,
                 DamageZone::FrontRight => report.wheel_corner_impulses_ns[1] += j_n,
                 DamageZone::RearLeft => report.wheel_corner_impulses_ns[2] += j_n,
                 DamageZone::RearRight => report.wheel_corner_impulses_ns[3] += j_n,
                 _ => {}
             }
-            let detached = apply_zone_impact_damage(c.zone, j_n, damage);
-            spawn_detached_panels(detached, *linear_vel, *angular_vel, dynamic_props, next_dynamic_prop_id);
+        }
+    }
+    for (z_idx, &zone_imp) in break_zone_impulses.iter().enumerate() {
+        if zone_imp > 0.0 {
+            let detached = apply_zone_impact_damage(ALL_ZONES[z_idx], zone_imp, damage);
+            spawn_detached_panels(
+                detached,
+                *linear_vel,
+                *angular_vel,
+                dynamic_props,
+                next_dynamic_prop_id,
+            );
+        }
+    }
+
+    for ps in &prop_states {
+        let prop_id = ps.prop_id;
+        let prop_mass = ps.mass_kg;
+        let very_soft = ps.very_soft;
+        let j_n = ps.total_jn;
+        let v_n = ps.min_vn;
+        let normal = ps.rep_normal;
+        let contact_pos = ps.rep_pos;
+        if j_n > 0.0 {
+            report.peak_impulse_ns = report.peak_impulse_ns.max(j_n);
         }
 
         // Determine knock-through threshold based on prop class (`physics.lsp` `Solid`).
@@ -1415,8 +1542,8 @@ pub fn step_chassis_collision(
                     },
                 );
             }
-        } else if c.pen > 0.005 && hard_push_count < hard_pushes.len() {
-            hard_pushes[hard_push_count] = normal * (c.pen - 0.005);
+        } else if ps.max_pen > 0.005 && hard_push_count < hard_pushes.len() {
+            hard_pushes[hard_push_count] = ps.max_pen_normal * (ps.max_pen - 0.005);
             hard_push_count += 1;
         }
     }

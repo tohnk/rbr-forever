@@ -2161,7 +2161,7 @@ impl CarPhysicsConfig {
             } else {
                 bumpstop_rear
             };
-            let wheel = parse_wheel(
+            let mut wheel = parse_wheel(
                 w_def,
                 w_setup,
                 sd_setup,
@@ -2182,6 +2182,13 @@ impl CarPhysicsConfig {
                 bumpstop_limits,
                 &setup_ranges.corners[idx],
             );
+            // Exact `NGP.dll!0x1005e730` + `0x100b7f20` + `0x100b8080`: scale per-wheel top-mount
+            // and hub damage thresholds/maxima by `0.000714 * car_mass` (`≈ mass / 1400.56`).
+            let dmg_mass_scale = (mass * 0.000_714).clamp(0.4, 2.5);
+            wheel.top_mount_dmg_force_thresh_n *= dmg_mass_scale;
+            wheel.top_mount_dmg_force_max_n *= dmg_mass_scale;
+            wheel.hub_dmg_torque_thresh_nm *= dmg_mass_scale;
+            wheel.hub_dmg_torque_max_nm *= dmg_mass_scale;
             wheels_vec.push(wheel);
         }
 
@@ -3927,25 +3934,28 @@ fn parse_wheel(
         .and_then(|b| b.field_f64("TopMountMaxDeformSide"))
         .unwrap_or(0.05)
         .clamp(0.0, 0.20) as f32;
+    // Exact `RBR!0x005387e0` (`CWheelDef::CWheelDef`) stock defaults:
+    // +0x930 = 32_000.0 (0x46fa0000), +0x940 = 70_000.0 (0x4788b800),
+    // +0x950 = 0.349 rad (0x3eb2b021), +0x960 = 8_000.0 (0x45fa0000), +0x970 = 60_000.0 (0x476a6000).
     let top_mount_dmg_force_thresh_n = w_def
         .and_then(|b| b.field_f64("TopMountDamageForceThreshold_NGP"))
         .unwrap_or(32_000.0)
         .clamp(5_000.0, 200_000.0) as f32;
     let top_mount_dmg_force_max_n = w_def
         .and_then(|b| b.field_f64("TopMountDamageMaxForce_NGP"))
-        .unwrap_or(75_000.0)
+        .unwrap_or(70_000.0)
         .max(f64::from(top_mount_dmg_force_thresh_n + 5_000.0)) as f32;
     let axis_inclination_dmg_angle_rad = w_def
         .and_then(|b| b.field_f64("AxisInclinationDamageAngle_NGP"))
-        .unwrap_or(0.18)
+        .unwrap_or(0.349)
         .clamp(0.02, 0.60) as f32;
     let hub_dmg_torque_thresh_nm = w_def
         .and_then(|b| b.field_f64("HubDamageTorqueThreshold_NGP"))
-        .unwrap_or(12_000.0)
+        .unwrap_or(8_000.0)
         .clamp(1_000.0, 100_000.0) as f32;
     let hub_dmg_torque_max_nm = w_def
         .and_then(|b| b.field_f64("HubDamageMaxTorque_NGP"))
-        .unwrap_or(30_000.0)
+        .unwrap_or(60_000.0)
         .max(f64::from(hub_dmg_torque_thresh_nm + 2_000.0)) as f32;
 
     let brake_piston_key = format!("BrakePistonArea_{brake_tag}_NGP");

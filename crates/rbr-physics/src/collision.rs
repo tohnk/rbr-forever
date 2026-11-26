@@ -1125,11 +1125,14 @@ impl StageCollision {
             if let Some(surface_z) = wv.volume.surface_z_if_inside(pos_phys.x, pos_phys.y) {
                 let depth = surface_z - pos_phys.z;
                 if depth > 0.0 && depth.is_finite() {
+                    // Reject overhead water separated by a solid deck strictly inside the open
+                    // vertical interval `(pos_phys.z, surface_z)` using a 0.1 mm endpoint margin.
+                    const ENDPOINT_EPS: f32 = 1e-4;
                     let occluded_by_ceiling = depth > 3.5
                         && self
                             .raycast_segment(
-                                Vec3::new(pos_phys.x, pos_phys.y, pos_phys.z + 0.05),
-                                Vec3::new(pos_phys.x, pos_phys.y, surface_z - 0.05),
+                                Vec3::new(pos_phys.x, pos_phys.y, pos_phys.z + ENDPOINT_EPS),
+                                Vec3::new(pos_phys.x, pos_phys.y, surface_z - ENDPOINT_EPS),
                             )
                             .is_some();
                     if !occluded_by_ceiling {
@@ -1223,7 +1226,9 @@ impl StageCollision {
         let mut visited = VisitedBitset::new(bw.nodes.len());
         stack.push(0);
 
-        let mut best: Option<BrakeWallHit> = None;
+        // Native `RBR!0x004e4570` traverses leaves in left-to-right order and returns immediately
+        // on the first segment containing `pos_xy` (so an earlier `0x4000` soft-only segment in
+        // the same leaf suppresses braking even if a regular segment overlaps the same point).
         while let Some(node_idx) = stack.pop() {
             if !visited.test_and_set(node_idx) {
                 continue;
@@ -1291,35 +1296,25 @@ impl StageCollision {
                         0.0
                     };
 
-                    let cand = BrakeWallHit {
+                    return Some(BrakeWallHit {
                         inward_normal: n,
                         ribbon_penetration: ribbon_pen,
                         dist_to_outer_m: signed_dist,
                         outer_penetration_m: outer_pen,
                         soft_only: seg.soft_only,
-                    };
-                    let better = best.as_ref().is_none_or(|prev| {
-                        // Prefer blocking segments over signal-only segments, then higher penetration.
-                        (!cand.soft_only && prev.soft_only)
-                            || (cand.soft_only == prev.soft_only
-                                && (cand.outer_penetration_m > prev.outer_penetration_m
-                                    || (cand.outer_penetration_m == prev.outer_penetration_m
-                                        && cand.ribbon_penetration > prev.ribbon_penetration)))
                     });
-                    if better {
-                        best = Some(cand);
-                    }
                 }
             } else {
-                if let Some(l) = node.left_child {
-                    stack.push(l);
-                }
+                // Push right first so left is popped first (matching native left-to-right DFS).
                 if let Some(r) = node.right_child {
                     stack.push(r);
                 }
+                if let Some(l) = node.left_child {
+                    stack.push(l);
+                }
             }
         }
-        best
+        None
     }
 
     /// Swept 2D outer brake-wall edge crossing test (`RBR!0x004e3a10`): returns the earliest
@@ -1390,13 +1385,14 @@ impl StageCollision {
                     let inv_len = edge_len_sq.sqrt().recip();
                     let n = Vec2::new(edge.y * inv_len, -edge.x * inv_len);
                     let denom = d.dot(n);
-                    if denom.abs() <= 1e-6 {
+                    // Only catch OUTWARD exits across the outer edge (`d · n < 0`, `d0 >= 0`, `d1 < 0`)
+                    // so an earlier inward entry edge never masks a later outward exit edge.
+                    if denom >= -1e-6 {
                         continue;
                     }
                     let d0 = (prev_xy - a).dot(n);
                     let d1 = (cur_xy - a).dot(n);
-                    // Only catch crossing across the outer line (outward `d0 >= 0 && d1 < 0`, or vice versa).
-                    if !((d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0)) {
+                    if !(d0 >= -1e-5 && d1 < 0.0) {
                         continue;
                     }
                     let t = (-d0 / denom).clamp(0.0, 1.0);
@@ -2571,7 +2567,7 @@ fn orthonormal_quat_from_axes(ax_p: Vec3, ay_p: Vec3, az_p: Vec3) -> Quat {
 }
 
 #[inline]
-fn normalize_quat_or_identity(q: Quat) -> Quat {
+pub(crate) fn normalize_quat_or_identity(q: Quat) -> Quat {
     let lsq = q.length_squared();
     if lsq.is_finite() && lsq > 1e-12 {
         q * lsq.sqrt().recip()

@@ -650,6 +650,15 @@ fn t2_ngp_aero_drag_density_reverse_wings_and_non_identity_pitch_moment() {
         c.wheels[1].hub_xy_vf = [-0.75, -1.25];
         c.wheels[2].hub_xy_vf = [0.75, 1.30];
         c.wheels[3].hub_xy_vf = [-0.75, 1.30];
+        // Zero suspension springs & ARBs so airborne strut reaction does not mix with isolated aero.
+        c.front_arb_stiffness = 0.0;
+        c.rear_arb_stiffness = 0.0;
+        for w in &mut c.wheels {
+            w.spring_stiffness = 0.0;
+            w.helper_stiffness = 0.0;
+            w.bumpstop_stiffness = 0.0;
+            w.droop_stiffness = 0.0;
+        }
         let mut v = new_sim(c.clone(), &s);
         v.state.cog_pos_phys = Vec3::ZERO;
         v.state.orientation_phys = rot;
@@ -990,6 +999,185 @@ fn minor_restart_fade_sync_wiper_edge_and_fingerprint_wheel_rates() {
     c_sim.state.wheels[0].compression_vel = 1.5;
     assert_ne!(a.state.fingerprint(), c_sim.state.fingerprint());
     a.step_fixed_once(&s, CarInputs::default());
+}
+
+#[test]
+fn r2_airborne_strut_chassis_reaction_and_top_mount_positive_damper_term() {
+    let s = stage_from_root(empty_chunk());
+    let mut c = base_cfg();
+    c.drag_coeff = 0.0;
+    c.front_downforce_150kmh = 0.0;
+    c.rear_downforce_150kmh = 0.0;
+    let mut expected_force = 0.0f32;
+    let mut expected_overload = 0.0f32;
+    for (i, w) in c.wheels.iter_mut().enumerate() {
+        w.strut.valid = false;
+        let comp =
+            (w.droop_strut_len - (w.top_mount_vf.z - w.static_hub_z_vf)).clamp(0.0, w.max_travel);
+        let t_lo = w.inner_bump_pos.min(w.outer_droop_pos) - 0.05;
+        let t_hi = w.inner_bump_pos.max(w.outer_droop_pos) + 0.02;
+        let travel = (w.outer_droop_pos - comp).clamp(t_lo, t_hi);
+        let se = w.evaluate_suspension(travel, 0.0, 0.0);
+        let damp = se.damper_coeff_ns_m + se.bumpstop_damp_coeff_ns_m;
+        let f_static = se.spring_force_n + se.bumpstop_spring_n + se.damper_offset_n;
+        let v_next =
+            (f_static * FIXED_DT / w.unsprung_mass) / (1.0 + damp * FIXED_DT / w.unsprung_mass);
+        let native_pure = f_static + damp * v_next;
+        let old_sign = f_static - damp * v_next;
+        if i == 0 {
+            let thresh = 0.5 * (native_pure + old_sign);
+            let span = 10_000.0;
+            w.top_mount_dmg_force_thresh_n = thresh;
+            w.top_mount_dmg_force_max_n = thresh + span;
+            expected_overload = ((native_pure - thresh) / span).powi(2) * (FIXED_DT * 100.0).min(1.0);
+        }
+        expected_force += v_next * w.unsprung_mass / FIXED_DT;
+    }
+    let mass = c.mass;
+    let mut v = new_sim(c, &s);
+    v.step_fixed_once(&s, CarInputs::default());
+    let observed_force = ((v.state.linear_vel_phys.z / FIXED_DT) - s.surfaces().gravity_z) * mass;
+    assert!(
+        (observed_force - expected_force).abs() < 1.0,
+        "airborne strut chassis reaction mismatch: expected {expected_force:.3} N, got {observed_force:.3} N"
+    );
+    assert!(
+        (v.state.damage.top_mount_damage[0] - expected_overload).abs() < 1e-6,
+        "top-mount overload must use native `+ c * v_next`: expected {expected_overload:.8}, got {:.8}",
+        v.state.damage.top_mount_damage[0]
+    );
+}
+
+#[test]
+fn r2_independent_heavy_breakables_never_dilute_knockdown_impulse() {
+    let c = base_cfg();
+    let probes = build_chassis_probes(&c.chassis, c.cog_vf);
+    let run = |inds: &[usize]| {
+        let mut s = stage_from_root(empty_chunk());
+        for &i in inds {
+            let center = probes[i].point_vf.lerp(c.cog_vf, 0.12);
+            s.add_synthetic_oriented_box(
+                center,
+                Vec3::new(0.05, 0.025, 0.04),
+                0.0,
+                31,
+                CollisionObjectKind::BreakableProp {
+                    prop_id: i as u32 + 1,
+                    mass_kg: 1_000.0,
+                    very_soft: false,
+                },
+            );
+        }
+        body_step(&s, c.cog_vf, Quat::IDENTITY, 7.5 * Vec3::NEG_Y)
+    };
+    let (a, _, _, _, _, _) = run(&[3]);
+    let (b, _, _, _, _, _) = run(&[5]);
+    let (both, _, w_both, _, _, _) = run(&[3, 5]);
+    assert_eq!((a.broken_props_delta, b.broken_props_delta), (1, 1));
+    assert_eq!(both.broken_props_delta, 2, "both symmetric 1000kg props must break");
+    assert!(w_both.z.abs() < 1e-4, "symmetric two-prop hit must produce zero yaw");
+}
+
+#[test]
+fn r2_brake_wall_first_match_precedence_and_swept_outward_exit_unmasked() {
+    // Same-leaf `[soft, regular]` returns soft_only=true (`RBR!0x004e4570`), `[regular, soft]` returns regular.
+    let mk_overlap = |first_soft: bool| {
+        let mut c = empty_chunk();
+        c.has_brake_wall = true;
+        c.brake_wall = Some(BrakeWall {
+            vertices: Vec::new(),
+            nodes: vec![wall_node(0, 2, None, None)],
+            leaf_segment_indices: vec![0, 1],
+            segments: vec![wall_segment(first_soft), wall_segment(!first_soft)],
+        });
+        stage_from_root(c)
+    };
+    let p = Vec3::new(0.0, -7.0, 0.4);
+    let s_soft_first = mk_overlap(true);
+    let hit_sf = s_soft_first.query_brake_wall(p.truncate(), 2.0).unwrap();
+    let (rep_sf, v_sf, _, _, _, _) = body_step(&s_soft_first, p, Quat::IDENTITY, -5.0 * Vec3::Y);
+    assert!(hit_sf.soft_only && !rep_sf.brake_wall_active && (v_sf - (-5.0 * Vec3::Y)).length() < 1e-5);
+
+    let s_reg_first = mk_overlap(false);
+    let hit_rf = s_reg_first.query_brake_wall(p.truncate(), 2.0).unwrap();
+    let (rep_rf, v_rf, _, _, _, _) = body_step(&s_reg_first, p, Quat::IDENTITY, -5.0 * Vec3::Y);
+    assert!(!hit_rf.soft_only && rep_rf.brake_wall_active && v_rf.y.abs() < 1e-4);
+
+    // Swept crossing: an earlier inward-facing edge must never mask a later outward exit edge.
+    let entering = BrakeWallSegment {
+        inner_a: [10.0, 0.16],
+        outer_a: [10.0, 0.10],
+        inner_b: [-10.0, 0.16],
+        outer_b: [-10.0, 0.10],
+        inward_normal: [0.0, 1.0],
+        soft_only: false,
+    };
+    let exiting = BrakeWallSegment {
+        inner_a: [-10.0, 0.18],
+        outer_a: [-10.0, 0.22],
+        inner_b: [10.0, 0.18],
+        outer_b: [10.0, 0.22],
+        inward_normal: [0.0, -1.0],
+        soft_only: false,
+    };
+    let mut c = empty_chunk();
+    c.has_brake_wall = true;
+    c.brake_wall = Some(BrakeWall {
+        vertices: Vec::new(),
+        nodes: vec![BrakeWallNode {
+            center: [0.0, 0.16],
+            half_extents: [10.0, 0.08],
+            ..wall_node(0, 2, None, None)
+        }],
+        leaf_segment_indices: vec![0, 1],
+        segments: vec![entering, exiting],
+    });
+    let s_two = stage_from_root(c);
+    let (rep_two, v_two, _, _, _, _) = body_step(&s_two, Vec3::Z, Quat::IDENTITY, 100.0 * Vec3::Y);
+    assert!(rep_two.brake_wall_active && v_two.y.abs() < 1e-3);
+}
+
+#[test]
+fn r2_water_open_interval_occlusion_and_finite_quat_norm_overflow() {
+    let eval_slab = |z: f32| {
+        let mut c = plane_chunk(z, 0.0);
+        c.water_volumes.push(WaterVolume {
+            vertices: [
+                [-2.0, -2.0, 4.0, 0.0],
+                [2.0, -2.0, 4.0, 0.0],
+                [2.0, 2.0, 4.0, 0.0],
+                [-2.0, 2.0, 4.0, 0.0],
+            ],
+        });
+        stage_from_root(c).query_water_depth(Vec3::ZERO)
+    };
+    assert_eq!(
+        [0.0, 0.01, 0.1, 3.99, 4.0].map(eval_slab),
+        [4.0, 0.0, 0.0, 0.0, 4.0]
+    );
+
+    // Finite quaternion with overflowing squared norm must sanitize to unit norm in VehicleSim & props.
+    let s = stage_from_root(empty_chunk());
+    let q_big = Quat::from_xyzw(1e20, 0.0, 0.0, 0.0);
+    let mut v = new_sim(base_cfg(), &s);
+    v.state.orientation_phys = q_big;
+    v.step_fixed_once(&s, CarInputs::default());
+    assert!((v.state.orientation_phys.length_squared() - 1.0).abs() < 1e-5);
+
+    let mut props = [DynamicPropBody {
+        id: 1,
+        kind: DynamicPropKind::BreakableProp,
+        pos_phys: Vec3::new(0.0, 0.0, 4.0),
+        rot_phys: q_big,
+        vel_phys: Vec3::ZERO,
+        ang_vel_phys: Vec3::ZERO,
+        half_extents: Vec3::splat(0.4),
+        color_rgb: [1.0; 3],
+        age_s: 0.0,
+        settled: false,
+    }];
+    step_dynamic_props(&mut props, &s, FIXED_DT);
+    assert!((props[0].rot_phys.length_squared() - 1.0).abs() < 1e-5);
 }
 
 // ============================================================================

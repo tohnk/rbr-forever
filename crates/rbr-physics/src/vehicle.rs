@@ -1255,13 +1255,7 @@ impl VehicleSim {
         if !self.state.angular_vel_phys.is_finite() {
             self.state.angular_vel_phys = Vec3::ZERO;
         }
-        let rot = if self.state.orientation_phys.is_finite()
-            && self.state.orientation_phys.length_squared() > 1e-12
-        {
-            self.state.orientation_phys.normalize()
-        } else {
-            Quat::IDENTITY
-        };
+        let rot = crate::collision::normalize_quat_or_identity(self.state.orientation_phys);
         self.state.orientation_phys = rot;
         let car_origin = self.state.cog_pos_phys - rot * self.config.cog_vf;
         let body_left = rot * Vec3::X;
@@ -1447,7 +1441,9 @@ impl VehicleSim {
             let eff_r = eff_radii[i];
             let t_lo = wcfg.inner_bump_pos.min(wcfg.outer_droop_pos) - 0.05;
             let t_hi = wcfg.inner_bump_pos.max(wcfg.outer_droop_pos) + 0.02;
-            let strut_travel_cur = self.strut_travel[i];
+            // Exact `RBR!0x0053dd79..0x0053dde5`: clamp strut travel at start of tick only.
+            let strut_travel_cur = self.strut_travel[i].clamp(t_lo, t_hi);
+            self.strut_travel[i] = strut_travel_cur;
             let strut_vel_cur = self.strut_vel[i];
             let hub_dmg = self.state.damage.hub_damage[i].clamp(-1.0, 1.0);
             let pose = damaged_struts[i].solve(strut_travel_cur, rack_pos);
@@ -1483,6 +1479,11 @@ impl VehicleSim {
             let inv_m_wheel = 1.0 / wcfg.unsprung_mass.max(5.0);
 
             // Compute unilateral vertical tyre deflection & contact normal force against terrain.
+            let strut_axis_world = if wcfg.strut.valid {
+                (rot * pose.strut_axis_vf).normalize_or(body_up)
+            } else {
+                body_up
+            };
             let cur_strut_len = wcfg.droop_strut_len - (wcfg.outer_droop_pos - strut_travel_cur);
             let contact_opt = hits[i].as_ref().and_then(|hit| {
                 let bump_z = if bump_fade > 0.0
@@ -1498,7 +1499,7 @@ impl VehicleSim {
                 };
                 let tyre_defl = cur_strut_len + eff_r - dist_from_mounts[i] + bump_z;
                 if tyre_defl > 0.0 {
-                    let align_cos = body_up.dot(hit.normal).clamp(0.1, 1.0);
+                    let align_cos = strut_axis_world.dot(hit.normal).clamp(0.1, 1.0);
                     let r_arm = hit.position - self.state.cog_pos_phys;
                     let vel_body_patch =
                         self.state.linear_vel_phys + self.state.angular_vel_phys.cross(r_arm);
@@ -1513,28 +1514,48 @@ impl VehicleSim {
                 }
             });
 
-            // Advance unsprung wheel strut velocity & travel via exact `RBR!0x0053dd30` lines 269-284
-            // implicit damping denominator and `±100 m/s` velocity clamp.
-            let f_tyre_strut = contact_opt
+            // Advance unsprung wheel strut velocity & travel via exact `RBR!0x0053e569..0x0053e6e0`
+            // implicit damping denominator and `±100 m/s` velocity clamp, then project both the
+            // axial wheel->chassis reaction (active even when airborne!) and the perpendicular
+            // tyre normal component onto the chassis.
+            let f_tyre_world = contact_opt
                 .as_ref()
-                .map_or(0.0, |&(_, align_cos, _, _, f_n)| -f_n * align_cos);
-            let mut v_next = (((arb_forces[i] + f_spring_bump + se.damper_offset_n + f_tyre_strut)
+                .map_or(Vec3::ZERO, |&(hit, _, _, _, f_n)| hit.normal * f_n);
+            let f_tyre_axial = -f_tyre_world.dot(strut_axis_world);
+            let f_tyre_perp = f_tyre_world - strut_axis_world * f_tyre_world.dot(strut_axis_world);
+            let v_next = (((arb_forces[i] + f_spring_bump + se.damper_offset_n + f_tyre_axial)
                 * inv_m_wheel
                 * dt
                 + strut_vel_cur)
                 / (inv_m_wheel * c_damp_total * dt + 1.0))
                 .clamp(-100.0, 100.0);
             let s_raw = strut_travel_cur + v_next * dt;
-            let s_next = s_raw.clamp(t_lo, t_hi);
-            if (s_raw < t_lo && v_next < 0.0) || (s_raw > t_hi && v_next > 0.0) {
-                v_next = 0.0;
-            }
             self.strut_vel[i] = v_next;
-            self.strut_travel[i] = s_next;
+            self.strut_travel[i] = s_raw;
 
-            let comp_now = (wcfg.outer_droop_pos - s_next).max(0.0);
+            let f_chassis_axial = ((-f_tyre_axial) + (v_next - strut_vel_cur) / (dt * inv_m_wheel))
+                .clamp(-safe_mass * 45.0, safe_mass * 45.0);
+            let f_chassis_vec = strut_axis_world * f_chassis_axial + f_tyre_perp;
+            let strut_arm = if let Some((_, _, r_arm, _, _)) = &contact_opt {
+                *r_arm
+            } else {
+                let (hx, hy) = if damaged_struts[i].valid {
+                    (pose.hub_vf.x, pose.hub_vf.y)
+                } else {
+                    (wcfg.hub_xy_vf[0], wcfg.hub_xy_vf[1])
+                };
+                let mount_vf = Vec3::new(hx, hy, damaged_struts[i].top_mount_vf.z);
+                (car_origin + rot * mount_vf) - self.state.cog_pos_phys
+            };
+            total_force += f_chassis_vec;
+            total_torque += strut_arm.cross(f_chassis_vec);
+
+            let comp_now = (wcfg.outer_droop_pos - s_raw.clamp(t_lo, t_hi)).max(0.0);
             let f_damper_imp = se.damper_offset_n - se.damper_coeff_ns_m * v_next;
-            let f_strut_total = (f_spring_bump + se.damper_offset_n - c_damp_total * v_next).max(0.0);
+            // Exact `RBR!0x0053e6bf..0x0053e6ca` `[ESP+0x34]` -> `0x0053e95f` top-mount vertical
+            // overload expression: `f_spring + f_bumpstop_spring + f_damper_offset + c_damp * v_next`.
+            let f_top_mount_overload =
+                (f_spring_bump + se.damper_offset_n + c_damp_total * v_next).max(0.0);
 
             // Exact RBR 1.02 + NGP 7.5 mass-scaled damper impact fade (`RBR!0x0052e090` lines 102-112,
             // `NGP!0x100599d0`): triggers when `f_bumpstop_spring + f_damper > 27000 * mass_scale`,
@@ -1549,21 +1570,21 @@ impl VehicleSim {
             }
 
             // Strut top-mount vertical overload damage (`RBR!0x0053dd30` asm `0x53e6bf..0x53e6ca` &
-            // `0x53e957..0x53e9b6` -> `0x0053ab90` `[+0x00]`): driven by pure strut force
-            // (spring + bumpstop + damper, excluding ARB & roughness) and pinch-flat trigger.
-            if f_strut_total > wcfg.top_mount_dmg_force_thresh_n {
+            // `0x53e957..0x53e9b6` -> `0x0053ab90` `[+0x00]`) and pinch-flat trigger.
+            if f_top_mount_overload > wcfg.top_mount_dmg_force_thresh_n {
                 let span = (wcfg.top_mount_dmg_force_max_n - wcfg.top_mount_dmg_force_thresh_n)
                     .max(1_000.0);
-                let ratio = ((f_strut_total - wcfg.top_mount_dmg_force_thresh_n) / span)
+                let ratio = ((f_top_mount_overload - wcfg.top_mount_dmg_force_thresh_n) / span)
                     .clamp(0.0, 1.0);
                 self.state.damage.top_mount_damage[i] = (self.state.damage.top_mount_damage[i]
                     + ratio * ratio * rbr_step_scale)
                     .clamp(0.0, 1.0);
-                if f_strut_total > wcfg.top_mount_dmg_force_thresh_n * 1.55 {
-                    self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
-                } else if f_strut_total > wcfg.top_mount_dmg_force_thresh_n * 1.15 {
-                    self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
-                }
+            }
+            let pinch_load = f_chassis_axial.max(f_top_mount_overload);
+            if pinch_load > wcfg.top_mount_dmg_force_thresh_n * 1.55 {
+                self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
+            } else if pinch_load > wcfg.top_mount_dmg_force_thresh_n * 1.15 {
+                self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
             }
 
             let wstate = &mut self.state.wheels[i];
@@ -1577,14 +1598,7 @@ impl VehicleSim {
                 .clamp(0.0, wcfg.max_travel);
             wstate.visual_jounce_z = (comp_now - static_comp).clamp(-0.18, 0.22);
 
-            if let Some((hit, _align_cos, r_arm, vel_patch, normal_load)) = contact_opt {
-                // Force transmitted along strut axis into chassis (`RBR!0x0053dd30` line 284):
-                // `F_chassis = (-F_tyre_strut) + m_wheel * (v_next - v_prev) / dt`.
-                let f_chassis_strut = ((-f_tyre_strut) + (v_next - strut_vel_cur) / (dt * inv_m_wheel))
-                    .clamp(0.0, safe_mass * 45.0);
-                let f_normal_vec = hit.normal * f_chassis_strut;
-                total_force += f_normal_vec;
-                total_torque += r_arm.cross(f_normal_vec);
+            if let Some((hit, _align_cos, _r_arm, vel_patch, normal_load)) = contact_opt {
 
                 // Project 3D steered wheel heading onto the road contact plane.
                 let wheel_fwd = (wheel_fwd_body - hit.normal * wheel_fwd_body.dot(hit.normal))
