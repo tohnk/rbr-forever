@@ -2873,3 +2873,125 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn r10_coincident_prop_tie_priority_and_far_origin_wall_vs_nearer_prop() {
+    const PROP: CollisionObjectKind = CollisionObjectKind::BreakableProp {
+        prop_id: 1,
+        mass_kg: 120.0,
+        very_soft: false,
+    };
+    let make_tri_stage = |verts: [[f32; 3]; 3], min: [f32; 3], max: [f32; 3]| {
+        let root = ColChunk {
+            file_offset: 0,
+            version: 4,
+            kind: 3,
+            tree_path: 0,
+            vertices: verts.to_vec(),
+            bvh_nodes: vec![BvhNode {
+                aabb: Aabb { min, max },
+                flags_raw: 1,
+                kind: BvhNodeKind::Leaf {
+                    first_tri: 0,
+                    tri_count: 1,
+                },
+            }],
+            triangles: vec![ColTriangle {
+                indices: [0, 1, 2],
+                flags_raw: 0,
+                material_maps: [0; 2],
+                packed_uvs: [0; 6],
+            }],
+            has_brake_wall: false,
+            brake_wall: None,
+            water_volumes: vec![],
+            wet_water_volumes: vec![],
+        };
+        StageCollision::from_parts(
+            ColFile {
+                root,
+                subchunks: vec![],
+            },
+            None,
+            SurfaceDatabase::default(),
+        )
+    };
+
+    // 1. Coincident prop top face and terrain plane must keep prop tie priority both at origin
+    //    and 1,000 m away (`t = 0.7` evaluated in matched `f64` precision).
+    for z0 in [0.0f32, 1_000.0] {
+        let mut s = make_tri_stage(
+            [[-1.0, -1.0, z0], [1.0, -1.0, z0], [0.0, 1.0, z0]],
+            [-1.0, -1.0, z0],
+            [1.0, 1.0, z0],
+        );
+        s.add_synthetic_prop_box(
+            Vec3::new(-1.0, -1.0, z0 - 1.0),
+            Vec3::new(1.0, 1.0, z0),
+            31,
+            PROP,
+        );
+        let hit = s
+            .raycast_chassis_segment(
+                Vec3::new(0.0, 0.0, z0 + 7.0),
+                Vec3::new(0.0, 0.0, z0 - 3.0),
+                &BTreeSet::new(),
+            )
+            .expect("coincident hit");
+        assert_eq!(hit.object_kind, PROP, "z0={z0}: prop must win coincident tie");
+    }
+
+    // 2. Translating a terrain wall (`y - 0.75`) and a nearer breakable prop (`y - 0.74995`) to
+    //    `y = -2500 m` must keep the nearer breakable prop winning the chassis ray and knockdown.
+    let step_at = |y: f32| {
+        let p = y - 0.75;
+        let mut s = make_tri_stage(
+            [[-0.125, p, -0.125], [0.125, p, -0.125], [0.0, p, 0.125]],
+            [-0.125, p, -0.125],
+            [0.125, p, 0.125],
+        );
+        s.add_synthetic_oriented_box(
+            Vec3::new(0.0, y - 0.78125, 0.0),
+            Vec3::new(0.0625, 0.0313, 0.0625),
+            0.0,
+            31,
+            PROP,
+        );
+        let mut cfg = base_cfg();
+        cfg.cog_vf = Vec3::ZERO;
+        cfg.chassis.front_y = -0.91;
+        cfg.chassis.bottom_z = -0.5;
+        cfg.chassis.beltline_z = 0.0;
+        cfg.chassis.roof_z = 0.6;
+        cfg.chassis.half_width = 0.75;
+        let mut pos = y * Vec3::Y;
+        let (mut v, mut w, mut f, mut t) =
+            (-5.0 * Vec3::Y, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        let mut knocked = BTreeSet::new();
+        let rep = step_chassis_collision(
+            &s,
+            &cfg.chassis,
+            cfg.cog_vf,
+            cfg.mass,
+            cfg.inertia_diag,
+            FIXED_DT,
+            &mut pos,
+            Quat::IDENTITY,
+            &mut v,
+            &mut w,
+            &mut f,
+            &mut t,
+            &mut VehicleDamageState::default(),
+            &mut knocked,
+            &mut Vec::new(),
+            &mut 1,
+        );
+        (rep, v, knocked)
+    };
+    let (rep_near, v_near, broken_near) = step_at(0.0);
+    let (rep_far, v_far, broken_far) = step_at(-2_500.0);
+    assert_eq!((rep_near.active_contacts, rep_far.active_contacts), (1, 1));
+    assert_eq!(broken_near, BTreeSet::from([1]));
+    assert_eq!(broken_far, broken_near, "far-origin terrain f32 drift inverted nearer prop hit");
+    assert!((v_near - v_far).length() < 1e-4, "v_near={v_near:?}, v_far={v_far:?}");
+}

@@ -1475,7 +1475,7 @@ impl StageCollision {
 
     /// High-precision chassis probe segment cast (`start_d + t * dir_d`, `t in [0, 1]`),
     /// returning `(hit, unit_normal_d, t_d)` without world-origin `f32` cancellation in either
-    /// prop edge normals or relative lever arms.
+    /// terrain/prop hit distances, prop edge normals, or relative lever arms.
     pub(crate) fn raycast_chassis_segment_f64(
         &self,
         start_d: DVec3,
@@ -1485,16 +1485,12 @@ impl StageCollision {
         if !start_d.is_finite() || !dir_d.is_finite() {
             return None;
         }
-        let start_f = start_d.as_vec3();
-        let end_f = (start_d + dir_d).as_vec3();
-        let terrain_hit = self.raycast_segment(start_f, end_f);
-        let max_t_d = terrain_hit.as_ref().map_or(1.0_f64, |h| f64::from(h.t));
+        let terrain_hit = self.raycast_segment_f64(start_d, dir_d);
+        let max_t_d = terrain_hit.as_ref().map_or(1.0_f64, |(_, _, t)| *t);
         if let Some(prop_hit) = self.raycast_props_f64(start_d, dir_d, max_t_d, ignored_props) {
             return Some(prop_hit);
         }
-        terrain_hit.map(|surface| {
-            let n_d = surface.normal.as_dvec3().normalize_or(DVec3::Z);
-            let t_d = f64::from(surface.t);
+        terrain_hit.map(|(surface, n_d, t_d)| {
             (
                 ChassisHit {
                     surface,
@@ -1520,27 +1516,27 @@ impl StageCollision {
         {
             return None;
         }
-        let start_f = start_d.as_vec3();
-        let dir_f = dir_d.as_vec3();
-        let inv_dir = Vec3::new(
-            if dir_f.x.abs() > 1e-12 {
-                1.0 / dir_f.x
+        let inv_dir_d = DVec3::new(
+            if dir_d.x.abs() > 1e-12 {
+                1.0 / dir_d.x
             } else {
-                f32::INFINITY
+                f64::INFINITY
             },
-            if dir_f.y.abs() > 1e-12 {
-                1.0 / dir_f.y
+            if dir_d.y.abs() > 1e-12 {
+                1.0 / dir_d.y
             } else {
-                f32::INFINITY
+                f64::INFINITY
             },
-            if dir_f.z.abs() > 1e-12 {
-                1.0 / dir_f.z
+            if dir_d.z.abs() > 1e-12 {
+                1.0 / dir_d.z
             } else {
-                f32::INFINITY
+                f64::INFINITY
             },
         );
 
-        let mut best_t = max_t_d.min(1.0);
+        // Allow a 1e-14 relative tolerance on exact terrain/prop ties so `1-2 ULP` `f64`
+        // Möller–Trumbore differences on rotated coincident faces preserve prop tie priority.
+        let mut best_t = (max_t_d + 1e-14 * max_t_d).min(1.0);
         let mut best_normal = DVec3::Z;
         let mut best_tri_idx = 0usize;
         let mut found = false;
@@ -1552,9 +1548,7 @@ impl StageCollision {
             let Some(node) = self.props_bvh.nodes.get(node_idx) else {
                 continue;
             };
-            // Pad `best_t as f32` slightly upward so `f32` AABB rounding never culls a hit.
-            let aabb_t = (best_t as f32 + 1e-4).min(1.0001);
-            if !ray_intersects_aabb(start_f, inv_dir, aabb_t, &node.aabb) {
+            if !ray_intersects_aabb_f64(start_d, inv_dir_d, best_t, &node.aabb) {
                 continue;
             }
             match node.kind {
@@ -1628,28 +1622,49 @@ impl StageCollision {
         if !start.is_finite() || !end.is_finite() {
             return None;
         }
+        let start_d = start.as_dvec3();
+        let dir_d = end.as_dvec3() - start_d;
+        self.raycast_segment_f64(start_d, dir_d)
+            .map(|(hit, _, _)| hit)
+    }
+
+    fn raycast_segment_f64(&self, start_d: DVec3, dir_d: DVec3) -> Option<(SurfaceHit, DVec3, f64)> {
+        if !start_d.is_finite() || !dir_d.is_finite() {
+            return None;
+        }
         if let Some(btb) = &self.btb_bvh {
-            return self.raycast_btb(btb, start, end);
+            return self.raycast_btb_f64(btb, start_d, dir_d);
         }
         if self.top_bvh.is_empty() {
             return None;
         }
-        let dir = end - start;
-        let len_sq = dir.length_squared();
-        if !len_sq.is_finite() || len_sq <= 1e-12 {
+        let len_sq = dir_d.length_squared();
+        if !len_sq.is_finite() || len_sq <= 1e-18 {
             return None;
         }
-        let inv_dir = Vec3::new(
-            if dir.x.abs() > 1e-12 { 1.0 / dir.x } else { f32::INFINITY },
-            if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { f32::INFINITY },
-            if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { f32::INFINITY },
+        let inv_dir_d = DVec3::new(
+            if dir_d.x.abs() > 1e-12 {
+                1.0 / dir_d.x
+            } else {
+                f64::INFINITY
+            },
+            if dir_d.y.abs() > 1e-12 {
+                1.0 / dir_d.y
+            } else {
+                f64::INFINITY
+            },
+            if dir_d.z.abs() > 1e-12 {
+                1.0 / dir_d.z
+            } else {
+                f64::INFINITY
+            },
         );
 
         let mut best = BestHit {
             t: 1.0,
             b1: 0.0,
             b2: 0.0,
-            normal: Vec3::Z,
+            normal: DVec3::Z,
             chunk_idx: 0,
             tri_idx: 0,
             found: false,
@@ -1662,7 +1677,7 @@ impl StageCollision {
             let Some(node) = self.top_bvh.get(top_idx) else {
                 continue;
             };
-            if !ray_intersects_aabb(start, inv_dir, best.t, &node.aabb) {
+            if !ray_intersects_aabb_f64(start_d, inv_dir_d, best.t, &node.aabb) {
                 continue;
             }
             match node.kind {
@@ -1671,7 +1686,7 @@ impl StageCollision {
                     top_stack.push(right);
                 }
                 TopNodeKind::Chunk { chunk_idx } => {
-                    self.raycast_chunk(chunk_idx, start, dir, inv_dir, &mut best);
+                    self.raycast_chunk(chunk_idx, start_d, dir_d, inv_dir_d, &mut best);
                 }
             }
         }
@@ -1682,18 +1697,21 @@ impl StageCollision {
 
         let chunk = &self.chunks[best.chunk_idx];
         let tri = chunk.triangles[best.tri_idx];
-        let pos = start + dir * best.t;
-        let mut normal = best.normal.normalize_or(Vec3::Z);
+        let pos = (start_d + dir_d * best.t).as_vec3();
+        let mut normal_d = best.normal.normalize_or(DVec3::Z);
         // Orient surface normal toward the incoming ray origin so single-sided or inverted
         // terrain triangles always push wheels/chassis out cleanly.
-        if normal.dot(dir) > 0.0 {
-            normal = -normal;
+        if normal_d.dot(dir_d) > 0.0 {
+            normal_d = -normal_d;
         }
+        let normal = normal_d.as_vec3();
 
-        let (u0, v0) = tri.material_layer0_uv(best.b1, best.b2);
-        let (u1, v1) = tri.material_layer1_uv(best.b1, best.b2);
-        let layer_blend = tri.layer_blend(best.b1, best.b2);
-        let shading_depth = tri.shading_depth(best.b1, best.b2);
+        let b1_f = best.b1 as f32;
+        let b2_f = best.b2 as f32;
+        let (u0, v0) = tri.material_layer0_uv(b1_f, b2_f);
+        let (u1, v1) = tri.material_layer1_uv(b1_f, b2_f);
+        let layer_blend = tri.layer_blend(b1_f, b2_f);
+        let shading_depth = tri.shading_depth(b1_f, b2_f);
 
         let (surface_id_0, surface_id_1) = match &self.material_set {
             Some(set) => (
@@ -1711,18 +1729,22 @@ impl StageCollision {
         };
         let material = self.blend_surface_material(surface_id_0, surface_id_1, layer_blend);
 
-        Some(SurfaceHit {
-            position: pos,
-            normal,
-            t: best.t,
-            surface_id_0,
-            surface_id_1,
-            layer_blend,
-            primary_surface_id,
-            material,
-            shading_depth,
-            flags: (tri.flag_low_bit15(), tri.flag_high_bit15()),
-        })
+        Some((
+            SurfaceHit {
+                position: pos,
+                normal,
+                t: best.t as f32,
+                surface_id_0,
+                surface_id_1,
+                layer_blend,
+                primary_surface_id,
+                material,
+                shading_depth,
+                flags: (tri.flag_low_bit15(), tri.flag_high_bit15()),
+            },
+            normal_d,
+            best.t,
+        ))
     }
 
     /// Queries the ground surface directly below `(x, y)` starting from `z_hint + 1.1` down to
@@ -1915,9 +1937,9 @@ impl StageCollision {
     fn raycast_chunk(
         &self,
         chunk_idx: usize,
-        start: Vec3,
-        dir: Vec3,
-        inv_dir: Vec3,
+        start_d: DVec3,
+        dir_d: DVec3,
+        inv_dir_d: DVec3,
         best: &mut BestHit,
     ) {
         let Some(chunk) = self.chunks.get(chunk_idx) else {
@@ -1937,7 +1959,7 @@ impl StageCollision {
             let Some(node) = chunk.bvh_nodes.get(node_idx) else {
                 continue;
             };
-            if !ray_intersects_aabb(start, inv_dir, best.t, &node.aabb) {
+            if !ray_intersects_aabb_f64(start_d, inv_dir_d, best.t, &node.aabb) {
                 continue;
             }
             match node.kind {
@@ -1976,7 +1998,7 @@ impl StageCollision {
                         let v1 = Vec3::from(p1);
                         let v2 = Vec3::from(p2);
                         if let Some((t, b1, b2, normal)) =
-                            intersect_segment_triangle(start, dir, v0, v1, v2, best.t)
+                            intersect_segment_triangle_f64(start_d, dir_d, v0, v1, v2, best.t)
                         {
                             best.t = t;
                             best.b1 = b1;
@@ -2078,10 +2100,10 @@ impl VisitedBitset {
 }
 
 struct BestHit {
-    t: f32,
-    b1: f32,
-    b2: f32,
-    normal: Vec3,
+    t: f64,
+    b1: f64,
+    b2: f64,
+    normal: DVec3,
     chunk_idx: usize,
     tri_idx: usize,
     found: bool,
@@ -2144,19 +2166,24 @@ fn union_aabb(a: &Aabb, b: &Aabb) -> Aabb {
 }
 
 #[inline]
-fn ray_intersects_aabb(origin: Vec3, inv_dir: Vec3, max_t: f32, aabb: &Aabb) -> bool {
-    let mut tmin = 0.0f32;
-    let mut tmax = max_t + 1e-6;
+fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aabb) -> bool {
+    let mut tmin = 0.0_f64;
+    let mut tmax = max_t + 1e-9;
 
     for axis in 0..3 {
+        let min_a = f64::from(aabb.min[axis]);
+        let max_a = f64::from(aabb.max[axis]);
+        let pad = 1e-5 * min_a.abs().max(max_a.abs()).max(1.0);
+        let lo_a = min_a - pad;
+        let hi_a = max_a + pad;
         let inv = inv_dir[axis];
         if inv.is_infinite() {
-            if origin[axis] < aabb.min[axis] || origin[axis] > aabb.max[axis] {
+            if origin[axis] < lo_a || origin[axis] > hi_a {
                 return false;
             }
         } else {
-            let t1 = (aabb.min[axis] - origin[axis]) * inv;
-            let t2 = (aabb.max[axis] - origin[axis]) * inv;
+            let t1 = (lo_a - origin[axis]) * inv;
+            let t2 = (hi_a - origin[axis]) * inv;
             if !t1.is_finite() || !t2.is_finite() {
                 return true;
             }
@@ -2172,30 +2199,32 @@ fn ray_intersects_aabb(origin: Vec3, inv_dir: Vec3, max_t: f32, aabb: &Aabb) -> 
     true
 }
 
-/// Möller–Trumbore double-sided segment-triangle intersection returning `(t, b1, b2, unnormalized_normal)`.
-/// Rejects non-finite intermediates and strictly enforces `0.0 <= t <= max_t` (`RBR!0x004fe810`).
+/// Möller–Trumbore double-sided segment-triangle intersection in `f64` returning
+/// `(t, b1, b2, unnormalized_normal)`. Rejects non-finite intermediates and strictly enforces
+/// `0.0 <= t <= max_t` (`RBR!0x004fe810`) without world-origin `f32` hit-distance cancellation.
 #[inline]
-fn intersect_segment_triangle(
-    origin: Vec3,
-    dir: Vec3,
+fn intersect_segment_triangle_f64(
+    origin: DVec3,
+    dir: DVec3,
     v0: Vec3,
     v1: Vec3,
     v2: Vec3,
-    max_t: f32,
-) -> Option<(f32, f32, f32, Vec3)> {
-    const EPS: f32 = 1e-7;
+    max_t: f64,
+) -> Option<(f64, f64, f64, DVec3)> {
+    const EPS: f64 = 1e-12;
     if !(v0.is_finite() && v1.is_finite() && v2.is_finite()) {
         return None;
     }
-    let e1 = v1 - v0;
-    let e2 = v2 - v0;
+    let v0_d = v0.as_dvec3();
+    let e1 = v1.as_dvec3() - v0_d;
+    let e2 = v2.as_dvec3() - v0_d;
     let pvec = dir.cross(e2);
     let det = e1.dot(pvec);
     if !det.is_finite() || det.abs() < EPS {
         return None;
     }
     let inv_det = 1.0 / det;
-    let tvec = origin - v0;
+    let tvec = origin - v0_d;
     let b1 = tvec.dot(pvec) * inv_det;
     if !b1.is_finite() || !(-1e-5..=1.0 + 1e-5).contains(&b1) {
         return None;
@@ -2550,22 +2579,35 @@ fn detect_dominant_surface(
 
 impl StageCollision {
 
-    fn raycast_btb(&self, btb: &BtbCollisionBvh, start: Vec3, end: Vec3) -> Option<SurfaceHit> {
-        if btb.nodes.is_empty() {
+    fn raycast_btb_f64(
+        &self,
+        btb: &BtbCollisionBvh,
+        start_d: DVec3,
+        dir_d: DVec3,
+    ) -> Option<(SurfaceHit, DVec3, f64)> {
+        if btb.nodes.is_empty() || dir_d.length_squared() <= 1e-18 {
             return None;
         }
-        let dir = end - start;
-        if dir.length_squared() <= 1e-12 {
-            return None;
-        }
-        let inv_dir = Vec3::new(
-            if dir.x.abs() > 1e-12 { 1.0 / dir.x } else { f32::INFINITY },
-            if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { f32::INFINITY },
-            if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { f32::INFINITY },
+        let inv_dir_d = DVec3::new(
+            if dir_d.x.abs() > 1e-12 {
+                1.0 / dir_d.x
+            } else {
+                f64::INFINITY
+            },
+            if dir_d.y.abs() > 1e-12 {
+                1.0 / dir_d.y
+            } else {
+                f64::INFINITY
+            },
+            if dir_d.z.abs() > 1e-12 {
+                1.0 / dir_d.z
+            } else {
+                f64::INFINITY
+            },
         );
 
-        let mut best_t = 1.0f32;
-        let mut best_normal = Vec3::Z;
+        let mut best_t = 1.0_f64;
+        let mut best_normal = DVec3::Z;
         let mut best_surf = 0u8;
         let mut found = false;
 
@@ -2576,7 +2618,7 @@ impl StageCollision {
             let Some(node) = btb.nodes.get(node_idx) else {
                 continue;
             };
-            if !ray_intersects_aabb(start, inv_dir, best_t, &node.aabb) {
+            if !ray_intersects_aabb_f64(start_d, inv_dir_d, best_t, &node.aabb) {
                 continue;
             }
             match node.kind {
@@ -2590,9 +2632,9 @@ impl StageCollision {
                         continue;
                     }
                     for tri in &btb.tris[s..end] {
-                        if let Some((t, _, _, n)) =
-                            intersect_segment_triangle(start, dir, tri.v0, tri.v1, tri.v2, best_t)
-                        {
+                        if let Some((t, _, _, n)) = intersect_segment_triangle_f64(
+                            start_d, dir_d, tri.v0, tri.v1, tri.v2, best_t,
+                        ) {
                             best_t = t;
                             best_normal = n;
                             best_surf = tri.surface_id;
@@ -2606,24 +2648,29 @@ impl StageCollision {
         if !found {
             return None;
         }
-        let pos = start + dir * best_t;
-        let mut normal = best_normal.normalize_or(Vec3::Z);
-        if normal.dot(dir) > 0.0 {
-            normal = -normal;
+        let pos = (start_d + dir_d * best_t).as_vec3();
+        let mut normal_d = best_normal.normalize_or(DVec3::Z);
+        if normal_d.dot(dir_d) > 0.0 {
+            normal_d = -normal_d;
         }
+        let normal = normal_d.as_vec3();
         let material = self.surfaces.material(best_surf);
-        Some(SurfaceHit {
-            position: pos,
-            normal,
-            t: best_t,
-            surface_id_0: best_surf,
-            surface_id_1: best_surf,
-            layer_blend: 0.0,
-            primary_surface_id: best_surf,
-            material,
-            shading_depth: 0.0,
-            flags: (false, false),
-        })
+        Some((
+            SurfaceHit {
+                position: pos,
+                normal,
+                t: best_t as f32,
+                surface_id_0: best_surf,
+                surface_id_1: best_surf,
+                layer_blend: 0.0,
+                primary_surface_id: best_surf,
+                material,
+                shading_depth: 0.0,
+                flags: (false, false),
+            },
+            normal_d,
+            best_t,
+        ))
     }
 }
 
