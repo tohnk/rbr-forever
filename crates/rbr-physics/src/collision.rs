@@ -2145,6 +2145,143 @@ fn aabb_overlaps_open_vertical_line(aabb: &Aabb, x: f32, y: f32, z_lo: f32, z_hi
 }
 
 #[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let x = a + b;
+    let bv = x - a;
+    let err = (a - (x - bv)) + (b - bv);
+    (x, err)
+}
+
+#[inline]
+fn two_diff_exp(a: f64, b: f64) -> [f64; 2] {
+    let (hi, lo) = two_sum(a, -b);
+    [lo, hi]
+}
+
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let x = a * b;
+    let err = a.mul_add(b, -x);
+    (x, err)
+}
+
+fn grow_expansion(e: &[f64], b: f64, out: &mut Vec<f64>) {
+    out.clear();
+    let mut q = b;
+    for &ei in e {
+        let (q_new, h) = two_sum(q, ei);
+        q = q_new;
+        if h != 0.0 {
+            out.push(h);
+        }
+    }
+    if q != 0.0 || out.is_empty() {
+        out.push(q);
+    }
+}
+
+fn expansion_sum(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut acc = a.to_vec();
+    let mut tmp = Vec::with_capacity(acc.len() + b.len());
+    for &bi in b {
+        if bi != 0.0 {
+            grow_expansion(&acc, bi, &mut tmp);
+            std::mem::swap(&mut acc, &mut tmp);
+        }
+    }
+    acc
+}
+
+fn expansion_sub(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut acc = a.to_vec();
+    let mut tmp = Vec::with_capacity(acc.len() + b.len());
+    for &bi in b {
+        if bi != 0.0 {
+            grow_expansion(&acc, -bi, &mut tmp);
+            std::mem::swap(&mut acc, &mut tmp);
+        }
+    }
+    acc
+}
+
+fn expansion_mul(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut acc = Vec::new();
+    let mut tmp = Vec::new();
+    for &ai in a {
+        if ai == 0.0 {
+            continue;
+        }
+        for &bi in b {
+            if bi == 0.0 {
+                continue;
+            }
+            let (hi, lo) = two_prod(ai, bi);
+            if lo != 0.0 {
+                grow_expansion(&acc, lo, &mut tmp);
+                std::mem::swap(&mut acc, &mut tmp);
+            }
+            if hi != 0.0 {
+                grow_expansion(&acc, hi, &mut tmp);
+                std::mem::swap(&mut acc, &mut tmp);
+            }
+        }
+    }
+    acc
+}
+
+fn expansion_sign(e: &[f64]) -> i8 {
+    for &v in e.iter().rev() {
+        if !v.is_finite() {
+            return 0;
+        }
+        if v > 0.0 {
+            return 1;
+        }
+        if v < 0.0 {
+            return -1;
+        }
+    }
+    0
+}
+
+fn orient2d_sign_exact(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i8 {
+    let acx = two_diff_exp(ax, cx);
+    let bcy = two_diff_exp(by, cy);
+    let acy = two_diff_exp(ay, cy);
+    let bcx = two_diff_exp(bx, cx);
+    let lhs = expansion_mul(&acx, &bcy);
+    let rhs = expansion_mul(&acy, &bcx);
+    expansion_sign(&expansion_sub(&lhs, &rhs))
+}
+
+/// Exact sign of `(p - v0) · ((v1 - v0) × (v2 - v0))` using Shewchuk error-free `f64`
+/// expansions (zero rounding error across all finite `f32` coordinates).
+fn orient3d_sign_exact(v0: Vec3, v1: Vec3, v2: Vec3, px: f64, py: f64, pz: f64) -> i8 {
+    let x0 = f64::from(v0.x);
+    let y0 = f64::from(v0.y);
+    let z0 = f64::from(v0.z);
+    let e1x = two_diff_exp(f64::from(v1.x), x0);
+    let e1y = two_diff_exp(f64::from(v1.y), y0);
+    let e1z = two_diff_exp(f64::from(v1.z), z0);
+    let e2x = two_diff_exp(f64::from(v2.x), x0);
+    let e2y = two_diff_exp(f64::from(v2.y), y0);
+    let e2z = two_diff_exp(f64::from(v2.z), z0);
+    let dx = two_diff_exp(px, x0);
+    let dy = two_diff_exp(py, y0);
+    let dz = two_diff_exp(pz, z0);
+
+    let nx = expansion_sub(&expansion_mul(&e1y, &e2z), &expansion_mul(&e1z, &e2y));
+    let ny = expansion_sub(&expansion_mul(&e1z, &e2x), &expansion_mul(&e1x, &e2z));
+    let nz = expansion_sub(&expansion_mul(&e1x, &e2y), &expansion_mul(&e1y, &e2x));
+
+    let t0 = expansion_mul(&dx, &nx);
+    let t1 = expansion_mul(&dy, &ny);
+    let t2 = expansion_mul(&dz, &nz);
+    let sum = expansion_sum(&expansion_sum(&t0, &t1), &t2);
+    expansion_sign(&sum)
+}
+
+#[inline]
 fn triangle_hits_open_vertical_interval(
     x: f64,
     y: f64,
@@ -2157,32 +2294,37 @@ fn triangle_hits_open_vertical_interval(
     if !(v0.is_finite() && v1.is_finite() && v2.is_finite()) {
         return false;
     }
-    let x0 = f64::from(v0.x);
-    let y0 = f64::from(v0.y);
-    let z0 = f64::from(v0.z);
-    let e1x = f64::from(v1.x) - x0;
-    let e1y = f64::from(v1.y) - y0;
-    let e2x = f64::from(v2.x) - x0;
-    let e2y = f64::from(v2.y) - y0;
-    let det = e1x * e2y - e1y * e2x;
-    if !det.is_finite() || det.abs() <= 1e-18 {
+    let (x0, y0) = (f64::from(v0.x), f64::from(v0.y));
+    let (x1, y1) = (f64::from(v1.x), f64::from(v1.y));
+    let (x2, y2) = (f64::from(v2.x), f64::from(v2.y));
+
+    // Exact 2D XY triangle containment (vertical/degenerate triangles have det_sign == 0).
+    let det_sign = orient2d_sign_exact(x0, y0, x1, y1, x2, y2);
+    if det_sign == 0 {
         return false;
     }
-    let dx = x - x0;
-    let dy = y - y0;
-    let inv_det = 1.0 / det;
-    let u = (dx * e2y - dy * e2x) * inv_det;
-    let v = (e1x * dy - e1y * dx) * inv_det;
-    if !u.is_finite()
-        || !v.is_finite()
-        || u < -1e-5
-        || v < -1e-5
-        || u + v > 1.0 + 1e-5
-    {
+    let s0 = orient2d_sign_exact(x0, y0, x1, y1, x, y);
+    if s0 * det_sign < 0 {
         return false;
     }
-    let hit_z = z0 + u * (f64::from(v1.z) - z0) + v * (f64::from(v2.z) - z0);
-    hit_z.is_finite() && hit_z > z_lo && hit_z < z_hi
+    let s1 = orient2d_sign_exact(x1, y1, x2, y2, x, y);
+    if s1 * det_sign < 0 {
+        return false;
+    }
+    let s2 = orient2d_sign_exact(x2, y2, x0, y0, x, y);
+    if s2 * det_sign < 0 {
+        return false;
+    }
+
+    // Exact open-interval crossing: `(x, y, z_lo)` and `(x, y, z_hi)` must lie strictly on
+    // opposite sides of the triangle plane (coplanar or sloped planes touching an endpoint
+    // evaluate to exact zero and are NOT treated as interior occluders).
+    let lo_sign = orient3d_sign_exact(v0, v1, v2, x, y, z_lo);
+    if lo_sign == 0 {
+        return false;
+    }
+    let hi_sign = orient3d_sign_exact(v0, v1, v2, x, y, z_hi);
+    lo_sign * hi_sign < 0
 }
 
 #[inline]

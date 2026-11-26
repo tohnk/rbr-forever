@@ -1548,6 +1548,123 @@ fn r3_wheel_damage_mass_scaling_unclamped_at_500kg_and_scales_axle_thresholds() 
     );
 }
 
+#[test]
+fn r4_sloped_water_endpoint_planes_use_exact_signed_orient3d() {
+    let q = Vec3::new(1.0, 1.0, 0.0);
+    let cases = [
+        // Exact intersection at (1, 1) is z = 2 - 1 - 1 = 0.0 (lower endpoint -> NOT interior!).
+        ("sloped_floor_at_z0", [[0.0, 0.0, 2.0], [7.0, 0.0, -5.0], [0.0, 5.0, -3.0]], 4.0),
+        // Exact intersection at (1, 1) is z = 3*1 + 1 = 4.0 (upper endpoint -> NOT interior!).
+        ("sloped_ceiling_at_z4", [[0.0, 0.0, 0.0], [5.0, 0.0, 15.0], [0.0, 7.0, 7.0]], 4.0),
+        // Exact intersection at (1, 1) is z = 2.0 (strictly inside (0, 4) -> occluded!).
+        ("interior_deck_at_z2", [[0.0, 0.0, 2.0], [7.0, 0.0, 2.0], [0.0, 5.0, 2.0]], 0.0),
+        // Sloped triangle strictly inside (0, 4): at (1, 1), z = 2.0 - 0.5 - 0.5 = 1.0 -> occluded!
+        ("sloped_interior_at_z1", [[0.0, 0.0, 2.0], [2.0, 0.0, 1.0], [0.0, 2.0, 1.0]], 0.0),
+    ];
+    for (name, verts, want) in cases {
+        let mut ch = plane_chunk(2.0, 0.0);
+        ch.vertices = verts.to_vec();
+        ch.bvh_nodes[0].aabb = Aabb {
+            min: std::array::from_fn(|k| verts.iter().map(|v| v[k]).fold(f32::INFINITY, f32::min)),
+            max: std::array::from_fn(|k| {
+                verts.iter().map(|v| v[k]).fold(f32::NEG_INFINITY, f32::max)
+            }),
+        };
+        let mut stage = stage_from_root(ch);
+        stage.add_synthetic_water_volume(0.0, 0.0, 2.0, 2.0, 4.0);
+        let got = stage.query_water_depth(q);
+        assert_eq!(
+            got, want,
+            "{name}: sloped plane exact endpoint check failed (got {got}, expected {want})"
+        );
+    }
+}
+
+#[test]
+fn r4_inactive_breakable_contacts_never_degrade_active_knockdown() {
+    let mut c = base_cfg();
+    c.chassis.beltline_z = c.cog_vf.z;
+    let p = build_chassis_probes(&c.chassis, c.cog_vf)[4].point_vf;
+    let center = p.lerp(c.cog_vf, 0.12);
+    let main_mass: f32 = 1_000.0;
+    let k = c.mass.recip() + main_mass.recip();
+    let speed = 2_250.0 * k / 1.08;
+
+    let run = |surround: bool| {
+        let mut s = stage_from_root(empty_chunk());
+        s.add_synthetic_oriented_box(
+            center,
+            Vec3::new(0.055, 0.025, 0.03),
+            0.0,
+            31,
+            CollisionObjectKind::BreakableProp {
+                prop_id: 1,
+                mass_kg: main_mass,
+                very_soft: false,
+            },
+        );
+        if surround {
+            let rear_y = c.cog_vf.y + 0.28;
+            let side_x = c.chassis.half_width * 0.55;
+            for (id, lo, hi) in [
+                (2, Vec3::new(-10.0, rear_y, -4.0), Vec3::new(10.0, rear_y + 0.05, 4.0)),
+                (3, Vec3::new(side_x, -10.0, -4.0), Vec3::new(side_x + 0.05, 10.0, 4.0)),
+                (4, Vec3::new(-side_x - 0.05, -10.0, -4.0), Vec3::new(-side_x, 10.0, 4.0)),
+            ] {
+                s.add_synthetic_prop_box(
+                    lo,
+                    hi,
+                    31,
+                    CollisionObjectKind::BreakableProp {
+                        prop_id: id,
+                        mass_kg: 120.0,
+                        very_soft: false,
+                    },
+                );
+            }
+        }
+        let (mut pos, mut v, mut w, mut f, mut t) = (
+            c.cog_vf,
+            -speed * Vec3::Y,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let mut knocked = BTreeSet::new();
+        let rep = step_chassis_collision(
+            &s,
+            &c.chassis,
+            c.cog_vf,
+            c.mass,
+            c.inertia_diag,
+            FIXED_DT,
+            &mut pos,
+            Quat::IDENTITY,
+            &mut v,
+            &mut w,
+            &mut f,
+            &mut t,
+            &mut VehicleDamageState::default(),
+            &mut knocked,
+            &mut Vec::new(),
+            &mut 1,
+        );
+        (rep, knocked)
+    };
+    let (alone, knocked_alone) = run(false);
+    let (crowded, knocked_crowded) = run(true);
+    assert_eq!(alone.active_contacts, 1);
+    assert!(crowded.active_contacts >= 18);
+    assert_eq!(knocked_alone, BTreeSet::from([1u32]));
+    assert_eq!(knocked_crowded, knocked_alone);
+    assert!(
+        (crowded.total_impulse_ns - alone.total_impulse_ns).abs() < 1e-2,
+        "inactive contacts must not degrade active impulse: alone={:.4}, crowded={:.4}",
+        alone.total_impulse_ns,
+        crowded.total_impulse_ns
+    );
+}
+
 // ============================================================================
 // Property-Based Metamorphic & Invariant Suites (`proptest!`)
 // ============================================================================

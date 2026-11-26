@@ -1360,28 +1360,58 @@ pub fn step_chassis_collision(
             ps.vel -= imp * ps.inv_mass;
         }
     } else if break_work.len() > 1 {
-        let omega = 1.0 / (break_work.len() as f32);
-        const BREAK_JACOBI_ITERS: usize = 64;
+        // Active-set damped Projected Simultaneous Jacobi: scale relaxation `omega = 1 / active_n`
+        // by only the contacts currently participating (`jn_acc > 0` or violating complementarity
+        // `djn_raw > 0`) so inactive tangent/separating contacts never slow convergence or dilute
+        // active knockdowns while staying eligible to activate on rotational coupling and preserving
+        // exact contact-order symmetry.
+        const BREAK_JACOBI_ITERS: usize = 512;
         let mut prop_dv = vec![Vec3::ZERO; prop_states.len()];
+        let mut djn_raw_buf = vec![0.0f32; break_work.len()];
         for _ in 0..BREAK_JACOBI_ITERS {
             let v_cur = *linear_vel;
             let w_cur = *angular_vel;
-            let mut sum_imp = Vec3::ZERO;
-            let mut sum_ang_imp = Vec3::ZERO;
-            prop_dv.fill(Vec3::ZERO);
-            for bc in &mut break_work {
+            let mut active_n = 0usize;
+            let mut max_compl_err = 0.0f32;
+            for (bc, djn_raw) in break_work.iter().zip(djn_raw_buf.iter_mut()) {
                 let ps = &prop_states[bc.prop_slot];
                 let v_rel = (v_cur + w_cur.cross(bc.r)) - ps.vel;
                 let v_n = v_rel.dot(bc.normal);
-                let djn_raw = (bc.v_n_target - v_n) / bc.k_eff;
-                let jn_new = (bc.jn_acc + djn_raw * omega).max(0.0);
+                let raw = (bc.v_n_target - v_n) / bc.k_eff;
+                *djn_raw = raw;
+                let compl_err = if bc.jn_acc > 0.0 {
+                    (v_n - bc.v_n_target).abs()
+                } else {
+                    (bc.v_n_target - v_n).max(0.0)
+                };
+                if compl_err > max_compl_err {
+                    max_compl_err = compl_err;
+                }
+                if bc.jn_acc > 0.0 || raw > 0.0 {
+                    active_n += 1;
+                }
+            }
+            if active_n == 0 {
+                break;
+            }
+            let omega = 1.0 / (active_n as f32);
+            let mut sum_imp = Vec3::ZERO;
+            let mut sum_ang_imp = Vec3::ZERO;
+            let mut max_abs_djn = 0.0f32;
+            prop_dv.fill(Vec3::ZERO);
+            for (bc, &raw) in break_work.iter_mut().zip(djn_raw_buf.iter()) {
+                let jn_new = (bc.jn_acc + raw * omega).max(0.0);
                 let djn = jn_new - bc.jn_acc;
                 bc.jn_acc = jn_new;
                 if djn != 0.0 {
+                    let abs_djn = djn.abs();
+                    if abs_djn > max_abs_djn {
+                        max_abs_djn = abs_djn;
+                    }
                     let dimp = bc.normal * djn;
                     sum_imp += dimp;
                     sum_ang_imp += bc.r.cross(dimp);
-                    prop_dv[bc.prop_slot] -= dimp * ps.inv_mass;
+                    prop_dv[bc.prop_slot] -= dimp * prop_states[bc.prop_slot].inv_mass;
                 }
             }
             *linear_vel += sum_imp * inv_mass;
@@ -1390,7 +1420,7 @@ pub fn step_chassis_collision(
             for (ps, dv) in prop_states.iter_mut().zip(prop_dv.iter()) {
                 ps.vel += *dv;
             }
-            if sum_imp.length_squared() < 1e-6 && sum_ang_imp.length_squared() < 1e-6 {
+            if max_compl_err < 1e-4 && max_abs_djn < 1e-3 {
                 break;
             }
         }
