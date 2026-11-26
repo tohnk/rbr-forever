@@ -1665,6 +1665,179 @@ fn r4_inactive_breakable_contacts_never_degrade_active_knockdown() {
     );
 }
 
+#[test]
+fn r5_same_prop_opposing_contacts_and_overlapping_box_never_manufacture_knockdown() {
+    let mut c = base_cfg();
+    c.chassis.beltline_z = c.cog_vf.z;
+    let speed = 0.5f32;
+    let mass = 1_000.0f32;
+    let kind = CollisionObjectKind::BreakableProp {
+        prop_id: 1,
+        mass_kg: mass,
+        very_soft: false,
+    };
+    let k = c.mass.recip() + mass.recip();
+    let j_isolated = 1.08 * speed / k;
+    let j_inelastic = speed / k;
+
+    // 1. Two disjoint opposing lobes of the same `prop_id = 1` (+Y front, -Y rear) at 0.5 m/s crawl:
+    //    must converge cleanly to the inelastic impulse without pumping canceling nullspace impulses.
+    let mut s_opp = stage_from_root(empty_chunk());
+    s_opp.add_synthetic_oriented_box(
+        c.cog_vf - 0.45 * Vec3::Y,
+        Vec3::new(0.035, 0.025, 0.016),
+        0.0,
+        31,
+        kind,
+    );
+    s_opp.add_synthetic_oriented_box(
+        c.cog_vf + 0.45 * Vec3::Y,
+        Vec3::new(0.035, 0.025, 0.016),
+        0.0,
+        31,
+        kind,
+    );
+    let (mut pos, mut v, mut w, mut f, mut t) = (
+        c.cog_vf,
+        -speed * Vec3::Y,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    );
+    let mut dmg = VehicleDamageState::default();
+    let mut broken = BTreeSet::new();
+    let rep = step_chassis_collision(
+        &s_opp,
+        &c.chassis,
+        c.cog_vf,
+        c.mass,
+        c.inertia_diag,
+        FIXED_DT,
+        &mut pos,
+        Quat::IDENTITY,
+        &mut v,
+        &mut w,
+        &mut f,
+        &mut t,
+        &mut dmg,
+        &mut broken,
+        &mut Vec::new(),
+        &mut 1,
+    );
+    let net_j = (v.y + speed) * c.mass;
+    assert_eq!(rep.active_contacts, 2);
+    assert_eq!(w, Vec3::ZERO);
+    assert!(
+        (net_j - j_inelastic).abs() < 1e-2 && (rep.total_impulse_ns - j_inelastic).abs() < 1e-2,
+        "opposing same-prop contacts must settle at inelastic impulse {j_inelastic:.3} N·s: total={:.3}, net={net_j:.3}",
+        rep.total_impulse_ns
+    );
+    assert!(broken.is_empty(), "opposing same-prop contacts must not break prop: {broken:?}");
+    assert_eq!(dmg.radiator_damage, 0.0);
+    assert_eq!(dmg.engine_health, 1.0);
+
+    // 2. Single box collider overlapping CoG (20+ contacts across all 6 faces) at 0.5 m/s crawl:
+    //    must stay bounded near inelastic impulse with zero fake knockdown or engine/radiator damage.
+    let mut s_box = stage_from_root(empty_chunk());
+    let half = Vec3::new(1.1, 0.425, 1.5);
+    s_box.add_synthetic_prop_box(c.cog_vf - half, c.cog_vf + half, 31, kind);
+    let (mut pos2, mut v2, mut w2, mut f2, mut t2) = (
+        c.cog_vf,
+        -speed * Vec3::Y,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    );
+    let mut dmg2 = VehicleDamageState::default();
+    let mut broken2 = BTreeSet::new();
+    let rep2 = step_chassis_collision(
+        &s_box,
+        &c.chassis,
+        c.cog_vf,
+        c.mass,
+        c.inertia_diag,
+        FIXED_DT,
+        &mut pos2,
+        Quat::IDENTITY,
+        &mut v2,
+        &mut w2,
+        &mut f2,
+        &mut t2,
+        &mut dmg2,
+        &mut broken2,
+        &mut Vec::new(),
+        &mut 1,
+    );
+    let net_j2 = (v2.y + speed) * c.mass;
+    assert!(rep2.active_contacts > 2);
+    assert!(
+        net_j2 > 0.0 && net_j2 < j_isolated + 1e-2 && rep2.total_impulse_ns < j_isolated * 1.5,
+        "overlapping box at 0.5 m/s must not manufacture huge opposing impulses: total={:.3}, net={net_j2:.3}",
+        rep2.total_impulse_ns
+    );
+    assert!(broken2.is_empty(), "overlapping box at 0.5 m/s must not break prop: {broken2:?}");
+    assert_eq!(dmg2.radiator_damage, 0.0);
+    assert_eq!(dmg2.engine_health, 1.0);
+
+    // 3. Two distinct very heavy (100,000 kg) opposing props must not pinch or manufacture huge
+    //    cross-prop separation impulses at a 0.5 m/s crawl.
+    let mut s_heavy = stage_from_root(empty_chunk());
+    s_heavy.add_synthetic_oriented_box(
+        c.cog_vf - 0.45 * Vec3::Y,
+        Vec3::new(0.035, 0.025, 0.016),
+        0.0,
+        31,
+        CollisionObjectKind::BreakableProp {
+            prop_id: 1,
+            mass_kg: 100_000.0,
+            very_soft: false,
+        },
+    );
+    s_heavy.add_synthetic_oriented_box(
+        c.cog_vf + 0.45 * Vec3::Y,
+        Vec3::new(0.035, 0.025, 0.016),
+        0.0,
+        31,
+        CollisionObjectKind::BreakableProp {
+            prop_id: 2,
+            mass_kg: 100_000.0,
+            very_soft: false,
+        },
+    );
+    let (mut pos3, mut v3, mut w3, mut f3, mut t3) = (
+        c.cog_vf,
+        -speed * Vec3::Y,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    );
+    let mut dmg3 = VehicleDamageState::default();
+    let mut broken3 = BTreeSet::new();
+    let rep3 = step_chassis_collision(
+        &s_heavy,
+        &c.chassis,
+        c.cog_vf,
+        c.mass,
+        c.inertia_diag,
+        FIXED_DT,
+        &mut pos3,
+        Quat::IDENTITY,
+        &mut v3,
+        &mut w3,
+        &mut f3,
+        &mut t3,
+        &mut dmg3,
+        &mut broken3,
+        &mut Vec::new(),
+        &mut 1,
+    );
+    assert!(
+        rep3.total_impulse_ns < 800.0 && broken3.is_empty(),
+        "two distinct 100t opposing props must not pinch at 0.5 m/s: total={:.3}, broken={broken3:?}",
+        rep3.total_impulse_ns
+    );
+}
+
 // ============================================================================
 // Property-Based Metamorphic & Invariant Suites (`proptest!`)
 // ============================================================================
@@ -1740,5 +1913,122 @@ proptest! {
         }
         let fp2 = sim.state.fingerprint();
         prop_assert_eq!(fp1, fp2);
+    }
+
+    #[test]
+    fn prop_same_prop_opposing_and_overlapping_breakables_never_diverge(
+        speed in 0.1f32..3.2,
+        prop_mass in 50.0f32..50_000.0,
+        wx in -1.0f32..1.0,
+        wz in -1.0f32..1.0,
+    ) {
+        let mut c = base_cfg();
+        c.chassis.beltline_z = c.cog_vf.z;
+        let kind = CollisionObjectKind::BreakableProp {
+            prop_id: 1,
+            mass_kg: prop_mass,
+            very_soft: false,
+        };
+        let mut s = stage_from_root(empty_chunk());
+        let half = Vec3::new(1.1, 0.425, 1.5);
+        s.add_synthetic_prop_box(c.cog_vf - half, c.cog_vf + half, 31, kind);
+
+        let v0 = Vec3::new(0.0, -speed, 0.0);
+        let w0 = Vec3::new(wx, 0.0, wz);
+        let (mut pos, mut v, mut w, mut f, mut t) = (c.cog_vf, v0, w0, Vec3::ZERO, Vec3::ZERO);
+        let mut dmg = VehicleDamageState::default();
+        let mut broken = BTreeSet::new();
+        let rep = step_chassis_collision(
+            &s,
+            &c.chassis,
+            c.cog_vf,
+            c.mass,
+            c.inertia_diag,
+            FIXED_DT,
+            &mut pos,
+            Quat::IDENTITY,
+            &mut v,
+            &mut w,
+            &mut f,
+            &mut t,
+            &mut dmg,
+            &mut broken,
+            &mut Vec::new(),
+            &mut 1,
+        );
+        prop_assert!(v.is_finite() && w.is_finite() && rep.total_impulse_ns.is_finite());
+        // Post-impact car kinetic energy cannot exceed initial kinetic energy (bounded dissipation).
+        let ke = |vel: Vec3, ang: Vec3| {
+            0.5 * c.mass * vel.length_squared()
+                + 0.5 * (c.inertia_diag.x * ang.x * ang.x
+                    + c.inertia_diag.y * ang.y * ang.y
+                    + c.inertia_diag.z * ang.z * ang.z)
+        };
+        prop_assert!(
+            ke(v, w) <= ke(v0, w0) + 1.0,
+            "overlapping breakable box increased car KE: before={:.2}, after={:.2}",
+            ke(v0, w0),
+            ke(v, w)
+        );
+        // Scalar impulse sum must stay within a tight physical bound derived from linear momentum
+        // plus angular momentum divided by minimum contact lever arm (~0.22 m on `half = 0.425 m`,
+        // with `ANGULAR_IMPULSE_SCALE = 0.6`).
+        let p_bound =
+            c.mass * speed * 1.5 + (c.inertia_diag.max_element() * w0.length()) / 0.10 + 100.0;
+        prop_assert!(
+            rep.total_impulse_ns <= p_bound,
+            "overlapping breakable impulse blew up: total={:.2} > bound={:.2}",
+            rep.total_impulse_ns,
+            p_bound
+        );
+
+        // Pure translation into an overlapping 1,000 kg box below knockdown speed (<= 3.0 m/s)
+        // must remain tightly proportional to the inelastic momentum transfer and never knock down.
+        let speed_crawl = speed.min(3.0);
+        let j_inel_1t = speed_crawl / (c.mass.recip() + 1_000.0_f32.recip());
+        let mut s_crawl = stage_from_root(empty_chunk());
+        s_crawl.add_synthetic_prop_box(
+            c.cog_vf - half,
+            c.cog_vf + half,
+            31,
+            CollisionObjectKind::BreakableProp {
+                prop_id: 1,
+                mass_kg: 1_000.0,
+                very_soft: false,
+            },
+        );
+        let (mut pc, mut vc, mut wc, mut fc, mut tc) = (
+            c.cog_vf,
+            Vec3::new(0.0, -speed_crawl, 0.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let mut dmg_c = VehicleDamageState::default();
+        let mut broken_c = BTreeSet::new();
+        let rep_c = step_chassis_collision(
+            &s_crawl,
+            &c.chassis,
+            c.cog_vf,
+            c.mass,
+            c.inertia_diag,
+            FIXED_DT,
+            &mut pc,
+            Quat::IDENTITY,
+            &mut vc,
+            &mut wc,
+            &mut fc,
+            &mut tc,
+            &mut dmg_c,
+            &mut broken_c,
+            &mut Vec::new(),
+            &mut 1,
+        );
+        prop_assert!(
+            rep_c.total_impulse_ns <= j_inel_1t * 1.2 + 1.0 && broken_c.is_empty(),
+            "crawl overlapping 1t box at {speed_crawl:.2} m/s manufactured knockdown/impulse: total={:.2}, j_inel={:.2}, broken={broken_c:?}",
+            rep_c.total_impulse_ns,
+            j_inel_1t
+        );
     }
 }

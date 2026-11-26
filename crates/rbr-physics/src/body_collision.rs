@@ -1247,7 +1247,7 @@ pub fn step_chassis_collision(
         prop_slot: usize,
         r: Vec3,
         normal: Vec3,
-        v_n_target: f32,
+        restitution: f32,
         k_eff: f32,
         jn_acc: f32,
     }
@@ -1333,7 +1333,7 @@ pub fn step_chassis_collision(
                     prop_slot,
                     r,
                     normal,
-                    v_n_target: if v_n < -0.05 { -0.08 * v_n } else { 0.0 },
+                    restitution: if v_n < -0.05 { 0.08 } else { 0.0 },
                     k_eff,
                     jn_acc: 0.0,
                 });
@@ -1349,7 +1349,12 @@ pub fn step_chassis_collision(
         let bc = &mut break_work[0];
         let v_c = *linear_vel + angular_vel.cross(bc.r);
         let v_n = v_c.dot(bc.normal);
-        let j_n = ((bc.v_n_target - v_n) / bc.k_eff).max(0.0);
+        let v_n_target = if bc.restitution > 0.0 {
+            -bc.restitution * v_n
+        } else {
+            0.0
+        };
+        let j_n = ((v_n_target - v_n) / bc.k_eff).max(0.0);
         bc.jn_acc = j_n;
         if j_n > 0.0 {
             let imp = bc.normal * j_n;
@@ -1360,68 +1365,187 @@ pub fn step_chassis_collision(
             ps.vel -= imp * ps.inv_mass;
         }
     } else if break_work.len() > 1 {
-        // Active-set damped Projected Simultaneous Jacobi: scale relaxation `omega = 1 / active_n`
-        // by only the contacts currently participating (`jn_acc > 0` or violating complementarity
-        // `djn_raw > 0`) so inactive tangent/separating contacts never slow convergence or dilute
-        // active knockdowns while staying eligible to activate on rotational coupling and preserving
-        // exact contact-order symmetry.
+        // Two-phase Poisson breakable-prop solver with active-set damped Projected Simultaneous
+        // Jacobi (`omega = 1 / active_n`):
+        //   1. Inelastic compression phase (`v_n_target = 0.0` on all contacts). Because the
+        //      target is zero, the PSD LCP is the KKT system of an unconditionally feasible
+        //      convex QP (`min_{j >= 0} 0.5 j^T K j + j^T (J u_0)`), so opposing contacts on the
+        //      same prop or overlapping multi-face colliders can never create a Farkas-infeasible
+        //      restitution nullspace or pump canceling impulses.
+        //   2. Poisson restitution phase (`j_r = e * j_comp` for initially approaching contacts),
+        //      suppressing rebound on any `prop_slot` whose own restitution immediately penetrates
+        //      an opposing contact on that same prop, followed by a single unconditionally
+        //      feasible inelastic non-penetration projection for cross-prop coupling.
         const BREAK_JACOBI_ITERS: usize = 512;
         let mut prop_dv = vec![Vec3::ZERO; prop_states.len()];
         let mut djn_raw_buf = vec![0.0f32; break_work.len()];
-        for _ in 0..BREAK_JACOBI_ITERS {
-            let v_cur = *linear_vel;
-            let w_cur = *angular_vel;
-            let mut active_n = 0usize;
-            let mut max_compl_err = 0.0f32;
-            for (bc, djn_raw) in break_work.iter().zip(djn_raw_buf.iter_mut()) {
-                let ps = &prop_states[bc.prop_slot];
-                let v_rel = (v_cur + w_cur.cross(bc.r)) - ps.vel;
-                let v_n = v_rel.dot(bc.normal);
-                let raw = (bc.v_n_target - v_n) / bc.k_eff;
-                *djn_raw = raw;
-                let compl_err = if bc.jn_acc > 0.0 {
-                    (v_n - bc.v_n_target).abs()
-                } else {
-                    (bc.v_n_target - v_n).max(0.0)
-                };
-                if compl_err > max_compl_err {
-                    max_compl_err = compl_err;
-                }
-                if bc.jn_acc > 0.0 || raw > 0.0 {
-                    active_n += 1;
-                }
-            }
-            if active_n == 0 {
-                break;
-            }
-            let omega = 1.0 / (active_n as f32);
-            let mut sum_imp = Vec3::ZERO;
-            let mut sum_ang_imp = Vec3::ZERO;
-            let mut max_abs_djn = 0.0f32;
-            prop_dv.fill(Vec3::ZERO);
-            for (bc, &raw) in break_work.iter_mut().zip(djn_raw_buf.iter()) {
-                let jn_new = (bc.jn_acc + raw * omega).max(0.0);
-                let djn = jn_new - bc.jn_acc;
-                bc.jn_acc = jn_new;
-                if djn != 0.0 {
-                    let abs_djn = djn.abs();
-                    if abs_djn > max_abs_djn {
-                        max_abs_djn = abs_djn;
+        let mut phase_jn = vec![0.0f32; break_work.len()];
+
+        let solve_inelastic_phase = |break_work: &[BreakContactWork],
+                                     prop_states: &mut [PropSolveState],
+                                     linear_vel: &mut Vec3,
+                                     angular_vel: &mut Vec3,
+                                     phase_jn: &mut [f32],
+                                     prop_dv: &mut [Vec3],
+                                     djn_raw_buf: &mut [f32]| {
+            phase_jn.fill(0.0);
+            for _ in 0..BREAK_JACOBI_ITERS {
+                let v_cur = *linear_vel;
+                let w_cur = *angular_vel;
+                let mut active_n = 0usize;
+                let mut max_compl_err = 0.0f32;
+                for ((bc, &jn_acc), djn_raw) in break_work
+                    .iter()
+                    .zip(phase_jn.iter())
+                    .zip(djn_raw_buf.iter_mut())
+                {
+                    let ps = &prop_states[bc.prop_slot];
+                    let v_rel = (v_cur + w_cur.cross(bc.r)) - ps.vel;
+                    let v_n = v_rel.dot(bc.normal);
+                    let raw = -v_n / bc.k_eff;
+                    *djn_raw = raw;
+                    let compl_err = if jn_acc > 0.0 {
+                        v_n.abs()
+                    } else {
+                        (-v_n).max(0.0)
+                    };
+                    if compl_err > max_compl_err {
+                        max_compl_err = compl_err;
                     }
-                    let dimp = bc.normal * djn;
-                    sum_imp += dimp;
-                    sum_ang_imp += bc.r.cross(dimp);
-                    prop_dv[bc.prop_slot] -= dimp * prop_states[bc.prop_slot].inv_mass;
+                    if jn_acc > 0.0 || raw > 0.0 {
+                        active_n += 1;
+                    }
+                }
+                if active_n == 0 {
+                    break;
+                }
+                let omega = 1.0 / (active_n as f32);
+                let mut sum_imp = Vec3::ZERO;
+                let mut sum_ang_imp = Vec3::ZERO;
+                let mut max_abs_djn = 0.0f32;
+                prop_dv.fill(Vec3::ZERO);
+                for ((bc, jn_acc), &raw) in break_work
+                    .iter()
+                    .zip(phase_jn.iter_mut())
+                    .zip(djn_raw_buf.iter())
+                {
+                    let jn_new = (*jn_acc + raw * omega).max(0.0);
+                    let djn = jn_new - *jn_acc;
+                    *jn_acc = jn_new;
+                    if djn != 0.0 {
+                        let abs_djn = djn.abs();
+                        if abs_djn > max_abs_djn {
+                            max_abs_djn = abs_djn;
+                        }
+                        let dimp = bc.normal * djn;
+                        sum_imp += dimp;
+                        sum_ang_imp += bc.r.cross(dimp);
+                        prop_dv[bc.prop_slot] -= dimp * prop_states[bc.prop_slot].inv_mass;
+                    }
+                }
+                *linear_vel += sum_imp * inv_mass;
+                let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, sum_ang_imp);
+                *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
+                for (ps, dv) in prop_states.iter_mut().zip(prop_dv.iter()) {
+                    ps.vel += *dv;
+                }
+                if max_compl_err < 1e-4 && max_abs_djn < 1e-3 {
+                    break;
                 }
             }
-            *linear_vel += sum_imp * inv_mass;
-            let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, sum_ang_imp);
+        };
+
+        // Stage 1: Inelastic compression solve (`v_n_target = 0.0`).
+        solve_inelastic_phase(
+            &break_work,
+            &mut prop_states,
+            linear_vel,
+            angular_vel,
+            &mut phase_jn,
+            &mut prop_dv,
+            &mut djn_raw_buf,
+        );
+        for (bc, &jn_c) in break_work.iter_mut().zip(phase_jn.iter()) {
+            bc.jn_acc = jn_c;
+        }
+
+        // Stage 2: Poisson restitution (`j_r = e * j_comp`) for non-self-blocking props,
+        // followed by inelastic non-penetration projection.
+        let mut rest_jn = vec![0.0f32; break_work.len()];
+        for (bc, rj) in break_work.iter().zip(rest_jn.iter_mut()) {
+            if bc.restitution > 0.0 && bc.jn_acc > 0.0 {
+                *rj = bc.restitution * bc.jn_acc;
+            }
+        }
+        for (p, ps) in prop_states.iter().enumerate() {
+            let mut sum_imp_p = Vec3::ZERO;
+            let mut sum_ang_p = Vec3::ZERO;
+            for (bc, &rj) in break_work.iter().zip(rest_jn.iter()) {
+                if bc.prop_slot == p && rj > 0.0 {
+                    let imp = bc.normal * rj;
+                    sum_imp_p += imp;
+                    sum_ang_p += bc.r.cross(imp);
+                }
+            }
+            if sum_imp_p == Vec3::ZERO && sum_ang_p == Vec3::ZERO {
+                continue;
+            }
+            let dv_car_p = sum_imp_p * inv_mass;
+            let dw_car_p =
+                world_inv_inertia_mul(rot, inv_inertia_local, sum_ang_p) * ANGULAR_IMPULSE_SCALE;
+            let dv_prop_p = -sum_imp_p * ps.inv_mass;
+            let v_car_tent = *linear_vel + dv_car_p;
+            let w_car_tent = *angular_vel + dw_car_p;
+            let v_prop_tent = ps.vel + dv_prop_p;
+            let self_blocked = break_work.iter().any(|bc| {
+                if bc.prop_slot != p {
+                    return false;
+                }
+                let dv_rel_p = (dv_car_p + dw_car_p.cross(bc.r)) - dv_prop_p;
+                let v_rel_tent = (v_car_tent + w_car_tent.cross(bc.r)) - v_prop_tent;
+                dv_rel_p.dot(bc.normal) < -1e-5 && v_rel_tent.dot(bc.normal) < -1e-5
+            });
+            if self_blocked {
+                for (bc, rj) in break_work.iter().zip(rest_jn.iter_mut()) {
+                    if bc.prop_slot == p {
+                        *rj = 0.0;
+                    }
+                }
+            }
+        }
+
+        let mut any_rest = false;
+        let mut sum_rest_imp = Vec3::ZERO;
+        let mut sum_rest_ang = Vec3::ZERO;
+        prop_dv.fill(Vec3::ZERO);
+        for (bc, &rj) in break_work.iter_mut().zip(rest_jn.iter()) {
+            if rj > 0.0 {
+                any_rest = true;
+                bc.jn_acc += rj;
+                let imp = bc.normal * rj;
+                sum_rest_imp += imp;
+                sum_rest_ang += bc.r.cross(imp);
+                prop_dv[bc.prop_slot] -= imp * prop_states[bc.prop_slot].inv_mass;
+            }
+        }
+        if any_rest {
+            *linear_vel += sum_rest_imp * inv_mass;
+            let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, sum_rest_ang);
             *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
             for (ps, dv) in prop_states.iter_mut().zip(prop_dv.iter()) {
                 ps.vel += *dv;
             }
-            if max_compl_err < 1e-4 && max_abs_djn < 1e-3 {
-                break;
+            solve_inelastic_phase(
+                &break_work,
+                &mut prop_states,
+                linear_vel,
+                angular_vel,
+                &mut phase_jn,
+                &mut prop_dv,
+                &mut djn_raw_buf,
+            );
+            for (bc, &jn_p) in break_work.iter_mut().zip(phase_jn.iter()) {
+                bc.jn_acc += jn_p;
             }
         }
     }
