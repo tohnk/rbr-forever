@@ -1,6 +1,6 @@
 # RSF RBR Reconstruction — Independent Reviewer & Correctness Auditor Workflow
 
-Updated: 2026-11-24  
+Updated: 2026-11-26  
 Project plan: [plan.md](plan.md) · Core RE workflow: [workflow.md](workflow.md) · Phases 1–4 archive: [plan-archive.md](plan-archive.md) · Audit archive: [audit-archive.md](audit-archive.md)
 
 This instruction file applies specifically to the **sandboxed GPT-6.2 Sol auditor** running via `scripts/opencode-sandbox` (loaded alongside your global `~/.config/opencode/AGENTS.md`). It is intentionally not named `AGENTS.md` so Antigravity and unsandboxed sessions do not auto-load it.
@@ -29,7 +29,7 @@ This instruction file applies specifically to the **sandboxed GPT-6.2 Sol audito
 | `REA / Ghidra` | `rea` MCP tools & `analysis/recovery/index.sqlite` | Ground-truth binary decompilation, VA verification, and constant/formula extraction. |
 | `clangd` | `clangd --check=<file>` | C/C++ diagnostics (when inspecting or writing C harnesses). |
 | `ASan/UBSan` | Sanitizer flags / scripts | Memory and UB checking under sanitizers. |
-| `lldb` | `lldb ./out/<name>` | Debugging native/generated binaries or crashes. |
+| `lldb` | `lldb ./out/<name>` (explicitly requested only) | Debugging native crashes when explicitly authorized by the user; do **not** invoke autonomously (use Rust/Python test instrumentation, counters, or Unicorn instead so macOS never pops up an interactive Developer Tools Access password dialog). |
 
 ---
 
@@ -40,6 +40,7 @@ This instruction file applies specifically to the **sandboxed GPT-6.2 Sol audito
 3. **One-way anti-circularity invariant (`workflow.md` §5):** Never propose editing `analysis/knowledge/{symbols,claims,gaps}.jsonl` just to mirror `ours.sqlite`, and never endorse a `/// Provenance:` tag without verifying the exact binary VA.
 4. **Read-only repository & approved scratch space:** Repository files are read-only (enforced by policy and Seatbelt). Place any temporary probe scripts or saved diagnostic outputs strictly under `out/opencode-sandbox/scratch/`. `CARGO_TARGET_DIR` is pre-set to `out/opencode-sandbox/cargo-target`; pass `--locked` when running Cargo (`cargo test --locked ...`, `cargo check --locked ...`).
 5. **Scope boundary:** Offline driving, hotlaps, classic + BTB/RX stages, NGP 7.5 physics, audio, pacenotes, HUD, replays/ghosts, Rally School, profiles, and launcher UI only. Online RSF servers/anti-cheat and RSF-encrypted stages are out of scope.
+6. **No autonomous `lldb` / interactive debugger attachment:** Do NOT invoke `lldb`, `debugserver`, or macOS process-control attach tools autonomously (they trigger blocking macOS Developer Tools Access password prompts and can stall unattended sessions). Use Rust/Python instrumentation, unit/property tests, or Unicorn differential scripts instead unless explicitly instructed otherwise.
 
 ---
 
