@@ -2089,6 +2089,191 @@ fn r6_same_prop_rebound_mixed_null_pair_and_shallow_wedge_convergence() {
     );
 }
 
+#[test]
+fn r7_singular_active_hessian_cycle_and_micro_radian_wedge_mode_preserved() {
+    // 1. Binary-aligned 3-face radial cycle on one 1,000 kg prop (`||Kd||_inf = 4.4e-16`):
+    //    initial dual active set has rank 1 < 2; LM semismooth Newton must converge cleanly
+    //    to the canonical 2,000.00 N·s impulse instead of falling back to 2,326.12 N·s.
+    let mut c_bin = base_cfg();
+    c_bin.cog_vf = Vec3::ZERO;
+    c_bin.chassis.beltline_z = 0.0;
+    c_bin.chassis.half_width = 0.75;
+    c_bin.chassis.front_y = -0.75 - 0.12;
+    let bp_bin = build_chassis_probes(&c_bin.chassis, c_bin.cog_vf);
+    let kind_1t = CollisionObjectKind::BreakableProp {
+        prop_id: 1,
+        mass_kg: 1_000.0,
+        very_soft: false,
+    };
+    let mut s_cyc = stage_from_root(empty_chunk());
+    for ix in [3usize, 5] {
+        let face = bp_bin[ix].point_vf * 0.5;
+        let n = -face.normalize();
+        let half = Vec3::new(1.0 / 64.0, 1.0 / 32.0, 1.0 / 64.0);
+        s_cyc.add_synthetic_oriented_box(face - n * half.x, half, n.y.atan2(n.x), 31, kind_1t);
+    }
+    s_cyc.add_synthetic_oriented_box(
+        Vec3::Y * 0.4,
+        Vec3::new(1.0 / 32.0, 1.0 / 64.0, 1.0 / 64.0),
+        0.0,
+        31,
+        kind_1t,
+    );
+    let (mut pos, mut v, mut w, mut f, mut t) = (
+        Vec3::ZERO,
+        Vec3::new(-0.392_307_82, 2.615_385_3, 0.0),
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    );
+    let mut broken = BTreeSet::new();
+    let rep = step_chassis_collision(
+        &s_cyc,
+        &c_bin.chassis,
+        c_bin.cog_vf,
+        c_bin.mass,
+        c_bin.inertia_diag,
+        FIXED_DT,
+        &mut pos,
+        Quat::IDENTITY,
+        &mut v,
+        &mut w,
+        &mut f,
+        &mut t,
+        &mut VehicleDamageState::default(),
+        &mut broken,
+        &mut Vec::new(),
+        &mut 1,
+    );
+    assert_eq!(rep.active_contacts, 3);
+    assert!(
+        broken.is_empty() && (rep.total_impulse_ns - 2_000.0).abs() < 0.05,
+        "3-face radial cycle must strip cancelling cycle to 2000.00 N·s without knockdown: total={:.3}, broken={broken:?}",
+        rep.total_impulse_ns
+    );
+
+    // 2. Micro-radian shallow wedges (`±3e-6`, `±2e-6`, `±1e-6 rad`, where `kappa(K) ~ 1.4e11..1.3e12`
+    //    yet `kappa(B) ~ 3.8e5..1.1e6`): unsquared SVD must preserve the real closing mode so
+    //    car velocity converges to `v_y ≈ -33.684 m/s` instead of dropping to `J = 0, v_y = -60 m/s`.
+    let mut c_w = base_cfg();
+    c_w.chassis.beltline_z = c_w.cog_vf.z;
+    let bp_w = build_chassis_probes(&c_w.chassis, c_w.cog_vf);
+    let expected_vy = -60.0 / (1.0 + 1_000.0 / c_w.mass);
+    for angle in [3e-6_f32, 2e-6, 1e-6] {
+        let mut s_w = stage_from_root(empty_chunk());
+        for i in [3usize, 5] {
+            let side = if i == 3 { 1.0f32 } else { -1.0 };
+            let yaw = -side * angle;
+            let normal = Quat::from_rotation_z(yaw) * (-side * Vec3::X);
+            let half = Vec3::new(0.012, 0.032, 0.015);
+            let face = (bp_w[i].point_vf - c_w.cog_vf) * 0.50;
+            s_w.add_synthetic_oriented_box(face - half.x * normal, half, yaw, 31, kind_1t);
+        }
+        let (mut pw, mut vw, mut ww, mut fw, mut tw) = (
+            Vec3::ZERO,
+            -60.0 * Vec3::Y,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let mut bw = BTreeSet::new();
+        let rep_w = step_chassis_collision(
+            &s_w,
+            &c_w.chassis,
+            c_w.cog_vf,
+            c_w.mass,
+            c_w.inertia_diag,
+            FIXED_DT,
+            &mut pw,
+            Quat::IDENTITY,
+            &mut vw,
+            &mut ww,
+            &mut fw,
+            &mut tw,
+            &mut VehicleDamageState::default(),
+            &mut bw,
+            &mut Vec::new(),
+            &mut 1,
+        );
+        assert_eq!(rep_w.active_contacts, 2);
+        assert!(
+            (vw.y - expected_vy).abs() < 0.05 && bw.contains(&1),
+            "angle={angle:e}: unsquared SVD must preserve micro-radian wedge mode (expected v_y={expected_vy:.4}, got {:.4}, broken={bw:?})",
+            vw.y
+        );
+    }
+
+    // 3. Rotated three-coplanar-wrench cycle (`yaw = 0.23`, `wz in {-0.08, 0, +0.08}`):
+    //    `f32` raycast quantization (`sigma_3 / sigma_1 ~ 6e-7`) must not trigger a giant
+    //    angular-noise impulse (`8e8 N·s`) or false knockdown at a 0.5 m/s crawl.
+    let mut c_rot = base_cfg();
+    c_rot.cog_vf.y += 0.05;
+    c_rot.chassis.beltline_z = c_rot.cog_vf.z;
+    let yaw = 0.23f32;
+    let q_rot = Quat::from_rotation_z(yaw);
+    let cog_rot = c_rot.cog_vf + Vec3::new(0.15, 0.17, 0.25);
+    let bp_rot = build_chassis_probes(&c_rot.chassis, c_rot.cog_vf);
+    let mut s_rot = stage_from_root(empty_chunk());
+    for i in [3usize, 5] {
+        let side = if i == 3 { 1.0f32 } else { -1.0 };
+        let local_yaw = -side * std::f32::consts::FRAC_PI_6;
+        let normal = Quat::from_rotation_z(local_yaw) * (-side * Vec3::X);
+        let half = Vec3::new(0.012, 0.032, 0.015);
+        let face = (bp_rot[i].point_vf - c_rot.cog_vf) * 0.50;
+        let center_local = face - half.x * normal;
+        s_rot.add_synthetic_oriented_box(
+            cog_rot + q_rot * center_local,
+            half,
+            yaw + local_yaw,
+            31,
+            kind_1t,
+        );
+    }
+    s_rot.add_synthetic_oriented_box(
+        cog_rot + q_rot * (0.45 * Vec3::Y),
+        Vec3::new(0.035, 0.025, 0.016),
+        yaw,
+        31,
+        kind_1t,
+    );
+    for (v_local, j_limit) in [(-0.5 * Vec3::Y, 700.0f32), (0.25 * Vec3::Y, 250.0f32)] {
+        for wz in [-0.08f32, 0.0, 0.08] {
+            let (mut pr, mut vr, mut wr, mut fr, mut tr) = (
+                cog_rot,
+                q_rot * v_local,
+                Vec3::new(0.0, 0.0, wz),
+                Vec3::ZERO,
+                Vec3::ZERO,
+            );
+            let mut br = BTreeSet::new();
+            let rep_r = step_chassis_collision(
+                &s_rot,
+                &c_rot.chassis,
+                c_rot.cog_vf,
+                c_rot.mass,
+                c_rot.inertia_diag,
+                FIXED_DT,
+                &mut pr,
+                q_rot,
+                &mut vr,
+                &mut wr,
+                &mut fr,
+                &mut tr,
+                &mut VehicleDamageState::default(),
+                &mut br,
+                &mut Vec::new(),
+                &mut 1,
+            );
+            assert_eq!(rep_r.active_contacts, 3);
+            assert!(
+                br.is_empty() && rep_r.total_impulse_ns < j_limit,
+                "rotated 3-coplanar cycle v={v_local:?} wz={wz}: f32 quantization must not cause giant impulse/knockdown: total={:.2}, broken={br:?}",
+                rep_r.total_impulse_ns
+            );
+        }
+    }
+}
+
 // ============================================================================
 // Property-Based Metamorphic & Invariant Suites (`proptest!`)
 // ============================================================================
