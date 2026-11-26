@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
 use rbr_formats::col::{
     Aabb, BrakeWall, BrakeWallSegment, BvhNodeKind, ColChunk, ColFile, ColTriangle, WaterVolume,
@@ -71,10 +71,53 @@ pub struct BrakeWallHit {
     /// Normalized `[0.0, 1.0]` penetration inside the `[inner, outer]` brake-wall ribbon quad
     /// (`0.0` at the inner edge, `1.0` at the outer wall) feeding `RBR!0x004e7ad0` `wall_friction`.
     pub ribbon_penetration: f32,
-    /// Penetration depth inside the outer `BrakeWallBuffer` boundary zone (m, `>= 0.0`).
+    /// Perpendicular distance (m, `>= 0.0`) from the query point to the outer brake-wall edge
+    /// (`RBR!0x004e4570` `param_2[5]`, passed into `RBR!0x00529640`).
+    pub dist_to_outer_m: f32,
+    /// Penetration depth inside the outer `BrakeWallBuffer` boundary zone (m, `>= 0.0`; always `0.0`
+    /// for `soft_only` segments).
     pub outer_penetration_m: f32,
-    /// `true` when bit `0x4000` marks a soft-only segment.
+    /// `true` when bit `0x4000` marks a non-blocking signal-only segment (`RBR!0x004e4570` / `0x004e3a10`).
     pub soft_only: bool,
+}
+
+/// Result of an OBB/sphere solid damping or spectator volume overlap (`RBR!0x004f3950`,
+/// `0x004f3030`, `0x004f2ce0`, `0x0052c220`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DampingVolumeHit {
+    /// World-space contact/application point inside the overlapping volume (m).
+    pub contact_pos: Vec3,
+    /// Unit push direction pointing out of the damping volume toward the vehicle.
+    pub push_normal: Vec3,
+    /// Normalized immersion depth in `[0.0, 1.0]` (`RBR!0x0052c220` `*(entry + 0x30)`).
+    pub depth_01: f32,
+    /// Overlap volume factor (`RBR!0x0052c220` `*(entry + 0x38)`): `clamp(v * 0.5, 0..1) * 5000 N`.
+    pub volume_factor: f32,
+    /// Authored `.trk` `surface_flag` (`200` = spectator boundary zone).
+    pub surface_flag: u8,
+    /// `true` when this volume is a spectator safety zone (`surface_flag == 200`).
+    pub is_spectator: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DampingVolumeShape {
+    Obb {
+        center: Vec3,
+        axes: [Vec3; 3],
+        half_extents: Vec3,
+    },
+    Sphere {
+        center: Vec3,
+        radius: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DampingVolume {
+    shape: DampingVolumeShape,
+    aabb: Aabb,
+    surface_flag: u8,
+    is_spectator: bool,
 }
 
 /// Result of a segment/ray collision hit against the stage `.col` mesh + `.mat` surface map.
@@ -190,6 +233,7 @@ pub struct StageCollision {
     material_set: Option<MaterialSet>,
     btb_bvh: Option<BtbCollisionBvh>,
     props_bvh: TracksideCollisionBvh,
+    damping_volumes: Vec<DampingVolume>,
     breakable_props: HashMap<u32, BreakablePropSpec>,
     brake_wall: Option<BrakeWall>,
     water_volumes: Vec<WaterVolumeEntry>,
@@ -350,8 +394,11 @@ impl StageCollision {
         stage.set_wet_weather_active(weather.eq_ignore_ascii_case("wet"));
 
         // Load sibling trackside `.trk` shape collision meshes (`RBR!0x0046e300`) and `.fnc`
-        // stage fences (`RBR!0x006038c0`) into the unified trackside prop BVH.
+        // stage fences (`RBR!0x006038c0`) into the unified trackside prop BVH, solid damping
+        // volume list (`RBR!0x004f3950`), and breakable prop metadata map.
         let mut prop_tris = Vec::new();
+        let mut damping_volumes = Vec::new();
+        let mut breakable_props = HashMap::new();
         let mut next_prop_id = 1u32;
         let mut instance_count = 0usize;
 
@@ -364,6 +411,8 @@ impl StageCollision {
                 &trk,
                 &stage.surfaces,
                 &mut prop_tris,
+                &mut damping_volumes,
+                &mut breakable_props,
                 &mut next_prop_id,
                 &mut instance_count,
             );
@@ -377,12 +426,15 @@ impl StageCollision {
             append_fnc_props(
                 &fnc,
                 &mut prop_tris,
+                &mut breakable_props,
                 &mut next_prop_id,
                 &mut instance_count,
             );
         }
 
         stage.props_bvh = build_prop_bvh(prop_tris, instance_count);
+        stage.damping_volumes = damping_volumes;
+        stage.breakable_props = breakable_props;
         Ok(stage)
     }
 
@@ -416,10 +468,14 @@ impl StageCollision {
         let mut prop_instances = 0usize;
 
         for obj in &btb.objects {
-            // `rbr_rx.dll!0x10022770` (`col.cpp!LoadGeometry`): visible `CollisionModel == 0`
-            // objects feed static `.col` terrain geometry.
-            // `rbr_rx.dll!0x1001dee0` (`WriteKSH`): `CollisionModel == 1 | 2` objects (often
-            // invisible `obj_coll_*` proxies with `colBox`) feed solid/moveable KSH props.
+            // `rbr_rx.dll!0x1001eaa0` (`RXTRACK::LoadGeometry`, asm `0x1001efbc..0x1001f082`)
+            // pushes ONLY `Visible != 0` objects into `this + 0xc60`, which `0x1001fff0` passes to
+            // `0x10022c10 -> 0x10022bb0 -> 0x10022770` (`col.cpp!LoadGeometry`, gated on
+            // `CollisionModel == 0`). Invisible `CollisionModel == 0` entries are never added to
+            // `this + 0xc60` in shipped `rbr_rx.dll`.
+            // `rbr_rx.dll!0x1001dee0` (`WriteKSH`): runs BEFORE the `Visible` gate for
+            // `CollisionModel == 1 | 2` objects (often invisible `obj_coll_*` proxies with
+            // `colBox`) and sets the movable flag strictly from `CollisionModel == 1`.
             if obj.collision_model == 0 && obj.visible {
                 let mesh_opt = mesh_cache
                     .entry(obj.file_stem.clone())
@@ -527,16 +583,12 @@ impl StageCollision {
                     .and_then(|raw| parse_xforms(&raw).ok())
                     .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array()]);
 
-                let is_moveable = obj.collision_model == 1 || obj.moveable;
+                // `rbr_rx.dll!0x1001dee0` (`WriteKSH`): movable flag is strictly
+                // `*(int *)(obj + 0x64) == 1` (`CollisionModel == 1`), never `CollisionModel == 2`.
+                let is_moveable = obj.collision_model == 1;
                 let local_size = (bmax - bmin).abs();
-                let box_vol = (local_size.x * local_size.y * local_size.z).max(0.01);
-                let prop_mass_kg = (box_vol * 95.0).clamp(6.0, 90.0);
-                let very_soft = prop_mass_kg < 25.0;
-                let half_extents_phys = Vec3::new(
-                    (local_size.x * 0.5).clamp(0.04, 2.0),
-                    (local_size.z * 0.5).clamp(0.04, 2.0),
-                    (local_size.y * 0.5).clamp(0.04, 2.0),
-                );
+                let local_half_btb = local_size * 0.5;
+                let base_box_vol = (local_size.x * local_size.y * local_size.z).max(0.01);
                 let low_stem = obj.file_stem.to_ascii_lowercase();
                 let color_rgb = if low_stem.contains("bale") || low_stem.contains("hay") {
                     [0.78, 0.66, 0.28]
@@ -550,6 +602,24 @@ impl StageCollision {
                     let prop_id = next_prop_id;
                     next_prop_id = next_prop_id.saturating_add(1);
                     prop_instances += 1;
+
+                    // Extract full 3D column scales and orthonormal basis in RH Z-up physics space
+                    // matching `rbr_rx.dll!0x1001dee0` (BTB X -> phys X, BTB Z -> phys Y, BTB Y -> phys Z).
+                    let ax_p = render_to_phys(m.transform_vector3(Vec3::X));
+                    let ay_p = render_to_phys(m.transform_vector3(Vec3::Z));
+                    let az_p = render_to_phys(m.transform_vector3(Vec3::Y));
+                    let sx = ax_p.length().max(1e-4);
+                    let sy = ay_p.length().max(1e-4);
+                    let sz = az_p.length().max(1e-4);
+                    let half_extents_phys = Vec3::new(
+                        (local_half_btb.x * sx).max(0.04),
+                        (local_half_btb.z * sy).max(0.04),
+                        (local_half_btb.y * sz).max(0.04),
+                    );
+                    let scaled_vol = (base_box_vol * sx * sy * sz).max(0.01);
+                    let prop_mass_kg = (scaled_vol * 95.0).clamp(6.0, 90.0);
+                    let very_soft = prop_mass_kg < 25.0;
+
                     let kind = if is_moveable {
                         CollisionObjectKind::BreakableProp {
                             prop_id,
@@ -576,13 +646,12 @@ impl StageCollision {
                     });
                     if is_moveable {
                         let center_phys = c.iter().copied().sum::<Vec3>() * 0.125;
-                        let fwd_btb = m.transform_vector3(Vec3::Z);
-                        let yaw_phys = fwd_btb.z.atan2(fwd_btb.x) - std::f32::consts::FRAC_PI_2;
+                        let rot_phys = orthonormal_quat_from_axes(ax_p, ay_p, az_p);
                         breakable_props.insert(
                             prop_id,
                             BreakablePropSpec {
                                 center_phys,
-                                rot_phys: Quat::from_rotation_z(yaw_phys),
+                                rot_phys,
                                 half_extents: half_extents_phys,
                                 mass_kg: prop_mass_kg,
                                 color_rgb,
@@ -603,6 +672,7 @@ impl StageCollision {
             material_set: None,
             btb_bvh: Some(btb_bvh),
             props_bvh,
+            damping_volumes: Vec::new(),
             breakable_props,
             brake_wall: None,
             water_volumes: Vec::new(),
@@ -678,6 +748,7 @@ impl StageCollision {
             material_set,
             btb_bvh: None,
             props_bvh: TracksideCollisionBvh::default(),
+            damping_volumes: Vec::new(),
             breakable_props: HashMap::new(),
             brake_wall,
             water_volumes,
@@ -740,6 +811,12 @@ impl StageCollision {
         self.breakable_props.len()
     }
 
+    /// Number of registered solid OBB/sphere damping and spectator volumes (`RBR!0x004f3950`).
+    #[must_use]
+    pub fn damping_volume_count(&self) -> usize {
+        self.damping_volumes.len()
+    }
+
     /// Number of decoded 2D `.col` brake-wall segments.
     #[must_use]
     pub fn brake_wall_segment_count(&self) -> usize {
@@ -781,7 +858,8 @@ impl StageCollision {
     }
 
     /// Appends a synthetic axis-aligned box obstacle (in RH Z-up space) into the trackside prop
-    /// BVH and rebuilds the prop BVH. Useful for deterministic collision & damage tests.
+    /// BVH (or solid damping/spectator volume list for `SoftDampingProp` / `SpectatorZone`) and
+    /// rebuilds the prop BVH. Useful for deterministic collision & damage tests.
     pub fn add_synthetic_prop_box(
         &mut self,
         min: Vec3,
@@ -794,23 +872,78 @@ impl StageCollision {
             | CollisionObjectKind::SpectatorZone { prop_id } => prop_id,
             _ => (self.props_bvh.instance_count as u32).saturating_add(1),
         };
+        let bmin = min.min(max);
+        let bmax = min.max(max);
+        if matches!(
+            kind,
+            CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. }
+        ) {
+            let center = (bmin + bmax) * 0.5;
+            let half_extents = ((bmax - bmin) * 0.5).max(Vec3::splat(1e-3));
+            let is_spectator = matches!(kind, CollisionObjectKind::SpectatorZone { .. })
+                || surface_id == SURFACE_FLAG_SPECTATOR;
+            self.damping_volumes.push(DampingVolume {
+                shape: DampingVolumeShape::Obb {
+                    center,
+                    axes: [Vec3::X, Vec3::Y, Vec3::Z],
+                    half_extents,
+                },
+                aabb: Aabb {
+                    min: bmin.to_array(),
+                    max: bmax.to_array(),
+                },
+                surface_flag: if is_spectator {
+                    SURFACE_FLAG_SPECTATOR
+                } else {
+                    surface_id
+                },
+                is_spectator,
+            });
+            self.props_bvh.instance_count += 1;
+            return;
+        }
         let corners = [
-            Vec3::new(min.x, min.y, min.z),
-            Vec3::new(max.x, min.y, min.z),
-            Vec3::new(min.x, max.y, min.z),
-            Vec3::new(max.x, max.y, min.z),
-            Vec3::new(min.x, min.y, max.z),
-            Vec3::new(max.x, min.y, max.z),
-            Vec3::new(min.x, max.y, max.z),
-            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(bmin.x, bmin.y, bmin.z),
+            Vec3::new(bmax.x, bmin.y, bmin.z),
+            Vec3::new(bmin.x, bmax.y, bmin.z),
+            Vec3::new(bmax.x, bmax.y, bmin.z),
+            Vec3::new(bmin.x, bmin.y, bmax.z),
+            Vec3::new(bmax.x, bmin.y, bmax.z),
+            Vec3::new(bmin.x, bmax.y, bmax.z),
+            Vec3::new(bmax.x, bmax.y, bmax.z),
         ];
+        if let CollisionObjectKind::BreakableProp {
+            prop_id: pid,
+            mass_kg,
+            very_soft,
+        } = kind
+        {
+            let center = (bmin + bmax) * 0.5;
+            let half_extents = ((bmax - bmin) * 0.5).max(Vec3::splat(0.04));
+            self.breakable_props.insert(
+                pid,
+                BreakablePropSpec {
+                    center_phys: center,
+                    rot_phys: Quat::IDENTITY,
+                    half_extents,
+                    mass_kg,
+                    color_rgb: if very_soft {
+                        [0.92, 0.42, 0.14]
+                    } else {
+                        [0.78, 0.66, 0.28]
+                    },
+                    is_fence: half_extents.x < 0.15 && half_extents.y < 0.15,
+                },
+            );
+        }
         push_box_triangles(&corners, surface_id, kind, prop_id, &mut self.props_bvh.tris);
         self.props_bvh.instance_count += 1;
         let tris = std::mem::take(&mut self.props_bvh.tris);
         self.props_bvh = build_prop_bvh(tris, self.props_bvh.instance_count);
     }
 
-    /// Appends a synthetic rotated box (e.g. an angled bank or wall) into the trackside prop BVH.
+    /// Appends a synthetic rotated box (e.g. an angled bank or wall) into the trackside prop BVH
+    /// (or solid damping/spectator volume list for `SoftDampingProp` / `SpectatorZone`).
     pub fn add_synthetic_oriented_box(
         &mut self,
         center: Vec3,
@@ -825,9 +958,35 @@ impl StageCollision {
             _ => (self.props_bvh.instance_count as u32).saturating_add(1),
         };
         let rot = Quat::from_rotation_z(yaw_rad);
-        let hx = half_extents.x;
-        let hy = half_extents.y;
-        let hz = half_extents.z;
+        let hx = half_extents.x.abs();
+        let hy = half_extents.y.abs();
+        let hz = half_extents.z.abs();
+        if matches!(
+            kind,
+            CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. }
+        ) {
+            let axes = [rot * Vec3::X, rot * Vec3::Y, rot * Vec3::Z];
+            let he = Vec3::new(hx, hy, hz).max(Vec3::splat(1e-3));
+            let aabb = obb_world_aabb(center, axes, he);
+            let is_spectator = matches!(kind, CollisionObjectKind::SpectatorZone { .. })
+                || surface_id == SURFACE_FLAG_SPECTATOR;
+            self.damping_volumes.push(DampingVolume {
+                shape: DampingVolumeShape::Obb {
+                    center,
+                    axes,
+                    half_extents: he,
+                },
+                aabb,
+                surface_flag: if is_spectator {
+                    SURFACE_FLAG_SPECTATOR
+                } else {
+                    surface_id
+                },
+                is_spectator,
+            });
+            self.props_bvh.instance_count += 1;
+            return;
+        }
         let local = [
             Vec3::new(-hx, -hy, -hz),
             Vec3::new(hx, -hy, -hz),
@@ -850,14 +1009,14 @@ impl StageCollision {
                 BreakablePropSpec {
                     center_phys: center,
                     rot_phys: rot,
-                    half_extents,
+                    half_extents: Vec3::new(hx, hy, hz),
                     mass_kg,
                     color_rgb: if very_soft {
                         [0.92, 0.42, 0.14]
                     } else {
                         [0.78, 0.66, 0.28]
                     },
-                    is_fence: half_extents.x < 0.15 && half_extents.y < 0.15,
+                    is_fence: hx < 0.15 && hy < 0.15,
                 },
             );
         }
@@ -940,9 +1099,15 @@ impl StageCollision {
     /// Queries the water immersion depth (m, `>= 0.0`) at `pos_phys` against `.col` water volumes
     /// (`RichardBurnsRally_SSE.exe!0x004fb110` / `0x004e7ad0` / `0x004fdff0`).
     ///
+    /// Stays monotonically active below a selected water surface (rejecting only when a solid
+    /// terrain deck intervenes above a deep `> 3.5 m` point, e.g. under a stacked bridge).
+    ///
     /// Provenance: rbr_sse_non4gb:0x004fb110, rbr_sse_non4gb:0x004fb220, rbr_sse_non4gb:0x004fdff0
     #[must_use]
     pub fn query_water_depth(&self, pos_phys: Vec3) -> f32 {
+        if !pos_phys.is_finite() {
+            return 0.0;
+        }
         let mut best_depth = 0.0f32;
         let active_wet = if self.wet_weather_active {
             self.wet_water_volumes.as_slice()
@@ -959,41 +1124,111 @@ impl StageCollision {
             }
             if let Some(surface_z) = wv.volume.surface_z_if_inside(pos_phys.x, pos_phys.y) {
                 let depth = surface_z - pos_phys.z;
-                if depth > 0.0 && depth < 3.5 {
-                    best_depth = best_depth.max(depth);
+                if depth > 0.0 && depth.is_finite() {
+                    let occluded_by_ceiling = depth > 3.5
+                        && self
+                            .raycast_segment(
+                                Vec3::new(pos_phys.x, pos_phys.y, pos_phys.z + 0.05),
+                                Vec3::new(pos_phys.x, pos_phys.y, surface_z - 0.05),
+                            )
+                            .is_some();
+                    if !occluded_by_ceiling {
+                        best_depth = best_depth.max(depth);
+                    }
                 }
             }
         }
         best_depth
     }
 
-    /// Queries the `.col` 2D brake-wall BVH (`RBR!0x004e3f10`, `0x004e3a10`, `0x004e4570`) around `pos_xy`.
+    /// Queries solid `.trk` bounds-only OBB/sphere damping and spectator volumes overlapping the
+    /// vehicle's oriented bounding box (`RBR!0x004f3950`, `0x004f3030`, `0x004f2ce0`).
     ///
-    /// Tests BOTH:
-    /// 1. Exact 4-edge convex quad containment inside `[inner_a, outer_a, inner_b, outer_b]`
-    ///    yielding `ribbon_penetration` in `[0.0, 1.0]` for `RBR!0x004e7ad0` (`wall_friction`), and
-    /// 2. Outer wall proximity within `buffer_m` (`BrakeWallBuffer = 2.0 m`) yielding
-    ///    `outer_penetration_m` for the outer stage boundary restoring stop.
+    /// Returns up to 8 simultaneous overlapping volumes (matching `0x004f3950`'s 8-slot cap).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f3950, rbr_sse_non4gb:0x004f3030, rbr_sse_non4gb:0x004f2ce0
+    #[must_use]
+    pub fn query_damping_volumes(
+        &self,
+        car_center: Vec3,
+        car_rot: Quat,
+        car_half_extents: Vec3,
+    ) -> Vec<DampingVolumeHit> {
+        let mut hits = Vec::new();
+        if self.damping_volumes.is_empty()
+            || !car_center.is_finite()
+            || !car_rot.is_finite()
+            || !car_half_extents.is_finite()
+        {
+            return hits;
+        }
+        let rot = normalize_quat_or_identity(car_rot);
+        let car_axes = [rot * Vec3::X, rot * Vec3::Y, rot * Vec3::Z];
+        let car_he = car_half_extents.abs().max(Vec3::splat(1e-3));
+        let car_aabb = obb_world_aabb(car_center, car_axes, car_he);
+
+        for vol in &self.damping_volumes {
+            if hits.len() >= 8 {
+                break;
+            }
+            if !aabbs_overlap(&car_aabb, &vol.aabb) {
+                continue;
+            }
+            let overlap = match vol.shape {
+                DampingVolumeShape::Obb {
+                    center,
+                    axes,
+                    half_extents,
+                } => overlap_obb_obb(car_center, car_axes, car_he, center, axes, half_extents),
+                DampingVolumeShape::Sphere { center, radius } => {
+                    overlap_obb_sphere(car_center, car_axes, car_he, center, radius)
+                }
+            };
+            if let Some((contact_pos, push_normal, depth_01, volume_factor)) = overlap {
+                hits.push(DampingVolumeHit {
+                    contact_pos,
+                    push_normal,
+                    depth_01,
+                    volume_factor,
+                    surface_flag: vol.surface_flag,
+                    is_spectator: vol.is_spectator,
+                });
+            }
+        }
+        hits
+    }
+
+    /// Queries the `.col` 2D brake-wall BVH (`RBR!0x004e4570` / `0x004e3dc0`) at `pos_xy`.
+    ///
+    /// Tests exact 4-edge convex quad containment inside `[inner_a, outer_a, inner_b, outer_b]`,
+    /// returning `ribbon_penetration` in `[0.0, 1.0]`, `dist_to_outer_m >= 0.0`, and
+    /// `outer_penetration_m = (buffer_m - dist_to_outer_m).max(0.0)` (always `0.0` for `soft_only`
+    /// segments, and never overwriting `ribbon_penetration`).
+    ///
+    /// Uses unbounded-depth stack + unique-node visited tracking so deep trees (depth >= 64) and
+    /// DAGs with shared subtrees never silently drop reachable leaves.
     ///
     /// Provenance: rbr_sse_non4gb:0x004e3f10, rbr_sse_non4gb:0x004e3a10, rbr_sse_non4gb:0x004e4570
     #[must_use]
     pub fn query_brake_wall(&self, pos_xy: Vec2, buffer_m: f32) -> Option<BrakeWallHit> {
+        if !pos_xy.is_finite() || !buffer_m.is_finite() {
+            return None;
+        }
         let bw = self.brake_wall.as_ref()?;
         if bw.nodes.is_empty() {
             return None;
         }
-        let search_half = buffer_m + 10.0;
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
+        let search_half = buffer_m.max(0.0) + 10.0;
+        let mut stack = NodeStack::new();
+        let mut visited = VisitedBitset::new(bw.nodes.len());
+        stack.push(0);
 
         let mut best: Option<BrakeWallHit> = None;
-        let max_visits = bw.nodes.len().saturating_mul(2).max(64);
-        let mut visits = 0usize;
-        while sp > 0 && visits < max_visits {
-            visits += 1;
-            sp -= 1;
-            let Some(node) = bw.nodes.get(stack[sp]) else {
+        while let Some(node_idx) = stack.pop() {
+            if !visited.test_and_set(node_idx) {
+                continue;
+            }
+            let Some(node) = bw.nodes.get(node_idx) else {
                 continue;
             };
             if (pos_xy.x - node.center[0]).abs() > node.half_extents[0] + search_half
@@ -1002,16 +1237,31 @@ impl StageCollision {
                 continue;
             }
             if node.leaf_count > 0 {
-                let slice = &bw.leaf_segment_indices[node.leaf_start..node.leaf_start + node.leaf_count];
+                let Some(end) = node.leaf_start.checked_add(node.leaf_count) else {
+                    continue;
+                };
+                let Some(slice) = bw.leaf_segment_indices.get(node.leaf_start..end) else {
+                    continue;
+                };
                 for &seg_idx in slice {
-                    let seg = bw.segments[seg_idx];
+                    let Some(&seg) = bw.segments.get(seg_idx) else {
+                        continue;
+                    };
                     let v0 = Vec2::from(seg.inner_a);
                     let v1 = Vec2::from(seg.outer_a);
                     let v2 = Vec2::from(seg.inner_b);
                     let v3 = Vec2::from(seg.outer_b);
                     let n = Vec2::from(seg.inward_normal);
+                    if !(v0.is_finite()
+                        && v1.is_finite()
+                        && v2.is_finite()
+                        && v3.is_finite()
+                        && n.is_finite())
+                    {
+                        continue;
+                    }
 
-                    // 1. Exact 4-edge brake-wall quad test (`RBR!0x004e4570`):
+                    // Exact 4-edge brake-wall quad test (`RBR!0x004e4570`):
                     let ex1 = v1.x - v0.x;
                     let ey1 = v1.y - v0.y;
                     let ey2 = v3.y - v1.y;
@@ -1024,64 +1274,144 @@ impl StageCollision {
                         && py * nx + px * ey2 > 0.0
                         && qy * -(v2.x - v3.x) + qx * (v2.y - v3.y) > 0.0
                         && qy * -(v0.x - v2.x) + qx * (v0.y - v2.y) > 0.0;
+                    if !inside_quad {
+                        continue;
+                    }
 
-                    let signed_dist = (pos_xy - v1).dot(n);
+                    let signed_dist = (pos_xy - v1).dot(n).max(0.0);
                     let along_w = -(n.y * ey1 + n.x * ex1);
-                    let ribbon_pen = if inside_quad && along_w > 1e-4 {
+                    let ribbon_pen = if along_w > 1e-4 {
                         (1.0 - signed_dist / along_w).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-
-                    // 2. Outer wall boundary buffer (`-8.0 m .. buffer_m`).
-                    let ab = v3 - v1;
-                    let ab_len_sq = ab.length_squared();
-                    let u = if ab_len_sq > 1e-4 {
-                        (pos_xy - v1).dot(ab) / ab_len_sq
-                    } else {
-                        -1.0
-                    };
-                    let outer_pen = if (-0.05..=1.05).contains(&u)
-                        && (-8.0..buffer_m).contains(&signed_dist)
-                    {
+                    let outer_pen = if !seg.soft_only && buffer_m > 0.0 && signed_dist < buffer_m {
                         (buffer_m - signed_dist).max(0.0)
                     } else {
                         0.0
                     };
 
-                    if ribbon_pen > 0.0 || outer_pen > 0.0 {
-                        let cand = BrakeWallHit {
-                            inward_normal: n,
-                            ribbon_penetration: if outer_pen > 0.0 {
-                                ribbon_pen.max(1.0)
-                            } else {
-                                ribbon_pen
-                            },
-                            outer_penetration_m: outer_pen,
-                            soft_only: seg.soft_only,
-                        };
-                        let better = best.as_ref().is_none_or(|prev| {
-                            cand.outer_penetration_m > prev.outer_penetration_m
-                                || (cand.outer_penetration_m == prev.outer_penetration_m
-                                    && cand.ribbon_penetration > prev.ribbon_penetration)
-                        });
-                        if better {
-                            best = Some(cand);
-                        }
+                    let cand = BrakeWallHit {
+                        inward_normal: n,
+                        ribbon_penetration: ribbon_pen,
+                        dist_to_outer_m: signed_dist,
+                        outer_penetration_m: outer_pen,
+                        soft_only: seg.soft_only,
+                    };
+                    let better = best.as_ref().is_none_or(|prev| {
+                        // Prefer blocking segments over signal-only segments, then higher penetration.
+                        (!cand.soft_only && prev.soft_only)
+                            || (cand.soft_only == prev.soft_only
+                                && (cand.outer_penetration_m > prev.outer_penetration_m
+                                    || (cand.outer_penetration_m == prev.outer_penetration_m
+                                        && cand.ribbon_penetration > prev.ribbon_penetration)))
+                    });
+                    if better {
+                        best = Some(cand);
                     }
                 }
             } else {
-                if let Some(l) = node.left_child
-                    && sp < stack.len()
-                {
-                    stack[sp] = l;
-                    sp += 1;
+                if let Some(l) = node.left_child {
+                    stack.push(l);
                 }
-                if let Some(r) = node.right_child
-                    && sp < stack.len()
-                {
-                    stack[sp] = r;
-                    sp += 1;
+                if let Some(r) = node.right_child {
+                    stack.push(r);
+                }
+            }
+        }
+        best
+    }
+
+    /// Swept 2D outer brake-wall edge crossing test (`RBR!0x004e3a10`): returns the earliest
+    /// crossing `(hit_xy, inward_normal, t)` along `prev_xy -> cur_xy` against non-`soft_only`
+    /// (`(flag & 0x4000) == 0`) outer brake-wall edges.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004e3a10
+    #[must_use]
+    pub fn query_brake_wall_outer_crossing(
+        &self,
+        prev_xy: Vec2,
+        cur_xy: Vec2,
+    ) -> Option<(Vec2, Vec2, f32)> {
+        if !prev_xy.is_finite() || !cur_xy.is_finite() {
+            return None;
+        }
+        let d = cur_xy - prev_xy;
+        if d.length_squared() <= 1e-10 {
+            return None;
+        }
+        let bw = self.brake_wall.as_ref()?;
+        if bw.nodes.is_empty() {
+            return None;
+        }
+        let seg_min = prev_xy.min(cur_xy);
+        let seg_max = prev_xy.max(cur_xy);
+        let seg_center = (seg_min + seg_max) * 0.5;
+        let seg_half = (seg_max - seg_min) * 0.5 + Vec2::splat(2.0);
+
+        let mut stack = NodeStack::new();
+        let mut visited = VisitedBitset::new(bw.nodes.len());
+        stack.push(0);
+
+        let mut best: Option<(Vec2, Vec2, f32)> = None;
+        while let Some(node_idx) = stack.pop() {
+            if !visited.test_and_set(node_idx) {
+                continue;
+            }
+            let Some(node) = bw.nodes.get(node_idx) else {
+                continue;
+            };
+            if (seg_center.x - node.center[0]).abs() > node.half_extents[0] + seg_half.x
+                || (seg_center.y - node.center[1]).abs() > node.half_extents[1] + seg_half.y
+            {
+                continue;
+            }
+            if node.leaf_count > 0 {
+                let Some(end) = node.leaf_start.checked_add(node.leaf_count) else {
+                    continue;
+                };
+                let Some(slice) = bw.leaf_segment_indices.get(node.leaf_start..end) else {
+                    continue;
+                };
+                for &seg_idx in slice {
+                    let Some(&seg) = bw.segments.get(seg_idx) else {
+                        continue;
+                    };
+                    if seg.soft_only {
+                        continue;
+                    }
+                    let a = Vec2::from(seg.outer_a);
+                    let b = Vec2::from(seg.outer_b);
+                    let edge = b - a;
+                    let edge_len_sq = edge.length_squared();
+                    if !edge_len_sq.is_finite() || edge_len_sq <= 1e-10 {
+                        continue;
+                    }
+                    let inv_len = edge_len_sq.sqrt().recip();
+                    let n = Vec2::new(edge.y * inv_len, -edge.x * inv_len);
+                    let denom = d.dot(n);
+                    if denom.abs() <= 1e-6 {
+                        continue;
+                    }
+                    let d0 = (prev_xy - a).dot(n);
+                    let d1 = (cur_xy - a).dot(n);
+                    // Only catch crossing across the outer line (outward `d0 >= 0 && d1 < 0`, or vice versa).
+                    if !((d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0)) {
+                        continue;
+                    }
+                    let t = (-d0 / denom).clamp(0.0, 1.0);
+                    let hit = prev_xy + d * t;
+                    let proj = (hit - a).dot(edge);
+                    if proj >= 0.0 && proj <= edge_len_sq && best.is_none_or(|b| t < b.2) {
+                        best = Some((hit, n, t));
+                    }
+                }
+            } else {
+                if let Some(l) = node.left_child {
+                    stack.push(l);
+                }
+                if let Some(r) = node.right_child {
+                    stack.push(r);
                 }
             }
         }
@@ -1098,8 +1428,11 @@ impl StageCollision {
         end: Vec3,
         ignored_props: &BTreeSet<u32>,
     ) -> Option<ChassisHit> {
+        if !start.is_finite() || !end.is_finite() {
+            return None;
+        }
         let terrain_hit = self.raycast_segment(start, end);
-        let max_t = terrain_hit.as_ref().map_or(1.000_01, |h| h.t);
+        let max_t = terrain_hit.as_ref().map_or(1.0, |h| h.t);
         if let Some(prop_hit) = self.raycast_props(start, end, max_t, ignored_props) {
             return Some(prop_hit);
         }
@@ -1116,11 +1449,11 @@ impl StageCollision {
         max_t: f32,
         ignored_props: &BTreeSet<u32>,
     ) -> Option<ChassisHit> {
-        if self.props_bvh.nodes.is_empty() {
+        if self.props_bvh.nodes.is_empty() || !start.is_finite() || !end.is_finite() {
             return None;
         }
         let dir = end - start;
-        if dir.length_squared() <= 1e-12 {
+        if !dir.is_finite() || dir.length_squared() <= 1e-12 {
             return None;
         }
         let inv_dir = Vec3::new(
@@ -1129,31 +1462,32 @@ impl StageCollision {
             if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { f32::INFINITY },
         );
 
-        let mut best_t = max_t;
+        let mut best_t = max_t.min(1.0);
         let mut best_normal = Vec3::Z;
         let mut best_tri_idx = 0usize;
         let mut found = false;
 
-        let mut stack = [0usize; 96];
-        let mut sp = 1usize;
-        stack[0] = 0;
+        let mut stack = NodeStack::new();
+        stack.push(0);
 
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.props_bvh.nodes[stack[sp]];
+        while let Some(node_idx) = stack.pop() {
+            let Some(node) = self.props_bvh.nodes.get(node_idx) else {
+                continue;
+            };
             if !ray_intersects_aabb(start, inv_dir, best_t, &node.aabb) {
                 continue;
             }
             match node.kind {
                 BtbNodeKind::Internal { left, right } => {
-                    if sp + 2 <= stack.len() {
-                        stack[sp] = left;
-                        stack[sp + 1] = right;
-                        sp += 2;
-                    }
+                    stack.push(left);
+                    stack.push(right);
                 }
                 BtbNodeKind::Leaf { start: s, count } => {
-                    for idx in s..s + count {
+                    let end = s.saturating_add(count).min(self.props_bvh.tris.len());
+                    if s >= end {
+                        continue;
+                    }
+                    for idx in s..end {
                         let tri = &self.props_bvh.tris[idx];
                         if tri.prop_id != 0 && ignored_props.contains(&tri.prop_id) {
                             continue;
@@ -1176,6 +1510,9 @@ impl StageCollision {
         }
         let tri = &self.props_bvh.tris[best_tri_idx];
         let pos = start + dir * best_t;
+        if !pos.is_finite() {
+            return None;
+        }
         let mut normal = best_normal.normalize_or(Vec3::Z);
         if normal.dot(dir) > 0.0 {
             normal = -normal;
@@ -1202,6 +1539,9 @@ impl StageCollision {
     /// (`t` in `[0.0, 1.0]`).
     #[must_use]
     pub fn raycast_segment(&self, start: Vec3, end: Vec3) -> Option<SurfaceHit> {
+        if !start.is_finite() || !end.is_finite() {
+            return None;
+        }
         if let Some(btb) = &self.btb_bvh {
             return self.raycast_btb(btb, start, end);
         }
@@ -1210,7 +1550,7 @@ impl StageCollision {
         }
         let dir = end - start;
         let len_sq = dir.length_squared();
-        if len_sq <= 1e-12 {
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
             return None;
         }
         let inv_dir = Vec3::new(
@@ -1220,7 +1560,7 @@ impl StageCollision {
         );
 
         let mut best = BestHit {
-            t: 1.000_01,
+            t: 1.0,
             b1: 0.0,
             b2: 0.0,
             normal: Vec3::Z,
@@ -1229,24 +1569,20 @@ impl StageCollision {
             found: false,
         };
 
-        let mut top_stack = [0usize; 64];
-        let mut top_sp = 0usize;
-        top_stack[0] = 0;
-        top_sp += 1;
+        let mut top_stack = NodeStack::new();
+        top_stack.push(0);
 
-        while top_sp > 0 {
-            top_sp -= 1;
-            let node = &self.top_bvh[top_stack[top_sp]];
+        while let Some(top_idx) = top_stack.pop() {
+            let Some(node) = self.top_bvh.get(top_idx) else {
+                continue;
+            };
             if !ray_intersects_aabb(start, inv_dir, best.t, &node.aabb) {
                 continue;
             }
             match node.kind {
                 TopNodeKind::Internal { left, right } => {
-                    if top_sp + 2 <= top_stack.len() {
-                        top_stack[top_sp] = left;
-                        top_stack[top_sp + 1] = right;
-                        top_sp += 2;
-                    }
+                    top_stack.push(left);
+                    top_stack.push(right);
                 }
                 TopNodeKind::Chunk { chunk_idx } => {
                     self.raycast_chunk(chunk_idx, start, dir, inv_dir, &mut best);
@@ -1354,18 +1690,21 @@ impl StageCollision {
         inv_dir: Vec3,
         best: &mut BestHit,
     ) {
-        let chunk = &self.chunks[chunk_idx];
-        let mut stack = [0usize; 64];
-        let mut sp = 0usize;
-        stack[0] = 0;
-        sp += 1;
+        let Some(chunk) = self.chunks.get(chunk_idx) else {
+            return;
+        };
+        if chunk.bvh_nodes.is_empty() {
+            return;
+        }
+        let mut stack = NodeStack::new();
+        let mut visited = VisitedBitset::new(chunk.bvh_nodes.len());
+        stack.push(0);
 
-        let max_visits = chunk.bvh_nodes.len().saturating_mul(2).max(64);
-        let mut visits = 0usize;
-        while sp > 0 && visits < max_visits {
-            visits += 1;
-            sp -= 1;
-            let Some(node) = chunk.bvh_nodes.get(stack[sp]) else {
+        while let Some(node_idx) = stack.pop() {
+            if !visited.test_and_set(node_idx) {
+                continue;
+            }
+            let Some(node) = chunk.bvh_nodes.get(node_idx) else {
                 continue;
             };
             if !ray_intersects_aabb(start, inv_dir, best.t, &node.aabb) {
@@ -1377,24 +1716,22 @@ impl StageCollision {
                     right_child,
                     ..
                 } => {
-                    if let Some(l) = left_child
-                        && sp < stack.len()
-                    {
-                        stack[sp] = l;
-                        sp += 1;
+                    if let Some(l) = left_child {
+                        stack.push(l);
                     }
-                    if let Some(r) = right_child
-                        && sp < stack.len()
-                    {
-                        stack[sp] = r;
-                        sp += 1;
+                    if let Some(r) = right_child {
+                        stack.push(r);
                     }
                 }
                 BvhNodeKind::Leaf {
                     first_tri,
                     tri_count,
                 } => {
-                    for ti in first_tri..first_tri + tri_count {
+                    let end = first_tri.saturating_add(tri_count).min(chunk.triangles.len());
+                    if first_tri >= end {
+                        continue;
+                    }
+                    for ti in first_tri..end {
                         let Some(tri): Option<&ColTriangle> = chunk.triangles.get(ti) else {
                             break;
                         };
@@ -1423,6 +1760,89 @@ impl StageCollision {
                 }
                 BvhNodeKind::ExternalPlaceholder { .. } => {}
             }
+        }
+    }
+}
+
+/// Stack-backed traversal stack that stays allocation-free up to depth 128 and spills cleanly to a
+/// `Vec` for arbitrarily deep validated trees without ever silently dropping children.
+struct NodeStack {
+    inline: [usize; 128],
+    inline_len: usize,
+    spill: Vec<usize>,
+}
+
+impl NodeStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 128],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, idx: usize) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = idx;
+            self.inline_len += 1;
+        } else {
+            self.spill.push(idx);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<usize> {
+        if let Some(v) = self.spill.pop() {
+            Some(v)
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            Some(self.inline[self.inline_len])
+        } else {
+            None
+        }
+    }
+}
+
+/// Per-query visited node bitset (stack-allocated for `<= 4096` nodes, heap fallback beyond) so
+/// shared-subtree DAGs visit each unique node at most once in O(N) without losing any reachable leaf.
+struct VisitedBitset {
+    inline: [u64; 64],
+    heap: Vec<u64>,
+    len: usize,
+}
+
+impl VisitedBitset {
+    #[inline]
+    fn new(node_count: usize) -> Self {
+        let words = node_count.div_ceil(64);
+        let heap = if words > 64 { vec![0u64; words] } else { Vec::new() };
+        Self {
+            inline: [0u64; 64],
+            heap,
+            len: node_count,
+        }
+    }
+
+    /// Marks `idx` as visited and returns `true` iff it had not yet been visited.
+    #[inline]
+    fn test_and_set(&mut self, idx: usize) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        let slot = if self.heap.is_empty() {
+            &mut self.inline[word]
+        } else {
+            &mut self.heap[word]
+        };
+        if (*slot & bit) != 0 {
+            false
+        } else {
+            *slot |= bit;
+            true
         }
     }
 }
@@ -1496,7 +1916,7 @@ fn union_aabb(a: &Aabb, b: &Aabb) -> Aabb {
 #[inline]
 fn ray_intersects_aabb(origin: Vec3, inv_dir: Vec3, max_t: f32, aabb: &Aabb) -> bool {
     let mut tmin = 0.0f32;
-    let mut tmax = max_t;
+    let mut tmax = max_t + 1e-6;
 
     for axis in 0..3 {
         let inv = inv_dir[axis];
@@ -1507,6 +1927,9 @@ fn ray_intersects_aabb(origin: Vec3, inv_dir: Vec3, max_t: f32, aabb: &Aabb) -> 
         } else {
             let t1 = (aabb.min[axis] - origin[axis]) * inv;
             let t2 = (aabb.max[axis] - origin[axis]) * inv;
+            if !t1.is_finite() || !t2.is_finite() {
+                return true;
+            }
             let lo = t1.min(t2);
             let hi = t1.max(t2);
             tmin = tmin.max(lo);
@@ -1520,6 +1943,7 @@ fn ray_intersects_aabb(origin: Vec3, inv_dir: Vec3, max_t: f32, aabb: &Aabb) -> 
 }
 
 /// Möller–Trumbore double-sided segment-triangle intersection returning `(t, b1, b2, unnormalized_normal)`.
+/// Rejects non-finite intermediates and strictly enforces `0.0 <= t <= max_t` (`RBR!0x004fe810`).
 #[inline]
 fn intersect_segment_triangle(
     origin: Vec3,
@@ -1530,29 +1954,42 @@ fn intersect_segment_triangle(
     max_t: f32,
 ) -> Option<(f32, f32, f32, Vec3)> {
     const EPS: f32 = 1e-7;
+    if !(v0.is_finite() && v1.is_finite() && v2.is_finite()) {
+        return None;
+    }
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let pvec = dir.cross(e2);
     let det = e1.dot(pvec);
-    if det.abs() < EPS {
+    if !det.is_finite() || det.abs() < EPS {
         return None;
     }
     let inv_det = 1.0 / det;
     let tvec = origin - v0;
     let b1 = tvec.dot(pvec) * inv_det;
-    if !(-1e-5..=1.0 + 1e-5).contains(&b1) {
+    if !b1.is_finite() || !(-1e-5..=1.0 + 1e-5).contains(&b1) {
         return None;
     }
     let qvec = tvec.cross(e1);
     let b2 = dir.dot(qvec) * inv_det;
-    if b2 < -1e-5 || b1 + b2 > 1.0 + 1e-5 {
+    if !b2.is_finite() || b2 < -1e-5 || b1 + b2 > 1.0 + 1e-5 {
         return None;
     }
     let t = e2.dot(qvec) * inv_det;
-    if t < 0.0 || t > max_t {
+    if !t.is_finite() || t < 0.0 || t > max_t {
         return None;
     }
-    Some((t, b1.clamp(0.0, 1.0), b2.clamp(0.0, 1.0), e1.cross(e2)))
+    let normal = e1.cross(e2);
+    if !normal.is_finite() || normal.length_squared() <= 0.0 {
+        return None;
+    }
+    let pos = origin + dir * t;
+    if !pos.is_finite() {
+        return None;
+    }
+    let b1_c = b1.clamp(0.0, 1.0);
+    let b2_c = b2.clamp(0.0, 1.0 - b1_c);
+    Some((t, b1_c, b2_c, normal))
 }
 
 #[inline]
@@ -1665,31 +2102,32 @@ impl StageCollision {
             if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { f32::INFINITY },
         );
 
-        let mut best_t = 1.000_01f32;
+        let mut best_t = 1.0f32;
         let mut best_normal = Vec3::Z;
         let mut best_surf = 0u8;
         let mut found = false;
 
-        let mut stack = [0usize; 96];
-        let mut sp = 1usize;
-        stack[0] = 0;
+        let mut stack = NodeStack::new();
+        stack.push(0);
 
-        while sp > 0 {
-            sp -= 1;
-            let node = &btb.nodes[stack[sp]];
+        while let Some(node_idx) = stack.pop() {
+            let Some(node) = btb.nodes.get(node_idx) else {
+                continue;
+            };
             if !ray_intersects_aabb(start, inv_dir, best_t, &node.aabb) {
                 continue;
             }
             match node.kind {
                 BtbNodeKind::Internal { left, right } => {
-                    if sp + 2 <= stack.len() {
-                        stack[sp] = left;
-                        stack[sp + 1] = right;
-                        sp += 2;
-                    }
+                    stack.push(left);
+                    stack.push(right);
                 }
                 BtbNodeKind::Leaf { start: s, count } => {
-                    for tri in &btb.tris[s..s + count] {
+                    let end = s.saturating_add(count).min(btb.tris.len());
+                    if s >= end {
+                        continue;
+                    }
+                    for tri in &btb.tris[s..end] {
                         if let Some((t, _, _, n)) =
                             intersect_segment_triangle(start, dir, tri.v0, tri.v1, tri.v2, best_t)
                         {
@@ -1875,6 +2313,8 @@ fn append_trk_props(
     trk: &TrkFile,
     surfaces: &SurfaceDatabase,
     out: &mut Vec<PropColTri>,
+    damping_volumes: &mut Vec<DampingVolume>,
+    breakable_props: &mut HashMap<u32, BreakablePropSpec>,
     next_prop_id: &mut u32,
     instance_count: &mut usize,
 ) {
@@ -1884,23 +2324,31 @@ fn append_trk_props(
         }
         let has_mesh = !mesh.vertices.is_empty() && !mesh.triangles.is_empty();
         // Bounds-only `.trk` shapes (`SNOWWALLSC.KSH`, `SPECTATORCOLLISION.KSH`) have 0 mesh
-        // triangles and carry an OBB (`center`, `half_extents`) for `CDampingCollision` (`FUN_004f3950`).
-        let damping_obb = if !has_mesh {
-            match mesh.bounds {
-                ShapeBounds::Aabb { min: center, max: half_extents } => {
-                    Some((Vec3::from(center), Vec3::from(half_extents).abs()))
+        // triangles and carry an OBB or Sphere for `CDampingCollision` (`RBR!0x004f3950`).
+        let is_damping_bounds = !has_mesh && !matches!(mesh.bounds, ShapeBounds::None);
+        if !has_mesh && !is_damping_bounds {
+            continue;
+        }
+
+        // Precompute local mesh AABB once per shape class for breakable prop dynamic handoff.
+        let local_mesh_aabb = if has_mesh && mesh.object_kind > 0 {
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for &v in &mesh.vertices {
+                let p = Vec3::from(v);
+                if p.is_finite() {
+                    bmin = bmin.min(p);
+                    bmax = bmax.max(p);
                 }
-                ShapeBounds::Sphere { center, radius } => {
-                    Some((Vec3::from(center), Vec3::splat(radius.abs())))
-                }
-                ShapeBounds::None => None,
+            }
+            if bmin.is_finite() && bmax.is_finite() {
+                Some(((bmin + bmax) * 0.5, ((bmax - bmin) * 0.5).max(Vec3::splat(0.05))))
+            } else {
+                None
             }
         } else {
             None
         };
-        if !has_mesh && damping_obb.is_none() {
-            continue;
-        }
 
         for inst in &mesh.instances {
             let prop_id = *next_prop_id;
@@ -1915,40 +2363,86 @@ fn append_trk_props(
                 inst.rotation_quat[2],
                 inst.rotation_quat[3],
             );
-            let rot = if q_raw.length_squared() > 1e-6 {
+            let rot = if q_raw.is_finite() && q_raw.length_squared() > 1e-6 {
                 q_raw.normalize()
             } else {
                 Quat::IDENTITY
             };
 
-            if let Some((center, half)) = damping_obb {
-                let kind = if mesh.surface_flag == SURFACE_FLAG_SPECTATOR {
-                    CollisionObjectKind::SpectatorZone { prop_id }
-                } else {
-                    CollisionObjectKind::SoftDampingProp
-                };
-                let bmin = center - half;
-                let bmax = center + half;
-                let local = [
-                    Vec3::new(bmin.x, bmin.y, bmin.z),
-                    Vec3::new(bmax.x, bmin.y, bmin.z),
-                    Vec3::new(bmin.x, bmax.y, bmin.z),
-                    Vec3::new(bmax.x, bmax.y, bmin.z),
-                    Vec3::new(bmin.x, bmin.y, bmax.z),
-                    Vec3::new(bmax.x, bmin.y, bmax.z),
-                    Vec3::new(bmin.x, bmax.y, bmax.z),
-                    Vec3::new(bmax.x, bmax.y, bmax.z),
-                ];
-                let corners: [Vec3; 8] = std::array::from_fn(|k| pos + rot * (local[k] * scale));
-                let stored_id = match kind {
-                    CollisionObjectKind::SpectatorZone { .. } => prop_id,
-                    _ => 0,
-                };
-                push_box_triangles(&corners, mesh.surface_flag, kind, stored_id, out);
+            if is_damping_bounds {
+                let is_spectator = mesh.surface_flag == SURFACE_FLAG_SPECTATOR;
+                match mesh.bounds {
+                    ShapeBounds::Aabb {
+                        min: center,
+                        max: half_extents,
+                    } => {
+                        let world_center = pos + rot * (Vec3::from(center) * scale);
+                        let axes = [rot * Vec3::X, rot * Vec3::Y, rot * Vec3::Z];
+                        let he = (Vec3::from(half_extents).abs() * scale.abs()).max(Vec3::splat(1e-3));
+                        let aabb = obb_world_aabb(world_center, axes, he);
+                        damping_volumes.push(DampingVolume {
+                            shape: DampingVolumeShape::Obb {
+                                center: world_center,
+                                axes,
+                                half_extents: he,
+                            },
+                            aabb,
+                            surface_flag: mesh.surface_flag,
+                            is_spectator,
+                        });
+                    }
+                    ShapeBounds::Sphere { center, radius } => {
+                        let world_center = pos + rot * (Vec3::from(center) * scale);
+                        let r = (radius.abs() * scale.abs().max_element()).max(1e-3);
+                        damping_volumes.push(DampingVolume {
+                            shape: DampingVolumeShape::Sphere {
+                                center: world_center,
+                                radius: r,
+                            },
+                            aabb: Aabb {
+                                min: (world_center - Vec3::splat(r)).to_array(),
+                                max: (world_center + Vec3::splat(r)).to_array(),
+                            },
+                            surface_flag: mesh.surface_flag,
+                            is_spectator,
+                        });
+                    }
+                    ShapeBounds::None => {}
+                }
                 continue;
             }
 
             let kind = classify_trk_object(mesh.object_kind, mesh.surface_flag, prop_id, surfaces);
+            if let CollisionObjectKind::BreakableProp {
+                prop_id: pid,
+                mass_kg,
+                very_soft,
+            } = kind
+                && let Some((local_center, local_half)) = local_mesh_aabb
+            {
+                let center_phys = pos + rot * (local_center * scale);
+                let half_extents = (local_half * scale.abs()).max(Vec3::splat(0.05));
+                let is_fence = matches!(mesh.object_kind, 3 | 6 | 8 | 9 | 10)
+                    || (half_extents.x.min(half_extents.y) < 0.16);
+                let color_rgb = match mesh.object_kind {
+                    1 => [0.92, 0.36, 0.12],
+                    3 => [0.85, 0.78, 0.22],
+                    6 => [0.88, 0.88, 0.90],
+                    _ if very_soft => [0.86, 0.42, 0.16],
+                    _ => [0.58, 0.42, 0.25],
+                };
+                breakable_props.insert(
+                    pid,
+                    BreakablePropSpec {
+                        center_phys,
+                        rot_phys: rot,
+                        half_extents,
+                        mass_kg,
+                        color_rgb,
+                        is_fence,
+                    },
+                );
+            }
             for tri in &mesh.triangles {
                 let (Some(&v0), Some(&v1), Some(&v2)) = (
                     mesh.vertices.get(tri.indices[0] as usize),
@@ -1987,6 +2481,7 @@ fn append_trk_props(
 fn append_fnc_props(
     fnc: &FncFile,
     out: &mut Vec<PropColTri>,
+    breakable_props: &mut HashMap<u32, BreakablePropSpec>,
     next_prop_id: &mut u32,
     instance_count: &mut usize,
 ) {
@@ -2013,6 +2508,26 @@ fn append_fnc_props(
                 mass_kg: 35.0,
                 very_soft: false,
             };
+            let span_vec = p1 - p0;
+            let span_len = span_sq.sqrt();
+            let dir_xy = Vec2::new(span_vec.x, span_vec.y);
+            let yaw = if dir_xy.length_squared() > 1e-6 {
+                dir_xy.y.atan2(dir_xy.x) - std::f32::consts::FRAC_PI_2
+            } else {
+                0.0
+            };
+            let center_phys = (p0 + p1) * 0.5 + Vec3::Z * (FENCE_HEIGHT_M * 0.5);
+            breakable_props.insert(
+                prop_id,
+                BreakablePropSpec {
+                    center_phys,
+                    rot_phys: Quat::from_rotation_z(yaw),
+                    half_extents: Vec3::new(0.06, (span_len * 0.5).max(0.10), FENCE_HEIGHT_M * 0.5),
+                    mass_kg: 35.0,
+                    color_rgb: [0.58, 0.42, 0.25],
+                    is_fence: true,
+                },
+            );
             let t0 = p0 + Vec3::new(0.0, 0.0, FENCE_HEIGHT_M);
             let t1 = p1 + Vec3::new(0.0, 0.0, FENCE_HEIGHT_M);
             // Wooden fence panel (`surface_id = 59` `Trunk_Small` / wood friction).
@@ -2034,6 +2549,205 @@ fn append_fnc_props(
             });
         }
     }
+}
+
+/// Builds a right-handed unit quaternion (`det = +1`) preserving the `az_p` up direction and
+/// `ax_p`/`ay_p` orientation from three possibly non-uniformly scaled RH Z-up basis vectors.
+fn orthonormal_quat_from_axes(ax_p: Vec3, ay_p: Vec3, az_p: Vec3) -> Quat {
+    let ez = az_p.normalize_or(Vec3::Z);
+    let ax_orth = ax_p - ez * ax_p.dot(ez);
+    let mut ex = if ax_orth.length_squared() > 1e-8 {
+        ax_orth.normalize()
+    } else {
+        let fallback = if ez.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        (fallback - ez * fallback.dot(ez)).normalize_or(Vec3::X)
+    };
+    let mut ey = ez.cross(ex);
+    if ey.dot(ay_p) < 0.0 {
+        ex = -ex;
+        ey = -ey;
+    }
+    normalize_quat_or_identity(Quat::from_mat3(&Mat3::from_cols(ex, ey, ez)))
+}
+
+#[inline]
+fn normalize_quat_or_identity(q: Quat) -> Quat {
+    let lsq = q.length_squared();
+    if lsq.is_finite() && lsq > 1e-12 {
+        q * lsq.sqrt().recip()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+#[inline]
+fn obb_world_aabb(center: Vec3, axes: [Vec3; 3], half_extents: Vec3) -> Aabb {
+    let ext = axes[0].abs() * half_extents.x
+        + axes[1].abs() * half_extents.y
+        + axes[2].abs() * half_extents.z;
+    Aabb {
+        min: (center - ext).to_array(),
+        max: (center + ext).to_array(),
+    }
+}
+
+#[inline]
+fn aabbs_overlap(a: &Aabb, b: &Aabb) -> bool {
+    a.min[0] <= b.max[0]
+        && a.max[0] >= b.min[0]
+        && a.min[1] <= b.max[1]
+        && a.max[1] >= b.min[1]
+        && a.min[2] <= b.max[2]
+        && a.max[2] >= b.min[2]
+}
+
+/// Exact 15-axis Separating Axis Theorem OBB-vs-OBB overlap (`RBR!0x004f3030`).
+/// Returns `(contact_pos, push_normal, depth_01, volume_factor)` on overlap.
+fn overlap_obb_obb(
+    c_a: Vec3,
+    u_a: [Vec3; 3],
+    e_a: Vec3,
+    c_b: Vec3,
+    u_b: [Vec3; 3],
+    e_b: Vec3,
+) -> Option<(Vec3, Vec3, f32, f32)> {
+    let t_world = c_b - c_a;
+    let ea = [e_a.x, e_a.y, e_a.z];
+    let eb = [e_b.x, e_b.y, e_b.z];
+    let t_a = [t_world.dot(u_a[0]), t_world.dot(u_a[1]), t_world.dot(u_a[2])];
+
+    let mut r = [[0.0f32; 3]; 3];
+    let mut abs_r = [[0.0f32; 3]; 3];
+    let mut parallel = false;
+    for i in 0..3 {
+        for j in 0..3 {
+            let dot = u_a[i].dot(u_b[j]);
+            r[i][j] = dot;
+            let ad = dot.abs();
+            if ad > 0.999_999 {
+                parallel = true;
+            }
+            abs_r[i][j] = ad + 1e-6;
+        }
+    }
+
+    let mut min_pen = f32::INFINITY;
+    let mut best_axis = Vec3::ZERO;
+
+    // 3 face axes of A (car)
+    for i in 0..3 {
+        let ra = ea[i];
+        let rb = eb[0] * abs_r[i][0] + eb[1] * abs_r[i][1] + eb[2] * abs_r[i][2];
+        let dist = t_a[i].abs();
+        let pen = ra + rb - dist;
+        if pen < 0.0 {
+            return None;
+        }
+        if pen < min_pen {
+            min_pen = pen;
+            best_axis = if t_a[i] >= 0.0 { -u_a[i] } else { u_a[i] };
+        }
+    }
+
+    // 3 face axes of B (volume)
+    for j in 0..3 {
+        let ra = ea[0] * abs_r[0][j] + ea[1] * abs_r[1][j] + ea[2] * abs_r[2][j];
+        let rb = eb[j];
+        let proj = t_world.dot(u_b[j]);
+        let pen = ra + rb - proj.abs();
+        if pen < 0.0 {
+            return None;
+        }
+        if pen < min_pen {
+            min_pen = pen;
+            best_axis = if proj >= 0.0 { -u_b[j] } else { u_b[j] };
+        }
+    }
+
+    // 9 edge-cross axes (`RBR!0x004f3030` skips when `parallel`)
+    if !parallel {
+        for i in 0..3 {
+            let i1 = (i + 1) % 3;
+            let i2 = (i + 2) % 3;
+            for j in 0..3 {
+                let j1 = (j + 1) % 3;
+                let j2 = (j + 2) % 3;
+                let ra = ea[i1] * abs_r[i2][j] + ea[i2] * abs_r[i1][j];
+                let rb = eb[j1] * abs_r[i][j2] + eb[j2] * abs_r[i][j1];
+                let proj = (t_a[i2] * r[i1][j] - t_a[i1] * r[i2][j]).abs();
+                if proj > ra + rb {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Immersion depth & volume factor matching `RBR!0x004f3030` + `0x0052c220`.
+    let dist = t_world.length();
+    let max_reach = if dist > 1e-5 {
+        let dir = t_world / dist;
+        let reach_a = ea[0] * dir.dot(u_a[0]).abs()
+            + ea[1] * dir.dot(u_a[1]).abs()
+            + ea[2] * dir.dot(u_a[2]).abs();
+        let reach_b = eb[0] * dir.dot(u_b[0]).abs()
+            + eb[1] * dir.dot(u_b[1]).abs()
+            + eb[2] * dir.dot(u_b[2]).abs();
+        reach_a + reach_b
+    } else {
+        0.0
+    };
+    let depth_01 = if max_reach > 1e-5 {
+        (1.0 - (dist / max_reach).min(1.0)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    // Wholly centered inside volume (`dist < 1e-4`): zero lateral push bias, full fluid drag.
+    let push_normal = if dist < 1e-4 {
+        Vec3::ZERO
+    } else {
+        best_axis.normalize_or(Vec3::Z)
+    };
+    let volume_factor = (e_a.x * e_a.y * e_a.z * 4.0 * depth_01).min(2.0);
+    let contact_pos = c_a - push_normal * (min_pen.min(e_a.min_element()) * 0.5);
+    Some((contact_pos, push_normal, depth_01, volume_factor))
+}
+
+/// Exact OBB-vs-Sphere overlap (`RBR!0x004f2ce0`).
+fn overlap_obb_sphere(
+    c_a: Vec3,
+    u_a: [Vec3; 3],
+    e_a: Vec3,
+    c_s: Vec3,
+    radius: f32,
+) -> Option<(Vec3, Vec3, f32, f32)> {
+    let rel = c_s - c_a;
+    let local = Vec3::new(rel.dot(u_a[0]), rel.dot(u_a[1]), rel.dot(u_a[2]));
+    let clamped = local.clamp(-e_a, e_a);
+    let diff = local - clamped;
+    let dist_sq = diff.length_squared();
+    if dist_sq > radius * radius {
+        return None;
+    }
+    let closest_world = c_a + u_a[0] * clamped.x + u_a[1] * clamped.y + u_a[2] * clamped.z;
+    let to_car = c_a - c_s;
+    let dist = to_car.length();
+    let max_reach = (e_a.x * u_a[0].dot(to_car).abs()
+        + e_a.y * u_a[1].dot(to_car).abs()
+        + e_a.z * u_a[2].dot(to_car).abs())
+        / dist.max(1e-5)
+        + radius;
+    let depth_01 = if dist > 1e-5 && max_reach > 1e-5 {
+        (1.0 - (dist / max_reach).min(1.0)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let push_normal = if dist < 1e-4 {
+        Vec3::ZERO
+    } else {
+        to_car / dist
+    };
+    let volume_factor = (e_a.x * e_a.y * e_a.z * 4.0 * depth_01).min(2.0);
+    Some((closest_world, push_normal, depth_01, volume_factor))
 }
 
 fn prop_tri_aabb(t: &PropColTri) -> Aabb {

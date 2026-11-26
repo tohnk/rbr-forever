@@ -802,6 +802,9 @@ pub struct SuspensionEval {
     pub bumpstop_spring_n: f32,
     /// Bumpstop / outer-droop rubber damping force (N).
     pub bumpstop_damp_n: f32,
+    /// Effective bumpstop / outer-droop damping slope `fVar6` matching `RBR!0x0052e090` line 394
+    /// (`*param_6 = fVar6 + fVar13`, N·s/m) for the implicit unsprung strut velocity denominator.
+    pub bumpstop_damp_coeff_ns_m: f32,
 }
 
 impl WheelConfig {
@@ -887,55 +890,71 @@ impl WheelConfig {
         // 3. Exact native bumpstop & outer-droop stop (`RBR!0x0053e51e`, `0x0052e1dd–0x0052e283`,
         //    `NGP!0x10059fe0` lines 39-105): contact coordinate is `cpos = strut_travel + platform_height`.
         let cpos = strut_travel + self.strut_platform_height;
-        let (bumpstop_spring_n, bumpstop_damp_n) = if cpos < self.inner_bump_pos {
-            let pen = self.inner_bump_pos - cpos;
-            let prog_range = if self.strut_platform_height >= 0.0
-                && self.strut_platform_height <= 0.05
-            {
-                (0.05 - self.strut_platform_height).max(0.0)
-            } else {
-                0.0
-            };
-            let in_prog_zone = pen > 0.0 && prog_range > 0.0 && pen <= prog_range;
-            let frac = if self.progressive_bumpstop && in_prog_zone {
-                (pen / prog_range).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let k_bs = self.bumpstop_stiffness * frac;
-            let c_bs_base = self.bumpstop_damping * frac.sqrt();
-            let f_bs_spring = (pen * k_bs).max(0.0);
-            let f_bs_damp = if ext_rate < 0.0 {
-                // In `0x1005a0c8..0x1005a18a` (`0 < pen <= prog_range`), NGP divides by 0.3 before
-                // `0x0052e20b` multiplies by 0.3 -> full `c_bs_base`; beyond it, raw `0x0052e20b`
-                // applies `0.3 * c_bs_base`.
-                let c_bump = if in_prog_zone {
-                    c_bs_base
+        let (bumpstop_spring_n, bumpstop_damp_n, bumpstop_damp_coeff_ns_m) =
+            if cpos < self.inner_bump_pos {
+                let pen = self.inner_bump_pos - cpos;
+                let prog_range = if self.strut_platform_height >= 0.0
+                    && self.strut_platform_height <= 0.05
+                {
+                    (0.05 - self.strut_platform_height).max(0.0)
                 } else {
-                    c_bs_base * 0.3
+                    0.0
                 };
-                -ext_rate * c_bump
-            } else {
-                let c_reb = if in_prog_zone && self.bumpstop_rebound_scale > 0.0 {
-                    c_bs_base * self.bumpstop_rebound_scale
+                let in_prog_zone = pen > 0.0 && prog_range > 0.0 && pen <= prog_range;
+                let frac = if self.progressive_bumpstop && in_prog_zone {
+                    (pen / prog_range).clamp(0.0, 1.0)
                 } else {
-                    c_bs_base
+                    1.0
                 };
-                -(ext_rate * c_reb).min(f_bs_spring)
-            };
-            (f_bs_spring, f_bs_damp)
-        } else if cpos > self.outer_droop_pos {
-            let pen_droop = cpos - self.outer_droop_pos;
-            let f_droop_spring = -pen_droop * self.droop_stiffness;
-            let f_droop_damp = if ext_rate > 0.0 {
-                -ext_rate * (self.bumpstop_damping * 0.3)
+                let k_bs = self.bumpstop_stiffness * frac;
+                let c_bs_base = self.bumpstop_damping * frac.sqrt();
+                let f_bs_spring = (pen * k_bs).max(0.0);
+                let (f_bs_damp, c_bs_eff) = if ext_rate < 0.0 {
+                    // In `0x1005a0c8..0x1005a18a` (`0 < pen <= prog_range`), NGP divides by 0.3 before
+                    // `0x0052e20b` multiplies by 0.3 -> full `c_bs_base`; beyond it, raw `0x0052e20b`
+                    // applies `0.3 * c_bs_base`.
+                    let c_bump = if in_prog_zone {
+                        c_bs_base
+                    } else {
+                        c_bs_base * 0.3
+                    };
+                    (-ext_rate * c_bump, c_bump)
+                } else {
+                    let c_reb = if in_prog_zone && self.bumpstop_rebound_scale > 0.0 {
+                        c_bs_base * self.bumpstop_rebound_scale
+                    } else {
+                        c_bs_base
+                    };
+                    let f_d = -(ext_rate * c_reb).min(f_bs_spring);
+                    let c_eff = if ext_rate > 1e-6 && f_bs_spring <= c_reb * ext_rate {
+                        f_bs_spring / ext_rate
+                    } else {
+                        c_reb
+                    };
+                    (f_d, c_eff)
+                };
+                (f_bs_spring, f_bs_damp, c_bs_eff.max(0.0))
+            } else if cpos > self.outer_droop_pos {
+                let pen_droop = cpos - self.outer_droop_pos;
+                let f_droop_spring = -pen_droop * self.droop_stiffness;
+                let (f_droop_damp, c_droop_eff) = if ext_rate > 0.0 {
+                    let c_d = self.bumpstop_damping * 0.3;
+                    (-ext_rate * c_d, c_d)
+                } else {
+                    let f_d = (-ext_rate * self.bumpstop_damping).min(pen_droop * self.droop_stiffness);
+                    let c_eff = if ext_rate < -1e-6
+                        && self.bumpstop_damping * ext_rate <= f_droop_spring
+                    {
+                        f_droop_spring / ext_rate
+                    } else {
+                        self.bumpstop_damping
+                    };
+                    (f_d, c_eff)
+                };
+                (f_droop_spring, f_droop_damp, c_droop_eff.max(0.0))
             } else {
-                (-ext_rate * self.bumpstop_damping).min(pen_droop * self.droop_stiffness)
+                (0.0, 0.0, 0.0)
             };
-            (f_droop_spring, f_droop_damp)
-        } else {
-            (0.0, 0.0)
-        };
 
         SuspensionEval {
             spring_force_n,
@@ -945,6 +964,7 @@ impl WheelConfig {
             damper_coeff_ns_m,
             bumpstop_spring_n,
             bumpstop_damp_n,
+            bumpstop_damp_coeff_ns_m,
         }
     }
 }

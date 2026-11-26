@@ -134,6 +134,7 @@ struct GpuDraw {
     light_switch: Option<(CarLightKind, bool)>,
     crew_role: Option<CrewRole>,
     is_rearview_mirror: bool,
+    source_prop_id: Option<u32>,
 }
 
 /// GPU-resident scene and render pipelines backed by `wgpu`.
@@ -167,6 +168,7 @@ pub struct Renderer {
     tex_set_bind_groups: Vec<wgpu::BindGroup>,
     white_tex_set_idx: usize,
     draws: Vec<GpuDraw>,
+    knocked_props: std::collections::BTreeSet<u32>,
 
     atmosphere: Atmosphere,
     models: [glam::Mat4; MAX_MODEL_SLOTS],
@@ -848,6 +850,7 @@ impl Renderer {
                 light_switch: d.light_switch,
                 crew_role: d.crew_role,
                 is_rearview_mirror: d.is_rearview_mirror,
+                source_prop_id: d.source_prop_id,
             });
         }
 
@@ -1015,6 +1018,7 @@ impl Renderer {
             tex_set_bind_groups,
             white_tex_set_idx,
             draws: gpu_draws,
+            knocked_props: std::collections::BTreeSet::new(),
             atmosphere: scene.atmosphere,
             models,
             car_static_body_matrix: scene.car_initial_body_matrix,
@@ -1078,10 +1082,19 @@ impl Renderer {
         self.effects_renderer.update(wheels, dt);
     }
 
-    /// Clears all persistent skidmarks, particle trails, and 2D windscreen droplets (e.g. on stage restart).
+    /// Hides static stage prop draw surfaces whose `source_prop_id` has been knocked loose into
+    /// dynamic tumbling prop rendering.
+    pub fn set_knocked_props(&mut self, props: &std::collections::BTreeSet<u32>) {
+        if &self.knocked_props != props {
+            self.knocked_props.clone_from(props);
+        }
+    }
+
+    /// Clears all persistent skidmarks, particle trails, knocked-prop hide flags, and 2D windscreen droplets (e.g. on stage restart).
     pub fn clear_effects(&mut self) {
         self.effects_renderer.clear();
         self.windscreen_renderer.clear();
+        self.knocked_props.clear();
     }
 
     /// Advances 2D interior windscreen raindrop accumulation, airflow streaking, wiper clearing,
@@ -1871,6 +1884,11 @@ impl Renderer {
                     {
                         continue;
                     }
+                    if let Some(pid) = d.source_prop_id
+                        && self.knocked_props.contains(&pid)
+                    {
+                        continue;
+                    }
                     if let Some((kind, pred_on)) = d.light_switch
                         && self.car_lights.is_kind_on(kind) != pred_on
                     {
@@ -1988,6 +2006,11 @@ impl Renderer {
                 {
                     continue;
                 }
+                if let Some(pid) = d.source_prop_id
+                    && self.knocked_props.contains(&pid)
+                {
+                    continue;
+                }
                 if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
                     if self.culling_enabled
                         && !mirror_frustum.intersects_aabb(d.bounds_min, d.bounds_max)
@@ -2065,6 +2088,11 @@ impl Renderer {
 
             for d in &self.draws {
                 if d.index_count == 0 {
+                    continue;
+                }
+                if let Some(pid) = d.source_prop_id
+                    && self.knocked_props.contains(&pid)
+                {
                     continue;
                 }
                 if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {

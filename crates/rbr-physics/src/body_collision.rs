@@ -171,13 +171,35 @@ pub fn push_dynamic_prop(props: &mut Vec<DynamicPropBody>, body: DynamicPropBody
 
 /// Steps all active 6-DOF tumbling breakable props and detached car panels under gravity,
 /// terrain bounce/restitution, Coulomb ground friction, and settle-sleep damping.
+///
+/// Non-finite or non-positive `dt` values are rejected without mutating any body. Support casts
+/// sweep strictly from the body's previous vertical footprint downward so props never teleport
+/// onto overhead bridge decks or roofs.
 pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision, dt: f32) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    let dt = dt.min(0.05);
     let gravity_z = stage.surfaces().gravity_z;
     for body in props.iter_mut() {
+        if !(body.pos_phys.is_finite()
+            && body.vel_phys.is_finite()
+            && body.ang_vel_phys.is_finite()
+            && body.half_extents.is_finite())
+        {
+            continue;
+        }
         body.age_s += dt;
         if body.settled {
             continue;
         }
+
+        let prev_pos = body.pos_phys;
+        let rot0 = if body.rot_phys.is_finite() && body.rot_phys.length_squared() > 1e-12 {
+            body.rot_phys.normalize()
+        } else {
+            Quat::IDENTITY
+        };
 
         body.vel_phys.z += gravity_z * dt;
         // Mild aerodynamic drag on flying panels/posts.
@@ -186,19 +208,32 @@ pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision,
         body.pos_phys += body.vel_phys * dt;
 
         let w = body.ang_vel_phys;
-        let dq = Quat::from_xyzw(w.x * 0.5 * dt, w.y * 0.5 * dt, w.z * 0.5 * dt, 0.0) * body.rot_phys;
-        body.rot_phys = (body.rot_phys + dq).normalize();
+        let dq = Quat::from_xyzw(w.x * 0.5 * dt, w.y * 0.5 * dt, w.z * 0.5 * dt, 0.0) * rot0;
+        let next_rot = rot0 + dq;
+        body.rot_phys = if next_rot.is_finite() && next_rot.length_squared() > 1e-12 {
+            next_rot.normalize()
+        } else {
+            rot0
+        };
 
         // Approximate bottom support radius along world Z from oriented box half-extents.
         let r_x = body.rot_phys * Vec3::X;
         let r_y = body.rot_phys * Vec3::Y;
         let r_z = body.rot_phys * Vec3::Z;
-        let support_z = (r_x.z.abs() * body.half_extents.x
-            + r_y.z.abs() * body.half_extents.y
-            + r_z.z.abs() * body.half_extents.z)
+        let support_z = (r_x.z.abs() * body.half_extents.x.abs()
+            + r_y.z.abs() * body.half_extents.y.abs()
+            + r_z.z.abs() * body.half_extents.z.abs())
             .max(0.06);
 
-        if let Some(hit) = stage.ground_below(body.pos_phys.x, body.pos_phys.y, body.pos_phys.z + 1.0)
+        // Sweep from the body's previous center (plus modest embedded tolerance) down through the
+        // predicted bottom footprint so overhead decks above the prop are never hit.
+        let sweep_top_z = prev_pos.z + support_z.min(0.35);
+        let sweep_bot_z = body.pos_phys.z - support_z - 0.02;
+        if sweep_top_z > sweep_bot_z
+            && let Some(hit) = stage.raycast_segment(
+                Vec3::new(prev_pos.x, prev_pos.y, sweep_top_z),
+                Vec3::new(body.pos_phys.x, body.pos_phys.y, sweep_bot_z),
+            )
         {
             let min_z = hit.position.z + support_z;
             if body.pos_phys.z <= min_z {
@@ -228,8 +263,13 @@ pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision,
 
 /// Minimum effective inverse reduced mass (`MinInvEffRedMass` in `Physics/physics.lsp`).
 pub const MIN_INV_EFF_RED_MASS: f32 = 1.0e-5;
-/// RBR angular collision impulse damping factor (`RichardBurnsRally_SSE.exe!0x0052a0e0` lines 93-96).
+/// RBR angular collision impulse damping factor (`RichardBurnsRally_SSE.exe!0x0052a0e0` lines 93-96
+/// and `0x0052a500` effective inverse mass scaling).
 pub const ANGULAR_IMPULSE_SCALE: f32 = 0.6;
+/// Minimum normal closing speed (m/s) required for hard collision impulse on static contacts
+/// (`RichardBurnsRally_SSE.exe!0x004fc1a0` lines 51-56: `v_n < -1.0` unless both dynamic-body flags
+/// `0x800` and `0x1000` are set).
+pub const STATIC_HARD_CONTACT_MIN_APPROACH_MPS: f32 = 1.0;
 /// Maximum position depenetration correction per physics substep (`RichardBurnsRally_SSE.exe!0x004fb890`).
 pub const MAX_PENETRATION_CORRECTION_M: f32 = 0.03;
 /// Minimum normal impulse (N·s) that registers as a discrete damage/audio impact event
@@ -335,11 +375,15 @@ fn world_inv_inertia_mul(rot: Quat, inv_inertia_local: Vec3, v_world: Vec3) -> V
 }
 
 /// Solves one hard rigid-body collision impulse with speed-blended restitution and coupled
-/// Coulomb tangential friction (`RichardBurnsRally_SSE.exe!0x004fc1a0` + `0x0052a0e0`).
+/// Coulomb tangential friction (`RichardBurnsRally_SSE.exe!0x004fc1a0` + `0x0052a500` + `0x0052a0e0`),
+/// applying the static-contact approach gate (`v_n < -1.0 m/s`, `0x004fc1a0` lines 51-56).
+///
+/// For dynamic-vs-dynamic contacts (both `0x800` and `0x1000` flags set, firing for any `v_n < 0.0`),
+/// use [`solve_hard_contact_impulse_classified`].
 ///
 /// Returns `(normal_impulse_ns, applied_impulse_vec)`.
 ///
-/// Provenance: rbr_sse_non4gb:0x004fc1a0, rbr_sse_non4gb:0x004f4390, rbr_sse_non4gb:0x0052a0e0
+/// Provenance: rbr_sse_non4gb:0x004fc1a0, rbr_sse_non4gb:0x004f4390, rbr_sse_non4gb:0x0052a500, rbr_sse_non4gb:0x0052a0e0
 #[allow(clippy::too_many_arguments)]
 pub fn solve_hard_contact_impulse(
     contact_pos: Vec3,
@@ -355,10 +399,78 @@ pub fn solve_hard_contact_impulse(
     linear_vel: &mut Vec3,
     angular_vel: &mut Vec3,
 ) -> (f32, Vec3) {
+    solve_hard_contact_impulse_classified(
+        contact_pos,
+        normal,
+        cog_pos,
+        rot,
+        inv_mass,
+        inv_inertia_local,
+        coll_my_low,
+        coll_my_high,
+        restitution_low,
+        restitution_high,
+        false,
+        linear_vel,
+        angular_vel,
+    )
+}
+
+/// Solves one hard rigid-body collision impulse (`RBR!0x004fc1a0` + `0x0052a500` + `0x0052a0e0`)
+/// with explicit contact-class gating:
+/// - `both_dynamic == false` (static terrain/wall contact): fires only when `v_n < -1.0 m/s`;
+///   slower static contacts rely on `0x0052b9f0` resting penalty.
+/// - `both_dynamic == true` (two-body contact, flags `0x800 | 0x1000`): fires for any `v_n < 0.0`.
+///
+/// Non-finite inputs or degenerate normals return `(0.0, Vec3::ZERO)` without mutating velocities.
+///
+/// Provenance: rbr_sse_non4gb:0x004fc1a0, rbr_sse_non4gb:0x004f4390, rbr_sse_non4gb:0x0052a500, rbr_sse_non4gb:0x0052a0e0
+#[allow(clippy::too_many_arguments)]
+pub fn solve_hard_contact_impulse_classified(
+    contact_pos: Vec3,
+    normal: Vec3,
+    cog_pos: Vec3,
+    rot: Quat,
+    inv_mass: f32,
+    inv_inertia_local: Vec3,
+    coll_my_low: f32,
+    coll_my_high: f32,
+    restitution_low: f32,
+    restitution_high: f32,
+    both_dynamic: bool,
+    linear_vel: &mut Vec3,
+    angular_vel: &mut Vec3,
+) -> (f32, Vec3) {
+    if !(contact_pos.is_finite()
+        && normal.is_finite()
+        && cog_pos.is_finite()
+        && rot.is_finite()
+        && inv_mass.is_finite()
+        && inv_mass >= 0.0
+        && inv_inertia_local.is_finite()
+        && linear_vel.is_finite()
+        && angular_vel.is_finite())
+    {
+        return (0.0, Vec3::ZERO);
+    }
+    let Some(normal) = normal.try_normalize() else {
+        return (0.0, Vec3::ZERO);
+    };
+    let rot = if rot.length_squared() > 1e-12 {
+        rot.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let inv_inertia_local = inv_inertia_local.max(Vec3::ZERO);
+    let mu_low = if coll_my_low.is_finite() { coll_my_low } else { 0.0 };
+    let mu_high = if coll_my_high.is_finite() { coll_my_high } else { 0.0 };
+    let e_low = if restitution_low.is_finite() { restitution_low } else { 0.0 };
+    let e_high = if restitution_high.is_finite() { restitution_high } else { 0.0 };
+
     let r = contact_pos - cog_pos;
     let v_rel = *linear_vel + angular_vel.cross(r);
     let v_n = v_rel.dot(normal);
-    if v_n >= 0.0 {
+    if v_n >= 0.0 || (!both_dynamic && v_n >= -STATIC_HARD_CONTACT_MIN_APPROACH_MPS) {
         return (0.0, Vec3::ZERO);
     }
 
@@ -375,15 +487,17 @@ pub fn solve_hard_contact_impulse(
     // Speed-dependent material interpolation (`FUN_004fc1a0` lines 80-89):
     // `alpha = clamp(-v_n * 0.05, 0..1)` transitions from `low` (0 m/s) to `high` (20 m/s).
     let alpha = (-v_n * 0.05).clamp(0.0, 1.0);
-    let mu = (coll_my_low + (coll_my_high - coll_my_low) * alpha).clamp(0.0, 2.5);
-    let restitution = (restitution_low + (restitution_high - restitution_low) * alpha).clamp(0.0, 0.6);
+    let mu = (mu_low + (mu_high - mu_low) * alpha).clamp(0.0, 2.5);
+    let restitution = (e_low + (e_high - e_low) * alpha).clamp(0.0, 0.6);
 
-    // Effective inverse mass along normal `K_nn` (`FUN_004f4390`, `FUN_0052b990`).
+    // Effective inverse mass along normal `K_nn` (`FUN_004f4390`, `FUN_0052b990`, `FUN_0052a500`:
+    // rotational term scaled by `0.6` to match `0x0052a0e0`'s angular impulse damping).
     let r_x_n = r.cross(normal);
     let k_nn = (inv_mass
-        + world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-            .cross(r)
-            .dot(normal))
+        + ANGULAR_IMPULSE_SCALE
+            * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                .cross(r)
+                .dot(normal))
     .max(MIN_INV_EFF_RED_MASS);
 
     let j_n = -(1.0 + restitution) * v_n / k_nn;
@@ -393,13 +507,15 @@ pub fn solve_hard_contact_impulse(
     if has_tangent {
         let r_x_t = r.cross(t_dir);
         let k_tt = (inv_mass
-            + world_inv_inertia_mul(rot, inv_inertia_local, r_x_t)
-                .cross(r)
-                .dot(t_dir))
+            + ANGULAR_IMPULSE_SCALE
+                * world_inv_inertia_mul(rot, inv_inertia_local, r_x_t)
+                    .cross(r)
+                    .dot(t_dir))
         .max(MIN_INV_EFF_RED_MASS);
-        let k_tn = world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-            .cross(r)
-            .dot(t_dir);
+        let k_tn = ANGULAR_IMPULSE_SCALE
+            * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                .cross(r)
+                .dot(t_dir);
 
         let vt_after_n = k_tn * j_n + vt_len;
         let jt_stick = (vt_after_n / k_tt).abs();
@@ -526,8 +642,9 @@ pub fn apply_zone_impact_damage(
     let def_neighbor = (def_level * 0.65).clamp(0.0, 1.0);
     let accum = |dmg: &mut VehicleDamageState, z: usize, add: f32| {
         let cur = dmg.deform_zones.get(z).copied().unwrap_or(0.0);
-        // Combine monotonic impulse peak (`0x004edee0`) with cumulative repeated-hit fatigue.
-        let next = cur.max(add).max((cur + add * 0.55).min(1.0));
+        // Exact `RBR!0x004edee0`: strictly monotonic peak deformation per zone (no repeated-hit
+        // fatigue inflation under identical impulses).
+        let next = cur.max(add);
         dmg.record_zone_deform(z, next);
     };
 
@@ -761,317 +878,57 @@ pub fn step_chassis_collision(
     next_dynamic_prop_id: &mut u32,
 ) -> ChassisStepReport {
     let mut report = ChassisStepReport::default();
-    let inv_mass = 1.0 / mass_kg.max(1.0);
+    if !dt.is_finite()
+        || dt <= 0.0
+        || !cog_pos.is_finite()
+        || !rot.is_finite()
+        || !linear_vel.is_finite()
+        || !angular_vel.is_finite()
+    {
+        return report;
+    }
+    let rot = if rot.length_squared() > 1e-12 {
+        rot.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let safe_mass = if mass_kg.is_finite() {
+        mass_kg.max(1.0)
+    } else {
+        1_200.0
+    };
+    let inv_mass = 1.0 / safe_mass;
     let inv_inertia_local = Vec3::new(
-        1.0 / inertia_diag.x.max(1.0),
-        1.0 / inertia_diag.y.max(1.0),
-        1.0 / inertia_diag.z.max(1.0),
+        1.0 / if inertia_diag.x.is_finite() { inertia_diag.x.max(1.0) } else { 1_000.0 },
+        1.0 / if inertia_diag.y.is_finite() { inertia_diag.y.max(1.0) } else { 500.0 },
+        1.0 / if inertia_diag.z.is_finite() { inertia_diag.z.max(1.0) } else { 1_500.0 },
     );
-    let car_origin = *cog_pos - rot * cog_vf;
+    let cog_val = *cog_pos;
+    let car_origin = cog_val - rot * cog_vf;
     let probes = build_chassis_probes(bounds, cog_vf);
 
-    // Collect hard-contact penetration push vectors for `FUN_004fb890` position projection.
-    let mut hard_pushes: [Vec3; 24] = [Vec3::ZERO; 24];
-    let mut hard_push_count = 0usize;
-
-    // Helper closure logic executed per detected chassis hit.
-    let handle_hit = |hit: crate::collision::ChassisHit,
-                          pen: f32,
-                          zone: DamageZone,
-                          cog_pos_val: Vec3,
-                          lin_v: &mut Vec3,
-                          ang_v: &mut Vec3,
-                          tot_f: &mut Vec3,
-                          tot_t: &mut Vec3,
-                          dmg: &mut VehicleDamageState,
-                          knocked: &mut BTreeSet<u32>,
-                          dyn_props: &mut Vec<DynamicPropBody>,
-                          next_id: &mut u32,
-                          rep: &mut ChassisStepReport,
-                          pushes: &mut [Vec3; 24],
-                          push_cnt: &mut usize| {
-        let normal = hit.surface.normal;
-        let contact_pos = hit.surface.position;
-        let mat = &hit.surface.material;
-        let r = contact_pos - cog_pos_val;
-
-        let spawn_detached_panels = |panels: Vec<SgcDetachablePanelKind>,
-                                         lin_now: Vec3,
-                                         ang_now: Vec3,
-                                         dp: &mut Vec<DynamicPropBody>,
-                                         nid: &mut u32| {
-            for panel in panels {
-                let id = *nid;
-                *nid = nid.wrapping_add(1);
-                push_dynamic_prop(
-                    dp,
-                    DynamicPropBody::new_detached_panel(
-                        id,
-                        panel,
-                        car_origin,
-                        cog_pos_val,
-                        rot,
-                        lin_now,
-                        ang_now,
-                        bounds,
-                    ),
-                );
-            }
-        };
-
-        match hit.object_kind {
-            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {
-                rep.active_contacts += 1;
-
-                // 1. Hard rigid-body impulse + coupled Coulomb friction (`FUN_004fc1a0`).
-                let (j_n, _) = solve_hard_contact_impulse(
-                    contact_pos,
-                    normal,
-                    cog_pos_val,
-                    rot,
-                    inv_mass,
-                    inv_inertia_local,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    mat.restitution_low,
-                    mat.restitution_high,
-                    lin_v,
-                    ang_v,
-                );
-                if j_n > 0.0 {
-                    rep.peak_impulse_ns = rep.peak_impulse_ns.max(j_n);
-                    rep.total_impulse_ns += j_n;
-                    match zone {
-                        DamageZone::FrontLeft => rep.wheel_corner_impulses_ns[0] += j_n,
-                        DamageZone::FrontRight => rep.wheel_corner_impulses_ns[1] += j_n,
-                        DamageZone::RearLeft => rep.wheel_corner_impulses_ns[2] += j_n,
-                        DamageZone::RearRight => rep.wheel_corner_impulses_ns[3] += j_n,
-                        _ => {}
-                    }
-                    let detached = apply_zone_impact_damage(zone, j_n, dmg);
-                    spawn_detached_panels(detached, *lin_v, *ang_v, dyn_props, next_id);
-                }
-
-                // 2. Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`).
-                let v_c = *lin_v + ang_v.cross(r);
-                let f_rest = compute_resting_or_bendable_force(
-                    pen,
-                    normal,
-                    v_c,
-                    mass_kg,
-                    dt,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    0.0,
-                    0.0,
-                    false,
-                );
-                *tot_f += f_rest;
-                *tot_t += r.cross(f_rest);
-
-                // 3. Record penetration push vector beyond `5 mm` slop (`FUN_004fb890`).
-                if pen > 0.005 && *push_cnt < pushes.len() {
-                    pushes[*push_cnt] = normal * (pen - 0.005);
-                    *push_cnt += 1;
-                }
-            }
-            CollisionObjectKind::BendableProp => {
-                rep.active_contacts += 1;
-                // Compliant `+BENDABLE` foliage / sapling (`FUN_0052b9f0` lines 80-124):
-                // no hard bounce or position snap — smooth spring capped by `mat.restitution_high`.
-                let v_c = *lin_v + ang_v.cross(r);
-                let f_bend = compute_resting_or_bendable_force(
-                    pen,
-                    normal,
-                    v_c,
-                    mass_kg,
-                    dt,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    mat.restitution_low,
-                    mat.restitution_high,
-                    true,
-                );
-                *tot_f += f_bend;
-                *tot_t += r.cross(f_bend);
-            }
-            CollisionObjectKind::BreakableProp {
-                prop_id,
-                mass_kg: prop_mass,
-                very_soft,
-            } => {
-                rep.active_contacts += 1;
-                let v_c = *lin_v + ang_v.cross(r);
-                let v_n = v_c.dot(normal);
-                let r_x_n = r.cross(normal);
-                let k_car = (inv_mass
-                    + world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-                        .cross(r)
-                        .dot(normal))
-                .max(MIN_INV_EFF_RED_MASS);
-                let inv_m_eff = k_car + 1.0 / prop_mass.max(1.0);
-                let j_n = if v_n < -0.05 {
-                    (-(1.0 + 0.08) * v_n / inv_m_eff).max(0.0)
-                } else {
-                    0.0
-                };
-                if j_n > 0.0 {
-                    let impulse = normal * j_n;
-                    *lin_v += impulse * inv_mass;
-                    let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, r.cross(impulse));
-                    *ang_v += delta_w * ANGULAR_IMPULSE_SCALE;
-                    rep.peak_impulse_ns = rep.peak_impulse_ns.max(j_n);
-                    rep.total_impulse_ns += j_n;
-                    match zone {
-                        DamageZone::FrontLeft => rep.wheel_corner_impulses_ns[0] += j_n,
-                        DamageZone::FrontRight => rep.wheel_corner_impulses_ns[1] += j_n,
-                        DamageZone::RearLeft => rep.wheel_corner_impulses_ns[2] += j_n,
-                        DamageZone::RearRight => rep.wheel_corner_impulses_ns[3] += j_n,
-                        _ => {}
-                    }
-                    let detached = apply_zone_impact_damage(zone, j_n, dmg);
-                    spawn_detached_panels(detached, *lin_v, *ang_v, dyn_props, next_id);
-                }
-
-                // Determine knock-through threshold based on prop class (`physics.lsp` `Solid`).
-                let break_impulse = if very_soft {
-                    35.0
-                } else if prop_mass <= 120.0 {
-                    180.0
-                } else {
-                    2_200.0
-                };
-                let speed_breaks = if very_soft {
-                    v_n < -1.5
-                } else if prop_mass <= 120.0 {
-                    v_n < -2.5
-                } else {
-                    false
-                };
-                if j_n >= break_impulse || speed_breaks {
-                    if knocked.insert(prop_id) {
-                        rep.broken_props_delta += 1;
-                        // Spawn a live 6-DOF tumbling rigid body so the struck fence post or
-                        // BTB `CollisionModel=1 / Moveable=1` KSH prop visibly flies, tumbles,
-                        // bounces, and settles with exact box geometry and orientation!
-                        let id = *next_id;
-                        *next_id = next_id.wrapping_add(1);
-                        let spec_opt = stage.breakable_prop_spec(prop_id);
-                        let eff_mass = spec_opt.map_or(prop_mass, |s| s.mass_kg).max(6.0);
-                        let is_post = spec_opt.map_or(very_soft || prop_mass <= 45.0, |s| s.is_fence);
-                        let launch_dir = (-normal).normalize_or(Vec3::Y);
-                        let car_spd = lin_v.length();
-                        let launch_spd = (car_spd * 0.85 + (j_n / eff_mass.max(8.0)).min(14.0))
-                            .clamp(3.0, 26.0);
-                        let up_kick = (2.4 + car_spd * 0.14).clamp(2.2, 6.0);
-                        let lateral = Vec3::Z.cross(launch_dir).normalize_or(Vec3::X);
-                        let side_bias = if (prop_id & 1) == 0 { 1.0 } else { -1.0 };
-                        let prop_vel = *lin_v * 0.35
-                            + launch_dir * launch_spd
-                            + lateral * (side_bias * 1.4)
-                            + Vec3::Z * up_kick;
-                        let prop_ang = Vec3::new(
-                            side_bias * (4.5 + (prop_id % 5) as f32),
-                            -launch_dir.x * 7.5 + 3.0,
-                            side_bias * 5.0,
-                        );
-                        let (kind, pos_phys, rot_phys, half_extents, color_rgb) =
-                            if let Some(spec) = spec_opt {
-                                (
-                                    if spec.is_fence {
-                                        DynamicPropKind::FencePost
-                                    } else {
-                                        DynamicPropKind::BreakableProp
-                                    },
-                                    spec.center_phys,
-                                    spec.rot_phys,
-                                    spec.half_extents,
-                                    spec.color_rgb,
-                                )
-                            } else if is_post {
-                                (
-                                    DynamicPropKind::FencePost,
-                                    contact_pos + Vec3::Z * 0.45,
-                                    Quat::IDENTITY,
-                                    Vec3::new(0.07, 0.07, 0.55),
-                                    [0.58, 0.42, 0.25],
-                                )
-                            } else {
-                                (
-                                    DynamicPropKind::BreakableProp,
-                                    contact_pos + Vec3::Z * 0.38,
-                                    Quat::IDENTITY,
-                                    Vec3::new(0.26, 0.26, 0.38),
-                                    [0.85, 0.32, 0.16],
-                                )
-                            };
-                        push_dynamic_prop(
-                            dyn_props,
-                            DynamicPropBody {
-                                id,
-                                kind,
-                                pos_phys,
-                                rot_phys,
-                                vel_phys: prop_vel,
-                                ang_vel_phys: prop_ang,
-                                half_extents,
-                                color_rgb,
-                                age_s: 0.0,
-                                settled: false,
-                            },
-                        );
-                    }
-                } else if pen > 0.005 && *push_cnt < pushes.len() {
-                    // Heavy unbroken post/fence resists further penetration.
-                    pushes[*push_cnt] = normal * (pen - 0.005);
-                    *push_cnt += 1;
-                }
-            }
-            CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. } => {
-                rep.active_contacts += 1;
-                if matches!(hit.object_kind, CollisionObjectKind::SpectatorZone { .. }) {
-                    rep.spectator_zone_hit = true;
-                }
-                // Soft snowbank / foliage / spectator damping volume (`RBR!0x0052c220` lines 497-519):
-                // restoring push `clamp(pen * 0.5, 0..1) * 5000 N` + drag `-50 * min(pen * 5, 1) * min(|v|, 10)`.
-                let v_c = *lin_v + ang_v.cross(r);
-                let speed = v_c.length();
-                let push = (pen * 0.5).clamp(0.0, 1.0) * 5_000.0;
-                let mut f = normal * push;
-                if speed > 0.001 {
-                    let drag = (pen * 5.0).min(1.0) * speed.min(10.0) * 50.0;
-                    f -= (v_c / speed) * drag;
-                }
-                *tot_f += f;
-                *tot_t += r.cross(f);
-            }
-        }
-    };
+    // Phase 1: Gather the full contact manifold (20 outward probes + 4 horizontal bumper sweeps)
+    // before mutating rigid-body velocities or routing damage so symmetric hits have zero
+    // probe-enumeration order bias.
+    struct GatheredContact {
+        hit: crate::collision::ChassisHit,
+        pen: f32,
+        zone: DamageZone,
+    }
+    let mut contacts: Vec<GatheredContact> = Vec::with_capacity(24);
 
     // Pass 1: 20 outward rays from CoG to hull probes.
     for probe in probes {
         let p_world = car_origin + rot * probe.point_vf;
-        if let Some(hit) = stage.raycast_chassis_segment(*cog_pos, p_world, knocked_props) {
-            let probe_len = (p_world - *cog_pos).length();
+        if let Some(hit) = stage.raycast_chassis_segment(cog_val, p_world, knocked_props) {
+            let probe_len = (p_world - cog_val).length();
             let pen = ((1.0 - hit.surface.t) * probe_len).clamp(0.0, 0.45);
             if pen > 1e-4 {
-                handle_hit(
+                contacts.push(GatheredContact {
                     hit,
                     pen,
-                    probe.zone,
-                    *cog_pos,
-                    linear_vel,
-                    angular_vel,
-                    total_force,
-                    total_torque,
-                    damage,
-                    knocked_props,
-                    dynamic_props,
-                    next_dynamic_prop_id,
-                    &mut report,
-                    &mut hard_pushes,
-                    &mut hard_push_count,
-                );
+                    zone: probe.zone,
+                });
             }
         }
     }
@@ -1088,8 +945,6 @@ pub fn step_chassis_collision(
         let a_w = car_origin + rot * a_vf;
         let b_w = car_origin + rot * b_vf;
         if let Some(edge_hit) = stage.raycast_chassis_segment(a_w, b_w, knocked_props) {
-            // Re-cast longitudinally from inner body toward the struck lateral X to obtain an
-            // accurate impact normal and penetration depth.
             let hit_vf = rot.conjugate() * (edge_hit.surface.position - car_origin);
             let outer_y = if is_front { bounds.front_y } else { bounds.rear_y };
             let inner_vf = Vec3::new(hit_vf.x, cog_vf.y, hit_vf.z);
@@ -1109,45 +964,492 @@ pub fn step_chassis_collision(
                 let len = (outer_w - inner_w).length();
                 let pen = ((1.0 - long_hit.surface.t) * len).clamp(0.0, 0.45);
                 if pen > 1e-4 {
-                    handle_hit(
-                        long_hit,
+                    contacts.push(GatheredContact {
+                        hit: long_hit,
                         pen,
                         zone,
-                        *cog_pos,
-                        linear_vel,
-                        angular_vel,
-                        total_force,
-                        total_torque,
-                        damage,
-                        knocked_props,
-                        dynamic_props,
-                        next_dynamic_prop_id,
-                        &mut report,
-                        &mut hard_pushes,
-                        &mut hard_push_count,
-                    );
+                    });
                 }
             } else {
-                // Edge clipped tangent to a thin post: use edge hit with shallow 2.5 cm penetration.
-                handle_hit(
-                    edge_hit,
-                    0.025,
+                contacts.push(GatheredContact {
+                    hit: edge_hit,
+                    pen: 0.025,
                     zone,
-                    *cog_pos,
-                    linear_vel,
-                    angular_vel,
-                    total_force,
-                    total_torque,
-                    damage,
-                    knocked_props,
-                    dynamic_props,
-                    next_dynamic_prop_id,
-                    &mut report,
-                    &mut hard_pushes,
-                    &mut hard_push_count,
-                );
+                });
             }
         }
+    }
+
+    let spawn_detached_panels = |panels: Vec<SgcDetachablePanelKind>,
+                                 lin_now: Vec3,
+                                 ang_now: Vec3,
+                                 dp: &mut Vec<DynamicPropBody>,
+                                 nid: &mut u32| {
+        for panel in panels {
+            let id = *nid;
+            *nid = nid.wrapping_add(1);
+            push_dynamic_prop(
+                dp,
+                DynamicPropBody::new_detached_panel(
+                    id,
+                    panel,
+                    car_origin,
+                    cog_val,
+                    rot,
+                    lin_now,
+                    ang_now,
+                    bounds,
+                ),
+            );
+        }
+    };
+
+    // Collect hard-contact penetration push vectors for `FUN_004fb890` position projection.
+    let mut hard_pushes: [Vec3; 24] = [Vec3::ZERO; 24];
+    let mut hard_push_count = 0usize;
+
+    // Phase 2a: Simultaneous, order-independent hard rigid-body impulse solve over all
+    // `Terrain | RigidProp` contacts (`RBR!0x004fc1a0` + `0x0052a500` + `0x0052a0e0`).
+    struct HardContactWork {
+        idx: usize,
+        r: Vec3,
+        normal: Vec3,
+        v_n_target: f32,
+        mu: f32,
+        k_nn: f32,
+        jn_acc: f32,
+        jt_acc: Vec3,
+    }
+    let mut hard_work: Vec<HardContactWork> = Vec::new();
+    for (idx, c) in contacts.iter().enumerate() {
+        if !matches!(
+            c.hit.object_kind,
+            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp
+        ) {
+            continue;
+        }
+        report.active_contacts += 1;
+        let normal = c.hit.surface.normal;
+        let r = c.hit.surface.position - cog_val;
+        let v_rel = *linear_vel + angular_vel.cross(r);
+        let v_n = v_rel.dot(normal);
+        if v_n < -STATIC_HARD_CONTACT_MIN_APPROACH_MPS {
+            let mat = &c.hit.surface.material;
+            let alpha = (-v_n * 0.05).clamp(0.0, 1.0);
+            let mu = (mat.coll_my_low + (mat.coll_my_high - mat.coll_my_low) * alpha).clamp(0.0, 2.5);
+            let restitution = (mat.restitution_low
+                + (mat.restitution_high - mat.restitution_low) * alpha)
+                .clamp(0.0, 0.6);
+            let r_x_n = r.cross(normal);
+            let k_nn = (inv_mass
+                + ANGULAR_IMPULSE_SCALE
+                    * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                        .cross(r)
+                        .dot(normal))
+            .max(MIN_INV_EFF_RED_MASS);
+            hard_work.push(HardContactWork {
+                idx,
+                r,
+                normal,
+                v_n_target: -restitution * v_n,
+                mu,
+                k_nn,
+                jn_acc: 0.0,
+                jt_acc: Vec3::ZERO,
+            });
+        }
+        if c.pen > 0.005 && hard_push_count < hard_pushes.len() {
+            hard_pushes[hard_push_count] = normal * (c.pen - 0.005);
+            hard_push_count += 1;
+        }
+    }
+
+    if hard_work.len() == 1 {
+        // Exact single-contact native `RBR!0x004fc1a0` path.
+        let c = &contacts[hard_work[0].idx];
+        let mat = &c.hit.surface.material;
+        let (j_n, _) = solve_hard_contact_impulse_classified(
+            c.hit.surface.position,
+            c.hit.surface.normal,
+            cog_val,
+            rot,
+            inv_mass,
+            inv_inertia_local,
+            mat.coll_my_low,
+            mat.coll_my_high,
+            mat.restitution_low,
+            mat.restitution_high,
+            false,
+            linear_vel,
+            angular_vel,
+        );
+        hard_work[0].jn_acc = j_n;
+    } else if hard_work.len() > 1 {
+        // Projected simultaneous Jacobi solver: every contact sees the identical iteration-start
+        // velocity, preserving exact left/right symmetry and zero probe-order bias.
+        let inv_n = 1.0 / (hard_work.len() as f32);
+        const JACOBI_ITERS: usize = 16;
+        for _ in 0..JACOBI_ITERS {
+            let v_cur = *linear_vel;
+            let w_cur = *angular_vel;
+            let mut sum_imp = Vec3::ZERO;
+            let mut sum_ang_imp = Vec3::ZERO;
+            for hc in &mut hard_work {
+                let v_rel = v_cur + w_cur.cross(hc.r);
+                let v_n = v_rel.dot(hc.normal);
+                let djn_raw = (hc.v_n_target - v_n) / hc.k_nn;
+                let jn_new = (hc.jn_acc + djn_raw * inv_n).max(0.0);
+                let djn = jn_new - hc.jn_acc;
+                hc.jn_acc = jn_new;
+
+                let mut djt_vec = Vec3::ZERO;
+                let v_t = v_rel - hc.normal * v_n;
+                let vt_len = v_t.length();
+                if vt_len > 0.001 && jn_new > 0.0 {
+                    let t_dir = v_t / vt_len;
+                    let r_x_n = hc.r.cross(hc.normal);
+                    let r_x_t = hc.r.cross(t_dir);
+                    let k_tt = (inv_mass
+                        + ANGULAR_IMPULSE_SCALE
+                            * world_inv_inertia_mul(rot, inv_inertia_local, r_x_t)
+                                .cross(hc.r)
+                                .dot(t_dir))
+                    .max(MIN_INV_EFF_RED_MASS);
+                    let k_tn = ANGULAR_IMPULSE_SCALE
+                        * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                            .cross(hc.r)
+                            .dot(t_dir);
+                    let vt_after_n = k_tn * djn + vt_len;
+                    let djt = -(vt_after_n / k_tt) * inv_n;
+                    let jt_cand = hc.jt_acc + t_dir * djt;
+                    let max_jt = hc.mu * jn_new;
+                    let jt_new = if jt_cand.length_squared() > max_jt * max_jt {
+                        jt_cand.normalize_or_zero() * max_jt
+                    } else {
+                        jt_cand
+                    };
+                    djt_vec = jt_new - hc.jt_acc;
+                    hc.jt_acc = jt_new;
+                } else if jn_new == 0.0 && hc.jt_acc != Vec3::ZERO {
+                    djt_vec = -hc.jt_acc;
+                    hc.jt_acc = Vec3::ZERO;
+                }
+
+                let delta_imp = hc.normal * djn + djt_vec;
+                sum_imp += delta_imp;
+                sum_ang_imp += hc.r.cross(delta_imp);
+            }
+            *linear_vel += sum_imp * inv_mass;
+            let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, sum_ang_imp);
+            *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
+            if sum_imp.length_squared() < 1e-4 && sum_ang_imp.length_squared() < 1e-4 {
+                break;
+            }
+        }
+    }
+
+    // Route damage, corner impulses, and detached panels from the converged per-contact impulses,
+    // aggregating simultaneous contacts per `DamageZone` so impact severity and damage are
+    // symmetric and invariant to how many probes share a flat surface.
+    let mut hard_tick_impulse = 0.0f32;
+    let mut zone_impulses = [0.0f32; 10];
+    const ALL_ZONES: [DamageZone; 10] = [
+        DamageZone::FrontLeft,
+        DamageZone::FrontCenter,
+        DamageZone::FrontRight,
+        DamageZone::SideLeft,
+        DamageZone::SideRight,
+        DamageZone::RearLeft,
+        DamageZone::RearCenter,
+        DamageZone::RearRight,
+        DamageZone::Roof,
+        DamageZone::Underbody,
+    ];
+    for hc in &hard_work {
+        let j_n = hc.jn_acc;
+        if j_n > 0.0 {
+            let zone = contacts[hc.idx].zone;
+            hard_tick_impulse += j_n;
+            report.total_impulse_ns += j_n;
+            let z_idx = match zone {
+                DamageZone::FrontLeft => 0,
+                DamageZone::FrontCenter => 1,
+                DamageZone::FrontRight => 2,
+                DamageZone::SideLeft => 3,
+                DamageZone::SideRight => 4,
+                DamageZone::RearLeft => 5,
+                DamageZone::RearCenter => 6,
+                DamageZone::RearRight => 7,
+                DamageZone::Roof => 8,
+                DamageZone::Underbody => 9,
+            };
+            zone_impulses[z_idx] += j_n;
+            match zone {
+                DamageZone::FrontLeft => report.wheel_corner_impulses_ns[0] += j_n,
+                DamageZone::FrontRight => report.wheel_corner_impulses_ns[1] += j_n,
+                DamageZone::RearLeft => report.wheel_corner_impulses_ns[2] += j_n,
+                DamageZone::RearRight => report.wheel_corner_impulses_ns[3] += j_n,
+                _ => {}
+            }
+        }
+    }
+    report.peak_impulse_ns = report.peak_impulse_ns.max(hard_tick_impulse);
+    for (z_idx, &zone_imp) in zone_impulses.iter().enumerate() {
+        if zone_imp > 0.0 {
+            let detached = apply_zone_impact_damage(ALL_ZONES[z_idx], zone_imp, damage);
+            spawn_detached_panels(
+                detached,
+                *linear_vel,
+                *angular_vel,
+                dynamic_props,
+                next_dynamic_prop_id,
+            );
+        }
+    }
+
+    // Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`) over all hard contacts,
+    // evaluated symmetrically from the post-impulse velocities.
+    for c in &contacts {
+        if !matches!(
+            c.hit.object_kind,
+            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp
+        ) {
+            continue;
+        }
+        let normal = c.hit.surface.normal;
+        let r = c.hit.surface.position - cog_val;
+        let mat = &c.hit.surface.material;
+        let v_c = *linear_vel + angular_vel.cross(r);
+        let f_rest = compute_resting_or_bendable_force(
+            c.pen,
+            normal,
+            v_c,
+            safe_mass,
+            dt,
+            mat.coll_my_low,
+            mat.coll_my_high,
+            0.0,
+            0.0,
+            false,
+        );
+        *total_force += f_rest;
+        *total_torque += r.cross(f_rest);
+    }
+
+    // Phase 2b: Bendable foliage & breakable props (solved simultaneously from shared velocity).
+    let v_pre_break = *linear_vel;
+    let w_pre_break = *angular_vel;
+    let mut break_sum_imp = Vec3::ZERO;
+    let mut break_sum_ang_imp = Vec3::ZERO;
+    let mut break_events: Vec<(usize, u32, f32, bool, f32, f32)> = Vec::new();
+    let break_contact_count = contacts
+        .iter()
+        .filter(|c| matches!(c.hit.object_kind, CollisionObjectKind::BreakableProp { .. }))
+        .count();
+
+    for (idx, c) in contacts.iter().enumerate() {
+        let normal = c.hit.surface.normal;
+        let r = c.hit.surface.position - cog_val;
+        let mat = &c.hit.surface.material;
+        match c.hit.object_kind {
+            CollisionObjectKind::BendableProp => {
+                report.active_contacts += 1;
+                let v_c = v_pre_break + w_pre_break.cross(r);
+                let f_bend = compute_resting_or_bendable_force(
+                    c.pen,
+                    normal,
+                    v_c,
+                    safe_mass,
+                    dt,
+                    mat.coll_my_low,
+                    mat.coll_my_high,
+                    mat.restitution_low,
+                    mat.restitution_high,
+                    true,
+                );
+                *total_force += f_bend;
+                *total_torque += r.cross(f_bend);
+            }
+            CollisionObjectKind::BreakableProp {
+                prop_id,
+                mass_kg: prop_mass,
+                very_soft,
+            } => {
+                report.active_contacts += 1;
+                let v_c = v_pre_break + w_pre_break.cross(r);
+                let v_n = v_c.dot(normal);
+                let r_x_n = r.cross(normal);
+                let k_car = (inv_mass
+                    + ANGULAR_IMPULSE_SCALE
+                        * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                            .cross(r)
+                            .dot(normal))
+                .max(MIN_INV_EFF_RED_MASS);
+                let inv_m_eff = k_car + 1.0 / prop_mass.max(1.0);
+                let weight = 1.0 / (break_contact_count.max(1) as f32);
+                let j_n = if v_n < -0.05 {
+                    ((-(1.0 + 0.08) * v_n / inv_m_eff).max(0.0)) * weight
+                } else {
+                    0.0
+                };
+                if j_n > 0.0 {
+                    let imp = normal * j_n;
+                    break_sum_imp += imp;
+                    break_sum_ang_imp += r.cross(imp);
+                }
+                break_events.push((idx, prop_id, prop_mass, very_soft, j_n, v_n));
+            }
+            CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. } => {
+                // Handled via solid OBB/sphere overlap in Phase 2c below.
+            }
+            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {}
+        }
+    }
+
+    if break_sum_imp != Vec3::ZERO || break_sum_ang_imp != Vec3::ZERO {
+        *linear_vel += break_sum_imp * inv_mass;
+        let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, break_sum_ang_imp);
+        *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
+    }
+
+    for (idx, prop_id, prop_mass, very_soft, j_n, v_n) in break_events {
+        let c = &contacts[idx];
+        let normal = c.hit.surface.normal;
+        let contact_pos = c.hit.surface.position;
+        if j_n > 0.0 {
+            report.peak_impulse_ns = report.peak_impulse_ns.max(j_n);
+            report.total_impulse_ns += j_n;
+            match c.zone {
+                DamageZone::FrontLeft => report.wheel_corner_impulses_ns[0] += j_n,
+                DamageZone::FrontRight => report.wheel_corner_impulses_ns[1] += j_n,
+                DamageZone::RearLeft => report.wheel_corner_impulses_ns[2] += j_n,
+                DamageZone::RearRight => report.wheel_corner_impulses_ns[3] += j_n,
+                _ => {}
+            }
+            let detached = apply_zone_impact_damage(c.zone, j_n, damage);
+            spawn_detached_panels(detached, *linear_vel, *angular_vel, dynamic_props, next_dynamic_prop_id);
+        }
+
+        // Determine knock-through threshold based on prop class (`physics.lsp` `Solid`).
+        let break_impulse = if very_soft {
+            35.0
+        } else if prop_mass <= 120.0 {
+            180.0
+        } else {
+            2_200.0
+        };
+        let speed_breaks = if very_soft {
+            v_n < -1.5
+        } else if prop_mass <= 120.0 {
+            v_n < -2.5
+        } else {
+            false
+        };
+        if j_n >= break_impulse || speed_breaks {
+            if knocked_props.insert(prop_id) {
+                report.broken_props_delta += 1;
+                let id = *next_dynamic_prop_id;
+                *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
+                let spec_opt = stage.breakable_prop_spec(prop_id);
+                let eff_mass = spec_opt.map_or(prop_mass, |s| s.mass_kg).max(6.0);
+                let is_post = spec_opt.map_or(very_soft || prop_mass <= 45.0, |s| s.is_fence);
+                let launch_dir = (-normal).normalize_or(Vec3::Y);
+                let car_spd = linear_vel.length();
+                let launch_spd = (car_spd * 0.85 + (j_n / eff_mass.max(8.0)).min(14.0))
+                    .clamp(3.0, 26.0);
+                let up_kick = (2.4 + car_spd * 0.14).clamp(2.2, 6.0);
+                let lateral = Vec3::Z.cross(launch_dir).normalize_or(Vec3::X);
+                let side_bias = if (prop_id & 1) == 0 { 1.0 } else { -1.0 };
+                let prop_vel = *linear_vel * 0.35
+                    + launch_dir * launch_spd
+                    + lateral * (side_bias * 1.4)
+                    + Vec3::Z * up_kick;
+                let prop_ang = Vec3::new(
+                    side_bias * (4.5 + (prop_id % 5) as f32),
+                    -launch_dir.x * 7.5 + 3.0,
+                    side_bias * 5.0,
+                );
+                let (kind, pos_phys, rot_phys, half_extents, color_rgb) =
+                    if let Some(spec) = spec_opt {
+                        (
+                            if spec.is_fence {
+                                DynamicPropKind::FencePost
+                            } else {
+                                DynamicPropKind::BreakableProp
+                            },
+                            spec.center_phys,
+                            spec.rot_phys,
+                            spec.half_extents,
+                            spec.color_rgb,
+                        )
+                    } else if is_post {
+                        (
+                            DynamicPropKind::FencePost,
+                            contact_pos + Vec3::Z * 0.45,
+                            Quat::IDENTITY,
+                            Vec3::new(0.07, 0.07, 0.55),
+                            [0.58, 0.42, 0.25],
+                        )
+                    } else {
+                        (
+                            DynamicPropKind::BreakableProp,
+                            contact_pos + Vec3::Z * 0.38,
+                            Quat::IDENTITY,
+                            Vec3::new(0.26, 0.26, 0.38),
+                            [0.85, 0.32, 0.16],
+                        )
+                    };
+                push_dynamic_prop(
+                    dynamic_props,
+                    DynamicPropBody {
+                        id,
+                        kind,
+                        pos_phys,
+                        rot_phys,
+                        vel_phys: prop_vel,
+                        ang_vel_phys: prop_ang,
+                        half_extents,
+                        color_rgb,
+                        age_s: 0.0,
+                        settled: false,
+                    },
+                );
+            }
+        } else if c.pen > 0.005 && hard_push_count < hard_pushes.len() {
+            hard_pushes[hard_push_count] = normal * (c.pen - 0.005);
+            hard_push_count += 1;
+        }
+    }
+
+    // Phase 2c: Solid OBB/sphere damping and spectator volumes (`RBR!0x004f3950` -> `0x0052c220`).
+    // Detects both straddling AND wholly-contained cars inside snowbanks and spectator zones.
+    let car_box_center_vf = Vec3::new(
+        0.0,
+        0.5 * (bounds.front_y + bounds.rear_y),
+        0.5 * (bounds.bottom_z + bounds.roof_z),
+    );
+    let car_box_half = Vec3::new(
+        bounds.half_width.abs().max(0.2),
+        (0.5 * (bounds.rear_y - bounds.front_y).abs()).max(0.5),
+        (0.5 * (bounds.roof_z - bounds.bottom_z).abs()).max(0.2),
+    );
+    let car_box_center = car_origin + rot * car_box_center_vf;
+    for dhit in stage.query_damping_volumes(car_box_center, rot, car_box_half) {
+        report.active_contacts += 1;
+        if dhit.is_spectator {
+            report.spectator_zone_hit = true;
+        }
+        let r = dhit.contact_pos - cog_val;
+        let v_c = *linear_vel + angular_vel.cross(r);
+        let speed = v_c.length();
+        let push = (dhit.volume_factor * 0.5).clamp(0.0, 1.0) * 5_000.0;
+        let mut f = dhit.push_normal * push;
+        if speed > 0.0001 {
+            let drag = (dhit.depth_01 * 5.0).min(1.0) * speed.min(10.0) * 50.0;
+            f -= (v_c / speed) * drag;
+        }
+        *total_force += f;
+        *total_torque += r.cross(f);
     }
 
     // Pass 3: Multi-contact penetration projection (`RichardBurnsRally_SSE.exe!0x004fb890`).
@@ -1168,15 +1470,22 @@ pub fn step_chassis_collision(
         }
     }
 
-    // Pass 4: `.col` stage boundary brake-wall friction (`RBR!0x004e7ad0` inside the ribbon quad)
-    // and outer boundary restoring pushback (`RBR!0x004e3a10` + `BrakeWallBuffer/Factor/Damping = 2.0`).
+    // Pass 4: `.col` stage boundary brake-wall ribbon friction (`RBR!0x004e4570` / `0x004e7ad0`),
+    // outward-velocity braking (`RBR!0x00529640`), and swept outer-edge crossing (`RBR!0x004e3a10`).
+    // Per `RBR!0x004e4570` + `0x004ea300` + `0x004e3a10`, segments with bit `0x4000` (`soft_only`)
+    // are signal-only: they emit `CSigCarBrakeWallPenetration` and return `0`, applying neither
+    // `0x004e7ad0` friction nor `0x00529640`/`0x004e3a10` boundary forces.
     let cog_xy = Vec2::new(cog_pos.x, cog_pos.y);
-    if let Some(bw) = stage.query_brake_wall(cog_xy, BRAKE_WALL_BUFFER_M) {
+    if let Some(bw) = stage.query_brake_wall(cog_xy, BRAKE_WALL_BUFFER_M)
+        && !bw.soft_only
+    {
         report.brake_wall_active = true;
-        let mg = mass_kg * 9.81;
+        let mg = safe_mass * 9.81;
 
         // 4a. Exact `RBR!0x004e7ad0` (`wall_friction`) progressive off-track slowing force +
         //     `LEVER_ARM = (0, 0, -0.3)` torque + yaw damping when inside the brake-wall ribbon.
+        //     Planar zero-Z drag is intentionally preserved (documented Tier 3 divergence vs
+        //     native `0x004e7ad0` scaling 3D velocity by `-f_mag / |v_horiz|`).
         if bw.ribbon_penetration > 0.0 {
             let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
             let v_len = v_horiz.length();
@@ -1198,19 +1507,35 @@ pub fn step_chassis_collision(
             }
         }
 
-        // 4b. Outer boundary hard-edge restoring pushback & velocity damping (`BrakeWallBuffer`).
-        if bw.outer_penetration_m > 0.0 {
-            let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
-            let v_in = linear_vel.dot(n3);
-            let f_restore = (bw.outer_penetration_m / BRAKE_WALL_BUFFER_M).clamp(0.0, 2.5)
-                * BRAKE_WALL_FACTOR
-                * mg;
-            let f_damp = if v_in < 0.0 {
-                -v_in * mass_kg * BRAKE_WALL_DAMPING
-            } else {
-                0.0
-            };
-            *total_force += n3 * (f_restore + f_damp).min(6.0 * mg);
+        // 4b. Exact `RBR!0x00529640` outward-velocity brake-wall stop (`BrakeWallBuffer = 2.0 m`,
+        //     `BrakeWallFactor = 2.0`): acts ONLY on outward velocity (`v_in < 0.0`), applying
+        //     zero lateral restoring force when moving parallel or inward.
+        let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
+        let v_in = linear_vel.dot(n3);
+        if v_in < 0.0 {
+            let d_rem = bw.dist_to_outer_m - BRAKE_WALL_BUFFER_M;
+            let mut dv = -v_in;
+            if d_rem > 0.01 {
+                let a = (v_in * v_in) / (d_rem * 2.0);
+                if a > 1e-6 && dt < (-v_in) / a {
+                    dv = (a * BRAKE_WALL_FACTOR * dt).min(-v_in);
+                }
+            }
+            *linear_vel += n3 * dv;
+        }
+    }
+
+    // 4c. Swept outer brake-wall edge crossing guard (`RBR!0x004e3a10`): catches fast excursions
+    // across a non-`soft_only` outer edge in a single substep.
+    let next_cog_xy = cog_xy + Vec2::new(linear_vel.x, linear_vel.y) * dt;
+    if let Some((hit_xy, n_in, _t)) = stage.query_brake_wall_outer_crossing(cog_xy, next_cog_xy) {
+        let n3 = Vec3::new(n_in.x, n_in.y, 0.0);
+        let v_in = linear_vel.dot(n3);
+        if v_in < 0.0 {
+            report.brake_wall_active = true;
+            *linear_vel -= n3 * v_in;
+            cog_pos.x = hit_xy.x + n_in.x * 0.02;
+            cog_pos.y = hit_xy.y + n_in.y * 0.02;
         }
     }
 

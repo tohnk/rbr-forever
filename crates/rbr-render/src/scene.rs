@@ -369,6 +369,9 @@ pub struct DrawSurface {
     pub crew_role: Option<CrewRole>,
     /// When `true`, binds the live offscreen rearview-mirror RTT texture instead of `tex0`.
     pub is_rearview_mirror: bool,
+    /// Optional breakable stage prop ID matching `StageCollision` (`rbr-physics`); hidden once
+    /// the prop is knocked loose and handed off to `update_dynamic_props`.
+    pub source_prop_id: Option<u32>,
 }
 
 /// Loaded texture ready for GPU upload (either parsed DDS or fallback RGBA8).

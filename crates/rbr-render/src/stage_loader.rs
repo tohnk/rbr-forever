@@ -245,6 +245,7 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
                 detachable_panel: None,
                 crew_role: None,
                 is_rearview_mirror: false,
+                source_prop_id: None,
             });
         }
     }
@@ -441,6 +442,7 @@ fn push_simple_mesh(
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        source_prop_id: None,
     });
 }
 

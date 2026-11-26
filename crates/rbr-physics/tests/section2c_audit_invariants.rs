@@ -1,0 +1,1071 @@
+//! Phase 5 Section 2c regression & property-based invariant suite for `rbr-physics`
+//! (terrain/brake-wall/water/prop BVH queries, simultaneous hard/breakable/damping chassis
+//! collision, dynamic prop support sweeps, NGP aero drag/wings, unsprung strut ODE & top-mount
+//! axes, peak-only deformation, rack slew/brake lights, and deterministic reset invariants).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use glam::{Mat4, Quat, Vec2, Vec3};
+use proptest::prelude::*;
+use rbr_formats::col::{
+    Aabb, BrakeWall, BrakeWallNode, BrakeWallSegment, BvhNode, BvhNodeKind, ColChunk, ColFile,
+    ColTriangle, WaterVolume,
+};
+use rbr_formats::lsp::LspDocument;
+use rbr_formats::sgc::SgcDetachablePanelKind::{DoorLeft, DoorRight};
+use rbr_physics::{
+    CarInputs, CarPhysicsConfig, ChassisStepReport, CollisionObjectKind, DamageZone,
+    DynamicPropBody, DynamicPropKind, FIXED_DT, NGP_REF_AIR_DENSITY, RepairChannel,
+    StageCollision, StageSurface, SurfaceDatabase, TyreCompound, VehicleDamageState, VehicleSim,
+    apply_zone_impact_damage, build_chassis_probes, flat_test_stage, isa_atmosphere,
+    render_to_phys, solve_hard_contact_impulse, solve_hard_contact_impulse_classified,
+    step_chassis_collision, step_dynamic_props,
+};
+
+fn base_cfg() -> CarPhysicsConfig {
+    let doc = LspDocument::parse_str("((\"PhysicsEngine\"))").expect("valid LSP");
+    CarPhysicsConfig::from_documents(
+        "Section2cAudit".into(),
+        StageSurface::Gravel,
+        &doc,
+        &doc,
+        None,
+        None,
+    )
+    .expect("CarPhysicsConfig")
+}
+
+fn new_sim(cfg: CarPhysicsConfig, stage: &StageCollision) -> VehicleSim {
+    VehicleSim::new(
+        cfg,
+        TyreCompound::default_for(StageSurface::Gravel),
+        stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    )
+}
+
+fn empty_chunk() -> ColChunk {
+    ColChunk {
+        file_offset: 0,
+        version: 4,
+        kind: 3,
+        tree_path: 0,
+        vertices: Vec::new(),
+        bvh_nodes: Vec::new(),
+        triangles: Vec::new(),
+        has_brake_wall: false,
+        brake_wall: None,
+        water_volumes: Vec::new(),
+        wet_water_volumes: Vec::new(),
+    }
+}
+
+fn stage_from_root(root: ColChunk) -> StageCollision {
+    StageCollision::from_parts(
+        ColFile {
+            root,
+            subchunks: Vec::new(),
+        },
+        None,
+        SurfaceDatabase::default(),
+    )
+}
+
+fn plane_chunk(z: f32, x: f32) -> ColChunk {
+    let mut c = empty_chunk();
+    c.vertices = vec![[x - 20.0, -20.0, z], [x + 20.0, -20.0, z], [x, 20.0, z]];
+    c.triangles.push(ColTriangle {
+        indices: [0, 1, 2],
+        flags_raw: 0,
+        material_maps: [0; 2],
+        packed_uvs: [0; 6],
+    });
+    c.bvh_nodes.push(BvhNode {
+        aabb: Aabb {
+            min: [x - 20.0, -20.0, z],
+            max: [x + 20.0, 20.0, z],
+        },
+        flags_raw: 1,
+        kind: BvhNodeKind::Leaf {
+            first_tri: 0,
+            tri_count: 1,
+        },
+    });
+    c
+}
+
+fn wall_segment(soft_only: bool) -> BrakeWallSegment {
+    BrakeWallSegment {
+        inner_a: [10.0, 0.0],
+        outer_a: [10.0, -8.0],
+        inner_b: [-10.0, 0.0],
+        outer_b: [-10.0, -8.0],
+        inward_normal: [0.0, 1.0],
+        soft_only,
+    }
+}
+
+fn wall_node(
+    start: usize,
+    count: usize,
+    left: Option<usize>,
+    right: Option<usize>,
+) -> BrakeWallNode {
+    BrakeWallNode {
+        center: [0.0, -4.0],
+        half_extents: [10.0, 4.0],
+        leaf_start: start,
+        leaf_count: count,
+        left_child: left,
+        right_child: right,
+    }
+}
+
+fn wall_stage(
+    nodes: Vec<BrakeWallNode>,
+    ids: Vec<usize>,
+    seg: BrakeWallSegment,
+) -> StageCollision {
+    let mut c = empty_chunk();
+    c.has_brake_wall = true;
+    c.brake_wall = Some(BrakeWall {
+        vertices: Vec::new(),
+        nodes,
+        leaf_segment_indices: ids,
+        segments: vec![seg],
+    });
+    stage_from_root(c)
+}
+
+fn right_spine(depth: usize) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut edges = vec![(None, None); 1 + 2 * depth];
+    for d in 0..depth {
+        edges[2 * d] = (Some(2 * d + 1), Some(2 * d + 2));
+    }
+    edges
+}
+
+fn terrain_tree(edges: &[(Option<usize>, Option<usize>)], hit_ix: usize) -> StageCollision {
+    let mut c = plane_chunk(0.0, 0.0);
+    let sample = c.bvh_nodes[0].clone();
+    c.bvh_nodes = edges
+        .iter()
+        .enumerate()
+        .map(|(i, &(left_child, right_child))| {
+            if i == hit_ix {
+                sample.clone()
+            } else {
+                BvhNode {
+                    aabb: sample.aabb,
+                    flags_raw: 0,
+                    kind: BvhNodeKind::Internal {
+                        raw_child_offset: 0,
+                        left_child,
+                        right_child,
+                    },
+                }
+            }
+        })
+        .collect();
+    stage_from_root(c)
+}
+
+fn wall_tree(edges: &[(Option<usize>, Option<usize>)], hit_ix: usize) -> StageCollision {
+    let nodes = edges
+        .iter()
+        .enumerate()
+        .map(|(i, &(l, r))| wall_node(0, usize::from(i == hit_ix), l, r))
+        .collect();
+    wall_stage(nodes, vec![0], wall_segment(false))
+}
+
+fn body_step(
+    stage: &StageCollision,
+    pos: Vec3,
+    rot: Quat,
+    vel: Vec3,
+) -> (ChassisStepReport, Vec3, Vec3, Vec3, Vec3, VehicleDamageState) {
+    let c = base_cfg();
+    let (mut p, mut v, mut w, mut f, mut t) = (pos, vel, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+    let mut dmg = VehicleDamageState::default();
+    let report = step_chassis_collision(
+        stage,
+        &c.chassis,
+        c.cog_vf,
+        c.mass,
+        c.inertia_diag,
+        FIXED_DT,
+        &mut p,
+        rot,
+        &mut v,
+        &mut w,
+        &mut f,
+        &mut t,
+        &mut dmg,
+        &mut BTreeSet::new(),
+        &mut Vec::new(),
+        &mut 1,
+    );
+    (report, v, w, f, t, dmg)
+}
+
+fn minimal_x_mesh() -> Vec<u8> {
+    let mut b = b"xof 0303bin 0032".to_vec();
+    b.extend(1u16.to_le_bytes());
+    b.extend(4u32.to_le_bytes());
+    b.extend(b"Mesh");
+    b.extend(10u16.to_le_bytes());
+    b.extend(3u16.to_le_bytes());
+    b.extend(3u32.to_le_bytes());
+    b.extend(7u16.to_le_bytes());
+    b.extend(9u32.to_le_bytes());
+    for f in [-10.0f32, 0.0, -10.0, 10.0, 0.0, -10.0, 0.0, 0.0, 10.0] {
+        b.extend(f.to_le_bytes());
+    }
+    b.extend(6u16.to_le_bytes());
+    b.extend(5u32.to_le_bytes());
+    for i in [1u32, 3, 0, 1, 2] {
+        b.extend(i.to_le_bytes());
+    }
+    b.extend(11u16.to_le_bytes());
+    b
+}
+
+fn temp_fixture_dir(tag: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("section2c_{tag}_{}", std::process::id()))
+}
+
+// ============================================================================
+// Tier 1 Must-Fix Regressions
+// ============================================================================
+
+#[test]
+fn t1_centered_front_and_rear_wall_strikes_are_symmetric_with_zero_yaw() {
+    let c = base_cfg();
+
+    // Front centered impact
+    let mut s_front = stage_from_root(empty_chunk());
+    let y_front = c.chassis.front_y + 0.22;
+    s_front.add_synthetic_prop_box(
+        Vec3::new(-10.0, y_front - 0.2, -4.0),
+        Vec3::new(10.0, y_front, 4.0),
+        31,
+        CollisionObjectKind::RigidProp,
+    );
+    let (rep, _v, w, _f, t, dmg) = body_step(&s_front, c.cog_vf, Quat::IDENTITY, Vec3::NEG_Y * 22.0);
+    assert!(rep.active_contacts >= 3);
+    assert!(
+        w.z.abs() < 1e-4,
+        "centered front wall strike must produce zero yaw, got w.z={}",
+        w.z
+    );
+    assert!(
+        t.z.abs() < 1e-2,
+        "centered front wall strike must produce zero yaw torque, got t.z={}",
+        t.z
+    );
+    assert!(
+        (rep.wheel_corner_impulses_ns[0] - rep.wheel_corner_impulses_ns[1]).abs() < 1e-2,
+        "FL/FR corner impulses must match: {:?}",
+        &rep.wheel_corner_impulses_ns[..2]
+    );
+    assert!(
+        (dmg.headlight_damage[0] - dmg.headlight_damage[1]).abs() < 1e-5,
+        "left/right headlight damage must match: {:?}",
+        dmg.headlight_damage
+    );
+
+    // Rear centered impact
+    let mut s_rear = stage_from_root(empty_chunk());
+    let y_rear = c.chassis.rear_y - 0.22;
+    s_rear.add_synthetic_prop_box(
+        Vec3::new(-10.0, y_rear, -4.0),
+        Vec3::new(10.0, y_rear + 0.2, 4.0),
+        31,
+        CollisionObjectKind::RigidProp,
+    );
+    let (rep_r, _vr, wr, _fr, _tr, _dmgr) =
+        body_step(&s_rear, c.cog_vf, Quat::IDENTITY, Vec3::Y * 22.0);
+    assert!(rep_r.active_contacts >= 3);
+    assert!(wr.z.abs() < 1e-4, "centered rear wall strike must have zero yaw, got {}", wr.z);
+    assert!(
+        (rep_r.wheel_corner_impulses_ns[2] - rep_r.wheel_corner_impulses_ns[3]).abs() < 1e-2,
+        "RL/RR corner impulses must match: {:?}",
+        &rep_r.wheel_corner_impulses_ns[2..4]
+    );
+}
+
+#[test]
+fn t1_deep_bvh_128_and_shared_subtree_dag_never_drop_hits() {
+    for depth in [63usize, 64, 128] {
+        let edges = right_spine(depth);
+        let hit_ix = 2 * depth;
+        assert!(
+            terrain_tree(&edges, hit_ix)
+                .raycast_segment(Vec3::Z, Vec3::NEG_Z)
+                .is_some(),
+            "terrain BVH depth {depth} must find sole leaf"
+        );
+        assert!(
+            wall_tree(&edges, hit_ix)
+                .query_brake_wall(Vec2::new(0.0, -3.0), 2.0)
+                .is_some(),
+            "brake-wall BVH depth {depth} must find sole leaf"
+        );
+        assert!(
+            wall_tree(&edges, hit_ix)
+                .query_brake_wall_outer_crossing(Vec2::new(0.0, -6.0), Vec2::new(0.0, -10.0))
+                .is_some(),
+            "brake-wall outer crossing depth {depth} must find sole leaf"
+        );
+    }
+
+    // 21-node shared-subtree DAG where root.left (node 1) holds the sole hit and root.right
+    // expands to 2^9 paths through shared internal nodes.
+    let mut dag = vec![(None, None); 3 + 2 * 9];
+    dag[0] = (Some(1), Some(2));
+    dag[2] = (Some(3), Some(4));
+    for i in 0..8 {
+        let j = 3 + 2 * i;
+        dag[j] = (Some(j + 2), Some(j + 3));
+        dag[j + 1] = dag[j];
+    }
+    assert!(terrain_tree(&dag, 1).raycast_segment(Vec3::Z, Vec3::NEG_Z).is_some());
+    assert!(
+        wall_tree(&dag, 1)
+            .query_brake_wall(Vec2::new(0.0, -3.0), 2.0)
+            .is_some()
+    );
+    assert!(
+        wall_tree(&dag, 1)
+            .query_brake_wall_outer_crossing(Vec2::new(0.0, -6.0), Vec2::new(0.0, -10.0))
+            .is_some()
+    );
+}
+
+#[test]
+fn t1_checked_col_parts_and_closed_unit_segment_bounds_with_finite_guards() {
+    // Bad brake leaf range, bad brake segment ref, and overflowing terrain leaf range must not panic.
+    let bad_bw_range = wall_stage(vec![wall_node(0, 2, None, None)], vec![0], wall_segment(false));
+    assert!(bad_bw_range.query_brake_wall(Vec2::new(0.0, -3.0), 2.0).is_none());
+    assert!(
+        bad_bw_range
+            .query_brake_wall_outer_crossing(Vec2::new(0.0, -6.0), Vec2::new(0.0, -10.0))
+            .is_none()
+    );
+
+    let bad_bw_ref = wall_stage(vec![wall_node(0, 1, None, None)], vec![1], wall_segment(false));
+    assert!(bad_bw_ref.query_brake_wall(Vec2::new(0.0, -3.0), 2.0).is_none());
+
+    let mut overflow_col = plane_chunk(0.0, 0.0);
+    overflow_col.bvh_nodes[0].kind = BvhNodeKind::Leaf {
+        first_tri: usize::MAX,
+        tri_count: 1,
+    };
+    let s_overflow = stage_from_root(overflow_col);
+    assert!(s_overflow.raycast_segment(Vec3::Z, Vec3::NEG_Z).is_none());
+
+    // Exact closed `[0.0, 1.0]` segment range: stopping 5 um above must miss; landing at `t == 1.0` hits.
+    let s_plane = stage_from_root(plane_chunk(0.0, 0.0));
+    let (a, b_above) = (Vec3::Z, Vec3::new(0.0, 0.0, 0.000_005));
+    assert!(s_plane.raycast_segment(a, b_above).is_none());
+    assert_eq!(s_plane.raycast_segment(a, Vec3::ZERO).map(|h| h.t), Some(1.0));
+    assert!(s_plane.raycast_segment(Vec3::NAN, Vec3::ZERO).is_none());
+
+    let mut s_prop = stage_from_root(empty_chunk());
+    s_prop.add_synthetic_prop_box(-Vec3::ONE, Vec3::new(1.0, 1.0, 0.0), 31, CollisionObjectKind::RigidProp);
+    assert!(s_prop.raycast_chassis_segment(a, b_above, &BTreeSet::new()).is_none());
+    assert_eq!(
+        s_prop.raycast_chassis_segment(a, Vec3::ZERO, &BTreeSet::new()).map(|h| h.surface.t),
+        Some(1.0)
+    );
+
+    // Huge finite triangle whose cross product overflows f32 must never emit `t = NaN`.
+    let mut huge = plane_chunk(0.0, 0.0);
+    huge.vertices = vec![[0.0, 0.0, 0.0], [3.0e38, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    huge.bvh_nodes[0].aabb = Aabb {
+        min: [0.0, 0.0, 0.0],
+        max: [3.0e38, 1.0, 0.0],
+    };
+    let s_huge = stage_from_root(huge);
+    let h = s_huge.raycast_segment(2.0 * Vec3::Z, -2.0 * Vec3::Z);
+    assert!(h.is_none_or(|x| x.t.is_finite() && x.position.is_finite()));
+}
+
+#[test]
+fn t1_call_for_help_preserves_knockdown_counters_while_full_restart_clears() {
+    let c = base_cfg();
+    let mut s = stage_from_root(empty_chunk());
+    let p = build_chassis_probes(&c.chassis, c.cog_vf)[4].point_vf + Vec3::Z * 0.04 + Vec3::Y * 0.15;
+    for (id, delta) in [(1, 0.0), (2, -12.0)] {
+        s.add_synthetic_oriented_box(
+            p + Vec3::Y * delta,
+            Vec3::new(0.24, 0.05, 0.18),
+            0.0,
+            31,
+            CollisionObjectKind::BreakableProp {
+                prop_id: id,
+                mass_kg: 10.0,
+                very_soft: true,
+            },
+        );
+    }
+    let mut v = new_sim(c, &s);
+    v.state.linear_vel_phys = Vec3::NEG_Y * 12.0;
+    v.step_fixed_once(&s, CarInputs::default());
+    let first = (
+        v.state.broken_props_count,
+        v.state.total_impact_impulse_ns,
+        v.dynamic_props.len(),
+    );
+    assert_eq!(first.0, 1);
+    assert_eq!(first.2, 1);
+    assert!(v.knocked_props().contains(&1));
+
+    // Call-for-Help preserves cumulative counters & knocked prop IDs.
+    v.reset_to_pose(&s, Vec3::new(0.0, -12.0, 0.0), Vec3::NEG_Y, false);
+    assert_eq!(
+        (
+            v.state.broken_props_count,
+            v.state.total_impact_impulse_ns,
+            v.dynamic_props.len()
+        ),
+        first
+    );
+
+    v.state.linear_vel_phys = Vec3::NEG_Y * 12.0;
+    v.step_fixed_once(&s, CarInputs::default());
+    assert_eq!(v.state.broken_props_count, 2);
+    assert_eq!(v.dynamic_props.len(), 2);
+    assert!(v.knocked_props().contains(&2));
+
+    // Full stage restart clears everything cleanly.
+    v.reset(&s);
+    assert_eq!(v.state.broken_props_count, 0);
+    assert_eq!(v.state.total_impact_impulse_ns, 0.0);
+    assert!(v.dynamic_props.is_empty());
+    assert!(v.knocked_props().is_empty());
+}
+
+#[test]
+fn t1_dynamic_props_respect_overhead_deck_invalid_dt_and_rigid_body_sanitizes() {
+    let floor = plane_chunk(0.0, 0.0);
+    let deck = plane_chunk(1.75, 0.0);
+    let with_deck = StageCollision::from_parts(
+        ColFile {
+            root: floor.clone(),
+            subchunks: vec![deck],
+        },
+        None,
+        SurfaceDatabase::default(),
+    );
+    let floor_only = stage_from_root(floor);
+
+    let mk_prop = |z: f32| DynamicPropBody {
+        id: 1,
+        kind: DynamicPropKind::BreakableProp,
+        pos_phys: Vec3::new(0.0, 0.0, z),
+        rot_phys: Quat::IDENTITY,
+        vel_phys: Vec3::ZERO,
+        ang_vel_phys: Vec3::ZERO,
+        half_extents: Vec3::splat(0.4),
+        color_rgb: [1.0; 3],
+        age_s: 0.0,
+        settled: false,
+    };
+    let mut a = [mk_prop(0.4)];
+    let mut b = a;
+    step_dynamic_props(&mut a, &floor_only, FIXED_DT);
+    step_dynamic_props(&mut b, &with_deck, FIXED_DT);
+    assert!(
+        (a[0].pos_phys.z - b[0].pos_phys.z).abs() < 1e-5,
+        "overhead deck must not pull prop upward: floor={} vs deck={}",
+        a[0].pos_phys.z,
+        b[0].pos_phys.z
+    );
+
+    // Non-positive and non-finite `dt` must be exact no-ops.
+    let p = mk_prop(0.39);
+    for dt in [0.0, -FIXED_DT, f32::NAN, f32::INFINITY] {
+        let mut arr = [p];
+        step_dynamic_props(&mut arr, &floor_only, dt);
+        assert_eq!(arr[0].pos_phys.z, 0.39);
+        assert_eq!(arr[0].age_s, 0.0);
+        assert!(!arr[0].settled);
+    }
+
+    // Invalid rigid-body public state (`mass=0`, `inertia=0`, zero quaternion, NaN velocity) must sanitize.
+    let empty = stage_from_root(empty_chunk());
+    let mut zero_mass = new_sim(base_cfg(), &empty);
+    zero_mass.config.mass = 0.0;
+    let mut zero_inertia = new_sim(base_cfg(), &empty);
+    zero_inertia.config.inertia_diag.x = 0.0;
+    let mut zero_quat = new_sim(base_cfg(), &empty);
+    zero_quat.state.orientation_phys = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+    let mut nan_vel = new_sim(base_cfg(), &empty);
+    nan_vel.state.linear_vel_phys = Vec3::NAN;
+
+    for v in [&mut zero_mass, &mut zero_inertia, &mut zero_quat, &mut nan_vel] {
+        v.step_fixed_once(&empty, CarInputs::default());
+        assert!(v.state.cog_pos_phys.is_finite());
+        assert!(v.state.linear_vel_phys.is_finite());
+        assert!(v.state.angular_vel_phys.is_finite());
+        assert!(v.state.orientation_phys.is_finite());
+    }
+}
+
+#[test]
+fn t1_water_depth_is_monotonic_past_3_5m_and_respects_solid_bridge_deck() {
+    let mut c = empty_chunk();
+    c.water_volumes.push(WaterVolume {
+        vertices: [
+            [-2.0, -2.0, 1.0, 0.0],
+            [2.0, -2.0, 1.0, 0.0],
+            [2.0, 2.0, 1.0, 0.0],
+            [-2.0, 2.0, 1.0, 0.0],
+        ],
+    });
+    c.wet_water_volumes.push(WaterVolume {
+        vertices: [
+            [-2.0, -2.0, 2.0, 0.0],
+            [2.0, -2.0, 2.0, 0.0],
+            [2.0, 2.0, 2.0, 0.0],
+            [-2.0, 2.0, 2.0, 0.0],
+        ],
+    });
+    let mut s = stage_from_root(c.clone());
+    let zs = [0.0f32, -1.49, -1.50, -2.51, -5.0];
+    let dry: Vec<f32> = zs.iter().map(|&z| s.query_water_depth(Vec3::new(0.0, 0.0, z))).collect();
+    assert_eq!(dry[0], 1.0);
+    for w in dry.windows(2) {
+        assert!(w[1] >= w[0], "dry water depth must stay monotonic: {dry:?}");
+    }
+    s.set_wet_weather_active(true);
+    let wet: Vec<f32> = zs.iter().map(|&z| s.query_water_depth(Vec3::new(0.0, 0.0, z))).collect();
+    assert_eq!(wet[0], 2.0);
+    for w in wet.windows(2) {
+        assert!(w[1] >= w[0], "wet water depth must stay monotonic past 3.5m: {wet:?}");
+    }
+
+    // Solid terrain ceiling deck at z = 0.0 strictly between car at z = -4.0 and water at z = 1.0
+    // rejects the overhead water volume on stacked roads.
+    let stacked = StageCollision::from_parts(
+        ColFile {
+            root: c,
+            subchunks: vec![plane_chunk(0.0, 0.0)],
+        },
+        None,
+        SurfaceDatabase::default(),
+    );
+    assert_eq!(stacked.query_water_depth(Vec3::new(0.0, 0.0, -4.0)), 0.0);
+}
+
+// ============================================================================
+// Tier 2 Fidelity Regressions
+// ============================================================================
+
+#[test]
+fn t2_hard_contact_effective_mass_and_static_vs_dynamic_velocity_gates() {
+    let mut v = Vec3::new(2.0, -10.0, 0.0);
+    let mut w = Vec3::new(0.0, 0.0, 0.5);
+    let inv_i = Vec3::new(1800.0, 600.0, 2000.0).recip();
+    let inv_m = 1.0 / 1230.0;
+    let (jn, _imp) = solve_hard_contact_impulse(
+        Vec3::new(0.8, -1.8, -0.2),
+        Vec3::Y,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        inv_m,
+        inv_i,
+        0.35,
+        0.55,
+        0.10,
+        0.25,
+        &mut v,
+        &mut w,
+    );
+    assert!(
+        (jn - 11_048.554).abs() < 0.02,
+        "off-center 0.6*K_rot normal impulse must match native 11048.554, got {jn}"
+    );
+
+    // Static contact gate (`both_dynamic = false`): `v_n = -0.5` (< 1.0 m/s threshold) -> zero impulse.
+    let (mut sv, mut sw) = (-0.5 * Vec3::Y, Vec3::ZERO);
+    let (jn_static, imp_static) = solve_hard_contact_impulse_classified(
+        Vec3::ZERO,
+        Vec3::Y,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        inv_m,
+        inv_i,
+        0.35,
+        0.55,
+        0.10,
+        0.25,
+        false,
+        &mut sv,
+        &mut sw,
+    );
+    assert_eq!(jn_static, 0.0);
+    assert_eq!(imp_static, Vec3::ZERO);
+
+    // Two-body dynamic contact (`both_dynamic = true`): `v_n = -0.5` fires immediately.
+    let (mut dv, mut dw) = (-0.5 * Vec3::Y, Vec3::ZERO);
+    let (jn_dyn, _) = solve_hard_contact_impulse_classified(
+        Vec3::ZERO,
+        Vec3::Y,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        inv_m,
+        inv_i,
+        0.35,
+        0.55,
+        0.10,
+        0.25,
+        true,
+        &mut dv,
+        &mut dw,
+    );
+    assert!(
+        jn_dyn > 600.0,
+        "two-body dynamic gate must fire at v_n=-0.5, got {jn_dyn}"
+    );
+}
+
+#[test]
+fn t2_ngp_aero_drag_density_reverse_wings_and_non_identity_pitch_moment() {
+    let eval_aero = |rot: Quat, fwd_speed_body: f32, coeffs: (f32, f32), cd: f32| -> (Vec3, Vec3) {
+        let s = stage_from_root(empty_chunk());
+        let mut c = base_cfg();
+        c.drag_coeff = cd;
+        c.front_area = 2.1;
+        (c.front_downforce_150kmh, c.rear_downforce_150kmh) = coeffs;
+        c.cog_vf = Vec3::ZERO;
+        c.wheels[0].hub_xy_vf = [0.75, -1.25];
+        c.wheels[1].hub_xy_vf = [-0.75, -1.25];
+        c.wheels[2].hub_xy_vf = [0.75, 1.30];
+        c.wheels[3].hub_xy_vf = [-0.75, 1.30];
+        let mut v = new_sim(c.clone(), &s);
+        v.state.cog_pos_phys = Vec3::ZERO;
+        v.state.orientation_phys = rot;
+        let v0 = (rot * Vec3::NEG_Y) * fwd_speed_body;
+        v.state.linear_vel_phys = v0;
+        v.step_fixed_once(&s, CarInputs::default());
+        let f_world =
+            (v.state.linear_vel_phys - v0) * (c.mass / FIXED_DT) - Vec3::Z * s.surfaces().gravity_z * c.mass;
+        let w_body = rot.inverse() * v.state.angular_vel_phys;
+        let tau_body = w_body * c.inertia_diag / (FIXED_DT * (1.0 - 0.15 * FIXED_DT));
+        (rot.inverse() * f_world, tau_body)
+    };
+
+    // 1. Sea-level 150 km/h drag (`0.5 * (rho/1.2040719) * Cd * A * v^2 = 729.14 N`).
+    let (drag_f, drag_t) = eval_aero(Quat::IDENTITY, 41.666_668, (0.0, 0.0), 0.40);
+    assert!(
+        (drag_f.y - 729.142).abs() < 1.5,
+        "150 km/h sea-level NGP drag must be ~729.14 N, got {}",
+        drag_f.y
+    );
+    // Drag acts 5 cm above CoG -> positive +Y drag creates negative pitch torque `r x F = (0,0,0.05) x (0,Fy,0) = (-0.05*Fy, 0, 0)`.
+    assert!(
+        (drag_t.x + 0.05 * drag_f.y).abs() < 0.5,
+        "drag lever pitch torque mismatch: got {} vs {}",
+        drag_t.x,
+        -0.05 * drag_f.y
+    );
+
+    // 2. Reverse with negative wing coeffs keeps positive upward lift (does NOT flip by -0.5).
+    let (rev_neg_f, _) = eval_aero(Quat::IDENTITY, -20.0, (-400.0, -300.0), 0.0);
+    let rho_scale = isa_atmosphere(0.0).2 / NGP_REF_AIR_DENSITY;
+    let want_neg_z = 700.0 * (20.0 / 41.666_668_f32).powi(2) * rho_scale;
+    assert!(
+        (rev_neg_f.z - want_neg_z).abs() < 0.5,
+        "reverse negative wings must yield +{want_neg_z:.2} N lift, got {}",
+        rev_neg_f.z
+    );
+
+    // 3. Reverse with positive wing coeffs flips by `-0.5` into half-strength upward lift.
+    let (rev_pos_f, _) = eval_aero(Quat::IDENTITY, -20.0, (400.0, 300.0), 0.0);
+    assert!(
+        (rev_pos_f.z - 0.5 * want_neg_z).abs() < 0.5,
+        "reverse positive wings must flip by -0.5 to +{:.2} N, got {}",
+        0.5 * want_neg_z,
+        rev_pos_f.z
+    );
+
+    // 4. Non-identity yaw/pitch/roll orientation must yield identical body-frame aero force & pitch moment!
+    let rot = Quat::from_euler(glam::EulerRot::ZYX, 0.75, -0.22, 0.18).normalize();
+    let (f_id, t_id) = eval_aero(Quat::IDENTITY, 41.666_668, (1500.0, 1800.0), 0.40);
+    let (f_rot, t_rot) = eval_aero(rot, 41.666_668, (1500.0, 1800.0), 0.40);
+    assert!(
+        (f_id - f_rot).length() < 1.0 && (t_id - t_rot).length() < 1.0,
+        "body-frame aero must be rotation-invariant: id=({f_id:?}, {t_id:?}) vs rot=({f_rot:?}, {t_rot:?})"
+    );
+}
+
+#[test]
+fn t2_brake_wall_soft_only_vs_regular_friction_outward_stop_and_swept_crossing() {
+    // 1. `soft_only` (bit 0x4000): `RBR!0x004e4570` emits signal and returns 0 -> zero force & zero crossing.
+    let s_soft = wall_stage(vec![wall_node(0, 1, None, None)], vec![0], wall_segment(true));
+    let p = Vec3::new(0.0, -7.0, 4.0);
+    let hit_soft = s_soft.query_brake_wall(p.truncate(), 2.0).expect("soft hit");
+    assert!(hit_soft.soft_only);
+    assert!((hit_soft.dist_to_outer_m - 1.0).abs() < 1e-4);
+    assert!(
+        s_soft
+            .query_brake_wall_outer_crossing(Vec2::new(0.0, -7.0), Vec2::new(0.0, -9.0))
+            .is_none(),
+        "0x4000 soft_only suppresses hard outer crossing"
+    );
+    let (_, _, _, f_soft, t_soft, _) = body_step(&s_soft, p, Quat::IDENTITY, 10.0 * Vec3::X);
+    assert_eq!(f_soft, Vec3::ZERO);
+    assert_eq!(t_soft, Vec3::ZERO);
+
+    // 2. Regular brake wall (`soft_only == false`):
+    //    - Moving parallel (`+X`) 1 m inside outer edge -> ribbon friction opposes +X, ZERO lateral +Y force!
+    //    - Moving outward (`-Y`) 4 m from outer edge (`d_rem = 2.0 > 0.01`) -> `0x00529640` smoothly decelerates outward v_y!
+    //    - Moving outward (`-Y`) 1 m inside outer edge (`d_rem <= 0`) -> `0x00529640` arrests outward v_y completely!
+    let s_reg = wall_stage(vec![wall_node(0, 1, None, None)], vec![0], wall_segment(false));
+    let (_, _, _, f_par, _, _) = body_step(&s_reg, p, Quat::IDENTITY, 10.0 * Vec3::X);
+    assert!(
+        f_par.x < -100.0 && f_par.y.abs() < 1e-3,
+        "parallel motion in regular brake wall must brake along X only, got {f_par:?}"
+    );
+    let (_, v_mid, _, _, _, _) = body_step(
+        &s_reg,
+        Vec3::new(0.0, -4.0, 4.0),
+        Quat::IDENTITY,
+        -10.0 * Vec3::Y,
+    );
+    assert!(
+        v_mid.y > -10.0 && v_mid.y < -9.0,
+        "outward motion at dist_to_outer=4m (d_rem=2m) must smoothly decelerate outward v_y, got {:?}",
+        v_mid
+    );
+    let (_, v_out, _, f_out, _, _) = body_step(&s_reg, p, Quat::IDENTITY, -10.0 * Vec3::Y);
+    assert!(
+        v_out.y.abs() < 1e-4 && f_out.y > 1_000.0,
+        "outward motion inside 2m buffer must arrest outward v_y via 0x00529640 and apply ribbon drag, got v={v_out:?} f={f_out:?}"
+    );
+
+    // 3. Swept outer-edge crossing (`RBR!0x004e3a10`) fires on regular brake wall!
+    let (_hit_xy, cross_n, cross_t) = s_reg
+        .query_brake_wall_outer_crossing(Vec2::new(0.0, -7.0), Vec2::new(0.0, -9.0))
+        .expect("swept outer edge crossing");
+    assert!((cross_n.y - 1.0).abs() < 1e-4);
+    assert!((cross_t - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn t2_solid_damping_and_spectator_volumes_detect_wholly_enclosed_car() {
+    let c = base_cfg();
+    let pos = c.cog_vf;
+
+    let mut s_spec = stage_from_root(empty_chunk());
+    s_spec.add_synthetic_prop_box(
+        pos - Vec3::splat(5.0),
+        pos + Vec3::splat(5.0),
+        200,
+        CollisionObjectKind::SpectatorZone { prop_id: 1 },
+    );
+    assert_eq!(s_spec.damping_volume_count(), 1);
+    let (rep_inside, _, _, f_inside, _, _) =
+        body_step(&s_spec, pos, Quat::IDENTITY, 6.0 * Vec3::X);
+    let (rep_straddle, _, _, _, _, _) =
+        body_step(&s_spec, pos - 5.0 * Vec3::X, Quat::IDENTITY, 6.0 * Vec3::X);
+    assert!(rep_inside.spectator_zone_hit, "wholly enclosed car must trigger spectator_zone_hit");
+    assert!(rep_straddle.spectator_zone_hit);
+    assert!(
+        f_inside.x < -100.0,
+        "wholly enclosed car must experience solid-volume 0x0052c220 damping, got {f_inside:?}"
+    );
+}
+
+#[test]
+fn t2_btb_ksh_classification_3d_scale_tilt_and_classic_breakable_specs() {
+    // 1. Non-uniform scale + tilt KSH handoff (`rbr_rx.dll!0x1001dee0`).
+    let dir_ksh = temp_fixture_dir("ksh_scale");
+    let _ = fs::remove_dir_all(&dir_ksh);
+    fs::create_dir_all(dir_ksh.join("Objects")).unwrap();
+    fs::write(dir_ksh.join("materials.ini"), "").unwrap();
+    fs::write(
+        dir_ksh.join("objectlist.ini"),
+        "[OBJECTS]\nCount=1\n[Object_0]\nFile=box\nXform=box\nCollisionModel=1\nVisible=0\ncolBox=1 2 3\n",
+    )
+    .unwrap();
+    let matrix = Mat4::from_scale_rotation_translation(
+        Vec3::new(2.0, 1.5, 3.0),
+        Quat::from_rotation_x(0.6),
+        Vec3::new(12.0, 5.0, 17.0),
+    );
+    fs::write(
+        dir_ksh.join("Objects/box.xform"),
+        matrix
+            .to_cols_array()
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let s_ksh = StageCollision::load_btb_stage(&dir_ksh, SurfaceDatabase::default()).unwrap();
+    let spec = s_ksh.breakable_prop_spec(1).expect("KSH prop 1 spec");
+    let want_x = render_to_phys(matrix.transform_vector3(Vec3::X * 0.5));
+    let want_y = render_to_phys(matrix.transform_vector3(Vec3::Z * 1.5));
+    let want_z = render_to_phys(matrix.transform_vector3(Vec3::Y * 1.05));
+    assert!(
+        (spec.half_extents - Vec3::new(want_x.length(), want_y.length(), want_z.length())).length()
+            < 1e-4,
+        "KSH 3D scale mismatch: got {:?}",
+        spec.half_extents
+    );
+    assert!(
+        (spec.rot_phys * Vec3::Z - want_z.normalize()).length() < 1e-4,
+        "KSH tilt up-axis mismatch"
+    );
+    let _ = fs::remove_dir_all(&dir_ksh);
+
+    // 2. `CollisionModel=2, Moveable=1` stays `RigidProp` (`rbr_rx.dll!0x1001dee0`) and
+    //    `CollisionModel=0, Visible=0` is excluded (`rbr_rx.dll!0x1001eaa0` `0x1001efbc..0x1001f082`).
+    let dir_cls = temp_fixture_dir("ksh_class");
+    let _ = fs::remove_dir_all(&dir_cls);
+    fs::create_dir_all(dir_cls.join("Objects")).unwrap();
+    fs::write(dir_cls.join("materials.ini"), "").unwrap();
+    fs::write(
+        dir_cls.join("objectlist.ini"),
+        "[OBJECTS]\nCount=2\n\
+         [Object_0]\nFile=terrain\nXform=terrain\nCollisionModel=0\nVisible=0\n\
+         [Object_1]\nFile=box\nXform=box\nCollisionModel=2\nVisible=0\nMoveable=1\ncolBox=2 2 2\n",
+    )
+    .unwrap();
+    fs::write(dir_cls.join("Objects/terrain.x"), minimal_x_mesh()).unwrap();
+    for (stem, m) in [
+        ("terrain", Mat4::IDENTITY),
+        ("box", Mat4::from_translation(30.0 * Vec3::X)),
+    ] {
+        fs::write(
+            dir_cls.join("Objects").join(format!("{stem}.xform")),
+            m.to_cols_array()
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    }
+    let s_cls = StageCollision::load_btb_stage(&dir_cls, SurfaceDatabase::default()).unwrap();
+    assert!(
+        s_cls.raycast_segment(Vec3::Z, -Vec3::Z).is_none(),
+        "shipped rbr_rx.dll!0x1001eaa0 filters Visible=0 before 0x10022770"
+    );
+    let hit_m2 = s_cls
+        .raycast_chassis_segment(
+            Vec3::new(32.0, 0.0, 0.5),
+            Vec3::new(30.0, 0.0, 0.5),
+            &BTreeSet::new(),
+        )
+        .expect("model 2 hit");
+    assert_eq!(hit_m2.object_kind, CollisionObjectKind::RigidProp);
+    assert_eq!(s_cls.breakable_prop_spec_count(), 0);
+    let _ = fs::remove_dir_all(&dir_cls);
+
+    // 3. Shipped classic stage (`track-41_M`, Loch Ard) loads real per-instance `.trk`/`.fnc`
+    //    breakable prop specs AND bounds-only `.trk` damping volumes.
+    let maps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+    let track41 = maps.join("track-41_M");
+    if track41.with_extension("col").is_file() {
+        let loaded =
+            StageCollision::load_stage(&track41, "dry", "new", SurfaceDatabase::default()).unwrap();
+        assert!(
+            loaded.breakable_prop_spec_count() >= 457,
+            "classic track-41_M must populate per-instance breakable prop specs, got {}",
+            loaded.breakable_prop_spec_count()
+        );
+        assert!(
+            loaded.damping_volume_count() > 0,
+            "classic track-41_M must populate bounds-only .trk damping volumes"
+        );
+    }
+}
+
+#[test]
+fn t2_unsprung_strut_ode_independent_top_mount_axes_and_peak_visual_and_rack_lamp() {
+    // 1. Independent vertical vs lateral top-mount damage (`RBR!0x0053ab90`) + repair channel.
+    let mut dmg = VehicleDamageState {
+        top_mount_damage: [0.5, 0.0, 0.0, 0.0],
+        top_mount_damage_side: [0.0, 0.6, 0.0, 0.0],
+        ..VehicleDamageState::default()
+    };
+    assert!(dmg.channel_damage_01(RepairChannel::TopMount(0)) >= 0.5);
+    assert!(dmg.channel_damage_01(RepairChannel::TopMount(1)) >= 0.6);
+    dmg.repair_channel(RepairChannel::TopMount(1));
+    assert_eq!(dmg.top_mount_damage_side[1], 0.0);
+    assert_eq!(dmg.top_mount_damage[0], 0.5);
+
+    // 2. Peak-only visual 64-zone deformation (`RBR!0x004edee0`).
+    let mut d_vis = VehicleDamageState::default();
+    let hits: Vec<f32> = (0..5)
+        .map(|_| {
+            apply_zone_impact_damage(DamageZone::FrontCenter, 2_000.0, &mut d_vis);
+            d_vis.deform_zones[1]
+        })
+        .collect();
+    assert!(
+        hits.iter().all(|&z| (z - hits[0]).abs() < 1e-6),
+        "repeated identical impacts must retain peak deformation only: {hits:?}"
+    );
+    apply_zone_impact_damage(DamageZone::FrontCenter, 4_500.0, &mut d_vis);
+    assert!(d_vis.deform_zones[1] > hits[0]);
+
+    // 3. Native `20.0/s` rack slew (`RBR!0x004e9930`) & `> 0.1` brake lamp (`RBR!0x00537f50`).
+    let s = stage_from_root(empty_chunk());
+    let mut v = new_sim(base_cfg(), &s);
+    v.step_fixed_once(
+        &s,
+        CarInputs {
+            steer: 1.0,
+            brake: 0.08,
+            ..CarInputs::default()
+        },
+    );
+    let steer_norm = v.state.steer_wheel_angle_rad / 270.0_f32.to_radians();
+    assert!((steer_norm - 20.0 * FIXED_DT).abs() < 1e-6);
+    assert!(!v.state.brake_lights_on, "brake=0.08 must keep brake lamp off");
+    v.step_fixed_once(
+        &s,
+        CarInputs {
+            brake: 0.11,
+            ..CarInputs::default()
+        },
+    );
+    assert!(v.state.brake_lights_on, "brake=0.11 must illuminate brake lamp");
+
+    // 4. Unsprung strut ODE advances smoothly when landing on flat terrain without NaN/divergence.
+    let flat = flat_test_stage(0);
+    let mut v_drop = VehicleSim::new(
+        base_cfg(),
+        TyreCompound::default_for(StageSurface::Gravel),
+        &flat,
+        Vec3::new(0.0, 0.0, 0.6),
+        Vec3::NEG_Y,
+    );
+    for _ in 0..300 {
+        v_drop.step_fixed_once(&flat, CarInputs::default());
+    }
+    assert!(v_drop.state.cog_pos_phys.is_finite());
+    assert!(v_drop.state.wheels.iter().all(|w| w.grounded && w.compression.is_finite()));
+}
+
+#[test]
+fn minor_restart_fade_sync_wiper_edge_and_fingerprint_wheel_rates() {
+    let s = stage_from_root(empty_chunk());
+    let mut v = new_sim(base_cfg(), &s);
+
+    // Pre-reset queued wiper stroke cleared on full restart while preserving wiper switch.
+    v.set_wipers(true);
+    v.reset(&s);
+    assert!(v.state.wiper_active);
+    assert_eq!(v.take_wiper_stroke(), None);
+
+    // `set_stage_start_damage` and full `reset` publish baseline `damper_fade` immediately.
+    let d = VehicleDamageState {
+        damper_fade: [0.4, 0.3, 0.2, 0.1],
+        ..VehicleDamageState::default()
+    };
+    v.set_stage_start_damage(d);
+    assert_eq!(v.state.wheels[0].damper_fade, 0.4);
+    v.step_fixed_once(&s, CarInputs::default());
+    assert_eq!(v.state.wheels[0].damper_fade, 0.4);
+    v.reset(&s);
+    assert_eq!(v.state.wheels[0].damper_fade, 0.4);
+
+    // Fingerprint distinguishes differing wheel angular velocity & compression velocity.
+    let mut a = new_sim(base_cfg(), &s);
+    let mut b = a.clone();
+    b.state.wheels[0].angular_velocity = 20.0;
+    assert_ne!(a.state.fingerprint(), b.state.fingerprint());
+    let mut c_sim = a.clone();
+    c_sim.state.wheels[0].compression_vel = 1.5;
+    assert_ne!(a.state.fingerprint(), c_sim.state.fingerprint());
+    a.step_fixed_once(&s, CarInputs::default());
+}
+
+// ============================================================================
+// Property-Based Metamorphic & Invariant Suites (`proptest!`)
+// ============================================================================
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_mirrored_wall_strike_and_panel_handoff_symmetry(
+        speed in 6.0f32..28.0,
+        vx_in in -10.0f32..10.0,
+        yaw in -0.5f32..0.5,
+    ) {
+        let c = base_cfg();
+        let mut s = stage_from_root(empty_chunk());
+        let y = c.chassis.front_y + 0.18;
+        s.add_synthetic_prop_box(
+            Vec3::new(-12.0, y - 0.3, -4.0),
+            Vec3::new(12.0, y, 4.0),
+            31,
+            CollisionObjectKind::RigidProp,
+        );
+        let (rl, vl, wl, _, _, _) = body_step(&s, c.cog_vf, Quat::from_rotation_z(yaw), Vec3::new(vx_in, -speed, 0.0));
+        let (rr, vr, wr, _, _, _) = body_step(&s, c.cog_vf, Quat::from_rotation_z(-yaw), Vec3::new(-vx_in, -speed, 0.0));
+        prop_assert!((vl.x + vr.x).abs() < 1e-3);
+        prop_assert!((vl.y - vr.y).abs() < 1e-3);
+        prop_assert!((wl.z + wr.z).abs() < 1e-3);
+        prop_assert!((rl.wheel_corner_impulses_ns[0] - rr.wheel_corner_impulses_ns[1]).abs() < 1e-1);
+        prop_assert!((rl.wheel_corner_impulses_ns[1] - rr.wheel_corner_impulses_ns[0]).abs() < 1e-1);
+
+        // Mirrored door detachment handoff preserves polar vs axial sign rules.
+        let mirror_p = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
+        let mirror_a = |v: Vec3| Vec3::new(v.x, -v.y, -v.z);
+        let dl = DynamicPropBody::new_detached_panel(
+            1, DoorLeft, Vec3::ZERO, Vec3::Z, Quat::from_rotation_z(yaw),
+            Vec3::new(vx_in, -speed, 0.0), Vec3::new(0.4, 0.3, 0.2), &c.chassis,
+        );
+        let dr = DynamicPropBody::new_detached_panel(
+            2, DoorRight, Vec3::ZERO, Vec3::Z, Quat::from_rotation_z(-yaw),
+            mirror_p(Vec3::new(vx_in, -speed, 0.0)), mirror_a(Vec3::new(0.4, 0.3, 0.2)), &c.chassis,
+        );
+        prop_assert!((dr.pos_phys - mirror_p(dl.pos_phys)).length() < 1e-4);
+        prop_assert!((dr.vel_phys - mirror_p(dl.vel_phys)).length() < 1e-4);
+        prop_assert!((dr.ang_vel_phys - mirror_a(dl.ang_vel_phys)).length() < 1e-4);
+    }
+
+    #[test]
+    fn prop_resting_contact_and_reset_determinism_stay_bounded_and_bitwise_identical(
+        throttle in 0.0f32..1.0,
+        steer in -1.0f32..1.0,
+        brake in 0.0f32..0.8,
+    ) {
+        let flat = flat_test_stage(0);
+        let cfg = base_cfg();
+        let inp = CarInputs {
+            throttle,
+            steer,
+            brake,
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+        let mut sim = new_sim(cfg, &flat);
+        for _ in 0..45 {
+            sim.step_fixed_once(&flat, inp);
+        }
+        let fp1 = sim.state.fingerprint();
+        prop_assert!(sim.state.cog_pos_phys.is_finite());
+        prop_assert!(sim.state.linear_vel_phys.length() < 120.0);
+
+        sim.reset(&flat);
+        for _ in 0..45 {
+            sim.step_fixed_once(&flat, inp);
+        }
+        let fp2 = sim.state.fingerprint();
+        prop_assert_eq!(fp1, fp2);
+    }
+}
