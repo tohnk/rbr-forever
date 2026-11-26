@@ -1126,15 +1126,15 @@ impl StageCollision {
                 let depth = surface_z - pos_phys.z;
                 if depth > 0.0 && depth.is_finite() {
                     // Reject overhead water separated by a solid deck strictly inside the open
-                    // vertical interval `(pos_phys.z, surface_z)` using a 0.1 mm endpoint margin.
-                    const ENDPOINT_EPS: f32 = 1e-4;
+                    // vertical interval `(pos_phys.z, surface_z)` without endpoint epsilons that
+                    // miss near-endpoint decks or round away at high altitude.
                     let occluded_by_ceiling = depth > 3.5
-                        && self
-                            .raycast_segment(
-                                Vec3::new(pos_phys.x, pos_phys.y, pos_phys.z + ENDPOINT_EPS),
-                                Vec3::new(pos_phys.x, pos_phys.y, surface_z - ENDPOINT_EPS),
-                            )
-                            .is_some();
+                        && self.has_terrain_in_open_vertical_interval(
+                            pos_phys.x,
+                            pos_phys.y,
+                            pos_phys.z,
+                            surface_z,
+                        );
                     if !occluded_by_ceiling {
                         best_depth = best_depth.max(depth);
                     }
@@ -1226,9 +1226,10 @@ impl StageCollision {
         let mut visited = VisitedBitset::new(bw.nodes.len());
         stack.push(0);
 
-        // Native `RBR!0x004e4570` traverses leaves in left-to-right order and returns immediately
-        // on the first segment containing `pos_xy` (so an earlier `0x4000` soft-only segment in
-        // the same leaf suppresses braking even if a regular segment overlaps the same point).
+        // Native `RBR!0x004e3dc0` pushes `left_child` then `right_child` onto its LIFO stack
+        // (emitting `[right, left]` when both overlap), and `RBR!0x004e4570` returns immediately
+        // on the first segment containing `pos_xy` (so an earlier `0x4000` soft-only segment
+        // suppresses braking even if a regular segment overlaps the same point).
         while let Some(node_idx) = stack.pop() {
             if !visited.test_and_set(node_idx) {
                 continue;
@@ -1305,12 +1306,12 @@ impl StageCollision {
                     });
                 }
             } else {
-                // Push right first so left is popped first (matching native left-to-right DFS).
-                if let Some(r) = node.right_child {
-                    stack.push(r);
-                }
+                // Push left first so right is popped first (matching native `RBR!0x004e3dc0` LIFO order).
                 if let Some(l) = node.left_child {
                     stack.push(l);
+                }
+                if let Some(r) = node.right_child {
+                    stack.push(r);
                 }
             }
         }
@@ -1643,6 +1644,150 @@ impl StageCollision {
             Vec3::new(x, y, z_hint + 1.1),
             Vec3::new(x, y, z_hint - 25.0),
         )
+    }
+
+    /// Returns `true` iff any solid terrain triangle intersects the vertical line `(x, y)` at a
+    /// height strictly inside the open interval `(z_lo, z_hi)`.
+    ///
+    /// Filtering during traversal ensures a coplanar floor/ceiling at `z_lo` or `z_hi` neither
+    /// falsely reports occlusion nor hides an interior deck strictly between `z_lo` and `z_hi`,
+    /// and evaluating plane height in `f64` preserves strict inequality at high altitudes.
+    fn has_terrain_in_open_vertical_interval(&self, x: f32, y: f32, z_lo: f32, z_hi: f32) -> bool {
+        if !(x.is_finite() && y.is_finite() && z_lo.is_finite() && z_hi.is_finite()) || z_lo >= z_hi
+        {
+            return false;
+        }
+        let xd = f64::from(x);
+        let yd = f64::from(y);
+        let z_lo_d = f64::from(z_lo);
+        let z_hi_d = f64::from(z_hi);
+
+        if let Some(btb) = &self.btb_bvh {
+            if btb.nodes.is_empty() {
+                return false;
+            }
+            let mut stack = NodeStack::new();
+            stack.push(0);
+            while let Some(node_idx) = stack.pop() {
+                let Some(node) = btb.nodes.get(node_idx) else {
+                    continue;
+                };
+                if !aabb_overlaps_open_vertical_line(&node.aabb, x, y, z_lo, z_hi) {
+                    continue;
+                }
+                match node.kind {
+                    BtbNodeKind::Internal { left, right } => {
+                        stack.push(left);
+                        stack.push(right);
+                    }
+                    BtbNodeKind::Leaf { start: s, count } => {
+                        let end = s.saturating_add(count).min(btb.tris.len());
+                        if s >= end {
+                            continue;
+                        }
+                        for tri in &btb.tris[s..end] {
+                            if triangle_hits_open_vertical_interval(
+                                xd, yd, z_lo_d, z_hi_d, tri.v0, tri.v1, tri.v2,
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        if self.top_bvh.is_empty() {
+            return false;
+        }
+        let mut top_stack = NodeStack::new();
+        top_stack.push(0);
+        while let Some(top_idx) = top_stack.pop() {
+            let Some(node) = self.top_bvh.get(top_idx) else {
+                continue;
+            };
+            if !aabb_overlaps_open_vertical_line(&node.aabb, x, y, z_lo, z_hi) {
+                continue;
+            }
+            match node.kind {
+                TopNodeKind::Internal { left, right } => {
+                    top_stack.push(left);
+                    top_stack.push(right);
+                }
+                TopNodeKind::Chunk { chunk_idx } => {
+                    let Some(chunk) = self.chunks.get(chunk_idx) else {
+                        continue;
+                    };
+                    if chunk.bvh_nodes.is_empty() {
+                        continue;
+                    }
+                    let mut stack = NodeStack::new();
+                    let mut visited = VisitedBitset::new(chunk.bvh_nodes.len());
+                    stack.push(0);
+                    while let Some(node_idx) = stack.pop() {
+                        if !visited.test_and_set(node_idx) {
+                            continue;
+                        }
+                        let Some(bnode) = chunk.bvh_nodes.get(node_idx) else {
+                            continue;
+                        };
+                        if !aabb_overlaps_open_vertical_line(&bnode.aabb, x, y, z_lo, z_hi) {
+                            continue;
+                        }
+                        match bnode.kind {
+                            BvhNodeKind::Internal {
+                                left_child,
+                                right_child,
+                                ..
+                            } => {
+                                if let Some(l) = left_child {
+                                    stack.push(l);
+                                }
+                                if let Some(r) = right_child {
+                                    stack.push(r);
+                                }
+                            }
+                            BvhNodeKind::Leaf {
+                                first_tri,
+                                tri_count,
+                            } => {
+                                let end =
+                                    first_tri.saturating_add(tri_count).min(chunk.triangles.len());
+                                if first_tri >= end {
+                                    continue;
+                                }
+                                for ti in first_tri..end {
+                                    let Some(tri) = chunk.triangles.get(ti) else {
+                                        break;
+                                    };
+                                    let (Some(&p0), Some(&p1), Some(&p2)) = (
+                                        chunk.vertices.get(tri.indices[0] as usize),
+                                        chunk.vertices.get(tri.indices[1] as usize),
+                                        chunk.vertices.get(tri.indices[2] as usize),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if triangle_hits_open_vertical_interval(
+                                        xd,
+                                        yd,
+                                        z_lo_d,
+                                        z_hi_d,
+                                        Vec3::from(p0),
+                                        Vec3::from(p1),
+                                        Vec3::from(p2),
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            BvhNodeKind::ExternalPlaceholder { .. } => {}
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn blend_surface_material(&self, id0: u8, id1: u8, blend: f32) -> SurfaceMaterial {
@@ -1986,6 +2131,58 @@ fn intersect_segment_triangle(
     let b1_c = b1.clamp(0.0, 1.0);
     let b2_c = b2.clamp(0.0, 1.0 - b1_c);
     Some((t, b1_c, b2_c, normal))
+}
+
+#[inline]
+fn aabb_overlaps_open_vertical_line(aabb: &Aabb, x: f32, y: f32, z_lo: f32, z_hi: f32) -> bool {
+    const XY_PAD: f32 = 1e-4;
+    x >= aabb.min[0] - XY_PAD
+        && x <= aabb.max[0] + XY_PAD
+        && y >= aabb.min[1] - XY_PAD
+        && y <= aabb.max[1] + XY_PAD
+        && aabb.max[2] > z_lo
+        && aabb.min[2] < z_hi
+}
+
+#[inline]
+fn triangle_hits_open_vertical_interval(
+    x: f64,
+    y: f64,
+    z_lo: f64,
+    z_hi: f64,
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+) -> bool {
+    if !(v0.is_finite() && v1.is_finite() && v2.is_finite()) {
+        return false;
+    }
+    let x0 = f64::from(v0.x);
+    let y0 = f64::from(v0.y);
+    let z0 = f64::from(v0.z);
+    let e1x = f64::from(v1.x) - x0;
+    let e1y = f64::from(v1.y) - y0;
+    let e2x = f64::from(v2.x) - x0;
+    let e2y = f64::from(v2.y) - y0;
+    let det = e1x * e2y - e1y * e2x;
+    if !det.is_finite() || det.abs() <= 1e-18 {
+        return false;
+    }
+    let dx = x - x0;
+    let dy = y - y0;
+    let inv_det = 1.0 / det;
+    let u = (dx * e2y - dy * e2x) * inv_det;
+    let v = (e1x * dy - e1y * dx) * inv_det;
+    if !u.is_finite()
+        || !v.is_finite()
+        || u < -1e-5
+        || v < -1e-5
+        || u + v > 1.0 + 1e-5
+    {
+        return false;
+    }
+    let hit_z = z0 + u * (f64::from(v1.z) - z0) + v * (f64::from(v2.z) - z0);
+    hit_z.is_finite() && hit_z > z_lo && hit_z < z_hi
 }
 
 #[inline]
@@ -2359,11 +2556,7 @@ fn append_trk_props(
                 inst.rotation_quat[2],
                 inst.rotation_quat[3],
             );
-            let rot = if q_raw.is_finite() && q_raw.length_squared() > 1e-6 {
-                q_raw.normalize()
-            } else {
-                Quat::IDENTITY
-            };
+            let rot = normalize_quat_or_identity(q_raw);
 
             if is_damping_bounds {
                 let is_spectator = mesh.surface_flag == SURFACE_FLAG_SPECTATOR;

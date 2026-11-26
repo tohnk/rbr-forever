@@ -453,11 +453,7 @@ pub fn solve_hard_contact_impulse_classified(
     let Some(normal) = normal.try_normalize() else {
         return (0.0, Vec3::ZERO);
     };
-    let rot = if rot.length_squared() > 1e-12 {
-        rot.normalize()
-    } else {
-        Quat::IDENTITY
-    };
+    let rot = crate::collision::normalize_quat_or_identity(rot);
     let inv_inertia_local = inv_inertia_local.max(Vec3::ZERO);
     let mu_low = if coll_my_low.is_finite() { coll_my_low } else { 0.0 };
     let mu_high = if coll_my_high.is_finite() { coll_my_high } else { 0.0 };
@@ -884,11 +880,7 @@ pub fn step_chassis_collision(
     {
         return report;
     }
-    let rot = if rot.length_squared() > 1e-12 {
-        rot.normalize()
-    } else {
-        Quat::IDENTITY
-    };
+    let rot = crate::collision::normalize_quat_or_identity(rot);
     let safe_mass = if mass_kg.is_finite() {
         mass_kg.max(1.0)
     } else {
@@ -1325,25 +1317,26 @@ pub fn step_chassis_collision(
                     });
                     slot
                 };
-                if v_n < -0.05 {
-                    let r_x_n = r.cross(normal);
-                    let k_car = (inv_mass
-                        + ANGULAR_IMPULSE_SCALE
-                            * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-                                .cross(r)
-                                .dot(normal))
-                    .max(MIN_INV_EFF_RED_MASS);
-                    let k_eff = k_car + prop_states[prop_slot].inv_mass;
-                    break_work.push(BreakContactWork {
-                        idx,
-                        prop_slot,
-                        r,
-                        normal,
-                        v_n_target: -0.08 * v_n,
-                        k_eff,
-                        jn_acc: 0.0,
-                    });
-                }
+                // Keep initially tangent or separating contacts in the coupled solve so rotational
+                // coupling from another simultaneous hit can activate them; use the approach gate
+                // only for the restitution bounce target.
+                let r_x_n = r.cross(normal);
+                let k_car = (inv_mass
+                    + ANGULAR_IMPULSE_SCALE
+                        * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                            .cross(r)
+                            .dot(normal))
+                .max(MIN_INV_EFF_RED_MASS);
+                let k_eff = k_car + prop_states[prop_slot].inv_mass;
+                break_work.push(BreakContactWork {
+                    idx,
+                    prop_slot,
+                    r,
+                    normal,
+                    v_n_target: if v_n < -0.05 { -0.08 * v_n } else { 0.0 },
+                    k_eff,
+                    jn_acc: 0.0,
+                });
             }
             CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. } => {
                 // Handled via solid OBB/sphere overlap in Phase 2c below.
@@ -1368,7 +1361,7 @@ pub fn step_chassis_collision(
         }
     } else if break_work.len() > 1 {
         let omega = 1.0 / (break_work.len() as f32);
-        const BREAK_JACOBI_ITERS: usize = 24;
+        const BREAK_JACOBI_ITERS: usize = 64;
         let mut prop_dv = vec![Vec3::ZERO; prop_states.len()];
         for _ in 0..BREAK_JACOBI_ITERS {
             let v_cur = *linear_vel;
@@ -1397,7 +1390,7 @@ pub fn step_chassis_collision(
             for (ps, dv) in prop_states.iter_mut().zip(prop_dv.iter()) {
                 ps.vel += *dv;
             }
-            if sum_imp.length_squared() < 1e-4 && sum_ang_imp.length_squared() < 1e-4 {
+            if sum_imp.length_squared() < 1e-6 && sum_ang_imp.length_squared() < 1e-6 {
                 break;
             }
         }

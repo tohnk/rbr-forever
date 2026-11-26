@@ -1180,6 +1180,374 @@ fn r2_water_open_interval_occlusion_and_finite_quat_norm_overflow() {
     assert!((props[0].rot_phys.length_squared() - 1.0).abs() < 1e-5);
 }
 
+#[test]
+fn r3_brake_wall_right_leaf_first_precedence_matches_native_0x4e3dc0() {
+    let build_two_leaf = |left_soft: bool, right_soft: bool| {
+        let mut c = empty_chunk();
+        c.has_brake_wall = true;
+        c.brake_wall = Some(BrakeWall {
+            vertices: Vec::new(),
+            nodes: vec![
+                wall_node(0, 0, Some(1), Some(2)),
+                wall_node(0, 1, None, None),
+                wall_node(1, 1, None, None),
+            ],
+            leaf_segment_indices: vec![0, 1],
+            segments: vec![wall_segment(left_soft), wall_segment(right_soft)],
+        });
+        stage_from_root(c)
+    };
+    let p = Vec2::new(0.0, -7.0);
+    // Native `RBR!0x004e3dc0` pushes left then right onto its LIFO stack -> visits right leaf first.
+    let s_soft_left_reg_right = build_two_leaf(true, false);
+    let h_lr = s_soft_left_reg_right
+        .query_brake_wall(p, 2.0)
+        .expect("overlapping sibling leaves hit");
+    assert!(
+        !h_lr.soft_only,
+        "right regular leaf must win over left soft-only leaf (RBR!0x004e3dc0)"
+    );
+    let (_, v_lr, _, _, _, _) = body_step(
+        &s_soft_left_reg_right,
+        Vec3::new(0.0, -7.0, 4.0),
+        Quat::IDENTITY,
+        Vec3::new(0.0, -5.0, 0.0),
+    );
+    assert!(
+        v_lr.y >= -0.01,
+        "right regular leaf must stop outward velocity, got {}",
+        v_lr.y
+    );
+
+    let s_reg_left_soft_right = build_two_leaf(false, true);
+    let h_rl = s_reg_left_soft_right
+        .query_brake_wall(p, 2.0)
+        .expect("overlapping sibling leaves hit");
+    assert!(
+        h_rl.soft_only,
+        "right soft-only leaf must win over left regular leaf (RBR!0x004e3dc0)"
+    );
+    let (_, v_rl, _, _, _, _) = body_step(
+        &s_reg_left_soft_right,
+        Vec3::new(0.0, -7.0, 4.0),
+        Quat::IDENTITY,
+        Vec3::new(0.0, -5.0, 0.0),
+    );
+    assert!(
+        (v_rl.y + 5.0).abs() < 1e-4,
+        "right soft-only leaf must NOT brake outward velocity, got {}",
+        v_rl.y
+    );
+}
+
+#[test]
+fn r3_grounded_strut_projects_full_3d_tyre_force_onto_inclined_strut_axis() {
+    let flat = flat_test_stage(0);
+    let mut c = base_cfg();
+    // Install a valid inclined McPherson strut geometry (SAI ~12 deg, matching C3 WRC gravel).
+    for (i, w) in c.wheels.iter_mut().enumerate() {
+        let sign_x = if i % 2 == 0 { 1.0f32 } else { -1.0 };
+        let y = if i < 2 { -2.53 } else { 0.0 };
+        w.top_mount_vf = Vec3::new(0.55 * sign_x, y, 0.72);
+        w.strut = rbr_physics::StrutKinematicsConfig {
+            valid: true,
+            is_left: i % 2 == 0,
+            is_steered: i < 2,
+            top_mount_vf: w.top_mount_vf,
+            joint_mount_vf: Vec3::new(0.345 * sign_x, y, 0.135),
+            joint_axis_vf: Vec3::NEG_Y,
+            wishbone_len: 0.43,
+            wishbone_sign: -sign_x,
+            steer_mount_vf: Vec3::new(0.305 * sign_x, y + 0.12, 0.185),
+            steer_axis_vf: Vec3::X,
+            steer_rod_len: 0.44,
+            steer_sign: -sign_x,
+            rod_mount_sf: Vec3::new(-0.008, 0.115 * sign_x, 0.062),
+            hub_point_sf: Vec3::new(0.075, 0.0, 0.11),
+            strut_dim_x: -0.09,
+            strut_dim_z_eff: 0.465,
+            wheel_axis_inclination: 0.0,
+            hub_offset: -0.045,
+        };
+    }
+
+    let step_at_vx = |vx: f32| {
+        let mut v = new_sim(c.clone(), &flat);
+        for _ in 0..30 {
+            v.step_fixed_once(&flat, CarInputs::default());
+        }
+        v.state.linear_vel_phys = Vec3::new(vx, -12.0, 0.0);
+        v.step_fixed_once(&flat, CarInputs::default());
+        (v.state.wheels[0].compression_vel, v.state.wheels[1].compression_vel)
+    };
+    let (lf_neg, rf_neg) = step_at_vx(-8.0);
+    let (lf_pos, rf_pos) = step_at_vx(8.0);
+    assert!(
+        (lf_neg - lf_pos).abs() > 0.03,
+        "tangential tyre force must project onto inclined LF strut axis: vx=-8 -> {lf_neg:.6}, vx=+8 -> {lf_pos:.6}"
+    );
+    assert!(
+        (lf_neg - rf_pos).abs() < 1e-3 && (lf_pos - rf_neg).abs() < 1e-3,
+        "mirrored lateral slip must mirror inclined strut velocities: neg=({lf_neg:.5},{rf_neg:.5}) pos=({lf_pos:.5},{rf_pos:.5})"
+    );
+}
+
+#[test]
+fn r3_coupled_breakable_solver_activates_initially_tangent_contact() {
+    let c = base_cfg();
+    let probes = build_chassis_probes(&c.chassis, c.cog_vf);
+    let mut s = stage_from_root(empty_chunk());
+    // Probe 3 = FrontLeft bumper corner (normal = +Y, v_n = -30 m/s);
+    // Probe 12 = SideLeft body probe (normal = -X, v_n = 0.0 m/s, initially tangent!).
+    let p_fl = probes[3].point_vf;
+    let p_side = probes[12].point_vf;
+    s.add_synthetic_oriented_box(
+        p_fl.lerp(c.cog_vf, 0.12),
+        Vec3::new(0.05, 0.025, 0.04),
+        0.0,
+        31,
+        CollisionObjectKind::BreakableProp {
+            prop_id: 1,
+            mass_kg: 1_000.0,
+            very_soft: false,
+        },
+    );
+    s.add_synthetic_oriented_box(
+        p_side.lerp(c.cog_vf, 0.12),
+        Vec3::new(0.025, 0.06, 0.05),
+        0.0,
+        31,
+        CollisionObjectKind::BreakableProp {
+            prop_id: 2,
+            mass_kg: 120.0,
+            very_soft: false,
+        },
+    );
+
+    let h_fl = s
+        .raycast_chassis_segment(c.cog_vf, p_fl, &BTreeSet::new())
+        .expect("fl hit");
+    let h_side = s
+        .raycast_chassis_segment(c.cog_vf, p_side, &BTreeSet::new())
+        .expect("side hit");
+    let n = [h_fl.surface.normal, h_side.surface.normal];
+    let r = [
+        h_fl.surface.position - c.cog_vf,
+        h_side.surface.position - c.cog_vf,
+    ];
+    let masses = [1_000.0f32, 120.0f32];
+    let k = |a: usize, b: usize| {
+        n[a].dot(n[b]) / c.mass
+            + 0.6 * (r[a].cross(n[a]) / c.inertia_diag).dot(r[b].cross(n[b]))
+            + if a == b { 1.0 / masses[a] } else { 0.0 }
+    };
+    let (aa, ab, bb) = (k(0, 0), k(0, 1), k(1, 1));
+    let det = aa * bb - ab * ab;
+    let rhs = -1.08 * Vec3::new(0.0, -30.0, 0.0).dot(n[0]);
+    let j_exact = [bb * rhs / det, -ab * rhs / det];
+    assert!(det > 0.0 && j_exact[0] > 2_200.0 && j_exact[1] > 180.0);
+
+    let (mut pos, mut lin, mut ang, mut f, mut t) = (
+        c.cog_vf,
+        Vec3::new(0.0, -30.0, 0.0),
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    );
+    let mut knocked = BTreeSet::new();
+    let rep = step_chassis_collision(
+        &s,
+        &c.chassis,
+        c.cog_vf,
+        c.mass,
+        c.inertia_diag,
+        FIXED_DT,
+        &mut pos,
+        Quat::IDENTITY,
+        &mut lin,
+        &mut ang,
+        &mut f,
+        &mut t,
+        &mut VehicleDamageState::default(),
+        &mut knocked,
+        &mut Vec::new(),
+        &mut 1,
+    );
+    assert_eq!(
+        knocked,
+        BTreeSet::from([1u32, 2u32]),
+        "rotational coupling from FL hit must activate & knock down initially tangent side prop: knocked={knocked:?}, total_j={:.1}",
+        rep.total_impulse_ns
+    );
+    assert!(
+        (rep.total_impulse_ns - (j_exact[0] + j_exact[1])).abs() < 1.0,
+        "coupled Jacobi total impulse must match exact 2x2 SPD solution: got {:.3}, expected {:.3}",
+        rep.total_impulse_ns,
+        j_exact[0] + j_exact[1]
+    );
+    // Relative normal velocity against the recoiling 120 kg prop (`v_prop = -n1 * j1 / m1`) must be >= -1e-2.
+    let v_prop_n = -j_exact[1] / masses[1];
+    let v_rel_side_n = (lin + ang.cross(r[1])).dot(n[1]) - v_prop_n;
+    assert!(
+        v_rel_side_n >= -1e-2,
+        "activated tangent side contact must satisfy complementarity relative to prop recoil, got {v_rel_side_n:.4} m/s"
+    );
+}
+
+#[test]
+fn r3_water_open_interval_occlusion_near_endpoints_and_high_altitude() {
+    let make_water_stage = |water_z: f32, decks: &[f32]| {
+        let mut root = empty_chunk();
+        root.water_volumes.push(WaterVolume {
+            vertices: [
+                [-10.0, -10.0, water_z, 0.0],
+                [10.0, -10.0, water_z, 0.0],
+                [10.0, 10.0, water_z, 0.0],
+                [-10.0, 10.0, water_z, 0.0],
+            ],
+        });
+        let subchunks: Vec<ColChunk> = decks.iter().map(|&z| plane_chunk(z, 0.0)).collect();
+        StageCollision::from_parts(ColFile { root, subchunks }, None, SurfaceDatabase::default())
+    };
+
+    // Near endpoints `(0.0, 4.0)`: coplanar endpoints unoccluded, 50 um interior decks occluded.
+    assert!((make_water_stage(4.0, &[0.0]).query_water_depth(Vec3::ZERO) - 4.0).abs() < 1e-4);
+    assert_eq!(make_water_stage(4.0, &[0.000_05]).query_water_depth(Vec3::ZERO), 0.0);
+    assert_eq!(make_water_stage(4.0, &[2.0]).query_water_depth(Vec3::ZERO), 0.0);
+    assert_eq!(make_water_stage(4.0, &[3.999_95]).query_water_depth(Vec3::ZERO), 0.0);
+    assert!((make_water_stage(4.0, &[4.0]).query_water_depth(Vec3::ZERO) - 4.0).abs() < 1e-4);
+
+    // High altitude `(4096.0, 4100.0)` where `4096.0f32 + 1e-4f32 == 4096.0f32`:
+    // coplanar endpoints stay unoccluded, interior deck occludes even alongside a coplanar floor.
+    let q_hi = Vec3::new(0.0, 0.0, 4096.0);
+    assert!((make_water_stage(4100.0, &[4096.0]).query_water_depth(q_hi) - 4.0).abs() < 1e-4);
+    assert!((make_water_stage(4100.0, &[4100.0]).query_water_depth(q_hi) - 4.0).abs() < 1e-4);
+    assert_eq!(make_water_stage(4100.0, &[4096.5]).query_water_depth(q_hi), 0.0);
+    assert_eq!(make_water_stage(4100.0, &[4096.0, 4098.0]).query_water_depth(q_hi), 0.0);
+}
+
+#[test]
+fn r3_public_collision_solvers_sanitize_overflowing_quaternion_norms() {
+    let q_over = Quat::from_xyzw(1e20, 0.0, 0.0, 0.0);
+    let c = base_cfg();
+    let mut s = stage_from_root(empty_chunk());
+    let y = c.chassis.front_y + 0.18;
+    s.add_synthetic_prop_box(
+        Vec3::new(-10.0, y - 0.3, -4.0),
+        Vec3::new(10.0, y, 4.0),
+        31,
+        CollisionObjectKind::RigidProp,
+    );
+    let (rep_id, v_id, w_id, _, _, _) =
+        body_step(&s, c.cog_vf, Quat::IDENTITY, Vec3::new(0.0, -22.0, 0.0));
+    let (rep_ov, v_ov, w_ov, _, _, _) =
+        body_step(&s, c.cog_vf, q_over, Vec3::new(0.0, -22.0, 0.0));
+    assert_eq!(rep_ov.active_contacts, rep_id.active_contacts);
+    assert!((rep_ov.total_impulse_ns - rep_id.total_impulse_ns).abs() < 1e-3);
+    assert!((v_ov - v_id).length() < 1e-5 && (w_ov - w_id).length() < 1e-5);
+
+    let inv_i = Vec3::new(1.0 / 1200.0, 1.0 / 500.0, 1.0 / 1600.0);
+    let (mut lv_id, mut av_id) = (Vec3::new(-1.5, -14.0, 0.0), Vec3::new(0.0, 0.0, 0.5));
+    let (mut lv_ov, mut av_ov) = (lv_id, av_id);
+    let (jn_id, imp_id) = solve_hard_contact_impulse(
+        Vec3::new(0.8, -1.6, 0.2),
+        Vec3::Y,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        1.0 / 1200.0,
+        inv_i,
+        0.35,
+        0.55,
+        0.10,
+        0.25,
+        &mut lv_id,
+        &mut av_id,
+    );
+    let (jn_ov, imp_ov) = solve_hard_contact_impulse(
+        Vec3::new(0.8, -1.6, 0.2),
+        Vec3::Y,
+        Vec3::ZERO,
+        q_over,
+        1.0 / 1200.0,
+        inv_i,
+        0.35,
+        0.55,
+        0.10,
+        0.25,
+        &mut lv_ov,
+        &mut av_ov,
+    );
+    assert!((jn_ov - jn_id).abs() < 1e-4 && (imp_ov - imp_id).length() < 1e-4);
+    assert!((lv_ov - lv_id).length() < 1e-5 && (av_ov - av_id).length() < 1e-5);
+}
+
+#[test]
+fn r3_wheel_damage_mass_scaling_unclamped_at_500kg_and_scales_axle_thresholds() {
+    // 1. Exact `NGP!0x1005e730` + `0x100b7f20` + `0x100b8080` mass scaling (`0.000714 * mass`) with
+    //    no 0.4 floor across supported car masses [500, 3500] kg.
+    for mass in [500.0f32, 550.0, 1280.0, 3500.0] {
+        let lsp_txt = format!(
+            "((\"PhysicsEngine\" DefManager ((\"Car\" (\"CAR_ROOT\" InverseMass {:.9})))))",
+            1.0 / mass
+        );
+        let doc = LspDocument::parse_str(&lsp_txt).expect("valid LSP");
+        let empty = LspDocument::parse_str("((\"PhysicsEngine\"))").expect("empty LSP");
+        let cfg = CarPhysicsConfig::from_documents(
+            "MassScale".into(),
+            StageSurface::Gravel,
+            &doc,
+            &empty,
+            None,
+            None,
+        )
+        .expect("cfg");
+        let scale = mass * 0.000_714;
+        assert!(
+            (cfg.wheels[0].top_mount_dmg_force_thresh_n - 32_000.0 * scale).abs() < 1.0,
+            "mass={mass}: expected top_mount thresh {:.2}, got {:.2}",
+            32_000.0 * scale,
+            cfg.wheels[0].top_mount_dmg_force_thresh_n
+        );
+        assert!((cfg.wheels[0].top_mount_dmg_force_max_n - 70_000.0 * scale).abs() < 1.0);
+        assert!((cfg.wheels[0].axis_inclination_dmg_angle_rad - 0.349).abs() < 1e-4);
+        assert!((cfg.wheels[0].hub_dmg_torque_thresh_nm - 8_000.0 * scale).abs() < 1.0);
+        assert!((cfg.wheels[0].hub_dmg_torque_max_nm - 60_000.0 * scale).abs() < 1.0);
+    }
+
+    // 2. Differential check of NGP mass-scaled lateral axle damage (`28000 * scale .. 60000 * scale`):
+    //    at 1280 kg (`low = 25589.76 N`) vs 1400 kg (`low = 27988.80 N`) under the exact same
+    //    single-tick lateral load (~26.5 kN), 1280 kg accumulates axle damage while 1400 kg stays 0.
+    let run_single_lateral_tick = |mass_kg: f32| {
+        let flat = flat_test_stage(37);
+        let mut cfg = base_cfg();
+        cfg.mass = mass_kg;
+        for w in &mut cfg.wheels {
+            w.strut.valid = false;
+            w.unsprung_mass = 35.0;
+            w.spring_stiffness = 1_000_000.0;
+        }
+        let mut tyre = TyreCompound::default_for(StageSurface::Tarmac);
+        tyre.carcass_stiffness_vertical = 500_000.0;
+        tyre.carcass_stiffness_lateral = 2_000_000.0;
+        tyre.cornering_grip_factor = [1.0; 8];
+        // Build with reference 1280 kg static pose so both mass runs share identical geometry & tyre deflection.
+        let mut cfg_init = cfg.clone();
+        cfg_init.mass = 1_280.0;
+        let mut sim = VehicleSim::new(cfg_init, tyre, &flat, Vec3::ZERO, Vec3::NEG_Y);
+        sim.config.mass = mass_kg;
+        sim.state.cog_pos_phys.z -= 0.098;
+        sim.state.linear_vel_phys = Vec3::new(20.0, 0.0, 0.0);
+        sim.step_fixed_once(&flat, CarInputs::default());
+        (sim.state.damage.wheel_axial_damage[0], sim.state.wheels[0].normal_load)
+    };
+    let (dmg_1280, fz_1280) = run_single_lateral_tick(1_280.0);
+    let (dmg_1400, fz_1400) = run_single_lateral_tick(1_400.0);
+    assert!(
+        dmg_1280 > 0.0 && dmg_1400 == 0.0,
+        "NGP mass-scaled axle damage must fire at 1280 kg ({dmg_1280:.5}, fz={fz_1280:.0}) and stay 0 at 1400 kg ({dmg_1400:.5}, fz={fz_1400:.0})"
+    );
+}
+
 // ============================================================================
 // Property-Based Metamorphic & Invariant Suites (`proptest!`)
 // ============================================================================

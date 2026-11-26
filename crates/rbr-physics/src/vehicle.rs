@@ -1429,12 +1429,16 @@ impl VehicleSim {
             }
         }
 
-        // Exact NGP 7.5 mass-scaled damper impact fade parameters (`NGP!0x100599d0`, `NGP!0x100b7f20`,
-        // `RBR!0x0052e090`): `mass_scale = car_mass / 1400.0`, `thresh = 27000 * mass_scale`,
-        // `inv_span = 5.5555556e-5 / mass_scale` (`1 / (18000 * mass_scale)`).
-        let damper_mass_scale = (safe_mass * 0.000_714_285_7).clamp(0.4, 2.5);
-        let damper_fade_thresh_n = 27_000.0 * damper_mass_scale;
-        let damper_fade_inv_span = 5.555_555_6e-5 / damper_mass_scale;
+        // Exact NGP 7.5 mass-scaled wheel damage & damper impact fade parameters (`NGP!0x100599d0`,
+        // `NGP!0x1005e730`, `NGP!0x100b7f20`, `NGP!0x100b8080`): `mass_scale = 0.000714 * car_mass`
+        // (unclamped across all valid car masses), scaling damper fade (`27000 * scale`,
+        // `5.5555556e-5 / scale`) and lateral axle damage (`28000 * scale` .. `60000 * scale`).
+        let wheel_dmg_mass_scale = safe_mass * 0.000_714;
+        let damper_fade_thresh_n = 27_000.0 * wheel_dmg_mass_scale;
+        let damper_fade_inv_span = 5.555_555_6e-5 / wheel_dmg_mass_scale;
+        let axle_dmg_low_n = 28_000.0 * wheel_dmg_mass_scale;
+        let axle_dmg_high_n = 60_000.0 * wheel_dmg_mass_scale;
+        let axle_dmg_inv_span = 1.0 / (axle_dmg_high_n - axle_dmg_low_n).max(1.0);
 
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
@@ -1514,13 +1518,74 @@ impl VehicleSim {
                 }
             });
 
-            // Advance unsprung wheel strut velocity & travel via exact `RBR!0x0053e569..0x0053e6e0`
-            // implicit damping denominator and `±100 m/s` velocity clamp, then project both the
-            // axial wheel->chassis reaction (active even when airborne!) and the perpendicular
-            // tyre normal component onto the chassis.
-            let f_tyre_world = contact_opt
+            // Evaluate full 3D tyre contact force (`F_normal + F_long + F_lat`) BEFORE the strut
+            // split/ODE (`RBR!0x0053e3a7..0x0053e6e0`) so tangential forces project onto the
+            // inclined McPherson strut axis and the combined wheel->chassis force is transmitted once.
+            let grounded_tyre_opt = contact_opt.map(|(hit, _align_cos, r_arm, vel_patch, normal_load)| {
+                // Project 3D steered wheel heading onto the road contact plane.
+                let wheel_fwd = (wheel_fwd_body - hit.normal * wheel_fwd_body.dot(hit.normal))
+                    .normalize_or(body_fwd);
+                let wheel_left = hit.normal.cross(wheel_fwd).normalize_or(body_left);
+                // Combined static camber + strut bump/caster gain + chassis roll + road banking.
+                let camber_sin_left = wheel_left_body.dot(hit.normal).clamp(-0.6, 0.6);
+                // Outward-referenced NGP inclination: negative when top leans inward (negative camber).
+                let inclination_sin_outward = if wcfg.is_left {
+                    -camber_sin_left
+                } else {
+                    camber_sin_left
+                };
+
+                let v_long = vel_patch.dot(wheel_fwd);
+                let v_lat = vel_patch.dot(wheel_left);
+
+                // Exact `NGP.dll!0x1005b869–0x1005b938`: `TyrePerformancePct{T,G,S}_NGP` applies
+                // ONLY to matching `(SurfaceType, tyre.index)` pairs.
+                let tyre_heat_scale = match (hit.material.surface_type, self.wheel_tyres[i].index) {
+                    (SurfaceType::Tarmac, 0..=2) => self.config.drive.tyre_perf_pct_tarmac * 0.01,
+                    (SurfaceType::Gravel, 3..=5) => self.config.drive.tyre_perf_pct_gravel * 0.01,
+                    (SurfaceType::Snow, 6) => self.config.drive.tyre_perf_pct_snow * 0.01,
+                    _ => 0.0,
+                };
+
+                // Evaluate exact RBR 1.02 + NGP 7.5 coupled tyre & wheel-spin model (L-stable
+                // Backward-Euler carcass relaxation, loose-soil sinkage/plowing, camber thrust, SAT,
+                // and 8-sector thermal/wear evolution).
+                let tf = step_tyre_forces(
+                    &TyreStepInput {
+                        tyre: &self.wheel_tyres[i],
+                        surface: &hit.material,
+                        normal_load_n: normal_load,
+                        v_long,
+                        v_lat,
+                        wheel_omega: self.state.wheels[i].angular_velocity,
+                        spin_angle: self.state.wheels[i].spin_angle,
+                        spin_inertia: wcfg.spin_inertia,
+                        drive_torque_nm: drv_out.wheel_drive_torque[i],
+                        brake_torque_max_nm: drv_out.wheel_brake_torque_max[i],
+                        radius: wcfg.radius,
+                        pressure_pa: wcfg.tyre_pressure_pa,
+                        ambient_temp_k,
+                        weather_wetness: self.road_wetness,
+                        tyre_heat_scale,
+                        camber_sin_left,
+                        inclination_sin_outward,
+                        dt,
+                    },
+                    &mut self.tyre_states[i],
+                );
+                // Rolling resistance acts as wheel-spin torque inside `step_tyre_forces` and already
+                // manifests in `tf.force_long`, so it is NOT added a second time here.
+                let f_tyre_tan = wheel_fwd * tf.force_long + wheel_left * tf.force_lat;
+                let f_tyre_world = hit.normal * normal_load + f_tyre_tan;
+                (hit, r_arm, v_long, normal_load, f_tyre_tan, f_tyre_world, tf)
+            });
+
+            // Advance unsprung wheel strut velocity & travel via exact `RBR!0x0053e3a7..0x0053e6e0`
+            // full-force axial/perpendicular split, implicit damping denominator, and `±100 m/s`
+            // velocity clamp, then transmit the combined wheel->chassis force ONCE (even airborne!).
+            let f_tyre_world = grounded_tyre_opt
                 .as_ref()
-                .map_or(Vec3::ZERO, |&(hit, _, _, _, f_n)| hit.normal * f_n);
+                .map_or(Vec3::ZERO, |&(_, _, _, _, _, f_world, _)| f_world);
             let f_tyre_axial = -f_tyre_world.dot(strut_axis_world);
             let f_tyre_perp = f_tyre_world - strut_axis_world * f_tyre_world.dot(strut_axis_world);
             let v_next = (((arb_forces[i] + f_spring_bump + se.damper_offset_n + f_tyre_axial)
@@ -1536,8 +1601,18 @@ impl VehicleSim {
             let f_chassis_axial = ((-f_tyre_axial) + (v_next - strut_vel_cur) / (dt * inv_m_wheel))
                 .clamp(-safe_mass * 45.0, safe_mass * 45.0);
             let f_chassis_vec = strut_axis_world * f_chassis_axial + f_tyre_perp;
-            let strut_arm = if let Some((_, _, r_arm, _, _)) = &contact_opt {
-                *r_arm
+            total_force += f_chassis_vec;
+            if let Some((hit, r_arm, _, _, f_tyre_tan, _, tf)) = &grounded_tyre_opt {
+                // Geometric roll-center height from strut lower ball joint (typically 6-14 cm above road).
+                let roll_center_h = if wcfg.strut.valid {
+                    pose.ball_joint_vf.z.clamp(0.05, 0.14)
+                } else {
+                    0.08
+                };
+                let r_tyre = (hit.position + hit.normal * roll_center_h) - self.state.cog_pos_phys;
+                total_torque += r_arm.cross(f_chassis_vec - *f_tyre_tan)
+                    + r_tyre.cross(*f_tyre_tan)
+                    + hit.normal * tf.aligning_torque_mz;
             } else {
                 let (hx, hy) = if damaged_struts[i].valid {
                     (pose.hub_vf.x, pose.hub_vf.y)
@@ -1545,10 +1620,9 @@ impl VehicleSim {
                     (wcfg.hub_xy_vf[0], wcfg.hub_xy_vf[1])
                 };
                 let mount_vf = Vec3::new(hx, hy, damaged_struts[i].top_mount_vf.z);
-                (car_origin + rot * mount_vf) - self.state.cog_pos_phys
-            };
-            total_force += f_chassis_vec;
-            total_torque += strut_arm.cross(f_chassis_vec);
+                let strut_arm = (car_origin + rot * mount_vf) - self.state.cog_pos_phys;
+                total_torque += strut_arm.cross(f_chassis_vec);
+            }
 
             let comp_now = (wcfg.outer_droop_pos - s_raw.clamp(t_lo, t_hi)).max(0.0);
             let f_damper_imp = se.damper_offset_n - se.damper_coeff_ns_m * v_next;
@@ -1598,73 +1672,16 @@ impl VehicleSim {
                 .clamp(0.0, wcfg.max_travel);
             wstate.visual_jounce_z = (comp_now - static_comp).clamp(-0.18, 0.22);
 
-            if let Some((hit, _align_cos, _r_arm, vel_patch, normal_load)) = contact_opt {
-
-                // Project 3D steered wheel heading onto the road contact plane.
-                let wheel_fwd = (wheel_fwd_body - hit.normal * wheel_fwd_body.dot(hit.normal))
-                    .normalize_or(body_fwd);
-                let wheel_left = hit.normal.cross(wheel_fwd).normalize_or(body_left);
-                // Combined static camber + strut bump/caster gain + chassis roll + road banking.
-                let camber_sin_left = wheel_left_body.dot(hit.normal).clamp(-0.6, 0.6);
-                // Outward-referenced NGP inclination: negative when top leans inward (negative camber).
-                let inclination_sin_outward = if wcfg.is_left {
-                    -camber_sin_left
-                } else {
-                    camber_sin_left
-                };
-
-                let v_long = vel_patch.dot(wheel_fwd);
-                let v_lat = vel_patch.dot(wheel_left);
-
-                // Exact `NGP.dll!0x1005b869–0x1005b938`: `TyrePerformancePct{T,G,S}_NGP` applies
-                // ONLY to matching `(SurfaceType, tyre.index)` pairs.
-                let tyre_heat_scale = match (hit.material.surface_type, self.wheel_tyres[i].index) {
-                    (SurfaceType::Tarmac, 0..=2) => self.config.drive.tyre_perf_pct_tarmac * 0.01,
-                    (SurfaceType::Gravel, 3..=5) => self.config.drive.tyre_perf_pct_gravel * 0.01,
-                    (SurfaceType::Snow, 6) => self.config.drive.tyre_perf_pct_snow * 0.01,
-                    _ => 0.0,
-                };
-
-                // Evaluate exact RBR 1.02 + NGP 7.5 coupled tyre & wheel-spin model (L-stable
-                // Backward-Euler carcass relaxation, loose-soil sinkage/plowing, camber thrust, SAT,
-                // and 8-sector thermal/wear evolution).
-                let tf = step_tyre_forces(
-                    &TyreStepInput {
-                        tyre: &self.wheel_tyres[i],
-                        surface: &hit.material,
-                        normal_load_n: normal_load,
-                        v_long,
-                        v_lat,
-                        wheel_omega: wstate.angular_velocity,
-                        spin_angle: wstate.spin_angle,
-                        spin_inertia: wcfg.spin_inertia,
-                        drive_torque_nm: drv_out.wheel_drive_torque[i],
-                        brake_torque_max_nm: drv_out.wheel_brake_torque_max[i],
-                        radius: wcfg.radius,
-                        pressure_pa: wcfg.tyre_pressure_pa,
-                        ambient_temp_k,
-                        weather_wetness: self.road_wetness,
-                        tyre_heat_scale,
-                        camber_sin_left,
-                        inclination_sin_outward,
-                        dt,
-                    },
-                    &mut self.tyre_states[i],
-                );
-
+            if let Some((hit, _r_arm, v_long, normal_load, f_tyre_tan, _f_tyre_world, tf)) =
+                grounded_tyre_opt
+            {
                 wstate.angular_velocity = tf.next_wheel_omega;
                 wstate.spin_angle = (wstate.spin_angle + wstate.angular_velocity * dt)
                     .rem_euclid(std::f32::consts::TAU);
 
-                // Apply tyre longitudinal and lateral contact forces (`RBR!0x005366d4..0x005366fb`:
-                // rolling resistance acts as wheel-spin torque inside `step_tyre_forces` and already
-                // manifests in `tf.force_long`, so it is NOT added a second time here).
-                let f_tyre = wheel_fwd * tf.force_long + wheel_left * tf.force_lat;
-                total_force += f_tyre;
-
-                // Wheel lateral axle impact damage (`RBR!0x0053dd30` lines 345-357, `NGP!0x10187170`:
-                // 28,000..60,000 N with `3.125e-5` slope), sidewall rock/kerb puncture trigger, and
-                // signed inward hub bending moment damage (`RBR!0x0053ac50`).
+                // Wheel lateral axle impact damage (`RBR!0x0053e9e3..0x0053ea5e`, `NGP!0x1005e730`
+                // `_DAT_10187170/74/78`: `28,000 * scale .. 60,000 * scale`), sidewall rock/kerb
+                // puncture trigger, and signed inward hub bending moment damage (`RBR!0x0053ac50`).
                 let spin_axis_world = if wcfg.strut.valid {
                     (rot * pose.spin_axis_vf).normalize_or(body_left)
                 } else if wcfg.is_left {
@@ -1672,15 +1689,15 @@ impl VehicleSim {
                 } else {
                     -body_left
                 };
-                let f_axial_in = -f_tyre.dot(spin_axis_world);
+                let f_axial_in = -f_chassis_vec.dot(spin_axis_world);
                 if f_axial_in > 38_000.0 {
                     self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
                 } else if f_axial_in > 22_000.0 {
                     self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
                 }
-                if f_axial_in > 28_000.0 {
-                    let axial_dmg = if f_axial_in <= 60_000.0 {
-                        (f_axial_in - 28_000.0) * 3.125e-5
+                if f_axial_in > axle_dmg_low_n {
+                    let axial_dmg = if f_axial_in <= axle_dmg_high_n {
+                        (f_axial_in - axle_dmg_low_n) * axle_dmg_inv_span
                     } else {
                         1.0
                     };
@@ -1696,14 +1713,6 @@ impl VehicleSim {
                     self.state.damage.hub_damage[i] =
                         (self.state.damage.hub_damage[i] - delta).clamp(-1.0, 1.0);
                 }
-                // Geometric roll-center height from strut lower ball joint (typically 6-14 cm above road).
-                let roll_center_h = if wcfg.strut.valid {
-                    pose.ball_joint_vf.z.clamp(0.05, 0.14)
-                } else {
-                    0.08
-                };
-                let r_tyre = (hit.position + hit.normal * roll_center_h) - self.state.cog_pos_phys;
-                total_torque += r_tyre.cross(f_tyre) + hit.normal * tf.aligning_torque_mz;
 
                 // Steered front-wheel kingpin moment -> steering-rack force (`RBR!0x0053e7d2` ->
                 // `RBR!0x004e6660`): projects `(r_kp × F_tyre + M_z)` onto the 3D McPherson strut
@@ -1715,7 +1724,8 @@ impl VehicleSim {
                         let ball_joint_world = car_origin + rot * pose.ball_joint_vf;
                         let kp_axis_world = (rot * pose.strut_axis_vf).normalize_or(body_up);
                         let r_kp = hit.position - ball_joint_world;
-                        (r_kp.cross(f_tyre) + hit.normal * tf.aligning_torque_mz).dot(kp_axis_world)
+                        (r_kp.cross(f_tyre_tan) + hit.normal * tf.aligning_torque_mz)
+                            .dot(kp_axis_world)
                     } else {
                         let fwd_sign = if v_long >= 0.0 { 1.0 } else { -1.0 };
                         tf.aligning_torque_mz - 0.032 * tf.force_lat * fwd_sign
@@ -1901,8 +1911,9 @@ impl VehicleSim {
         let w = self.state.angular_vel_phys;
         let dq = Quat::from_xyzw(w.x * 0.5 * dt, w.y * 0.5 * dt, w.z * 0.5 * dt, 0.0) * rot;
         let next_q = rot + dq;
-        self.state.orientation_phys = if next_q.is_finite() && next_q.length_squared() > 1e-12 {
-            next_q.normalize()
+        let next_lsq = next_q.length_squared();
+        self.state.orientation_phys = if next_lsq.is_finite() && next_lsq > 1e-12 {
+            next_q * next_lsq.sqrt().recip()
         } else {
             rot
         };

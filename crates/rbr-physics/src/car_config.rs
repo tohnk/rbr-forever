@@ -2183,8 +2183,8 @@ impl CarPhysicsConfig {
                 &setup_ranges.corners[idx],
             );
             // Exact `NGP.dll!0x1005e730` + `0x100b7f20` + `0x100b8080`: scale per-wheel top-mount
-            // and hub damage thresholds/maxima by `0.000714 * car_mass` (`≈ mass / 1400.56`).
-            let dmg_mass_scale = (mass * 0.000_714).clamp(0.4, 2.5);
+            // and hub damage thresholds/maxima by `0.000714 * car_mass` (`≈ mass / 1400.56`, no clamp).
+            let dmg_mass_scale = mass * 0.000_714;
             wheel.top_mount_dmg_force_thresh_n *= dmg_mass_scale;
             wheel.top_mount_dmg_force_max_n *= dmg_mass_scale;
             wheel.hub_dmg_torque_thresh_nm *= dmg_mass_scale;
