@@ -3190,3 +3190,146 @@ fn r12_col_bvh_refit_small_axis_slab_and_grazing_closed_endpoints() {
         "exact grazing closed endpoint must hit via orient3d classification"
     );
 }
+
+#[test]
+fn r13_grazing_same_side_rejection_and_exact_endpoint_prop_tie() {
+    type Int3 = [i128; 3];
+    let add = |a: Int3, b: Int3| -> Int3 { std::array::from_fn(|i| a[i] + b[i]) };
+    let sub = |a: Int3, b: Int3| -> Int3 { std::array::from_fn(|i| a[i] - b[i]) };
+    let scale = |a: Int3, k: i128| -> Int3 { a.map(|x| x * k) };
+    let cross = |[a, b, c]: Int3, [d, e, f]: Int3| -> Int3 {
+        [b * f - c * e, c * d - a * f, a * e - b * d]
+    };
+    let dot = |a: Int3, b: Int3| -> i128 { (0..3).map(|i| a[i] * b[i]).sum() };
+    const INV_UNIT: f32 = 8_388_608.0;
+    let exact_f32 = |p: Int3| -> Vec3 {
+        let rv = Vec3::from_array(p.map(|x| x as f32 / INV_UNIT));
+        assert_eq!(rv.to_array().map(|x| (x * INV_UNIT) as i128), p);
+        rv
+    };
+    let grazing = |x1: i128, x2: i128, d: i128| -> ([Vec3; 3], Vec3, Vec3, i128, i128) {
+        let v0 = [-999_991, -132_863, 223_009];
+        let e1 = scale([x1, 832_040, 514_229], 4);
+        let e2 = scale([x2, 1_346_269, 832_040], 4);
+        let n = cross(e1, e2);
+        assert_eq!(n[0].abs(), 16);
+        let b0 = add(v0, add(e1, e2).map(|x| x / 4));
+        let b = add(b0, [d, 0, 0]);
+        let bump = -n[0].signum() * n[2].signum();
+        let a = sub(b0, add(e1, [0, 0, bump]));
+        let (sa, sb) = (dot(n, sub(a, v0)), dot(n, sub(b, v0)));
+        (
+            [v0, add(v0, e1), add(v0, e2)].map(exact_f32),
+            exact_f32(a),
+            exact_f32(b),
+            sa,
+            sb,
+        )
+    };
+    let make_stage = |v: [Vec3; 3]| {
+        let aabb = Aabb {
+            min: v[0].min(v[1]).min(v[2]).to_array(),
+            max: v[0].max(v[1]).max(v[2]).to_array(),
+        };
+        let col = ColFile {
+            root: ColChunk {
+                file_offset: 0,
+                version: 4,
+                kind: 3,
+                tree_path: 0,
+                vertices: v.map(|p| p.to_array()).to_vec(),
+                bvh_nodes: vec![BvhNode {
+                    aabb,
+                    flags_raw: 1,
+                    kind: BvhNodeKind::Leaf {
+                        first_tri: 0,
+                        tri_count: 1,
+                    },
+                }],
+                triangles: vec![ColTriangle {
+                    indices: [0, 1, 2],
+                    flags_raw: 0,
+                    material_maps: [0, 0],
+                    packed_uvs: [0; 6],
+                }],
+                has_brake_wall: false,
+                brake_wall: None,
+                water_volumes: Vec::new(),
+                wet_water_volumes: Vec::new(),
+            },
+            subchunks: Vec::new(),
+        };
+        StageCollision::from_parts(col, None, SurfaceDatabase::default())
+    };
+
+    // 1. Same-side grazing segments (`sa * sb > 0`, `t_exact = 1 + ~1.8e-12`) whose raw `f64`
+    //    Möller–Trumbore `t` rounds inside `[0, 1]` must still be rejected by two-sided `orient3d`.
+    for i in -10..=10 {
+        for j in -10..=10 {
+            if i == 0 && j == 0 {
+                continue;
+            }
+            let (v, a, b, sa, sb) = grazing(i * 28_871, j * 29_789, 1);
+            assert!(sa * sb > 0);
+            let stage = make_stage(v);
+            assert!(
+                stage.raycast_segment(a, b).is_none(),
+                "i={i} j={j}: same-side grazing ray produced phantom terrain hit"
+            );
+        }
+    }
+
+    // 2. Exact grazing closed-endpoint tie (`sb == 0`, `t_exact = 1.0`) between terrain and a
+    //    prop face at `b` must snap terrain `t = 1.0` so the prop tie-break is never masked.
+    for i in -10..=10 {
+        for j in -10..=10 {
+            if i == 0 && j == 0 {
+                continue;
+            }
+            let (v, a, b, sa, sb) = grazing(i * 28_871, j * 29_789, 0);
+            assert!(sa != 0 && sb == 0);
+            let mut stage = make_stage(v);
+            let d = Vec3::splat(0.25);
+            let (bottom, top) = if a.z < b.z {
+                (b - Vec3::new(d.x, d.y, 0.0), b + d)
+            } else {
+                (b - d, b + Vec3::new(d.x, d.y, 0.0))
+            };
+            stage.add_synthetic_prop_box(bottom, top, 31, CollisionObjectKind::RigidProp);
+            let hit = stage
+                .raycast_chassis_segment(a, b, &BTreeSet::new())
+                .expect("exact endpoint tie must hit prop");
+            assert_eq!(
+                (hit.object_kind, hit.surface.t),
+                (CollisionObjectKind::RigidProp, 1.0),
+                "i={i} j={j}: grazing terrain masked prop at exact endpoint tie"
+            );
+        }
+    }
+
+    // 3. Z-rotated synthetic prop coincident at `z = 0` must preserve exact `z = 0.0` (zero
+    //    quaternion-squaring Z-drift) and win the exact `t = 1.0` endpoint tie over terrain.
+    let v_flat = [
+        Vec3::new(-1.0, -1.0, 0.0),
+        Vec3::new(1.0, -1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    ];
+    for yaw in [0.1_f32, 0.2, 0.3, 0.5, 0.7, 1.0] {
+        let mut stage = make_stage(v_flat);
+        stage.add_synthetic_oriented_box(
+            Vec3::new(0.0, 0.0, -0.5),
+            Vec3::new(0.7, 0.7, 0.5),
+            yaw,
+            31,
+            CollisionObjectKind::RigidProp,
+        );
+        let hit = stage
+            .raycast_chassis_segment(Vec3::Z, Vec3::ZERO, &BTreeSet::new())
+            .expect("coincident Z-rotated prop must hit at z = 0");
+        assert_eq!(
+            hit.object_kind,
+            CollisionObjectKind::RigidProp,
+            "yaw={yaw}: Z-rotated prop lost exact z=0 endpoint tie to terrain"
+        );
+    }
+}

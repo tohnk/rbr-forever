@@ -2013,24 +2013,47 @@ fn dd_dot_pairs(a: &[(f64, f64)], b: &[(f64, f64)]) -> (f64, f64) {
     acc
 }
 
-/// 106-bit double-double one-sided Jacobi thin SVD for ill-conditioned active faces
-/// (`kappa > 1e4`), preserving full orthogonality and residual sign accuracy on inconsistent
-/// overdetermined micro-wedges down to `theta = 1e-11` (`kappa = 1e11`).
+/// 106-bit double-double one-sided Jacobi thin SVD on double-double input columns, using exact
+/// power-of-two pre-scaling to avoid overflow/underflow on extreme-condition or noise-whitened
+/// matrices (`kappa` up to `2^40+`).
 #[allow(clippy::type_complexity)]
-fn one_sided_jacobi_svd_dd(
-    b_cols: &[Vec<f64>],
+fn one_sided_jacobi_svd_dd_pairs(
+    b_cols_dd: &[Vec<(f64, f64)>],
     d: usize,
 ) -> (Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>, Vec<Vec<(f64, f64)>>) {
-    let m = b_cols.len();
-    let mut w: Vec<Vec<(f64, f64)>> = b_cols
+    let m = b_cols_dd.len();
+    let max_entry = b_cols_dd
         .iter()
-        .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
-        .collect();
+        .flat_map(|col| col.iter())
+        .map(|&(h, _)| h.abs())
+        .fold(0.0_f64, f64::max);
     let mut v: Vec<Vec<(f64, f64)>> = (0..m)
         .map(|col| {
             let mut e = vec![(0.0_f64, 0.0_f64); m];
             e[col] = (1.0, 0.0);
             e
+        })
+        .collect();
+    if max_entry <= 0.0 || !max_entry.is_finite() {
+        return (
+            vec![(0.0_f64, 0.0_f64); m],
+            vec![vec![(0.0_f64, 0.0_f64); d]; m],
+            v,
+        );
+    }
+    // Exact power-of-two scaling (`2^shift`) introduces zero rounding error while keeping
+    // squared column norms safely away from IEEE-754 overflow and subnormal underflow.
+    let exp_unbiased = ((max_entry.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let shift = (-exp_unbiased).clamp(-900, 900);
+    let scale_in = 2.0_f64.powi(shift);
+    let scale_out = 2.0_f64.powi(-shift);
+
+    let mut w: Vec<Vec<(f64, f64)>> = b_cols_dd
+        .iter()
+        .map(|col| {
+            col.iter()
+                .map(|&(h, l)| (h * scale_in, l * scale_in))
+                .collect()
         })
         .collect();
 
@@ -2095,10 +2118,10 @@ fn one_sided_jacobi_svd_dd(
     let mut sigmas = Vec::with_capacity(m);
     let mut u_cols = Vec::with_capacity(m);
     for col in w {
-        let sigma = dd_sqrt(dd_dot_pairs(&col, &col));
-        sigmas.push(sigma);
-        if sigma.0 > 1e-300 {
-            u_cols.push(col.into_iter().map(|x| dd_div(x, sigma)).collect());
+        let sigma_scaled = dd_sqrt(dd_dot_pairs(&col, &col));
+        sigmas.push((sigma_scaled.0 * scale_out, sigma_scaled.1 * scale_out));
+        if sigma_scaled.0 > 1e-300 {
+            u_cols.push(col.into_iter().map(|x| dd_div(x, sigma_scaled)).collect());
         } else {
             u_cols.push(vec![(0.0_f64, 0.0_f64); d]);
         }
@@ -2215,195 +2238,216 @@ fn column_delassus_deltas(unc: &BlockUncertainty, m: usize, d: usize) -> Vec<f64
     delta_b
 }
 
-/// Canonically diagonalizes `V_C^T diag(delta_B^2) V_C` inside any cluster `C` of repeated
-/// nonzero singular values (`|s_a - s_b| <= 1e-6 * max(s_a, s_b)`), rotating `(U_C, V_C)` by the
-/// same orthogonal `Q` so the SVD remains exact while `||D_B v_k||_2` is strictly invariant under
-/// arbitrary orthonormal basis choices inside repeated eigenspaces even when column uncertainties
-/// differ across contacts.
-fn canonicalize_repeated_svd_clusters(
-    sigmas: &[f64],
-    u_cols: &mut [Vec<f64>],
-    v_cols: &mut [Vec<f64>],
-    unc: Option<&BlockUncertainty>,
+/// Exact noise-whitened certified operator `U_+` obtained from the 106-bit generalized SVD of
+/// `(B, D_B)`, i.e. 106-bit SVD of `B * D_B^{-1}`.
+struct CertifiedOperator {
+    /// Orthonormal left singular basis `U_+` (`cert_rank` vectors of length `d`) in 106-bit DD.
+    u_cert_dd: Vec<Vec<(f64, f64)>>,
+    /// Exact algebraic largest singular value `sigma_max(B)`.
+    sigma_max_b: f64,
+    /// `true` iff at least one algebraic nonzero mode of raw `B` fell at or below `BLOCK_TAU`.
+    dropped_nonzero: bool,
+}
+
+/// Computes the exact noise-whitened certified left subspace `U_+` via the 106-bit SVD of
+/// `B * D_B^{-1}`, directly diagonalizing the signal-to-noise Rayleigh quotient
+/// `||B v||_2 / ||D_B v||_2` without any singular-value clustering threshold.
+///
+/// A mode `(s_tilde, u_tilde)` is certified iff `s_tilde > BLOCK_TAU` (`5.0`) and its physical
+/// sensitivity satisfies `||B^T u_tilde||_2 > 1e-13 * sigma_max(B)`. The certified rank and output
+/// subspace `span(U_+)` are strictly invariant under 3D orthogonal rotations `O(3)` and all `m!`
+/// contact permutations, including arbitrarily close or exact repeated weak modes down to `2^-40`.
+fn certify_operator_whitened(
+    b_cols: &[Vec<f64>],
+    unc: &BlockUncertainty,
     d: usize,
-) {
-    let Some(unc) = unc else {
-        return;
-    };
-    let m = sigmas.len();
-    if m < 2 {
-        return;
+) -> CertifiedOperator {
+    const BLOCK_TAU: f64 = 5.0;
+    let m = b_cols.len();
+    if m == 0 || d == 0 {
+        return CertifiedOperator {
+            u_cert_dd: Vec::new(),
+            sigma_max_b: 0.0,
+            dropped_nonzero: false,
+        };
     }
-    let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
-    if sigma_max <= 1e-300 {
-        return;
-    }
-    let delta_b = column_delassus_deltas(unc, m, d);
-    // Group repeated nonzero singular values via sorted single-linkage connected components
-    // (`<= 1e-10` relative gap) so clustering is strictly invariant under contact permutations
-    // and never merges distinct nearby modes.
-    let mut active_modes: Vec<usize> = (0..m)
-        .filter(|&i| sigmas[i] > 1e-13 * sigma_max)
+    let b_dd: Vec<Vec<(f64, f64)>> = b_cols
+        .iter()
+        .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
         .collect();
-    active_modes.sort_by(|&a, &b| sigmas[a].total_cmp(&sigmas[b]));
-    let mut start = 0usize;
-    while start < active_modes.len() {
-        let mut end = start + 1;
-        while end < active_modes.len() {
-            let s_prev = sigmas[active_modes[end - 1]];
-            let s_cur = sigmas[active_modes[end]];
-            if (s_cur - s_prev) <= 1e-10 * s_cur {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        let cl = &active_modes[start..end];
-        start = end;
-        let c = cl.len();
-        if c < 2 {
+    let (s_raw_dd, u_raw_dd, _) = one_sided_jacobi_svd_dd_pairs(&b_dd, d);
+    let sigma_max_b = s_raw_dd.iter().map(|s| s.0).fold(0.0_f64, f64::max);
+    if sigma_max_b <= 1e-300 {
+        return CertifiedOperator {
+            u_cert_dd: Vec::new(),
+            sigma_max_b: 0.0,
+            dropped_nonzero: false,
+        };
+    }
+    let alg_tol = 1e-13 * sigma_max_b;
+    let raw_nonzero_rank = s_raw_dd.iter().filter(|s| s.0 > alg_tol).count();
+    if raw_nonzero_rank == 0 {
+        return CertifiedOperator {
+            u_cert_dd: Vec::new(),
+            sigma_max_b,
+            dropped_nonzero: false,
+        };
+    }
+
+    let delta_b = column_delassus_deltas(unc, m, d);
+    let mut exact_cols: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut noisy_cols: Vec<(Vec<(f64, f64)>, f64)> = Vec::new();
+    for (col_f64, (col_dd, &db)) in b_cols.iter().zip(b_dd.iter().zip(delta_b.iter())) {
+        let col_norm = dot_f64(col_f64, col_f64).sqrt();
+        if col_norm <= 1e-300 {
             continue;
         }
-        let mut mat = vec![vec![0.0_f64; c]; c];
-        for a in 0..c {
-            for b in a..c {
-                let val: f64 = (0..m)
-                    .map(|r| {
-                        let dr = delta_b[r];
-                        dr * dr * v_cols[cl[a]][r] * v_cols[cl[b]][r]
-                    })
-                    .sum();
-                mat[a][b] = val;
-                mat[b][a] = val;
-            }
+        if db <= 1e-300 {
+            exact_cols.push(col_dd.clone());
+        } else {
+            noisy_cols.push((col_dd.clone(), db));
         }
-        let mut q = vec![vec![0.0_f64; c]; c];
-        for (a, row) in q.iter_mut().enumerate() {
-            row[a] = 1.0;
-        }
-        let scale = mat
+    }
+
+    if noisy_cols.is_empty() {
+        let u_cert_dd: Vec<Vec<(f64, f64)>> = s_raw_dd
             .iter()
-            .enumerate()
-            .map(|(a, row)| row[a].abs())
-            .fold(0.0_f64, f64::max);
-        if scale <= 1e-300 {
-            continue;
+            .zip(u_raw_dd)
+            .filter_map(|(s, u)| (s.0 > alg_tol).then_some(u))
+            .collect();
+        return CertifiedOperator {
+            u_cert_dd,
+            sigma_max_b,
+            dropped_nonzero: false,
+        };
+    }
+
+    let mut u_cert_dd: Vec<Vec<(f64, f64)>> = Vec::with_capacity(raw_nonzero_rank);
+    if !exact_cols.is_empty() {
+        let (s_ex, u_ex, _) = one_sided_jacobi_svd_dd_pairs(&exact_cols, d);
+        for (s, u) in s_ex.iter().zip(u_ex) {
+            if s.0 > alg_tol {
+                u_cert_dd.push(u);
+            }
         }
-        let mut rotated = false;
-        for _ in 0..32 {
-            let mut conv = true;
-            for p in 0..c {
-                for r in (p + 1)..c {
-                    let mpr = mat[p][r];
-                    if mpr.abs() <= 1e-15 * scale {
-                        continue;
+    }
+
+    let mut whitened_cols: Vec<Vec<(f64, f64)>> = Vec::with_capacity(noisy_cols.len());
+    for (mut col_dd, db) in noisy_cols {
+        if !u_cert_dd.is_empty() {
+            for _ in 0..2 {
+                for q in &u_cert_dd {
+                    let proj = dd_dot_pairs(q, &col_dd);
+                    for (c_i, &q_i) in col_dd.iter_mut().zip(q.iter()) {
+                        *c_i = dd_sub(*c_i, dd_mul(proj, q_i));
                     }
-                    conv = false;
-                    rotated = true;
-                    let tau = (mat[r][r] - mat[p][p]) / (2.0 * mpr);
-                    let t = if tau >= 0.0 {
-                        1.0 / (tau + (1.0 + tau * tau).sqrt())
-                    } else {
-                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                    };
-                    let cs = 1.0 / (1.0 + t * t).sqrt();
-                    let sn = t * cs;
-                    let mpp = mat[p][p];
-                    let mrr = mat[r][r];
-                    mat[p][p] = cs * cs * mpp - 2.0 * sn * cs * mpr + sn * sn * mrr;
-                    mat[r][r] = sn * sn * mpp + 2.0 * sn * cs * mpr + cs * cs * mrr;
-                    mat[p][r] = 0.0;
-                    mat[r][p] = 0.0;
-                    let mut new_p = vec![0.0_f64; c];
-                    let mut new_r = vec![0.0_f64; c];
-                    for (k, row_k) in mat.iter_mut().enumerate() {
-                        if k != p && k != r {
-                            let mkp = row_k[p];
-                            let mkr = row_k[r];
-                            let nkp = cs * mkp - sn * mkr;
-                            let nkr = sn * mkp + cs * mkr;
-                            row_k[p] = nkp;
-                            row_k[r] = nkr;
-                            new_p[k] = nkp;
-                            new_r[k] = nkr;
+                }
+            }
+        }
+        let inv_db = (db, 0.0);
+        let w_col: Vec<(f64, f64)> = col_dd.into_iter().map(|x| dd_div(x, inv_db)).collect();
+        whitened_cols.push(w_col);
+    }
+
+    let (s_tilde, u_tilde, _) = one_sided_jacobi_svd_dd_pairs(&whitened_cols, d);
+    for (st, mut ut) in s_tilde.iter().zip(u_tilde) {
+        if st.0 > BLOCK_TAU {
+            let mut phys_norm_sq = (0.0_f64, 0.0_f64);
+            for col in &b_dd {
+                let dp = dd_dot_pairs(&ut, col);
+                phys_norm_sq = dd_add(phys_norm_sq, dd_mul(dp, dp));
+            }
+            if dd_sqrt(phys_norm_sq).0 > alg_tol {
+                if !u_cert_dd.is_empty() {
+                    for _ in 0..2 {
+                        for q in &u_cert_dd {
+                            let proj = dd_dot_pairs(q, &ut);
+                            for (u_i, &q_i) in ut.iter_mut().zip(q.iter()) {
+                                *u_i = dd_sub(*u_i, dd_mul(proj, q_i));
+                            }
                         }
                     }
-                    new_p[p] = mat[p][p];
-                    new_r[r] = mat[r][r];
-                    mat[p] = new_p;
-                    mat[r] = new_r;
-                    for row in &mut q {
-                        let qp = row[p];
-                        let qr = row[r];
-                        row[p] = cs * qp - sn * qr;
-                        row[r] = sn * qp + cs * qr;
+                    let nrm = dd_sqrt(dd_dot_pairs(&ut, &ut));
+                    if nrm.0 <= 1e-12 {
+                        continue;
+                    }
+                    for u_i in &mut ut {
+                        *u_i = dd_div(*u_i, nrm);
                     }
                 }
-            }
-            if conv {
-                break;
-            }
-        }
-        if rotated {
-            let old_u: Vec<Vec<f64>> = cl.iter().map(|&idx| u_cols[idx].clone()).collect();
-            let old_v: Vec<Vec<f64>> = cl.iter().map(|&idx| v_cols[idx].clone()).collect();
-            for b in 0..c {
-                let mut nu = vec![0.0_f64; d];
-                let mut nv = vec![0.0_f64; m];
-                for a in 0..c {
-                    let qab = q[a][b];
-                    for (dst, &src) in nu.iter_mut().zip(old_u[a].iter()) {
-                        *dst += qab * src;
-                    }
-                    for (dst, &src) in nv.iter_mut().zip(old_v[a].iter()) {
-                        *dst += qab * src;
-                    }
-                }
-                u_cols[cl[b]] = nu;
-                v_cols[cl[b]] = nv;
+                u_cert_dd.push(ut);
             }
         }
     }
+
+    let dropped_nonzero = u_cert_dd.len() < raw_nonzero_rank;
+    CertifiedOperator {
+        u_cert_dd,
+        sigma_max_b,
+        dropped_nonzero,
+    }
 }
 
-/// Weyl Delassus-metric singular value rank certification test:
-/// returns `true` iff singular mode `(sigma, v)` exceeds `BLOCK_TAU * ||D_B v||_2`, where
-/// `D_B = diag(delta_B)` is the column Euclidean uncertainty in `B`'s own Delassus metric.
-/// Because `||B v||_2 = sigma` is identically constant across every unit vector in a repeated
-/// singular-value subspace (even spanning linear and torque blocks), this test is invariant under
-/// orthogonal transforms `O(3)`, contact permutations, and cross-block eigenspace basis rotations.
-fn is_mode_certified_nonzero(
+/// Projects `B` into orthonormal 106-bit certified coordinates `B_proj = U_+^T B`.
+fn project_columns_dd(
     b_cols: &[Vec<f64>],
-    unc: Option<&BlockUncertainty>,
-    d: usize,
-    sigma: f64,
-    sigma_max: f64,
-    v: &[f64],
-) -> bool {
-    if sigma <= 1e-13 * sigma_max {
-        return false;
-    }
-    let Some(unc) = unc else {
-        return true;
-    };
-    const BLOCK_TAU: f64 = 5.0;
-    let delta_b = column_delassus_deltas(unc, b_cols.len(), d);
-    let noise = delta_b
+    u_cert_dd: &[Vec<(f64, f64)>],
+) -> Vec<Vec<(f64, f64)>> {
+    let r_dim = u_cert_dd.len();
+    b_cols
         .iter()
-        .zip(v.iter())
-        .map(|(&di, &vi)| {
-            let t = di * vi;
-            t * t
+        .map(|col| {
+            let col_dd: Vec<(f64, f64)> = col.iter().map(|&x| (x, 0.0)).collect();
+            let mut proj = Vec::with_capacity(r_dim);
+            for u_r in u_cert_dd {
+                proj.push(dd_dot_pairs(u_r, &col_dd));
+            }
+            proj
         })
-        .sum::<f64>()
-        .sqrt();
-    sigma > BLOCK_TAU * noise
+        .collect()
 }
 
-/// Computes the exact minimum-L2-norm least-squares solution `(x_hi, x_lo) = B^+ (-u_w)` in
+/// Projects velocity `u_w` into orthonormal 106-bit certified coordinates `u_proj = U_+^T u_w`.
+fn project_vec_dd(u_w: &[f64], u_cert_dd: &[Vec<(f64, f64)>]) -> Vec<(f64, f64)> {
+    let u_dd: Vec<(f64, f64)> = u_w.iter().map(|&x| (x, 0.0)).collect();
+    u_cert_dd
+        .iter()
+        .map(|u_r| dd_dot_pairs(u_r, &u_dd))
+        .collect()
+}
+
+/// Solves `min ||u_w_dd + B_dd x||_2` for minimum-Euclidean-norm `x` in 106-bit precision.
+fn solve_ls_min_norm_dd_pairs(
+    b_cols_dd: &[Vec<(f64, f64)>],
+    d: usize,
+    u_w_dd: &[(f64, f64)],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let m = b_cols_dd.len();
+    let (s_dd, u_dd, v_dd) = one_sided_jacobi_svd_dd_pairs(b_cols_dd, d);
+    let smax_dd = s_dd.iter().map(|s| s.0).fold(0.0_f64, f64::max);
+    if smax_dd <= 1e-300 {
+        return None;
+    }
+    let mut x_dd = vec![(0.0_f64, 0.0_f64); m];
+    for k in 0..m {
+        if s_dd[k].0 > 1e-13 * smax_dd {
+            let dot_u = dd_dot_pairs(&u_dd[k], u_w_dd);
+            let coeff = dd_div((-dot_u.0, -dot_u.1), s_dd[k]);
+            for (xi, &vr) in x_dd.iter_mut().zip(v_dd[k].iter()) {
+                *xi = dd_add(*xi, dd_mul(coeff, vr));
+            }
+        }
+    }
+    Some((
+        x_dd.iter().map(|p| p.0).collect(),
+        x_dd.iter().map(|p| p.1).collect(),
+    ))
+}
+
+/// Computes the exact minimum-L2-norm least-squares solution `(x_hi, x_lo) = B_cert^+ (-u_w)` in
 /// double-double (~106-bit) precision via unsquared one-sided Jacobi SVD, upgrading automatically
-/// to 106-bit `one_sided_jacobi_svd_dd` on ill-conditioned (`kappa > 1e4`) or overdetermined
-/// inconsistent (`r != 0`) faces so residuals and gradients preserve full double-double accuracy.
+/// to 106-bit `one_sided_jacobi_svd_dd` on ill-conditioned (`kappa > 1e4`), inconsistent
+/// overdetermined (`r != 0`), or noise-whitened mode-dropped faces.
 fn solve_ls_min_norm_b_dd(
     b_cols: &[Vec<f64>],
     unc: Option<&BlockUncertainty>,
@@ -2411,51 +2455,44 @@ fn solve_ls_min_norm_b_dd(
     u_w: &[f64],
 ) -> (Vec<f64>, Vec<f64>) {
     let m = b_cols.len();
-    let (sigmas, mut u_cols, mut v_cols) = one_sided_jacobi_svd(b_cols, d);
+    if let Some(unc) = unc {
+        let cert = certify_operator_whitened(b_cols, unc, d);
+        if cert.u_cert_dd.is_empty() {
+            return (vec![0.0_f64; m], vec![0.0_f64; m]);
+        }
+        if cert.dropped_nonzero {
+            let b_proj_dd = project_columns_dd(b_cols, &cert.u_cert_dd);
+            let u_proj_dd = project_vec_dd(u_w, &cert.u_cert_dd);
+            return solve_ls_min_norm_dd_pairs(&b_proj_dd, cert.u_cert_dd.len(), &u_proj_dd)
+                .unwrap_or_else(|| (vec![0.0_f64; m], vec![0.0_f64; m]));
+        }
+    }
+
+    let (sigmas, u_cols, v_cols) = one_sided_jacobi_svd(b_cols, d);
     let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
     if sigma_max <= 1e-300 {
         return (vec![0.0_f64; m], vec![0.0_f64; m]);
     }
-    canonicalize_repeated_svd_clusters(&sigmas, &mut u_cols, &mut v_cols, unc, d);
-    let mut kept: Vec<usize> = Vec::with_capacity(m);
-    let mut dropped_nonzero = false;
-    for k in 0..m {
-        if is_mode_certified_nonzero(b_cols, unc, d, sigmas[k], sigma_max, &v_cols[k]) {
-            kept.push(k);
-        } else if sigmas[k] > 1e-13 * sigma_max {
-            dropped_nonzero = true;
-        }
+    let kept: Vec<usize> = (0..m)
+        .filter(|&k| sigmas[k] > 1e-13 * sigma_max)
+        .collect();
+    if kept.is_empty() {
+        return (vec![0.0_f64; m], vec![0.0_f64; m]);
     }
     let solve_dd_direct = || -> Option<(Vec<f64>, Vec<f64>)> {
-        let (s_dd, u_dd, v_dd) = one_sided_jacobi_svd_dd(b_cols, d);
-        let smax_dd = s_dd.iter().map(|s| s.0).fold(0.0_f64, f64::max);
-        if smax_dd <= 1e-300 {
-            return None;
-        }
+        let b_dd: Vec<Vec<(f64, f64)>> = b_cols
+            .iter()
+            .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
+            .collect();
         let uw_dd: Vec<(f64, f64)> = u_w.iter().map(|&x| (x, 0.0)).collect();
-        let mut x_dd = vec![(0.0_f64, 0.0_f64); m];
-        for k in 0..m {
-            if s_dd[k].0 > 1e-13 * smax_dd {
-                let dot_u = dd_dot_pairs(&u_dd[k], &uw_dd);
-                let coeff = dd_div((-dot_u.0, -dot_u.1), s_dd[k]);
-                for (xi, &vr) in x_dd.iter_mut().zip(v_dd[k].iter()) {
-                    *xi = dd_add(*xi, dd_mul(coeff, vr));
-                }
-            }
-        }
-        Some((
-            x_dd.iter().map(|p| p.0).collect(),
-            x_dd.iter().map(|p| p.1).collect(),
-        ))
+        solve_ls_min_norm_dd_pairs(&b_dd, d, &uw_dd)
     };
 
     let sigma_min_kept = kept
         .iter()
         .map(|&k| sigmas[k])
         .fold(f64::INFINITY, f64::min);
-    if !dropped_nonzero
-        && !kept.is_empty()
-        && sigma_min_kept < 1e-4 * sigma_max
+    if sigma_min_kept < 1e-4 * sigma_max
         && let Some(res) = solve_dd_direct()
     {
         return res;
@@ -2470,60 +2507,58 @@ fn solve_ls_min_norm_b_dd(
             dd_acc(xh, xl, p, e);
         }
     }
-    if !dropped_nonzero && !kept.is_empty() {
-        let u_norm_sq = dot_f64(u_w, u_w);
-        let mut final_res = 0.0_f64;
-        for _ in 0..2 {
-            let (r_hi, r_lo) = dd_residual_vec_dd(b_cols, d, u_w, &x_hi, &x_lo);
-            let res_before: f64 = r_hi
-                .iter()
-                .zip(r_lo.iter())
-                .map(|(h, l)| {
-                    let s = h + l;
-                    s * s
-                })
-                .sum();
-            final_res = res_before;
-            if res_before <= 1e-300 {
-                break;
-            }
-            let mut cand_hi = x_hi.clone();
-            let mut cand_lo = x_lo.clone();
-            for &k in &kept {
-                let coeff = -dd_dot_vec_dd(&u_cols[k], &r_hi, &r_lo) / sigmas[k];
-                for ((xh, xl), &vr) in cand_hi
-                    .iter_mut()
-                    .zip(cand_lo.iter_mut())
-                    .zip(v_cols[k].iter())
-                {
-                    let (p, e) = two_prod(coeff, vr);
-                    dd_acc(xh, xl, p, e);
-                }
-            }
-            let (r2_hi, r2_lo) = dd_residual_vec_dd(b_cols, d, u_w, &cand_hi, &cand_lo);
-            let res_after: f64 = r2_hi
-                .iter()
-                .zip(r2_lo.iter())
-                .map(|(h, l)| {
-                    let s = h + l;
-                    s * s
-                })
-                .sum();
-            if res_after < res_before {
-                x_hi = cand_hi;
-                x_lo = cand_lo;
-                final_res = res_after;
-            } else {
-                break;
+    let u_norm_sq = dot_f64(u_w, u_w);
+    let mut final_res = 0.0_f64;
+    for _ in 0..2 {
+        let (r_hi, r_lo) = dd_residual_vec_dd(b_cols, d, u_w, &x_hi, &x_lo);
+        let res_before: f64 = r_hi
+            .iter()
+            .zip(r_lo.iter())
+            .map(|(h, l)| {
+                let s = h + l;
+                s * s
+            })
+            .sum();
+        final_res = res_before;
+        if res_before <= 1e-300 {
+            break;
+        }
+        let mut cand_hi = x_hi.clone();
+        let mut cand_lo = x_lo.clone();
+        for &k in &kept {
+            let coeff = -dd_dot_vec_dd(&u_cols[k], &r_hi, &r_lo) / sigmas[k];
+            for ((xh, xl), &vr) in cand_hi
+                .iter_mut()
+                .zip(cand_lo.iter_mut())
+                .zip(v_cols[k].iter())
+            {
+                let (p, e) = two_prod(coeff, vr);
+                dd_acc(xh, xl, p, e);
             }
         }
-        // Inconsistent overdetermined face (`r != 0`): upgrade to 106-bit SVD so `f64`
-        // `u_cols` orthogonality drift never pollutes `B^T r` against an orthogonal residual.
-        if final_res > 1e-24 * u_norm_sq.max(1e-30)
-            && let Some(res) = solve_dd_direct()
-        {
-            return res;
+        let (r2_hi, r2_lo) = dd_residual_vec_dd(b_cols, d, u_w, &cand_hi, &cand_lo);
+        let res_after: f64 = r2_hi
+            .iter()
+            .zip(r2_lo.iter())
+            .map(|(h, l)| {
+                let s = h + l;
+                s * s
+            })
+            .sum();
+        if res_after < res_before {
+            x_hi = cand_hi;
+            x_lo = cand_lo;
+            final_res = res_after;
+        } else {
+            break;
         }
+    }
+    // Inconsistent overdetermined face (`r != 0`): upgrade to 106-bit SVD so `f64`
+    // `u_cols` orthogonality drift never pollutes `B^T r` against an orthogonal residual.
+    if final_res > 1e-24 * u_norm_sq.max(1e-30)
+        && let Some(res) = solve_dd_direct()
+    {
+        return res;
     }
     (x_hi, x_lo)
 }
@@ -2533,8 +2568,8 @@ fn solve_ls_min_norm_b_dd(
 /// 1. Exact raw-operator non-approaching guard (`B^T u_w >= 0 => j = 0`), preventing positive work
 ///    on all-separating manifolds.
 /// 2. Single consistent certified operator across full manifold, active faces, and KKT checks:
-///    exact `(B, u_w)` when no nonzero mode is dropped, or exact projected `(B_eff, u_eff)` in
-///    `U_+` coordinates when a `f32`-noise mode is dropped.
+///    exact `(B, u_w)` when no nonzero mode is dropped, or exact 106-bit projected `(B_eff, u_eff)`
+///    in noise-whitened `U_+` coordinates when a `f32`-noise mode is dropped.
 /// 3. Double-double (`Dot2`) residual & gradient evaluation so large cancelling impulses on a
 ///    shared axis never inflate `g_tol` to mask a certified micro-wedge.
 fn solve_nnls_b(
@@ -2553,46 +2588,38 @@ fn solve_nnls_b(
         return vec![0.0_f64; m];
     }
 
-    let (full_sigmas, mut full_u, mut full_v) = one_sided_jacobi_svd(b_cols, d);
-    let full_sigma_max = full_sigmas.iter().copied().fold(0.0_f64, f64::max);
-    if full_sigma_max <= 1e-300 {
-        return vec![0.0_f64; m];
-    }
-    canonicalize_repeated_svd_clusters(&full_sigmas, &mut full_u, &mut full_v, unc, d);
-    let mut cert_modes: Vec<usize> = Vec::with_capacity(m);
-    let mut dropped_nonzero = false;
-    for k in 0..m {
-        if is_mode_certified_nonzero(b_cols, unc, d, full_sigmas[k], full_sigma_max, &full_v[k]) {
-            cert_modes.push(k);
-        } else if full_sigmas[k] > 1e-13 * full_sigma_max {
-            dropped_nonzero = true;
-        }
-    }
-    if cert_modes.is_empty() {
-        return vec![0.0_f64; m];
-    }
-
     // Use the exact raw `(b_cols, u_w)` whenever no nonzero mode was dropped (preserving full
     // exact precision on underdetermined `m > d` manifolds and micro-wedges); when a nonzero
-    // `f32`-noise mode WAS dropped, project BOTH `B` and `u_w` consistently into orthonormal `U_+`
-    // coordinates so full-manifold gradients and active-face solves share the identical operator.
-    let (b_eff_owned, u_eff, d_eff): (Option<Vec<Vec<f64>>>, Vec<f64>, usize) = if !dropped_nonzero
-    {
-        (None, u_w.to_vec(), d)
-    } else {
-        let r_dim = cert_modes.len();
-        let mut b_proj: Vec<Vec<f64>> = (0..m).map(|_| Vec::with_capacity(r_dim)).collect();
-        let mut u_proj: Vec<f64> = Vec::with_capacity(r_dim);
-        for &k in &cert_modes {
-            let sig = full_sigmas[k];
-            for (i, col_p) in b_proj.iter_mut().enumerate() {
-                col_p.push(sig * full_v[k][i]);
+    // `f32`-noise mode WAS dropped, project BOTH `B` and `u_w` consistently into 106-bit
+    // orthonormal `U_+` coordinates so full-manifold gradients and active-face solves share the
+    // identical certified operator.
+    let (b_eff_owned, u_eff, d_eff): (Option<Vec<Vec<f64>>>, Vec<f64>, usize) =
+        if let Some(unc) = unc {
+            let cert = certify_operator_whitened(b_cols, unc, d);
+            if cert.u_cert_dd.is_empty() {
+                return vec![0.0_f64; m];
             }
-            u_proj.push(dd_dot_f64(&full_u[k], u_w));
-        }
-        (Some(b_proj), u_proj, r_dim)
-    };
+            if cert.dropped_nonzero {
+                let r_dim = cert.u_cert_dd.len();
+                let b_proj_dd = project_columns_dd(b_cols, &cert.u_cert_dd);
+                let u_proj_dd = project_vec_dd(u_w, &cert.u_cert_dd);
+                let b_proj: Vec<Vec<f64>> = b_proj_dd
+                    .into_iter()
+                    .map(|col| col.into_iter().map(|(h, l)| h + l).collect())
+                    .collect();
+                let u_proj: Vec<f64> = u_proj_dd.into_iter().map(|(h, l)| h + l).collect();
+                (Some(b_proj), u_proj, r_dim)
+            } else {
+                (None, u_w.to_vec(), d)
+            }
+        } else {
+            (None, u_w.to_vec(), d)
+        };
     let b_eff: &[Vec<f64>] = b_eff_owned.as_deref().unwrap_or(b_cols);
+    let b_eff_frob_sq: f64 = b_eff.iter().map(|col| dot_f64(col, col)).sum();
+    if b_eff_frob_sq <= 1e-300 {
+        return vec![0.0_f64; m];
+    }
 
     let b0: Vec<f64> = b_eff.iter().map(|col| dd_dot_f64(col, &u_eff)).collect();
     let b_scale = b0
@@ -2846,9 +2873,9 @@ fn solve_nnls_b(
         worst_ratio
     };
     if compl_err(&j_hi, &j_lo, &mut r_hi, &mut r_lo, &mut abs_r, &mut g, &mut g_tol) > 1.0
-        && full_sigma_max > 1e-150
+        && b_eff_frob_sq > 1e-300
     {
-        let step = 1.0 / (full_sigma_max * full_sigma_max);
+        let step = 1.0 / b_eff_frob_sq;
         for _ in 0..4096 {
             let ratio =
                 compl_err(&j, &zero_lo, &mut r_hi, &mut r_lo, &mut abs_r, &mut g, &mut g_tol);
@@ -2864,9 +2891,97 @@ fn solve_nnls_b(
     j
 }
 
+/// Jointly sparsifies the entire `k`-dimensional exact 106-bit nullspace `V_0` of `b_op_dd`
+/// while preserving `V_0^T V_0 = I_k` to 106-bit precision.
+///
+/// Uses the basis-invariant coordinate leverage norm `rho_i = sqrt(sum_c V_0[c][i]^2)` to detect
+/// coordinates with tiny `O(eps_dd * kappa)` noise (`0 < rho_i <= 1e-16`), and drops a coordinate
+/// set outside `S` iff `B_S` itself has exact 106-bit nullity `k` (`s_sub <= 1e-28 * smax_dd`).
+/// Because all `k` replacement vectors come from a single 106-bit SVD of `B_S`, the sparsified
+/// basis stays strictly orthonormal (`V_0^T V_0 = I_k`) and exact `0.0` outside `S` for any
+/// nullspace dimension `k >= 1`, while genuine sub-ULP slivers leave `nullity(B_S) < k` and are
+/// rejected untouched.
+fn sparsify_nullspace_basis_dd(
+    b_op_dd: &[Vec<(f64, f64)>],
+    d_op: usize,
+    smax_dd: f64,
+    v_null_dd: &mut Vec<Vec<(f64, f64)>>,
+) {
+    let m = b_op_dd.len();
+    let k = v_null_dd.len();
+    if k == 0 || m <= k {
+        return;
+    }
+    let mut rho = vec![0.0_f64; m];
+    for i in 0..m {
+        let sq: f64 = v_null_dd
+            .iter()
+            .map(|vn| {
+                let x = vn[i].0 + vn[i].1;
+                x * x
+            })
+            .sum();
+        rho[i] = sq.sqrt();
+    }
+    let mut tiny: Vec<usize> = (0..m)
+        .filter(|&i| rho[i] > 0.0 && rho[i] <= 1e-16)
+        .collect();
+    if tiny.is_empty() {
+        return;
+    }
+    tiny.sort_by(|&a, &b| rho[a].total_cmp(&rho[b]));
+
+    let try_support = |support: &[usize]| -> Option<Vec<Vec<(f64, f64)>>> {
+        if support.len() < k {
+            return None;
+        }
+        let b_sub_dd: Vec<Vec<(f64, f64)>> =
+            support.iter().map(|&i| b_op_dd[i].clone()).collect();
+        let (s_sub, _, v_sub) = one_sided_jacobi_svd_dd_pairs(&b_sub_dd, d_op);
+        let null_sub: Vec<usize> = (0..support.len())
+            .filter(|&c| s_sub[c].0 <= 1e-28 * smax_dd)
+            .collect();
+        if null_sub.len() != k {
+            return None;
+        }
+        let mut embedded: Vec<Vec<(f64, f64)>> = Vec::with_capacity(k);
+        for c in null_sub {
+            let mut vec_m = vec![(0.0_f64, 0.0_f64); m];
+            for (&idx, &val) in support.iter().zip(v_sub[c].iter()) {
+                vec_m[idx] = val;
+            }
+            embedded.push(vec_m);
+        }
+        Some(embedded)
+    };
+
+    // Fast path: drop all tiny coordinates together when every one of them is an independent
+    // zero-load coordinate (single 106-bit SVD).
+    let bulk_support: Vec<usize> = (0..m).filter(|&i| rho[i] > 1e-16).collect();
+    if let Some(embedded) = try_support(&bulk_support) {
+        *v_null_dd = embedded;
+        return;
+    }
+
+    // Fallback for mixed cases (some tiny coordinates are independent zeros, others are genuine
+    // sub-ULP slivers): greedily test dropping from smallest `rho_i` upward.
+    let mut support: Vec<usize> = (0..m).filter(|&i| rho[i] > 0.0).collect();
+    let mut best_basis: Option<Vec<Vec<(f64, f64)>>> = None;
+    for idx in tiny {
+        let trial: Vec<usize> = support.iter().copied().filter(|&s| s != idx).collect();
+        if let Some(embedded) = try_support(&trial) {
+            support = trial;
+            best_basis = Some(embedded);
+        }
+    }
+    if let Some(embedded) = best_basis {
+        *v_null_dd = embedded;
+    }
+}
+
 /// Computes the unique minimum-L2-norm nonnegative realization
 /// `j* = argmin_{j >= 0, B_cert j = B_cert j_in} 0.5 ||j||_2^2` via finite primal active-set QP
-/// directly in the exact nullspace parameterization `j(z) = j_in + V_0 z >= 0`.
+/// directly in the exact orthonormal 106-bit nullspace parameterization `j(z) = j_in + V_0 z >= 0`.
 fn project_min_norm_b(
     b_cols: &[Vec<f64>],
     unc: Option<&BlockUncertainty>,
@@ -2877,161 +2992,62 @@ fn project_min_norm_b(
     if m == 0 || j_in.iter().all(|&v| v <= 0.0) {
         return vec![0.0_f64; m];
     }
-    let (sigmas, mut u_cols, mut v_cols) = one_sided_jacobi_svd(b_cols, d);
-    let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
-    if sigma_max <= 1e-300 {
+
+    let (b_op_dd, d_op, u_cert_dd_opt, sigma_max_b) = if let Some(unc) = unc {
+        let cert = certify_operator_whitened(b_cols, unc, d);
+        if cert.u_cert_dd.is_empty() {
+            return vec![0.0_f64; m];
+        }
+        if cert.dropped_nonzero {
+            let r_dim = cert.u_cert_dd.len();
+            let b_proj_dd = project_columns_dd(b_cols, &cert.u_cert_dd);
+            (b_proj_dd, r_dim, Some(cert.u_cert_dd), cert.sigma_max_b)
+        } else {
+            let b_dd: Vec<Vec<(f64, f64)>> = b_cols
+                .iter()
+                .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
+                .collect();
+            (b_dd, d, None, cert.sigma_max_b)
+        }
+    } else {
+        let b_dd: Vec<Vec<(f64, f64)>> = b_cols
+            .iter()
+            .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
+            .collect();
+        (b_dd, d, None, 0.0)
+    };
+
+    let (s_dd, _u_dd, v_dd) = one_sided_jacobi_svd_dd_pairs(&b_op_dd, d_op);
+    let smax_dd = s_dd.iter().map(|s| s.0).fold(0.0_f64, f64::max);
+    if smax_dd <= 1e-300 {
         return vec![0.0_f64; m];
     }
-    canonicalize_repeated_svd_clusters(&sigmas, &mut u_cols, &mut v_cols, unc, d);
-
-    let mut pos_cols: Vec<usize> = Vec::with_capacity(m);
-    let mut null_cols: Vec<usize> = Vec::with_capacity(m);
-    for c in 0..m {
-        if is_mode_certified_nonzero(b_cols, unc, d, sigmas[c], sigma_max, &v_cols[c]) {
-            pos_cols.push(c);
-        } else {
-            null_cols.push(c);
-        }
-    }
-    let k = null_cols.len();
+    let sigma_max = if sigma_max_b > 0.0 {
+        sigma_max_b
+    } else {
+        smax_dd
+    };
+    let mut v_null_dd: Vec<Vec<(f64, f64)>> = s_dd
+        .iter()
+        .zip(v_dd)
+        .filter_map(|(s, v)| (s.0 <= 1e-13 * smax_dd).then_some(v))
+        .collect();
+    let k = v_null_dd.len();
     if k == 0 {
         return j_in.to_vec();
     }
-    if pos_cols.is_empty() {
+    if k == m {
         return vec![0.0_f64; m];
     }
 
-    // Compute true algebraic zero-sigma null vectors (`sigma <= 1e-13 * sigma_max`) directly via
-    // 106-bit `one_sided_jacobi_svd_dd` (avoiding `f64` `u_cols` refinement error `O(eps/sigma)`
-    // that could pollute an independent zero-load coordinate on ill-conditioned rational cycles).
-    let is_true_zero: Vec<bool> = null_cols
-        .iter()
-        .map(|&c| sigmas[c] <= 1e-13 * sigma_max)
+    // Jointly sparsify exact independent zero coordinates across the entire `k`-dimensional
+    // nullspace without breaking `V_0^T V_0 = I_k`.
+    sparsify_nullspace_basis_dd(&b_op_dd, d_op, smax_dd, &mut v_null_dd);
+
+    let v_null: Vec<Vec<f64>> = v_null_dd
+        .into_iter()
+        .map(|vn| vn.into_iter().map(|(h, l)| h + l).collect())
         .collect();
-    let any_true_zero = is_true_zero.iter().any(|&z| z);
-    let all_true_zero = is_true_zero.iter().all(|&z| z);
-    let mut v_null: Vec<Vec<f64>> = Vec::with_capacity(k);
-    if any_true_zero {
-        let (s_dd, _u_dd, v_dd) = one_sided_jacobi_svd_dd(b_cols, d);
-        let smax_dd = s_dd.iter().map(|s| s.0).fold(0.0_f64, f64::max);
-        let mut dd_nulls: Vec<Vec<f64>> = Vec::new();
-        if smax_dd > 1e-300 {
-            for c in 0..m {
-                if s_dd[c].0 <= 1e-13 * smax_dd {
-                    let mut vn: Vec<f64> = v_dd[c]
-                        .iter()
-                        .map(|&(h, l)| {
-                            let val = h + l;
-                            if val.abs() <= 1e-28 { 0.0 } else { val }
-                        })
-                        .collect();
-                    // Exact support sparsification: if `vn` has tiny entries `0 < |x| <= 1e-16`
-                    // (e.g. `O(eps_dd * kappa)` noise on an independent zero-load column after
-                    // orthogonal rotation), verify whether the remaining support `S` alone spans
-                    // an exact 106-bit null vector (`<= 1e-28 * smax_dd`). Genuine sub-ULP slivers
-                    // (e.g. `2^-48`) leave `B_S` full rank and are preserved untouched.
-                    if vn.iter().any(|&x| x != 0.0 && x.abs() <= 1e-16) {
-                        for thresh in [1e-16_f64, 1e-20, 1e-24] {
-                            let support: Vec<usize> = vn
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(i, &x)| (x.abs() > thresh).then_some(i))
-                                .collect();
-                            if support.is_empty() || support.len() == m {
-                                continue;
-                            }
-                            let b_sub: Vec<Vec<f64>> =
-                                support.iter().map(|&i| b_cols[i].clone()).collect();
-                            let (s_sub, _, v_sub) = one_sided_jacobi_svd_dd(&b_sub, d);
-                            let mut best_dot = 0.0_f64;
-                            let mut best_vec: Option<Vec<f64>> = None;
-                            for (sc, vs) in s_sub.iter().zip(v_sub.iter()) {
-                                if sc.0 <= 1e-28 * smax_dd {
-                                    let mut cand = vec![0.0_f64; m];
-                                    for (&idx, &(h, l)) in support.iter().zip(vs.iter()) {
-                                        let val = h + l;
-                                        cand[idx] = if val.abs() <= 1e-28 { 0.0 } else { val };
-                                    }
-                                    let cn = dot_f64(&cand, &cand).sqrt();
-                                    if cn > 1e-30 {
-                                        for x in &mut cand {
-                                            *x /= cn;
-                                        }
-                                        let align = dd_dot_f64(&cand, &vn).abs();
-                                        if align > best_dot {
-                                            best_dot = align;
-                                            best_vec = Some(cand);
-                                        }
-                                    }
-                                }
-                            }
-                            if best_dot > 0.999_999
-                                && let Some(cand) = best_vec
-                            {
-                                vn = cand;
-                                break;
-                            }
-                        }
-                    }
-                    let nrm = dot_f64(&vn, &vn).sqrt();
-                    if nrm > 1e-30 {
-                        for x in &mut vn {
-                            *x /= nrm;
-                        }
-                        dd_nulls.push(vn);
-                    }
-                }
-            }
-        }
-        let expected_tz = is_true_zero.iter().filter(|&&z| z).count();
-        if dd_nulls.len() == expected_tz {
-            v_null.extend(dd_nulls);
-        } else {
-            for (&c, &tz) in null_cols.iter().zip(is_true_zero.iter()) {
-                if tz {
-                    let mut vn = v_cols[c].clone();
-                    for x in &mut vn {
-                        if x.abs() <= 1e-28 {
-                            *x = 0.0;
-                        }
-                    }
-                    let nrm = dot_f64(&vn, &vn).sqrt();
-                    if nrm > 1e-30 {
-                        for x in &mut vn {
-                            *x /= nrm;
-                        }
-                    }
-                    v_null.push(vn);
-                }
-            }
-        }
-        // Append any dropped `f32`-noise modes and orthogonalize them against the exact zero basis
-        // without modifying the exact true-zero vectors.
-        for (&c, &tz) in null_cols.iter().zip(is_true_zero.iter()) {
-            if !tz {
-                let mut vn = v_cols[c].clone();
-                for prev in &v_null {
-                    let proj = dd_dot_f64(prev, &vn);
-                    if proj.abs() > 1e-15 {
-                        for (vi, &vp) in vn.iter_mut().zip(prev.iter()) {
-                            *vi -= proj * vp;
-                        }
-                    }
-                }
-                let nrm = dot_f64(&vn, &vn).sqrt();
-                if nrm > 1e-30 {
-                    for x in &mut vn {
-                        *x /= nrm;
-                    }
-                    v_null.push(vn);
-                }
-            }
-        }
-    } else {
-        for &c in &null_cols {
-            v_null.push(v_cols[c].clone());
-        }
-    }
     let k = v_null.len();
     if k == 0 {
         return j_in.to_vec();
@@ -3197,11 +3213,21 @@ fn project_min_norm_b(
     }
 
     // Retained-wrench feasibility & norm check directly against compensated `B (j - j_in)`
-    // (never against unrefined Jacobi `v_cols`, which can mix `O(eps/sigma_min)` nullspace drift).
+    // (using exact 106-bit `U_+` projection when a noise mode was dropped).
     let dj_out: Vec<f64> = j.iter().zip(j_in.iter()).map(|(a, b)| a - b).collect();
     let (w_in_hi, w_in_lo) = dd_matvec(b_cols, d, j_in);
     let (w_df_hi, w_df_lo) = dd_matvec(b_cols, d, &dj_out);
-    let retained_ok = if all_true_zero {
+    let retained_ok = if let Some(u_cert_dd) = &u_cert_dd_opt {
+        let w_in_dd: Vec<(f64, f64)> = w_in_hi.iter().copied().zip(w_in_lo.iter().copied()).collect();
+        let w_df_dd: Vec<(f64, f64)> = w_df_hi.iter().copied().zip(w_df_lo.iter().copied()).collect();
+        u_cert_dd.iter().all(|u_r| {
+            let before = dd_dot_pairs(u_r, &w_in_dd);
+            let diff = dd_dot_pairs(u_r, &w_df_dd);
+            let b_val = (before.0 + before.1).abs();
+            let d_val = (diff.0 + diff.1).abs();
+            d_val <= 1e-9 * b_val.max(1e-12) + 1e-12 * sigma_max * j_norm_in
+        })
+    } else {
         let w_in_inf = w_in_hi
             .iter()
             .zip(w_in_lo.iter())
@@ -3213,12 +3239,6 @@ fn project_min_norm_b(
             .map(|(h, l)| (h + l).abs())
             .fold(0.0_f64, f64::max);
         w_df_inf <= 1e-9 * w_in_inf.max(1e-12) + 1e-15 * sigma_max * j_norm_in
-    } else {
-        pos_cols.iter().all(|&p| {
-            let before = dd_dot_vec_dd(&u_cols[p], &w_in_hi, &w_in_lo);
-            let diff = dd_dot_vec_dd(&u_cols[p], &w_df_hi, &w_df_lo);
-            diff.abs() <= 1e-9 * before.abs().max(1e-12) + 1e-12 * sigma_max * j_norm_in
-        })
     };
     let j_out_norm = dot_f64(&j, &j).sqrt();
     if retained_ok && j_out_norm <= j_norm_in * (1.0 + 1e-9) + 1e-12 {
@@ -3649,13 +3669,7 @@ mod tests {
                     .map(|col| vec![dot_f64(col, col).sqrt() * f64::from(f32::EPSILON)])
                     .collect(),
             };
-            let (sig, _, vv) = one_sided_jacobi_svd(&cols, 3);
-            let peak = sig.iter().copied().fold(0.0_f64, f64::max);
-            let kept = sig
-                .iter()
-                .zip(vv.iter())
-                .filter(|&(&sk, vk)| is_mode_certified_nonzero(&cols, Some(&unc), 3, sk, peak, vk))
-                .count();
+            let kept = certify_operator_whitened(&cols, &unc, 3).u_cert_dd.len();
             assert_eq!(kept, 3, "step={step}: repeated weak singular value rank drifted");
         }
 
@@ -3758,15 +3772,16 @@ mod tests {
             axis_scales: vec![[1.0; 3], [a_scale.recip(); 3], [1.0; 3]],
             deltas: deltas_cb,
         };
-        let sigma_cb = 2.0 * t * a_scale;
-        let peak_cb = 2.0 * a_scale * (1.0 - t * t).sqrt();
-        let v_lin = [0.5_f64; 4];
-        let v_tor = [0.5_f64, -0.5, 0.5, -0.5];
-        let v_m0 = [0, 1, 2, 3].map(|i| (v_lin[i] + v_tor[i]) * std::f64::consts::FRAC_1_SQRT_2);
-        let v_m1 = [0, 1, 2, 3].map(|i| (v_lin[i] - v_tor[i]) * std::f64::consts::FRAC_1_SQRT_2);
-        let flags = [&v_lin, &v_tor, &v_m0, &v_m1]
-            .map(|v| is_mode_certified_nonzero(&b_cb, Some(&unc_cb), 9, sigma_cb, peak_cb, v));
-        assert_eq!(flags[..2], flags[2..], "cross-block basis changed certification: {flags:?}");
+        // `sigma_cb = 2 * 3.3e-7 * sqrt(2/1000) ~ 2.95e-8 < 5 * delta_b ~ 3.77e-8`, so both
+        // weak cross-block modes fall below `BLOCK_TAU` identically under any 3D rotation or
+        // contact permutation (certified rank = 1, only the strong mode).
+        let cert_cb = certify_operator_whitened(&b_cb, &unc_cb, 9).u_cert_dd.len();
+        assert_eq!(cert_cb, 1, "cross-block equal weak modes below BLOCK_TAU must certify rank 1: {cert_cb}");
+        let mut b_cb_perm = b_cb.clone();
+        b_cb_perm.swap(0, 2);
+        b_cb_perm.swap(1, 3);
+        let cert_cb_perm = certify_operator_whitened(&b_cb_perm, &unc_cb, 9).u_cert_dd.len();
+        assert_eq!(cert_cb_perm, cert_cb, "contact permutation changed cross-block certified rank");
 
         // 2. Unchecked raw fallback passivity: even when a mode `e = 2^-48 < 1e-13 * sigma_max`
         //    causes `project_min_norm_b(None)` to raise kinetic energy, the solver must stay passive.
@@ -3891,14 +3906,7 @@ mod tests {
                             axis_scales: vec![[1.0; 3], [1.0 / a; 3], [1.0; 3]],
                             deltas: p.map(|idx| delta[idx].clone()).to_vec(),
                         };
-                        let (sigmas, mut us, mut vs) = one_sided_jacobi_svd(&bp, 9);
-                        canonicalize_repeated_svd_clusters(&sigmas, &mut us, &mut vs, Some(&unc), 9);
-                        let smax = sigmas.iter().copied().fold(0.0_f64, f64::max);
-                        let cert = (0..4)
-                            .filter(|&m_i| {
-                                is_mode_certified_nonzero(&bp, Some(&unc), 9, sigmas[m_i], smax, &vs[m_i])
-                            })
-                            .count();
+                        let cert = certify_operator_whitened(&bp, &unc, 9).u_cert_dd.len();
                         let j_out = solve_poisson_breakable_impulses(&bp, &unc, 9, &u, &[0.0; 4]);
                         let (rh, rl) = dd_residual_vec(&bp, 9, &u, &j_out);
                         let ke2: f64 = rh.iter().zip(rl.iter()).map(|(h, l)| (h + l).powi(2)).sum();
@@ -3937,6 +3945,165 @@ mod tests {
                     .zip([2500.0, 1000.0, 0.0, 0.0])
                     .all(|(&g, w)| (g - w).abs() < 1e-6),
                 "ep={ep}: Hadamard-rotated zero coordinate pinned cycle: got={got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r13_whitened_operator_certification_and_multi_nullspace_sparsification() {
+        let had = |v: [f64; 4]| {
+            [
+                (v[0] + v[1] + v[2] + v[3]) * 0.5,
+                (v[0] - v[1] + v[2] - v[3]) * 0.5,
+                (v[0] + v[1] - v[2] - v[3]) * 0.5,
+                (v[0] - v[1] - v[2] + v[3]) * 0.5,
+            ]
+        };
+        let perms4: Vec<[usize; 4]> = (0usize..256)
+            .filter_map(|mask| {
+                let p = std::array::from_fn(|k| (mask >> (2 * k)) & 3);
+                (p.into_iter().fold(0u8, |acc, k| acc | (1 << k)) == 15).then_some(p)
+            })
+            .collect();
+
+        // 1. Exact repeated weak modes across `2^-20..2^-40`: 106-bit noise-whitened SVD must
+        //    certify identical rank (3) and post-impact energy across all 24 permutations.
+        let r = [
+            [1.0, -2.0, -3.0, -4.0],
+            [2.0, 1.0, -4.0, 3.0],
+            [3.0, 4.0, 1.0, -2.0],
+            [4.0, -3.0, 2.0, 1.0],
+        ];
+        let to6 = |x: [f64; 4]| {
+            let [a, b, c, d] = had(x);
+            [a, b, c, d, 0.0, 0.0]
+        };
+        let u6 = to6([0.0, -1.0, -1.0, -1.0]);
+        for ep in [20i32, 24, 30, 36, 40] {
+            let q = 2.0_f64.powi(-ep);
+            let weak = q * 30.0_f64.sqrt();
+            let noise = [1.7, 0.5, 0.5, 0.5].map(|x| x * weak / 5.0);
+            let b: [Vec<f64>; 4] = std::array::from_fn(|i| {
+                to6([r[0][i], q * r[1][i], q * r[2][i], q * r[3][i]]).to_vec()
+            });
+            let mut ref_res: Option<(usize, f64)> = None;
+            for &p in &perms4 {
+                let bp = p.map(|i| b[i].clone());
+                let unc = BlockUncertainty {
+                    axis_scales: vec![[1.0; 3]; 2],
+                    deltas: p.map(|i| vec![noise[i], 0.0]).to_vec(),
+                };
+                let rank = certify_operator_whitened(&bp, &unc, 6).u_cert_dd.len();
+                let j = solve_poisson_breakable_impulses(&bp, &unc, 6, &u6, &[0.0; 4]);
+                let (h, l) = dd_residual_vec(&bp, 6, &u6, &j);
+                let ke2: f64 = h.iter().zip(l).map(|(a, b)| (a + b).powi(2)).sum();
+                assert_eq!(rank, 3, "ep={ep} perm={p:?}: expected rank 3");
+                if let Some((r0, k0)) = ref_res {
+                    assert_eq!(rank, r0);
+                    assert!(
+                        (ke2 - k0).abs() < 1e-6,
+                        "ep={ep} perm={p:?}: ke2={ke2} != {k0}"
+                    );
+                } else {
+                    ref_res = Some((rank, ke2));
+                }
+            }
+        }
+
+        // 2. Physically shaped weak modes across the old `1e-10` cluster boundary must be
+        //    strictly permutation-invariant across rotations and gap values.
+        let s = 1_000.0_f64.sqrt().recip();
+        let a = 0.05_f64;
+        let sigma = 5e-8_f64;
+        let eps = f64::from(f32::EPSILON);
+        for k in [0i32, 2, 7, 15, 31] {
+            for gap in [0.0, 0.5e-10, 1.0e-10, 1.5e-10] {
+                let y = sigma / (2.0 * 2.0_f64.sqrt() * s);
+                let z = y * (1.0 + gap);
+                let arm = sigma / (2.0 * a) * (1.0 + 2.0 * gap);
+                let t = f64::from(k) * 0.019;
+                let q = DQuat::from_rotation_x(t * 3.13)
+                    * DQuat::from_rotation_y(t)
+                    * DQuat::from_rotation_z(t * 6.23);
+                let n0 = [0usize, 1, 2, 3].map(|i| {
+                    DVec3::new(
+                        (if i < 2 { 1.0 } else { -1.0 }) * (1.0 - y * y - z * z).sqrt(),
+                        y,
+                        if i % 2 == 0 { z } else { -z },
+                    )
+                });
+                let lever = [0usize, 1, 2, 3].map(|i| {
+                    q * (-n0[i] * (if i == 0 { 1.83 } else { 0.3 })
+                        + n0[i].cross(DVec3::Z) * (if i == 0 || i == 3 { arm } else { -arm }))
+                });
+                let normal = n0.map(|ni| q * ni);
+                let b: [Vec<f64>; 4] = [0usize, 1, 2, 3].map(|i| {
+                    (normal[i] * s)
+                        .to_array()
+                        .into_iter()
+                        .chain((lever[i].cross(normal[i]) * a).to_array())
+                        .chain((-normal[i] * s).to_array())
+                        .collect()
+                });
+                let delta: [Vec<f64>; 4] = std::array::from_fn(|i| {
+                    let nl = normal[i].length();
+                    vec![nl * eps * s, lever[i].length() * nl * eps, nl * eps * s]
+                });
+                let [ux, uy, uz] = (q * DVec3::new(0.0, -0.12 / s, -0.03 / s)).to_array();
+                let u9 = [ux, uy, uz, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                let mut ref_res: Option<(usize, f64)> = None;
+                for &p in &perms4 {
+                    let bp = p.map(|i| b[i].clone());
+                    let unc = BlockUncertainty {
+                        axis_scales: vec![[1.0; 3], [20.0; 3], [1.0; 3]],
+                        deltas: p.map(|i| delta[i].clone()).to_vec(),
+                    };
+                    let rank = certify_operator_whitened(&bp, &unc, 9).u_cert_dd.len();
+                    let j = solve_poisson_breakable_impulses(&bp, &unc, 9, &u9, &[0.0; 4]);
+                    let (h, l) = dd_residual_vec(&bp, 9, &u9, &j);
+                    let ke2: f64 = h.iter().zip(l).map(|(a, b)| (a + b).powi(2)).sum();
+                    if let Some((r0, k0)) = ref_res {
+                        assert_eq!(rank, r0, "k={k} gap={gap:e} perm={p:?}: rank mismatch");
+                        assert!(
+                            (ke2 - k0).abs() < 1e-4,
+                            "k={k} gap={gap:e} perm={p:?}: ke2={ke2} != {k0}"
+                        );
+                    } else {
+                        ref_res = Some((rank, ke2));
+                    }
+                }
+            }
+        }
+
+        // 3. Multi-nullspace (2D) Hadamard-rotated cycle with independent zero-load 5th column:
+        //    joint subspace sparsification must preserve `V_0^T V_0 = I_2` and match the exact
+        //    analytic Euclidean minimum-norm impulse.
+        let j_in = [7000.0, 8500.0, 10500.0, 2000.0, 0.0];
+        let j3_exact = 292_000.0 / 461.0;
+        let want = [
+            (60_500.0 - 4.0 * j3_exact) / 21.0,
+            (25_000.0 - 2.0 * j3_exact) / 21.0,
+            0.0,
+            j3_exact,
+            0.0,
+        ];
+        for ep in [24i32, 30, 36] {
+            let raw = [
+                [-14.0, -14.0, 0.0, 0.0],
+                [-14.0, 7.0, 0.0, 0.0],
+                [16.0, 1.0, 0.0, 0.0],
+                [-4.0, -2.0, 0.0, 0.0],
+                [-4.0, -4.0, 2.0_f64.powi(-ep), 0.0],
+            ];
+            let b_2d: Vec<Vec<f64>> = raw.map(|v| had(v).to_vec()).to_vec();
+            let got = project_min_norm_b(&b_2d, None, 4, &j_in);
+            let max_err = got
+                .iter()
+                .zip(want.iter())
+                .fold(0.0_f64, |acc, (g, w)| acc.max((g - w).abs()));
+            assert!(
+                max_err < 1e-8,
+                "ep={ep}: 2D nullspace sparsification broke Euclidean min-norm: got={got:?} want={want:?}"
             );
         }
     }
