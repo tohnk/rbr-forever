@@ -183,8 +183,12 @@ struct BtbCollisionBvh {
 
 #[derive(Debug, Clone, Copy)]
 struct PropColTri {
-    /// World-space anchor vertex in `f64` (prevents catastrophic cancellation far from origin).
+    /// World-space anchor vertex in `f64` (top compressed component of exact anchor).
     v0: DVec3,
+    /// Exact non-overlapping Shewchuk tail components (`v0 + v0_tail[0] + v0_tail[1] + v0_tail[2]`
+    /// equals the exact transformed anchor vertex with zero rounding drift on sliver faces or
+    /// large translations; all zeros when `v0` is already exact in `f64`).
+    v0_tail: [DVec3; 3],
     /// Local-frame-derived world edge `v1 - v0` in `f64` (translation-invariant).
     e1: DVec3,
     /// Local-frame-derived world edge `v2 - v0` in `f64` (translation-invariant).
@@ -206,9 +210,23 @@ impl PropColTri {
         kind: CollisionObjectKind,
         prop_id: u32,
     ) -> Self {
+        Self::from_exact_origin_edges(v0, [DVec3::ZERO; 3], e1, e2, surface_id, kind, prop_id)
+    }
+
+    #[inline]
+    fn from_exact_origin_edges(
+        v0: DVec3,
+        v0_tail: [DVec3; 3],
+        e1: DVec3,
+        e2: DVec3,
+        surface_id: u8,
+        kind: CollisionObjectKind,
+        prop_id: u32,
+    ) -> Self {
         let unit_normal = e1.cross(e2).normalize_or_zero();
         Self {
             v0,
+            v0_tail,
             e1,
             e2,
             unit_normal,
@@ -216,6 +234,23 @@ impl PropColTri {
             kind,
             prop_id,
         }
+    }
+
+    #[inline]
+    fn has_v0_tail(&self) -> bool {
+        self.v0_tail[0] != DVec3::ZERO
+            || self.v0_tail[1] != DVec3::ZERO
+            || self.v0_tail[2] != DVec3::ZERO
+    }
+
+    #[inline]
+    fn v0_axis_exp(&self, axis: usize) -> [f64; 4] {
+        [
+            self.v0_tail[0][axis],
+            self.v0_tail[1][axis],
+            self.v0_tail[2][axis],
+            self.v0[axis],
+        ]
     }
 }
 
@@ -693,11 +728,11 @@ impl StageCollision {
                         swap_yz(m_d.y_axis.truncate()),
                         swap_yz(m_d.z_axis.truncate()),
                     ];
+                    let origin_phys = swap_yz(m_d.w_axis.truncate());
                     push_box_triangles_affine(
-                        &c_d,
+                        origin_phys,
                         &corners_btb_d,
                         cols_phys,
-                        |edge| swap_yz(m_d.transform_vector3(edge)),
                         31,
                         kind,
                         prop_id,
@@ -2507,12 +2542,29 @@ fn intersect_segment_prop_tri_f64(
 ) -> Option<(f64, DVec3)> {
     const BARY_EPS: f64 = 1e-9;
     const BOUNDARY_BAND: f64 = 1e-4;
-    if !(tri.v0.is_finite() && tri.e1.is_finite() && tri.e2.is_finite()) {
+    if !(tri.v0.is_finite()
+        && tri.e1.is_finite()
+        && tri.e2.is_finite()
+        && tri.v0_tail[0].is_finite()
+        && tri.v0_tail[1].is_finite()
+        && tri.v0_tail[2].is_finite())
+    {
         return None;
     }
+    let has_v0_tail = tri.has_v0_tail();
+    let v0_tail_sum = if has_v0_tail {
+        tri.v0_tail[0] + tri.v0_tail[1] + tri.v0_tail[2]
+    } else {
+        DVec3::ZERO
+    };
+    let tail_abs = if has_v0_tail {
+        tri.v0_tail[0].abs() + tri.v0_tail[1].abs() + tri.v0_tail[2].abs()
+    } else {
+        DVec3::ZERO
+    };
     let pvec = dir.cross(tri.e2);
     let det = tri.e1.dot(pvec);
-    let tvec = origin - tri.v0;
+    let tvec = (origin - tri.v0) - v0_tail_sum;
     let e1_sq = tri.e1.length_squared();
     let e2_sq = tri.e2.length_squared();
     let dir_sq = dir.length_squared();
@@ -2520,22 +2572,26 @@ fn intersect_segment_prop_tri_f64(
     let is_grazing = tri.unit_normal.length_squared() <= 0.0
         || !det.is_finite()
         || det.abs() < 1e-12
-        || det * det < 1e-10 * l_span_sq * e1_sq.max(e2_sq) * dir_sq;
+        || det * det < 1e-10 * l_span_sq * e1_sq.max(e2_sq) * dir_sq
+        || (has_v0_tail && tail_abs.length_squared() > 1e-24 * e1_sq.min(e2_sq));
 
     if is_grazing {
         let normal = tri.e1.cross(tri.e2);
         if !normal.is_finite() {
             return None;
         }
+        let end_tvec = end_d.map(|e| (e - tri.v0) - v0_tail_sum);
         let sa_approx = tvec.dot(normal);
-        let sb_approx = if let Some(end) = end_d {
-            (end - tri.v0).dot(normal)
+        let sb_approx = if let Some(et) = end_tvec {
+            et.dot(normal)
         } else {
             sa_approx + dir.dot(normal)
         };
-        let end_span = end_d.map_or(0.0, |e| (e - tri.v0).length());
+        let end_span = end_tvec.map_or(0.0, DVec3::length);
         let cross_scale = (e1_sq * e2_sq).sqrt();
-        let err_bound = 1e-10 * (tvec.length().max(end_span) + dir.length()) * cross_scale;
+        let err_bound = (1e-10 * (tvec.length().max(end_span) + dir.length())
+            + 4.0 * tail_abs.length())
+            * cross_scale;
         if (sa_approx > err_bound && sb_approx > err_bound)
             || (sa_approx < -err_bound && sb_approx < -err_bound)
         {
@@ -2547,36 +2603,73 @@ fn intersect_segment_prop_tri_f64(
         let e2x = [tri.e2.x];
         let e2y = [tri.e2.y];
         let e2z = [tri.e2.z];
-        let r0x = two_diff_exp(origin.x, tri.v0.x);
-        let r0y = two_diff_exp(origin.y, tri.v0.y);
-        let r0z = two_diff_exp(origin.z, tri.v0.z);
-        let (t, _, _, oriented_normal) = if let Some(end) = end_d {
-            let dx = two_diff_exp(end.x, origin.x);
-            let dy = two_diff_exp(end.y, origin.y);
-            let dz = two_diff_exp(end.z, origin.z);
-            let bx = two_diff_exp(end.x, tri.v0.x);
-            let by = two_diff_exp(end.y, tri.v0.y);
-            let bz = two_diff_exp(end.z, tri.v0.z);
-            exact_segment_triangle_hit(
-                [&e1x, &e1y, &e1z],
-                [&e2x, &e2y, &e2z],
-                [&r0x, &r0y, &r0z],
-                [&dx, &dy, &dz],
-                Some([&bx, &by, &bz]),
-                max_t,
-            )?
+        let (t, _, _, oriented_normal) = if has_v0_tail {
+            let v0x = tri.v0_axis_exp(0);
+            let v0y = tri.v0_axis_exp(1);
+            let v0z = tri.v0_axis_exp(2);
+            let r0x = sub_scalar_from_exp4(origin.x, &v0x);
+            let r0y = sub_scalar_from_exp4(origin.y, &v0y);
+            let r0z = sub_scalar_from_exp4(origin.z, &v0z);
+            if let Some(end) = end_d {
+                let dx = two_diff_exp(end.x, origin.x);
+                let dy = two_diff_exp(end.y, origin.y);
+                let dz = two_diff_exp(end.z, origin.z);
+                let bx = sub_scalar_from_exp4(end.x, &v0x);
+                let by = sub_scalar_from_exp4(end.y, &v0y);
+                let bz = sub_scalar_from_exp4(end.z, &v0z);
+                exact_segment_triangle_hit(
+                    [&e1x, &e1y, &e1z],
+                    [&e2x, &e2y, &e2z],
+                    [&r0x, &r0y, &r0z],
+                    [&dx, &dy, &dz],
+                    Some([&bx, &by, &bz]),
+                    max_t,
+                )?
+            } else {
+                let dx = [dir.x];
+                let dy = [dir.y];
+                let dz = [dir.z];
+                exact_segment_triangle_hit(
+                    [&e1x, &e1y, &e1z],
+                    [&e2x, &e2y, &e2z],
+                    [&r0x, &r0y, &r0z],
+                    [&dx, &dy, &dz],
+                    None,
+                    max_t,
+                )?
+            }
         } else {
-            let dx = [dir.x];
-            let dy = [dir.y];
-            let dz = [dir.z];
-            exact_segment_triangle_hit(
-                [&e1x, &e1y, &e1z],
-                [&e2x, &e2y, &e2z],
-                [&r0x, &r0y, &r0z],
-                [&dx, &dy, &dz],
-                None,
-                max_t,
-            )?
+            let r0x = two_diff_exp(origin.x, tri.v0.x);
+            let r0y = two_diff_exp(origin.y, tri.v0.y);
+            let r0z = two_diff_exp(origin.z, tri.v0.z);
+            if let Some(end) = end_d {
+                let dx = two_diff_exp(end.x, origin.x);
+                let dy = two_diff_exp(end.y, origin.y);
+                let dz = two_diff_exp(end.z, origin.z);
+                let bx = two_diff_exp(end.x, tri.v0.x);
+                let by = two_diff_exp(end.y, tri.v0.y);
+                let bz = two_diff_exp(end.z, tri.v0.z);
+                exact_segment_triangle_hit(
+                    [&e1x, &e1y, &e1z],
+                    [&e2x, &e2y, &e2z],
+                    [&r0x, &r0y, &r0z],
+                    [&dx, &dy, &dz],
+                    Some([&bx, &by, &bz]),
+                    max_t,
+                )?
+            } else {
+                let dx = [dir.x];
+                let dy = [dir.y];
+                let dz = [dir.z];
+                exact_segment_triangle_hit(
+                    [&e1x, &e1y, &e1z],
+                    [&e2x, &e2y, &e2z],
+                    [&r0x, &r0y, &r0z],
+                    [&dx, &dy, &dz],
+                    None,
+                    max_t,
+                )?
+            }
         };
         let unit = oriented_normal.normalize_or(tri.unit_normal);
         return Some((t, unit));
@@ -2597,8 +2690,7 @@ fn intersect_segment_prop_tri_f64(
         return None;
     }
     if t <= BOUNDARY_BAND || t >= 1.0 - BOUNDARY_BAND {
-        let (sa_exp, sb_exp) =
-            orient3d_segment_edges_expansions(tri.v0, tri.e1, tri.e2, origin, dir, end_d);
+        let (sa_exp, sb_exp) = orient3d_segment_edges_expansions(tri, origin, dir, end_d);
         let sa = expansion_sign(&sa_exp);
         let sb = expansion_sign(&sb_exp);
         if sa * sb > 0 || (sa == 0 && sb == 0) {
@@ -2660,6 +2752,99 @@ fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let x = a * b;
     let err = a.mul_add(b, -x);
     (x, err)
+}
+
+/// Compresses up to 4 Shewchuk expansion terms into `(hi, tail)` where `hi` is the top component
+/// (accurate within 1 ULP of the exact sum) and `hi + tail[0] + tail[1] + tail[2]` equals the
+/// exact real sum of `vals`.
+#[inline]
+fn compress4(vals: [f64; 4]) -> (f64, [f64; 3]) {
+    let mut e = [0.0f64; 4];
+    let mut n = 0usize;
+    for v in vals {
+        if v != 0.0 {
+            e[n] = v;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return (0.0, [0.0; 3]);
+    }
+    let mut g = [0.0f64; 4];
+    let mut q = e[n - 1];
+    let mut bottom = n - 1;
+    for i in (0..n - 1).rev() {
+        let (q_new, h) = two_sum(q, e[i]);
+        if h != 0.0 {
+            g[bottom] = q_new;
+            bottom -= 1;
+            q = h;
+        } else {
+            q = q_new;
+        }
+    }
+    g[bottom] = q;
+    let mut out = [0.0f64; 4];
+    let mut top = 0usize;
+    for &gi in &g[bottom + 1..n] {
+        let (q_new, h) = two_sum(gi, q);
+        if h != 0.0 {
+            out[top] = h;
+            top += 1;
+        }
+        q = q_new;
+    }
+    out[top] = q;
+    let mut tail = [0.0f64; 3];
+    tail[..top].copy_from_slice(&out[..top]);
+    (out[top], tail)
+}
+
+/// Computes the exact Shewchuk sum of 4 finite `f64` terms as `(hi, tail)` with zero rounding loss.
+#[inline]
+fn exact_sum4_compressed(t0: f64, t1: f64, t2: f64, t3: f64) -> (f64, [f64; 3]) {
+    let (s1, e0) = two_sum(t0, t1);
+    let (q1, h0) = two_sum(t2, e0);
+    let (q2, h1) = two_sum(q1, s1);
+    let (r1, k0) = two_sum(t3, h0);
+    let (r2, k1) = two_sum(r1, h1);
+    let (r3, k2) = two_sum(r2, q2);
+    compress4([k0, k1, k2, r3])
+}
+
+/// Computes the exact affine point `origin + local.x * cols[0] + local.y * cols[1] + local.z * cols[2]`
+/// as `(v0, v0_tail)` where each axis is compressed into 4 non-overlapping Shewchuk components.
+/// Exact for all finite `f32`-derived coordinates and matrix columns (each `f32 * f32` product is
+/// exact in `f64`).
+#[inline]
+fn exact_affine_point(origin: DVec3, local: DVec3, cols: [DVec3; 3]) -> (DVec3, [DVec3; 3]) {
+    let tx = cols[0] * local.x;
+    let ty = cols[1] * local.y;
+    let tz = cols[2] * local.z;
+    let (vx, tx_tail) = exact_sum4_compressed(origin.x, tx.x, ty.x, tz.x);
+    let (vy, ty_tail) = exact_sum4_compressed(origin.y, tx.y, ty.y, tz.y);
+    let (vz, tz_tail) = exact_sum4_compressed(origin.z, tx.z, ty.z, tz.z);
+    (
+        DVec3::new(vx, vy, vz),
+        [
+            DVec3::new(tx_tail[0], ty_tail[0], tz_tail[0]),
+            DVec3::new(tx_tail[1], ty_tail[1], tz_tail[1]),
+            DVec3::new(tx_tail[2], ty_tail[2], tz_tail[2]),
+        ],
+    )
+}
+
+#[inline]
+fn sub_scalar_from_exp4(scalar: f64, exp: &[f64; 4]) -> Vec<f64> {
+    let mut acc = vec![scalar];
+    let mut tmp = Vec::with_capacity(5);
+    for &c in exp {
+        if c != 0.0 {
+            grow_expansion(&acc, -c, &mut tmp);
+            std::mem::swap(&mut acc, &mut tmp);
+        }
+    }
+    acc
 }
 
 fn grow_expansion(e: &[f64], b: f64, out: &mut Vec<f64>) {
@@ -2960,38 +3145,58 @@ fn orient3d_sign_exact(v0: Vec3, v1: Vec3, v2: Vec3, px: f64, py: f64, pz: f64) 
 }
 
 /// Exact Shewchuk error-free `f64` expansions `(sa_exp, sb_exp)` for a segment against an `f64`
-/// edge-defined prop triangle `(v0, e1, e2)`. Uses `sa_exp + (dir · n)` for direction-defined
-/// casts (`end_d = None`) and `(end - v0) · n` for endpoint-defined casts (`end_d = Some(end)`).
+/// edge-defined prop triangle `(v0 + v0_tail, e1, e2)`. Uses `sa_exp + (dir · n)` for
+/// direction-defined casts (`end_d = None`) and `(end - v0) · n` for endpoint-defined casts
+/// (`end_d = Some(end)`).
 fn orient3d_segment_edges_expansions(
-    v0: DVec3,
-    e1: DVec3,
-    e2: DVec3,
+    tri: &PropColTri,
     origin: DVec3,
     dir: DVec3,
     end_d: Option<DVec3>,
 ) -> (Vec<f64>, Vec<f64>) {
-    let e1x = [e1.x];
-    let e1y = [e1.y];
-    let e1z = [e1.z];
-    let e2x = [e2.x];
-    let e2y = [e2.y];
-    let e2z = [e2.z];
+    let e1x = [tri.e1.x];
+    let e1y = [tri.e1.y];
+    let e1z = [tri.e1.z];
+    let e2x = [tri.e2.x];
+    let e2y = [tri.e2.y];
+    let e2z = [tri.e2.z];
 
     let nx = expansion_sub(&expansion_mul(&e1y, &e2z), &expansion_mul(&e1z, &e2y));
     let ny = expansion_sub(&expansion_mul(&e1z, &e2x), &expansion_mul(&e1x, &e2z));
     let nz = expansion_sub(&expansion_mul(&e1x, &e2y), &expansion_mul(&e1y, &e2x));
 
-    let ax = two_diff_exp(origin.x, v0.x);
-    let ay = two_diff_exp(origin.y, v0.y);
-    let az = two_diff_exp(origin.z, v0.z);
+    let has_tail = tri.has_v0_tail();
+    let (ax, ay, az) = if has_tail {
+        (
+            sub_scalar_from_exp4(origin.x, &tri.v0_axis_exp(0)),
+            sub_scalar_from_exp4(origin.y, &tri.v0_axis_exp(1)),
+            sub_scalar_from_exp4(origin.z, &tri.v0_axis_exp(2)),
+        )
+    } else {
+        (
+            two_diff_exp(origin.x, tri.v0.x).to_vec(),
+            two_diff_exp(origin.y, tri.v0.y).to_vec(),
+            two_diff_exp(origin.z, tri.v0.z).to_vec(),
+        )
+    };
     let sa_exp = expansion_sum(
         &expansion_sum(&expansion_mul(&ax, &nx), &expansion_mul(&ay, &ny)),
         &expansion_mul(&az, &nz),
     );
     let sb_exp = if let Some(end) = end_d {
-        let bx = two_diff_exp(end.x, v0.x);
-        let by = two_diff_exp(end.y, v0.y);
-        let bz = two_diff_exp(end.z, v0.z);
+        let (bx, by, bz) = if has_tail {
+            (
+                sub_scalar_from_exp4(end.x, &tri.v0_axis_exp(0)),
+                sub_scalar_from_exp4(end.y, &tri.v0_axis_exp(1)),
+                sub_scalar_from_exp4(end.z, &tri.v0_axis_exp(2)),
+            )
+        } else {
+            (
+                two_diff_exp(end.x, tri.v0.x).to_vec(),
+                two_diff_exp(end.y, tri.v0.y).to_vec(),
+                two_diff_exp(end.z, tri.v0.z).to_vec(),
+            )
+        };
         expansion_sum(
             &expansion_sum(&expansion_mul(&bx, &nx), &expansion_mul(&by, &ny)),
             &expansion_mul(&bz, &nz),
@@ -3323,16 +3528,34 @@ impl WaterVolumeEntry {
     }
 }
 
-/// Emits the 12 triangles of a hexahedron given its 8 world-space corners ordered
-/// `[000, 100, 010, 110, 001, 101, 011, 111]`.
+/// Emits the 12 triangles of a hexahedron given its 8 corners ordered
+/// `[000, 100, 010, 110, 001, 101, 011, 111]`. Each quad is split from opposite corners so every
+/// triangle's two stored edges `(b - a, d - a)` are pure single-axis box edges (never summed
+/// diagonals), preserving outward winding and preventing diagonal-sum rounding from collapsing a
+/// real affine face.
 const BOX_FACES: [[usize; 3]; 12] = [
-    [0, 2, 3], [0, 3, 1], // -Z
-    [4, 5, 7], [4, 7, 6], // +Z
-    [0, 1, 5], [0, 5, 4], // -Y
-    [2, 6, 7], [2, 7, 3], // +Y
-    [0, 4, 6], [0, 6, 2], // -X
-    [1, 3, 7], [1, 7, 5], // +X
+    [0, 2, 1], [3, 1, 2], // -Z (oriented box) / -Y (BTB)
+    [4, 5, 6], [7, 6, 5], // +Z / +Y
+    [0, 1, 4], [5, 4, 1], // -Y / -Z
+    [2, 6, 3], [7, 3, 6], // +Y / +Z
+    [0, 4, 2], [6, 2, 4], // -X
+    [1, 3, 5], [7, 5, 3], // +X
 ];
+
+#[inline]
+fn transform_axis_edge(le: DVec3, cols: [DVec3; 3]) -> DVec3 {
+    let mut out = DVec3::ZERO;
+    if le.x != 0.0 {
+        out += cols[0] * le.x;
+    }
+    if le.y != 0.0 {
+        out += cols[1] * le.y;
+    }
+    if le.z != 0.0 {
+        out += cols[2] * le.z;
+    }
+    out
+}
 
 fn push_oriented_box_triangles_d(
     center: DVec3,
@@ -3353,17 +3576,18 @@ fn push_oriented_box_triangles_d(
         DVec3::new(-half.x, half.y, half.z),
         DVec3::new(half.x, half.y, half.z),
     ];
+    let cols = [rot.x_axis, rot.y_axis, rot.z_axis];
     for [a, b, d] in BOX_FACES {
         let le1 = local[b] - local[a];
         let le2 = local[d] - local[a];
         if le1.cross(le2) == DVec3::ZERO {
             continue;
         }
-        let v0 = center + rot * local[a];
-        let e1 = rot * le1;
-        let e2 = rot * le2;
-        out.push(PropColTri::from_origin_edges(
-            v0, e1, e2, surface_id, kind, prop_id,
+        let (v0, v0_tail) = exact_affine_point(center, local[a], cols);
+        let e1 = transform_axis_edge(le1, cols);
+        let e2 = transform_axis_edge(le2, cols);
+        out.push(PropColTri::from_exact_origin_edges(
+            v0, v0_tail, e1, e2, surface_id, kind, prop_id,
         ));
     }
 }
@@ -3393,10 +3617,9 @@ fn dvec3_cross_is_exact_zero(a: DVec3, b: DVec3) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn push_box_triangles_affine(
-    world_corners: &[DVec3; 8],
+    origin_phys: DVec3,
     local_corners: &[DVec3; 8],
     cols_phys: [DVec3; 3],
-    transform_edge: impl Fn(DVec3) -> DVec3,
     surface_id: u8,
     kind: CollisionObjectKind,
     prop_id: u32,
@@ -3409,10 +3632,10 @@ fn push_box_triangles_affine(
         if local_n == DVec3::ZERO {
             continue;
         }
-        // Each box face lies in one local coordinate plane spanned by two columns of the affine
-        // 3x3 transform; skip any face whose two spanning transform columns are linearly dependent
-        // in exact arithmetic (preserving valid faces of rank-2 transforms while preventing
-        // diagonal-edge addition rounding from inventing a phantom face on collapsed transforms).
+        // Each triangle in `BOX_FACES` spans one local coordinate plane using two pure single-axis
+        // edges along distinct axes `(ax0, ax1)`. Skip any face whose two spanning transform
+        // columns are linearly dependent in exact arithmetic, and scale each axis column directly
+        // without diagonal column addition while preserving the exact 4-term affine anchor vertex.
         let (ax0, ax1) = if local_n.x != 0.0 {
             (1, 2)
         } else if local_n.y != 0.0 {
@@ -3423,11 +3646,20 @@ fn push_box_triangles_affine(
         if dvec3_cross_is_exact_zero(cols_phys[ax0], cols_phys[ax1]) {
             continue;
         }
-        let v0 = world_corners[a];
-        let e1 = transform_edge(le1);
-        let e2 = transform_edge(le2);
-        out.push(PropColTri::from_origin_edges(
-            v0, e1, e2, surface_id, kind, prop_id,
+        let e1 = transform_axis_edge(le1, cols_phys);
+        let e2 = transform_axis_edge(le2, cols_phys);
+        let (v0, v0_tail) = exact_affine_point(origin_phys, local_corners[a], cols_phys);
+        if !(v0.is_finite()
+            && e1.is_finite()
+            && e2.is_finite()
+            && v0_tail[0].is_finite()
+            && v0_tail[1].is_finite()
+            && v0_tail[2].is_finite())
+        {
+            continue;
+        }
+        out.push(PropColTri::from_exact_origin_edges(
+            v0, v0_tail, e1, e2, surface_id, kind, prop_id,
         ));
     }
 }
@@ -3661,7 +3893,12 @@ fn append_trk_props(
                 let lv0 = Vec3::from(v0).as_dvec3() * scale_d;
                 let lv1 = Vec3::from(v1).as_dvec3() * scale_d;
                 let lv2 = Vec3::from(v2).as_dvec3() * scale_d;
-                let w0 = pos_d + rot_d * lv0;
+                let r_lv0 = rot_d * lv0;
+                let (wx, ex) = two_sum(pos_d.x, r_lv0.x);
+                let (wy, ey) = two_sum(pos_d.y, r_lv0.y);
+                let (wz, ez) = two_sum(pos_d.z, r_lv0.z);
+                let w0 = DVec3::new(wx, wy, wz);
+                let w0_tail = [DVec3::new(ex, ey, ez), DVec3::ZERO, DVec3::ZERO];
                 let e1 = rot_d * (lv1 - lv0);
                 let e2 = rot_d * (lv2 - lv0);
                 let surf = if mesh.surface_flag != 0 {
@@ -3671,8 +3908,9 @@ fn append_trk_props(
                 } else {
                     0
                 };
-                out.push(PropColTri::from_origin_edges(
+                out.push(PropColTri::from_exact_origin_edges(
                     w0,
+                    w0_tail,
                     e1,
                     e2,
                     surf,
@@ -4457,8 +4695,10 @@ mod tests {
         );
 
         // 9. Affine BTB boxes check per-face transform column linear dependence in exact
-        //    arithmetic: a rank-1 transform (identical X/Z columns, zero Y) emits 0 faces, while
-        //    a rank-2 transform (independent X/Z columns, zero Y) keeps its 4 real X-Z faces.
+        //    arithmetic and emit pure single-axis edges with exact 4-term affine anchors: a rank-1
+        //    transform emits 0 faces, while a rank-2 transform preserves all 4 nonzero-area X-Z
+        //    triangles with zero diagonal collapse or corner-rounding drift (at origin or far
+        //    translations).
         let width_b = f64::from(f32::from_bits(0x3d80_0001));
         let corners_btb = [
             DVec3::new(-0.5 * width_b, -1.0, -8.0),
@@ -4480,8 +4720,6 @@ mod tests {
                 1.0, 0.0, z_col_z, 0.0,
                 0.0, 0.0, 0.0, 1.0,
             ]);
-            let c_d: [DVec3; 8] =
-                std::array::from_fn(|idx| swap_yz(m_d.transform_point3(corners_btb[idx])));
             let cols_p = [
                 swap_yz(m_d.x_axis.truncate()),
                 swap_yz(m_d.y_axis.truncate()),
@@ -4489,10 +4727,9 @@ mod tests {
             ];
             let mut box_tris = Vec::new();
             push_box_triangles_affine(
-                &c_d,
+                DVec3::ZERO,
                 &corners_btb,
                 cols_p,
-                |edge| swap_yz(m_d.transform_vector3(edge)),
                 31,
                 CollisionObjectKind::RigidProp,
                 1,
@@ -4503,6 +4740,134 @@ mod tests {
                 expected_tris,
                 "z_col_z={z_col_z}: unexpected affine box face count"
             );
+            for t in &box_tris {
+                assert!(
+                    !dvec3_cross_is_exact_zero(t.e1, t.e2),
+                    "z_col_z={z_col_z}: stored affine box triangle collapsed to exact zero area"
+                );
+            }
+        }
+
+        // 10. Round 19 regression: rank-2 near-singular BTB box whose diagonal `u + v` rounds
+        //     parallel to `v` and whose `f64` corner sum rounds by `2^-51` (half the sliver width)
+        //     must retain 4 exact nonzero-area triangles and accurately classify interior (`q`,
+        //     `-q`, `(0.1, 0.1)`, `(0.9, 0.9)`) vs exterior (`(-0.2, 0.8)`, `(1.2, 0.2)`) points
+        //     for both endpoint-defined and direction-defined casts, at origin and translated.
+        let e_f = f64::from(f32::EPSILON);
+        let col_x_r20 = DVec3::new(1.0, 1.0 + e_f, 0.0);
+        let col_z_r20 = DVec3::new(1.0 + e_f, 1.0 + 2.0 * e_f, 0.0);
+        let v_r20 = 16.0 * col_z_r20;
+        for origin_shift in [DVec3::ZERO, DVec3::new(1000.0, -2500.0, 0.0)] {
+            let mut r20_tris = Vec::new();
+            push_box_triangles_affine(
+                origin_shift,
+                &corners_btb,
+                [col_x_r20, DVec3::ZERO, col_z_r20],
+                31,
+                CollisionObjectKind::RigidProp,
+                1,
+                &mut r20_tris,
+            );
+            assert_eq!(r20_tris.len(), 4);
+            assert!(
+                r20_tris
+                    .iter()
+                    .all(|t| !dvec3_cross_is_exact_zero(t.e1, t.e2)),
+                "all 4 rank-2 box triangles must preserve exact nonzero area"
+            );
+            let r20_stage = StageCollision {
+                chunks: Vec::new(),
+                top_bvh: Vec::new(),
+                material_set: None,
+                btb_bvh: None,
+                props_bvh: build_prop_bvh(r20_tris, 1),
+                damping_volumes: Vec::new(),
+                breakable_props: HashMap::new(),
+                brake_wall: None,
+                water_volumes: Vec::new(),
+                wet_water_volumes: Vec::new(),
+                wet_weather_active: false,
+                surfaces: SurfaceDatabase::default(),
+                dominant_surface: StageSurface::Gravel,
+            };
+            let q_d = DVec3::new(0.0, -2.0_f64.powi(-52), 0.0);
+            let cases_r20: Vec<(DVec3, bool, &str)> = if origin_shift == DVec3::ZERO {
+                vec![
+                    (q_d, true, "q (s=0.25)"),
+                    (-q_d, true, "-q (s=0.75)"),
+                    (2.0 * q_d, true, "2q (s=0.0 edge)"),
+                    (-2.0 * q_d, true, "-2q (s=1.0 edge)"),
+                    (3.0 * q_d, false, "3q (s=-0.25 outside)"),
+                    (-3.0 * q_d, false, "-3q (s=1.25 outside)"),
+                    // Exact `s=0.25, t~0.4385` and `s=0.0, t~0.4395` (`s+t < 0.5`, which misses
+                    // both triangles if `v0` rounds by `2^-51` without `v0_tail`).
+                    (
+                        -0.0625 * v_r20 + q_d,
+                        true,
+                        "-v/16+q (s=0.25, t=0.4385)",
+                    ),
+                    (
+                        -0.0625 * v_r20 + 2.0 * q_d,
+                        true,
+                        "-v/16+2q (s=0.0 edge, s+t<0.5)",
+                    ),
+                    (
+                        -0.0625 * v_r20 + 3.0 * q_d,
+                        false,
+                        "-v/16+3q (s=-0.25 outside)",
+                    ),
+                ]
+            } else {
+                vec![
+                    // At `(1000, -2500)`, naive `f64` corner sum rounds by `~2^-42` (512x wider
+                    // than the sliver) and misses even the exact center unless `v0_tail` is exact.
+                    (origin_shift, true, "translated center (s=0.5, t=0.5)"),
+                    (
+                        origin_shift + 0.25 * v_r20,
+                        true,
+                        "translated +v/4 (s=0.5, t=0.75)",
+                    ),
+                    (
+                        origin_shift - 0.25 * v_r20,
+                        true,
+                        "translated -v/4 (s=0.5, t=0.25)",
+                    ),
+                    (
+                        origin_shift + DVec3::new(0.0, 2.0_f64.powi(-41), 0.0),
+                        false,
+                        "translated +1 ULP outside",
+                    ),
+                ]
+            };
+            for &(pt, expect_hit, label) in &cases_r20 {
+                let start_d = pt + 0.25 * DVec3::Z;
+                let dir_d = -0.5 * DVec3::Z;
+                let dir_hit = r20_stage.raycast_chassis_segment_f64(start_d, dir_d, &ignored);
+                assert_eq!(
+                    dir_hit.as_ref().map(|&(_, _, t)| t),
+                    expect_hit.then_some(0.5),
+                    "origin={origin_shift:?} {label}: direction cast mismatch"
+                );
+                if let Some((_, n_d, _)) = dir_hit {
+                    assert!(
+                        n_d.z > 0.999_999,
+                        "origin={origin_shift:?} {label}: hit normal must face +Z, got {n_d:?}"
+                    );
+                }
+                if origin_shift == DVec3::ZERO && (label.starts_with("q ") || label.starts_with("-q ")) {
+                    let pt_f = pt.as_vec3();
+                    let ep_hit = r20_stage.raycast_chassis_segment(
+                        pt_f + 0.25 * Vec3::Z,
+                        pt_f - 0.25 * Vec3::Z,
+                        &ignored,
+                    );
+                    assert_eq!(
+                        ep_hit.as_ref().map(|h| h.surface.t),
+                        Some(0.5),
+                        "{label}: public endpoint cast mismatch"
+                    );
+                }
+            }
         }
     }
 }
