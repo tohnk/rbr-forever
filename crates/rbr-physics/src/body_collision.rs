@@ -21,7 +21,7 @@
 
 use std::collections::BTreeSet;
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{DQuat, DVec3, Mat4, Quat, Vec2, Vec3};
 use rbr_formats::sgc::SgcDetachablePanelKind;
 
 use crate::body_to_render_mat4;
@@ -1365,188 +1365,122 @@ pub fn step_chassis_collision(
             ps.vel -= imp * ps.inv_mass;
         }
     } else if break_work.len() > 1 {
-        // Two-phase Poisson breakable-prop solver with active-set damped Projected Simultaneous
-        // Jacobi (`omega = 1 / active_n`):
-        //   1. Inelastic compression phase (`v_n_target = 0.0` on all contacts). Because the
-        //      target is zero, the PSD LCP is the KKT system of an unconditionally feasible
-        //      convex QP (`min_{j >= 0} 0.5 j^T K j + j^T (J u_0)`), so opposing contacts on the
-        //      same prop or overlapping multi-face colliders can never create a Farkas-infeasible
-        //      restitution nullspace or pump canceling impulses.
-        //   2. Poisson restitution phase (`j_r = e * j_comp` for initially approaching contacts),
-        //      suppressing rebound on any `prop_slot` whose own restitution immediately penetrates
-        //      an opposing contact on that same prop, followed by a single unconditionally
-        //      feasible inelastic non-penetration projection for cross-prop coupling.
-        const BREAK_JACOBI_ITERS: usize = 512;
-        let mut prop_dv = vec![Vec3::ZERO; prop_states.len()];
-        let mut djn_raw_buf = vec![0.0f32; break_work.len()];
-        let mut phase_jn = vec![0.0f32; break_work.len()];
+        // Exact `f64` two-phase Poisson breakable-prop solver with canonical minimum-L2-norm
+        // nullspace elimination (small manifold: `m <= 24` chassis probes/sweeps):
+        //   1. Exact inelastic compression LCP (`K j_c + b_0 >= 0, j_c >= 0, j_c^T (K j_c + b_0) = 0`)
+        //      solved directly in `f64` via active-set + Jacobi eigendecomposition pseudoinverse
+        //      so ill-conditioned shallow wedges (`kappa ~ 1e3..1e8`) converge to machine precision.
+        //   2. Poisson restitution (`j_r = e * j_c`) with NO blanket same-prop veto, followed by an
+        //      exact inelastic non-penetration LCP (`K j_p + b_1 >= 0`). Because `0 <= e_i <= 0.08`,
+        //      this is provably energy-passive (`E_final <= (1 - e^2) E_c + e^2 E_0 <= E_0`) and
+        //      preserves feasible coupled same-prop and cross-prop rebounds.
+        //   3. Canonical minimum-L2-norm nonnegative realization (`min_{j >= 0, K j = K j_sum} 0.5 ||j||^2`)
+        //      solved via unconstrained dual semismooth Newton in `f64`, uniquely stripping all
+        //      cancelling nullspace impulse pairs/cycles (both same-prop opposing contacts and
+        //      cross-prop rebound pairs) while preserving exact velocities, residuals, and L/R symmetry.
+        let m = break_work.len();
+        let rot_d = DQuat::from_xyzw(
+            f64::from(rot.x),
+            f64::from(rot.y),
+            f64::from(rot.z),
+            f64::from(rot.w),
+        )
+        .normalize();
+        let inv_mass_d = 1.0 / f64::from(safe_mass);
+        let inv_inertia_d = inv_inertia_local.as_dvec3();
+        let ang_scale_d = f64::from(ANGULAR_IMPULSE_SCALE);
+        let v0_d = v_pre_break.as_dvec3();
+        let w0_d = w_pre_break.as_dvec3();
+        let prop_inv_mass_d: Vec<f64> = prop_states
+            .iter()
+            .map(|ps| 1.0 / f64::from(ps.mass_kg.max(1.0)))
+            .collect();
 
-        let solve_inelastic_phase = |break_work: &[BreakContactWork],
-                                     prop_states: &mut [PropSolveState],
-                                     linear_vel: &mut Vec3,
-                                     angular_vel: &mut Vec3,
-                                     phase_jn: &mut [f32],
-                                     prop_dv: &mut [Vec3],
-                                     djn_raw_buf: &mut [f32]| {
-            phase_jn.fill(0.0);
-            for _ in 0..BREAK_JACOBI_ITERS {
-                let v_cur = *linear_vel;
-                let w_cur = *angular_vel;
-                let mut active_n = 0usize;
-                let mut max_compl_err = 0.0f32;
-                for ((bc, &jn_acc), djn_raw) in break_work
-                    .iter()
-                    .zip(phase_jn.iter())
-                    .zip(djn_raw_buf.iter_mut())
-                {
-                    let ps = &prop_states[bc.prop_slot];
-                    let v_rel = (v_cur + w_cur.cross(bc.r)) - ps.vel;
-                    let v_n = v_rel.dot(bc.normal);
-                    let raw = -v_n / bc.k_eff;
-                    *djn_raw = raw;
-                    let compl_err = if jn_acc > 0.0 {
-                        v_n.abs()
-                    } else {
-                        (-v_n).max(0.0)
-                    };
-                    if compl_err > max_compl_err {
-                        max_compl_err = compl_err;
-                    }
-                    if jn_acc > 0.0 || raw > 0.0 {
-                        active_n += 1;
-                    }
+        let normals_d: Vec<DVec3> = break_work.iter().map(|bc| bc.normal.as_dvec3()).collect();
+        let levers_d: Vec<DVec3> = break_work.iter().map(|bc| bc.r.as_dvec3()).collect();
+        let rxn_d: Vec<DVec3> = levers_d
+            .iter()
+            .zip(normals_d.iter())
+            .map(|(r, n)| r.cross(*n))
+            .collect();
+        let inv_i_rxn_d: Vec<DVec3> = rxn_d
+            .iter()
+            .map(|v| world_inv_inertia_mul_d(rot_d, inv_inertia_d, *v))
+            .collect();
+        let b0: Vec<f64> = levers_d
+            .iter()
+            .zip(normals_d.iter())
+            .map(|(r, n)| (v0_d + w0_d.cross(*r)).dot(*n))
+            .collect();
+
+        let mut k_mat = vec![0.0_f64; m * m];
+        for a in 0..m {
+            for b in a..m {
+                let mut val = normals_d[a].dot(normals_d[b]) * inv_mass_d
+                    + ang_scale_d * inv_i_rxn_d[a].dot(rxn_d[b]);
+                if break_work[a].prop_slot == break_work[b].prop_slot {
+                    val += normals_d[a].dot(normals_d[b]) * prop_inv_mass_d[break_work[a].prop_slot];
                 }
-                if active_n == 0 {
-                    break;
-                }
-                let omega = 1.0 / (active_n as f32);
-                let mut sum_imp = Vec3::ZERO;
-                let mut sum_ang_imp = Vec3::ZERO;
-                let mut max_abs_djn = 0.0f32;
-                prop_dv.fill(Vec3::ZERO);
-                for ((bc, jn_acc), &raw) in break_work
-                    .iter()
-                    .zip(phase_jn.iter_mut())
-                    .zip(djn_raw_buf.iter())
-                {
-                    let jn_new = (*jn_acc + raw * omega).max(0.0);
-                    let djn = jn_new - *jn_acc;
-                    *jn_acc = jn_new;
-                    if djn != 0.0 {
-                        let abs_djn = djn.abs();
-                        if abs_djn > max_abs_djn {
-                            max_abs_djn = abs_djn;
-                        }
-                        let dimp = bc.normal * djn;
-                        sum_imp += dimp;
-                        sum_ang_imp += bc.r.cross(dimp);
-                        prop_dv[bc.prop_slot] -= dimp * prop_states[bc.prop_slot].inv_mass;
-                    }
-                }
-                *linear_vel += sum_imp * inv_mass;
-                let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, sum_ang_imp);
-                *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
-                for (ps, dv) in prop_states.iter_mut().zip(prop_dv.iter()) {
-                    ps.vel += *dv;
-                }
-                if max_compl_err < 1e-4 && max_abs_djn < 1e-3 {
-                    break;
-                }
+                k_mat[a * m + b] = val;
+                k_mat[b * m + a] = val;
             }
-        };
-
-        // Stage 1: Inelastic compression solve (`v_n_target = 0.0`).
-        solve_inelastic_phase(
-            &break_work,
-            &mut prop_states,
-            linear_vel,
-            angular_vel,
-            &mut phase_jn,
-            &mut prop_dv,
-            &mut djn_raw_buf,
-        );
-        for (bc, &jn_c) in break_work.iter_mut().zip(phase_jn.iter()) {
-            bc.jn_acc = jn_c;
         }
 
-        // Stage 2: Poisson restitution (`j_r = e * j_comp`) for non-self-blocking props,
-        // followed by inelastic non-penetration projection.
-        let mut rest_jn = vec![0.0f32; break_work.len()];
-        for (bc, rj) in break_work.iter().zip(rest_jn.iter_mut()) {
-            if bc.restitution > 0.0 && bc.jn_acc > 0.0 {
-                *rj = bc.restitution * bc.jn_acc;
-            }
-        }
-        for (p, ps) in prop_states.iter().enumerate() {
-            let mut sum_imp_p = Vec3::ZERO;
-            let mut sum_ang_p = Vec3::ZERO;
-            for (bc, &rj) in break_work.iter().zip(rest_jn.iter()) {
-                if bc.prop_slot == p && rj > 0.0 {
-                    let imp = bc.normal * rj;
-                    sum_imp_p += imp;
-                    sum_ang_p += bc.r.cross(imp);
+        // Step 1: Exact inelastic compression LCP + canonical minimum-norm realization.
+        let j_comp_raw = solve_psd_lcp_f64(&k_mat, &b0, m);
+        let j_comp = project_min_norm_f64(&k_mat, &j_comp_raw, m);
+
+        // Step 2: Poisson restitution + exact inelastic non-penetration projection.
+        let j_rest: Vec<f64> = break_work
+            .iter()
+            .zip(j_comp.iter())
+            .map(|(bc, &jc)| f64::from(bc.restitution) * jc)
+            .collect();
+        let mut j_sum: Vec<f64> = j_comp
+            .iter()
+            .zip(j_rest.iter())
+            .map(|(c, r)| c + r)
+            .collect();
+        if j_rest.iter().any(|&r| r > 0.0) {
+            let mut b1 = vec![0.0_f64; m];
+            for i in 0..m {
+                let mut acc = b0[i];
+                for l in 0..m {
+                    acc += k_mat[i * m + l] * j_sum[l];
                 }
+                b1[i] = acc;
             }
-            if sum_imp_p == Vec3::ZERO && sum_ang_p == Vec3::ZERO {
-                continue;
-            }
-            let dv_car_p = sum_imp_p * inv_mass;
-            let dw_car_p =
-                world_inv_inertia_mul(rot, inv_inertia_local, sum_ang_p) * ANGULAR_IMPULSE_SCALE;
-            let dv_prop_p = -sum_imp_p * ps.inv_mass;
-            let v_car_tent = *linear_vel + dv_car_p;
-            let w_car_tent = *angular_vel + dw_car_p;
-            let v_prop_tent = ps.vel + dv_prop_p;
-            let self_blocked = break_work.iter().any(|bc| {
-                if bc.prop_slot != p {
-                    return false;
-                }
-                let dv_rel_p = (dv_car_p + dw_car_p.cross(bc.r)) - dv_prop_p;
-                let v_rel_tent = (v_car_tent + w_car_tent.cross(bc.r)) - v_prop_tent;
-                dv_rel_p.dot(bc.normal) < -1e-5 && v_rel_tent.dot(bc.normal) < -1e-5
-            });
-            if self_blocked {
-                for (bc, rj) in break_work.iter().zip(rest_jn.iter_mut()) {
-                    if bc.prop_slot == p {
-                        *rj = 0.0;
-                    }
+            if b1.iter().any(|&v| v < -1e-12) {
+                let j_proj = solve_psd_lcp_f64(&k_mat, &b1, m);
+                for (s, p) in j_sum.iter_mut().zip(j_proj.iter()) {
+                    *s += *p;
                 }
             }
         }
 
-        let mut any_rest = false;
-        let mut sum_rest_imp = Vec3::ZERO;
-        let mut sum_rest_ang = Vec3::ZERO;
-        prop_dv.fill(Vec3::ZERO);
-        for (bc, &rj) in break_work.iter_mut().zip(rest_jn.iter()) {
-            if rj > 0.0 {
-                any_rest = true;
-                bc.jn_acc += rj;
-                let imp = bc.normal * rj;
-                sum_rest_imp += imp;
-                sum_rest_ang += bc.r.cross(imp);
-                prop_dv[bc.prop_slot] -= imp * prop_states[bc.prop_slot].inv_mass;
+        // Step 3: Canonical minimum-L2-norm nonnegative realization (zero cancelling nullspace).
+        let j_final = project_min_norm_f64(&k_mat, &j_sum, m);
+
+        // Apply the exact final impulse vector once in `f64` so rigid-body & prop velocities
+        // match `bc.jn_acc` without iterative rounding drift.
+        let mut sum_imp_d = DVec3::ZERO;
+        let mut sum_ang_d = DVec3::ZERO;
+        let mut prop_dv_d = vec![DVec3::ZERO; prop_states.len()];
+        for (i, bc) in break_work.iter_mut().enumerate() {
+            let j_n = j_final[i].max(0.0);
+            bc.jn_acc = j_n as f32;
+            if j_n > 0.0 {
+                let imp = normals_d[i] * j_n;
+                sum_imp_d += imp;
+                sum_ang_d += levers_d[i].cross(imp);
+                prop_dv_d[bc.prop_slot] -= imp * prop_inv_mass_d[bc.prop_slot];
             }
         }
-        if any_rest {
-            *linear_vel += sum_rest_imp * inv_mass;
-            let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, sum_rest_ang);
-            *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
-            for (ps, dv) in prop_states.iter_mut().zip(prop_dv.iter()) {
-                ps.vel += *dv;
-            }
-            solve_inelastic_phase(
-                &break_work,
-                &mut prop_states,
-                linear_vel,
-                angular_vel,
-                &mut phase_jn,
-                &mut prop_dv,
-                &mut djn_raw_buf,
-            );
-            for (bc, &jn_p) in break_work.iter_mut().zip(phase_jn.iter()) {
-                bc.jn_acc += jn_p;
-            }
+        *linear_vel = (v0_d + sum_imp_d * inv_mass_d).as_vec3();
+        let dw_d = world_inv_inertia_mul_d(rot_d, inv_inertia_d, sum_ang_d) * ang_scale_d;
+        *angular_vel = (w0_d + dw_d).as_vec3();
+        for (ps, dv) in prop_states.iter_mut().zip(prop_dv_d.iter()) {
+            ps.vel = dv.as_vec3();
         }
     }
 
@@ -1843,6 +1777,423 @@ pub fn step_chassis_collision(
     }
 
     report
+}
+
+/// Applies the `f64` world-space inverse inertia tensor `R * diag(inv_inertia_local) * R^T` to `v`.
+#[inline]
+fn world_inv_inertia_mul_d(rot: DQuat, inv_inertia_local: DVec3, v: DVec3) -> DVec3 {
+    let local = rot.conjugate() * v;
+    rot * (local * inv_inertia_local)
+}
+
+/// Cyclic Jacobi eigendecomposition of an `n x n` symmetric matrix stored row-major (`n <= 24`).
+/// Returns `(eigenvalues, evecs)` where column `c` of `evecs` (`evecs[r * n + c]`) is the unit
+/// eigenvector for `eigenvalues[c]` so `A ≈ V diag(eigenvalues) V^T`.
+fn jacobi_eigen_sym(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut a = a_in.to_vec();
+    let mut v = vec![0.0_f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    let scale = a.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    if scale == 0.0 || n <= 1 {
+        let evals = (0..n).map(|i| a[i * n + i]).collect();
+        return (evals, v);
+    }
+
+    for _ in 0..64 {
+        let mut max_off = 0.0_f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let off = a[p * n + q].abs();
+                if off > max_off {
+                    max_off = off;
+                }
+            }
+        }
+        if max_off <= 1e-15 * scale {
+            break;
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                if apq.abs() <= 1e-16 * scale {
+                    continue;
+                }
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + tau.hypot(1.0))
+                } else {
+                    -1.0 / (-tau + tau.hypot(1.0))
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p * n + p] = app - t * apq;
+                a[q * n + q] = aqq + t * apq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+                for k in 0..n {
+                    if k != p && k != q {
+                        let akp = a[k * n + p];
+                        let akq = a[k * n + q];
+                        let np = c * akp - s * akq;
+                        let nq = s * akp + c * akq;
+                        a[k * n + p] = np;
+                        a[p * n + k] = np;
+                        a[k * n + q] = nq;
+                        a[q * n + k] = nq;
+                    }
+                }
+                for k in 0..n {
+                    let vkp = v[k * n + p];
+                    let vkq = v[k * n + q];
+                    v[k * n + p] = c * vkp - s * vkq;
+                    v[k * n + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+
+    let evals = (0..n).map(|i| a[i * n + i]).collect();
+    (evals, v)
+}
+
+/// Computes the exact minimum-L2-norm Moore-Penrose pseudoinverse solution `x = A^+ rhs` for an
+/// `n x n` symmetric PSD matrix `a`.
+fn solve_sym_psd_min_norm(a: &[f64], rhs: &[f64], n: usize) -> Vec<f64> {
+    let (evals, evecs) = jacobi_eigen_sym(a, n);
+    let lam_max = evals.iter().copied().fold(0.0_f64, f64::max);
+    if lam_max <= 1e-30 {
+        return vec![0.0_f64; n];
+    }
+    let tol = 1e-11 * lam_max;
+    let mut x = vec![0.0_f64; n];
+    for (c, &lam) in evals.iter().enumerate() {
+        if lam > tol {
+            let mut dot = 0.0_f64;
+            for (r, &rhs_r) in rhs.iter().enumerate() {
+                dot += evecs[r * n + c] * rhs_r;
+            }
+            let coeff = dot / lam;
+            for (r, xr) in x.iter_mut().enumerate() {
+                *xr += coeff * evecs[r * n + c];
+            }
+        }
+    }
+    x
+}
+
+/// Exact `f64` solver for the unconditionally feasible PSD LCP
+/// `K j + b >= 0, j >= 0, j^T (K j + b) = 0` (equivalently `min_{j >= 0} 0.5 j^T K j + b^T j`)
+/// over small contact manifolds (`m <= 24`). Uses symmetric batch active-set updates with exact
+/// Jacobi-eigendecomposition face solves and a spectral projected-gradient fallback guard.
+fn solve_psd_lcp_f64(k: &[f64], b: &[f64], m: usize) -> Vec<f64> {
+    let b_max = b.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let b_scale = b_max.max(1e-12);
+    if b.iter().all(|&v| v >= -1e-12 * b_scale) {
+        return vec![0.0_f64; m];
+    }
+    let k_diag_max = (0..m).map(|i| k[i * m + i]).fold(0.0_f64, f64::max).max(1e-30);
+    let j_scale = b_scale / k_diag_max;
+    let j_tol = 1e-12 * j_scale;
+    let g_tol = 1e-11 * b_scale;
+
+    let mut j = vec![0.0_f64; m];
+    let mut free = vec![false; m];
+    let mut g = vec![0.0_f64; m];
+
+    for _outer in 0..128 {
+        for (i, gi) in g.iter_mut().enumerate() {
+            let row = &k[i * m..(i + 1) * m];
+            let mut acc = b[i];
+            for (&kil, &jl) in row.iter().zip(j.iter()) {
+                acc += kil * jl;
+            }
+            *gi = acc;
+        }
+        let mut min_g = f64::INFINITY;
+        for (&is_free, &gi) in free.iter().zip(g.iter()) {
+            if !is_free && gi < min_g {
+                min_g = gi;
+            }
+        }
+        if !min_g.is_finite() || min_g >= -g_tol {
+            break;
+        }
+        for (is_free, &gi) in free.iter_mut().zip(g.iter()) {
+            if !*is_free && gi <= min_g + g_tol {
+                *is_free = true;
+            }
+        }
+
+        for _inner in 0..(2 * m + 16) {
+            let idx: Vec<usize> = free
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| f.then_some(i))
+                .collect();
+            let s = idx.len();
+            if s == 0 {
+                break;
+            }
+            let mut k_ff = vec![0.0_f64; s * s];
+            let mut rhs_f = vec![0.0_f64; s];
+            for (a, &ia) in idx.iter().enumerate() {
+                rhs_f[a] = -b[ia];
+                for (c, &ic) in idx.iter().enumerate() {
+                    k_ff[a * s + c] = k[ia * m + ic];
+                }
+            }
+            let x_f = solve_sym_psd_min_norm(&k_ff, &rhs_f, s);
+            if x_f.iter().all(|&xi| xi >= -j_tol) {
+                j.fill(0.0);
+                for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                    j[ia] = xi.max(0.0);
+                }
+                break;
+            }
+
+            let mut alpha = 1.0_f64;
+            for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                if xi <= 0.0 {
+                    let denom = j[ia] - xi;
+                    if denom > 0.0 {
+                        alpha = alpha.min((j[ia] / denom).clamp(0.0, 1.0));
+                    } else {
+                        alpha = 0.0;
+                    }
+                }
+            }
+
+            let mut dropped = false;
+            if alpha > 1e-15 {
+                for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                    let next = (j[ia] + alpha * (xi - j[ia])).max(0.0);
+                    j[ia] = next;
+                    if next <= 1e-13 * j_scale && xi <= 0.0 {
+                        j[ia] = 0.0;
+                        free[ia] = false;
+                        dropped = true;
+                    }
+                }
+            } else {
+                for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                    if j[ia] <= 1e-13 * j_scale && xi < -j_tol {
+                        j[ia] = 0.0;
+                        free[ia] = false;
+                        dropped = true;
+                    }
+                }
+            }
+            if !dropped {
+                let min_x = x_f.iter().copied().fold(f64::INFINITY, f64::min);
+                for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                    if xi <= min_x + j_tol {
+                        j[ia] = 0.0;
+                        free[ia] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify KKT complementarity; if a degenerate polytope ever exited early, polish with
+    // exact spectral projected gradient (`step = 1 / lambda_max(K)`).
+    let compl_err = |j_cur: &[f64], g_buf: &mut [f64]| -> f64 {
+        let mut worst = 0.0_f64;
+        for (i, gi) in g_buf.iter_mut().enumerate() {
+            let row = &k[i * m..(i + 1) * m];
+            let mut acc = b[i];
+            for (&kil, &jl) in row.iter().zip(j_cur.iter()) {
+                acc += kil * jl;
+            }
+            *gi = acc;
+            let err = if j_cur[i] > j_tol {
+                acc.abs()
+            } else {
+                (-acc).max(0.0)
+            };
+            if err > worst {
+                worst = err;
+            }
+        }
+        worst
+    };
+    if compl_err(&j, &mut g) > 1e-7 * b_scale {
+        let (evals, _) = jacobi_eigen_sym(k, m);
+        let lam_max = evals.iter().copied().fold(0.0_f64, f64::max);
+        if lam_max > 1e-30 {
+            let step = 1.0 / lam_max;
+            for _ in 0..4096 {
+                let err = compl_err(&j, &mut g);
+                if err <= 1e-10 * b_scale {
+                    break;
+                }
+                for (ji, &gi) in j.iter_mut().zip(g.iter()) {
+                    *ji = (*ji - step * gi).max(0.0);
+                }
+            }
+        }
+    }
+
+    j
+}
+
+/// Computes the unique minimum-L2-norm nonnegative realization
+/// `j* = argmin_{j >= 0, K j = K j_in} 0.5 ||j||_2^2` via unconstrained dual semismooth Newton.
+/// Strips all cancelling nullspace pairs/cycles (`K d = 0, d >= 0`) while keeping every body's
+/// linear/angular velocity, contact residual, and left/right symmetry unchanged.
+fn project_min_norm_f64(k: &[f64], j_in: &[f64], m: usize) -> Vec<f64> {
+    if j_in.iter().all(|&v| v <= 0.0) {
+        return vec![0.0_f64; m];
+    }
+    let (evals, evecs) = jacobi_eigen_sym(k, m);
+    let lam_max = evals.iter().copied().fold(0.0_f64, f64::max);
+    if lam_max <= 1e-30 {
+        return vec![0.0_f64; m];
+    }
+    let rank_tol = 1e-11 * lam_max;
+    let pos: Vec<(usize, f64)> = evals
+        .iter()
+        .enumerate()
+        .filter_map(|(c, &lam)| (lam > rank_tol).then_some((c, lam)))
+        .collect();
+    let r = pos.len();
+    if r == m {
+        return j_in.to_vec();
+    }
+    if r == 0 {
+        return vec![0.0_f64; m];
+    }
+
+    // Factor `K ≈ A^T A` with `A = diag(sqrt(lam_+)) V_+^T` (`r x m`), target `c = A j_in`.
+    let mut a_mat = vec![0.0_f64; r * m];
+    let mut c_vec = vec![0.0_f64; r];
+    for (row_idx, &(col, lam)) in pos.iter().enumerate() {
+        let s = lam.sqrt();
+        let mut c_acc = 0.0_f64;
+        for (i, &ji) in j_in.iter().enumerate() {
+            let val = s * evecs[i * m + col];
+            a_mat[row_idx * m + i] = val;
+            c_acc += val * ji;
+        }
+        c_vec[row_idx] = c_acc;
+    }
+    let c_inf = c_vec.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if c_inf <= 1e-15 {
+        return vec![0.0_f64; m];
+    }
+
+    // Dual: `min_{y in R^r} psi(y) = 0.5 ||max(0, A^T y)||_2^2 - c^T y`.
+    let eval_dual = |y: &[f64], j_buf: &mut [f64], g_buf: &mut [f64]| -> f64 {
+        let mut j_sq = 0.0_f64;
+        for (i, ji) in j_buf.iter_mut().enumerate() {
+            let mut aty = 0.0_f64;
+            for (row_idx, &yr) in y.iter().enumerate() {
+                aty += a_mat[row_idx * m + i] * yr;
+            }
+            let pos_val = aty.max(0.0);
+            *ji = pos_val;
+            j_sq += pos_val * pos_val;
+        }
+        let mut cy = 0.0_f64;
+        for (row_idx, (gr, &yr)) in g_buf.iter_mut().zip(y.iter()).enumerate() {
+            let row = &a_mat[row_idx * m..(row_idx + 1) * m];
+            let mut aj = 0.0_f64;
+            for (&ai, &ji) in row.iter().zip(j_buf.iter()) {
+                aj += ai * ji;
+            }
+            *gr = aj - c_vec[row_idx];
+            cy += c_vec[row_idx] * yr;
+        }
+        0.5 * j_sq - cy
+    };
+
+    let mut y: Vec<f64> = c_vec
+        .iter()
+        .zip(pos.iter())
+        .map(|(&ci, &(_, lam))| ci / lam)
+        .collect();
+    let mut j_buf = vec![0.0_f64; m];
+    let mut g_buf = vec![0.0_f64; r];
+    let mut y_cand = vec![0.0_f64; r];
+    let mut j_cand = vec![0.0_f64; m];
+    let mut g_cand = vec![0.0_f64; r];
+
+    for _ in 0..64 {
+        let psi = eval_dual(&y, &mut j_buf, &mut g_buf);
+        let g_inf = g_buf.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if g_inf <= 1e-11 * (c_inf + 1e-15) {
+            return j_buf;
+        }
+
+        // Generalized Hessian `H = A_S A_S^T` over active indices `S = {i : j_buf[i] > 0}`.
+        let mut h_mat = vec![0.0_f64; r * r];
+        for (i, &ji) in j_buf.iter().enumerate() {
+            if ji > 0.0 {
+                for p in 0..r {
+                    let api = a_mat[p * m + i];
+                    for q in p..r {
+                        let prod = api * a_mat[q * m + i];
+                        h_mat[p * r + q] += prod;
+                        if p != q {
+                            h_mat[q * r + p] += prod;
+                        }
+                    }
+                }
+            }
+        }
+        let tr_h: f64 = (0..r).map(|p| h_mat[p * r + p]).sum();
+        let mu = (1e-12 * tr_h / (r as f64)).max(1e-18);
+        let (h_evals, h_evecs) = jacobi_eigen_sym(&h_mat, r);
+        let mut dy = vec![0.0_f64; r];
+        for (col, &lam) in h_evals.iter().enumerate() {
+            let denom = lam.max(mu);
+            let mut dot = 0.0_f64;
+            for (row_idx, &gr) in g_buf.iter().enumerate() {
+                dot += h_evecs[row_idx * r + col] * gr;
+            }
+            let coeff = -dot / denom;
+            for (row_idx, dyr) in dy.iter_mut().enumerate() {
+                *dyr += coeff * h_evecs[row_idx * r + col];
+            }
+        }
+        let mut g_dot_dy: f64 = g_buf.iter().zip(dy.iter()).map(|(a, b)| a * b).sum();
+        if !g_dot_dy.is_finite() || g_dot_dy >= 0.0 {
+            for (dyr, &gr) in dy.iter_mut().zip(g_buf.iter()) {
+                *dyr = -gr;
+            }
+            g_dot_dy = -g_buf.iter().map(|v| v * v).sum::<f64>();
+        }
+
+        let mut alpha = 1.0_f64;
+        let mut accepted = false;
+        for _ in 0..32 {
+            for ((yc, &yi), &dyi) in y_cand.iter_mut().zip(y.iter()).zip(dy.iter()) {
+                *yc = yi + alpha * dyi;
+            }
+            let psi_new = eval_dual(&y_cand, &mut j_cand, &mut g_cand);
+            if psi_new.is_finite() && psi_new <= psi + 1e-4 * alpha * g_dot_dy {
+                y.copy_from_slice(&y_cand);
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    let _ = eval_dual(&y, &mut j_buf, &mut g_buf);
+    let g_inf = g_buf.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if g_inf <= 1e-6 * c_inf.max(1e-12) {
+        j_buf
+    } else {
+        j_in.to_vec()
+    }
 }
 
 #[cfg(test)]

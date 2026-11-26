@@ -1838,6 +1838,257 @@ fn r5_same_prop_opposing_contacts_and_overlapping_box_never_manufacture_knockdow
     );
 }
 
+#[test]
+fn r6_same_prop_rebound_mixed_null_pair_and_shallow_wedge_convergence() {
+    // 1. Feasible same-prop coupled rebound (`prop_id = 1` at FL + SideLeft, 3.8 m/s):
+    //    must preserve exact Newton/Poisson-plus-projection rebound (`2279.18 N·s`) and knock down.
+    let c = base_cfg();
+    let probes = build_chassis_probes(&c.chassis, c.cog_vf);
+    let mut s_same_r3 = stage_from_root(empty_chunk());
+    let kind_1t = CollisionObjectKind::BreakableProp {
+        prop_id: 1,
+        mass_kg: 1_000.0,
+        very_soft: false,
+    };
+    s_same_r3.add_synthetic_oriented_box(
+        probes[3].point_vf.lerp(c.cog_vf, 0.12),
+        Vec3::new(0.05, 0.025, 0.04),
+        0.0,
+        31,
+        kind_1t,
+    );
+    s_same_r3.add_synthetic_oriented_box(
+        probes[12].point_vf.lerp(c.cog_vf, 0.12),
+        Vec3::new(0.025, 0.06, 0.05),
+        0.0,
+        31,
+        kind_1t,
+    );
+    let (mut pos, mut v, mut w, mut f, mut t) = (
+        c.cog_vf,
+        -3.8 * Vec3::Y,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    );
+    let mut broken = BTreeSet::new();
+    let rep = step_chassis_collision(
+        &s_same_r3,
+        &c.chassis,
+        c.cog_vf,
+        c.mass,
+        c.inertia_diag,
+        FIXED_DT,
+        &mut pos,
+        Quat::IDENTITY,
+        &mut v,
+        &mut w,
+        &mut f,
+        &mut t,
+        &mut VehicleDamageState::default(),
+        &mut broken,
+        &mut Vec::new(),
+        &mut 1,
+    );
+    assert_eq!(rep.active_contacts, 2);
+    assert!(
+        broken.contains(&1) && (rep.total_impulse_ns - 2_279.182_7).abs() < 0.25,
+        "feasible same-prop coupled rebound must match exact 2279.18 N·s and knock down: total={:.3}, broken={broken:?}",
+        rep.total_impulse_ns
+    );
+
+    // 2. Mixed props with opposing collinear contacts on a 3,000 kg prop + 333.3 kg front prop at
+    //    2.637 m/s: minimum-norm realization must strip the cancelling null pair so prop #1 stays
+    //    at 2181.30 N·s (< 2200 N·s) under both insertion orders.
+    let mut c_belt = base_cfg();
+    c_belt.chassis.beltline_z = c_belt.cog_vf.z;
+    let bp = build_chassis_probes(&c_belt.chassis, c_belt.cog_vf);
+    for reverse in [false, true] {
+        let mut s_mix = stage_from_root(empty_chunk());
+        let mut boxes = vec![
+            (
+                c_belt.cog_vf - 0.45 * Vec3::Y,
+                Vec3::new(0.035, 0.025, 0.016),
+                CollisionObjectKind::BreakableProp {
+                    prop_id: 1,
+                    mass_kg: 3_000.0,
+                    very_soft: false,
+                },
+            ),
+            (
+                c_belt.cog_vf + 0.45 * Vec3::Y,
+                Vec3::new(0.035, 0.025, 0.016),
+                CollisionObjectKind::BreakableProp {
+                    prop_id: 1,
+                    mass_kg: 3_000.0,
+                    very_soft: false,
+                },
+            ),
+            (
+                c_belt.cog_vf + (bp[3].point_vf - c_belt.cog_vf) * 0.55,
+                Vec3::new(0.036, 0.024, 0.016),
+                CollisionObjectKind::BreakableProp {
+                    prop_id: 2,
+                    mass_kg: 333.3,
+                    very_soft: false,
+                },
+            ),
+            (
+                c_belt.cog_vf + (bp[5].point_vf - c_belt.cog_vf) * 0.55,
+                Vec3::new(0.036, 0.024, 0.016),
+                CollisionObjectKind::BreakableProp {
+                    prop_id: 2,
+                    mass_kg: 333.3,
+                    very_soft: false,
+                },
+            ),
+        ];
+        if reverse {
+            boxes.reverse();
+        }
+        for (center, half, kind) in boxes {
+            s_mix.add_synthetic_oriented_box(center, half, 0.0, 31, kind);
+        }
+        let (mut p2, mut v2, mut w2, mut f2, mut t2) = (
+            c_belt.cog_vf,
+            -2.637 * Vec3::Y,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let mut b2 = BTreeSet::new();
+        let rep2 = step_chassis_collision(
+            &s_mix,
+            &c_belt.chassis,
+            c_belt.cog_vf,
+            c_belt.mass,
+            c_belt.inertia_diag,
+            FIXED_DT,
+            &mut p2,
+            Quat::IDENTITY,
+            &mut v2,
+            &mut w2,
+            &mut f2,
+            &mut t2,
+            &mut VehicleDamageState::default(),
+            &mut b2,
+            &mut Vec::new(),
+            &mut 1,
+        );
+        assert_eq!(rep2.active_contacts, 4);
+        assert!(
+            !b2.contains(&1) && (rep2.peak_impulse_ns - 2_181.30).abs() < 0.25,
+            "reverse={reverse}: cancelling null pair must be stripped leaving prop #1 at 2181.30 N·s: peak={:.3}, broken={b2:?}",
+            rep2.peak_impulse_ns
+        );
+    }
+
+    // 3. Ill-conditioned shallow wedge (`±0.035 rad`, `kappa ~ 915`) must converge to exact zero
+    //    residual in BOTH Stage 1 compression (0.5 m/s) AND Stage 2 cross-prop rebound projection
+    //    (+3.5 m/s against a 100,000 kg rear prop).
+    let build_wedge_stage = |with_rear_100t: bool| {
+        let mut s = stage_from_root(empty_chunk());
+        for i in [3usize, 5] {
+            let side = if i == 3 { 1.0f32 } else { -1.0 };
+            let yaw = -side * 0.035;
+            let normal = Quat::from_rotation_z(yaw) * (-side * Vec3::X);
+            let half = Vec3::new(0.012, 0.032, 0.015);
+            let face = c_belt.cog_vf + (bp[i].point_vf - c_belt.cog_vf) * 0.50;
+            s.add_synthetic_oriented_box(face - half.x * normal, half, yaw, 31, kind_1t);
+        }
+        if with_rear_100t {
+            s.add_synthetic_oriented_box(
+                c_belt.cog_vf + 0.45 * Vec3::Y,
+                Vec3::new(0.035, 0.025, 0.016),
+                0.0,
+                31,
+                CollisionObjectKind::BreakableProp {
+                    prop_id: 2,
+                    mass_kg: 100_000.0,
+                    very_soft: false,
+                },
+            );
+        }
+        s
+    };
+
+    // 3a. Stage 1 shallow-wedge compression at 0.5 m/s crawl.
+    let s_w1 = build_wedge_stage(false);
+    let (mut pw1, mut vw1, mut ww1, mut fw1, mut tw1) = (
+        c_belt.cog_vf,
+        -0.5 * Vec3::Y,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    );
+    let mut bw1 = BTreeSet::new();
+    let rep_w1 = step_chassis_collision(
+        &s_w1,
+        &c_belt.chassis,
+        c_belt.cog_vf,
+        c_belt.mass,
+        c_belt.inertia_diag,
+        FIXED_DT,
+        &mut pw1,
+        Quat::IDENTITY,
+        &mut vw1,
+        &mut ww1,
+        &mut fw1,
+        &mut tw1,
+        &mut VehicleDamageState::default(),
+        &mut bw1,
+        &mut Vec::new(),
+        &mut 1,
+    );
+    let vp_w1 = (-0.5 * Vec3::Y - vw1) * (c_belt.mass / 1_000.0);
+    let expected_vy = -0.5 / (1.0 + 1_000.0 / c_belt.mass);
+    assert_eq!(rep_w1.active_contacts, 2);
+    assert!(
+        (vw1.y - expected_vy).abs() < 1e-4 && (vw1 - vp_w1).length() < 1e-4,
+        "shallow wedge compression must converge to exact v_y={expected_vy:.6}: got v={vw1:?}, vp={vp_w1:?}"
+    );
+
+    // 3b. Stage 2 cross-prop rebound projection into shallow wedge (+3.5 m/s into 100t rear prop).
+    let s_w2 = build_wedge_stage(true);
+    let (mut pw2, mut vw2, mut ww2, mut fw2, mut tw2) = (
+        c_belt.cog_vf,
+        3.5 * Vec3::Y,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    );
+    let mut bw2 = BTreeSet::new();
+    let rep_w2 = step_chassis_collision(
+        &s_w2,
+        &c_belt.chassis,
+        c_belt.cog_vf,
+        c_belt.mass,
+        c_belt.inertia_diag,
+        FIXED_DT,
+        &mut pw2,
+        Quat::IDENTITY,
+        &mut vw2,
+        &mut ww2,
+        &mut fw2,
+        &mut tw2,
+        &mut VehicleDamageState::default(),
+        &mut bw2,
+        &mut Vec::new(),
+        &mut 1,
+    );
+    assert_eq!(rep_w2.active_contacts, 3);
+    // Exact rear 100t impulse is `1.08 * 3.5 / (1/1280 + 1/100000) = 4777.251 N·s`.
+    let j_rear_exact = 1.08 * 3.5 / (c_belt.mass.recip() + 100_000.0_f32.recip());
+    let dp_car = (vw2 - 3.5 * Vec3::Y) * c_belt.mass;
+    let vp_wedge = (-dp_car - Vec3::Y * j_rear_exact) / 1_000.0;
+    let rel_vy = vw2.y - vp_wedge.y;
+    assert!(
+        (rep_w2.peak_impulse_ns - j_rear_exact).abs() < 0.05 && rel_vy.abs() < 1e-3,
+        "cross-prop shallow wedge projection must reach zero relative approach: peak={:.3} (expected {j_rear_exact:.3}), rel_vy={rel_vy:.6}",
+        rep_w2.peak_impulse_ns
+    );
+}
+
 // ============================================================================
 // Property-Based Metamorphic & Invariant Suites (`proptest!`)
 // ============================================================================
