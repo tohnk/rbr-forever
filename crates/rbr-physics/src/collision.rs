@@ -2907,6 +2907,77 @@ fn exact_affine_point_exp(origin: DVec3, local: DVec3, cols: [DVec3; 3]) -> [Vec
     })
 }
 
+/// Computes exact-zero and exact-unit rotation basis columns `[c0, c1, c2]` directly from a raw
+/// `[f32; 4]` quaternion `(x, y, z, w)` via the rational formula `R(q) = N(q) / ||q||^2` without
+/// intermediate `sqrt` normalization. Every `f32 * f32` product is exact in `f64`, and Shewchuk
+/// exact comparison against `0` and `±||q||^2` preserves bit-exact `0.0`, `+1.0`, and `-1.0`
+/// coefficients for all 24 octahedral rotations and all pure axis rotations of arbitrary angle.
+fn quat_basis_cols_d(q_raw: [f32; 4]) -> [DVec3; 3] {
+    let x = f64::from(q_raw[0]);
+    let y = f64::from(q_raw[1]);
+    let z = f64::from(q_raw[2]);
+    let w = f64::from(q_raw[3]);
+    if !(x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()) {
+        return [DVec3::X, DVec3::Y, DVec3::Z];
+    }
+    let x2 = x * x;
+    let y2 = y * y;
+    let z2 = z * z;
+    let w2 = w * w;
+    let sum4 = |a: f64, b: f64, c: f64, d: f64| -> Vec<f64> {
+        let mut acc = Vec::with_capacity(4);
+        let mut tmp = Vec::with_capacity(4);
+        for v in [a, b, c, d] {
+            if v != 0.0 {
+                grow_expansion(&acc, v, &mut tmp);
+                std::mem::swap(&mut acc, &mut tmp);
+            }
+        }
+        compress_expansion(&mut acc);
+        acc
+    };
+    let n2_exp = sum4(w2, x2, y2, z2);
+    let n2 = expansion_approx(&n2_exp);
+    if !(n2.is_finite() && n2 > 1e-12) {
+        return [DVec3::X, DVec3::Y, DVec3::Z];
+    }
+    let div_n2 = |num_exp: Vec<f64>| -> f64 {
+        if expansion_sign(&num_exp) == 0 {
+            return 0.0;
+        }
+        if expansion_sign(&expansion_sub(&num_exp, &n2_exp)) == 0 {
+            return 1.0;
+        }
+        if expansion_sign(&expansion_sum(&num_exp, &n2_exp)) == 0 {
+            return -1.0;
+        }
+        expansion_approx(&num_exp) / n2
+    };
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+    [
+        DVec3::new(
+            div_n2(sum4(w2, x2, -y2, -z2)),
+            div_n2(sum4(2.0 * xy, 2.0 * wz, 0.0, 0.0)),
+            div_n2(sum4(2.0 * xz, -2.0 * wy, 0.0, 0.0)),
+        ),
+        DVec3::new(
+            div_n2(sum4(2.0 * xy, -2.0 * wz, 0.0, 0.0)),
+            div_n2(sum4(w2, -x2, y2, -z2)),
+            div_n2(sum4(2.0 * yz, 2.0 * wx, 0.0, 0.0)),
+        ),
+        DVec3::new(
+            div_n2(sum4(2.0 * xz, 2.0 * wy, 0.0, 0.0)),
+            div_n2(sum4(2.0 * yz, -2.0 * wx, 0.0, 0.0)),
+            div_n2(sum4(w2, -x2, -y2, z2)),
+        ),
+    ]
+}
+
 /// Exact Shewchuk expansion of `cols * (lv1 - lv0)` (using `two_diff_exp` per local axis and
 /// `two_prod` per matrix entry), guaranteeing `exact_affine_point_exp(o, lv0, cols) +
 /// exact_mat3_diff_exp(lv1, lv0, cols) == exact_affine_point_exp(o, lv1, cols)` identically.
@@ -3908,10 +3979,7 @@ fn append_trk_props(
                 );
             }
             let pos_d = pos.as_dvec3();
-            let rot_d = rot.as_dquat().normalize();
-            // Compute basis columns via `rot_d * X/Y/Z` (not `DMat3::from_quat`) so exact axis
-            // quarter-turns `q = (0, 0, s, s)` cancel `w*w - z*z == 0.0` instead of `1 - 2*z*z = -2^-52`.
-            let rot_cols = [rot_d * DVec3::X, rot_d * DVec3::Y, rot_d * DVec3::Z];
+            let rot_cols = quat_basis_cols_d(inst.rotation_quat);
             let scale_d = scale.as_dvec3();
             for tri in &mesh.triangles {
                 let (Some(&v0), Some(&v1), Some(&v2)) = (
@@ -5237,8 +5305,7 @@ mod tests {
     #[test]
     fn r22_trk_quarter_turn_coplanar_and_baked_parity() {
         let q = std::f32::consts::FRAC_1_SQRT_2;
-        let build_stage = |baked: bool| -> StageCollision {
-            let local = [[0.0_f32, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 1.0]];
+        let build_stage_pts = |local: [[f32; 3]; 3], baked: bool| -> StageCollision {
             let vertices = if baked {
                 local.map(|[x, y, z]| [-y, x, z]).to_vec()
             } else {
@@ -5302,9 +5369,52 @@ mod tests {
             }
         };
 
+        let step_once = |stage: &StageCollision, start_pos: Vec3, start_v: Vec3, body_rot: Quat| {
+            let bounds = crate::car_config::ChassisBoundsConfig {
+                beltline_z: 0.0,
+                bottom_z: -0.5,
+                roof_z: 0.6,
+                front_y: -1.5,
+                rear_y: 1.25,
+                half_width: 0.75,
+                ..crate::car_config::ChassisBoundsConfig::default()
+            };
+            let mut pos = start_pos;
+            let mut vlin = start_v;
+            let mut vang = Vec3::ZERO;
+            let mut f = Vec3::ZERO;
+            let mut tau = Vec3::ZERO;
+            let mut dmg = crate::VehicleDamageState::default();
+            let mut broken = BTreeSet::new();
+            let mut dyn_props = Vec::new();
+            let mut next_dyn = 1u32;
+            let report = crate::body_collision::step_chassis_collision(
+                stage,
+                &bounds,
+                Vec3::ZERO,
+                1200.0,
+                Vec3::splat(900.0),
+                crate::FIXED_DT,
+                &mut pos,
+                body_rot,
+                &mut vlin,
+                &mut vang,
+                &mut f,
+                &mut tau,
+                &mut dmg,
+                &mut broken,
+                &mut dyn_props,
+                &mut next_dyn,
+            );
+            (report.active_contacts, pos, vlin, vang, f, tau)
+        };
+
         let ignored = BTreeSet::new();
-        let baked_stage = build_stage(true);
-        let inst_stage = build_stage(false);
+
+        // 1. Coplanar vertical face through rotation origin (Round 22 regression).
+        let vertical_local = [[0.0_f32, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 1.0]];
+        let baked_stage = build_stage_pts(vertical_local, true);
+        let inst_stage = build_stage_pts(vertical_local, false);
         let p = Vec3::new(1024.0, 0.0, 0.0);
         let edge = p + 0.25 * Vec3::X;
         let cases = [
@@ -5330,51 +5440,77 @@ mod tests {
                 );
             }
         }
+        let want_coplanar = step_once(
+            &baked_stage,
+            Vec3::new(1023.25, 0.0, 0.0),
+            10.0 * Vec3::X,
+            Quat::from_xyzw(0.0, 0.0, q, q),
+        );
+        let got_coplanar = step_once(
+            &inst_stage,
+            Vec3::new(1023.25, 0.0, 0.0),
+            10.0 * Vec3::X,
+            Quat::from_xyzw(0.0, 0.0, q, q),
+        );
+        assert_eq!(want_coplanar.0, 0);
+        assert_eq!(got_coplanar, want_coplanar);
 
-        // Full chassis step parity: baked identity mesh and 90° Z quaternion instance must both
-        // produce 0 contacts and identical body state for a coplanar chassis slide along `y = 0`.
-        let step_once = |stage: &StageCollision| {
-            let bounds = crate::car_config::ChassisBoundsConfig {
-                beltline_z: 0.0,
-                bottom_z: -0.5,
-                roof_z: 0.6,
-                front_y: -1.5,
-                rear_y: 1.25,
-                half_width: 0.75,
-                ..crate::car_config::ChassisBoundsConfig::default()
-            };
-            let mut pos = Vec3::new(1023.25, 0.0, 0.0);
-            let mut vlin = 10.0 * Vec3::X;
-            let mut vang = Vec3::ZERO;
-            let mut f = Vec3::ZERO;
-            let mut tau = Vec3::ZERO;
-            let mut dmg = crate::VehicleDamageState::default();
-            let mut broken = BTreeSet::new();
-            let mut dyn_props = Vec::new();
-            let mut next_dyn = 1u32;
-            let report = crate::body_collision::step_chassis_collision(
-                stage,
-                &bounds,
-                Vec3::ZERO,
-                1200.0,
-                Vec3::splat(900.0),
-                crate::FIXED_DT,
-                &mut pos,
-                Quat::from_xyzw(0.0, 0.0, q, q),
-                &mut vlin,
-                &mut vang,
-                &mut f,
-                &mut tau,
-                &mut dmg,
-                &mut broken,
-                &mut dyn_props,
-                &mut next_dyn,
-            );
-            (report.active_contacts, pos, vlin, vang, f, tau)
-        };
-        let want = step_once(&baked_stage);
-        let got = step_once(&inst_stage);
-        assert_eq!(want.0, 0);
-        assert_eq!(got, want);
+        // 2. Axis-offset horizontal face at z = 1 under 90° Z rotation (Round 23 regression):
+        //    both exact closed endpoints and full chassis step must match the baked identity mesh.
+        let offset_local = [[-1.0_f32, -1.0, 1.0], [1.0, -1.0, 1.0], [0.0, 1.0, 1.0]];
+        let baked_off = build_stage_pts(offset_local, true);
+        let inst_off = build_stage_pts(offset_local, false);
+        let face_z = Vec3::new(1024.0, 0.0, 1.0);
+        let below_z = face_z - 0.25 * Vec3::Z;
+        for (a, b, want) in [(below_z, face_z, Some(1.0)), (face_z, below_z, Some(0.0))] {
+            for (tag, st) in [("baked_off", &baked_off), ("inst_off", &inst_off)] {
+                assert_eq!(
+                    st.raycast_chassis_segment(a, b, &ignored)
+                        .map(|h| f64::from(h.surface.t)),
+                    want,
+                    "{tag} endpoint cast {a:?} -> {b:?}"
+                );
+                assert_eq!(
+                    st.raycast_chassis_segment_f64(a.as_dvec3(), (b - a).as_dvec3(), &ignored)
+                        .map(|(_, _, t)| t),
+                    want,
+                    "{tag} direction cast {a:?} -> {b:?}"
+                );
+            }
+        }
+        let want_off = step_once(&baked_off, face_z, -10.0 * Vec3::Z, Quat::IDENTITY);
+        let got_off = step_once(&inst_off, face_z, -10.0 * Vec3::Z, Quat::IDENTITY);
+        assert!(want_off.0 > 0 && want_off.2.z > 0.0);
+        assert_eq!(got_off, want_off);
+
+        // 3. Exact `0.0` / `±1.0` coefficients across all 24 octahedral rotations and arbitrary
+        //    pure-axis rotations.
+        let octa: [[f32; 4]; 24] = [
+            [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+            [q, 0.0, 0.0, q], [-q, 0.0, 0.0, q], [0.0, q, 0.0, q], [0.0, -q, 0.0, q],
+            [0.0, 0.0, q, q], [0.0, 0.0, -q, q],
+            [q, q, 0.0, 0.0], [q, -q, 0.0, 0.0], [q, 0.0, q, 0.0], [q, 0.0, -q, 0.0],
+            [0.0, q, q, 0.0], [0.0, q, -q, 0.0],
+            [0.5, 0.5, 0.5, 0.5], [-0.5, 0.5, 0.5, 0.5], [0.5, -0.5, 0.5, 0.5], [0.5, 0.5, -0.5, 0.5],
+            [-0.5, -0.5, 0.5, 0.5], [-0.5, 0.5, -0.5, 0.5], [0.5, -0.5, -0.5, 0.5], [-0.5, -0.5, -0.5, 0.5],
+        ];
+        for q_o in octa {
+            let cols = quat_basis_cols_d(q_o);
+            for col in cols {
+                for v in [col.x, col.y, col.z] {
+                    assert!(
+                        v == -1.0 || v == 0.0 || v == 1.0,
+                        "octahedral q={q_o:?} produced non-exact basis entry {v:?}"
+                    );
+                }
+            }
+        }
+        for deg in [1.0_f32, 17.0, 45.0, 90.0, 123.0, 180.0] {
+            let half = (deg * std::f32::consts::PI / 180.0) * 0.5;
+            let cols = quat_basis_cols_d([0.0, 0.0, half.sin(), half.cos()]);
+            assert_eq!(cols[2], DVec3::Z);
+            assert_eq!(cols[0].z, 0.0);
+            assert_eq!(cols[1].z, 0.0);
+        }
     }
 }
