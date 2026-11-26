@@ -447,6 +447,7 @@ pub fn load_car_into_scene(
                 detachable_panel,
                 crew_role: None,
                 is_rearview_mirror,
+                source_prop_id: None,
             });
             continue;
         }
@@ -608,6 +609,7 @@ pub fn load_car_into_scene(
                 detachable_panel,
                 crew_role: None,
                 is_rearview_mirror: is_mirror_fb,
+                source_prop_id: None,
             });
         }
     }

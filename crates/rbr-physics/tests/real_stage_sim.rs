@@ -2463,9 +2463,10 @@ fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
         sim_soft.state.damage.top_mount_damage
     );
 
-    // Severe 4.2 m rally jump flat-landing (~9 m/s impact): slams struts past `27000 * (mass / 1400)`
-    // -> accumulates both mass-scaled damper fade (`RBR!0x0052e090`) and top-mount damage (`0x0053dd30`)!
-    let mut sim_hard = VehicleSim::new(c3, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+    // Severe 4.2 m rally jump flat-landing (~9 m/s impact):
+    // 1. Default C3 WRC gravel bumpstops (168/172.5 kN/m) slam past `27000 * (mass / 1400)` ->
+    //    accumulates mass-scaled damper fade (`RBR!0x0052e090` `- c_damp * v`).
+    let mut sim_hard = VehicleSim::new(c3.clone(), tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
     for _ in 0..60 {
         sim_hard.step_fixed(&stage, CarInputs::default(), dt);
     }
@@ -2481,7 +2482,35 @@ fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
         .iter()
         .copied()
         .fold(0.0f32, f32::max);
-    let max_top = sim_hard
+    assert!(
+        max_fade > 0.01,
+        "4.2 m jump flat-landing must trigger mass-scaled damper fade ({max_fade:.3})"
+    );
+
+    // 2. Stiff legal bumpstop setup (600 kN/m, within `r_gravel.lsp` `BumpStopStiffnessMax_NGP = 750000`)
+    //    drives native `RBR!0x0053e6bf..0x0053e6ca` (`f_spring_bump + f_offset + c_damp * v_next`)
+    //    above `32000 * (mass * 0.000714)` on landing rebound -> accumulates vertical top-mount damage
+    //    (`0x0053e951..0x0053e9c5` -> `0x0053ab90`), while a gentle 4 cm hop stays undamaged.
+    let mut c3_stiff = c3;
+    for w in &mut c3_stiff.wheels {
+        w.bumpstop_stiffness = 600_000.0;
+    }
+    let mut sim_stiff = VehicleSim::new(c3_stiff, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..60 {
+        sim_stiff.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    sim_stiff.state.cog_pos_phys.z += 4.2;
+    for _ in 0..540 {
+        sim_stiff.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    let max_stiff_fade = sim_stiff
+        .state
+        .damage
+        .damper_fade
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+    let max_top = sim_stiff
         .state
         .damage
         .top_mount_damage
@@ -2489,8 +2518,8 @@ fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
         .copied()
         .fold(0.0f32, f32::max);
     assert!(
-        max_fade > 0.01 && max_top > 0.01,
-        "4.2 m jump flat-landing must trigger mass-scaled damper fade ({max_fade:.3}) & top-mount damage ({max_top:.3})"
+        max_stiff_fade > 0.01 && max_top > 0.01,
+        "4.2 m jump flat-landing on 600 kN/m bumpstop must trigger damper fade ({max_stiff_fade:.3}) & top-mount damage ({max_top:.3})"
     );
 
     // Direct hub bending damage (`RBR!0x0053ab00`) shifts LF wheel camber by `hub_damage * AxisInclinationDamageAngle_NGP`.

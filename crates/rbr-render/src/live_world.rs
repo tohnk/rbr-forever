@@ -274,6 +274,7 @@ fn load_character_cached(
                 detachable_panel: None,
                 crew_role: opts.crew_role,
                 is_rearview_mirror: false,
+                source_prop_id: None,
             });
             continue;
         }
@@ -332,6 +333,7 @@ fn load_character_cached(
                 detachable_panel: None,
                 crew_role: opts.crew_role,
                 is_rearview_mirror: false,
+                source_prop_id: None,
             });
         }
     }

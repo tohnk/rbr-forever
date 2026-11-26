@@ -413,6 +413,35 @@ impl StageSession {
         (pos, fwd, StageEvent::CallForHelpReset { penalty_s })
     }
 
+    /// Automatic spectator-zone safety recovery (`RBR!0x004e8fa0`): returns the car to the nearest
+    /// driveline centerline point and applies the `+5s` recovery penalty while running.
+    pub fn trigger_spectator_recovery(&mut self) -> (Vec3, Vec3, StageEvent) {
+        let penalty_s = if matches!(self.phase, StagePhase::Running) {
+            self.penalties_s += CALL_FOR_HELP_PENALTY_S;
+            self.resets_count += 1;
+            CALL_FOR_HELP_PENALTY_S
+        } else {
+            0.0
+        };
+
+        let (pos, fwd) = self
+            .driveline
+            .sample_at_distance(self.projection.distance_m)
+            .unwrap_or((self.projection.nearest_point, self.projection.forward_tangent));
+
+        self.pacenotes.seek_to_distance(self.projection.distance_m);
+        self.prev_vel_phys = Vec3::ZERO;
+        if penalty_s > 0.0 {
+            self.banner = Some(StageBanner {
+                title: "SPECTATOR ZONE".to_string(),
+                subtitle: format!("+{penalty_s:.0}s PENALTY"),
+                kind: BannerKind::Warning,
+                remaining_s: 2.5,
+            });
+        }
+        (pos, fwd, StageEvent::CallForHelpReset { penalty_s })
+    }
+
     /// Records a mid-stage roadside spare-wheel change, applying `+90 s` per replaced tyre while
     /// the stage clock is running and displaying a confirmation banner.
     pub fn apply_spare_tyre_change(&mut self, tyres_changed: u8) -> StageEvent {
@@ -778,6 +807,17 @@ mod tests {
             call2.len(),
             1,
             "reversing well behind a pacenote must rewind and re-emit on re-approach"
+        );
+
+        // Spectator-zone recovery applies `+5s` penalty while running and displays SPECTATOR ZONE banner.
+        let prev_pen = sess.penalties_s;
+        let (respawn_pos, _respawn_fwd, ev) = sess.trigger_spectator_recovery();
+        assert!((sess.penalties_s - (prev_pen + CALL_FOR_HELP_PENALTY_S)).abs() < 1e-4);
+        assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if penalty_s > 0.0));
+        assert!(respawn_pos.is_finite());
+        assert_eq!(
+            sess.banner.as_ref().map(|b| b.title.as_str()),
+            Some("SPECTATOR ZONE")
         );
     }
 }

@@ -44,6 +44,7 @@ struct BatchAccum {
     specular_color: [f32; 3],
     specular_power: f32,
     alpha_cutout: bool,
+    source_prop_id: Option<u32>,
 }
 
 impl BatchAccum {
@@ -118,12 +119,46 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
 
     // Cache decoded `.x` meshes since multiple `Object_*` entries can reference the same mesh.
     let mut mesh_cache: HashMap<String, Option<XMesh>> = HashMap::new();
-    // Spatial + material + LOD-tier draw batch key: (mat_key, grid_x, grid_z, lod_tier)
-    // Smaller spatial cells (120 m terrain, 80 m props/foliage) enable high-ratio 6-plane
-    // frustum culling on dense BTB/RX stages (e.g., Bareyo / Bareyo II) while preserving low draw counts.
-    let mut batches: BTreeMap<(String, i32, i32, u8), BatchAccum> = BTreeMap::new();
+    // Spatial + material + LOD-tier (+ optional movable KSH prop ID) draw batch key.
+    // Keeping visible `CollisionModel == 1` instances unmerged under `Some(prop_id)` allows
+    // `Renderer::set_knocked_props` to hide each knocked static prop cleanly on dynamic handoff.
+    let mut batches: BTreeMap<(String, i32, i32, u8, Option<u32>), BatchAccum> = BTreeMap::new();
+    // Tracks the exact same `next_prop_id` counter over `CollisionModel == 1 | 2` as
+    // `StageCollision::load_btb_stage` (`rbr_rx.dll!0x1001dee0`).
+    let mut next_prop_id = 1u32;
 
     for obj in &btb.objects {
+        let mut loaded_xforms: Option<Vec<[f32; 16]>> = None;
+        let prop_id_base = if obj.collision_model == 1 || obj.collision_model == 2 {
+            let has_col_bounds = if obj.col_box.is_some() {
+                true
+            } else {
+                mesh_cache
+                    .entry(obj.file_stem.clone())
+                    .or_insert_with(|| {
+                        objs_zip
+                            .read_by_basename(&format!("{}.x", obj.file_stem))
+                            .and_then(|raw| XMesh::parse(&raw).ok())
+                    })
+                    .as_ref()
+                    .is_some_and(|m| !m.positions.is_empty())
+            };
+            if has_col_bounds {
+                let xforms = objs_zip
+                    .read_by_basename(&format!("{}.xform", obj.xform_stem))
+                    .and_then(|raw| parse_xforms(&raw).ok())
+                    .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array()]);
+                let base = next_prop_id;
+                next_prop_id = next_prop_id.saturating_add(xforms.len() as u32);
+                loaded_xforms = Some(xforms);
+                Some(base)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if !obj.visible {
             continue;
         }
@@ -138,10 +173,12 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
             continue;
         };
 
-        let xforms = objs_zip
-            .read_by_basename(&format!("{}.xform", obj.xform_stem))
-            .and_then(|raw| parse_xforms(&raw).ok())
-            .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array()]);
+        let xforms = loaded_xforms.unwrap_or_else(|| {
+            objs_zip
+                .read_by_basename(&format!("{}.xform", obj.xform_stem))
+                .and_then(|raw| parse_xforms(&raw).ok())
+                .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array()])
+        });
 
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
         let (lod_tier, lod, obj_max_dist) = if is_terrain || obj.lod_out <= 0.0 || obj.lod_out >= 1200.0 {
@@ -159,7 +196,12 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
 
         // `rbr_rx.dll!0x1001dc40` (`ReadClones`): instance count comes from `.xform` byte
         // size (`len / 64`), ignoring stale `cloneCount` values in `objectlist.ini`.
-        for raw_xf in &xforms {
+        for (inst_i, raw_xf) in xforms.iter().enumerate() {
+            let instance_prop_id = if obj.collision_model == 1 {
+                prop_id_base.map(|base| base.saturating_add(inst_i as u32))
+            } else {
+                None
+            };
             let mat4 = Mat4::from_cols_array(raw_xf);
             let flip_winding = mat4.determinant() < 0.0;
 
@@ -191,6 +233,7 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                     cell_x,
                     cell_z,
                     lod_tier,
+                    instance_prop_id,
                 );
                 let batch = batches.entry(batch_key).or_insert_with(|| {
                     let (
@@ -296,6 +339,7 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                         specular_color,
                         specular_power,
                         alpha_cutout,
+                        source_prop_id: instance_prop_id,
                     }
                 });
                 if obj_max_dist == 0.0 {
@@ -425,6 +469,7 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
             detachable_panel: None,
             crew_role: None,
             is_rearview_mirror: false,
+            source_prop_id: batch.source_prop_id,
         });
     }
 
@@ -454,4 +499,76 @@ fn decode_btb_texture(tex_zip: &mut BtbZipBundle, basename_lower: &str) -> Optio
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn minimal_x_mesh_bytes() -> Vec<u8> {
+        let mut b = b"xof 0303bin 0032".to_vec();
+        b.extend(1u16.to_le_bytes());
+        b.extend(4u32.to_le_bytes());
+        b.extend(b"Mesh");
+        b.extend(10u16.to_le_bytes());
+        b.extend(3u16.to_le_bytes());
+        b.extend(3u32.to_le_bytes());
+        b.extend(7u16.to_le_bytes());
+        b.extend(9u32.to_le_bytes());
+        for f in [-1.0f32, 0.0, -1.0, 1.0, 0.0, -1.0, 0.0, 1.0, 1.0] {
+            b.extend(f.to_le_bytes());
+        }
+        b.extend(6u16.to_le_bytes());
+        b.extend(5u32.to_le_bytes());
+        for i in [1u32, 3, 0, 1, 2] {
+            b.extend(i.to_le_bytes());
+        }
+        b.extend(11u16.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn visible_movable_ksh_prop_emits_unbatched_source_prop_id_matching_physics() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("btb_prop_id_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Objects")).unwrap();
+        fs::write(dir.join("materials.ini"), "").unwrap();
+        // Object_0: invisible CollisionModel=2 proxy -> consumes prop_id 1
+        // Object_1: visible CollisionModel=1 movable prop with 2 instances -> prop_ids 2 and 3
+        fs::write(
+            dir.join("objectlist.ini"),
+            "[OBJECTS]\nCount=2\n\
+             [Object_0]\nFile=proxy\nXform=proxy\nCollisionModel=2\nVisible=0\ncolBox=2 2 2\n\
+             [Object_1]\nFile=cone\nXform=cone\nCollisionModel=1\nVisible=1\ncolBox=1 1 1\n",
+        )
+        .unwrap();
+        fs::write(dir.join("Objects/cone.x"), minimal_x_mesh_bytes()).unwrap();
+        let xf0: Vec<u8> = Mat4::IDENTITY
+            .to_cols_array()
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        fs::write(dir.join("Objects/proxy.xform"), &xf0).unwrap();
+        let mut xf_two = Vec::new();
+        for x in [2.0f32, 8.0] {
+            for f in Mat4::from_translation(Vec3::new(x, 0.0, 0.0)).to_cols_array() {
+                xf_two.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        fs::write(dir.join("Objects/cone.xform"), &xf_two).unwrap();
+
+        let scene = load_btb_stage(&dir).expect("load synthetic BTB stage");
+        let prop_ids: Vec<u32> = scene
+            .draws
+            .iter()
+            .filter_map(|d| d.source_prop_id)
+            .collect();
+        assert_eq!(prop_ids, vec![2, 3]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

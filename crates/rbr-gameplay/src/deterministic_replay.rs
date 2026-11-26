@@ -118,23 +118,24 @@ pub fn simulate_rpl_deterministically(
         applied_embedded_setup = true;
     }
 
-    let input_hz = rpl.input_hz().clamp(30, 300);
-    // Exact integer substep cadence: 300 Hz native -> 1 substep, stock 100 Hz -> 3 substeps.
-    let substeps_per_input = (300u32.div_ceil(input_hz)).clamp(1, 10) as usize;
+    let input_hz = rpl.input_hz().clamp(1, 10_000);
+    // Exact rational `300 / input_hz` tick accumulator so arbitrary input rates (100, 120, 240,
+    // 300, 600 Hz, etc.) advance `FIXED_DT = 1/300 s` with zero long-term cadence drift.
+    let substeps_per_input = ((300u32 + input_hz / 2) / input_hz).max(1) as usize;
     let effective_sample_hz = opts.sample_hz.clamp(5.0, 300.0);
     let sample_stride_steps = ((300.0 / effective_sample_hz).round() as usize).max(1);
     let max_input_frames = opts.max_input_frames.unwrap_or(5_000_000).min(5_000_000);
 
-    let est_frames = (rpl.expanded_frame_count() as usize)
-        .min(max_input_frames)
-        .saturating_mul(substeps_per_input)
-        / sample_stride_steps
-        + 2;
+    let est_steps = ((u64::from(rpl.expanded_frame_count()).min(max_input_frames as u64) as u128
+        * 300)
+        / u128::from(input_hz))
+    .min(usize::MAX as u128) as usize;
+    let est_frames = est_steps / sample_stride_steps + 2;
     let mut frames = Vec::with_capacity(est_frames.min(100_000));
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
 
     // Frame 0 initial pose
-    push_replay_sample(&mut frames, &mut hash, &sim, CarInputs::default(), 0.0);
+    let mut last_sampled_fp = push_replay_sample(&mut frames, &mut hash, &sim, CarInputs::default(), 0.0);
 
     let mut input_frames_simulated = 0usize;
     let mut physics_steps_simulated = 0usize;
@@ -142,6 +143,8 @@ pub fn simulate_rpl_deterministically(
     let mut max_speed_kmh = 0.0f32;
     let mut distance_traveled_m = 0.0f32;
     let mut prev_pos = sim.state.cog_pos_phys;
+    let mut tick_acc: u64 = 0;
+    let hz_u64 = u64::from(input_hz);
 
     'packets: for pkt in &rpl.packets {
         let ctrl = pkt.decode_controls();
@@ -177,7 +180,9 @@ pub fn simulate_rpl_deterministically(
                 ..CarInputs::default()
             };
 
-            for _ in 0..substeps_per_input {
+            tick_acc = tick_acc.saturating_add(300);
+            while tick_acc >= hz_u64 {
+                tick_acc -= hz_u64;
                 sim.step_fixed_once(stage, car_in);
                 physics_steps_simulated += 1;
                 let pos = sim.state.cog_pos_phys;
@@ -186,7 +191,7 @@ pub fn simulate_rpl_deterministically(
                 max_speed_kmh = max_speed_kmh.max(sim.state.speed_kmh);
                 if physics_steps_simulated.is_multiple_of(sample_stride_steps) {
                     let t_s = physics_steps_simulated as f32 * FIXED_DT;
-                    push_replay_sample(&mut frames, &mut hash, &sim, car_in, t_s);
+                    last_sampled_fp = push_replay_sample(&mut frames, &mut hash, &sim, car_in, t_s);
                 }
             }
 
@@ -196,7 +201,8 @@ pub fn simulate_rpl_deterministically(
 
     let duration_s = physics_steps_simulated as f32 * FIXED_DT;
     let last_t = frames.last().map_or(0.0, |f| f.time_s);
-    if (duration_s - last_t).abs() > 1e-4 {
+    let final_fp = sim.state.fingerprint();
+    if (duration_s - last_t).abs() > 1e-4 || final_fp != last_sampled_fp {
         push_replay_sample(&mut frames, &mut hash, &sim, CarInputs::default(), duration_s);
     }
 
@@ -280,7 +286,7 @@ fn push_replay_sample(
     sim: &VehicleSim,
     inputs: CarInputs,
     time_s: f32,
-) {
+) -> VehicleStateFingerprint {
     let st = &sim.state;
     let surface_id = st
         .wheels
@@ -303,8 +309,10 @@ fn push_replay_sample(
         wheel_spin: std::array::from_fn(|i| st.wheels[i].spin_angle),
         wheel_jounce: std::array::from_fn(|i| st.wheels[i].visual_jounce_z),
     };
-    fold_fingerprint(hash, &st.fingerprint());
+    let fp = st.fingerprint();
+    fold_fingerprint(hash, &fp);
     frames.push(frame);
+    fp
 }
 
 fn fnv1a_u32(hash: &mut u64, val: u32) {
@@ -335,7 +343,13 @@ fn fold_fingerprint(hash: &mut u64, fp: &VehicleStateFingerprint) {
     for v in fp.wheel_spin_bits {
         fnv1a_u32(hash, v);
     }
+    for v in fp.wheel_omega_bits {
+        fnv1a_u32(hash, v);
+    }
     for v in fp.wheel_comp_bits {
+        fnv1a_u32(hash, v);
+    }
+    for v in fp.wheel_comp_vel_bits {
         fnv1a_u32(hash, v);
     }
 }
@@ -557,5 +571,106 @@ mod tests {
             report.run_a.trajectory_hash_u64,
             report.bitwise_identical,
         );
+    }
+
+    #[test]
+    fn non_divisor_and_high_input_hz_replays_at_exact_300hz_cadence_and_preserves_flags() {
+        let cfg_doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = rbr_physics::CarPhysicsConfig::from_documents(
+            "RateTest".into(),
+            StageSurface::Gravel,
+            &cfg_doc,
+            &cfg_doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let stage = flat_test_stage_with_surfaces(0, SurfaceDatabase::default());
+        let tyre = TyreCompound::default_for(StageSurface::Gravel);
+
+        for hz in [1u32, 29, 30, 100, 120, 240, 300, 600, 601, 10_000] {
+            let mut rec = RplInputRecorder::new();
+            for frame_i in 0..hz {
+                let mut ctrl = RplControlFrame {
+                    throttle: 0.4,
+                    ..RplControlFrame::default()
+                };
+                // Place a one-shot shift flag on frame 0 (which emits 0 physics ticks at >=600 Hz!).
+                if frame_i == 0 {
+                    ctrl.flags = RPL_FLAG_SHIFT_UP;
+                }
+                rec.push_frame(ctrl, [0.0; 3]);
+            }
+            let rpl = RplReplayFile::parse(
+                &rec.finish("RateTest", 1, 0, 0, 0, hz, None).encode_v8(),
+            )
+            .expect("parse v8 rpl");
+            assert_eq!(rpl.input_hz(), hz, "round-tripped input_hz mismatch for {hz}");
+            let res = simulate_rpl_deterministically(
+                &rpl,
+                &stage,
+                &cfg,
+                tyre.clone(),
+                Vec3::ZERO,
+                Vec3::NEG_Y,
+                &DeterministicReplayConfig::new("flat", "car", "pack"),
+            );
+            assert_eq!(
+                res.summary.physics_steps_simulated, 300,
+                "1s at {hz} Hz must simulate exactly 300 physics steps"
+            );
+            assert!(
+                (res.summary.duration_s - 1.0).abs() < 1e-4,
+                "1s at {hz} Hz must have duration 1.0s, got {}",
+                res.summary.duration_s
+            );
+            assert_eq!(
+                res.summary.shift_events, 1,
+                "one-shot shift flag on frame 0 at {hz} Hz must not be dropped"
+            );
+        }
+
+        // Trailing zero-tick respawn at 600 Hz must be captured in both recording bytes and trajectory hash.
+        let run_tail = |tail_flags: u8| {
+            let mut rec = RplInputRecorder::new();
+            for _ in 0..120 {
+                rec.push_frame(
+                    RplControlFrame {
+                        throttle: 1.0,
+                        ..RplControlFrame::default()
+                    },
+                    [0.0; 3],
+                );
+            }
+            rec.push_frame(
+                RplControlFrame {
+                    flags: tail_flags,
+                    ..RplControlFrame::default()
+                },
+                [0.0; 3],
+            );
+            let rpl = RplReplayFile::parse(&rec.finish("Tail", 1, 0, 0, 0, 600, None).encode_v8())
+                .unwrap();
+            let mut opts = DeterministicReplayConfig::new("flat", "car", "pack");
+            opts.sample_hz = 300.0;
+            simulate_rpl_deterministically(
+                &rpl,
+                &stage,
+                &cfg,
+                tyre.clone(),
+                Vec3::ZERO,
+                Vec3::NEG_Y,
+                &opts,
+            )
+        };
+        let no_respawn = run_tail(0);
+        let with_respawn = run_tail(RPL_FLAG_RESPAWN);
+        assert_eq!(with_respawn.summary.physics_steps_simulated, 60);
+        assert_ne!(no_respawn.summary.final_fingerprint, with_respawn.summary.final_fingerprint);
+        assert_ne!(
+            no_respawn.summary.trajectory_hash_u64,
+            with_respawn.summary.trajectory_hash_u64
+        );
+        assert_ne!(no_respawn.recording.encode(), with_respawn.recording.encode());
     }
 }

@@ -80,8 +80,10 @@ pub struct VehicleDamageState {
     pub aero_rear_damage: u8,
     /// Per-wheel suspension damper thermal/impact fade in `[0.0, 1.0]` (`RBR!0x0052dbd0`, `0x0052e090`).
     pub damper_fade: [f32; 4],
-    /// Per-wheel strut top-mount deformation damage in `[0.0, 1.0]` (`RBR!0x0053dd30`, `0x0053ab90`).
+    /// Per-wheel strut top-mount vertical deformation damage in `[0.0, 1.0]` (`RBR!0x0053dd30`, `0x0053ab90` `[+0x00]`).
     pub top_mount_damage: [f32; 4],
+    /// Per-wheel strut top-mount lateral deformation damage in `[0.0, 1.0]` (`RBR!0x0053ab90` `[+0x04]`).
+    pub top_mount_damage_side: [f32; 4],
     /// Per-wheel lateral axle impact damage in `[0.0, 1.0]` (`RBR!0x0053dd30`, `NGP!0x10187170`).
     pub wheel_axial_damage: [f32; 4],
     /// Per-wheel hub bending damage in `[-1.0, 1.0]` tilting wheel axis inclination (`RBR!0x0053ac50`, `0x0053ab00`).
@@ -117,6 +119,7 @@ impl Default for VehicleDamageState {
             aero_rear_damage: 0,
             damper_fade: [0.0; 4],
             top_mount_damage: [0.0; 4],
+            top_mount_damage_side: [0.0; 4],
             wheel_axial_damage: [0.0; 4],
             hub_damage: [0.0; 4],
             deform_zones: [0.0; 64],
@@ -401,7 +404,9 @@ impl VehicleDamageState {
             RepairChannel::Gearbox => (1.0 - self.gearbox_health).clamp(0.0, 1.0),
             RepairChannel::Clutch => (1.0 - self.clutch_health).clamp(0.0, 1.0),
             RepairChannel::Damper(wi) => self.damper_fade[wi].clamp(0.0, 1.0),
-            RepairChannel::TopMount(wi) => self.top_mount_damage[wi].clamp(0.0, 1.0),
+            RepairChannel::TopMount(wi) => self.top_mount_damage[wi]
+                .max(self.top_mount_damage_side[wi])
+                .clamp(0.0, 1.0),
             RepairChannel::WheelHub(wi) => self.wheel_axial_damage[wi]
                 .max(self.hub_damage[wi].abs())
                 .clamp(0.0, 1.0),
@@ -499,6 +504,7 @@ impl VehicleDamageState {
             }
             RepairChannel::TopMount(wi) => {
                 self.top_mount_damage[wi] = 0.0;
+                self.top_mount_damage_side[wi] = 0.0;
             }
             RepairChannel::WheelHub(wi) => {
                 self.wheel_axial_damage[wi] = 0.0;

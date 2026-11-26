@@ -15,7 +15,7 @@
 mod input;
 mod menu;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -396,6 +396,7 @@ struct DrivingRig {
     night_dusk: f32,
     headlights_auto_night: bool,
     prev_detached_panels: [bool; 7],
+    spectator_reset_cooldown_s: f32,
 }
 
 struct ReplayRig {
@@ -686,6 +687,7 @@ fn build_driving_rig(
     let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, cli.width));
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, cli.width));
     let prev_gear_idx = sim.state.gear_idx;
+    let prev_detached_panels = sim.state.damage.panel_detached;
 
     Ok((
         DrivingRig {
@@ -726,7 +728,8 @@ fn build_driving_rig(
             weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
             night_dusk: cli.night_dusk,
             headlights_auto_night: false,
-            prev_detached_panels: [false; 7],
+            prev_detached_panels,
+            spectator_reset_cooldown_s: 0.0,
         },
         tyre_kind,
         ghost_car_sgc,
@@ -1496,6 +1499,7 @@ fn sync_renderer_to_sim(
         }
     }
     renderer.set_detached_panels(detached_panels);
+    renderer.set_knocked_props(rig.sim.knocked_props());
     renderer.update_dynamic_props(&prop_items);
     renderer.update_car_deformation(&st.damage.deform_zones, st.damage.deform_revision);
 
@@ -2729,6 +2733,7 @@ impl ViewerApp {
                             }
                             if let Some(dmg) = initial_damage {
                                 rig.sim.set_stage_start_damage(*dmg);
+                                rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
                             }
                             if let Some(grec) = ghost_recording {
                                 rig.ghost = Some(ReplayPlayer::new(*grec, false));
@@ -2881,7 +2886,8 @@ impl ViewerApp {
             rig.session.reset();
             rig.recorder.reset();
             rig.pb_submitted = false;
-            rig.prev_detached_panels = [false; 7];
+            rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
+            rig.spectator_reset_cooldown_s = 0.0;
             if let Some(audio) = rig.audio.as_mut() {
                 audio.reset_stage_audio();
             }
@@ -3082,7 +3088,18 @@ impl ViewerApp {
                 rig.gear_shift_timer_s = (rig.gear_shift_timer_s - dt).max(0.0);
             }
 
-            let events = rig.session.update(&rig.sim.state, &inputs, dt);
+            let mut events = rig.session.update(&rig.sim.state, &inputs, dt);
+            rig.spectator_reset_cooldown_s = (rig.spectator_reset_cooldown_s - dt).max(0.0);
+            if matches!(rig.session.phase, StagePhase::Running)
+                && rig.sim.state.spectator_zone_hit
+                && rig.spectator_reset_cooldown_s <= 0.0
+            {
+                let (pos, fwd, ev) = rig.session.trigger_spectator_recovery();
+                rig.sim
+                    .reset_to_pose(&rig.stage_collision, pos, fwd, false);
+                rig.spectator_reset_cooldown_s = 1.5;
+                events.push(ev);
+            }
             if matches!(rig.session.phase, StagePhase::Running) {
                 rig.recorder
                     .record_step(rig.session.race_time_s, &rig.sim.state, &inputs, dt);
@@ -3245,13 +3262,12 @@ impl ViewerApp {
                 // Stereo trackside wall/bank early reflections (`RBR!0x004b1bc0`: "Reflection L"/"R").
                 let probe_origin = rig.sim.state.cog_pos_phys + Vec3::Z * 0.9;
                 let left_phys = (rig.sim.state.orientation_phys * Vec3::X).normalize_or(Vec3::X);
-                let empty_ignored = BTreeSet::new();
                 let refl_l = rig
                     .stage_collision
                     .raycast_chassis_segment(
                         probe_origin,
                         probe_origin + left_phys * 14.0,
-                        &empty_ignored,
+                        rig.sim.knocked_props(),
                     )
                     .map_or(0.0, |h| (1.0 - h.surface.t).clamp(0.0, 1.0));
                 let refl_r = rig
@@ -3259,7 +3275,7 @@ impl ViewerApp {
                     .raycast_chassis_segment(
                         probe_origin,
                         probe_origin - left_phys * 14.0,
-                        &empty_ignored,
+                        rig.sim.knocked_props(),
                     )
                     .map_or(0.0, |h| (1.0 - h.surface.t).clamp(0.0, 1.0));
 

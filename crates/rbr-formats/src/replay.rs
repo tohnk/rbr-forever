@@ -1187,8 +1187,12 @@ impl RplInputRecorder {
         input_hz: u32,
         embedded_setup_lsp: Option<String>,
     ) -> RplReplayFile {
-        // Store native input tick rate in `metadata_words[4]` (stock RBR files leave this 0 -> 100 Hz).
-        let metadata_words = [0, 0, 0, 0, input_hz, 0];
+        let hz = input_hz.clamp(1, 10_000);
+        // Preserve legacy `30..=600` tag in `metadata_words[4]` while avoiding collisions with
+        // native `RainAmount` (`f32`) or small stock values outside `30..=600`; the exact rate
+        // in `1..=10_000` Hz is stored unambiguously in the `RBRX` v2 extension trailer.
+        let legacy_tag = if (30..=600).contains(&hz) { hz } else { 0 };
+        let metadata_words = [0, 0, 0, 0, legacy_tag, 0];
         RplReplayFile {
             checksum: 0,
             declared_size: 0,
@@ -1204,6 +1208,7 @@ impl RplInputRecorder {
             has_damage_block: true,
             embedded_setup_lsp,
             wet_water_override: None,
+            input_hz_override: (!(30..=600).contains(&hz)).then_some(hz),
         }
     }
 }
@@ -1235,6 +1240,9 @@ pub struct RplReplayFile {
     /// Optional explicit `.col` v4 wet-only water activation override stored in a trailing
     /// `RBRX` extension block (leaving all native header fields untouched).
     pub wet_water_override: Option<bool>,
+    /// Optional explicit recording tick rate (`1..=10_000` Hz) stored in an `RBRX` v2 trailer
+    /// without repurposing native `RainAmount` (`metadata_words[4]`).
+    pub input_hz_override: Option<u32>,
 }
 
 impl RplReplayFile {
@@ -1347,7 +1355,7 @@ impl RplReplayFile {
         let tail = &data[r.pos()..declared_len];
         let has_damage_block = tail.starts_with(DMGH_MAGIC);
         let (embedded_setup_lsp, setup_end) = extract_embedded_car_setup_lsp(tail);
-        let wet_water_override = extract_rbrx_wet_water_override(&tail[setup_end..]);
+        let (wet_water_override, input_hz_override) = extract_rbrx_extensions(&tail[setup_end..]);
 
         Ok(Self {
             checksum,
@@ -1364,6 +1372,7 @@ impl RplReplayFile {
             has_damage_block,
             embedded_setup_lsp,
             wet_water_override,
+            input_hz_override,
         })
     }
 
@@ -1419,7 +1428,17 @@ impl RplReplayFile {
             out.extend_from_slice(lsp_bytes);
             out.push(0);
         }
-        if let Some(active) = self.wet_water_override {
+        if let Some(hz) = self.input_hz_override {
+            let clamped_hz = hz.clamp(1, 10_000);
+            let mut flags: u32 = 4;
+            if let Some(active) = self.wet_water_override {
+                flags |= 1 | if active { 2 } else { 0 };
+            }
+            out.extend_from_slice(RBRX_MAGIC);
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&clamped_hz.to_le_bytes());
+        } else if let Some(active) = self.wet_water_override {
             let flags: u32 = 1 | if active { 2 } else { 0 };
             out.extend_from_slice(RBRX_MAGIC);
             out.extend_from_slice(&1u32.to_le_bytes());
@@ -1440,10 +1459,13 @@ impl RplReplayFile {
             .fold(0u32, |acc, p| acc.saturating_add(u32::from(p.repeat_count)))
     }
 
-    /// Input recording tick rate in Hz (`metadata_words[4]` if tagged in `30..=600`, else stock
-    /// RBR 1.02 `100` Hz).
+    /// Input recording tick rate in Hz (`RBRX` v2 `input_hz_override` in `1..=10_000` when
+    /// present, otherwise legacy `metadata_words[4]` if in `30..=600`, else stock RBR 1.02 `100` Hz).
     #[must_use]
     pub fn input_hz(&self) -> u32 {
+        if let Some(hz) = self.input_hz_override {
+            return hz.clamp(1, 10_000);
+        }
         let tagged = self.metadata_words[4];
         if (30..=600).contains(&tagged) {
             tagged
@@ -1564,21 +1586,31 @@ fn extract_embedded_car_setup_lsp(tail: &[u8]) -> (Option<String>, usize) {
     (Some(decode_latin1(&slice[..end])), start + end)
 }
 
-fn extract_rbrx_wet_water_override(after_setup: &[u8]) -> Option<bool> {
-    if after_setup.len() < 12 {
-        return None;
+fn extract_rbrx_extensions(after_setup: &[u8]) -> (Option<bool>, Option<u32>) {
+    if after_setup.len() >= 16 {
+        let blk = &after_setup[after_setup.len() - 16..];
+        if &blk[0..4] == RBRX_MAGIC {
+            let ver = u32::from_le_bytes(blk[4..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(blk[8..12].try_into().unwrap());
+            let hz = u32::from_le_bytes(blk[12..16].try_into().unwrap());
+            if ver == 2 {
+                let wet = ((flags & 1) != 0).then_some((flags & 2) != 0);
+                let rate = ((flags & 4) != 0 && (1..=10_000).contains(&hz)).then_some(hz);
+                return (wet, rate);
+            }
+        }
     }
-    let blk = &after_setup[after_setup.len() - 12..];
-    if &blk[0..4] != RBRX_MAGIC {
-        return None;
+    if after_setup.len() >= 12 {
+        let blk = &after_setup[after_setup.len() - 12..];
+        if &blk[0..4] == RBRX_MAGIC {
+            let ver = u32::from_le_bytes(blk[4..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(blk[8..12].try_into().unwrap());
+            if ver == 1 && (flags & 1) != 0 {
+                return (Some((flags & 2) != 0), None);
+            }
+        }
     }
-    let ver = u32::from_le_bytes(blk[4..8].try_into().unwrap());
-    let flags = u32::from_le_bytes(blk[8..12].try_into().unwrap());
-    if ver == 1 && (flags & 1) != 0 {
-        Some((flags & 2) != 0)
-    } else {
-        None
-    }
+    (None, None)
 }
 
 #[cfg(test)]
@@ -1713,5 +1745,22 @@ mod tests {
         assert!(!expanded[16].shift_up());
         assert!(expanded[16].steer > 0.3);
         assert!(parsed.embedded_setup_lsp.is_some());
+
+        // `RBRX` v2 round-trips full `1..=10_000` Hz + `wet_water_override` without misinterpreting
+        // stock rain metadata (`metadata_words[4]` outside `30..=600` without `RBRX` -> 100 Hz).
+        for hz in [1u32, 29, 601, 10_000] {
+            let mut r = rec.finish("RateExt", 71, 5, 0, 0, hz, None);
+            r.set_wet_water_override(true);
+            let p = RplReplayFile::parse(&r.encode_v8()).expect("parse RBRX v2");
+            assert_eq!(p.input_hz(), hz);
+            assert_eq!(p.wet_water_override, Some(true));
+            assert_eq!(p.metadata_words[4], 0);
+        }
+        let mut stock_rain = parsed.clone();
+        stock_rain.input_hz_override = None;
+        for raw in [0u32, 1, 2, 29, 0.5f32.to_bits(), 1.0f32.to_bits(), 10_000] {
+            stock_rain.metadata_words[4] = raw;
+            assert_eq!(stock_rain.input_hz(), 100);
+        }
     }
 }

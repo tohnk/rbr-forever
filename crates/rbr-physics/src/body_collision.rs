@@ -21,7 +21,7 @@
 
 use std::collections::BTreeSet;
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{DQuat, DVec3, Mat4, Quat, Vec2, Vec3};
 use rbr_formats::sgc::SgcDetachablePanelKind;
 
 use crate::body_to_render_mat4;
@@ -171,13 +171,31 @@ pub fn push_dynamic_prop(props: &mut Vec<DynamicPropBody>, body: DynamicPropBody
 
 /// Steps all active 6-DOF tumbling breakable props and detached car panels under gravity,
 /// terrain bounce/restitution, Coulomb ground friction, and settle-sleep damping.
+///
+/// Non-finite or non-positive `dt` values are rejected without mutating any body. Support casts
+/// sweep strictly from the body's previous vertical footprint downward so props never teleport
+/// onto overhead bridge decks or roofs.
 pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision, dt: f32) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    let dt = dt.min(0.05);
     let gravity_z = stage.surfaces().gravity_z;
     for body in props.iter_mut() {
+        if !(body.pos_phys.is_finite()
+            && body.vel_phys.is_finite()
+            && body.ang_vel_phys.is_finite()
+            && body.half_extents.is_finite())
+        {
+            continue;
+        }
         body.age_s += dt;
         if body.settled {
             continue;
         }
+
+        let prev_pos = body.pos_phys;
+        let rot0 = crate::collision::normalize_quat_or_identity(body.rot_phys);
 
         body.vel_phys.z += gravity_z * dt;
         // Mild aerodynamic drag on flying panels/posts.
@@ -186,19 +204,33 @@ pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision,
         body.pos_phys += body.vel_phys * dt;
 
         let w = body.ang_vel_phys;
-        let dq = Quat::from_xyzw(w.x * 0.5 * dt, w.y * 0.5 * dt, w.z * 0.5 * dt, 0.0) * body.rot_phys;
-        body.rot_phys = (body.rot_phys + dq).normalize();
+        let dq = Quat::from_xyzw(w.x * 0.5 * dt, w.y * 0.5 * dt, w.z * 0.5 * dt, 0.0) * rot0;
+        let next_rot = rot0 + dq;
+        let next_lsq = next_rot.length_squared();
+        body.rot_phys = if next_lsq.is_finite() && next_lsq > 1e-12 {
+            next_rot * next_lsq.sqrt().recip()
+        } else {
+            rot0
+        };
 
         // Approximate bottom support radius along world Z from oriented box half-extents.
         let r_x = body.rot_phys * Vec3::X;
         let r_y = body.rot_phys * Vec3::Y;
         let r_z = body.rot_phys * Vec3::Z;
-        let support_z = (r_x.z.abs() * body.half_extents.x
-            + r_y.z.abs() * body.half_extents.y
-            + r_z.z.abs() * body.half_extents.z)
+        let support_z = (r_x.z.abs() * body.half_extents.x.abs()
+            + r_y.z.abs() * body.half_extents.y.abs()
+            + r_z.z.abs() * body.half_extents.z.abs())
             .max(0.06);
 
-        if let Some(hit) = stage.ground_below(body.pos_phys.x, body.pos_phys.y, body.pos_phys.z + 1.0)
+        // Sweep from the body's previous center (plus modest embedded tolerance) down through the
+        // predicted bottom footprint so overhead decks above the prop are never hit.
+        let sweep_top_z = prev_pos.z + support_z.min(0.35);
+        let sweep_bot_z = body.pos_phys.z - support_z - 0.02;
+        if sweep_top_z > sweep_bot_z
+            && let Some(hit) = stage.raycast_segment(
+                Vec3::new(prev_pos.x, prev_pos.y, sweep_top_z),
+                Vec3::new(body.pos_phys.x, body.pos_phys.y, sweep_bot_z),
+            )
         {
             let min_z = hit.position.z + support_z;
             if body.pos_phys.z <= min_z {
@@ -228,8 +260,13 @@ pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision,
 
 /// Minimum effective inverse reduced mass (`MinInvEffRedMass` in `Physics/physics.lsp`).
 pub const MIN_INV_EFF_RED_MASS: f32 = 1.0e-5;
-/// RBR angular collision impulse damping factor (`RichardBurnsRally_SSE.exe!0x0052a0e0` lines 93-96).
+/// RBR angular collision impulse damping factor (`RichardBurnsRally_SSE.exe!0x0052a0e0` lines 93-96
+/// and `0x0052a500` effective inverse mass scaling).
 pub const ANGULAR_IMPULSE_SCALE: f32 = 0.6;
+/// Minimum normal closing speed (m/s) required for hard collision impulse on static contacts
+/// (`RichardBurnsRally_SSE.exe!0x004fc1a0` lines 51-56: `v_n < -1.0` unless both dynamic-body flags
+/// `0x800` and `0x1000` are set).
+pub const STATIC_HARD_CONTACT_MIN_APPROACH_MPS: f32 = 1.0;
 /// Maximum position depenetration correction per physics substep (`RichardBurnsRally_SSE.exe!0x004fb890`).
 pub const MAX_PENETRATION_CORRECTION_M: f32 = 0.03;
 /// Minimum normal impulse (N·s) that registers as a discrete damage/audio impact event
@@ -335,11 +372,15 @@ fn world_inv_inertia_mul(rot: Quat, inv_inertia_local: Vec3, v_world: Vec3) -> V
 }
 
 /// Solves one hard rigid-body collision impulse with speed-blended restitution and coupled
-/// Coulomb tangential friction (`RichardBurnsRally_SSE.exe!0x004fc1a0` + `0x0052a0e0`).
+/// Coulomb tangential friction (`RichardBurnsRally_SSE.exe!0x004fc1a0` + `0x0052a500` + `0x0052a0e0`),
+/// applying the static-contact approach gate (`v_n < -1.0 m/s`, `0x004fc1a0` lines 51-56).
+///
+/// For dynamic-vs-dynamic contacts (both `0x800` and `0x1000` flags set, firing for any `v_n < 0.0`),
+/// use [`solve_hard_contact_impulse_classified`].
 ///
 /// Returns `(normal_impulse_ns, applied_impulse_vec)`.
 ///
-/// Provenance: rbr_sse_non4gb:0x004fc1a0, rbr_sse_non4gb:0x004f4390, rbr_sse_non4gb:0x0052a0e0
+/// Provenance: rbr_sse_non4gb:0x004fc1a0, rbr_sse_non4gb:0x004f4390, rbr_sse_non4gb:0x0052a500, rbr_sse_non4gb:0x0052a0e0
 #[allow(clippy::too_many_arguments)]
 pub fn solve_hard_contact_impulse(
     contact_pos: Vec3,
@@ -355,10 +396,74 @@ pub fn solve_hard_contact_impulse(
     linear_vel: &mut Vec3,
     angular_vel: &mut Vec3,
 ) -> (f32, Vec3) {
+    solve_hard_contact_impulse_classified(
+        contact_pos,
+        normal,
+        cog_pos,
+        rot,
+        inv_mass,
+        inv_inertia_local,
+        coll_my_low,
+        coll_my_high,
+        restitution_low,
+        restitution_high,
+        false,
+        linear_vel,
+        angular_vel,
+    )
+}
+
+/// Solves one hard rigid-body collision impulse (`RBR!0x004fc1a0` + `0x0052a500` + `0x0052a0e0`)
+/// with explicit contact-class gating:
+/// - `both_dynamic == false` (static terrain/wall contact): fires only when `v_n < -1.0 m/s`;
+///   slower static contacts rely on `0x0052b9f0` resting penalty.
+/// - `both_dynamic == true` (two-body contact, flags `0x800 | 0x1000`): fires for any `v_n < 0.0`.
+///
+/// Non-finite inputs or degenerate normals return `(0.0, Vec3::ZERO)` without mutating velocities.
+///
+/// Provenance: rbr_sse_non4gb:0x004fc1a0, rbr_sse_non4gb:0x004f4390, rbr_sse_non4gb:0x0052a500, rbr_sse_non4gb:0x0052a0e0
+#[allow(clippy::too_many_arguments)]
+pub fn solve_hard_contact_impulse_classified(
+    contact_pos: Vec3,
+    normal: Vec3,
+    cog_pos: Vec3,
+    rot: Quat,
+    inv_mass: f32,
+    inv_inertia_local: Vec3,
+    coll_my_low: f32,
+    coll_my_high: f32,
+    restitution_low: f32,
+    restitution_high: f32,
+    both_dynamic: bool,
+    linear_vel: &mut Vec3,
+    angular_vel: &mut Vec3,
+) -> (f32, Vec3) {
+    if !(contact_pos.is_finite()
+        && normal.is_finite()
+        && cog_pos.is_finite()
+        && rot.is_finite()
+        && inv_mass.is_finite()
+        && inv_mass >= 0.0
+        && inv_inertia_local.is_finite()
+        && linear_vel.is_finite()
+        && angular_vel.is_finite())
+    {
+        return (0.0, Vec3::ZERO);
+    }
+    let Some(normal) = normal.try_normalize() else {
+        return (0.0, Vec3::ZERO);
+    };
+    let rot = crate::collision::normalize_quat_or_identity(rot);
+    let inv_inertia_local = inv_inertia_local.max(Vec3::ZERO);
+    let mu_low = if coll_my_low.is_finite() { coll_my_low } else { 0.0 };
+    let mu_high = if coll_my_high.is_finite() { coll_my_high } else { 0.0 };
+    let e_low = if restitution_low.is_finite() { restitution_low } else { 0.0 };
+    let e_high = if restitution_high.is_finite() { restitution_high } else { 0.0 };
+
     let r = contact_pos - cog_pos;
     let v_rel = *linear_vel + angular_vel.cross(r);
     let v_n = v_rel.dot(normal);
-    if v_n >= 0.0 {
+    if v_n >= 0.0 || (!both_dynamic && v_n >= -STATIC_HARD_CONTACT_MIN_APPROACH_MPS) {
         return (0.0, Vec3::ZERO);
     }
 
@@ -375,15 +480,17 @@ pub fn solve_hard_contact_impulse(
     // Speed-dependent material interpolation (`FUN_004fc1a0` lines 80-89):
     // `alpha = clamp(-v_n * 0.05, 0..1)` transitions from `low` (0 m/s) to `high` (20 m/s).
     let alpha = (-v_n * 0.05).clamp(0.0, 1.0);
-    let mu = (coll_my_low + (coll_my_high - coll_my_low) * alpha).clamp(0.0, 2.5);
-    let restitution = (restitution_low + (restitution_high - restitution_low) * alpha).clamp(0.0, 0.6);
+    let mu = (mu_low + (mu_high - mu_low) * alpha).clamp(0.0, 2.5);
+    let restitution = (e_low + (e_high - e_low) * alpha).clamp(0.0, 0.6);
 
-    // Effective inverse mass along normal `K_nn` (`FUN_004f4390`, `FUN_0052b990`).
+    // Effective inverse mass along normal `K_nn` (`FUN_004f4390`, `FUN_0052b990`, `FUN_0052a500`:
+    // rotational term scaled by `0.6` to match `0x0052a0e0`'s angular impulse damping).
     let r_x_n = r.cross(normal);
     let k_nn = (inv_mass
-        + world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-            .cross(r)
-            .dot(normal))
+        + ANGULAR_IMPULSE_SCALE
+            * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                .cross(r)
+                .dot(normal))
     .max(MIN_INV_EFF_RED_MASS);
 
     let j_n = -(1.0 + restitution) * v_n / k_nn;
@@ -393,13 +500,15 @@ pub fn solve_hard_contact_impulse(
     if has_tangent {
         let r_x_t = r.cross(t_dir);
         let k_tt = (inv_mass
-            + world_inv_inertia_mul(rot, inv_inertia_local, r_x_t)
-                .cross(r)
-                .dot(t_dir))
+            + ANGULAR_IMPULSE_SCALE
+                * world_inv_inertia_mul(rot, inv_inertia_local, r_x_t)
+                    .cross(r)
+                    .dot(t_dir))
         .max(MIN_INV_EFF_RED_MASS);
-        let k_tn = world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-            .cross(r)
-            .dot(t_dir);
+        let k_tn = ANGULAR_IMPULSE_SCALE
+            * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                .cross(r)
+                .dot(t_dir);
 
         let vt_after_n = k_tn * j_n + vt_len;
         let jt_stick = (vt_after_n / k_tt).abs();
@@ -526,8 +635,9 @@ pub fn apply_zone_impact_damage(
     let def_neighbor = (def_level * 0.65).clamp(0.0, 1.0);
     let accum = |dmg: &mut VehicleDamageState, z: usize, add: f32| {
         let cur = dmg.deform_zones.get(z).copied().unwrap_or(0.0);
-        // Combine monotonic impulse peak (`0x004edee0`) with cumulative repeated-hit fatigue.
-        let next = cur.max(add).max((cur + add * 0.55).min(1.0));
+        // Exact `RBR!0x004edee0`: strictly monotonic peak deformation per zone (no repeated-hit
+        // fatigue inflation under identical impulses).
+        let next = cur.max(add);
         dmg.record_zone_deform(z, next);
     };
 
@@ -761,317 +871,84 @@ pub fn step_chassis_collision(
     next_dynamic_prop_id: &mut u32,
 ) -> ChassisStepReport {
     let mut report = ChassisStepReport::default();
-    let inv_mass = 1.0 / mass_kg.max(1.0);
-    let inv_inertia_local = Vec3::new(
-        1.0 / inertia_diag.x.max(1.0),
-        1.0 / inertia_diag.y.max(1.0),
-        1.0 / inertia_diag.z.max(1.0),
-    );
-    let car_origin = *cog_pos - rot * cog_vf;
-    let probes = build_chassis_probes(bounds, cog_vf);
-
-    // Collect hard-contact penetration push vectors for `FUN_004fb890` position projection.
-    let mut hard_pushes: [Vec3; 24] = [Vec3::ZERO; 24];
-    let mut hard_push_count = 0usize;
-
-    // Helper closure logic executed per detected chassis hit.
-    let handle_hit = |hit: crate::collision::ChassisHit,
-                          pen: f32,
-                          zone: DamageZone,
-                          cog_pos_val: Vec3,
-                          lin_v: &mut Vec3,
-                          ang_v: &mut Vec3,
-                          tot_f: &mut Vec3,
-                          tot_t: &mut Vec3,
-                          dmg: &mut VehicleDamageState,
-                          knocked: &mut BTreeSet<u32>,
-                          dyn_props: &mut Vec<DynamicPropBody>,
-                          next_id: &mut u32,
-                          rep: &mut ChassisStepReport,
-                          pushes: &mut [Vec3; 24],
-                          push_cnt: &mut usize| {
-        let normal = hit.surface.normal;
-        let contact_pos = hit.surface.position;
-        let mat = &hit.surface.material;
-        let r = contact_pos - cog_pos_val;
-
-        let spawn_detached_panels = |panels: Vec<SgcDetachablePanelKind>,
-                                         lin_now: Vec3,
-                                         ang_now: Vec3,
-                                         dp: &mut Vec<DynamicPropBody>,
-                                         nid: &mut u32| {
-            for panel in panels {
-                let id = *nid;
-                *nid = nid.wrapping_add(1);
-                push_dynamic_prop(
-                    dp,
-                    DynamicPropBody::new_detached_panel(
-                        id,
-                        panel,
-                        car_origin,
-                        cog_pos_val,
-                        rot,
-                        lin_now,
-                        ang_now,
-                        bounds,
-                    ),
-                );
+    if !dt.is_finite()
+        || dt <= 0.0
+        || !cog_pos.is_finite()
+        || !rot.is_finite()
+        || !linear_vel.is_finite()
+        || !angular_vel.is_finite()
+    {
+        return report;
+    }
+    // Sanitize degenerate/overflowing `f32` norms identically to `normalize_quat_or_identity`,
+    // while normalizing valid quaternions directly in `f64` to avoid `f32` re-normalization jitter.
+    let rot_d = {
+        let lsq_f = rot.length_squared();
+        if lsq_f.is_finite() && lsq_f > 1e-12 {
+            let qd = DQuat::from_xyzw(
+                f64::from(rot.x),
+                f64::from(rot.y),
+                f64::from(rot.z),
+                f64::from(rot.w),
+            );
+            let lsq_d = qd.length_squared();
+            if lsq_d.is_finite() && lsq_d > 1e-24 {
+                qd * lsq_d.sqrt().recip()
+            } else {
+                DQuat::IDENTITY
             }
-        };
-
-        match hit.object_kind {
-            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {
-                rep.active_contacts += 1;
-
-                // 1. Hard rigid-body impulse + coupled Coulomb friction (`FUN_004fc1a0`).
-                let (j_n, _) = solve_hard_contact_impulse(
-                    contact_pos,
-                    normal,
-                    cog_pos_val,
-                    rot,
-                    inv_mass,
-                    inv_inertia_local,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    mat.restitution_low,
-                    mat.restitution_high,
-                    lin_v,
-                    ang_v,
-                );
-                if j_n > 0.0 {
-                    rep.peak_impulse_ns = rep.peak_impulse_ns.max(j_n);
-                    rep.total_impulse_ns += j_n;
-                    match zone {
-                        DamageZone::FrontLeft => rep.wheel_corner_impulses_ns[0] += j_n,
-                        DamageZone::FrontRight => rep.wheel_corner_impulses_ns[1] += j_n,
-                        DamageZone::RearLeft => rep.wheel_corner_impulses_ns[2] += j_n,
-                        DamageZone::RearRight => rep.wheel_corner_impulses_ns[3] += j_n,
-                        _ => {}
-                    }
-                    let detached = apply_zone_impact_damage(zone, j_n, dmg);
-                    spawn_detached_panels(detached, *lin_v, *ang_v, dyn_props, next_id);
-                }
-
-                // 2. Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`).
-                let v_c = *lin_v + ang_v.cross(r);
-                let f_rest = compute_resting_or_bendable_force(
-                    pen,
-                    normal,
-                    v_c,
-                    mass_kg,
-                    dt,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    0.0,
-                    0.0,
-                    false,
-                );
-                *tot_f += f_rest;
-                *tot_t += r.cross(f_rest);
-
-                // 3. Record penetration push vector beyond `5 mm` slop (`FUN_004fb890`).
-                if pen > 0.005 && *push_cnt < pushes.len() {
-                    pushes[*push_cnt] = normal * (pen - 0.005);
-                    *push_cnt += 1;
-                }
-            }
-            CollisionObjectKind::BendableProp => {
-                rep.active_contacts += 1;
-                // Compliant `+BENDABLE` foliage / sapling (`FUN_0052b9f0` lines 80-124):
-                // no hard bounce or position snap — smooth spring capped by `mat.restitution_high`.
-                let v_c = *lin_v + ang_v.cross(r);
-                let f_bend = compute_resting_or_bendable_force(
-                    pen,
-                    normal,
-                    v_c,
-                    mass_kg,
-                    dt,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    mat.restitution_low,
-                    mat.restitution_high,
-                    true,
-                );
-                *tot_f += f_bend;
-                *tot_t += r.cross(f_bend);
-            }
-            CollisionObjectKind::BreakableProp {
-                prop_id,
-                mass_kg: prop_mass,
-                very_soft,
-            } => {
-                rep.active_contacts += 1;
-                let v_c = *lin_v + ang_v.cross(r);
-                let v_n = v_c.dot(normal);
-                let r_x_n = r.cross(normal);
-                let k_car = (inv_mass
-                    + world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-                        .cross(r)
-                        .dot(normal))
-                .max(MIN_INV_EFF_RED_MASS);
-                let inv_m_eff = k_car + 1.0 / prop_mass.max(1.0);
-                let j_n = if v_n < -0.05 {
-                    (-(1.0 + 0.08) * v_n / inv_m_eff).max(0.0)
-                } else {
-                    0.0
-                };
-                if j_n > 0.0 {
-                    let impulse = normal * j_n;
-                    *lin_v += impulse * inv_mass;
-                    let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, r.cross(impulse));
-                    *ang_v += delta_w * ANGULAR_IMPULSE_SCALE;
-                    rep.peak_impulse_ns = rep.peak_impulse_ns.max(j_n);
-                    rep.total_impulse_ns += j_n;
-                    match zone {
-                        DamageZone::FrontLeft => rep.wheel_corner_impulses_ns[0] += j_n,
-                        DamageZone::FrontRight => rep.wheel_corner_impulses_ns[1] += j_n,
-                        DamageZone::RearLeft => rep.wheel_corner_impulses_ns[2] += j_n,
-                        DamageZone::RearRight => rep.wheel_corner_impulses_ns[3] += j_n,
-                        _ => {}
-                    }
-                    let detached = apply_zone_impact_damage(zone, j_n, dmg);
-                    spawn_detached_panels(detached, *lin_v, *ang_v, dyn_props, next_id);
-                }
-
-                // Determine knock-through threshold based on prop class (`physics.lsp` `Solid`).
-                let break_impulse = if very_soft {
-                    35.0
-                } else if prop_mass <= 120.0 {
-                    180.0
-                } else {
-                    2_200.0
-                };
-                let speed_breaks = if very_soft {
-                    v_n < -1.5
-                } else if prop_mass <= 120.0 {
-                    v_n < -2.5
-                } else {
-                    false
-                };
-                if j_n >= break_impulse || speed_breaks {
-                    if knocked.insert(prop_id) {
-                        rep.broken_props_delta += 1;
-                        // Spawn a live 6-DOF tumbling rigid body so the struck fence post or
-                        // BTB `CollisionModel=1 / Moveable=1` KSH prop visibly flies, tumbles,
-                        // bounces, and settles with exact box geometry and orientation!
-                        let id = *next_id;
-                        *next_id = next_id.wrapping_add(1);
-                        let spec_opt = stage.breakable_prop_spec(prop_id);
-                        let eff_mass = spec_opt.map_or(prop_mass, |s| s.mass_kg).max(6.0);
-                        let is_post = spec_opt.map_or(very_soft || prop_mass <= 45.0, |s| s.is_fence);
-                        let launch_dir = (-normal).normalize_or(Vec3::Y);
-                        let car_spd = lin_v.length();
-                        let launch_spd = (car_spd * 0.85 + (j_n / eff_mass.max(8.0)).min(14.0))
-                            .clamp(3.0, 26.0);
-                        let up_kick = (2.4 + car_spd * 0.14).clamp(2.2, 6.0);
-                        let lateral = Vec3::Z.cross(launch_dir).normalize_or(Vec3::X);
-                        let side_bias = if (prop_id & 1) == 0 { 1.0 } else { -1.0 };
-                        let prop_vel = *lin_v * 0.35
-                            + launch_dir * launch_spd
-                            + lateral * (side_bias * 1.4)
-                            + Vec3::Z * up_kick;
-                        let prop_ang = Vec3::new(
-                            side_bias * (4.5 + (prop_id % 5) as f32),
-                            -launch_dir.x * 7.5 + 3.0,
-                            side_bias * 5.0,
-                        );
-                        let (kind, pos_phys, rot_phys, half_extents, color_rgb) =
-                            if let Some(spec) = spec_opt {
-                                (
-                                    if spec.is_fence {
-                                        DynamicPropKind::FencePost
-                                    } else {
-                                        DynamicPropKind::BreakableProp
-                                    },
-                                    spec.center_phys,
-                                    spec.rot_phys,
-                                    spec.half_extents,
-                                    spec.color_rgb,
-                                )
-                            } else if is_post {
-                                (
-                                    DynamicPropKind::FencePost,
-                                    contact_pos + Vec3::Z * 0.45,
-                                    Quat::IDENTITY,
-                                    Vec3::new(0.07, 0.07, 0.55),
-                                    [0.58, 0.42, 0.25],
-                                )
-                            } else {
-                                (
-                                    DynamicPropKind::BreakableProp,
-                                    contact_pos + Vec3::Z * 0.38,
-                                    Quat::IDENTITY,
-                                    Vec3::new(0.26, 0.26, 0.38),
-                                    [0.85, 0.32, 0.16],
-                                )
-                            };
-                        push_dynamic_prop(
-                            dyn_props,
-                            DynamicPropBody {
-                                id,
-                                kind,
-                                pos_phys,
-                                rot_phys,
-                                vel_phys: prop_vel,
-                                ang_vel_phys: prop_ang,
-                                half_extents,
-                                color_rgb,
-                                age_s: 0.0,
-                                settled: false,
-                            },
-                        );
-                    }
-                } else if pen > 0.005 && *push_cnt < pushes.len() {
-                    // Heavy unbroken post/fence resists further penetration.
-                    pushes[*push_cnt] = normal * (pen - 0.005);
-                    *push_cnt += 1;
-                }
-            }
-            CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. } => {
-                rep.active_contacts += 1;
-                if matches!(hit.object_kind, CollisionObjectKind::SpectatorZone { .. }) {
-                    rep.spectator_zone_hit = true;
-                }
-                // Soft snowbank / foliage / spectator damping volume (`RBR!0x0052c220` lines 497-519):
-                // restoring push `clamp(pen * 0.5, 0..1) * 5000 N` + drag `-50 * min(pen * 5, 1) * min(|v|, 10)`.
-                let v_c = *lin_v + ang_v.cross(r);
-                let speed = v_c.length();
-                let push = (pen * 0.5).clamp(0.0, 1.0) * 5_000.0;
-                let mut f = normal * push;
-                if speed > 0.001 {
-                    let drag = (pen * 5.0).min(1.0) * speed.min(10.0) * 50.0;
-                    f -= (v_c / speed) * drag;
-                }
-                *tot_f += f;
-                *tot_t += r.cross(f);
-            }
+        } else {
+            DQuat::IDENTITY
         }
     };
+    let rot_d_conj = rot_d.conjugate();
+    let rot = rot_d.as_quat();
+    let safe_mass = if mass_kg.is_finite() {
+        mass_kg.max(1.0)
+    } else {
+        1_200.0
+    };
+    let inv_mass = 1.0 / safe_mass;
+    let inv_inertia_local = Vec3::new(
+        1.0 / if inertia_diag.x.is_finite() { inertia_diag.x.max(1.0) } else { 1_000.0 },
+        1.0 / if inertia_diag.y.is_finite() { inertia_diag.y.max(1.0) } else { 500.0 },
+        1.0 / if inertia_diag.z.is_finite() { inertia_diag.z.max(1.0) } else { 1_500.0 },
+    );
+    let cog_val = *cog_pos;
+    let cog_d = cog_val.as_dvec3();
+    let cog_vf_d = cog_vf.as_dvec3();
+    let car_origin = cog_val - rot * cog_vf;
+    let probes = build_chassis_probes(bounds, cog_vf);
+
+    // Phase 1: Gather the full contact manifold (20 outward probes + 4 horizontal bumper sweeps)
+    // before mutating rigid-body velocities or routing damage so symmetric hits have zero
+    // probe-enumeration order bias. Retain translation-invariant `f64` `(r_d, normal_d)` so
+    // distant world coordinates never introduce `cog - cog` cancellation or tilted prop normals.
+    struct GatheredContact {
+        hit: crate::collision::ChassisHit,
+        r_d: DVec3,
+        normal_d: DVec3,
+        pen: f32,
+        zone: DamageZone,
+    }
+    let mut contacts: Vec<GatheredContact> = Vec::with_capacity(24);
 
     // Pass 1: 20 outward rays from CoG to hull probes.
     for probe in probes {
-        let p_world = car_origin + rot * probe.point_vf;
-        if let Some(hit) = stage.raycast_chassis_segment(*cog_pos, p_world, knocked_props) {
-            let probe_len = (p_world - *cog_pos).length();
-            let pen = ((1.0 - hit.surface.t) * probe_len).clamp(0.0, 0.45);
+        let rel_dir_d = rot_d * (probe.point_vf.as_dvec3() - cog_vf_d);
+        if let Some((hit, normal_d, t_d)) =
+            stage.raycast_chassis_segment_f64(cog_d, rel_dir_d, knocked_props)
+        {
+            let probe_len = rel_dir_d.length() as f32;
+            let pen = ((1.0 - t_d as f32) * probe_len).clamp(0.0, 0.45);
             if pen > 1e-4 {
-                handle_hit(
+                contacts.push(GatheredContact {
                     hit,
+                    r_d: rel_dir_d * t_d,
+                    normal_d,
                     pen,
-                    probe.zone,
-                    *cog_pos,
-                    linear_vel,
-                    angular_vel,
-                    total_force,
-                    total_torque,
-                    damage,
-                    knocked_props,
-                    dynamic_props,
-                    next_dynamic_prop_id,
-                    &mut report,
-                    &mut hard_pushes,
-                    &mut hard_push_count,
-                );
+                    zone: probe.zone,
+                });
             }
         }
     }
@@ -1085,17 +962,20 @@ pub fn step_chassis_collision(
         (probes[10].point_vf, probes[11].point_vf, DamageZone::RearRight, false),
     ];
     for (a_vf, b_vf, side_zone, is_front) in bumper_sweeps {
-        let a_w = car_origin + rot * a_vf;
-        let b_w = car_origin + rot * b_vf;
-        if let Some(edge_hit) = stage.raycast_chassis_segment(a_w, b_w, knocked_props) {
-            // Re-cast longitudinally from inner body toward the struck lateral X to obtain an
-            // accurate impact normal and penetration depth.
-            let hit_vf = rot.conjugate() * (edge_hit.surface.position - car_origin);
+        let a_rel_d = rot_d * (a_vf.as_dvec3() - cog_vf_d);
+        let b_rel_d = rot_d * (b_vf.as_dvec3() - cog_vf_d);
+        let sweep_dir_d = b_rel_d - a_rel_d;
+        if let Some((edge_hit, edge_normal_d, edge_t_d)) =
+            stage.raycast_chassis_segment_f64(cog_d + a_rel_d, sweep_dir_d, knocked_props)
+        {
+            let edge_r_d = a_rel_d + sweep_dir_d * edge_t_d;
+            let hit_vf = (rot_d_conj * edge_r_d + cog_vf_d).as_vec3();
             let outer_y = if is_front { bounds.front_y } else { bounds.rear_y };
             let inner_vf = Vec3::new(hit_vf.x, cog_vf.y, hit_vf.z);
             let outer_vf = Vec3::new(hit_vf.x, outer_y, hit_vf.z);
-            let inner_w = car_origin + rot * inner_vf;
-            let outer_w = car_origin + rot * outer_vf;
+            let inner_rel_d = rot_d * (inner_vf.as_dvec3() - cog_vf_d);
+            let outer_rel_d = rot_d * (outer_vf.as_dvec3() - cog_vf_d);
+            let long_dir_d = outer_rel_d - inner_rel_d;
             let zone = if hit_vf.x.abs() < bounds.half_width * 0.35 {
                 if is_front {
                     DamageZone::FrontCenter
@@ -1105,49 +985,741 @@ pub fn step_chassis_collision(
             } else {
                 side_zone
             };
-            if let Some(long_hit) = stage.raycast_chassis_segment(inner_w, outer_w, knocked_props) {
-                let len = (outer_w - inner_w).length();
-                let pen = ((1.0 - long_hit.surface.t) * len).clamp(0.0, 0.45);
+            if let Some((long_hit, long_normal_d, long_t_d)) =
+                stage.raycast_chassis_segment_f64(cog_d + inner_rel_d, long_dir_d, knocked_props)
+            {
+                let len = long_dir_d.length() as f32;
+                let pen = ((1.0 - long_t_d as f32) * len).clamp(0.0, 0.45);
                 if pen > 1e-4 {
-                    handle_hit(
-                        long_hit,
+                    contacts.push(GatheredContact {
+                        hit: long_hit,
+                        r_d: inner_rel_d + long_dir_d * long_t_d,
+                        normal_d: long_normal_d,
                         pen,
                         zone,
-                        *cog_pos,
-                        linear_vel,
-                        angular_vel,
-                        total_force,
-                        total_torque,
-                        damage,
-                        knocked_props,
-                        dynamic_props,
-                        next_dynamic_prop_id,
-                        &mut report,
-                        &mut hard_pushes,
-                        &mut hard_push_count,
-                    );
+                    });
                 }
             } else {
-                // Edge clipped tangent to a thin post: use edge hit with shallow 2.5 cm penetration.
-                handle_hit(
-                    edge_hit,
-                    0.025,
+                contacts.push(GatheredContact {
+                    hit: edge_hit,
+                    r_d: edge_r_d,
+                    normal_d: edge_normal_d,
+                    pen: 0.025,
                     zone,
-                    *cog_pos,
-                    linear_vel,
-                    angular_vel,
-                    total_force,
-                    total_torque,
-                    damage,
-                    knocked_props,
-                    dynamic_props,
-                    next_dynamic_prop_id,
-                    &mut report,
-                    &mut hard_pushes,
-                    &mut hard_push_count,
-                );
+                });
             }
         }
+    }
+
+    let spawn_detached_panels = |panels: Vec<SgcDetachablePanelKind>,
+                                 lin_now: Vec3,
+                                 ang_now: Vec3,
+                                 dp: &mut Vec<DynamicPropBody>,
+                                 nid: &mut u32| {
+        for panel in panels {
+            let id = *nid;
+            *nid = nid.wrapping_add(1);
+            push_dynamic_prop(
+                dp,
+                DynamicPropBody::new_detached_panel(
+                    id,
+                    panel,
+                    car_origin,
+                    cog_val,
+                    rot,
+                    lin_now,
+                    ang_now,
+                    bounds,
+                ),
+            );
+        }
+    };
+
+    // Collect hard-contact penetration push vectors for `FUN_004fb890` position projection.
+    let mut hard_pushes: [Vec3; 24] = [Vec3::ZERO; 24];
+    let mut hard_push_count = 0usize;
+
+    // Phase 2a: Simultaneous, order-independent hard rigid-body impulse solve over all
+    // `Terrain | RigidProp` contacts (`RBR!0x004fc1a0` + `0x0052a500` + `0x0052a0e0`).
+    struct HardContactWork {
+        idx: usize,
+        r: Vec3,
+        normal: Vec3,
+        v_n_target: f32,
+        mu: f32,
+        k_nn: f32,
+        jn_acc: f32,
+        jt_acc: Vec3,
+    }
+    let mut hard_work: Vec<HardContactWork> = Vec::new();
+    for (idx, c) in contacts.iter().enumerate() {
+        if !matches!(
+            c.hit.object_kind,
+            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp
+        ) {
+            continue;
+        }
+        report.active_contacts += 1;
+        let normal = c.hit.surface.normal;
+        let r = c.hit.surface.position - cog_val;
+        let v_rel = *linear_vel + angular_vel.cross(r);
+        let v_n = v_rel.dot(normal);
+        if v_n < -STATIC_HARD_CONTACT_MIN_APPROACH_MPS {
+            let mat = &c.hit.surface.material;
+            let alpha = (-v_n * 0.05).clamp(0.0, 1.0);
+            let mu = (mat.coll_my_low + (mat.coll_my_high - mat.coll_my_low) * alpha).clamp(0.0, 2.5);
+            let restitution = (mat.restitution_low
+                + (mat.restitution_high - mat.restitution_low) * alpha)
+                .clamp(0.0, 0.6);
+            let r_x_n = r.cross(normal);
+            let k_nn = (inv_mass
+                + ANGULAR_IMPULSE_SCALE
+                    * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                        .cross(r)
+                        .dot(normal))
+            .max(MIN_INV_EFF_RED_MASS);
+            hard_work.push(HardContactWork {
+                idx,
+                r,
+                normal,
+                v_n_target: -restitution * v_n,
+                mu,
+                k_nn,
+                jn_acc: 0.0,
+                jt_acc: Vec3::ZERO,
+            });
+        }
+        if c.pen > 0.005 && hard_push_count < hard_pushes.len() {
+            hard_pushes[hard_push_count] = normal * (c.pen - 0.005);
+            hard_push_count += 1;
+        }
+    }
+
+    if hard_work.len() == 1 {
+        // Exact single-contact native `RBR!0x004fc1a0` path.
+        let c = &contacts[hard_work[0].idx];
+        let mat = &c.hit.surface.material;
+        let (j_n, _) = solve_hard_contact_impulse_classified(
+            c.hit.surface.position,
+            c.hit.surface.normal,
+            cog_val,
+            rot,
+            inv_mass,
+            inv_inertia_local,
+            mat.coll_my_low,
+            mat.coll_my_high,
+            mat.restitution_low,
+            mat.restitution_high,
+            false,
+            linear_vel,
+            angular_vel,
+        );
+        hard_work[0].jn_acc = j_n;
+    } else if hard_work.len() > 1 {
+        // Projected simultaneous Jacobi solver: every contact sees the identical iteration-start
+        // velocity, preserving exact left/right symmetry and zero probe-order bias.
+        let inv_n = 1.0 / (hard_work.len() as f32);
+        const JACOBI_ITERS: usize = 16;
+        for _ in 0..JACOBI_ITERS {
+            let v_cur = *linear_vel;
+            let w_cur = *angular_vel;
+            let mut sum_imp = Vec3::ZERO;
+            let mut sum_ang_imp = Vec3::ZERO;
+            for hc in &mut hard_work {
+                let v_rel = v_cur + w_cur.cross(hc.r);
+                let v_n = v_rel.dot(hc.normal);
+                let djn_raw = (hc.v_n_target - v_n) / hc.k_nn;
+                let jn_new = (hc.jn_acc + djn_raw * inv_n).max(0.0);
+                let djn = jn_new - hc.jn_acc;
+                hc.jn_acc = jn_new;
+
+                let mut djt_vec = Vec3::ZERO;
+                let v_t = v_rel - hc.normal * v_n;
+                let vt_len = v_t.length();
+                if vt_len > 0.001 && jn_new > 0.0 {
+                    let t_dir = v_t / vt_len;
+                    let r_x_n = hc.r.cross(hc.normal);
+                    let r_x_t = hc.r.cross(t_dir);
+                    let k_tt = (inv_mass
+                        + ANGULAR_IMPULSE_SCALE
+                            * world_inv_inertia_mul(rot, inv_inertia_local, r_x_t)
+                                .cross(hc.r)
+                                .dot(t_dir))
+                    .max(MIN_INV_EFF_RED_MASS);
+                    let k_tn = ANGULAR_IMPULSE_SCALE
+                        * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                            .cross(hc.r)
+                            .dot(t_dir);
+                    let vt_after_n = k_tn * djn + vt_len;
+                    let djt = -(vt_after_n / k_tt) * inv_n;
+                    let jt_cand = hc.jt_acc + t_dir * djt;
+                    let max_jt = hc.mu * jn_new;
+                    let jt_new = if jt_cand.length_squared() > max_jt * max_jt {
+                        jt_cand.normalize_or_zero() * max_jt
+                    } else {
+                        jt_cand
+                    };
+                    djt_vec = jt_new - hc.jt_acc;
+                    hc.jt_acc = jt_new;
+                } else if jn_new == 0.0 && hc.jt_acc != Vec3::ZERO {
+                    djt_vec = -hc.jt_acc;
+                    hc.jt_acc = Vec3::ZERO;
+                }
+
+                let delta_imp = hc.normal * djn + djt_vec;
+                sum_imp += delta_imp;
+                sum_ang_imp += hc.r.cross(delta_imp);
+            }
+            *linear_vel += sum_imp * inv_mass;
+            let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, sum_ang_imp);
+            *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
+            if sum_imp.length_squared() < 1e-4 && sum_ang_imp.length_squared() < 1e-4 {
+                break;
+            }
+        }
+    }
+
+    // Route damage, corner impulses, and detached panels from the converged per-contact impulses,
+    // aggregating simultaneous contacts per `DamageZone` so impact severity and damage are
+    // symmetric and invariant to how many probes share a flat surface.
+    let mut hard_tick_impulse = 0.0f32;
+    let mut zone_impulses = [0.0f32; 10];
+    const ALL_ZONES: [DamageZone; 10] = [
+        DamageZone::FrontLeft,
+        DamageZone::FrontCenter,
+        DamageZone::FrontRight,
+        DamageZone::SideLeft,
+        DamageZone::SideRight,
+        DamageZone::RearLeft,
+        DamageZone::RearCenter,
+        DamageZone::RearRight,
+        DamageZone::Roof,
+        DamageZone::Underbody,
+    ];
+    for hc in &hard_work {
+        let j_n = hc.jn_acc;
+        if j_n > 0.0 {
+            let zone = contacts[hc.idx].zone;
+            hard_tick_impulse += j_n;
+            report.total_impulse_ns += j_n;
+            let z_idx = match zone {
+                DamageZone::FrontLeft => 0,
+                DamageZone::FrontCenter => 1,
+                DamageZone::FrontRight => 2,
+                DamageZone::SideLeft => 3,
+                DamageZone::SideRight => 4,
+                DamageZone::RearLeft => 5,
+                DamageZone::RearCenter => 6,
+                DamageZone::RearRight => 7,
+                DamageZone::Roof => 8,
+                DamageZone::Underbody => 9,
+            };
+            zone_impulses[z_idx] += j_n;
+            match zone {
+                DamageZone::FrontLeft => report.wheel_corner_impulses_ns[0] += j_n,
+                DamageZone::FrontRight => report.wheel_corner_impulses_ns[1] += j_n,
+                DamageZone::RearLeft => report.wheel_corner_impulses_ns[2] += j_n,
+                DamageZone::RearRight => report.wheel_corner_impulses_ns[3] += j_n,
+                _ => {}
+            }
+        }
+    }
+    report.peak_impulse_ns = report.peak_impulse_ns.max(hard_tick_impulse);
+    for (z_idx, &zone_imp) in zone_impulses.iter().enumerate() {
+        if zone_imp > 0.0 {
+            let detached = apply_zone_impact_damage(ALL_ZONES[z_idx], zone_imp, damage);
+            spawn_detached_panels(
+                detached,
+                *linear_vel,
+                *angular_vel,
+                dynamic_props,
+                next_dynamic_prop_id,
+            );
+        }
+    }
+
+    // Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`) over all hard contacts,
+    // evaluated symmetrically from the post-impulse velocities.
+    for c in &contacts {
+        if !matches!(
+            c.hit.object_kind,
+            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp
+        ) {
+            continue;
+        }
+        let normal = c.hit.surface.normal;
+        let r = c.hit.surface.position - cog_val;
+        let mat = &c.hit.surface.material;
+        let v_c = *linear_vel + angular_vel.cross(r);
+        let f_rest = compute_resting_or_bendable_force(
+            c.pen,
+            normal,
+            v_c,
+            safe_mass,
+            dt,
+            mat.coll_my_low,
+            mat.coll_my_high,
+            0.0,
+            0.0,
+            false,
+        );
+        *total_force += f_rest;
+        *total_torque += r.cross(f_rest);
+    }
+
+    // Phase 2b: Bendable foliage & coupled simultaneous breakable-prop solver.
+    // Each distinct `prop_id` is modeled as an independent rigid mass (`v_prop` starting at 0)
+    // coupled to the car through Projected Simultaneous Jacobi so unrelated props never dilute
+    // each other's impulse, L/R symmetry is preserved, and knockdown is evaluated per prop.
+    struct PropSolveState {
+        prop_id: u32,
+        mass_kg: f32,
+        inv_mass: f32,
+        very_soft: bool,
+        vel: Vec3,
+        total_jn: f32,
+        min_vn: f32,
+        max_pen: f32,
+        max_pen_normal: Vec3,
+        rep_normal: Vec3,
+        rep_pos: Vec3,
+    }
+    struct BreakContactWork {
+        idx: usize,
+        prop_slot: usize,
+        r: Vec3,
+        normal: Vec3,
+        r_d: DVec3,
+        normal_d: DVec3,
+        restitution: f32,
+        k_eff: f32,
+        jn_acc: f32,
+    }
+    let v_pre_break = *linear_vel;
+    let w_pre_break = *angular_vel;
+    let v_pre_break_d = v_pre_break.as_dvec3();
+    let w_pre_break_d = w_pre_break.as_dvec3();
+    let mut prop_states: Vec<PropSolveState> = Vec::new();
+    let mut break_work: Vec<BreakContactWork> = Vec::new();
+
+    for (idx, c) in contacts.iter().enumerate() {
+        let normal = c.normal_d.as_vec3();
+        let r = c.r_d.as_vec3();
+        let mat = &c.hit.surface.material;
+        match c.hit.object_kind {
+            CollisionObjectKind::BendableProp => {
+                report.active_contacts += 1;
+                let v_c = v_pre_break + w_pre_break.cross(r);
+                let f_bend = compute_resting_or_bendable_force(
+                    c.pen,
+                    normal,
+                    v_c,
+                    safe_mass,
+                    dt,
+                    mat.coll_my_low,
+                    mat.coll_my_high,
+                    mat.restitution_low,
+                    mat.restitution_high,
+                    true,
+                );
+                *total_force += f_bend;
+                *total_torque += r.cross(f_bend);
+            }
+            CollisionObjectKind::BreakableProp {
+                prop_id,
+                mass_kg: prop_mass,
+                very_soft,
+            } => {
+                report.active_contacts += 1;
+                let n_d = c.normal_d;
+                let v_n_d = (v_pre_break_d + w_pre_break_d.cross(c.r_d)).dot(n_d);
+                let v_n = v_n_d as f32;
+                let prop_slot = if let Some(slot) =
+                    prop_states.iter().position(|ps| ps.prop_id == prop_id)
+                {
+                    if v_n < prop_states[slot].min_vn {
+                        prop_states[slot].min_vn = v_n;
+                        prop_states[slot].rep_normal = normal;
+                        prop_states[slot].rep_pos = c.hit.surface.position;
+                    }
+                    if c.pen > prop_states[slot].max_pen {
+                        prop_states[slot].max_pen = c.pen;
+                        prop_states[slot].max_pen_normal = normal;
+                    }
+                    slot
+                } else {
+                    let slot = prop_states.len();
+                    prop_states.push(PropSolveState {
+                        prop_id,
+                        mass_kg: prop_mass,
+                        inv_mass: 1.0 / prop_mass.max(1.0),
+                        very_soft,
+                        vel: Vec3::ZERO,
+                        total_jn: 0.0,
+                        min_vn: v_n,
+                        max_pen: c.pen,
+                        max_pen_normal: normal,
+                        rep_normal: normal,
+                        rep_pos: c.hit.surface.position,
+                    });
+                    slot
+                };
+                // Keep initially tangent or separating contacts in the coupled solve so rotational
+                // coupling from another simultaneous hit can activate them; use the approach gate
+                // only for the restitution bounce target.
+                let r_x_n = r.cross(normal);
+                let k_car = (inv_mass
+                    + ANGULAR_IMPULSE_SCALE
+                        * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                            .cross(r)
+                            .dot(normal))
+                .max(MIN_INV_EFF_RED_MASS);
+                let k_eff = k_car + prop_states[prop_slot].inv_mass;
+                break_work.push(BreakContactWork {
+                    idx,
+                    prop_slot,
+                    r,
+                    normal,
+                    r_d: c.r_d,
+                    normal_d: n_d,
+                    restitution: if v_n_d < -0.05 { 0.08 } else { 0.0 },
+                    k_eff,
+                    jn_acc: 0.0,
+                });
+            }
+            CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. } => {
+                // Handled via solid OBB/sphere overlap in Phase 2c below.
+            }
+            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {}
+        }
+    }
+
+    if break_work.len() == 1 {
+        let bc = &mut break_work[0];
+        let v_c = *linear_vel + angular_vel.cross(bc.r);
+        let v_n = v_c.dot(bc.normal);
+        let v_n_target = if bc.restitution > 0.0 {
+            -bc.restitution * v_n
+        } else {
+            0.0
+        };
+        let j_n = ((v_n_target - v_n) / bc.k_eff).max(0.0);
+        bc.jn_acc = j_n;
+        if j_n > 0.0 {
+            let imp = bc.normal * j_n;
+            *linear_vel += imp * inv_mass;
+            let delta_w = world_inv_inertia_mul(rot, inv_inertia_local, bc.r.cross(imp));
+            *angular_vel += delta_w * ANGULAR_IMPULSE_SCALE;
+            let ps = &mut prop_states[bc.prop_slot];
+            ps.vel -= imp * ps.inv_mass;
+        }
+    } else if break_work.len() > 1 {
+        // Exact `f64` unsquared two-phase Poisson breakable-prop solver with `O(3)`-rotation-
+        // invariant 3D vector-block Oettli-Prager filtering, double-double (`Dot2`) residual
+        // evaluation, raw-operator passivity enforcement, and primal nullspace active-set
+        // minimum-L2-norm projection (`m <= 24` chassis contacts).
+        let m = break_work.len();
+        let num_blocks = 2 + prop_states.len();
+        let d = 3 * num_blocks;
+        let safe_mass_d = f64::from(safe_mass);
+        let inv_mass_d = 1.0 / safe_mass_d;
+        let sqrt_m = safe_mass_d.sqrt();
+        let sqrt_inv_m = inv_mass_d.sqrt();
+        let inv_inertia_d = inv_inertia_local.as_dvec3();
+        let sqrt_inv_i = DVec3::new(
+            inv_inertia_d.x.sqrt(),
+            inv_inertia_d.y.sqrt(),
+            inv_inertia_d.z.sqrt(),
+        );
+        let sqrt_i = DVec3::new(
+            1.0 / sqrt_inv_i.x,
+            1.0 / sqrt_inv_i.y,
+            1.0 / sqrt_inv_i.z,
+        );
+        let ang_scale_d = f64::from(ANGULAR_IMPULSE_SCALE);
+        let sqrt_ang = ang_scale_d.sqrt();
+        let inv_sqrt_ang = 1.0 / sqrt_ang;
+        let v0_d = v_pre_break_d;
+        let w0_d = w_pre_break_d;
+        let prop_inv_mass_d: Vec<f64> = prop_states
+            .iter()
+            .map(|ps| 1.0 / f64::from(ps.mass_kg.max(1.0)))
+            .collect();
+
+        let normals_d: Vec<DVec3> = break_work.iter().map(|bc| bc.normal_d).collect();
+        let levers_d: Vec<DVec3> = break_work.iter().map(|bc| bc.r_d).collect();
+
+        let mut u_w0 = vec![0.0_f64; d];
+        let v_w0 = v0_d * sqrt_m;
+        u_w0[0] = v_w0.x;
+        u_w0[1] = v_w0.y;
+        u_w0[2] = v_w0.z;
+        let w_w0 = ((rot_d_conj * w0_d) * sqrt_i) * inv_sqrt_ang;
+        u_w0[3] = w_w0.x;
+        u_w0[4] = w_w0.y;
+        u_w0[5] = w_w0.z;
+
+        let eps_f32 = f64::from(f32::EPSILON);
+        let mut axis_scales: Vec<[f64; 3]> = Vec::with_capacity(num_blocks);
+        axis_scales.push([1.0, 1.0, 1.0]);
+        axis_scales.push([
+            sqrt_i.x * inv_sqrt_ang,
+            sqrt_i.y * inv_sqrt_ang,
+            sqrt_i.z * inv_sqrt_ang,
+        ]);
+        for _ in 0..prop_states.len() {
+            axis_scales.push([1.0, 1.0, 1.0]);
+        }
+
+        let mut b_cols: Vec<Vec<f64>> = Vec::with_capacity(m);
+        let mut block_deltas: Vec<Vec<f64>> = Vec::with_capacity(m);
+        for (i, bc) in break_work.iter().enumerate() {
+            let mut col = vec![0.0_f64; d];
+            let mut bdelta = vec![0.0_f64; num_blocks];
+            let n = normals_d[i];
+            let r = levers_d[i];
+            let n_len = n.length();
+            let r_len = r.length();
+            let n_w = n * sqrt_inv_m;
+            col[0] = n_w.x;
+            col[1] = n_w.y;
+            col[2] = n_w.z;
+            bdelta[0] = n_len * eps_f32 * sqrt_inv_m;
+
+            let rxn_local = rot_d_conj * r.cross(n);
+            let a_w = (rxn_local * sqrt_inv_i) * sqrt_ang;
+            col[3] = a_w.x;
+            col[4] = a_w.y;
+            col[5] = a_w.z;
+            // `axis_scales[1]` unweights `a_w` back to physical body-frame torque `R^T (r x n)`,
+            // making `||tau||_2` vs `sum |v_i| * ||r_i|| * ||n_i|| * eps_f32` `O(3)`-invariant.
+            bdelta[1] = r_len * n_len * eps_f32;
+
+            let sqrt_inv_pm = prop_inv_mass_d[bc.prop_slot].sqrt();
+            let p_w = -n * sqrt_inv_pm;
+            let base = 6 + 3 * bc.prop_slot;
+            col[base] = p_w.x;
+            col[base + 1] = p_w.y;
+            col[base + 2] = p_w.z;
+            bdelta[2 + bc.prop_slot] = n_len * eps_f32 * sqrt_inv_pm;
+
+            b_cols.push(col);
+            block_deltas.push(bdelta);
+        }
+        let block_unc = BlockUncertainty {
+            axis_scales,
+            deltas: block_deltas,
+        };
+
+        let restitutions: Vec<f64> = break_work
+            .iter()
+            .map(|bc| f64::from(bc.restitution))
+            .collect();
+        let j_final = solve_poisson_breakable_impulses(
+            &b_cols,
+            &block_unc,
+            d,
+            &u_w0,
+            &restitutions,
+        );
+
+        // Apply the exact final impulse vector once in `f64` so rigid-body & prop velocities
+        // match `bc.jn_acc` without iterative rounding drift.
+        let mut sum_imp_d = DVec3::ZERO;
+        let mut sum_ang_d = DVec3::ZERO;
+        let mut prop_dv_d = vec![DVec3::ZERO; prop_states.len()];
+        for (i, bc) in break_work.iter_mut().enumerate() {
+            let j_n = j_final[i].max(0.0);
+            bc.jn_acc = j_n as f32;
+            if j_n > 0.0 {
+                let imp = normals_d[i] * j_n;
+                sum_imp_d += imp;
+                sum_ang_d += levers_d[i].cross(imp);
+                prop_dv_d[bc.prop_slot] -= imp * prop_inv_mass_d[bc.prop_slot];
+            }
+        }
+        *linear_vel = (v0_d + sum_imp_d * inv_mass_d).as_vec3();
+        let dw_d = world_inv_inertia_mul_d(rot_d, inv_inertia_d, sum_ang_d) * ang_scale_d;
+        *angular_vel = (w0_d + dw_d).as_vec3();
+        for (ps, dv) in prop_states.iter_mut().zip(prop_dv_d.iter()) {
+            ps.vel = dv.as_vec3();
+        }
+    }
+
+    let mut break_zone_impulses = [0.0f32; 10];
+    for bc in &break_work {
+        let j_n = bc.jn_acc;
+        if j_n > 0.0 {
+            prop_states[bc.prop_slot].total_jn += j_n;
+            report.total_impulse_ns += j_n;
+            let zone = contacts[bc.idx].zone;
+            let z_idx = match zone {
+                DamageZone::FrontLeft => 0,
+                DamageZone::FrontCenter => 1,
+                DamageZone::FrontRight => 2,
+                DamageZone::SideLeft => 3,
+                DamageZone::SideRight => 4,
+                DamageZone::RearLeft => 5,
+                DamageZone::RearCenter => 6,
+                DamageZone::RearRight => 7,
+                DamageZone::Roof => 8,
+                DamageZone::Underbody => 9,
+            };
+            break_zone_impulses[z_idx] += j_n;
+            match zone {
+                DamageZone::FrontLeft => report.wheel_corner_impulses_ns[0] += j_n,
+                DamageZone::FrontRight => report.wheel_corner_impulses_ns[1] += j_n,
+                DamageZone::RearLeft => report.wheel_corner_impulses_ns[2] += j_n,
+                DamageZone::RearRight => report.wheel_corner_impulses_ns[3] += j_n,
+                _ => {}
+            }
+        }
+    }
+    for (z_idx, &zone_imp) in break_zone_impulses.iter().enumerate() {
+        if zone_imp > 0.0 {
+            let detached = apply_zone_impact_damage(ALL_ZONES[z_idx], zone_imp, damage);
+            spawn_detached_panels(
+                detached,
+                *linear_vel,
+                *angular_vel,
+                dynamic_props,
+                next_dynamic_prop_id,
+            );
+        }
+    }
+
+    for ps in &prop_states {
+        let prop_id = ps.prop_id;
+        let prop_mass = ps.mass_kg;
+        let very_soft = ps.very_soft;
+        let j_n = ps.total_jn;
+        let v_n = ps.min_vn;
+        let normal = ps.rep_normal;
+        let contact_pos = ps.rep_pos;
+        if j_n > 0.0 {
+            report.peak_impulse_ns = report.peak_impulse_ns.max(j_n);
+        }
+
+        // Determine knock-through threshold based on prop class (`physics.lsp` `Solid`).
+        let break_impulse = if very_soft {
+            35.0
+        } else if prop_mass <= 120.0 {
+            180.0
+        } else {
+            2_200.0
+        };
+        let speed_breaks = if very_soft {
+            v_n < -1.5
+        } else if prop_mass <= 120.0 {
+            v_n < -2.5
+        } else {
+            false
+        };
+        if j_n >= break_impulse || speed_breaks {
+            if knocked_props.insert(prop_id) {
+                report.broken_props_delta += 1;
+                let id = *next_dynamic_prop_id;
+                *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
+                let spec_opt = stage.breakable_prop_spec(prop_id);
+                let eff_mass = spec_opt.map_or(prop_mass, |s| s.mass_kg).max(6.0);
+                let is_post = spec_opt.map_or(very_soft || prop_mass <= 45.0, |s| s.is_fence);
+                let launch_dir = (-normal).normalize_or(Vec3::Y);
+                let car_spd = linear_vel.length();
+                let launch_spd = (car_spd * 0.85 + (j_n / eff_mass.max(8.0)).min(14.0))
+                    .clamp(3.0, 26.0);
+                let up_kick = (2.4 + car_spd * 0.14).clamp(2.2, 6.0);
+                let lateral = Vec3::Z.cross(launch_dir).normalize_or(Vec3::X);
+                let side_bias = if (prop_id & 1) == 0 { 1.0 } else { -1.0 };
+                let prop_vel = *linear_vel * 0.35
+                    + launch_dir * launch_spd
+                    + lateral * (side_bias * 1.4)
+                    + Vec3::Z * up_kick;
+                let prop_ang = Vec3::new(
+                    side_bias * (4.5 + (prop_id % 5) as f32),
+                    -launch_dir.x * 7.5 + 3.0,
+                    side_bias * 5.0,
+                );
+                let (kind, pos_phys, rot_phys, half_extents, color_rgb) =
+                    if let Some(spec) = spec_opt {
+                        (
+                            if spec.is_fence {
+                                DynamicPropKind::FencePost
+                            } else {
+                                DynamicPropKind::BreakableProp
+                            },
+                            spec.center_phys,
+                            spec.rot_phys,
+                            spec.half_extents,
+                            spec.color_rgb,
+                        )
+                    } else if is_post {
+                        (
+                            DynamicPropKind::FencePost,
+                            contact_pos + Vec3::Z * 0.45,
+                            Quat::IDENTITY,
+                            Vec3::new(0.07, 0.07, 0.55),
+                            [0.58, 0.42, 0.25],
+                        )
+                    } else {
+                        (
+                            DynamicPropKind::BreakableProp,
+                            contact_pos + Vec3::Z * 0.38,
+                            Quat::IDENTITY,
+                            Vec3::new(0.26, 0.26, 0.38),
+                            [0.85, 0.32, 0.16],
+                        )
+                    };
+                push_dynamic_prop(
+                    dynamic_props,
+                    DynamicPropBody {
+                        id,
+                        kind,
+                        pos_phys,
+                        rot_phys,
+                        vel_phys: prop_vel,
+                        ang_vel_phys: prop_ang,
+                        half_extents,
+                        color_rgb,
+                        age_s: 0.0,
+                        settled: false,
+                    },
+                );
+            }
+        } else if ps.max_pen > 0.005 && hard_push_count < hard_pushes.len() {
+            hard_pushes[hard_push_count] = ps.max_pen_normal * (ps.max_pen - 0.005);
+            hard_push_count += 1;
+        }
+    }
+
+    // Phase 2c: Solid OBB/sphere damping and spectator volumes (`RBR!0x004f3950` -> `0x0052c220`).
+    // Detects both straddling AND wholly-contained cars inside snowbanks and spectator zones.
+    let car_box_center_vf = Vec3::new(
+        0.0,
+        0.5 * (bounds.front_y + bounds.rear_y),
+        0.5 * (bounds.bottom_z + bounds.roof_z),
+    );
+    let car_box_half = Vec3::new(
+        bounds.half_width.abs().max(0.2),
+        (0.5 * (bounds.rear_y - bounds.front_y).abs()).max(0.5),
+        (0.5 * (bounds.roof_z - bounds.bottom_z).abs()).max(0.2),
+    );
+    let car_box_center = car_origin + rot * car_box_center_vf;
+    for dhit in stage.query_damping_volumes(car_box_center, rot, car_box_half) {
+        report.active_contacts += 1;
+        if dhit.is_spectator {
+            report.spectator_zone_hit = true;
+        }
+        let r = dhit.contact_pos - cog_val;
+        let v_c = *linear_vel + angular_vel.cross(r);
+        let speed = v_c.length();
+        let push = (dhit.volume_factor * 0.5).clamp(0.0, 1.0) * 5_000.0;
+        let mut f = dhit.push_normal * push;
+        if speed > 0.0001 {
+            let drag = (dhit.depth_01 * 5.0).min(1.0) * speed.min(10.0) * 50.0;
+            f -= (v_c / speed) * drag;
+        }
+        *total_force += f;
+        *total_torque += r.cross(f);
     }
 
     // Pass 3: Multi-contact penetration projection (`RichardBurnsRally_SSE.exe!0x004fb890`).
@@ -1168,15 +1740,22 @@ pub fn step_chassis_collision(
         }
     }
 
-    // Pass 4: `.col` stage boundary brake-wall friction (`RBR!0x004e7ad0` inside the ribbon quad)
-    // and outer boundary restoring pushback (`RBR!0x004e3a10` + `BrakeWallBuffer/Factor/Damping = 2.0`).
+    // Pass 4: `.col` stage boundary brake-wall ribbon friction (`RBR!0x004e4570` / `0x004e7ad0`),
+    // outward-velocity braking (`RBR!0x00529640`), and swept outer-edge crossing (`RBR!0x004e3a10`).
+    // Per `RBR!0x004e4570` + `0x004ea300` + `0x004e3a10`, segments with bit `0x4000` (`soft_only`)
+    // are signal-only: they emit `CSigCarBrakeWallPenetration` and return `0`, applying neither
+    // `0x004e7ad0` friction nor `0x00529640`/`0x004e3a10` boundary forces.
     let cog_xy = Vec2::new(cog_pos.x, cog_pos.y);
-    if let Some(bw) = stage.query_brake_wall(cog_xy, BRAKE_WALL_BUFFER_M) {
+    if let Some(bw) = stage.query_brake_wall(cog_xy, BRAKE_WALL_BUFFER_M)
+        && !bw.soft_only
+    {
         report.brake_wall_active = true;
-        let mg = mass_kg * 9.81;
+        let mg = safe_mass * 9.81;
 
         // 4a. Exact `RBR!0x004e7ad0` (`wall_friction`) progressive off-track slowing force +
         //     `LEVER_ARM = (0, 0, -0.3)` torque + yaw damping when inside the brake-wall ribbon.
+        //     Planar zero-Z drag is intentionally preserved (documented Tier 3 divergence vs
+        //     native `0x004e7ad0` scaling 3D velocity by `-f_mag / |v_horiz|`).
         if bw.ribbon_penetration > 0.0 {
             let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
             let v_len = v_horiz.length();
@@ -1198,19 +1777,35 @@ pub fn step_chassis_collision(
             }
         }
 
-        // 4b. Outer boundary hard-edge restoring pushback & velocity damping (`BrakeWallBuffer`).
-        if bw.outer_penetration_m > 0.0 {
-            let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
-            let v_in = linear_vel.dot(n3);
-            let f_restore = (bw.outer_penetration_m / BRAKE_WALL_BUFFER_M).clamp(0.0, 2.5)
-                * BRAKE_WALL_FACTOR
-                * mg;
-            let f_damp = if v_in < 0.0 {
-                -v_in * mass_kg * BRAKE_WALL_DAMPING
-            } else {
-                0.0
-            };
-            *total_force += n3 * (f_restore + f_damp).min(6.0 * mg);
+        // 4b. Exact `RBR!0x00529640` outward-velocity brake-wall stop (`BrakeWallBuffer = 2.0 m`,
+        //     `BrakeWallFactor = 2.0`): acts ONLY on outward velocity (`v_in < 0.0`), applying
+        //     zero lateral restoring force when moving parallel or inward.
+        let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
+        let v_in = linear_vel.dot(n3);
+        if v_in < 0.0 {
+            let d_rem = bw.dist_to_outer_m - BRAKE_WALL_BUFFER_M;
+            let mut dv = -v_in;
+            if d_rem > 0.01 {
+                let a = (v_in * v_in) / (d_rem * 2.0);
+                if a > 1e-6 && dt < (-v_in) / a {
+                    dv = (a * BRAKE_WALL_FACTOR * dt).min(-v_in);
+                }
+            }
+            *linear_vel += n3 * dv;
+        }
+    }
+
+    // 4c. Swept outer brake-wall edge crossing guard (`RBR!0x004e3a10`): catches fast excursions
+    // across a non-`soft_only` outer edge in a single substep.
+    let next_cog_xy = cog_xy + Vec2::new(linear_vel.x, linear_vel.y) * dt;
+    if let Some((hit_xy, n_in, _t)) = stage.query_brake_wall_outer_crossing(cog_xy, next_cog_xy) {
+        let n3 = Vec3::new(n_in.x, n_in.y, 0.0);
+        let v_in = linear_vel.dot(n3);
+        if v_in < 0.0 {
+            report.brake_wall_active = true;
+            *linear_vel -= n3 * v_in;
+            cog_pos.x = hit_xy.x + n_in.x * 0.02;
+            cog_pos.y = hit_xy.y + n_in.y * 0.02;
         }
     }
 
@@ -1244,6 +1839,1506 @@ pub fn step_chassis_collision(
     }
 
     report
+}
+
+#[inline]
+fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// Applies the `f64` world-space inverse inertia tensor `R * diag(inv_inertia_local) * R^T` to `v`.
+#[inline]
+fn world_inv_inertia_mul_d(rot: DQuat, inv_inertia_local: DVec3, v: DVec3) -> DVec3 {
+    let local = rot.conjugate() * v;
+    rot * (local * inv_inertia_local)
+}
+
+/// High-relative-accuracy one-sided Jacobi thin SVD of a `d x m` column-major matrix `b_cols`
+/// (`m <= 24`), orthogonalizing columns directly without ever forming `B^T B`.
+/// Returns `(sigmas, u_cols, v_cols)` where `B ≈ sum_k sigmas[k] * u_cols[k] * v_cols[k]^T`.
+fn one_sided_jacobi_svd(b_cols: &[Vec<f64>], d: usize) -> (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let m = b_cols.len();
+    let mut w: Vec<Vec<f64>> = b_cols.to_vec();
+    let mut v: Vec<Vec<f64>> = (0..m)
+        .map(|col| {
+            let mut e = vec![0.0_f64; m];
+            e[col] = 1.0;
+            e
+        })
+        .collect();
+
+    if m > 1 {
+        for _ in 0..64 {
+            let mut converged = true;
+            for p in 0..m {
+                for q in (p + 1)..m {
+                    let alpha = dot_f64(&w[p], &w[p]);
+                    let beta = dot_f64(&w[q], &w[q]);
+                    let ab = (alpha * beta).sqrt();
+                    if ab <= 1e-300 {
+                        continue;
+                    }
+                    let gamma = dot_f64(&w[p], &w[q]);
+                    if gamma.abs() <= 1e-15 * ab {
+                        continue;
+                    }
+                    converged = false;
+                    let zeta = (beta - alpha) / (2.0 * gamma);
+                    let t = if zeta >= 0.0 {
+                        1.0 / (zeta + zeta.hypot(1.0))
+                    } else {
+                        -1.0 / (-zeta + zeta.hypot(1.0))
+                    };
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+                    let (left_w, right_w) = w.split_at_mut(q);
+                    let wp = &mut left_w[p];
+                    let wq = &mut right_w[0];
+                    for r in 0..d {
+                        let a = wp[r];
+                        let b = wq[r];
+                        wp[r] = c * a - s * b;
+                        wq[r] = s * a + c * b;
+                    }
+                    let (left_v, right_v) = v.split_at_mut(q);
+                    let vp = &mut left_v[p];
+                    let vq = &mut right_v[0];
+                    for r in 0..m {
+                        let a = vp[r];
+                        let b = vq[r];
+                        vp[r] = c * a - s * b;
+                        vq[r] = s * a + c * b;
+                    }
+                }
+            }
+            if converged {
+                break;
+            }
+        }
+    }
+
+    let mut sigmas = Vec::with_capacity(m);
+    let mut u_cols = Vec::with_capacity(m);
+    for col in w {
+        let sigma = dot_f64(&col, &col).sqrt();
+        sigmas.push(sigma);
+        if sigma > 1e-300 {
+            u_cols.push(col.into_iter().map(|x| x / sigma).collect());
+        } else {
+            u_cols.push(vec![0.0_f64; d]);
+        }
+    }
+    (sigmas, u_cols, v)
+}
+
+/// Error-free Knuth `TwoSum`: returns `(s, e)` with `s + e == a + b` exactly.
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    let e = (a - (s - bb)) + (b - bb);
+    (s, e)
+}
+
+/// Error-free Dekker/Veltkamp `TwoProd` via hardware FMA: `p + e == a * b` exactly.
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let e = a.mul_add(b, -p);
+    (p, e)
+}
+
+/// Accumulates `(x_hi, x_lo)` into a double-double `(acc_hi, acc_lo)` (~106-bit precision).
+#[inline]
+fn dd_acc(acc_hi: &mut f64, acc_lo: &mut f64, x_hi: f64, x_lo: f64) {
+    let (s, e) = two_sum(*acc_hi, x_hi);
+    let (hi, lo) = two_sum(s, *acc_lo + e + x_lo);
+    *acc_hi = hi;
+    *acc_lo = lo;
+}
+
+/// Full 106-bit IEEE double-double addition (`a + b`).
+#[inline]
+fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (s1, s2) = two_sum(a.0, b.0);
+    let (t1, t2) = two_sum(a.1, b.1);
+    let (s1, s2) = two_sum(s1, s2 + t1);
+    two_sum(s1, s2 + t2)
+}
+
+/// Full 106-bit IEEE double-double subtraction (`a - b`).
+#[inline]
+fn dd_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    dd_add(a, (-b.0, -b.1))
+}
+
+/// Full 106-bit IEEE double-double multiplication (`a * b`).
+#[inline]
+fn dd_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (p, e) = two_prod(a.0, b.0);
+    two_sum(p, e + a.0 * b.1 + a.1 * b.0)
+}
+
+/// Full 106-bit IEEE double-double division (`a / b`).
+#[inline]
+fn dd_div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let q1 = a.0 / b.0;
+    let r1 = dd_sub(a, dd_mul((q1, 0.0), b));
+    let q2 = r1.0 / b.0;
+    let r2 = dd_sub(r1, dd_mul((q2, 0.0), b));
+    let q3 = r2.0 / b.0;
+    let (s, e) = two_sum(q1, q2);
+    two_sum(s, e + q3)
+}
+
+/// Full 106-bit IEEE double-double square root (`sqrt(a)`).
+#[inline]
+fn dd_sqrt(a: (f64, f64)) -> (f64, f64) {
+    if a.0 <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let x = a.0.sqrt();
+    let r1 = dd_sub(a, two_prod(x, x));
+    let y = two_sum(x, r1.0 / (2.0 * x));
+    let r2 = dd_sub(a, dd_mul(y, y));
+    dd_add(y, dd_div(r2, (2.0 * y.0, 2.0 * y.1)))
+}
+
+#[inline]
+fn dd_dot_pairs(a: &[(f64, f64)], b: &[(f64, f64)]) -> (f64, f64) {
+    let mut acc = (0.0_f64, 0.0_f64);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc = dd_add(acc, dd_mul(x, y));
+    }
+    acc
+}
+
+/// 106-bit double-double one-sided Jacobi thin SVD on double-double input columns, using exact
+/// power-of-two pre-scaling to avoid overflow/underflow on extreme-condition or noise-whitened
+/// matrices (`kappa` up to `2^40+`).
+#[allow(clippy::type_complexity)]
+fn one_sided_jacobi_svd_dd_pairs(
+    b_cols_dd: &[Vec<(f64, f64)>],
+    d: usize,
+) -> (Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>, Vec<Vec<(f64, f64)>>) {
+    let m = b_cols_dd.len();
+    let max_entry = b_cols_dd
+        .iter()
+        .flat_map(|col| col.iter())
+        .map(|&(h, _)| h.abs())
+        .fold(0.0_f64, f64::max);
+    let mut v: Vec<Vec<(f64, f64)>> = (0..m)
+        .map(|col| {
+            let mut e = vec![(0.0_f64, 0.0_f64); m];
+            e[col] = (1.0, 0.0);
+            e
+        })
+        .collect();
+    if max_entry <= 0.0 || !max_entry.is_finite() {
+        return (
+            vec![(0.0_f64, 0.0_f64); m],
+            vec![vec![(0.0_f64, 0.0_f64); d]; m],
+            v,
+        );
+    }
+    // Exact power-of-two scaling (`2^shift`) introduces zero rounding error while keeping
+    // squared column norms safely away from IEEE-754 overflow and subnormal underflow.
+    let exp_unbiased = ((max_entry.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let shift = (-exp_unbiased).clamp(-900, 900);
+    let scale_in = 2.0_f64.powi(shift);
+    let scale_out = 2.0_f64.powi(-shift);
+
+    let mut w: Vec<Vec<(f64, f64)>> = b_cols_dd
+        .iter()
+        .map(|col| {
+            col.iter()
+                .map(|&(h, l)| (h * scale_in, l * scale_in))
+                .collect()
+        })
+        .collect();
+
+    if m > 1 {
+        for _ in 0..80 {
+            let mut converged = true;
+            for p in 0..m {
+                for q in (p + 1)..m {
+                    let alpha = dd_dot_pairs(&w[p], &w[p]);
+                    let beta = dd_dot_pairs(&w[q], &w[q]);
+                    let ab = dd_sqrt(dd_mul(alpha, beta));
+                    if ab.0 <= 1e-250 {
+                        continue;
+                    }
+                    let gamma = dd_dot_pairs(&w[p], &w[q]);
+                    if gamma.0.abs() <= 1e-30 * ab.0 || gamma.0.abs() <= 1e-290 {
+                        continue;
+                    }
+                    converged = false;
+                    let two_gamma = (2.0 * gamma.0, 2.0 * gamma.1);
+                    let tau = dd_div(dd_sub(beta, alpha), two_gamma);
+                    let t = if tau.0.abs() > 1e150 {
+                        dd_div((0.5, 0.0), tau)
+                    } else {
+                        let abs_tau = if tau.0 < 0.0 {
+                            (-tau.0, -tau.1)
+                        } else {
+                            tau
+                        };
+                        let denom = dd_add(abs_tau, dd_sqrt(dd_add((1.0, 0.0), dd_mul(tau, tau))));
+                        let mag = dd_div((1.0, 0.0), denom);
+                        if tau.0 < 0.0 {
+                            (-mag.0, -mag.1)
+                        } else {
+                            mag
+                        }
+                    };
+                    let c = dd_div((1.0, 0.0), dd_sqrt(dd_add((1.0, 0.0), dd_mul(t, t))));
+                    let s = dd_mul(t, c);
+                    let (left_w, right_w) = w.split_at_mut(q);
+                    for (wp, wq) in left_w[p].iter_mut().zip(right_w[0].iter_mut()) {
+                        let a = *wp;
+                        let b = *wq;
+                        *wp = dd_sub(dd_mul(c, a), dd_mul(s, b));
+                        *wq = dd_add(dd_mul(s, a), dd_mul(c, b));
+                    }
+                    let (left_v, right_v) = v.split_at_mut(q);
+                    for (vp, vq) in left_v[p].iter_mut().zip(right_v[0].iter_mut()) {
+                        let a = *vp;
+                        let b = *vq;
+                        *vp = dd_sub(dd_mul(c, a), dd_mul(s, b));
+                        *vq = dd_add(dd_mul(s, a), dd_mul(c, b));
+                    }
+                }
+            }
+            if converged {
+                break;
+            }
+        }
+    }
+
+    let mut sigmas = Vec::with_capacity(m);
+    let mut u_cols = Vec::with_capacity(m);
+    for col in w {
+        let sigma_scaled = dd_sqrt(dd_dot_pairs(&col, &col));
+        sigmas.push((sigma_scaled.0 * scale_out, sigma_scaled.1 * scale_out));
+        if sigma_scaled.0 > 1e-300 {
+            u_cols.push(col.into_iter().map(|x| dd_div(x, sigma_scaled)).collect());
+        } else {
+            u_cols.push(vec![(0.0_f64, 0.0_f64); d]);
+        }
+    }
+    (sigmas, u_cols, v)
+}
+
+/// Compensated (`Dot2`, ~106-bit mantissa) dot product of two `f64` slices.
+#[inline]
+fn dd_dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    let mut hi = 0.0_f64;
+    let mut lo = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let (p, e) = two_prod(x, y);
+        dd_acc(&mut hi, &mut lo, p, e);
+    }
+    hi + lo
+}
+
+/// Compensated dot product of an `f64` column `a` against a double-double vector `(b_hi, b_lo)`.
+#[inline]
+fn dd_dot_vec_dd(a: &[f64], b_hi: &[f64], b_lo: &[f64]) -> f64 {
+    let mut hi = 0.0_f64;
+    let mut lo = 0.0_f64;
+    for (&x, (&yh, &yl)) in a.iter().zip(b_hi.iter().zip(b_lo.iter())) {
+        let (p, e) = two_prod(x, yh);
+        dd_acc(&mut hi, &mut lo, p, e + x * yl);
+    }
+    hi + lo
+}
+
+/// Compensated matrix-vector product `y = B x` returning `(y_hi, y_lo)` in ~106-bit precision.
+fn dd_matvec(b_cols: &[Vec<f64>], d: usize, x: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let mut y_hi = vec![0.0_f64; d];
+    let mut y_lo = vec![0.0_f64; d];
+    for (col, &xi) in b_cols.iter().zip(x.iter()) {
+        if xi != 0.0 {
+            for ((yh, yl), &c) in y_hi.iter_mut().zip(y_lo.iter_mut()).zip(col.iter()) {
+                let (p, e) = two_prod(c, xi);
+                dd_acc(yh, yl, p, e);
+            }
+        }
+    }
+    (y_hi, y_lo)
+}
+
+/// Compensated residual `r = u + B x` returning `(r_hi, r_lo)` in ~106-bit precision.
+fn dd_residual_vec(b_cols: &[Vec<f64>], d: usize, u: &[f64], x: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let mut r_hi = u.to_vec();
+    let mut r_lo = vec![0.0_f64; d];
+    for (col, &xi) in b_cols.iter().zip(x.iter()) {
+        if xi != 0.0 {
+            for ((rh, rl), &c) in r_hi.iter_mut().zip(r_lo.iter_mut()).zip(col.iter()) {
+                let (p, e) = two_prod(c, xi);
+                dd_acc(rh, rl, p, e);
+            }
+        }
+    }
+    (r_hi, r_lo)
+}
+
+/// Compensated residual `r = u + B (x_hi + x_lo)` returning `(r_hi, r_lo)` in ~106-bit precision.
+fn dd_residual_vec_dd(
+    b_cols: &[Vec<f64>],
+    d: usize,
+    u: &[f64],
+    x_hi: &[f64],
+    x_lo: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let mut r_hi = u.to_vec();
+    let mut r_lo = vec![0.0_f64; d];
+    for (col, (&xh, &xl)) in b_cols.iter().zip(x_hi.iter().zip(x_lo.iter())) {
+        if xh != 0.0 || xl != 0.0 {
+            for ((rh, rl), &c) in r_hi.iter_mut().zip(r_lo.iter_mut()).zip(col.iter()) {
+                let (p, e) = two_prod(c, xh);
+                dd_acc(rh, rl, p, e + c * xl);
+            }
+        }
+    }
+    (r_hi, r_lo)
+}
+
+/// `O(3)`-rotation-invariant and eigenspace-basis-invariant 3D vector-block geometric uncertainty.
+struct BlockUncertainty {
+    /// Per-block axis unweighting `[s_x, s_y, s_z]` applied to rows `3*b..3*b+3` before computing
+    /// the rotation-invariant Euclidean block norm (`[1,1,1]` for linear blocks, `[sqrt(I/ang)]`
+    /// for body-frame angular torque).
+    axis_scales: Vec<[f64; 3]>,
+    /// `deltas[col][block]`: isotropic Euclidean `f32` uncertainty bound of contact `col` in block `block`.
+    deltas: Vec<Vec<f64>>,
+}
+
+/// Converts per-block unweighted physical uncertainties into a single column Euclidean uncertainty
+/// bound `delta_B[col]` in `B`'s own Delassus metric (`||Delta b_col||_2 <= delta_B[col]`).
+fn column_delassus_deltas(unc: &BlockUncertainty, m: usize, d: usize) -> Vec<f64> {
+    let mut delta_b = vec![0.0_f64; m];
+    for (i, dcol) in unc.deltas.iter().enumerate().take(m) {
+        let mut sum_sq = 0.0_f64;
+        for (blk, scale) in unc.axis_scales.iter().enumerate() {
+            if 3 * blk + 3 > d || blk >= dcol.len() {
+                break;
+            }
+            let inv_min_scale = scale
+                .iter()
+                .copied()
+                .filter(|s| s.is_finite() && s.abs() > 1e-300)
+                .map(|s| 1.0 / s.abs())
+                .fold(0.0_f64, f64::max);
+            let db = dcol[blk] * inv_min_scale;
+            sum_sq += db * db;
+        }
+        delta_b[i] = sum_sq.sqrt();
+    }
+    delta_b
+}
+
+/// Exact noise-whitened certified operator `U_+` obtained from the 106-bit generalized SVD of
+/// `(B, D_B)`, i.e. 106-bit SVD of `B * D_B^{-1}`.
+struct CertifiedOperator {
+    /// Orthonormal left singular basis `U_+` (`cert_rank` vectors of length `d`) in 106-bit DD.
+    u_cert_dd: Vec<Vec<(f64, f64)>>,
+    /// Exact algebraic largest singular value `sigma_max(B)`.
+    sigma_max_b: f64,
+    /// `true` iff at least one algebraic nonzero mode of raw `B` fell at or below `BLOCK_TAU`.
+    dropped_nonzero: bool,
+}
+
+/// Computes the exact noise-whitened certified left subspace `U_+` via the 106-bit SVD of
+/// `B * D_B^{-1}`, directly diagonalizing the signal-to-noise Rayleigh quotient
+/// `||B v||_2 / ||D_B v||_2` without any singular-value clustering threshold.
+///
+/// A mode `(s_tilde, u_tilde)` is certified iff `s_tilde > BLOCK_TAU` (`5.0`) and its physical
+/// sensitivity satisfies `||B^T u_tilde||_2 > 1e-13 * sigma_max(B)`. The certified rank and output
+/// subspace `span(U_+)` are strictly invariant under 3D orthogonal rotations `O(3)` and all `m!`
+/// contact permutations, including arbitrarily close or exact repeated weak modes down to `2^-40`.
+fn certify_operator_whitened(
+    b_cols: &[Vec<f64>],
+    unc: &BlockUncertainty,
+    d: usize,
+) -> CertifiedOperator {
+    const BLOCK_TAU: f64 = 5.0;
+    let m = b_cols.len();
+    if m == 0 || d == 0 {
+        return CertifiedOperator {
+            u_cert_dd: Vec::new(),
+            sigma_max_b: 0.0,
+            dropped_nonzero: false,
+        };
+    }
+    let b_dd: Vec<Vec<(f64, f64)>> = b_cols
+        .iter()
+        .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
+        .collect();
+    let (s_raw_dd, u_raw_dd, _) = one_sided_jacobi_svd_dd_pairs(&b_dd, d);
+    let sigma_max_b = s_raw_dd.iter().map(|s| s.0).fold(0.0_f64, f64::max);
+    if sigma_max_b <= 1e-300 {
+        return CertifiedOperator {
+            u_cert_dd: Vec::new(),
+            sigma_max_b: 0.0,
+            dropped_nonzero: false,
+        };
+    }
+    let alg_tol = 1e-13 * sigma_max_b;
+    let raw_nonzero_rank = s_raw_dd.iter().filter(|s| s.0 > alg_tol).count();
+    if raw_nonzero_rank == 0 {
+        return CertifiedOperator {
+            u_cert_dd: Vec::new(),
+            sigma_max_b,
+            dropped_nonzero: false,
+        };
+    }
+
+    let delta_b = column_delassus_deltas(unc, m, d);
+    let mut exact_cols: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut noisy_cols: Vec<(Vec<(f64, f64)>, f64)> = Vec::new();
+    for (col_f64, (col_dd, &db)) in b_cols.iter().zip(b_dd.iter().zip(delta_b.iter())) {
+        let col_norm = dot_f64(col_f64, col_f64).sqrt();
+        if col_norm <= 1e-300 {
+            continue;
+        }
+        if db <= 1e-300 {
+            exact_cols.push(col_dd.clone());
+        } else {
+            noisy_cols.push((col_dd.clone(), db));
+        }
+    }
+
+    if noisy_cols.is_empty() {
+        let u_cert_dd: Vec<Vec<(f64, f64)>> = s_raw_dd
+            .iter()
+            .zip(u_raw_dd)
+            .filter_map(|(s, u)| (s.0 > alg_tol).then_some(u))
+            .collect();
+        return CertifiedOperator {
+            u_cert_dd,
+            sigma_max_b,
+            dropped_nonzero: false,
+        };
+    }
+
+    let mut u_cert_dd: Vec<Vec<(f64, f64)>> = Vec::with_capacity(raw_nonzero_rank);
+    if !exact_cols.is_empty() {
+        let (s_ex, u_ex, _) = one_sided_jacobi_svd_dd_pairs(&exact_cols, d);
+        for (s, u) in s_ex.iter().zip(u_ex) {
+            if s.0 > alg_tol {
+                u_cert_dd.push(u);
+            }
+        }
+    }
+
+    let mut whitened_cols: Vec<Vec<(f64, f64)>> = Vec::with_capacity(noisy_cols.len());
+    for (mut col_dd, db) in noisy_cols {
+        if !u_cert_dd.is_empty() {
+            for _ in 0..2 {
+                for q in &u_cert_dd {
+                    let proj = dd_dot_pairs(q, &col_dd);
+                    for (c_i, &q_i) in col_dd.iter_mut().zip(q.iter()) {
+                        *c_i = dd_sub(*c_i, dd_mul(proj, q_i));
+                    }
+                }
+            }
+        }
+        let inv_db = (db, 0.0);
+        let w_col: Vec<(f64, f64)> = col_dd.into_iter().map(|x| dd_div(x, inv_db)).collect();
+        whitened_cols.push(w_col);
+    }
+
+    let (s_tilde, u_tilde, _) = one_sided_jacobi_svd_dd_pairs(&whitened_cols, d);
+    for (st, mut ut) in s_tilde.iter().zip(u_tilde) {
+        if st.0 > BLOCK_TAU {
+            let mut phys_norm_sq = (0.0_f64, 0.0_f64);
+            for col in &b_dd {
+                let dp = dd_dot_pairs(&ut, col);
+                phys_norm_sq = dd_add(phys_norm_sq, dd_mul(dp, dp));
+            }
+            if dd_sqrt(phys_norm_sq).0 > alg_tol {
+                if !u_cert_dd.is_empty() {
+                    for _ in 0..2 {
+                        for q in &u_cert_dd {
+                            let proj = dd_dot_pairs(q, &ut);
+                            for (u_i, &q_i) in ut.iter_mut().zip(q.iter()) {
+                                *u_i = dd_sub(*u_i, dd_mul(proj, q_i));
+                            }
+                        }
+                    }
+                    let nrm = dd_sqrt(dd_dot_pairs(&ut, &ut));
+                    if nrm.0 <= 1e-12 {
+                        continue;
+                    }
+                    for u_i in &mut ut {
+                        *u_i = dd_div(*u_i, nrm);
+                    }
+                }
+                u_cert_dd.push(ut);
+            }
+        }
+    }
+
+    let dropped_nonzero = u_cert_dd.len() < raw_nonzero_rank;
+    CertifiedOperator {
+        u_cert_dd,
+        sigma_max_b,
+        dropped_nonzero,
+    }
+}
+
+/// Projects `B` into orthonormal 106-bit certified coordinates `B_proj = U_+^T B`.
+fn project_columns_dd(
+    b_cols: &[Vec<f64>],
+    u_cert_dd: &[Vec<(f64, f64)>],
+) -> Vec<Vec<(f64, f64)>> {
+    let r_dim = u_cert_dd.len();
+    b_cols
+        .iter()
+        .map(|col| {
+            let col_dd: Vec<(f64, f64)> = col.iter().map(|&x| (x, 0.0)).collect();
+            let mut proj = Vec::with_capacity(r_dim);
+            for u_r in u_cert_dd {
+                proj.push(dd_dot_pairs(u_r, &col_dd));
+            }
+            proj
+        })
+        .collect()
+}
+
+/// Projects velocity `u_w` into orthonormal 106-bit certified coordinates `u_proj = U_+^T u_w`.
+fn project_vec_dd(u_w: &[f64], u_cert_dd: &[Vec<(f64, f64)>]) -> Vec<(f64, f64)> {
+    let u_dd: Vec<(f64, f64)> = u_w.iter().map(|&x| (x, 0.0)).collect();
+    u_cert_dd
+        .iter()
+        .map(|u_r| dd_dot_pairs(u_r, &u_dd))
+        .collect()
+}
+
+/// Solves `min ||u_w_dd + B_dd x||_2` for minimum-Euclidean-norm `x` in 106-bit precision.
+fn solve_ls_min_norm_dd_pairs(
+    b_cols_dd: &[Vec<(f64, f64)>],
+    d: usize,
+    u_w_dd: &[(f64, f64)],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let m = b_cols_dd.len();
+    let (s_dd, u_dd, v_dd) = one_sided_jacobi_svd_dd_pairs(b_cols_dd, d);
+    let smax_dd = s_dd.iter().map(|s| s.0).fold(0.0_f64, f64::max);
+    if smax_dd <= 1e-300 {
+        return None;
+    }
+    let mut x_dd = vec![(0.0_f64, 0.0_f64); m];
+    for k in 0..m {
+        if s_dd[k].0 > 1e-13 * smax_dd {
+            let dot_u = dd_dot_pairs(&u_dd[k], u_w_dd);
+            let coeff = dd_div((-dot_u.0, -dot_u.1), s_dd[k]);
+            for (xi, &vr) in x_dd.iter_mut().zip(v_dd[k].iter()) {
+                *xi = dd_add(*xi, dd_mul(coeff, vr));
+            }
+        }
+    }
+    Some((
+        x_dd.iter().map(|p| p.0).collect(),
+        x_dd.iter().map(|p| p.1).collect(),
+    ))
+}
+
+/// Computes the exact minimum-L2-norm least-squares solution `(x_hi, x_lo) = B_cert^+ (-u_w)` in
+/// double-double (~106-bit) precision via unsquared one-sided Jacobi SVD, upgrading automatically
+/// to 106-bit `one_sided_jacobi_svd_dd` on ill-conditioned (`kappa > 1e4`), inconsistent
+/// overdetermined (`r != 0`), or noise-whitened mode-dropped faces.
+fn solve_ls_min_norm_b_dd(
+    b_cols: &[Vec<f64>],
+    unc: Option<&BlockUncertainty>,
+    d: usize,
+    u_w: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let m = b_cols.len();
+    if let Some(unc) = unc {
+        let cert = certify_operator_whitened(b_cols, unc, d);
+        if cert.u_cert_dd.is_empty() {
+            return (vec![0.0_f64; m], vec![0.0_f64; m]);
+        }
+        if cert.dropped_nonzero {
+            let b_proj_dd = project_columns_dd(b_cols, &cert.u_cert_dd);
+            let u_proj_dd = project_vec_dd(u_w, &cert.u_cert_dd);
+            return solve_ls_min_norm_dd_pairs(&b_proj_dd, cert.u_cert_dd.len(), &u_proj_dd)
+                .unwrap_or_else(|| (vec![0.0_f64; m], vec![0.0_f64; m]));
+        }
+    }
+
+    let (sigmas, u_cols, v_cols) = one_sided_jacobi_svd(b_cols, d);
+    let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
+    if sigma_max <= 1e-300 {
+        return (vec![0.0_f64; m], vec![0.0_f64; m]);
+    }
+    let kept: Vec<usize> = (0..m)
+        .filter(|&k| sigmas[k] > 1e-13 * sigma_max)
+        .collect();
+    if kept.is_empty() {
+        return (vec![0.0_f64; m], vec![0.0_f64; m]);
+    }
+    let solve_dd_direct = || -> Option<(Vec<f64>, Vec<f64>)> {
+        let b_dd: Vec<Vec<(f64, f64)>> = b_cols
+            .iter()
+            .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
+            .collect();
+        let uw_dd: Vec<(f64, f64)> = u_w.iter().map(|&x| (x, 0.0)).collect();
+        solve_ls_min_norm_dd_pairs(&b_dd, d, &uw_dd)
+    };
+
+    let sigma_min_kept = kept
+        .iter()
+        .map(|&k| sigmas[k])
+        .fold(f64::INFINITY, f64::min);
+    if sigma_min_kept < 1e-4 * sigma_max
+        && let Some(res) = solve_dd_direct()
+    {
+        return res;
+    }
+
+    let mut x_hi = vec![0.0_f64; m];
+    let mut x_lo = vec![0.0_f64; m];
+    for &k in &kept {
+        let coeff = -dd_dot_f64(&u_cols[k], u_w) / sigmas[k];
+        for ((xh, xl), &vr) in x_hi.iter_mut().zip(x_lo.iter_mut()).zip(v_cols[k].iter()) {
+            let (p, e) = two_prod(coeff, vr);
+            dd_acc(xh, xl, p, e);
+        }
+    }
+    let u_norm_sq = dot_f64(u_w, u_w);
+    let mut final_res = 0.0_f64;
+    for _ in 0..2 {
+        let (r_hi, r_lo) = dd_residual_vec_dd(b_cols, d, u_w, &x_hi, &x_lo);
+        let res_before: f64 = r_hi
+            .iter()
+            .zip(r_lo.iter())
+            .map(|(h, l)| {
+                let s = h + l;
+                s * s
+            })
+            .sum();
+        final_res = res_before;
+        if res_before <= 1e-300 {
+            break;
+        }
+        let mut cand_hi = x_hi.clone();
+        let mut cand_lo = x_lo.clone();
+        for &k in &kept {
+            let coeff = -dd_dot_vec_dd(&u_cols[k], &r_hi, &r_lo) / sigmas[k];
+            for ((xh, xl), &vr) in cand_hi
+                .iter_mut()
+                .zip(cand_lo.iter_mut())
+                .zip(v_cols[k].iter())
+            {
+                let (p, e) = two_prod(coeff, vr);
+                dd_acc(xh, xl, p, e);
+            }
+        }
+        let (r2_hi, r2_lo) = dd_residual_vec_dd(b_cols, d, u_w, &cand_hi, &cand_lo);
+        let res_after: f64 = r2_hi
+            .iter()
+            .zip(r2_lo.iter())
+            .map(|(h, l)| {
+                let s = h + l;
+                s * s
+            })
+            .sum();
+        if res_after < res_before {
+            x_hi = cand_hi;
+            x_lo = cand_lo;
+            final_res = res_after;
+        } else {
+            break;
+        }
+    }
+    // Inconsistent overdetermined face (`r != 0`): upgrade to 106-bit SVD so `f64`
+    // `u_cols` orthogonality drift never pollutes `B^T r` against an orthogonal residual.
+    if final_res > 1e-24 * u_norm_sq.max(1e-30)
+        && let Some(res) = solve_dd_direct()
+    {
+        return res;
+    }
+    (x_hi, x_lo)
+}
+
+/// Exact `f64` NNLS / PSD LCP solver for `min_{j >= 0} 0.5 ||u_w + B j||_2^2` over small manifolds
+/// (`m <= 24`). Enforces:
+/// 1. Exact raw-operator non-approaching guard (`B^T u_w >= 0 => j = 0`), preventing positive work
+///    on all-separating manifolds.
+/// 2. Single consistent certified operator across full manifold, active faces, and KKT checks:
+///    exact `(B, u_w)` when no nonzero mode is dropped, or exact 106-bit projected `(B_eff, u_eff)`
+///    in noise-whitened `U_+` coordinates when a `f32`-noise mode is dropped.
+/// 3. Double-double (`Dot2`) residual & gradient evaluation so large cancelling impulses on a
+///    shared axis never inflate `g_tol` to mask a certified micro-wedge.
+fn solve_nnls_b(
+    b_cols: &[Vec<f64>],
+    unc: Option<&BlockUncertainty>,
+    d: usize,
+    u_w: &[f64],
+) -> Vec<f64> {
+    let m = b_cols.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    // Raw non-approaching passivity guard: when every physical contact is separating or tangent,
+    // any nonzero `j >= 0` strictly increases kinetic energy under raw `B`.
+    if b_cols.iter().all(|col| dd_dot_f64(col, u_w) >= 0.0) {
+        return vec![0.0_f64; m];
+    }
+
+    // Use the exact raw `(b_cols, u_w)` whenever no nonzero mode was dropped (preserving full
+    // exact precision on underdetermined `m > d` manifolds and micro-wedges); when a nonzero
+    // `f32`-noise mode WAS dropped, project BOTH `B` and `u_w` consistently into 106-bit
+    // orthonormal `U_+` coordinates so full-manifold gradients and active-face solves share the
+    // identical certified operator.
+    let (b_eff_owned, u_eff, d_eff): (Option<Vec<Vec<f64>>>, Vec<f64>, usize) =
+        if let Some(unc) = unc {
+            let cert = certify_operator_whitened(b_cols, unc, d);
+            if cert.u_cert_dd.is_empty() {
+                return vec![0.0_f64; m];
+            }
+            if cert.dropped_nonzero {
+                let r_dim = cert.u_cert_dd.len();
+                let b_proj_dd = project_columns_dd(b_cols, &cert.u_cert_dd);
+                let u_proj_dd = project_vec_dd(u_w, &cert.u_cert_dd);
+                let b_proj: Vec<Vec<f64>> = b_proj_dd
+                    .into_iter()
+                    .map(|col| col.into_iter().map(|(h, l)| h + l).collect())
+                    .collect();
+                let u_proj: Vec<f64> = u_proj_dd.into_iter().map(|(h, l)| h + l).collect();
+                (Some(b_proj), u_proj, r_dim)
+            } else {
+                (None, u_w.to_vec(), d)
+            }
+        } else {
+            (None, u_w.to_vec(), d)
+        };
+    let b_eff: &[Vec<f64>] = b_eff_owned.as_deref().unwrap_or(b_cols);
+    let b_eff_frob_sq: f64 = b_eff.iter().map(|col| dot_f64(col, col)).sum();
+    if b_eff_frob_sq <= 1e-300 {
+        return vec![0.0_f64; m];
+    }
+
+    let b0: Vec<f64> = b_eff.iter().map(|col| dd_dot_f64(col, &u_eff)).collect();
+    let b_scale = b0
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max)
+        .max(1e-12);
+    let col_sq_max = b_eff
+        .iter()
+        .map(|col| dot_f64(col, col))
+        .fold(0.0_f64, f64::max)
+        .max(1e-300);
+    let j_scale_base = b_scale / col_sq_max;
+
+    let mut j_hi = vec![0.0_f64; m];
+    let mut j_lo = vec![0.0_f64; m];
+    let mut free = vec![false; m];
+    let mut r_hi = vec![0.0_f64; d_eff];
+    let mut r_lo = vec![0.0_f64; d_eff];
+    let mut abs_r = vec![0.0_f64; d_eff];
+    let mut g = vec![0.0_f64; m];
+    let mut g_tol = vec![0.0_f64; m];
+
+    let eval_grad = |jh_cur: &[f64],
+                     jl_cur: &[f64],
+                     r_hi_buf: &mut [f64],
+                     r_lo_buf: &mut [f64],
+                     abs_r_buf: &mut [f64],
+                     g_buf: &mut [f64],
+                     g_tol_buf: &mut [f64]| {
+        r_hi_buf.copy_from_slice(&u_eff);
+        r_lo_buf.fill(0.0);
+        for (ar, &ur) in abs_r_buf.iter_mut().zip(u_eff.iter()) {
+            *ar = ur.abs();
+        }
+        for (col, (&jh, &jl)) in b_eff.iter().zip(jh_cur.iter().zip(jl_cur.iter())) {
+            if jh != 0.0 || jl != 0.0 {
+                let aji = (jh + jl).abs();
+                for (((rh, rl), ar), &c) in r_hi_buf
+                    .iter_mut()
+                    .zip(r_lo_buf.iter_mut())
+                    .zip(abs_r_buf.iter_mut())
+                    .zip(col.iter())
+                {
+                    let (p, e) = two_prod(c, jh);
+                    dd_acc(rh, rl, p, e + c * jl);
+                    *ar += c.abs() * aji;
+                }
+            }
+        }
+        for ((gi, ti), col) in g_buf.iter_mut().zip(g_tol_buf.iter_mut()).zip(b_eff.iter()) {
+            *gi = dd_dot_vec_dd(col, r_hi_buf, r_lo_buf);
+            let mut rem_bound = 0.0_f64;
+            let mut cancel_bound = 0.0_f64;
+            for ((&c, (&rh, &rl)), &ar) in col
+                .iter()
+                .zip(r_hi_buf.iter().zip(r_lo_buf.iter()))
+                .zip(abs_r_buf.iter())
+            {
+                let ac = c.abs();
+                rem_bound += ac * (rh + rl).abs();
+                cancel_bound += ac * ar;
+            }
+            // Double-double `(j_hi, j_lo)`, active-face SVD, and `dd_dot_vec_dd` keep both
+            // orthogonal-residual and cancellation gradient errors at `O(eps_dd)`, so tight
+            // `1e-25 * rem_bound + 1e-28 * cancel_bound` never masks rotated micro-wedges.
+            *ti = (1e-25 * rem_bound + 1e-28 * cancel_bound).max(1e-30);
+        }
+    };
+
+    eval_grad(&j_hi, &j_lo, &mut r_hi, &mut r_lo, &mut abs_r, &mut g, &mut g_tol);
+    if g.iter().zip(g_tol.iter()).all(|(&v, &t)| v >= -t) {
+        return vec![0.0_f64; m];
+    }
+
+    for _outer in 0..128 {
+        eval_grad(&j_hi, &j_lo, &mut r_hi, &mut r_lo, &mut abs_r, &mut g, &mut g_tol);
+        let obj_before: f64 = r_hi
+            .iter()
+            .zip(r_lo.iter())
+            .map(|(h, l)| {
+                let s = h + l;
+                s * s
+            })
+            .sum();
+        let mut min_g = f64::INFINITY;
+        let mut min_idx: Option<usize> = None;
+        for (i, ((&is_free, &gi), &ti)) in free.iter().zip(g.iter()).zip(g_tol.iter()).enumerate() {
+            if !is_free && gi < -ti && gi < min_g {
+                min_g = gi;
+                min_idx = Some(i);
+            }
+        }
+        let Some(best_i) = min_idx else {
+            break;
+        };
+        let prev_jh = j_hi.clone();
+        let prev_jl = j_lo.clone();
+        let prev_free = free.clone();
+        let tie_tol = (1e-12 * min_g.abs()).max(g_tol[best_i]);
+        for ((is_free, &gi), &ti) in free.iter_mut().zip(g.iter()).zip(g_tol.iter()) {
+            if !*is_free && gi < -ti && gi <= min_g + tie_tol {
+                *is_free = true;
+            }
+        }
+
+        for _inner in 0..(2 * m + 16) {
+            let idx: Vec<usize> = free
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| f.then_some(i))
+                .collect();
+            if idx.is_empty() {
+                break;
+            }
+            let b_sub: Vec<Vec<f64>> = idx.iter().map(|&i| b_eff[i].clone()).collect();
+            // Active faces solve in double-double on the exact same certified operator `b_eff`.
+            let (xf_hi, xf_lo) = solve_ls_min_norm_b_dd(&b_sub, None, d_eff, &u_eff);
+            let x_f: Vec<f64> = xf_hi.iter().zip(xf_lo.iter()).map(|(h, l)| h + l).collect();
+            let x_scale = x_f
+                .iter()
+                .map(|v| v.abs())
+                .fold(j_scale_base, f64::max);
+            let j_tol = 1e-13 * x_scale;
+
+            if x_f.iter().all(|&xi| xi >= -j_tol) {
+                j_hi.fill(0.0);
+                j_lo.fill(0.0);
+                for (&ia, (&xh, &xl)) in idx.iter().zip(xf_hi.iter().zip(xf_lo.iter())) {
+                    if xh + xl > 0.0 {
+                        j_hi[ia] = xh;
+                        j_lo[ia] = xl;
+                    }
+                }
+                break;
+            }
+
+            let mut alpha = 1.0_f64;
+            for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                if xi <= 0.0 {
+                    let ji = j_hi[ia] + j_lo[ia];
+                    let denom = ji - xi;
+                    if denom > 0.0 {
+                        alpha = alpha.min((ji / denom).clamp(0.0, 1.0));
+                    } else {
+                        alpha = 0.0;
+                    }
+                }
+            }
+
+            let mut dropped = false;
+            if alpha > 1e-15 {
+                for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                    let ji = j_hi[ia] + j_lo[ia];
+                    let next = (ji + alpha * (xi - ji)).max(0.0);
+                    j_hi[ia] = next;
+                    j_lo[ia] = 0.0;
+                    if next <= 1e-13 * x_scale && xi <= 0.0 {
+                        j_hi[ia] = 0.0;
+                        j_lo[ia] = 0.0;
+                        free[ia] = false;
+                        dropped = true;
+                    }
+                }
+            } else {
+                for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                    if (j_hi[ia] + j_lo[ia]) <= 1e-13 * x_scale && xi < -j_tol {
+                        j_hi[ia] = 0.0;
+                        j_lo[ia] = 0.0;
+                        free[ia] = false;
+                        dropped = true;
+                    }
+                }
+            }
+            if !dropped {
+                let min_x = x_f.iter().copied().fold(f64::INFINITY, f64::min);
+                for (&ia, &xi) in idx.iter().zip(x_f.iter()) {
+                    if xi <= min_x + j_tol {
+                        j_hi[ia] = 0.0;
+                        j_lo[ia] = 0.0;
+                        free[ia] = false;
+                    }
+                }
+            }
+        }
+        eval_grad(&j_hi, &j_lo, &mut r_hi, &mut r_lo, &mut abs_r, &mut g, &mut g_tol);
+        let obj_after: f64 = r_hi
+            .iter()
+            .zip(r_lo.iter())
+            .map(|(h, l)| {
+                let s = h + l;
+                s * s
+            })
+            .sum();
+        if obj_after > obj_before + 1e-12 * obj_before.max(1e-30) {
+            j_hi = prev_jh;
+            j_lo = prev_jl;
+            break;
+        }
+        let max_dj = j_hi
+            .iter()
+            .zip(prev_jh.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let j_cur_max = j_hi.iter().copied().fold(0.0_f64, f64::max);
+        if free == prev_free && max_dj <= 1e-15 * j_cur_max.max(j_scale_base) {
+            break;
+        }
+    }
+
+    let mut j: Vec<f64> = j_hi.iter().zip(j_lo.iter()).map(|(h, l)| h + l).collect();
+    let zero_lo = vec![0.0_f64; m];
+
+    // Verify KKT complementarity on `b_eff`; polish with spectral projected gradient if needed.
+    let compl_err = |jh_cur: &[f64],
+                     jl_cur: &[f64],
+                     r_hi_buf: &mut [f64],
+                     r_lo_buf: &mut [f64],
+                     abs_r_buf: &mut [f64],
+                     g_buf: &mut [f64],
+                     g_tol_buf: &mut [f64]|
+     -> f64 {
+        eval_grad(jh_cur, jl_cur, r_hi_buf, r_lo_buf, abs_r_buf, g_buf, g_tol_buf);
+        let j_max = jh_cur.iter().copied().fold(j_scale_base, f64::max);
+        let j_eps = 1e-12 * j_max;
+        let mut worst_ratio = 0.0_f64;
+        for ((&ji, &gi), (col, &ti)) in jh_cur
+            .iter()
+            .zip(g_buf.iter())
+            .zip(b_eff.iter().zip(g_tol_buf.iter()))
+        {
+            let err = if ji > j_eps { gi.abs() } else { (-gi).max(0.0) };
+            // Active variables quantized in `f64` have irreducible gradient floor
+            // `O(eps_mach * |B_i|^T (|u| + |B| |j|))`; never trigger SPG on `f64` representation noise.
+            let cancel_floor = if ji > j_eps {
+                let c_bound: f64 = col
+                    .iter()
+                    .zip(abs_r_buf.iter())
+                    .map(|(c, a)| c.abs() * a)
+                    .sum();
+                1e-12 * c_bound
+            } else {
+                0.0
+            };
+            let scale = (1e4 * ti).max(1e-9 * b_scale).max(cancel_floor);
+            let ratio = err / scale;
+            if ratio > worst_ratio {
+                worst_ratio = ratio;
+            }
+        }
+        worst_ratio
+    };
+    if compl_err(&j_hi, &j_lo, &mut r_hi, &mut r_lo, &mut abs_r, &mut g, &mut g_tol) > 1.0
+        && b_eff_frob_sq > 1e-300
+    {
+        let step = 1.0 / b_eff_frob_sq;
+        for _ in 0..4096 {
+            let ratio =
+                compl_err(&j, &zero_lo, &mut r_hi, &mut r_lo, &mut abs_r, &mut g, &mut g_tol);
+            if ratio <= 1e-2 {
+                break;
+            }
+            for (ji, &gi) in j.iter_mut().zip(g.iter()) {
+                *ji = (*ji - step * gi).max(0.0);
+            }
+        }
+    }
+
+    j
+}
+
+/// Jointly sparsifies the entire `k`-dimensional exact 106-bit nullspace `V_0` of `b_op_dd`
+/// while preserving `V_0^T V_0 = I_k` to 106-bit precision.
+///
+/// Uses the basis-invariant coordinate leverage norm `rho_i = sqrt(sum_c V_0[c][i]^2)` to detect
+/// coordinates with tiny `O(eps_dd * kappa)` noise (`0 < rho_i <= 1e-16`), and drops a coordinate
+/// set outside `S` iff `B_S` itself has exact 106-bit nullity `k` (`s_sub <= 1e-28 * smax_dd`).
+/// Because all `k` replacement vectors come from a single 106-bit SVD of `B_S`, the sparsified
+/// basis stays strictly orthonormal (`V_0^T V_0 = I_k`) and exact `0.0` outside `S` for any
+/// nullspace dimension `k >= 1`, while genuine sub-ULP slivers leave `nullity(B_S) < k` and are
+/// rejected untouched.
+fn sparsify_nullspace_basis_dd(
+    b_op_dd: &[Vec<(f64, f64)>],
+    d_op: usize,
+    smax_dd: f64,
+    v_null_dd: &mut Vec<Vec<(f64, f64)>>,
+) {
+    let m = b_op_dd.len();
+    let k = v_null_dd.len();
+    if k == 0 || m <= k {
+        return;
+    }
+    let mut rho = vec![0.0_f64; m];
+    for i in 0..m {
+        let sq: f64 = v_null_dd
+            .iter()
+            .map(|vn| {
+                let x = vn[i].0 + vn[i].1;
+                x * x
+            })
+            .sum();
+        rho[i] = sq.sqrt();
+    }
+    let mut tiny: Vec<usize> = (0..m)
+        .filter(|&i| rho[i] > 0.0 && rho[i] <= 1e-16)
+        .collect();
+    if tiny.is_empty() {
+        return;
+    }
+    tiny.sort_by(|&a, &b| rho[a].total_cmp(&rho[b]));
+
+    let try_support = |support: &[usize]| -> Option<Vec<Vec<(f64, f64)>>> {
+        if support.len() < k {
+            return None;
+        }
+        let b_sub_dd: Vec<Vec<(f64, f64)>> =
+            support.iter().map(|&i| b_op_dd[i].clone()).collect();
+        let (s_sub, _, v_sub) = one_sided_jacobi_svd_dd_pairs(&b_sub_dd, d_op);
+        let null_sub: Vec<usize> = (0..support.len())
+            .filter(|&c| s_sub[c].0 <= 1e-28 * smax_dd)
+            .collect();
+        if null_sub.len() != k {
+            return None;
+        }
+        let mut embedded: Vec<Vec<(f64, f64)>> = Vec::with_capacity(k);
+        for c in null_sub {
+            let mut vec_m = vec![(0.0_f64, 0.0_f64); m];
+            for (&idx, &val) in support.iter().zip(v_sub[c].iter()) {
+                vec_m[idx] = val;
+            }
+            embedded.push(vec_m);
+        }
+        Some(embedded)
+    };
+
+    // Fast path: drop all tiny coordinates together when every one of them is an independent
+    // zero-load coordinate (single 106-bit SVD).
+    let bulk_support: Vec<usize> = (0..m).filter(|&i| rho[i] > 1e-16).collect();
+    if let Some(embedded) = try_support(&bulk_support) {
+        *v_null_dd = embedded;
+        return;
+    }
+
+    // Fallback for mixed cases (some tiny coordinates are independent zeros, others are genuine
+    // sub-ULP slivers): greedily test dropping from smallest `rho_i` upward.
+    let mut support: Vec<usize> = (0..m).filter(|&i| rho[i] > 0.0).collect();
+    let mut best_basis: Option<Vec<Vec<(f64, f64)>>> = None;
+    for idx in tiny {
+        let trial: Vec<usize> = support.iter().copied().filter(|&s| s != idx).collect();
+        if let Some(embedded) = try_support(&trial) {
+            support = trial;
+            best_basis = Some(embedded);
+        }
+    }
+    if let Some(embedded) = best_basis {
+        *v_null_dd = embedded;
+    }
+}
+
+/// Computes the unique minimum-L2-norm nonnegative realization
+/// `j* = argmin_{j >= 0, B_cert j = B_cert j_in} 0.5 ||j||_2^2` via finite primal active-set QP
+/// directly in the exact orthonormal 106-bit nullspace parameterization `j(z) = j_in + V_0 z >= 0`.
+fn project_min_norm_b(
+    b_cols: &[Vec<f64>],
+    unc: Option<&BlockUncertainty>,
+    d: usize,
+    j_in: &[f64],
+) -> Vec<f64> {
+    let m = b_cols.len();
+    if m == 0 || j_in.iter().all(|&v| v <= 0.0) {
+        return vec![0.0_f64; m];
+    }
+
+    let (b_op_dd, d_op, u_cert_dd_opt, sigma_max_b) = if let Some(unc) = unc {
+        let cert = certify_operator_whitened(b_cols, unc, d);
+        if cert.u_cert_dd.is_empty() {
+            return vec![0.0_f64; m];
+        }
+        if cert.dropped_nonzero {
+            let r_dim = cert.u_cert_dd.len();
+            let b_proj_dd = project_columns_dd(b_cols, &cert.u_cert_dd);
+            (b_proj_dd, r_dim, Some(cert.u_cert_dd), cert.sigma_max_b)
+        } else {
+            let b_dd: Vec<Vec<(f64, f64)>> = b_cols
+                .iter()
+                .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
+                .collect();
+            (b_dd, d, None, cert.sigma_max_b)
+        }
+    } else {
+        let b_dd: Vec<Vec<(f64, f64)>> = b_cols
+            .iter()
+            .map(|col| col.iter().map(|&x| (x, 0.0)).collect())
+            .collect();
+        (b_dd, d, None, 0.0)
+    };
+
+    let (s_dd, _u_dd, v_dd) = one_sided_jacobi_svd_dd_pairs(&b_op_dd, d_op);
+    let smax_dd = s_dd.iter().map(|s| s.0).fold(0.0_f64, f64::max);
+    if smax_dd <= 1e-300 {
+        return vec![0.0_f64; m];
+    }
+    let sigma_max = if sigma_max_b > 0.0 {
+        sigma_max_b
+    } else {
+        smax_dd
+    };
+    let mut v_null_dd: Vec<Vec<(f64, f64)>> = s_dd
+        .iter()
+        .zip(v_dd)
+        .filter_map(|(s, v)| (s.0 <= 1e-13 * smax_dd).then_some(v))
+        .collect();
+    let k = v_null_dd.len();
+    if k == 0 {
+        return j_in.to_vec();
+    }
+    if k == m {
+        return vec![0.0_f64; m];
+    }
+
+    // Jointly sparsify exact independent zero coordinates across the entire `k`-dimensional
+    // nullspace without breaking `V_0^T V_0 = I_k`.
+    sparsify_nullspace_basis_dd(&b_op_dd, d_op, smax_dd, &mut v_null_dd);
+
+    let v_null: Vec<Vec<f64>> = v_null_dd
+        .into_iter()
+        .map(|vn| vn.into_iter().map(|(h, l)| h + l).collect())
+        .collect();
+    let k = v_null.len();
+    if k == 0 {
+        return j_in.to_vec();
+    }
+
+    // Orthonormal nullspace basis `V_0` (`m x k`, columns `v_null[0..k]`),
+    // `z_0 = V_0^T j_in`, primal variable `z in R^k` with `j(z) = j_in + V_0 z >= 0`.
+    let j_norm_in = dot_f64(j_in, j_in).sqrt();
+    let z0: Vec<f64> = v_null.iter().map(|vn| dd_dot_f64(vn, j_in)).collect();
+    let z0_norm = dot_f64(&z0, &z0).sqrt();
+    if z0_norm <= 1e-14 * j_norm_in.max(1e-30) {
+        return j_in.to_vec();
+    }
+
+    let mut z = vec![0.0_f64; k];
+    let mut j = j_in.to_vec();
+    let mut active = vec![false; m];
+    let mut dj = vec![0.0_f64; m];
+    let mut ratios = vec![f64::INFINITY; m];
+
+    for _iter in 0..256 {
+        let a_idx: Vec<usize> = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &is_act)| is_act.then_some(i))
+            .collect();
+        let s = a_idx.len();
+
+        let mut grad = vec![0.0_f64; k];
+        for (gr, (&zc, &z0c)) in grad.iter_mut().zip(z.iter().zip(z0.iter())) {
+            *gr = zc + z0c;
+        }
+        let d_vec: Vec<f64> = if s == 0 {
+            grad.iter().map(|&g| -g).collect()
+        } else {
+            let g_cols: Vec<Vec<f64>> = a_idx
+                .iter()
+                .map(|&i| v_null.iter().map(|vn| vn[i]).collect())
+                .collect();
+            let (gs, gu, gv) = one_sided_jacobi_svd(&g_cols, k);
+            let gs_max = gs.iter().copied().fold(0.0_f64, f64::max);
+            let gs_tol = 1e-13 * gs_max;
+            let mut dz_ker: Vec<f64> = grad.iter().map(|&g| -g).collect();
+            let mut dz_range = vec![0.0_f64; k];
+            let neg_ja: Vec<f64> = a_idx.iter().map(|&i| -j[i]).collect();
+            for ((&sig, u), v) in gs.iter().zip(gu.iter()).zip(gv.iter()) {
+                if sig > gs_tol {
+                    let proj_ker = dot_f64(u, &dz_ker);
+                    for (dk, &ur) in dz_ker.iter_mut().zip(u.iter()) {
+                        *dk -= proj_ker * ur;
+                    }
+                    let coeff_r = dot_f64(v, &neg_ja) / sig;
+                    for (dr, &ur) in dz_range.iter_mut().zip(u.iter()) {
+                        *dr += coeff_r * ur;
+                    }
+                }
+            }
+            dz_ker
+                .iter()
+                .zip(dz_range.iter())
+                .map(|(a, b)| a + b)
+                .collect()
+        };
+
+        let d_norm = dot_f64(&d_vec, &d_vec).sqrt();
+        if d_norm <= 1e-13 * (j_norm_in + 1e-15) {
+            if s == 0 {
+                break;
+            }
+            let g_cols: Vec<Vec<f64>> = a_idx
+                .iter()
+                .map(|&i| v_null.iter().map(|vn| vn[i]).collect())
+                .collect();
+            let neg_grad: Vec<f64> = grad.iter().map(|&g| -g).collect();
+            let mu = solve_nnls_b(&g_cols, None, k, &neg_grad);
+            let (df_hi, df_lo) = dd_residual_vec(&g_cols, k, &neg_grad, &mu);
+            let d_feas: Vec<f64> = df_hi.iter().zip(df_lo.iter()).map(|(h, l)| h + l).collect();
+            let df_norm = dot_f64(&d_feas, &d_feas).sqrt();
+            let grad_norm = dot_f64(&grad, &grad).sqrt();
+            let mu_norm = dot_f64(&mu, &mu).sqrt();
+            if df_norm <= 1e-11 * grad_norm.max(1e-15) + 1e-13 * mu_norm {
+                break;
+            }
+            let mut released = false;
+            for (&i, gcol) in a_idx.iter().zip(g_cols.iter()) {
+                if dd_dot_f64(gcol, &d_feas) > 1e-12 * df_norm {
+                    active[i] = false;
+                    released = true;
+                }
+            }
+            if !released {
+                let max_gd = g_cols
+                    .iter()
+                    .map(|gcol| dd_dot_f64(gcol, &d_feas))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if max_gd <= 0.0 {
+                    break;
+                }
+                for (&i, gcol) in a_idx.iter().zip(g_cols.iter()) {
+                    if dd_dot_f64(gcol, &d_feas) >= max_gd - 1e-12 * df_norm {
+                        active[i] = false;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Compute `dj = V_0 d` and exact step length `alpha in [0, 1]` to the first boundary.
+        // Test `dj[i] < -1e-25 * d_norm` so genuine sub-ULP slivers (e.g. `2^-48 ~ 2.5e-15`) still
+        // block immediately while any residual `O(1e-30..1e-160)` underflow on an independent
+        // zero-load column can never pin a cancelling cycle.
+        for (i, dji) in dj.iter_mut().enumerate() {
+            let mut hi = 0.0_f64;
+            let mut lo = 0.0_f64;
+            for (vn, &dc) in v_null.iter().zip(d_vec.iter()) {
+                let (p, e) = two_prod(vn[i], dc);
+                dd_acc(&mut hi, &mut lo, p, e);
+            }
+            *dji = hi + lo;
+        }
+        let mut alpha = 1.0_f64;
+        ratios.fill(f64::INFINITY);
+        for i in 0..m {
+            if !active[i] && dj[i] < -1e-25 * d_norm {
+                let cand = (j[i] / (-dj[i])).clamp(0.0, 1.0);
+                ratios[i] = cand;
+                if cand < alpha {
+                    alpha = cand;
+                }
+            }
+        }
+        for (zc, &dc) in z.iter_mut().zip(d_vec.iter()) {
+            *zc += alpha * dc;
+        }
+        for (i, ji) in j.iter_mut().enumerate() {
+            let mut hi = j_in[i];
+            let mut lo = 0.0_f64;
+            for (vn, &zc) in v_null.iter().zip(z.iter()) {
+                let (p, e) = two_prod(vn[i], zc);
+                dd_acc(&mut hi, &mut lo, p, e);
+            }
+            *ji = hi + lo;
+        }
+        if alpha < 1.0 {
+            let ratio_tol = 1e-12 * alpha.max(1e-12);
+            for i in 0..m {
+                if !active[i] && ratios[i] <= alpha + ratio_tol {
+                    active[i] = true;
+                    j[i] = 0.0;
+                }
+            }
+        }
+    }
+
+    // Reject if any active-set iterate went meaningfully negative (never silently clamp away a
+    // violated boundary).
+    let min_j = j.iter().copied().fold(f64::INFINITY, f64::min);
+    if min_j < -1e-11 * j_norm_in.max(1e-12) {
+        return j_in.to_vec();
+    }
+    for ji in &mut j {
+        *ji = ji.max(0.0);
+    }
+
+    // Retained-wrench feasibility & norm check directly against compensated `B (j - j_in)`
+    // (using exact 106-bit `U_+` projection when a noise mode was dropped).
+    let dj_out: Vec<f64> = j.iter().zip(j_in.iter()).map(|(a, b)| a - b).collect();
+    let (w_in_hi, w_in_lo) = dd_matvec(b_cols, d, j_in);
+    let (w_df_hi, w_df_lo) = dd_matvec(b_cols, d, &dj_out);
+    let retained_ok = if let Some(u_cert_dd) = &u_cert_dd_opt {
+        let w_in_dd: Vec<(f64, f64)> = w_in_hi.iter().copied().zip(w_in_lo.iter().copied()).collect();
+        let w_df_dd: Vec<(f64, f64)> = w_df_hi.iter().copied().zip(w_df_lo.iter().copied()).collect();
+        u_cert_dd.iter().all(|u_r| {
+            let before = dd_dot_pairs(u_r, &w_in_dd);
+            let diff = dd_dot_pairs(u_r, &w_df_dd);
+            let b_val = (before.0 + before.1).abs();
+            let d_val = (diff.0 + diff.1).abs();
+            d_val <= 1e-9 * b_val.max(1e-12) + 1e-12 * sigma_max * j_norm_in
+        })
+    } else {
+        let w_in_inf = w_in_hi
+            .iter()
+            .zip(w_in_lo.iter())
+            .map(|(h, l)| (h + l).abs())
+            .fold(0.0_f64, f64::max);
+        let w_df_inf = w_df_hi
+            .iter()
+            .zip(w_df_lo.iter())
+            .map(|(h, l)| (h + l).abs())
+            .fold(0.0_f64, f64::max);
+        w_df_inf <= 1e-9 * w_in_inf.max(1e-12) + 1e-15 * sigma_max * j_norm_in
+    };
+    let j_out_norm = dot_f64(&j, &j).sqrt();
+    if retained_ok && j_out_norm <= j_norm_in * (1.0 + 1e-9) + 1e-12 {
+        j
+    } else {
+        j_in.to_vec()
+    }
+}
+
+/// Two-phase Poisson coupled breakable-prop impulse solver wrapped in a strict raw-operator
+/// passivity guard: if `BlockUncertainty` mode-dropping causes either the projected compression
+/// impulse (Step 1), post-restitution NNLS projection (Step 2), or canonical min-norm final
+/// impulse (Step 3) to exceed raw kinetic energy (`ke0` / `ke1`), re-solves the entire two-phase
+/// pass on exact raw `B` (`unc = None`).
+fn solve_poisson_breakable_impulses(
+    b_cols: &[Vec<f64>],
+    block_unc: &BlockUncertainty,
+    d: usize,
+    u_w0: &[f64],
+    restitutions: &[f64],
+) -> Vec<f64> {
+    let m = b_cols.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let raw_ke_after = |u_base: &[f64], j_vec: &[f64]| -> f64 {
+        let (r_hi, r_lo) = dd_residual_vec(b_cols, d, u_base, j_vec);
+        r_hi.iter()
+            .zip(r_lo.iter())
+            .map(|(&h, &l)| {
+                let s = h + l;
+                s * s
+            })
+            .sum()
+    };
+    let ke0 = dot_f64(u_w0, u_w0);
+    let ke0_tol = 1e-12 * ke0.max(1e-30);
+
+    let run_poisson = |unc_opt: Option<&BlockUncertainty>| -> Option<Vec<f64>> {
+        // Step 1: Exact inelastic compression NNLS + canonical minimum-norm realization.
+        let j_comp_raw = solve_nnls_b(b_cols, unc_opt, d, u_w0);
+        let j_comp_proj = project_min_norm_b(b_cols, unc_opt, d, &j_comp_raw);
+        let j_comp = if raw_ke_after(u_w0, &j_comp_proj) <= ke0 + ke0_tol {
+            j_comp_proj
+        } else if unc_opt.is_some() {
+            return None;
+        } else if raw_ke_after(u_w0, &j_comp_raw) <= ke0 + ke0_tol {
+            // Even under `unc_opt = None`, `project_min_norm_b` drops modes `<= 1e-13 * sigma_max`;
+            // never accept a projection that injects raw kinetic energy above `ke0`.
+            j_comp_raw
+        } else {
+            vec![0.0_f64; m]
+        };
+
+        // Step 2: Unvetoed Poisson restitution + exact inelastic non-penetration NNLS.
+        let j_rest: Vec<f64> = restitutions
+            .iter()
+            .zip(j_comp.iter())
+            .map(|(&e, &jc)| e * jc)
+            .collect();
+        let mut j_sum: Vec<f64> = j_comp
+            .iter()
+            .zip(j_rest.iter())
+            .map(|(c, r)| c + r)
+            .collect();
+        if j_rest.iter().any(|&r| r > 0.0) {
+            let (u1_hi, u1_lo) = dd_residual_vec(b_cols, d, u_w0, &j_sum);
+            let u_w1: Vec<f64> = u1_hi.iter().zip(u1_lo.iter()).map(|(h, l)| h + l).collect();
+            if b_cols.iter().any(|col| dd_dot_f64(col, &u_w1) < -1e-12) {
+                let j_proj = solve_nnls_b(b_cols, unc_opt, d, &u_w1);
+                let ke1 = dot_f64(&u_w1, &u_w1);
+                let ke1_ok = raw_ke_after(&u_w1, &j_proj) <= ke1 + 1e-12 * ke1.max(1e-30);
+                if ke1_ok {
+                    for (s, p) in j_sum.iter_mut().zip(j_proj.iter()) {
+                        *s += *p;
+                    }
+                } else if unc_opt.is_some() {
+                    return None;
+                }
+            }
+        }
+
+        // Step 3: Canonical minimum-L2-norm nonnegative realization (zero cancelling nullspace),
+        // unconditionally enforcing raw passivity against pre-collision energy `ke0`.
+        let j_final = project_min_norm_b(b_cols, unc_opt, d, &j_sum);
+        if raw_ke_after(u_w0, &j_final) <= ke0 + ke0_tol {
+            Some(j_final)
+        } else if unc_opt.is_some() {
+            None
+        } else if raw_ke_after(u_w0, &j_sum) <= ke0 + ke0_tol {
+            Some(j_sum)
+        } else if raw_ke_after(u_w0, &j_comp) <= ke0 + ke0_tol {
+            Some(j_comp)
+        } else {
+            Some(vec![0.0_f64; m])
+        }
+    };
+
+    run_poisson(Some(block_unc))
+        .unwrap_or_else(|| run_poisson(None).unwrap_or_else(|| vec![0.0_f64; m]))
 }
 
 #[cfg(test)]
@@ -1411,5 +3506,605 @@ mod tests {
         dmg.repair_part("headlight");
         assert_eq!(dmg.windshield_damage, 0.0);
         assert_eq!(dmg.headlight_damage, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn unsquared_nnls_and_primal_projector_preserve_weak_modes_and_strip_flat_face_cycles() {
+        // 1. Long flat face (`B = [(1,0), (-1,1e-8), (0,-1)]` in 2D and 24-contact 3D):
+        //    primal nullspace active-set must hit the exact unique minimum without losing Y wrench.
+        const EPS: f64 = 1e-8;
+        let basis = [
+            [1.0, 0.0, 0.0],
+            [-1.0, EPS, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        for (d, groups, copies) in [(2usize, 3usize, 1usize), (3, 4, 6)] {
+            for ty in [5e-6_f64, 2e-5] {
+                let y = ty / EPS;
+                let want_g = [1.0 + y, y, 0.0, 0.2];
+                let null_g = [y, y, ty, 0.0];
+                for reverse in [false, true] {
+                    let mut ix: Vec<usize> = (0..groups)
+                        .flat_map(|g| std::iter::repeat_n(g, copies))
+                        .collect();
+                    if reverse {
+                        ix.reverse();
+                    }
+                    let b: Vec<Vec<f64>> = ix.iter().map(|&i| basis[i][..d].to_vec()).collect();
+                    let want: Vec<f64> = ix.iter().map(|&i| want_g[i] / (copies as f64)).collect();
+                    let j_in: Vec<f64> = ix
+                        .iter()
+                        .map(|&i| (want_g[i] + null_g[i]) / (copies as f64))
+                        .collect();
+                    let got = project_min_norm_b(&b, None, d, &j_in);
+                    let err = got
+                        .iter()
+                        .zip(want.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f64, f64::max);
+                    assert!(
+                        err < 1e-7,
+                        "d={d} copies={copies} ty={ty:e} rev={reverse}: err={err:e}, got={:?}",
+                        &got[..3]
+                    );
+                }
+            }
+        }
+
+        // 2. Full-rank 3D block small mode (`t = 1e-6`, both axis-aligned and 45°-rotated) must
+        //    stay certified and keep unique loads unredistributed.
+        for t in [9.9e-6_f64, 1e-6] {
+            for yaw in [0.0_f64, std::f64::consts::FRAC_PI_4] {
+                let (s, c) = yaw.sin_cos();
+                let rot2 = |x: f64, y: f64| vec![c * x - s * y, s * x + c * y, 0.0];
+                let b = vec![rot2(0.04, 0.04 * t), rot2(0.04, -0.04 * t)];
+                let unc = BlockUncertainty {
+                    axis_scales: vec![[1.0, 1.0, 1.0]],
+                    deltas: b
+                        .iter()
+                        .map(|col| vec![dot_f64(col, col).sqrt() * f64::from(f32::EPSILON)])
+                        .collect(),
+                };
+                let u = rot2(-128.0, -64.0);
+                let j = solve_nnls_b(&b, Some(&unc), 3, &u);
+                let proj = project_min_norm_b(&b, Some(&unc), 3, &j);
+                assert!(
+                    (proj[0] - j[0]).abs() < 1e-6 && proj[1] == 0.0,
+                    "t={t:e} yaw={yaw}: unique full-rank load redistributed: j={j:?}, proj={proj:?}"
+                );
+            }
+        }
+
+        // 3. Coupled fast row + `1e-11` wedge AND two certified wedges sharing a dominant X axis.
+        for (theta, vy) in [(1e-9_f64, 0.04_f64), (1e-9, 0.001), (1e-11, 0.04)] {
+            let b_cpl = vec![
+                vec![1.0, theta, 0.0],
+                vec![-1.0, theta, 0.0],
+                vec![0.5, 0.25, 1.0],
+            ];
+            let u_cpl = [-30.0, -15.0 - vy, -60.0];
+            let j_cpl = solve_nnls_b(&b_cpl, None, 3, &u_cpl);
+            let (r_hi, r_lo) = dd_residual_vec(&b_cpl, 3, &u_cpl, &j_cpl);
+            let r_norm: f64 = r_hi
+                .iter()
+                .zip(r_lo.iter())
+                .map(|(h, l)| (h + l) * (h + l))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                r_norm < 1e-5,
+                "coupled theta={theta:e} vy={vy:e} residual too large: {r_norm:e}, j={j_cpl:?}"
+            );
+        }
+        let b_two = vec![
+            vec![1.0, 1e-6, 0.0],
+            vec![-1.0, 1e-6, 0.0],
+            vec![1.0, 0.0, 1e-6],
+            vec![-1.0, 0.0, 1e-6],
+        ];
+        let u_two = [0.0, -0.04, -0.001];
+        let j_two = solve_nnls_b(&b_two, None, 3, &u_two);
+        let (r2_hi, r2_lo) = dd_residual_vec(&b_two, 3, &u_two, &j_two);
+        let r2_err = r2_hi
+            .iter()
+            .zip(r2_lo.iter())
+            .map(|(h, l)| (h + l).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            r2_err < 1e-7,
+            "two wedges sharing fast axis failed: j={j_two:?}, err={r2_err:e}"
+        );
+
+        // 4. Dyadic non-axis-aligned exact cycle (`e = 2^-30, 2^-39`) and sub-ULP (`2^-48`) boundary.
+        for p in [30i32, 39] {
+            let e = 2.0_f64.powi(-p);
+            let b_dy = vec![vec![1.0, 1.0], vec![-1.0 + e, -1.0 - e], vec![-e, e]];
+            let got = project_min_norm_b(&b_dy, None, 2, &[3.0, 2.0, 1.0]);
+            let err = got
+                .iter()
+                .zip([2.0, 1.0, 0.0])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(err < 1e-7, "dyadic p={p} failed: got={got:?}, err={err:e}");
+        }
+        let e48 = 2.0_f64.powi(-48);
+        let b48 = vec![vec![1.0, 0.0], vec![-1.0, e48], vec![0.0, -1.0]];
+        let j48_in = [1e12, 1e12, 0.0];
+        let j48 = project_min_norm_b(&b48, None, 2, &j48_in);
+        let (w48_in_h, w48_in_l) = dd_matvec(&b48, 2, &j48_in);
+        let (w48_out_h, w48_out_l) = dd_matvec(&b48, 2, &j48);
+        let w48_err = (0..2)
+            .map(|r| ((w48_out_h[r] + w48_out_l[r]) - (w48_in_h[r] + w48_in_l[r])).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            w48_err < 1e-12,
+            "sub-ULP 2^-48 zero-load boundary violated: j={j48:?}, err={w48_err:e}"
+        );
+    }
+
+    #[test]
+    fn r10_basis_invariant_rank_guarded_poisson_zero_col_and_double_double_wedges() {
+        // 1. Repeated weak singular values (`sigma = 8e-7`) must certify the identical rank
+        //    across arbitrary 3D orthogonal rotations of the columns (basis-invariant weighted L2).
+        let s = 8.0e-7_f64;
+        let a = s * std::f64::consts::FRAC_1_SQRT_2;
+        let c = s * 0.5;
+        let base_cols = [
+            DVec3::new(1.0, a, c),
+            DVec3::new(1.0, -a, c),
+            DVec3::new(-1.0, 0.0, c),
+            DVec3::new(-1.0, 0.0, c),
+        ];
+        for step in 0..=32 {
+            let x = step as f64 * 0.073;
+            let q = DQuat::from_rotation_y(x)
+                * DQuat::from_rotation_x(x * 3.13)
+                * DQuat::from_rotation_z(x * 6.23);
+            let cols: Vec<Vec<f64>> = base_cols.iter().map(|&v| (q * v).to_array().to_vec()).collect();
+            let unc = BlockUncertainty {
+                axis_scales: vec![[1.0; 3]],
+                deltas: cols
+                    .iter()
+                    .map(|col| vec![dot_f64(col, col).sqrt() * f64::from(f32::EPSILON)])
+                    .collect(),
+            };
+            let kept = certify_operator_whitened(&cols, &unc, 3).u_cert_dd.len();
+            assert_eq!(kept, 3, "step={step}: repeated weak singular value rank drifted");
+        }
+
+        // 2. Post-projection passivity guard: when mode-dropping allows `project_min_norm_b` to
+        //    inject raw energy along a dropped nonzero mode, `solve_poisson_breakable_impulses`
+        //    must reject it and fall back to exact raw `B`.
+        let t = 2.0_f64.powi(-19);
+        let e = 2.0_f64.powi(-22);
+        let b_pass: Vec<Vec<f64>> = [
+            [1.0, t, 0.0, e, 0.0, 0.0],
+            [-1.0, t, 0.0, e, 0.0, 0.0],
+            [1.0, 2.0 * t, 0.0, 0.0, 0.0, 0.0],
+            [-1.0, 2.0 * t, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0 * t, 1.0, -e, 0.0, 0.0],
+            [1.0, 0.0, 1.0, e, 0.0, 0.0],
+        ]
+        .map(|v| v.to_vec())
+        .to_vec();
+        let unc_pass = BlockUncertainty {
+            axis_scales: vec![[1.0; 3]; 2],
+            deltas: vec![vec![f64::from(f32::EPSILON); 2]; b_pass.len()],
+        };
+        let u_pass = [0.0, -1.0, 2.0, 40.0, 0.0, 0.0];
+        let j_pass =
+            solve_poisson_breakable_impulses(&b_pass, &unc_pass, 6, &u_pass, &[0.0; 6]);
+        let ke0 = 0.5 * dot_f64(&u_pass, &u_pass);
+        let (rh, rl) = dd_residual_vec(&b_pass, 6, &u_pass, &j_pass);
+        let ke1: f64 = 0.5 * rh.iter().zip(rl.iter()).map(|(h, l)| (h + l).powi(2)).sum::<f64>();
+        assert!(
+            ke1 <= ke0 + 1e-12 * ke0,
+            "guarded Poisson solve must stay passive: ke0={ke0}, ke1={ke1}, j={j_pass:?}"
+        );
+
+        // 3. Independent zero-load column (`j[3] == 0`) must not pin an exact `[1, 1, 1, 0]` cycle.
+        let b_zero: Vec<Vec<f64>> = [[-2., -2., 0.], [-2., -1., 0.], [4., 3., 0.], [-1., 2., 1.]]
+            .map(|c| c.to_vec())
+            .to_vec();
+        let j_zero = project_min_norm_b(&b_zero, None, 3, &[3000., 2000., 1000., 0.]);
+        assert!(
+            j_zero
+                .iter()
+                .zip([2000., 1000., 0., 0.])
+                .all(|(&got, want)| (got - want).abs() < 1e-8),
+            "independent zero-load column pinned cycle: got={j_zero:?}"
+        );
+
+        // 4. Asymmetric shared-axis two-wedge manifolds down to `t = 1e-11` (`kappa = 1e11`):
+        //    double-double active-face SVD must preserve exact inactive gradient signs.
+        for f in [0.73_f64, 1.39] {
+            for t_w in [1e-8_f64, 1e-9, 1e-11] {
+                for (vx, vy, vz) in [(0.0173, 0.04, 0.04), (0.3137, 3.25, 3.25)] {
+                    let b_w: Vec<Vec<f64>> = [
+                        [1.0, t_w, 0.0],
+                        [-1.0, t_w, 0.0],
+                        [1.0, 0.0, t_w * f],
+                        [-1.0, 0.0, t_w * f],
+                    ]
+                    .map(|c| c.to_vec())
+                    .to_vec();
+                    let u_w = [vx, -vy, -vz];
+                    let j_w = solve_nnls_b(&b_w, None, 3, &u_w);
+                    let (wh, wl) = dd_residual_vec(&b_w, 3, &u_w, &j_w);
+                    let rz = (wh[2] + wl[2]).abs();
+                    assert!(
+                        rz < 1e-6,
+                        "asymmetric two-wedge f={f} t={t_w:e} u={u_w:?}: r_z={rz:e}, j={j_w:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r11_cross_block_rank_raw_passivity_fallback_rational_zero_col_and_hadamard_wedges() {
+        // 1. Equal weak modes spanning linear and torque blocks must certify identically under
+        //    45-degree eigenspace basis rotations (`Weyl` Delassus-metric norm).
+        let t = 3.3e-7_f64;
+        let a_scale = (2.0_f64 / 1_000.0).sqrt();
+        let s_car = 1_000.0_f64.sqrt().recip();
+        let eps = f64::from(f32::EPSILON);
+        let ns = [1.0_f64, 1.0, -1.0, -1.0].map(|p| DVec3::new(p * (1.0 - t * t).sqrt(), t, 0.0));
+        let rs = [0usize, 1, 2, 3].map(|i| {
+            -ns[i] + ns[i].cross(DVec3::Z) * if i % 2 == 0 { t } else { -t }
+        });
+        let mut b_cb = Vec::with_capacity(4);
+        let mut deltas_cb = Vec::with_capacity(4);
+        for (&n, &r) in ns.iter().zip(rs.iter()) {
+            let mut col = vec![0.0_f64; 9];
+            col[..3].copy_from_slice(&(n * s_car).to_array());
+            col[3..6].copy_from_slice(&(r.cross(n) * a_scale).to_array());
+            col[6..9].copy_from_slice(&(-n * s_car).to_array());
+            b_cb.push(col);
+            deltas_cb.push(vec![
+                n.length() * eps * s_car,
+                n.length() * r.length() * eps,
+                n.length() * eps * s_car,
+            ]);
+        }
+        let unc_cb = BlockUncertainty {
+            axis_scales: vec![[1.0; 3], [a_scale.recip(); 3], [1.0; 3]],
+            deltas: deltas_cb,
+        };
+        // `sigma_cb = 2 * 3.3e-7 * sqrt(2/1000) ~ 2.95e-8 < 5 * delta_b ~ 3.77e-8`, so both
+        // weak cross-block modes fall below `BLOCK_TAU` identically under any 3D rotation or
+        // contact permutation (certified rank = 1, only the strong mode).
+        let cert_cb = certify_operator_whitened(&b_cb, &unc_cb, 9).u_cert_dd.len();
+        assert_eq!(cert_cb, 1, "cross-block equal weak modes below BLOCK_TAU must certify rank 1: {cert_cb}");
+        let mut b_cb_perm = b_cb.clone();
+        b_cb_perm.swap(0, 2);
+        b_cb_perm.swap(1, 3);
+        let cert_cb_perm = certify_operator_whitened(&b_cb_perm, &unc_cb, 9).u_cert_dd.len();
+        assert_eq!(cert_cb_perm, cert_cb, "contact permutation changed cross-block certified rank");
+
+        // 2. Unchecked raw fallback passivity: even when a mode `e = 2^-48 < 1e-13 * sigma_max`
+        //    causes `project_min_norm_b(None)` to raise kinetic energy, the solver must stay passive.
+        let t_f = 2.0_f64.powi(-43);
+        let e_f = 2.0_f64.powi(-48);
+        let b_fb: Vec<Vec<f64>> = [
+            [1.0, t_f, 0.0, e_f, 0.0, 0.0],
+            [-1.0, t_f, 0.0, e_f, 0.0, 0.0],
+            [1.0, 2.0 * t_f, 0.0, 0.0, 0.0, 0.0],
+            [-1.0, 2.0 * t_f, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0 * t_f, 1.0, -e_f, 0.0, 0.0],
+            [1.0, 0.0, 1.0, e_f, 0.0, 0.0],
+        ]
+        .map(|v| v.to_vec())
+        .to_vec();
+        let unc_fb = BlockUncertainty {
+            axis_scales: vec![[1.0; 3]; 2],
+            deltas: vec![vec![0.0, 1e-7]; 6],
+        };
+        let u_fb = [0.0, -1.0, 2.0, 100.0, 0.0, 0.0];
+        let j_fb = solve_poisson_breakable_impulses(&b_fb, &unc_fb, 6, &u_fb, &[0.0; 6]);
+        let ke0_fb = dot_f64(&u_fb, &u_fb);
+        let (rh, rl) = dd_residual_vec(&b_fb, 6, &u_fb, &j_fb);
+        let ke1_fb: f64 = rh.iter().zip(rl.iter()).map(|(h, l)| (h + l).powi(2)).sum();
+        assert!(
+            ke1_fb <= ke0_fb * (1.0 + 1e-12),
+            "raw fallback injected kinetic energy: {ke1_fb} > {ke0_fb}"
+        );
+
+        // 3. Ill-conditioned rational cycle with independent zero-load column (`z = 2^-20`).
+        let b_rat: Vec<Vec<f64>> = [
+            [-14.0, -14.0, 0.0],
+            [-14.0, 7.0, 0.0],
+            [16.0, 1.0, 0.0],
+            [-2.0, 2.0, 2.0_f64.powi(-20)],
+        ]
+        .map(|v| v.to_vec())
+        .to_vec();
+        let j_rat = project_min_norm_b(&b_rat, None, 3, &[7000.0, 8500.0, 10500.0, 0.0]);
+        assert!(
+            j_rat
+                .iter()
+                .zip([2500.0, 1000.0, 0.0, 0.0])
+                .all(|(&got, want)| (got - want).abs() < 1e-6),
+            "rational cycle pinned by ill-conditioned zero-load column: got={j_rat:?}"
+        );
+
+        // 4. Hadamard-rotated asymmetric two-wedge manifold with large orthogonal velocity (`16.0`).
+        let hadamard = |v: [f64; 4]| {
+            [
+                (v[0] + v[1] + v[2] + v[3]) * 0.5,
+                (v[0] - v[1] + v[2] - v[3]) * 0.5,
+                (v[0] + v[1] - v[2] - v[3]) * 0.5,
+                (v[0] - v[1] - v[2] + v[3]) * 0.5,
+            ]
+        };
+        let tw = 2.0_f64.powi(-30);
+        let raw_cols = [
+            [1.0, tw, 0.0, 0.0],
+            [-1.0, tw, 0.0, 0.0],
+            [1.0, 0.0, 0.75 * tw, 0.0],
+            [-1.0, 0.0, 0.75 * tw, 0.0],
+        ];
+        let b_had: Vec<Vec<f64>> = raw_cols.map(|c| hadamard(c).to_vec()).to_vec();
+        let u_raw = [0.1875, -0.25, -2.0_f64.powi(-13), 16.0];
+        let u_had = hadamard(u_raw);
+        let j_had = solve_nnls_b(&b_had, None, 4, &u_had);
+        let (hh, hl) = dd_residual_vec(&b_had, 4, &u_had, &j_had);
+        let r_unrot = hadamard([hh[0] + hl[0], hh[1] + hl[1], hh[2] + hl[2], hh[3] + hl[3]]);
+        assert!(
+            r_unrot[1].abs().max(r_unrot[2].abs()) < 1e-6,
+            "Hadamard-rotated two-wedge omitted active wedge: r={r_unrot:?}, j={j_had:?}"
+        );
+    }
+
+    #[test]
+    fn r12_permutation_invariant_cluster_certification_and_hadamard_rotated_zero_column() {
+        // 1. All 24 permutations of four contacts with three nearby weak modes spaced by
+        //    `0.75e-6` must produce identical certified rank and post-impact energy.
+        let s = 1_000.0_f64.sqrt().recip();
+        let a = 0.05_f64;
+        let base_sigma = 5e-8_f64;
+        let y = base_sigma / (2.0 * 2.0_f64.sqrt() * s);
+        let z = y * (1.0 + 0.75e-6);
+        let k_arm = base_sigma / (2.0 * a) * (1.0 + 1.50e-6);
+        let normal = [0usize, 1, 2, 3].map(|i| {
+            DVec3::new(
+                (if i < 2 { 1.0 } else { -1.0 }) * (1.0 - y * y - z * z).sqrt(),
+                y,
+                if i % 2 == 0 { z } else { -z },
+            )
+        });
+        let lever = [0usize, 1, 2, 3].map(|i| {
+            let n = normal[i];
+            let k = if i == 0 || i == 3 { k_arm } else { -k_arm };
+            -n * (if i == 0 { 1.83 } else { 0.3 }) + n.cross(DVec3::Z) * k
+        });
+        let b: [Vec<f64>; 4] = [0usize, 1, 2, 3].map(|i| {
+            let n = normal[i];
+            let r = lever[i];
+            (n * s)
+                .to_array()
+                .into_iter()
+                .chain((r.cross(n) * a).to_array())
+                .chain((-n * s).to_array())
+                .collect()
+        });
+        let eps = f64::from(f32::EPSILON);
+        let delta = lever.map(|r| vec![eps * s, eps * r.length(), eps * s]);
+        let u = [0.0, -0.12 / s, -0.03 / s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut ref_res: Option<(usize, f64)> = None;
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
+                    for l in 0..4 {
+                        let p = [i, j, k, l];
+                        if (0..4).any(|x| p.iter().filter(|&&v| v == x).count() != 1) {
+                            continue;
+                        }
+                        let bp = p.map(|idx| b[idx].clone());
+                        let unc = BlockUncertainty {
+                            axis_scales: vec![[1.0; 3], [1.0 / a; 3], [1.0; 3]],
+                            deltas: p.map(|idx| delta[idx].clone()).to_vec(),
+                        };
+                        let cert = certify_operator_whitened(&bp, &unc, 9).u_cert_dd.len();
+                        let j_out = solve_poisson_breakable_impulses(&bp, &unc, 9, &u, &[0.0; 4]);
+                        let (rh, rl) = dd_residual_vec(&bp, 9, &u, &j_out);
+                        let ke2: f64 = rh.iter().zip(rl.iter()).map(|(h, l)| (h + l).powi(2)).sum();
+                        if let Some((r0, k0)) = ref_res {
+                            assert_eq!(cert, r0, "perm={p:?} changed certified rank");
+                            assert!((ke2 - k0).abs() < 1e-5, "perm={p:?} changed ke2: {ke2} vs {k0}");
+                        } else {
+                            ref_res = Some((cert, ke2));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Hadamard-rotated rational cycles with tiny independent 4th column (`z = 2^-24, 2^-36`)
+        //    must sparsify the independent zero coordinate to exact `0.0` and strip the cycle.
+        let had = |v: [f64; 4]| {
+            [
+                (v[0] + v[1] + v[2] + v[3]) * 0.5,
+                (v[0] - v[1] + v[2] - v[3]) * 0.5,
+                (v[0] + v[1] - v[2] - v[3]) * 0.5,
+                (v[0] - v[1] - v[2] + v[3]) * 0.5,
+            ]
+        };
+        for ep in [24i32, 36] {
+            let raw = [
+                [-14.0, -14.0, 0.0, 0.0],
+                [-14.0, 7.0, 0.0, 0.0],
+                [16.0, 1.0, 0.0, 0.0],
+                [-4.0, -2.0, 2.0_f64.powi(-ep), 0.0],
+            ];
+            let b_rot: Vec<Vec<f64>> = raw.map(|v| had(v).to_vec()).to_vec();
+            let got = project_min_norm_b(&b_rot, None, 4, &[7000.0, 8500.0, 10500.0, 0.0]);
+            assert!(
+                got.iter()
+                    .zip([2500.0, 1000.0, 0.0, 0.0])
+                    .all(|(&g, w)| (g - w).abs() < 1e-6),
+                "ep={ep}: Hadamard-rotated zero coordinate pinned cycle: got={got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r13_whitened_operator_certification_and_multi_nullspace_sparsification() {
+        let had = |v: [f64; 4]| {
+            [
+                (v[0] + v[1] + v[2] + v[3]) * 0.5,
+                (v[0] - v[1] + v[2] - v[3]) * 0.5,
+                (v[0] + v[1] - v[2] - v[3]) * 0.5,
+                (v[0] - v[1] - v[2] + v[3]) * 0.5,
+            ]
+        };
+        let perms4: Vec<[usize; 4]> = (0usize..256)
+            .filter_map(|mask| {
+                let p = std::array::from_fn(|k| (mask >> (2 * k)) & 3);
+                (p.into_iter().fold(0u8, |acc, k| acc | (1 << k)) == 15).then_some(p)
+            })
+            .collect();
+
+        // 1. Exact repeated weak modes across `2^-20..2^-40`: 106-bit noise-whitened SVD must
+        //    certify identical rank (3) and post-impact energy across all 24 permutations.
+        let r = [
+            [1.0, -2.0, -3.0, -4.0],
+            [2.0, 1.0, -4.0, 3.0],
+            [3.0, 4.0, 1.0, -2.0],
+            [4.0, -3.0, 2.0, 1.0],
+        ];
+        let to6 = |x: [f64; 4]| {
+            let [a, b, c, d] = had(x);
+            [a, b, c, d, 0.0, 0.0]
+        };
+        let u6 = to6([0.0, -1.0, -1.0, -1.0]);
+        for ep in [20i32, 24, 30, 36, 40] {
+            let q = 2.0_f64.powi(-ep);
+            let weak = q * 30.0_f64.sqrt();
+            let noise = [1.7, 0.5, 0.5, 0.5].map(|x| x * weak / 5.0);
+            let b: [Vec<f64>; 4] = std::array::from_fn(|i| {
+                to6([r[0][i], q * r[1][i], q * r[2][i], q * r[3][i]]).to_vec()
+            });
+            let mut ref_res: Option<(usize, f64)> = None;
+            for &p in &perms4 {
+                let bp = p.map(|i| b[i].clone());
+                let unc = BlockUncertainty {
+                    axis_scales: vec![[1.0; 3]; 2],
+                    deltas: p.map(|i| vec![noise[i], 0.0]).to_vec(),
+                };
+                let rank = certify_operator_whitened(&bp, &unc, 6).u_cert_dd.len();
+                let j = solve_poisson_breakable_impulses(&bp, &unc, 6, &u6, &[0.0; 4]);
+                let (h, l) = dd_residual_vec(&bp, 6, &u6, &j);
+                let ke2: f64 = h.iter().zip(l).map(|(a, b)| (a + b).powi(2)).sum();
+                assert_eq!(rank, 3, "ep={ep} perm={p:?}: expected rank 3");
+                if let Some((r0, k0)) = ref_res {
+                    assert_eq!(rank, r0);
+                    assert!(
+                        (ke2 - k0).abs() < 1e-6,
+                        "ep={ep} perm={p:?}: ke2={ke2} != {k0}"
+                    );
+                } else {
+                    ref_res = Some((rank, ke2));
+                }
+            }
+        }
+
+        // 2. Physically shaped weak modes across the old `1e-10` cluster boundary must be
+        //    strictly permutation-invariant across rotations and gap values.
+        let s = 1_000.0_f64.sqrt().recip();
+        let a = 0.05_f64;
+        let sigma = 5e-8_f64;
+        let eps = f64::from(f32::EPSILON);
+        for k in [0i32, 2, 7, 15, 31] {
+            for gap in [0.0, 0.5e-10, 1.0e-10, 1.5e-10] {
+                let y = sigma / (2.0 * 2.0_f64.sqrt() * s);
+                let z = y * (1.0 + gap);
+                let arm = sigma / (2.0 * a) * (1.0 + 2.0 * gap);
+                let t = f64::from(k) * 0.019;
+                let q = DQuat::from_rotation_x(t * 3.13)
+                    * DQuat::from_rotation_y(t)
+                    * DQuat::from_rotation_z(t * 6.23);
+                let n0 = [0usize, 1, 2, 3].map(|i| {
+                    DVec3::new(
+                        (if i < 2 { 1.0 } else { -1.0 }) * (1.0 - y * y - z * z).sqrt(),
+                        y,
+                        if i % 2 == 0 { z } else { -z },
+                    )
+                });
+                let lever = [0usize, 1, 2, 3].map(|i| {
+                    q * (-n0[i] * (if i == 0 { 1.83 } else { 0.3 })
+                        + n0[i].cross(DVec3::Z) * (if i == 0 || i == 3 { arm } else { -arm }))
+                });
+                let normal = n0.map(|ni| q * ni);
+                let b: [Vec<f64>; 4] = [0usize, 1, 2, 3].map(|i| {
+                    (normal[i] * s)
+                        .to_array()
+                        .into_iter()
+                        .chain((lever[i].cross(normal[i]) * a).to_array())
+                        .chain((-normal[i] * s).to_array())
+                        .collect()
+                });
+                let delta: [Vec<f64>; 4] = std::array::from_fn(|i| {
+                    let nl = normal[i].length();
+                    vec![nl * eps * s, lever[i].length() * nl * eps, nl * eps * s]
+                });
+                let [ux, uy, uz] = (q * DVec3::new(0.0, -0.12 / s, -0.03 / s)).to_array();
+                let u9 = [ux, uy, uz, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                let mut ref_res: Option<(usize, f64)> = None;
+                for &p in &perms4 {
+                    let bp = p.map(|i| b[i].clone());
+                    let unc = BlockUncertainty {
+                        axis_scales: vec![[1.0; 3], [20.0; 3], [1.0; 3]],
+                        deltas: p.map(|i| delta[i].clone()).to_vec(),
+                    };
+                    let rank = certify_operator_whitened(&bp, &unc, 9).u_cert_dd.len();
+                    let j = solve_poisson_breakable_impulses(&bp, &unc, 9, &u9, &[0.0; 4]);
+                    let (h, l) = dd_residual_vec(&bp, 9, &u9, &j);
+                    let ke2: f64 = h.iter().zip(l).map(|(a, b)| (a + b).powi(2)).sum();
+                    if let Some((r0, k0)) = ref_res {
+                        assert_eq!(rank, r0, "k={k} gap={gap:e} perm={p:?}: rank mismatch");
+                        assert!(
+                            (ke2 - k0).abs() < 1e-4,
+                            "k={k} gap={gap:e} perm={p:?}: ke2={ke2} != {k0}"
+                        );
+                    } else {
+                        ref_res = Some((rank, ke2));
+                    }
+                }
+            }
+        }
+
+        // 3. Multi-nullspace (2D) Hadamard-rotated cycle with independent zero-load 5th column:
+        //    joint subspace sparsification must preserve `V_0^T V_0 = I_2` and match the exact
+        //    analytic Euclidean minimum-norm impulse.
+        let j_in = [7000.0, 8500.0, 10500.0, 2000.0, 0.0];
+        let j3_exact = 292_000.0 / 461.0;
+        let want = [
+            (60_500.0 - 4.0 * j3_exact) / 21.0,
+            (25_000.0 - 2.0 * j3_exact) / 21.0,
+            0.0,
+            j3_exact,
+            0.0,
+        ];
+        for ep in [24i32, 30, 36] {
+            let raw = [
+                [-14.0, -14.0, 0.0, 0.0],
+                [-14.0, 7.0, 0.0, 0.0],
+                [16.0, 1.0, 0.0, 0.0],
+                [-4.0, -2.0, 0.0, 0.0],
+                [-4.0, -4.0, 2.0_f64.powi(-ep), 0.0],
+            ];
+            let b_2d: Vec<Vec<f64>> = raw.map(|v| had(v).to_vec()).to_vec();
+            let got = project_min_norm_b(&b_2d, None, 4, &j_in);
+            let max_err = got
+                .iter()
+                .zip(want.iter())
+                .fold(0.0_f64, |acc, (g, w)| acc.max((g - w).abs()));
+            assert!(
+                max_err < 1e-8,
+                "ep={ep}: 2D nullspace sparsification broke Euclidean min-norm: got={got:?} want={want:?}"
+            );
+        }
     }
 }

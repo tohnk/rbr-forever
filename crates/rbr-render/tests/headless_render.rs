@@ -240,6 +240,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        source_prop_id: None,
     });
 
     // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
@@ -274,6 +275,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        source_prop_id: None,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -359,6 +361,7 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             detachable_panel: None,
             crew_role: None,
             is_rearview_mirror: false,
+            source_prop_id: None,
         });
 
         let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -482,6 +485,7 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        source_prop_id: None,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -899,6 +903,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        source_prop_id: None,
     });
 
     // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
@@ -935,6 +940,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
             detachable_panel: None,
             crew_role: None,
             is_rearview_mirror: false,
+            source_prop_id: None,
         });
     }
 
