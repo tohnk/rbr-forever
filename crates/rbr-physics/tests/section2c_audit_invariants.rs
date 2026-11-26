@@ -2405,6 +2405,280 @@ fn r8_tangent_pure_yaw_radial_cycle_and_side_speed_micro_wedge() {
     }
 }
 
+#[test]
+fn r9_all_separating_passivity_rotated_45deg_wedge_trk_far_origin_and_two_wedges() {
+    // Helper: write a minimal classic `.col` + `.trk` single-mesh prop fixture under `target/`.
+    let build_trk_stage = |label: &str, faces: &[(Vec3, Vec3, Vec3)], cog: Vec3, rot: Quat| {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/section2c_r9_fixtures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join(label);
+        let mut col = b"OC7R".to_vec();
+        for n in [16u32, 0, 0] {
+            col.extend(n.to_le_bytes());
+        }
+        col.extend([1u8, 3, 0, 0]);
+        for n in [0u32, 0, 0, 0] {
+            col.extend(n.to_le_bytes());
+        }
+        std::fs::write(base.with_extension("col"), col).unwrap();
+
+        let mut payload = Vec::new();
+        payload.extend(1u32.to_le_bytes());
+        payload.extend(b"R9_PROP.KSH\0");
+        payload.extend(8u32.to_le_bytes()); // 1,000 kg class
+        payload.extend([31u8, 0]);
+        payload.extend(0u32.to_le_bytes());
+        payload.extend(((4 * faces.len()) as u32).to_le_bytes());
+        for &(p, t1, t2) in faces {
+            for v in [p - t1 - t2, p + t1 - t2, p - t1 + t2, p + t1 + t2] {
+                for c in v.to_array() {
+                    payload.extend(c.to_le_bytes());
+                }
+            }
+        }
+        payload.extend(((2 * faces.len()) as u32).to_le_bytes());
+        for i in 0..faces.len() as u32 {
+            for tri in [[0u32, 1, 2], [1, 3, 2]] {
+                payload.push(31);
+                for k in tri {
+                    payload.extend((k + 4 * i).to_le_bytes());
+                }
+            }
+        }
+        for n in [1u32, 42] {
+            payload.extend(n.to_le_bytes());
+        }
+        for c in cog.to_array() {
+            payload.extend(c.to_le_bytes());
+        }
+        for c in [1.0f32, 1.0, 1.0] {
+            payload.extend(c.to_le_bytes());
+        }
+        for c in rot.to_array() {
+            payload.extend(c.to_le_bytes());
+        }
+        let mut trk = Vec::new();
+        for n in [8u32, 3, 0x16, payload.len() as u32] {
+            trk.extend(n.to_le_bytes());
+        }
+        trk.extend(payload);
+        std::fs::write(base.with_extension("trk"), trk).unwrap();
+        let stage = StageCollision::load_stage(&base, "dry", "new", SurfaceDatabase::default())
+            .unwrap();
+        let _ = std::fs::remove_file(base.with_extension("col"));
+        let _ = std::fs::remove_file(base.with_extension("trk"));
+        stage
+    };
+
+    let mut c_rad = base_cfg();
+    c_rad.cog_vf = Vec3::ZERO;
+    c_rad.chassis.beltline_z = 0.0;
+    c_rad.chassis.half_width = 0.75;
+    c_rad.chassis.front_y = -0.75 - 0.12;
+    c_rad.chassis.rear_y = 0.75 + 0.10;
+
+    // 1. All four raw contacts strictly separating on a `.trk` prop at `z = 40` with pitch `1.2e-5`:
+    //    must apply zero impulse, never increase KE, and never knock down the prop.
+    {
+        let t = 2.0_f32.powi(-20);
+        let h = 1.0 / 16.0;
+        let mut faces = Vec::new();
+        for longitudinal in [-1.0f32, 1.0] {
+            for side in [1.0f32, -1.0] {
+                faces.push((
+                    Vec3::new(side * 0.375, longitudinal * 0.375, 0.0),
+                    Vec3::new(-longitudinal * side * t, 1.0, 0.0) * h,
+                    Vec3::Z * h,
+                ));
+            }
+        }
+        let cog = Vec3::new(0.0, 0.0, 40.0);
+        let q = Quat::from_rotation_y(1.2e-5);
+        let s = build_trk_stage("r9_all_sep", &faces, cog, Quat::IDENTITY);
+        let v0 = Vec3::new(0.0, -0.02, 0.0);
+        let w0 = Vec3::new(0.0, 0.08, 0.0);
+        let (mut p, mut v, mut w, mut f, mut trq) = (cog, v0, w0, Vec3::ZERO, Vec3::ZERO);
+        let mut broken = BTreeSet::new();
+        let rep = step_chassis_collision(
+            &s,
+            &c_rad.chassis,
+            c_rad.cog_vf,
+            c_rad.mass,
+            c_rad.inertia_diag,
+            FIXED_DT,
+            &mut p,
+            q,
+            &mut v,
+            &mut w,
+            &mut f,
+            &mut trq,
+            &mut VehicleDamageState::default(),
+            &mut broken,
+            &mut Vec::new(),
+            &mut 1,
+        );
+        assert_eq!(rep.active_contacts, 4);
+        assert!(
+            rep.total_impulse_ns < 1e-6 && broken.is_empty(),
+            "all-separating contacts applied impulse: J={}, broken={broken:?}",
+            rep.total_impulse_ns
+        );
+    }
+
+    // 2. Classic `.trk` radial 3-face prop translated to `(1000, -2500, 40)` under pure yaw `0.08`:
+    //    `f64` local-edge `PropColTri` preserves exact normal without 3.7° world-translation tilt.
+    {
+        let faces = [
+            (Vec3::new(0.375, -0.375, 0.0), Vec3::new(1.0, 1.0, 0.0) * (7.0 / 16384.0), Vec3::Z / 64.0),
+            (Vec3::new(-0.375, -0.375, 0.0), Vec3::new(1.0, -1.0, 0.0) / 128.0, Vec3::Z / 64.0),
+            (Vec3::Y * 0.375, Vec3::X / 64.0, Vec3::Z / 64.0),
+        ];
+        for (idx, cog) in [Vec3::ZERO, Vec3::new(1000.0, -2500.0, 40.0)].into_iter().enumerate() {
+            let s = build_trk_stage(&format!("r9_far_rad_{idx}"), &faces, cog, Quat::IDENTITY);
+            let (mut p, mut v, mut w, mut f, mut trq) =
+                (cog, Vec3::ZERO, Vec3::Z * 0.08, Vec3::ZERO, Vec3::ZERO);
+            let mut broken = BTreeSet::new();
+            let rep = step_chassis_collision(
+                &s,
+                &c_rad.chassis,
+                c_rad.cog_vf,
+                c_rad.mass,
+                c_rad.inertia_diag,
+                FIXED_DT,
+                &mut p,
+                Quat::IDENTITY,
+                &mut v,
+                &mut w,
+                &mut f,
+                &mut trq,
+                &mut VehicleDamageState::default(),
+                &mut broken,
+                &mut Vec::new(),
+                &mut 1,
+            );
+            assert_eq!(rep.active_contacts, 3);
+            assert!(
+                broken.is_empty() && (w.z - 0.08).abs() < 1e-4,
+                "translated .trk radial prop cog={cog:?} falsely broke: J={}, wz={}, broken={broken:?}",
+                rep.total_impulse_ns,
+                w.z
+            );
+        }
+    }
+
+    // 3. Two `.trk` wedges sharing the dominant X axis (`t = 2^-20`, `v = (0, -0.04, -0.001)`):
+    //    double-double residual prevents front-wedge X cancellation from hiding rear Z closure.
+    {
+        let t = 2.0_f32.powi(-20);
+        let h = 1.0 / 16.0;
+        let faces = [
+            (Vec3::new(0.375, -0.375, 0.0), Vec3::new(t, 1.0, 0.0) * h, Vec3::Z * h),
+            (Vec3::new(-0.375, -0.375, 0.0), Vec3::new(-t, 1.0, 0.0) * h, Vec3::Z * h),
+            (Vec3::new(0.375, 0.375, 0.0), Vec3::Y * h, Vec3::new(t, 0.0, 1.0) * h),
+            (Vec3::new(-0.375, 0.375, 0.0), Vec3::Y * h, Vec3::new(-t, 0.0, 1.0) * h),
+        ];
+        let s = build_trk_stage("r9_two_wedges", &faces, Vec3::ZERO, Quat::IDENTITY);
+        let (mut p, mut v, mut w, mut f, mut trq) = (
+            Vec3::ZERO,
+            Vec3::new(0.0, -0.04, -0.001),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+        );
+        let mut broken = BTreeSet::new();
+        let rep = step_chassis_collision(
+            &s,
+            &c_rad.chassis,
+            c_rad.cog_vf,
+            c_rad.mass,
+            c_rad.inertia_diag,
+            FIXED_DT,
+            &mut p,
+            Quat::IDENTITY,
+            &mut v,
+            &mut w,
+            &mut f,
+            &mut trq,
+            &mut VehicleDamageState::default(),
+            &mut broken,
+            &mut Vec::new(),
+            &mut 1,
+        );
+        assert_eq!(rep.active_contacts, 4);
+        assert!(
+            v.z > -0.00065 && w.x > 4e-5,
+            "shared-axis front wedge masked rear Z wedge: v={v:?}, w={w:?}"
+        );
+    }
+
+    // 4. `1e-6 rad` micro-wedge rotated by ±45° with `vx = 0.0, 0.04`: `O(3)`-invariant block
+    //    certification keeps closing mode active at every yaw.
+    {
+        let mut c_w = base_cfg();
+        c_w.chassis.beltline_z = c_w.cog_vf.z;
+        let bp_w = build_chassis_probes(&c_w.chassis, c_w.cog_vf);
+        let expected_vy = -0.02 / (1.0 + 1_000.0 / c_w.mass);
+        let kind_1t = CollisionObjectKind::BreakableProp {
+            prop_id: 1,
+            mass_kg: 1_000.0,
+            very_soft: false,
+        };
+        for yaw in [0.0f32, 0.25, 0.45, std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
+            let q = Quat::from_rotation_z(yaw);
+            let mut s = stage_from_root(empty_chunk());
+            for i in [3usize, 5] {
+                let side = if i == 3 { 1.0f32 } else { -1.0 };
+                let part_yaw = -side * 1e-6;
+                let n_local = Quat::from_rotation_z(part_yaw) * (-side * Vec3::X);
+                let half = Vec3::new(0.012, 0.032, 0.015);
+                let face = (bp_w[i].point_vf - c_w.cog_vf) * 0.50;
+                s.add_synthetic_oriented_box(
+                    q * (face - half.x * n_local),
+                    half,
+                    yaw + part_yaw,
+                    31,
+                    kind_1t,
+                );
+            }
+            for vx in [0.0f32, 0.04] {
+                let (mut p, mut v, mut w, mut f, mut trq) = (
+                    Vec3::ZERO,
+                    q * Vec3::new(vx, -0.02, 0.0),
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                );
+                let mut broken = BTreeSet::new();
+                let rep = step_chassis_collision(
+                    &s,
+                    &c_w.chassis,
+                    c_w.cog_vf,
+                    c_w.mass,
+                    c_w.inertia_diag,
+                    FIXED_DT,
+                    &mut p,
+                    q,
+                    &mut v,
+                    &mut w,
+                    &mut f,
+                    &mut trq,
+                    &mut VehicleDamageState::default(),
+                    &mut broken,
+                    &mut Vec::new(),
+                    &mut 1,
+                );
+                let local_vy = (q.conjugate() * v).y;
+                assert_eq!(rep.active_contacts, 2);
+                assert!(
+                    (local_vy - expected_vy).abs() < 1e-4 && broken.contains(&1),
+                    "rotated 1e-6 wedge yaw={yaw} vx={vx}: local_vy={local_vy:.6} (expected {expected_vy:.6}), broken={broken:?}"
+                );
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Property-Based Metamorphic & Invariant Suites (`proptest!`)
 // ============================================================================

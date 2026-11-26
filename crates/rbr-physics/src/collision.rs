@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
+use glam::{DMat4, DQuat, DVec3, Mat3, Mat4, Quat, Vec2, Vec3};
 use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
 use rbr_formats::col::{
     Aabb, BrakeWall, BrakeWallSegment, BvhNodeKind, ColChunk, ColFile, ColTriangle, WaterVolume,
@@ -183,12 +183,40 @@ struct BtbCollisionBvh {
 
 #[derive(Debug, Clone, Copy)]
 struct PropColTri {
-    v0: Vec3,
-    v1: Vec3,
-    v2: Vec3,
+    /// World-space anchor vertex in `f64` (prevents catastrophic cancellation far from origin).
+    v0: DVec3,
+    /// Local-frame-derived world edge `v1 - v0` in `f64` (translation-invariant).
+    e1: DVec3,
+    /// Local-frame-derived world edge `v2 - v0` in `f64` (translation-invariant).
+    e2: DVec3,
+    /// Precomputed translation-invariant unit normal `normalize(e1 x e2)` in `f64`.
+    unit_normal: DVec3,
     surface_id: u8,
     kind: CollisionObjectKind,
     prop_id: u32,
+}
+
+impl PropColTri {
+    #[inline]
+    fn from_origin_edges(
+        v0: DVec3,
+        e1: DVec3,
+        e2: DVec3,
+        surface_id: u8,
+        kind: CollisionObjectKind,
+        prop_id: u32,
+    ) -> Self {
+        let unit_normal = e1.cross(e2).normalize_or_zero();
+        Self {
+            v0,
+            e1,
+            e2,
+            unit_normal,
+            surface_id,
+            kind,
+            prop_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -629,23 +657,24 @@ impl StageCollision {
                     } else {
                         CollisionObjectKind::RigidProp
                     };
-                    // Transform the 8 BTB Y-up box corners via `.xform` and swap Y/Z into RH Z-up.
-                    let corners_btb = [
-                        Vec3::new(bmin.x, bmin.y, bmin.z),
-                        Vec3::new(bmax.x, bmin.y, bmin.z),
-                        Vec3::new(bmin.x, bmin.y, bmax.z),
-                        Vec3::new(bmax.x, bmin.y, bmax.z),
-                        Vec3::new(bmin.x, bmax.y, bmin.z),
-                        Vec3::new(bmax.x, bmax.y, bmin.z),
-                        Vec3::new(bmin.x, bmax.y, bmax.z),
-                        Vec3::new(bmax.x, bmax.y, bmax.z),
+                    // Transform the 8 BTB Y-up box corners via `.xform` in `f64` (computing edges
+                    // via the linear 3x3 part so distant stage coordinates never tilt normals).
+                    let corners_btb_d = [
+                        DVec3::new(f64::from(bmin.x), f64::from(bmin.y), f64::from(bmin.z)),
+                        DVec3::new(f64::from(bmax.x), f64::from(bmin.y), f64::from(bmin.z)),
+                        DVec3::new(f64::from(bmin.x), f64::from(bmin.y), f64::from(bmax.z)),
+                        DVec3::new(f64::from(bmax.x), f64::from(bmin.y), f64::from(bmax.z)),
+                        DVec3::new(f64::from(bmin.x), f64::from(bmax.y), f64::from(bmin.z)),
+                        DVec3::new(f64::from(bmax.x), f64::from(bmax.y), f64::from(bmin.z)),
+                        DVec3::new(f64::from(bmin.x), f64::from(bmax.y), f64::from(bmax.z)),
+                        DVec3::new(f64::from(bmax.x), f64::from(bmax.y), f64::from(bmax.z)),
                     ];
-                    let c: [Vec3; 8] = std::array::from_fn(|k| {
-                        let w = m.transform_point3(corners_btb[k]);
-                        Vec3::new(w.x, w.z, w.y)
-                    });
+                    let m_d = DMat4::from_cols_array(&m.to_cols_array().map(f64::from));
+                    let swap_yz = |v: DVec3| DVec3::new(v.x, v.z, v.y);
+                    let c_d: [DVec3; 8] =
+                        std::array::from_fn(|k| swap_yz(m_d.transform_point3(corners_btb_d[k])));
                     if is_moveable {
-                        let center_phys = c.iter().copied().sum::<Vec3>() * 0.125;
+                        let center_phys = (c_d.iter().copied().sum::<DVec3>() * 0.125).as_vec3();
                         let rot_phys = orthonormal_quat_from_axes(ax_p, ay_p, az_p);
                         breakable_props.insert(
                             prop_id,
@@ -659,7 +688,15 @@ impl StageCollision {
                             },
                         );
                     }
-                    push_box_triangles(&c, 31, kind, prop_id, &mut prop_tris);
+                    push_box_triangles_affine(
+                        &c_d,
+                        &corners_btb_d,
+                        |edge| swap_yz(m_d.transform_vector3(edge)),
+                        31,
+                        kind,
+                        prop_id,
+                        &mut prop_tris,
+                    );
                 }
             }
         }
@@ -902,16 +939,10 @@ impl StageCollision {
             self.props_bvh.instance_count += 1;
             return;
         }
-        let corners = [
-            Vec3::new(bmin.x, bmin.y, bmin.z),
-            Vec3::new(bmax.x, bmin.y, bmin.z),
-            Vec3::new(bmin.x, bmax.y, bmin.z),
-            Vec3::new(bmax.x, bmax.y, bmin.z),
-            Vec3::new(bmin.x, bmin.y, bmax.z),
-            Vec3::new(bmax.x, bmin.y, bmax.z),
-            Vec3::new(bmin.x, bmax.y, bmax.z),
-            Vec3::new(bmax.x, bmax.y, bmax.z),
-        ];
+        let bmin_d = bmin.as_dvec3();
+        let bmax_d = bmax.as_dvec3();
+        let center_d = (bmin_d + bmax_d) * 0.5;
+        let half_d = (bmax_d - bmin_d) * 0.5;
         if let CollisionObjectKind::BreakableProp {
             prop_id: pid,
             mass_kg,
@@ -936,7 +967,15 @@ impl StageCollision {
                 },
             );
         }
-        push_box_triangles(&corners, surface_id, kind, prop_id, &mut self.props_bvh.tris);
+        push_oriented_box_triangles_d(
+            center_d,
+            DQuat::IDENTITY,
+            half_d,
+            surface_id,
+            kind,
+            prop_id,
+            &mut self.props_bvh.tris,
+        );
         self.props_bvh.instance_count += 1;
         let tris = std::mem::take(&mut self.props_bvh.tris);
         self.props_bvh = build_prop_bvh(tris, self.props_bvh.instance_count);
@@ -987,17 +1026,9 @@ impl StageCollision {
             self.props_bvh.instance_count += 1;
             return;
         }
-        let local = [
-            Vec3::new(-hx, -hy, -hz),
-            Vec3::new(hx, -hy, -hz),
-            Vec3::new(-hx, hy, -hz),
-            Vec3::new(hx, hy, -hz),
-            Vec3::new(-hx, -hy, hz),
-            Vec3::new(hx, -hy, hz),
-            Vec3::new(-hx, hy, hz),
-            Vec3::new(hx, hy, hz),
-        ];
-        let corners: [Vec3; 8] = std::array::from_fn(|k| center + rot * local[k]);
+        let center_d = center.as_dvec3();
+        let rot_d = DQuat::from_rotation_z(f64::from(yaw_rad));
+        let half_d = DVec3::new(f64::from(hx), f64::from(hy), f64::from(hz));
         if let CollisionObjectKind::BreakableProp {
             prop_id: pid,
             mass_kg,
@@ -1020,7 +1051,15 @@ impl StageCollision {
                 },
             );
         }
-        push_box_triangles(&corners, surface_id, kind, prop_id, &mut self.props_bvh.tris);
+        push_oriented_box_triangles_d(
+            center_d,
+            rot_d,
+            half_d,
+            surface_id,
+            kind,
+            prop_id,
+            &mut self.props_bvh.tris,
+        );
         self.props_bvh.instance_count += 1;
         let tris = std::mem::take(&mut self.props_bvh.tris);
         self.props_bvh = build_prop_bvh(tris, self.props_bvh.instance_count);
@@ -1428,39 +1467,81 @@ impl StageCollision {
         if !start.is_finite() || !end.is_finite() {
             return None;
         }
-        let terrain_hit = self.raycast_segment(start, end);
-        let max_t = terrain_hit.as_ref().map_or(1.0, |h| h.t);
-        if let Some(prop_hit) = self.raycast_props(start, end, max_t, ignored_props) {
+        let start_d = start.as_dvec3();
+        let dir_d = end.as_dvec3() - start_d;
+        self.raycast_chassis_segment_f64(start_d, dir_d, ignored_props)
+            .map(|(hit, _, _)| hit)
+    }
+
+    /// High-precision chassis probe segment cast (`start_d + t * dir_d`, `t in [0, 1]`),
+    /// returning `(hit, unit_normal_d, t_d)` without world-origin `f32` cancellation in either
+    /// prop edge normals or relative lever arms.
+    pub(crate) fn raycast_chassis_segment_f64(
+        &self,
+        start_d: DVec3,
+        dir_d: DVec3,
+        ignored_props: &BTreeSet<u32>,
+    ) -> Option<(ChassisHit, DVec3, f64)> {
+        if !start_d.is_finite() || !dir_d.is_finite() {
+            return None;
+        }
+        let start_f = start_d.as_vec3();
+        let end_f = (start_d + dir_d).as_vec3();
+        let terrain_hit = self.raycast_segment(start_f, end_f);
+        let max_t_d = terrain_hit.as_ref().map_or(1.0_f64, |h| f64::from(h.t));
+        if let Some(prop_hit) = self.raycast_props_f64(start_d, dir_d, max_t_d, ignored_props) {
             return Some(prop_hit);
         }
-        terrain_hit.map(|surface| ChassisHit {
-            surface,
-            object_kind: CollisionObjectKind::Terrain,
+        terrain_hit.map(|surface| {
+            let n_d = surface.normal.as_dvec3().normalize_or(DVec3::Z);
+            let t_d = f64::from(surface.t);
+            (
+                ChassisHit {
+                    surface,
+                    object_kind: CollisionObjectKind::Terrain,
+                },
+                n_d,
+                t_d,
+            )
         })
     }
 
-    fn raycast_props(
+    fn raycast_props_f64(
         &self,
-        start: Vec3,
-        end: Vec3,
-        max_t: f32,
+        start_d: DVec3,
+        dir_d: DVec3,
+        max_t_d: f64,
         ignored_props: &BTreeSet<u32>,
-    ) -> Option<ChassisHit> {
-        if self.props_bvh.nodes.is_empty() || !start.is_finite() || !end.is_finite() {
+    ) -> Option<(ChassisHit, DVec3, f64)> {
+        if self.props_bvh.nodes.is_empty()
+            || !start_d.is_finite()
+            || !dir_d.is_finite()
+            || dir_d.length_squared() <= 1e-18
+        {
             return None;
         }
-        let dir = end - start;
-        if !dir.is_finite() || dir.length_squared() <= 1e-12 {
-            return None;
-        }
+        let start_f = start_d.as_vec3();
+        let dir_f = dir_d.as_vec3();
         let inv_dir = Vec3::new(
-            if dir.x.abs() > 1e-12 { 1.0 / dir.x } else { f32::INFINITY },
-            if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { f32::INFINITY },
-            if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { f32::INFINITY },
+            if dir_f.x.abs() > 1e-12 {
+                1.0 / dir_f.x
+            } else {
+                f32::INFINITY
+            },
+            if dir_f.y.abs() > 1e-12 {
+                1.0 / dir_f.y
+            } else {
+                f32::INFINITY
+            },
+            if dir_f.z.abs() > 1e-12 {
+                1.0 / dir_f.z
+            } else {
+                f32::INFINITY
+            },
         );
 
-        let mut best_t = max_t.min(1.0);
-        let mut best_normal = Vec3::Z;
+        let mut best_t = max_t_d.min(1.0);
+        let mut best_normal = DVec3::Z;
         let mut best_tri_idx = 0usize;
         let mut found = false;
 
@@ -1471,7 +1552,9 @@ impl StageCollision {
             let Some(node) = self.props_bvh.nodes.get(node_idx) else {
                 continue;
             };
-            if !ray_intersects_aabb(start, inv_dir, best_t, &node.aabb) {
+            // Pad `best_t as f32` slightly upward so `f32` AABB rounding never culls a hit.
+            let aabb_t = (best_t as f32 + 1e-4).min(1.0001);
+            if !ray_intersects_aabb(start_f, inv_dir, aabb_t, &node.aabb) {
                 continue;
             }
             match node.kind {
@@ -1489,8 +1572,8 @@ impl StageCollision {
                         if tri.prop_id != 0 && ignored_props.contains(&tri.prop_id) {
                             continue;
                         }
-                        if let Some((t, _, _, n)) =
-                            intersect_segment_triangle(start, dir, tri.v0, tri.v1, tri.v2, best_t)
+                        if let Some((t, n)) =
+                            intersect_segment_prop_tri_f64(start_d, dir_d, tri, best_t)
                         {
                             best_t = t;
                             best_normal = n;
@@ -1506,30 +1589,36 @@ impl StageCollision {
             return None;
         }
         let tri = &self.props_bvh.tris[best_tri_idx];
-        let pos = start + dir * best_t;
+        let pos_d = start_d + dir_d * best_t;
+        let pos = pos_d.as_vec3();
         if !pos.is_finite() {
             return None;
         }
-        let mut normal = best_normal.normalize_or(Vec3::Z);
-        if normal.dot(dir) > 0.0 {
-            normal = -normal;
+        let mut normal_d = best_normal.normalize_or(DVec3::Z);
+        if normal_d.dot(dir_d) > 0.0 {
+            normal_d = -normal_d;
         }
+        let normal = normal_d.as_vec3();
         let material = self.surfaces.material(tri.surface_id);
-        Some(ChassisHit {
-            surface: SurfaceHit {
-                position: pos,
-                normal,
-                t: best_t,
-                surface_id_0: tri.surface_id,
-                surface_id_1: tri.surface_id,
-                layer_blend: 0.0,
-                primary_surface_id: tri.surface_id,
-                material,
-                shading_depth: 0.0,
-                flags: (false, false),
+        Some((
+            ChassisHit {
+                surface: SurfaceHit {
+                    position: pos,
+                    normal,
+                    t: best_t as f32,
+                    surface_id_0: tri.surface_id,
+                    surface_id_1: tri.surface_id,
+                    layer_blend: 0.0,
+                    primary_surface_id: tri.surface_id,
+                    material,
+                    shading_depth: 0.0,
+                    flags: (false, false),
+                },
+                object_kind: tri.kind,
             },
-            object_kind: tri.kind,
-        })
+            normal_d,
+            best_t,
+        ))
     }
 
     /// Casts a line segment `start -> end` in physics RH Z-up space and returns the closest hit
@@ -2133,6 +2222,44 @@ fn intersect_segment_triangle(
     Some((t, b1_c, b2_c, normal))
 }
 
+/// High-precision `f64` Möller–Trumbore intersection against a translation-invariant `PropColTri`.
+/// Preserves exact local-frame normals and contact distances even kilometers from stage origin.
+#[inline]
+fn intersect_segment_prop_tri_f64(
+    origin: DVec3,
+    dir: DVec3,
+    tri: &PropColTri,
+    max_t: f64,
+) -> Option<(f64, DVec3)> {
+    const EPS: f64 = 1e-12;
+    if !(tri.v0.is_finite() && tri.e1.is_finite() && tri.e2.is_finite())
+        || tri.unit_normal.length_squared() <= 0.0
+    {
+        return None;
+    }
+    let pvec = dir.cross(tri.e2);
+    let det = tri.e1.dot(pvec);
+    if !det.is_finite() || det.abs() < EPS {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - tri.v0;
+    let b1 = tvec.dot(pvec) * inv_det;
+    if !b1.is_finite() || !(-1e-5..=1.0 + 1e-5).contains(&b1) {
+        return None;
+    }
+    let qvec = tvec.cross(tri.e1);
+    let b2 = dir.dot(qvec) * inv_det;
+    if !b2.is_finite() || b2 < -1e-5 || b1 + b2 > 1.0 + 1e-5 {
+        return None;
+    }
+    let t = tri.e2.dot(qvec) * inv_det;
+    if !t.is_finite() || t < 0.0 || t > max_t {
+        return None;
+    }
+    Some((t, tri.unit_normal))
+}
+
 #[inline]
 fn aabb_overlaps_open_vertical_line(aabb: &Aabb, x: f32, y: f32, z_lo: f32, z_hi: f32) -> bool {
     const XY_PAD: f32 = 1e-4;
@@ -2581,30 +2708,60 @@ impl WaterVolumeEntry {
 
 /// Emits the 12 triangles of a hexahedron given its 8 world-space corners ordered
 /// `[000, 100, 010, 110, 001, 101, 011, 111]`.
-fn push_box_triangles(
-    c: &[Vec3; 8],
+const BOX_FACES: [[usize; 3]; 12] = [
+    [0, 2, 3], [0, 3, 1], // -Z
+    [4, 5, 7], [4, 7, 6], // +Z
+    [0, 1, 5], [0, 5, 4], // -Y
+    [2, 6, 7], [2, 7, 3], // +Y
+    [0, 4, 6], [0, 6, 2], // -X
+    [1, 3, 7], [1, 7, 5], // +X
+];
+
+fn push_oriented_box_triangles_d(
+    center: DVec3,
+    rot: DQuat,
+    half: DVec3,
     surface_id: u8,
     kind: CollisionObjectKind,
     prop_id: u32,
     out: &mut Vec<PropColTri>,
 ) {
-    const FACES: [[usize; 3]; 12] = [
-        [0, 2, 3], [0, 3, 1], // -Z
-        [4, 5, 7], [4, 7, 6], // +Z
-        [0, 1, 5], [0, 5, 4], // -Y
-        [2, 6, 7], [2, 7, 3], // +Y
-        [0, 4, 6], [0, 6, 2], // -X
-        [1, 3, 7], [1, 7, 5], // +X
+    let local = [
+        DVec3::new(-half.x, -half.y, -half.z),
+        DVec3::new(half.x, -half.y, -half.z),
+        DVec3::new(-half.x, half.y, -half.z),
+        DVec3::new(half.x, half.y, -half.z),
+        DVec3::new(-half.x, -half.y, half.z),
+        DVec3::new(half.x, -half.y, half.z),
+        DVec3::new(-half.x, half.y, half.z),
+        DVec3::new(half.x, half.y, half.z),
     ];
-    for [a, b, d] in FACES {
-        out.push(PropColTri {
-            v0: c[a],
-            v1: c[b],
-            v2: c[d],
-            surface_id,
-            kind,
-            prop_id,
-        });
+    for [a, b, d] in BOX_FACES {
+        let v0 = center + rot * local[a];
+        let e1 = rot * (local[b] - local[a]);
+        let e2 = rot * (local[d] - local[a]);
+        out.push(PropColTri::from_origin_edges(
+            v0, e1, e2, surface_id, kind, prop_id,
+        ));
+    }
+}
+
+fn push_box_triangles_affine(
+    world_corners: &[DVec3; 8],
+    local_corners: &[DVec3; 8],
+    transform_edge: impl Fn(DVec3) -> DVec3,
+    surface_id: u8,
+    kind: CollisionObjectKind,
+    prop_id: u32,
+    out: &mut Vec<PropColTri>,
+) {
+    for [a, b, d] in BOX_FACES {
+        let v0 = world_corners[a];
+        let e1 = transform_edge(local_corners[b] - local_corners[a]);
+        let e2 = transform_edge(local_corners[d] - local_corners[a]);
+        out.push(PropColTri::from_origin_edges(
+            v0, e1, e2, surface_id, kind, prop_id,
+        ));
     }
 }
 
@@ -2774,6 +2931,9 @@ fn append_trk_props(
                     },
                 );
             }
+            let pos_d = pos.as_dvec3();
+            let rot_d = rot.as_dquat().normalize();
+            let scale_d = scale.as_dvec3();
             for tri in &mesh.triangles {
                 let (Some(&v0), Some(&v1), Some(&v2)) = (
                     mesh.vertices.get(tri.indices[0] as usize),
@@ -2782,9 +2942,12 @@ fn append_trk_props(
                 ) else {
                     continue;
                 };
-                let w0 = pos + rot * (Vec3::from(v0) * scale);
-                let w1 = pos + rot * (Vec3::from(v1) * scale);
-                let w2 = pos + rot * (Vec3::from(v2) * scale);
+                let lv0 = Vec3::from(v0).as_dvec3() * scale_d;
+                let lv1 = Vec3::from(v1).as_dvec3() * scale_d;
+                let lv2 = Vec3::from(v2).as_dvec3() * scale_d;
+                let w0 = pos_d + rot_d * lv0;
+                let e1 = rot_d * (lv1 - lv0);
+                let e2 = rot_d * (lv2 - lv0);
                 let surf = if mesh.surface_flag != 0 {
                     mesh.surface_flag
                 } else if tri.material != 255 {
@@ -2792,18 +2955,18 @@ fn append_trk_props(
                 } else {
                     0
                 };
-                out.push(PropColTri {
-                    v0: w0,
-                    v1: w1,
-                    v2: w2,
-                    surface_id: surf,
+                out.push(PropColTri::from_origin_edges(
+                    w0,
+                    e1,
+                    e2,
+                    surf,
                     kind,
-                    prop_id: match kind {
+                    match kind {
                         CollisionObjectKind::BreakableProp { .. }
                         | CollisionObjectKind::SpectatorZone { .. } => prop_id,
                         _ => 0,
                     },
-                });
+                ));
             }
         }
     }
@@ -2859,25 +3022,17 @@ fn append_fnc_props(
                     is_fence: true,
                 },
             );
-            let t0 = p0 + Vec3::new(0.0, 0.0, FENCE_HEIGHT_M);
-            let t1 = p1 + Vec3::new(0.0, 0.0, FENCE_HEIGHT_M);
+            let p0_d = p0.as_dvec3();
+            let p1_d = p1.as_dvec3();
+            let e_span = p1_d - p0_d;
+            let e_up = DVec3::new(0.0, 0.0, f64::from(FENCE_HEIGHT_M));
             // Wooden fence panel (`surface_id = 59` `Trunk_Small` / wood friction).
-            out.push(PropColTri {
-                v0: p0,
-                v1: p1,
-                v2: t1,
-                surface_id: 59,
-                kind,
-                prop_id,
-            });
-            out.push(PropColTri {
-                v0: p0,
-                v1: t1,
-                v2: t0,
-                surface_id: 59,
-                kind,
-                prop_id,
-            });
+            out.push(PropColTri::from_origin_edges(
+                p0_d, e_span, e_span + e_up, 59, kind, prop_id,
+            ));
+            out.push(PropColTri::from_origin_edges(
+                p0_d, e_span + e_up, e_up, 59, kind, prop_id,
+            ));
         }
     }
 }
@@ -3082,11 +3237,22 @@ fn overlap_obb_sphere(
 }
 
 fn prop_tri_aabb(t: &PropColTri) -> Aabb {
-    let min = t.v0.min(t.v1).min(t.v2);
-    let max = t.v0.max(t.v1).max(t.v2);
+    let v1 = t.v0 + t.e1;
+    let v2 = t.v0 + t.e2;
+    let min_d = t.v0.min(v1).min(v2);
+    let max_d = t.v0.max(v1).max(v2);
+    let pad = |x: f64| x.abs() * 1e-5 + 1e-3;
     Aabb {
-        min: min.to_array(),
-        max: max.to_array(),
+        min: [
+            (min_d.x - pad(min_d.x)) as f32,
+            (min_d.y - pad(min_d.y)) as f32,
+            (min_d.z - pad(min_d.z)) as f32,
+        ],
+        max: [
+            (max_d.x + pad(max_d.x)) as f32,
+            (max_d.y + pad(max_d.y)) as f32,
+            (max_d.z + pad(max_d.z)) as f32,
+        ],
     }
 }
 
@@ -3138,8 +3304,8 @@ fn build_prop_bvh_rec(
 
     let mid = count / 2;
     tris[start..start + count].select_nth_unstable_by(mid, |a, b| {
-        let ca = a.v0[axis] + a.v1[axis] + a.v2[axis];
-        let cb = b.v0[axis] + b.v1[axis] + b.v2[axis];
+        let ca = 3.0 * a.v0[axis] + a.e1[axis] + a.e2[axis];
+        let cb = 3.0 * b.v0[axis] + b.e1[axis] + b.e2[axis];
         ca.total_cmp(&cb)
     });
 
