@@ -688,9 +688,15 @@ impl StageCollision {
                             },
                         );
                     }
+                    let cols_phys = [
+                        swap_yz(m_d.x_axis.truncate()),
+                        swap_yz(m_d.y_axis.truncate()),
+                        swap_yz(m_d.z_axis.truncate()),
+                    ];
                     push_box_triangles_affine(
                         &c_d,
                         &corners_btb_d,
+                        cols_phys,
                         |edge| swap_yz(m_d.transform_vector3(edge)),
                         31,
                         kind,
@@ -3362,9 +3368,34 @@ fn push_oriented_box_triangles_d(
     }
 }
 
+/// Returns `true` iff `a × b == 0` in exact Shewchuk arithmetic (or either vector is non-finite).
+fn dvec3_cross_is_exact_zero(a: DVec3, b: DVec3) -> bool {
+    if !a.is_finite() || !b.is_finite() || a == DVec3::ZERO || b == DVec3::ZERO {
+        return true;
+    }
+    let a_sq = a.length_squared();
+    let b_sq = b.length_squared();
+    let n = a.cross(b);
+    if n.is_finite()
+        && a_sq.is_finite()
+        && b_sq.is_finite()
+        && a_sq > 0.0
+        && b_sq > 0.0
+        && n.length_squared() > 1e-20 * a_sq * b_sq
+    {
+        return false;
+    }
+    let nx = expansion_sub(&expansion_mul(&[a.y], &[b.z]), &expansion_mul(&[a.z], &[b.y]));
+    let ny = expansion_sub(&expansion_mul(&[a.z], &[b.x]), &expansion_mul(&[a.x], &[b.z]));
+    let nz = expansion_sub(&expansion_mul(&[a.x], &[b.y]), &expansion_mul(&[a.y], &[b.x]));
+    expansion_sign(&nx) == 0 && expansion_sign(&ny) == 0 && expansion_sign(&nz) == 0
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_box_triangles_affine(
     world_corners: &[DVec3; 8],
     local_corners: &[DVec3; 8],
+    cols_phys: [DVec3; 3],
     transform_edge: impl Fn(DVec3) -> DVec3,
     surface_id: u8,
     kind: CollisionObjectKind,
@@ -3374,7 +3405,22 @@ fn push_box_triangles_affine(
     for [a, b, d] in BOX_FACES {
         let le1 = local_corners[b] - local_corners[a];
         let le2 = local_corners[d] - local_corners[a];
-        if le1.cross(le2) == DVec3::ZERO {
+        let local_n = le1.cross(le2);
+        if local_n == DVec3::ZERO {
+            continue;
+        }
+        // Each box face lies in one local coordinate plane spanned by two columns of the affine
+        // 3x3 transform; skip any face whose two spanning transform columns are linearly dependent
+        // in exact arithmetic (preserving valid faces of rank-2 transforms while preventing
+        // diagonal-edge addition rounding from inventing a phantom face on collapsed transforms).
+        let (ax0, ax1) = if local_n.x != 0.0 {
+            (1, 2)
+        } else if local_n.y != 0.0 {
+            (0, 2)
+        } else {
+            (0, 1)
+        };
+        if dvec3_cross_is_exact_zero(cols_phys[ax0], cols_phys[ax1]) {
             continue;
         }
         let v0 = world_corners[a];
@@ -4409,5 +4455,54 @@ mod tests {
             trk_tris_col.is_empty(),
             "zero-scale-axis collapsed .trk triangle must be rejected before rotation"
         );
+
+        // 9. Affine BTB boxes check per-face transform column linear dependence in exact
+        //    arithmetic: a rank-1 transform (identical X/Z columns, zero Y) emits 0 faces, while
+        //    a rank-2 transform (independent X/Z columns, zero Y) keeps its 4 real X-Z faces.
+        let width_b = f64::from(f32::from_bits(0x3d80_0001));
+        let corners_btb = [
+            DVec3::new(-0.5 * width_b, -1.0, -8.0),
+            DVec3::new(0.5 * width_b, -1.0, -8.0),
+            DVec3::new(-0.5 * width_b, -1.0, 8.0),
+            DVec3::new(0.5 * width_b, -1.0, 8.0),
+            DVec3::new(-0.5 * width_b, 1.0, -8.0),
+            DVec3::new(0.5 * width_b, 1.0, -8.0),
+            DVec3::new(-0.5 * width_b, 1.0, 8.0),
+            DVec3::new(0.5 * width_b, 1.0, 8.0),
+        ];
+        let k_col = f64::from(f32::from_bits(0x3f80_0001));
+        let k_col2 = f64::from(f32::from_bits(0x3f80_0002));
+        let swap_yz = |v: DVec3| DVec3::new(v.x, v.z, v.y);
+        for (z_col_z, expected_tris) in [(k_col, 0usize), (k_col2, 4usize)] {
+            let m_d = DMat4::from_cols_array(&[
+                1.0, 0.0, k_col, 0.0,
+                0.0, 0.0, 0.0, 0.0,
+                1.0, 0.0, z_col_z, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ]);
+            let c_d: [DVec3; 8] =
+                std::array::from_fn(|idx| swap_yz(m_d.transform_point3(corners_btb[idx])));
+            let cols_p = [
+                swap_yz(m_d.x_axis.truncate()),
+                swap_yz(m_d.y_axis.truncate()),
+                swap_yz(m_d.z_axis.truncate()),
+            ];
+            let mut box_tris = Vec::new();
+            push_box_triangles_affine(
+                &c_d,
+                &corners_btb,
+                cols_p,
+                |edge| swap_yz(m_d.transform_vector3(edge)),
+                31,
+                CollisionObjectKind::RigidProp,
+                1,
+                &mut box_tris,
+            );
+            assert_eq!(
+                box_tris.len(),
+                expected_tris,
+                "z_col_z={z_col_z}: unexpected affine box face count"
+            );
+        }
     }
 }
