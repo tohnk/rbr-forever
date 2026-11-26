@@ -2352,10 +2352,10 @@ fn intersect_segment_triangle_f64(
     let e1 = v1.as_dvec3() - v0_d;
     let e2 = v2.as_dvec3() - v0_d;
     let normal = e1.cross(e2);
-    let n_len_sq = normal.length_squared();
-    if !normal.is_finite() || n_len_sq <= 0.0 {
+    if !normal.is_finite() {
         return None;
     }
+    let n_len_sq = normal.length_squared();
     let pvec = dir.cross(e2);
     let det = e1.dot(pvec);
     let tvec = origin - v0_d;
@@ -2363,7 +2363,8 @@ fn intersect_segment_triangle_f64(
     let e2_sq = e2.length_squared();
     let dir_sq = dir.length_squared();
     let l_span_sq = e1_sq.max(e2_sq).max(tvec.length_squared());
-    let is_grazing = !det.is_finite()
+    let is_grazing = n_len_sq <= 0.0
+        || !det.is_finite()
         || det.abs() < 1e-12
         || det * det < 1e-10 * l_span_sq * e1_sq.max(e2_sq) * dir_sq;
 
@@ -2500,9 +2501,7 @@ fn intersect_segment_prop_tri_f64(
 ) -> Option<(f64, DVec3)> {
     const BARY_EPS: f64 = 1e-9;
     const BOUNDARY_BAND: f64 = 1e-4;
-    if !(tri.v0.is_finite() && tri.e1.is_finite() && tri.e2.is_finite())
-        || tri.unit_normal.length_squared() <= 0.0
-    {
+    if !(tri.v0.is_finite() && tri.e1.is_finite() && tri.e2.is_finite()) {
         return None;
     }
     let pvec = dir.cross(tri.e2);
@@ -2512,14 +2511,14 @@ fn intersect_segment_prop_tri_f64(
     let e2_sq = tri.e2.length_squared();
     let dir_sq = dir.length_squared();
     let l_span_sq = e1_sq.max(e2_sq).max(tvec.length_squared());
-    let is_grazing = !det.is_finite()
+    let is_grazing = tri.unit_normal.length_squared() <= 0.0
+        || !det.is_finite()
         || det.abs() < 1e-12
         || det * det < 1e-10 * l_span_sq * e1_sq.max(e2_sq) * dir_sq;
 
     if is_grazing {
         let normal = tri.e1.cross(tri.e2);
-        let n_len_sq = normal.length_squared();
-        if !normal.is_finite() || n_len_sq <= 0.0 {
+        if !normal.is_finite() {
             return None;
         }
         let sa_approx = tvec.dot(normal);
@@ -2854,7 +2853,13 @@ fn exact_segment_triangle_hit(
         expansion_approx(&ny),
         expansion_approx(&nz),
     );
-    let oriented_normal = if s_det < 0 { -n_exact } else { n_exact };
+    let max_c = n_exact.abs().max_element();
+    let n_unit = if max_c > 0.0 && max_c.is_finite() {
+        (n_exact / max_c).normalize_or_zero()
+    } else {
+        DVec3::ZERO
+    };
+    let oriented_normal = if s_det < 0 { -n_unit } else { n_unit };
     Some((t, b1, b2, oriented_normal))
 }
 
@@ -4224,6 +4229,47 @@ mod tests {
                     }
                 }
             }
+        }
+
+        // 7. Nondegenerate sliver whose `f64` cross product rounds to zero (`exact det = -1.11e-16`)
+        //    must route to `exact_segment_triangle_hit` across classic, BTB, and props, while a
+        //    genuinely collinear control still misses.
+        let q_z = 2.0_f32.powi(-30) + 2.0_f32.powi(-51);
+        let eps_z = 2.0_f32.powi(-23);
+        let a_z = Vec3::new(q_z, q_z, 0.0);
+        let b_z = Vec3::new(1.0, 1.0 + eps_z, 0.0);
+        let c_z = 2.0 * b_z;
+        let p_z = a_z.as_dvec3() * 0.5 + b_z.as_dvec3() * 0.25 + c_z.as_dvec3() * 0.25;
+        let dz = Vec3::Z * 0.25;
+        for (kind_i, stage) in make_three([a_z, b_z, c_z]).iter().enumerate() {
+            let t0 = stage
+                .raycast_chassis_segment(b_z, b_z + dz, &ignored)
+                .map(|h| f64::from(h.surface.t));
+            let t1 = stage
+                .raycast_chassis_segment(b_z + dz, b_z, &ignored)
+                .map(|h| f64::from(h.surface.t));
+            let tm = stage
+                .raycast_chassis_segment_f64(p_z - dz.as_dvec3(), DVec3::Z * 0.5, &ignored)
+                .map(|h| h.2);
+            assert_eq!(
+                (t0, t1, tm),
+                (Some(0.0), Some(1.0), Some(0.5)),
+                "kind={kind_i}: rounded-zero cross product sliver missed"
+            );
+        }
+        for (kind_i, stage) in make_three([Vec3::ZERO, b_z, c_z]).iter().enumerate() {
+            assert!(
+                stage.raycast_chassis_segment(b_z, b_z + dz, &ignored).is_none()
+                    && stage.raycast_chassis_segment(b_z + dz, b_z, &ignored).is_none()
+                    && stage
+                        .raycast_chassis_segment_f64(
+                            0.75 * b_z.as_dvec3() - dz.as_dvec3(),
+                            DVec3::Z * 0.5,
+                            &ignored,
+                        )
+                        .is_none(),
+                "kind={kind_i}: truly collinear triangle produced phantom hit"
+            );
         }
     }
 }
