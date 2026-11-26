@@ -1615,10 +1615,7 @@ impl StageCollision {
         if !pos.is_finite() {
             return None;
         }
-        let mut normal_d = best_normal.normalize_or(DVec3::Z);
-        if normal_d.dot(dir_d) > 0.0 {
-            normal_d = -normal_d;
-        }
+        let normal_d = best_normal.normalize_or(DVec3::Z);
         let normal = normal_d.as_vec3();
         let material = self.surfaces.material(tri.surface_id);
         Some((
@@ -1734,12 +1731,9 @@ impl StageCollision {
         let chunk = &self.chunks[best.chunk_idx];
         let tri = chunk.triangles[best.tri_idx];
         let pos = (start_d + dir_d * best.t).as_vec3();
-        let mut normal_d = best.normal.normalize_or(DVec3::Z);
-        // Orient surface normal toward the incoming ray origin so single-sided or inverted
-        // terrain triangles always push wheels/chassis out cleanly.
-        if normal_d.dot(dir_d) > 0.0 {
-            normal_d = -normal_d;
-        }
+        // `best.normal` is already oriented toward the incoming ray origin using the exact
+        // crossing sign inside `intersect_segment_triangle_f64`.
+        let normal_d = best.normal.normalize_or(DVec3::Z);
         let normal = normal_d.as_vec3();
 
         let b1_f = best.b1 as f32;
@@ -2374,7 +2368,6 @@ fn intersect_segment_triangle_f64(
         || det * det < 1e-10 * l_span_sq * e1_sq.max(e2_sq) * dir_sq;
 
     if is_grazing {
-        let n_len = n_len_sq.sqrt();
         let sa_approx = tvec.dot(normal);
         let sb_approx = if let Some(end) = end_d {
             (end - v0_d).dot(normal)
@@ -2382,7 +2375,10 @@ fn intersect_segment_triangle_f64(
             sa_approx + dir.dot(normal)
         };
         let end_span = end_d.map_or(0.0, |e| (e - v0_d).length());
-        let err_bound = 1e-10 * (tvec.length().max(end_span) + dir.length()) * n_len;
+        // Bound cross-product cancellation using `|e1| * |e2|` (never rounded `|e1 × e2|`), so
+        // nearly collinear sliver triangles always fall through to the exact Shewchuk kernel.
+        let cross_scale = (e1_sq * e2_sq).sqrt();
+        let err_bound = 1e-10 * (tvec.length().max(end_span) + dir.length()) * cross_scale;
         if (sa_approx > err_bound && sb_approx > err_bound)
             || (sa_approx < -err_bound && sb_approx < -err_bound)
         {
@@ -2400,7 +2396,7 @@ fn intersect_segment_triangle_f64(
         let r0x = two_diff_exp(origin.x, x0);
         let r0y = two_diff_exp(origin.y, y0);
         let r0z = two_diff_exp(origin.z, z0);
-        let (t, b1_c, b2_c) = if let Some(end) = end_d {
+        let (t, b1_c, b2_c, oriented_normal) = if let Some(end) = end_d {
             let dx = two_diff_exp(end.x, origin.x);
             let dy = two_diff_exp(end.y, origin.y);
             let dz = two_diff_exp(end.z, origin.z);
@@ -2432,7 +2428,12 @@ fn intersect_segment_triangle_f64(
         if !pos.is_finite() {
             return None;
         }
-        return Some((t, b1_c, b2_c, normal));
+        let out_normal = if oriented_normal.is_finite() && oriented_normal.length_squared() > 0.0 {
+            oriented_normal
+        } else {
+            normal
+        };
+        return Some((t, b1_c, b2_c, out_normal));
     }
 
     let inv_det = 1.0 / det;
@@ -2480,7 +2481,10 @@ fn intersect_segment_triangle_f64(
     }
     let b1_c = b1.clamp(0.0, 1.0);
     let b2_c = b2.clamp(0.0, 1.0 - b1_c);
-    Some((t, b1_c, b2_c, normal))
+    // On the non-grazing fast path, `det = -dir · normal` has exact sign; `det > 0` means
+    // `normal` already faces the incoming ray origin.
+    let oriented_normal = if det < 0.0 { -normal } else { normal };
+    Some((t, b1_c, b2_c, oriented_normal))
 }
 
 /// High-precision `f64` Möller–Trumbore intersection against a translation-invariant `PropColTri`.
@@ -2514,8 +2518,8 @@ fn intersect_segment_prop_tri_f64(
 
     if is_grazing {
         let normal = tri.e1.cross(tri.e2);
-        let n_len = normal.length();
-        if !n_len.is_finite() || n_len <= 0.0 {
+        let n_len_sq = normal.length_squared();
+        if !normal.is_finite() || n_len_sq <= 0.0 {
             return None;
         }
         let sa_approx = tvec.dot(normal);
@@ -2525,7 +2529,8 @@ fn intersect_segment_prop_tri_f64(
             sa_approx + dir.dot(normal)
         };
         let end_span = end_d.map_or(0.0, |e| (e - tri.v0).length());
-        let err_bound = 1e-10 * (tvec.length().max(end_span) + dir.length()) * n_len;
+        let cross_scale = (e1_sq * e2_sq).sqrt();
+        let err_bound = 1e-10 * (tvec.length().max(end_span) + dir.length()) * cross_scale;
         if (sa_approx > err_bound && sb_approx > err_bound)
             || (sa_approx < -err_bound && sb_approx < -err_bound)
         {
@@ -2540,7 +2545,7 @@ fn intersect_segment_prop_tri_f64(
         let r0x = two_diff_exp(origin.x, tri.v0.x);
         let r0y = two_diff_exp(origin.y, tri.v0.y);
         let r0z = two_diff_exp(origin.z, tri.v0.z);
-        let (t, _, _) = if let Some(end) = end_d {
+        let (t, _, _, oriented_normal) = if let Some(end) = end_d {
             let dx = two_diff_exp(end.x, origin.x);
             let dy = two_diff_exp(end.y, origin.y);
             let dz = two_diff_exp(end.z, origin.z);
@@ -2568,7 +2573,8 @@ fn intersect_segment_prop_tri_f64(
                 max_t,
             )?
         };
-        return Some((t, tri.unit_normal));
+        let unit = oriented_normal.normalize_or(tri.unit_normal);
+        return Some((t, unit));
     }
 
     let inv_det = 1.0 / det;
@@ -2611,7 +2617,12 @@ fn intersect_segment_prop_tri_f64(
     if t < 0.0 || t > max_t {
         return None;
     }
-    Some((t, tri.unit_normal))
+    let oriented_normal = if det < 0.0 {
+        -tri.unit_normal
+    } else {
+        tri.unit_normal
+    };
+    Some((t, oriented_normal))
 }
 
 #[inline]
@@ -2729,8 +2740,11 @@ fn expansion_approx(e: &[f64]) -> f64 {
     e.iter().copied().sum()
 }
 
-/// Error-free Shewchuk segment-triangle intersection kernel returning exact `(t, b1, b2)` for
-/// grazing, near-degenerate, or boundary-touching segments without division-by-`det` cancellation.
+/// Error-free Shewchuk segment-triangle intersection kernel returning exact
+/// `(t, b1, b2, oriented_normal)` for grazing, near-degenerate, or boundary-touching segments
+/// without division-by-`det` cancellation. `oriented_normal` is computed from the exact normal
+/// expansion `(nx, ny, nz)` and oriented toward the incoming ray origin via the exact crossing
+/// sign `s_det = sign(-d · n_exact)`.
 #[allow(clippy::too_many_arguments)]
 fn exact_segment_triangle_hit(
     e1: [&[f64]; 3],
@@ -2739,7 +2753,7 @@ fn exact_segment_triangle_hit(
     d: [&[f64]; 3],
     end_rel: Option<[&[f64]; 3]>,
     max_t: f64,
-) -> Option<(f64, f64, f64)> {
+) -> Option<(f64, f64, f64, DVec3)> {
     let nx = expansion_sub(&expansion_mul(e1[1], e2[2]), &expansion_mul(e1[2], e2[1]));
     let ny = expansion_sub(&expansion_mul(e1[2], e2[0]), &expansion_mul(e1[0], e2[2]));
     let nz = expansion_sub(&expansion_mul(e1[0], e2[1]), &expansion_mul(e1[1], e2[0]));
@@ -2835,7 +2849,13 @@ fn exact_segment_triangle_hit(
     } else {
         0.0
     };
-    Some((t, b1, b2))
+    let n_exact = DVec3::new(
+        expansion_approx(&nx),
+        expansion_approx(&ny),
+        expansion_approx(&nz),
+    );
+    let oriented_normal = if s_det < 0 { -n_exact } else { n_exact };
+    Some((t, b1, b2, oriented_normal))
 }
 
 fn orient2d_sign_exact(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i8 {
@@ -3191,10 +3211,7 @@ impl StageCollision {
             return None;
         }
         let pos = (start_d + dir_d * best_t).as_vec3();
-        let mut normal_d = best_normal.normalize_or(DVec3::Z);
-        if normal_d.dot(dir_d) > 0.0 {
-            normal_d = -normal_d;
-        }
+        let normal_d = best_normal.normalize_or(DVec3::Z);
         let normal = normal_d.as_vec3();
         let material = self.surfaces.material(best_surf);
         Some((
@@ -4141,6 +4158,71 @@ mod tests {
                     "kind={kind_i}: expected t=0.8, got {}",
                     hit.2
                 );
+            }
+        }
+
+        // 5. Nearly collinear sliver triangles (`h = 2^-30 + 2^-53`) where `f64` `e1 × e2` cancels
+        //    must not be rejected by the same-side shortcut on exact endpoints or interior hits.
+        let h_sliv = f32::from_bits(2.0_f32.powi(-30).to_bits() + 1);
+        let v_sliv = [Vec3::Z * h_sliv, Vec3::new(1.0, 3.0, 1.0), Vec3::new(2.0, 6.0, 2.0)];
+        let b_sliv = Vec3::new(1.5, 3.0, 1.0);
+        for (a, b, want_t) in [(v_sliv[1], b_sliv, 0.0), (b_sliv, v_sliv[1], 1.0)] {
+            for (kind_i, stage) in make_three(v_sliv).iter().enumerate() {
+                let got_ep = stage
+                    .raycast_chassis_segment(a, b, &ignored)
+                    .map(|h| f64::from(h.surface.t));
+                let got_dir = stage
+                    .raycast_chassis_segment_f64(a.as_dvec3(), b.as_dvec3() - a.as_dvec3(), &ignored)
+                    .map(|h| h.2);
+                assert_eq!(got_ep, Some(want_t), "sliver ep kind={kind_i}");
+                assert_eq!(got_dir, Some(want_t), "sliver dir kind={kind_i}");
+            }
+        }
+        let v_sliv64 = v_sliv.map(|p| p * 64.0);
+        let p_sliv = DVec3::new(64.0, 192.0, 64.0 + 2.0_f64.powi(-26));
+        let d_sliv = DVec3::new(0.125, 0.375 + 2.0_f64.powi(-17), 0.125);
+        let a_sliv = p_sliv - 0.5 * d_sliv;
+        for (kind_i, stage) in make_three(v_sliv64).iter().enumerate() {
+            let got = stage
+                .raycast_chassis_segment_f64(a_sliv, d_sliv, &ignored)
+                .map(|h| h.2);
+            assert_eq!(got, Some(0.5), "sliver interior kind={kind_i}");
+        }
+
+        // 6. Newly reachable exact grazing hits must return normals oriented toward the exact
+        //    incoming side identically for both triangle windings across classic, BTB, and props.
+        let e_g = 2.0_f64.powi(-56);
+        let v_g = [
+            Vec3::new(3.0, -1.0, 0.0),
+            Vec3::new(5.0, 0.0, -1.0),
+            Vec3::new(-8.0, 1.0, 1.0),
+        ];
+        let n_ref = DVec3::new(1.0, 3.0, 5.0);
+        let bases = DVec3::new(0.25, 0.125, -0.125);
+        for k in -2..=2 {
+            for l in -2..=2 {
+                for m in -2..=2 {
+                    let sd = 4 * k + 6 * l + 10 * m;
+                    if sd == 0 {
+                        continue;
+                    }
+                    let a_g = DVec3::new(-0.5 * f64::from(sd) * e_g, 0.0, 0.0);
+                    let d_g = bases
+                        + DVec3::new(f64::from(4 * k), f64::from(2 * l), f64::from(2 * m)) * e_g;
+                    for (wind_i, verts) in [v_g, [v_g[0], v_g[2], v_g[1]]].into_iter().enumerate() {
+                        for (kind_i, stage) in make_three(verts).iter().enumerate() {
+                            let (_, normal_d, t) = stage
+                                .raycast_chassis_segment_f64(a_g, d_g, &ignored)
+                                .expect("exact grazing interior hit");
+                            assert_eq!(t, 0.5);
+                            assert_eq!(
+                                normal_d.dot(n_ref).signum(),
+                                -f64::from(sd).signum(),
+                                "sd={sd} wind={wind_i} kind={kind_i}: backward grazing normal {normal_d:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
