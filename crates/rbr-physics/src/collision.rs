@@ -2909,17 +2909,19 @@ fn exact_affine_point_exp(origin: DVec3, local: DVec3, cols: [DVec3; 3]) -> [Vec
 
 /// Computes exact-zero and exact-unit rotation basis columns `[c0, c1, c2]` directly from a raw
 /// `[f32; 4]` quaternion `(x, y, z, w)` via the rational formula `R(q) = N(q) / ||q||^2` without
-/// intermediate `sqrt` normalization. Every `f32 * f32` product is exact in `f64`, and Shewchuk
-/// exact comparison against `0` and `±||q||^2` preserves bit-exact `0.0`, `+1.0`, and `-1.0`
-/// coefficients for all 24 octahedral rotations and all pure axis rotations of arbitrary angle.
+/// intermediate `sqrt` normalization. Uses the exact same `f32` validity guard as
+/// `normalize_quat_or_identity` (`lsq.is_finite() && lsq > 1e-12`) so static collision triangles,
+/// breakable-prop handoff poses, and damping OBBs always agree on accept vs. identity fallback,
+/// while preserving raw `[f32; 4]` components for exact basis arithmetic on accepted inputs.
 fn quat_basis_cols_d(q_raw: [f32; 4]) -> [DVec3; 3] {
+    let lsq_f32 = Quat::from_array(q_raw).length_squared();
+    if !(lsq_f32.is_finite() && lsq_f32 > 1e-12) {
+        return [DVec3::X, DVec3::Y, DVec3::Z];
+    }
     let x = f64::from(q_raw[0]);
     let y = f64::from(q_raw[1]);
     let z = f64::from(q_raw[2]);
     let w = f64::from(q_raw[3]);
-    if !(x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()) {
-        return [DVec3::X, DVec3::Y, DVec3::Z];
-    }
     let x2 = x * x;
     let y2 = y * y;
     let z2 = z * z;
@@ -2938,7 +2940,7 @@ fn quat_basis_cols_d(q_raw: [f32; 4]) -> [DVec3; 3] {
     };
     let n2_exp = sum4(w2, x2, y2, z2);
     let n2 = expansion_approx(&n2_exp);
-    if !(n2.is_finite() && n2 > 1e-12) {
+    if !(n2.is_finite() && n2 > 0.0) {
         return [DVec3::X, DVec3::Y, DVec3::Z];
     }
     let div_n2 = |num_exp: Vec<f64>| -> f64 {
@@ -3896,13 +3898,9 @@ fn append_trk_props(
 
             let pos = Vec3::from(inst.position);
             let scale = Vec3::from(inst.scale);
-            let q_raw = Quat::from_xyzw(
-                inst.rotation_quat[0],
-                inst.rotation_quat[1],
-                inst.rotation_quat[2],
-                inst.rotation_quat[3],
-            );
+            let q_raw = Quat::from_array(inst.rotation_quat);
             let rot = normalize_quat_or_identity(q_raw);
+            let rot_cols = quat_basis_cols_d(inst.rotation_quat);
 
             if is_damping_bounds {
                 let is_spectator = mesh.surface_flag == SURFACE_FLAG_SPECTATOR;
@@ -3979,7 +3977,6 @@ fn append_trk_props(
                 );
             }
             let pos_d = pos.as_dvec3();
-            let rot_cols = quat_basis_cols_d(inst.rotation_quat);
             let scale_d = scale.as_dvec3();
             for tri in &mesh.triangles {
                 let (Some(&v0), Some(&v1), Some(&v2)) = (
@@ -5511,6 +5508,72 @@ mod tests {
             assert_eq!(cols[2], DVec3::Z);
             assert_eq!(cols[0].z, 0.0);
             assert_eq!(cols[1].z, 0.0);
+        }
+
+        // 4. Shared validity guard between static collision basis and breakable-prop handoff
+        //    (Round 24 regression): overflowing (`[0,0,1e20,1e20]`) and cutoff-boundary
+        //    (`[0,0,1e-6,1e-10]`) quaternions must make static hits and dynamic spawn agree.
+        for (label, raw) in [
+            ("overflow", [0.0_f32, 0.0, 1.0e20, 1.0e20]),
+            ("cutoff", [0.0_f32, 0.0, 1.0e-6, 1.0e-10]),
+        ] {
+            let trk = TrkFile {
+                shape_meshes: vec![rbr_formats::trk::ShapeCollisionMesh {
+                    name: "BREAK_Q.KSH".to_string(),
+                    object_kind: 1,
+                    surface_flag: 31,
+                    is_special: false,
+                    bounds: rbr_formats::trk::ShapeBounds::None,
+                    vertices: vec![[1.0, -2.0, -2.0], [1.0, 2.0, -2.0], [1.0, 0.0, 2.0]],
+                    triangles: vec![rbr_formats::trk::ShapeTriangle {
+                        material: 31,
+                        indices: [0, 1, 2],
+                    }],
+                    instances: vec![rbr_formats::trk::ShapeInstance {
+                        object_id: 42,
+                        position: [1024.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        rotation_quat: raw,
+                    }],
+                }],
+                ..TrkFile::default()
+            };
+            let mut tris = Vec::new();
+            let mut damp = Vec::new();
+            let mut brk = HashMap::new();
+            let mut pid = 1u32;
+            let mut inst = 0usize;
+            append_trk_props(
+                &trk,
+                &SurfaceDatabase::default(),
+                &mut tris,
+                &mut damp,
+                &mut brk,
+                &mut pid,
+                &mut inst,
+            );
+            let stage = StageCollision {
+                chunks: Vec::new(),
+                top_bvh: Vec::new(),
+                material_set: None,
+                btb_bvh: None,
+                props_bvh: build_prop_bvh(tris, inst),
+                damping_volumes: damp,
+                breakable_props: brk,
+                brake_wall: None,
+                water_volumes: Vec::new(),
+                wet_water_volumes: Vec::new(),
+                wet_weather_active: false,
+                surfaces: SurfaceDatabase::default(),
+                dominant_surface: StageSurface::Gravel,
+            };
+            let origin = Vec3::new(1024.0, 0.0, 0.0);
+            let spec = stage.breakable_prop_spec(1).expect("breakable prop spec");
+            assert_eq!(spec.rot_phys, Quat::IDENTITY, "{label}: expected identity fallback");
+            let hit = stage
+                .raycast_chassis_segment(origin + 0.75 * Vec3::X, origin + 1.25 * Vec3::X, &ignored)
+                .expect("static face must agree with identity fallback");
+            assert!((hit.surface.position - spec.center_phys).length() <= 1.0e-4, "{label}");
         }
     }
 }
