@@ -2274,6 +2274,137 @@ fn r7_singular_active_hessian_cycle_and_micro_radian_wedge_mode_preserved() {
     }
 }
 
+#[test]
+fn r8_tangent_pure_yaw_radial_cycle_and_side_speed_micro_wedge() {
+    let kind_1t = CollisionObjectKind::BreakableProp {
+        prop_id: 1,
+        mass_kg: 1_000.0,
+        very_soft: false,
+    };
+
+    // 1. Rotated 3-face radial cycle under pure yaw (`v = 0, wz = ±0.08`) across 8 yaws:
+    //    Oettli-Prager geometric uncertainty filter must reject `f32` `r x n` noise instead of
+    //    manufacturing billion-N·s impulses or false knockdowns.
+    let mut c_rad = base_cfg();
+    c_rad.cog_vf = Vec3::ZERO;
+    c_rad.chassis.beltline_z = 0.0;
+    c_rad.chassis.half_width = 0.75;
+    c_rad.chassis.front_y = -0.75 - 0.12;
+    let bp_rad = build_chassis_probes(&c_rad.chassis, c_rad.cog_vf);
+    for cog_rad in [Vec3::new(0.15, 0.17, 0.25), Vec3::new(1_000.0, -2_500.0, 40.0)] {
+        for yaw in [0.0f32, 0.07, 0.13, 0.23, 0.31, 0.46, -0.17, 1.07] {
+            let q = Quat::from_rotation_z(yaw);
+            let mut s = stage_from_root(empty_chunk());
+            for ix in [3usize, 5] {
+                let face = bp_rad[ix].point_vf * 0.5;
+                let n = -face.normalize();
+                let half = Vec3::new(1.0 / 64.0, 1.0 / 32.0, 1.0 / 64.0);
+                s.add_synthetic_oriented_box(
+                    cog_rad + q * (face - half.x * n),
+                    half,
+                    yaw + n.y.atan2(n.x),
+                    31,
+                    kind_1t,
+                );
+            }
+            s.add_synthetic_oriented_box(
+                cog_rad + q * (Vec3::Y * 0.4),
+                Vec3::new(1.0 / 32.0, 1.0 / 64.0, 1.0 / 64.0),
+                yaw,
+                31,
+                kind_1t,
+            );
+            for wz in [-0.08f32, 0.08] {
+                let (mut p, mut v, mut w, mut f, mut t) = (
+                    cog_rad,
+                    Vec3::ZERO,
+                    Vec3::new(0.0, 0.0, wz),
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                );
+                let mut broken = BTreeSet::new();
+                let rep = step_chassis_collision(
+                    &s,
+                    &c_rad.chassis,
+                    c_rad.cog_vf,
+                    c_rad.mass,
+                    c_rad.inertia_diag,
+                    FIXED_DT,
+                    &mut p,
+                    q,
+                    &mut v,
+                    &mut w,
+                    &mut f,
+                    &mut t,
+                    &mut VehicleDamageState::default(),
+                    &mut broken,
+                    &mut Vec::new(),
+                    &mut 1,
+                );
+                assert_eq!(rep.active_contacts, 3);
+                assert!(
+                    broken.is_empty() && rep.total_impulse_ns < 1.0 && (w.z - wz).abs() < 1e-4,
+                    "pure tangent cog={cog_rad:?} yaw={yaw} wz={wz} manufactured impulse/knockdown: J={:.4}, w_z={:.6}, broken={broken:?}",
+                    rep.total_impulse_ns,
+                    w.z
+                );
+            }
+        }
+    }
+
+    // 2. Micro-radian wedges (`1.2e-5, 9e-6, 1e-6 rad`) with lateral speed (`v_x = 0.04, v_y = -0.02`):
+    //    lateral approach must never mask the real closing wedge mode.
+    let mut c_w = base_cfg();
+    c_w.chassis.beltline_z = c_w.cog_vf.z;
+    let bp_w = build_chassis_probes(&c_w.chassis, c_w.cog_vf);
+    let expected_vy = -0.02 / (1.0 + 1_000.0 / c_w.mass);
+    for angle in [1.2e-5_f32, 9e-6, 1e-6] {
+        let mut s = stage_from_root(empty_chunk());
+        for i in [3usize, 5] {
+            let side = if i == 3 { 1.0f32 } else { -1.0 };
+            let yaw = -side * angle;
+            let normal = Quat::from_rotation_z(yaw) * (-side * Vec3::X);
+            let half = Vec3::new(0.012, 0.032, 0.015);
+            let face = (bp_w[i].point_vf - c_w.cog_vf) * 0.50;
+            s.add_synthetic_oriented_box(face - half.x * normal, half, yaw, 31, kind_1t);
+        }
+        for vx in [0.0f32, 0.04] {
+            let (mut p, mut v, mut w, mut f, mut t) = (
+                Vec3::ZERO,
+                Vec3::new(vx, -0.02, 0.0),
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::ZERO,
+            );
+            let mut broken = BTreeSet::new();
+            let rep = step_chassis_collision(
+                &s,
+                &c_w.chassis,
+                c_w.cog_vf,
+                c_w.mass,
+                c_w.inertia_diag,
+                FIXED_DT,
+                &mut p,
+                Quat::IDENTITY,
+                &mut v,
+                &mut w,
+                &mut f,
+                &mut t,
+                &mut VehicleDamageState::default(),
+                &mut broken,
+                &mut Vec::new(),
+                &mut 1,
+            );
+            assert_eq!(rep.active_contacts, 2);
+            assert!(
+                (v.y - expected_vy).abs() < 1e-4 && broken.contains(&1),
+                "angle={angle:e} vx={vx}: lateral motion masked wedge mode: v_y={:.6} (expected {expected_vy:.6}), broken={broken:?}",
+                v.y
+            );
+        }
+    }
+}
+
 // ============================================================================
 // Property-Based Metamorphic & Invariant Suites (`proptest!`)
 // ============================================================================

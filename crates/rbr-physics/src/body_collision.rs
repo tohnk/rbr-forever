@@ -1365,20 +1365,23 @@ pub fn step_chassis_collision(
             ps.vel -= imp * ps.inv_mass;
         }
     } else if break_work.len() > 1 {
-        // Exact `f64` unsquared two-phase Poisson breakable-prop solver with canonical
-        // minimum-L2-norm nullspace elimination (`m <= 24` chassis contacts):
-        //   Let `B = M^{-1/2} J^T` (`d x m`, `d = 6 + 3 * prop_count`) and `u_w = M^{1/2} u_0`.
-        //   Working directly with `B` via one-sided Jacobi SVD avoids squaring condition numbers
-        //   (`K = B^T B`), preserving real contact modes down to `sigma_min / sigma_max > 1e-13`
-        //   (e.g., `±1e-6 rad` wedges where `kappa(K) ~ 1e12` yet `kappa(B) ~ 1e6`).
+        // Exact `f64` unsquared two-phase Poisson breakable-prop solver with Oettli-Prager
+        // componentwise `f32` geometric uncertainty filtering and primal nullspace active-set
+        // minimum-L2-norm projection (`m <= 24` chassis contacts):
+        //   Let `B = M^{-1/2} J^T` (`d x m`, `d = 6 + 3 * prop_count`), `ΔB` be the componentwise
+        //   `f32` rounding uncertainty of `B` (`|n_a| * eps_f32` for linear rows, `|R^T| * (|r_a n_b|
+        //   + |r_b n_a|) * eps_f32` for angular rows), and `u_w = M^{1/2} u_0`.
+        //   By Oettli-Prager (1964), a right singular mode `v_k` of `B` is an exact null vector
+        //   within `tau * ΔB` iff `|(B v_k)_r| <= tau * (ΔB |v_k|)_r` for every row `r`. This
+        //   separates genuine micro-radian wedges (even with lateral velocity or coupled fast
+        //   contacts, where `max_row_SNR ~ 2^23`) from `f32`-quantized coplanar/radial cycles
+        //   (`max_row_SNR <= 5`) independently of velocity or impulse magnitude.
         //   1. Exact inelastic compression NNLS (`min_{j >= 0} 0.5 ||u_w + B j||_2^2`) +
-        //      canonical minimum-norm realization so `j_c` has zero cancelling nullspace.
-        //   2. Unvetoed Poisson restitution (`j_r = e * j_c`) + exact inelastic projection NNLS
-        //      (`min_{j_p >= 0} 0.5 ||u_{w,1} + B j_p||_2^2`), provably energy-passive.
-        //   3. Canonical minimum-L2-norm nonnegative realization (`min_{j >= 0, B j = B j_sum} 0.5 ||j||^2`)
-        //      solved on the orthonormal row basis `V_+^T` (`V_+^T V_+ = I_r`, Lipschitz constant `1`)
-        //      via Levenberg-Marquardt semismooth Newton with guaranteed Cauchy fallback, verified
-        //      against the original unsquared contact operator `B`.
+        //      primal nullspace active-set minimum-norm realization.
+        //   2. Unvetoed Poisson restitution (`j_r = e * j_c`) + exact inelastic projection NNLS.
+        //   3. Primal active-set minimum-L2-norm projection directly on `j = j_sum + V_0 z >= 0`,
+        //      preserving every retained constraint `V_+^T j = V_+^T j_sum` to machine precision
+        //      at every step with exact finite termination (zero LM/Armijo flat-face stalls).
         let m = break_work.len();
         let d = 6 + 3 * prop_states.len();
         let rot_d = DQuat::from_xyzw(
@@ -1389,6 +1392,24 @@ pub fn step_chassis_collision(
         )
         .normalize();
         let rot_d_conj = rot_d.conjugate();
+        let rot_conj_cols = [
+            rot_d_conj * DVec3::X,
+            rot_d_conj * DVec3::Y,
+            rot_d_conj * DVec3::Z,
+        ];
+        let abs_rot_conj_mul = |v: DVec3| -> DVec3 {
+            DVec3::new(
+                rot_conj_cols[0].x.abs() * v.x
+                    + rot_conj_cols[1].x.abs() * v.y
+                    + rot_conj_cols[2].x.abs() * v.z,
+                rot_conj_cols[0].y.abs() * v.x
+                    + rot_conj_cols[1].y.abs() * v.y
+                    + rot_conj_cols[2].y.abs() * v.z,
+                rot_conj_cols[0].z.abs() * v.x
+                    + rot_conj_cols[1].z.abs() * v.y
+                    + rot_conj_cols[2].z.abs() * v.z,
+            )
+        };
         let safe_mass_d = f64::from(safe_mass);
         let inv_mass_d = 1.0 / safe_mass_d;
         let sqrt_m = safe_mass_d.sqrt();
@@ -1427,29 +1448,64 @@ pub fn step_chassis_collision(
         u_w0[4] = w_w0.y;
         u_w0[5] = w_w0.z;
 
+        let eps_f32 = f64::from(f32::EPSILON);
         let mut b_cols: Vec<Vec<f64>> = Vec::with_capacity(m);
+        let mut db_cols: Vec<Vec<f64>> = Vec::with_capacity(m);
         for (i, bc) in break_work.iter().enumerate() {
             let mut col = vec![0.0_f64; d];
-            let n_w = normals_d[i] * sqrt_inv_m;
+            let mut dcol = vec![0.0_f64; d];
+            let n = normals_d[i];
+            let r = levers_d[i];
+            let n_w = n * sqrt_inv_m;
             col[0] = n_w.x;
             col[1] = n_w.y;
             col[2] = n_w.z;
-            let rxn_local = rot_d_conj * levers_d[i].cross(normals_d[i]);
+            let dn = DVec3::new(n.x.abs(), n.y.abs(), n.z.abs()) * eps_f32;
+            let dn_w = dn * sqrt_inv_m;
+            dcol[0] = dn_w.x;
+            dcol[1] = dn_w.y;
+            dcol[2] = dn_w.z;
+
+            let rxn_local = rot_d_conj * r.cross(n);
             let a_w = (rxn_local * sqrt_inv_i) * sqrt_ang;
             col[3] = a_w.x;
             col[4] = a_w.y;
             col[5] = a_w.z;
-            let p_w = -normals_d[i] * prop_inv_mass_d[bc.prop_slot].sqrt();
+            let pos_d = contacts[bc.idx].hit.surface.position.as_dvec3();
+            let cog_d = cog_val.as_dvec3();
+            let dr = DVec3::new(
+                pos_d.x.abs() + cog_d.x.abs() + r.x.abs(),
+                pos_d.y.abs() + cog_d.y.abs() + r.y.abs(),
+                pos_d.z.abs() + cog_d.z.abs() + r.z.abs(),
+            ) * eps_f32;
+            let drxn_world = DVec3::new(
+                dr.y * n.z.abs() + r.y.abs() * dn.z + dr.z * n.y.abs() + r.z.abs() * dn.y,
+                dr.z * n.x.abs() + r.z.abs() * dn.x + dr.x * n.z.abs() + r.x.abs() * dn.z,
+                dr.x * n.y.abs() + r.x.abs() * dn.y + dr.y * n.x.abs() + r.y.abs() * dn.x,
+            );
+            let da_w = (abs_rot_conj_mul(drxn_world) * sqrt_inv_i) * sqrt_ang;
+            dcol[3] = da_w.x;
+            dcol[4] = da_w.y;
+            dcol[5] = da_w.z;
+
+            let sqrt_inv_pm = prop_inv_mass_d[bc.prop_slot].sqrt();
+            let p_w = -n * sqrt_inv_pm;
+            let dp_w = dn * sqrt_inv_pm;
             let base = 6 + 3 * bc.prop_slot;
             col[base] = p_w.x;
             col[base + 1] = p_w.y;
             col[base + 2] = p_w.z;
+            dcol[base] = dp_w.x;
+            dcol[base + 1] = dp_w.y;
+            dcol[base + 2] = dp_w.z;
+
             b_cols.push(col);
+            db_cols.push(dcol);
         }
 
         // Step 1: Exact inelastic compression NNLS + canonical minimum-norm realization.
-        let j_comp_raw = solve_nnls_b(&b_cols, d, &u_w0);
-        let j_comp = project_min_norm_b(&b_cols, d, &j_comp_raw);
+        let j_comp_raw = solve_nnls_b(&b_cols, Some(&db_cols), d, &u_w0);
+        let j_comp = project_min_norm_b(&b_cols, Some(&db_cols), d, &j_comp_raw);
 
         // Step 2: Unvetoed Poisson restitution + exact inelastic non-penetration NNLS.
         let j_rest: Vec<f64> = break_work
@@ -1472,7 +1528,7 @@ pub fn step_chassis_collision(
                 }
             }
             if b_cols.iter().any(|col| dot_f64(col, &u_w1) < -1e-12) {
-                let j_proj = solve_nnls_b(&b_cols, d, &u_w1);
+                let j_proj = solve_nnls_b(&b_cols, Some(&db_cols), d, &u_w1);
                 for (s, p) in j_sum.iter_mut().zip(j_proj.iter()) {
                     *s += *p;
                 }
@@ -1480,7 +1536,7 @@ pub fn step_chassis_collision(
         }
 
         // Step 3: Canonical minimum-L2-norm nonnegative realization (zero cancelling nullspace).
-        let j_final = project_min_norm_b(&b_cols, d, &j_sum);
+        let j_final = project_min_norm_b(&b_cols, Some(&db_cols), d, &j_sum);
 
         // Apply the exact final impulse vector once in `f64` so rigid-body & prop velocities
         // match `bc.jn_acc` without iterative rounding drift.
@@ -1812,80 +1868,6 @@ fn world_inv_inertia_mul_d(rot: DQuat, inv_inertia_local: DVec3, v: DVec3) -> DV
     rot * (local * inv_inertia_local)
 }
 
-/// Cyclic Jacobi eigendecomposition of an `n x n` symmetric matrix stored row-major (`n <= 24`).
-/// Returns `(eigenvalues, evecs)` where column `c` of `evecs` (`evecs[r * n + c]`) is the unit
-/// eigenvector for `eigenvalues[c]` so `A ≈ V diag(eigenvalues) V^T`.
-fn jacobi_eigen_sym(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut a = a_in.to_vec();
-    let mut v = vec![0.0_f64; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-    let scale = a.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-    if scale == 0.0 || n <= 1 {
-        let evals = (0..n).map(|i| a[i * n + i]).collect();
-        return (evals, v);
-    }
-
-    for _ in 0..64 {
-        let mut max_off = 0.0_f64;
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let off = a[p * n + q].abs();
-                if off > max_off {
-                    max_off = off;
-                }
-            }
-        }
-        if max_off <= 1e-15 * scale {
-            break;
-        }
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let apq = a[p * n + q];
-                if apq.abs() <= 1e-16 * scale {
-                    continue;
-                }
-                let app = a[p * n + p];
-                let aqq = a[q * n + q];
-                let tau = (aqq - app) / (2.0 * apq);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + tau.hypot(1.0))
-                } else {
-                    -1.0 / (-tau + tau.hypot(1.0))
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                a[p * n + p] = app - t * apq;
-                a[q * n + q] = aqq + t * apq;
-                a[p * n + q] = 0.0;
-                a[q * n + p] = 0.0;
-                for k in 0..n {
-                    if k != p && k != q {
-                        let akp = a[k * n + p];
-                        let akq = a[k * n + q];
-                        let np = c * akp - s * akq;
-                        let nq = s * akp + c * akq;
-                        a[k * n + p] = np;
-                        a[p * n + k] = np;
-                        a[k * n + q] = nq;
-                        a[q * n + k] = nq;
-                    }
-                }
-                for k in 0..n {
-                    let vkp = v[k * n + p];
-                    let vkq = v[k * n + q];
-                    v[k * n + p] = c * vkp - s * vkq;
-                    v[k * n + q] = s * vkp + c * vkq;
-                }
-            }
-        }
-    }
-
-    let evals = (0..n).map(|i| a[i * n + i]).collect();
-    (evals, v)
-}
-
 /// High-relative-accuracy one-sided Jacobi thin SVD of a `d x m` column-major matrix `b_cols`
 /// (`m <= 24`), orthogonalizing columns directly without ever forming `B^T B`.
 /// Returns `(sigmas, u_cols, v_cols)` where `B ≈ sum_k sigmas[k] * u_cols[k] * v_cols[k]^T`.
@@ -1964,38 +1946,60 @@ fn one_sided_jacobi_svd(b_cols: &[Vec<f64>], d: usize) -> (Vec<f64>, Vec<Vec<f64
     (sigmas, u_cols, v)
 }
 
+/// Oettli-Prager (1964) componentwise backward-error test: returns `true` iff singular mode
+/// `(sigma, v)` cannot be zeroed by any componentwise perturbation `|δB| <= tau * ΔB`.
+/// When `db_cols` is `None` (exact `f64` input), falls back solely to `sigma > 1e-13 * sigma_max`.
+fn is_mode_certified_nonzero(
+    b_cols: &[Vec<f64>],
+    db_cols: Option<&[Vec<f64>]>,
+    d: usize,
+    sigma: f64,
+    sigma_max: f64,
+    v: &[f64],
+) -> bool {
+    if sigma <= 1e-13 * sigma_max {
+        return false;
+    }
+    let Some(db) = db_cols else {
+        return true;
+    };
+    const OETTLI_PRAGER_TAU: f64 = 16.0;
+    let floor = 1e-14 * sigma_max;
+    for r in 0..d {
+        let mut bv = 0.0_f64;
+        let mut noise = 0.0_f64;
+        for ((bcol, dcol), &vi) in b_cols.iter().zip(db.iter()).zip(v.iter()) {
+            bv += bcol[r] * vi;
+            noise += dcol[r] * vi.abs();
+        }
+        let abv = bv.abs();
+        if abv > floor && abv > OETTLI_PRAGER_TAU * noise {
+            return true;
+        }
+    }
+    false
+}
+
 /// Computes the exact minimum-L2-norm least-squares solution `x = B^+ (-u_w)` using unsquared
-/// one-sided Jacobi SVD. Keeps every mode with `sigma > 1e-5 * sigma_max` and every smaller mode
-/// down to `1e-13 * sigma_max` whose contact-velocity contribution exceeds `1e-5` of the
-/// mode-local approach velocity (`max_i |v_k[i] * (B_i · u_w)|`), preserving micro-radian wedges
-/// (even alongside unrelated fast contacts) while rejecting `f32`-quantized coplanar noise.
-fn solve_ls_min_norm_b(b_cols: &[Vec<f64>], d: usize, u_w: &[f64]) -> Vec<f64> {
+/// one-sided Jacobi SVD and Oettli-Prager componentwise uncertainty filtering (`db_cols`).
+fn solve_ls_min_norm_b(
+    b_cols: &[Vec<f64>],
+    db_cols: Option<&[Vec<f64>]>,
+    d: usize,
+    u_w: &[f64],
+) -> Vec<f64> {
     let m = b_cols.len();
     let (sigmas, u_cols, v_cols) = one_sided_jacobi_svd(b_cols, d);
     let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
     if sigma_max <= 1e-300 {
         return vec![0.0_f64; m];
     }
-    let b_abs: Vec<f64> = b_cols.iter().map(|col| dot_f64(col, u_w).abs()).collect();
-    let hard_tol = 1e-13 * sigma_max;
-    let f32_tol = 1e-5 * sigma_max;
     let mut x = vec![0.0_f64; m];
     for ((&sigma, u), v) in sigmas.iter().zip(u_cols.iter()).zip(v_cols.iter()) {
-        if sigma <= hard_tol {
+        if !is_mode_certified_nonzero(b_cols, db_cols, d, sigma, sigma_max, v) {
             continue;
         }
-        let u_dot_u = dot_f64(u, u_w);
-        if sigma <= f32_tol {
-            let b_mode_inf = v
-                .iter()
-                .zip(b_abs.iter())
-                .map(|(&vi, &bi)| vi.abs() * bi)
-                .fold(0.0_f64, f64::max);
-            if sigma * u_dot_u.abs() <= 1e-5 * b_mode_inf {
-                continue;
-            }
-        }
-        let coeff = -u_dot_u / sigma;
+        let coeff = -dot_f64(u, u_w) / sigma;
         for (xr, &vr) in x.iter_mut().zip(v.iter()) {
             *xr += coeff * vr;
         }
@@ -2005,61 +2009,130 @@ fn solve_ls_min_norm_b(b_cols: &[Vec<f64>], d: usize, u_w: &[f64]) -> Vec<f64> {
 
 /// Exact `f64` NNLS / PSD LCP solver for `min_{j >= 0} 0.5 ||u_w + B j||_2^2` (KKT:
 /// `B^T (u_w + B j) >= 0, j >= 0, j^T B^T (u_w + B j) = 0`) over small manifolds (`m <= 24`).
-/// Works directly on unsquared `B` so ill-conditioned shallow wedges (`kappa(K) ~ 1e12`,
-/// `kappa(B) ~ 1e6`) keep full relative accuracy.
-fn solve_nnls_b(b_cols: &[Vec<f64>], d: usize, u_w: &[f64]) -> Vec<f64> {
+/// Works directly on unsquared `B` with Oettli-Prager `f32` geometric uncertainty filtering
+/// (`db_cols`), preserving real micro-radian wedges even with lateral/coupled motion while
+/// rejecting `f32`-quantized coplanar/radial cycles.
+fn solve_nnls_b(
+    b_cols: &[Vec<f64>],
+    db_cols: Option<&[Vec<f64>]>,
+    d: usize,
+    u_w: &[f64],
+) -> Vec<f64> {
     let m = b_cols.len();
-    let b0: Vec<f64> = b_cols.iter().map(|col| dot_f64(col, u_w)).collect();
+    if m == 0 {
+        return Vec::new();
+    }
+
+    // Build the certified-nonzero SVD basis of the full operator `B` once so that:
+    //   1. Pure-noise inputs whose entire approach velocity lies inside certified `f32` null
+    //      modes (e.g., pure tangent yaw on 3 rotated radial faces) are never chased.
+    //   2. The final KKT complementarity check measures residual strictly on the certified
+    //      nonzero subspace without chasing dropped `f32` nullspace noise.
+    let (full_sigmas, full_u, full_v) = one_sided_jacobi_svd(b_cols, d);
+    let full_sigma_max = full_sigmas.iter().copied().fold(0.0_f64, f64::max);
+    if full_sigma_max <= 1e-300 {
+        return vec![0.0_f64; m];
+    }
+    let cert_modes: Vec<usize> = (0..m)
+        .filter(|&k| {
+            is_mode_certified_nonzero(b_cols, db_cols, d, full_sigmas[k], full_sigma_max, &full_v[k])
+        })
+        .collect();
+    if cert_modes.is_empty() {
+        return vec![0.0_f64; m];
+    }
+
+    // Project `u_w` onto the certified nonzero left singular subspace `U_+ U_+^T u_w` when any
+    // mode was certified null (so `b_cert` is identically zero on dropped `f32` null modes,
+    // while keeping `u_w_eff == u_w` verbatim on full-rank matrices like micro-radian wedges).
+    let u_w_eff: Vec<f64> = if cert_modes.len() == m {
+        u_w.to_vec()
+    } else {
+        let mut proj = vec![0.0_f64; d];
+        for &k in &cert_modes {
+            let coeff = dot_f64(&full_u[k], u_w);
+            for (pr, &uk_r) in proj.iter_mut().zip(full_u[k].iter()) {
+                *pr += coeff * uk_r;
+            }
+        }
+        proj
+    };
+
+    let b0: Vec<f64> = b_cols.iter().map(|col| dot_f64(col, &u_w_eff)).collect();
     let b_scale = b0
         .iter()
         .map(|v| v.abs())
         .fold(0.0_f64, f64::max)
         .max(1e-12);
-    if b0.iter().all(|&v| v >= -1e-12 * b_scale) {
-        return vec![0.0_f64; m];
-    }
     let col_sq_max = b_cols
         .iter()
         .map(|col| dot_f64(col, col))
         .fold(0.0_f64, f64::max)
         .max(1e-300);
     let j_scale_base = b_scale / col_sq_max;
-    let g_tol = 1e-11 * b_scale;
 
     let mut j = vec![0.0_f64; m];
     let mut free = vec![false; m];
     let mut r_vec = vec![0.0_f64; d];
+    let mut abs_r = vec![0.0_f64; d];
     let mut g = vec![0.0_f64; m];
+    let mut g_tol = vec![0.0_f64; m];
 
-    let eval_grad = |j_cur: &[f64], r_buf: &mut [f64], g_buf: &mut [f64]| {
-        r_buf.copy_from_slice(u_w);
+    let eval_grad = |j_cur: &[f64],
+                     r_buf: &mut [f64],
+                     abs_r_buf: &mut [f64],
+                     g_buf: &mut [f64],
+                     g_tol_buf: &mut [f64]| {
+        r_buf.copy_from_slice(&u_w_eff);
+        for (ar, &ur) in abs_r_buf.iter_mut().zip(u_w_eff.iter()) {
+            *ar = ur.abs();
+        }
         for (col, &ji) in b_cols.iter().zip(j_cur.iter()) {
             if ji != 0.0 {
-                for (rv, &c) in r_buf.iter_mut().zip(col.iter()) {
+                let aji = ji.abs();
+                for ((rv, ar), &c) in r_buf.iter_mut().zip(abs_r_buf.iter_mut()).zip(col.iter()) {
                     *rv += c * ji;
+                    *ar += c.abs() * aji;
                 }
             }
         }
-        for (gi, col) in g_buf.iter_mut().zip(b_cols.iter()) {
+        for ((gi, ti), col) in g_buf.iter_mut().zip(g_tol_buf.iter_mut()).zip(b_cols.iter()) {
             *gi = dot_f64(col, r_buf);
+            let bound: f64 = col
+                .iter()
+                .zip(abs_r_buf.iter())
+                .map(|(c, a)| c.abs() * a)
+                .sum();
+            // Per-contact componentwise `f64` rounding floor prevents a fast orthogonal contact
+            // from masking a genuine `1e-9` micro-wedge while keeping sub-`1e-24` noise zero.
+            *ti = (1e-13 * bound).max(1e-24);
         }
     };
 
+    eval_grad(&j, &mut r_vec, &mut abs_r, &mut g, &mut g_tol);
+    if g.iter().zip(g_tol.iter()).all(|(&v, &t)| v >= -t) {
+        return vec![0.0_f64; m];
+    }
+
     for _outer in 0..128 {
-        eval_grad(&j, &mut r_vec, &mut g);
+        eval_grad(&j, &mut r_vec, &mut abs_r, &mut g, &mut g_tol);
         let obj_before = dot_f64(&r_vec, &r_vec);
         let mut min_g = f64::INFINITY;
-        for (&is_free, &gi) in free.iter().zip(g.iter()) {
-            if !is_free && gi < min_g {
+        let mut min_idx: Option<usize> = None;
+        for (i, ((&is_free, &gi), &ti)) in free.iter().zip(g.iter()).zip(g_tol.iter()).enumerate() {
+            if !is_free && gi < -ti && gi < min_g {
                 min_g = gi;
+                min_idx = Some(i);
             }
         }
-        if !min_g.is_finite() || min_g >= -g_tol {
+        let Some(best_i) = min_idx else {
             break;
-        }
+        };
         let prev_j = j.clone();
-        for (is_free, &gi) in free.iter_mut().zip(g.iter()) {
-            if !*is_free && gi <= min_g + g_tol {
+        let prev_free = free.clone();
+        let tie_tol = (1e-12 * min_g.abs()).max(g_tol[best_i]);
+        for ((is_free, &gi), &ti) in free.iter_mut().zip(g.iter()).zip(g_tol.iter()) {
+            if !*is_free && gi < -ti && gi <= min_g + tie_tol {
                 *is_free = true;
             }
         }
@@ -2074,7 +2147,9 @@ fn solve_nnls_b(b_cols: &[Vec<f64>], d: usize, u_w: &[f64]) -> Vec<f64> {
                 break;
             }
             let b_sub: Vec<Vec<f64>> = idx.iter().map(|&i| b_cols[i].clone()).collect();
-            let x_f = solve_ls_min_norm_b(&b_sub, d, u_w);
+            let db_sub: Option<Vec<Vec<f64>>> =
+                db_cols.map(|db| idx.iter().map(|&i| db[i].clone()).collect());
+            let x_f = solve_ls_min_norm_b(&b_sub, db_sub.as_deref(), d, &u_w_eff);
             let x_scale = x_f
                 .iter()
                 .map(|v| v.abs())
@@ -2131,7 +2206,7 @@ fn solve_nnls_b(b_cols: &[Vec<f64>], d: usize, u_w: &[f64]) -> Vec<f64> {
                 }
             }
         }
-        eval_grad(&j, &mut r_vec, &mut g);
+        eval_grad(&j, &mut r_vec, &mut abs_r, &mut g, &mut g_tol);
         let obj_after = dot_f64(&r_vec, &r_vec);
         if obj_after > obj_before + 1e-12 * obj_before.max(1e-30) {
             j = prev_j;
@@ -2142,39 +2217,56 @@ fn solve_nnls_b(b_cols: &[Vec<f64>], d: usize, u_w: &[f64]) -> Vec<f64> {
             .zip(prev_j.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
-        if max_dj <= 1e-14 * j_scale_base {
+        let j_cur_max = j.iter().copied().fold(0.0_f64, f64::max);
+        if free == prev_free && max_dj <= 1e-15 * j_cur_max.max(j_scale_base) {
             break;
         }
     }
 
-    // Verify KKT complementarity against the original unsquared operator `B`; if a pathological
-    // degenerate polytope exited early, polish with spectral projected gradient (`1 / sigma_max^2`).
-    let compl_err = |j_cur: &[f64], r_buf: &mut [f64], g_buf: &mut [f64]| -> f64 {
-        eval_grad(j_cur, r_buf, g_buf);
-        let j_max = j_cur.iter().copied().fold(j_scale_base, f64::max);
-        let j_eps = 1e-12 * j_max;
-        let mut worst = 0.0_f64;
-        for (&ji, &gi) in j_cur.iter().zip(g_buf.iter()) {
-            let err = if ji > j_eps { gi.abs() } else { (-gi).max(0.0) };
-            if err > worst {
-                worst = err;
+    // Verify KKT complementarity on the certified nonzero subspace; if a pathological degenerate
+    // polytope exited early, polish with spectral projected gradient (`1 / sigma_max^2`).
+    let compl_err = |j_cur: &[f64],
+                     r_buf: &mut [f64],
+                     abs_r_buf: &mut [f64],
+                     g_buf: &mut [f64],
+                     g_tol_buf: &mut [f64]|
+     -> f64 {
+        eval_grad(j_cur, r_buf, abs_r_buf, g_buf, g_tol_buf);
+        if cert_modes.len() < m {
+            // Project residual onto `U_+` so dropped `f32` nullspace modes never pollute `g_buf`.
+            let mut r_cert = vec![0.0_f64; d];
+            for &k in &cert_modes {
+                let coeff = dot_f64(&full_u[k], r_buf);
+                for (rc, &uk_r) in r_cert.iter_mut().zip(full_u[k].iter()) {
+                    *rc += coeff * uk_r;
+                }
+            }
+            for (gi, col) in g_buf.iter_mut().zip(b_cols.iter()) {
+                *gi = dot_f64(col, &r_cert);
             }
         }
-        worst
+        let j_max = j_cur.iter().copied().fold(j_scale_base, f64::max);
+        let j_eps = 1e-12 * j_max;
+        let mut worst_ratio = 0.0_f64;
+        for ((&ji, &gi), &ti) in j_cur.iter().zip(g_buf.iter()).zip(g_tol_buf.iter()) {
+            let err = if ji > j_eps { gi.abs() } else { (-gi).max(0.0) };
+            let scale = (1e4 * ti).max(1e-9 * b_scale);
+            let ratio = err / scale;
+            if ratio > worst_ratio {
+                worst_ratio = ratio;
+            }
+        }
+        worst_ratio
     };
-    if compl_err(&j, &mut r_vec, &mut g) > 1e-5 * b_scale {
-        let (sigmas, _, _) = one_sided_jacobi_svd(b_cols, d);
-        let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
-        if sigma_max > 1e-150 {
-            let step = 1.0 / (sigma_max * sigma_max);
-            for _ in 0..4096 {
-                let err = compl_err(&j, &mut r_vec, &mut g);
-                if err <= 1e-10 * b_scale {
-                    break;
-                }
-                for (ji, &gi) in j.iter_mut().zip(g.iter()) {
-                    *ji = (*ji - step * gi).max(0.0);
-                }
+    if compl_err(&j, &mut r_vec, &mut abs_r, &mut g, &mut g_tol) > 1.0 && full_sigma_max > 1e-150 {
+        let step = 1.0 / (full_sigma_max * full_sigma_max);
+        for _ in 0..4096 {
+            let ratio = compl_err(&j, &mut r_vec, &mut abs_r, &mut g, &mut g_tol);
+            if ratio <= 1e-2 {
+                break;
+            }
+            for (ji, &gi) in j.iter_mut().zip(g.iter()) {
+                *ji = (*ji - step * gi).max(0.0);
             }
         }
     }
@@ -2183,229 +2275,291 @@ fn solve_nnls_b(b_cols: &[Vec<f64>], d: usize, u_w: &[f64]) -> Vec<f64> {
 }
 
 /// Computes the unique minimum-L2-norm nonnegative realization
-/// `j* = argmin_{j >= 0, B j = B j_in} 0.5 ||j||_2^2` on the orthonormal right-singular row basis
-/// `A = V_+^T` (`A A^T = I_r`, global Lipschitz constant `L = 1`) via Levenberg-Marquardt
-/// semismooth Newton with guaranteed Cauchy descent fallback, and verifies velocity preservation
-/// directly against the original unsquared contact operator `B`.
-fn project_min_norm_b(b_cols: &[Vec<f64>], d: usize, j_in: &[f64]) -> Vec<f64> {
+/// `j* = argmin_{j >= 0, V_+^T j = V_+^T j_in} 0.5 ||j||_2^2` via finite primal active-set QP
+/// directly in the exact nullspace parameterization `j(z) = j_in + V_0 z >= 0`.
+/// Because `V_+^T V_0 == 0` at every iterate, every retained constraint is preserved to machine
+/// precision throughout, there are no dual flat-face/LM step-size stalls, and permutation/L-R
+/// symmetry is exact.
+fn project_min_norm_b(
+    b_cols: &[Vec<f64>],
+    db_cols: Option<&[Vec<f64>]>,
+    d: usize,
+    j_in: &[f64],
+) -> Vec<f64> {
     let m = b_cols.len();
-    if j_in.iter().all(|&v| v <= 0.0) {
+    if m == 0 || j_in.iter().all(|&v| v <= 0.0) {
         return vec![0.0_f64; m];
     }
-    let mut b_in = vec![0.0_f64; d];
-    for (col, &ji) in b_cols.iter().zip(j_in.iter()) {
-        if ji != 0.0 {
-            for (bi, &c) in b_in.iter_mut().zip(col.iter()) {
-                *bi += c * ji;
-            }
-        }
-    }
-    let b_in_norm = dot_f64(&b_in, &b_in).sqrt();
-    if b_in_norm <= 1e-300 {
-        return vec![0.0_f64; m];
-    }
-
     let (sigmas, u_cols, v_cols) = one_sided_jacobi_svd(b_cols, d);
     let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
     if sigma_max <= 1e-300 {
         return vec![0.0_f64; m];
     }
-    let hard_tol = 1e-13 * sigma_max;
-    let f32_tol = 1e-5 * sigma_max;
-    // Keep every well-conditioned mode (`sigma > 1e-5 * sigma_max`) and every smaller mode down
-    // to `1e-13 * sigma_max` that actually carries mode-local velocity change
-    // (`|u_k · p_w| > 1e-5 * ||B (j_in on supp(v_k))||_2`). Modes below `1e-5 * sigma_max` with
-    // negligible velocity projection are `f32`-quantized coplanar nullspace noise and are dropped
-    // so cancelling cycles strip cleanly without distorting micro-radian wedges.
-    let pos_cols: Vec<usize> = sigmas
-        .iter()
-        .enumerate()
-        .filter_map(|(c, &s)| {
-            if s <= hard_tol {
-                return None;
-            }
-            if s <= f32_tol {
-                let mut p_mode = vec![0.0_f64; d];
-                for (i, (col, &ji)) in b_cols.iter().zip(j_in.iter()).enumerate() {
-                    if v_cols[c][i].abs() > 1e-6 && ji != 0.0 {
-                        for (pm, &val) in p_mode.iter_mut().zip(col.iter()) {
-                            *pm += val * ji;
-                        }
-                    }
-                }
-                let p_mode_norm = dot_f64(&p_mode, &p_mode).sqrt().max(1e-300);
-                if dot_f64(&u_cols[c], &b_in).abs() <= 1e-5 * p_mode_norm {
-                    return None;
-                }
-            }
-            Some(c)
-        })
-        .collect();
-    let r = pos_cols.len();
-    if r == m {
+
+    let mut pos_cols: Vec<usize> = Vec::with_capacity(m);
+    let mut null_cols: Vec<usize> = Vec::with_capacity(m);
+    for c in 0..m {
+        if is_mode_certified_nonzero(b_cols, db_cols, d, sigmas[c], sigma_max, &v_cols[c]) {
+            pos_cols.push(c);
+        } else {
+            null_cols.push(c);
+        }
+    }
+    let k = null_cols.len();
+    if k == 0 {
         return j_in.to_vec();
     }
-    if r == 0 {
+    if pos_cols.is_empty() {
         return vec![0.0_f64; m];
     }
 
-    // Orthonormal constraint rows `A = V_+^T` (`r x m`, `A A^T = I_r`), target `c = A j_in`.
-    let mut a_mat = vec![0.0_f64; r * m];
-    let mut c_vec = vec![0.0_f64; r];
-    for (row_idx, &col) in pos_cols.iter().enumerate() {
-        let mut c_acc = 0.0_f64;
-        for (i, &ji) in j_in.iter().enumerate() {
-            let val = v_cols[col][i];
-            a_mat[row_idx * m + i] = val;
-            c_acc += val * ji;
-        }
-        c_vec[row_idx] = c_acc;
-    }
-    let c_inf = c_vec.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    if c_inf <= 1e-15 {
-        return vec![0.0_f64; m];
-    }
-
-    // Dual: `min_{y in R^r} psi(y) = 0.5 ||max(0, A^T y)||_2^2 - c^T y` (globally 1-smooth!).
-    let eval_dual = |y: &[f64], j_buf: &mut [f64], g_buf: &mut [f64]| -> f64 {
-        let mut j_sq = 0.0_f64;
-        for (i, ji) in j_buf.iter_mut().enumerate() {
-            let mut aty = 0.0_f64;
-            for (row_idx, &yr) in y.iter().enumerate() {
-                aty += a_mat[row_idx * m + i] * yr;
-            }
-            let pos_val = aty.max(0.0);
-            *ji = pos_val;
-            j_sq += pos_val * pos_val;
-        }
-        let mut cy = 0.0_f64;
-        for (row_idx, (gr, &yr)) in g_buf.iter_mut().zip(y.iter()).enumerate() {
-            let row = &a_mat[row_idx * m..(row_idx + 1) * m];
-            *gr = dot_f64(row, j_buf) - c_vec[row_idx];
-            cy += c_vec[row_idx] * yr;
-        }
-        0.5 * j_sq - cy
-    };
-
-    // Since `A A^T = I_r`, the unconstrained minimum-norm dual is `y^(0) = c`.
-    let mut y = c_vec.clone();
-    let mut j_buf = vec![0.0_f64; m];
-    let mut g_buf = vec![0.0_f64; r];
-    let mut y_cand = vec![0.0_f64; r];
-    let mut j_cand = vec![0.0_f64; m];
-    let mut g_cand = vec![0.0_f64; r];
-
-    for _ in 0..128 {
-        let psi = eval_dual(&y, &mut j_buf, &mut g_buf);
-        let g_inf = g_buf.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if g_inf <= 1e-12 * c_inf.max(1e-15) {
-            break;
-        }
-
-        // Generalized Hessian `H = A_S A_S^T` (`r x r`, eigenvalues in `[0, 1]`).
-        let mut h_mat = vec![0.0_f64; r * r];
-        for (i, &ji) in j_buf.iter().enumerate() {
-            if ji > 0.0 {
-                for p in 0..r {
-                    let api = a_mat[p * m + i];
-                    for q in p..r {
-                        let prod = api * a_mat[q * m + i];
-                        h_mat[p * r + q] += prod;
-                        if p != q {
-                            h_mat[q * r + p] += prod;
-                        }
-                    }
+    // Refine true algebraic zero-sigma null vectors (`sigma <= 1e-13 * sigma_max`) via iterative
+    // projection `v <- v - B_+^+ (B v)` so tiny entries (e.g. `1e-9` slivers under reversed column
+    // orders) recover full 16-digit relative accuracy instead of `O(1)` Jacobi cancellation noise.
+    let mut v_null: Vec<Vec<f64>> = null_cols.iter().map(|&c| v_cols[c].clone()).collect();
+    let is_true_zero: Vec<bool> = null_cols
+        .iter()
+        .map(|&c| sigmas[c] <= 1e-13 * sigma_max)
+        .collect();
+    let refine_null_vec = |vn: &mut Vec<f64>| {
+        for _ in 0..2 {
+            let mut bv = vec![0.0_f64; d];
+            for (col, &vi) in b_cols.iter().zip(vn.iter()) {
+                for (bvr, &cr) in bv.iter_mut().zip(col.iter()) {
+                    *bvr += cr * vi;
                 }
             }
-        }
-        let (h_evals, h_evecs) = jacobi_eigen_sym(&h_mat, r);
-        let h_min = h_evals.iter().copied().fold(f64::INFINITY, f64::min);
-
-        // Precompute `Q^T g` once for the Levenberg-Marquardt damping ladder.
-        let mut qtg = vec![0.0_f64; r];
-        for (col, qtg_c) in qtg.iter_mut().enumerate() {
-            let mut dot = 0.0_f64;
-            for (row_idx, &gr) in g_buf.iter().enumerate() {
-                dot += h_evecs[row_idx * r + col] * gr;
-            }
-            *qtg_c = dot;
-        }
-
-        let mut accepted = false;
-        let mut dy = vec![0.0_f64; r];
-        const LM_DAMPINGS: [f64; 7] = [0.0, 1e-10, 1e-7, 1e-4, 1e-2, 1e-1, 1.0];
-        for &mu in &LM_DAMPINGS {
-            if mu == 0.0 && h_min <= 1e-10 {
-                continue;
-            }
-            dy.fill(0.0);
-            for (col, (&lam, &qg)) in h_evals.iter().zip(qtg.iter()).enumerate() {
-                let denom = lam.max(0.0) + mu;
-                if denom <= 1e-30 {
-                    continue;
-                }
-                let coeff = -qg / denom;
-                for (row_idx, dyr) in dy.iter_mut().enumerate() {
-                    *dyr += coeff * h_evecs[row_idx * r + col];
-                }
-            }
-            let g_dot_dy = dot_f64(&g_buf, &dy);
-            if !g_dot_dy.is_finite() || g_dot_dy >= 0.0 {
-                continue;
-            }
-            let mut alpha = 1.0_f64;
-            for _ in 0..8 {
-                for ((yc, &yi), &dyi) in y_cand.iter_mut().zip(y.iter()).zip(dy.iter()) {
-                    *yc = yi + alpha * dyi;
-                }
-                let psi_new = eval_dual(&y_cand, &mut j_cand, &mut g_cand);
-                if psi_new.is_finite() && psi_new <= psi + 1e-4 * alpha * g_dot_dy {
-                    y.copy_from_slice(&y_cand);
-                    accepted = true;
-                    break;
-                }
-                alpha *= 0.5;
-            }
-            if accepted {
+            let res_before = dot_f64(&bv, &bv).sqrt();
+            if res_before <= 1e-300 {
                 break;
             }
-        }
-        if !accepted {
-            // Guaranteed strict Cauchy descent (`L = 1.0 => psi(y - g) <= psi(y) - 0.5 ||g||^2`).
-            for (yc, (&yi, &gi)) in y_cand.iter_mut().zip(y.iter().zip(g_buf.iter())) {
-                *yc = yi - gi;
+            let mut dv = vec![0.0_f64; m];
+            for &p in &pos_cols {
+                let coeff = dot_f64(&u_cols[p], &bv) / sigmas[p];
+                for (dvi, &vpi) in dv.iter_mut().zip(v_cols[p].iter()) {
+                    *dvi += coeff * vpi;
+                }
             }
-            let psi_new = eval_dual(&y_cand, &mut j_cand, &mut g_cand);
-            if psi_new.is_finite() && psi_new < psi {
-                y.copy_from_slice(&y_cand);
+            let mut cand: Vec<f64> = vn.iter().zip(dv.iter()).map(|(a, b)| a - b).collect();
+            let cand_nrm = dot_f64(&cand, &cand).sqrt();
+            if cand_nrm <= 1e-30 {
+                break;
+            }
+            for x in &mut cand {
+                *x /= cand_nrm;
+            }
+            let mut bv_new = vec![0.0_f64; d];
+            for (col, &vi) in b_cols.iter().zip(cand.iter()) {
+                for (bvr, &cr) in bv_new.iter_mut().zip(col.iter()) {
+                    *bvr += cr * vi;
+                }
+            }
+            if dot_f64(&bv_new, &bv_new).sqrt() < res_before {
+                *vn = cand;
             } else {
                 break;
             }
         }
+    };
+    for (vn, &tz) in v_null.iter_mut().zip(is_true_zero.iter()) {
+        if tz {
+            refine_null_vec(vn);
+        }
     }
-
-    let _ = eval_dual(&y, &mut j_buf, &mut g_buf);
-
-    // Verify exact velocity/wrench preservation directly against the original unsquared operator `B`.
-    let mut b_out = vec![0.0_f64; d];
-    for (col, &jo) in b_cols.iter().zip(j_buf.iter()) {
-        if jo != 0.0 {
-            for (bo, &c) in b_out.iter_mut().zip(col.iter()) {
-                *bo += c * jo;
+    if k > 1 {
+        // Re-orthonormalize `V_0` via Modified Gram-Schmidt and re-refine true zero modes.
+        for i in 0..k {
+            for prev in 0..i {
+                let proj = dot_f64(&v_null[prev], &v_null[i]);
+                if proj.abs() > 1e-15 {
+                    let (left, right) = v_null.split_at_mut(i);
+                    for (vi, &vp) in right[0].iter_mut().zip(left[prev].iter()) {
+                        *vi -= proj * vp;
+                    }
+                }
+            }
+            let nrm = dot_f64(&v_null[i], &v_null[i]).sqrt();
+            if nrm > 1e-30 {
+                for x in &mut v_null[i] {
+                    *x /= nrm;
+                }
+            }
+            if is_true_zero[i] {
+                refine_null_vec(&mut v_null[i]);
             }
         }
     }
-    let diff_sq: f64 = b_in
-        .iter()
-        .zip(b_out.iter())
-        .map(|(a, b)| (a - b) * (a - b))
-        .sum();
-    let j_in_norm = dot_f64(j_in, j_in).sqrt();
-    let j_out_norm = dot_f64(&j_buf, &j_buf).sqrt();
-    if diff_sq.sqrt() <= 1e-5 * b_in_norm.max(1e-12)
-        && j_out_norm <= j_in_norm * (1.0 + 1e-8) + 1e-12
-    {
-        j_buf
+
+    // Orthonormal nullspace basis `V_0` (`m x k`, columns `v_null[0..k]`),
+    // `z_0 = V_0^T j_in`, primal variable `z in R^k` with `j(z) = j_in + V_0 z >= 0`.
+    let j_norm_in = dot_f64(j_in, j_in).sqrt();
+    let z0: Vec<f64> = v_null.iter().map(|vn| dot_f64(vn, j_in)).collect();
+    let z0_norm = dot_f64(&z0, &z0).sqrt();
+    if z0_norm <= 1e-14 * j_norm_in.max(1e-30) {
+        return j_in.to_vec();
+    }
+
+    let mut z = vec![0.0_f64; k];
+    let mut j = j_in.to_vec();
+    let mut active = vec![false; m];
+    let mut dj = vec![0.0_f64; m];
+    let mut ratios = vec![f64::INFINITY; m];
+
+    for _iter in 0..256 {
+        let a_idx: Vec<usize> = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &is_act)| is_act.then_some(i))
+            .collect();
+        let s = a_idx.len();
+
+        // Equality-constrained minimizer `z_star = z + d` of `0.5 ||z + z0||^2` s.t. `G (z + d) = h`.
+        let mut grad = vec![0.0_f64; k];
+        for (gr, (&zc, &z0c)) in grad.iter_mut().zip(z.iter().zip(z0.iter())) {
+            *gr = zc + z0c;
+        }
+        let d_vec: Vec<f64> = if s == 0 {
+            grad.iter().map(|&g| -g).collect()
+        } else {
+            // `g_cols` is `G^T` (`k x s`): column `p` is row `a_idx[p]` of `V_0`.
+            let g_cols: Vec<Vec<f64>> = a_idx
+                .iter()
+                .map(|&i| v_null.iter().map(|vn| vn[i]).collect())
+                .collect();
+            let (gs, gu, gv) = one_sided_jacobi_svd(&g_cols, k);
+            let gs_max = gs.iter().copied().fold(0.0_f64, f64::max);
+            let gs_tol = 1e-13 * gs_max;
+            // `dz_ker` = projection of `-grad` onto `ker(G) = range(G^T)^perp`.
+            let mut dz_ker: Vec<f64> = grad.iter().map(|&g| -g).collect();
+            // `dz_range` = `G^+ (-j_A)` removes any `1e-15` boundary drift on `A`.
+            let mut dz_range = vec![0.0_f64; k];
+            let neg_ja: Vec<f64> = a_idx.iter().map(|&i| -j[i]).collect();
+            for ((&sig, u), v) in gs.iter().zip(gu.iter()).zip(gv.iter()) {
+                if sig > gs_tol {
+                    let proj_ker = dot_f64(u, &dz_ker);
+                    for (dk, &ur) in dz_ker.iter_mut().zip(u.iter()) {
+                        *dk -= proj_ker * ur;
+                    }
+                    let coeff_r = dot_f64(v, &neg_ja) / sig;
+                    for (dr, &ur) in dz_range.iter_mut().zip(u.iter()) {
+                        *dr += coeff_r * ur;
+                    }
+                }
+            }
+            dz_ker
+                .iter()
+                .zip(dz_range.iter())
+                .map(|(a, b)| a + b)
+                .collect()
+        };
+
+        let d_norm = dot_f64(&d_vec, &d_vec).sqrt();
+        if d_norm <= 1e-13 * (j_norm_in + 1e-15) {
+            if s == 0 {
+                break;
+            }
+            // At the exact minimum on active face `A`; check dual optimality
+            // `min_{mu >= 0} 0.5 ||(-grad) + G^T mu||_2^2`.
+            let g_cols: Vec<Vec<f64>> = a_idx
+                .iter()
+                .map(|&i| v_null.iter().map(|vn| vn[i]).collect())
+                .collect();
+            let neg_grad: Vec<f64> = grad.iter().map(|&g| -g).collect();
+            let mu = solve_nnls_b(&g_cols, None, k, &neg_grad);
+            let mut d_feas = neg_grad;
+            for (gcol, &mp) in g_cols.iter().zip(mu.iter()) {
+                if mp != 0.0 {
+                    for (df, &gc) in d_feas.iter_mut().zip(gcol.iter()) {
+                        *df += gc * mp;
+                    }
+                }
+            }
+            let df_norm = dot_f64(&d_feas, &d_feas).sqrt();
+            let grad_norm = dot_f64(&grad, &grad).sqrt();
+            if df_norm <= 1e-11 * grad_norm.max(1e-15) {
+                break;
+            }
+            // Release every active constraint along which `d_feas` strictly enters the interior
+            // (`G d_feas > 0`), preserving exact symmetry across tied/duplicate contacts.
+            let mut released = false;
+            for (&i, gcol) in a_idx.iter().zip(g_cols.iter()) {
+                if dot_f64(gcol, &d_feas) > 1e-12 * df_norm {
+                    active[i] = false;
+                    released = true;
+                }
+            }
+            if !released {
+                let max_gd = g_cols
+                    .iter()
+                    .map(|gcol| dot_f64(gcol, &d_feas))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if max_gd <= 0.0 {
+                    break;
+                }
+                for (&i, gcol) in a_idx.iter().zip(g_cols.iter()) {
+                    if dot_f64(gcol, &d_feas) >= max_gd - 1e-12 * df_norm {
+                        active[i] = false;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Compute `dj = V_0 d` and the exact step length `alpha in [0, 1]` to the first boundary.
+        for (i, dji) in dj.iter_mut().enumerate() {
+            let mut acc = 0.0_f64;
+            for (vn, &dc) in v_null.iter().zip(d_vec.iter()) {
+                acc += vn[i] * dc;
+            }
+            *dji = acc;
+        }
+        let mut alpha = 1.0_f64;
+        ratios.fill(f64::INFINITY);
+        for i in 0..m {
+            if !active[i] && dj[i] < -1e-14 * d_norm {
+                let cand = (j[i] / (-dj[i])).clamp(0.0, 1.0);
+                ratios[i] = cand;
+                if cand < alpha {
+                    alpha = cand;
+                }
+            }
+        }
+        for (zc, &dc) in z.iter_mut().zip(d_vec.iter()) {
+            *zc += alpha * dc;
+        }
+        for (i, ji) in j.iter_mut().enumerate() {
+            let mut val = j_in[i];
+            for (vn, &zc) in v_null.iter().zip(z.iter()) {
+                val += vn[i] * zc;
+            }
+            *ji = val;
+        }
+        if alpha < 1.0 {
+            let ratio_tol = 1e-12 * alpha.max(1e-12);
+            for i in 0..m {
+                if !active[i] && ratios[i] <= alpha + ratio_tol {
+                    active[i] = true;
+                    j[i] = 0.0;
+                }
+            }
+        }
+    }
+
+    for ji in &mut j {
+        *ji = ji.max(0.0);
+    }
+
+    // Retained-constraint feasibility & norm check before accepting `j`:
+    // every retained singular mode `v_c` (`c in pos_cols`) must match `V_+^T j_in` to `< 1e-9`
+    // AND `||j||_2 <= ||j_in||_2`.
+    let retained_ok = pos_cols.iter().all(|&c| {
+        let before = dot_f64(&v_cols[c], j_in);
+        let after = dot_f64(&v_cols[c], &j);
+        (after - before).abs() <= 1e-9 * j_norm_in.max(1e-12)
+    });
+    let j_out_norm = dot_f64(&j, &j).sqrt();
+    if retained_ok && j_out_norm <= j_norm_in * (1.0 + 1e-9) + 1e-12 {
+        j
     } else {
         j_in.to_vec()
     }
@@ -2576,5 +2730,107 @@ mod tests {
         dmg.repair_part("headlight");
         assert_eq!(dmg.windshield_damage, 0.0);
         assert_eq!(dmg.headlight_damage, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn unsquared_nnls_and_primal_projector_preserve_weak_modes_and_strip_flat_face_cycles() {
+        // 1. Long flat face (`B = [(1,0), (-1,1e-8), (0,-1)]` in 2D and 24-contact 3D):
+        //    primal nullspace active-set must hit the exact unique minimum without losing Y wrench.
+        const EPS: f64 = 1e-8;
+        let basis = [
+            [1.0, 0.0, 0.0],
+            [-1.0, EPS, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        for (d, groups, copies) in [(2usize, 3usize, 1usize), (3, 4, 6)] {
+            for ty in [5e-6_f64, 2e-5] {
+                let y = ty / EPS;
+                let want_g = [1.0 + y, y, 0.0, 0.2];
+                let null_g = [y, y, ty, 0.0];
+                for reverse in [false, true] {
+                    let mut ix: Vec<usize> = (0..groups)
+                        .flat_map(|g| std::iter::repeat_n(g, copies))
+                        .collect();
+                    if reverse {
+                        ix.reverse();
+                    }
+                    let b: Vec<Vec<f64>> = ix.iter().map(|&i| basis[i][..d].to_vec()).collect();
+                    let want: Vec<f64> = ix.iter().map(|&i| want_g[i] / (copies as f64)).collect();
+                    let j_in: Vec<f64> = ix
+                        .iter()
+                        .map(|&i| (want_g[i] + null_g[i]) / (copies as f64))
+                        .collect();
+                    let got = project_min_norm_b(&b, None, d, &j_in);
+                    let err = got
+                        .iter()
+                        .zip(want.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f64, f64::max);
+                    assert!(
+                        err < 1e-7,
+                        "d={d} copies={copies} ty={ty:e} rev={reverse}: err={err:e}, got={:?}",
+                        &got[..3]
+                    );
+                }
+            }
+        }
+
+        // 2. Full-rank 2x2 small mode (`t = 1e-6`) must not redistribute a unique load `[3200, 0]`.
+        for t in [9.9e-6_f64, 1e-6] {
+            let b = vec![vec![0.04, 0.04 * t], vec![0.04, -0.04 * t]];
+            let db: Vec<Vec<f64>> = b
+                .iter()
+                .map(|c| c.iter().map(|x| x.abs() * f64::from(f32::EPSILON)).collect())
+                .collect();
+            let j = solve_nnls_b(&b, Some(&db), 2, &[-128.0, -64.0]);
+            let proj = project_min_norm_b(&b, Some(&db), 2, &j);
+            assert!(
+                (proj[0] - j[0]).abs() < 1e-6 && proj[1] == 0.0,
+                "t={t:e}: unique full-rank load must stay unredistributed: j={j:?}, proj={proj:?}"
+            );
+        }
+
+        // 3. Coupled fast row + `1e-9` wedge must keep full closing mode even with `f32` `db_cols`.
+        let theta = 1e-9_f64;
+        let b_cpl = vec![
+            vec![1.0, theta, 0.0],
+            vec![-1.0, theta, 0.0],
+            vec![0.5, 0.25, 1.0],
+        ];
+        let db_cpl: Vec<Vec<f64>> = b_cpl
+            .iter()
+            .map(|c| c.iter().map(|x| x.abs() * f64::from(f32::EPSILON)).collect())
+            .collect();
+        let u_cpl = [-29.96, -60.0, -60.0];
+        let j_cpl = solve_nnls_b(&b_cpl, Some(&db_cpl), 3, &u_cpl);
+        let mut r_cpl = u_cpl;
+        for (col, &ji) in b_cpl.iter().zip(j_cpl.iter()) {
+            for (rv, &c) in r_cpl.iter_mut().zip(col.iter()) {
+                *rv += c * ji;
+            }
+        }
+        let r_norm = dot_f64(&r_cpl, &r_cpl).sqrt();
+        assert!(r_norm < 1e-5, "coupled 1e-9 wedge residual too large: {r_norm:e}");
+
+        // 4. Decoupled fast contact (`vz = -60`) must not mask a slow `1e-9` wedge (`vy = -0.04`).
+        let b_dec = vec![
+            vec![1.0, theta, 0.0],
+            vec![-1.0, theta, 0.0],
+            vec![0.0, 0.0, 1.0],
+        ];
+        let u_dec = [0.0, -0.04, -60.0];
+        let j_dec = solve_nnls_b(&b_dec, None, 3, &u_dec);
+        let mut r_dec = u_dec;
+        for (col, &ji) in b_dec.iter().zip(j_dec.iter()) {
+            for (rv, &c) in r_dec.iter_mut().zip(col.iter()) {
+                *rv += c * ji;
+            }
+        }
+        let r_dec_norm = dot_f64(&r_dec, &r_dec).sqrt();
+        assert!(
+            r_dec_norm < 1e-5,
+            "decoupled fast row masked 1e-9 wedge: j={j_dec:?}, r={r_dec:?}"
+        );
     }
 }
