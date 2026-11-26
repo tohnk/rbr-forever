@@ -3348,9 +3348,14 @@ fn push_oriented_box_triangles_d(
         DVec3::new(half.x, half.y, half.z),
     ];
     for [a, b, d] in BOX_FACES {
+        let le1 = local[b] - local[a];
+        let le2 = local[d] - local[a];
+        if le1.cross(le2) == DVec3::ZERO {
+            continue;
+        }
         let v0 = center + rot * local[a];
-        let e1 = rot * (local[b] - local[a]);
-        let e2 = rot * (local[d] - local[a]);
+        let e1 = rot * le1;
+        let e2 = rot * le2;
         out.push(PropColTri::from_origin_edges(
             v0, e1, e2, surface_id, kind, prop_id,
         ));
@@ -3367,13 +3372,64 @@ fn push_box_triangles_affine(
     out: &mut Vec<PropColTri>,
 ) {
     for [a, b, d] in BOX_FACES {
+        let le1 = local_corners[b] - local_corners[a];
+        let le2 = local_corners[d] - local_corners[a];
+        if le1.cross(le2) == DVec3::ZERO {
+            continue;
+        }
         let v0 = world_corners[a];
-        let e1 = transform_edge(local_corners[b] - local_corners[a]);
-        let e2 = transform_edge(local_corners[d] - local_corners[a]);
+        let e1 = transform_edge(le1);
+        let e2 = transform_edge(le2);
         out.push(PropColTri::from_origin_edges(
             v0, e1, e2, surface_id, kind, prop_id,
         ));
     }
+}
+
+/// Returns `true` iff the source `.trk` triangle `(v0, v1, v2)` scaled by `scale_d` has exact
+/// zero area before rotation (either collinear source vertices or a zero scale axis collapsing the
+/// triangle plane). Rejecting exact zero-area faces before `rot_d` prevents floating-point
+/// rotation rounding of collinear edges from inventing a spurious nonzero-area face while
+/// preserving genuine thin slivers.
+fn trk_scaled_triangle_has_exact_zero_area(
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    scale_d: DVec3,
+) -> bool {
+    let a = Vec3::from(v0).as_dvec3();
+    let b = Vec3::from(v1).as_dvec3();
+    let c = Vec3::from(v2).as_dvec3();
+    let se1 = (b - a) * scale_d;
+    let se2 = (c - a) * scale_d;
+    if !se1.is_finite() || !se2.is_finite() || se1 == DVec3::ZERO || se2 == DVec3::ZERO {
+        return true;
+    }
+    let se1_sq = se1.length_squared();
+    let se2_sq = se2.length_squared();
+    let n = se1.cross(se2);
+    if n.is_finite()
+        && se1_sq.is_finite()
+        && se2_sq.is_finite()
+        && se1_sq > 0.0
+        && se2_sq > 0.0
+        && n.length_squared() > 1e-20 * se1_sq * se2_sq
+    {
+        return false;
+    }
+    let e1x = two_diff_exp(b.x, a.x);
+    let e1y = two_diff_exp(b.y, a.y);
+    let e1z = two_diff_exp(b.z, a.z);
+    let e2x = two_diff_exp(c.x, a.x);
+    let e2y = two_diff_exp(c.y, a.y);
+    let e2z = two_diff_exp(c.z, a.z);
+    let nx = expansion_sub(&expansion_mul(&e1y, &e2z), &expansion_mul(&e1z, &e2y));
+    let ny = expansion_sub(&expansion_mul(&e1z, &e2x), &expansion_mul(&e1x, &e2z));
+    let nz = expansion_sub(&expansion_mul(&e1x, &e2y), &expansion_mul(&e1y, &e2x));
+    let nx_zero = scale_d.y == 0.0 || scale_d.z == 0.0 || expansion_sign(&nx) == 0;
+    let ny_zero = scale_d.z == 0.0 || scale_d.x == 0.0 || expansion_sign(&ny) == 0;
+    let nz_zero = scale_d.x == 0.0 || scale_d.y == 0.0 || expansion_sign(&nz) == 0;
+    nx_zero && ny_zero && nz_zero
 }
 
 /// Maps `.trk` chunk `(3, 0x16)` `object_kind` and `surface_flag` to [`CollisionObjectKind`]
@@ -3553,6 +3609,9 @@ fn append_trk_props(
                 ) else {
                     continue;
                 };
+                if trk_scaled_triangle_has_exact_zero_area(v0, v1, v2, scale_d) {
+                    continue;
+                }
                 let lv0 = Vec3::from(v0).as_dvec3() * scale_d;
                 let lv1 = Vec3::from(v1).as_dvec3() * scale_d;
                 let lv2 = Vec3::from(v2).as_dvec3() * scale_d;
@@ -3600,8 +3659,9 @@ fn append_fnc_props(
             // convert to RH Z-up physics space via `render_to_phys` (`(x, y, z) -> (x, z, y)`).
             let p0 = render_to_phys(Vec3::from(seg[0].position));
             let p1 = render_to_phys(Vec3::from(seg[1].position));
-            let span_sq = (p1 - p0).length_squared();
-            if !(0.04..=225.0).contains(&span_sq) {
+            let span_vec = p1 - p0;
+            let span_sq = span_vec.length_squared();
+            if !(0.04..=225.0).contains(&span_sq) || (span_vec.x == 0.0 && span_vec.y == 0.0) {
                 continue;
             }
             let prop_id = *next_prop_id;
@@ -3613,7 +3673,6 @@ fn append_fnc_props(
                 mass_kg: 35.0,
                 very_soft: false,
             };
-            let span_vec = p1 - p0;
             let span_len = span_sq.sqrt();
             let dir_xy = Vec2::new(span_vec.x, span_vec.y);
             let yaw = if dir_xy.length_squared() > 1e-6 {
@@ -4271,5 +4330,84 @@ mod tests {
                 "kind={kind_i}: truly collinear triangle produced phantom hit"
             );
         }
+
+        // 8. Exact zero-area `.trk` faces (collinear vertices or zero scale axis) must be
+        //    rejected before rotation so `rot_d` rounding of edges never invents a phantom face,
+        //    while rotated nondegenerate faces still hit cleanly.
+        let mut trk_tris_col = Vec::new();
+        let mut trk_damping = Vec::new();
+        let mut trk_break = HashMap::new();
+        let mut next_pid = 1u32;
+        let mut inst_cnt = 0usize;
+        let q_yaw = [0.0_f32, 0.0, 0.049_979_17, 0.998_750_27];
+        let trk_collinear = TrkFile {
+            shape_meshes: vec![rbr_formats::trk::ShapeCollisionMesh {
+                name: "R18_COLLINEAR.KSH".to_string(),
+                object_kind: 8,
+                surface_flag: 31,
+                is_special: false,
+                bounds: rbr_formats::trk::ShapeBounds::None,
+                vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+                triangles: vec![rbr_formats::trk::ShapeTriangle {
+                    material: 31,
+                    indices: [0, 1, 2],
+                }],
+                instances: vec![rbr_formats::trk::ShapeInstance {
+                    object_id: 42,
+                    position: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    rotation_quat: q_yaw,
+                }],
+            }],
+            ..TrkFile::default()
+        };
+        append_trk_props(
+            &trk_collinear,
+            &SurfaceDatabase::default(),
+            &mut trk_tris_col,
+            &mut trk_damping,
+            &mut trk_break,
+            &mut next_pid,
+            &mut inst_cnt,
+        );
+        assert!(
+            trk_tris_col.is_empty(),
+            "rotated collinear .trk triangle must be rejected before rotation"
+        );
+
+        let trk_zero_scale = TrkFile {
+            shape_meshes: vec![rbr_formats::trk::ShapeCollisionMesh {
+                name: "R18_ZERO_SCALE.KSH".to_string(),
+                object_kind: 8,
+                surface_flag: 31,
+                is_special: false,
+                bounds: rbr_formats::trk::ShapeBounds::None,
+                vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                triangles: vec![rbr_formats::trk::ShapeTriangle {
+                    material: 31,
+                    indices: [0, 1, 2],
+                }],
+                instances: vec![rbr_formats::trk::ShapeInstance {
+                    object_id: 43,
+                    position: [0.0, 0.0, 0.0],
+                    scale: [1.0, 0.0, 1.0],
+                    rotation_quat: q_yaw,
+                }],
+            }],
+            ..TrkFile::default()
+        };
+        append_trk_props(
+            &trk_zero_scale,
+            &SurfaceDatabase::default(),
+            &mut trk_tris_col,
+            &mut trk_damping,
+            &mut trk_break,
+            &mut next_pid,
+            &mut inst_cnt,
+        );
+        assert!(
+            trk_tris_col.is_empty(),
+            "zero-scale-axis collapsed .trk triangle must be rejected before rotation"
+        );
     }
 }
