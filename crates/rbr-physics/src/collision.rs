@@ -1534,9 +1534,15 @@ impl StageCollision {
             },
         );
 
-        // Allow a 1e-14 relative tolerance on exact terrain/prop ties so `1-2 ULP` `f64`
-        // Möller–Trumbore differences on rotated coincident faces preserve prop tie priority.
-        let mut best_t = (max_t_d + 1e-14 * max_t_d).min(1.0);
+        // Allow a 1e-14 relative tie margin for interior terrain hits and a closed-endpoint
+        // tolerance `1e-12` at `t = 1.0` so exact-endpoint or rotated coincident prop faces
+        // preserve prop tie priority without extending past the segment end.
+        const ENDPOINT_T_EPS: f64 = 1e-12;
+        let mut best_t = if max_t_d >= 1.0 {
+            1.0 + ENDPOINT_T_EPS
+        } else {
+            (max_t_d + 1e-14 * max_t_d).min(1.0 + ENDPOINT_T_EPS)
+        };
         let mut best_normal = DVec3::Z;
         let mut best_tri_idx = 0usize;
         let mut found = false;
@@ -1569,7 +1575,7 @@ impl StageCollision {
                         if let Some((t, n)) =
                             intersect_segment_prop_tri_f64(start_d, dir_d, tri, best_t)
                         {
-                            best_t = t;
+                            best_t = t.clamp(0.0, 1.0);
                             best_normal = n;
                             best_tri_idx = idx;
                             found = true;
@@ -1660,8 +1666,9 @@ impl StageCollision {
             },
         );
 
+        const ENDPOINT_T_EPS: f64 = 1e-12;
         let mut best = BestHit {
-            t: 1.0,
+            t: 1.0 + ENDPOINT_T_EPS,
             b1: 0.0,
             b2: 0.0,
             normal: DVec3::Z,
@@ -2000,7 +2007,7 @@ impl StageCollision {
                         if let Some((t, b1, b2, normal)) =
                             intersect_segment_triangle_f64(start_d, dir_d, v0, v1, v2, best.t)
                         {
-                            best.t = t;
+                            best.t = t.clamp(0.0, 1.0);
                             best.b1 = b1;
                             best.b2 = b2;
                             best.normal = normal;
@@ -2167,15 +2174,13 @@ fn union_aabb(a: &Aabb, b: &Aabb) -> Aabb {
 
 #[inline]
 fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aabb) -> bool {
-    let mut tmin = 0.0_f64;
-    let mut tmax = max_t + 1e-9;
+    const SLAB_EPS: f64 = 1e-12;
+    let mut tmin = -SLAB_EPS;
+    let mut tmax = max_t + SLAB_EPS;
 
     for axis in 0..3 {
-        let min_a = f64::from(aabb.min[axis]);
-        let max_a = f64::from(aabb.max[axis]);
-        let pad = 1e-5 * min_a.abs().max(max_a.abs()).max(1.0);
-        let lo_a = min_a - pad;
-        let hi_a = max_a + pad;
+        let lo_a = f64::from(aabb.min[axis]);
+        let hi_a = f64::from(aabb.max[axis]);
         let inv = inv_dir[axis];
         if inv.is_infinite() {
             if origin[axis] < lo_a || origin[axis] > hi_a {
@@ -2187,8 +2192,8 @@ fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aab
             if !t1.is_finite() || !t2.is_finite() {
                 return true;
             }
-            let lo = t1.min(t2);
-            let hi = t1.max(t2);
+            let lo = t1.min(t2) - SLAB_EPS;
+            let hi = t1.max(t2) + SLAB_EPS;
             tmin = tmin.max(lo);
             tmax = tmax.min(hi);
             if tmax < tmin {
@@ -2200,8 +2205,9 @@ fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aab
 }
 
 /// Möller–Trumbore double-sided segment-triangle intersection in `f64` returning
-/// `(t, b1, b2, unnormalized_normal)`. Rejects non-finite intermediates and strictly enforces
-/// `0.0 <= t <= max_t` (`RBR!0x004fe810`) without world-origin `f32` hit-distance cancellation.
+/// `(t, b1, b2, unnormalized_normal)`. Rejects non-finite intermediates and enforces
+/// closed segment bounds with `1e-12` `f64` endpoint tolerance (`RBR!0x004fe810`) and tight
+/// `1e-9` barycentric tolerance (preventing world-shift phantom edge hits).
 #[inline]
 fn intersect_segment_triangle_f64(
     origin: DVec3,
@@ -2212,6 +2218,8 @@ fn intersect_segment_triangle_f64(
     max_t: f64,
 ) -> Option<(f64, f64, f64, DVec3)> {
     const EPS: f64 = 1e-12;
+    const BARY_EPS: f64 = 1e-9;
+    const ENDPOINT_T_EPS: f64 = 1e-12;
     if !(v0.is_finite() && v1.is_finite() && v2.is_finite()) {
         return None;
     }
@@ -2226,29 +2234,30 @@ fn intersect_segment_triangle_f64(
     let inv_det = 1.0 / det;
     let tvec = origin - v0_d;
     let b1 = tvec.dot(pvec) * inv_det;
-    if !b1.is_finite() || !(-1e-5..=1.0 + 1e-5).contains(&b1) {
+    if !b1.is_finite() || !(-BARY_EPS..=1.0 + BARY_EPS).contains(&b1) {
         return None;
     }
     let qvec = tvec.cross(e1);
     let b2 = dir.dot(qvec) * inv_det;
-    if !b2.is_finite() || b2 < -1e-5 || b1 + b2 > 1.0 + 1e-5 {
+    if !b2.is_finite() || b2 < -BARY_EPS || b1 + b2 > 1.0 + BARY_EPS {
         return None;
     }
     let t = e2.dot(qvec) * inv_det;
-    if !t.is_finite() || t < 0.0 || t > max_t {
+    if !t.is_finite() || t < -ENDPOINT_T_EPS || t > max_t {
         return None;
     }
     let normal = e1.cross(e2);
     if !normal.is_finite() || normal.length_squared() <= 0.0 {
         return None;
     }
-    let pos = origin + dir * t;
+    let t_clamped = t.max(0.0);
+    let pos = origin + dir * t_clamped;
     if !pos.is_finite() {
         return None;
     }
     let b1_c = b1.clamp(0.0, 1.0);
     let b2_c = b2.clamp(0.0, 1.0 - b1_c);
-    Some((t, b1_c, b2_c, normal))
+    Some((t_clamped, b1_c, b2_c, normal))
 }
 
 /// High-precision `f64` Möller–Trumbore intersection against a translation-invariant `PropColTri`.
@@ -2261,6 +2270,8 @@ fn intersect_segment_prop_tri_f64(
     max_t: f64,
 ) -> Option<(f64, DVec3)> {
     const EPS: f64 = 1e-12;
+    const BARY_EPS: f64 = 1e-9;
+    const ENDPOINT_T_EPS: f64 = 1e-12;
     if !(tri.v0.is_finite() && tri.e1.is_finite() && tri.e2.is_finite())
         || tri.unit_normal.length_squared() <= 0.0
     {
@@ -2274,19 +2285,19 @@ fn intersect_segment_prop_tri_f64(
     let inv_det = 1.0 / det;
     let tvec = origin - tri.v0;
     let b1 = tvec.dot(pvec) * inv_det;
-    if !b1.is_finite() || !(-1e-5..=1.0 + 1e-5).contains(&b1) {
+    if !b1.is_finite() || !(-BARY_EPS..=1.0 + BARY_EPS).contains(&b1) {
         return None;
     }
     let qvec = tvec.cross(tri.e1);
     let b2 = dir.dot(qvec) * inv_det;
-    if !b2.is_finite() || b2 < -1e-5 || b1 + b2 > 1.0 + 1e-5 {
+    if !b2.is_finite() || b2 < -BARY_EPS || b1 + b2 > 1.0 + BARY_EPS {
         return None;
     }
     let t = tri.e2.dot(qvec) * inv_det;
-    if !t.is_finite() || t < 0.0 || t > max_t {
+    if !t.is_finite() || t < -ENDPOINT_T_EPS || t > max_t {
         return None;
     }
-    Some((t, tri.unit_normal))
+    Some((t.max(0.0), tri.unit_normal))
 }
 
 #[inline]
@@ -2606,7 +2617,8 @@ impl StageCollision {
             },
         );
 
-        let mut best_t = 1.0_f64;
+        const ENDPOINT_T_EPS: f64 = 1e-12;
+        let mut best_t = 1.0 + ENDPOINT_T_EPS;
         let mut best_normal = DVec3::Z;
         let mut best_surf = 0u8;
         let mut found = false;
@@ -2635,7 +2647,7 @@ impl StageCollision {
                         if let Some((t, _, _, n)) = intersect_segment_triangle_f64(
                             start_d, dir_d, tri.v0, tri.v1, tri.v2, best_t,
                         ) {
-                            best_t = t;
+                            best_t = t.clamp(0.0, 1.0);
                             best_normal = n;
                             best_surf = tri.surface_id;
                             found = true;
