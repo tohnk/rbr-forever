@@ -3909,8 +3909,9 @@ fn append_trk_props(
             }
             let pos_d = pos.as_dvec3();
             let rot_d = rot.as_dquat().normalize();
-            let rot_m = DMat3::from_quat(rot_d);
-            let rot_cols = [rot_m.x_axis, rot_m.y_axis, rot_m.z_axis];
+            // Compute basis columns via `rot_d * X/Y/Z` (not `DMat3::from_quat`) so exact axis
+            // quarter-turns `q = (0, 0, s, s)` cancel `w*w - z*z == 0.0` instead of `1 - 2*z*z = -2^-52`.
+            let rot_cols = [rot_d * DVec3::X, rot_d * DVec3::Y, rot_d * DVec3::Z];
             let scale_d = scale.as_dvec3();
             for tri in &mesh.triangles {
                 let (Some(&v0), Some(&v1), Some(&v2)) = (
@@ -5231,5 +5232,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn r22_trk_quarter_turn_coplanar_and_baked_parity() {
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        let build_stage = |baked: bool| -> StageCollision {
+            let local = [[0.0_f32, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 1.0]];
+            let vertices = if baked {
+                local.map(|[x, y, z]| [-y, x, z]).to_vec()
+            } else {
+                local.to_vec()
+            };
+            let rotation_quat = if baked {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, q, q]
+            };
+            let trk = TrkFile {
+                shape_meshes: vec![rbr_formats::trk::ShapeCollisionMesh {
+                    name: "QUARTER.KSH".to_string(),
+                    object_kind: 0,
+                    surface_flag: 31,
+                    is_special: false,
+                    bounds: rbr_formats::trk::ShapeBounds::None,
+                    vertices,
+                    triangles: vec![rbr_formats::trk::ShapeTriangle {
+                        material: 31,
+                        indices: [0, 1, 2],
+                    }],
+                    instances: vec![rbr_formats::trk::ShapeInstance {
+                        object_id: 42,
+                        position: [1024.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        rotation_quat,
+                    }],
+                }],
+                ..TrkFile::default()
+            };
+            let mut tris = Vec::new();
+            let mut damp = Vec::new();
+            let mut brk = HashMap::new();
+            let mut pid = 1u32;
+            let mut inst = 0usize;
+            append_trk_props(
+                &trk,
+                &SurfaceDatabase::default(),
+                &mut tris,
+                &mut damp,
+                &mut brk,
+                &mut pid,
+                &mut inst,
+            );
+            assert_eq!(tris.len(), 1);
+            StageCollision {
+                chunks: Vec::new(),
+                top_bvh: Vec::new(),
+                material_set: None,
+                btb_bvh: None,
+                props_bvh: build_prop_bvh(tris, inst),
+                damping_volumes: damp,
+                breakable_props: brk,
+                brake_wall: None,
+                water_volumes: Vec::new(),
+                wet_water_volumes: Vec::new(),
+                wet_weather_active: false,
+                surfaces: SurfaceDatabase::default(),
+                dominant_surface: StageSurface::Gravel,
+            }
+        };
+
+        let ignored = BTreeSet::new();
+        let baked_stage = build_stage(true);
+        let inst_stage = build_stage(false);
+        let p = Vec3::new(1024.0, 0.0, 0.0);
+        let edge = p + 0.25 * Vec3::X;
+        let cases = [
+            (p - 0.25 * Vec3::X, p + 0.25 * Vec3::X, None),
+            (p + 0.25 * Vec3::X, p - 0.25 * Vec3::X, None),
+            (p - 0.25 * Vec3::Y, p + 0.25 * Vec3::Y, Some(0.5)),
+            (edge - 0.25 * Vec3::Y, edge, Some(1.0)),
+            (edge, edge - 0.25 * Vec3::Y, Some(0.0)),
+        ];
+        for (a, b, want) in cases {
+            for (tag, st) in [("baked", &baked_stage), ("instanced", &inst_stage)] {
+                assert_eq!(
+                    st.raycast_chassis_segment(a, b, &ignored)
+                        .map(|h| f64::from(h.surface.t)),
+                    want,
+                    "{tag} endpoint cast {a:?} -> {b:?}"
+                );
+                assert_eq!(
+                    st.raycast_chassis_segment_f64(a.as_dvec3(), (b - a).as_dvec3(), &ignored)
+                        .map(|(_, _, t)| t),
+                    want,
+                    "{tag} direction cast {a:?} -> {b:?}"
+                );
+            }
+        }
+
+        // Full chassis step parity: baked identity mesh and 90° Z quaternion instance must both
+        // produce 0 contacts and identical body state for a coplanar chassis slide along `y = 0`.
+        let step_once = |stage: &StageCollision| {
+            let bounds = crate::car_config::ChassisBoundsConfig {
+                beltline_z: 0.0,
+                bottom_z: -0.5,
+                roof_z: 0.6,
+                front_y: -1.5,
+                rear_y: 1.25,
+                half_width: 0.75,
+                ..crate::car_config::ChassisBoundsConfig::default()
+            };
+            let mut pos = Vec3::new(1023.25, 0.0, 0.0);
+            let mut vlin = 10.0 * Vec3::X;
+            let mut vang = Vec3::ZERO;
+            let mut f = Vec3::ZERO;
+            let mut tau = Vec3::ZERO;
+            let mut dmg = crate::VehicleDamageState::default();
+            let mut broken = BTreeSet::new();
+            let mut dyn_props = Vec::new();
+            let mut next_dyn = 1u32;
+            let report = crate::body_collision::step_chassis_collision(
+                stage,
+                &bounds,
+                Vec3::ZERO,
+                1200.0,
+                Vec3::splat(900.0),
+                crate::FIXED_DT,
+                &mut pos,
+                Quat::from_xyzw(0.0, 0.0, q, q),
+                &mut vlin,
+                &mut vang,
+                &mut f,
+                &mut tau,
+                &mut dmg,
+                &mut broken,
+                &mut dyn_props,
+                &mut next_dyn,
+            );
+            (report.active_contacts, pos, vlin, vang, f, tau)
+        };
+        let want = step_once(&baked_stage);
+        let got = step_once(&inst_stage);
+        assert_eq!(want.0, 0);
+        assert_eq!(got, want);
     }
 }
