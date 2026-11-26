@@ -762,6 +762,10 @@ impl StageCollision {
             }
         }
 
+        for chunk in &mut chunks {
+            refit_col_chunk_aabbs(chunk);
+        }
+
         let mut chunk_entries: Vec<(usize, Aabb, Vec3)> = chunks
             .iter()
             .enumerate()
@@ -1517,31 +1521,29 @@ impl StageCollision {
             return None;
         }
         let inv_dir_d = DVec3::new(
-            if dir_d.x.abs() > 1e-12 {
+            if dir_d.x.abs() > 1e-300 {
                 1.0 / dir_d.x
             } else {
                 f64::INFINITY
             },
-            if dir_d.y.abs() > 1e-12 {
+            if dir_d.y.abs() > 1e-300 {
                 1.0 / dir_d.y
             } else {
                 f64::INFINITY
             },
-            if dir_d.z.abs() > 1e-12 {
+            if dir_d.z.abs() > 1e-300 {
                 1.0 / dir_d.z
             } else {
                 f64::INFINITY
             },
         );
 
-        // Allow a 1e-14 relative tie margin for interior terrain hits and a closed-endpoint
-        // tolerance `1e-12` at `t = 1.0` so exact-endpoint or rotated coincident prop faces
-        // preserve prop tie priority without extending past the segment end.
-        const ENDPOINT_T_EPS: f64 = 1e-12;
+        // Allow a 1e-14 relative tie margin for interior terrain hits; exact closed-endpoint
+        // hits at `t = 0.0` or `t = 1.0` are settled with error-free Shewchuk `orient3d`.
         let mut best_t = if max_t_d >= 1.0 {
-            1.0 + ENDPOINT_T_EPS
+            1.0
         } else {
-            (max_t_d + 1e-14 * max_t_d).min(1.0 + ENDPOINT_T_EPS)
+            (max_t_d + 1e-14 * max_t_d).min(1.0)
         };
         let mut best_normal = DVec3::Z;
         let mut best_tri_idx = 0usize;
@@ -1649,26 +1651,25 @@ impl StageCollision {
             return None;
         }
         let inv_dir_d = DVec3::new(
-            if dir_d.x.abs() > 1e-12 {
+            if dir_d.x.abs() > 1e-300 {
                 1.0 / dir_d.x
             } else {
                 f64::INFINITY
             },
-            if dir_d.y.abs() > 1e-12 {
+            if dir_d.y.abs() > 1e-300 {
                 1.0 / dir_d.y
             } else {
                 f64::INFINITY
             },
-            if dir_d.z.abs() > 1e-12 {
+            if dir_d.z.abs() > 1e-300 {
                 1.0 / dir_d.z
             } else {
                 f64::INFINITY
             },
         );
 
-        const ENDPOINT_T_EPS: f64 = 1e-12;
         let mut best = BestHit {
-            t: 1.0 + ENDPOINT_T_EPS,
+            t: 1.0,
             b1: 0.0,
             b2: 0.0,
             normal: DVec3::Z,
@@ -2172,6 +2173,105 @@ fn union_aabb(a: &Aabb, b: &Aabb) -> Aabb {
     }
 }
 
+/// Conservatively widens `.col` BVH leaf and ancestor AABBs bottom-up to enclose every finite
+/// vertex of their referenced triangles. Shipped RBR `.col` maps contain quantized leaf AABBs
+/// up to ~1 ULP narrower than their own triangle vertices; refitting at load time guarantees
+/// exact vertex containment without adding world-coordinate slab padding.
+fn refit_col_chunk_aabbs(chunk: &mut ColChunk) {
+    let n = chunk.bvh_nodes.len();
+    if n == 0 {
+        return;
+    }
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(64);
+    stack.push((0, false));
+    while let Some((idx, expanded)) = stack.pop() {
+        if idx >= n {
+            continue;
+        }
+        if expanded {
+            let (left_c, right_c) = match chunk.bvh_nodes[idx].kind {
+                BvhNodeKind::Internal {
+                    left_child,
+                    right_child,
+                    ..
+                } => (left_child, right_child),
+                _ => (None, None),
+            };
+            let mut aabb = chunk.bvh_nodes[idx].aabb;
+            if let Some(l) = left_c
+                && l < n
+            {
+                aabb = union_aabb(&aabb, &chunk.bvh_nodes[l].aabb);
+            }
+            if let Some(r) = right_c
+                && r < n
+            {
+                aabb = union_aabb(&aabb, &chunk.bvh_nodes[r].aabb);
+            }
+            chunk.bvh_nodes[idx].aabb = aabb;
+            state[idx] = 2;
+            continue;
+        }
+        if state[idx] != 0 {
+            continue;
+        }
+        state[idx] = 1;
+        match chunk.bvh_nodes[idx].kind {
+            BvhNodeKind::Leaf {
+                first_tri,
+                tri_count,
+            } => {
+                let end = first_tri.saturating_add(tri_count).min(chunk.triangles.len());
+                if first_tri < end {
+                    let mut aabb = chunk.bvh_nodes[idx].aabb;
+                    for ti in first_tri..end {
+                        let tri = chunk.triangles[ti];
+                        for vi in tri.indices {
+                            if let Some(&p) = chunk.vertices.get(vi as usize)
+                                && p[0].is_finite()
+                                && p[1].is_finite()
+                                && p[2].is_finite()
+                            {
+                                aabb.min[0] = aabb.min[0].min(p[0]);
+                                aabb.min[1] = aabb.min[1].min(p[1]);
+                                aabb.min[2] = aabb.min[2].min(p[2]);
+                                aabb.max[0] = aabb.max[0].max(p[0]);
+                                aabb.max[1] = aabb.max[1].max(p[1]);
+                                aabb.max[2] = aabb.max[2].max(p[2]);
+                            }
+                        }
+                    }
+                    chunk.bvh_nodes[idx].aabb = aabb;
+                }
+                state[idx] = 2;
+            }
+            BvhNodeKind::Internal {
+                left_child,
+                right_child,
+                ..
+            } => {
+                stack.push((idx, true));
+                if let Some(l) = left_child
+                    && l < n
+                    && state[l] == 0
+                {
+                    stack.push((l, false));
+                }
+                if let Some(r) = right_child
+                    && r < n
+                    && state[r] == 0
+                {
+                    stack.push((r, false));
+                }
+            }
+            BvhNodeKind::ExternalPlaceholder { .. } => {
+                state[idx] = 2;
+            }
+        }
+    }
+}
+
 #[inline]
 fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aabb) -> bool {
     const SLAB_EPS: f64 = 1e-12;
@@ -2206,8 +2306,8 @@ fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aab
 
 /// Möller–Trumbore double-sided segment-triangle intersection in `f64` returning
 /// `(t, b1, b2, unnormalized_normal)`. Rejects non-finite intermediates and enforces
-/// closed segment bounds with `1e-12` `f64` endpoint tolerance (`RBR!0x004fe810`) and tight
-/// `1e-9` barycentric tolerance (preventing world-shift phantom edge hits).
+/// closed segment bounds (`RBR!0x004fe810`) with exact Shewchuk `orient3d` endpoint
+/// classification for grazing segments and tight `1e-9` barycentric tolerance.
 #[inline]
 fn intersect_segment_triangle_f64(
     origin: DVec3,
@@ -2219,7 +2319,7 @@ fn intersect_segment_triangle_f64(
 ) -> Option<(f64, f64, f64, DVec3)> {
     const EPS: f64 = 1e-12;
     const BARY_EPS: f64 = 1e-9;
-    const ENDPOINT_T_EPS: f64 = 1e-12;
+    const BOUNDARY_BAND: f64 = 1e-4;
     if !(v0.is_finite() && v1.is_finite() && v2.is_finite()) {
         return None;
     }
@@ -2242,22 +2342,35 @@ fn intersect_segment_triangle_f64(
     if !b2.is_finite() || b2 < -BARY_EPS || b1 + b2 > 1.0 + BARY_EPS {
         return None;
     }
-    let t = e2.dot(qvec) * inv_det;
-    if !t.is_finite() || t < -ENDPOINT_T_EPS || t > max_t {
+    let mut t = e2.dot(qvec) * inv_det;
+    if !t.is_finite() {
         return None;
+    }
+    if t < 0.0 || t > max_t {
+        let near_start = (-BOUNDARY_BAND..0.0).contains(&t);
+        let near_end = max_t >= 1.0 && t > 1.0 && t <= 1.0 + BOUNDARY_BAND;
+        if !(near_start || near_end) {
+            return None;
+        }
+        let end = origin + dir;
+        let sa = orient3d_sign_exact(v0, v1, v2, origin.x, origin.y, origin.z);
+        let sb = orient3d_sign_exact(v0, v1, v2, end.x, end.y, end.z);
+        if sa * sb > 0 {
+            return None;
+        }
+        t = if near_start { 0.0 } else { 1.0 };
     }
     let normal = e1.cross(e2);
     if !normal.is_finite() || normal.length_squared() <= 0.0 {
         return None;
     }
-    let t_clamped = t.max(0.0);
-    let pos = origin + dir * t_clamped;
+    let pos = origin + dir * t;
     if !pos.is_finite() {
         return None;
     }
     let b1_c = b1.clamp(0.0, 1.0);
     let b2_c = b2.clamp(0.0, 1.0 - b1_c);
-    Some((t_clamped, b1_c, b2_c, normal))
+    Some((t, b1_c, b2_c, normal))
 }
 
 /// High-precision `f64` Möller–Trumbore intersection against a translation-invariant `PropColTri`.
@@ -2271,7 +2384,7 @@ fn intersect_segment_prop_tri_f64(
 ) -> Option<(f64, DVec3)> {
     const EPS: f64 = 1e-12;
     const BARY_EPS: f64 = 1e-9;
-    const ENDPOINT_T_EPS: f64 = 1e-12;
+    const BOUNDARY_BAND: f64 = 1e-4;
     if !(tri.v0.is_finite() && tri.e1.is_finite() && tri.e2.is_finite())
         || tri.unit_normal.length_squared() <= 0.0
     {
@@ -2293,11 +2406,25 @@ fn intersect_segment_prop_tri_f64(
     if !b2.is_finite() || b2 < -BARY_EPS || b1 + b2 > 1.0 + BARY_EPS {
         return None;
     }
-    let t = tri.e2.dot(qvec) * inv_det;
-    if !t.is_finite() || t < -ENDPOINT_T_EPS || t > max_t {
+    let mut t = tri.e2.dot(qvec) * inv_det;
+    if !t.is_finite() {
         return None;
     }
-    Some((t.max(0.0), tri.unit_normal))
+    if t < 0.0 || t > max_t {
+        let near_start = (-BOUNDARY_BAND..0.0).contains(&t);
+        let near_end = max_t >= 1.0 && t > 1.0 && t <= 1.0 + BOUNDARY_BAND;
+        if !(near_start || near_end) {
+            return None;
+        }
+        let end = origin + dir;
+        let sa = orient3d_sign_exact_edges(tri.v0, tri.e1, tri.e2, origin);
+        let sb = orient3d_sign_exact_edges(tri.v0, tri.e1, tri.e2, end);
+        if sa * sb > 0 {
+            return None;
+        }
+        t = if near_start { 0.0 } else { 1.0 };
+    }
+    Some((t, tri.unit_normal))
 }
 
 #[inline]
@@ -2436,6 +2563,30 @@ fn orient3d_sign_exact(v0: Vec3, v1: Vec3, v2: Vec3, px: f64, py: f64, pz: f64) 
     let dx = two_diff_exp(px, x0);
     let dy = two_diff_exp(py, y0);
     let dz = two_diff_exp(pz, z0);
+
+    let nx = expansion_sub(&expansion_mul(&e1y, &e2z), &expansion_mul(&e1z, &e2y));
+    let ny = expansion_sub(&expansion_mul(&e1z, &e2x), &expansion_mul(&e1x, &e2z));
+    let nz = expansion_sub(&expansion_mul(&e1x, &e2y), &expansion_mul(&e1y, &e2x));
+
+    let t0 = expansion_mul(&dx, &nx);
+    let t1 = expansion_mul(&dy, &ny);
+    let t2 = expansion_mul(&dz, &nz);
+    let sum = expansion_sum(&expansion_sum(&t0, &t1), &t2);
+    expansion_sign(&sum)
+}
+
+/// Exact sign of `(p - v0) · (e1 × e2)` for an `f64` triangle `(v0, e1, e2)` using Shewchuk
+/// error-free expansions.
+fn orient3d_sign_exact_edges(v0: DVec3, e1: DVec3, e2: DVec3, p: DVec3) -> i8 {
+    let e1x = [e1.x];
+    let e1y = [e1.y];
+    let e1z = [e1.z];
+    let e2x = [e2.x];
+    let e2y = [e2.y];
+    let e2z = [e2.z];
+    let dx = two_diff_exp(p.x, v0.x);
+    let dy = two_diff_exp(p.y, v0.y);
+    let dz = two_diff_exp(p.z, v0.z);
 
     let nx = expansion_sub(&expansion_mul(&e1y, &e2z), &expansion_mul(&e1z, &e2y));
     let ny = expansion_sub(&expansion_mul(&e1z, &e2x), &expansion_mul(&e1x, &e2z));
@@ -2600,25 +2751,24 @@ impl StageCollision {
             return None;
         }
         let inv_dir_d = DVec3::new(
-            if dir_d.x.abs() > 1e-12 {
+            if dir_d.x.abs() > 1e-300 {
                 1.0 / dir_d.x
             } else {
                 f64::INFINITY
             },
-            if dir_d.y.abs() > 1e-12 {
+            if dir_d.y.abs() > 1e-300 {
                 1.0 / dir_d.y
             } else {
                 f64::INFINITY
             },
-            if dir_d.z.abs() > 1e-12 {
+            if dir_d.z.abs() > 1e-300 {
                 1.0 / dir_d.z
             } else {
                 f64::INFINITY
             },
         );
 
-        const ENDPOINT_T_EPS: f64 = 1e-12;
-        let mut best_t = 1.0 + ENDPOINT_T_EPS;
+        let mut best_t = 1.0_f64;
         let mut best_normal = DVec3::Z;
         let mut best_surf = 0u8;
         let mut found = false;

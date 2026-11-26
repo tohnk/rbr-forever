@@ -2239,22 +2239,27 @@ fn canonicalize_repeated_svd_clusters(
         return;
     }
     let delta_b = column_delassus_deltas(unc, m, d);
-    let mut visited = vec![false; m];
-    for i in 0..m {
-        if visited[i] || sigmas[i] <= 1e-13 * sigma_max {
-            continue;
-        }
-        let mut cl = vec![i];
-        visited[i] = true;
-        for j in (i + 1)..m {
-            if !visited[j]
-                && sigmas[j] > 1e-13 * sigma_max
-                && (sigmas[j] - sigmas[i]).abs() <= 1e-6 * sigmas[i].max(sigmas[j])
-            {
-                visited[j] = true;
-                cl.push(j);
+    // Group repeated nonzero singular values via sorted single-linkage connected components
+    // (`<= 1e-10` relative gap) so clustering is strictly invariant under contact permutations
+    // and never merges distinct nearby modes.
+    let mut active_modes: Vec<usize> = (0..m)
+        .filter(|&i| sigmas[i] > 1e-13 * sigma_max)
+        .collect();
+    active_modes.sort_by(|&a, &b| sigmas[a].total_cmp(&sigmas[b]));
+    let mut start = 0usize;
+    while start < active_modes.len() {
+        let mut end = start + 1;
+        while end < active_modes.len() {
+            let s_prev = sigmas[active_modes[end - 1]];
+            let s_cur = sigmas[active_modes[end]];
+            if (s_cur - s_prev) <= 1e-10 * s_cur {
+                end += 1;
+            } else {
+                break;
             }
         }
+        let cl = &active_modes[start..end];
+        start = end;
         let c = cl.len();
         if c < 2 {
             continue;
@@ -2920,6 +2925,54 @@ fn project_min_norm_b(
                             if val.abs() <= 1e-28 { 0.0 } else { val }
                         })
                         .collect();
+                    // Exact support sparsification: if `vn` has tiny entries `0 < |x| <= 1e-16`
+                    // (e.g. `O(eps_dd * kappa)` noise on an independent zero-load column after
+                    // orthogonal rotation), verify whether the remaining support `S` alone spans
+                    // an exact 106-bit null vector (`<= 1e-28 * smax_dd`). Genuine sub-ULP slivers
+                    // (e.g. `2^-48`) leave `B_S` full rank and are preserved untouched.
+                    if vn.iter().any(|&x| x != 0.0 && x.abs() <= 1e-16) {
+                        for thresh in [1e-16_f64, 1e-20, 1e-24] {
+                            let support: Vec<usize> = vn
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, &x)| (x.abs() > thresh).then_some(i))
+                                .collect();
+                            if support.is_empty() || support.len() == m {
+                                continue;
+                            }
+                            let b_sub: Vec<Vec<f64>> =
+                                support.iter().map(|&i| b_cols[i].clone()).collect();
+                            let (s_sub, _, v_sub) = one_sided_jacobi_svd_dd(&b_sub, d);
+                            let mut best_dot = 0.0_f64;
+                            let mut best_vec: Option<Vec<f64>> = None;
+                            for (sc, vs) in s_sub.iter().zip(v_sub.iter()) {
+                                if sc.0 <= 1e-28 * smax_dd {
+                                    let mut cand = vec![0.0_f64; m];
+                                    for (&idx, &(h, l)) in support.iter().zip(vs.iter()) {
+                                        let val = h + l;
+                                        cand[idx] = if val.abs() <= 1e-28 { 0.0 } else { val };
+                                    }
+                                    let cn = dot_f64(&cand, &cand).sqrt();
+                                    if cn > 1e-30 {
+                                        for x in &mut cand {
+                                            *x /= cn;
+                                        }
+                                        let align = dd_dot_f64(&cand, &vn).abs();
+                                        if align > best_dot {
+                                            best_dot = align;
+                                            best_vec = Some(cand);
+                                        }
+                                    }
+                                }
+                            }
+                            if best_dot > 0.999_999
+                                && let Some(cand) = best_vec
+                            {
+                                vn = cand;
+                                break;
+                            }
+                        }
+                    }
                     let nrm = dot_f64(&vn, &vn).sqrt();
                     if nrm > 1e-30 {
                         for x in &mut vn {
@@ -3787,5 +3840,104 @@ mod tests {
             r_unrot[1].abs().max(r_unrot[2].abs()) < 1e-6,
             "Hadamard-rotated two-wedge omitted active wedge: r={r_unrot:?}, j={j_had:?}"
         );
+    }
+
+    #[test]
+    fn r12_permutation_invariant_cluster_certification_and_hadamard_rotated_zero_column() {
+        // 1. All 24 permutations of four contacts with three nearby weak modes spaced by
+        //    `0.75e-6` must produce identical certified rank and post-impact energy.
+        let s = 1_000.0_f64.sqrt().recip();
+        let a = 0.05_f64;
+        let base_sigma = 5e-8_f64;
+        let y = base_sigma / (2.0 * 2.0_f64.sqrt() * s);
+        let z = y * (1.0 + 0.75e-6);
+        let k_arm = base_sigma / (2.0 * a) * (1.0 + 1.50e-6);
+        let normal = [0usize, 1, 2, 3].map(|i| {
+            DVec3::new(
+                (if i < 2 { 1.0 } else { -1.0 }) * (1.0 - y * y - z * z).sqrt(),
+                y,
+                if i % 2 == 0 { z } else { -z },
+            )
+        });
+        let lever = [0usize, 1, 2, 3].map(|i| {
+            let n = normal[i];
+            let k = if i == 0 || i == 3 { k_arm } else { -k_arm };
+            -n * (if i == 0 { 1.83 } else { 0.3 }) + n.cross(DVec3::Z) * k
+        });
+        let b: [Vec<f64>; 4] = [0usize, 1, 2, 3].map(|i| {
+            let n = normal[i];
+            let r = lever[i];
+            (n * s)
+                .to_array()
+                .into_iter()
+                .chain((r.cross(n) * a).to_array())
+                .chain((-n * s).to_array())
+                .collect()
+        });
+        let eps = f64::from(f32::EPSILON);
+        let delta = lever.map(|r| vec![eps * s, eps * r.length(), eps * s]);
+        let u = [0.0, -0.12 / s, -0.03 / s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut ref_res: Option<(usize, f64)> = None;
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
+                    for l in 0..4 {
+                        let p = [i, j, k, l];
+                        if (0..4).any(|x| p.iter().filter(|&&v| v == x).count() != 1) {
+                            continue;
+                        }
+                        let bp = p.map(|idx| b[idx].clone());
+                        let unc = BlockUncertainty {
+                            axis_scales: vec![[1.0; 3], [1.0 / a; 3], [1.0; 3]],
+                            deltas: p.map(|idx| delta[idx].clone()).to_vec(),
+                        };
+                        let (sigmas, mut us, mut vs) = one_sided_jacobi_svd(&bp, 9);
+                        canonicalize_repeated_svd_clusters(&sigmas, &mut us, &mut vs, Some(&unc), 9);
+                        let smax = sigmas.iter().copied().fold(0.0_f64, f64::max);
+                        let cert = (0..4)
+                            .filter(|&m_i| {
+                                is_mode_certified_nonzero(&bp, Some(&unc), 9, sigmas[m_i], smax, &vs[m_i])
+                            })
+                            .count();
+                        let j_out = solve_poisson_breakable_impulses(&bp, &unc, 9, &u, &[0.0; 4]);
+                        let (rh, rl) = dd_residual_vec(&bp, 9, &u, &j_out);
+                        let ke2: f64 = rh.iter().zip(rl.iter()).map(|(h, l)| (h + l).powi(2)).sum();
+                        if let Some((r0, k0)) = ref_res {
+                            assert_eq!(cert, r0, "perm={p:?} changed certified rank");
+                            assert!((ke2 - k0).abs() < 1e-5, "perm={p:?} changed ke2: {ke2} vs {k0}");
+                        } else {
+                            ref_res = Some((cert, ke2));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Hadamard-rotated rational cycles with tiny independent 4th column (`z = 2^-24, 2^-36`)
+        //    must sparsify the independent zero coordinate to exact `0.0` and strip the cycle.
+        let had = |v: [f64; 4]| {
+            [
+                (v[0] + v[1] + v[2] + v[3]) * 0.5,
+                (v[0] - v[1] + v[2] - v[3]) * 0.5,
+                (v[0] + v[1] - v[2] - v[3]) * 0.5,
+                (v[0] - v[1] - v[2] + v[3]) * 0.5,
+            ]
+        };
+        for ep in [24i32, 36] {
+            let raw = [
+                [-14.0, -14.0, 0.0, 0.0],
+                [-14.0, 7.0, 0.0, 0.0],
+                [16.0, 1.0, 0.0, 0.0],
+                [-4.0, -2.0, 2.0_f64.powi(-ep), 0.0],
+            ];
+            let b_rot: Vec<Vec<f64>> = raw.map(|v| had(v).to_vec()).to_vec();
+            let got = project_min_norm_b(&b_rot, None, 4, &[7000.0, 8500.0, 10500.0, 0.0]);
+            assert!(
+                got.iter()
+                    .zip([2500.0, 1000.0, 0.0, 0.0])
+                    .all(|(&g, w)| (g - w).abs() < 1e-6),
+                "ep={ep}: Hadamard-rotated zero coordinate pinned cycle: got={got:?}"
+            );
+        }
     }
 }

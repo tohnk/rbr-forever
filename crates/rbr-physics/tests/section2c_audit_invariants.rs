@@ -3093,3 +3093,100 @@ fn r11_raycast_no_world_shift_phantom_exact_tilted_endpoints_and_yaw_invariant_f
         "exact tilted vertex endpoint missed"
     );
 }
+
+#[test]
+fn r12_col_bvh_refit_small_axis_slab_and_grazing_closed_endpoints() {
+    let make_stage = |verts: [Vec3; 3], aabb: Aabb| {
+        let root = ColChunk {
+            file_offset: 0,
+            version: 4,
+            kind: 3,
+            tree_path: 0,
+            vertices: verts.map(|v| v.to_array()).to_vec(),
+            bvh_nodes: vec![BvhNode {
+                aabb,
+                flags_raw: 1,
+                kind: BvhNodeKind::Leaf {
+                    first_tri: 0,
+                    tri_count: 1,
+                },
+            }],
+            triangles: vec![ColTriangle {
+                indices: [0, 1, 2],
+                flags_raw: 0,
+                material_maps: [0; 2],
+                packed_uvs: [0; 6],
+            }],
+            has_brake_wall: false,
+            brake_wall: None,
+            water_volumes: vec![],
+            wet_water_volumes: vec![],
+        };
+        StageCollision::from_parts(
+            ColFile {
+                root,
+                subchunks: vec![],
+            },
+            None,
+            SurfaceDatabase::default(),
+        )
+    };
+
+    // 1. Shipped `.col` underbounded leaf AABB (`track-10_O.col` subchunk 0xc668 leaf 63):
+    //    vertex x = -1122.0463 lies 1 ULP outside stored leaf max.x = -1122.0464.
+    let v_col = [
+        Vec3::new(-1125.6293, -1430.1088, -27.056284),
+        Vec3::new(-1122.0463, -1434.9208, -27.566336),
+        Vec3::new(-1130.8481, -1433.9038, -27.137),
+    ];
+    let s_col = make_stage(
+        v_col,
+        Aabb {
+            min: [-1136.1313, -1442.5356, -27.966593],
+            max: [-1122.0464, -1427.2173, -27.056284],
+        },
+    );
+    let hit_col = s_col
+        .raycast_segment(
+            Vec3::new(-1122.0463, -1434.9208, -27.441336),
+            Vec3::new(-1122.0463, -1434.9208, -27.691336),
+        )
+        .expect("load-time BVH refit must retain shipped underbounded leaf vertex hits");
+    assert!((hit_col.t - 0.5).abs() < 1e-6);
+
+    // 2. Nonzero shallow axis (`dir.x = 2^-41 < 1e-12`) crosses the AABB slab cleanly.
+    let e = 2.0_f32.powi(-42);
+    let s_slab = make_stage(
+        [Vec3::ZERO, Vec3::X, Vec3::Y],
+        Aabb {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 0.0],
+        },
+    );
+    let hit_slab = s_slab
+        .raycast_segment(Vec3::new(-e, 0.25, 1.0), Vec3::new(e, 0.25, -0.5))
+        .expect("shallow nonzero X axis must cross AABB slab");
+    assert!((hit_slab.t - 2.0 / 3.0).abs() < 1e-6);
+
+    // 3. Grazing dyadic closed endpoint (`angle ~ 2^-20`, `t_f64 = 1.0000000000050688`).
+    let v_gr = [
+        Vec3::new(-0.8502178, 0.040966988, -0.4929104),
+        Vec3::new(-0.771245, 0.83341694, -0.50212383),
+        Vec3::new(-0.24618816, -0.7138977, -0.23925495),
+    ];
+    let s_gr = make_stage(
+        v_gr,
+        Aabb {
+            min: v_gr[0].min(v_gr[1]).min(v_gr[2]).to_array(),
+            max: v_gr[0].max(v_gr[1]).max(v_gr[2]).to_array(),
+        },
+    );
+    assert!(
+        s_gr.raycast_segment(
+            Vec3::new(-0.75844, -0.74208665, -0.4225874),
+            Vec3::new(-0.6794672, 0.050363302, -0.4317999),
+        )
+        .is_some(),
+        "exact grazing closed endpoint must hit via orient3d classification"
+    );
+}
