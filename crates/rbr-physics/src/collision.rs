@@ -3528,16 +3528,26 @@ impl WaterVolumeEntry {
     }
 }
 
-/// Emits the 12 triangles of a hexahedron given its 8 corners ordered
-/// `[000, 100, 010, 110, 001, 101, 011, 111]`. Each quad is split from opposite corners so every
-/// triangle's two stored edges `(b - a, d - a)` are pure single-axis box edges (never summed
-/// diagonals), preserving outward winding and preventing diagonal-sum rounding from collapsing a
-/// real affine face.
+/// Emits the 12 triangles of a hexahedron given its 8 world-space corners ordered
+/// `[000, 100, 010, 110, 001, 101, 011, 111]` (used for orthonormal oriented boxes).
 const BOX_FACES: [[usize; 3]; 12] = [
-    [0, 2, 1], [3, 1, 2], // -Z (oriented box) / -Y (BTB)
-    [4, 5, 6], [7, 6, 5], // +Z / +Y
-    [0, 1, 4], [5, 4, 1], // -Y / -Z
-    [2, 6, 3], [7, 3, 6], // +Y / +Z
+    [0, 2, 3], [0, 3, 1], // -Z
+    [4, 5, 7], [4, 7, 6], // +Z
+    [0, 1, 5], [0, 5, 4], // -Y
+    [2, 6, 7], [2, 7, 3], // +Y
+    [0, 4, 6], [0, 6, 2], // -X
+    [1, 3, 7], [1, 7, 5], // +X
+];
+
+/// Opposite-corner pure-axis-edge triangulation for general affine BTB boxes where each quad's
+/// two stored edges `(b - a, d - a)` scale a single `.xform` column (never a summed diagonal
+/// `u + v`), preserving outward winding and preventing diagonal-sum rounding from collapsing a
+/// real rank-2/rank-3 face.
+const AFFINE_BOX_FACES: [[usize; 3]; 12] = [
+    [0, 2, 1], [3, 1, 2], // -Y (BTB)
+    [4, 5, 6], [7, 6, 5], // +Y
+    [0, 1, 4], [5, 4, 1], // -Z
+    [2, 6, 3], [7, 3, 6], // +Z
     [0, 4, 2], [6, 2, 4], // -X
     [1, 3, 5], [7, 5, 3], // +X
 ];
@@ -3576,18 +3586,17 @@ fn push_oriented_box_triangles_d(
         DVec3::new(-half.x, half.y, half.z),
         DVec3::new(half.x, half.y, half.z),
     ];
-    let cols = [rot.x_axis, rot.y_axis, rot.z_axis];
     for [a, b, d] in BOX_FACES {
         let le1 = local[b] - local[a];
         let le2 = local[d] - local[a];
         if le1.cross(le2) == DVec3::ZERO {
             continue;
         }
-        let (v0, v0_tail) = exact_affine_point(center, local[a], cols);
-        let e1 = transform_axis_edge(le1, cols);
-        let e2 = transform_axis_edge(le2, cols);
-        out.push(PropColTri::from_exact_origin_edges(
-            v0, v0_tail, e1, e2, surface_id, kind, prop_id,
+        let v0 = center + rot * local[a];
+        let e1 = rot * le1;
+        let e2 = rot * le2;
+        out.push(PropColTri::from_origin_edges(
+            v0, e1, e2, surface_id, kind, prop_id,
         ));
     }
 }
@@ -3625,17 +3634,17 @@ fn push_box_triangles_affine(
     prop_id: u32,
     out: &mut Vec<PropColTri>,
 ) {
-    for [a, b, d] in BOX_FACES {
+    for [a, b, d] in AFFINE_BOX_FACES {
         let le1 = local_corners[b] - local_corners[a];
         let le2 = local_corners[d] - local_corners[a];
         let local_n = le1.cross(le2);
         if local_n == DVec3::ZERO {
             continue;
         }
-        // Each triangle in `BOX_FACES` spans one local coordinate plane using two pure single-axis
-        // edges along distinct axes `(ax0, ax1)`. Skip any face whose two spanning transform
-        // columns are linearly dependent in exact arithmetic, and scale each axis column directly
-        // without diagonal column addition while preserving the exact 4-term affine anchor vertex.
+        // Each triangle in `AFFINE_BOX_FACES` spans one local coordinate plane using two pure
+        // single-axis edges along distinct axes `(ax0, ax1)`. Skip any face whose two spanning
+        // transform columns are linearly dependent in exact arithmetic, and scale each axis column
+        // directly without diagonal column addition while preserving the exact 4-term affine anchor.
         let (ax0, ax1) = if local_n.x != 0.0 {
             (1, 2)
         } else if local_n.y != 0.0 {
@@ -3893,12 +3902,7 @@ fn append_trk_props(
                 let lv0 = Vec3::from(v0).as_dvec3() * scale_d;
                 let lv1 = Vec3::from(v1).as_dvec3() * scale_d;
                 let lv2 = Vec3::from(v2).as_dvec3() * scale_d;
-                let r_lv0 = rot_d * lv0;
-                let (wx, ex) = two_sum(pos_d.x, r_lv0.x);
-                let (wy, ey) = two_sum(pos_d.y, r_lv0.y);
-                let (wz, ez) = two_sum(pos_d.z, r_lv0.z);
-                let w0 = DVec3::new(wx, wy, wz);
-                let w0_tail = [DVec3::new(ex, ey, ez), DVec3::ZERO, DVec3::ZERO];
+                let w0 = pos_d + rot_d * lv0;
                 let e1 = rot_d * (lv1 - lv0);
                 let e2 = rot_d * (lv2 - lv0);
                 let surf = if mesh.surface_flag != 0 {
@@ -3908,9 +3912,8 @@ fn append_trk_props(
                 } else {
                     0
                 };
-                out.push(PropColTri::from_exact_origin_edges(
+                out.push(PropColTri::from_origin_edges(
                     w0,
-                    w0_tail,
                     e1,
                     e2,
                     surf,
@@ -4869,5 +4872,167 @@ mod tests {
                 }
             }
         }
+
+        // 11. Round 20 regression: keep `.trk` and synthetic box anchor storage without exact
+        //     `v0_tail` so rounded edges never disagree with an unrounded anchor.
+        let mut r20_trk_tris = Vec::new();
+        let mut r20_trk_damp = Vec::new();
+        let mut r20_trk_break = HashMap::new();
+        let mut r20_pid = 1u32;
+        let mut r20_inst = 0usize;
+        let vx_r20 = -f32::from_bits(0x3580_0001);
+        let trk_edge = TrkFile {
+            shape_meshes: vec![rbr_formats::trk::ShapeCollisionMesh {
+                name: "R20_EDGE.KSH".to_string(),
+                object_kind: 8,
+                surface_flag: 31,
+                is_special: false,
+                bounds: rbr_formats::trk::ShapeBounds::None,
+                vertices: vec![[vx_r20, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 4.0, 0.0]],
+                triangles: vec![rbr_formats::trk::ShapeTriangle {
+                    material: 31,
+                    indices: [0, 1, 2],
+                }],
+                instances: vec![rbr_formats::trk::ShapeInstance {
+                    object_id: 42,
+                    position: [1024.0, 0.0, 0.0],
+                    scale: [1.0 + 2.0_f32.powi(-16), 1.0, 1.0],
+                    rotation_quat: [0.0, 0.0, 0.0, 1.0],
+                }],
+            }],
+            ..TrkFile::default()
+        };
+        append_trk_props(
+            &trk_edge,
+            &SurfaceDatabase::default(),
+            &mut r20_trk_tris,
+            &mut r20_trk_damp,
+            &mut r20_trk_break,
+            &mut r20_pid,
+            &mut r20_inst,
+        );
+        let trk_edge_stage = StageCollision {
+            chunks: Vec::new(),
+            top_bvh: Vec::new(),
+            material_set: None,
+            btb_bvh: None,
+            props_bvh: build_prop_bvh(r20_trk_tris, r20_inst),
+            damping_volumes: Vec::new(),
+            breakable_props: HashMap::new(),
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
+            surfaces: SurfaceDatabase::default(),
+            dominant_surface: StageSurface::Gravel,
+        };
+        let target_e = Vec3::new(1032.0 + 2.0_f32.powi(-13), 2.0, 0.0);
+        let step_e = Vec3::new(0.125, 0.0, 2.0_f32.powi(-21));
+        let side_e = 2.0_f32.powi(-13);
+        for (dx, expect) in [(-side_e, Some(0.5)), (0.0, Some(0.5)), (side_e, None)] {
+            let off = Vec3::new(dx, 0.0, 0.0);
+            let a = target_e + step_e + off;
+            let b = target_e - step_e + off;
+            assert_eq!(
+                trk_edge_stage
+                    .raycast_chassis_segment(a, b, &ignored)
+                    .map(|h| f64::from(h.surface.t)),
+                expect,
+                "dx={dx}: .trk closed outer edge endpoint mismatch"
+            );
+            assert_eq!(
+                trk_edge_stage
+                    .raycast_chassis_segment_f64(a.as_dvec3(), b.as_dvec3() - a.as_dvec3(), &ignored)
+                    .map(|(_, _, t)| t),
+                expect,
+                "dx={dx}: .trk closed outer edge direction mismatch"
+            );
+        }
+
+        let mut synth_axis = StageCollision {
+            chunks: Vec::new(),
+            top_bvh: Vec::new(),
+            material_set: None,
+            btb_bvh: None,
+            props_bvh: TracksideCollisionBvh::default(),
+            damping_volumes: Vec::new(),
+            breakable_props: HashMap::new(),
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
+            surfaces: SurfaceDatabase::default(),
+            dominant_surface: StageSurface::Gravel,
+        };
+        synth_axis.add_synthetic_prop_box(
+            Vec3::new(2.0_f32.powi(-53), -1.0, -1.0),
+            Vec3::ONE,
+            31,
+            CollisionObjectKind::RigidProp,
+        );
+        let face_p = Vec3::new(1.0, 0.0, 0.25);
+        let out_p = face_p + 0.25 * Vec3::X;
+        assert_eq!(
+            synth_axis
+                .raycast_chassis_segment(out_p, face_p, &ignored)
+                .map(|h| h.surface.t),
+            Some(1.0)
+        );
+        assert_eq!(
+            synth_axis
+                .raycast_chassis_segment(face_p, out_p, &ignored)
+                .map(|h| h.surface.t),
+            Some(0.0)
+        );
+        assert_eq!(
+            synth_axis
+                .raycast_chassis_segment_f64(
+                    out_p.as_dvec3(),
+                    face_p.as_dvec3() - out_p.as_dvec3(),
+                    &ignored,
+                )
+                .map(|(_, _, t)| t),
+            Some(1.0)
+        );
+        assert_eq!(
+            synth_axis
+                .raycast_chassis_segment_f64(
+                    face_p.as_dvec3(),
+                    out_p.as_dvec3() - face_p.as_dvec3(),
+                    &ignored,
+                )
+                .map(|(_, _, t)| t),
+            Some(0.0)
+        );
+
+        let rot_r20 = DMat3::from_rotation_z(f64::from(0.1_f32));
+        let mut synth_rot = StageCollision {
+            chunks: Vec::new(),
+            top_bvh: Vec::new(),
+            material_set: None,
+            btb_bvh: None,
+            props_bvh: TracksideCollisionBvh::default(),
+            damping_volumes: Vec::new(),
+            breakable_props: HashMap::new(),
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
+            surfaces: SurfaceDatabase::default(),
+            dominant_surface: StageSurface::Gravel,
+        };
+        synth_rot.add_synthetic_oriented_box(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.3, 1.0),
+            0.1_f32,
+            31,
+            CollisionObjectKind::RigidProp,
+        );
+        assert!(
+            synth_rot
+                .raycast_chassis_segment_f64(rot_r20.x_axis, 0.25 * rot_r20.y_axis, &ignored)
+                .is_none(),
+            "coplanar tangent cast along rotated synthetic box face must not cross surface"
+        );
     }
 }
