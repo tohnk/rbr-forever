@@ -1474,30 +1474,35 @@ impl StageCollision {
         let start_d = start.as_dvec3();
         let end_d = end.as_dvec3();
         let dir_d = end_d - start_d;
-        self.raycast_chassis_segment_endpoints_f64(start_d, dir_d, end_d, ignored_props)
+        self.raycast_chassis_segment_endpoints_f64(start_d, dir_d, Some(end_d), ignored_props)
             .map(|(hit, _, _)| hit)
     }
 
     /// High-precision chassis probe segment cast (`start_d + t * dir_d`, `t in [0, 1]`),
     /// returning `(hit, unit_normal_d, t_d)` without world-origin `f32` cancellation in either
     /// terrain/prop hit distances, prop edge normals, or relative lever arms.
+    /// Uses exact unrounded terminal plane classification (`sa + dir · n`) so `start_d + dir_d`
+    /// rounding can never shift a segment endpoint across a grazing plane.
     pub(crate) fn raycast_chassis_segment_f64(
         &self,
         start_d: DVec3,
         dir_d: DVec3,
         ignored_props: &BTreeSet<u32>,
     ) -> Option<(ChassisHit, DVec3, f64)> {
-        self.raycast_chassis_segment_endpoints_f64(start_d, dir_d, start_d + dir_d, ignored_props)
+        self.raycast_chassis_segment_endpoints_f64(start_d, dir_d, None, ignored_props)
     }
 
     fn raycast_chassis_segment_endpoints_f64(
         &self,
         start_d: DVec3,
         dir_d: DVec3,
-        end_d: DVec3,
+        end_d: Option<DVec3>,
         ignored_props: &BTreeSet<u32>,
     ) -> Option<(ChassisHit, DVec3, f64)> {
-        if !start_d.is_finite() || !dir_d.is_finite() || !end_d.is_finite() {
+        if !start_d.is_finite()
+            || !dir_d.is_finite()
+            || !end_d.unwrap_or(start_d + dir_d).is_finite()
+        {
             return None;
         }
         let terrain_hit = self.raycast_segment_f64(start_d, dir_d, end_d);
@@ -1523,7 +1528,7 @@ impl StageCollision {
         &self,
         start_d: DVec3,
         dir_d: DVec3,
-        end_d: DVec3,
+        end_d: Option<DVec3>,
         max_t_d: f64,
         ignored_props: &BTreeSet<u32>,
     ) -> Option<(ChassisHit, DVec3, f64)> {
@@ -1647,7 +1652,7 @@ impl StageCollision {
         let start_d = start.as_dvec3();
         let end_d = end.as_dvec3();
         let dir_d = end_d - start_d;
-        self.raycast_segment_f64(start_d, dir_d, end_d)
+        self.raycast_segment_f64(start_d, dir_d, Some(end_d))
             .map(|(hit, _, _)| hit)
     }
 
@@ -1655,9 +1660,12 @@ impl StageCollision {
         &self,
         start_d: DVec3,
         dir_d: DVec3,
-        end_d: DVec3,
+        end_d: Option<DVec3>,
     ) -> Option<(SurfaceHit, DVec3, f64)> {
-        if !start_d.is_finite() || !dir_d.is_finite() || !end_d.is_finite() {
+        if !start_d.is_finite()
+            || !dir_d.is_finite()
+            || !end_d.unwrap_or(start_d + dir_d).is_finite()
+        {
             return None;
         }
         if let Some(btb) = &self.btb_bvh {
@@ -1967,7 +1975,7 @@ impl StageCollision {
         chunk_idx: usize,
         start_d: DVec3,
         dir_d: DVec3,
-        end_d: DVec3,
+        end_d: Option<DVec3>,
         inv_dir_d: DVec3,
         best: &mut BestHit,
     ) {
@@ -2335,7 +2343,7 @@ fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aab
 fn intersect_segment_triangle_f64(
     origin: DVec3,
     dir: DVec3,
-    end_d: DVec3,
+    end_d: Option<DVec3>,
     v0: Vec3,
     v1: Vec3,
     v2: Vec3,
@@ -2370,13 +2378,13 @@ fn intersect_segment_triangle_f64(
     if !t.is_finite() {
         return None;
     }
-    let is_grazing = det * det < 1e-12 * e1.length_squared() * e2.length_squared() * dir.length_squared();
+    let is_grazing =
+        det * det < 1e-12 * e1.length_squared() * e2.length_squared() * dir.length_squared();
     if !is_grazing && (t < -BOUNDARY_BAND || t > max_t + BOUNDARY_BAND) {
         return None;
     }
     if is_grazing || t <= BOUNDARY_BAND || t >= 1.0 - BOUNDARY_BAND {
-        let sa_exp = orient3d_exact_expansion(v0, v1, v2, origin.x, origin.y, origin.z);
-        let sb_exp = orient3d_exact_expansion(v0, v1, v2, end_d.x, end_d.y, end_d.z);
+        let (sa_exp, sb_exp) = orient3d_segment_expansions(v0, v1, v2, origin, dir, end_d);
         let sa = expansion_sign(&sa_exp);
         let sb = expansion_sign(&sb_exp);
         if sa * sb > 0 || (sa == 0 && sb == 0) {
@@ -2420,7 +2428,7 @@ fn intersect_segment_triangle_f64(
 fn intersect_segment_prop_tri_f64(
     origin: DVec3,
     dir: DVec3,
-    end_d: DVec3,
+    end_d: Option<DVec3>,
     tri: &PropColTri,
     max_t: f64,
 ) -> Option<(f64, DVec3)> {
@@ -2458,8 +2466,8 @@ fn intersect_segment_prop_tri_f64(
         return None;
     }
     if is_grazing || t <= BOUNDARY_BAND || t >= 1.0 - BOUNDARY_BAND {
-        let sa_exp = orient3d_exact_edges_expansion(tri.v0, tri.e1, tri.e2, origin);
-        let sb_exp = orient3d_exact_edges_expansion(tri.v0, tri.e1, tri.e2, end_d);
+        let (sa_exp, sb_exp) =
+            orient3d_segment_edges_expansions(tri.v0, tri.e1, tri.e2, origin, dir, end_d);
         let sa = expansion_sign(&sa_exp);
         let sb = expansion_sign(&sb_exp);
         if sa * sb > 0 || (sa == 0 && sb == 0) {
@@ -2611,8 +2619,63 @@ fn orient2d_sign_exact(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> 
     expansion_sign(&expansion_sub(&lhs, &rhs))
 }
 
-/// Exact Shewchuk error-free `f64` expansion for `(p - v0) · ((v1 - v0) × (v2 - v0))`.
-fn orient3d_exact_expansion(v0: Vec3, v1: Vec3, v2: Vec3, px: f64, py: f64, pz: f64) -> Vec<f64> {
+/// Exact Shewchuk error-free `f64` expansions `(sa_exp, sb_exp)` for a segment against triangle
+/// `(v0, v1, v2)`. For endpoint-defined casts (`end_d = Some(end)`), evaluates `(end - v0) · n`
+/// directly; for direction-defined casts (`end_d = None`), evaluates exact unrounded
+/// `sa_exp + (dir · n)` so `origin + dir` rounding never shifts the terminal plane sign.
+fn orient3d_segment_expansions(
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    origin: DVec3,
+    dir: DVec3,
+    end_d: Option<DVec3>,
+) -> (Vec<f64>, Vec<f64>) {
+    let x0 = f64::from(v0.x);
+    let y0 = f64::from(v0.y);
+    let z0 = f64::from(v0.z);
+    let e1x = two_diff_exp(f64::from(v1.x), x0);
+    let e1y = two_diff_exp(f64::from(v1.y), y0);
+    let e1z = two_diff_exp(f64::from(v1.z), z0);
+    let e2x = two_diff_exp(f64::from(v2.x), x0);
+    let e2y = two_diff_exp(f64::from(v2.y), y0);
+    let e2z = two_diff_exp(f64::from(v2.z), z0);
+
+    let nx = expansion_sub(&expansion_mul(&e1y, &e2z), &expansion_mul(&e1z, &e2y));
+    let ny = expansion_sub(&expansion_mul(&e1z, &e2x), &expansion_mul(&e1x, &e2z));
+    let nz = expansion_sub(&expansion_mul(&e1x, &e2y), &expansion_mul(&e1y, &e2x));
+
+    let ax = two_diff_exp(origin.x, x0);
+    let ay = two_diff_exp(origin.y, y0);
+    let az = two_diff_exp(origin.z, z0);
+    let sa_exp = expansion_sum(
+        &expansion_sum(&expansion_mul(&ax, &nx), &expansion_mul(&ay, &ny)),
+        &expansion_mul(&az, &nz),
+    );
+    let sb_exp = if let Some(end) = end_d {
+        let bx = two_diff_exp(end.x, x0);
+        let by = two_diff_exp(end.y, y0);
+        let bz = two_diff_exp(end.z, z0);
+        expansion_sum(
+            &expansion_sum(&expansion_mul(&bx, &nx), &expansion_mul(&by, &ny)),
+            &expansion_mul(&bz, &nz),
+        )
+    } else {
+        let sd_exp = expansion_sum(
+            &expansion_sum(
+                &expansion_mul(&[dir.x], &nx),
+                &expansion_mul(&[dir.y], &ny),
+            ),
+            &expansion_mul(&[dir.z], &nz),
+        );
+        expansion_sum(&sa_exp, &sd_exp)
+    };
+    (sa_exp, sb_exp)
+}
+
+/// Exact sign of `(p - v0) · ((v1 - v0) × (v2 - v0))` using Shewchuk error-free `f64`
+/// expansions (zero rounding error across all finite `f32` coordinates).
+fn orient3d_sign_exact(v0: Vec3, v1: Vec3, v2: Vec3, px: f64, py: f64, pz: f64) -> i8 {
     let x0 = f64::from(v0.x);
     let y0 = f64::from(v0.y);
     let z0 = f64::from(v0.z);
@@ -2633,35 +2696,57 @@ fn orient3d_exact_expansion(v0: Vec3, v1: Vec3, v2: Vec3, px: f64, py: f64, pz: 
     let t0 = expansion_mul(&dx, &nx);
     let t1 = expansion_mul(&dy, &ny);
     let t2 = expansion_mul(&dz, &nz);
-    expansion_sum(&expansion_sum(&t0, &t1), &t2)
+    expansion_sign(&expansion_sum(&expansion_sum(&t0, &t1), &t2))
 }
 
-/// Exact sign of `(p - v0) · ((v1 - v0) × (v2 - v0))` using Shewchuk error-free `f64`
-/// expansions (zero rounding error across all finite `f32` coordinates).
-fn orient3d_sign_exact(v0: Vec3, v1: Vec3, v2: Vec3, px: f64, py: f64, pz: f64) -> i8 {
-    expansion_sign(&orient3d_exact_expansion(v0, v1, v2, px, py, pz))
-}
-
-/// Exact Shewchuk error-free `f64` expansion for `(p - v0) · (e1 × e2)` on an `f64` triangle.
-fn orient3d_exact_edges_expansion(v0: DVec3, e1: DVec3, e2: DVec3, p: DVec3) -> Vec<f64> {
+/// Exact Shewchuk error-free `f64` expansions `(sa_exp, sb_exp)` for a segment against an `f64`
+/// edge-defined prop triangle `(v0, e1, e2)`. Uses `sa_exp + (dir · n)` for direction-defined
+/// casts (`end_d = None`) and `(end - v0) · n` for endpoint-defined casts (`end_d = Some(end)`).
+fn orient3d_segment_edges_expansions(
+    v0: DVec3,
+    e1: DVec3,
+    e2: DVec3,
+    origin: DVec3,
+    dir: DVec3,
+    end_d: Option<DVec3>,
+) -> (Vec<f64>, Vec<f64>) {
     let e1x = [e1.x];
     let e1y = [e1.y];
     let e1z = [e1.z];
     let e2x = [e2.x];
     let e2y = [e2.y];
     let e2z = [e2.z];
-    let dx = two_diff_exp(p.x, v0.x);
-    let dy = two_diff_exp(p.y, v0.y);
-    let dz = two_diff_exp(p.z, v0.z);
 
     let nx = expansion_sub(&expansion_mul(&e1y, &e2z), &expansion_mul(&e1z, &e2y));
     let ny = expansion_sub(&expansion_mul(&e1z, &e2x), &expansion_mul(&e1x, &e2z));
     let nz = expansion_sub(&expansion_mul(&e1x, &e2y), &expansion_mul(&e1y, &e2x));
 
-    let t0 = expansion_mul(&dx, &nx);
-    let t1 = expansion_mul(&dy, &ny);
-    let t2 = expansion_mul(&dz, &nz);
-    expansion_sum(&expansion_sum(&t0, &t1), &t2)
+    let ax = two_diff_exp(origin.x, v0.x);
+    let ay = two_diff_exp(origin.y, v0.y);
+    let az = two_diff_exp(origin.z, v0.z);
+    let sa_exp = expansion_sum(
+        &expansion_sum(&expansion_mul(&ax, &nx), &expansion_mul(&ay, &ny)),
+        &expansion_mul(&az, &nz),
+    );
+    let sb_exp = if let Some(end) = end_d {
+        let bx = two_diff_exp(end.x, v0.x);
+        let by = two_diff_exp(end.y, v0.y);
+        let bz = two_diff_exp(end.z, v0.z);
+        expansion_sum(
+            &expansion_sum(&expansion_mul(&bx, &nx), &expansion_mul(&by, &ny)),
+            &expansion_mul(&bz, &nz),
+        )
+    } else {
+        let sd_exp = expansion_sum(
+            &expansion_sum(
+                &expansion_mul(&[dir.x], &nx),
+                &expansion_mul(&[dir.y], &ny),
+            ),
+            &expansion_mul(&[dir.z], &nz),
+        );
+        expansion_sum(&sa_exp, &sd_exp)
+    };
+    (sa_exp, sb_exp)
 }
 
 #[inline]
@@ -2811,7 +2896,7 @@ impl StageCollision {
         btb: &BtbCollisionBvh,
         start_d: DVec3,
         dir_d: DVec3,
-        end_d: DVec3,
+        end_d: Option<DVec3>,
     ) -> Option<(SurfaceHit, DVec3, f64)> {
         if btb.nodes.is_empty() || dir_d.length_squared() <= 1e-18 {
             return None;
@@ -3662,5 +3747,116 @@ mod tests {
                 .raycast_segment(Vec3::new(50.0, 50.0, 5.0), Vec3::new(50.0, 50.0, -5.0))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn r14_direction_defined_chassis_cast_exact_unrounded_terminal_plane() {
+        let make_col = |v: [Vec3; 3], with_terrain: bool| ColFile {
+            root: ColChunk {
+                file_offset: 0,
+                version: 4,
+                kind: 3,
+                tree_path: 0,
+                vertices: v.map(|p| p.to_array()).to_vec(),
+                bvh_nodes: with_terrain
+                    .then_some(BvhNode {
+                        aabb: Aabb {
+                            min: v[0].min(v[1]).min(v[2]).to_array(),
+                            max: v[0].max(v[1]).max(v[2]).to_array(),
+                        },
+                        flags_raw: 1,
+                        kind: BvhNodeKind::Leaf {
+                            first_tri: 0,
+                            tri_count: 1,
+                        },
+                    })
+                    .into_iter()
+                    .collect(),
+                triangles: with_terrain
+                    .then_some(ColTriangle {
+                        indices: [0, 1, 2],
+                        flags_raw: 0,
+                        material_maps: [0, 0],
+                        packed_uvs: [0; 6],
+                    })
+                    .into_iter()
+                    .collect(),
+                has_brake_wall: false,
+                brake_wall: None,
+                water_volumes: Vec::new(),
+                wet_water_volumes: Vec::new(),
+            },
+            subchunks: Vec::new(),
+        };
+        let make_three = |v: [Vec3; 3]| {
+            let classic = StageCollision::from_parts(make_col(v, true), None, SurfaceDatabase::default());
+            let mut btb = StageCollision::from_parts(make_col(v, true), None, SurfaceDatabase::default());
+            btb.btb_bvh = Some(build_btb_bvh(vec![BtbColTri {
+                v0: v[0],
+                v1: v[1],
+                v2: v[2],
+                surface_id: 31,
+            }]));
+            let mut prop = StageCollision::from_parts(make_col(v, false), None, SurfaceDatabase::default());
+            let [a, b, c] = v.map(|p| p.as_dvec3());
+            prop.props_bvh = build_prop_bvh(
+                vec![PropColTri::from_origin_edges(
+                    a,
+                    b - a,
+                    c - a,
+                    31,
+                    CollisionObjectKind::RigidProp,
+                    1,
+                )],
+                1,
+            );
+            [classic, btb, prop]
+        };
+        let ignored = BTreeSet::new();
+
+        // 1. Endpoint-on-plane & sub-ULP crossing where `f64` `start + dir` rounds back to start side.
+        let v1 = [
+            Vec3::new(2.0, 0.0, -1.0),
+            Vec3::new(0.0, 2.0, -1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        ];
+        let start1 = DVec3::new(0.875, 0.875, 0.0);
+        let e1 = 2.0_f64.powi(-56);
+        let stages1 = make_three(v1);
+        for bump in [0, 1] {
+            let dir = DVec3::new(0.125 + 6.0 * e1, 0.125 + f64::from(bump - 6) * e1, 0.0);
+            for (kind_i, stage) in stages1.iter().enumerate() {
+                let t = stage
+                    .raycast_chassis_segment_f64(start1, dir, &ignored)
+                    .map(|h| h.2);
+                assert_eq!(
+                    t,
+                    Some(1.0),
+                    "bump={bump} kind={kind_i}: direction-defined terminal plane rounded off"
+                );
+            }
+        }
+
+        // 2. Grazing interior crossing at exact `t = 0.8` on `x + y = 2048` where `start + dir`
+        //    rounds strictly onto the start side of the plane.
+        let v2 = [
+            Vec3::new(1028.0, 1020.0, -4.0),
+            Vec3::new(1020.0, 1028.0, -4.0),
+            Vec3::new(1024.0, 1024.0, 4.0),
+        ];
+        let e2 = 2.0_f64.powi(-43);
+        let start2 = DVec3::new(1024.0, 1024.0 - e2, 0.0);
+        let dir2 = DVec3::new(0.125 + e2, -0.125 + e2 / 4.0, 0.0);
+        let stages2 = make_three(v2);
+        for (kind_i, stage) in stages2.iter().enumerate() {
+            let hit = stage
+                .raycast_chassis_segment_f64(start2, dir2, &ignored)
+                .expect("direction-defined grazing crossing at t=0.8 must hit");
+            assert!(
+                (hit.2 - 0.8).abs() < 1e-12,
+                "kind={kind_i}: expected t=0.8, got {}",
+                hit.2
+            );
+        }
     }
 }
