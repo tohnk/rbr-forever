@@ -2335,9 +2335,9 @@ fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aab
 
 /// Möller–Trumbore double-sided segment-triangle intersection in `f64` returning
 /// `(t, b1, b2, unnormalized_normal)`. Rejects non-finite intermediates and enforces exact
-/// closed-segment plane classification (`RBR!0x004fe810`) via two-sided Shewchuk `orient3d`
-/// expansions on boundary and grazing rays (rejecting same-side phantom hits and snapping exact
-/// endpoint touches to `0.0` / `1.0`).
+/// closed-segment plane & edge classification (`RBR!0x004fe810`) via two-sided Shewchuk
+/// expansions on grazing and boundary-touching rays (eliminating division-by-`det` barycentric
+/// drift, same-side phantom hits, and endpoint rounding misses).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn intersect_segment_triangle_f64(
@@ -2349,7 +2349,6 @@ fn intersect_segment_triangle_f64(
     v2: Vec3,
     max_t: f64,
 ) -> Option<(f64, f64, f64, DVec3)> {
-    const EPS: f64 = 1e-12;
     const BARY_EPS: f64 = 1e-9;
     const BOUNDARY_BAND: f64 = 1e-4;
     if !(v0.is_finite() && v1.is_finite() && v2.is_finite()) {
@@ -2358,13 +2357,85 @@ fn intersect_segment_triangle_f64(
     let v0_d = v0.as_dvec3();
     let e1 = v1.as_dvec3() - v0_d;
     let e2 = v2.as_dvec3() - v0_d;
-    let pvec = dir.cross(e2);
-    let det = e1.dot(pvec);
-    if !det.is_finite() || det.abs() < EPS {
+    let normal = e1.cross(e2);
+    let n_len_sq = normal.length_squared();
+    if !normal.is_finite() || n_len_sq <= 0.0 {
         return None;
     }
-    let inv_det = 1.0 / det;
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
     let tvec = origin - v0_d;
+    let e1_sq = e1.length_squared();
+    let e2_sq = e2.length_squared();
+    let dir_sq = dir.length_squared();
+    let l_span_sq = e1_sq.max(e2_sq).max(tvec.length_squared());
+    let is_grazing = !det.is_finite()
+        || det.abs() < 1e-12
+        || det * det < 1e-10 * l_span_sq * e1_sq.max(e2_sq) * dir_sq;
+
+    if is_grazing {
+        let n_len = n_len_sq.sqrt();
+        let sa_approx = tvec.dot(normal);
+        let sb_approx = if let Some(end) = end_d {
+            (end - v0_d).dot(normal)
+        } else {
+            sa_approx + dir.dot(normal)
+        };
+        let end_span = end_d.map_or(0.0, |e| (e - v0_d).length());
+        let err_bound = 1e-10 * (tvec.length().max(end_span) + dir.length()) * n_len;
+        if (sa_approx > err_bound && sb_approx > err_bound)
+            || (sa_approx < -err_bound && sb_approx < -err_bound)
+        {
+            return None;
+        }
+        let x0 = f64::from(v0.x);
+        let y0 = f64::from(v0.y);
+        let z0 = f64::from(v0.z);
+        let e1x = two_diff_exp(f64::from(v1.x), x0);
+        let e1y = two_diff_exp(f64::from(v1.y), y0);
+        let e1z = two_diff_exp(f64::from(v1.z), z0);
+        let e2x = two_diff_exp(f64::from(v2.x), x0);
+        let e2y = two_diff_exp(f64::from(v2.y), y0);
+        let e2z = two_diff_exp(f64::from(v2.z), z0);
+        let r0x = two_diff_exp(origin.x, x0);
+        let r0y = two_diff_exp(origin.y, y0);
+        let r0z = two_diff_exp(origin.z, z0);
+        let (t, b1_c, b2_c) = if let Some(end) = end_d {
+            let dx = two_diff_exp(end.x, origin.x);
+            let dy = two_diff_exp(end.y, origin.y);
+            let dz = two_diff_exp(end.z, origin.z);
+            let bx = two_diff_exp(end.x, x0);
+            let by = two_diff_exp(end.y, y0);
+            let bz = two_diff_exp(end.z, z0);
+            exact_segment_triangle_hit(
+                [&e1x, &e1y, &e1z],
+                [&e2x, &e2y, &e2z],
+                [&r0x, &r0y, &r0z],
+                [&dx, &dy, &dz],
+                Some([&bx, &by, &bz]),
+                max_t,
+            )?
+        } else {
+            let dx = [dir.x];
+            let dy = [dir.y];
+            let dz = [dir.z];
+            exact_segment_triangle_hit(
+                [&e1x, &e1y, &e1z],
+                [&e2x, &e2y, &e2z],
+                [&r0x, &r0y, &r0z],
+                [&dx, &dy, &dz],
+                None,
+                max_t,
+            )?
+        };
+        let pos = origin + dir * t;
+        if !pos.is_finite() {
+            return None;
+        }
+        return Some((t, b1_c, b2_c, normal));
+    }
+
+    let inv_det = 1.0 / det;
     let b1 = tvec.dot(pvec) * inv_det;
     if !b1.is_finite() || !(-BARY_EPS..=1.0 + BARY_EPS).contains(&b1) {
         return None;
@@ -2375,15 +2446,10 @@ fn intersect_segment_triangle_f64(
         return None;
     }
     let mut t = e2.dot(qvec) * inv_det;
-    if !t.is_finite() {
+    if !t.is_finite() || t < -BOUNDARY_BAND || t > max_t + BOUNDARY_BAND {
         return None;
     }
-    let is_grazing =
-        det * det < 1e-12 * e1.length_squared() * e2.length_squared() * dir.length_squared();
-    if !is_grazing && (t < -BOUNDARY_BAND || t > max_t + BOUNDARY_BAND) {
-        return None;
-    }
-    if is_grazing || t <= BOUNDARY_BAND || t >= 1.0 - BOUNDARY_BAND {
+    if t <= BOUNDARY_BAND || t >= 1.0 - BOUNDARY_BAND {
         let (sa_exp, sb_exp) = orient3d_segment_expansions(v0, v1, v2, origin, dir, end_d);
         let sa = expansion_sign(&sa_exp);
         let sb = expansion_sign(&sb_exp);
@@ -2394,7 +2460,7 @@ fn intersect_segment_triangle_f64(
             t = 0.0;
         } else if sb == 0 {
             t = 1.0;
-        } else if is_grazing || !(0.0..=1.0).contains(&t) {
+        } else if !(0.0..=1.0).contains(&t) {
             let sa_f = expansion_approx(&sa_exp);
             let sb_f = expansion_approx(&sb_exp);
             let denom = sa_f - sb_f;
@@ -2408,10 +2474,6 @@ fn intersect_segment_triangle_f64(
     if t < 0.0 || t > max_t {
         return None;
     }
-    let normal = e1.cross(e2);
-    if !normal.is_finite() || normal.length_squared() <= 0.0 {
-        return None;
-    }
     let pos = origin + dir * t;
     if !pos.is_finite() {
         return None;
@@ -2422,8 +2484,8 @@ fn intersect_segment_triangle_f64(
 }
 
 /// High-precision `f64` Möller–Trumbore intersection against a translation-invariant `PropColTri`.
-/// Preserves exact local-frame normals, contact distances, and two-sided Shewchuk `orient3d`
-/// closed-segment endpoint classification even kilometers from stage origin.
+/// Preserves exact local-frame normals, contact distances, and two-sided Shewchuk plane & edge
+/// classification on grazing and boundary-touching rays even kilometers from stage origin.
 #[inline]
 fn intersect_segment_prop_tri_f64(
     origin: DVec3,
@@ -2432,7 +2494,6 @@ fn intersect_segment_prop_tri_f64(
     tri: &PropColTri,
     max_t: f64,
 ) -> Option<(f64, DVec3)> {
-    const EPS: f64 = 1e-12;
     const BARY_EPS: f64 = 1e-9;
     const BOUNDARY_BAND: f64 = 1e-4;
     if !(tri.v0.is_finite() && tri.e1.is_finite() && tri.e2.is_finite())
@@ -2442,11 +2503,75 @@ fn intersect_segment_prop_tri_f64(
     }
     let pvec = dir.cross(tri.e2);
     let det = tri.e1.dot(pvec);
-    if !det.is_finite() || det.abs() < EPS {
-        return None;
-    }
-    let inv_det = 1.0 / det;
     let tvec = origin - tri.v0;
+    let e1_sq = tri.e1.length_squared();
+    let e2_sq = tri.e2.length_squared();
+    let dir_sq = dir.length_squared();
+    let l_span_sq = e1_sq.max(e2_sq).max(tvec.length_squared());
+    let is_grazing = !det.is_finite()
+        || det.abs() < 1e-12
+        || det * det < 1e-10 * l_span_sq * e1_sq.max(e2_sq) * dir_sq;
+
+    if is_grazing {
+        let normal = tri.e1.cross(tri.e2);
+        let n_len = normal.length();
+        if !n_len.is_finite() || n_len <= 0.0 {
+            return None;
+        }
+        let sa_approx = tvec.dot(normal);
+        let sb_approx = if let Some(end) = end_d {
+            (end - tri.v0).dot(normal)
+        } else {
+            sa_approx + dir.dot(normal)
+        };
+        let end_span = end_d.map_or(0.0, |e| (e - tri.v0).length());
+        let err_bound = 1e-10 * (tvec.length().max(end_span) + dir.length()) * n_len;
+        if (sa_approx > err_bound && sb_approx > err_bound)
+            || (sa_approx < -err_bound && sb_approx < -err_bound)
+        {
+            return None;
+        }
+        let e1x = [tri.e1.x];
+        let e1y = [tri.e1.y];
+        let e1z = [tri.e1.z];
+        let e2x = [tri.e2.x];
+        let e2y = [tri.e2.y];
+        let e2z = [tri.e2.z];
+        let r0x = two_diff_exp(origin.x, tri.v0.x);
+        let r0y = two_diff_exp(origin.y, tri.v0.y);
+        let r0z = two_diff_exp(origin.z, tri.v0.z);
+        let (t, _, _) = if let Some(end) = end_d {
+            let dx = two_diff_exp(end.x, origin.x);
+            let dy = two_diff_exp(end.y, origin.y);
+            let dz = two_diff_exp(end.z, origin.z);
+            let bx = two_diff_exp(end.x, tri.v0.x);
+            let by = two_diff_exp(end.y, tri.v0.y);
+            let bz = two_diff_exp(end.z, tri.v0.z);
+            exact_segment_triangle_hit(
+                [&e1x, &e1y, &e1z],
+                [&e2x, &e2y, &e2z],
+                [&r0x, &r0y, &r0z],
+                [&dx, &dy, &dz],
+                Some([&bx, &by, &bz]),
+                max_t,
+            )?
+        } else {
+            let dx = [dir.x];
+            let dy = [dir.y];
+            let dz = [dir.z];
+            exact_segment_triangle_hit(
+                [&e1x, &e1y, &e1z],
+                [&e2x, &e2y, &e2z],
+                [&r0x, &r0y, &r0z],
+                [&dx, &dy, &dz],
+                None,
+                max_t,
+            )?
+        };
+        return Some((t, tri.unit_normal));
+    }
+
+    let inv_det = 1.0 / det;
     let b1 = tvec.dot(pvec) * inv_det;
     if !b1.is_finite() || !(-BARY_EPS..=1.0 + BARY_EPS).contains(&b1) {
         return None;
@@ -2457,15 +2582,10 @@ fn intersect_segment_prop_tri_f64(
         return None;
     }
     let mut t = tri.e2.dot(qvec) * inv_det;
-    if !t.is_finite() {
+    if !t.is_finite() || t < -BOUNDARY_BAND || t > max_t + BOUNDARY_BAND {
         return None;
     }
-    let is_grazing = det * det
-        < 1e-12 * tri.e1.length_squared() * tri.e2.length_squared() * dir.length_squared();
-    if !is_grazing && (t < -BOUNDARY_BAND || t > max_t + BOUNDARY_BAND) {
-        return None;
-    }
-    if is_grazing || t <= BOUNDARY_BAND || t >= 1.0 - BOUNDARY_BAND {
+    if t <= BOUNDARY_BAND || t >= 1.0 - BOUNDARY_BAND {
         let (sa_exp, sb_exp) =
             orient3d_segment_edges_expansions(tri.v0, tri.e1, tri.e2, origin, dir, end_d);
         let sa = expansion_sign(&sa_exp);
@@ -2477,7 +2597,7 @@ fn intersect_segment_prop_tri_f64(
             t = 0.0;
         } else if sb == 0 {
             t = 1.0;
-        } else if is_grazing || !(0.0..=1.0).contains(&t) {
+        } else if !(0.0..=1.0).contains(&t) {
             let sa_f = expansion_approx(&sa_exp);
             let sb_f = expansion_approx(&sb_exp);
             let denom = sa_f - sb_f;
@@ -2607,6 +2727,115 @@ fn expansion_sign(e: &[f64]) -> i8 {
 
 fn expansion_approx(e: &[f64]) -> f64 {
     e.iter().copied().sum()
+}
+
+/// Error-free Shewchuk segment-triangle intersection kernel returning exact `(t, b1, b2)` for
+/// grazing, near-degenerate, or boundary-touching segments without division-by-`det` cancellation.
+#[allow(clippy::too_many_arguments)]
+fn exact_segment_triangle_hit(
+    e1: [&[f64]; 3],
+    e2: [&[f64]; 3],
+    r0: [&[f64]; 3],
+    d: [&[f64]; 3],
+    end_rel: Option<[&[f64]; 3]>,
+    max_t: f64,
+) -> Option<(f64, f64, f64)> {
+    let nx = expansion_sub(&expansion_mul(e1[1], e2[2]), &expansion_mul(e1[2], e2[1]));
+    let ny = expansion_sub(&expansion_mul(e1[2], e2[0]), &expansion_mul(e1[0], e2[2]));
+    let nz = expansion_sub(&expansion_mul(e1[0], e2[1]), &expansion_mul(e1[1], e2[0]));
+
+    let sa_exp = expansion_sum(
+        &expansion_sum(&expansion_mul(r0[0], &nx), &expansion_mul(r0[1], &ny)),
+        &expansion_mul(r0[2], &nz),
+    );
+    let (sb_exp, det_exp) = if let Some(b) = end_rel {
+        let sb = expansion_sum(
+            &expansion_sum(&expansion_mul(b[0], &nx), &expansion_mul(b[1], &ny)),
+            &expansion_mul(b[2], &nz),
+        );
+        let det = expansion_sub(&sa_exp, &sb);
+        (sb, det)
+    } else {
+        let sd = expansion_sum(
+            &expansion_sum(&expansion_mul(d[0], &nx), &expansion_mul(d[1], &ny)),
+            &expansion_mul(d[2], &nz),
+        );
+        let sb = expansion_sum(&sa_exp, &sd);
+        let det: Vec<f64> = sd.into_iter().map(|x| -x).collect();
+        (sb, det)
+    };
+
+    let sa = expansion_sign(&sa_exp);
+    let sb = expansion_sign(&sb_exp);
+    let s_det = expansion_sign(&det_exp);
+    if s_det == 0 || sa * sb > 0 || (sa == 0 && sb == 0) {
+        return None;
+    }
+
+    let t = if sa == 0 {
+        0.0
+    } else if sb == 0 {
+        1.0
+    } else {
+        let sa_f = expansion_approx(&sa_exp);
+        let sb_f = expansion_approx(&sb_exp);
+        let denom = sa_f - sb_f;
+        if denom.is_finite() && denom != 0.0 {
+            (sa_f / denom).clamp(0.0, 1.0)
+        } else {
+            return None;
+        }
+    };
+    if t < 0.0 || t > max_t {
+        return None;
+    }
+
+    // Exact Plücker/Cramer barycentric numerators (zero division error):
+    //   u1 = r0 · (d × e2) = b1 * det
+    //   u2 = d  · (r0 × e1) = b2 * det
+    //   u0 = det - u1 - u2 = (1 - b1 - b2) * det
+    let px = expansion_sub(&expansion_mul(d[1], e2[2]), &expansion_mul(d[2], e2[1]));
+    let py = expansion_sub(&expansion_mul(d[2], e2[0]), &expansion_mul(d[0], e2[2]));
+    let pz = expansion_sub(&expansion_mul(d[0], e2[1]), &expansion_mul(d[1], e2[0]));
+    let u1_exp = expansion_sum(
+        &expansion_sum(&expansion_mul(r0[0], &px), &expansion_mul(r0[1], &py)),
+        &expansion_mul(r0[2], &pz),
+    );
+    let s1 = expansion_sign(&u1_exp);
+    if s1 * s_det < 0 {
+        return None;
+    }
+
+    let qx = expansion_sub(&expansion_mul(r0[1], e1[2]), &expansion_mul(r0[2], e1[1]));
+    let qy = expansion_sub(&expansion_mul(r0[2], e1[0]), &expansion_mul(r0[0], e1[2]));
+    let qz = expansion_sub(&expansion_mul(r0[0], e1[1]), &expansion_mul(r0[1], e1[0]));
+    let u2_exp = expansion_sum(
+        &expansion_sum(&expansion_mul(d[0], &qx), &expansion_mul(d[1], &qy)),
+        &expansion_mul(d[2], &qz),
+    );
+    let s2 = expansion_sign(&u2_exp);
+    if s2 * s_det < 0 {
+        return None;
+    }
+
+    let u0_exp = expansion_sub(&expansion_sub(&det_exp, &u1_exp), &u2_exp);
+    let s0 = expansion_sign(&u0_exp);
+    if s0 * s_det < 0 {
+        return None;
+    }
+
+    let det_f = expansion_approx(&det_exp);
+    let b1 = if det_f.is_finite() && det_f != 0.0 {
+        (expansion_approx(&u1_exp) / det_f).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let b2 = if det_f.is_finite() && det_f != 0.0 {
+        (expansion_approx(&u2_exp) / det_f).clamp(0.0, 1.0 - b1)
+    } else {
+        0.0
+    };
+    Some((t, b1, b2))
 }
 
 fn orient2d_sign_exact(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i8 {
@@ -3857,6 +4086,62 @@ mod tests {
                 "kind={kind_i}: expected t=0.8, got {}",
                 hit.2
             );
+        }
+
+        // 3. Grazing crossing strictly outside a triangle edge by ~3 cm (where `f64` Möller-Trumbore
+        //    `b1` flips sign under `det ~ 1.5e-12` cancellation) must be rejected by exact Plücker
+        //    edge containment across classic terrain, BTB terrain, and props.
+        let e_out = 2.0_f64.powi(-49);
+        let start_out = DVec3::new(1024.0, -e_out, 7853.0 / 1024.0);
+        let dir_out = DVec3::new(0.125 + e_out, -0.125 + e_out / 4.0, 0.0);
+        let v_out = [
+            Vec3::new(1013.0, 11.0, -12.0),
+            Vec3::new(1035.0, -11.0, -24.0),
+            Vec3::new(1026.0, -2.0, 11.0),
+        ];
+        for (kind_i, stage) in make_three(v_out).iter().enumerate() {
+            assert!(
+                stage
+                    .raycast_chassis_segment_f64(start_out, dir_out, &ignored)
+                    .is_none(),
+                "kind={kind_i}: grazing crossing 3 cm outside edge produced phantom hit"
+            );
+        }
+
+        // 4. Grazing crossing strictly inside a triangle face (where `f64` Möller-Trumbore `b1`
+        //    rounds negative under `det ~ 1.6e-12` or `det ~ 4.3e-13`) must still hit at `t = 0.8`.
+        for (e_in, z_in, v_in) in [
+            (
+                2.0_f64.powi(-48),
+                1237.0 / 256.0,
+                [
+                    Vec3::new(1017.0, 7.0, -12.0),
+                    Vec3::new(1031.0, -7.0, -24.0),
+                    Vec3::new(1025.0, -1.0, 7.0),
+                ],
+            ),
+            (
+                2.0_f64.powi(-49),
+                -0.4130859375,
+                [
+                    Vec3::new(1013.0, 11.0, -11.0),
+                    Vec3::new(1035.0, -11.0, -23.0),
+                    Vec3::new(1036.0, -12.0, 11.0),
+                ],
+            ),
+        ] {
+            let start_in = DVec3::new(1024.0, -e_in, z_in);
+            let dir_in = DVec3::new(0.125 + e_in, -0.125 + e_in / 4.0, 0.0);
+            for (kind_i, stage) in make_three(v_in).iter().enumerate() {
+                let hit = stage
+                    .raycast_chassis_segment_f64(start_in, dir_in, &ignored)
+                    .expect("grazing crossing strictly inside face must hit");
+                assert!(
+                    (hit.2 - 0.8).abs() < 1e-12,
+                    "kind={kind_i}: expected t=0.8, got {}",
+                    hit.2
+                );
+            }
         }
     }
 }
