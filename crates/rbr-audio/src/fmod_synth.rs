@@ -815,15 +815,34 @@ impl FmodRuntimeBus {
     #[inline]
     fn process_stereo(
         &mut self,
+        l: f32,
+        r: f32,
+        sr: f32,
+        return_acc: &mut [[f32; 2]],
+        min_dst_return: Option<usize>,
+    ) -> (f32, f32) {
+        self.process_stereo_with_activity(l, r, sr, return_acc, min_dst_return)
+            .0
+    }
+
+    #[inline]
+    fn process_stereo_with_activity(
+        &mut self,
         mut l: f32,
         mut r: f32,
         sr: f32,
         return_acc: &mut [[f32; 2]],
         min_dst_return: Option<usize>,
-    ) -> (f32, f32) {
+    ) -> ((f32, f32), f32) {
+        let mut dsp_peak = 0.0f32;
         for op in &mut self.pre_ops {
             match op {
-                RuntimeBusOp::Dsp(chain) => (l, r) = chain.process_stereo(l, r, sr),
+                RuntimeBusOp::Dsp(chain) => {
+                    let ((nl, nr), p) = chain.process_stereo_with_activity(l, r, sr);
+                    l = nl;
+                    r = nr;
+                    dsp_peak = dsp_peak.max(p);
+                }
                 RuntimeBusOp::Send {
                     target_return,
                     gain,
@@ -845,7 +864,12 @@ impl FmodRuntimeBus {
         r *= self.fader_gain;
         for op in &mut self.post_ops {
             match op {
-                RuntimeBusOp::Dsp(chain) => (l, r) = chain.process_stereo(l, r, sr),
+                RuntimeBusOp::Dsp(chain) => {
+                    let ((nl, nr), p) = chain.process_stereo_with_activity(l, r, sr);
+                    l = nl;
+                    r = nr;
+                    dsp_peak = dsp_peak.max(p);
+                }
                 RuntimeBusOp::Send {
                     target_return,
                     gain,
@@ -863,7 +887,7 @@ impl FmodRuntimeBus {
                 }
             }
         }
-        (l, r)
+        ((l, r), dsp_peak)
     }
 }
 
@@ -1118,14 +1142,83 @@ struct DiscreteRuntimeInstrument {
     pitch_semitone_curves: Vec<FmodBoundCurve>,
 }
 
+impl DiscreteRuntimeInstrument {
+    #[inline]
+    fn eval_gain(&self, variant_idx: usize, p: &FmodEvalParams, extra_gain: f32) -> f32 {
+        let Some(chosen) = self.variants.get(variant_idx) else {
+            return 0.0;
+        };
+        let mut fade_gain = 1.0f32;
+        for fc in &self.fade_curves {
+            fade_gain *= sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
+        }
+        if fade_gain <= 1e-5 {
+            return 0.0;
+        }
+        let mut common_db = self.base_volume_db + chosen.volume_db;
+        if common_db <= -79.5 {
+            return 0.0;
+        }
+        for vc in &self.volume_db_curves {
+            let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+            if db <= -79.5 {
+                return 0.0;
+            }
+            common_db += db;
+        }
+        if common_db <= -79.5 {
+            return 0.0;
+        }
+        let route_lin = if self.output_track.is_some() {
+            1.0
+        } else if self.gain_paths.is_empty() {
+            if self.has_authored_routing { 0.0 } else { 1.0 }
+        } else {
+            let mut sum = 0.0f32;
+            for path in &self.gain_paths {
+                let mut pdb = path.base_volume_db;
+                let mut p_muted = pdb <= -79.5;
+                if !p_muted {
+                    for vc in &path.volume_db_curves {
+                        let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+                        if db <= -79.5 {
+                            p_muted = true;
+                            break;
+                        }
+                        pdb += db;
+                    }
+                }
+                if !p_muted && pdb > -79.5 {
+                    sum += db_to_linear(pdb.clamp(-80.0, 15.0));
+                }
+            }
+            sum
+        };
+        if route_lin <= 1e-5 {
+            return 0.0;
+        }
+        let gain = db_to_linear(common_db.clamp(-80.0, 12.0))
+            * route_lin.min(4.0)
+            * fade_gain
+            * extra_gain;
+        if gain > 1e-5 && gain.is_finite() {
+            gain
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DiscreteActiveVoice {
     inst_idx: usize,
     variant_idx: usize,
     phase: f64,
     gain: f32,
+    extra_gain: f32,
     pitch: f32,
     output_track: Option<usize>,
+    trigger_params: FmodEvalParams,
 }
 
 /// Full stereo, DSP-routed, zero-RT-allocation runtime for discrete FMOD Studio events
@@ -1325,8 +1418,9 @@ impl FmodDiscreteRuntime {
         self.reset_dsp_only();
     }
 
-    /// Updates live 3D listener bus/send curves (`distance`, `event cone angle`, etc.) while an
-    /// active discrete voice or its DSP tail is playing, preserving trigger-time discrete params.
+    /// Updates live 3D listener bus/send AND active-voice instrument curves (`distance`,
+    /// `event cone angle`, etc.) while an active discrete voice or its DSP tail is playing,
+    /// preserving each voice's trigger-time discrete controls (`exhaustpop`/`valve`/`gear`/`state`).
     pub fn update_listener_bus_gains(&mut self, live: &FmodEvalParams) {
         if !self.is_active() {
             return;
@@ -1341,6 +1435,14 @@ impl FmodDiscreteRuntime {
         }
         for r in &mut self.returns {
             r.update_gains(&p);
+        }
+        for v in self.active_voices.iter_mut().flatten() {
+            let mut vp = v.trigger_params;
+            vp.distance_m = live.distance_m;
+            vp.cone_angle_deg = live.cone_angle_deg;
+            vp.car_speed_kmh = live.car_speed_kmh;
+            vp.rpms = live.rpms;
+            v.gain = self.instruments[v.inst_idx].eval_gain(v.variant_idx, &vp, v.extra_gain);
         }
     }
 
@@ -1361,6 +1463,8 @@ impl FmodDiscreteRuntime {
     }
 
     /// Triggers all eligible instruments into the fixed RT stereo voice pool (zero allocs/frees).
+    /// Rejected triggers (no eligible/audible instruments) leave any existing active voices and
+    /// bus gains untouched.
     pub fn trigger(
         &mut self,
         p: &FmodEvalParams,
@@ -1370,12 +1474,6 @@ impl FmodDiscreteRuntime {
         let eg = sanitize_f32(extra_gain, 1.0).max(0.0);
         if eg <= 1e-6 {
             return false;
-        }
-        for t in &mut self.tracks {
-            t.update_gains(p);
-        }
-        for r in &mut self.returns {
-            r.update_gains(p);
         }
         let draw = sanitize_f32(random_draw_01, 0.0).clamp(0.0, 0.999999);
         let mut triggered = false;
@@ -1406,94 +1504,50 @@ impl FmodDiscreteRuntime {
                     break;
                 }
             }
+            let gain = inst.eval_gain(variant_idx, p, eg);
+            if gain <= 1e-5 {
+                continue;
+            }
             let chosen = &inst.variants[variant_idx];
-            let mut fade_gain = 1.0f32;
-            for fc in &inst.fade_curves {
-                fade_gain *= sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
-            }
-            if fade_gain <= 1e-5 {
-                continue;
-            }
-            let mut common_db = inst.base_volume_db + chosen.volume_db;
-            let mut muted = common_db <= -79.5;
-            if !muted {
-                for vc in &inst.volume_db_curves {
-                    let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
-                    if db <= -79.5 {
-                        muted = true;
-                        break;
-                    }
-                    common_db += db;
-                }
-            }
-            if muted || common_db <= -79.5 {
-                continue;
-            }
-            let route_lin = if inst.output_track.is_some() {
-                1.0
-            } else if inst.gain_paths.is_empty() {
-                if inst.has_authored_routing { 0.0 } else { 1.0 }
-            } else {
-                let mut sum = 0.0f32;
-                for path in &inst.gain_paths {
-                    let mut pdb = path.base_volume_db;
-                    let mut p_muted = pdb <= -79.5;
-                    if !p_muted {
-                        for vc in &path.volume_db_curves {
-                            let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
-                            if db <= -79.5 {
-                                p_muted = true;
-                                break;
-                            }
-                            pdb += db;
-                        }
-                    }
-                    if !p_muted && pdb > -79.5 {
-                        sum += db_to_linear(pdb.clamp(-80.0, 15.0));
-                    }
-                }
-                sum
-            };
-            if route_lin <= 1e-5 {
-                continue;
-            }
             let mut semitones = inst.base_pitch_semitones + chosen.pitch_semitones;
             for pc in &inst.pitch_semitone_curves {
                 semitones += sanitize_f32(pc.eval(p.get(&pc.param_name)), 0.0);
             }
             let pitch = 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0).clamp(0.25, 4.0);
-            let gain = db_to_linear(common_db.clamp(-80.0, 12.0))
-                * route_lin.min(4.0)
-                * fade_gain
-                * eg;
-            if gain > 1e-5 && gain.is_finite() {
-                let slot = self
-                    .active_voices
-                    .iter()
-                    .position(Option::is_none)
-                    .unwrap_or_else(|| {
-                        self.active_voices
-                            .iter()
-                            .enumerate()
-                            .max_by(|(_, a), (_, b)| {
-                                let pa = a.map_or(0.0, |v| v.phase);
-                                let pb = b.map_or(0.0, |v| v.phase);
-                                pa.total_cmp(&pb)
-                            })
-                            .map_or(0, |(i, _)| i)
-                    });
-                self.active_voices[slot] = Some(DiscreteActiveVoice {
-                    inst_idx,
-                    variant_idx,
-                    phase: 0.0,
-                    gain,
-                    pitch,
-                    output_track: inst.output_track,
+            let slot = self
+                .active_voices
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or_else(|| {
+                    self.active_voices
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| {
+                            let pa = a.map_or(0.0, |v| v.phase);
+                            let pb = b.map_or(0.0, |v| v.phase);
+                            pa.total_cmp(&pb)
+                        })
+                        .map_or(0, |(i, _)| i)
                 });
-                triggered = true;
-            }
+            self.active_voices[slot] = Some(DiscreteActiveVoice {
+                inst_idx,
+                variant_idx,
+                phase: 0.0,
+                gain,
+                extra_gain: eg,
+                pitch,
+                output_track: inst.output_track,
+                trigger_params: *p,
+            });
+            triggered = true;
         }
         if triggered {
+            for t in &mut self.tracks {
+                t.update_gains(p);
+            }
+            for r in &mut self.returns {
+                r.update_gains(p);
+            }
             self.last_trigger_params = *p;
             self.quiet_samples = 0;
             if self.has_dsp_tail {
@@ -1544,39 +1598,49 @@ impl FmodDiscreteRuntime {
             }
         }
 
+        let mut dsp_activity = 0.0f32;
         for (ti, track) in self.tracks.iter_mut().enumerate() {
-            let (pl, pr) = track.process_stereo(
+            let ((pl, pr), act) = track.process_stereo_with_activity(
                 self.track_acc[ti][0],
                 self.track_acc[ti][1],
                 sr,
                 &mut self.return_acc,
                 None,
             );
+            dsp_activity = dsp_activity.max(act);
             master[0] += pl;
             master[1] += pr;
         }
         for (ri, rbus) in self.returns.iter_mut().enumerate() {
-            let (pl, pr) = rbus.process_stereo(
+            let ((pl, pr), act) = rbus.process_stereo_with_activity(
                 self.return_acc[ri][0],
                 self.return_acc[ri][1],
                 sr,
                 &mut self.return_acc,
                 Some(ri),
             );
+            dsp_activity = dsp_activity.max(act);
             master[0] += pl;
             master[1] += pr;
         }
-        let (ml, mr) = self.master_pre_dsp.process_stereo(master[0], master[1], sr);
-        let (out_l, out_r) = self.master_post_dsp.process_stereo(ml, mr, sr);
+        let ((ml, mr), act_pre) = self
+            .master_pre_dsp
+            .process_stereo_with_activity(master[0], master[1], sr);
+        let ((out_l, out_r), act_post) = self
+            .master_post_dsp
+            .process_stereo_with_activity(ml, mr, sr);
+        dsp_activity = dsp_activity
+            .max(act_pre)
+            .max(act_post)
+            .max(out_l.abs().max(out_r.abs()));
 
         if produced_voice {
             self.quiet_samples = 0;
             self.tail_active = self.has_dsp_tail;
         } else if self.tail_active {
-            // Keep DSP tail alive as long as audible energy (> -120 dB) emerges within a full
-            // delay/comb round-trip window; once truly silent, clear delay state cleanly so a
-            // later retrigger never emits stale echo!
-            if out_l.abs().max(out_r.abs()) > 1e-6 {
+            // Track internal pre-fader DSP stage energy (`dsp_activity`) so listener distance
+            // attenuation on mutable bus faders never prematurely erases a live echo/reverb tail!
+            if dsp_activity > 1e-6 {
                 self.quiet_samples = 0;
             } else {
                 self.quiet_samples += 1;

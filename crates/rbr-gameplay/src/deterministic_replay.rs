@@ -133,7 +133,6 @@ pub fn simulate_rpl_deterministically(
     let est_frames = est_steps / sample_stride_steps + 2;
     let mut frames = Vec::with_capacity(est_frames.min(100_000));
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut accum_wheel_spin = [0.0f32; 4];
 
     // Frame 0 initial pose
     let mut last_sampled_fp = push_replay_sample(
@@ -142,7 +141,6 @@ pub fn simulate_rpl_deterministically(
         &sim,
         CarInputs::default(),
         0.0,
-        accum_wheel_spin,
     );
 
     let mut input_frames_simulated = 0usize;
@@ -192,11 +190,6 @@ pub fn simulate_rpl_deterministically(
             while tick_acc >= hz_u64 {
                 tick_acc -= hz_u64;
                 sim.step_fixed_once(stage, car_in);
-                for (acc, w) in accum_wheel_spin.iter_mut().zip(&sim.state.wheels) {
-                    if w.angular_velocity.is_finite() {
-                        *acc += w.angular_velocity * FIXED_DT;
-                    }
-                }
                 physics_steps_simulated += 1;
                 let pos = sim.state.cog_pos_phys;
                 distance_traveled_m += pos.distance(prev_pos);
@@ -210,7 +203,6 @@ pub fn simulate_rpl_deterministically(
                         &sim,
                         car_in,
                         t_s,
-                        accum_wheel_spin,
                     );
                 }
             }
@@ -229,7 +221,6 @@ pub fn simulate_rpl_deterministically(
             &sim,
             CarInputs::default(),
             duration_s,
-            accum_wheel_spin,
         );
     }
 
@@ -313,7 +304,6 @@ fn push_replay_sample(
     sim: &VehicleSim,
     inputs: CarInputs,
     time_s: f32,
-    accum_wheel_spin: [f32; 4],
 ) -> VehicleStateFingerprint {
     let st = &sim.state;
     let surface_id = st
@@ -336,7 +326,7 @@ fn push_replay_sample(
         steer: inputs.steer,
         handbrake: inputs.handbrake,
         wheel_steer: std::array::from_fn(|i| st.wheels[i].steer_angle),
-        wheel_spin: accum_wheel_spin,
+        wheel_spin: std::array::from_fn(|i| st.wheels[i].unwrapped_spin_angle),
         wheel_jounce: std::array::from_fn(|i| st.wheels[i].visual_jounce_z),
     };
     let fp = st.fingerprint();

@@ -18,12 +18,38 @@ pub const REPLAY_FLAG_HAS_WHEEL_GROUNDED: u8 = 0x10;
 /// (no `TAU` wrap aliasing at any speed or slip ratio).
 pub const REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN: u8 = 0x20;
 
+/// Projects a physics-space displacement `disp_phys` onto the car's forward axis (`rot * (0, -1, 0)`
+/// in RBR RH Z-up physics space). Returns `Some(signed_m)` when non-trivial (`|dot| > 1e-3`).
+#[must_use]
+pub fn signed_forward_displacement_phys(
+    orientation_xyzw: [f32; 4],
+    disp_phys: [f32; 3],
+) -> Option<f32> {
+    let [qx, qy, qz, qw] = orientation_xyzw;
+    let norm_sq = qx * qx + qy * qy + qz * qz + qw * qw;
+    if !norm_sq.is_finite() || norm_sq < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / norm_sq.sqrt();
+    let (qx, qy, qz, qw) = (qx * inv, qy * inv, qz * inv, qw * inv);
+    // `rot * (0, -1, 0)` = negative of column 1 of rotation matrix.
+    let fwd = [
+        2.0 * (qw * qz - qx * qy),
+        2.0 * (qx * qx + qz * qz) - 1.0,
+        -2.0 * (qy * qz + qw * qx),
+    ];
+    let dot = disp_phys[0] * fwd[0] + disp_phys[1] * fwd[1] + disp_phys[2] * fwd[2];
+    (dot.is_finite() && dot.abs() > 1e-3).then_some(dot)
+}
+
 /// Unwraps the angular wheel displacement `cur_rad - prev_rad` across a replay interval `dt_s`.
 ///
-/// - When `unwrapped_flag` is set (all recordings produced by `ReplayRecorder`) or either angle
-///   exceeds `[0, TAU]` (cumulative `.gho` / monotonic recordings), returns the exact direct delta.
-/// - For legacy recordings storing wrapped `[0, TAU)` angles, uses vehicle travel direction and
-///   `speed_kmh` to disambiguate wraps cleanly even when `|delta| > PI` (e.g. `160 km/h @ 30 Hz`).
+/// - When `unwrapped_flag` is set (all recordings produced by `ReplayRecorder` / `VehicleSim`) or
+///   either angle lies outside `[0, TAU]`, returns the exact direct delta.
+/// - For legacy recordings storing wrapped `[0, TAU)` angles, prefers signed pose displacement
+///   (`signed_motion_hint`), falls back to shortest-arc within the unambiguous half-turn regime
+///   (`< 0.9 * PI`) or when travel direction is ambiguous (e.g. Neutral without pose motion), and
+///   uses gear direction only to disambiguate multi-radian high-speed intervals.
 #[must_use]
 pub fn unwrap_replay_wheel_delta(
     prev_rad: f32,
@@ -32,6 +58,7 @@ pub fn unwrap_replay_wheel_delta(
     gear_idx: u8,
     dt_s: f32,
     unwrapped_flag: bool,
+    signed_motion_hint: Option<f32>,
 ) -> f32 {
     if !prev_rad.is_finite() || !cur_rad.is_finite() {
         return 0.0;
@@ -58,40 +85,32 @@ pub fn unwrap_replay_wheel_delta(
     } else {
         0.0
     };
+    let shortest =
+        (raw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
     if speed < 0.5 || dt <= 0.0 {
-        return (raw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-            - std::f32::consts::PI;
+        return shortest;
     }
     let expected_mag = (speed / 3.6 / 0.315) * dt;
-    if gear_idx == 0 {
-        let base = if raw <= 0.0 {
-            raw
-        } else {
-            raw - std::f32::consts::TAU
-        };
-        if expected_mag < std::f32::consts::TAU {
-            base
-        } else {
-            let k = ((-expected_mag - base) / std::f32::consts::TAU)
-                .round()
-                .min(0.0);
-            base + k * std::f32::consts::TAU
-        }
+    let dir_sign = if let Some(h) = signed_motion_hint
+        && h.is_finite()
+        && h.abs() > 1e-3
+    {
+        h.signum()
+    } else if expected_mag < std::f32::consts::PI * 0.90 {
+        // Unambiguous half-turn regime: shortest arc is exact for BOTH forward and backward
+        // motion (including neutral rollback, reverse, and 1st-gear hill rollback).
+        return shortest;
+    } else if gear_idx == 0 {
+        -1.0
+    } else if gear_idx >= 2 {
+        1.0
     } else {
-        let base = if raw >= 0.0 {
-            raw
-        } else {
-            raw + std::f32::consts::TAU
-        };
-        if expected_mag < std::f32::consts::TAU {
-            base
-        } else {
-            let k = ((expected_mag - base) / std::f32::consts::TAU)
-                .round()
-                .max(0.0);
-            base + k * std::f32::consts::TAU
-        }
-    }
+        // Neutral at high speed with no pose displacement cue: direction is ambiguous -> shortest arc.
+        return shortest;
+    };
+    let signed_expected = dir_sign * expected_mag;
+    let k = ((signed_expected - raw) / std::f32::consts::TAU).round();
+    raw + k * std::f32::consts::TAU
 }
 
 /// Metadata header for a saved rally replay / ghost run.
@@ -437,9 +456,22 @@ impl ReplayRecording {
 
         let avg_speed = 0.5 * (a.speed_kmh + b.speed_kmh);
         let unwrapped_pair = a.has_unwrapped_wheel_spin() && b.has_unwrapped_wheel_spin();
+        let disp_phys = [
+            b.car_origin_phys[0] - a.car_origin_phys[0],
+            b.car_origin_phys[1] - a.car_origin_phys[1],
+            b.car_origin_phys[2] - a.car_origin_phys[2],
+        ];
+        let fwd_hint = signed_forward_displacement_phys(a.orientation_xyzw, disp_phys);
         let lerp_angle_wrap = |a_rad: f32, b_rad: f32| -> f32 {
-            let delta =
-                unwrap_replay_wheel_delta(a_rad, b_rad, avg_speed, a.gear_idx, span, unwrapped_pair);
+            let delta = unwrap_replay_wheel_delta(
+                a_rad,
+                b_rad,
+                avg_speed,
+                a.gear_idx,
+                span,
+                unwrapped_pair,
+                fwd_hint,
+            );
             let both_wrapped = !unwrapped_pair
                 && (0.0..=std::f32::consts::TAU).contains(&a_rad)
                 && (0.0..=std::f32::consts::TAU).contains(&b_rad);
@@ -2007,6 +2039,34 @@ mod tests {
             mid_fast.wheel_grounded(),
             [false, false, false, false],
             "airborne packed wheel_grounded flags must override shallow -0.04 m jounce"
+        );
+
+        // Sol R3 #2: Legacy 30 Hz neutral rollback (`1.0 -> 0.7` rad @ 10.206 km/h, gear=1)
+        // must interpolate through midpoint `0.85` (NOT forward wrap `3.9916` / `203.55 km/h`!).
+        let f_rb0 = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0, 0.0, 0.0],
+            speed_kmh: 10.206,
+            gear_idx: 1,
+            flags: 0,
+            wheel_spin: [1.0; 4],
+            ..f0
+        };
+        let f_rb1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            car_origin_phys: [0.0, 0.0945, 0.0], // +Y is backward since car_fwd = (0, -1, 0)
+            wheel_spin: [0.7; 4],
+            ..f_rb0
+        };
+        let rb_rec = ReplayRecording {
+            header: fast_rec.header,
+            frames: vec![f_rb0, f_rb1],
+        };
+        let mid_rb = rb_rec.sample_at(0.5 / 30.0).expect("neutral rollback midpoint");
+        assert!(
+            (mid_rb.wheel_spin[0] - 0.85).abs() < 1e-4,
+            "neutral rollback midpoint must be 0.85 (not 3.9916!), got {:.6}",
+            mid_rb.wheel_spin[0]
         );
     }
 }

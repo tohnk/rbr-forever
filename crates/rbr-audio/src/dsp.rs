@@ -887,15 +887,24 @@ impl BusDspChain {
 
     #[inline]
     pub fn process(&mut self, x_in: f32, sample_rate: f32) -> f32 {
+        self.process_with_activity(x_in, sample_rate).0
+    }
+
+    /// Processes one sample and also returns the maximum internal stage magnitude observed across
+    /// all DSP stages (so discrete tail retirement tracks real pre-fader delay/reverb energy even
+    /// if a downstream gain or bus fader is muted).
+    #[inline]
+    pub fn process_with_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
         let mut x = if x_in.is_finite() { x_in } else { 0.0 };
         if self.defs.is_empty() {
-            return x;
+            return (x, x.abs());
         }
         // Single normalized rate invariant: avoids per-sample rebuilds below 8 kHz or on NaN SR.
         let sr = normalize_sample_rate(sample_rate);
         if (self.built_sr - sr).abs() > 0.5 {
             self.rebuild_for_sr(sr);
         }
+        let mut peak = 0.0f32;
         for stage in &mut self.stages {
             if !x.is_finite() {
                 x = 0.0;
@@ -988,12 +997,19 @@ impl BusDspChain {
                     let next_buf = x + delayed * *feedback;
                     buf[*pos] = if next_buf.is_finite() { next_buf } else { 0.0 };
                     *pos = if *pos + 1 >= buf.len() { 0 } else { *pos + 1 };
+                    peak = peak.max(delayed.abs());
                     x * *dry + delayed * *wet
                 }
                 DspStage::Reverb(rev) => rev.process(x),
             };
+            if x.is_finite() {
+                peak = peak.max(x.abs());
+            }
         }
-        if x.is_finite() { x } else { 0.0 }
+        (
+            if x.is_finite() { x } else { 0.0 },
+            if peak.is_finite() { peak } else { 0.0 },
+        )
     }
 }
 
@@ -1036,16 +1052,24 @@ impl StereoBusDspChain {
 
     #[inline]
     pub fn process_stereo(&mut self, l: f32, r: f32, sample_rate: f32) -> (f32, f32) {
+        self.process_stereo_with_activity(l, r, sample_rate).0
+    }
+
+    #[inline]
+    pub fn process_stereo_with_activity(
+        &mut self,
+        l: f32,
+        r: f32,
+        sample_rate: f32,
+    ) -> ((f32, f32), f32) {
         if self.is_empty() {
-            return (
-                if l.is_finite() { l } else { 0.0 },
-                if r.is_finite() { r } else { 0.0 },
-            );
+            let sl = if l.is_finite() { l } else { 0.0 };
+            let sr = if r.is_finite() { r } else { 0.0 };
+            return ((sl, sr), sl.abs().max(sr.abs()));
         }
-        (
-            self.left.process(l, sample_rate),
-            self.right.process(r, sample_rate),
-        )
+        let (ol, pl) = self.left.process_with_activity(l, sample_rate);
+        let (or, pr) = self.right.process_with_activity(r, sample_rate);
+        ((ol, or), pl.max(pr))
     }
 }
 

@@ -20,7 +20,7 @@ pub mod mixer;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -130,7 +130,9 @@ struct AtomicVehicleParams {
     speed_mps: AtomicU32,
     boost_norm: AtomicU32,
     wheel_speed_kmh: AtomicU32,
-    gear_idx: AtomicI32,
+    /// Generation-tagged gear token `pack_reset_token(gen_num, gear_idx)` so RT callbacks never
+    /// observe a stale pre-reset gear across any number of callbacks while a reset is in flight.
+    gear_token: AtomicU64,
     camera_distance_m: AtomicU32,
     camera_cone_deg: AtomicU32,
     tyre_slip: AtomicU32,
@@ -171,7 +173,7 @@ impl AtomicVehicleParams {
             speed_mps: AtomicU32::new(init.speed_mps.to_bits()),
             boost_norm: AtomicU32::new(init.boost_norm.to_bits()),
             wheel_speed_kmh: AtomicU32::new(init.wheel_speed_kmh.to_bits()),
-            gear_idx: AtomicI32::new(init.gear_idx),
+            gear_token: AtomicU64::new(pack_reset_token(0, init.gear_idx)),
             camera_distance_m: AtomicU32::new(init.camera_distance_m.to_bits()),
             camera_cone_deg: AtomicU32::new(init.camera_cone_deg.to_bits()),
             tyre_slip: AtomicU32::new(init.tyre_slip.to_bits()),
@@ -204,7 +206,7 @@ impl AtomicVehicleParams {
         }
     }
 
-    fn store(&self, p: AudioVehicleParams) {
+    fn store_with_gen(&self, p: AudioVehicleParams, gen_num: u64) {
         self.engine_rpm
             .store(sanitize_f32(p.engine_rpm, 1100.0).to_bits(), Ordering::Relaxed);
         self.throttle
@@ -217,7 +219,8 @@ impl AtomicVehicleParams {
             .store(sanitize_f32(p.boost_norm, 0.0).to_bits(), Ordering::Relaxed);
         self.wheel_speed_kmh
             .store(sanitize_f32(p.wheel_speed_kmh, 0.0).to_bits(), Ordering::Relaxed);
-        self.gear_idx.store(p.gear_idx, Ordering::Release);
+        self.gear_token
+            .store(pack_reset_token(gen_num, p.gear_idx), Ordering::Release);
         self.camera_distance_m.store(
             sanitize_f32(p.camera_distance_m, 4.5).to_bits(),
             Ordering::Relaxed,
@@ -320,7 +323,16 @@ impl AtomicVehicleParams {
         self.vehicle_paused.store(paused, Ordering::Relaxed);
     }
 
-    fn load(&self) -> AudioVehicleParams {
+    fn store_gear_with_gen(&self, gen_num: u64, gear_idx: i32) {
+        self.gear_token
+            .store(pack_reset_token(gen_num, gear_idx), Ordering::Release);
+    }
+
+    fn load_gear(&self) -> i32 {
+        unpack_reset_token(self.gear_token.load(Ordering::Acquire)).1
+    }
+
+    fn load_with_gen(&self) -> (AudioVehicleParams, u64) {
         let surface_class = SurfaceAudioClass::from_u8(self.surface_class.load(Ordering::Relaxed));
         let music_mode = match self.music_mode.load(Ordering::Relaxed) {
             1 => MusicMode::Frontend,
@@ -328,54 +340,58 @@ impl AtomicVehicleParams {
             3 => MusicMode::Replay,
             _ => MusicMode::Off,
         };
-        AudioVehicleParams {
-            engine_rpm: f32::from_bits(self.engine_rpm.load(Ordering::Relaxed)),
-            throttle: f32::from_bits(self.throttle.load(Ordering::Relaxed)),
-            brake: f32::from_bits(self.brake.load(Ordering::Relaxed)),
-            speed_mps: f32::from_bits(self.speed_mps.load(Ordering::Relaxed)),
-            boost_norm: f32::from_bits(self.boost_norm.load(Ordering::Relaxed)),
-            wheel_speed_kmh: f32::from_bits(self.wheel_speed_kmh.load(Ordering::Relaxed)),
-            gear_idx: self.gear_idx.load(Ordering::Acquire),
-            camera_distance_m: f32::from_bits(self.camera_distance_m.load(Ordering::Relaxed)),
-            camera_cone_deg: f32::from_bits(self.camera_cone_deg.load(Ordering::Relaxed)),
-            tyre_slip: f32::from_bits(self.tyre_slip.load(Ordering::Relaxed)),
-            grounded_ratio: f32::from_bits(self.grounded_ratio.load(Ordering::Relaxed)),
-            scrape_intensity: f32::from_bits(self.scrape_intensity.load(Ordering::Relaxed)),
-            water_depth: f32::from_bits(self.water_depth.load(Ordering::Relaxed)),
-            road_wetness: f32::from_bits(self.road_wetness.load(Ordering::Relaxed)),
-            rain_intensity: f32::from_bits(self.rain_intensity.load(Ordering::Relaxed)),
-            wind_ambient: f32::from_bits(self.wind_ambient.load(Ordering::Relaxed)),
-            crowd_level: f32::from_bits(self.crowd_level.load(Ordering::Relaxed)),
-            gravel_debris_rate: f32::from_bits(self.gravel_debris_rate.load(Ordering::Relaxed)),
-            wall_reflection_l: f32::from_bits(self.wall_reflection_l.load(Ordering::Relaxed)),
-            wall_reflection_r: f32::from_bits(self.wall_reflection_r.load(Ordering::Relaxed)),
-            doppler_ratio: f32::from_bits(self.doppler_ratio.load(Ordering::Relaxed)),
-            source_pan: f32::from_bits(self.source_pan.load(Ordering::Relaxed)),
-            surface_class,
-            interior_view: self.interior_view.load(Ordering::Relaxed),
-            music_mode,
-            vehicle_paused: self.vehicle_paused.load(Ordering::Relaxed),
-            master_volume: f32::from_bits(self.master_volume.load(Ordering::Relaxed)),
-            has_per_wheel_state: self.has_per_wheel_state.load(Ordering::Relaxed),
-            wheel_speeds_kmh: std::array::from_fn(|i| {
-                f32::from_bits(self.wheel_speeds_kmh[i].load(Ordering::Relaxed))
-            }),
-            wheel_grounded: std::array::from_fn(|i| {
-                self.wheel_grounded[i].load(Ordering::Relaxed)
-            }),
-            wheel_surfaces: std::array::from_fn(|i| {
-                SurfaceAudioClass::from_u8(self.wheel_surfaces[i].load(Ordering::Relaxed))
-            }),
-            wheel_slips: std::array::from_fn(|i| {
-                f32::from_bits(self.wheel_slips[i].load(Ordering::Relaxed))
-            }),
-            wheel_pans: std::array::from_fn(|i| {
-                f32::from_bits(self.wheel_pans[i].load(Ordering::Relaxed))
-            }),
-            replay_track_idx: self.replay_track_idx.load(Ordering::Relaxed),
-            starter_active: self.starter_active.load(Ordering::Relaxed),
-            engine_running: self.engine_running.load(Ordering::Relaxed),
-        }
+        let (param_gen, gear_idx) = unpack_reset_token(self.gear_token.load(Ordering::Acquire));
+        (
+            AudioVehicleParams {
+                engine_rpm: f32::from_bits(self.engine_rpm.load(Ordering::Relaxed)),
+                throttle: f32::from_bits(self.throttle.load(Ordering::Relaxed)),
+                brake: f32::from_bits(self.brake.load(Ordering::Relaxed)),
+                speed_mps: f32::from_bits(self.speed_mps.load(Ordering::Relaxed)),
+                boost_norm: f32::from_bits(self.boost_norm.load(Ordering::Relaxed)),
+                wheel_speed_kmh: f32::from_bits(self.wheel_speed_kmh.load(Ordering::Relaxed)),
+                gear_idx,
+                camera_distance_m: f32::from_bits(self.camera_distance_m.load(Ordering::Relaxed)),
+                camera_cone_deg: f32::from_bits(self.camera_cone_deg.load(Ordering::Relaxed)),
+                tyre_slip: f32::from_bits(self.tyre_slip.load(Ordering::Relaxed)),
+                grounded_ratio: f32::from_bits(self.grounded_ratio.load(Ordering::Relaxed)),
+                scrape_intensity: f32::from_bits(self.scrape_intensity.load(Ordering::Relaxed)),
+                water_depth: f32::from_bits(self.water_depth.load(Ordering::Relaxed)),
+                road_wetness: f32::from_bits(self.road_wetness.load(Ordering::Relaxed)),
+                rain_intensity: f32::from_bits(self.rain_intensity.load(Ordering::Relaxed)),
+                wind_ambient: f32::from_bits(self.wind_ambient.load(Ordering::Relaxed)),
+                crowd_level: f32::from_bits(self.crowd_level.load(Ordering::Relaxed)),
+                gravel_debris_rate: f32::from_bits(self.gravel_debris_rate.load(Ordering::Relaxed)),
+                wall_reflection_l: f32::from_bits(self.wall_reflection_l.load(Ordering::Relaxed)),
+                wall_reflection_r: f32::from_bits(self.wall_reflection_r.load(Ordering::Relaxed)),
+                doppler_ratio: f32::from_bits(self.doppler_ratio.load(Ordering::Relaxed)),
+                source_pan: f32::from_bits(self.source_pan.load(Ordering::Relaxed)),
+                surface_class,
+                interior_view: self.interior_view.load(Ordering::Relaxed),
+                music_mode,
+                vehicle_paused: self.vehicle_paused.load(Ordering::Relaxed),
+                master_volume: f32::from_bits(self.master_volume.load(Ordering::Relaxed)),
+                has_per_wheel_state: self.has_per_wheel_state.load(Ordering::Relaxed),
+                wheel_speeds_kmh: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_speeds_kmh[i].load(Ordering::Relaxed))
+                }),
+                wheel_grounded: std::array::from_fn(|i| {
+                    self.wheel_grounded[i].load(Ordering::Relaxed)
+                }),
+                wheel_surfaces: std::array::from_fn(|i| {
+                    SurfaceAudioClass::from_u8(self.wheel_surfaces[i].load(Ordering::Relaxed))
+                }),
+                wheel_slips: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_slips[i].load(Ordering::Relaxed))
+                }),
+                wheel_pans: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_pans[i].load(Ordering::Relaxed))
+                }),
+                replay_track_idx: self.replay_track_idx.load(Ordering::Relaxed),
+                starter_active: self.starter_active.load(Ordering::Relaxed),
+                engine_running: self.engine_running.load(Ordering::Relaxed),
+            },
+            param_gen,
+        )
     }
 }
 
@@ -505,9 +521,14 @@ impl AudioMailbox {
         drop(to_drop);
     }
 
+    #[inline]
+    fn current_generation(&self) -> u64 {
+        unpack_reset_token(self.reset_token.load(Ordering::Acquire)).0
+    }
+
     /// Producer-side stage reset: locks `inner`, advances generation, purges ALL pre-reset
     /// Stage/CoDriver commands, publishes `(new_gen, gear_idx)` atomically via `reset_token`,
-    /// and updates `shared_params.gear_idx` (Release) before unlocking.
+    /// and tags `shared_params.gear_token` with `(new_gen, gear_idx)` (Release) before unlocking.
     fn request_stage_reset_with_gear(&self, gear_idx: i32, shared_params: &AtomicVehicleParams) {
         let mut to_drop: Vec<Arc<AudioClip>> = Vec::new();
         if let Ok(mut inner) = self.inner.lock() {
@@ -529,9 +550,9 @@ impl AudioMailbox {
                 }
             }
             inner.queue = kept;
-            self.reset_token
-                .store(pack_reset_token(next_gen, gear_idx), Ordering::Release);
-            shared_params.gear_idx.store(gear_idx, Ordering::Release);
+            let tok = pack_reset_token(next_gen, gear_idx);
+            self.reset_token.store(tok, Ordering::Release);
+            shared_params.gear_token.store(tok, Ordering::Release);
         } else {
             // Poison fallback: advance generation & publish destination gear atomically.
             let (prev_gen, _) = unpack_reset_token(self.reset_token.load(Ordering::Acquire));
@@ -539,9 +560,9 @@ impl AudioMailbox {
             if next_gen == 0 {
                 next_gen = 1;
             }
-            self.reset_token
-                .store(pack_reset_token(next_gen, gear_idx), Ordering::Release);
-            shared_params.gear_idx.store(gear_idx, Ordering::Release);
+            let tok = pack_reset_token(next_gen, gear_idx);
+            self.reset_token.store(tok, Ordering::Release);
+            shared_params.gear_token.store(tok, Ordering::Release);
         }
         drop(to_drop);
     }
@@ -579,11 +600,12 @@ fn sync_mixer_inputs(
     shared_params: &AtomicVehicleParams,
     mailbox: &AudioMailbox,
 ) {
-    // 1. Load `shared_params` (Acquire on `gear_idx`) BEFORE loading `reset_token` (Acquire).
-    //    Because `request_stage_reset_with_gear` writes `reset_token` BEFORE `shared_params.gear_idx`
-    //    (Release), any callback observing a post-reset `gear_idx` is guaranteed to observe the new
-    //    `target_gen` and align FMOD `last_gear_idx = target_gear` without emitting a false shift!
-    let mut params = shared_params.load();
+    // 1. Load generation-tagged `shared_params` (Acquire on `gear_token`) BEFORE `reset_token` (Acquire).
+    //    Because `request_stage_reset_with_gear` writes `reset_token` BEFORE `shared_params.gear_token`
+    //    (Release), any callback observing a post-reset `gear_token` observes `target_gen`, AND any
+    //    number of callbacks running while the producer is paused between `reset_token` and
+    //    `gear_token` see `param_gen != applied_gen` and hold `target_gear` with zero false shifts!
+    let (mut params, param_gen) = shared_params.load_with_gen();
     let mut applied_gen = mailbox.applied_reset_generation.load(Ordering::Relaxed);
     let (target_gen, target_gear) = unpack_reset_token(mailbox.reset_token.load(Ordering::Acquire));
     if target_gen != applied_gen {
@@ -595,6 +617,9 @@ fn sync_mixer_inputs(
             .applied_reset_generation
             .store(applied_gen, Ordering::Release);
     } else {
+        if param_gen != applied_gen {
+            params.gear_idx = target_gear;
+        }
         mixer.set_params(params);
     }
 
@@ -602,7 +627,7 @@ fn sync_mixer_inputs(
     if let Ok(mut inner) = mailbox.inner.try_lock() {
         if inner.current_generation != applied_gen {
             let reset_gear = inner.reset_gear_idx;
-            let mut fresh = shared_params.load();
+            let (mut fresh, _) = shared_params.load_with_gen();
             fresh.gear_idx = reset_gear;
             mixer.set_params(fresh);
             mixer.reset_stage_state_with_gear(reset_gear);
@@ -943,26 +968,36 @@ impl AudioEngine {
     pub fn set_music_mode(&mut self, mode: MusicMode) {
         self.mailbox.try_reclaim_off_thread();
         let entering_replay = mode == MusicMode::Replay && self.music_mode != MusicMode::Replay;
-        if entering_replay
-            && let Some(chosen) = self
-                .sound_music_cfg
-                .select_replay_track(
-                    self.replay_stage_slot,
-                    self.replay_seed,
-                    self.prev_replay_track.as_deref(),
-                )
-                .map(str::to_string)
-        {
-            let idx = self
-                .replay_track_paths
-                .iter()
-                .position(|p| p.eq_ignore_ascii_case(&chosen))
-                .unwrap_or(0) as u16;
-            self.active_replay_track_idx = idx;
-            self.shared_params.set_replay_track_idx(idx);
-            self.prev_replay_track = Some(chosen.clone());
-            self.replay_music_track = Some(chosen);
-            self.replay_seed = self.replay_seed.wrapping_add(17);
+        if entering_replay {
+            if self.replay_track_paths.is_empty() {
+                self.replay_music_track = None;
+            } else {
+                let selected = self
+                    .sound_music_cfg
+                    .select_replay_track(
+                        self.replay_stage_slot,
+                        self.replay_seed,
+                        self.prev_replay_track.as_deref(),
+                    )
+                    .and_then(|chosen| {
+                        self.replay_track_paths
+                            .iter()
+                            .position(|p| p.eq_ignore_ascii_case(chosen))
+                            .map(|idx| (idx, chosen.to_string()))
+                    })
+                    .or_else(|| {
+                        self.replay_track_paths
+                            .first()
+                            .map(|p| (0usize, p.clone()))
+                    });
+                if let Some((idx, chosen)) = selected {
+                    self.active_replay_track_idx = idx as u16;
+                    self.shared_params.set_replay_track_idx(idx as u16);
+                    self.prev_replay_track = Some(chosen.clone());
+                    self.replay_music_track = Some(chosen);
+                    self.replay_seed = self.replay_seed.wrapping_add(17);
+                }
+            }
         }
         self.music_mode = mode;
         self.shared_params.set_music_mode(mode);
@@ -1325,44 +1360,48 @@ impl AudioEngine {
             0.0
         };
 
-        self.shared_params.store(AudioVehicleParams {
-            engine_rpm: sanitize_f32(vehicle.engine_rpm, 1100.0),
-            throttle: self.last_throttle,
-            brake: sanitize_f32(inputs.brake, 0.0).clamp(0.0, 1.0),
-            speed_mps,
-            boost_norm,
-            wheel_speed_kmh: avg_wheel_kmh,
-            gear_idx: vehicle.gear_idx as i32,
-            camera_distance_m: sanitize_f32(camera_distance_m, 4.5).clamp(0.0, 1500.0),
-            camera_cone_deg: sanitize_f32(camera_cone_deg, 0.0).clamp(0.0, 180.0),
-            tyre_slip,
-            grounded_ratio,
-            scrape_intensity,
-            water_depth,
-            road_wetness: sanitize_f32(vehicle.road_wetness, 0.0).clamp(0.0, 1.0),
-            rain_intensity: self.rain_intensity,
-            wind_ambient: self.wind_ambient,
-            crowd_level: self.crowd_level,
-            gravel_debris_rate,
-            wall_reflection_l: self.wall_reflection_l,
-            wall_reflection_r: self.wall_reflection_r,
-            doppler_ratio: self.doppler_ratio,
-            surface_class: dominant_surf,
-            interior_view,
-            music_mode: self.music_mode,
-            vehicle_paused: self.vehicle_paused,
-            master_volume: if self.muted { 0.0 } else { 0.85 },
-            has_per_wheel_state: true,
-            wheel_speeds_kmh,
-            wheel_grounded,
-            wheel_surfaces,
-            wheel_slips,
-            wheel_pans,
-            replay_track_idx: self.active_replay_track_idx,
-            starter_active: vehicle.starter_active,
-            engine_running: !vehicle.stalled && !vehicle.hydrolocked,
-            source_pan: sanitize_f32(source_pan, 0.0).clamp(-1.0, 1.0),
-        });
+        let cur_gen = self.mailbox.current_generation();
+        self.shared_params.store_with_gen(
+            AudioVehicleParams {
+                engine_rpm: sanitize_f32(vehicle.engine_rpm, 1100.0),
+                throttle: self.last_throttle,
+                brake: sanitize_f32(inputs.brake, 0.0).clamp(0.0, 1.0),
+                speed_mps,
+                boost_norm,
+                wheel_speed_kmh: avg_wheel_kmh,
+                gear_idx: vehicle.gear_idx as i32,
+                camera_distance_m: sanitize_f32(camera_distance_m, 4.5).clamp(0.0, 1500.0),
+                camera_cone_deg: sanitize_f32(camera_cone_deg, 0.0).clamp(0.0, 180.0),
+                tyre_slip,
+                grounded_ratio,
+                scrape_intensity,
+                water_depth,
+                road_wetness: sanitize_f32(vehicle.road_wetness, 0.0).clamp(0.0, 1.0),
+                rain_intensity: self.rain_intensity,
+                wind_ambient: self.wind_ambient,
+                crowd_level: self.crowd_level,
+                gravel_debris_rate,
+                wall_reflection_l: self.wall_reflection_l,
+                wall_reflection_r: self.wall_reflection_r,
+                doppler_ratio: self.doppler_ratio,
+                surface_class: dominant_surf,
+                interior_view,
+                music_mode: self.music_mode,
+                vehicle_paused: self.vehicle_paused,
+                master_volume: if self.muted { 0.0 } else { 0.85 },
+                has_per_wheel_state: true,
+                wheel_speeds_kmh,
+                wheel_grounded,
+                wheel_surfaces,
+                wheel_slips,
+                wheel_pans,
+                replay_track_idx: self.active_replay_track_idx,
+                starter_active: vehicle.starter_active,
+                engine_running: !vehicle.stalled && !vehicle.hydrolocked,
+                source_pan: sanitize_f32(source_pan, 0.0).clamp(-1.0, 1.0),
+            },
+            cur_gen,
+        );
     }
 
     /// Updates continuous engine and tyre roll audio from a full recorded replay telemetry frame
@@ -1390,44 +1429,48 @@ impl AudioEngine {
             .find_map(|(&g, &s)| g.then_some(s))
             .unwrap_or(frame.wheel_surfaces[0]);
 
-        self.shared_params.store(AudioVehicleParams {
-            engine_rpm: rpm,
-            throttle,
-            brake,
-            speed_mps,
-            boost_norm: ((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle,
-            wheel_speed_kmh: avg_wheel_kmh,
-            gear_idx: frame.gear_idx,
-            camera_distance_m: sanitize_f32(frame.camera_distance_m, 4.5).clamp(0.0, 1500.0),
-            camera_cone_deg: sanitize_f32(frame.camera_cone_deg, 0.0).clamp(0.0, 180.0),
-            tyre_slip: 0.0,
-            grounded_ratio,
-            scrape_intensity: 0.0,
-            water_depth: 0.0,
-            road_wetness: 0.0,
-            rain_intensity: self.rain_intensity,
-            wind_ambient: self.wind_ambient,
-            crowd_level: self.crowd_level,
-            gravel_debris_rate: 0.0,
-            wall_reflection_l: self.wall_reflection_l,
-            wall_reflection_r: self.wall_reflection_r,
-            doppler_ratio: sanitize_f32(frame.doppler_ratio, 1.0).clamp(0.70, 1.40),
-            surface_class: dominant_surf,
-            interior_view: frame.interior_view,
-            music_mode: self.music_mode,
-            vehicle_paused: frame.paused,
-            master_volume: if self.muted { 0.0 } else { 0.80 },
-            has_per_wheel_state: true,
-            wheel_speeds_kmh,
-            wheel_grounded: frame.wheel_grounded,
-            wheel_surfaces: frame.wheel_surfaces,
-            wheel_slips: [0.0; 4],
-            wheel_pans: frame.wheel_pans,
-            replay_track_idx: self.active_replay_track_idx,
-            starter_active: false,
-            engine_running: rpm > 200.0,
-            source_pan: sanitize_f32(frame.source_pan, 0.0).clamp(-1.0, 1.0),
-        });
+        let cur_gen = self.mailbox.current_generation();
+        self.shared_params.store_with_gen(
+            AudioVehicleParams {
+                engine_rpm: rpm,
+                throttle,
+                brake,
+                speed_mps,
+                boost_norm: ((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle,
+                wheel_speed_kmh: avg_wheel_kmh,
+                gear_idx: frame.gear_idx,
+                camera_distance_m: sanitize_f32(frame.camera_distance_m, 4.5).clamp(0.0, 1500.0),
+                camera_cone_deg: sanitize_f32(frame.camera_cone_deg, 0.0).clamp(0.0, 180.0),
+                tyre_slip: 0.0,
+                grounded_ratio,
+                scrape_intensity: 0.0,
+                water_depth: 0.0,
+                road_wetness: 0.0,
+                rain_intensity: self.rain_intensity,
+                wind_ambient: self.wind_ambient,
+                crowd_level: self.crowd_level,
+                gravel_debris_rate: 0.0,
+                wall_reflection_l: self.wall_reflection_l,
+                wall_reflection_r: self.wall_reflection_r,
+                doppler_ratio: sanitize_f32(frame.doppler_ratio, 1.0).clamp(0.70, 1.40),
+                surface_class: dominant_surf,
+                interior_view: frame.interior_view,
+                music_mode: self.music_mode,
+                vehicle_paused: frame.paused,
+                master_volume: if self.muted { 0.0 } else { 0.80 },
+                has_per_wheel_state: true,
+                wheel_speeds_kmh,
+                wheel_grounded: frame.wheel_grounded,
+                wheel_surfaces: frame.wheel_surfaces,
+                wheel_slips: [0.0; 4],
+                wheel_pans: frame.wheel_pans,
+                replay_track_idx: self.active_replay_track_idx,
+                starter_active: false,
+                engine_running: rpm > 200.0,
+                source_pan: sanitize_f32(frame.source_pan, 0.0).clamp(-1.0, 1.0),
+            },
+            cur_gen,
+        );
     }
 
     /// Legacy compatibility wrapper for minimal replay telemetry callers.
@@ -1512,9 +1555,9 @@ impl AudioEngine {
                         // Shared with `FmodBankSynth::step_shift_recurrence` (`0x14000aa00`):
                         // publishing `gear_idx` ensures rapid shifts follow the exact daemon
                         // debounce recurrence and trigger `gear_int`/`gear_ext` on the accepted block.
+                        let cur_gen = self.mailbox.current_generation();
                         self.shared_params
-                            .gear_idx
-                            .store(*new_gear as i32, Ordering::Relaxed);
+                            .store_gear_with_gen(cur_gen, *new_gear as i32);
                     } else if !self.sfx.dogring.is_empty() {
                         let idx = self.next_idx(self.sfx.dogring.len());
                         let clip = Arc::clone(&self.sfx.dogring[idx]);
@@ -1583,7 +1626,7 @@ impl AudioEngine {
 
     /// Full ordered stage audio reset preserving the currently published `gear_idx`.
     pub fn reset_stage_audio(&mut self) {
-        let cur_gear = self.shared_params.gear_idx.load(Ordering::Acquire);
+        let cur_gear = self.shared_params.load_gear();
         self.reset_stage_audio_with_gear(cur_gear);
     }
 
@@ -1830,7 +1873,8 @@ fn load_ambient_clips(
         }
     }
     if music_replay_tracks.is_empty()
-        && let Some(cy) = load_dat_stereo_clip(dat, "music/cy.ogg")
+        && let Some(cy) = load_stereo_clip_opt(&game_root.join("Audio/Music/cy.ogg"))
+            .or_else(|| load_dat_stereo_clip(dat, "music/cy.ogg"))
     {
         replay_track_paths.push("Audio/Music/cy.ogg".to_string());
         music_replay_tracks.push(cy);
@@ -1841,18 +1885,20 @@ fn load_ambient_clips(
         replay_track_paths.push(music_cfg.frontend_track.clone());
         music_replay_tracks.push(fe);
     }
-    // Prune unplayable/empty entries from `music_cfg` so `select_replay_track` always resolves
-    // strictly to a playable track present at the exact aligned index in `music_replay_tracks`.
-    if !replay_track_paths.is_empty() {
-        music_cfg
-            .replay_numbered_tracks
-            .retain(|(_, p)| replay_track_paths.iter().any(|ok| ok.eq_ignore_ascii_case(p)));
-        music_cfg
-            .replay_tracks
-            .retain(|p| replay_track_paths.iter().any(|ok| ok.eq_ignore_ascii_case(p)));
-        if music_cfg.replay_tracks.is_empty() && music_cfg.replay_numbered_tracks.is_empty() {
-            music_cfg.replay_tracks = replay_track_paths.clone();
-        }
+    // Always prune unplayable/empty entries from `music_cfg` (even when zero playable tracks exist)
+    // so `select_replay_track` never reports an unplayable track and always maps 1-to-1 into
+    // `music_replay_tracks`.
+    music_cfg
+        .replay_numbered_tracks
+        .retain(|(_, p)| replay_track_paths.iter().any(|ok| ok.eq_ignore_ascii_case(p)));
+    music_cfg
+        .replay_tracks
+        .retain(|p| replay_track_paths.iter().any(|ok| ok.eq_ignore_ascii_case(p)));
+    if !replay_track_paths.is_empty()
+        && music_cfg.replay_tracks.is_empty()
+        && music_cfg.replay_numbered_tracks.is_empty()
+    {
+        music_cfg.replay_tracks = replay_track_paths.clone();
     }
     let music_replay_stereo = music_replay_tracks.first().cloned();
 
@@ -2341,7 +2387,7 @@ mod tests {
         assert_eq!(mixer.params.gear_idx, 2);
 
         // Simulate the exact race window where `reset_token` publishes `(gen=1, gear=4)` BEFORE
-        // `shared.gear_idx` finishes updating from `2` to `4`!
+        // `shared.gear_token` finishes updating from `(gen=0, gear=2)` to `(gen=1, gear=4)`!
         mailbox
             .reset_token
             .store(pack_reset_token(1, 4), Ordering::Release);
@@ -2350,20 +2396,33 @@ mod tests {
             inner.current_generation = 1;
             inner.reset_gear_idx = 4;
         }
+        // Callback #1 sees `target_gen (1) != applied_gen (0)` -> aligns to gear 4.
         sync_mixer_inputs(&mut mixer, &shared, &mailbox);
         assert_eq!(
             mixer.params.gear_idx, 4,
-            "RT reset must apply destination gear 4 from reset_token even if shared_params still held stale gear 2"
+            "RT callback #1 must apply destination gear 4 from reset_token even if shared_params still held stale gear 2"
+        );
+        // Callback #2 runs BEFORE producer completes `shared.gear_token` write (Sol R3 #1):
+        // MUST STILL hold gear 4 (never revert to stale gen-0 gear 2!).
+        sync_mixer_inputs(&mut mixer, &shared, &mailbox);
+        assert_eq!(
+            mixer.params.gear_idx, 4,
+            "RT callback #2 before gear_token publication must keep destination gear 4 (no 4->2 revert!)"
         );
 
-        // Now complete producer write of `shared.gear_idx = 4` and verify subsequent steady sync holds 4.
-        shared.gear_idx.store(4, Ordering::Release);
+        // Now complete producer write of `shared.gear_token = (gen=1, gear=4)` and verify subsequent
+        // real post-reset shift to `(gen=1, gear=5)` IS accepted.
+        shared.store_gear_with_gen(1, 4);
         sync_mixer_inputs(&mut mixer, &shared, &mailbox);
         assert_eq!(mixer.params.gear_idx, 4);
 
-        // Standard API `request_stage_reset_with_gear(5, &shared)` updates both atomically.
-        mailbox.request_stage_reset_with_gear(5, &shared);
+        shared.store_gear_with_gen(1, 5);
         sync_mixer_inputs(&mut mixer, &shared, &mailbox);
         assert_eq!(mixer.params.gear_idx, 5);
+
+        // Standard API `request_stage_reset_with_gear(3, &shared)` updates both atomically.
+        mailbox.request_stage_reset_with_gear(3, &shared);
+        sync_mixer_inputs(&mut mixer, &shared, &mailbox);
+        assert_eq!(mixer.params.gear_idx, 3);
     }
 }

@@ -3774,6 +3774,311 @@ fn r3_closes_all_six_signoff_r2_findings() {
     }
 }
 
+#[test]
+fn r4_closes_all_signoff_r3_findings() {
+    let root = game_root();
+
+    // ------------------------------------------------------------------------
+    // R3 #4: Shipped `DS3_R1.bank` `backfire_ext` (instrument-level `distance` curve)
+    //        updates mid-cue when the listener moves from 5 m to 500 m via AudioEngine!
+    // ------------------------------------------------------------------------
+    if root.join("AudioFMOD/DS3_R1.bank").is_file() {
+        let run_ds3 = |move_far_mid_cue: bool, start_far: bool| {
+            let mut ae = AudioEngine::new_for_slot(&root, None, "DS3_R1", true);
+            assert!(
+                ae.fmod_bank
+                    .as_ref()
+                    .is_some_and(|b| b.bank_name.eq_ignore_ascii_case("DS3_R1.bank")),
+                "expected DS3_R1.bank, got {:?}",
+                ae.fmod_bank
+            );
+            ae.set_environment_audio(0.0, 0.0, 0.0);
+            let v_off = VehicleState {
+                engine_rpm: 0.0,
+                stalled: true,
+                starter_active: false,
+                gear_idx: 1,
+                ..VehicleState::default()
+            };
+            let d0 = if start_far { 500.0 } else { 5.0 };
+            ae.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, d0, 0.0);
+            ae.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
+            let _head = ae.mix_offline(512);
+            if move_far_mid_cue {
+                ae.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 0.0);
+            }
+            let tail = ae.mix_offline(9600);
+            rms(&tail)
+        };
+        let steady_near = run_ds3(false, false);
+        let steady_far = run_ds3(false, true);
+        let moved_far = run_ds3(true, false);
+        assert!(
+            steady_near > 0.01 && steady_far < 1e-6 && moved_far < steady_near * 0.2,
+            "DS3_R1 backfire_ext instrument distance curve must refresh mid-cue: near={steady_near:.6} far={steady_far:.6} moved={moved_far:.6}"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // R3 #5 & Bonus:
+    // (a) Distance-muting a track bus fader MUST NOT erase a live pre-fader Echo tail!
+    // (b) A rejected trigger MUST NOT mutate an existing active voice's bus gains!
+    // ------------------------------------------------------------------------
+    {
+        let echo_fx = FmodBusEffect {
+            guid: make_guid(160),
+            dsp_type: 6,
+            bypassed: false,
+            kind: FmodDspEffectKind::Echo {
+                delay_ms: 500.0,
+                feedback_pct: 90.0,
+                dry_db: -80.0,
+                wet_db: 0.0,
+            },
+        };
+        let dist_curve = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: -80.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let mut dpool = HashMap::new();
+        let mut imp = vec![0.0f32; 16];
+        imp[0] = 0.8;
+        dpool.insert((0, 0), make_pcm_loop(48_000, imp));
+        dpool.insert((0, 1), make_pcm_loop(48_000, vec![0.8; 256]));
+        let g_tr = make_guid(161);
+        let dgraph = FmodEventGraph {
+            guid: make_guid(162),
+            path: "event:/prefader_echo_mute_test".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![
+                FmodLayerInstrument {
+                    samples: vec![FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 0,
+                        sample_name: "imp".to_string(),
+                        weight: 100.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    }],
+                    is_playlist: false,
+                    range_gates: vec![("state".to_string(), 0.5, 1.0)],
+                    looping: false,
+                    loop_count: 0,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: g_tr,
+                    has_authored_routing: true,
+                    pitch_semitone_curves: Vec::new(),
+                },
+                FmodLayerInstrument {
+                    samples: vec![FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 1,
+                        sample_name: "tone".to_string(),
+                        weight: 100.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    }],
+                    is_playlist: false,
+                    range_gates: vec![("state".to_string(), 0.2, 0.4)],
+                    looping: false,
+                    loop_count: 0,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: g_tr,
+                    has_authored_routing: true,
+                    pitch_semitone_curves: Vec::new(),
+                },
+            ],
+            bus_effects: Vec::new(),
+            track_buses: vec![FmodBusNode {
+                guid: g_tr,
+                pre_ops: vec![FmodBusOp::Dsp(echo_fx)],
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: 0.0,
+                volume_db_curves: vec![dist_curve],
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+
+        // (a) Trigger near, mute via distance=500 during [1, 36000), return near at 36000 ->
+        //     sample 48000 (1.0 s) MUST still emit `0.8 * 0.9 = 0.72` (NOT wiped to 0.0)!
+        let mut drt = rbr_audio::FmodDiscreteRuntime::from_graph(&dgraph, &dpool, 48_000.0).unwrap();
+        let p_near = FmodEvalParams {
+            state: 0.8,
+            distance_m: 0.0,
+            ..Default::default()
+        };
+        let p_far = FmodEvalParams {
+            distance_m: 500.0,
+            ..p_near
+        };
+        assert!(drt.trigger(&p_near, 0.0, 1.0));
+        let mut at_1s = 0.0f32;
+        for i in 0..=48_000 {
+            if i == 1 {
+                drt.update_listener_bus_gains(&p_far);
+            } else if i == 36_000 {
+                drt.update_listener_bus_gains(&p_near);
+            }
+            let (l, _) = drt.next_stereo_sample(48_000.0, 1.0);
+            if i == 48_000 {
+                at_1s = l;
+            }
+        }
+        assert!(
+            (at_1s - 0.72).abs() < 1e-4,
+            "distance-muting fader must NOT erase live pre-fader Echo tail: expected 0.72, got {at_1s:.6}"
+        );
+
+        // (b) Rejected trigger (`state = 0.0` ineligible, `distance_m = 500.0`) MUST NOT zero out
+        //     an existing active voice's bus gains!
+        let mut drt2 = rbr_audio::FmodDiscreteRuntime::from_graph(&dgraph, &dpool, 48_000.0).unwrap();
+        let p_tone = FmodEvalParams {
+            state: 0.3,
+            distance_m: 0.0,
+            ..Default::default()
+        };
+        assert!(drt2.trigger(&p_tone, 0.0, 1.0));
+        // Advance 24000 samples (so tone finishes -> wait: sample 0..255 with dry=-80dB; check with dry=0dB via separate check below).
+        let _ = drt2.next_stereo_sample(48_000.0, 1.0);
+        let p_reject = FmodEvalParams {
+            state: 0.0, // ineligible!
+            distance_m: 500.0,
+            ..Default::default()
+        };
+        assert!(!drt2.trigger(&p_reject, 0.0, 1.0));
+        // Even without calling `update_listener_bus_gains`, sample 24000 (first echo of tone[0]=0.8) MUST stay `0.8` (not muted to 0.0 by rejected trigger!).
+        let mut echo0 = 0.0f32;
+        for i in 1..=24_000 {
+            let (l, _) = drt2.next_stereo_sample(48_000.0, 1.0);
+            if i == 24_000 {
+                echo0 = l;
+            }
+        }
+        assert!(
+            (echo0 - 0.8).abs() < 1e-4,
+            "rejected trigger must not mute existing active voice bus fader: expected 0.8, got {echo0:.6}"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // R3 #6: Replay music empty pool returns `None` AND loose `Audio/Music/cy.ogg`
+    //        is chosen before frontend fallback when configured tracks are unplayable!
+    // ------------------------------------------------------------------------
+    {
+        let tmp_empty =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/test_replay_music_all_empty");
+        let _ = fs::remove_dir_all(&tmp_empty);
+        fs::create_dir_all(tmp_empty.join("Audio/Music")).unwrap();
+        fs::write(tmp_empty.join("Audio/Music/empty.wav"), build_pcm16_wav(48_000, 2, &[])).unwrap();
+        fs::write(
+            tmp_empty.join("Audio/Sound.ini"),
+            "[MUSICPC::FRONTEND]\nMusic = \"Audio\\Music\\missing_fe.wav\"\n\
+             [MUSICPC::REPLAY]\nRandom = false\nMusic0 = \"Audio\\Music\\empty.wav\"\n",
+        )
+        .unwrap();
+        let mut ae_empty = AudioEngine::new_with_stage_options(&tmp_empty, None, "synthetic", true, 0, 0);
+        ae_empty.set_vehicle_paused(true);
+        ae_empty.set_music_mode(MusicMode::Replay);
+        assert_eq!(
+            ae_empty.replay_music_track, None,
+            "when zero playable replay tracks exist, replay_music_track must be None (not empty.wav!)"
+        );
+        let _ = fs::remove_dir_all(&tmp_empty);
+
+        let tmp_cy =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/test_replay_music_loose_cy");
+        let _ = fs::remove_dir_all(&tmp_cy);
+        fs::create_dir_all(tmp_cy.join("Audio/Music")).unwrap();
+        // Copy a real playable `.ogg` from shipped assets if available, else write a valid WAV named `cy.ogg`?
+        // Note: `load_audio_file_stereo` auto-detects RIFF/WAV vs Ogg magic!
+        let pos_cy = build_pcm16_wav(48_000, 2, &vec![(0.30 * 32767.0) as i16; 4800 * 2]);
+        let neg_fe = build_pcm16_wav(48_000, 2, &vec![(-0.30 * 32767.0) as i16; 4800 * 2]);
+        fs::write(tmp_cy.join("Audio/Music/cy.ogg"), pos_cy).unwrap();
+        fs::write(tmp_cy.join("Audio/Music/frontend.wav"), neg_fe).unwrap();
+        fs::write(
+            tmp_cy.join("Audio/Sound.ini"),
+            "[MUSICPC::FRONTEND]\nMusic = \"Audio\\Music\\frontend.wav\"\n\
+             [MUSICPC::REPLAY]\nRandom = false\nMusic0 = \"Audio\\Music\\missing.wav\"\n",
+        )
+        .unwrap();
+        let mut ae_cy = AudioEngine::new_with_stage_options(&tmp_cy, None, "synthetic", true, 0, 0);
+        ae_cy.set_vehicle_paused(true);
+        ae_cy.set_music_mode(MusicMode::Replay);
+        assert_eq!(
+            ae_cy.replay_music_track.as_deref(),
+            Some("Audio/Music/cy.ogg"),
+            "loose playable Audio/Music/cy.ogg must take priority over frontend music fallback"
+        );
+        let _ = ae_cy.mix_offline(16_000);
+        let pcm = ae_cy.mix_offline(4800);
+        let mean: f32 = pcm.iter().copied().sum::<f32>() / pcm.len() as f32;
+        assert!(
+            mean > 0.05,
+            "loose cy.ogg fallback must render positive cy.ogg (not negative frontend.wav!), got mean={mean:.6}"
+        );
+        let _ = fs::remove_dir_all(&tmp_cy);
+    }
+
+    // ------------------------------------------------------------------------
+    // R3 #3: `ReplayRecorder` records exact 300 Hz substep-integrated `unwrapped_spin_angle`
+    //        under braking (matching realized substep sum, NOT final_omega * frame_dt!).
+    // ------------------------------------------------------------------------
+    {
+        let mut rec = rbr_gameplay::ReplayRecorder::new(
+            "test_stage".to_string(),
+            "test_car".to_string(),
+            "test_pack".to_string(),
+        );
+        let mut v = VehicleState::default();
+        rec.record_step(0.0, &v, &CarInputs::default(), 0.0);
+        // Simulate 10 braking substeps @ 1/300 s where angular_velocity decelerates from 100 -> 55 rad/s:
+        let mut expected_spin = 0.0f32;
+        let sub_dt = 1.0f32 / 300.0;
+        for step in 0..10 {
+            let omega = 100.0 - (step as f32) * 5.0; // final step omega = 55.0 rad/s!
+            expected_spin += omega * sub_dt;
+            for w in &mut v.wheels {
+                w.angular_velocity = omega;
+                w.unwrapped_spin_angle += omega * sub_dt;
+                w.spin_angle = (w.spin_angle + omega * sub_dt).rem_euclid(std::f32::consts::TAU);
+            }
+        }
+        rec.record_step(1.0 / 30.0, &v, &CarInputs { brake: 1.0, ..CarInputs::default() }, 1.0 / 30.0);
+        let finished = rec.finish(1.0 / 30.0, 0.0);
+        assert_eq!(finished.frames.len(), 2);
+        let recorded_delta = finished.frames[1].wheel_spin[0] - finished.frames[0].wheel_spin[0];
+        assert!(
+            (recorded_delta - expected_spin).abs() < 1e-5,
+            "ReplayRecorder must record exact substep spin ({expected_spin:.6}), not final_omega*dt ({:.6}); got {recorded_delta:.6}",
+            55.0 / 30.0
+        );
+    }
+}
+
 // ============================================================================
 // Proptest — Randomized DSP, Mixer & Decoder invariant sweeps
 // ============================================================================

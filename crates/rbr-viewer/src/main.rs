@@ -1121,6 +1121,7 @@ fn compute_replay_wheel_speeds_kmh(
     fallback_speed_kmh: f32,
     gear_idx: u8,
     unwrapped_spin: bool,
+    signed_motion_hint: Option<f32>,
 ) -> [f32; 4] {
     if !dt_s.is_finite() || dt_s <= 1e-4 {
         return [fallback_speed_kmh.abs().clamp(0.0, 350.0); 4];
@@ -1133,6 +1134,7 @@ fn compute_replay_wheel_speeds_kmh(
             gear_idx,
             dt_s,
             unwrapped_spin,
+            signed_motion_hint,
         );
         ((delta.abs() / dt_s) * 0.315 * 3.6).clamp(0.0, 350.0)
     })
@@ -3200,6 +3202,10 @@ impl ViewerApp {
                 };
                 self.prev_cam_eye = Some(self.camera.eye);
 
+                let replay_fwd_disp = rrig.prev_replay_pos_r.map(|prev_pos| {
+                    (pose.render_cog_pos - prev_pos)
+                        .dot(pose.render_forward.normalize_or(Vec3::NEG_Z))
+                });
                 let car_vel_r = if let Some(prev_pos) = rrig.prev_replay_pos_r
                     && dt > 1e-4
                     && !rrig.player.paused
@@ -3266,6 +3272,7 @@ impl ViewerApp {
                         pose.frame.speed_kmh,
                         pose.frame.gear_idx,
                         pose.frame.has_unwrapped_wheel_spin(),
+                        replay_fwd_disp,
                     )
                 };
                 // Use recorded per-wheel contact flags when present (eliminates airborne false-grounded
@@ -8313,11 +8320,30 @@ mod tests {
             10.2,
             2,
             false,
+            None,
         );
         for (i, &kmh) in speeds.iter().enumerate() {
             assert!(
                 (kmh - 10.206).abs() < 0.05,
                 "wheel {i} wrapped spin must compute ~10.206 km/h, got {kmh:.3}"
+            );
+        }
+
+        // Sol R3 #2 counterexample: Neutral rollback `1.0 -> 0.7` rad @ 30 Hz (`10.206 km/h`, gear=1)
+        // MUST stay `-0.30 rad` -> `10.206 km/h` (NOT forward-wrapped `+5.983 rad` = `203.548 km/h`!).
+        let speeds_rollback = super::compute_replay_wheel_speeds_kmh(
+            [1.0; 4],
+            [0.7; 4],
+            1.0 / 30.0,
+            10.206,
+            1,
+            false,
+            None,
+        );
+        for (i, &kmh) in speeds_rollback.iter().enumerate() {
+            assert!(
+                (kmh - 10.206).abs() < 0.05,
+                "wheel {i} neutral rollback must compute ~10.206 km/h (not 203.548!), got {kmh:.3}"
             );
         }
 
@@ -8330,6 +8356,7 @@ mod tests {
             160.0,
             5,
             false,
+            Some(1.48),
         );
         for (i, &kmh) in speeds_160.iter().enumerate() {
             assert!(
@@ -8346,6 +8373,7 @@ mod tests {
             160.0,
             5,
             true,
+            None,
         );
         assert!((speeds_unwrapped[0] - 160.0).abs() < 0.1);
 
