@@ -1143,11 +1143,14 @@ struct DiscreteRuntimeInstrument {
 }
 
 #[inline]
-fn is_live_refreshed_param(param_name_lower: &str) -> bool {
-    matches!(
-        param_name_lower,
-        "distance" | "event cone angle" | "car_speed" | "speed" | "rpms" | "rpm"
-    )
+fn live_refreshed_param_range(param_name_lower: &str) -> Option<(f32, f32)> {
+    match param_name_lower {
+        "distance" => Some((0.0, 1500.0)),
+        "event cone angle" => Some((0.0, 180.0)),
+        "car_speed" | "speed" => Some((0.0, 500.0)),
+        "rpms" | "rpm" => Some((0.0, 20_000.0)),
+        _ => None,
+    }
 }
 
 impl DiscreteRuntimeInstrument {
@@ -1156,11 +1159,11 @@ impl DiscreteRuntimeInstrument {
         self.fade_curves
             .iter()
             .chain(&self.volume_db_curves)
-            .any(|c| is_live_refreshed_param(&c.param_name))
+            .any(|c| live_refreshed_param_range(&c.param_name).is_some())
             || self.gain_paths.iter().any(|gp| {
                 gp.volume_db_curves
                     .iter()
-                    .any(|c| is_live_refreshed_param(&c.param_name))
+                    .any(|c| live_refreshed_param_range(&c.param_name).is_some())
             })
     }
 
@@ -1169,6 +1172,9 @@ impl DiscreteRuntimeInstrument {
         self.eval_gain_inner(variant_idx, p, extra_gain, false)
     }
 
+    /// True iff this instrument has live-refreshed spatial/continuous curves whose analytical
+    /// supremum over their reachable domain can lift the gain above the audibility floor (`1e-5`)
+    /// (rejecting permanently `-80 dB` live curves while admitting positive live-gain lifts).
     #[inline]
     fn can_become_audible_on_listener_update(
         &self,
@@ -1186,30 +1192,34 @@ impl DiscreteRuntimeInstrument {
         variant_idx: usize,
         p: &FmodEvalParams,
         extra_gain: f32,
-        ignore_live_curves: bool,
+        use_live_upper_bound: bool,
     ) -> f32 {
         let Some(chosen) = self.variants.get(variant_idx) else {
             return 0.0;
         };
+        // Explicit static `-inf dB` mute on the instrument or variant cannot be lifted by curves.
+        if self.base_volume_db <= -79.5 || chosen.volume_db <= -79.5 {
+            return 0.0;
+        }
+        let eval_curve = |c: &FmodBoundCurve| -> f32 {
+            if use_live_upper_bound
+                && let Some((lo, hi)) = live_refreshed_param_range(&c.param_name)
+            {
+                c.max_in_range(lo, hi)
+            } else {
+                c.eval(p.get(&c.param_name))
+            }
+        };
         let mut fade_gain = 1.0f32;
         for fc in &self.fade_curves {
-            if ignore_live_curves && is_live_refreshed_param(&fc.param_name) {
-                continue;
-            }
-            fade_gain *= sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
+            fade_gain *= sanitize_f32(eval_curve(fc), 0.0).clamp(0.0, 1.0);
         }
         if fade_gain <= 1e-5 {
             return 0.0;
         }
         let mut common_db = self.base_volume_db + chosen.volume_db;
-        if common_db <= -79.5 {
-            return 0.0;
-        }
         for vc in &self.volume_db_curves {
-            if ignore_live_curves && is_live_refreshed_param(&vc.param_name) {
-                continue;
-            }
-            let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+            let db = sanitize_f32(eval_curve(vc), -80.0);
             if db <= -79.5 {
                 return 0.0;
             }
@@ -1229,10 +1239,7 @@ impl DiscreteRuntimeInstrument {
                 let mut p_muted = pdb <= -79.5;
                 if !p_muted {
                     for vc in &path.volume_db_curves {
-                        if ignore_live_curves && is_live_refreshed_param(&vc.param_name) {
-                            continue;
-                        }
-                        let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+                        let db = sanitize_f32(eval_curve(vc), -80.0);
                         if db <= -79.5 {
                             p_muted = true;
                             break;

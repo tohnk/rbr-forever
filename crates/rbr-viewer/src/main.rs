@@ -1111,9 +1111,10 @@ fn parse_stage_slot_from_spec(stage_spec: &str) -> u32 {
     hash % 100
 }
 
-/// Computes per-wheel linear tread speeds (km/h) from recorded `wheel_spin` angles, supporting both
-/// cumulative unwrapped recordings and speed/direction-disambiguated legacy modulo-`TAU` recordings
-/// (eliminating >`PI`/frame backward wrap aliasing above ~107 km/h at 30 Hz!).
+/// Computes per-wheel linear tread speeds (km/h) from wheel spin angles. During live playback
+/// `ReplayPlayer` supplies `pose.unwrapped_wheel_spin` (`unwrapped_spin = true`), measuring the
+/// exact same canonical cumulative wheel trajectory used for rendering even across skipped frames.
+#[allow(clippy::too_many_arguments)]
 fn compute_replay_wheel_speeds_kmh(
     prev_spin: [f32; 4],
     cur_spin: [f32; 4],
@@ -1122,6 +1123,7 @@ fn compute_replay_wheel_speeds_kmh(
     gear_idx: u8,
     unwrapped_spin: bool,
     signed_motion_hint: Option<f32>,
+    wheel_braked: [bool; 4],
 ) -> [f32; 4] {
     if !dt_s.is_finite() || dt_s <= 1e-4 {
         return [fallback_speed_kmh.abs().clamp(0.0, 350.0); 4];
@@ -1135,6 +1137,7 @@ fn compute_replay_wheel_speeds_kmh(
             dt_s,
             unwrapped_spin,
             signed_motion_hint,
+            wheel_braked[i],
         );
         ((delta.abs() / dt_s) * 0.315 * 3.6).clamp(0.0, 350.0)
     })
@@ -3163,7 +3166,7 @@ impl ViewerApp {
                 if discontinuity {
                     self.prev_cam_eye = None;
                     rrig.prev_replay_pos_r = None;
-                    rrig.prev_replay_wheel_spin = pose.frame.wheel_spin;
+                    rrig.prev_replay_wheel_spin = pose.unwrapped_wheel_spin;
                     rrig.prev_replay_gear = pose.frame.gear_idx;
                 }
 
@@ -3263,17 +3266,21 @@ impl ViewerApp {
                 );
 
                 let frame_dt = (pose.frame.time_s - rrig.prev_replay_time_s).max(0.0);
+                // Measure wheel speeds directly from `ReplayPlayer`'s canonical pre-unwrapped
+                // cumulative wheel trajectory (`unwrapped_spin = true`) so skipped frames or
+                // variable display cadences never re-unwrap or invent phantom revolutions!
                 let wheel_speeds_kmh = if discontinuity {
                     [pose.frame.speed_kmh.abs().clamp(0.0, 350.0); 4]
                 } else {
                     compute_replay_wheel_speeds_kmh(
                         rrig.prev_replay_wheel_spin,
-                        pose.frame.wheel_spin,
+                        pose.unwrapped_wheel_spin,
                         frame_dt,
                         pose.frame.speed_kmh,
                         pose.frame.gear_idx,
-                        pose.frame.has_unwrapped_wheel_spin(),
+                        true,
                         replay_fwd_disp,
+                        [false; 4],
                     )
                 };
                 // Use recorded per-wheel contact flags when present (eliminates airborne false-grounded
@@ -3287,7 +3294,7 @@ impl ViewerApp {
                 let old_gear = rrig.prev_replay_gear;
                 let new_gear = pose.frame.gear_idx;
                 rrig.prev_replay_time_s = pose.frame.time_s;
-                rrig.prev_replay_wheel_spin = pose.frame.wheel_spin;
+                rrig.prev_replay_wheel_spin = pose.unwrapped_wheel_spin;
                 rrig.prev_replay_gear = new_gear;
 
                 // Always keep replay audio telemetry updated even when muted so unmute resumes cleanly.
@@ -8322,6 +8329,7 @@ mod tests {
             2,
             false,
             None,
+            [false; 4],
         );
         for (i, &kmh) in speeds.iter().enumerate() {
             assert!(
@@ -8340,6 +8348,7 @@ mod tests {
             1,
             false,
             None,
+            [false; 4],
         );
         for (i, &kmh) in speeds_rollback.iter().enumerate() {
             assert!(
@@ -8358,6 +8367,7 @@ mod tests {
             5,
             false,
             Some(1.48),
+            [false; 4],
         );
         for (i, &kmh) in speeds_160.iter().enumerate() {
             assert!(
@@ -8376,6 +8386,7 @@ mod tests {
             4,
             false,
             Some(0.0945),
+            [false; 4],
         );
         assert!(
             (speeds_slide[0] - 10.206).abs() < 0.05,
@@ -8390,11 +8401,91 @@ mod tests {
             5,
             false,
             Some(std::f32::consts::TAU * 0.315),
+            [false; 4],
         );
         assert!(
             (speeds_one_turn[0] - 213.754).abs() < 0.1,
             "exact 1-turn roll must report ~213.754 km/h (not 0.0!), got {:.3}",
             speeds_one_turn[0]
+        );
+
+        // Sol R5 #1: Handbrake at 120 km/h with locked rear wheels (`0.25 -> 0.25`, `wheel_braked[2..4]=true`)
+        // keeps rear wheels at `0.0 km/h` while front wheels roll at `120.0 km/h`!
+        let front_d = (120.0 / 3.6 / 0.315) / 30.0;
+        let speeds_hb = super::compute_replay_wheel_speeds_kmh(
+            [0.25, 0.25, 0.25, 0.25],
+            [0.25 + front_d, 0.25 + front_d, 0.25, 0.25],
+            1.0 / 30.0,
+            120.0,
+            4,
+            false,
+            Some(120.0 / 3.6 / 30.0),
+            [false, false, true, true],
+        );
+        assert!(
+            (speeds_hb[0] - 120.0).abs() < 0.2 && speeds_hb[2] == 0.0 && speeds_hb[3] == 0.0,
+            "handbrake-locked rear wheels must report 0 km/h while fronts roll at 120 km/h: {speeds_hb:?}"
+        );
+
+        // Sol R5 #2: Skipping a frame (15 Hz update on 30 Hz 75 km/h recording with fixed `0.25` phase)
+        // measures `ReplayPlayer`'s canonical `unwrapped_wheel_spin` -> `0.0 km/h` (NOT `106.877 km/h`!).
+        let f_sk0 = rbr_formats::replay::ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0; 3],
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 75.0,
+            engine_rpm: 3000.0,
+            gear_idx: 3,
+            surface_id: 0,
+            flags: 0,
+            throttle: 0.0,
+            brake: 0.0,
+            steer: 0.0,
+            handbrake: 0.0,
+            wheel_steer: [0.0; 4],
+            wheel_spin: [0.25; 4],
+            wheel_jounce: [0.0; 4],
+        };
+        let step_75 = 75.0 / 3.6 / 30.0;
+        let sk_rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "test".to_string(),
+                car_path: "test".to_string(),
+                physics_pack: "test".to_string(),
+                stage_time_s: 2.0 / 30.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+            },
+            frames: vec![
+                f_sk0,
+                rbr_formats::replay::ReplayFrame {
+                    time_s: 1.0 / 30.0,
+                    car_origin_phys: [0.0, -step_75, 0.0],
+                    ..f_sk0
+                },
+                rbr_formats::replay::ReplayFrame {
+                    time_s: 2.0 / 30.0,
+                    car_origin_phys: [0.0, -2.0 * step_75, 0.0],
+                    ..f_sk0
+                },
+            ],
+        };
+        let mut sk_player = rbr_gameplay::ReplayPlayer::new(sk_rec, false);
+        let p_start = sk_player.sample_at(0.0).expect("t=0");
+        let p_skip = sk_player.advance(2.0 / 30.0).expect("15 Hz skip step");
+        let skip_speeds = super::compute_replay_wheel_speeds_kmh(
+            p_start.unwrapped_wheel_spin,
+            p_skip.unwrapped_wheel_spin,
+            2.0 / 30.0,
+            p_skip.frame.speed_kmh,
+            p_skip.frame.gear_idx,
+            true,
+            None,
+            [false; 4],
+        );
+        assert_eq!(
+            skip_speeds, [0.0; 4],
+            "15 Hz skipped-frame playback must match cumulative 30 Hz trajectory (0 km/h, not 106.9!)"
         );
 
         // Unwrapped recording mode (`unwrapped_spin = true`) computes exact speed across multiple turns!
@@ -8406,6 +8497,7 @@ mod tests {
             5,
             true,
             None,
+            [false; 4],
         );
         assert!((speeds_unwrapped[0] - 160.0).abs() < 0.1);
 

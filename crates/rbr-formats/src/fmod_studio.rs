@@ -223,6 +223,52 @@ impl FmodBoundCurve {
             None => raw,
         }
     }
+
+    /// Computes the exact analytical supremum of `self.eval(x)` over `x in [lo, hi]` with zero
+    /// allocations. Valid because every `FmodCurve` segment is monotone (`apply_fmod_curve_shape`)
+    /// and `FmodMap` is piecewise-linear, so extrema lie strictly at endpoints or knots.
+    #[must_use]
+    pub fn max_in_range(&self, lo: f32, hi: f32) -> f32 {
+        let (x_min, x_max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let mut raw_min = f32::INFINITY;
+        let mut raw_max = f32::NEG_INFINITY;
+        let mut observe_raw = |v: f32| {
+            if v.is_finite() {
+                raw_min = raw_min.min(v);
+                raw_max = raw_max.max(v);
+            }
+        };
+        observe_raw(self.curve.eval(x_min));
+        observe_raw(self.curve.eval(x_max));
+        for pt in &self.curve.points {
+            if pt.x.is_finite() && pt.x >= x_min && pt.x <= x_max {
+                observe_raw(self.curve.eval((pt.x - 1e-4).clamp(x_min, x_max)));
+                observe_raw(self.curve.eval(pt.x));
+                observe_raw(self.curve.eval((pt.x + 1e-4).clamp(x_min, x_max)));
+            }
+        }
+        if !raw_min.is_finite() || !raw_max.is_finite() {
+            return 0.0;
+        }
+        match &self.map {
+            None => raw_max,
+            Some(m) => {
+                let mut best = m.eval(raw_min).max(m.eval(raw_max));
+                for &(mx, my) in &m.points {
+                    if mx.is_finite() && mx >= raw_min && mx <= raw_max {
+                        if my.is_finite() {
+                            best = best.max(my);
+                        }
+                        let mv = m.eval(mx);
+                        if mv.is_finite() {
+                            best = best.max(mv);
+                        }
+                    }
+                }
+                if best.is_finite() { best } else { 0.0 }
+            }
+        }
+    }
 }
 
 /// One concrete FSB5 sample reference inside a `WAIT` or `MUIT` playlist.

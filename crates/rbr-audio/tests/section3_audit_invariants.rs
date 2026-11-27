@@ -4161,6 +4161,206 @@ fn r4_closes_all_signoff_r3_findings() {
         let after_full = std::array::from_fn::<f32, 4, _>(|i| sim.state.wheels[i].unwrapped_spin_angle);
         assert_eq!(after_full, [0.0; 4], "full stage reset must clear unwrapped_spin_angle to 0.0");
     }
+
+    // ------------------------------------------------------------------------
+    // R5 #3: (a) Permanently muted `-80 dB` distance curve MUST be rejected so it
+    //            never silences a prior audible voice sharing the track bus!
+    //        (b) Converse: positive live gain (`+10 dB` at 0 m) lifting a quiet
+    //            `-78 dB` instrument above cutoff MUST be admitted at 500 m and
+    //            become audible upon approaching 0 m!
+    // ------------------------------------------------------------------------
+    {
+        let mut pool = HashMap::new();
+        pool.insert((0, 0), make_pcm_loop(48_000, vec![0.5; 256]));
+        pool.insert((0, 1), make_pcm_loop(48_000, vec![1.0; 256]));
+        let g_tr = make_guid(170);
+        let track_state_curve = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "state".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.4, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.8, y: 0.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let perm_muted_dist = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let graph_perm = FmodEventGraph {
+            guid: make_guid(171),
+            path: "event:/perm_muted_dist_test".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![
+                FmodLayerInstrument {
+                    samples: vec![FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 0,
+                        sample_name: "active".to_string(),
+                        weight: 100.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    }],
+                    is_playlist: false,
+                    range_gates: vec![("state".to_string(), 0.8, 1.0)],
+                    looping: false,
+                    loop_count: 0,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: g_tr,
+                    has_authored_routing: true,
+                    pitch_semitone_curves: Vec::new(),
+                },
+                FmodLayerInstrument {
+                    samples: vec![FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 0,
+                        sample_name: "perm_silent".to_string(),
+                        weight: 100.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    }],
+                    is_playlist: false,
+                    range_gates: vec![("state".to_string(), 0.2, 0.4)],
+                    looping: false,
+                    loop_count: 0,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: vec![perm_muted_dist],
+                    gain_paths: Vec::new(),
+                    output_bus: g_tr,
+                    has_authored_routing: true,
+                    pitch_semitone_curves: Vec::new(),
+                },
+            ],
+            bus_effects: Vec::new(),
+            track_buses: vec![FmodBusNode {
+                guid: g_tr,
+                pre_ops: Vec::new(),
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: 0.0,
+                volume_db_curves: vec![track_state_curve],
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut drt_perm =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&graph_perm, &pool, 48_000.0).unwrap();
+        let p_hi = FmodEvalParams {
+            state: 0.9,
+            distance_m: 5.0,
+            ..Default::default()
+        };
+        assert!(drt_perm.trigger(&p_hi, 0.0, 1.0));
+        let before = drt_perm.next_stereo_sample(48_000.0, 1.0);
+        assert!((before.0 - 0.5).abs() < 1e-4);
+        // Triggering the permanently `-80 dB` distance instrument MUST return false & preserve voice 1!
+        let p_lo = FmodEvalParams {
+            state: 0.3,
+            distance_m: 5.0,
+            ..Default::default()
+        };
+        assert!(
+            !drt_perm.trigger(&p_lo, 0.0, 1.0),
+            "permanently -80 dB live curve instrument must be rejected"
+        );
+        let after = drt_perm.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            (after.0 - 0.5).abs() < 1e-4,
+            "permanently muted instrument must not silence prior active voice: got {after:?}"
+        );
+
+        // (b) Converse: `-78 dB` base * `0.05` extra_gain (`6.3e-6 < 1e-5` without live lift!)
+        //     with live distance curve `+10 dB @ 0 m .. -80 dB @ 500 m` MUST be admitted at 500 m
+        //     and become audible (`~2e-5 > 1e-5`) on approach to 0 m!
+        let lift_dist = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 10.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let graph_lift = FmodEventGraph {
+            guid: make_guid(172),
+            path: "event:/positive_live_lift_test".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 1,
+                    sample_name: "lift".to_string(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: Vec::new(),
+                looping: false,
+                loop_count: 0,
+                base_volume_db: -78.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: vec![lift_dist],
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut drt_lift =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&graph_lift, &pool, 48_000.0).unwrap();
+        let p_far = FmodEvalParams {
+            distance_m: 500.0,
+            ..Default::default()
+        };
+        assert!(
+            drt_lift.trigger(&p_far, 0.0, 0.05),
+            "positive live gain capable of lifting above 1e-5 cutoff must be admitted at 500 m"
+        );
+        let far_s = drt_lift.next_stereo_sample(48_000.0, 1.0);
+        assert_eq!(far_s.0, 0.0);
+        drt_lift.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 0.0,
+            ..Default::default()
+        });
+        let near_s = drt_lift.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            near_s.0 > 1.5e-5,
+            "positive live gain must become audible upon approach to 0 m, got {}",
+            near_s.0
+        );
+    }
 }
 
 // ============================================================================

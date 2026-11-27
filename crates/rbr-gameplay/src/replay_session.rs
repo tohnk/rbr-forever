@@ -102,6 +102,9 @@ impl ReplayRecorder {
 #[derive(Debug, Clone, Copy)]
 pub struct ReplayPose {
     pub frame: ReplayFrame,
+    /// Continuous cumulative unwrapped wheel spin trajectory matching `ReplayRecording::sample_at`
+    /// across all recorded intervals (prevents frame-skip aliasing in replay wheel audio).
+    pub unwrapped_wheel_spin: [f32; 4],
     pub body_render_mat: Mat4,
     pub render_cog_pos: Vec3,
     pub render_forward: Vec3,
@@ -119,6 +122,7 @@ impl ReplayPose {
         let render_forward =
             rbr_physics::phys_to_render(rot_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Z);
         Self {
+            unwrapped_wheel_spin: frame.wheel_spin,
             frame,
             body_render_mat,
             render_cog_pos,
@@ -132,6 +136,7 @@ impl ReplayPose {
 #[derive(Debug, Clone)]
 pub struct ReplayPlayer {
     pub recording: ReplayRecording,
+    cumulative_wheel_spins: Vec<[f32; 4]>,
     pub time_s: f32,
     pub speed_scale: f32,
     pub paused: bool,
@@ -141,8 +146,10 @@ pub struct ReplayPlayer {
 impl ReplayPlayer {
     #[must_use]
     pub fn new(recording: ReplayRecording, looping: bool) -> Self {
+        let cumulative_wheel_spins = recording.cumulative_wheel_spins();
         Self {
             recording,
+            cumulative_wheel_spins,
             time_s: 0.0,
             speed_scale: 1.0,
             paused: false,
@@ -177,6 +184,10 @@ impl ReplayPlayer {
     #[must_use]
     pub fn sample_at(&self, t_s: f32) -> Option<ReplayPose> {
         let frame = self.recording.sample_at(t_s)?;
-        Some(ReplayPose::from_frame(frame))
+        let mut pose = ReplayPose::from_frame(frame);
+        pose.unwrapped_wheel_spin = self
+            .recording
+            .sample_cumulative_wheel_spin(&self.cumulative_wheel_spins, t_s);
+        Some(pose)
     }
 }
