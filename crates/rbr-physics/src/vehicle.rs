@@ -886,6 +886,11 @@ impl VehicleSim {
         } else {
             self.state.total_impact_impulse_ns
         };
+        let preserved_unwrapped_spin: [f32; 4] = if reset_sim_time {
+            [0.0; 4]
+        } else {
+            std::array::from_fn(|i| self.state.wheels[i].unwrapped_spin_angle)
+        };
         let target_damage = if reset_sim_time {
             self.stage_start_damage
         } else {
@@ -1019,6 +1024,7 @@ impl VehicleSim {
                     (w.droop_strut_len - (w.top_mount_vf.z - w.static_hub_z_vf)).clamp(0.0, w.max_travel);
                 WheelState {
                     compression: static_comp,
+                    unwrapped_spin_angle: preserved_unwrapped_spin[i],
                     damper_fade: target_damage.damper_fade[i],
                     brake_surf_temp_k: self.powertrain.brake_surf_temp_k[i],
                     brake_core_temp_k: self.powertrain.brake_core_temp_k[i],

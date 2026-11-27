@@ -1142,14 +1142,60 @@ struct DiscreteRuntimeInstrument {
     pitch_semitone_curves: Vec<FmodBoundCurve>,
 }
 
+#[inline]
+fn is_live_refreshed_param(param_name_lower: &str) -> bool {
+    matches!(
+        param_name_lower,
+        "distance" | "event cone angle" | "car_speed" | "speed" | "rpms" | "rpm"
+    )
+}
+
 impl DiscreteRuntimeInstrument {
     #[inline]
+    fn has_live_refreshed_curve(&self) -> bool {
+        self.fade_curves
+            .iter()
+            .chain(&self.volume_db_curves)
+            .any(|c| is_live_refreshed_param(&c.param_name))
+            || self.gain_paths.iter().any(|gp| {
+                gp.volume_db_curves
+                    .iter()
+                    .any(|c| is_live_refreshed_param(&c.param_name))
+            })
+    }
+
+    #[inline]
     fn eval_gain(&self, variant_idx: usize, p: &FmodEvalParams, extra_gain: f32) -> f32 {
+        self.eval_gain_inner(variant_idx, p, extra_gain, false)
+    }
+
+    #[inline]
+    fn can_become_audible_on_listener_update(
+        &self,
+        variant_idx: usize,
+        p: &FmodEvalParams,
+        extra_gain: f32,
+    ) -> bool {
+        self.has_live_refreshed_curve()
+            && self.eval_gain_inner(variant_idx, p, extra_gain, true) > 1e-5
+    }
+
+    #[inline]
+    fn eval_gain_inner(
+        &self,
+        variant_idx: usize,
+        p: &FmodEvalParams,
+        extra_gain: f32,
+        ignore_live_curves: bool,
+    ) -> f32 {
         let Some(chosen) = self.variants.get(variant_idx) else {
             return 0.0;
         };
         let mut fade_gain = 1.0f32;
         for fc in &self.fade_curves {
+            if ignore_live_curves && is_live_refreshed_param(&fc.param_name) {
+                continue;
+            }
             fade_gain *= sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
         }
         if fade_gain <= 1e-5 {
@@ -1160,6 +1206,9 @@ impl DiscreteRuntimeInstrument {
             return 0.0;
         }
         for vc in &self.volume_db_curves {
+            if ignore_live_curves && is_live_refreshed_param(&vc.param_name) {
+                continue;
+            }
             let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
             if db <= -79.5 {
                 return 0.0;
@@ -1180,6 +1229,9 @@ impl DiscreteRuntimeInstrument {
                 let mut p_muted = pdb <= -79.5;
                 if !p_muted {
                     for vc in &path.volume_db_curves {
+                        if ignore_live_curves && is_live_refreshed_param(&vc.param_name) {
+                            continue;
+                        }
                         let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
                         if db <= -79.5 {
                             p_muted = true;
@@ -1505,7 +1557,7 @@ impl FmodDiscreteRuntime {
                 }
             }
             let gain = inst.eval_gain(variant_idx, p, eg);
-            if gain <= 1e-5 {
+            if gain <= 1e-5 && !inst.can_become_audible_on_listener_update(variant_idx, p, eg) {
                 continue;
             }
             let chosen = &inst.variants[variant_idx];

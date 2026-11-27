@@ -3202,9 +3202,10 @@ impl ViewerApp {
                 };
                 self.prev_cam_eye = Some(self.camera.eye);
 
-                let replay_fwd_disp = rrig.prev_replay_pos_r.map(|prev_pos| {
-                    (pose.render_cog_pos - prev_pos)
-                        .dot(pose.render_forward.normalize_or(Vec3::NEG_Z))
+                let replay_fwd_disp = rrig.prev_replay_pos_r.and_then(|prev_pos| {
+                    let d = pose.render_cog_pos - prev_pos;
+                    (d.length_squared() > 1e-6)
+                        .then(|| d.dot(pose.render_forward.normalize_or(Vec3::NEG_Z)))
                 });
                 let car_vel_r = if let Some(prev_pos) = rrig.prev_replay_pos_r
                     && dt > 1e-4
@@ -8364,6 +8365,37 @@ mod tests {
                 "wheel {i} 160 km/h forward spin must unwrap to ~160.0 km/h (not 53.75!), got {kmh:.3}"
             );
         }
+
+        // Sol R4 #2: Sideways slide @ 120 km/h with 0.0945 m longitudinal travel (`1.0 -> 1.3`) ->
+        // `10.206 km/h` (NOT `223.96 km/h`!), and exact 1-turn roll (`0.25 -> 0.25`) -> `213.754 km/h`!
+        let speeds_slide = super::compute_replay_wheel_speeds_kmh(
+            [1.0; 4],
+            [1.3; 4],
+            1.0 / 30.0,
+            120.0,
+            4,
+            false,
+            Some(0.0945),
+        );
+        assert!(
+            (speeds_slide[0] - 10.206).abs() < 0.05,
+            "sideways slide must use longitudinal displacement (~10.206 km/h), got {:.3}",
+            speeds_slide[0]
+        );
+        let speeds_one_turn = super::compute_replay_wheel_speeds_kmh(
+            [0.25; 4],
+            [0.25; 4],
+            1.0 / 30.0,
+            213.753_97,
+            5,
+            false,
+            Some(std::f32::consts::TAU * 0.315),
+        );
+        assert!(
+            (speeds_one_turn[0] - 213.754).abs() < 0.1,
+            "exact 1-turn roll must report ~213.754 km/h (not 0.0!), got {:.3}",
+            speeds_one_turn[0]
+        );
 
         // Unwrapped recording mode (`unwrapped_spin = true`) computes exact speed across multiple turns!
         let speeds_unwrapped = super::compute_replay_wheel_speeds_kmh(

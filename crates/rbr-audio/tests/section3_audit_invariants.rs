@@ -3817,6 +3817,29 @@ fn r4_closes_all_signoff_r3_findings() {
             steady_near > 0.01 && steady_far < 1e-6 && moved_far < steady_near * 0.2,
             "DS3_R1 backfire_ext instrument distance curve must refresh mid-cue: near={steady_near:.6} far={steady_far:.6} moved={moved_far:.6}"
         );
+
+        // Sol R4 #3: Triggering DS3_R1 backfire_ext OUT OF RANGE (500 m) and moving INTO RANGE
+        // (5 m) after 512 frames must keep the eligible voice advancing and become audible on approach!
+        let mut ae_app = AudioEngine::new_for_slot(&root, None, "DS3_R1", true);
+        ae_app.set_environment_audio(0.0, 0.0, 0.0);
+        let v_off = VehicleState {
+            engine_rpm: 0.0,
+            stalled: true,
+            starter_active: false,
+            gear_idx: 1,
+            ..VehicleState::default()
+        };
+        ae_app.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 0.0);
+        ae_app.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
+        let head_far = ae_app.mix_offline(512);
+        ae_app.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 0.0);
+        let tail_near = ae_app.mix_offline(9600);
+        assert!(
+            rms(&head_far) < 1e-6 && rms(&tail_near) > steady_near * 0.6,
+            "DS3_R1 backfire_ext started at 500 m must be silent far ({:.6}) and audible on approach ({:.6} vs near {steady_near:.6})",
+            rms(&head_far),
+            rms(&tail_near)
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -4076,6 +4099,67 @@ fn r4_closes_all_signoff_r3_findings() {
             "ReplayRecorder must record exact substep spin ({expected_spin:.6}), not final_omega*dt ({:.6}); got {recorded_delta:.6}",
             55.0 / 30.0
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // R4 #1: `VehicleSim::reset_to_pose(..., reset_sim_time = false)` (Call-for-Help /
+    //        spectator recovery / .rpl respawn) preserves cumulative `unwrapped_spin_angle`
+    //        while full stage `reset()` (`reset_sim_time = true`) clears it to 0.0!
+    // ------------------------------------------------------------------------
+    if root.join("Maps/track-4_O.col").is_file() {
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&root).expect("vfs");
+        let surfaces = rbr_physics::SurfaceDatabase::load_from_vfs(&vfs).expect("surfaces");
+        let stage = rbr_physics::StageCollision::load_stage(
+            &root.join("Maps/track-4_O"),
+            "dry",
+            "new",
+            surfaces,
+        )
+        .expect("load track-4_O");
+        let (_, src) = rbr_physics::resolve_physics_for_car(&root, Some("Cars/XSARA/XSARA.sgc"), None)
+            .expect("resolve xsara physics");
+        let load_lsp = |f: &str| {
+            rbr_formats::lsp::LspDocument::parse_bytes(&src.read_file(&vfs, f).unwrap()).unwrap()
+        };
+        let cfg = rbr_physics::CarPhysicsConfig::from_documents(
+            "XSARA".to_string(),
+            rbr_physics::StageSurface::Gravel,
+            &load_lsp("common.lsp"),
+            &load_lsp("gravel.lsp"),
+            Some(&load_lsp("r_gravel.lsp")),
+            None,
+        )
+        .expect("xsara cfg");
+        let mut sim = rbr_physics::VehicleSim::new(
+            cfg,
+            rbr_physics::TyreCompound::default_for(rbr_physics::StageSurface::Gravel),
+            &stage,
+            glam::Vec3::new(0.0, 0.0, 5.0),
+            glam::Vec3::NEG_Y,
+        );
+        let throttle_in = CarInputs {
+            throttle: 1.0,
+            ..CarInputs::default()
+        };
+        for _ in 0..300 {
+            sim.step_fixed_once(&stage, throttle_in);
+        }
+        let before = std::array::from_fn::<f32, 4, _>(|i| sim.state.wheels[i].unwrapped_spin_angle);
+        assert!(
+            before[0].abs() > 1.0,
+            "wheels must accumulate non-trivial spin before recovery, got {before:?}"
+        );
+        // Pose-only recovery (`reset_sim_time = false`): MUST preserve cumulative spin!
+        sim.reset_to_pose(&stage, glam::Vec3::new(0.0, 0.0, 5.0), glam::Vec3::NEG_Y, false);
+        let after_cfh = std::array::from_fn::<f32, 4, _>(|i| sim.state.wheels[i].unwrapped_spin_angle);
+        assert_eq!(
+            after_cfh, before,
+            "pose-only recovery must preserve cumulative unwrapped_spin_angle (no rewind to 0!)"
+        );
+        // Full stage restart (`reset()` -> `reset_sim_time = true`): MUST clear to 0.0!
+        sim.reset(&stage);
+        let after_full = std::array::from_fn::<f32, 4, _>(|i| sim.state.wheels[i].unwrapped_spin_angle);
+        assert_eq!(after_full, [0.0; 4], "full stage reset must clear unwrapped_spin_angle to 0.0");
     }
 }
 
