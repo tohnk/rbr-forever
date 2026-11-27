@@ -105,8 +105,8 @@ impl EngLayer {
             let b = self.samples[i1];
             return a + (b - a) * frac;
         }
-        let cutoff = 0.45 / inc;
-        let half_taps: isize = 4;
+        let cutoff = 0.40 / inc;
+        let half_taps: isize = ((8.0 * inc).ceil() as isize).clamp(12, 48);
         let half_w = half_taps as f64;
         let base = pos.floor() as isize;
         let max_i = max_idx as isize;
@@ -287,6 +287,23 @@ impl EngineSynth {
             fmod_synth: None,
             on_load,
             off_load,
+            fallback_phase: 0.0,
+            turbo_phase: 0.0,
+            cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
+            cabin_sr: 48_000.0,
+        }
+    }
+
+    /// Wraps a constructed `FmodBankSynth` inside an `EngineSynth` (for end-to-end mixer tests).
+    #[must_use]
+    pub fn from_fmod_synth(fmod: FmodBankSynth) -> Self {
+        let bank_label = format!("FMOD:{}", fmod.bank_name);
+        Self {
+            bank_label,
+            fmod_bank: None,
+            fmod_synth: Some(fmod),
+            on_load: Vec::new(),
+            off_load: Vec::new(),
             fallback_phase: 0.0,
             turbo_phase: 0.0,
             cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),

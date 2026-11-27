@@ -20,13 +20,17 @@ use rbr_audio::fmod_synth::{
 use rbr_audio::mixer::{
     AmbientAudioClips, AudioVehicleParams, MixerState, MusicMode, SurfaceAudioClass, VoiceBus,
 };
-use rbr_audio::{AudioEngine, ReplayAudioFrame, recover_mixer_on_stream_error};
+use rbr_audio::{
+    AudioEngine, ReplayAudioFrame, U16_SILENCE, mix_into_i16_zero_alloc, mix_into_u16_zero_alloc,
+    open_stream_with, recover_mixer_on_stream_error,
+};
 use rbr_formats::bnk::DecodedFsb5Sample;
 use rbr_formats::dat::DatArchive;
 use rbr_formats::eng::EngSound;
 use rbr_formats::fmod_studio::{
-    FmodBusEffect, FmodBusNode, FmodDspEffectKind, FmodEventGraph, FmodGuid, FmodLayerInstrument,
-    FmodSampleRef, FmodSendRoute, ResolvedFmodBank, ThreeEqSlope, resolve_fmod_bank_for_car_slot,
+    FmodBusEffect, FmodBusNode, FmodBusOp, FmodDspEffectKind, FmodEventGraph, FmodGuid,
+    FmodLayerInstrument, FmodSampleRef, FmodSendRoute, FmodStudioProject, ResolvedFmodBank,
+    ThreeEqSlope, resolve_fmod_bank_for_car_slot,
 };
 use rbr_gameplay::StageEvent;
 use rbr_physics::{CarInputs, SurfaceType, VehicleState};
@@ -447,39 +451,57 @@ fn t1_4_and_t3_2_wav_validation_extensible_5_1_and_shipped_ogg_stereo() {
             "ba.ogg stereo separation must survive decode_ogg_stereo (L-R rms={lr_diff_rms:.4})"
         );
 
-        // Chained Ogg with distinct sample rates: chain a speech/co-driver clip (often 22/44.1 kHz
-        // mono) or two Oggs if available in `out/rbr_game`.
-        let speech_dir = root.join("Audio/Speech/En");
-        if let Ok(mut rd) = fs::read_dir(&speech_dir)
-            && let Some(Ok(first_ogg)) = rd.find(|e| {
-                e.as_ref()
-                    .ok()
-                    .and_then(|x| x.path().extension().map(|s| s.eq_ignore_ascii_case("ogg")))
-                    .unwrap_or(false)
-            })
-        {
-            let ogg_a = fs::read(first_ogg.path()).unwrap();
-            // Strip `INFO` prefix from `ba_raw` so concatenation forms a valid chained Ogg stream.
-            let ba_ogg_start = ba_raw
-                .windows(4)
-                .position(|w| w == b"OggS")
-                .unwrap_or(0);
-            let ogg_b = &ba_raw[ba_ogg_start..ba_raw.len().min(ba_ogg_start + 32_768)];
-            // Only test chaining if both segments decode standalone (ogg_b slice may truncate mid-page).
-            let da = decode_ogg_stereo(&ogg_a).unwrap();
-            if let Ok(db) = decode_ogg_stereo(ogg_b) {
-                let mut chained = ogg_a.clone();
-                chained.extend_from_slice(ogg_b);
-                let dc = decode_ogg_stereo(&chained).expect("chained Ogg decodes");
-                let expected_dur = (da.frames.len() as f64 / f64::from(da.sample_rate))
-                    + (db.frames.len() as f64 / f64::from(db.sample_rate));
-                let got_dur = dc.frames.len() as f64 / f64::from(dc.sample_rate);
-                assert!(
-                    (got_dur - expected_dur).abs() < 0.08,
-                    "chained Ogg duration mismatch: expected={expected_dur:.3}s got={got_dur:.3}s"
-                );
+        // Chained mixed-rate Ogg (`first1.ogg` mono speech + `ba.ogg` stereo music): MUST ALWAYS
+        // execute when `out/rbr_game` is present and preserve EVERY frame (no Lewton chained granule
+        // tail truncation!).
+        let speech_ogg = root.join("Audio/Speech/Number/first1.ogg");
+        assert!(
+            speech_ogg.is_file(),
+            "expected shipped speech fixture at {}",
+            speech_ogg.display()
+        );
+        let ogg_a = fs::read(&speech_ogg).unwrap();
+        let ba_ogg_start = ba_raw
+            .windows(4)
+            .position(|w| w == b"OggS")
+            .expect("ba.ogg OggS header");
+        // Cut `ba.ogg` cleanly at a real OggS page boundary after >= 3 pages so segment B is a valid
+        // standalone short stream (matching Sol's exact 8 kHz + 44.1 kHz mixed-rate probe!).
+        let ba_clean = &ba_raw[ba_ogg_start..];
+        let mut page_starts = Vec::new();
+        let mut pos = 0usize;
+        while pos + 27 <= ba_clean.len() && &ba_clean[pos..pos + 4] == b"OggS" {
+            page_starts.push(pos);
+            let nseg = usize::from(ba_clean[pos + 26]);
+            if pos + 27 + nseg > ba_clean.len() {
+                break;
+            }
+            let body: usize = ba_clean[pos + 27..pos + 27 + nseg]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            pos += 27 + nseg + body;
+            if page_starts.len() >= 8 {
+                break;
             }
         }
+        let ogg_b = &ba_clean[..pos];
+        let da = decode_ogg_stereo(&ogg_a).expect("speech ogg decodes");
+        let db = decode_ogg_stereo(ogg_b).expect("ba.ogg prefix decodes");
+        let mut chained = ogg_a.clone();
+        chained.extend_from_slice(ogg_b);
+        let dc = decode_ogg_stereo(&chained).expect("mixed-rate chained Ogg decodes");
+        let expected_frames = da.frames.len()
+            + if db.sample_rate == da.sample_rate {
+                db.frames.len()
+            } else {
+                db.resampled(da.sample_rate).frames.len()
+            };
+        assert!(
+            (dc.frames.len() as isize - expected_frames as isize).abs() <= 2,
+            "mixed-rate chained Ogg lost tail samples: expected={expected_frames} got={}",
+            dc.frames.len()
+        );
     }
 }
 
@@ -1086,6 +1108,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
         track_buses: vec![
             FmodBusNode {
                 guid: g_track0,
+                pre_ops: Vec::new(),
                 pre_effects: Vec::new(),
                 pre_sends: vec![FmodSendRoute {
                     target_bus: g_return0,
@@ -1094,21 +1117,25 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 }],
                 volume_db: -80.0, // DRY MUTED!
                 volume_db_curves: Vec::new(),
+                post_ops: Vec::new(),
                 post_effects: Vec::new(),
                 post_sends: Vec::new(),
             },
             FmodBusNode {
                 guid: g_track2,
+                pre_ops: Vec::new(),
                 pre_effects: Vec::new(),
                 pre_sends: Vec::new(),
                 volume_db: -80.0, // MUTED WITH NO SENDS!
                 volume_db_curves: Vec::new(),
+                post_ops: Vec::new(),
                 post_effects: Vec::new(),
                 post_sends: Vec::new(),
             },
         ],
         return_buses: vec![FmodBusNode {
             guid: g_return0,
+            pre_ops: Vec::new(),
             pre_effects: vec![FmodBusEffect {
                 guid: make_guid(31),
                 dsp_type: 6,
@@ -1123,6 +1150,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
             pre_sends: Vec::new(),
             volume_db: 0.0,
             volume_db_curves: Vec::new(),
+            post_ops: Vec::new(),
             post_effects: Vec::new(),
             post_sends: Vec::new(),
         }],
@@ -1193,19 +1221,23 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
             track_buses: vec![
                 FmodBusNode {
                     guid: g_track0,
+                    pre_ops: Vec::new(),
                     pre_effects: if filter_track0 { vec![lp.clone()] } else { vec![] },
                     pre_sends: Vec::new(),
                     volume_db: 0.0,
                     volume_db_curves: Vec::new(),
+                    post_ops: Vec::new(),
                     post_effects: Vec::new(),
                     post_sends: Vec::new(),
                 },
                 FmodBusNode {
                     guid: g_track1,
+                    pre_ops: Vec::new(),
                     pre_effects: if filter_track1 { vec![lp] } else { vec![] },
                     pre_sends: Vec::new(),
                     volume_db: 0.0,
                     volume_db_curves: Vec::new(),
+                    post_ops: Vec::new(),
                     post_effects: Vec::new(),
                     post_sends: Vec::new(),
                 },
@@ -1765,6 +1797,36 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         zcr(&out_dop)
     );
 
+    // 1b. Verify the EXACT same Doppler-gate decoupling THROUGH production `MixerState::mix_interleaved`
+    //     (kills any mutation multiplying `engine_params.engine_rpm *= self.smooth_doppler`!).
+    let mut m_dop = MixerState::new(
+        48_000.0,
+        EngineSynth::from_fmod_synth(FmodBankSynth::from_engine_event(
+            "DopplerGate.bank".to_string(),
+            FmodContinuousEvent::from_graph(&graph, &pool, 48_000.0).unwrap(),
+        )),
+        [None, None, None],
+        [None, None, None],
+    );
+    m_dop.set_params(AudioVehicleParams {
+        engine_rpm: 5000.0,
+        doppler_ratio: 1.25,
+        interior_view: true,
+        master_volume: 1.0,
+        ..AudioVehicleParams::default()
+    });
+    let mut m_warm = vec![0.0f32; 9600 * 2];
+    m_dop.mix_interleaved(&mut m_warm, 2);
+    let mut m_meas = vec![0.0f32; 4800 * 2];
+    m_dop.mix_interleaved(&mut m_meas, 2);
+    let m_left: Vec<f32> = m_meas.iter().step_by(2).copied().collect();
+    let m_dc = (m_left.iter().sum::<f32>() / m_left.len() as f32).abs();
+    assert!(
+        m_dc < 0.05 && rms(&m_left) > 0.05,
+        "production MixerState must NOT Doppler-shift RPM into [6000,9000] gate: dc={m_dc:.4} rms={:.4}",
+        rms(&m_left)
+    );
+
     // 2. High-rate wall reflection timing (17 ms L / 23 ms R at 48 / 96 / 192 kHz)!
     for &(sr, exp_l, exp_r) in &[
         (48_000.0f32, 816usize, 1104usize),
@@ -1846,6 +1908,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
             camera_cone_deg: 60.0,
             doppler_ratio: 1.0,
             source_pan: pan,
+            wheel_pans: [pan; 4],
             paused: false,
         });
         let _ = ae.mix_offline(9600);
@@ -2159,6 +2222,1101 @@ fn t3_1_output_channel_layouts_trailing_zeroing_and_stream_failure_preserves_mix
         .expect_err("expected injected error");
     assert_eq!(err.1.engine.bank_label, "FMOD:PreservedTestBank.bank");
     assert_eq!(err.1.sample_rate, 96_000.0);
+
+    // 5. >512-channel I16 & U16 conversion preserves frame 0 (matching F32) + consistent U16_SILENCE!
+    let mut m_f32 = MixerState::new(
+        48_000.0,
+        EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic"),
+        [None, None, None],
+        [None, None, None],
+    );
+    let mut m_i16 = MixerState::new(
+        48_000.0,
+        EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic"),
+        [None, None, None],
+        [None, None, None],
+    );
+    let mut m_u16 = MixerState::new(
+        48_000.0,
+        EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic"),
+        [None, None, None],
+        [None, None, None],
+    );
+    let loud_clip = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: vec![0.8; 64],
+    });
+    for m in [&mut m_f32, &mut m_i16, &mut m_u16] {
+        m.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        m.play_one_shot(Arc::clone(&loud_clip), 0.7, 1.0);
+    }
+    let mut f32_513 = vec![99.0f32; 513 + 7];
+    let mut i16_513 = vec![99i16; 513 + 7];
+    let mut u16_513 = vec![99u16; 513 + 7];
+    m_f32.mix_interleaved(&mut f32_513, 513);
+    mix_into_i16_zero_alloc(&mut m_i16, &mut i16_513, 513);
+    mix_into_u16_zero_alloc(&mut m_u16, &mut u16_513, 513);
+    assert!(f32_513[0].abs() > 0.2);
+    assert!(
+        i16_513[0].abs() > 5000,
+        "513-channel I16 must preserve complete frame 0 (not zeroed!), got {}",
+        i16_513[0]
+    );
+    assert!(
+        (i32::from(u16_513[0]) - i32::from(U16_SILENCE)).abs() > 5000,
+        "513-channel U16 must preserve complete frame 0, got {}",
+        u16_513[0]
+    );
+    assert!(i16_513[2..].iter().all(|&s| s == 0));
+    assert!(u16_513[2..].iter().all(|&s| s == U16_SILENCE));
+
+    let mut u16_zero_ch = vec![0u16; 8];
+    mix_into_u16_zero_alloc(&mut m_u16, &mut u16_zero_ch, 0);
+    assert!(u16_zero_ch.iter().all(|&s| s == U16_SILENCE));
+
+    // 6. `open_stream_with` exercises real closure ownership drop on BOTH build AND play failure!
+    struct HeldStream {
+        _cb: Arc<Mutex<MixerState>>,
+    }
+    let make_tagged_mixer = || {
+        let mut e = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        e.bank_label = "FMOD:PlayFailBank.bank".to_string();
+        MixerState::new(48_000.0, e, [None, None, None], [None, None, None])
+    };
+    let build_err = open_stream_with(
+        make_tagged_mixer(),
+        96_000,
+        |_cb| Err::<HeldStream, _>("injected build failure"),
+        |_s| Ok::<(), &str>(()),
+    )
+    .err()
+    .expect("build failure must return Err");
+    assert_eq!(build_err.1.engine.bank_label, "FMOD:PlayFailBank.bank");
+    assert_eq!(build_err.1.sample_rate, 96_000.0);
+
+    let play_err = open_stream_with(
+        make_tagged_mixer(),
+        88_200,
+        |cb| Ok::<_, &str>(HeldStream { _cb: cb }),
+        |_s| Err::<(), _>("injected play failure"),
+    )
+    .err()
+    .expect("play failure must drop stream closure and recover prepared mixer");
+    assert_eq!(play_err.1.engine.bank_label, "FMOD:PlayFailBank.bank");
+    assert_eq!(play_err.1.sample_rate, 88_200.0);
+}
+
+// ============================================================================
+// Round 2 Adversarial Sign-Off Regressions & Mutation-Killing Integration Suite
+// ============================================================================
+
+#[test]
+fn r2_3_discrete_fmod_stereo_bus_dsp_reverb_view_pause_and_unclamped_master_volume() {
+    let root = game_root();
+    let bank_path = root.join("AudioFMOD/Citroen_C2_S1600.bank");
+    if !bank_path.is_file() {
+        return;
+    }
+    let resolved = ResolvedFmodBank {
+        bank_name: "Citroen_C2_S1600.bank".to_string(),
+        bank_path: bank_path.clone(),
+        strings_path: Some(root.join("AudioFMOD/Citroen_C2_S1600.strings.bank")),
+        master_volume: 1.0,
+    };
+    let (mut synth, _, oneshots) = FmodBankSynth::load(&root, &resolved).expect("load C2");
+    assert!(
+        synth.discrete_dsp_stage_count() > 0,
+        "C2 discrete gear_int runtime must compile active bus DSP (reverb)"
+    );
+
+    // 1. Trigger C2 interior upshift `1 -> 2` ("C2 gear" stereo sample + active reverb) with engine paused
+    //    so ONLY the discrete gear runtime contributes!
+    let p_int_silent_eng = AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        starter_active: false,
+        interior_view: true,
+        gear_idx: 2,
+        ..AudioVehicleParams::default()
+    };
+    // Warm interior view crossfade first (no shift yet: align gear to 2).
+    synth.reset_with_gear(2);
+    for _ in 0..8000 {
+        let _ = synth.next_stereo_sample(&p_int_silent_eng, 48_000.0, 1.0);
+    }
+    assert!(synth.trigger_gear_shift(true, 1, 2, 0.25));
+    let mut left = Vec::with_capacity(48_000);
+    let mut right = Vec::with_capacity(48_000);
+    for _ in 0..48_000 {
+        let (l, r) = synth.next_stereo_sample(&p_int_silent_eng, 48_000.0, 1.0);
+        left.push(l);
+        right.push(r);
+    }
+    let diff: Vec<f32> = left.iter().zip(&right).map(|(l, r)| l - r).collect();
+    let stereo_diff_rms = rms(&diff[..12_000]);
+    assert!(
+        stereo_diff_rms > 1e-6,
+        "C2 gear_int must preserve native FSB5 stereo L/R separation (native L-R is ~5.5e-5, got {stereo_diff_rms:.7})"
+    );
+    // Also verify synthetic FmodDiscreteRuntime preserves strong `[+0.8, -0.8]` stereo + track DSP!
+    {
+        let mut dpool = HashMap::new();
+        dpool.insert((0, 0), make_stereo_pcm_loop(48_000, vec![[0.8, -0.8]; 64]));
+        let g_tr = make_guid(140);
+        let dgraph = FmodEventGraph {
+            guid: make_guid(141),
+            path: "event:/gear_int".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "stereo_hit".to_string(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: Vec::new(),
+                looping: false,
+                loop_count: 0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: g_tr,
+                has_authored_routing: true,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            bus_effects: Vec::new(),
+            track_buses: vec![FmodBusNode {
+                guid: g_tr,
+                pre_ops: vec![FmodBusOp::Dsp(FmodBusEffect {
+                    guid: make_guid(142),
+                    dsp_type: 6,
+                    bypassed: false,
+                    kind: FmodDspEffectKind::Echo {
+                        delay_ms: 10.0,
+                        feedback_pct: 0.0,
+                        dry_db: 0.0,
+                        wet_db: 0.0,
+                    },
+                })],
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: 0.0,
+                volume_db_curves: Vec::new(),
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut drt = rbr_audio::FmodDiscreteRuntime::from_graph(&dgraph, &dpool, 48_000.0).unwrap();
+        assert!(drt.trigger(&FmodEvalParams::default(), 0.5, 1.0));
+        let mut out_l = Vec::with_capacity(600);
+        let mut out_r = Vec::with_capacity(600);
+        for _ in 0..600 {
+            let (l, r) = drt.next_stereo_sample(48_000.0, 1.0);
+            out_l.push(l);
+            out_r.push(r);
+        }
+        assert!(out_l[0] > 0.7 && out_r[0] < -0.7, "discrete runtime must preserve stereo polarity");
+        assert!(
+            out_l[480] > 0.7 && out_r[480] < -0.7,
+            "discrete runtime must execute track Echo DSP at sample 480 (L={}, R={})",
+            out_l[480],
+            out_r[480]
+        );
+    }
+    // Verify C2's authored `gear_int` track `SfxReverb` (`wet_db=-10 dB`, `early_late_mix_pct=0%`,
+    // `dry_db=0 dB`) actually runs on the signal: rendered RMS equals dry-only * (1 + 10^(-10/20)) ≈ 1.316x!
+    if let DiscreteEventOutcome::Triggered(v) = oneshots.eval_gear_shift(true, 1, 2, 0.25) {
+        let dry_len = v[0].clip.samples.len().min(left.len());
+        let dry_ref_rms = rms(&v[0].clip.samples[..dry_len]) * (v[0].gain / 0.55) * 0.85 * 0.62;
+        let wet_rms = rms(&left[..dry_len]);
+        assert!(
+            wet_rms > dry_ref_rms * 1.20,
+            "C2 gear_int track SfxReverb must boost wet+dry RMS (~1.316x) above dry-only ({dry_ref_rms:.5}), got {wet_rms:.5}"
+        );
+    }
+
+    // 2. View-specific pause lifetime (`0x14000a4f0`): trigger interior gear shift, switch to
+    //    exterior view and dwell 30,000 samples -> interior discrete runtime MUST stay paused & active!
+    let mut synth_pause = FmodBankSynth::load(&root, &resolved).unwrap().0;
+    synth_pause.reset_with_gear(2);
+    for _ in 0..8000 {
+        let _ = synth_pause.next_stereo_sample(&p_int_silent_eng, 48_000.0, 1.0);
+    }
+    assert!(synth_pause.trigger_gear_shift(true, 1, 2, 0.25));
+    assert!(synth_pause.is_discrete_int_active());
+    let p_ext_silent = AudioVehicleParams {
+        interior_view: false,
+        ..p_int_silent_eng
+    };
+    for _ in 0..30_000 {
+        let _ = synth_pause.next_stereo_sample(&p_ext_silent, 48_000.0, 1.0);
+    }
+    assert!(
+        synth_pause.is_discrete_int_active(),
+        "interior discrete event must pause/freeze while exterior view is active (`0x14000a4f0`)"
+    );
+
+    // 3. Unclamped `masterVolume = 3.0` (`0x14000b430` only floors at 0.0, never caps at 2.0!).
+    let mut res3 = resolved.clone();
+    res3.master_volume = 3.0;
+    let (mut synth1, _, ones1) = FmodBankSynth::load(&root, &resolved).unwrap();
+    let (mut synth3, _, ones3) = FmodBankSynth::load(&root, &res3).unwrap();
+    let p_run = AudioVehicleParams {
+        engine_rpm: 4500.0,
+        throttle: 0.7,
+        interior_view: true,
+        ..AudioVehicleParams::default()
+    };
+    let mut b1 = Vec::with_capacity(2400);
+    let mut b3 = Vec::with_capacity(2400);
+    for _ in 0..2400 {
+        b1.push(synth1.next_sample(&p_run, 48_000.0));
+        b3.push(synth3.next_sample(&p_run, 48_000.0));
+    }
+    let ratio = rms(&b3) / rms(&b1).max(1e-9);
+    assert!(
+        (ratio - 3.0).abs() < 0.02,
+        "masterVolume=3.0 must scale continuous output by 3.0x (not capped at 2.0x!), got {ratio:.4}"
+    );
+    if let (DiscreteEventOutcome::Triggered(c1), DiscreteEventOutcome::Triggered(c3)) = (
+        ones1.eval_gear_shift(true, 1, 2, 0.25),
+        ones3.eval_gear_shift(true, 1, 2, 0.25),
+    ) {
+        assert!(
+            (c3[0].gain / c1[0].gain - 3.0).abs() < 0.02,
+            "masterVolume=3.0 must scale discrete gain by 3.0x"
+        );
+    }
+}
+
+#[test]
+fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
+    let mut pool = HashMap::new();
+    pool.insert((0, 0), make_pcm_loop(48_000, vec![0.5; 1024]));
+    let hi_tone: Vec<f32> = (0..2048)
+        .map(|i| 0.5 * ((i as f32 / 48_000.0) * 6000.0 * std::f32::consts::TAU).sin())
+        .collect();
+    pool.insert((0, 1), make_pcm_loop(48_000, hi_tone));
+
+    let g_track = make_guid(101);
+    let g_ret_a = make_guid(102);
+    let g_ret_b = make_guid(103);
+
+    // 1. Sol R1 #4 exact acyclic graph: `track -> B (-6 dB ≈ 0.5)`, `track -> A (0 dB = 1.0)`, `A -> B (0 dB = 1.0)`
+    //    with `return_buses` intentionally ordered `[B, A]` (reverse of dependency order!).
+    //    Dry muted (-80 dB); Ret A dry muted (-80 dB) with pre-send to B!
+    //    Wait: track sends 0.5*(-6dB ≈ 0.2506) directly to B AND 0.5*(0dB = 0.5) to A which sends 0.5 to B -> B emits 0.7506!
+    let make_return_order_graph = |reverse_returns: bool| {
+        let ret_b = FmodBusNode {
+            guid: g_ret_b,
+            pre_ops: Vec::new(),
+            pre_effects: Vec::new(),
+            pre_sends: Vec::new(),
+            volume_db: 0.0,
+            volume_db_curves: Vec::new(),
+            post_ops: Vec::new(),
+            post_effects: Vec::new(),
+            post_sends: Vec::new(),
+        };
+        let ret_a = FmodBusNode {
+            guid: g_ret_a,
+            pre_ops: vec![FmodBusOp::Send(FmodSendRoute {
+                target_bus: g_ret_b,
+                level_db: 0.0,
+                volume_db_curves: Vec::new(),
+            })],
+            pre_effects: Vec::new(),
+            pre_sends: vec![FmodSendRoute {
+                target_bus: g_ret_b,
+                level_db: 0.0,
+                volume_db_curves: Vec::new(),
+            }],
+            volume_db: -80.0, // A only feeds B!
+            volume_db_curves: Vec::new(),
+            post_ops: Vec::new(),
+            post_effects: Vec::new(),
+            post_sends: Vec::new(),
+        };
+        let graph = FmodEventGraph {
+            guid: make_guid(104),
+            path: "event:/topo_test".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "dc".to_string(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: Vec::new(),
+                looping: true,
+                loop_count: -1,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: g_track,
+                has_authored_routing: true,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            bus_effects: Vec::new(),
+            track_buses: vec![FmodBusNode {
+                guid: g_track,
+                pre_ops: vec![
+                    FmodBusOp::Send(FmodSendRoute {
+                        target_bus: g_ret_b,
+                        level_db: -6.0,
+                        volume_db_curves: Vec::new(),
+                    }),
+                    FmodBusOp::Send(FmodSendRoute {
+                        target_bus: g_ret_a,
+                        level_db: 0.0,
+                        volume_db_curves: Vec::new(),
+                    }),
+                ],
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: -80.0,
+                volume_db_curves: Vec::new(),
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            return_buses: if reverse_returns {
+                vec![ret_b, ret_a]
+            } else {
+                vec![ret_a, ret_b]
+            },
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut ev = FmodContinuousEvent::from_graph(&graph, &pool, 48_000.0).unwrap();
+        ev.update_targets(FmodEvalParams::default());
+        ev.next_stereo_sample(48_000.0, 1.0, 1.0).0
+    };
+    let forward_val = make_return_order_graph(false);
+    let reverse_val = make_return_order_graph(true);
+    assert!(
+        (forward_val - 0.7506).abs() < 0.01 && (reverse_val - forward_val).abs() < 1e-5,
+        "topological return sort must deliver identical A->B sum regardless of declaration order: fwd={forward_val:.6} rev={reverse_val:.6}"
+    );
+
+    // 2. Authored send-between-DSP ordering: `[Send, LP(400)]` delivers unfiltered 6 kHz to return,
+    //    whereas `[LP(400), Send]` delivers strongly attenuated 6 kHz to return!
+    let run_send_order = |send_before_lp: bool| {
+        let lp = FmodBusEffect {
+            guid: make_guid(105),
+            dsp_type: 3,
+            bypassed: false,
+            kind: FmodDspEffectKind::Lowpass {
+                cutoff_hz: 400.0,
+                resonance: 1.0,
+            },
+        };
+        let send = FmodSendRoute {
+            target_bus: g_ret_b,
+            level_db: 0.0,
+            volume_db_curves: Vec::new(),
+        };
+        let pre_ops = if send_before_lp {
+            vec![FmodBusOp::Send(send), FmodBusOp::Dsp(lp)]
+        } else {
+            vec![FmodBusOp::Dsp(lp), FmodBusOp::Send(send)]
+        };
+        let graph = FmodEventGraph {
+            guid: make_guid(106),
+            path: "event:/op_order".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 1,
+                    sample_name: "hi".to_string(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: Vec::new(),
+                looping: true,
+                loop_count: -1,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: g_track,
+                has_authored_routing: true,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            bus_effects: Vec::new(),
+            track_buses: vec![FmodBusNode {
+                guid: g_track,
+                pre_ops,
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: -80.0,
+                volume_db_curves: Vec::new(),
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            return_buses: vec![FmodBusNode {
+                guid: g_ret_b,
+                pre_ops: Vec::new(),
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: 0.0,
+                volume_db_curves: Vec::new(),
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut ev = FmodContinuousEvent::from_graph(&graph, &pool, 48_000.0).unwrap();
+        ev.update_targets(FmodEvalParams::default());
+        let mut out = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            out.push(ev.next_stereo_sample(48_000.0, 1.0, 1.0).0);
+        }
+        rms(&out[512..])
+    };
+    let pre_lp_send = run_send_order(true);
+    let post_lp_send = run_send_order(false);
+    assert!(
+        pre_lp_send > 0.25 && post_lp_send < pre_lp_send * 0.05,
+        "send position relative to bus DSP must be preserved: before_lp={pre_lp_send:.4} after_lp={post_lp_send:.4}"
+    );
+
+    // 3. Shipped `208_R2.bank` parsed return buses have ZERO backward acyclic edges after topo sort!
+    let p208 = game_root().join("AudioFMOD/208_R2.bank");
+    if p208.is_file() {
+        let bytes = fs::read(&p208).unwrap();
+        let strings = fs::read(game_root().join("AudioFMOD/208_R2.strings.bank")).ok();
+        let proj = FmodStudioProject::parse(&bytes, strings.as_deref()).unwrap();
+        for ev in proj.events.values() {
+            let ridx: HashMap<FmodGuid, usize> = ev
+                .return_buses
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.guid, i))
+                .collect();
+            for (ri, rb) in ev.return_buses.iter().enumerate() {
+                for op in rb.pre_ops.iter().chain(rb.post_ops.iter()) {
+                    if let FmodBusOp::Send(s) = op
+                        && let Some(&dst) = ridx.get(&s.target_bus)
+                        && dst != ri
+                    {
+                        assert!(
+                            dst > ri,
+                            "208_R2 {} still had backward return send {ri} -> {dst}",
+                            ev.path
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn r2_6_listener_relative_wheel_pan_flips_front_vs_rear_camera() {
+    let mut rng = 0xCAFE_BABEu32;
+    let noise: Vec<f32> = (0..9600)
+        .map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            ((rng as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.75
+        })
+        .collect();
+    let gravel = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: noise,
+    });
+    let silent = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: vec![0.0; 9600],
+    });
+
+    // Car at origin facing +Z, car_right = +X:
+    // Centered REAR camera at (0, 1.5, -5.0) looking +Z -> cam_right = +X.
+    // Centered FRONT camera at (0, 1.5, +5.0) looking -Z -> cam_right = -X.
+    let rear_pans = AudioEngine::compute_wheel_pans(
+        [0.0, 0.5, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 1.5, -5.0],
+        [1.0, 0.0, 0.0],
+        false,
+    );
+    let front_pans = AudioEngine::compute_wheel_pans(
+        [0.0, 0.5, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 1.5, 5.0],
+        [-1.0, 0.0, 0.0],
+        false,
+    );
+    assert!(rear_pans[0] < -0.1 && front_pans[0] > 0.1, "FL pan must flip sign: rear={rear_pans:?} front={front_pans:?}");
+
+    let measure_fl = |wheel_pans: [f32; 4]| {
+        let eng = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        let mut m = MixerState::new(
+            48_000.0,
+            eng,
+            [Some(Arc::clone(&silent)), Some(Arc::clone(&gravel)), None],
+            [None, None, None],
+        );
+        m.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            has_per_wheel_state: true,
+            wheel_speeds_kmh: [70.0, 0.0, 0.0, 0.0],
+            wheel_grounded: [true, false, false, false], // Isolated FL wheel!
+            wheel_surfaces: [SurfaceAudioClass::Gravel; 4],
+            wheel_pans,
+            source_pan: 0.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut buf = vec![0.0f32; 9600 * 2];
+        m.mix_interleaved(&mut buf, 2);
+        let l = rms(&buf[9600..].iter().step_by(2).copied().collect::<Vec<_>>());
+        let r = rms(&buf[9601..].iter().step_by(2).copied().collect::<Vec<_>>());
+        (l, r)
+    };
+    let (rl, rr) = measure_fl(rear_pans);
+    let (fl, fr) = measure_fl(front_pans);
+    assert!(
+        rl > rr * 1.15 && fr > fl * 1.15,
+        "isolated FL wheel must pan Left from rear cam ({rl:.5},{rr:.5}) and flip Right from front cam ({fl:.5},{fr:.5})"
+    );
+
+    // Also verify shipped FMOD `event:/wheel` FL wheel flips L/R dominance between rear & front cameras!
+    let root = game_root();
+    let bank_path = root.join("AudioFMOD/Fabia_R5.bank");
+    if bank_path.is_file() {
+        let resolved = ResolvedFmodBank {
+            bank_name: "Fabia_R5.bank".to_string(),
+            bank_path,
+            strings_path: Some(root.join("AudioFMOD/Fabia_R5.strings.bank")),
+            master_volume: 1.0,
+        };
+        // Isolate pure FL `event:/wheel[0]` by subtracting the airborne-FL baseline (cancels centered transmission!).
+        let measure_fmod_fl = |wheel_pans: [f32; 4]| {
+            let mut s_gnd = FmodBankSynth::load(&root, &resolved).unwrap().0;
+            let mut s_air = s_gnd.clone();
+            let p_gnd = AudioVehicleParams {
+                engine_rpm: 0.0,
+                engine_running: false,
+                starter_active: false,
+                brake: 1.0,
+                speed_mps: 28.0,
+                camera_distance_m: 3.0,
+                has_per_wheel_state: true,
+                wheel_speeds_kmh: [100.0, 0.0, 0.0, 0.0],
+                wheel_grounded: [true, false, false, false],
+                wheel_pans,
+                interior_view: false,
+                ..AudioVehicleParams::default()
+            };
+            let p_air = AudioVehicleParams {
+                wheel_grounded: [false, false, false, false],
+                ..p_gnd
+            };
+            let mut ls = Vec::with_capacity(4800);
+            let mut rs = Vec::with_capacity(4800);
+            for i in 0..9600 {
+                let (lg, rg) = s_gnd.next_stereo_sample(&p_gnd, 48_000.0, 1.0);
+                let (la, ra) = s_air.next_stereo_sample(&p_air, 48_000.0, 1.0);
+                if i >= 4800 {
+                    ls.push(lg - la);
+                    rs.push(rg - ra);
+                }
+            }
+            (rms(&ls), rms(&rs))
+        };
+        let (f_rl, f_rr) = measure_fmod_fl(rear_pans);
+        let (f_fl, f_fr) = measure_fmod_fl(front_pans);
+        assert!(
+            f_rl > 1e-4 && f_rl > f_rr * 1.15 && f_fr > f_fl * 1.15,
+            "FMOD event:/wheel FL must flip L/R between rear ({f_rl:.5},{f_rr:.5}) and front ({f_fl:.5},{f_fr:.5})"
+        );
+    }
+}
+
+#[test]
+fn r2_7_complete_reset_parity_and_immediate_finite_repeat_variant_controls() {
+    // 1. Fresh mixer vs dirty-then-reset mixer under identical wind/crowd/wheel inputs -> EXACT parity!
+    let wind_clip = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: (0..9600)
+            .map(|i| 0.5 * ((i as f32 / 48_000.0) * 180.0 * std::f32::consts::TAU).sin())
+            .collect(),
+    });
+    let make_m = || {
+        let eng = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]).with_ambient_clips(
+            AmbientAudioClips {
+                wind: Some(Arc::clone(&wind_clip)),
+                crowd: Some(Arc::clone(&wind_clip)),
+                ..AmbientAudioClips::default()
+            },
+        )
+    };
+    let p = AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        wind_ambient: 0.9,
+        crowd_level: 0.7,
+        speed_mps: 30.0,
+        ..AudioVehicleParams::default()
+    };
+    let mut fresh = make_m();
+    fresh.set_params(p);
+    let mut out_fresh = vec![0.0f32; 4096 * 2];
+    fresh.mix_interleaved(&mut out_fresh, 2);
+
+    let mut dirty = make_m();
+    dirty.set_params(p);
+    let mut warm = vec![0.0f32; 3333 * 2];
+    dirty.mix_interleaved(&mut warm, 2);
+    dirty.reset_stage_state();
+    dirty.set_params(p);
+    let mut out_reset = vec![0.0f32; 4096 * 2];
+    dirty.mix_interleaved(&mut out_reset, 2);
+    let diff = rms(
+        &out_fresh
+            .iter()
+            .zip(&out_reset)
+            .map(|(a, b)| a - b)
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        diff < 1e-6,
+        "post-reset wind/crowd mixer must match fresh mixer bit-for-bit, got diff RMS={diff:.6}"
+    );
+
+    // 2. Finite playlist RNG reset parity + immediate repeat variant `-20 dB` gain on sample 0 of pass 2!
+    let mut pool = HashMap::new();
+    pool.insert((0, 0), make_pcm_loop(48_000, vec![0.25; 17]));
+    pool.insert((0, 1), make_pcm_loop(48_000, vec![0.25; 17]));
+    let inst = FmodLayerInstrument {
+        samples: vec![
+            FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "loud".to_string(),
+                weight: 50.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            },
+            FmodSampleRef {
+                snd_index: 0,
+                sample_index: 1,
+                sample_name: "quiet".to_string(),
+                weight: 50.0,
+                volume_db: -20.0,
+                pitch_semitones: 0.0,
+            },
+        ],
+        is_playlist: true,
+        range_gates: vec![("fluctuation".to_string(), 0.5, 1.0)],
+        looping: false,
+        loop_count: 6, // 6 consecutive finite passes (17 samples each) WITHOUT calling update_targets between passes!
+        base_volume_db: 0.0,
+        base_pitch_semitones: 0.0,
+        autopitch_param: None,
+        autopitch_root: 0.0,
+        fade_curves: Vec::new(),
+        volume_db_curves: Vec::new(),
+        gain_paths: Vec::new(),
+        output_bus: FmodGuid::default(),
+        has_authored_routing: false,
+        pitch_semitone_curves: Vec::new(),
+    };
+    let graph = FmodEventGraph {
+        guid: make_guid(110),
+        path: "event:/repeat_var".to_string(),
+        fluctuation_length_s: 0.0,
+        instruments: vec![inst],
+        bus_effects: Vec::new(),
+        track_buses: Vec::new(),
+        return_buses: Vec::new(),
+        master_pre_effects: Vec::new(),
+        master_post_effects: Vec::new(),
+    };
+    let open = FmodEvalParams {
+        fluctuation: 0.8,
+        ..Default::default()
+    };
+    let mut ev = FmodContinuousEvent::from_graph(&graph, &pool, 48_000.0).unwrap();
+    ev.fluctuation = 0.8;
+    ev.update_targets(open);
+    let mut pass_starts = Vec::new();
+    for i in 0..(17 * 6) {
+        let s = ev.next_stereo_sample(48_000.0, 0.05, 1.0).0;
+        if i % 17 == 0 {
+            pass_starts.push(s);
+        }
+    }
+    // Every repeat start MUST immediately equal either `0.25` (0 dB) or `0.025` (-20 dB), AND both
+    // variants must occur across the 6 passes without waiting for a control tick!
+    assert!(
+        pass_starts.iter().any(|&v| (v - 0.25).abs() < 1e-3)
+            && pass_starts.iter().any(|&v| (v - 0.025).abs() < 1e-3),
+        "finite repeat must immediately apply new variant's -20 dB volume on sample 0: starts={pass_starts:?}"
+    );
+    // Reset must restore the EXACT deterministic playlist RNG sequence!
+    ev.reset();
+    ev.fluctuation = 0.8;
+    ev.update_targets(open);
+    let mut reset_starts = Vec::new();
+    for i in 0..(17 * 6) {
+        let s = ev.next_stereo_sample(48_000.0, 0.05, 1.0).0;
+        if i % 17 == 0 {
+            reset_starts.push(s);
+        }
+    }
+    assert_eq!(
+        pass_starts, reset_starts,
+        "FmodContinuousEvent::reset must restore exact deterministic playlist RNG sequence"
+    );
+}
+
+#[test]
+fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
+    // 1. Sol R1 #8a: ThreeEq all bands `-6 dB`, `1000 / 1500 Hz` crossovers -> flat `0.501187`
+    //    at 1 kHz across ALL slopes (12/24/48 dB/oct, NOT 0.155!).
+    for slope in [
+        ThreeEqSlope::Slope12Db,
+        ThreeEqSlope::Slope24Db,
+        ThreeEqSlope::Slope48Db,
+    ] {
+        let mut chain = BusDspChain::from_effects(&[FmodBusEffect {
+            guid: make_guid(120),
+            dsp_type: 28,
+            bypassed: false,
+            kind: FmodDspEffectKind::ThreeEq {
+                low_gain_db: -6.0,
+                mid_gain_db: -6.0,
+                high_gain_db: -6.0,
+                low_crossover_hz: 1000.0,
+                high_crossover_hz: 1500.0,
+                slope,
+            },
+        }]);
+        let mut out = Vec::with_capacity(12_000);
+        for i in 0..16_000 {
+            let x = ((i as f32 / 48_000.0) * 1000.0 * std::f32::consts::TAU).sin();
+            let y = chain.process(x, 48_000.0);
+            if i >= 4000 {
+                out.push(y);
+            }
+        }
+        let gain = rms(&out) * std::f32::consts::SQRT_2;
+        assert!(
+            (gain - 0.501_187).abs() < 0.025,
+            "ThreeEq {slope:?} flat -6 dB at 1 kHz (1k/1.5k xo) must measure ~0.501, got {gain:.4}"
+        );
+    }
+
+    // 2. Sol R1 #8a: Echo 1500 ms @ 384 kHz arrives at exact sample 576_000 (not clipped to 384_000!).
+    let mut echo384 = BusDspChain::from_effects_for_sr(
+        &[FmodBusEffect {
+            guid: make_guid(121),
+            dsp_type: 6,
+            bypassed: false,
+            kind: FmodDspEffectKind::Echo {
+                delay_ms: 1500.0,
+                feedback_pct: 0.0,
+                dry_db: -80.0,
+                wet_db: 0.0,
+            },
+        }],
+        384_000.0,
+    );
+    let mut peak_i = 0usize;
+    let mut peak_v = 0.0f32;
+    for i in 0..576_032 {
+        let y = echo384.process(if i == 0 { 1.0 } else { 0.0 }, 384_000.0);
+        if y.abs() > peak_v {
+            peak_v = y.abs();
+            peak_i = i;
+        }
+    }
+    assert_eq!(
+        peak_i, 576_000,
+        "1500 ms Echo @ 384 kHz must arrive at sample 576,000, got {peak_i}"
+    );
+
+    // 3. Sol R1 #8c: 192 kHz -> 48 kHz live OneShotVoice 30 kHz stopband rejection (< 0.01 RMS,
+    //    not 0.093!) while preserving 8 kHz passband tone!
+    let make_192_tone = |freq_hz: f32| {
+        Arc::new(AudioClip {
+            sample_rate: 192_000,
+            samples: (0..16_384)
+                .map(|i| ((i as f32 / 192_000.0) * freq_hz * std::f32::consts::TAU).sin())
+                .collect(),
+        })
+    };
+    let run_192_live = |freq_hz: f32| {
+        let eng = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        let mut m = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]);
+        m.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        m.play_one_shot(make_192_tone(freq_hz), 0.7, 1.0);
+        let mut buf = vec![0.0f32; 2048 * 2];
+        m.mix_interleaved(&mut buf, 2);
+        rms(&buf[128..3500])
+    };
+    let stop_30k = run_192_live(30_000.0);
+    let pass_8k = run_192_live(8_000.0);
+    assert!(
+        stop_30k < 0.01 && pass_8k > 0.30,
+        "192->48 kHz live resampling must reject 30 kHz stopband ({stop_30k:.5}) and pass 8 kHz ({pass_8k:.5})"
+    );
+}
+
+#[test]
+fn r2_9_and_t3_2_replay_music_reselection_and_extensible_fl_fr_fc_bc_wav() {
+    // 1. Sol T3 #2: 4-channel WAVE_FORMAT_EXTENSIBLE with `FL|FR|FC|BC` (`dwChannelMask = 0x0107`)
+    //    and a center-only marker (`ch 2 = 20_000`) MUST decode equally into L and R (NOT `[0.303, 0]`)!
+    let mut pcm4 = Vec::with_capacity(64 * 4 * 2);
+    for _ in 0..64 {
+        for s in [0i16, 0, 20_000, 0] {
+            pcm4.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    let mut wav_ext = Vec::new();
+    wav_ext.extend_from_slice(b"RIFF");
+    wav_ext.extend_from_slice(&(60 + pcm4.len() as u32).to_le_bytes());
+    wav_ext.extend_from_slice(b"WAVE");
+    wav_ext.extend_from_slice(b"fmt ");
+    wav_ext.extend_from_slice(&40u32.to_le_bytes());
+    wav_ext.extend_from_slice(&0xFFFEu16.to_le_bytes());
+    wav_ext.extend_from_slice(&4u16.to_le_bytes());
+    wav_ext.extend_from_slice(&48_000u32.to_le_bytes());
+    wav_ext.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+    wav_ext.extend_from_slice(&8u16.to_le_bytes());
+    wav_ext.extend_from_slice(&16u16.to_le_bytes());
+    wav_ext.extend_from_slice(&22u16.to_le_bytes());
+    wav_ext.extend_from_slice(&16u16.to_le_bytes());
+    wav_ext.extend_from_slice(&0x0107u32.to_le_bytes()); // FL | FR | FC | BC!
+    wav_ext.extend_from_slice(&[
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ]);
+    wav_ext.extend_from_slice(b"data");
+    wav_ext.extend_from_slice(&(pcm4.len() as u32).to_le_bytes());
+    wav_ext.extend_from_slice(&pcm4);
+    // Append trailing junk beyond RIFF payload size to also verify RIFF envelope enforcement!
+    wav_ext.extend_from_slice(b"data\x10\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff");
+    let st4 = decode_wav_stereo(&wav_ext).expect("FL|FR|FC|BC extensible WAV decodes");
+    assert_eq!(st4.frames.len(), 64);
+    assert!(
+        st4.frames[0][0] > 0.15 && (st4.frames[0][0] - st4.frames[0][1]).abs() < 1e-4,
+        "FL|FR|FC|BC center-only marker must downmix symmetrically to L/R, got {:?}",
+        st4.frames[0]
+    );
+
+    // 2. Sol R1 #9: Replay music reselects on EVERY Replay mode entry skipping the prior replay track!
+    let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/test_replay_music_reselect");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("Audio/Music")).unwrap();
+    // Write two distinct stereo WAVs: track0 = L-only 440 Hz, track1 = R-only 660 Hz.
+    let mut pcm_t0 = Vec::with_capacity(4800 * 2);
+    let mut pcm_t1 = Vec::with_capacity(4800 * 2);
+    for i in 0..4800 {
+        let s0 = (0.6 * ((i as f32 / 48_000.0) * 440.0 * std::f32::consts::TAU).sin() * 32000.0) as i16;
+        let s1 = (0.6 * ((i as f32 / 48_000.0) * 660.0 * std::f32::consts::TAU).sin() * 32000.0) as i16;
+        pcm_t0.push(s0);
+        pcm_t0.push(0);
+        pcm_t1.push(0);
+        pcm_t1.push(s1);
+    }
+    fs::write(tmp.join("Audio/Music/track0.wav"), build_pcm16_wav(48_000, 2, &pcm_t0)).unwrap();
+    fs::write(tmp.join("Audio/Music/track1.wav"), build_pcm16_wav(48_000, 2, &pcm_t1)).unwrap();
+    fs::write(
+        tmp.join("Audio/Sound.ini"),
+        "[MUSICPC::FRONTEND]\nMusic = \"Audio\\Music\\track0.wav\"\n[MUSICPC::REPLAY]\nRandom = false\nMusic0 = \"Audio\\Music\\track0.wav\"\nMusic1 = \"Audio\\Music\\track1.wav\"\n",
+    )
+    .unwrap();
+
+    let mut ae = AudioEngine::new_with_stage_options(&tmp, None, "synthetic", true, 0, 0);
+    ae.set_vehicle_paused(true);
+    // Entry 1 into Replay -> selects Music0 (track0: L-only)!
+    ae.set_music_mode(MusicMode::Replay);
+    assert_eq!(ae.replay_music_track.as_deref(), Some("Audio/Music/track0.wav"));
+    let _ = ae.mix_offline(16_000);
+    let b0 = ae.mix_offline(4800);
+    let b0_l = rms(&b0.iter().step_by(2).copied().collect::<Vec<_>>());
+    let b0_r = rms(&b0.iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+    assert!(b0_l > 0.08 && b0_r < 1e-3, "entry 1 must render track0 (L-only): L={b0_l:.4} R={b0_r:.4}");
+
+    // Leave Replay and re-enter Replay -> MUST skip previous replay track0 and switch to Music1 (R-only)!
+    ae.set_music_mode(MusicMode::Off);
+    let _ = ae.mix_offline(4800);
+    ae.set_music_mode(MusicMode::Replay);
+    assert_eq!(ae.replay_music_track.as_deref(), Some("Audio/Music/track1.wav"));
+    let _ = ae.mix_offline(16_000);
+    let b1 = ae.mix_offline(4800);
+    let b1_l = rms(&b1.iter().step_by(2).copied().collect::<Vec<_>>());
+    let b1_r = rms(&b1.iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+    assert!(b1_r > 0.08 && b1_l < 1e-3, "re-entry must switch to track1 (R-only): L={b1_l:.4} R={b1_r:.4}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r2_live_audio_engine_integration_kills_surviving_mutations() {
+    let root = game_root();
+    if !root.join("AudioFMOD/Citroen_C2_S1600.bank").is_file() {
+        return;
+    }
+
+    // 1. Live `AudioEngine` ignition (`starter_active=true, stalled=true` vs `false`).
+    let mut ae_ign = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    let mut ae_off = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    ae_ign.set_environment_audio(0.0, 0.0, 0.0);
+    ae_off.set_environment_audio(0.0, 0.0, 0.0);
+    let v_ign = VehicleState {
+        engine_rpm: 0.0,
+        stalled: true,
+        starter_active: true,
+        gear_idx: 1, // Neutral (matches initial FMOD gear so no shift fires)
+        ..VehicleState::default()
+    };
+    let v_off = VehicleState {
+        starter_active: false,
+        ..v_ign.clone()
+    };
+    ae_ign.update_vehicle(&v_ign, &CarInputs::default(), SurfaceType::Tarmac, true);
+    ae_off.update_vehicle(&v_off, &CarInputs::default(), SurfaceType::Tarmac, true);
+    let p_ign = ae_ign.mix_offline(9600);
+    let p_off = ae_off.mix_offline(9600);
+    assert!(
+        rms(&p_off) < 1e-4 && rms(&p_ign) > 0.005,
+        "live AudioEngine starter_active must drive FMOD event:/ignition while stalled+off stays silent: ign={:.4} off={:.4}",
+        rms(&p_ign),
+        rms(&p_off)
+    );
+
+    // 2. Live `AudioEngine` RT gear shift (`StageEvent::GearChanged`) alters rendered stereo PCM!
+    let mut ae_shift = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    let mut ae_steady = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    let v_g1 = VehicleState {
+        engine_rpm: 0.0,
+        stalled: true,
+        starter_active: false,
+        gear_idx: 2,
+        ..VehicleState::default()
+    };
+    ae_shift.update_vehicle(&v_g1, &CarInputs::default(), SurfaceType::Tarmac, true);
+    ae_steady.update_vehicle(&v_g1, &CarInputs::default(), SurfaceType::Tarmac, true);
+    let _ = ae_shift.mix_offline(8000);
+    let _ = ae_steady.mix_offline(8000);
+    ae_shift.handle_stage_events(&[StageEvent::GearChanged {
+        old_gear: 2,
+        new_gear: 3,
+    }]);
+    let p_sh = ae_shift.mix_offline(9600);
+    let p_st = ae_steady.mix_offline(9600);
+    let sh_diff = rms(&p_sh.iter().zip(&p_st).map(|(a, b)| a - b).collect::<Vec<_>>());
+    assert!(
+        sh_diff > 1e-3,
+        "live AudioEngine GearChanged must emit RT stereo+DSP FMOD gear shift audio: diff={sh_diff:.5}"
+    );
+
+    // 3. Live `AudioEngine` replay `brake` and `gear_idx` propagation (`update_replay_frame`).
+    let mut ae_rb0 = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    let mut ae_rb1 = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    let base_rf = ReplayAudioFrame {
+        engine_rpm: 1800.0,
+        throttle: 0.0,
+        brake: 0.0,
+        speed_mps: 20.0,
+        gear_idx: 2,
+        wheel_speeds_kmh: [72.0; 4],
+        wheel_grounded: [true; 4],
+        wheel_surfaces: [SurfaceAudioClass::Tarmac; 4],
+        interior_view: true,
+        ..ReplayAudioFrame::default()
+    };
+    ae_rb0.update_replay_frame(&base_rf);
+    ae_rb1.update_replay_frame(&ReplayAudioFrame {
+        brake: 1.0,
+        gear_idx: 4,
+        ..base_rf
+    });
+    let r0 = ae_rb0.mix_offline(9600);
+    let r1 = ae_rb1.mix_offline(9600);
+    let rdiff = rms(&r0.iter().zip(&r1).map(|(a, b)| a - b).collect::<Vec<_>>());
+    assert!(
+        rdiff > 1e-3,
+        "live AudioEngine update_replay_frame must propagate brake & gear_idx into audio: diff={rdiff:.5}"
+    );
+
+    // 4. Live `AudioEngine` muted water-edge baseline WITH shipped `water_splash` loaded!
+    let mut ae_w = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    ae_w.set_muted(true);
+    let v_wet = VehicleState {
+        engine_rpm: 0.0,
+        stalled: true,
+        linear_vel_phys: glam::Vec3::new(0.0, 15.0, 0.0),
+        water_depth_m: 0.35,
+        ..VehicleState::default()
+    };
+    ae_w.update_vehicle(&v_wet, &CarInputs::default(), SurfaceType::Tarmac, true);
+    let _ = ae_w.mix_offline(1024);
+    ae_w.set_muted(false);
+    ae_w.update_vehicle(&v_wet, &CarInputs::default(), SurfaceType::Tarmac, true);
+    assert_eq!(
+        ae_w.pending_command_count(),
+        0,
+        "unmuting while still in water with real audio assets loaded must NOT emit phantom water splash"
+    );
+    // Leaving water then re-entering while unmuted MUST emit a real splash!
+    let v_dry = VehicleState {
+        water_depth_m: 0.0,
+        ..v_wet.clone()
+    };
+    ae_w.update_vehicle(&v_dry, &CarInputs::default(), SurfaceType::Tarmac, true);
+    ae_w.update_vehicle(&v_wet, &CarInputs::default(), SurfaceType::Tarmac, true);
+    assert!(
+        ae_w.pending_command_count() >= 1,
+        "fresh unmuted water entry must trigger real water_splash clip"
+    );
 }
 
 // ============================================================================

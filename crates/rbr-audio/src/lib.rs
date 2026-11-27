@@ -20,7 +20,7 @@ pub mod mixer;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -39,8 +39,8 @@ pub use decoder::{
 pub use dsp::{Biquad, BusDspChain, ProceduralRainSynth};
 pub use engine_synth::{EngineSynth, FmodBankSummary};
 pub use fmod_synth::{
-    DiscreteEventOutcome, FmodBankSynth, FmodContinuousEvent, FmodDiscreteEvent, FmodEvalParams,
-    FmodOneShotBank, FmodPcmLoop, FmodTriggeredClip,
+    DiscreteEventOutcome, FmodBankSynth, FmodContinuousEvent, FmodDiscreteEvent,
+    FmodDiscreteRuntime, FmodEvalParams, FmodOneShotBank, FmodPcmLoop, FmodTriggeredClip,
 };
 pub use mixer::{
     AmbientAudioClips, AudioVehicleParams, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS, MAX_RETIRED_CLIPS,
@@ -92,6 +92,7 @@ pub struct ReplayAudioFrame {
     pub camera_cone_deg: f32,
     pub doppler_ratio: f32,
     pub source_pan: f32,
+    pub wheel_pans: [f32; 4],
 }
 
 impl Default for ReplayAudioFrame {
@@ -111,6 +112,7 @@ impl Default for ReplayAudioFrame {
             camera_cone_deg: 165.0,
             doppler_ratio: 1.0,
             source_pan: 0.0,
+            wheel_pans: [-0.55, 0.55, -0.55, 0.55],
         }
     }
 }
@@ -154,6 +156,8 @@ struct AtomicVehicleParams {
     wheel_grounded: [AtomicBool; 4],
     wheel_surfaces: [AtomicU8; 4],
     wheel_slips: [AtomicU32; 4],
+    wheel_pans: [AtomicU32; 4],
+    replay_track_idx: AtomicU16,
     starter_active: AtomicBool,
     engine_running: AtomicBool,
 }
@@ -193,6 +197,8 @@ impl AtomicVehicleParams {
             wheel_grounded: init.wheel_grounded.map(AtomicBool::new),
             wheel_surfaces: init.wheel_surfaces.map(|s| AtomicU8::new(s as u8)),
             wheel_slips: init.wheel_slips.map(|v| AtomicU32::new(v.to_bits())),
+            wheel_pans: init.wheel_pans.map(|v| AtomicU32::new(v.to_bits())),
+            replay_track_idx: AtomicU16::new(init.replay_track_idx),
             starter_active: AtomicBool::new(init.starter_active),
             engine_running: AtomicBool::new(init.engine_running),
         }
@@ -272,7 +278,8 @@ impl AtomicVehicleParams {
         );
         self.has_per_wheel_state
             .store(p.has_per_wheel_state, Ordering::Relaxed);
-        for wi in 0..4 {
+        const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
+        for (wi, &def_pan) in DEFAULT_WHEEL_PAN.iter().enumerate() {
             self.wheel_speeds_kmh[wi].store(
                 sanitize_f32(p.wheel_speeds_kmh[wi], 0.0).to_bits(),
                 Ordering::Relaxed,
@@ -283,7 +290,13 @@ impl AtomicVehicleParams {
                 sanitize_f32(p.wheel_slips[wi], 0.0).to_bits(),
                 Ordering::Relaxed,
             );
+            self.wheel_pans[wi].store(
+                sanitize_f32(p.wheel_pans[wi], def_pan).to_bits(),
+                Ordering::Relaxed,
+            );
         }
+        self.replay_track_idx
+            .store(p.replay_track_idx, Ordering::Relaxed);
         self.starter_active
             .store(p.starter_active, Ordering::Relaxed);
         self.engine_running
@@ -297,6 +310,10 @@ impl AtomicVehicleParams {
 
     fn set_music_mode(&self, mode: MusicMode) {
         self.music_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    fn set_replay_track_idx(&self, idx: u16) {
+        self.replay_track_idx.store(idx, Ordering::Relaxed);
     }
 
     fn set_vehicle_paused(&self, paused: bool) {
@@ -352,6 +369,10 @@ impl AtomicVehicleParams {
             wheel_slips: std::array::from_fn(|i| {
                 f32::from_bits(self.wheel_slips[i].load(Ordering::Relaxed))
             }),
+            wheel_pans: std::array::from_fn(|i| {
+                f32::from_bits(self.wheel_pans[i].load(Ordering::Relaxed))
+            }),
+            replay_track_idx: self.replay_track_idx.load(Ordering::Relaxed),
             starter_active: self.starter_active.load(Ordering::Relaxed),
             engine_running: self.engine_running.load(Ordering::Relaxed),
         }
@@ -368,17 +389,56 @@ enum AudioCommand {
         bus: VoiceBus,
     },
     EnqueueCodriverClip(Arc<AudioClip>),
+    TriggerFmodBackfire {
+        interior: bool,
+        intensity: f32,
+        throttle: f32,
+        draw: f32,
+    },
+    TriggerFmodBlowoff {
+        interior: bool,
+        intensity: f32,
+        draw: f32,
+    },
+}
+
+impl AudioCommand {
+    #[inline]
+    fn is_ui(&self) -> bool {
+        matches!(
+            self,
+            Self::PlayOneShot {
+                bus: VoiceBus::Ui,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    fn owns_clip(&self) -> bool {
+        matches!(self, Self::PlayOneShot { .. } | Self::EnqueueCodriverClip(_))
+    }
+
+    #[inline]
+    fn into_clip(self) -> Option<Arc<AudioClip>> {
+        match self {
+            Self::PlayOneShot { clip, .. } | Self::EnqueueCodriverClip(clip) => Some(clip),
+            Self::TriggerFmodBackfire { .. } | Self::TriggerFmodBlowoff { .. } => None,
+        }
+    }
 }
 
 struct MailboxInner {
-    queue: VecDeque<AudioCommand>,
+    queue: VecDeque<(u64, AudioCommand)>,
     retired: Vec<Arc<AudioClip>>,
+    current_generation: u64,
 }
 
-/// Bounded RT mailbox with atomic out-of-band stage reset and off-thread clip retirement.
+/// Bounded RT mailbox with generation-ordered stage reset and off-thread clip retirement.
 struct AudioMailbox {
     inner: Mutex<MailboxInner>,
-    /// Incremented by `reset_stage_audio()` so reset ALWAYS takes effect even if `queue` is full.
+    /// Published strictly while holding `inner` after purging stale commands, so RT callbacks
+    /// cannot observe a reset generation and then admit a pre-reset queued command.
     reset_generation: AtomicU64,
     applied_reset_generation: AtomicU64,
 }
@@ -389,6 +449,7 @@ impl AudioMailbox {
             inner: Mutex::new(MailboxInner {
                 queue: VecDeque::with_capacity(MAX_PENDING_COMMANDS),
                 retired: Vec::with_capacity(MAX_MAILBOX_RETIRED),
+                current_generation: 0,
             }),
             reset_generation: AtomicU64::new(0),
             applied_reset_generation: AtomicU64::new(0),
@@ -398,8 +459,8 @@ impl AudioMailbox {
         mb
     }
 
-    /// Producer-side enqueue: reclaims retired clips on the main thread and enforces strict
-    /// `MAX_PENDING_COMMANDS` backlog cap (so a stalled/absent consumer never grows memory).
+    /// Producer-side enqueue: reclaims retired clips on the main thread, stamps the current
+    /// generation, and enforces the strict `MAX_PENDING_COMMANDS` backlog cap.
     fn push_bounded(&self, cmd: AudioCommand) {
         let mut to_drop: Vec<Arc<AudioClip>> = Vec::new();
         if let Ok(mut inner) = self.inner.lock() {
@@ -411,48 +472,43 @@ impl AudioMailbox {
                 let drop_idx = inner
                     .queue
                     .iter()
-                    .position(|c| {
-                        !matches!(
-                            c,
-                            AudioCommand::PlayOneShot {
-                                bus: VoiceBus::Ui,
-                                ..
-                            }
-                        )
-                    })
+                    .position(|(_, c)| !c.is_ui())
                     .unwrap_or(0);
-                if let Some(evicted) = inner.queue.remove(drop_idx) {
-                    match evicted {
-                        AudioCommand::PlayOneShot { clip, .. }
-                        | AudioCommand::EnqueueCodriverClip(clip) => to_drop.push(clip),
-                    }
+                if let Some((_, evicted)) = inner.queue.remove(drop_idx)
+                    && let Some(clip) = evicted.into_clip()
+                {
+                    to_drop.push(clip);
                 }
             }
-            inner.queue.push_back(cmd);
+            let cmd_gen = inner.current_generation;
+            inner.queue.push_back((cmd_gen, cmd));
         }
         drop(to_drop);
     }
 
-    /// Producer-side stage reset: increments atomic generation (always succeeds!) and purges
-    /// pending Stage/CoDriver commands off the RT thread.
+    /// Producer-side stage reset: locks `inner`, advances generation, purges ALL pre-reset
+    /// Stage/CoDriver commands, and publishes `reset_generation` atomically before unlocking.
     fn request_stage_reset(&self) {
-        self.reset_generation.fetch_add(1, Ordering::Release);
         let mut to_drop: Vec<Arc<AudioClip>> = Vec::new();
         if let Ok(mut inner) = self.inner.lock() {
             if !inner.retired.is_empty() {
                 to_drop.append(&mut inner.retired);
             }
+            inner.current_generation = inner.current_generation.wrapping_add(1);
+            let new_gen = inner.current_generation;
             let mut kept = VecDeque::with_capacity(MAX_PENDING_COMMANDS);
-            while let Some(cmd) = inner.queue.pop_front() {
-                match cmd {
-                    AudioCommand::PlayOneShot {
-                        bus: VoiceBus::Ui, ..
-                    } => kept.push_back(cmd),
-                    AudioCommand::PlayOneShot { clip, .. }
-                    | AudioCommand::EnqueueCodriverClip(clip) => to_drop.push(clip),
+            while let Some((cmd_gen, cmd)) = inner.queue.pop_front() {
+                if cmd.is_ui() {
+                    kept.push_back((cmd_gen, cmd));
+                } else if let Some(clip) = cmd.into_clip() {
+                    to_drop.push(clip);
                 }
             }
             inner.queue = kept;
+            self.reset_generation.store(new_gen, Ordering::Release);
+        } else {
+            // Poison fallback: still ensure reset_generation advances out of band.
+            self.reset_generation.fetch_add(1, Ordering::Release);
         }
         drop(to_drop);
     }
@@ -471,7 +527,8 @@ impl AudioMailbox {
     }
 }
 
-/// RT-safe synchronization step called inside the audio callback (zero allocations/frees, bounded work).
+/// RT-safe synchronization step called inside the audio callback (zero allocations/frees,
+/// generation-ordered reset, and guaranteed retirement headroom before admitting clips).
 fn sync_mixer_inputs(
     mixer: &mut MixerState,
     shared_params: &AtomicVehicleParams,
@@ -480,21 +537,55 @@ fn sync_mixer_inputs(
     mixer.set_params(shared_params.load());
 
     // 1. Atomic out-of-band stage reset (lock-free, works even when queue is contended or full).
+    let mut applied_gen = mailbox.applied_reset_generation.load(Ordering::Relaxed);
     let target_gen = mailbox.reset_generation.load(Ordering::Acquire);
-    let applied_gen = mailbox.applied_reset_generation.load(Ordering::Relaxed);
     if target_gen != applied_gen {
         mixer.reset_stage_state();
+        applied_gen = target_gen;
         mailbox
             .applied_reset_generation
-            .store(target_gen, Ordering::Release);
+            .store(applied_gen, Ordering::Release);
     }
 
     // 2. Bounded command drain + zero-alloc transfer of retired clips back to main-thread sink.
     if let Ok(mut inner) = mailbox.inner.try_lock() {
+        if inner.current_generation != applied_gen {
+            mixer.reset_stage_state();
+            applied_gen = inner.current_generation;
+            mailbox
+                .applied_reset_generation
+                .store(applied_gen, Ordering::Release);
+        }
         mixer.drain_retired_into(&mut inner.retired);
         let mut consumed = 0usize;
         while consumed < MAX_COMMANDS_PER_BLOCK {
-            let Some(cmd) = inner.queue.pop_front() else {
+            let Some(&(cmd_gen, ref cmd_ref)) = inner.queue.front() else {
+                break;
+            };
+            let is_ui = cmd_ref.is_ui();
+            let owns_clip = cmd_ref.owns_clip();
+
+            // Discard any stale pre-reset Stage/CoDriver command without dropping on RT thread.
+            if !is_ui && cmd_gen < applied_gen {
+                if owns_clip && inner.retired.len() >= inner.retired.capacity() {
+                    break;
+                }
+                if let Some((_, stale)) = inner.queue.pop_front()
+                    && let Some(clip) = stale.into_clip()
+                {
+                    inner.retired.push(clip);
+                }
+                consumed += 1;
+                continue;
+            }
+
+            // Never admit a clip-owning command unless MixerState has guaranteed retirement space
+            // for every currently-live clip plus this one (proves 0 frees during mix/reset).
+            if owns_clip && !mixer.has_retirement_headroom() {
+                break;
+            }
+
+            let Some((_, cmd)) = inner.queue.pop_front() else {
                 break;
             };
             consumed += 1;
@@ -505,8 +596,40 @@ fn sync_mixer_inputs(
                     pitch,
                     pan,
                     bus,
-                } => mixer.play_one_shot_on_bus(clip, gain, pitch, pan, bus),
-                AudioCommand::EnqueueCodriverClip(clip) => mixer.enqueue_codriver_clip(clip),
+                } => {
+                    if let Err(returned) =
+                        mixer.try_play_one_shot_on_bus(clip, gain, pitch, pan, bus)
+                        && inner.retired.len() < inner.retired.capacity()
+                    {
+                        inner.retired.push(returned);
+                    }
+                }
+                AudioCommand::EnqueueCodriverClip(clip) => {
+                    if let Err(returned) = mixer.try_enqueue_codriver_clip(clip)
+                        && inner.retired.len() < inner.retired.capacity()
+                    {
+                        inner.retired.push(returned);
+                    }
+                }
+                AudioCommand::TriggerFmodBackfire {
+                    interior,
+                    intensity,
+                    throttle,
+                    draw,
+                } => {
+                    if let Some(fmod) = mixer.engine.fmod_synth_mut() {
+                        fmod.trigger_backfire(interior, intensity, throttle, draw);
+                    }
+                }
+                AudioCommand::TriggerFmodBlowoff {
+                    interior,
+                    intensity,
+                    draw,
+                } => {
+                    if let Some(fmod) = mixer.engine.fmod_synth_mut() {
+                        fmod.trigger_blowoff(interior, intensity, draw);
+                    }
+                }
             }
         }
         mixer.drain_retired_into(&mut inner.retired);
@@ -553,6 +676,12 @@ pub struct AudioEngine {
     mailbox: Arc<AudioMailbox>,
     sfx: SoundEffectBank,
     fmod_oneshots: Option<FmodOneShotBank>,
+    sound_music_cfg: SoundMusicConfig,
+    replay_track_paths: Vec<String>,
+    replay_stage_slot: u32,
+    replay_seed: u32,
+    prev_replay_track: Option<String>,
+    active_replay_track_idx: u16,
     last_interior_view: bool,
     last_throttle: f32,
     prev_water_depth: f32,
@@ -599,6 +728,21 @@ impl AudioEngine {
         headless: bool,
         music_seed: u32,
     ) -> Self {
+        Self::new_with_stage_options(game_root, car_slot, car_name, headless, music_seed, music_seed)
+    }
+
+    /// Initializes the audio engine with explicit `car_slot`, `replay_stage_slot`, and `music_seed`
+    /// so `[MUSICPC::REPLAY]` selection honors both non-random stage selectors and random mode
+    /// (`RBR!0x004b4760`) on every Replay mode entry.
+    #[must_use]
+    pub fn new_with_stage_options(
+        game_root: &Path,
+        car_slot: Option<usize>,
+        car_name: &str,
+        headless: bool,
+        replay_stage_slot: u32,
+        music_seed: u32,
+    ) -> Self {
         let (engine, fmod_oneshots) =
             EngineSynth::load_for_car_with_slot(game_root, car_slot, car_name);
         let engine_bank_label = engine.bank_label.clone();
@@ -622,8 +766,8 @@ impl AudioEngine {
             .as_deref()
             .zip(dat_archive.as_ref());
 
-        let (ambient_clips, replay_music_track) =
-            load_ambient_clips(game_root, dat_ctx, music_seed);
+        let (ambient_clips, sound_music_cfg, replay_track_paths) =
+            load_ambient_clips(game_root, dat_ctx);
         let mixer = MixerState::new(48_000.0, engine, normal_clips, skid_clips)
             .with_fmod_oneshots(fmod_oneshots.clone())
             .with_ambient_clips(ambient_clips);
@@ -642,12 +786,9 @@ impl AudioEngine {
                 Err((err, fallback_mixer)) => {
                     eprintln!("rbr-audio: audio device unavailable ({err}), running silent/offline");
                     let sr = fallback_mixer.sample_rate.round() as u32;
-                    (
-                        None,
-                        Some(Arc::new(Mutex::new(*fallback_mixer))),
-                        sr.max(8_000),
-                        false,
-                    )
+                    let m = Arc::new(Mutex::new(*fallback_mixer));
+                    drop(m.lock());
+                    (None, Some(m), sr.max(8_000), false)
                 }
             }
         };
@@ -659,13 +800,19 @@ impl AudioEngine {
             engine_bank_label,
             fmod_bank,
             output_active: device_active,
-            replay_music_track,
+            replay_music_track: None,
             _stream: stream,
             headless_mixer,
             shared_params,
             mailbox,
             sfx,
             fmod_oneshots,
+            sound_music_cfg,
+            replay_track_paths,
+            replay_stage_slot,
+            replay_seed: music_seed,
+            prev_replay_track: None,
+            active_replay_track_idx: 0,
             last_interior_view: false,
             last_throttle: 0.0,
             prev_water_depth: 0.0,
@@ -725,10 +872,85 @@ impl AudioEngine {
         self.doppler_ratio = sanitize_f32(doppler_ratio, 1.0).clamp(0.70, 1.40);
     }
 
+    /// Updates the stage selector & seed used for `[MUSICPC::REPLAY]` selection (`RBR!0x004b4760`).
+    pub fn set_replay_music_context(&mut self, stage_slot: u32, seed: u32) {
+        self.replay_stage_slot = stage_slot;
+        self.replay_seed = seed;
+    }
+
     /// Selects active background music mode (`RBR!0x004b4760`: Frontend / Service Park / Replay / Off).
+    /// Entering `MusicMode::Replay` from another mode runs `RBR!0x004b4760` replay selection
+    /// skipping the previous replay track when another distinct track is available.
     pub fn set_music_mode(&mut self, mode: MusicMode) {
+        let entering_replay = mode == MusicMode::Replay && self.music_mode != MusicMode::Replay;
+        if entering_replay
+            && let Some(chosen) = self
+                .sound_music_cfg
+                .select_replay_track(
+                    self.replay_stage_slot,
+                    self.replay_seed,
+                    self.prev_replay_track.as_deref(),
+                )
+                .map(str::to_string)
+        {
+            let idx = self
+                .replay_track_paths
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(&chosen))
+                .unwrap_or(0) as u16;
+            self.active_replay_track_idx = idx;
+            self.shared_params.set_replay_track_idx(idx);
+            self.prev_replay_track = Some(chosen.clone());
+            self.replay_music_track = Some(chosen);
+            self.replay_seed = self.replay_seed.wrapping_add(17);
+        }
         self.music_mode = mode;
         self.shared_params.set_music_mode(mode);
+    }
+
+    /// Computes listener-relative 3D stereo pan in `[-1.0, 1.0]` for all four wheels
+    /// `[FL, FR, RL, RR]` from car world pose and listener eye/right vectors (`0x1400094b0`).
+    #[must_use]
+    pub fn compute_wheel_pans(
+        car_origin: [f32; 3],
+        car_right: [f32; 3],
+        car_forward: [f32; 3],
+        cam_eye: [f32; 3],
+        cam_right: [f32; 3],
+        interior: bool,
+    ) -> [f32; 4] {
+        const INTERIOR_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
+        if interior {
+            return INTERIOR_PAN;
+        }
+        // Standard rally car wheel half-track (0.80 m) and half-wheelbase (1.30 m):
+        // 0 = FL (-X, +Z), 1 = FR (+X, +Z), 2 = RL (-X, -Z), 3 = RR (+X, -Z).
+        const WHEEL_OFFSETS: [(f32, f32); 4] = [
+            (-0.80, 1.30),
+            (0.80, 1.30),
+            (-0.80, -1.30),
+            (0.80, -1.30),
+        ];
+        std::array::from_fn(|i| {
+            let (lat, lon) = WHEEL_OFFSETS[i];
+            let wx = car_origin[0] + car_right[0] * lat + car_forward[0] * lon;
+            let wy = car_origin[1] + car_right[1] * lat + car_forward[1] * lon;
+            let wz = car_origin[2] + car_right[2] * lat + car_forward[2] * lon;
+            let dx = wx - cam_eye[0];
+            let dy = wy - cam_eye[1];
+            let dz = wz - cam_eye[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist > 1e-3 && dist.is_finite() {
+                let raw_dot = (dx * cam_right[0] + dy * cam_right[1] + dz * cam_right[2]) / dist;
+                sanitize_f32(raw_dot * 2.5, INTERIOR_PAN[i]).clamp(-1.0, 1.0)
+            } else {
+                let side_dot = (car_right[0] * cam_right[0]
+                    + car_right[1] * cam_right[1]
+                    + car_right[2] * cam_right[2])
+                    * lat.signum();
+                sanitize_f32(side_dot * 0.55, INTERIOR_PAN[i]).clamp(-1.0, 1.0)
+            }
+        })
     }
 
     /// Pauses or resumes continuous vehicle/stage audio while keeping UI SFX and menu music active.
@@ -923,6 +1145,38 @@ impl AudioEngine {
         camera_cone_deg: f32,
         source_pan: f32,
     ) {
+        let pan = sanitize_f32(source_pan, 0.0).clamp(-1.0, 1.0);
+        let default_pans = if interior_view {
+            [-0.55, 0.55, -0.55, 0.55]
+        } else {
+            [-0.55, 0.55, -0.55, 0.55].map(|w| (w * 0.65 + pan * 0.55).clamp(-1.0, 1.0))
+        };
+        self.update_vehicle_spatial(
+            vehicle,
+            inputs,
+            wheel_surface_types,
+            interior_view,
+            camera_distance_m,
+            camera_cone_deg,
+            pan,
+            default_pans,
+        );
+    }
+
+    /// Full-fidelity spatial vehicle telemetry update carrying explicit listener-relative per-wheel
+    /// stereo pans (`[FL, FR, RL, RR]` from `compute_wheel_pans`, matching `0x1400094b0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_vehicle_spatial(
+        &mut self,
+        vehicle: &VehicleState,
+        inputs: &CarInputs,
+        wheel_surface_types: [SurfaceType; 4],
+        interior_view: bool,
+        camera_distance_m: f32,
+        camera_cone_deg: f32,
+        source_pan: f32,
+        wheel_pans: [f32; 4],
+    ) {
         self.last_interior_view = interior_view;
         self.last_throttle = sanitize_f32(inputs.throttle, 0.0).clamp(0.0, 1.0);
 
@@ -1041,6 +1295,8 @@ impl AudioEngine {
             wheel_grounded,
             wheel_surfaces,
             wheel_slips,
+            wheel_pans,
+            replay_track_idx: self.active_replay_track_idx,
             starter_active: vehicle.starter_active,
             engine_running: !vehicle.stalled && !vehicle.hydrolocked,
             source_pan: sanitize_f32(source_pan, 0.0).clamp(-1.0, 1.0),
@@ -1103,6 +1359,8 @@ impl AudioEngine {
             wheel_grounded: frame.wheel_grounded,
             wheel_surfaces: frame.wheel_surfaces,
             wheel_slips: [0.0; 4],
+            wheel_pans: frame.wheel_pans,
+            replay_track_idx: self.active_replay_track_idx,
             starter_active: false,
             engine_running: rpm > 200.0,
             source_pan: sanitize_f32(frame.source_pan, 0.0).clamp(-1.0, 1.0),
@@ -1134,6 +1392,7 @@ impl AudioEngine {
             camera_cone_deg: if interior_view { 0.0 } else { 165.0 },
             doppler_ratio: self.doppler_ratio,
             source_pan: 0.0,
+            wheel_pans: [-0.55, 0.55, -0.55, 0.55],
         });
     }
 
@@ -1202,58 +1461,40 @@ impl AudioEngine {
                 StageEvent::TurboBlowOff { intensity } => {
                     let draw = self.next_draw_01();
                     let inten = sanitize_f32(*intensity, 0.0).clamp(0.0, 1.0);
-                    let outcome = self.fmod_oneshots.as_ref().map_or(
-                        DiscreteEventOutcome::EventMissing,
-                        |o| o.eval_blowoff(self.last_interior_view, inten, draw),
-                    );
-                    match outcome {
-                        DiscreteEventOutcome::Triggered(clips) => {
-                            for c in clips {
-                                self.play_one_shot(
-                                    c.clip,
-                                    c.gain * inten.clamp(0.3, 1.0),
-                                    c.pitch,
-                                );
-                            }
-                        }
-                        DiscreteEventOutcome::EventExistsNoEligible => {}
-                        DiscreteEventOutcome::EventMissing => {
-                            if !self.sfx.bov.is_empty() {
-                                let idx = self.next_idx(self.sfx.bov.len());
-                                let clip = Arc::clone(&self.sfx.bov[idx]);
-                                self.play_one_shot(clip, 0.42 * inten.clamp(0.3, 1.0), 1.0);
-                            }
-                        }
+                    if self
+                        .fmod_oneshots
+                        .as_ref()
+                        .is_some_and(FmodOneShotBank::has_blowoff_event)
+                    {
+                        self.mailbox.push_bounded(AudioCommand::TriggerFmodBlowoff {
+                            interior: self.last_interior_view,
+                            intensity: inten,
+                            draw,
+                        });
+                    } else if !self.sfx.bov.is_empty() {
+                        let idx = self.next_idx(self.sfx.bov.len());
+                        let clip = Arc::clone(&self.sfx.bov[idx]);
+                        self.play_one_shot(clip, 0.42 * inten.clamp(0.3, 1.0), 1.0);
                     }
                 }
                 StageEvent::ExhaustBackfire { intensity } => {
                     let draw = self.next_draw_01();
                     let inten = sanitize_f32(*intensity, 0.0).clamp(0.0, 1.0);
-                    let outcome = self.fmod_oneshots.as_ref().map_or(
-                        DiscreteEventOutcome::EventMissing,
-                        |o| {
-                            o.eval_backfire(
-                                self.last_interior_view,
-                                inten,
-                                self.last_throttle,
-                                draw,
-                            )
-                        },
-                    );
-                    match outcome {
-                        DiscreteEventOutcome::Triggered(clips) => {
-                            for c in clips {
-                                self.play_one_shot(c.clip, c.gain, c.pitch);
-                            }
-                        }
-                        DiscreteEventOutcome::EventExistsNoEligible => {}
-                        DiscreteEventOutcome::EventMissing => {
-                            if !self.sfx.bangs.is_empty() {
-                                let idx = self.next_idx(self.sfx.bangs.len());
-                                let clip = Arc::clone(&self.sfx.bangs[idx]);
-                                self.play_one_shot(clip, 0.55 * inten.clamp(0.3, 1.0), 1.0);
-                            }
-                        }
+                    if self
+                        .fmod_oneshots
+                        .as_ref()
+                        .is_some_and(FmodOneShotBank::has_backfire_event)
+                    {
+                        self.mailbox.push_bounded(AudioCommand::TriggerFmodBackfire {
+                            interior: self.last_interior_view,
+                            intensity: inten,
+                            throttle: self.last_throttle,
+                            draw,
+                        });
+                    } else if !self.sfx.bangs.is_empty() {
+                        let idx = self.next_idx(self.sfx.bangs.len());
+                        let clip = Arc::clone(&self.sfx.bangs[idx]);
+                        self.play_one_shot(clip, 0.55 * inten.clamp(0.3, 1.0), 1.0);
                     }
                 }
                 StageEvent::ChassisImpact { intensity } => {
@@ -1448,15 +1689,15 @@ fn load_music_track_stereo(
 }
 
 /// Loads looping environment/water/scrape/rumble/wind/crowd/stereo-music & `IMPACT::GRUS` pools
-/// from `Audio/` and `audio.dat`.
+/// from `Audio/` and `audio.dat`. Pre-loads all distinct `[MUSICPC::REPLAY]` tracks so Replay mode
+/// entry reselection (`RBR!0x004b4760`) switches tracks with zero RT allocations or disk I/O.
 ///
 /// Provenance: rbr_sse_non4gb:0x004aae10, rbr_sse_non4gb:0x004b4760, rbr_sse_non4gb:0x004d69a0,
 /// rbr_sse_non4gb:0x004d6cb0, rbr_sse_non4gb:0x004d7330
 fn load_ambient_clips(
     game_root: &Path,
     dat: Option<(&[u8], &DatArchive)>,
-    music_seed: u32,
-) -> (AmbientAudioClips, Option<String>) {
+) -> (AmbientAudioClips, SoundMusicConfig, Vec<String>) {
     let water_normal = load_clip_opt(&game_root.join("Audio/Surfaces/Normal/normwater.wav"))
         .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
     let water_skid = load_clip_opt(&game_root.join("Audio/Surfaces/Skid/skidwater.wav"))
@@ -1484,18 +1725,32 @@ fn load_ambient_clips(
         &music_cfg.service_park_track,
         "music/sp.ogg",
     );
-    // Authentic `RBR!0x004b4760` numbered `MUSICPC::REPLAY` selection avoiding frontend track when possible.
-    let replay_track_path = music_cfg
-        .select_replay_track(
-            music_seed,
-            music_seed,
-            Some(music_cfg.frontend_track.as_str()),
-        )
-        .map(str::to_string);
-    let music_replay_stereo = replay_track_path
-        .as_deref()
-        .and_then(|p| load_music_track_stereo(game_root, dat, p, "music/cy.ogg"))
-        .or_else(|| music_frontend_stereo.clone());
+    let mut replay_track_paths: Vec<String> = Vec::new();
+    let mut music_replay_tracks: Vec<Arc<StereoAudioClip>> = Vec::new();
+    for path in music_cfg
+        .replay_numbered_tracks
+        .iter()
+        .map(|(_, p)| p)
+        .chain(music_cfg.replay_tracks.iter())
+    {
+        if replay_track_paths
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(path))
+        {
+            continue;
+        }
+        if let Some(clip) = load_music_track_stereo(game_root, dat, path, "music/cy.ogg") {
+            replay_track_paths.push(path.clone());
+            music_replay_tracks.push(clip);
+        }
+    }
+    if music_replay_tracks.is_empty()
+        && let Some(fe) = music_frontend_stereo.clone()
+    {
+        replay_track_paths.push(music_cfg.frontend_track.clone());
+        music_replay_tracks.push(fe);
+    }
+    let music_replay_stereo = music_replay_tracks.first().cloned();
 
     let mut gravel_pings = load_dat_dir_clips(dat, "impact/grus", ".wav", 8);
     if gravel_pings.is_empty() {
@@ -1517,8 +1772,10 @@ fn load_ambient_clips(
             music_frontend_stereo,
             music_service_park_stereo,
             music_replay_stereo,
+            music_replay_tracks,
         },
-        replay_track_path,
+        music_cfg,
+        replay_track_paths,
     )
 }
 
@@ -1612,74 +1869,109 @@ fn load_sound_effect_bank(
     }
 }
 
-/// Zero-alloc fixed-stack-chunk converter from `MixerState` into `i16` output buffer (RT-safe).
+/// Exact unsigned 16-bit midpoint silence matching `f32_to_u16(0.0) == 32_768`.
+pub const U16_SILENCE: u16 = 32_768;
+
+#[inline]
+fn f32_to_i16(src: f32) -> i16 {
+    let clamped = if src.is_finite() {
+        src.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (clamped * f32::from(i16::MAX)).round() as i16
+}
+
+#[inline]
+fn f32_to_u16(src: f32) -> u16 {
+    let clamped = if src.is_finite() {
+        src.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    ((clamped * 0.5 + 0.5) * f32::from(u16::MAX)).round() as u16
+}
+
+/// Zero-alloc fixed-stack-chunk converter from `MixerState` into `i16` output buffer (RT-safe),
+/// preserving complete frames for ANY channel count including `channels > 512` and zeroing tails.
 pub fn mix_into_i16_zero_alloc(mixer: &mut MixerState, data: &mut [i16], channels: usize) {
     if channels == 0 {
         data.fill(0);
         return;
     }
     const STACK_SAMPLES: usize = 512;
-    let frames_per_chunk = (STACK_SAMPLES / channels).max(1);
+    if channels > STACK_SAMPLES {
+        let mut stereo = [0.0f32; 2];
+        let mut chunks = data.chunks_exact_mut(channels);
+        for frame in chunks.by_ref() {
+            mixer.mix_interleaved(&mut stereo, 2);
+            frame[0] = f32_to_i16(stereo[0]);
+            frame[1] = f32_to_i16(stereo[1]);
+            frame[2..].fill(0);
+        }
+        chunks.into_remainder().fill(0);
+        return;
+    }
+
+    let frames_per_chunk = STACK_SAMPLES / channels;
     let chunk_samples = frames_per_chunk * channels;
     let mut stack_buf = [0.0f32; STACK_SAMPLES];
 
     let mut offset = 0usize;
-    while offset < data.len() {
-        let rem = data.len() - offset;
-        let n = if rem >= chunk_samples && chunk_samples <= STACK_SAMPLES {
-            chunk_samples
-        } else if rem <= STACK_SAMPLES {
-            rem
-        } else {
-            // Channels > 512 edge case: mix one stereo pair safely.
-            STACK_SAMPLES
-        };
+    let full_len = (data.len() / channels) * channels;
+    while offset < full_len {
+        let n = (full_len - offset).min(chunk_samples);
         let slice = &mut stack_buf[..n];
         mixer.mix_interleaved(slice, channels);
         for (dst, &src) in data[offset..offset + n].iter_mut().zip(slice.iter()) {
-            let clamped = if src.is_finite() {
-                src.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            *dst = (clamped * f32::from(i16::MAX)).round() as i16;
+            *dst = f32_to_i16(src);
         }
         offset += n;
+    }
+    if full_len < data.len() {
+        data[full_len..].fill(0);
     }
 }
 
-/// Zero-alloc fixed-stack-chunk converter from `MixerState` into `u16` output buffer (RT-safe).
+/// Zero-alloc fixed-stack-chunk converter from `MixerState` into `u16` output buffer (RT-safe),
+/// preserving complete frames for ANY channel count including `channels > 512` and filling silence
+/// with `U16_SILENCE` (`32_768`).
 pub fn mix_into_u16_zero_alloc(mixer: &mut MixerState, data: &mut [u16], channels: usize) {
     if channels == 0 {
-        data.fill(u16::MAX / 2);
+        data.fill(U16_SILENCE);
         return;
     }
     const STACK_SAMPLES: usize = 512;
-    let frames_per_chunk = (STACK_SAMPLES / channels).max(1);
+    if channels > STACK_SAMPLES {
+        let mut stereo = [0.0f32; 2];
+        let mut chunks = data.chunks_exact_mut(channels);
+        for frame in chunks.by_ref() {
+            mixer.mix_interleaved(&mut stereo, 2);
+            frame[0] = f32_to_u16(stereo[0]);
+            frame[1] = f32_to_u16(stereo[1]);
+            frame[2..].fill(U16_SILENCE);
+        }
+        chunks.into_remainder().fill(U16_SILENCE);
+        return;
+    }
+
+    let frames_per_chunk = STACK_SAMPLES / channels;
     let chunk_samples = frames_per_chunk * channels;
     let mut stack_buf = [0.0f32; STACK_SAMPLES];
 
     let mut offset = 0usize;
-    while offset < data.len() {
-        let rem = data.len() - offset;
-        let n = if rem >= chunk_samples && chunk_samples <= STACK_SAMPLES {
-            chunk_samples
-        } else if rem <= STACK_SAMPLES {
-            rem
-        } else {
-            STACK_SAMPLES
-        };
+    let full_len = (data.len() / channels) * channels;
+    while offset < full_len {
+        let n = (full_len - offset).min(chunk_samples);
         let slice = &mut stack_buf[..n];
         mixer.mix_interleaved(slice, channels);
         for (dst, &src) in data[offset..offset + n].iter_mut().zip(slice.iter()) {
-            let clamped = if src.is_finite() {
-                src.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            *dst = ((clamped * 0.5 + 0.5) * f32::from(u16::MAX)).round() as u16;
+            *dst = f32_to_u16(src);
         }
         offset += n;
+    }
+    if full_len < data.len() {
+        data[full_len..].fill(U16_SILENCE);
     }
 }
 
@@ -1711,8 +2003,46 @@ pub fn recover_mixer_on_stream_error<T, E: ToString>(
     }
 }
 
-fn open_cpal_stream(
+/// Production stream-open orchestration seam: prepares `mixer` at `sample_rate`, pre-warms its
+/// `Mutex` off the RT thread, invokes `build_stream` with the callback `Arc`, calls `play_stream`,
+/// and guarantees lossless `MixerState` recovery on either build OR play failure.
+pub fn open_stream_with<S, EBuild, EPlay, FBuild, FPlay>(
     mut mixer: MixerState,
+    sample_rate: u32,
+    build_stream: FBuild,
+    play_stream: FPlay,
+) -> std::result::Result<(S, u32), (AudioError, Box<MixerState>)>
+where
+    EBuild: ToString,
+    EPlay: ToString,
+    FBuild: FnOnce(Arc<Mutex<MixerState>>) -> std::result::Result<S, EBuild>,
+    FPlay: FnOnce(&S) -> std::result::Result<(), EPlay>,
+{
+    // Pre-prepare ALL DSP chains & delay lines at the negotiated rate BEFORE starting the stream!
+    mixer.prepare(sample_rate as f32);
+
+    // Hold `MixerState` in an `Arc<Mutex<_>>` so that if `build_stream` or `play_stream`
+    // fails, dropping the failed stream releases the closure and `Arc::try_unwrap` hands back the
+    // exact prepared `MixerState` with zero loss of FMOD/ENG bank or ambient clips.
+    let mixer_arc = Arc::new(Mutex::new(mixer));
+    // Pre-initialize lazy Mutex OnceBox off the RT thread before handing to audio callback.
+    drop(mixer_arc.lock());
+    let cb_mixer = Arc::clone(&mixer_arc);
+
+    let stream = match build_stream(cb_mixer) {
+        Ok(s) => s,
+        Err(e) => return recover_mixer_on_stream_error(mixer_arc, Err(e)),
+    };
+
+    if let Err(e) = play_stream(&stream) {
+        drop(stream);
+        return recover_mixer_on_stream_error(mixer_arc, Err(e));
+    }
+    Ok((stream, sample_rate))
+}
+
+fn open_cpal_stream(
+    mixer: MixerState,
     shared_params: Arc<AtomicVehicleParams>,
     mailbox: Arc<AudioMailbox>,
 ) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
@@ -1732,75 +2062,149 @@ fn open_cpal_stream(
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
 
-    // Pre-prepare ALL DSP chains & delay lines at the negotiated rate BEFORE starting the stream!
-    mixer.prepare(sample_rate as f32);
+    open_stream_with(
+        mixer,
+        sample_rate,
+        |cb_mixer| {
+            let err_fn = |err| eprintln!("cpal audio stream error: {err}");
+            match sample_format {
+                SampleFormat::F32 => device
+                    .build_output_stream(
+                        &config,
+                        move |data: &mut [f32], _| {
+                            if let Ok(mut m) = cb_mixer.try_lock() {
+                                sync_mixer_inputs(&mut m, &shared_params, &mailbox);
+                                m.mix_interleaved(data, channels);
+                            } else {
+                                data.fill(0.0);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string()),
+                SampleFormat::I16 => device
+                    .build_output_stream(
+                        &config,
+                        move |data: &mut [i16], _| {
+                            if let Ok(mut m) = cb_mixer.try_lock() {
+                                sync_mixer_inputs(&mut m, &shared_params, &mailbox);
+                                mix_into_i16_zero_alloc(&mut m, data, channels);
+                            } else {
+                                data.fill(0);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string()),
+                SampleFormat::U16 => device
+                    .build_output_stream(
+                        &config,
+                        move |data: &mut [u16], _| {
+                            if let Ok(mut m) = cb_mixer.try_lock() {
+                                sync_mixer_inputs(&mut m, &shared_params, &mailbox);
+                                mix_into_u16_zero_alloc(&mut m, data, channels);
+                            } else {
+                                data.fill(U16_SILENCE);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string()),
+                other => Err(format!("unsupported cpal sample format {other:?}")),
+            }
+        },
+        |stream| stream.play(),
+    )
+}
 
-    // Hold `MixerState` in an `Arc<Mutex<_>>` so that if `build_output_stream` or `stream.play`
-    // fails, dropping the failed stream releases the closure and `Arc::try_unwrap` hands back the
-    // exact prepared `MixerState` with zero loss of FMOD/ENG bank or ambient clips.
-    let mixer_arc = Arc::new(Mutex::new(mixer));
-    // Pre-initialize lazy Mutex OnceBox off the RT thread before handing to cpal callback.
-    drop(mixer_arc.lock());
-    let cb_mixer = Arc::clone(&mixer_arc);
-    let err_fn = |err| eprintln!("cpal audio stream error: {err}");
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let stream_res = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                if let Ok(mut m) = cb_mixer.try_lock() {
-                    sync_mixer_inputs(&mut m, &shared_params, &mailbox);
-                    m.mix_interleaved(data, channels);
-                } else {
-                    data.fill(0.0);
-                }
+    /// Verifies that generation-ordered reset prevents any pre-reset Stage/CoDriver command from
+    /// surviving into post-reset audio callbacks, even if a stale gen-0 command somehow remained
+    /// in the queue when `reset_generation` advanced (Sol R1 #1 forced-interleaving regression).
+    #[test]
+    fn generation_ordered_reset_discards_stale_cues_without_rt_drop() {
+        let engine = EngineSynth::from_eng(
+            "synthetic".to_string(),
+            &rbr_formats::eng::EngSound {
+                version: 0x100,
+                parts: Vec::new(),
             },
-            err_fn,
             None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                if let Ok(mut m) = cb_mixer.try_lock() {
-                    sync_mixer_inputs(&mut m, &shared_params, &mailbox);
-                    mix_into_i16_zero_alloc(&mut m, data, channels);
-                } else {
-                    data.fill(0);
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                if let Ok(mut m) = cb_mixer.try_lock() {
-                    sync_mixer_inputs(&mut m, &shared_params, &mailbox);
-                    mix_into_u16_zero_alloc(&mut m, data, channels);
-                } else {
-                    data.fill(u16::MAX / 2);
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            drop(cb_mixer);
-            return recover_mixer_on_stream_error(
-                mixer_arc,
-                Err::<(Stream, u32), _>(format!("unsupported cpal sample format {other:?}")),
-            );
+        );
+        let mut mixer = MixerState::new(48_000.0, engine, [None, None, None], [None, None, None]);
+        let shared = AtomicVehicleParams::new(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        let mailbox = AudioMailbox::new();
+
+        let loud = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.8; 4096],
+        });
+        let ui_click = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.5; 256],
+        });
+
+        // Enqueue a gen-0 Stage cue and a gen-0 UI cue, then trigger stage reset.
+        mailbox.push_bounded(AudioCommand::PlayOneShot {
+            clip: Arc::clone(&loud),
+            gain: 0.9,
+            pitch: 1.0,
+            pan: 0.0,
+            bus: VoiceBus::Stage,
+        });
+        mailbox.push_bounded(AudioCommand::PlayOneShot {
+            clip: Arc::clone(&ui_click),
+            gain: 0.6,
+            pitch: 1.0,
+            pan: 0.0,
+            bus: VoiceBus::Ui,
+        });
+        mailbox.request_stage_reset();
+
+        // Also inject a synthetic stale gen-0 Stage command directly into `inner.queue` to prove
+        // the RT consumer's generation fence discards it cleanly into `inner.retired`!
+        {
+            let mut inner = mailbox.inner.lock().unwrap();
+            inner.queue.push_back((
+                0,
+                AudioCommand::PlayOneShot {
+                    clip: Arc::clone(&loud),
+                    gain: 0.9,
+                    pitch: 1.0,
+                    pan: 0.0,
+                    bus: VoiceBus::Stage,
+                },
+            ));
         }
-    };
 
-    let stream = match stream_res {
-        Ok(s) => s,
-        Err(e) => return recover_mixer_on_stream_error(mixer_arc, Err(e)),
-    };
-
-    if let Err(e) = stream.play() {
-        drop(stream);
-        return recover_mixer_on_stream_error(mixer_arc, Err(e));
+        // Callback executes reset, preserves UI click, and discards stale gen-0 Stage cue!
+        sync_mixer_inputs(&mut mixer, &shared, &mailbox);
+        let mut buf = vec![0.0f32; 512 * 2];
+        mixer.mix_interleaved(&mut buf, 2);
+        // First 256 frames contain UI click; frames 300..512 MUST be completely silent (0.0)!
+        let tail_peak = buf[300 * 2..]
+            .iter()
+            .fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            tail_peak < 1e-6,
+            "stale pre-reset Stage cue leaked after reset: tail_peak={tail_peak}"
+        );
+        // The stale cue was moved to `inner.retired`, NOT dropped!
+        assert!(
+            !mailbox.inner.lock().unwrap().retired.is_empty(),
+            "stale gen-0 Stage clip must be retired off-thread rather than dropped on RT thread"
+        );
+        mailbox.reclaim_off_thread();
     }
-    Ok((stream, sample_rate))
 }

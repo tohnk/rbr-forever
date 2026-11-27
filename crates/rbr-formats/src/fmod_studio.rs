@@ -252,15 +252,25 @@ pub struct FmodSendRoute {
     pub volume_db_curves: Vec<FmodBoundCurve>,
 }
 
-/// Executable audio bus node (`GBUS` track or `RBUS` return) preserving exact pre-fader DSP,
-/// pre-fader sends, fader gain/automation, post-fader DSP, and post-fader sends.
+/// Ordered operation in a bus pre-fader or post-fader chain (preserves exact authored send
+/// position relative to DSP stages).
+#[derive(Debug, Clone)]
+pub enum FmodBusOp {
+    Dsp(FmodBusEffect),
+    Send(FmodSendRoute),
+}
+
+/// Executable audio bus node (`GBUS` track or `RBUS` return) preserving exact ordered pre-fader
+/// DSP/sends, fader gain/automation, and ordered post-fader DSP/sends.
 #[derive(Debug, Clone)]
 pub struct FmodBusNode {
     pub guid: FmodGuid,
+    pub pre_ops: Vec<FmodBusOp>,
     pub pre_effects: Vec<FmodBusEffect>,
     pub pre_sends: Vec<FmodSendRoute>,
     pub volume_db: f32,
     pub volume_db_curves: Vec<FmodBoundCurve>,
+    pub post_ops: Vec<FmodBusOp>,
     pub post_effects: Vec<FmodBusEffect>,
     pub post_sends: Vec<FmodSendRoute>,
 }
@@ -1934,8 +1944,9 @@ fn resolve_event(
     }
 
     // Build executable per-track (`GBUS`) and reachable return (`RBUS`) routing graphs preserving
-    // pre/post-fader DSP and send order.
+    // exact authored pre/post-fader DSP & send ordering, with topological return scheduling.
     let build_bus_node = |g: FmodGuid, raw: &RawBus| -> FmodBusNode {
+        let mut pre_ops = Vec::new();
         let mut pre_effects = Vec::new();
         let mut pre_sends = Vec::new();
         for eg in &raw.pre_effects {
@@ -1943,15 +1954,19 @@ fn resolve_event(
                 && !eff.bypassed
                 && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
             {
+                pre_ops.push(FmodBusOp::Dsp(eff.clone()));
                 pre_effects.push(eff.clone());
             } else if let Some(seff) = seffs.get(eg) {
-                pre_sends.push(FmodSendRoute {
+                let route = FmodSendRoute {
                     target_bus: seff.target_rbus,
                     level_db: seff.level_db,
                     volume_db_curves: seff.props.volume_db_curves.clone(),
-                });
+                };
+                pre_ops.push(FmodBusOp::Send(route.clone()));
+                pre_sends.push(route);
             }
         }
+        let mut post_ops = Vec::new();
         let mut post_effects = Vec::new();
         let mut post_sends = Vec::new();
         for eg in &raw.post_effects {
@@ -1959,21 +1974,26 @@ fn resolve_event(
                 && !eff.bypassed
                 && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
             {
+                post_ops.push(FmodBusOp::Dsp(eff.clone()));
                 post_effects.push(eff.clone());
             } else if let Some(seff) = seffs.get(eg) {
-                post_sends.push(FmodSendRoute {
+                let route = FmodSendRoute {
                     target_bus: seff.target_rbus,
                     level_db: seff.level_db,
                     volume_db_curves: seff.props.volume_db_curves.clone(),
-                });
+                };
+                post_ops.push(FmodBusOp::Send(route.clone()));
+                post_sends.push(route);
             }
         }
         FmodBusNode {
             guid: g,
+            pre_ops,
             pre_effects,
             pre_sends,
             volume_db: raw.volume_db,
             volume_db_curves: raw.props.volume_db_curves.clone(),
+            post_ops,
             post_effects,
             post_sends,
         }
@@ -1991,8 +2011,9 @@ fn resolve_event(
         }
     }
 
-    // BFS over reachable `RBUS` return buses (topologically ordered so upstream sends run first).
-    let mut return_buses: Vec<FmodBusNode> = Vec::new();
+    // Discover all reachable `RBUS` return buses, then sort them in dependency (topological) order
+    // via Kahn's algorithm so upstream return `A` always precedes downstream target `B` (`A -> B`).
+    let mut raw_returns: Vec<FmodBusNode> = Vec::new();
     let mut return_seen: std::collections::HashSet<FmodGuid> = std::collections::HashSet::new();
     let mut frontier: std::collections::VecDeque<(FmodGuid, usize)> =
         std::collections::VecDeque::new();
@@ -2004,7 +2025,7 @@ fn resolve_event(
         }
     }
     while let Some((rg, depth)) = frontier.pop_front() {
-        if depth >= 6 || return_buses.len() >= 32 {
+        if depth >= 6 || raw_returns.len() >= 32 {
             continue;
         }
         if let Some(raw) = buses.get(&rg) {
@@ -2014,9 +2035,10 @@ fn resolve_event(
                     frontier.push_back((s.target_bus, depth + 1));
                 }
             }
-            return_buses.push(node);
+            raw_returns.push(node);
         }
     }
+    let return_buses = topological_sort_returns(raw_returns);
 
     Some(FmodEventGraph {
         guid,
@@ -2029,6 +2051,77 @@ fn resolve_event(
         master_pre_effects,
         master_post_effects,
     })
+}
+
+/// Topologically sorts reachable `RBUS` return nodes via Kahn's algorithm so any acyclic send
+/// `A -> B` schedules `A` strictly before `B`, deterministically preserving discovery order on ties
+/// and gracefully breaking cycles if a malformed bank contains one.
+pub fn topological_sort_returns(returns: Vec<FmodBusNode>) -> Vec<FmodBusNode> {
+    let n = returns.len();
+    if n <= 1 {
+        return returns;
+    }
+    let idx_of: HashMap<FmodGuid, usize> = returns
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.guid, i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg = vec![0usize; n];
+    for (u, node) in returns.iter().enumerate() {
+        let mut targets: Vec<usize> = Vec::new();
+        for op in node.pre_ops.iter().chain(node.post_ops.iter()) {
+            if let FmodBusOp::Send(s) = op
+                && let Some(&v) = idx_of.get(&s.target_bus)
+                && v != u
+                && !targets.contains(&v)
+            {
+                targets.push(v);
+            }
+        }
+        // Also inspect legacy `pre_sends`/`post_sends` for callers constructing nodes without `pre_ops`.
+        for s in node.pre_sends.iter().chain(node.post_sends.iter()) {
+            if let Some(&v) = idx_of.get(&s.target_bus)
+                && v != u
+                && !targets.contains(&v)
+            {
+                targets.push(v);
+            }
+        }
+        for v in targets {
+            adj[u].push(v);
+            in_deg[v] += 1;
+        }
+    }
+
+    let mut ready: std::collections::VecDeque<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut emitted = vec![false; n];
+    while let Some(u) = ready.pop_front() {
+        if emitted[u] {
+            continue;
+        }
+        emitted[u] = true;
+        order.push(u);
+        for &v in &adj[u] {
+            in_deg[v] = in_deg[v].saturating_sub(1);
+            if in_deg[v] == 0 && !emitted[v] {
+                ready.push_back(v);
+            }
+        }
+    }
+    // Append any remaining cyclic nodes in deterministic original order.
+    for (i, &done) in emitted.iter().enumerate() {
+        if !done {
+            order.push(i);
+        }
+    }
+
+    let mut slots: Vec<Option<FmodBusNode>> = returns.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|i| slots[i].take())
+        .collect()
 }
 
 #[derive(Debug, Clone)]

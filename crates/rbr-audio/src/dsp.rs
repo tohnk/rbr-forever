@@ -249,6 +249,11 @@ struct ThreeEqCrossover {
     slope: ThreeEqSlope,
     low_lp: [Biquad; 4],
     low_hp: [Biquad; 4],
+    /// Phase-matching all-pass copy of the upper crossover applied to the low band so
+    /// `low + mid + high` sums flat (`|H| == g`) across ALL frequencies even when `lo_hz` & `hi_hz`
+    /// are closely spaced (12, 24, and 48 dB/oct Linkwitz-Riley!).
+    low_align_lp: [Biquad; 4],
+    low_align_hp: [Biquad; 4],
     high_lp: [Biquad; 4],
     high_hp: [Biquad; 4],
     low_gain: f32,
@@ -280,6 +285,8 @@ impl ThreeEqCrossover {
         };
         let mut low_lp = [Biquad::identity(); 4];
         let mut low_hp = [Biquad::identity(); 4];
+        let mut low_align_lp = [Biquad::identity(); 4];
+        let mut low_align_hp = [Biquad::identity(); 4];
         let mut high_lp = [Biquad::identity(); 4];
         let mut high_hp = [Biquad::identity(); 4];
         let stages = match slope {
@@ -290,6 +297,8 @@ impl ThreeEqCrossover {
         for i in 0..stages {
             low_lp[i] = Biquad::lowpass(sr, lo_hz, qs[i]);
             low_hp[i] = Biquad::highpass(sr, lo_hz, qs[i]);
+            low_align_lp[i] = Biquad::lowpass(sr, hi_hz, qs[i]);
+            low_align_hp[i] = Biquad::highpass(sr, hi_hz, qs[i]);
             high_lp[i] = Biquad::lowpass(sr, hi_hz, qs[i]);
             high_hp[i] = Biquad::highpass(sr, hi_hz, qs[i]);
         }
@@ -297,6 +306,8 @@ impl ThreeEqCrossover {
             slope,
             low_lp,
             low_hp,
+            low_align_lp,
+            low_align_hp,
             high_lp,
             high_hp,
             low_gain: db_to_lin(low_gain_db.clamp(-80.0, 10.0)),
@@ -310,6 +321,8 @@ impl ThreeEqCrossover {
             .low_lp
             .iter_mut()
             .chain(&mut self.low_hp)
+            .chain(&mut self.low_align_lp)
+            .chain(&mut self.low_align_hp)
             .chain(&mut self.high_lp)
             .chain(&mut self.high_hp)
         {
@@ -324,25 +337,33 @@ impl ThreeEqCrossover {
             ThreeEqSlope::Slope24Db => 2,
             ThreeEqSlope::Slope48Db => 4,
         };
-        let mut lo = x;
+        let mut lo_raw = x;
         let mut mh = x;
         for i in 0..stages {
-            lo = self.low_lp[i].process(lo);
+            lo_raw = self.low_lp[i].process(lo_raw);
             mh = self.low_hp[i].process(mh);
         }
         // LR2 (2nd-order) high-pass has 180 deg phase shift relative to low-pass at crossover.
         if matches!(self.slope, ThreeEqSlope::Slope12Db) {
             mh = -mh;
         }
+        // Pass low band through the exact all-pass phase response of the upper crossover so all
+        // three bands share identical total phase when summed (`A_hi * (H_LP_lo ± H_HP_lo)`).
+        let mut lo_a = lo_raw;
+        let mut lo_b = lo_raw;
         let mut mid = mh;
         let mut hi = mh;
         for i in 0..stages {
+            lo_a = self.low_align_lp[i].process(lo_a);
+            lo_b = self.low_align_hp[i].process(lo_b);
             mid = self.high_lp[i].process(mid);
             hi = self.high_hp[i].process(hi);
         }
         if matches!(self.slope, ThreeEqSlope::Slope12Db) {
+            lo_b = -lo_b;
             hi = -hi;
         }
+        let lo = lo_a + lo_b;
         lo * self.low_gain + mid * self.mid_gain + hi * self.high_gain
     }
 }
@@ -776,8 +797,9 @@ impl BusDspChain {
                     if wet > 1e-5 || (dry - 1.0).abs() > 1e-4 {
                         // Exact time-scaled delay length across 44.1..192 kHz (500 ms @ 192 kHz = 96,000).
                         let d_ms = f64::from(sanitize_f32(delay_ms, 500.0).clamp(1.0, 2000.0));
+                        // Preserve full authored delay up to 5000 ms across the full 8..384 kHz range.
                         let delay_samples =
-                            ((d_ms * 0.001 * sr64).round() as usize).clamp(1, 384_000);
+                            ((d_ms * 0.001 * sr64).round() as usize).clamp(1, 1_920_000);
                         self.stages.push(DspStage::Echo {
                             buf: vec![0.0; delay_samples],
                             pos: 0,

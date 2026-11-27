@@ -300,6 +300,32 @@ impl ReplayRecording {
             .sqrt()
             .max(1e-6);
 
+        let lerp_angle_wrap = |a_rad: f32, b_rad: f32| -> f32 {
+            // Live `rbr-physics` records `wheel_spin` wrapped modulo `TAU` (`[0, TAU)`), whereas
+            // `.gho` / synthetic monotonic recordings store unwrapped cumulative radians (`> TAU`).
+            let both_wrapped = (0.0..=std::f32::consts::TAU).contains(&a_rad)
+                && (0.0..=std::f32::consts::TAU).contains(&b_rad);
+            let mut delta = b_rad - a_rad;
+            if both_wrapped && delta.abs() > std::f32::consts::PI {
+                if delta > std::f32::consts::PI {
+                    delta -= std::f32::consts::TAU;
+                } else {
+                    delta += std::f32::consts::TAU;
+                }
+                (a_rad + delta * t).rem_euclid(std::f32::consts::TAU)
+            } else {
+                a_rad + delta * t
+            }
+        };
+        let lerp_wheel_spin = |u: [f32; 4], v: [f32; 4]| {
+            [
+                lerp_angle_wrap(u[0], v[0]),
+                lerp_angle_wrap(u[1], v[1]),
+                lerp_angle_wrap(u[2], v[2]),
+                lerp_angle_wrap(u[3], v[3]),
+            ]
+        };
+
         Some(ReplayFrame {
             time_s: t_s,
             car_origin_phys: lerp3(a.car_origin_phys, b.car_origin_phys),
@@ -313,7 +339,7 @@ impl ReplayRecording {
             steer: lerp(a.steer, b.steer),
             handbrake: lerp(a.handbrake, b.handbrake),
             wheel_steer: lerp4(a.wheel_steer, b.wheel_steer),
-            wheel_spin: lerp4(a.wheel_spin, b.wheel_spin),
+            wheel_spin: lerp_wheel_spin(a.wheel_spin, b.wheel_spin),
             wheel_jounce: lerp4(a.wheel_jounce, b.wheel_jounce),
         })
     }
@@ -1762,5 +1788,53 @@ mod tests {
             stock_rain.metadata_words[4] = raw;
             assert_eq!(stock_rain.input_hz(), 100);
         }
+    }
+
+    #[test]
+    fn sample_at_unwraps_wrapped_wheel_spin_across_tau() {
+        let f0 = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0; 3],
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 10.2,
+            engine_rpm: 2000.0,
+            gear_idx: 2,
+            surface_id: 0,
+            throttle: 0.0,
+            brake: 0.0,
+            steer: 0.0,
+            handbrake: 0.0,
+            wheel_steer: [0.0; 4],
+            wheel_spin: [6.2; 4],
+            wheel_jounce: [0.0; 4],
+        };
+        let f1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            wheel_spin: [0.216_814_52; 4], // +0.30 rad wrapped modulo TAU!
+            ..f0
+        };
+        let rec = ReplayRecording {
+            header: ReplayHeader {
+                stage_spec: "test".to_string(),
+                car_path: "test".to_string(),
+                physics_pack: "test".to_string(),
+                stage_time_s: 1.0 / 30.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+            },
+            frames: vec![f0, f1],
+        };
+
+        let mid = rec.sample_at(0.5 / 30.0).expect("midpoint sample");
+        // True wrapped midpoint is `(6.2 + 0.15) mod TAU = 0.0668147` (NOT naive linear `3.208`!).
+        let expected = (6.2f32 + 0.15).rem_euclid(std::f32::consts::TAU);
+        let diff = (mid.wheel_spin[0] - expected + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        assert!(
+            diff.abs() < 1e-3,
+            "wrapped wheel_spin midpoint must follow shortest arc ({expected:.4}), got {:.4}",
+            mid.wheel_spin[0]
+        );
     }
 }

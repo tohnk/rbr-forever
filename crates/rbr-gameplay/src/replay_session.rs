@@ -101,6 +101,8 @@ pub struct ReplayPose {
     pub body_render_mat: Mat4,
     pub render_cog_pos: Vec3,
     pub render_forward: Vec3,
+    /// True on the exact step where looping playback wrapped from end back to `0.0`.
+    pub wrapped: bool,
 }
 
 impl ReplayPose {
@@ -117,6 +119,7 @@ impl ReplayPose {
             body_render_mat,
             render_cog_pos,
             render_forward,
+            wrapped: false,
         }
     }
 }
@@ -149,18 +152,22 @@ impl ReplayPlayer {
     }
 
     pub fn advance(&mut self, dt: f32) -> Option<ReplayPose> {
+        let mut wrapped = false;
         if !self.paused {
             self.time_s += dt.max(0.0) * self.speed_scale;
             let dur = self.duration_s();
             if dur > 0.0 && self.time_s > dur {
                 if self.looping {
                     self.time_s = 0.0;
+                    wrapped = true;
                 } else {
                     self.time_s = dur;
                 }
             }
         }
-        self.sample_at(self.time_s)
+        let mut pose = self.sample_at(self.time_s)?;
+        pose.wrapped = wrapped;
+        Some(pose)
     }
 
     #[must_use]

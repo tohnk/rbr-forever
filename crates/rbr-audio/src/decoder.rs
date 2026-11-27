@@ -1,7 +1,7 @@
 //! Pure-Rust WAV and Ogg Vorbis audio decoders with strict header/allocation budgets,
 //! stereo preservation, and band-limited resampling.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use lewton::inside_ogg::OggStreamReader;
@@ -16,6 +16,10 @@ pub const MAX_DECODED_FRAMES: usize = 32_000_000;
 const MAX_VORBIS_SETUP_PACKET_BYTES: usize = 256 * 1024;
 /// Maximum total Vorbis codebook entries across a stream's setup packet.
 const MAX_VORBIS_TOTAL_CODEBOOK_ENTRIES: usize = 262_144;
+/// Maximum expanded VQ lookup table values (`entries * dims`) per codebook in `lewton`.
+const MAX_VORBIS_EXPANDED_VQ_PER_BOOK: usize = 262_144;
+/// Maximum total expanded VQ lookup table values (`sum(entries * dims)`) across a stream.
+const MAX_VORBIS_TOTAL_EXPANDED_VQ: usize = 1_048_576;
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
@@ -273,15 +277,39 @@ fn sanitize_sample(s: f32) -> f32 {
     }
 }
 
-/// Loads and decodes a `.wav` or `.ogg` file from disk as mono PCM.
+/// Reads a file from disk strictly bounded to `max_bytes` before allocating a full buffer.
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes as u64
+    {
+        return Err(AudioError::Decode(format!(
+            "audio file '{}' size {} exceeds limit {max_bytes}",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut limited = file.take(max_bytes as u64 + 1);
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(AudioError::Decode(format!(
+            "audio file '{}' exceeds size limit {max_bytes}",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Loads and decodes a `.wav` or `.ogg` file from disk as mono PCM (strictly size-bounded before reading).
 pub fn load_audio_file(path: &Path) -> Result<AudioClip> {
-    let bytes = std::fs::read(path)?;
+    let bytes = read_bounded_file(path, MAX_COMPRESSED_AUDIO_BYTES)?;
     decode_audio_bytes(&bytes)
 }
 
-/// Loads and decodes a `.wav` or `.ogg` file from disk preserving stereo channels.
+/// Loads and decodes a `.wav` or `.ogg` file from disk preserving stereo channels (strictly size-bounded).
 pub fn load_audio_file_stereo(path: &Path) -> Result<StereoAudioClip> {
-    let bytes = std::fs::read(path)?;
+    let bytes = read_bounded_file(path, MAX_COMPRESSED_AUDIO_BYTES)?;
     decode_audio_bytes_stereo(&bytes)
 }
 
@@ -334,6 +362,16 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(AudioError::Decode("invalid RIFF/WAVE header".to_string()));
     }
+    let riff_payload_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let riff_end = 8usize
+        .checked_add(riff_payload_len)
+        .ok_or_else(|| AudioError::Decode("WAV RIFF size overflow".to_string()))?;
+    if riff_payload_len < 4 || riff_end > bytes.len() {
+        return Err(AudioError::Decode(format!(
+            "WAV RIFF envelope truncated (declared {riff_end} bytes, {} available)",
+            bytes.len()
+        )));
+    }
 
     let mut fmt_seen = false;
     let mut fmt_tag = 0u16;
@@ -341,23 +379,24 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
     let mut sample_rate = 0u32;
     let mut block_align = 0u16;
     let mut bits_per_sample = 0u16;
+    let mut channel_mask: Option<u32> = None;
     let mut data_slice: Option<&[u8]> = None;
 
     let mut off = 12usize;
-    while off + 8 <= bytes.len() {
+    while off + 8 <= riff_end {
         let id = &bytes[off..off + 4];
         let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
         off += 8;
         let Some(end) = off.checked_add(size) else {
             return Err(AudioError::Decode("WAV chunk size overflow".to_string()));
         };
-        if end > bytes.len() {
+        if end > riff_end {
             if id == b"fmt " || id == b"data" {
                 return Err(AudioError::Decode(format!(
-                    "WAV chunk {:?} truncated ({} bytes declared, {} available)",
+                    "WAV chunk {:?} truncated ({} bytes declared, {} available in RIFF envelope)",
                     String::from_utf8_lossy(id),
                     size,
-                    bytes.len() - off
+                    riff_end - off
                 )));
             }
             break;
@@ -376,6 +415,7 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
             sample_rate = u32::from_le_bytes(payload[4..8].try_into().unwrap());
             block_align = u16::from_le_bytes(payload[12..14].try_into().unwrap());
             bits_per_sample = u16::from_le_bytes(payload[14..16].try_into().unwrap());
+            channel_mask = None;
             if raw_tag == 0xFFFE {
                 if payload.len() < 40 {
                     return Err(AudioError::Decode(
@@ -384,10 +424,14 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
                 }
                 let cb_size = u16::from_le_bytes(payload[16..18].try_into().unwrap());
                 let valid_bits = u16::from_le_bytes(payload[18..20].try_into().unwrap());
+                let dw_mask = u32::from_le_bytes(payload[20..24].try_into().unwrap());
                 if cb_size < 22 || (valid_bits > 0 && valid_bits > bits_per_sample) {
                     return Err(AudioError::Decode(format!(
                         "invalid WAVE_FORMAT_EXTENSIBLE cb_size={cb_size} valid_bits={valid_bits}/{bits_per_sample}"
                     )));
+                }
+                if dw_mask != 0 {
+                    channel_mask = Some(dw_mask);
                 }
                 let sub_guid: [u8; 16] = payload[24..40].try_into().unwrap();
                 fmt_tag = if sub_guid == KSDATAFORMAT_SUBTYPE_PCM {
@@ -479,13 +523,59 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
             };
             *slot = v;
         }
-        frames.push(downmix_channels_to_stereo(&ch_buf[..ch]));
+        frames.push(downmix_channels_with_mask(&ch_buf[..ch], channel_mask));
     }
 
     Ok(StereoAudioClip {
         sample_rate,
         frames,
     })
+}
+
+/// Downmixes 1..=8 channels honoring an optional Microsoft `WAVE_FORMAT_EXTENSIBLE` `dwChannelMask`
+/// (preserving center/back-center symmetry for non-canonical layouts such as `FL|FR|FC|BC`), falling
+/// back to canonical ITU-R BS.775 ordering when no speaker mask is supplied.
+#[inline]
+fn downmix_channels_with_mask(ch: &[f32], mask: Option<u32>) -> [f32; 2] {
+    let Some(m) = mask else {
+        return downmix_channels_to_stereo(ch);
+    };
+    if m == 0 || m.count_ones() as usize != ch.len() {
+        return downmix_channels_to_stereo(ch);
+    }
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let mut sum_l = 0.0f32;
+    let mut sum_r = 0.0f32;
+    let mut weight_l = 0.0f32;
+    let mut weight_r = 0.0f32;
+    let mut idx = 0usize;
+    for bit in 0..32u32 {
+        if (m & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let s = ch[idx];
+        idx += 1;
+        // Canonical WAVEFORMATEXTENSIBLE speaker bit assignments:
+        // 0=FL, 1=FR, 2=FC, 3=LFE, 4=BL, 5=BR, 6=FLC, 7=FRC, 8=BC, 9=SL, 10=SR, 11=TC, ...
+        let (wl, wr) = match bit {
+            0 => (1.0, 0.0),               // FRONT_LEFT
+            1 => (0.0, 1.0),               // FRONT_RIGHT
+            2 => (inv_sqrt2, inv_sqrt2),   // FRONT_CENTER
+            3 => (0.25, 0.25),             // LOW_FREQUENCY
+            4 | 9 => (inv_sqrt2, 0.0),     // BACK_LEFT / SIDE_LEFT
+            5 | 10 => (0.0, inv_sqrt2),    // BACK_RIGHT / SIDE_RIGHT
+            6 => (0.85, 0.15),             // FRONT_LEFT_OF_CENTER
+            7 => (0.15, 0.85),             // FRONT_RIGHT_OF_CENTER
+            8 => (0.5, 0.5),               // BACK_CENTER
+            _ => (0.5, 0.5),               // TOP_* / symmetric fallback
+        };
+        sum_l += s * wl;
+        sum_r += s * wr;
+        weight_l += wl;
+        weight_r += wr;
+    }
+    let norm = weight_l.max(weight_r).max(1.0);
+    [(sum_l / norm).clamp(-1.0, 1.0), (sum_r / norm).clamp(-1.0, 1.0)]
 }
 
 /// Downmixes 1..=8 speaker channels into `[left, right]` preserving center and surrounds via
@@ -580,148 +670,145 @@ pub fn decode_ogg_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
         bytes
     };
 
-    // Pre-validate every logical stream's ident/comment/setup packets BEFORE invoking `lewton`,
-    // eliminating unchecked `Vec::with_capacity` OOMs in `lewton::header::read_header_comment/setup`.
-    validate_ogg_vorbis_headers(ogg_bytes)?;
+    // Split sequential chained logical bitstreams and strictly validate every logical stream's
+    // exact first 3 Vorbis header packets (ident/comment/setup, including expanded VQ table sizes)
+    // BEFORE handing each standalone single-serial stream to a fresh `OggStreamReader::new`.
+    // This prevents BOTH `lewton`'s chained-header cross-serial mismatch AND `lewton`'s chained
+    // granule-cursor truncation bug on short second logical streams!
+    let logical_streams = split_and_validate_ogg_streams(ogg_bytes)?;
 
-    let mut rdr = OggStreamReader::new(Cursor::new(ogg_bytes))
-        .map_err(|e| AudioError::Decode(format!("ogg header: {e}")))?;
-    let base_sr = rdr.ident_hdr.audio_sample_rate;
-    if base_sr == 0 || base_sr > 384_000 {
-        return Err(AudioError::Decode(format!(
-            "unsupported OGG sample rate {base_sr}"
-        )));
-    }
-
+    let mut base_sr: Option<u32> = None;
     let mut out_frames: Vec<[f32; 2]> = Vec::new();
-    let mut seg_sr = base_sr;
-    let mut seg_frames: Vec<[f32; 2]> = Vec::new();
     let mut total_estimated_frames = 0usize;
 
-    let flush_segment = |out: &mut Vec<[f32; 2]>, seg: &mut Vec<[f32; 2]>, sr: u32| -> Result<()> {
-        if seg.is_empty() {
-            return Ok(());
+    for stream_slice in logical_streams {
+        let mut rdr = OggStreamReader::new(Cursor::new(stream_slice))
+            .map_err(|e| AudioError::Decode(format!("ogg header: {e}")))?;
+        let sr = rdr.ident_hdr.audio_sample_rate;
+        let ch = usize::from(rdr.ident_hdr.audio_channels);
+        if sr == 0 || sr > 384_000 || ch == 0 || ch > 8 {
+            return Err(AudioError::Decode(format!(
+                "unsupported OGG stream format sr={sr} ch={ch}"
+            )));
         }
-        if sr == base_sr {
-            if out.len().saturating_add(seg.len()) > MAX_DECODED_FRAMES {
+        let target_sr = *base_sr.get_or_insert(sr);
+
+        let mut seg_frames: Vec<[f32; 2]> = Vec::new();
+        while let Some(pkt) = rdr
+            .read_dec_packet_itl()
+            .map_err(|e| AudioError::Decode(format!("ogg decode: {e}")))?
+        {
+            let cur_ch = usize::from(rdr.ident_hdr.audio_channels);
+            if cur_ch == 0 || cur_ch > 8 {
+                return Err(AudioError::Decode(format!(
+                    "invalid OGG packet channel count {cur_ch}"
+                )));
+            }
+            let n_frames = pkt.len() / cur_ch;
+            let est_base_frames = if sr == target_sr {
+                n_frames
+            } else {
+                ((n_frames as u128 * u128::from(target_sr)) / u128::from(sr).max(1)) as usize
+            };
+            total_estimated_frames = total_estimated_frames.saturating_add(est_base_frames.max(1));
+            if total_estimated_frames > MAX_DECODED_FRAMES
+                || seg_frames.len().saturating_add(n_frames) > MAX_DECODED_FRAMES
+            {
                 return Err(AudioError::Decode(format!(
                     "OGG decoded frame count exceeds limit {MAX_DECODED_FRAMES}"
                 )));
             }
-            out.append(seg);
-        } else {
+            let mut ch_buf = [0.0f32; 8];
+            for frame in pkt.chunks_exact(cur_ch) {
+                for (c, &s) in frame.iter().enumerate() {
+                    ch_buf[c] = f32::from(s) / 32768.0;
+                }
+                seg_frames.push(downmix_channels_to_stereo(&ch_buf[..cur_ch]));
+            }
+        }
+
+        if sr == target_sr {
+            if out_frames.len().saturating_add(seg_frames.len()) > MAX_DECODED_FRAMES {
+                return Err(AudioError::Decode(format!(
+                    "OGG decoded frame count exceeds limit {MAX_DECODED_FRAMES}"
+                )));
+            }
+            out_frames.append(&mut seg_frames);
+        } else if !seg_frames.is_empty() {
             let clip = StereoAudioClip {
                 sample_rate: sr,
-                frames: std::mem::take(seg),
+                frames: seg_frames,
             };
-            let resampled = clip.resampled(base_sr);
-            if out.len().saturating_add(resampled.frames.len()) > MAX_DECODED_FRAMES {
+            let resampled = clip.resampled(target_sr);
+            if out_frames.len().saturating_add(resampled.frames.len()) > MAX_DECODED_FRAMES {
                 return Err(AudioError::Decode(format!(
                     "OGG resampled frame count exceeds limit {MAX_DECODED_FRAMES}"
                 )));
             }
-            out.extend(resampled.frames);
-        }
-        Ok(())
-    };
-
-    while let Some(pkt) = rdr
-        .read_dec_packet_itl()
-        .map_err(|e| AudioError::Decode(format!("ogg decode: {e}")))?
-    {
-        let cur_sr = rdr.ident_hdr.audio_sample_rate;
-        let cur_ch = usize::from(rdr.ident_hdr.audio_channels);
-        if cur_sr == 0 || cur_sr > 384_000 || cur_ch == 0 || cur_ch > 8 {
-            return Err(AudioError::Decode(format!(
-                "invalid OGG chained stream format sr={cur_sr} ch={cur_ch}"
-            )));
-        }
-        if cur_sr != seg_sr {
-            flush_segment(&mut out_frames, &mut seg_frames, seg_sr)?;
-            seg_sr = cur_sr;
-        }
-        let n_frames = pkt.len() / cur_ch;
-        // Scale frame budget accounting for resampling ratio if chained rate differs.
-        let est_base_frames = if cur_sr == base_sr {
-            n_frames
-        } else {
-            ((n_frames as u128 * u128::from(base_sr)) / u128::from(cur_sr).max(1)) as usize
-        };
-        total_estimated_frames = total_estimated_frames.saturating_add(est_base_frames.max(1));
-        if total_estimated_frames > MAX_DECODED_FRAMES
-            || seg_frames.len().saturating_add(n_frames) > MAX_DECODED_FRAMES
-        {
-            return Err(AudioError::Decode(format!(
-                "OGG decoded frame count exceeds limit {MAX_DECODED_FRAMES}"
-            )));
-        }
-
-        let mut ch_buf = [0.0f32; 8];
-        for frame in pkt.chunks_exact(cur_ch) {
-            for (c, &s) in frame.iter().enumerate() {
-                ch_buf[c] = f32::from(s) / 32768.0;
-            }
-            seg_frames.push(downmix_channels_to_stereo(&ch_buf[..cur_ch]));
+            out_frames.extend(resampled.frames);
         }
     }
-    flush_segment(&mut out_frames, &mut seg_frames, seg_sr)?;
 
     Ok(StereoAudioClip {
-        sample_rate: base_sr,
+        sample_rate: base_sr.unwrap_or(44_100),
         frames: out_frames,
     })
 }
 
-/// Validates all OggS page framing and Vorbis ident/comment/setup packets across EVERY logical
-/// stream (initial and chained) before `lewton` parses them, blocking unchecked heap allocations.
-fn validate_ogg_vorbis_headers(bytes: &[u8]) -> Result<()> {
-    use std::collections::HashMap;
-
-    struct StreamHeaderState {
-        headers_done: u8,
-        channels: u8,
-        pkt_buf: Vec<u8>,
-    }
-
+/// Splits a physical Ogg bitstream into sequential single-serial logical bitstreams (RFC 3533 §4),
+/// rejecting multiplexed/interleaved serials and strictly validating EVERY logical stream's exact
+/// first 3 Vorbis header packets (`ident`, `comment`, `setup`) BEFORE invoking `lewton`.
+fn split_and_validate_ogg_streams(bytes: &[u8]) -> Result<Vec<&[u8]>> {
     if bytes.len() < 27 || &bytes[0..4] != b"OggS" {
-        return Err(AudioError::Decode("OGG missing OggS capture pattern".to_string()));
+        return Err(AudioError::Decode(
+            "OGG missing OggS capture pattern".to_string(),
+        ));
     }
 
-    let mut streams: HashMap<u32, StreamHeaderState> = HashMap::new();
+    let mut slices: Vec<&[u8]> = Vec::new();
     let mut off = 0usize;
-    let mut valid_streams = 0usize;
+    let mut cur_start: Option<usize> = None;
+    let mut cur_serial: Option<u32> = None;
+    let mut cur_headers_done: u8 = 0;
+    let mut cur_channels: u8 = 0;
+    let mut pkt_buf: Vec<u8> = Vec::new();
 
     while off < bytes.len() {
-        // Allow trailing garbage only if no more full OggS page exists; require first page valid.
         if off + 27 > bytes.len() {
-            if valid_streams == 0 {
-                return Err(AudioError::Decode("truncated OggS page header".to_string()));
+            if cur_start.is_none() && !slices.is_empty() {
+                break;
             }
-            break;
+            return Err(AudioError::Decode("truncated OggS page header".to_string()));
         }
         if &bytes[off..off + 4] != b"OggS" {
-            // Advance to next OggS sync if present (chained streams with padding), else stop.
-            if valid_streams == 0 {
-                return Err(AudioError::Decode("invalid OggS page magic".to_string()));
-            }
-            match bytes[off..].windows(4).position(|w| w == b"OggS") {
-                Some(rel) => {
-                    off += rel;
-                    continue;
+            if cur_start.is_none() && !slices.is_empty() {
+                match bytes[off..].windows(4).position(|w| w == b"OggS") {
+                    Some(rel) => {
+                        off += rel;
+                        continue;
+                    }
+                    None => break,
                 }
-                None => break,
             }
+            return Err(AudioError::Decode("invalid OggS page magic".to_string()));
         }
         let version = bytes[off + 4];
         if version != 0 {
-            return Err(AudioError::Decode(format!("unsupported Ogg version {version}")));
+            return Err(AudioError::Decode(format!(
+                "unsupported Ogg version {version}"
+            )));
         }
         let header_type = bytes[off + 5];
+        let is_continued = (header_type & 0x01) != 0;
+        let is_bos = (header_type & 0x02) != 0;
+        let is_eos = (header_type & 0x04) != 0;
         let serial = u32::from_le_bytes(bytes[off + 14..off + 18].try_into().unwrap());
         let page_segments = usize::from(bytes[off + 26]);
         let seg_table_end = off + 27 + page_segments;
         if seg_table_end > bytes.len() {
-            return Err(AudioError::Decode("truncated OggS segment table".to_string()));
+            return Err(AudioError::Decode(
+                "truncated OggS segment table".to_string(),
+            ));
         }
         let seg_table = &bytes[off + 27..seg_table_end];
         let body_len: usize = seg_table.iter().map(|&l| usize::from(l)).sum();
@@ -733,55 +820,75 @@ fn validate_ogg_vorbis_headers(bytes: &[u8]) -> Result<()> {
         }
         let body = &bytes[seg_table_end..body_end];
 
-        // BOS flag starts a new logical stream (or resets a reused serial in a chained file).
-        if (header_type & 0x02) != 0 {
-            if streams.len() >= 128 {
-                return Err(AudioError::Decode("too many chained Ogg streams".to_string()));
+        if is_bos {
+            // If a previous logical stream didn't set EOS before the next BOS, finalize it only if
+            // its 3 Vorbis headers completed cleanly.
+            if let Some(prev_start) = cur_start.take() {
+                if cur_headers_done < 3 {
+                    return Err(AudioError::Decode(
+                        "previous Ogg logical stream incomplete before next BOS".to_string(),
+                    ));
+                }
+                slices.push(&bytes[prev_start..off]);
             }
-            streams.insert(
-                serial,
-                StreamHeaderState {
-                    headers_done: 0,
-                    channels: 0,
-                    pkt_buf: Vec::new(),
-                },
-            );
+            if slices.len() >= 128 {
+                return Err(AudioError::Decode(
+                    "too many chained Ogg streams".to_string(),
+                ));
+            }
+            if is_continued {
+                return Err(AudioError::Decode(
+                    "Ogg BOS page cannot have continuation flag set".to_string(),
+                ));
+            }
+            cur_start = Some(off);
+            cur_serial = Some(serial);
+            cur_headers_done = 0;
+            cur_channels = 0;
+            pkt_buf.clear();
+        } else {
+            let Some(expected_serial) = cur_serial else {
+                return Err(AudioError::Decode(
+                    "Ogg non-BOS page appeared before any logical stream BOS".to_string(),
+                ));
+            };
+            if serial != expected_serial {
+                return Err(AudioError::Decode(format!(
+                    "multiplexed/interleaved Ogg serial {serial:#x} inside stream {expected_serial:#x}"
+                )));
+            }
         }
 
-        if let Some(st) = streams.get_mut(&serial)
-            && st.headers_done < 3
-        {
+        if cur_headers_done < 3 {
             let mut bpos = 0usize;
             for &lacing in seg_table {
                 let slen = usize::from(lacing);
                 let seg_slice = &body[bpos..bpos + slen];
                 bpos += slen;
 
-                if st.pkt_buf.len().saturating_add(slen) > MAX_VORBIS_SETUP_PACKET_BYTES {
+                if pkt_buf.len().saturating_add(slen) > MAX_VORBIS_SETUP_PACKET_BYTES {
                     return Err(AudioError::Decode(format!(
-                        "Vorbis header packet #{} exceeds limit {MAX_VORBIS_SETUP_PACKET_BYTES}",
-                        st.headers_done
+                        "Vorbis header packet #{cur_headers_done} exceeds limit {MAX_VORBIS_SETUP_PACKET_BYTES}"
                     )));
                 }
-                st.pkt_buf.extend_from_slice(seg_slice);
+                pkt_buf.extend_from_slice(seg_slice);
 
                 if lacing < 255 {
-                    match st.headers_done {
+                    match cur_headers_done {
                         0 => {
-                            st.channels = validate_vorbis_ident_packet(&st.pkt_buf)?;
+                            cur_channels = validate_vorbis_ident_packet(&pkt_buf)?;
                         }
                         1 => {
-                            validate_vorbis_comment_packet(&st.pkt_buf)?;
+                            validate_vorbis_comment_packet(&pkt_buf)?;
                         }
                         2 => {
-                            validate_vorbis_setup_packet(&st.pkt_buf, st.channels)?;
-                            valid_streams += 1;
+                            validate_vorbis_setup_packet(&pkt_buf, cur_channels)?;
                         }
                         _ => {}
                     }
-                    st.headers_done += 1;
-                    st.pkt_buf.clear();
-                    if st.headers_done >= 3 {
+                    cur_headers_done += 1;
+                    pkt_buf.clear();
+                    if cur_headers_done >= 3 {
                         break;
                     }
                 }
@@ -789,14 +896,36 @@ fn validate_ogg_vorbis_headers(bytes: &[u8]) -> Result<()> {
         }
 
         off = body_end;
+
+        if is_eos {
+            if cur_headers_done < 3 {
+                return Err(AudioError::Decode(
+                    "Ogg logical stream reached EOS before 3 Vorbis headers completed".to_string(),
+                ));
+            }
+            if let Some(start) = cur_start.take() {
+                slices.push(&bytes[start..off]);
+            }
+            cur_serial = None;
+            cur_headers_done = 0;
+            pkt_buf.clear();
+        }
     }
 
-    if valid_streams == 0 {
+    if let Some(start) = cur_start.take() {
+        if cur_headers_done < 3 {
+            return Err(AudioError::Decode(
+                "Ogg stream reached EOF before 3 Vorbis headers completed".to_string(),
+            ));
+        }
+        slices.push(&bytes[start..off]);
+    }
+    if slices.is_empty() {
         return Err(AudioError::Decode(
             "OGG stream missing complete Vorbis headers".to_string(),
         ));
     }
-    Ok(())
+    Ok(slices)
 }
 
 fn validate_vorbis_ident_packet(pkt: &[u8]) -> Result<u8> {
@@ -933,6 +1062,7 @@ fn validate_vorbis_setup_packet(pkt: &[u8], _channels: u8) -> Result<()> {
         as usize
         + 1;
     let mut total_entries = 0usize;
+    let mut total_expanded_vq = 0usize;
 
     for _ in 0..cb_count {
         let sync = br
@@ -1012,6 +1142,20 @@ fn validate_vorbis_setup_packet(pkt: &[u8], _channels: u8) -> Result<()> {
         match lookup_type {
             0 => {}
             1 | 2 => {
+                // `lewton::header::read_codebook` expands VQ tables into `entries * dims` `f32`s
+                // regardless of whether lookup_type is 1 (lattice) or 2 (explicit)! Budget the
+                // expanded allocation strictly before invoking `lewton`.
+                let expanded_vq = entries
+                    .checked_mul(dims)
+                    .ok_or_else(|| AudioError::Decode("Vorbis VQ entries*dims overflow".to_string()))?;
+                total_expanded_vq = total_expanded_vq.saturating_add(expanded_vq);
+                if expanded_vq > MAX_VORBIS_EXPANDED_VQ_PER_BOOK
+                    || total_expanded_vq > MAX_VORBIS_TOTAL_EXPANDED_VQ
+                {
+                    return Err(AudioError::Decode(format!(
+                        "Vorbis expanded VQ table size {expanded_vq} (total {total_expanded_vq}) exceeds safety limit"
+                    )));
+                }
                 // min_val(32) + delta_val(32) + value_bits(4) + seq_p(1) = 69 bits
                 if !br.skip_bits(64) {
                     return Err(AudioError::Decode(

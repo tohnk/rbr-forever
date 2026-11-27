@@ -10,15 +10,15 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use rbr_audio::decoder::{AudioClip, decode_ogg};
+use rbr_audio::decoder::{AudioClip, decode_ogg, load_audio_file};
 use rbr_audio::dsp::BusDspChain;
 use rbr_audio::engine_synth::EngineSynth;
-use rbr_audio::mixer::{AudioVehicleParams, MixerState, MusicMode, VoiceBus};
+use rbr_audio::mixer::{AudioVehicleParams, MAX_RETIRED_CLIPS, MixerState, MusicMode, VoiceBus};
 use rbr_audio::{
     AudioEngine, MAX_COMMANDS_PER_BLOCK, MAX_PENDING_COMMANDS, mix_into_i16_zero_alloc,
-    mix_into_u16_zero_alloc,
+    mix_into_u16_zero_alloc, open_stream_with,
 };
 use rbr_formats::fmod_studio::{FmodBusEffect, FmodDspEffectKind, FmodGuid, ThreeEqSlope};
 use rbr_gameplay::StageEvent;
@@ -427,5 +427,172 @@ fn ogg_vorbis_oversized_comment_header_rejected_before_allocation() {
         chained_counts.bytes < 65_536,
         "chained Ogg pre-validator must reject BEFORE allocation: allocated {} bytes",
         chained_counts.bytes
+    );
+}
+
+#[test]
+fn rt_retirement_saturation_zero_frees_inside_mix_and_cpal_stream_prewarm() {
+    // 1. Saturate `MixerState::retired_clips` to exact capacity (`MAX_RETIRED_CLIPS`) with uniquely
+    //    owned 1-sample clips without reclaiming, then attempt 16 more admissions + mix callbacks:
+    //    `mix_interleaved` MUST perform ZERO alloc/realloc/dealloc even under saturation (Sol R1 #1).
+    let engine = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+    let mut mixer = MixerState::new(48_000.0, engine, [None, None, None], [None, None, None]);
+    mixer.prepare(48_000.0);
+    let mut buf = vec![0.0f32; 64 * 2];
+
+    for i in 0..MAX_RETIRED_CLIPS {
+        let clip = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.25 + (i % 10) as f32 * 0.01],
+        });
+        assert!(mixer.try_play_one_shot_on_bus(clip, 0.5, 1.0, 0.0, VoiceBus::Stage).is_ok());
+        let c = measure_allocs(|| mixer.mix_interleaved(&mut buf, 2));
+        assert_zero_rt_allocs("mix_interleaved before saturation", c);
+    }
+    assert_eq!(mixer.retired_count(), MAX_RETIRED_CLIPS);
+    assert!(!mixer.has_retirement_headroom());
+
+    // Now attempt to admit additional uniquely-owned clips via BOTH `try_play_one_shot_on_bus`
+    // (must return Err(clip) with 0 deallocs!) AND `play_one_shot` (must NOT admit into `one_shots`,
+    // keeping `mix_interleaved` 100% free of deallocs!).
+    for _ in 0..16 {
+        let clip_a = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.5],
+        });
+        let mut returned = None;
+        let c_try = measure_allocs(|| {
+            returned = mixer
+                .try_play_one_shot_on_bus(clip_a, 0.5, 1.0, 0.0, VoiceBus::Stage)
+                .err();
+        });
+        assert!(returned.is_some(), "saturated mixer must reject new clip ownership");
+        assert_zero_rt_allocs("try_play_one_shot_on_bus under saturation", c_try);
+        drop(returned); // Dropped OFF the RT thread!
+
+        let clip_b = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.5],
+        });
+        mixer.play_one_shot(clip_b, 0.5, 1.0);
+        let c_mix = measure_allocs(|| mixer.mix_interleaved(&mut buf, 2));
+        assert_zero_rt_allocs("mix_interleaved under full retirement saturation", c_mix);
+    }
+    mixer.reclaim_retired();
+
+    // 2. Verify `open_stream_with` pre-prepares DSP at 96 kHz AND pre-warms the Mutex off the RT
+    //    thread so the very first callback lock + mix performs ZERO heap ops (kills CPAL pre-warm mutation).
+    struct FakeStream {
+        cb: Arc<Mutex<MixerState>>,
+    }
+    let eng2 = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+    let raw_mixer = MixerState::new(48_000.0, eng2, [None, None, None], [None, None, None]);
+    let Ok((stream, sr)) = open_stream_with(
+        raw_mixer,
+        96_000,
+        |cb| Ok::<_, &str>(FakeStream { cb }),
+        |_s| Ok::<(), &str>(()),
+    ) else {
+        panic!("open_stream_with must succeed");
+    };
+    assert_eq!(sr, 96_000);
+    let mut cb_buf = vec![0.0f32; 256 * 2];
+    let c_cb = measure_allocs(|| {
+        if let Ok(mut m) = stream.cb.try_lock() {
+            assert_eq!(m.sample_rate, 96_000.0);
+            m.mix_interleaved(&mut cb_buf, 2);
+        }
+    });
+    assert_zero_rt_allocs("open_stream_with first callback lock + 96 kHz mix", c_cb);
+}
+
+#[test]
+fn bounded_file_read_and_vorbis_expanded_vq_rejected_before_allocation() {
+    // 1. Sparse 65 MiB file (> 64 MiB MAX_COMPRESSED_AUDIO_BYTES) must be rejected BEFORE reading
+    //    its contents into heap memory (Sol R1 #2).
+    let sparse_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../out/test_oversized_sparse_audio.wav");
+    if let Some(parent) = sparse_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    {
+        let f = std::fs::File::create(&sparse_path).expect("create sparse file");
+        f.set_len(65 * 1024 * 1024).expect("set_len 65 MiB");
+    }
+    let mut file_res = None;
+    let file_counts = measure_allocs(|| {
+        file_res = Some(load_audio_file(&sparse_path));
+    });
+    let _ = std::fs::remove_file(&sparse_path);
+    assert!(
+        file_res.unwrap().is_err(),
+        "65 MiB audio file must be rejected by bounded reader"
+    );
+    assert!(
+        file_counts.bytes < 65_536,
+        "load_audio_file must reject >64 MiB BEFORE reading file into RAM: allocated {} bytes",
+        file_counts.bytes
+    );
+
+    // 2. Vorbis setup packet whose codebook has `dims=256, entries=4096` with `lookup_type=1`
+    //    (only ~16 small multiplicands encoded on disk, yet Lewton expands `entries*dims = 1,048,576`
+    //    f32s = 4 MiB per codebook!). Must be rejected BEFORE Lewton allocates (Sol R1 #2).
+    let ident = build_vorbis_ident_packet(1, 44_100);
+    let mut comment = Vec::new();
+    comment.push(3);
+    comment.extend_from_slice(b"vorbis");
+    comment.extend_from_slice(&0u32.to_le_bytes());
+    comment.extend_from_slice(&0u32.to_le_bytes());
+    comment.push(1);
+
+    // Pack LSB bitstream for setup header: `\x05vorbis`, cb_count=1 (0u8), sync=0x564342,
+    // dims=256 (16b), entries=4096 (24b), ordered=1 (1b), start_len=1 (5b), run=4096 (13b),
+    // lookup_type=1 (4b).
+    let mut bits: Vec<u8> = Vec::new();
+    let push_bits = |bits: &mut Vec<u8>, val: u32, count: usize| {
+        for i in 0..count {
+            bits.push(((val >> i) & 1) as u8);
+        }
+    };
+    push_bits(&mut bits, 0, 8); // cb_count - 1 = 0 (1 codebook)
+    push_bits(&mut bits, 0x564342, 24); // sync
+    push_bits(&mut bits, 256, 16); // dims = 256
+    push_bits(&mut bits, 4096, 24); // entries = 4096 -> expanded_vq = 1,048,576!
+    push_bits(&mut bits, 1, 1); // ordered = 1
+    push_bits(&mut bits, 1, 5); // start length
+    push_bits(&mut bits, 4096, 13); // ilog(4096) = 13 bits -> run covers all 4096 entries
+    push_bits(&mut bits, 1, 4); // lookup_type = 1 (lattice VQ!)
+    push_bits(&mut bits, 0, 32); // min_val
+    push_bits(&mut bits, 0, 32); // delta_val
+    push_bits(&mut bits, 0, 4); // value_bits = 1
+    push_bits(&mut bits, 0, 1); // seq_p = 0
+    push_bits(&mut bits, 0, 8); // multiplicands
+
+    let mut setup = Vec::new();
+    setup.push(5);
+    setup.extend_from_slice(b"vorbis");
+    for chunk in bits.chunks(8) {
+        let mut b = 0u8;
+        for (i, &bit) in chunk.iter().enumerate() {
+            b |= bit << i;
+        }
+        setup.push(b);
+    }
+
+    let mut ogg = build_ogg_page(9, 0, 0x02, &[&ident]);
+    ogg.extend_from_slice(&build_ogg_page(9, 1, 0x04, &[&comment, &setup]));
+
+    let mut vq_res = None;
+    let vq_counts = measure_allocs(|| {
+        vq_res = Some(decode_ogg(&ogg));
+    });
+    assert!(
+        vq_res.unwrap().is_err(),
+        "Vorbis codebook with expanded VQ entries*dims=1,048,576 must be rejected"
+    );
+    assert!(
+        vq_counts.bytes < 65_536,
+        "Vorbis expanded VQ table must be rejected BEFORE Lewton allocates: allocated {} bytes",
+        vq_counts.bytes
     );
 }

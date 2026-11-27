@@ -27,8 +27,9 @@ use std::sync::Arc;
 
 use rbr_formats::bnk::{DecodedFsb5Sample, FmodVorbisCodebookTable, Fsb5Mode};
 use rbr_formats::fmod_studio::{
-    FmodBoundCurve, FmodBusNode, FmodEventGraph, FmodGainPath, FmodGuid, FmodLayerInstrument,
-    FmodSendRoute, FmodStudioProject, ResolvedFmodBank,
+    FmodBoundCurve, FmodBusEffect, FmodBusNode, FmodBusOp, FmodEventGraph, FmodGainPath, FmodGuid,
+    FmodLayerInstrument, FmodSendRoute, FmodStudioProject, ResolvedFmodBank,
+    topological_sort_returns,
 };
 
 use crate::decoder::{AudioClip, blackman_sinc_weight};
@@ -182,15 +183,15 @@ impl FmodPcmLoop {
         (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
     }
 
-    /// Band-limited stereo interpolation: uses linear interpolation when `inc <= 1.05` and an
-    /// 8-tap Blackman-windowed sinc anti-aliasing filter when downsampling (`inc > 1.05`).
+    /// Band-limited stereo interpolation: uses linear interpolation when `inc <= 1.05` and a
+    /// scale-adaptive Blackman-windowed sinc anti-aliasing filter when downsampling (`inc > 1.05`).
     #[inline]
     fn sample_stereo(&self, pos: f64, inc: f64) -> (f32, f32) {
         if inc <= 1.05 {
             return self.sample_linear_stereo(pos);
         }
-        let cutoff = 0.45 / inc;
-        let half_taps: isize = 4;
+        let cutoff = 0.40 / inc;
+        let half_taps: isize = ((8.0 * inc).ceil() as isize).clamp(12, 48);
         let half_w = half_taps as f64;
         let base = pos.floor() as isize;
         let max_i = (self.samples.len() - 1) as isize;
@@ -249,6 +250,7 @@ fn xorshift32(state: &mut u32) -> f32 {
 #[derive(Debug, Clone)]
 struct FmodVoiceLayer {
     variants: Vec<FmodPlaylistVariant>,
+    initial_variant: usize,
     active_variant: usize,
     range_gates: Vec<(String, f32, f32)>,
     loop_count: i32,
@@ -266,7 +268,9 @@ struct FmodVoiceLayer {
     initial_phase_frac: f64,
     phase: f64,
     finite_state: FinitePlaybackState,
+    initial_rng: u32,
     rng: u32,
+    last_eval_params: FmodEvalParams,
     smooth_gain: f32,
     target_gain: f32,
     smooth_pitch: f32,
@@ -316,9 +320,11 @@ impl FmodVoiceLayer {
         } else {
             None
         };
+        let initial_rng = 0x51A7_9E31u32.wrapping_add((layer_idx as u32).wrapping_mul(0x9E37_79B1));
 
         Some(Self {
             variants,
+            initial_variant,
             active_variant: initial_variant,
             range_gates: inst.range_gates.clone(),
             loop_count: inst.loop_count,
@@ -335,7 +341,9 @@ impl FmodVoiceLayer {
             initial_phase_frac,
             phase,
             finite_state: FinitePlaybackState::Armed,
-            rng: 0x51A7_9E31u32.wrapping_add((layer_idx as u32).wrapping_mul(0x9E37_79B1)),
+            initial_rng,
+            rng: initial_rng,
+            last_eval_params: FmodEvalParams::default(),
             smooth_gain: 0.0,
             target_gain: 0.0,
             smooth_pitch: 1.0,
@@ -344,6 +352,9 @@ impl FmodVoiceLayer {
     }
 
     fn reset(&mut self) {
+        self.active_variant = self.initial_variant;
+        self.rng = self.initial_rng;
+        self.last_eval_params = FmodEvalParams::default();
         self.finite_state = FinitePlaybackState::Armed;
         self.smooth_gain = 0.0;
         self.target_gain = 0.0;
@@ -376,50 +387,7 @@ impl FmodVoiceLayer {
         self.variants.len() - 1
     }
 
-    fn update_targets(&mut self, p: &FmodEvalParams) {
-        // 1. Parameter-sheet range gates (`PMLB` `[start, end]`).
-        let mut gate_open = true;
-        for (pname, start, end) in &self.range_gates {
-            let v = p.get(pname);
-            if !v.is_finite() || v < *start - 1e-4 || v > *end + 1e-4 {
-                gate_open = false;
-                break;
-            }
-        }
-
-        if !gate_open {
-            self.target_gain = 0.0;
-            if self.loop_count >= 0 {
-                // Re-arm finite instrument whenever gate closes so next open fires one fresh attack.
-                self.finite_state = FinitePlaybackState::Armed;
-                self.phase = 0.0;
-            }
-            return;
-        }
-
-        // Finite instrument trigger/exhaustion state machine (`loop_count == 0` one-shot, `> 0` repeats).
-        if self.loop_count >= 0 {
-            match self.finite_state {
-                FinitePlaybackState::Armed => {
-                    self.active_variant = self.pick_weighted_variant();
-                    self.phase = 0.0;
-                    let total_plays = if self.loop_count == 0 {
-                        1
-                    } else {
-                        self.loop_count as u32
-                    };
-                    self.finite_state = FinitePlaybackState::Playing {
-                        remaining_plays: total_plays,
-                    };
-                }
-                FinitePlaybackState::Playing { .. } => {}
-                FinitePlaybackState::Exhausted => {
-                    self.target_gain = 0.0;
-                    return;
-                }
-            }
-        }
-
+    fn recompute_variant_targets(&mut self, p: &FmodEvalParams, snap: bool) {
         let variant = &self.variants[self.active_variant];
 
         // 2. Fade curves (`PROP pid == 4`, linear 0..1 multiplied).
@@ -429,6 +397,9 @@ impl FmodVoiceLayer {
             fade_gain *= fv;
             if fade_gain <= 1e-5 {
                 self.target_gain = 0.0;
+                if snap {
+                    self.smooth_gain = 0.0;
+                }
                 return;
             }
         }
@@ -439,12 +410,18 @@ impl FmodVoiceLayer {
             let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
             if db <= -79.5 {
                 self.target_gain = 0.0;
+                if snap {
+                    self.smooth_gain = 0.0;
+                }
                 return;
             }
             common_db += db;
         }
         if common_db <= -79.5 {
             self.target_gain = 0.0;
+            if snap {
+                self.smooth_gain = 0.0;
+            }
             return;
         }
 
@@ -480,6 +457,9 @@ impl FmodVoiceLayer {
         };
         if route_linear <= 1e-5 {
             self.target_gain = 0.0;
+            if snap {
+                self.smooth_gain = 0.0;
+            }
             return;
         }
         let lin = db_to_linear(common_db.clamp(-80.0, 15.0)) * route_linear.min(4.0) * fade_gain;
@@ -504,11 +484,61 @@ impl FmodVoiceLayer {
         } else {
             1.0
         };
-        // Snap finite layer gain/pitch immediately at attack sample 0 to preserve transient punch.
-        if self.loop_count >= 0 && self.phase == 0.0 {
+        if snap {
             self.smooth_gain = self.target_gain;
             self.smooth_pitch = self.target_pitch;
         }
+    }
+
+    fn update_targets(&mut self, p: &FmodEvalParams) {
+        self.last_eval_params = *p;
+        // 1. Parameter-sheet range gates (`PMLB` `[start, end]`).
+        let mut gate_open = true;
+        for (pname, start, end) in &self.range_gates {
+            let v = p.get(pname);
+            if !v.is_finite() || v < *start - 1e-4 || v > *end + 1e-4 {
+                gate_open = false;
+                break;
+            }
+        }
+
+        if !gate_open {
+            self.target_gain = 0.0;
+            if self.loop_count >= 0 {
+                // Re-arm finite instrument whenever gate closes so next open fires one fresh attack.
+                self.finite_state = FinitePlaybackState::Armed;
+                self.phase = 0.0;
+            }
+            return;
+        }
+
+        // Finite instrument trigger/exhaustion state machine (`loop_count == 0` one-shot, `> 0` repeats).
+        let mut snap = false;
+        if self.loop_count >= 0 {
+            match self.finite_state {
+                FinitePlaybackState::Armed => {
+                    self.active_variant = self.pick_weighted_variant();
+                    self.phase = 0.0;
+                    let total_plays = if self.loop_count == 0 {
+                        1
+                    } else {
+                        self.loop_count as u32
+                    };
+                    self.finite_state = FinitePlaybackState::Playing {
+                        remaining_plays: total_plays,
+                    };
+                    snap = true;
+                }
+                FinitePlaybackState::Playing { .. } => {
+                    snap = self.phase == 0.0;
+                }
+                FinitePlaybackState::Exhausted => {
+                    self.target_gain = 0.0;
+                    return;
+                }
+            }
+        }
+        self.recompute_variant_targets(p, snap);
     }
 
     #[inline]
@@ -528,18 +558,18 @@ impl FmodVoiceLayer {
         }
 
         if self.loop_count >= 0 {
-            let FinitePlaybackState::Playing { remaining_plays } = self.finite_state else {
+            let FinitePlaybackState::Playing { mut remaining_plays } = self.finite_state else {
                 return (0.0, 0.0);
             };
-            let pcm = &self.variants[self.active_variant].pcm;
-            let len = pcm.samples.len() as f64;
+            let len = self.variants[self.active_variant].pcm.samples.len() as f64;
             if self.phase >= len {
                 if remaining_plays > 1 {
-                    self.finite_state = FinitePlaybackState::Playing {
-                        remaining_plays: remaining_plays - 1,
-                    };
+                    remaining_plays -= 1;
+                    self.finite_state = FinitePlaybackState::Playing { remaining_plays };
                     self.active_variant = self.pick_weighted_variant();
                     self.phase = (self.phase - len).max(0.0);
+                    let eval_p = self.last_eval_params;
+                    self.recompute_variant_targets(&eval_p, true);
                 } else {
                     self.finite_state = FinitePlaybackState::Exhausted;
                     self.target_gain = 0.0;
@@ -556,6 +586,7 @@ impl FmodVoiceLayer {
                 return (0.0, 0.0);
             }
             let (l, r) = pcm.sample_stereo(self.phase, inc);
+            let out = (l * self.smooth_gain, r * self.smooth_gain);
             self.phase += inc;
             if self.phase >= pcm.samples.len() as f64 {
                 if remaining_plays > 1 {
@@ -564,12 +595,15 @@ impl FmodVoiceLayer {
                     };
                     self.active_variant = self.pick_weighted_variant();
                     self.phase = 0.0;
+                    // Immediately apply new repeat variant's authored volume & pitch before sample 0!
+                    let eval_p = self.last_eval_params;
+                    self.recompute_variant_targets(&eval_p, true);
                 } else {
                     self.finite_state = FinitePlaybackState::Exhausted;
                     self.target_gain = 0.0;
                 }
             }
-            return (l * self.smooth_gain, r * self.smooth_gain);
+            return out;
         }
 
         if self.smooth_gain < 1e-5 && self.target_gain < 1e-5 {
@@ -606,19 +640,83 @@ impl FmodVoiceLayer {
     }
 }
 
-/// Runtime track (`GBUS`) or return (`RBUS`) bus preserving exact pre/post-fader DSP and sends.
+/// One ordered operation inside a track (`GBUS`) or return (`RBUS`) pre/post-fader chain.
+#[derive(Debug, Clone)]
+enum RuntimeBusOp {
+    Dsp(StereoBusDspChain),
+    Send {
+        target_return: usize,
+        route: FmodSendRoute,
+        gain: f32,
+    },
+}
+
+fn compile_bus_ops(
+    authored_ops: &[FmodBusOp],
+    fallback_effects: &[FmodBusEffect],
+    fallback_sends: &[FmodSendRoute],
+    return_index: &HashMap<FmodGuid, usize>,
+    sample_rate: f32,
+) -> Vec<RuntimeBusOp> {
+    let mut out = Vec::new();
+    if !authored_ops.is_empty() {
+        let mut dsp_batch: Vec<FmodBusEffect> = Vec::new();
+        for op in authored_ops {
+            match op {
+                FmodBusOp::Dsp(eff) => dsp_batch.push(eff.clone()),
+                FmodBusOp::Send(send) => {
+                    if !dsp_batch.is_empty() {
+                        out.push(RuntimeBusOp::Dsp(StereoBusDspChain::from_effects_for_sr(
+                            &dsp_batch,
+                            sample_rate,
+                        )));
+                        dsp_batch.clear();
+                    }
+                    if let Some(&target_return) = return_index.get(&send.target_bus) {
+                        out.push(RuntimeBusOp::Send {
+                            target_return,
+                            route: send.clone(),
+                            gain: 0.0,
+                        });
+                    }
+                }
+            }
+        }
+        if !dsp_batch.is_empty() {
+            out.push(RuntimeBusOp::Dsp(StereoBusDspChain::from_effects_for_sr(
+                &dsp_batch,
+                sample_rate,
+            )));
+        }
+        return out;
+    }
+
+    if !fallback_effects.is_empty() {
+        out.push(RuntimeBusOp::Dsp(StereoBusDspChain::from_effects_for_sr(
+            fallback_effects,
+            sample_rate,
+        )));
+    }
+    for send in fallback_sends {
+        if let Some(&target_return) = return_index.get(&send.target_bus) {
+            out.push(RuntimeBusOp::Send {
+                target_return,
+                route: send.clone(),
+                gain: 0.0,
+            });
+        }
+    }
+    out
+}
+
+/// Runtime track (`GBUS`) or return (`RBUS`) bus preserving exact authored pre/post-fader DSP & send interleaving.
 #[derive(Debug, Clone)]
 struct FmodRuntimeBus {
-    pre_dsp: StereoBusDspChain,
-    post_dsp: StereoBusDspChain,
+    pre_ops: Vec<RuntimeBusOp>,
+    post_ops: Vec<RuntimeBusOp>,
     volume_db: f32,
     volume_db_curves: Vec<FmodBoundCurve>,
-    pre_sends: Vec<(usize, FmodSendRoute)>,
-    post_sends: Vec<(usize, FmodSendRoute)>,
-    // Cached control-block linear gains (RT-safe, no heap allocs)
     fader_gain: f32,
-    pre_send_gains: Vec<f32>,
-    post_send_gains: Vec<f32>,
 }
 
 impl FmodRuntimeBus {
@@ -627,43 +725,54 @@ impl FmodRuntimeBus {
         return_index: &HashMap<FmodGuid, usize>,
         sample_rate: f32,
     ) -> Self {
-        let pre_sends: Vec<(usize, FmodSendRoute)> = node
-            .pre_sends
-            .iter()
-            .filter_map(|s| return_index.get(&s.target_bus).map(|&ri| (ri, s.clone())))
-            .collect();
-        let post_sends: Vec<(usize, FmodSendRoute)> = node
-            .post_sends
-            .iter()
-            .filter_map(|s| return_index.get(&s.target_bus).map(|&ri| (ri, s.clone())))
-            .collect();
-        let pre_send_gains = vec![0.0; pre_sends.len()];
-        let post_send_gains = vec![0.0; post_sends.len()];
+        let pre_ops = compile_bus_ops(
+            &node.pre_ops,
+            &node.pre_effects,
+            &node.pre_sends,
+            return_index,
+            sample_rate,
+        );
+        let post_ops = compile_bus_ops(
+            &node.post_ops,
+            &node.post_effects,
+            &node.post_sends,
+            return_index,
+            sample_rate,
+        );
         Self {
-            pre_dsp: StereoBusDspChain::from_effects_for_sr(&node.pre_effects, sample_rate),
-            post_dsp: StereoBusDspChain::from_effects_for_sr(&node.post_effects, sample_rate),
+            pre_ops,
+            post_ops,
             volume_db: sanitize_f32(node.volume_db, 0.0),
             volume_db_curves: node.volume_db_curves.clone(),
-            pre_sends,
-            post_sends,
             fader_gain: db_to_linear(sanitize_f32(node.volume_db, 0.0)),
-            pre_send_gains,
-            post_send_gains,
         }
     }
 
     fn prepare(&mut self, sample_rate: f32) {
-        self.pre_dsp.prepare(sample_rate);
-        self.post_dsp.prepare(sample_rate);
+        for op in self.pre_ops.iter_mut().chain(self.post_ops.iter_mut()) {
+            if let RuntimeBusOp::Dsp(chain) = op {
+                chain.prepare(sample_rate);
+            }
+        }
     }
 
     fn reset(&mut self) {
-        self.pre_dsp.reset();
-        self.post_dsp.reset();
+        for op in self.pre_ops.iter_mut().chain(self.post_ops.iter_mut()) {
+            if let RuntimeBusOp::Dsp(chain) = op {
+                chain.reset();
+            }
+        }
     }
 
     fn stage_count(&self) -> usize {
-        self.pre_dsp.stage_count() + self.post_dsp.stage_count()
+        self.pre_ops
+            .iter()
+            .chain(self.post_ops.iter())
+            .map(|op| match op {
+                RuntimeBusOp::Dsp(chain) => chain.stage_count(),
+                RuntimeBusOp::Send { .. } => 0,
+            })
+            .sum()
     }
 
     fn update_gains(&mut self, p: &FmodEvalParams) {
@@ -685,12 +794,65 @@ impl FmodRuntimeBus {
             db_to_linear(fader_db.clamp(-80.0, 15.0))
         };
 
-        for (i, (_, send)) in self.pre_sends.iter().enumerate() {
-            self.pre_send_gains[i] = eval_send_gain(send, p);
+        for op in self.pre_ops.iter_mut().chain(self.post_ops.iter_mut()) {
+            if let RuntimeBusOp::Send { route, gain, .. } = op {
+                *gain = eval_send_gain(route, p);
+            }
         }
-        for (i, (_, send)) in self.post_sends.iter().enumerate() {
-            self.post_send_gains[i] = eval_send_gain(send, p);
+    }
+
+    #[inline]
+    fn process_stereo(
+        &mut self,
+        mut l: f32,
+        mut r: f32,
+        sr: f32,
+        return_acc: &mut [[f32; 2]],
+        min_dst_return: Option<usize>,
+    ) -> (f32, f32) {
+        for op in &mut self.pre_ops {
+            match op {
+                RuntimeBusOp::Dsp(chain) => (l, r) = chain.process_stereo(l, r, sr),
+                RuntimeBusOp::Send {
+                    target_return,
+                    gain,
+                    ..
+                } => {
+                    let g = *gain;
+                    let ri = *target_return;
+                    if g > 1e-6
+                        && ri < return_acc.len()
+                        && min_dst_return.is_none_or(|min| ri > min)
+                    {
+                        return_acc[ri][0] += l * g;
+                        return_acc[ri][1] += r * g;
+                    }
+                }
+            }
         }
+        l *= self.fader_gain;
+        r *= self.fader_gain;
+        for op in &mut self.post_ops {
+            match op {
+                RuntimeBusOp::Dsp(chain) => (l, r) = chain.process_stereo(l, r, sr),
+                RuntimeBusOp::Send {
+                    target_return,
+                    gain,
+                    ..
+                } => {
+                    let g = *gain;
+                    let ri = *target_return;
+                    if g > 1e-6
+                        && ri < return_acc.len()
+                        && min_dst_return.is_none_or(|min| ri > min)
+                    {
+                        return_acc[ri][0] += l * g;
+                        return_acc[ri][1] += r * g;
+                    }
+                }
+            }
+        }
+        (l, r)
     }
 }
 
@@ -739,8 +901,10 @@ impl FmodContinuousEvent {
         sample_rate: f32,
     ) -> Option<Self> {
         let sr = normalize_sample_rate(sample_rate);
-        let return_index: HashMap<FmodGuid, usize> = ev
-            .return_buses
+        // Always sort returns topologically so synthetic or bank-parsed acyclic return chains (`A -> B`)
+        // execute upstream producers strictly before downstream targets.
+        let sorted_returns = topological_sort_returns(ev.return_buses.clone());
+        let return_index: HashMap<FmodGuid, usize> = sorted_returns
             .iter()
             .enumerate()
             .map(|(i, b)| (b.guid, i))
@@ -767,8 +931,7 @@ impl FmodContinuousEvent {
             .iter()
             .map(|n| FmodRuntimeBus::from_node(n, &return_index, sr))
             .collect();
-        let returns: Vec<FmodRuntimeBus> = ev
-            .return_buses
+        let returns: Vec<FmodRuntimeBus> = sorted_returns
             .iter()
             .map(|n| FmodRuntimeBus::from_node(n, &return_index, sr))
             .collect();
@@ -889,55 +1052,28 @@ impl FmodContinuousEvent {
             }
         }
 
-        // Execute each track bus (`GBUS`): pre-DSP -> pre-sends -> fader -> post-DSP -> post-sends -> master.
+        // Execute each track bus (`GBUS`) preserving exact authored pre/post-fader DSP & send order.
         for (ti, track) in self.tracks.iter_mut().enumerate() {
-            let (mut l, mut r) =
-                track
-                    .pre_dsp
-                    .process_stereo(self.track_acc[ti][0], self.track_acc[ti][1], sr);
-            for (si, &(ri, _)) in track.pre_sends.iter().enumerate() {
-                let g = track.pre_send_gains[si];
-                if g > 1e-6 && ri < self.return_acc.len() {
-                    self.return_acc[ri][0] += l * g;
-                    self.return_acc[ri][1] += r * g;
-                }
-            }
-            l *= track.fader_gain;
-            r *= track.fader_gain;
-            let (pl, pr) = track.post_dsp.process_stereo(l, r, sr);
-            for (si, &(ri, _)) in track.post_sends.iter().enumerate() {
-                let g = track.post_send_gains[si];
-                if g > 1e-6 && ri < self.return_acc.len() {
-                    self.return_acc[ri][0] += pl * g;
-                    self.return_acc[ri][1] += pr * g;
-                }
-            }
+            let (pl, pr) = track.process_stereo(
+                self.track_acc[ti][0],
+                self.track_acc[ti][1],
+                sr,
+                &mut self.return_acc,
+                None,
+            );
             master[0] += pl;
             master[1] += pr;
         }
 
-        // Execute reachable return buses (`RBUS`) in topological order.
+        // Execute reachable return buses (`RBUS`) in dependency-sorted topological order.
         for (ri, rbus) in self.returns.iter_mut().enumerate() {
-            let (mut l, mut r) =
-                rbus.pre_dsp
-                    .process_stereo(self.return_acc[ri][0], self.return_acc[ri][1], sr);
-            for (si, &(dst_ri, _)) in rbus.pre_sends.iter().enumerate() {
-                let g = rbus.pre_send_gains[si];
-                if g > 1e-6 && dst_ri > ri && dst_ri < self.return_acc.len() {
-                    self.return_acc[dst_ri][0] += l * g;
-                    self.return_acc[dst_ri][1] += r * g;
-                }
-            }
-            l *= rbus.fader_gain;
-            r *= rbus.fader_gain;
-            let (pl, pr) = rbus.post_dsp.process_stereo(l, r, sr);
-            for (si, &(dst_ri, _)) in rbus.post_sends.iter().enumerate() {
-                let g = rbus.post_send_gains[si];
-                if g > 1e-6 && dst_ri > ri && dst_ri < self.return_acc.len() {
-                    self.return_acc[dst_ri][0] += pl * g;
-                    self.return_acc[dst_ri][1] += pr * g;
-                }
-            }
+            let (pl, pr) = rbus.process_stereo(
+                self.return_acc[ri][0],
+                self.return_acc[ri][1],
+                sr,
+                &mut self.return_acc,
+                Some(ri),
+            );
             master[0] += pl;
             master[1] += pr;
         }
@@ -952,6 +1088,431 @@ impl FmodContinuousEvent {
         } else {
             self.fluctuation = 0.0;
         }
+    }
+}
+
+const MAX_DISCRETE_ACTIVE_VOICES: usize = 8;
+
+#[derive(Debug, Clone)]
+struct DiscreteRuntimeInstrument {
+    variants: Vec<FmodPlaylistVariant>,
+    range_gates: Vec<(String, f32, f32, bool)>,
+    base_volume_db: f32,
+    base_pitch_semitones: f32,
+    fade_curves: Vec<FmodBoundCurve>,
+    volume_db_curves: Vec<FmodBoundCurve>,
+    gain_paths: Vec<FmodGainPath>,
+    output_track: Option<usize>,
+    has_authored_routing: bool,
+    pitch_semitone_curves: Vec<FmodBoundCurve>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiscreteActiveVoice {
+    inst_idx: usize,
+    variant_idx: usize,
+    phase: f64,
+    gain: f32,
+    pitch: f32,
+    output_track: Option<usize>,
+}
+
+/// Full stereo, DSP-routed, zero-RT-allocation runtime for discrete FMOD Studio events
+/// (`event:/gear_int`, `event:/gear_ext`, `event:/backfire_int`, `event:/backfire_ext`,
+/// `event:/blowoff_int`, `event:/blowoff_ext`). Preserves native FSB5 stereo samples,
+/// executable `GBUS -> RBUS -> MBUS` track/return/master DSP (e.g., C2 `gear_int` track reverb),
+/// and view-specific pause lifetime (`ngpfmod_daemon_x64:0x14000a4f0`).
+#[derive(Debug, Clone)]
+pub struct FmodDiscreteRuntime {
+    instruments: Vec<DiscreteRuntimeInstrument>,
+    tracks: Vec<FmodRuntimeBus>,
+    returns: Vec<FmodRuntimeBus>,
+    master_pre_dsp: StereoBusDspChain,
+    master_post_dsp: StereoBusDspChain,
+    track_acc: Vec<[f32; 2]>,
+    return_acc: Vec<[f32; 2]>,
+    active_voices: [Option<DiscreteActiveVoice>; MAX_DISCRETE_ACTIVE_VOICES],
+    tail_samples_remaining: usize,
+    has_dsp_tail: bool,
+}
+
+impl FmodDiscreteRuntime {
+    #[must_use]
+    pub fn from_graph(
+        ev: &FmodEventGraph,
+        pool: &HashMap<(usize, usize), Arc<FmodPcmLoop>>,
+        sample_rate: f32,
+    ) -> Option<Self> {
+        let sr = normalize_sample_rate(sample_rate);
+        let sorted_returns = topological_sort_returns(ev.return_buses.clone());
+        let return_index: HashMap<FmodGuid, usize> = sorted_returns
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.guid, i))
+            .collect();
+        let track_index: HashMap<FmodGuid, usize> = ev
+            .track_buses
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.guid, i))
+            .collect();
+
+        let mut instruments = Vec::with_capacity(ev.instruments.len());
+        for inst in &ev.instruments {
+            let mut variants = Vec::with_capacity(inst.samples.len());
+            for sref in &inst.samples {
+                if let Some(pcm) = pool.get(&(sref.snd_index, sref.sample_index)) {
+                    variants.push(FmodPlaylistVariant {
+                        pcm: Arc::clone(pcm),
+                        weight: sanitize_f32(sref.weight, 1.0).max(0.01),
+                        volume_db: sanitize_f32(sref.volume_db, 0.0),
+                        pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
+                    });
+                }
+            }
+            if variants.is_empty() {
+                continue;
+            }
+            let gates = inst
+                .range_gates
+                .iter()
+                .map(|(pname, start, end)| {
+                    let has_upper_adjacent = *end > *start + 1e-4
+                        && ev.instruments.iter().any(|other| {
+                            other.range_gates.iter().any(|(oname, ostart, oend)| {
+                                oname == pname
+                                    && (*ostart - *end).abs() < 1e-3
+                                    && *oend > *ostart + 1e-4
+                            })
+                        });
+                    (pname.clone(), *start, *end, has_upper_adjacent)
+                })
+                .collect();
+            let output_track = if !inst.output_bus.is_zero() {
+                track_index.get(&inst.output_bus).copied()
+            } else {
+                None
+            };
+            instruments.push(DiscreteRuntimeInstrument {
+                variants,
+                range_gates: gates,
+                base_volume_db: sanitize_f32(inst.base_volume_db, 0.0),
+                base_pitch_semitones: sanitize_f32(inst.base_pitch_semitones, 0.0),
+                fade_curves: inst.fade_curves.clone(),
+                volume_db_curves: inst.volume_db_curves.clone(),
+                gain_paths: inst.gain_paths.clone(),
+                output_track,
+                has_authored_routing: inst.has_authored_routing,
+                pitch_semitone_curves: inst.pitch_semitone_curves.clone(),
+            });
+        }
+        if instruments.is_empty() {
+            return None;
+        }
+
+        let tracks: Vec<FmodRuntimeBus> = ev
+            .track_buses
+            .iter()
+            .map(|n| FmodRuntimeBus::from_node(n, &return_index, sr))
+            .collect();
+        let returns: Vec<FmodRuntimeBus> = sorted_returns
+            .iter()
+            .map(|n| FmodRuntimeBus::from_node(n, &return_index, sr))
+            .collect();
+        let (master_pre_dsp, master_post_dsp) =
+            if ev.master_pre_effects.is_empty() && ev.master_post_effects.is_empty() {
+                (
+                    StereoBusDspChain::default(),
+                    StereoBusDspChain::from_effects_for_sr(&ev.bus_effects, sr),
+                )
+            } else {
+                (
+                    StereoBusDspChain::from_effects_for_sr(&ev.master_pre_effects, sr),
+                    StereoBusDspChain::from_effects_for_sr(&ev.master_post_effects, sr),
+                )
+            };
+        let has_dsp_tail = tracks
+            .iter()
+            .chain(&returns)
+            .map(FmodRuntimeBus::stage_count)
+            .sum::<usize>()
+            + master_pre_dsp.stage_count()
+            + master_post_dsp.stage_count()
+            > 0;
+        let track_acc = vec![[0.0; 2]; tracks.len()];
+        let return_acc = vec![[0.0; 2]; returns.len()];
+        Some(Self {
+            instruments,
+            tracks,
+            returns,
+            master_pre_dsp,
+            master_post_dsp,
+            track_acc,
+            return_acc,
+            active_voices: [None; MAX_DISCRETE_ACTIVE_VOICES],
+            tail_samples_remaining: 0,
+            has_dsp_tail,
+        })
+    }
+
+    pub fn prepare(&mut self, sample_rate: f32) {
+        let sr = normalize_sample_rate(sample_rate);
+        for t in &mut self.tracks {
+            t.prepare(sr);
+        }
+        for r in &mut self.returns {
+            r.prepare(sr);
+        }
+        self.master_pre_dsp.prepare(sr);
+        self.master_post_dsp.prepare(sr);
+    }
+
+    pub fn reset(&mut self) {
+        self.active_voices = [None; MAX_DISCRETE_ACTIVE_VOICES];
+        self.tail_samples_remaining = 0;
+        for t in &mut self.tracks {
+            t.reset();
+        }
+        for r in &mut self.returns {
+            r.reset();
+        }
+        self.master_pre_dsp.reset();
+        self.master_post_dsp.reset();
+        self.track_acc.fill([0.0; 2]);
+        self.return_acc.fill([0.0; 2]);
+    }
+
+    #[must_use]
+    pub fn dsp_stage_count(&self) -> usize {
+        self.tracks
+            .iter()
+            .chain(&self.returns)
+            .map(FmodRuntimeBus::stage_count)
+            .sum::<usize>()
+            + self.master_pre_dsp.stage_count()
+            + self.master_post_dsp.stage_count()
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.tail_samples_remaining > 0 || self.active_voices.iter().any(Option::is_some)
+    }
+
+    /// Triggers all eligible instruments into the fixed RT stereo voice pool (zero allocs/frees).
+    pub fn trigger(
+        &mut self,
+        p: &FmodEvalParams,
+        random_draw_01: f32,
+        extra_gain: f32,
+    ) -> bool {
+        let eg = sanitize_f32(extra_gain, 1.0).max(0.0);
+        if eg <= 1e-6 {
+            return false;
+        }
+        for t in &mut self.tracks {
+            t.update_gains(p);
+        }
+        for r in &mut self.returns {
+            r.update_gains(p);
+        }
+        let draw = sanitize_f32(random_draw_01, 0.0).clamp(0.0, 0.999999);
+        let mut triggered = false;
+        for (inst_idx, inst) in self.instruments.iter().enumerate() {
+            let mut eligible = true;
+            for (pname, start, end, half_open_end) in &inst.range_gates {
+                let v = p.get(pname);
+                let upper_ok = if *half_open_end {
+                    v < *end - 1e-4
+                } else {
+                    v <= *end + 1e-4
+                };
+                if !v.is_finite() || v < *start - 1e-4 || !upper_ok {
+                    eligible = false;
+                    break;
+                }
+            }
+            if !eligible {
+                continue;
+            }
+            let total_w: f32 = inst.variants.iter().map(|v| v.weight).sum();
+            let mut rem = draw * total_w.max(1e-6);
+            let mut variant_idx = inst.variants.len() - 1;
+            for (vi, v) in inst.variants.iter().enumerate() {
+                rem -= v.weight;
+                if rem <= 0.0 {
+                    variant_idx = vi;
+                    break;
+                }
+            }
+            let chosen = &inst.variants[variant_idx];
+            let mut fade_gain = 1.0f32;
+            for fc in &inst.fade_curves {
+                fade_gain *= sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
+            }
+            if fade_gain <= 1e-5 {
+                continue;
+            }
+            let mut common_db = inst.base_volume_db + chosen.volume_db;
+            let mut muted = common_db <= -79.5;
+            if !muted {
+                for vc in &inst.volume_db_curves {
+                    let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+                    if db <= -79.5 {
+                        muted = true;
+                        break;
+                    }
+                    common_db += db;
+                }
+            }
+            if muted || common_db <= -79.5 {
+                continue;
+            }
+            let route_lin = if inst.output_track.is_some() {
+                1.0
+            } else if inst.gain_paths.is_empty() {
+                if inst.has_authored_routing { 0.0 } else { 1.0 }
+            } else {
+                let mut sum = 0.0f32;
+                for path in &inst.gain_paths {
+                    let mut pdb = path.base_volume_db;
+                    let mut p_muted = pdb <= -79.5;
+                    if !p_muted {
+                        for vc in &path.volume_db_curves {
+                            let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+                            if db <= -79.5 {
+                                p_muted = true;
+                                break;
+                            }
+                            pdb += db;
+                        }
+                    }
+                    if !p_muted && pdb > -79.5 {
+                        sum += db_to_linear(pdb.clamp(-80.0, 15.0));
+                    }
+                }
+                sum
+            };
+            if route_lin <= 1e-5 {
+                continue;
+            }
+            let mut semitones = inst.base_pitch_semitones + chosen.pitch_semitones;
+            for pc in &inst.pitch_semitone_curves {
+                semitones += sanitize_f32(pc.eval(p.get(&pc.param_name)), 0.0);
+            }
+            let pitch = 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0).clamp(0.25, 4.0);
+            let gain = db_to_linear(common_db.clamp(-80.0, 12.0))
+                * route_lin.min(4.0)
+                * fade_gain
+                * eg;
+            if gain > 1e-5 && gain.is_finite() {
+                let slot = self
+                    .active_voices
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or_else(|| {
+                        self.active_voices
+                            .iter()
+                            .enumerate()
+                            .max_by(|(_, a), (_, b)| {
+                                let pa = a.map_or(0.0, |v| v.phase);
+                                let pb = b.map_or(0.0, |v| v.phase);
+                                pa.total_cmp(&pb)
+                            })
+                            .map_or(0, |(i, _)| i)
+                    });
+                self.active_voices[slot] = Some(DiscreteActiveVoice {
+                    inst_idx,
+                    variant_idx,
+                    phase: 0.0,
+                    gain,
+                    pitch,
+                    output_track: inst.output_track,
+                });
+                triggered = true;
+            }
+        }
+        if triggered && self.has_dsp_tail {
+            // Keep DSP tail alive while triggered (refreshed to exact sample rate in `next_stereo_sample`).
+            self.tail_samples_remaining = self.tail_samples_remaining.max(1);
+        }
+        triggered
+    }
+
+    /// Renders one stereo sample `(L, R)` through the discrete event's full track/return/master DSP graph.
+    pub fn next_stereo_sample(&mut self, out_sample_rate: f32, doppler_pitch: f32) -> (f32, f32) {
+        let any_voice = self.active_voices.iter().any(Option::is_some);
+        if !any_voice && self.tail_samples_remaining == 0 {
+            return (0.0, 0.0);
+        }
+        let sr = normalize_sample_rate(out_sample_rate);
+        self.track_acc.fill([0.0; 2]);
+        self.return_acc.fill([0.0; 2]);
+        let mut master = [0.0f32; 2];
+
+        let mut produced_voice = false;
+        for slot in &mut self.active_voices {
+            let Some(mut v) = *slot else {
+                continue;
+            };
+            let pcm = &self.instruments[v.inst_idx].variants[v.variant_idx].pcm;
+            let inc = f64::from(v.pitch * doppler_pitch * (pcm.sample_rate / sr));
+            if !inc.is_finite() || inc <= 0.0 || v.phase >= pcm.samples.len() as f64 {
+                *slot = None;
+                continue;
+            }
+            let (l, r) = pcm.sample_stereo(v.phase, inc);
+            let sl = l * v.gain;
+            let sr_val = r * v.gain;
+            if let Some(ti) = v.output_track {
+                self.track_acc[ti][0] += sl;
+                self.track_acc[ti][1] += sr_val;
+            } else {
+                master[0] += sl;
+                master[1] += sr_val;
+            }
+            produced_voice = true;
+            v.phase += inc;
+            if v.phase >= pcm.samples.len() as f64 {
+                *slot = None;
+            } else {
+                *slot = Some(v);
+            }
+        }
+
+        if produced_voice {
+            self.tail_samples_remaining = if self.has_dsp_tail {
+                (sr * 2.5) as usize
+            } else {
+                0
+            };
+        } else if self.tail_samples_remaining > 0 {
+            self.tail_samples_remaining -= 1;
+        }
+
+        for (ti, track) in self.tracks.iter_mut().enumerate() {
+            let (pl, pr) = track.process_stereo(
+                self.track_acc[ti][0],
+                self.track_acc[ti][1],
+                sr,
+                &mut self.return_acc,
+                None,
+            );
+            master[0] += pl;
+            master[1] += pr;
+        }
+        for (ri, rbus) in self.returns.iter_mut().enumerate() {
+            let (pl, pr) = rbus.process_stereo(
+                self.return_acc[ri][0],
+                self.return_acc[ri][1],
+                sr,
+                &mut self.return_acc,
+                Some(ri),
+            );
+            master[0] += pl;
+            master[1] += pr;
+        }
+        let (ml, mr) = self.master_pre_dsp.process_stereo(master[0], master[1], sr);
+        self.master_post_dsp.process_stereo(ml, mr, sr)
     }
 }
 
@@ -1106,7 +1667,7 @@ impl FmodDiscreteEvent {
         random_draw_01: f32,
         master_volume: f32,
     ) -> DiscreteEventOutcome {
-        let mv = sanitize_f32(master_volume, 1.0).clamp(0.0, 2.0);
+        let mv = sanitize_f32(master_volume, 1.0).max(0.0);
         if mv <= 1e-6 {
             return DiscreteEventOutcome::EventExistsNoEligible;
         }
@@ -1226,7 +1787,7 @@ impl FmodDiscreteEvent {
         master_volume: f32,
         out: &mut [Option<RtTriggeredClip>],
     ) -> usize {
-        let mv = sanitize_f32(master_volume, 1.0).clamp(0.0, 2.0);
+        let mv = sanitize_f32(master_volume, 1.0).max(0.0);
         if mv <= 1e-6 || out.is_empty() {
             return 0;
         }
@@ -1351,6 +1912,16 @@ impl FmodOneShotBank {
     #[must_use]
     pub fn has_gear_event(&self) -> bool {
         self.gear_int.is_some() || self.gear_ext.is_some()
+    }
+
+    #[must_use]
+    pub fn has_backfire_event(&self) -> bool {
+        self.backfire_int.is_some() || self.backfire_ext.is_some()
+    }
+
+    #[must_use]
+    pub fn has_blowoff_event(&self) -> bool {
+        self.blowoff_int.is_some() || self.blowoff_ext.is_some()
     }
 
     /// Zero-allocation RT evaluation of `event:/gear_int` / `event:/gear_ext` driven directly by
@@ -1511,8 +2082,15 @@ pub struct FmodBankSynth {
     wind: Option<FmodContinuousEvent>,
     ignition: Option<FmodContinuousEvent>,
     wheels: [Option<FmodContinuousEvent>; 4],
+    gear_int_rt: Option<FmodDiscreteRuntime>,
+    gear_ext_rt: Option<FmodDiscreteRuntime>,
+    backfire_int_rt: Option<FmodDiscreteRuntime>,
+    backfire_ext_rt: Option<FmodDiscreteRuntime>,
+    blowoff_int_rt: Option<FmodDiscreteRuntime>,
+    blowoff_ext_rt: Option<FmodDiscreteRuntime>,
     last_gear_idx: i32,
     pending_accepted_shift: Option<(i32, i32)>,
+    discrete_rng: u32,
     smooth_int_mix: f32,
     control_countdown: usize,
 }
@@ -1551,8 +2129,9 @@ impl FmodBankSynth {
             vorbis_samples: vorbis,
         };
 
-        // Decode ALL unique `(snd_idx, sample_idx)` pairs across ALL playlist variants of continuous events.
-        const CONTINUOUS_PATHS: &[&str] = &[
+        // Decode ALL unique `(snd_idx, sample_idx)` pairs across ALL continuous AND discrete events
+        // (preserving native FSB5 stereo samples for both continuous and discrete runtimes).
+        const ALL_EVENT_PATHS: &[&str] = &[
             "event:/engine_int",
             "event:/engine_ext",
             "event:/turbo",
@@ -1560,21 +2139,27 @@ impl FmodBankSynth {
             "event:/wind",
             "event:/wheel",
             "event:/ignition",
+            "event:/gear_int",
+            "event:/gear_ext",
+            "event:/backfire_int",
+            "event:/backfire_ext",
+            "event:/blowoff_int",
+            "event:/blowoff_ext",
         ];
 
-        let mut needed_continuous = HashSet::new();
-        for path in CONTINUOUS_PATHS {
+        let mut needed_samples = HashSet::new();
+        for path in ALL_EVENT_PATHS {
             if let Some(ev) = project.event(path) {
                 for inst in &ev.instruments {
                     for sref in &inst.samples {
-                        needed_continuous.insert((sref.snd_index, sref.sample_index));
+                        needed_samples.insert((sref.snd_index, sref.sample_index));
                     }
                 }
             }
         }
 
         let mut loop_pool: HashMap<(usize, usize), Arc<FmodPcmLoop>> = HashMap::new();
-        for &(snd_idx, smp_idx) in &needed_continuous {
+        for &(snd_idx, smp_idx) in &needed_samples {
             if let Ok(dec) = project
                 .bank
                 .decode_sample(&bank_bytes, snd_idx, smp_idx, &codebooks)
@@ -1617,10 +2202,38 @@ impl FmodBankSynth {
             wheel_proto,
         ];
 
-        // Honor explicit `[CarXX] masterVolume` including `0.0` mute (`0x14000b430`).
-        let master_volume = sanitize_f32(resolved.master_volume, 1.0).clamp(0.0, 2.0);
+        let gear_int_rt = project
+            .event("event:/gear_int")
+            .and_then(|e| FmodDiscreteRuntime::from_graph(e, &loop_pool, INIT_SR));
+        let gear_ext_rt = project
+            .event("event:/gear_ext")
+            .and_then(|e| FmodDiscreteRuntime::from_graph(e, &loop_pool, INIT_SR));
+        let backfire_int_rt = project
+            .event("event:/backfire_int")
+            .and_then(|e| FmodDiscreteRuntime::from_graph(e, &loop_pool, INIT_SR));
+        let backfire_ext_rt = project
+            .event("event:/backfire_ext")
+            .and_then(|e| FmodDiscreteRuntime::from_graph(e, &loop_pool, INIT_SR));
+        let blowoff_int_rt = project
+            .event("event:/blowoff_int")
+            .and_then(|e| FmodDiscreteRuntime::from_graph(e, &loop_pool, INIT_SR));
+        let blowoff_ext_rt = project
+            .event("event:/blowoff_ext")
+            .and_then(|e| FmodDiscreteRuntime::from_graph(e, &loop_pool, INIT_SR));
+
+        // Honor explicit `[CarXX] masterVolume` floored only at `0.0` (matches daemon `0x14000b430`, no upper cap!).
+        let master_volume = sanitize_f32(resolved.master_volume, 1.0).max(0.0);
 
         let mut clip_cache: HashMap<(usize, usize), Arc<AudioClip>> = HashMap::new();
+        for (&key, lp) in &loop_pool {
+            clip_cache.insert(
+                key,
+                Arc::new(AudioClip {
+                    sample_rate: lp.sample_rate.round() as u32,
+                    samples: lp.samples.clone(),
+                }),
+            );
+        }
         let compile_discrete = |path: &str, cache: &mut HashMap<(usize, usize), Arc<AudioClip>>| {
             project.event(path).map(|ev| {
                 FmodDiscreteEvent::from_graph(ev, &project, &bank_bytes, &codebooks, cache)
@@ -1648,13 +2261,48 @@ impl FmodBankSynth {
             wind,
             ignition,
             wheels,
+            gear_int_rt,
+            gear_ext_rt,
+            backfire_int_rt,
+            backfire_ext_rt,
+            blowoff_int_rt,
+            blowoff_ext_rt,
             last_gear_idx: 1, // Neutral
             pending_accepted_shift: None,
+            discrete_rng: 0x5A17_39C1,
             smooth_int_mix: 0.0,
             control_countdown: 0,
         };
 
         Some((synth, summary, oneshots))
+    }
+
+    /// Constructs a minimal `FmodBankSynth` wrapping a single continuous `engine_int` event
+    /// (for deterministic end-to-end `MixerState` & Doppler-gate testing).
+    #[must_use]
+    pub fn from_engine_event(bank_name: String, engine_int: FmodContinuousEvent) -> Self {
+        Self {
+            bank_name,
+            master_volume: 1.0,
+            engine_int: Some(engine_int),
+            engine_ext: None,
+            turbo: None,
+            transmission: None,
+            wind: None,
+            ignition: None,
+            wheels: [None, None, None, None],
+            gear_int_rt: None,
+            gear_ext_rt: None,
+            backfire_int_rt: None,
+            backfire_ext_rt: None,
+            blowoff_int_rt: None,
+            blowoff_ext_rt: None,
+            last_gear_idx: 1,
+            pending_accepted_shift: None,
+            discrete_rng: 0x5A17_39C1,
+            smooth_int_mix: 1.0,
+            control_countdown: 0,
+        }
     }
 
     /// Pre-prepares all event DSP chains for the negotiated device sample rate off the RT thread.
@@ -1676,9 +2324,22 @@ impl FmodBankSynth {
         for w in self.wheels.iter_mut().flatten() {
             w.prepare(sr);
         }
+        for drt in [
+            self.gear_int_rt.as_mut(),
+            self.gear_ext_rt.as_mut(),
+            self.backfire_int_rt.as_mut(),
+            self.backfire_ext_rt.as_mut(),
+            self.blowoff_int_rt.as_mut(),
+            self.blowoff_ext_rt.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            drt.prepare(sr);
+        }
     }
 
-    /// Resets shift fluctuation, gear state, voice phases, and all bus DSP states (RT-safe).
+    /// Resets shift fluctuation, gear state, voice phases, view blend, and all bus DSP states (RT-safe).
     pub fn reset(&mut self) {
         self.reset_with_gear(1);
     }
@@ -1688,6 +2349,8 @@ impl FmodBankSynth {
     pub fn reset_with_gear(&mut self, initial_gear_idx: i32) {
         self.last_gear_idx = initial_gear_idx;
         self.pending_accepted_shift = None;
+        self.discrete_rng = 0x5A17_39C1;
+        self.smooth_int_mix = 0.0;
         self.control_countdown = 0;
         for ev in [
             self.engine_int.as_mut(),
@@ -1705,6 +2368,141 @@ impl FmodBankSynth {
         for w in self.wheels.iter_mut().flatten() {
             w.reset();
         }
+        for drt in [
+            self.gear_int_rt.as_mut(),
+            self.gear_ext_rt.as_mut(),
+            self.backfire_int_rt.as_mut(),
+            self.backfire_ext_rt.as_mut(),
+            self.blowoff_int_rt.as_mut(),
+            self.blowoff_ext_rt.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            drt.reset();
+        }
+    }
+
+    /// Triggers authored `event:/gear_int` / `event:/gear_ext` directly in the stereo DSP runtime.
+    pub fn trigger_gear_shift(
+        &mut self,
+        interior: bool,
+        old_gear_idx: i32,
+        new_gear_idx: i32,
+        random_draw_01: f32,
+    ) -> bool {
+        let rt = if interior {
+            self.gear_int_rt.as_mut().or(self.gear_ext_rt.as_mut())
+        } else {
+            self.gear_ext_rt.as_mut().or(self.gear_int_rt.as_mut())
+        };
+        let Some(rt) = rt else {
+            return false;
+        };
+        let draw = sanitize_f32(random_draw_01, 0.0).clamp(0.0, 0.999999);
+        let state = if new_gear_idx > old_gear_idx {
+            0.6 + draw * 0.4
+        } else if new_gear_idx < old_gear_idx {
+            0.1 + draw * 0.4
+        } else {
+            0.0
+        };
+        let p = FmodEvalParams {
+            gear: (new_gear_idx - 1) as f32,
+            state,
+            ..Default::default()
+        };
+        rt.trigger(&p, draw, 0.85)
+    }
+
+    /// Triggers authored `event:/backfire_int` / `event:/backfire_ext` (`0x14000aa00`: `< 0.9 -> 0.0`).
+    pub fn trigger_backfire(
+        &mut self,
+        interior: bool,
+        raw_intensity: f32,
+        throttle: f32,
+        random_draw_01: f32,
+    ) -> bool {
+        let rt = if interior {
+            self.backfire_int_rt
+                .as_mut()
+                .or(self.backfire_ext_rt.as_mut())
+        } else {
+            self.backfire_ext_rt
+                .as_mut()
+                .or(self.backfire_int_rt.as_mut())
+        };
+        let Some(rt) = rt else {
+            return false;
+        };
+        let intensity = sanitize_f32(raw_intensity, 0.0);
+        let exhaustpop = if intensity < 0.9 {
+            0.0
+        } else {
+            intensity.clamp(0.0, 1.0)
+        };
+        let p = FmodEvalParams {
+            exhaustpop,
+            throttle: sanitize_f32(throttle, 0.0).clamp(0.0, 1.0),
+            ..Default::default()
+        };
+        rt.trigger(&p, random_draw_01, 0.85)
+    }
+
+    /// Triggers authored `event:/blowoff_int` / `event:/blowoff_ext` in the stereo DSP runtime.
+    pub fn trigger_blowoff(
+        &mut self,
+        interior: bool,
+        intensity: f32,
+        random_draw_01: f32,
+    ) -> bool {
+        let rt = if interior {
+            self.blowoff_int_rt
+                .as_mut()
+                .or(self.blowoff_ext_rt.as_mut())
+        } else {
+            self.blowoff_ext_rt
+                .as_mut()
+                .or(self.blowoff_int_rt.as_mut())
+        };
+        let Some(rt) = rt else {
+            return false;
+        };
+        let inten = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
+        let p = FmodEvalParams {
+            valve: inten,
+            ..Default::default()
+        };
+        rt.trigger(&p, random_draw_01, 0.85 * inten.clamp(0.3, 1.0))
+    }
+
+    #[must_use]
+    pub fn is_discrete_int_active(&self) -> bool {
+        self.gear_int_rt.as_ref().is_some_and(FmodDiscreteRuntime::is_active)
+            || self
+                .backfire_int_rt
+                .as_ref()
+                .is_some_and(FmodDiscreteRuntime::is_active)
+            || self
+                .blowoff_int_rt
+                .as_ref()
+                .is_some_and(FmodDiscreteRuntime::is_active)
+    }
+
+    #[must_use]
+    pub fn discrete_dsp_stage_count(&self) -> usize {
+        [
+            self.gear_int_rt.as_ref(),
+            self.gear_ext_rt.as_ref(),
+            self.backfire_int_rt.as_ref(),
+            self.backfire_ext_rt.as_ref(),
+            self.blowoff_int_rt.as_ref(),
+            self.blowoff_ext_rt.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(FmodDiscreteRuntime::dsp_stage_count)
+        .sum()
     }
 
     #[must_use]
@@ -1857,7 +2655,8 @@ impl FmodBankSynth {
     ) -> (f32, f32) {
         let sr = normalize_sample_rate(out_sample_rate);
         let doppler = sanitize_f32(doppler_pitch, 1.0).clamp(0.5, 2.0);
-        let engine_paused = !params.engine_running && params.starter_active;
+        // Pause continuous engine/turbo whenever engine is not running (`0x14000a4f0`: stalled or cranking).
+        let engine_paused = !params.engine_running;
 
         let wheel_speeds: [f32; 4] = if params.has_per_wheel_state {
             params
@@ -1876,8 +2675,10 @@ impl FmodBankSynth {
         if self.control_countdown == 0 {
             self.control_countdown = CONTROL_BLOCK_SAMPLES;
             let block_dt = CONTROL_BLOCK_SAMPLES as f32 / sr;
-            if let Some(shift) = self.step_shift_recurrence(params.gear_idx, block_dt) {
-                self.pending_accepted_shift = Some(shift);
+            if let Some((old_g, new_g)) = self.step_shift_recurrence(params.gear_idx, block_dt) {
+                self.pending_accepted_shift = Some((old_g, new_g));
+                let draw = xorshift32(&mut self.discrete_rng);
+                self.trigger_gear_shift(params.interior_view, old_g, new_g, draw);
             }
 
             let trans_wheel_kmh = if params.has_per_wheel_state {
@@ -1994,9 +2795,76 @@ impl FmodBankSynth {
             mix_r += r;
         }
 
-        // 4 independent `event:/wheel` voices with left/right wheel pan localization (`0x1400094b0`).
+        // Discrete view-specific stereo+DSP runtimes (`gear_int/ext`, `backfire_int/ext`, `blowoff_int/ext`)
+        // honoring daemon `0x14000a4f0` view-specific pause lifetime (freeze inactive view's cursor & DSP tail!).
+        let int_disc_gain = |has_ext: bool, smooth_int: f32| -> f32 {
+            if has_ext { smooth_int } else { 1.0 }
+        };
+        let ext_disc_gain = |has_int: bool, ext_m: f32| -> f32 {
+            if has_int { ext_m } else { 1.0 }
+        };
+        {
+            let has_ext_g = self.gear_ext_rt.is_some();
+            let has_int_g = self.gear_int_rt.is_some();
+            if let Some(rt) = &mut self.gear_int_rt {
+                let g = int_disc_gain(has_ext_g, self.smooth_int_mix);
+                if g > 1e-4 {
+                    let (l, r) = rt.next_stereo_sample(sr, doppler);
+                    mix_l += l * g;
+                    mix_r += r * g;
+                }
+            }
+            if let Some(rt) = &mut self.gear_ext_rt {
+                let g = ext_disc_gain(has_int_g, ext_mix);
+                if g > 1e-4 {
+                    let (l, r) = rt.next_stereo_sample(sr, doppler);
+                    mix_l += l * g;
+                    mix_r += r * g;
+                }
+            }
+
+            let has_ext_bf = self.backfire_ext_rt.is_some();
+            let has_int_bf = self.backfire_int_rt.is_some();
+            if let Some(rt) = &mut self.backfire_int_rt {
+                let g = int_disc_gain(has_ext_bf, self.smooth_int_mix);
+                if g > 1e-4 {
+                    let (l, r) = rt.next_stereo_sample(sr, doppler);
+                    mix_l += l * g;
+                    mix_r += r * g;
+                }
+            }
+            if let Some(rt) = &mut self.backfire_ext_rt {
+                let g = ext_disc_gain(has_int_bf, ext_mix);
+                if g > 1e-4 {
+                    let (l, r) = rt.next_stereo_sample(sr, doppler);
+                    mix_l += l * g;
+                    mix_r += r * g;
+                }
+            }
+
+            let has_ext_bo = self.blowoff_ext_rt.is_some();
+            let has_int_bo = self.blowoff_int_rt.is_some();
+            if let Some(rt) = &mut self.blowoff_int_rt {
+                let g = int_disc_gain(has_ext_bo, self.smooth_int_mix);
+                if g > 1e-4 {
+                    let (l, r) = rt.next_stereo_sample(sr, doppler);
+                    mix_l += l * g;
+                    mix_r += r * g;
+                }
+            }
+            if let Some(rt) = &mut self.blowoff_ext_rt {
+                let g = ext_disc_gain(has_int_bo, ext_mix);
+                if g > 1e-4 {
+                    let (l, r) = rt.next_stereo_sample(sr, doppler);
+                    mix_l += l * g;
+                    mix_r += r * g;
+                }
+            }
+        }
+
+        // 4 independent `event:/wheel` voices with listener-relative 3D pan localization (`0x1400094b0`).
         // Wheel indices: 0 = FL, 1 = FR, 2 = RL, 3 = RR.
-        const WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
+        const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
         for (wi, w_ev) in self.wheels.iter_mut().enumerate() {
             if let Some(ev) = w_ev {
                 let g_scale = if params.has_per_wheel_state {
@@ -2007,7 +2875,7 @@ impl FmodBankSynth {
                 if g_scale > 1e-4 {
                     let (wl, wr) = ev.next_stereo_sample(sr, alpha_voice, doppler);
                     let wm = 0.5 * (wl + wr) * 0.14 * g_scale;
-                    let pan = WHEEL_PAN[wi];
+                    let pan = sanitize_f32(params.wheel_pans[wi], DEFAULT_WHEEL_PAN[wi]).clamp(-1.0, 1.0);
                     let pl = ((1.0 - pan) * 0.5).sqrt();
                     let pr = ((1.0 + pan) * 0.5).sqrt();
                     mix_l += wm * pl;

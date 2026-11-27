@@ -10,11 +10,11 @@ use rbr_physics::SurfaceType;
 use crate::decoder::{AudioClip, StereoAudioClip, blackman_sinc_weight};
 use crate::dsp::{ProceduralRainSynth, normalize_sample_rate};
 use crate::engine_synth::EngineSynth;
-use crate::fmod_synth::{FmodOneShotBank, RtTriggeredClip};
+use crate::fmod_synth::FmodOneShotBank;
 
 pub const MAX_ONE_SHOTS: usize = 24;
 pub const MAX_CODRIVER_QUEUE: usize = 32;
-pub const MAX_RETIRED_CLIPS: usize = 128;
+pub const MAX_RETIRED_CLIPS: usize = 256;
 
 #[inline]
 fn sanitize_f32(v: f32, default: f32) -> f32 {
@@ -109,6 +109,10 @@ pub struct AudioVehicleParams {
     pub wheel_surfaces: [SurfaceAudioClass; 4],
     /// Per-wheel normalized tyre slip (`0.0..=1.0`).
     pub wheel_slips: [f32; 4],
+    /// Listener-relative per-wheel stereo pan (`[-1.0, 1.0]` for `[FL, FR, RL, RR]`, `0x1400094b0`).
+    pub wheel_pans: [f32; 4],
+    /// Active pre-loaded replay music track index (selected on Replay mode entry, `RBR!0x004b4760`).
+    pub replay_track_idx: u16,
     /// Ignition starter motor active (`VehicleState::starter_active`, drives FMOD `event:/ignition`).
     pub starter_active: bool,
     /// Engine currently running (`false` while stalled/cranking, matches `0x14000a4f0`).
@@ -151,6 +155,8 @@ impl Default for AudioVehicleParams {
             wheel_grounded: [true; 4],
             wheel_surfaces: [SurfaceAudioClass::Gravel; 4],
             wheel_slips: [0.0; 4],
+            wheel_pans: [-0.55, 0.55, -0.55, 0.55],
+            replay_track_idx: 0,
             starter_active: false,
             engine_running: true,
             source_pan: 0.0,
@@ -174,6 +180,8 @@ pub struct AmbientAudioClips {
     pub music_frontend_stereo: Option<Arc<StereoAudioClip>>,
     pub music_service_park_stereo: Option<Arc<StereoAudioClip>>,
     pub music_replay_stereo: Option<Arc<StereoAudioClip>>,
+    /// Pre-loaded pool of distinct `[MUSICPC::REPLAY]` stereo tracks for zero-alloc RT reselection.
+    pub music_replay_tracks: Vec<Arc<StereoAudioClip>>,
 }
 
 /// Coarse audio surface bucket matching `Audio/Surfaces/{Normal,Skid}/*{tarmac,gravel,snow}.wav`.
@@ -265,8 +273,8 @@ impl LoopingVoice {
             let b = sanitize_f32(self.clip.samples[i1], 0.0);
             return a + (b - a) * frac;
         }
-        let cutoff = 0.42 / inc;
-        let half_taps: isize = 6;
+        let cutoff = 0.40 / inc;
+        let half_taps: isize = ((8.0 * inc).ceil() as isize).clamp(12, 48);
         let half_w = half_taps as f64;
         let base = pos.floor() as isize;
         let max_i = max_idx as isize;
@@ -356,6 +364,10 @@ impl StereoLoopingVoice {
         Self::from_stereo(Arc::new(StereoAudioClip::from_mono(&clip)))
     }
 
+    fn reset(&mut self) {
+        self.phase = 0.0;
+    }
+
     #[inline]
     fn sample_interp(&self, pos: f64, inc: f64) -> (f32, f32) {
         let len = self.clip.frames.len();
@@ -376,8 +388,8 @@ impl StereoLoopingVoice {
             let b1 = sanitize_f32(r1, 0.0);
             return (a0 + (b0 - a0) * frac, a1 + (b1 - a1) * frac);
         }
-        let cutoff = 0.42 / inc;
-        let half_taps: isize = 6;
+        let cutoff = 0.40 / inc;
+        let half_taps: isize = ((8.0 * inc).ceil() as isize).clamp(12, 48);
         let half_w = half_taps as f64;
         let base = pos.floor() as isize;
         let max_i = max_idx as isize;
@@ -474,9 +486,9 @@ impl OneShotVoice {
             let frac = (self.phase - idx as f64) as f32;
             a + (b - a) * frac
         } else {
-            // Fixed-cost 12-tap Blackman-windowed sinc anti-aliasing filter (zero RT allocations).
-            let cutoff = 0.42 / inc;
-            let half_taps: isize = 6;
+            // Scale-adaptive Blackman-windowed sinc anti-aliasing filter (zero RT allocations).
+            let cutoff = 0.40 / inc;
+            let half_taps: isize = ((8.0 * inc).ceil() as isize).clamp(12, 48);
             let half_w = half_taps as f64;
             let base = self.phase.floor() as isize;
             let max_i = (len - 1) as isize;
@@ -506,6 +518,7 @@ struct WheelRoadBank {
     surface_normal: [Option<LoopingVoice>; 3],
     surface_skid: [Option<LoopingVoice>; 3],
     rumble: Option<LoopingVoice>,
+    phase_stagger: f64,
     smooth_roll: [f32; 3],
     smooth_skid: [f32; 3],
     smooth_rumble: f32,
@@ -538,6 +551,7 @@ impl WheelRoadBank {
                 init_voice(&skid_clips[2]),
             ],
             rumble: init_voice(&rumble),
+            phase_stagger,
             smooth_roll: [0.0; 3],
             smooth_skid: [0.0; 3],
             smooth_rumble: 0.0,
@@ -545,6 +559,7 @@ impl WheelRoadBank {
     }
 
     fn set_rumble(&mut self, rumble: Option<Arc<AudioClip>>, phase_stagger: f64) {
+        self.phase_stagger = phase_stagger;
         self.rumble = rumble.and_then(|c| {
             let mut v = LoopingVoice::new(c)?;
             let span = (v.loop_end - v.loop_start).max(1.0);
@@ -554,14 +569,18 @@ impl WheelRoadBank {
     }
 
     fn reset(&mut self) {
+        let stagger = self.phase_stagger % 1.0;
         for v in self.surface_normal.iter_mut().flatten() {
-            v.reset();
+            let span = (v.loop_end - v.loop_start).max(1.0);
+            v.phase = v.loop_start + stagger * span;
         }
         for v in self.surface_skid.iter_mut().flatten() {
-            v.reset();
+            let span = (v.loop_end - v.loop_start).max(1.0);
+            v.phase = v.loop_start + stagger * span;
         }
         if let Some(r) = &mut self.rumble {
-            r.reset();
+            let span = (r.loop_end - r.loop_start).max(1.0);
+            r.phase = r.loop_start + stagger * span;
         }
         self.smooth_roll = [0.0; 3];
         self.smooth_skid = [0.0; 3];
@@ -574,7 +593,6 @@ pub struct MixerState {
     pub sample_rate: f32,
     pub params: AudioVehicleParams,
     pub engine: EngineSynth,
-    fmod_oneshots: Option<FmodOneShotBank>,
     wheel_banks: [WheelRoadBank; 4],
     water_normal: Option<LoopingVoice>,
     water_skid: Option<LoopingVoice>,
@@ -583,7 +601,8 @@ pub struct MixerState {
     ambient_crowd: Option<LoopingVoice>,
     music_frontend: Option<StereoLoopingVoice>,
     music_service_park: Option<StereoLoopingVoice>,
-    music_replay: Option<StereoLoopingVoice>,
+    music_replay_tracks: Vec<StereoLoopingVoice>,
+    active_replay_track: usize,
     gravel_pings: Vec<Arc<AudioClip>>,
     rain_synth: ProceduralRainSynth,
     gravel_ping_countdown: i32,
@@ -642,7 +661,6 @@ impl MixerState {
             sample_rate: sr,
             params: AudioVehicleParams::default(),
             engine,
-            fmod_oneshots: None,
             wheel_banks,
             water_normal: None,
             water_skid: None,
@@ -651,7 +669,8 @@ impl MixerState {
             ambient_crowd: None,
             music_frontend: None,
             music_service_park: None,
-            music_replay: None,
+            music_replay_tracks: Vec::new(),
+            active_replay_track: 0,
             gravel_pings: Vec::new(),
             rain_synth,
             gravel_ping_countdown: 2400,
@@ -700,12 +719,10 @@ impl MixerState {
         }
     }
 
-    /// Attaches authored FMOD discrete event bank (`gear_int`/`gear_ext`) so accepted shifts
-    /// from `FmodBankSynth::step_shift_recurrence` trigger directly on the exact accepted block
-    /// with zero RT allocations (`ngpfmod_daemon_x64:0x14000aa00`).
+    /// Compatibility builder retained for callers constructing `MixerState`; discrete FMOD events
+    /// now render natively inside `FmodBankSynth` with full stereo, bus DSP, and view lifetime.
     #[must_use]
-    pub fn with_fmod_oneshots(mut self, oneshots: Option<FmodOneShotBank>) -> Self {
-        self.fmod_oneshots = oneshots;
+    pub fn with_fmod_oneshots(self, _oneshots: Option<FmodOneShotBank>) -> Self {
         self
     }
 
@@ -733,10 +750,21 @@ impl MixerState {
                     .music_service_park
                     .and_then(StereoLoopingVoice::from_mono)
             });
-        self.music_replay = clips
-            .music_replay_stereo
-            .and_then(StereoLoopingVoice::from_stereo)
-            .or_else(|| clips.music_replay.and_then(StereoLoopingVoice::from_mono));
+        let mut replay_tracks: Vec<StereoLoopingVoice> = clips
+            .music_replay_tracks
+            .into_iter()
+            .filter_map(StereoLoopingVoice::from_stereo)
+            .collect();
+        if replay_tracks.is_empty()
+            && let Some(single) = clips
+                .music_replay_stereo
+                .and_then(StereoLoopingVoice::from_stereo)
+                .or_else(|| clips.music_replay.and_then(StereoLoopingVoice::from_mono))
+        {
+            replay_tracks.push(single);
+        }
+        self.music_replay_tracks = replay_tracks;
+        self.active_replay_track = 0;
         self.gravel_pings = clips
             .gravel_pings
             .into_iter()
@@ -749,12 +777,31 @@ impl MixerState {
         self.params = params;
     }
 
+    /// Number of clips currently held live by one-shots or co-driver speech.
+    #[must_use]
+    pub fn live_clip_count(&self) -> usize {
+        self.one_shots.len()
+            + self.codriver_queue.len()
+            + usize::from(self.active_codriver.is_some())
+    }
+
+    /// True when the pre-allocated retirement sink has guaranteed space for every currently-live
+    /// clip PLUS at least one additional admitted clip, proving that neither `mix_interleaved` nor
+    /// `reset_stage_state` can ever drop/free an `Arc<AudioClip>` on the RT audio thread.
+    #[must_use]
+    pub fn has_retirement_headroom(&self) -> bool {
+        self.retired_clips.len() + self.live_clip_count() < self.retired_clips.capacity()
+    }
+
     #[inline]
     fn retire_clip(&mut self, clip: Arc<AudioClip>) {
+        debug_assert!(
+            self.retired_clips.len() < self.retired_clips.capacity(),
+            "retirement headroom invariant violated before retire_clip"
+        );
         if self.retired_clips.len() < self.retired_clips.capacity() {
             self.retired_clips.push(clip);
         }
-        // If retirement sink is at capacity (no off-thread consumer), drop outside hot allocations.
     }
 
     /// Moves retired clips into an off-thread reclamation buffer without allocating on the RT thread.
@@ -793,14 +840,17 @@ impl MixerState {
         self.play_one_shot_on_bus(clip, gain, pitch, 0.0, VoiceBus::Ui);
     }
 
-    pub fn play_one_shot_on_bus(
+    /// Attempts to admit a one-shot clip while strictly upholding the RT zero-free retirement
+    /// headroom invariant (`retired + live <= capacity`). Returns `Err(clip)` without dropping
+    /// `clip` if retirement headroom is exhausted so RT callers can retain ownership in the mailbox.
+    pub fn try_play_one_shot_on_bus(
         &mut self,
         clip: Arc<AudioClip>,
         gain: f32,
         pitch: f32,
         pan: f32,
         bus: VoiceBus,
-    ) {
+    ) -> Result<(), Arc<AudioClip>> {
         if clip.sample_rate == 0
             || clip.samples.is_empty()
             || !gain.is_finite()
@@ -808,8 +858,14 @@ impl MixerState {
             || !pitch.is_finite()
             || pitch <= 0.0
         {
-            self.retire_clip(clip);
-            return;
+            if self.has_retirement_headroom() {
+                self.retire_clip(clip);
+                return Ok(());
+            }
+            return Err(clip);
+        }
+        if !self.has_retirement_headroom() {
+            return Err(clip);
         }
         if self.one_shots.len() >= MAX_ONE_SHOTS {
             // Prefer evicting an oldest Stage voice before touching UI clicks.
@@ -829,19 +885,44 @@ impl MixerState {
             pan: sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
             bus,
         });
+        Ok(())
+    }
+
+    pub fn play_one_shot_on_bus(
+        &mut self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+        pitch: f32,
+        pan: f32,
+        bus: VoiceBus,
+    ) {
+        let _ = self.try_play_one_shot_on_bus(clip, gain, pitch, pan, bus);
+    }
+
+    /// Attempts to enqueue a co-driver clip while strictly upholding the RT zero-free retirement
+    /// headroom invariant. Returns `Err(clip)` without dropping `clip` if headroom is exhausted.
+    pub fn try_enqueue_codriver_clip(&mut self, clip: Arc<AudioClip>) -> Result<(), Arc<AudioClip>> {
+        if clip.sample_rate == 0 || clip.samples.is_empty() {
+            if self.has_retirement_headroom() {
+                self.retire_clip(clip);
+                return Ok(());
+            }
+            return Err(clip);
+        }
+        if !self.has_retirement_headroom() {
+            return Err(clip);
+        }
+        if self.codriver_queue.len() >= MAX_CODRIVER_QUEUE {
+            self.retire_clip(clip);
+            return Ok(());
+        }
+        self.codriver_queue.push_back(clip);
+        Ok(())
     }
 
     /// Appends a single co-driver clip to the bounded sequential speech queue (zero reallocation).
     pub fn enqueue_codriver_clip(&mut self, clip: Arc<AudioClip>) {
-        if clip.sample_rate == 0 || clip.samples.is_empty() {
-            self.retire_clip(clip);
-            return;
-        }
-        if self.codriver_queue.len() >= MAX_CODRIVER_QUEUE {
-            self.retire_clip(clip);
-            return;
-        }
-        self.codriver_queue.push_back(clip);
+        let _ = self.try_enqueue_codriver_clip(clip);
     }
 
     /// Appends a sequence of co-driver clips without growing `codriver_queue` past `MAX_CODRIVER_QUEUE`.
@@ -864,8 +945,8 @@ impl MixerState {
     }
 
     /// Complete stage reset: retires active stage one-shots & co-driver speech, clears reflection
-    /// delay lines, rain synth, surface smoothers, and engine/FMOD shift + DSP state without
-    /// disturbing UI clicks or menu music (zero RT allocations or frees).
+    /// delay lines, ambient wind/crowd cursors, rain synth, surface smoothers, and engine/FMOD
+    /// shift + DSP + RNG state without disturbing UI clicks or menu music (zero RT allocs or frees).
     pub fn reset_stage_state(&mut self) {
         self.clear_codriver_queue();
         let mut i = 0;
@@ -890,6 +971,12 @@ impl MixerState {
         if let Some(v) = &mut self.wall_scrape {
             v.reset();
         }
+        if let Some(v) = &mut self.ambient_wind {
+            v.reset();
+        }
+        if let Some(v) = &mut self.ambient_crowd {
+            v.reset();
+        }
         self.rain_synth.reset();
         self.gravel_ping_countdown = 2400;
         self.gravel_rng = 0xA341_316C;
@@ -907,6 +994,7 @@ impl MixerState {
         self.smooth_crowd_gain = 0.0;
         self.smooth_refl_l = 0.0;
         self.smooth_refl_r = 0.0;
+        self.smooth_vehicle_gate = if self.params.vehicle_paused { 0.0 } else { 1.0 };
         self.smooth_duck = 1.0;
     }
 
@@ -954,12 +1042,18 @@ impl MixerState {
             MusicMode::ServicePark => (0.0, 0.42, 0.0),
             MusicMode::Replay => (0.0, 0.0, 0.36),
         };
+        if p.music_mode == MusicMode::Replay && !self.music_replay_tracks.is_empty() {
+            let wanted = usize::from(p.replay_track_idx) % self.music_replay_tracks.len();
+            if wanted != self.active_replay_track {
+                self.active_replay_track = wanted;
+                self.music_replay_tracks[wanted].reset();
+            }
+        }
         let refl_len = self.wall_refl_buf.len();
         let tap_l = ((0.017 * sr).round() as usize).clamp(1, refl_len - 1);
         let tap_r = ((0.023 * sr).round() as usize).clamp(1, refl_len - 1);
 
         // Per-wheel target rolling/skid/rumble gains (0=FL, 1=FR, 2=RL, 3=RR).
-        const WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
         let mut wheel_roll_targets = [[0.0f32; 3]; 4];
         let mut wheel_skid_targets = [[0.0f32; 3]; 4];
         let mut wheel_rumble_targets = [0.0f32; 4];
@@ -1025,49 +1119,11 @@ impl MixerState {
             engine_params.engine_rpm = self.smooth_rpm;
             engine_params.throttle = self.smooth_throttle;
             let (eng_l, eng_r) = if self.smooth_vehicle_gate > 1e-4 {
+                // `FmodBankSynth::next_stereo_sample` renders continuous events AND stereo/DSP/view-aware
+                // discrete gear/backfire/blowoff runtimes with zero RT heap allocs or Arc refcount drops.
                 let (el, er) = self
                     .engine
                     .next_stereo_sample_full(&engine_params, sr, self.smooth_doppler);
-                if let Some(fmod) = self.engine.fmod_synth_mut()
-                    && let Some((old_g, new_g)) = fmod.take_accepted_shift()
-                    && !p.vehicle_paused
-                    && p.master_volume > 1e-4
-                    && let Some(oneshots) = &self.fmod_oneshots
-                {
-                    let mut x = self.gravel_rng;
-                    x ^= x << 13;
-                    x ^= x >> 17;
-                    x ^= x << 5;
-                    self.gravel_rng = x;
-                    let draw = (x as f32) / (u32::MAX as f32);
-                    let mut slots: [Option<RtTriggeredClip>; 8] = Default::default();
-                    let count =
-                        oneshots.eval_gear_shift_into(p.interior_view, old_g, new_g, draw, &mut slots);
-                    for item in slots.into_iter().take(count).flatten() {
-                        if self.one_shots.len() >= MAX_ONE_SHOTS
-                            && let Some(evicted_idx) =
-                                self.one_shots.iter().position(|v| v.bus == VoiceBus::Stage)
-                        {
-                            let evicted = self.one_shots.swap_remove(evicted_idx);
-                            if self.retired_clips.len() < self.retired_clips.capacity() {
-                                self.retired_clips.push(evicted.clip);
-                            }
-                        }
-                        if self.one_shots.len() < MAX_ONE_SHOTS
-                            && item.clip.sample_rate > 0
-                            && !item.clip.samples.is_empty()
-                        {
-                            self.one_shots.push(OneShotVoice {
-                                clip: item.clip,
-                                phase: 0.0,
-                                gain: item.gain,
-                                pitch: item.pitch,
-                                pan: 0.0,
-                                bus: VoiceBus::Stage,
-                            });
-                        }
-                    }
-                }
                 let (pl, pr) = pan_gains(self.smooth_source_pan);
                 // Blend native stereo image with constant-power listener lateral pan (unity at center).
                 let center_norm = std::f32::consts::SQRT_2 * 0.62;
@@ -1125,9 +1181,7 @@ impl MixerState {
                     {
                         w_mono += r_v.next_sample(sr, roll_pitch) * wb.smooth_rumble;
                     }
-                    let combined_pan = (WHEEL_PAN[wi] * 0.65 + self.smooth_source_pan * 0.55)
-                        .clamp(-1.0, 1.0);
-                    let (pl, pr) = pan_gains(combined_pan);
+                    let (pl, pr) = pan_gains(p.wheel_pans[wi]);
                     stage_l += w_mono * pl;
                     stage_r += w_mono * pr;
                 }
@@ -1189,8 +1243,10 @@ impl MixerState {
                     let pitch = 0.88 + u1 * 0.30;
                     let gain = (0.14 + 0.22 * p.gravel_debris_rate)
                         * if p.interior_view { 0.85 } else { 0.65 };
-                    let clip = Arc::clone(&self.gravel_pings[idx]);
-                    self.play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
+                    if self.has_retirement_headroom() {
+                        let clip = Arc::clone(&self.gravel_pings[idx]);
+                        let _ = self.try_play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
+                    }
                     let pings_per_sec = 2.5 + 14.0 * p.gravel_debris_rate;
                     let gap = (sr / pings_per_sec) * (0.45 + u0 * 1.15);
                     self.gravel_ping_countdown = gap.clamp(900.0, sr * 1.5) as i32;
@@ -1313,7 +1369,7 @@ impl MixerState {
                 music_r += mr * self.smooth_music_sp;
             }
             if self.smooth_music_rp > 1e-4
-                && let Some(v) = &mut self.music_replay
+                && let Some(v) = self.music_replay_tracks.get_mut(self.active_replay_track)
             {
                 let (ml, mr) = v.next_stereo(sr);
                 music_l += ml * self.smooth_music_rp;
@@ -1393,9 +1449,11 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.doppler_ratio = sanitize_f32(p.doppler_ratio, 1.0).clamp(0.70, 1.40);
     p.master_volume = sanitize_f32(p.master_volume, 0.85).clamp(0.0, 1.5);
     p.source_pan = sanitize_f32(p.source_pan, 0.0).clamp(-1.0, 1.0);
-    for wi in 0..4 {
+    const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
+    for (wi, &def_pan) in DEFAULT_WHEEL_PAN.iter().enumerate() {
         p.wheel_speeds_kmh[wi] = sanitize_f32(p.wheel_speeds_kmh[wi], 0.0).clamp(0.0, 350.0);
         p.wheel_slips[wi] = sanitize_f32(p.wheel_slips[wi], 0.0).clamp(0.0, 1.0);
+        p.wheel_pans[wi] = sanitize_f32(p.wheel_pans[wi], def_pan).clamp(-1.0, 1.0);
     }
     p
 }
