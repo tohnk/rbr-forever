@@ -1513,7 +1513,8 @@ impl UnsortedLookup {
 }
 
 /// Exact `f32` maximum of `map.eval_segment(i, x)` over the open segment `(x0, x1)` (capturing
-/// IEEE-754 `y0 + (y1 - y0) * t` overshoot past `max(y0, y1)` and overflow to `f32::MAX`).
+/// IEEE-754 `y0 + (y1 - y0) * t` overshoot past `max(y0, y1)` and mixed finite/overflow segments
+/// without inflating wholly-overflowing intervals to `f32::MAX`).
 #[inline]
 fn map_seg_interior_max(map: &rbr_formats::fmod_studio::FmodMap, i: usize) -> f32 {
     let (x0, y0) = map.points[i];
@@ -1523,7 +1524,8 @@ fn map_seg_interior_max(map: &rbr_formats::fmod_studio::FmodMap, i: usize) -> f3
     }
     let dy = y1 - y0;
     if !dy.is_finite() {
-        return if y1 > y0 { f32::MAX } else { f32::NEG_INFINITY };
+        // When `dy = ±Inf`, `y0 + dy * t` is `NaN` (`t == 0`) or `±Inf` (`t > 0`) — never finite.
+        return f32::NEG_INFINITY;
     }
     let x_lo = next_up_f32(x0);
     let x_hi = next_down_f32(x1);
@@ -1532,14 +1534,12 @@ fn map_seg_interior_max(map: &rbr_formats::fmod_studio::FmodMap, i: usize) -> f3
     }
     let a = map.eval_segment(i, x_lo);
     let b = map.eval_segment(i, x_hi);
-    if !a.is_finite() || !b.is_finite() {
-        return if a == f32::INFINITY || b == f32::INFINITY {
-            f32::MAX
-        } else {
-            a.max(b)
-        };
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => a.max(b),
+        (true, false) => if b == f32::INFINITY { f32::MAX } else { a },
+        (false, true) => if a == f32::INFINITY { f32::MAX } else { b },
+        (false, false) => f32::NEG_INFINITY,
     }
-    a.max(b)
 }
 
 /// Sound global upper bound across all reachable outputs of an `FmodMap` (knots + segment
@@ -1595,9 +1595,6 @@ struct CompiledBoundCurve {
     inner: FmodBoundCurve,
     curve_sorted: bool,
     map_sorted: bool,
-    /// True iff all curve knots have finite `(x, y, shape)` and every adjacent `(dx, dy)` is finite
-    /// so interior `NaN` (e.g. `point_type == 1` with `shape = NaN`) cannot hide behind finite endpoints.
-    all_segments_well_behaved: bool,
     /// Cached global finite upper bound (`f32::NEG_INFINITY` if none), making fallback `O(1)`.
     cached_global_ub: f32,
     curve_unsorted: Option<UnsortedLookup>,
@@ -1611,16 +1608,6 @@ impl CompiledBoundCurve {
             .map
             .as_ref()
             .is_some_and(rbr_formats::fmod_studio::FmodMap::is_sorted_x);
-        let all_segments_well_behaved = inner
-            .curve
-            .points
-            .iter()
-            .all(|p| p.x.is_finite() && p.y.is_finite() && p.shape.is_finite())
-            && inner
-                .curve
-                .points
-                .windows(2)
-                .all(|w| (w[1].x - w[0].x).is_finite() && (w[1].y - w[0].y).is_finite());
         let cached_global_ub = if let Some(m) = &inner.map
             && !m.points.is_empty()
         {
@@ -1642,11 +1629,58 @@ impl CompiledBoundCurve {
             inner,
             curve_sorted,
             map_sorted,
-            all_segments_well_behaved,
             cached_global_ub,
             curve_unsorted,
             map_unsorted,
         }
+    }
+
+    /// True iff the single active piece evaluated across the knot-free open interval containing
+    /// `x_lo` is either constant or a well-behaved segment (finite `(x, y, shape, dx, dy)`), so
+    /// interior `NaN` (e.g. `point_type == 1` with `shape = NaN`) cannot hide behind finite limits,
+    /// while unused `NaN` shapes on unrelated or terminal knots never defeat disjoint-support
+    /// rejection (Sol R14 #3a, R15 #2). Runs in `O(log K)` time.
+    #[inline]
+    fn active_piece_well_behaved(&self, x_lo: f32) -> bool {
+        let pts = &self.inner.curve.points;
+        if pts.len() <= 1 || !x_lo.is_finite() || x_lo < pts[0].x {
+            return true;
+        }
+        let last = pts[pts.len() - 1];
+        let seg_idx = if self.curve_sorted {
+            if x_lo >= last.x {
+                return true;
+            }
+            let hi = pts.partition_point(|p| p.x <= x_lo);
+            if hi == 0 || hi >= pts.len() {
+                return true;
+            }
+            hi - 1
+        } else {
+            if x_lo > last.x {
+                return true;
+            }
+            let Some(idx) = &self.curve_unsorted else {
+                return false;
+            };
+            let pos = idx.xs.partition_point(|&v| v < x_lo);
+            if pos < idx.xs.len() && idx.xs[pos] == x_lo {
+                return true;
+            }
+            match idx.open_action.get(pos) {
+                Some(&UnsortedInterval::Seg(i)) => i as usize,
+                _ => return true,
+            }
+        };
+        let p0 = pts[seg_idx];
+        let p1 = pts[seg_idx + 1];
+        p0.x.is_finite()
+            && p1.x.is_finite()
+            && p0.y.is_finite()
+            && p1.y.is_finite()
+            && p0.shape.is_finite()
+            && (p1.x - p0.x).is_finite()
+            && (p1.y - p0.y).is_finite()
     }
 
     #[inline]
@@ -1937,7 +1971,6 @@ impl<'a> MapRangeMax<'a> {
         if !self.sorted {
             return self.unsorted_max;
         }
-        let n = self.map.points.len();
         let mut best = f32::NEG_INFINITY;
         let observe = |best: &mut f32, x: f32| {
             let v = self.map.eval_sorted(x);
@@ -1945,19 +1978,24 @@ impl<'a> MapRangeMax<'a> {
                 *best = best.max(v);
             }
         };
-        let observe_partial = |best: &mut f32, x: f32, seg_idx: Option<usize>| {
-            let v = self.map.eval_sorted(x);
-            if v.is_finite() {
-                *best = best.max(v);
-            } else if v == f32::INFINITY
-                && let Some(si) = seg_idx
-                && let Some(&(_, y0)) = self.map.points.get(si)
-                && let Some(&(_, y1)) = self.map.points.get(si + 1)
-                && y0.is_finite()
-                && y1.is_finite()
-            {
-                // Finite segment crossed `f32::MAX` into `+Inf`; finite outputs up to `f32::MAX` exist.
-                *best = f32::MAX;
+        // On a single monotone partial segment `[a, b]`:
+        // - If both endpoints are finite, the exact max is `va.max(vb)`.
+        // - If one endpoint is finite and the other overflows to `+Inf`, the monotone interpolation
+        //   crossed `f32::MAX` inside `[a, b]` so finite values up to `f32::MAX` are reachable.
+        // - If BOTH endpoints are `+Inf` (wholly overflowing interval, Sol R15 #3), EVERY point in
+        //   `[a, b]` is `+Inf` (no finite output exists), so `best` is NOT raised.
+        let observe_partial_pair = |best: &mut f32, a: f32, b: f32| {
+            let va = self.map.eval_sorted(a);
+            let vb = self.map.eval_sorted(b);
+            match (va.is_finite(), vb.is_finite()) {
+                (true, true) => *best = best.max(va.max(vb)),
+                (true, false) => {
+                    *best = if vb == f32::INFINITY { f32::MAX } else { best.max(va) };
+                }
+                (false, true) => {
+                    *best = if va == f32::INFINITY { f32::MAX } else { best.max(vb) };
+                }
+                (false, false) => {}
             }
         };
         observe(&mut best, ymin);
@@ -1971,14 +2009,7 @@ impl<'a> MapRangeMax<'a> {
             let a = next_up_f32(ymin);
             let b = next_down_f32(ymax);
             if a <= b {
-                let seg = (lo_idx > 0 && lo_idx < n).then(|| lo_idx - 1);
-                if let Some(si) = seg
-                    && !(self.map.points[si + 1].1 - self.map.points[si].1).is_finite()
-                {
-                    best = best.max(map_seg_interior_max(self.map, si));
-                }
-                observe_partial(&mut best, a, seg);
-                observe_partial(&mut best, b, seg);
+                observe_partial_pair(&mut best, a, b);
             }
             return best;
         }
@@ -1986,14 +2017,7 @@ impl<'a> MapRangeMax<'a> {
         let la = next_up_f32(ymin);
         let lb = next_down_f32(self.map.points[lo_idx].0);
         if la <= lb {
-            let seg = (lo_idx > 0).then(|| lo_idx - 1);
-            if let Some(si) = seg
-                && !(self.map.points[si + 1].1 - self.map.points[si].1).is_finite()
-            {
-                best = best.max(map_seg_interior_max(self.map, si));
-            }
-            observe_partial(&mut best, la, seg);
-            observe_partial(&mut best, lb, seg);
+            observe_partial_pair(&mut best, la, lb);
         }
         // Exact knot `x_{lo_idx}`.
         observe(&mut best, self.map.points[lo_idx].0);
@@ -2003,14 +2027,7 @@ impl<'a> MapRangeMax<'a> {
         let ra = next_up_f32(self.map.points[hi_idx - 1].0);
         let rb = next_down_f32(ymax);
         if ra <= rb {
-            let seg = (hi_idx < n).then(|| hi_idx - 1);
-            if let Some(si) = seg
-                && !(self.map.points[si + 1].1 - self.map.points[si].1).is_finite()
-            {
-                best = best.max(map_seg_interior_max(self.map, si));
-            }
-            observe_partial(&mut best, ra, seg);
-            observe_partial(&mut best, rb, seg);
+            observe_partial_pair(&mut best, ra, rb);
         }
         best
     }
@@ -2072,10 +2089,10 @@ fn curve_segment_ub(
     x_hi: f32,
     fallback: f32,
 ) -> f32 {
-    if !c.all_segments_well_behaved {
-        // Non-finite knot coordinates/ordinates/shapes (including `point_type == 1` with `shape = NaN`
-        // where endpoints stay finite while the interior yields `NaN`) or `dx`/`dy` overflow fall back
-        // in `O(1)` to the precomputed global upper bound.
+    if !c.active_piece_well_behaved(x_lo) {
+        // Non-finite active segment parameters (including `point_type == 1` with `shape = NaN`
+        // where endpoints stay finite while the interior yields `NaN`) or `dx`/`dy` overflow fall
+        // back in `O(1)` to the precomputed global upper bound.
         return c.global_upper_bound(fallback).max(fallback);
     }
     let y_lo = c.eval_raw(x_lo);
@@ -2866,6 +2883,7 @@ impl FmodDiscreteRuntime {
             return;
         }
         let mut newest_promoted: Option<(u64, FmodEvalParams)> = None;
+        let mut newest_audible: Option<(u64, FmodEvalParams)> = None;
         let mut owner_voice_audible = false;
         for v in self.active_voices.iter_mut().flatten() {
             let was_audible = v.gain > 1e-5;
@@ -2879,17 +2897,28 @@ impl FmodDiscreteRuntime {
                 if v.trigger_gen == self.bus_owner_gen {
                     owner_voice_audible = true;
                 }
+                if newest_audible.is_none_or(|(g, _)| v.trigger_gen > g) {
+                    newest_audible = Some((v.trigger_gen, v.trigger_params));
+                }
                 if !was_audible && newest_promoted.is_none_or(|(g, _)| v.trigger_gen > g) {
                     newest_promoted = Some((v.trigger_gen, v.trigger_params));
                 }
             }
         }
-        // Only a voice newly promoted from virtual-silent to audible may adopt bus controls:
-        // either when it is newer than the current bus owner, or when no audible owner voice
-        // or live DSP tail remains. Already-audible older voices never reclaim ownership from
-        // a newer trigger's active echo/reverb tail (Sol R14 #1).
+        // Transfer bus ownership when:
+        // 1. A newly promoted virtual voice is newer than the current owner (or no owner voice or
+        //    live DSP tail remains), OR
+        // 2. Both the owner's voices AND its DSP tail have completely finished (`!owner_voice_audible
+        //    && !self.tail_active`), letting any surviving audible voice reclaim its bus controls
+        //    without ever cutting an active echo/reverb tail (Sol R14 #1, R15 #1).
         if let Some((tgen, params)) = newest_promoted
             && (tgen > self.bus_owner_gen || (!owner_voice_audible && !self.tail_active))
+        {
+            self.bus_owner_gen = tgen;
+            self.last_trigger_params = params;
+        } else if !owner_voice_audible
+            && !self.tail_active
+            && let Some((tgen, params)) = newest_audible
         {
             self.bus_owner_gen = tgen;
             self.last_trigger_params = params;
@@ -3078,7 +3107,7 @@ impl FmodDiscreteRuntime {
         self.return_acc.fill([0.0; 2]);
         let mut master = [0.0f32; 2];
 
-        let mut produced_voice = false;
+        let mut produced_owner_voice = false;
         for slot in &mut self.active_voices {
             let Some(mut v) = *slot else {
                 continue;
@@ -3100,7 +3129,9 @@ impl FmodDiscreteRuntime {
                     master[0] += sl;
                     master[1] += sr_val;
                 }
-                produced_voice = true;
+                if v.trigger_gen == self.bus_owner_gen {
+                    produced_owner_voice = true;
+                }
             }
             v.phase += inc;
             if v.phase >= pcm.samples.len() as f64 {
@@ -3141,27 +3172,25 @@ impl FmodDiscreteRuntime {
         let ((out_l, out_r), act_post) = self
             .master_post_dsp
             .process_stereo_with_activity(ml, mr, sr);
-        dsp_activity = dsp_activity
-            .max(act_pre)
-            .max(act_post)
-            .max(out_l.abs().max(out_r.abs()));
+        if !self.master_pre_dsp.is_empty() {
+            dsp_activity = dsp_activity.max(act_pre);
+        }
+        if !self.master_post_dsp.is_empty() {
+            dsp_activity = dsp_activity.max(act_post);
+        }
 
-        if produced_voice {
+        // Only the current bus owner or actual DSP stage activity keeps `tail_active` armed;
+        // a surviving older voice feeding a DSP-free/muted track never stalls echo-tail drain (Sol R15 #1).
+        if produced_owner_voice || (self.has_dsp_tail && dsp_activity > 1e-6) {
             self.quiet_samples = 0;
             self.tail_active = self.has_dsp_tail;
         } else if self.tail_active {
-            // Track internal pre-fader DSP stage energy (`dsp_activity`) so listener distance
-            // attenuation on mutable bus faders never prematurely erases a live echo/reverb tail!
-            if dsp_activity > 1e-6 {
+            self.quiet_samples += 1;
+            let win = self.quiet_window_samples.max(self.compute_quiet_window_samples());
+            if self.quiet_samples >= win {
+                self.reset_dsp_only();
+                self.tail_active = false;
                 self.quiet_samples = 0;
-            } else {
-                self.quiet_samples += 1;
-                let win = self.quiet_window_samples.max(self.compute_quiet_window_samples());
-                if self.quiet_samples >= win {
-                    self.reset_dsp_only();
-                    self.tail_active = false;
-                    self.quiet_samples = 0;
-                }
             }
         }
         (out_l, out_r)

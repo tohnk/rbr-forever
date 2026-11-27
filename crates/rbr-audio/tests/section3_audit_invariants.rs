@@ -6776,6 +6776,246 @@ fn r15_closes_all_five_signoff_r14_findings() {
     }
 }
 
+#[test]
+fn r16_closes_all_three_signoff_r15_regressions() {
+    use rbr_audio::fmod_synth::{FmodDiscreteRuntime, FmodEvalParams, FmodPcmLoop};
+    use rbr_formats::fmod_studio::{
+        FmodBoundCurve, FmodBusEffect, FmodBusNode, FmodCurve, FmodCurvePoint, FmodDspEffectKind,
+        FmodEventGraph, FmodGuid, FmodLayerInstrument, FmodMap, FmodSampleRef,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const SR: f32 = 48_000.0;
+    const TRACK: FmodGuid = FmodGuid([0xC7; 16]);
+    const ECHO_TRACK: FmodGuid = FmodGuid([0xC8; 16]);
+
+    let make_curve = |param: &str, pts: &[(f32, f32)], map: Option<&[(f32, f32)]>| FmodBoundCurve {
+        param_name: param.to_string(),
+        curve: FmodCurve {
+            points: pts
+                .iter()
+                .map(|&(x, y)| FmodCurvePoint { x, y, shape: 0.0, point_type: 0 })
+                .collect(),
+        },
+        map: map.map(|m| FmodMap { points: m.to_vec() }),
+    };
+
+    let make_inst = |base_db: f32, state: f32, vols: &[FmodBoundCurve], on_track: bool| {
+        FmodLayerInstrument {
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "s".to_string(),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            is_playlist: false,
+            range_gates: vec![("state".to_string(), state, state)],
+            looping: false,
+            loop_count: 0,
+            base_volume_db: base_db,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: vols.to_vec(),
+            gain_paths: Vec::new(),
+            output_bus: if on_track { TRACK } else { FmodGuid::default() },
+            has_authored_routing: on_track,
+            pitch_semitone_curves: Vec::new(),
+        }
+    };
+
+    let make_params = |state: f32, distance_m: f32| FmodEvalParams {
+        state,
+        distance_m,
+        ..FmodEvalParams::default()
+    };
+
+    // 1a. Sol R15 #1a: Already-audible older voice regains its fader once newer owner ends (no DSP).
+    {
+        let older = make_inst(0.0, 1.0, &[], true);
+        let mut owner = make_inst(0.0, 0.0, &[], false);
+        owner.base_pitch_semitones = 12.0;
+        let pool = HashMap::from([(
+            (0, 0),
+            Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.5; 256]).unwrap()),
+        )]);
+        let graph = FmodEventGraph {
+            guid: FmodGuid([18; 16]),
+            path: "event:/r16_older_regain".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![older, owner],
+            bus_effects: Vec::new(),
+            track_buses: vec![FmodBusNode {
+                guid: TRACK,
+                pre_ops: Vec::new(),
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: 0.0,
+                volume_db_curves: vec![make_curve("state", &[(0.0, -80.0), (1.0, 0.0)], None)],
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+        assert!(rt.trigger(&make_params(1.0, 0.0), 0.0, 1.0));
+        assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.5, 0.5));
+        assert!(rt.trigger(&make_params(0.0, 0.0), 0.0, 0.5));
+        for _ in 0..128 {
+            assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.25, 0.25));
+        }
+        rt.update_listener_bus_gains(&make_params(0.0, 0.0));
+        assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.5, 0.5));
+    }
+
+    // 1b. Sol R15 #1b: Early promotion during echo preserves echo AND regains fader after tail drains.
+    {
+        let older = make_inst(
+            0.0,
+            1.0,
+            &[make_curve("distance", &[(0.0, 0.0), (100.0, -80.0)], None)],
+            true,
+        );
+        let mut newer = make_inst(0.0, 0.0, &[], true);
+        newer.output_bus = ECHO_TRACK;
+        newer.samples[0].sample_index = 1;
+        let mut impulse = vec![0.0; 16];
+        impulse[0] = 0.25;
+        let pool = HashMap::from([
+            ((0, 0), Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.5; 13_000]).unwrap())),
+            ((0, 1), Arc::new(FmodPcmLoop::from_mono(48_000, impulse).unwrap())),
+        ]);
+        let older_track = FmodBusNode {
+            guid: TRACK,
+            pre_ops: Vec::new(),
+            pre_effects: Vec::new(),
+            pre_sends: Vec::new(),
+            volume_db: 0.0,
+            volume_db_curves: vec![make_curve("state", &[(0.0, -80.0), (1.0, 0.0)], None)],
+            post_ops: Vec::new(),
+            post_effects: Vec::new(),
+            post_sends: Vec::new(),
+        };
+        let echo_track = FmodBusNode {
+            guid: ECHO_TRACK,
+            pre_effects: vec![FmodBusEffect {
+                guid: FmodGuid([19; 16]),
+                dsp_type: 6,
+                bypassed: false,
+                kind: FmodDspEffectKind::Echo {
+                    delay_ms: 10.0,
+                    feedback_pct: 0.0,
+                    dry_db: 0.0,
+                    wet_db: 0.0,
+                },
+            }],
+            volume_db_curves: Vec::new(),
+            ..older_track.clone()
+        };
+        let graph = FmodEventGraph {
+            guid: FmodGuid([20; 16]),
+            path: "event:/r16_echo_drain".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![older, newer],
+            bus_effects: Vec::new(),
+            track_buses: vec![older_track, echo_track],
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+        let far = make_params(1.0, 500.0);
+        let near = make_params(1.0, 0.0);
+        let run = |rt: &mut FmodDiscreteRuntime, approach_during_echo: bool| {
+            rt.reset();
+            assert!(rt.trigger(&far, 0.0, 1.0));
+            assert!(rt.trigger(&make_params(0.0, 500.0), 0.0, 1.0));
+            let mut wet = 0.0;
+            for i in 0..12_000 {
+                if approach_during_echo && i >= 16 && i % 16 == 0 {
+                    rt.update_listener_bus_gains(&near);
+                }
+                let s = rt.next_stereo_sample(SR, 1.0).0;
+                if i == 480 {
+                    wet = s;
+                }
+            }
+            rt.update_listener_bus_gains(&near);
+            (wet, rt.next_stereo_sample(SR, 1.0))
+        };
+        let early = run(&mut rt, true);
+        let late = run(&mut rt, false);
+        assert_eq!(late, (0.25, (0.5, 0.5)));
+        assert_eq!(early, late);
+    }
+
+    // 2 & 3. Sol R15 #2 (unused terminal NaN shape) & #3 (wholly overflowing partial MAP range)
+    // must be rejected without evicting any of the 8 recoverable virtual voices.
+    let assert_rejected_without_eviction = |label: &str, permanently_muted: FmodLayerInstrument| {
+        let recoverable = make_inst(
+            0.0,
+            0.0,
+            &[make_curve("distance", &[(0.0, 0.0), (1.0, -80.0)], None)],
+            false,
+        );
+        let pool = HashMap::from([(
+            (0, 0),
+            Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.5; 64]).unwrap()),
+        )]);
+        let graph = FmodEventGraph {
+            guid: FmodGuid([21; 16]),
+            path: format!("event:/r16_{label}"),
+            fluctuation_length_s: 0.0,
+            instruments: vec![recoverable, permanently_muted],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+        let far = make_params(0.0, 500.0);
+        let near = make_params(0.0, 0.0);
+        for _ in 0..8 {
+            assert!(rt.trigger(&far, 0.0, 0.125));
+        }
+        assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.0, 0.0));
+        assert!(
+            !rt.trigger(&make_params(1.0, 500.0), 0.0, 1.0),
+            "{label}: permanently muted cue must be rejected"
+        );
+        rt.update_listener_bus_gains(&near);
+        assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.5, 0.5), "{label}: must not evict recoverable voices");
+    };
+
+    // R15 #2: Unused terminal NaN shape on disjoint-support volume curve.
+    {
+        let near_fade = make_curve("distance", &[(0.0, 1.0), (750.0, 1.0), (750.0, 0.0)], None);
+        let mut far_vol = make_curve("distance", &[(0.0, -80.0), (750.0, -80.0), (750.0, 0.0)], None);
+        far_vol.curve.points[2].shape = f32::NAN;
+        let mut muted = make_inst(0.0, 1.0, &[far_vol], false);
+        muted.fade_curves = vec![near_fade];
+        assert_rejected_without_eviction("unused_nan_shape", muted);
+    }
+
+    // R15 #3: Wholly overflowing partial MAP range (all 4 raw floats map to `+Inf` -> mute).
+    {
+        let y0 = 3.0 * 2.0_f32.powi(103);
+        let map = [(-1.0, y0), (0.25, f32::MAX)];
+        let b = 0.25_f32.next_down();
+        let a = b.next_down().next_down().next_down();
+        let vc = make_curve("distance", &[(0.0, a), (1500.0, b)], Some(&map));
+        assert_rejected_without_eviction("wholly_overflowing_map", make_inst(0.0, 1.0, &[vc], false));
+    }
+}
+
 // ============================================================================
 // Proptest — Randomized DSP, Mixer & Decoder invariant sweeps
 // ============================================================================
