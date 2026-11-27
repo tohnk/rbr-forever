@@ -962,4 +962,75 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         w2_ms < 10.0,
         "1000 rejected triggers on two wide 512-knot params must stay < 10 ms (<10 us/call, was 2.165 ms/call!), took {w2_ms:.3} ms"
     );
+
+    // Sol R11 #1 (`rt_branch_budget`): near-threshold iso-product 4x512-knot instruments (BOTH
+    // 50 ppm below floor for O(1) rejection AND 0.5 ppm below floor forcing the full O(N0+N1)
+    // two-pointer monotone-deque sweep!) across 4 eligible instruments MUST stay far under the
+    // 0.667 ms 32-frame callback budget with 0 RT allocations!
+    let make_iso_pair = |name: &str, end: f32| {
+        let mut fpts = Vec::with_capacity(512);
+        let mut dpts = Vec::with_capacity(512);
+        for i in 0..512 {
+            let t = i as f64 / 511.0;
+            let fade = 0.05f64.powf(1.0 - t);
+            let db = -25.0 - 20.0 * fade.log10();
+            fpts.push(FmodCurvePoint { x: end * t as f32, y: fade as f32, shape: 0.0, point_type: 0 });
+            dpts.push(FmodCurvePoint { x: end * t as f32, y: db as f32, shape: 0.0, point_type: 0 });
+        }
+        (
+            FmodBoundCurve { param_name: name.to_string(), curve: FmodCurve { points: fpts }, map: None },
+            FmodBoundCurve { param_name: name.to_string(), curve: FmodCurve { points: dpts }, map: None },
+        )
+    };
+    let (fd, dd) = make_iso_pair("distance", 1500.0);
+    let (fr, dr) = make_iso_pair("rpms", 20_000.0);
+    let max_iso = |f: &FmodBoundCurve, d: &FmodBoundCurve| -> f64 {
+        f.curve.points.windows(2).zip(d.curve.points.windows(2)).map(|(fp, dp)| {
+            let (a, b) = (fp[0].y as f64, dp[0].y as f64);
+            let df = fp[1].y as f64 - a;
+            let ddb = dp[1].y as f64 - b;
+            let u = (-20.0 / (std::f64::consts::LN_10 * ddb) - a / df).clamp(0.0, 1.0);
+            let prod = |t| (a + df * t) * 10.0f64.powf((b + ddb * t) / 20.0);
+            prod(0.0).max(prod(u)).max(prod(1.0))
+        }).fold(0.0, f64::max)
+    };
+    let oracle_prod = 10.0f64.powf(10.5 / 20.0) * max_iso(&fd, &dd) * max_iso(&fr, &dr);
+    for (label, ppm_below, max_us_for_4) in [
+        ("R11 #1 rt_branch_budget 50 ppm (4 inst)", 50.0e-6, 50.0),
+        ("R11 #1 rt_branch_budget 2 ppm full O(N0+N1) sweep (4 inst)", 2.0e-6, 350.0),
+    ] {
+        let fixed_f = ((1.0 - ppm_below) * 1.0e-5 / (oracle_prod * 0.85)) as f32;
+        let mut base_inst = graph_wide2.instruments[0].clone();
+        base_inst.base_volume_db = 10.5;
+        base_inst.fade_curves = vec![
+            FmodBoundCurve {
+                param_name: "throttle".to_string(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 0.0, y: fixed_f, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+            fd.clone(),
+            fr.clone(),
+        ];
+        base_inst.volume_db_curves = vec![dd.clone(), dr.clone()];
+        let mut g_iso = graph_wide2.clone();
+        g_iso.instruments = vec![base_inst; 4];
+        let mut rt_iso = FmodDiscreteRuntime::from_graph(&g_iso, &pool, 48_000.0).unwrap();
+        let t_iso = Instant::now();
+        let iso_counts = measure_allocs(|| {
+            for _ in 0..100 {
+                assert!(!rt_iso.trigger(&p_closed, 0.0, 0.85));
+            }
+        });
+        let per_call_us = t_iso.elapsed().as_secs_f64() * 1.0e6 / 100.0;
+        assert_zero_rt_allocs(label, iso_counts);
+        assert!(
+            per_call_us < max_us_for_4,
+            "{label} must stay < {max_us_for_4:.0} us/trigger (0.667 ms budget!), took {per_call_us:.2} us"
+        );
+    }
 }
