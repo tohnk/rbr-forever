@@ -1220,4 +1220,67 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         uns_median_us < 400.0,
         "R13 #6 32x4x16x2048 unsorted fixed knots median must stay < 400 us (was 3461.8 us!), took {uns_median_us:.1} us"
     );
+
+    // (f) Sol R14 #5 (`nonfinite_rt`): one `NaN` coordinate inside a 2048-point CURV or MAP MUST
+    //     STILL execute via `UnsortedLookup` in < 450 us median (was 6.76/7.10 ms!) with 0/0/0 RT allocs!
+    for is_map in [false, true] {
+        let mut nf_pts: Vec<FmodCurvePoint> = (0..2048)
+            .map(|i| FmodCurvePoint {
+                x: i as f32 / 2047.0,
+                y: if i == 0 { 0.0 } else { -74.0 },
+                shape: 0.0,
+                point_type: 0,
+            })
+            .collect();
+        nf_pts.swap(1, 2);
+        nf_pts[3].x = f32::NAN;
+        let fixed_nf = if is_map {
+            FmodBoundCurve {
+                param_name: "throttle".to_string(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: Some(rbr_formats::fmod_studio::FmodMap {
+                    points: nf_pts.iter().map(|p| (p.x, p.y)).collect(),
+                }),
+            }
+        } else {
+            FmodBoundCurve {
+                param_name: "throttle".to_string(),
+                curve: FmodCurve { points: nf_pts },
+                map: None,
+            }
+        };
+        let mut nf_inst = g_uns.instruments[0].clone();
+        nf_inst.gain_paths = (0..16)
+            .map(|i| rbr_formats::fmod_studio::FmodGainPath {
+                base_volume_db: 0.001 * i as f32,
+                volume_db_curves: vec![fixed_nf.clone()],
+            })
+            .collect();
+        let mut g_nf = g_uns.clone();
+        g_nf.instruments = vec![nf_inst; 4];
+        let mut rt_nf = FmodDiscreteRuntime::from_graph(&g_nf, &pool, 48_000.0).unwrap();
+        let mut nf_samples = [0.0f64; 11];
+        for sample in &mut nf_samples {
+            let t0 = Instant::now();
+            let c = measure_allocs(|| {
+                for _ in 0..MAX_COMMANDS_PER_BLOCK {
+                    assert!(!rt_nf.trigger(&p_uns_closed, 0.0, 0.85));
+                }
+            });
+            *sample = t0.elapsed().as_secs_f64() * 1.0e6;
+            assert_zero_rt_allocs("R14 #5 32x4x16x2048 NaN-knot burst", c);
+        }
+        nf_samples.sort_by(f64::total_cmp);
+        let nf_median_us = nf_samples[5];
+        assert!(
+            nf_median_us < 450.0,
+            "R14 #5 32x4x16x2048 NaN-knot {} median must stay < 450 us (was 6.76/7.10 ms!), took {nf_median_us:.1} us",
+            if is_map { "MAP" } else { "CURV" }
+        );
+    }
 }

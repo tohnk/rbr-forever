@@ -1194,60 +1194,96 @@ enum UnsortedInterval {
     Seg(u32),
 }
 
-/// Exact `O(log K)` evaluation index for unsorted curves or maps with all-finite `x` knots,
-/// built once at load time in `O(K log K)` via a linear prefix-claim sweep. Bit-for-bit
-/// identical to sequential `FmodCurve::eval` / `FmodMap::eval` on every `f32` input.
+/// Exact `O(log K)` evaluation index for unsorted curves or maps (including tables with `NaN` or
+/// `±Inf` knot coordinates), built once at load time in `O(K log K)` via a linear prefix-claim
+/// sweep over sorted finite knots. Bit-for-bit identical to sequential `FmodCurve::eval` /
+/// `FmodMap::eval` on every `f32` input.
 #[derive(Debug, Clone)]
 struct UnsortedLookup {
+    /// Sorted unique finite knot `x` coordinates (`len == M`).
     xs: Vec<f32>,
+    /// Exact return value at `x == xs[k]` (`len == M`).
     knot_y: Vec<f32>,
+    /// Action on open intervals `(-Inf, xs[0])`, `(xs[0], xs[1])`, ..., `(xs[M-1], +Inf)` (`len == M + 1`).
     open_action: Vec<UnsortedInterval>,
 }
 
 impl UnsortedLookup {
     fn for_curve(curve: &rbr_formats::fmod_studio::FmodCurve) -> Option<Self> {
         let pts = &curve.points;
-        if pts.len() < 2 || !pts.iter().all(|p| p.x.is_finite()) {
+        if pts.len() < 2 {
             return None;
         }
         let first_x = pts[0].x;
         let last_x = pts[pts.len() - 1].x;
-        if first_x > last_x {
-            // `x < first_x` or `x > last_x` always fires before scanning any segment.
+        let first_y = pts[0].y;
+        let last_y = pts[pts.len() - 1].y;
+        // If `first_x == +Inf` or `last_x == -Inf` or finite `first_x > last_x`, one of the two
+        // early exits (`x < first_x` / `x > last_x`) always fires for every finite `x`.
+        if first_x == f32::INFINITY
+            || last_x == f32::NEG_INFINITY
+            || (first_x.is_finite() && last_x.is_finite() && first_x > last_x)
+        {
             return Some(Self {
                 xs: Vec::new(),
                 knot_y: Vec::new(),
                 open_action: Vec::new(),
             });
         }
-        let mut xs: Vec<f32> = pts.iter().map(|p| p.x).collect();
+        let mut xs: Vec<f32> = pts.iter().filter_map(|p| p.x.is_finite().then_some(p.x)).collect();
         xs.sort_unstable_by(f32::total_cmp);
         xs.dedup();
         let m = xs.len();
-        let first_y = pts[0].y;
-        let last_y = pts[pts.len() - 1].y;
-        let first_idx = xs.partition_point(|&v| v < first_x);
-        let last_idx = xs.partition_point(|&v| v < last_x);
+
+        let (mut knot_p, mut open_p) = if first_x.is_finite() {
+            let fi = xs.partition_point(|&v| v < first_x);
+            (fi, fi + 1)
+        } else {
+            (0, 0)
+        };
+        let (last_knot_end, last_open_end) = if last_x.is_finite() {
+            let li = xs.partition_point(|&v| v < last_x);
+            (li + 1, li + 1)
+        } else {
+            (m, m + 1)
+        };
 
         let mut knot_y = vec![last_y; m];
-        for slot in &mut knot_y[..first_idx] {
+        for slot in &mut knot_y[..knot_p.min(m)] {
             *slot = first_y;
         }
-        let mut open_action = vec![UnsortedInterval::Const(last_y); m.saturating_sub(1)];
-        let open_prefix = first_idx.min(open_action.len());
-        for slot in &mut open_action[..open_prefix] {
+        let mut open_action = vec![UnsortedInterval::Const(last_y); m + 1];
+        for slot in &mut open_action[..open_p.min(m + 1)] {
             *slot = UnsortedInterval::Const(first_y);
         }
 
-        let mut knot_p = first_idx;
-        let mut open_p = first_idx;
         for i in 0..pts.len() - 1 {
             let p0 = pts[i];
             let p1 = pts[i + 1];
+            if p1.x.is_nan() || p1.x == f32::NEG_INFINITY {
+                continue;
+            }
             let dx = p1.x - p0.x;
-            let r = xs.partition_point(|&v| v < p1.x);
+            if p1.x == f32::INFINITY {
+                if last_open_end > open_p {
+                    for slot in &mut open_action[open_p..last_open_end] {
+                        *slot = UnsortedInterval::Seg(i as u32);
+                    }
+                }
+                if knot_p < last_knot_end {
+                    for k in knot_p..last_knot_end {
+                        knot_y[k] = if xs[k] == p0.x {
+                            p0.y
+                        } else {
+                            curve.eval_segment(i, xs[k])
+                        };
+                    }
+                }
+                break;
+            }
 
-            let open_end = r.min(last_idx);
+            let r = xs.partition_point(|&v| v < p1.x);
+            let open_end = (r + 1).min(last_open_end);
             if open_end > open_p {
                 let act = if dx <= 0.0 {
                     UnsortedInterval::Const(p0.y)
@@ -1260,8 +1296,8 @@ impl UnsortedLookup {
                 open_p = open_end;
             }
 
-            if r >= knot_p && knot_p <= last_idx {
-                let strict_end = r.min(last_idx + 1);
+            if r >= knot_p && knot_p < last_knot_end {
+                let strict_end = r.min(last_knot_end);
                 for k in knot_p..strict_end {
                     knot_y[k] = if dx <= 0.0 || xs[k] == p0.x {
                         p0.y
@@ -1270,7 +1306,7 @@ impl UnsortedLookup {
                     };
                 }
                 knot_p = strict_end;
-                if r == knot_p && r <= last_idx {
+                if r == knot_p && r < last_knot_end {
                     if dx <= 0.0 {
                         let cont = pts
                             .get(i + 2)
@@ -1298,46 +1334,77 @@ impl UnsortedLookup {
 
     fn for_map(map: &rbr_formats::fmod_studio::FmodMap) -> Option<Self> {
         let pts = &map.points;
-        if pts.len() < 2 || !pts.iter().all(|&(x, _)| x.is_finite()) {
+        if pts.len() < 2 {
             return None;
         }
         let first_x = pts[0].0;
         let last_x = pts[pts.len() - 1].0;
-        if first_x > last_x {
+        let first_y = pts[0].1;
+        let last_y = pts[pts.len() - 1].1;
+        if first_x == f32::INFINITY
+            || last_x == f32::NEG_INFINITY
+            || (first_x.is_finite() && last_x.is_finite() && first_x > last_x)
+        {
             return Some(Self {
                 xs: Vec::new(),
                 knot_y: Vec::new(),
                 open_action: Vec::new(),
             });
         }
-        let mut xs: Vec<f32> = pts.iter().map(|&(x, _)| x).collect();
+        let mut xs: Vec<f32> = pts.iter().filter_map(|&(x, _)| x.is_finite().then_some(x)).collect();
         xs.sort_unstable_by(f32::total_cmp);
         xs.dedup();
         let m = xs.len();
-        let first_y = pts[0].1;
-        let last_y = pts[pts.len() - 1].1;
-        let first_idx = xs.partition_point(|&v| v < first_x);
-        let last_idx = xs.partition_point(|&v| v < last_x);
+
+        let (mut knot_p, mut open_p) = if first_x.is_finite() {
+            let fi = xs.partition_point(|&v| v < first_x);
+            (fi, fi + 1)
+        } else {
+            (0, 0)
+        };
+        let (last_knot_end, last_open_end) = if last_x.is_finite() {
+            let li = xs.partition_point(|&v| v < last_x);
+            (li + 1, li + 1)
+        } else {
+            (m, m + 1)
+        };
 
         let mut knot_y = vec![last_y; m];
-        for slot in &mut knot_y[..first_idx] {
+        for slot in &mut knot_y[..knot_p.min(m)] {
             *slot = first_y;
         }
-        let mut open_action = vec![UnsortedInterval::Const(last_y); m.saturating_sub(1)];
-        let open_prefix = first_idx.min(open_action.len());
-        for slot in &mut open_action[..open_prefix] {
+        let mut open_action = vec![UnsortedInterval::Const(last_y); m + 1];
+        for slot in &mut open_action[..open_p.min(m + 1)] {
             *slot = UnsortedInterval::Const(first_y);
         }
 
-        let mut knot_p = first_idx;
-        let mut open_p = first_idx;
         for i in 0..pts.len() - 1 {
             let (x0, y0) = pts[i];
             let (x1, y1) = pts[i + 1];
+            if x1.is_nan() || x1 == f32::NEG_INFINITY {
+                continue;
+            }
             let dx = x1 - x0;
-            let r = xs.partition_point(|&v| v < x1);
+            if x1 == f32::INFINITY {
+                if last_open_end > open_p {
+                    for slot in &mut open_action[open_p..last_open_end] {
+                        *slot = UnsortedInterval::Seg(i as u32);
+                    }
+                }
+                if knot_p < last_knot_end {
+                    for k in knot_p..last_knot_end {
+                        knot_y[k] = if xs[k] == x0 {
+                            y0
+                        } else {
+                            map.eval_segment(i, xs[k])
+                        };
+                    }
+                }
+                break;
+            }
 
-            let open_end = r.min(last_idx);
+            let r = xs.partition_point(|&v| v < x1);
+            let open_end = (r + 1).min(last_open_end);
             if open_end > open_p {
                 let act = if dx <= 0.0 {
                     UnsortedInterval::Const(y0)
@@ -1350,8 +1417,8 @@ impl UnsortedLookup {
                 open_p = open_end;
             }
 
-            if r >= knot_p && knot_p <= last_idx {
-                let strict_end = r.min(last_idx + 1);
+            if r >= knot_p && knot_p < last_knot_end {
+                let strict_end = r.min(last_knot_end);
                 for k in knot_p..strict_end {
                     knot_y[k] = if dx <= 0.0 || xs[k] == x0 {
                         y0
@@ -1360,7 +1427,7 @@ impl UnsortedLookup {
                     };
                 }
                 knot_p = strict_end;
-                if r == knot_p && r <= last_idx {
+                if r == knot_p && r < last_knot_end {
                     if dx <= 0.0 {
                         let cont = pts
                             .get(i + 2)
@@ -1406,10 +1473,10 @@ impl UnsortedLookup {
         if pos < self.xs.len() && self.xs[pos] == x {
             return self.knot_y[pos];
         }
-        if pos == 0 || pos > self.open_action.len() {
+        let Some(&action) = self.open_action.get(pos) else {
             return last.y;
-        }
-        match self.open_action[pos - 1] {
+        };
+        match action {
             UnsortedInterval::Const(y) => y,
             UnsortedInterval::Seg(i) => curve.eval_segment(i as usize, x),
         }
@@ -1435,10 +1502,10 @@ impl UnsortedLookup {
         if pos < self.xs.len() && self.xs[pos] == x {
             return self.knot_y[pos];
         }
-        if pos == 0 || pos > self.open_action.len() {
+        let Some(&action) = self.open_action.get(pos) else {
             return last.1;
-        }
-        match self.open_action[pos - 1] {
+        };
+        match action {
             UnsortedInterval::Const(y) => y,
             UnsortedInterval::Seg(i) => map.eval_segment(i as usize, x),
         }
@@ -1466,7 +1533,11 @@ fn map_seg_interior_max(map: &rbr_formats::fmod_studio::FmodMap, i: usize) -> f3
     let a = map.eval_segment(i, x_lo);
     let b = map.eval_segment(i, x_hi);
     if !a.is_finite() || !b.is_finite() {
-        return f32::MAX;
+        return if a == f32::INFINITY || b == f32::INFINITY {
+            f32::MAX
+        } else {
+            a.max(b)
+        };
     }
     a.max(b)
 }
@@ -1485,13 +1556,50 @@ fn map_global_upper_bound(map: &rbr_formats::fmod_studio::FmodMap) -> f32 {
     best
 }
 
+/// Sound global upper bound across all reachable outputs of an unmapped `FmodCurve` (knots +
+/// IEEE-754 `p0.y + (p1.y - p0.y) * u` interpolation overshoot/overflow on every finite-y segment).
+fn curve_global_upper_bound(curve: &rbr_formats::fmod_studio::FmodCurve) -> f32 {
+    let mut best = curve
+        .points
+        .iter()
+        .filter_map(|p| p.y.is_finite().then_some(p.y))
+        .fold(f32::NEG_INFINITY, f32::max);
+    for w in curve.points.windows(2) {
+        let (y0, y1) = (w[0].y, w[1].y);
+        if !y0.is_finite() || !y1.is_finite() {
+            continue;
+        }
+        let dy = y1 - y0;
+        if !dy.is_finite() {
+            if y1 > y0 {
+                return f32::MAX;
+            }
+            continue;
+        }
+        // For any `u in [0, 1]`, `fl(y0 + fl(dy * u)) <= max(y0, fl(y0 + dy))` by IEEE-754 monotonicity.
+        let end = y0 + dy;
+        if end.is_finite() {
+            best = best.max(end);
+        } else if dy > 0.0 {
+            return f32::MAX;
+        }
+    }
+    best
+}
+
 /// Compiled automation curve evaluating in `O(log K)` for BOTH sorted and unsorted knot tables
-/// while preserving bit-for-bit identical sequential scan semantics (Sol R8 #4, R13 #6).
+/// (including curves/maps with `NaN`/`±Inf` coordinates) while preserving bit-for-bit identical
+/// sequential scan semantics (Sol R8 #4, R13 #6, R14 #5).
 #[derive(Debug, Clone)]
 struct CompiledBoundCurve {
     inner: FmodBoundCurve,
     curve_sorted: bool,
     map_sorted: bool,
+    /// True iff all curve knots have finite `(x, y, shape)` and every adjacent `(dx, dy)` is finite
+    /// so interior `NaN` (e.g. `point_type == 1` with `shape = NaN`) cannot hide behind finite endpoints.
+    all_segments_well_behaved: bool,
+    /// Cached global finite upper bound (`f32::NEG_INFINITY` if none), making fallback `O(1)`.
+    cached_global_ub: f32,
     curve_unsorted: Option<UnsortedLookup>,
     map_unsorted: Option<UnsortedLookup>,
 }
@@ -1503,6 +1611,23 @@ impl CompiledBoundCurve {
             .map
             .as_ref()
             .is_some_and(rbr_formats::fmod_studio::FmodMap::is_sorted_x);
+        let all_segments_well_behaved = inner
+            .curve
+            .points
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite() && p.shape.is_finite())
+            && inner
+                .curve
+                .points
+                .windows(2)
+                .all(|w| (w[1].x - w[0].x).is_finite() && (w[1].y - w[0].y).is_finite());
+        let cached_global_ub = if let Some(m) = &inner.map
+            && !m.points.is_empty()
+        {
+            map_global_upper_bound(m)
+        } else {
+            curve_global_upper_bound(&inner.curve)
+        };
         let curve_unsorted = if !curve_sorted {
             UnsortedLookup::for_curve(&inner.curve)
         } else {
@@ -1517,6 +1642,8 @@ impl CompiledBoundCurve {
             inner,
             curve_sorted,
             map_sorted,
+            all_segments_well_behaved,
+            cached_global_ub,
             curve_unsorted,
             map_unsorted,
         }
@@ -1554,33 +1681,21 @@ impl CompiledBoundCurve {
         }
     }
 
+    /// Cached `O(1)` sound global upper bound across all finite curve/map outputs (including `f32`
+    /// interpolation overshoot on both curves and maps, plus fallback).
     #[inline]
-    fn all_knots_finite_x(&self) -> bool {
-        self.inner.curve.points.iter().all(|p| p.x.is_finite())
-    }
-
-    /// Sound global upper bound across all finite curve/map outputs (including `f32` map
-    /// interpolation overshoot and fallback for malformed/non-finite curves).
     fn global_upper_bound(&self, fallback: f32) -> f32 {
-        if let Some(m) = &self.inner.map
-            && !m.points.is_empty()
-        {
-            let ub = map_global_upper_bound(m);
-            return if ub.is_finite() { ub } else { fallback };
+        if self.cached_global_ub.is_finite() {
+            self.cached_global_ub
+        } else {
+            fallback
         }
-        let max_y = self
-            .inner
-            .curve
-            .points
-            .iter()
-            .filter_map(|p| p.y.is_finite().then_some(p.y))
-            .fold(f32::NEG_INFINITY, f32::max);
-        if max_y.is_finite() { max_y } else { fallback }
     }
 
     /// If `[x_lo, x_hi]` lies inside a single finite linear (`shape == 0`) piece of a sorted,
     /// unmapped curve, returns `Some((y_lo_exact_f64, y_hi_exact_f64, max_f32_abs_err))` such that
-    /// `|eval_f32(x) - (y_lo + (y_hi - y_lo) * s)| <= max_f32_abs_err` for all `x in [x_lo, x_hi]`.
+    /// `|eval_f32(x) - (y_lo + (y_hi - y_lo) * s)| <= max_f32_abs_err` for all `x in [x_lo, x_hi]`,
+    /// including subnormal ordinates.
     fn linear_segment_f64(&self, x_lo: f32, x_hi: f32) -> Option<(f64, f64, f64)> {
         if !self.curve_sorted || self.inner.map.is_some() {
             return None;
@@ -1624,9 +1739,9 @@ impl CompiledBoundCurve {
         let y0 = f64::from(p0.y) + dy * t0;
         let y1 = f64::from(p0.y) + dy * t1;
         // Exact IEEE-754 worst-case error of `fl(p0.y + fl(fl(p1.y - p0.y) * fl(fl(x - p0.x) / fl(p1.x - p0.x))))`
-        // over `t in [0, 1]` is `<= 6.7 * eps * max(|p0.y|, |p1.y|)`; `8.0 * eps * max` encloses with margin.
+        // over `t in [0, 1]`, plus `f32::MIN_POSITIVE` to enclose all subnormal ordinates.
         let m = f64::from(p0.y).abs().max(f64::from(p1.y).abs());
-        let err = 8.0 * f64::from(f32::EPSILON) * m;
+        let err = 8.0 * f64::from(f32::EPSILON) * m + f64::from(f32::MIN_POSITIVE);
         Some((y0, y1, err))
     }
 }
@@ -1830,6 +1945,21 @@ impl<'a> MapRangeMax<'a> {
                 *best = best.max(v);
             }
         };
+        let observe_partial = |best: &mut f32, x: f32, seg_idx: Option<usize>| {
+            let v = self.map.eval_sorted(x);
+            if v.is_finite() {
+                *best = best.max(v);
+            } else if v == f32::INFINITY
+                && let Some(si) = seg_idx
+                && let Some(&(_, y0)) = self.map.points.get(si)
+                && let Some(&(_, y1)) = self.map.points.get(si + 1)
+                && y0.is_finite()
+                && y1.is_finite()
+            {
+                // Finite segment crossed `f32::MAX` into `+Inf`; finite outputs up to `f32::MAX` exist.
+                *best = f32::MAX;
+            }
+        };
         observe(&mut best, ymin);
         observe(&mut best, ymax);
         if ymin >= ymax {
@@ -1841,14 +1971,14 @@ impl<'a> MapRangeMax<'a> {
             let a = next_up_f32(ymin);
             let b = next_down_f32(ymax);
             if a <= b {
-                if lo_idx > 0
-                    && lo_idx < n
-                    && !(self.map.points[lo_idx].1 - self.map.points[lo_idx - 1].1).is_finite()
+                let seg = (lo_idx > 0 && lo_idx < n).then(|| lo_idx - 1);
+                if let Some(si) = seg
+                    && !(self.map.points[si + 1].1 - self.map.points[si].1).is_finite()
                 {
-                    best = best.max(map_seg_interior_max(self.map, lo_idx - 1));
+                    best = best.max(map_seg_interior_max(self.map, si));
                 }
-                observe(&mut best, a);
-                observe(&mut best, b);
+                observe_partial(&mut best, a, seg);
+                observe_partial(&mut best, b, seg);
             }
             return best;
         }
@@ -1856,13 +1986,14 @@ impl<'a> MapRangeMax<'a> {
         let la = next_up_f32(ymin);
         let lb = next_down_f32(self.map.points[lo_idx].0);
         if la <= lb {
-            if lo_idx > 0
-                && !(self.map.points[lo_idx].1 - self.map.points[lo_idx - 1].1).is_finite()
+            let seg = (lo_idx > 0).then(|| lo_idx - 1);
+            if let Some(si) = seg
+                && !(self.map.points[si + 1].1 - self.map.points[si].1).is_finite()
             {
-                best = best.max(map_seg_interior_max(self.map, lo_idx - 1));
+                best = best.max(map_seg_interior_max(self.map, si));
             }
-            observe(&mut best, la);
-            observe(&mut best, lb);
+            observe_partial(&mut best, la, seg);
+            observe_partial(&mut best, lb, seg);
         }
         // Exact knot `x_{lo_idx}`.
         observe(&mut best, self.map.points[lo_idx].0);
@@ -1872,13 +2003,14 @@ impl<'a> MapRangeMax<'a> {
         let ra = next_up_f32(self.map.points[hi_idx - 1].0);
         let rb = next_down_f32(ymax);
         if ra <= rb {
-            if hi_idx < n
-                && !(self.map.points[hi_idx].1 - self.map.points[hi_idx - 1].1).is_finite()
+            let seg = (hi_idx < n).then(|| hi_idx - 1);
+            if let Some(si) = seg
+                && !(self.map.points[si + 1].1 - self.map.points[si].1).is_finite()
             {
-                best = best.max(map_seg_interior_max(self.map, hi_idx - 1));
+                best = best.max(map_seg_interior_max(self.map, si));
             }
-            observe(&mut best, ra);
-            observe(&mut best, rb);
+            observe_partial(&mut best, ra, seg);
+            observe_partial(&mut best, rb, seg);
         }
         best
     }
@@ -1893,9 +2025,10 @@ struct LiveParamBound {
     /// Upper bound on `sum |db_i|` across all curves of this live parameter on any non-dead
     /// coordinate (bounds worst-case `f32` summation reassociation error in `eval_gain`).
     max_abs_db: f64,
-    /// Unclamped `f64` upper bound on `fade(x) * 10^(db(x)/20)` across all non-dead segments
-    /// (`f64::INFINITY` when `|db| >= 5000` so extreme dB never underflows/overflows).
-    max_prod: f64,
+    /// Unclamped log-space (`dB`) upper bound on `20 * log10(fade(x)) + db(x)` across all non-dead
+    /// segments. Composing in log space prevents transient `f64` underflow/overflow when large
+    /// negative and positive dB groups cancel across parameters (Sol R14 #4).
+    max_prod_db: f64,
 }
 
 impl Default for LiveParamBound {
@@ -1904,7 +2037,7 @@ impl Default for LiveParamBound {
             max_fade: 1.0,
             max_db: 0.0,
             max_abs_db: 0.0,
-            max_prod: 1.0,
+            max_prod_db: 0.0,
         }
     }
 }
@@ -1939,14 +2072,15 @@ fn curve_segment_ub(
     x_hi: f32,
     fallback: f32,
 ) -> f32 {
-    if !c.all_knots_finite_x() {
+    if !c.all_segments_well_behaved {
+        // Non-finite knot coordinates/ordinates/shapes (including `point_type == 1` with `shape = NaN`
+        // where endpoints stay finite while the interior yields `NaN`) or `dx`/`dy` overflow fall back
+        // in `O(1)` to the precomputed global upper bound.
         return c.global_upper_bound(fallback).max(fallback);
     }
     let y_lo = c.eval_raw(x_lo);
     let y_hi = c.eval_raw(x_hi);
     if !y_lo.is_finite() || !y_hi.is_finite() {
-        // Non-finite raw output (e.g. `shape = NaN` or overflow) maps to `map.points[0].1` when a
-        // map is present, or `fallback` when unmapped; `global_upper_bound` encloses both safely.
         return c.global_upper_bound(fallback).max(fallback);
     }
     let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
@@ -1966,11 +2100,13 @@ fn curve_segment_ub(
 }
 
 #[inline]
-fn prod_bound_f64(fade: f64, db: f64) -> f64 {
-    if !fade.is_finite() || !db.is_finite() || db.abs() >= 5000.0 {
+fn prod_db_f64(fade: f64, db: f64) -> f64 {
+    if !fade.is_finite() || !db.is_finite() {
         f64::INFINITY
+    } else if fade <= 0.0 {
+        f64::NEG_INFINITY
     } else {
-        fade * 10.0f64.powf(db / 20.0)
+        20.0 * fade.log10() + db
     }
 }
 
@@ -2054,7 +2190,7 @@ impl DiscreteRuntimeInstrument {
             let mut max_fade = 0.0f64;
             let mut max_db = f64::NEG_INFINITY;
             let mut max_abs_db = 0.0f64;
-            let mut max_prod = 0.0f64;
+            let mut max_prod_db = f64::NEG_INFINITY;
 
             for &bp in &bps {
                 let mut f = 1.0f64;
@@ -2086,7 +2222,7 @@ impl DiscreteRuntimeInstrument {
                     max_fade = max_fade.max(f);
                     max_db = max_db.max(db);
                     max_abs_db = max_abs_db.max(abs_db);
-                    max_prod = max_prod.max(prod_bound_f64(f, db));
+                    max_prod_db = max_prod_db.max(prod_db_f64(f, db));
                 }
             }
 
@@ -2138,15 +2274,15 @@ impl DiscreteRuntimeInstrument {
                 max_db = max_db.max(seg_db_ub);
                 max_abs_db = max_abs_db.max(seg_abs_db);
 
-                // Exact closed-form analytical product bound for a single linear unmapped `(fade, db)`
+                // Exact closed-form log-space product bound for a single linear unmapped `(fade, db)`
                 // pair enclosing worst-case IEEE-754 `f32` linear-interpolation rounding directly.
-                let seg_prod = if single_unmapped_pair
+                let seg_prod_db = if single_unmapped_pair
                     && let Some((f0_ex, f1_ex, f_err)) = fades[0].linear_segment_f64(x_lo, x_hi)
                     && let Some((d0_ex, d1_ex, d_err)) = vols[0].linear_segment_f64(x_lo, x_hi)
                     && (0.0..=1.0).contains(&f0_ex)
                     && (0.0..=1.0).contains(&f1_ex)
-                    && (d0_ex + d_err).abs() < 5000.0
-                    && (d1_ex + d_err).abs() < 5000.0
+                    && (d0_ex + d_err).is_finite()
+                    && (d1_ex + d_err).is_finite()
                 {
                     let a0 = (f0_ex + f_err).min(1.0 + f_err);
                     let a1 = (f1_ex + f_err).min(1.0 + f_err);
@@ -2154,23 +2290,23 @@ impl DiscreteRuntimeInstrument {
                     let b1 = d1_ex + d_err;
                     let df = a1 - a0;
                     let dd = b1 - b0;
-                    let mut pmax = (a0 * 10.0f64.powf(b0 / 20.0)).max(a1 * 10.0f64.powf(b1 / 20.0));
+                    let mut pmax_db = prod_db_f64(a0, b0).max(prod_db_f64(a1, b1));
                     if df.abs() > 1e-12 && dd.abs() > 1e-12 {
                         let u = (-20.0 / (std::f64::consts::LN_10 * dd) - a0 / df).clamp(0.0, 1.0);
-                        pmax = pmax.max((a0 + df * u) * 10.0f64.powf((b0 + dd * u) / 20.0));
+                        pmax_db = pmax_db.max(prod_db_f64(a0 + df * u, b0 + dd * u));
                     }
-                    pmax * (1.0 + 1.0e-12)
+                    pmax_db + 1.0e-9
                 } else {
-                    prod_bound_f64(seg_fade_ub, seg_db_ub)
+                    prod_db_f64(seg_fade_ub, seg_db_ub)
                 };
-                max_prod = max_prod.max(seg_prod);
+                max_prod_db = max_prod_db.max(seg_prod_db);
             }
 
             bounds.inst_bounds[lp.index()] = any_alive.then_some(LiveParamBound {
                 max_fade,
                 max_db,
                 max_abs_db,
-                max_prod,
+                max_prod_db,
             });
         }
 
@@ -2312,11 +2448,7 @@ impl DiscreteRuntimeInstrument {
 
         let mut max_db = fixed_db;
         let mut max_fade = fixed_fade;
-        let mut max_prod = if fixed_db.is_finite() && fixed_db.abs() < 5000.0 {
-            10.0f64.powf(fixed_db / 20.0) * fixed_fade
-        } else {
-            f64::INFINITY
-        };
+        let mut max_prod_db = prod_db_f64(fixed_fade, fixed_db);
         for bound_opt in self.live_bounds.inst_bounds {
             let Some(b) = bound_opt else {
                 return false;
@@ -2324,10 +2456,10 @@ impl DiscreteRuntimeInstrument {
             max_db += b.max_db;
             abs_db_sum += b.max_abs_db;
             max_fade *= b.max_fade;
-            if max_prod.is_finite() && b.max_prod.is_finite() {
-                max_prod *= b.max_prod;
+            if max_prod_db.is_finite() && b.max_prod_db.is_finite() {
+                max_prod_db += b.max_prod_db;
             } else {
-                max_prod = f64::INFINITY;
+                max_prod_db = f64::INFINITY;
             }
         }
         if !abs_db_sum.is_finite() || abs_db_sum > 1.0e30 {
@@ -2395,12 +2527,14 @@ impl DiscreteRuntimeInstrument {
 
         let eg = f64::from(extra_gain);
         let box_ub = 10.0f64.powf(max_db_ub.clamp(-80.0, 12.0) / 20.0) * max_fade_ub * route_ub * eg;
-        let db_err_lin = if inst_db_err < 5000.0 {
-            10.0f64.powf(inst_db_err / 20.0)
-        } else {
+        let total_prod_db = max_prod_db + inst_db_err + 20.0 * fade_guard.log10() + 1.0e-9;
+        let prod_ub = if !total_prod_db.is_finite() || total_prod_db >= 5000.0 {
             f64::INFINITY
+        } else if total_prod_db <= -5000.0 {
+            0.0
+        } else {
+            10.0f64.powf(total_prod_db / 20.0) * route_ub * eg
         };
-        let prod_ub = max_prod * db_err_lin * fade_guard * route_ub * eg;
         let gain_ub = if prod_ub.is_finite() {
             box_ub.min(prod_ub)
         } else {
@@ -2732,7 +2866,6 @@ impl FmodDiscreteRuntime {
             return;
         }
         let mut newest_promoted: Option<(u64, FmodEvalParams)> = None;
-        let mut newest_audible: Option<(u64, FmodEvalParams)> = None;
         let mut owner_voice_audible = false;
         for v in self.active_voices.iter_mut().flatten() {
             let was_audible = v.gain > 1e-5;
@@ -2746,24 +2879,17 @@ impl FmodDiscreteRuntime {
                 if v.trigger_gen == self.bus_owner_gen {
                     owner_voice_audible = true;
                 }
-                if newest_audible.is_none_or(|(g, _)| v.trigger_gen > g) {
-                    newest_audible = Some((v.trigger_gen, v.trigger_params));
-                }
                 if !was_audible && newest_promoted.is_none_or(|(g, _)| v.trigger_gen > g) {
                     newest_promoted = Some((v.trigger_gen, v.trigger_params));
                 }
             }
         }
-        // Promote a virtual voice's bus controls once it becomes audible (if newer than the
-        // current bus owner, or once the previous bus owner has no remaining audible voices),
-        // while keeping silent virtual voices completely isolated from active DSP tails.
+        // Only a voice newly promoted from virtual-silent to audible may adopt bus controls:
+        // either when it is newer than the current bus owner, or when no audible owner voice
+        // or live DSP tail remains. Already-audible older voices never reclaim ownership from
+        // a newer trigger's active echo/reverb tail (Sol R14 #1).
         if let Some((tgen, params)) = newest_promoted
-            && (tgen > self.bus_owner_gen || !owner_voice_audible)
-        {
-            self.bus_owner_gen = tgen;
-            self.last_trigger_params = params;
-        } else if !owner_voice_audible
-            && let Some((tgen, params)) = newest_audible
+            && (tgen > self.bus_owner_gen || (!owner_voice_audible && !self.tail_active))
         {
             self.bus_owner_gen = tgen;
             self.last_trigger_params = params;
@@ -4578,16 +4704,27 @@ mod unsorted_lookup_tests {
             }
         }
 
-        // Randomized unsorted curves + unsorted maps with duplicate x, steps, and shapes.
-        let xs_palette = [-2.0f32, -0.0, 0.0, 1.0, 2.0, 3.0, 5.0, 8.0];
+        // Randomized unsorted curves + unsorted maps with duplicate x, steps, shapes, AND non-finite x (`NaN`, `±Inf`).
+        let xs_palette = [
+            f32::NEG_INFINITY,
+            -f32::MAX,
+            -2.0f32,
+            -0.0,
+            0.0,
+            1.0,
+            5.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ];
         let shapes = [0.0f32, 0.4, -0.4, f32::NAN];
-        for case in 0..32 {
+        for case in 0..48 {
             let len = 2 + (next_u32() as usize % 9);
             let mut pts = Vec::with_capacity(len);
             for _ in 0..len {
                 let x = xs_palette[next_u32() as usize % xs_palette.len()];
                 let y = ((next_u32() % 21) as f32 - 10.0) * 0.5;
-                let shape = if case < 8 {
+                let shape = if case < 16 {
                     0.0
                 } else {
                     shapes[next_u32() as usize % shapes.len()]
@@ -4598,7 +4735,7 @@ mod unsorted_lookup_tests {
             let mlen = 2 + (next_u32() as usize % 6);
             let mut mpts = Vec::with_capacity(mlen);
             for _ in 0..mlen {
-                let mx = ((next_u32() % 9) as f32 - 4.0) * 1.25;
+                let mx = xs_palette[next_u32() as usize % xs_palette.len()];
                 let my = ((next_u32() % 17) as f32 - 8.0) * 0.25;
                 mpts.push((mx, my));
             }
@@ -4609,7 +4746,7 @@ mod unsorted_lookup_tests {
                 map: Some(FmodMap { points: mpts }),
             };
             let compiled = CompiledBoundCurve::from_bound(bc.clone());
-            for &x in &xs_palette {
+            for &x in &[-f32::MAX, -2.0f32, -0.0, 0.0, 1.0, 5.0, f32::MAX * 0.75, f32::MAX] {
                 for q in [next_down_f32(x), x, next_up_f32(x), x + 0.37] {
                     assert_f32_exact(
                         compiled.eval(q),
@@ -4620,8 +4757,38 @@ mod unsorted_lookup_tests {
                 }
             }
             assert_f32_exact(compiled.eval(f32::NAN), bc.eval(f32::NAN), has_powf, "rand NaN");
-            assert_f32_exact(compiled.eval(-100.0), bc.eval(-100.0), has_powf, "rand -100");
-            assert_f32_exact(compiled.eval(100.0), bc.eval(100.0), has_powf, "rand +100");
+            assert_f32_exact(compiled.eval(f32::NEG_INFINITY), bc.eval(f32::NEG_INFINITY), has_powf, "rand -Inf");
+            assert_f32_exact(compiled.eval(f32::INFINITY), bc.eval(f32::INFINITY), has_powf, "rand +Inf");
+        }
+
+        // Sol R14 numerical limits: partial sorted MAP positive overflow & subnormal linear_segment_f64.
+        let y0 = 3.0 * 2.0_f32.powi(103);
+        let ov_map = FmodMap {
+            points: vec![(-1.0, y0), (0.25, f32::MAX)],
+        };
+        let rmq = MapRangeMax::new(&ov_map, true);
+        let ub = rmq.upper_bound(0.0, next_down_f32(0.25));
+        let witness_v = ov_map.eval_sorted(0.24);
+        assert!(witness_v.is_finite() && ub >= witness_v, "ub={ub:e} < actual={witness_v:e}");
+
+        let min_sub = f32::from_bits(1);
+        let sub_curve = CompiledBoundCurve::from_bound(FmodBoundCurve {
+            param_name: "distance".into(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: min_sub, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        });
+        for x in [0.25f32, 0.75f32] {
+            let (expected, _, margin) = sub_curve.linear_segment_f64(x, x).unwrap();
+            let actual = sub_curve.eval(x);
+            assert!(
+                (f64::from(actual) - expected).abs() <= margin,
+                "subnormal affine margin {margin:e} failed at x={x}: actual={actual:e}, expected={expected:e}"
+            );
         }
     }
 }

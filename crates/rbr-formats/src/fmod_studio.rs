@@ -132,7 +132,7 @@ impl FmodCurve {
             return p0.y;
         }
         let dx = p1.x - p0.x;
-        if dx <= 0.0 || !dx.is_finite() {
+        if dx <= 0.0 {
             return p0.y;
         }
         let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
@@ -494,7 +494,7 @@ impl FmodMap {
             return y0;
         }
         let dx = x1 - x0;
-        if dx <= 0.0 || !dx.is_finite() {
+        if dx <= 0.0 {
             return y0;
         }
         let t = ((x - x0) / dx).clamp(0.0, 1.0);
