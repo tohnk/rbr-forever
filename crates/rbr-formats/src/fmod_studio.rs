@@ -87,14 +87,25 @@ fn next_down_f32(x: f32) -> f32 {
 }
 
 impl FmodCurve {
-    /// Evaluates the curve at parameter coordinate `x` (clamped at endpoints).
-    ///
-    /// Exact right-continuous semantics at vertical steps (`p0.x == p1.x`, `dx <= 0.0`):
-    /// coordinates strictly below `step_x` evaluate the incoming segment all the way up to
-    /// `next_down_f32(step_x)`, while `x == step_x` lands on the right-most knot value at `step_x`.
-    /// Uses `O(log K)` binary search on sorted curves with an exact linear fallback.
+    /// True iff all knots have finite, non-decreasing `x` coordinates (eligible for `O(log K)`
+    /// [`Self::eval_sorted`]).
     #[must_use]
-    pub fn eval(&self, x: f32) -> f32 {
+    pub fn is_sorted_x(&self) -> bool {
+        if self.points.is_empty() {
+            return true;
+        }
+        if !self.points[0].x.is_finite() {
+            return false;
+        }
+        self.points
+            .windows(2)
+            .all(|w| w[1].x.is_finite() && w[0].x <= w[1].x)
+    }
+
+    /// Evaluates a verified non-decreasing curve in `O(log K)` time with exact right-continuous
+    /// vertical-step semantics. Callers must ensure [`Self::is_sorted_x`] is true.
+    #[must_use]
+    pub fn eval_sorted(&self, x: f32) -> f32 {
         if self.points.is_empty() {
             return 0.0;
         }
@@ -108,18 +119,45 @@ impl FmodCurve {
         if x >= last.x {
             return last.y;
         }
-        if self.points.len() > 8 {
-            let hi = self.points.partition_point(|p| p.x <= x);
-            if hi > 0 && hi < self.points.len() {
-                let p0 = self.points[hi - 1];
-                let p1 = self.points[hi];
-                let dx = p1.x - p0.x;
-                if p0.x <= x && x < p1.x && dx > 0.0 && dx.is_finite() {
-                    let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
-                    let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
-                    return p0.y + (p1.y - p0.y) * u;
-                }
-            }
+        let hi = self.points.partition_point(|p| p.x <= x);
+        if hi == 0 {
+            return self.points[0].y;
+        }
+        if hi >= self.points.len() {
+            return last.y;
+        }
+        let p0 = self.points[hi - 1];
+        let p1 = self.points[hi];
+        let dx = p1.x - p0.x;
+        if dx <= 0.0 || !dx.is_finite() {
+            return p0.y;
+        }
+        let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
+        let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
+        p0.y + (p1.y - p0.y) * u
+    }
+
+    /// Evaluates the curve at parameter coordinate `x` (clamped at endpoints).
+    ///
+    /// Exact right-continuous semantics at vertical steps (`p0.x == p1.x`, `dx <= 0.0`):
+    /// coordinates strictly below `step_x` evaluate the incoming segment all the way up to
+    /// `next_down_f32(step_x)`, while `x == step_x` lands on the right-most knot value at `step_x`.
+    /// Uses exact sequential segment scanning so unsorted knot tables preserve identical semantics
+    /// regardless of knot count.
+    #[must_use]
+    pub fn eval(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        if !x.is_finite() {
+            return self.points[0].y;
+        }
+        if self.points.len() == 1 || x < self.points[0].x {
+            return self.points[0].y;
+        }
+        let last = self.points[self.points.len() - 1];
+        if x > last.x {
+            return last.y;
         }
         for i in 0..self.points.len() - 1 {
             let p0 = self.points[i];
@@ -157,19 +195,22 @@ impl FmodCurve {
         last.y
     }
 
-    /// Bisects the boundary between `self.eval(x) < target_y` and `self.eval(x) >= target_y`
-    /// on a knot-free monotone interval `[x_lo, x_hi]` (`x_lo <= a <= b <= x_hi`).
-    ///
-    /// Crucial when a shaped curve rounds to `target_y` (e.g. `1.0`) on an entire flat plateau
-    /// before its final knot: returns the exact `f32` edge where `eval(x)` transitions from
-    /// `< target_y` to `== target_y`.
+    /// Bisects the boundary between `eval(x) < target_y` and `eval(x) >= target_y` on a knot-free
+    /// monotone interval `[x_lo, x_hi]`, using `eval_sorted` when `sorted` is true.
     #[must_use]
-    pub fn bisect_lower_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+    pub fn bisect_lower_x_for_y_with_hint(
+        &self,
+        x_lo: f32,
+        x_hi: f32,
+        target_y: f32,
+        sorted: bool,
+    ) -> (f32, f32) {
         if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
             return (x_lo, x_hi);
         }
-        let y_lo = self.eval(x_lo);
-        let y_hi = self.eval(x_hi);
+        let eval_at = |x: f32| if sorted { self.eval_sorted(x) } else { self.eval(x) };
+        let y_lo = eval_at(x_lo);
+        let y_hi = eval_at(x_hi);
         let increasing = y_hi >= y_lo;
         if increasing {
             if y_lo >= target_y {
@@ -193,7 +234,7 @@ impl FmodCurve {
             if mid <= a || mid >= b {
                 break;
             }
-            let ym = self.eval(mid);
+            let ym = eval_at(mid);
             let go_right = if increasing { ym < target_y } else { ym >= target_y };
             if go_right {
                 a = mid;
@@ -204,15 +245,22 @@ impl FmodCurve {
         (a, b)
     }
 
-    /// Bisects the boundary between `self.eval(x) <= target_y` and `self.eval(x) > target_y`
-    /// on a knot-free monotone interval `[x_lo, x_hi]` (`x_lo <= a <= b <= x_hi`).
+    /// Bisects the boundary between `eval(x) <= target_y` and `eval(x) > target_y` on a knot-free
+    /// monotone interval `[x_lo, x_hi]`, using `eval_sorted` when `sorted` is true.
     #[must_use]
-    pub fn bisect_upper_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+    pub fn bisect_upper_x_for_y_with_hint(
+        &self,
+        x_lo: f32,
+        x_hi: f32,
+        target_y: f32,
+        sorted: bool,
+    ) -> (f32, f32) {
         if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
             return (x_lo, x_hi);
         }
-        let y_lo = self.eval(x_lo);
-        let y_hi = self.eval(x_hi);
+        let eval_at = |x: f32| if sorted { self.eval_sorted(x) } else { self.eval(x) };
+        let y_lo = eval_at(x_lo);
+        let y_hi = eval_at(x_hi);
         let increasing = y_hi >= y_lo;
         if increasing {
             if y_hi <= target_y {
@@ -236,7 +284,7 @@ impl FmodCurve {
             if mid <= a || mid >= b {
                 break;
             }
-            let ym = self.eval(mid);
+            let ym = eval_at(mid);
             let go_right = if increasing { ym <= target_y } else { ym > target_y };
             if go_right {
                 a = mid;
@@ -245,6 +293,20 @@ impl FmodCurve {
             }
         }
         (a, b)
+    }
+
+    /// Bisects the boundary between `self.eval(x) < target_y` and `self.eval(x) >= target_y`
+    /// on a knot-free monotone interval `[x_lo, x_hi]` (`x_lo <= a <= b <= x_hi`).
+    #[must_use]
+    pub fn bisect_lower_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+        self.bisect_lower_x_for_y_with_hint(x_lo, x_hi, target_y, self.is_sorted_x())
+    }
+
+    /// Bisects the boundary between `self.eval(x) <= target_y` and `self.eval(x) > target_y`
+    /// on a knot-free monotone interval `[x_lo, x_hi]` (`x_lo <= a <= b <= x_hi`).
+    #[must_use]
+    pub fn bisect_upper_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+        self.bisect_upper_x_for_y_with_hint(x_lo, x_hi, target_y, self.is_sorted_x())
     }
 
     /// Alias for [`Self::bisect_lower_x_for_y`].
@@ -294,8 +356,25 @@ pub struct FmodMap {
 }
 
 impl FmodMap {
+    /// True iff all map points have finite, non-decreasing input coordinates (eligible for
+    /// `O(log M)` [`Self::eval_sorted`]).
     #[must_use]
-    pub fn eval(&self, x: f32) -> f32 {
+    pub fn is_sorted_x(&self) -> bool {
+        if self.points.is_empty() {
+            return true;
+        }
+        if !self.points[0].0.is_finite() {
+            return false;
+        }
+        self.points
+            .windows(2)
+            .all(|w| w[1].0.is_finite() && w[0].0 <= w[1].0)
+    }
+
+    /// Evaluates a verified non-decreasing transfer map in `O(log M)` time.
+    /// Callers must ensure [`Self::is_sorted_x`] is true.
+    #[must_use]
+    pub fn eval_sorted(&self, x: f32) -> f32 {
         if self.points.is_empty() {
             return if x.is_finite() { x } else { 0.0 };
         }
@@ -309,17 +388,37 @@ impl FmodMap {
         if x >= last.0 {
             return last.1;
         }
-        if self.points.len() > 8 {
-            let hi = self.points.partition_point(|&(px, _)| px <= x);
-            if hi > 0 && hi < self.points.len() {
-                let (x0, y0) = self.points[hi - 1];
-                let (x1, y1) = self.points[hi];
-                let dx = x1 - x0;
-                if x0 <= x && x < x1 && dx > 0.0 && dx.is_finite() {
-                    let t = ((x - x0) / dx).clamp(0.0, 1.0);
-                    return y0 + (y1 - y0) * t;
-                }
-            }
+        let hi = self.points.partition_point(|&(px, _)| px <= x);
+        if hi == 0 {
+            return self.points[0].1;
+        }
+        if hi >= self.points.len() {
+            return last.1;
+        }
+        let (x0, y0) = self.points[hi - 1];
+        let (x1, y1) = self.points[hi];
+        let dx = x1 - x0;
+        if dx <= 0.0 || !dx.is_finite() {
+            return y0;
+        }
+        let t = ((x - x0) / dx).clamp(0.0, 1.0);
+        y0 + (y1 - y0) * t
+    }
+
+    #[must_use]
+    pub fn eval(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return if x.is_finite() { x } else { 0.0 };
+        }
+        if !x.is_finite() {
+            return self.points[0].1;
+        }
+        if self.points.len() == 1 || x < self.points[0].0 {
+            return self.points[0].1;
+        }
+        let last = self.points[self.points.len() - 1];
+        if x > last.0 {
+            return last.1;
         }
         for i in 0..self.points.len() - 1 {
             let (x0, y0) = self.points[i];
@@ -384,9 +483,26 @@ impl FmodBoundCurve {
             return 0.0;
         }
         let (x_min, x_max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let is_sorted = self.curve.is_sorted_x();
+        let map_sorted = self.map.as_ref().is_some_and(FmodMap::is_sorted_x);
+        let eval_curve = |x: f32| {
+            if is_sorted {
+                self.curve.eval_sorted(x)
+            } else {
+                self.curve.eval(x)
+            }
+        };
+        let eval_bound = |x: f32| {
+            let raw = eval_curve(x);
+            match &self.map {
+                Some(m) if map_sorted => m.eval_sorted(raw),
+                Some(m) => m.eval(raw),
+                None => raw,
+            }
+        };
         let mut best = f32::NEG_INFINITY;
         let mut observe = |x: f32| {
-            let v = self.eval(x);
+            let v = eval_bound(x);
             if v.is_finite() {
                 best = best.max(v);
             }
@@ -397,11 +513,6 @@ impl FmodBoundCurve {
             return if best.is_finite() { best } else { 0.0 };
         }
 
-        let is_sorted = self
-            .curve
-            .points
-            .windows(2)
-            .all(|w| w[0].x.is_finite() && w[1].x.is_finite() && w[0].x <= w[1].x);
         let mut sorted_cursor = if is_sorted {
             self.curve.points.partition_point(|p| p.x <= x_min)
         } else {
@@ -438,8 +549,8 @@ impl FmodBoundCurve {
                 observe(x_lo);
                 observe(x_hi);
                 if let Some(m) = &self.map {
-                    let y_lo = self.curve.eval(x_lo);
-                    let y_hi = self.curve.eval(x_hi);
+                    let y_lo = eval_curve(x_lo);
+                    let y_hi = eval_curve(x_hi);
                     if y_lo.is_finite() && y_hi.is_finite() {
                         let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
                         if ymin < ymax {
@@ -448,14 +559,16 @@ impl FmodBoundCurve {
                             // (Sol R7 #3), hiding a map step right at `ymin` or `ymax`!
                             for &(mx, _) in &m.points {
                                 if mx.is_finite() && mx >= ymin && mx <= ymax {
-                                    let (al, bl) =
-                                        self.curve.bisect_lower_x_for_y(x_lo, x_hi, mx);
+                                    let (al, bl) = self.curve.bisect_lower_x_for_y_with_hint(
+                                        x_lo, x_hi, mx, is_sorted,
+                                    );
                                     observe(next_down_f32(al).max(x_lo));
                                     observe(al);
                                     observe(bl);
                                     observe(next_up_f32(bl).min(x_hi));
-                                    let (au, bu) =
-                                        self.curve.bisect_upper_x_for_y(x_lo, x_hi, mx);
+                                    let (au, bu) = self.curve.bisect_upper_x_for_y_with_hint(
+                                        x_lo, x_hi, mx, is_sorted,
+                                    );
                                     observe(next_down_f32(au).max(x_lo));
                                     observe(au);
                                     observe(bu);
@@ -3022,5 +3135,31 @@ mod tests {
             "symmetric mx == ymin plateau must detect map peak just above 0.0, got {}",
             shaped_ymin_step.max_in_range(0.0, 1500.0)
         );
+
+        // Sol R8 #4: Unsorted 9-knot curve and map MUST match the 8-knot sequential scan (`0.0` at `x=3.0`)!
+        let unsorted_pts = [
+            (0.0f32, 0.0f32),
+            (4.0, 0.0),
+            (2.0, 1.0),
+            (6.0, 1.0),
+            (7.0, 1.0),
+            (8.0, 1.0),
+            (9.0, 1.0),
+            (10.0, 1.0),
+            (11.0, 1.0),
+        ];
+        let unsorted_curve = FmodCurve {
+            points: unsorted_pts
+                .iter()
+                .map(|&(x, y)| FmodCurvePoint { x, y, shape: 0.0, point_type: 0 })
+                .collect(),
+        };
+        let unsorted_map = FmodMap {
+            points: unsorted_pts.to_vec(),
+        };
+        assert!(!unsorted_curve.is_sorted_x());
+        assert!(!unsorted_map.is_sorted_x());
+        assert_eq!(unsorted_curve.eval(3.0), 0.0);
+        assert_eq!(unsorted_map.eval(3.0), 0.0);
     }
 }

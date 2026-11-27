@@ -762,4 +762,60 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         elapsed_ov_ms < 10.0,
         "1000 rejected witness-eval triggers on two 512-knot curves must stay far under 10 ms, took {elapsed_ov_ms:.3} ms"
     );
+
+    // Sol R8 #1: 512-knot alternating CURV x 512-knot MAP + constant companion curve MUST build
+    // with bounded scratch memory (< 2 MiB, NOT 107 MiB!) and low load latency (< 50 ms, NOT 464 ms!),
+    // and trigger with 0 RT allocations!
+    let raw_512: Vec<FmodCurvePoint> = (0..512)
+        .map(|i| FmodCurvePoint {
+            x: 1500.0 * i as f32 / 511.0,
+            y: (i % 2) as f32,
+            shape: 0.0,
+            point_type: 0,
+        })
+        .collect();
+    let map_512: Vec<(f32, f32)> = (0..512)
+        .map(|i| (i as f32 / 511.0, -20.0 + (i % 2) as f32 * 10.0))
+        .collect();
+    let mut graph_mapped = graph_ov;
+    graph_mapped.instruments[0].base_volume_db = 0.0;
+    graph_mapped.instruments[0].volume_db_curves = vec![
+        FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve { points: raw_512 },
+            map: Some(rbr_formats::fmod_studio::FmodMap { points: map_512 }),
+        },
+        FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![FmodCurvePoint {
+                    x: 0.0,
+                    y: -10.0,
+                    shape: 0.0,
+                    point_type: 0,
+                }],
+            },
+            map: None,
+        },
+    ];
+    let t_load = Instant::now();
+    let mut rt_mapped = None;
+    let load_counts = measure_allocs(|| {
+        rt_mapped = FmodDiscreteRuntime::from_graph(&graph_mapped, &pool, 48_000.0);
+    });
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        load_counts.bytes < 2 * 1024 * 1024,
+        "R8 #1 512x512 mapped load must stay < 2 MiB scratch (was 107 MiB!), allocated {} bytes",
+        load_counts.bytes
+    );
+    assert!(
+        load_ms < 50.0,
+        "R8 #1 512x512 mapped load must stay < 50 ms (was 464 ms!), took {load_ms:.2} ms"
+    );
+    let mut rt_mapped = rt_mapped.unwrap();
+    let rt_counts = measure_allocs(|| {
+        assert!(rt_mapped.trigger(&FmodEvalParams { distance_m: 500.0, ..Default::default() }, 0.0, 1.0));
+    });
+    assert_zero_rt_allocs("512x512 mapped discrete trigger", rt_counts);
 }
