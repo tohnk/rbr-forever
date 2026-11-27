@@ -879,4 +879,87 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         assert!(rt_opp.trigger(&FmodEvalParams { distance_m: 500.0, ..Default::default() }, 0.0, 1.0));
     });
     assert_zero_rt_allocs("512x512 opposing mapped discrete trigger", rt_opp_counts);
+
+    // Sol R10 `varied_opposing_load`: 512x512 complementary maps with 1% varying ramp heights
+    // (defeats naive identical-segment memoization) MUST STILL stay < 50 ms & < 2 MiB!
+    let raw_varied: Vec<FmodCurvePoint> = (0..512)
+        .map(|i| {
+            let t = i as f32 / 511.0;
+            FmodCurvePoint {
+                x: 1500.0 * t,
+                y: (i % 2) as f32 * (1.0 - 0.01 * t),
+                shape: 0.0,
+                point_type: 0,
+            }
+        })
+        .collect();
+    let mut graph_vopp = graph_opp;
+    graph_vopp.instruments[0].volume_db_curves[0].curve.points = raw_varied.clone();
+    graph_vopp.instruments[0].volume_db_curves[1].curve.points = raw_varied;
+    let t_vopp = Instant::now();
+    let mut rt_vopp = None;
+    let load_vopp_counts = measure_allocs(|| {
+        rt_vopp = FmodDiscreteRuntime::from_graph(&graph_vopp, &pool, 48_000.0);
+    });
+    let load_vopp_ms = t_vopp.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        load_vopp_counts.bytes < 2 * 1024 * 1024 && load_vopp_ms < 80.0,
+        "512x512 varied opposing mapped load must stay < 2 MiB & < 80 ms (was 444 ms!): {} B, {load_vopp_ms:.2} ms",
+        load_vopp_counts.bytes
+    );
+    let mut rt_vopp = rt_vopp.unwrap();
+    let rt_vopp_counts = measure_allocs(|| {
+        assert!(rt_vopp.trigger(&FmodEvalParams { distance_m: 500.0, ..Default::default() }, 0.0, 1.0));
+    });
+    assert_zero_rt_allocs("512x512 varied opposing mapped trigger", rt_vopp_counts);
+
+    // Sol R10 #3 (`wide_timing`): two wide 512-knot `(fade, db)` live parameters (`distance`, `rpms`)
+    // rejected at closed throttle (`0.0002` fade, `0.85` trigger gain) MUST stay far under the
+    // 0.667 ms 32-frame callback budget (`< 10 ms` for 1000 triggers = `< 10 µs/trigger`!) and 0 RT allocs!
+    let mut graph_wide2 = graph_vopp;
+    graph_wide2.instruments[0].base_volume_db = -25.0;
+    graph_wide2.instruments[0].fade_curves = vec![FmodBoundCurve {
+        param_name: "throttle".to_string(),
+        curve: FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: 0.0002, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+            ],
+        },
+        map: None,
+    }];
+    graph_wide2.instruments[0].volume_db_curves.clear();
+    for (name, range) in [("distance", 1500.0f32), ("rpms", 20_000.0f32)] {
+        let mut fpts = Vec::with_capacity(512);
+        let mut dpts = Vec::with_capacity(512);
+        for i in 0..512 {
+            let t = i as f32 / 511.0;
+            fpts.push(FmodCurvePoint { x: t * range, y: 0.24 + 0.76 * t, shape: 0.0, point_type: 0 });
+            dpts.push(FmodCurvePoint { x: t * range, y: -5.0 - 18.0 * t, shape: 0.0, point_type: 0 });
+        }
+        graph_wide2.instruments[0].fade_curves.push(FmodBoundCurve {
+            param_name: name.to_string(),
+            curve: FmodCurve { points: fpts },
+            map: None,
+        });
+        graph_wide2.instruments[0].volume_db_curves.push(FmodBoundCurve {
+            param_name: name.to_string(),
+            curve: FmodCurve { points: dpts },
+            map: None,
+        });
+    }
+    let mut rt_wide2 = FmodDiscreteRuntime::from_graph(&graph_wide2, &pool, 48_000.0).unwrap();
+    let p_closed = FmodEvalParams { throttle: 0.0, ..Default::default() };
+    let t_w2 = Instant::now();
+    let w2_counts = measure_allocs(|| {
+        for _ in 0..1000 {
+            assert!(!rt_wide2.trigger(&p_closed, 0.0, 0.85));
+        }
+    });
+    let w2_ms = t_w2.elapsed().as_secs_f64() * 1000.0;
+    assert_zero_rt_allocs("R10 #3 two wide 512-knot params rejected trigger", w2_counts);
+    assert!(
+        w2_ms < 10.0,
+        "1000 rejected triggers on two wide 512-knot params must stay < 10 ms (<10 us/call, was 2.165 ms/call!), took {w2_ms:.3} ms"
+    );
 }

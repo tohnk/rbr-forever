@@ -5296,6 +5296,246 @@ fn r4_closes_all_signoff_r3_findings() {
         );
         drt_2w.update_listener_bus_gains(&FmodEvalParams { distance_m: 225.0, rpms: 50.0, ..Default::default() });
         assert!(drt_2w.next_stereo_sample(48_000.0, 1.0).0 > 5e-6);
+
+        // --------------------------------------------------------------------
+        // Sol R10 #1 (`REPEATED_MAPPED_RAMPS` direct & path): two `0 -> 1` ramps over
+        // `[128, 128.125]` (coarse f32 grid, all 8,193 values muted) and `[128.125, 256.125]`
+        // (finer f32 grid hitting map peak at `192.1328125 m` -> `0.5 PCM`)!
+        // --------------------------------------------------------------------
+        let peak_r10 = 0.5f32 + 1.0 / 16_384.0;
+        let hw_r10 = 1.0f32 / 32_768.0;
+        let witness_r10 = 128.125f32 + 128.0 * peak_r10;
+        let rep_curve = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 128.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 128.125, y: 1.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 128.125, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 256.125, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(rbr_formats::fmod_studio::FmodMap {
+                points: vec![
+                    (peak_r10 - hw_r10, -80.0),
+                    (peak_r10, 0.0),
+                    (peak_r10 + hw_r10, -80.0),
+                ],
+            }),
+        };
+        for in_path in [false, true] {
+            let mut g = make_single_inst_graph(if in_path { 199 } else { 198 }, Vec::new());
+            if in_path {
+                g.instruments[0].has_authored_routing = true;
+                g.instruments[0].output_bus = make_guid(200);
+                g.instruments[0].gain_paths = vec![rbr_formats::fmod_studio::FmodGainPath {
+                    base_volume_db: 0.0,
+                    volume_db_curves: vec![rep_curve.clone()],
+                }];
+            } else {
+                g.instruments[0].volume_db_curves = vec![rep_curve.clone()];
+            }
+            let mut drt = rbr_audio::FmodDiscreteRuntime::from_graph(&g, &pool, 48_000.0).unwrap();
+            assert!(
+                drt.trigger(&p_far, 0.0, 1.0),
+                "R10 #1 (in_path={in_path}) second finer-grid ramp must not be skipped"
+            );
+            drt.update_listener_bus_gains(&FmodEvalParams { distance_m: witness_r10, ..Default::default() });
+            assert!((drt.next_stereo_sample(48_000.0, 1.0).0 - 0.5).abs() < 1e-4);
+        }
+
+        // --------------------------------------------------------------------
+        // Sol R10 #2 (`FIXED_MUTED_PLUS_ADDITIVE_LIVE` AND `joint_route_overlap` @ 150 m):
+        // --------------------------------------------------------------------
+        let pl_r10 = |a: f32, b: f32, c: f32| rbr_formats::fmod_studio::FmodCurve {
+            points: vec![
+                rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: a, shape: 0.0, point_type: 0 },
+                rbr_formats::fmod_studio::FmodCurvePoint { x: 75.0, y: a, shape: 0.0, point_type: 0 },
+                rbr_formats::fmod_studio::FmodCurvePoint { x: 75.0, y: b, shape: 0.0, point_type: 0 },
+                rbr_formats::fmod_studio::FmodCurvePoint { x: 175.0, y: b, shape: 0.0, point_type: 0 },
+                rbr_formats::fmod_studio::FmodCurvePoint { x: 175.0, y: c, shape: 0.0, point_type: 0 },
+            ],
+        };
+        let mut g_r10_2 = make_single_inst_graph(
+            201,
+            vec![rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: pl_r10(-10.0, 0.0, 10.0),
+                map: None,
+            }],
+        );
+        g_r10_2.instruments[0].base_volume_db = -50.0;
+        g_r10_2.instruments[0].has_authored_routing = true;
+        g_r10_2.instruments[0].output_bus = make_guid(202);
+        g_r10_2.instruments[0].gain_paths = vec![
+            rbr_formats::fmod_studio::FmodGainPath {
+                base_volume_db: 0.0,
+                volume_db_curves: vec![
+                    rbr_formats::fmod_studio::FmodBoundCurve {
+                        param_name: "distance".to_string(),
+                        curve: pl_r10(0.0, -80.0, -80.0),
+                        map: None,
+                    },
+                    rbr_formats::fmod_studio::FmodBoundCurve {
+                        param_name: "exhaustpop".to_string(),
+                        curve: rbr_formats::fmod_studio::FmodCurve {
+                            points: vec![
+                                rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                                rbr_formats::fmod_studio::FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                            ],
+                        },
+                        map: None,
+                    },
+                ],
+            },
+            rbr_formats::fmod_studio::FmodGainPath {
+                base_volume_db: 0.0,
+                volume_db_curves: vec![rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: pl_r10(-80.0, -55.0, -80.0),
+                    map: None,
+                }],
+            },
+            rbr_formats::fmod_studio::FmodGainPath {
+                base_volume_db: 0.0,
+                volume_db_curves: vec![rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: pl_r10(-80.0, -54.9, -80.0),
+                    map: None,
+                }],
+            },
+        ];
+        let mut drt_r10_2 = rbr_audio::FmodDiscreteRuntime::from_graph(&g_r10_2, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_r10_2.trigger(&p_far, 0.0, 1.0),
+            "R10 #2 fixed-muted route must not shadow two additive live routes at 100 m"
+        );
+        drt_r10_2.update_listener_bus_gains(&FmodEvalParams { distance_m: 100.0, ..Default::default() });
+        assert!(drt_r10_2.next_stereo_sample(48_000.0, 1.0).0 > 5.5e-6);
+
+        // Also test attenuated-but-unmuted conditional route (`exhaustpop = 0.25 -> -60 dB` fixed!):
+        // submask iteration must drop the attenuated conditional path so it never shadows 100 m!
+        drt_r10_2.reset();
+        let p_far_atten = FmodEvalParams {
+            distance_m: 500.0,
+            exhaustpop: 0.25,
+            ..Default::default()
+        };
+        assert!(
+            drt_r10_2.trigger(&p_far_atten, 0.0, 1.0),
+            "attenuated conditional route (-60 dB fixed) must not shadow two additive live routes at 100 m"
+        );
+        drt_r10_2.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 100.0,
+            exhaustpop: 0.25,
+            ..Default::default()
+        });
+        assert!(drt_r10_2.next_stereo_sample(48_000.0, 1.0).0 > 5.5e-6);
+
+        // Extreme `+60 dB` fixed gain + `-75 dB` live skyline (`f64` unclamped `global_prod`):
+        // must never clamp `+60 dB` down to `+40 dB` and falsely reject!
+        let mut g_hi_db = make_single_inst_graph(
+            205,
+            vec![rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -75.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            }],
+        );
+        g_hi_db.instruments[0].base_volume_db = 60.0;
+        g_hi_db.instruments[0].fade_curves.push(rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "throttle".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0002, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        });
+        let mut drt_hi = rbr_audio::FmodDiscreteRuntime::from_graph(&g_hi_db, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_hi.trigger(&FmodEvalParams { distance_m: 500.0, throttle: 0.0, ..Default::default() }, 0.0, 1.0),
+            "unclamped f64 global_prod must admit +60 dB fixed + -75 dB live (-15 dB * 0.0002 = 3.55e-5 > 1e-5)"
+        );
+
+        // Opposing linear vol curves crossing `-79.5 dB` in the interior (both endpoints muted!):
+        // pure_linear_vol_only must narrow the `-79.5` overlap and admit the audible midpoint!
+        let g_cross = make_single_inst_graph(
+            206,
+            vec![
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -85.0, shape: 0.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: 10.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 10.0, shape: 0.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: -85.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+            ],
+        );
+        let mut drt_cross = rbr_audio::FmodDiscreteRuntime::from_graph(&g_cross, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_cross.trigger(&FmodEvalParams { distance_m: 0.0, ..Default::default() }, 0.0, 1.0),
+            "opposing linear vol curves crossing -79.5 in interior must admit midpoint (50 m -> -37.5 + -37.5 = -75 dB)"
+        );
+        drt_cross.update_listener_bus_gains(&FmodEvalParams { distance_m: 50.0, ..Default::default() });
+        assert!(drt_cross.next_stereo_sample(48_000.0, 1.0).0 > 8e-5);
+
+        // `joint_route_overlap`: shared mapped peak at 150 m (`-55 dB` on both routes) dominated
+        // individually by `-54 dB` at 50 m / 300 m, audible ONLY in sum at 150 m!
+        let make_jro_path = |p1: f32, p2: f32| rbr_formats::fmod_studio::FmodGainPath {
+            base_volume_db: 0.0,
+            volume_db_curves: vec![rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 400.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: Some(rbr_formats::fmod_studio::FmodMap {
+                    points: vec![
+                        (0.0, -80.0),
+                        (0.125, p1),
+                        (0.25, -80.0),
+                        (0.375, -55.0),
+                        (0.5, -80.0),
+                        (0.75, p2),
+                        (1.0, -80.0),
+                    ],
+                }),
+            }],
+        };
+        let mut g_jro = make_single_inst_graph(203, Vec::new());
+        g_jro.instruments[0].base_volume_db = -50.0;
+        g_jro.instruments[0].has_authored_routing = true;
+        g_jro.instruments[0].output_bus = make_guid(204);
+        g_jro.instruments[0].gain_paths = vec![make_jro_path(-54.0, -80.0), make_jro_path(-80.0, -54.0)];
+        let mut drt_jro = rbr_audio::FmodDiscreteRuntime::from_graph(&g_jro, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_jro.trigger(&p_far, 0.0, 1.0),
+            "R10 joint_route_overlap must admit shared mapped peak at 150 m"
+        );
+        drt_jro.update_listener_bus_gains(&FmodEvalParams { distance_m: 150.0, ..Default::default() });
+        assert!(drt_jro.next_stereo_sample(48_000.0, 1.0).0 > 5e-6);
     }
 }
 
