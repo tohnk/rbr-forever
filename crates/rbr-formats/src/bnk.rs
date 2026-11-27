@@ -93,7 +93,7 @@ pub struct Fsb5Section {
     pub samples: Vec<Fsb5Sample>,
 }
 
-/// Decoded mono `f32` PCM buffer from one `FSB5` sample (`[-1.0, 1.0]`).
+/// Decoded mono (and optional native stereo) `f32` PCM buffer from one `FSB5` sample (`[-1.0, 1.0]`).
 #[derive(Debug, Clone)]
 pub struct DecodedFsb5Sample {
     pub name: String,
@@ -101,6 +101,8 @@ pub struct DecodedFsb5Sample {
     pub source_channels: u32,
     pub loop_points: Option<(u32, u32)>,
     pub samples: Vec<f32>,
+    /// Native stereo `[left, right]` frames preserved when `source_channels >= 2`.
+    pub stereo_samples: Option<Vec<[f32; 2]>>,
 }
 
 /// Runtime table mapping FSB5 Vorbis setup CRC32 values to exact `\x05vorbis` setup header packets,
@@ -350,7 +352,7 @@ impl FmodBank {
             });
         }
         let payload = &bank_bytes[smp.data_start..smp.data_end];
-        let samples = match sec.mode {
+        let (samples, stereo_samples) = match sec.mode {
             Fsb5Mode::Pcm16 => decode_fsb5_pcm16(payload, smp.channels, smp.sample_count),
             Fsb5Mode::Vorbis => decode_fsb5_vorbis(payload, smp, codebooks)?,
             other => {
@@ -367,11 +369,16 @@ impl FmodBank {
             source_channels: smp.channels,
             loop_points: smp.loop_points,
             samples,
+            stereo_samples,
         })
     }
 }
 
-fn decode_fsb5_pcm16(payload: &[u8], channels: u32, expected_frames: u32) -> Vec<f32> {
+fn decode_fsb5_pcm16(
+    payload: &[u8],
+    channels: u32,
+    expected_frames: u32,
+) -> (Vec<f32>, Option<Vec<[f32; 2]>>) {
     let ch = (channels as usize).max(1);
     let frame_bytes = ch * 2;
     let avail_frames = payload.len() / frame_bytes;
@@ -381,24 +388,38 @@ fn decode_fsb5_pcm16(payload: &[u8], channels: u32, expected_frames: u32) -> Vec
         avail_frames
     };
     let mut out = Vec::with_capacity(frames);
+    let mut stereo = (ch >= 2).then(|| Vec::with_capacity(frames));
     let inv_ch = 1.0f32 / (ch as f32 * 32768.0);
+    let inv_16 = 1.0f32 / 32768.0;
     for f in 0..frames {
         let mut sum = 0.0f32;
+        let mut ch0 = 0.0f32;
+        let mut ch1 = 0.0f32;
         for c in 0..ch {
             let off = f * frame_bytes + c * 2;
-            let s = i16::from_le_bytes([payload[off], payload[off + 1]]);
-            sum += f32::from(s);
+            let s = f32::from(i16::from_le_bytes([payload[off], payload[off + 1]]));
+            if c == 0 {
+                ch0 = s * inv_16;
+            } else if c == 1 {
+                ch1 = s * inv_16;
+            }
+            sum += s;
         }
         out.push(sum * inv_ch);
+        if let Some(st) = &mut stereo {
+            st.push([ch0, ch1]);
+        }
     }
-    out
+    (out, stereo)
 }
+
+type DecodedPcmBuffers = (Vec<f32>, Option<Vec<[f32; 2]>>);
 
 fn decode_fsb5_vorbis(
     payload: &[u8],
     smp: &Fsb5Sample,
     codebooks: &FmodVorbisCodebookTable,
-) -> Result<Vec<f32>> {
+) -> Result<DecodedPcmBuffers> {
     let crc = smp.vorbis_crc32.ok_or_else(|| FormatError::InvalidData {
         context: "FSB5 Vorbis",
         detail: format!("sample '{}' missing Vorbis setup CRC32 chunk", smp.name),
@@ -437,8 +458,11 @@ fn decode_fsb5_vorbis(
     const MAX_DECODED_VORBIS_SAMPLES: usize = 16_777_216;
     let ch = usize::from(ident.audio_channels).max(1);
     let inv_ch = 1.0f32 / (ch as f32 * 32768.0);
+    let inv_16 = 1.0f32 / 32768.0;
     let mut pwr = PreviousWindowRight::new();
-    let mut out = Vec::with_capacity((smp.sample_count as usize).min(65_536));
+    let cap = (smp.sample_count as usize).min(65_536);
+    let mut out = Vec::with_capacity(cap);
+    let mut stereo = (ch >= 2).then(|| Vec::with_capacity(cap));
 
     let mut pos = 0usize;
     while pos + 2 <= payload.len() {
@@ -472,15 +496,23 @@ fn decode_fsb5_vorbis(
                 sum += f32::from(channel_buf[f]);
             }
             out.push(sum * inv_ch);
+            if let Some(st) = &mut stereo {
+                let l = f32::from(decoded[0][f]) * inv_16;
+                let r = f32::from(decoded[1][f]) * inv_16;
+                st.push([l, r]);
+            }
         }
     }
 
     // Trim encoder priming/trailing padding if `sample_count` was declared and smaller than decoded PCM.
     if smp.sample_count > 0 && out.len() > smp.sample_count as usize {
         out.truncate(smp.sample_count as usize);
+        if let Some(st) = &mut stereo {
+            st.truncate(smp.sample_count as usize);
+        }
     }
 
-    Ok(out)
+    Ok((out, stereo))
 }
 
 fn build_vorbis_ident_packet(

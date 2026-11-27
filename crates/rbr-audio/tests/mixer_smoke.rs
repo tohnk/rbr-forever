@@ -174,15 +174,16 @@ fn fmod_bank_responds_to_rpm_throttle_view_and_3d_distance() {
         "expected 7800 RPM spectral frequency ({zcr_high:.1} Hz) >> 1800 RPM ({zcr_low:.1} Hz)"
     );
 
-    // B. Throttle modulation (5500 RPM off-throttle vs full-throttle).
+    // B. Throttle modulation (5500 RPM off-throttle vs full-throttle over 1.0 s to average
+    //    local dyno-recording envelope variations across the 20 s FMOD loop).
     let v_mid = make_vehicle(5500.0, 0.0, 3, 0.0);
     engine.update_vehicle(&v_mid, &coast, SurfaceType::Tarmac, true);
     let _ = engine.mix_offline(9600);
-    let pcm_coast: Vec<f32> = engine.mix_offline(24_000).into_iter().step_by(2).collect();
+    let pcm_coast: Vec<f32> = engine.mix_offline(48_000).into_iter().step_by(2).collect();
 
     engine.update_vehicle(&v_mid, &wot, SurfaceType::Tarmac, true);
     let _ = engine.mix_offline(9600);
-    let pcm_wot: Vec<f32> = engine.mix_offline(24_000).into_iter().step_by(2).collect();
+    let pcm_wot: Vec<f32> = engine.mix_offline(48_000).into_iter().step_by(2).collect();
 
     let rms_coast = rms(&pcm_coast);
     let rms_wot = rms(&pcm_wot);
@@ -389,7 +390,7 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
                 high_gain_db: -9.0,
                 low_crossover_hz: 400.0,
                 high_crossover_hz: 3500.0,
-                slope_24db: false,
+                slope: rbr_formats::fmod_studio::ThreeEqSlope::Slope12Db,
             },
             bypassed: false,
         },
@@ -502,7 +503,56 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
         assert!(synth.has_wheel_event(), "expected event:/wheel in C2 S1600 bank");
         assert!(synth.dsp_stage_count() > 0, "expected real LIST[BEFX] DSP stages in C2 S1600 bank");
 
-        // Compare braking vs coasting at 100 km/h with engine at low RPM to verify event:/wheel response.
+        // Compare spinning (100 km/h) vs locked (0 km/h) wheel_speed on C2 `event:/wheel`.
+        let locked_params = AudioVehicleParams {
+            engine_rpm: 1500.0,
+            wheel_speed_kmh: 0.0,
+            brake: 1.0,
+            interior_view: false,
+            camera_distance_m: 3.0,
+            ..AudioVehicleParams::default()
+        };
+        let spin_params = AudioVehicleParams {
+            wheel_speed_kmh: 100.0,
+            ..locked_params
+        };
+        let mut locked_synth = synth.clone();
+        let mut locked_buf = Vec::with_capacity(4800);
+        for _ in 0..4800 {
+            locked_buf.push(locked_synth.next_sample(&locked_params, 48_000.0));
+        }
+        let mut spin_buf = Vec::with_capacity(4800);
+        for _ in 0..4800 {
+            spin_buf.push(synth.next_sample(&spin_params, 48_000.0));
+        }
+        let wheel_diff_rms = {
+            let mut s = 0.0f64;
+            for (a, b) in locked_buf.iter().zip(spin_buf.iter()) {
+                let d = f64::from(*b - *a);
+                s += d * d;
+            }
+            (s / locked_buf.len() as f64).sqrt() as f32
+        };
+        assert!(
+            spin_buf.iter().all(|s| s.is_finite())
+                && rms(&spin_buf) > 0.002
+                && wheel_diff_rms > 1e-4,
+            "event:/wheel + BEFX synthesis must respond to wheel_speed (diff_rms={wheel_diff_rms:.5})"
+        );
+    }
+
+    // Verify authored `brake` squeal modulation on a shipped bank that routes `brake` on `event:/wheel`.
+    let brake_bank_path = fmod_dir.join("Fabia_R5.bank");
+    if brake_bank_path.is_file() {
+        let brake_strings = fmod_dir.join("Fabia_R5.strings.bank");
+        let resolved = ResolvedFmodBank {
+            bank_name: "Fabia_R5.bank".to_string(),
+            bank_path: brake_bank_path,
+            strings_path: brake_strings.is_file().then_some(brake_strings),
+            master_volume: 1.0,
+        };
+        let (mut brake_synth, _, _) =
+            FmodBankSynth::load(&game_root, &resolved).expect("Fabia R5 bank loads");
         let coast_params = AudioVehicleParams {
             engine_rpm: 1500.0,
             wheel_speed_kmh: 100.0,
@@ -515,17 +565,19 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
             brake: 1.0,
             ..coast_params
         };
-        let mut coast_buf = Vec::with_capacity(4800);
+        let mut coast_synth = brake_synth.clone();
+        let mut diff_sq = 0.0f64;
         for _ in 0..4800 {
-            coast_buf.push(synth.next_sample(&coast_params, 48_000.0));
+            let c = coast_synth.next_sample(&coast_params, 48_000.0);
+            let b = brake_synth.next_sample(&brake_params, 48_000.0);
+            assert!(c.is_finite() && b.is_finite());
+            let d = f64::from(b - c);
+            diff_sq += d * d;
         }
-        let mut brake_buf = Vec::with_capacity(4800);
-        for _ in 0..4800 {
-            brake_buf.push(synth.next_sample(&brake_params, 48_000.0));
-        }
+        let brake_diff_rms = (diff_sq / 4800.0).sqrt() as f32;
         assert!(
-            brake_buf.iter().all(|s| s.is_finite()) && rms(&brake_buf) > 0.002,
-            "event:/wheel + BEFX synthesis under heavy braking must remain finite & audible"
+            brake_diff_rms > 1e-4,
+            "Fabia_R5 event:/wheel must modulate audibly under braking (diff_rms={brake_diff_rms:.5})"
         );
     }
 

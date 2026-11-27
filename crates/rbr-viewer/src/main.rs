@@ -23,14 +23,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
-use rbr_audio::{AudioEngine, ImpactAudioKind, MusicMode, UiSfxKind};
+use rbr_audio::{
+    AudioEngine, ImpactAudioKind, MusicMode, ReplayAudioFrame, SurfaceAudioClass, UiSfxKind,
+};
 use rbr_formats::catalog::GameCatalog;
 use rbr_formats::digidash::{
     DigidashLayout, MinidashLayout, load_digidash_layout, load_minidash_layout,
 };
 use rbr_formats::dls::DlsFile;
 use rbr_formats::ini::{
-    CarCameraDef, CarIniData, TrackWeatherPreset, WeatherPresetKind, load_track_weather_preset,
+    CarCameraDef, CarIniData, IniDoc, TrackWeatherPreset, WeatherPresetKind,
+    load_track_weather_preset, parse_cars_ini,
 };
 use rbr_formats::lbs::LbsFile;
 use rbr_formats::pacenote::{NoteDirection, NoteSeverity, PaceNoteCatalog};
@@ -405,6 +408,12 @@ struct ReplayRig {
     driveline: DrivelineTrack,
     tv_cam: TracksideTvCameraController,
     audio: Option<AudioEngine>,
+    surface_db: SurfaceDatabase,
+    prev_replay_time_s: f32,
+    prev_replay_pos_r: Option<Vec3>,
+    prev_replay_wheel_spin: [f32; 4],
+    prev_replay_gear: u8,
+    replay_just_seeked: bool,
     show_hud: bool,
     virtual_mirror_enabled: bool,
     audio_muted: bool,
@@ -498,6 +507,51 @@ fn stage_surface_to_tyre(s: StageSurface) -> TyreKind {
         StageSurface::Gravel => TyreKind::Gravel,
         StageSurface::Snow => TyreKind::Snow,
     }
+}
+
+fn wheel_surface_types(rig: &DrivingRig) -> [SurfaceType; 4] {
+    let fallback = match rig.stage_collision.dominant_surface() {
+        StageSurface::Tarmac => SurfaceType::Tarmac,
+        StageSurface::Gravel => SurfaceType::Gravel,
+        StageSurface::Snow => SurfaceType::Snow,
+    };
+    std::array::from_fn(|i| {
+        let w = &rig.sim.state.wheels[i];
+        if w.grounded {
+            rig.stage_collision
+                .surfaces()
+                .material(w.surface_id)
+                .surface_type
+        } else {
+            fallback
+        }
+    })
+}
+
+fn parse_slot_index(label: &str) -> Option<usize> {
+    let low = label.trim().to_ascii_lowercase();
+    let rest = low
+        .strip_prefix("slot-")
+        .or_else(|| low.strip_prefix("slot_"))
+        .or_else(|| low.strip_prefix("car"))?;
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        rest.parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+fn resolve_car_slot_from_cars_ini(game_root: &Path, car_sgc: &str) -> Option<usize> {
+    let raw = fs::read(game_root.join("Cars/Cars.ini")).ok()?;
+    let slots = parse_cars_ini(&IniDoc::parse_bytes(&raw));
+    let needle = car_sgc.replace('\\', "/").to_ascii_lowercase();
+    for s in slots {
+        let mf = s.model_file.replace('\\', "/").to_ascii_lowercase();
+        if mf == needle || (!mf.is_empty() && needle.ends_with(&mf)) {
+            return Some(s.slot as usize);
+        }
+    }
+    None
 }
 
 fn current_surface_type(rig: &DrivingRig) -> SurfaceType {
@@ -605,12 +659,13 @@ fn build_driving_rig(
     };
 
     let headless_audio = cli.no_audio || cli.screenshot.is_some() || cli.drive_test_secs.is_some();
+    let car_slot = resolve_car_slot_from_cars_ini(&cli.game_root, car_sgc);
     let audio = if cli.no_audio && cli.drive_test_secs.is_none() {
         None
     } else {
-        let eng = AudioEngine::new(&cli.game_root, &sim.config.name, headless_audio);
+        let eng = AudioEngine::new_for_slot(&cli.game_root, car_slot, &sim.config.name, headless_audio);
         eprintln!(
-            "Audio initialized: eng={} ({} Hz, live={}), fmod_bank={:?}",
+            "Audio initialized: eng={} ({} Hz, live={}), slot={car_slot:?}, fmod_bank={:?}",
             eng.engine_bank_label,
             eng.sample_rate,
             eng.output_active,
@@ -1067,21 +1122,49 @@ fn build_replay_scene_from_recording(
     if let Some(cli_stage) = &cli.stage {
         rec.header.stage_spec = cli_stage.clone();
     }
+    let mut replay_car_slot = parse_slot_index(&rec.header.physics_pack)
+        .or_else(|| parse_slot_index(&rec.header.car_path));
     if !rec.header.car_path.to_ascii_lowercase().ends_with(".sgc") {
         let cat = GameCatalog::scan(&cli.game_root);
-        rec.header.car_path = cli.car.clone().unwrap_or_else(|| {
+        let slot_sgc = replay_car_slot.and_then(|slot_idx| {
+            let raw = fs::read(cli.game_root.join("Cars/Cars.ini")).ok()?;
+            let slots = parse_cars_ini(&IniDoc::parse_bytes(&raw));
+            slots
+                .into_iter()
+                .find(|s| s.slot as usize == slot_idx)
+                .map(|s| s.model_file.replace('\\', "/"))
+        });
+        rec.header.car_path = cli.car.clone().or(slot_sgc).unwrap_or_else(|| {
             cat.cars
                 .first()
                 .map_or_else(|| "Cars/XSARA/XSARA.sgc".to_string(), |c| c.sgc_rel_path.clone())
         });
     } else if let Some(cli_car) = &cli.car {
         rec.header.car_path = cli_car.clone();
+        replay_car_slot = resolve_car_slot_from_cars_ini(&cli.game_root, cli_car);
     }
+    if replay_car_slot.is_none() {
+        replay_car_slot = resolve_car_slot_from_cars_ini(&cli.game_root, &rec.header.car_path);
+    }
+    // Resolve concrete audio car name from `physics_pack` or the resolved `.sgc` folder when
+    // `physics_pack` is a retail `"slot-N"` placeholder.
+    let replay_audio_car_name = if parse_slot_index(&rec.header.physics_pack).is_some()
+        || rec.header.physics_pack.trim().is_empty()
+    {
+        Path::new(&rec.header.car_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&rec.header.physics_pack)
+            .to_string()
+    } else {
+        rec.header.physics_pack.clone()
+    };
 
     eprintln!(
-        "Loaded replay '{label}': stage='{}', car='{}', duration={:.2}s ({} frames)",
+        "Loaded replay '{label}': stage='{}', car='{}', audio_car='{}' (slot={replay_car_slot:?}), duration={:.2}s ({} frames)",
         rec.header.stage_spec,
         rec.header.car_path,
+        replay_audio_car_name,
         rec.duration_s(),
         rec.frames.len()
     );
@@ -1109,9 +1192,10 @@ fn build_replay_scene_from_recording(
     let audio = if cli.no_audio {
         None
     } else {
-        Some(AudioEngine::new(
+        Some(AudioEngine::new_for_slot(
             &cli.game_root,
-            &rec.header.physics_pack,
+            replay_car_slot,
+            &replay_audio_car_name,
             headless_audio,
         ))
     };
@@ -1126,6 +1210,8 @@ fn build_replay_scene_from_recording(
 
     let eye = scene.start_pose.position - scene.start_pose.forward * 6.0 + Vec3::Y * 2.2;
     let target = scene.start_pose.position + scene.start_pose.forward * 6.0 + Vec3::Y * 0.9;
+    let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
+    let init_spin = rec.frames.first().map_or([0.0; 4], |f| f.wheel_spin);
 
     Ok((
         scene,
@@ -1135,6 +1221,12 @@ fn build_replay_scene_from_recording(
             driveline,
             tv_cam,
             audio,
+            surface_db: SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default(),
+            prev_replay_time_s: 0.0,
+            prev_replay_pos_r: None,
+            prev_replay_wheel_spin: init_spin,
+            prev_replay_gear: init_gear,
+            replay_just_seeked: true,
             show_hud: !cli.no_hud,
             virtual_mirror_enabled: true,
             audio_muted: cli.no_audio,
@@ -2897,6 +2989,11 @@ impl ViewerApp {
         } else if let Some(rrig) = self.replay_rig.as_mut() {
             rrig.player.time_s = 0.0;
             rrig.player.paused = false;
+            rrig.prev_replay_time_s = 0.0;
+            rrig.prev_replay_pos_r = None;
+            if let Some(audio) = rrig.audio.as_mut() {
+                audio.reset_stage_audio();
+            }
         }
     }
 
@@ -2955,25 +3052,162 @@ impl ViewerApp {
         }
 
         // Replay Playback mode
+        if self
+            .replay_rig
+            .as_ref()
+            .is_some_and(|rrig| rrig.cam_mode == DriveCameraMode::FreeFly)
+        {
+            self.update_free_camera(dt);
+        }
         if let Some(rrig) = self.replay_rig.as_mut() {
             if let Some(pose) = rrig.player.advance(dt) {
-                if let Some(audio) = rrig.audio.as_mut()
-                    && !rrig.audio_muted
+                // Detect loop wrap, seek, or initial frame discontinuity so replay audio resets cleanly
+                // without wheel-spin differentiation spikes or false gear-shift clunks.
+                let wrapped = pose.frame.time_s + 0.05 < rrig.prev_replay_time_s;
+                let discontinuity = wrapped || rrig.replay_just_seeked;
+                rrig.replay_just_seeked = false;
+                if discontinuity {
+                    self.prev_cam_eye = None;
+                    rrig.prev_replay_pos_r = None;
+                    rrig.prev_replay_wheel_spin = pose.frame.wheel_spin;
+                    rrig.prev_replay_gear = pose.frame.gear_idx;
+                }
+
+                // Compute replay camera FIRST so 3D distance, cone angle, Doppler, and pan reflect
+                // the current frame's actual listener pose.
+                if rrig.cam_mode == DriveCameraMode::TracksideTv {
+                    let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
+                    let dist_m = rrig.driveline.project(car_pos_phys, None).distance_m;
+                    let tv = rrig.tv_cam.evaluate(dist_m, car_pos_phys, Vec3::ZERO, dt);
+                    rrig.smooth_cam_eye = tv.eye_render;
+                    rrig.smooth_cam_target = tv.target_render;
+                    self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
+                } else if rrig.cam_mode != DriveCameraMode::FreeFly {
+                    let aspect = self.width as f32 / self.height.max(1) as f32;
+                    self.camera = compute_chase_camera_from_pose(
+                        pose.body_render_mat,
+                        pose.render_cog_pos,
+                        pose.render_forward,
+                        self.scene.car_ini.as_ref(),
+                        self.scene.car_ground_offset_y,
+                        aspect,
+                        rrig.cam_mode,
+                        &mut rrig.smooth_cam_eye,
+                        &mut rrig.smooth_cam_target,
+                        dt,
+                    );
+                }
+
+                let cam_vel_render = if let Some(prev) = self.prev_cam_eye
+                    && dt > 1e-4
                 {
-                    audio.set_muted(false);
+                    let v = (self.camera.eye - prev) / dt;
+                    if v.length() < 90.0 { v } else { Vec3::ZERO }
+                } else {
+                    Vec3::ZERO
+                };
+                self.prev_cam_eye = Some(self.camera.eye);
+
+                let car_vel_r = if let Some(prev_pos) = rrig.prev_replay_pos_r
+                    && dt > 1e-4
+                    && !rrig.player.paused
+                {
+                    let v = (pose.render_cog_pos - prev_pos) / dt;
+                    if v.length() < 120.0 { v } else { Vec3::ZERO }
+                } else {
+                    pose.render_forward.normalize_or(Vec3::Z) * (pose.frame.speed_kmh / 3.6)
+                };
+                rrig.prev_replay_pos_r = Some(pose.render_cog_pos);
+
+                let interior = rrig.cam_mode.is_interior();
+                let to_cam = self.camera.eye - pose.render_cog_pos;
+                let cam_dist_m = if interior { 0.5 } else { to_cam.length() };
+                let cam_cone_deg = if interior || cam_dist_m <= 1e-3 {
+                    0.0
+                } else {
+                    (to_cam / cam_dist_m)
+                        .dot(pose.render_forward.normalize_or(Vec3::Z))
+                        .clamp(-1.0, 1.0)
+                        .acos()
+                        .to_degrees()
+                };
+                let doppler_ratio = if matches!(
+                    rrig.cam_mode,
+                    DriveCameraMode::TracksideTv | DriveCameraMode::TracksideHero
+                ) && cam_dist_m > 0.5
+                    && !rrig.player.paused
+                {
+                    let to_car = pose.render_cog_pos - self.camera.eye;
+                    let v_radial = (car_vel_r - cam_vel_render).dot(to_car / cam_dist_m);
+                    (343.0 / (343.0 + v_radial).max(200.0)).clamp(0.78, 1.28)
+                } else {
+                    1.0
+                };
+                let cam_right = self.camera.right();
+                let source_pan = if interior || cam_dist_m <= 1e-3 {
+                    0.0
+                } else {
+                    ((pose.render_cog_pos - self.camera.eye) / cam_dist_m)
+                        .dot(cam_right)
+                        .clamp(-1.0, 1.0)
+                };
+
+                let frame_dt = (pose.frame.time_s - rrig.prev_replay_time_s).max(0.0);
+                let wheel_speeds_kmh: [f32; 4] = if frame_dt > 1e-4 && !discontinuity {
+                    std::array::from_fn(|i| {
+                        let d_angle = (pose.frame.wheel_spin[i] - rrig.prev_replay_wheel_spin[i]).abs();
+                        ((d_angle / frame_dt) * 0.315 * 3.6).clamp(0.0, 350.0)
+                    })
+                } else {
+                    [pose.frame.speed_kmh.abs().clamp(0.0, 350.0); 4]
+                };
+                let wheel_grounded = std::array::from_fn(|i| pose.frame.wheel_jounce[i] > -0.25);
+                let surf_class = SurfaceAudioClass::from_surface_type(
+                    rrig.surface_db
+                        .material(pose.frame.surface_id)
+                        .surface_type,
+                );
+                let old_gear = rrig.prev_replay_gear;
+                let new_gear = pose.frame.gear_idx;
+                rrig.prev_replay_time_s = pose.frame.time_s;
+                rrig.prev_replay_wheel_spin = pose.frame.wheel_spin;
+                rrig.prev_replay_gear = new_gear;
+
+                // Always keep replay audio telemetry updated even when muted so unmute resumes cleanly.
+                if let Some(audio) = rrig.audio.as_mut() {
+                    audio.set_muted(rrig.audio_muted);
                     audio.set_vehicle_paused(rrig.player.paused);
                     audio.set_music_mode(if rrig.player.paused {
                         MusicMode::Replay
                     } else {
                         MusicMode::Off
                     });
-                    audio.update_replay(
-                        pose.frame.engine_rpm,
-                        pose.frame.throttle,
-                        pose.frame.speed_kmh / 3.6,
-                        rrig.cam_mode.is_interior(),
-                        rrig.player.paused,
-                    );
+                    audio.update_replay_frame(&ReplayAudioFrame {
+                        engine_rpm: pose.frame.engine_rpm,
+                        throttle: pose.frame.throttle,
+                        brake: pose.frame.brake,
+                        speed_mps: pose.frame.speed_kmh / 3.6,
+                        gear_idx: i32::from(new_gear),
+                        wheel_speeds_kmh,
+                        wheel_grounded,
+                        wheel_surfaces: [surf_class; 4],
+                        interior_view: interior,
+                        paused: rrig.player.paused,
+                        camera_distance_m: cam_dist_m,
+                        camera_cone_deg: cam_cone_deg,
+                        doppler_ratio,
+                        source_pan,
+                    });
+                    if discontinuity {
+                        // Reset AFTER storing `gear_idx` so FMOD aligns `last_gear_idx = new_gear`
+                        // and emits zero false shift fluctuation or gear clunk on seek/wrap!
+                        audio.reset_stage_audio();
+                    } else if !rrig.player.paused && new_gear != old_gear {
+                        audio.handle_stage_events(&[StageEvent::GearChanged {
+                            old_gear: usize::from(old_gear),
+                            new_gear: usize::from(new_gear),
+                        }]);
+                    }
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.set_vehicle_pose(
@@ -3007,30 +3241,6 @@ impl ViewerApp {
                     } else {
                         renderer.set_hud(None);
                     }
-                }
-                if rrig.cam_mode == DriveCameraMode::TracksideTv {
-                    let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
-                    let dist_m = rrig.driveline.project(car_pos_phys, None).distance_m;
-                    let tv = rrig.tv_cam.evaluate(dist_m, car_pos_phys, Vec3::ZERO, dt);
-                    rrig.smooth_cam_eye = tv.eye_render;
-                    rrig.smooth_cam_target = tv.target_render;
-                    self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
-                } else if rrig.cam_mode != DriveCameraMode::FreeFly {
-                    let aspect = self.width as f32 / self.height.max(1) as f32;
-                    self.camera = compute_chase_camera_from_pose(
-                        pose.body_render_mat,
-                        pose.render_cog_pos,
-                        pose.render_forward,
-                        self.scene.car_ini.as_ref(),
-                        self.scene.car_ground_offset_y,
-                        aspect,
-                        rrig.cam_mode,
-                        &mut rrig.smooth_cam_eye,
-                        &mut rrig.smooth_cam_target,
-                        dt,
-                    );
-                } else {
-                    self.update_free_camera(dt);
                 }
             }
             return;
@@ -3154,7 +3364,7 @@ impl ViewerApp {
                 }
             }
 
-            let stype = current_surface_type(rig);
+            let wheel_surfs = wheel_surface_types(rig);
             let interior = rig.cam_mode.is_interior();
             let wheel_fx = build_wheel_effect_inputs(
                 &rig.sim,
@@ -3252,10 +3462,10 @@ impl ViewerApp {
             };
             self.prev_cam_eye = Some(self.camera.eye);
 
-            if let Some(audio) = rig.audio.as_mut()
-                && !rig.audio_muted
-            {
-                audio.set_muted(false);
+            // Always deliver live telemetry and event baselines even when muted so unmuting
+            // never ramps from stale state or replays already-broken prop/water edges.
+            if let Some(audio) = rig.audio.as_mut() {
+                audio.set_muted(rig.audio_muted);
                 audio.set_vehicle_paused(false);
                 audio.set_music_mode(MusicMode::Off);
 
@@ -3310,6 +3520,14 @@ impl ViewerApp {
                         .acos()
                         .to_degrees()
                 };
+                let cam_right = self.camera.right();
+                let source_pan = if interior || cam_dist_m <= 1e-3 {
+                    0.0
+                } else {
+                    ((rig.sim.state.render_cog_pos() - self.camera.eye) / cam_dist_m)
+                        .dot(cam_right)
+                        .clamp(-1.0, 1.0)
+                };
                 // Crowd ambience swells near the start arch and finish gantry.
                 let frac = rig.session.progress_01();
                 let rem_m = rig.session.distance_to_finish_m();
@@ -3327,21 +3545,22 @@ impl ViewerApp {
                 };
                 let wind_lvl = 0.22 + 0.50 * rig.weather_preset.precipitation_intensity;
                 audio.set_environment_audio(rain_lvl, wind_lvl, crowd_lvl);
+                audio.update_vehicle_detailed(
+                    &rig.sim.state,
+                    &inputs,
+                    wheel_surfs,
+                    interior,
+                    cam_dist_m,
+                    cam_cone_deg,
+                    source_pan,
+                );
                 if let Some(moving_up) = wiper_stroke {
-                    audio.trigger_wiper_stroke(moving_up);
+                    audio.trigger_wiper_stroke_for_view(moving_up, interior);
                 }
                 if let Some(pi) = newly_detached_panel {
                     let pan = if pi.is_multiple_of(2) { -0.45 } else { 0.45 };
                     audio.trigger_impact(0.92, ImpactAudioKind::PanelDetach, pan);
                 }
-                audio.update_vehicle_with_camera(
-                    &rig.sim.state,
-                    &inputs,
-                    stype,
-                    interior,
-                    cam_dist_m,
-                    cam_cone_deg,
-                );
                 audio.handle_stage_events(&events);
             }
             if let Some(telem) = rig.telemetry.as_mut() {
@@ -3652,10 +3871,24 @@ impl ApplicationHandler for ViewerApp {
                                     KeyCode::ArrowRight => {
                                         rrig.player.time_s = (rrig.player.time_s + 5.0)
                                             .min(rrig.player.duration_s());
+                                        rrig.prev_replay_time_s = rrig.player.time_s;
+                                        rrig.prev_replay_pos_r = None;
+                                        rrig.replay_just_seeked = true;
+                                        self.prev_cam_eye = None;
+                                        if let Some(audio) = rrig.audio.as_mut() {
+                                            audio.reset_stage_audio();
+                                        }
                                         return;
                                     }
                                     KeyCode::ArrowLeft => {
                                         rrig.player.time_s = (rrig.player.time_s - 5.0).max(0.0);
+                                        rrig.prev_replay_time_s = rrig.player.time_s;
+                                        rrig.prev_replay_pos_r = None;
+                                        rrig.replay_just_seeked = true;
+                                        self.prev_cam_eye = None;
+                                        if let Some(audio) = rrig.audio.as_mut() {
+                                            audio.reset_stage_audio();
+                                        }
                                         return;
                                     }
                                     KeyCode::KeyC => {
@@ -3665,6 +3898,13 @@ impl ApplicationHandler for ViewerApp {
                                     KeyCode::KeyR => {
                                         rrig.player.time_s = 0.0;
                                         rrig.player.paused = false;
+                                        rrig.prev_replay_time_s = 0.0;
+                                        rrig.prev_replay_pos_r = None;
+                                        rrig.replay_just_seeked = true;
+                                        self.prev_cam_eye = None;
+                                        if let Some(audio) = rrig.audio.as_mut() {
+                                            audio.reset_stage_audio();
+                                        }
                                         return;
                                     }
                                     KeyCode::KeyH => {

@@ -72,21 +72,43 @@ impl FmodCurve {
         if self.points.is_empty() {
             return 0.0;
         }
-        if self.points.len() == 1 || x <= self.points[0].x {
+        if !x.is_finite() {
+            return self.points[0].y;
+        }
+        if self.points.len() == 1 || x < self.points[0].x {
             return self.points[0].y;
         }
         let last = self.points[self.points.len() - 1];
-        if x >= last.x {
+        if x > last.x {
             return last.y;
         }
-        for w in self.points.windows(2) {
-            let p0 = w[0];
-            let p1 = w[1];
-            if x <= p1.x {
-                let dx = p1.x - p0.x;
-                if dx.abs() < 1e-6 {
-                    // Vertical step discontinuity at `p0.x == p1.x`.
+        for i in 0..self.points.len() - 1 {
+            let p0 = self.points[i];
+            let p1 = self.points[i + 1];
+            let dx = p1.x - p0.x;
+            if dx.abs() < 1e-6 {
+                // Vertical step discontinuity at `p0.x == p1.x`.
+                if x <= p1.x + 1e-6 {
+                    // Advance past consecutive steps at the same coordinate so `x == step_x`
+                    // lands on the right-most knot value.
+                    if let Some(p2) = self.points.get(i + 2)
+                        && (p2.x - p1.x).abs() < 1e-6
+                        && x >= p0.x - 1e-6
+                    {
+                        continue;
+                    }
                     return if x < p0.x { p0.y } else { p1.y };
+                }
+                continue;
+            }
+            if x <= p1.x {
+                // If `x` sits exactly on `p1.x` and an interior vertical step immediately follows,
+                // advance so the vertical step segment resolves the discontinuity cleanly.
+                if (x - p1.x).abs() < 1e-6
+                    && let Some(p2) = self.points.get(i + 2)
+                    && (p2.x - p1.x).abs() < 1e-6
+                {
+                    continue;
                 }
                 let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
                 let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
@@ -140,22 +162,40 @@ impl FmodMap {
     #[must_use]
     pub fn eval(&self, x: f32) -> f32 {
         if self.points.is_empty() {
-            return x;
+            return if x.is_finite() { x } else { 0.0 };
         }
-        if self.points.len() == 1 || x <= self.points[0].0 {
+        if !x.is_finite() {
+            return self.points[0].1;
+        }
+        if self.points.len() == 1 || x < self.points[0].0 {
             return self.points[0].1;
         }
         let last = self.points[self.points.len() - 1];
-        if x >= last.0 {
+        if x > last.0 {
             return last.1;
         }
-        for w in self.points.windows(2) {
-            let (x0, y0) = w[0];
-            let (x1, y1) = w[1];
+        for i in 0..self.points.len() - 1 {
+            let (x0, y0) = self.points[i];
+            let (x1, y1) = self.points[i + 1];
+            let dx = x1 - x0;
+            if dx.abs() < 1e-6 {
+                if x <= x1 + 1e-6 {
+                    if let Some(&(x2, _)) = self.points.get(i + 2)
+                        && (x2 - x1).abs() < 1e-6
+                        && x >= x0 - 1e-6
+                    {
+                        continue;
+                    }
+                    return if x < x0 { y0 } else { y1 };
+                }
+                continue;
+            }
             if x <= x1 {
-                let dx = x1 - x0;
-                if dx.abs() < 1e-6 {
-                    return y1;
+                if (x - x1).abs() < 1e-6
+                    && let Some(&(x2, _)) = self.points.get(i + 2)
+                    && (x2 - x1).abs() < 1e-6
+                {
+                    continue;
                 }
                 let t = ((x - x0) / dx).clamp(0.0, 1.0);
                 return y0 + (y1 - y0) * t;
@@ -204,6 +244,27 @@ pub struct FmodGainPath {
     pub volume_db_curves: Vec<FmodBoundCurve>,
 }
 
+/// Send connection from a `GBUS`/`RBUS` pre-fader or post-fader effect slot to a target `RBUS`.
+#[derive(Debug, Clone)]
+pub struct FmodSendRoute {
+    pub target_bus: FmodGuid,
+    pub level_db: f32,
+    pub volume_db_curves: Vec<FmodBoundCurve>,
+}
+
+/// Executable audio bus node (`GBUS` track or `RBUS` return) preserving exact pre-fader DSP,
+/// pre-fader sends, fader gain/automation, post-fader DSP, and post-fader sends.
+#[derive(Debug, Clone)]
+pub struct FmodBusNode {
+    pub guid: FmodGuid,
+    pub pre_effects: Vec<FmodBusEffect>,
+    pub pre_sends: Vec<FmodSendRoute>,
+    pub volume_db: f32,
+    pub volume_db_curves: Vec<FmodBoundCurve>,
+    pub post_effects: Vec<FmodBusEffect>,
+    pub post_sends: Vec<FmodSendRoute>,
+}
+
 /// Flattened, evaluation-ready instrument voice inside an FMOD Studio event.
 #[derive(Debug, Clone)]
 pub struct FmodLayerInstrument {
@@ -232,8 +293,33 @@ pub struct FmodLayerInstrument {
     /// Parallel track routing paths (`GBUS` dry fader and/or `SEFF` -> `RBUS` send chains).
     /// Their linear gains sum cleanly (`<= -79.5 dB` per path = muted).
     pub gain_paths: Vec<FmodGainPath>,
+    /// Target `GBUS` GUID authored on this instrument (zero GUID means direct route to `MBUS`).
+    pub output_bus: FmodGuid,
+    /// True when this instrument has an explicit authored `GBUS` routing graph; when true and
+    /// `gain_paths` is empty (all dry/send paths muted), playback outputs silence rather than unity.
+    pub has_authored_routing: bool,
     /// Pitch automation curves (`PROP pid == 1`, mapped to semitones, summed).
     pub pitch_semitone_curves: Vec<FmodBoundCurve>,
+}
+
+/// FMOD `FMOD_DSP_THREE_EQ_CROSSOVERSLOPE_TYPE` (`PMEF` int param 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThreeEqSlope {
+    #[default]
+    Slope12Db = 0,
+    Slope24Db = 1,
+    Slope48Db = 2,
+}
+
+impl ThreeEqSlope {
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Slope24Db,
+            2 => Self::Slope48Db,
+            _ => Self::Slope12Db,
+        }
+    }
 }
 
 /// Decoded FMOD Core bus DSP effect parameters parsed from `LIST[BEFX]/LIST[BEFF]`
@@ -304,7 +390,7 @@ pub enum FmodDspEffectKind {
         high_gain_db: f32,
         low_crossover_hz: f32,
         high_crossover_hz: f32,
-        slope_24db: bool,
+        slope: ThreeEqSlope,
     },
     /// `FMOD_DSP_TYPE_CONVOLUTIONREVERB` (32): IR convolution reverb metadata.
     ConvolutionReverb {
@@ -335,6 +421,14 @@ pub struct FmodEventGraph {
     pub instruments: Vec<FmodLayerInstrument>,
     /// Active (non-bypassed) DSP bus effects along this event's `MBUS` and `IBUS` mixer chain.
     pub bus_effects: Vec<FmodBusEffect>,
+    /// Per-track `GBUS` routing nodes referenced by this event's instruments.
+    pub track_buses: Vec<FmodBusNode>,
+    /// Reachable `RBUS` return buses referenced by track/return sends (in topological send order).
+    pub return_buses: Vec<FmodBusNode>,
+    /// Event master (`MBUS`) pre-fader DSP effects.
+    pub master_pre_effects: Vec<FmodBusEffect>,
+    /// Event master (`MBUS`) post-fader + ancestor `IBUS` DSP effects.
+    pub master_post_effects: Vec<FmodBusEffect>,
 }
 
 /// Complete parsed FMOD Studio bank (FSB5 sound headers + `RIFF/FEV` Studio project graph + strings).
@@ -977,10 +1071,26 @@ pub struct ResolvedFmodBank {
     pub master_volume: f32,
 }
 
+/// Parses an optional RBR car slot index from strings like `"slot-6"` or `"Car06"`.
+fn parse_slot_hint(text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("slot-")
+        .or_else(|| lower.strip_prefix("slot_"))
+        .or_else(|| lower.strip_prefix("car"))
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return rest.parse::<usize>().ok();
+    }
+    None
+}
+
 /// Resolves the authentic RSF `AudioFMOD/*.bank` for `car_name` (and optional car directory name).
 ///
 /// Resolution priority:
-/// 1. Explicit `AudioFMOD/AudioFMOD.ini` override (`enableFMOD=true`, `[CarXX]` if present — future slot use)
+/// 1. Explicit `AudioFMOD/AudioFMOD.ini` override (`enableFMOD=true`, `[CarXX]` `bankName` & `masterVolume`)
 /// 2. Exact / best match against `AudioFMOD/readme.*.txt`'s `NGP car` / `NGP cars` declarations
 /// 3. Normalized token matching against `AudioFMOD/*.bank` filenames (preferring standard over `_broken_exhaust`)
 #[must_use]
@@ -989,12 +1099,33 @@ pub fn resolve_fmod_bank_for_car(
     car_name: &str,
     car_folder: Option<&str>,
 ) -> Option<ResolvedFmodBank> {
+    let inferred_slot = parse_slot_hint(car_name).or_else(|| car_folder.and_then(parse_slot_hint));
+    resolve_fmod_bank_for_car_slot(game_root, inferred_slot, car_name, car_folder)
+}
+
+/// Resolves the RSF `AudioFMOD/*.bank` honoring explicit `[CarXX]` overrides and `masterVolume`
+/// from `AudioFMOD/AudioFMOD.ini` (`ngpfmod_daemon_x64:0x1400085a0`, `0x14000b430`).
+///
+/// Provenance: ngpfmod_daemon_x64:0x1400085a0, ngpfmod_daemon_x64:0x14000b430
+#[must_use]
+pub fn resolve_fmod_bank_for_car_slot(
+    game_root: &Path,
+    car_slot: Option<usize>,
+    car_name: &str,
+    car_folder: Option<&str>,
+) -> Option<ResolvedFmodBank> {
     let fmod_dir = game_root.join("AudioFMOD");
     if !fmod_dir.is_dir() {
         return None;
     }
 
-    // Respect `AudioFMOD/AudioFMOD.ini` if explicitly disabled (`enableFMOD=false`).
+    let effective_slot = car_slot
+        .or_else(|| parse_slot_hint(car_name))
+        .or_else(|| car_folder.and_then(parse_slot_hint));
+
+    // Parse `AudioFMOD/AudioFMOD.ini` for `enableFMOD` and optional `[CarXX]` `bankName`/`masterVolume`.
+    let mut override_bank_name: Option<String> = None;
+    let mut master_volume = 1.0f32;
     let ini_path = fmod_dir.join("AudioFMOD.ini");
     if ini_path.is_file()
         && let Ok(bytes) = fs::read(&ini_path)
@@ -1004,6 +1135,22 @@ pub fn resolve_fmod_bank_for_car(
             && (val.eq_ignore_ascii_case("false") || val == "0")
         {
             return None;
+        }
+        if let Some(slot) = effective_slot {
+            let section = format!("Car{slot:02}");
+            if let Some(vol_str) = doc.get(&section, "masterVolume")
+                && let Ok(v) = vol_str.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                // `NgpFmodDaemon.exe` (`0x14000b430`): clamps `< 0.0` to `0.0`, preserving explicit `0.0` mute.
+                master_volume = v.max(0.0);
+            }
+            if let Some(bn) = doc.get(&section, "bankName") {
+                let clean = bn.trim().trim_matches('"');
+                if !clean.is_empty() {
+                    override_bank_name = Some(clean.to_string());
+                }
+            }
         }
     }
 
@@ -1020,6 +1167,52 @@ pub fn resolve_fmod_bank_for_car(
         bank_files.push((stem, p));
     }
     bank_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Priority 1: explicit `[CarXX] bankName=...` override ahead of name heuristics.
+    if let Some(raw_override) = override_bank_name {
+        let stripped = raw_override
+            .strip_suffix(".bank")
+            .or_else(|| raw_override.strip_suffix(".BANK"))
+            .unwrap_or(&raw_override);
+        if let Some((stem, bank_path)) = bank_files
+            .iter()
+            .find(|(stem, _)| stem.eq_ignore_ascii_case(stripped))
+        {
+            let bank_name = format!("{stem}.bank");
+            let strings_candidate = fmod_dir.join(format!("{stem}.strings.bank"));
+            let strings_path = strings_candidate.is_file().then_some(strings_candidate);
+            return Some(ResolvedFmodBank {
+                bank_name,
+                bank_path: bank_path.clone(),
+                strings_path,
+                master_volume,
+            });
+        }
+        // Also support direct relative path under `AudioFMOD/`.
+        let direct_path = fmod_dir.join(if raw_override.to_ascii_lowercase().ends_with(".bank") {
+            raw_override.clone()
+        } else {
+            format!("{raw_override}.bank")
+        });
+        if direct_path.is_file() {
+            let bank_name = direct_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("{stripped}.bank"));
+            let stem = bank_name
+                .strip_suffix(".bank")
+                .or_else(|| bank_name.strip_suffix(".BANK"))
+                .unwrap_or(stripped);
+            let strings_candidate = fmod_dir.join(format!("{stem}.strings.bank"));
+            let strings_path = strings_candidate.is_file().then_some(strings_candidate);
+            return Some(ResolvedFmodBank {
+                bank_name,
+                bank_path: direct_path,
+                strings_path,
+                master_volume,
+            });
+        }
+    }
 
     let query_tokens = extract_car_tokens(car_name, car_folder);
     if query_tokens.is_empty() {
@@ -1151,7 +1344,7 @@ pub fn resolve_fmod_bank_for_car(
         bank_name,
         bank_path,
         strings_path,
-        master_volume: 1.0,
+        master_volume,
     })
 }
 
@@ -1580,22 +1773,27 @@ fn resolve_event(
     let (pmlo_items, after_pmlos) = read_packed_fixed_array(evtb, 93)?;
 
     // Accumulate the FMOD Studio mixer routing chain (`IBUS` -> `bus:/internal/engine_int` -> `bus:/internal` -> `bus:/`)
-    // and collect active DSP bus effects (`MBUS` + mixer chain).
+    // and preserve separate `MBUS` pre-fader and post-fader + `IBUS` DSP chains.
     let mut mixer_bus_volume_db = 0.0f32;
     let mut event_bus_effects: Vec<FmodBusEffect> = Vec::new();
-    let mut push_bus_effects = |b: &RawBus| {
-        for eg in b.pre_effects.iter().chain(b.post_effects.iter()) {
+    let mut master_pre_effects: Vec<FmodBusEffect> = Vec::new();
+    let mut master_post_effects: Vec<FmodBusEffect> = Vec::new();
+    let collect_effects = |ids: &[FmodGuid], dst: &mut Vec<FmodBusEffect>| {
+        for eg in ids {
             if let Some(eff) = bus_effects_map.get(eg)
                 && !eff.bypassed
                 && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
-                && !event_bus_effects.iter().any(|existing| existing.guid == eff.guid)
+                && !dst.iter().any(|existing| existing.guid == eff.guid)
             {
-                event_bus_effects.push(eff.clone());
+                dst.push(eff.clone());
             }
         }
     };
     if let Some(mb) = buses.get(&mbus_g) {
-        push_bus_effects(mb);
+        collect_effects(&mb.pre_effects, &mut master_pre_effects);
+        collect_effects(&mb.post_effects, &mut master_post_effects);
+        collect_effects(&mb.pre_effects, &mut event_bus_effects);
+        collect_effects(&mb.post_effects, &mut event_bus_effects);
     }
     let mut cur_bus = ibus_g;
     for _ in 0..8 {
@@ -1606,7 +1804,10 @@ fn resolve_event(
             break;
         };
         mixer_bus_volume_db += b.volume_db;
-        push_bus_effects(b);
+        collect_effects(&b.pre_effects, &mut master_post_effects);
+        collect_effects(&b.post_effects, &mut master_post_effects);
+        collect_effects(&b.pre_effects, &mut event_bus_effects);
+        collect_effects(&b.post_effects, &mut event_bus_effects);
         cur_bus = b.parent_guid;
     }
 
@@ -1732,12 +1933,101 @@ fn resolve_event(
         }
     }
 
+    // Build executable per-track (`GBUS`) and reachable return (`RBUS`) routing graphs preserving
+    // pre/post-fader DSP and send order.
+    let build_bus_node = |g: FmodGuid, raw: &RawBus| -> FmodBusNode {
+        let mut pre_effects = Vec::new();
+        let mut pre_sends = Vec::new();
+        for eg in &raw.pre_effects {
+            if let Some(eff) = bus_effects_map.get(eg)
+                && !eff.bypassed
+                && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
+            {
+                pre_effects.push(eff.clone());
+            } else if let Some(seff) = seffs.get(eg) {
+                pre_sends.push(FmodSendRoute {
+                    target_bus: seff.target_rbus,
+                    level_db: seff.level_db,
+                    volume_db_curves: seff.props.volume_db_curves.clone(),
+                });
+            }
+        }
+        let mut post_effects = Vec::new();
+        let mut post_sends = Vec::new();
+        for eg in &raw.post_effects {
+            if let Some(eff) = bus_effects_map.get(eg)
+                && !eff.bypassed
+                && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
+            {
+                post_effects.push(eff.clone());
+            } else if let Some(seff) = seffs.get(eg) {
+                post_sends.push(FmodSendRoute {
+                    target_bus: seff.target_rbus,
+                    level_db: seff.level_db,
+                    volume_db_curves: seff.props.volume_db_curves.clone(),
+                });
+            }
+        }
+        FmodBusNode {
+            guid: g,
+            pre_effects,
+            pre_sends,
+            volume_db: raw.volume_db,
+            volume_db_curves: raw.props.volume_db_curves.clone(),
+            post_effects,
+            post_sends,
+        }
+    };
+
+    let mut track_buses: Vec<FmodBusNode> = Vec::new();
+    let mut track_seen: std::collections::HashSet<FmodGuid> = std::collections::HashSet::new();
+    for inst in &instruments {
+        let g = inst.output_bus;
+        if !g.is_zero()
+            && track_seen.insert(g)
+            && let Some(raw) = buses.get(&g)
+        {
+            track_buses.push(build_bus_node(g, raw));
+        }
+    }
+
+    // BFS over reachable `RBUS` return buses (topologically ordered so upstream sends run first).
+    let mut return_buses: Vec<FmodBusNode> = Vec::new();
+    let mut return_seen: std::collections::HashSet<FmodGuid> = std::collections::HashSet::new();
+    let mut frontier: std::collections::VecDeque<(FmodGuid, usize)> =
+        std::collections::VecDeque::new();
+    for tb in &track_buses {
+        for s in tb.pre_sends.iter().chain(tb.post_sends.iter()) {
+            if !s.target_bus.is_zero() && return_seen.insert(s.target_bus) {
+                frontier.push_back((s.target_bus, 0));
+            }
+        }
+    }
+    while let Some((rg, depth)) = frontier.pop_front() {
+        if depth >= 6 || return_buses.len() >= 32 {
+            continue;
+        }
+        if let Some(raw) = buses.get(&rg) {
+            let node = build_bus_node(rg, raw);
+            for s in node.pre_sends.iter().chain(node.post_sends.iter()) {
+                if !s.target_bus.is_zero() && return_seen.insert(s.target_bus) {
+                    frontier.push_back((s.target_bus, depth + 1));
+                }
+            }
+            return_buses.push(node);
+        }
+    }
+
     Some(FmodEventGraph {
         guid,
         path,
         fluctuation_length_s,
         instruments,
         bus_effects: event_bus_effects,
+        track_buses,
+        return_buses,
+        master_pre_effects,
+        master_post_effects,
     })
 }
 
@@ -1909,7 +2199,7 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8]) -> Option<FmodBusEffect> {
             high_gain_db: f(2, 0.0).clamp(-80.0, 10.0),
             low_crossover_hz: f(3, 400.0).clamp(10.0, 22_000.0),
             high_crossover_hz: f(4, 4000.0).clamp(10.0, 22_000.0),
-            slope_24db: i(5, 0) != 0,
+            slope: ThreeEqSlope::from_raw(i(5, 0)),
         },
         32 => FmodDspEffectKind::ConvolutionReverb {
             ir_bytes_len: dlen(0),
@@ -2122,6 +2412,8 @@ fn build_layer_instrument(
         fade_curves,
         volume_db_curves,
         gain_paths,
+        output_bus: output_gbus,
+        has_authored_routing: !output_gbus.is_zero(),
         pitch_semitone_curves,
     }
 }
@@ -2199,5 +2491,40 @@ mod tests {
         let p_dup = make_path(0.0, 0, None);
         let deduped = deduplicate_gain_paths(vec![p_linear, p_shaped, p_scurve, p_mapped, p_dup]);
         assert_eq!(deduped.len(), 4, "distinct curve shapes/types/maps must be preserved while true duplicate collapses");
+    }
+
+    #[test]
+    fn interior_duplicate_knot_steps_and_three_eq_slope_roundtrip() {
+        let curve = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 2.0, y: 1.0, shape: 0.0, point_type: 0 },
+            ],
+        };
+        assert!((curve.eval(0.5) - 0.0).abs() < 1e-5);
+        assert!((curve.eval(1.0 - 1e-4) - 0.0).abs() < 1e-3);
+        assert!((curve.eval(1.0) - 1.0).abs() < 1e-5, "interior step at x=1.0 must take upper value");
+        assert!((curve.eval(1.0 + 1e-4) - 1.0).abs() < 1e-3);
+        assert!((curve.eval(1.5) - 1.0).abs() < 1e-5);
+        assert!(curve.eval(f32::NAN).is_finite());
+
+        let map = FmodMap {
+            points: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0)],
+        };
+        assert!((map.eval(0.5) - 0.0).abs() < 1e-5);
+        assert!((map.eval(1.0 - 1e-4) - 0.0).abs() < 1e-3);
+        assert!((map.eval(1.0) - 1.0).abs() < 1e-5, "FmodMap interior step at x=1.0 must take upper value");
+        assert!((map.eval(1.0 + 1e-4) - 1.0).abs() < 1e-3);
+        assert!((map.eval(1.5) - 1.0).abs() < 1e-5);
+        assert!(map.eval(f32::NAN).is_finite());
+
+        assert_eq!(ThreeEqSlope::from_raw(0), ThreeEqSlope::Slope12Db);
+        assert_eq!(ThreeEqSlope::from_raw(1), ThreeEqSlope::Slope24Db);
+        assert_eq!(ThreeEqSlope::from_raw(2), ThreeEqSlope::Slope48Db);
+        assert_eq!(parse_slot_hint("slot-6"), Some(6));
+        assert_eq!(parse_slot_hint("Car03"), Some(3));
+        assert_eq!(parse_slot_hint("Subaru Impreza"), None);
     }
 }

@@ -1,16 +1,25 @@
-//! Lock-friendly real-time stereo PCM mixer combining engine `.eng`, surface normal/skid `.wav`
-//! loops, sequential co-driver `.ogg` voice clips, and one-shot mechanical/countdown SFX.
+//! Lock-friendly real-time stereo PCM mixer combining engine FMOD/ENG synth, per-wheel surface
+//! rolling/skid/rumble/water loops, stereo trackside wall reflections, procedural rain, stereo
+//! music, sequential co-driver `.ogg` voice clips, and separated Stage/UI one-shot SFX.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use rbr_physics::SurfaceType;
 
-use crate::decoder::AudioClip;
-use crate::dsp::ProceduralRainSynth;
+use crate::decoder::{AudioClip, StereoAudioClip, blackman_sinc_weight};
+use crate::dsp::{ProceduralRainSynth, normalize_sample_rate};
 use crate::engine_synth::EngineSynth;
+use crate::fmod_synth::{FmodOneShotBank, RtTriggeredClip};
 
-const MAX_ONE_SHOTS: usize = 24;
+pub const MAX_ONE_SHOTS: usize = 24;
+pub const MAX_CODRIVER_QUEUE: usize = 32;
+pub const MAX_RETIRED_CLIPS: usize = 128;
+
+#[inline]
+fn sanitize_f32(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
+}
 
 /// Background music track routing (`Audio/Sound.ini`, `RBR!0x004b4760`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,6 +42,14 @@ pub enum UiSfxKind {
     Error,
 }
 
+/// Bus assignment separating stage one-shots (paused/reset with stage) from UI clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceBus {
+    #[default]
+    Stage,
+    Ui,
+}
+
 /// Continuous vehicle & environment telemetry parameters fed to the mixer each frame.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioVehicleParams {
@@ -43,7 +60,7 @@ pub struct AudioVehicleParams {
     pub speed_mps: f32,
     /// Normalized turbocharger boost (`0.0..=1.0`, drives `event:/turbo` `boost`).
     pub boost_norm: f32,
-    /// Average wheel linear speed (km/h, drives `event:/transmission` & `event:/wheel` `wheel_speed`).
+    /// Aggregate wheel linear speed (km/h, used when `has_per_wheel_state == false`).
     pub wheel_speed_kmh: f32,
     /// Active gear index (`0` = Reverse, `1` = Neutral, `2` = 1st, ...; drives shift `fluctuation`).
     pub gear_idx: i32,
@@ -81,6 +98,23 @@ pub struct AudioVehicleParams {
     /// Silences continuous vehicle & stage ambience while paused without blocking UI SFX or music.
     pub vehicle_paused: bool,
     pub master_volume: f32,
+    /// True when `wheel_speeds_kmh`, `wheel_grounded`, `wheel_surfaces`, and `wheel_slips` carry
+    /// exact per-wheel telemetry (`0=FL, 1=FR, 2=RL, 3=RR`).
+    pub has_per_wheel_state: bool,
+    /// Per-wheel linear tread speed (km/h) from wheel angular speed (`0.0` when locked!).
+    pub wheel_speeds_kmh: [f32; 4],
+    /// Per-wheel ground contact flags (`0=FL, 1=FR, 2=RL, 3=RR`).
+    pub wheel_grounded: [bool; 4],
+    /// Per-wheel road surface classes (`0=FL, 1=FR, 2=RL, 3=RR`).
+    pub wheel_surfaces: [SurfaceAudioClass; 4],
+    /// Per-wheel normalized tyre slip (`0.0..=1.0`).
+    pub wheel_slips: [f32; 4],
+    /// Ignition starter motor active (`VehicleState::starter_active`, drives FMOD `event:/ignition`).
+    pub starter_active: bool,
+    /// Engine currently running (`false` while stalled/cranking, matches `0x14000a4f0`).
+    pub engine_running: bool,
+    /// Lateral source pan relative to listener (`-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
+    pub source_pan: f32,
 }
 
 impl Default for AudioVehicleParams {
@@ -112,6 +146,14 @@ impl Default for AudioVehicleParams {
             music_mode: MusicMode::Off,
             vehicle_paused: false,
             master_volume: 0.85,
+            has_per_wheel_state: false,
+            wheel_speeds_kmh: [0.0; 4],
+            wheel_grounded: [true; 4],
+            wheel_surfaces: [SurfaceAudioClass::Gravel; 4],
+            wheel_slips: [0.0; 4],
+            starter_active: false,
+            engine_running: true,
+            source_pan: 0.0,
         }
     }
 }
@@ -125,12 +167,18 @@ pub struct AmbientAudioClips {
     pub wind: Option<Arc<AudioClip>>,
     pub crowd: Option<Arc<AudioClip>>,
     pub gravel_pings: Vec<Arc<AudioClip>>,
+    pub rumble: Option<Arc<AudioClip>>,
     pub music_frontend: Option<Arc<AudioClip>>,
     pub music_service_park: Option<Arc<AudioClip>>,
+    pub music_replay: Option<Arc<AudioClip>>,
+    pub music_frontend_stereo: Option<Arc<StereoAudioClip>>,
+    pub music_service_park_stereo: Option<Arc<StereoAudioClip>>,
+    pub music_replay_stereo: Option<Arc<StereoAudioClip>>,
 }
 
-/// Bucketed road audio material matching RBR's `Audio/Surfaces/{Normal,Skid}/*.wav`.
+/// Coarse audio surface bucket matching `Audio/Surfaces/{Normal,Skid}/*{tarmac,gravel,snow}.wav`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SurfaceAudioClass {
     Tarmac = 0,
     Gravel = 1,
@@ -139,69 +187,250 @@ pub enum SurfaceAudioClass {
 
 impl SurfaceAudioClass {
     #[must_use]
-    pub const fn from_surface_type(s: SurfaceType) -> Self {
-        match s {
+    pub const fn from_surface_type(surface: SurfaceType) -> Self {
+        match surface {
             SurfaceType::Tarmac => Self::Tarmac,
             SurfaceType::Snow => Self::Snow,
+            SurfaceType::Gravel
+            | SurfaceType::Dirt
+            | SurfaceType::Grass
+            | SurfaceType::RoughOrUndefined => Self::Gravel,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Tarmac,
+            2 => Self::Snow,
             _ => Self::Gravel,
         }
+    }
+
+    #[must_use]
+    pub const fn idx(self) -> usize {
+        self as usize
     }
 }
 
 #[derive(Debug, Clone)]
 struct LoopingVoice {
     clip: Arc<AudioClip>,
+    phase: f64,
     loop_start: f64,
     loop_end: f64,
     fade_len: f64,
-    phase: f64,
 }
 
 impl LoopingVoice {
-    fn new(clip: Arc<AudioClip>) -> Self {
-        let max_pos = clip.samples.len().saturating_sub(2) as f64;
-        let fade = 128.0f64.min(max_pos * 0.2);
-        let loop_start = fade;
-        let loop_end = max_pos.max(loop_start + 1.0);
-        Self {
+    fn new(clip: Arc<AudioClip>) -> Option<Self> {
+        if clip.sample_rate == 0 || clip.samples.is_empty() {
+            return None;
+        }
+        let n = clip.samples.len();
+        let (loop_start, loop_end, fade_len) = if n >= 512 {
+            let s = (n as f64) * 0.10;
+            let e = (n as f64) * 0.90;
+            let f = ((e - s) * 0.08).min(s).min(512.0);
+            (s, e, f)
+        } else {
+            (0.0, (n as f64).max(1.0), 0.0)
+        };
+        Some(Self {
             clip,
+            phase: loop_start,
             loop_start,
             loop_end,
-            fade_len: fade,
-            phase: loop_start,
+            fade_len,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.phase = self.loop_start;
+    }
+
+    #[inline]
+    fn sample_interp(&self, pos: f64, inc: f64) -> f32 {
+        let len = self.clip.samples.len();
+        if len == 0 {
+            return 0.0;
+        }
+        let max_idx = len - 1;
+        if inc <= 1.05 {
+            let p = pos.clamp(0.0, max_idx as f64);
+            let i0 = p.floor() as usize;
+            let i1 = (i0 + 1).min(max_idx);
+            let frac = (p - i0 as f64) as f32;
+            let a = sanitize_f32(self.clip.samples[i0], 0.0);
+            let b = sanitize_f32(self.clip.samples[i1], 0.0);
+            return a + (b - a) * frac;
+        }
+        let cutoff = 0.42 / inc;
+        let half_taps: isize = 6;
+        let half_w = half_taps as f64;
+        let base = pos.floor() as isize;
+        let max_i = max_idx as isize;
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for k in -half_taps..=half_taps {
+            let si = (base + k).clamp(0, max_i) as usize;
+            let d = pos - (base + k) as f64;
+            let w = blackman_sinc_weight(d, cutoff, half_w);
+            acc += f64::from(sanitize_f32(self.clip.samples[si], 0.0)) * w;
+            wsum += w;
+        }
+        if wsum.abs() > 1e-12 {
+            (acc / wsum) as f32
+        } else {
+            0.0
         }
     }
 
     #[inline]
-    fn sample_linear(&self, pos: f64) -> f32 {
-        let last = self.clip.samples.len() - 1;
-        let clamped = pos.clamp(0.0, last as f64);
-        let idx = clamped.floor() as usize;
-        let next = (idx + 1).min(last);
-        let frac = (clamped - idx as f64) as f32;
-        self.clip.samples[idx] * (1.0 - frac) + self.clip.samples[next] * frac
-    }
-
-    fn next_sample(&mut self, pitch: f32, out_rate: f32) -> f32 {
-        let len = self.clip.samples.len();
-        if len < 4 {
+    fn next_sample(&mut self, out_rate: f32, pitch: f32) -> f32 {
+        if self.clip.samples.len() < 4 || self.clip.sample_rate == 0 {
             return 0.0;
         }
-        let inc = f64::from(pitch.clamp(0.4, 2.2) * (self.clip.sample_rate as f32 / out_rate));
+        let sr = normalize_sample_rate(out_rate);
+        let p = sanitize_f32(pitch, 1.0).clamp(0.1, 4.0);
+        let inc = f64::from(p * (self.clip.sample_rate as f32 / sr));
+        if !inc.is_finite() || inc <= 0.0 {
+            return 0.0;
+        }
         let span = (self.loop_end - self.loop_start).max(1.0);
         self.phase += inc;
+        if !self.phase.is_finite() {
+            self.phase = self.loop_start;
+        }
         if self.phase >= self.loop_end {
             self.phase = self.loop_start + (self.phase - self.loop_start).rem_euclid(span);
         }
-        let mut s = self.sample_linear(self.phase);
-        let dist_to_end = self.loop_end - self.phase;
-        if self.fade_len >= 8.0 && dist_to_end < self.fade_len {
-            let t = ((self.fade_len - dist_to_end) / self.fade_len).clamp(0.0, 1.0) as f32;
+        let mut s = self.sample_interp(self.phase, inc);
+        let dist = self.loop_end - self.phase;
+        if self.fade_len >= 8.0 && dist < self.fade_len {
+            let t = ((self.fade_len - dist) / self.fade_len).clamp(0.0, 1.0) as f32;
             let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
-            let lead_in = self.sample_linear(self.loop_start - dist_to_end);
-            s = s * (1.0 - w) + lead_in * w;
+            let lead = self.sample_interp(self.loop_start - dist, inc);
+            s = s * (1.0 - w) + lead * w;
         }
-        s
+        if s.is_finite() { s } else { 0.0 }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StereoLoopingVoice {
+    clip: Arc<StereoAudioClip>,
+    phase: f64,
+    loop_start: f64,
+    loop_end: f64,
+    fade_len: f64,
+}
+
+impl StereoLoopingVoice {
+    fn from_stereo(clip: Arc<StereoAudioClip>) -> Option<Self> {
+        if clip.sample_rate == 0 || clip.frames.is_empty() {
+            return None;
+        }
+        let n = clip.frames.len();
+        let (loop_start, loop_end, fade_len) = if n >= 512 {
+            let s = (n as f64) * 0.02;
+            let e = (n as f64) * 0.98;
+            let f = ((e - s) * 0.04).min(s).min(512.0);
+            (s, e, f)
+        } else {
+            (0.0, (n as f64).max(1.0), 0.0)
+        };
+        Some(Self {
+            clip,
+            phase: 0.0,
+            loop_start,
+            loop_end,
+            fade_len,
+        })
+    }
+
+    fn from_mono(clip: Arc<AudioClip>) -> Option<Self> {
+        if clip.sample_rate == 0 || clip.samples.is_empty() {
+            return None;
+        }
+        Self::from_stereo(Arc::new(StereoAudioClip::from_mono(&clip)))
+    }
+
+    #[inline]
+    fn sample_interp(&self, pos: f64, inc: f64) -> (f32, f32) {
+        let len = self.clip.frames.len();
+        if len == 0 {
+            return (0.0, 0.0);
+        }
+        let max_idx = len - 1;
+        if inc <= 1.05 {
+            let p = pos.clamp(0.0, max_idx as f64);
+            let i0 = p.floor() as usize;
+            let i1 = (i0 + 1).min(max_idx);
+            let frac = (p - i0 as f64) as f32;
+            let [l0, r0] = self.clip.frames[i0];
+            let [l1, r1] = self.clip.frames[i1];
+            let a0 = sanitize_f32(l0, 0.0);
+            let b0 = sanitize_f32(l1, 0.0);
+            let a1 = sanitize_f32(r0, 0.0);
+            let b1 = sanitize_f32(r1, 0.0);
+            return (a0 + (b0 - a0) * frac, a1 + (b1 - a1) * frac);
+        }
+        let cutoff = 0.42 / inc;
+        let half_taps: isize = 6;
+        let half_w = half_taps as f64;
+        let base = pos.floor() as isize;
+        let max_i = max_idx as isize;
+        let mut acc_l = 0.0f64;
+        let mut acc_r = 0.0f64;
+        let mut wsum = 0.0f64;
+        for k in -half_taps..=half_taps {
+            let si = (base + k).clamp(0, max_i) as usize;
+            let d = pos - (base + k) as f64;
+            let w = blackman_sinc_weight(d, cutoff, half_w);
+            let [l, r] = self.clip.frames[si];
+            acc_l += f64::from(sanitize_f32(l, 0.0)) * w;
+            acc_r += f64::from(sanitize_f32(r, 0.0)) * w;
+            wsum += w;
+        }
+        if wsum.abs() > 1e-12 {
+            ((acc_l / wsum) as f32, (acc_r / wsum) as f32)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    #[inline]
+    fn next_stereo(&mut self, out_rate: f32) -> (f32, f32) {
+        if self.clip.frames.is_empty() || self.clip.sample_rate == 0 {
+            return (0.0, 0.0);
+        }
+        let sr = normalize_sample_rate(out_rate);
+        let inc = f64::from(self.clip.sample_rate as f32 / sr);
+        if !inc.is_finite() || inc <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let span = (self.loop_end - self.loop_start).max(1.0);
+        let (mut l, mut r) = self.sample_interp(self.phase, inc);
+        let dist = self.loop_end - self.phase;
+        if self.fade_len >= 8.0 && self.phase >= self.loop_start && dist < self.fade_len {
+            let t = ((self.fade_len - dist) / self.fade_len).clamp(0.0, 1.0) as f32;
+            let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+            let (ll, lr) = self.sample_interp(self.loop_start - dist, inc);
+            l = l * (1.0 - w) + ll * w;
+            r = r * (1.0 - w) + lr * w;
+        }
+        self.phase += inc;
+        if !self.phase.is_finite() {
+            self.phase = self.loop_start;
+        }
+        if self.phase >= self.loop_end {
+            self.phase = self.loop_start + (self.phase - self.loop_start).rem_euclid(span);
+        }
+        (
+            if l.is_finite() { l } else { 0.0 },
+            if r.is_finite() { r } else { 0.0 },
+        )
     }
 }
 
@@ -211,51 +440,154 @@ struct OneShotVoice {
     phase: f64,
     gain: f32,
     pitch: f32,
-    /// Stereo pan in `[-1.0, +1.0]` (`-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
+    /// Stereo pan in `[-1.0, 1.0]` (`-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
     pan: f32,
+    bus: VoiceBus,
 }
 
 impl OneShotVoice {
-    fn next_sample(&mut self, out_rate: f32) -> Option<(f32, f32)> {
+    #[inline]
+    fn next_sample(&mut self, out_rate: f32) -> Option<f32> {
         let len = self.clip.samples.len();
-        if len == 0 {
+        if len == 0 || self.clip.sample_rate == 0 || !self.phase.is_finite() {
+            self.phase = len as f64;
+            return None;
+        }
+        let sr = normalize_sample_rate(out_rate);
+        let pitch = sanitize_f32(self.pitch, 0.0);
+        if pitch <= 0.0 {
+            self.phase = len as f64;
+            return None;
+        }
+        let inc = f64::from(pitch * (self.clip.sample_rate as f32 / sr));
+        if !inc.is_finite() || inc <= 0.0 {
+            self.phase = len as f64;
             return None;
         }
         let idx = self.phase.floor() as usize;
         if idx >= len {
             return None;
         }
-        let next = (idx + 1).min(len - 1);
-        let frac = (self.phase - idx as f64) as f32;
-        let s = (self.clip.samples[idx] * (1.0 - frac) + self.clip.samples[next] * frac) * self.gain;
-        self.phase += f64::from(self.pitch * (self.clip.sample_rate as f32 / out_rate));
-        let angle = (self.pan.clamp(-1.0, 1.0) * 0.5 + 0.5) * std::f32::consts::FRAC_PI_2;
-        // Equal-power pan normalized so pan=0 gives (1.0, 1.0).
-        let lg = angle.cos() * std::f32::consts::SQRT_2;
-        let rg = angle.sin() * std::f32::consts::SQRT_2;
-        Some((s * lg, s * rg))
+        let sample = if inc <= 1.05 {
+            let a = sanitize_f32(self.clip.samples[idx], 0.0);
+            let b = sanitize_f32(self.clip.samples[(idx + 1).min(len - 1)], 0.0);
+            let frac = (self.phase - idx as f64) as f32;
+            a + (b - a) * frac
+        } else {
+            // Fixed-cost 12-tap Blackman-windowed sinc anti-aliasing filter (zero RT allocations).
+            let cutoff = 0.42 / inc;
+            let half_taps: isize = 6;
+            let half_w = half_taps as f64;
+            let base = self.phase.floor() as isize;
+            let max_i = (len - 1) as isize;
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for k in -half_taps..=half_taps {
+                let si = (base + k).clamp(0, max_i) as usize;
+                let d = self.phase - (base + k) as f64;
+                let w = blackman_sinc_weight(d, cutoff, half_w);
+                acc += f64::from(sanitize_f32(self.clip.samples[si], 0.0)) * w;
+                wsum += w;
+            }
+            if wsum.abs() > 1e-12 {
+                (acc / wsum) as f32
+            } else {
+                0.0
+            }
+        };
+        self.phase += inc;
+        let out = sample * self.gain;
+        Some(if out.is_finite() { out } else { 0.0 })
     }
 }
 
-/// Real-time audio mixer state invoked inside the `cpal` callback (or offline test harness).
+#[derive(Debug, Clone)]
+struct WheelRoadBank {
+    surface_normal: [Option<LoopingVoice>; 3],
+    surface_skid: [Option<LoopingVoice>; 3],
+    rumble: Option<LoopingVoice>,
+    smooth_roll: [f32; 3],
+    smooth_skid: [f32; 3],
+    smooth_rumble: f32,
+}
+
+impl WheelRoadBank {
+    fn new(
+        normal_clips: &[Option<Arc<AudioClip>>; 3],
+        skid_clips: &[Option<Arc<AudioClip>>; 3],
+        rumble: Option<Arc<AudioClip>>,
+        phase_stagger: f64,
+    ) -> Self {
+        let init_voice = |opt: &Option<Arc<AudioClip>>| {
+            opt.as_ref().and_then(|c| {
+                let mut v = LoopingVoice::new(Arc::clone(c))?;
+                let span = (v.loop_end - v.loop_start).max(1.0);
+                v.phase = v.loop_start + (phase_stagger % 1.0) * span;
+                Some(v)
+            })
+        };
+        Self {
+            surface_normal: [
+                init_voice(&normal_clips[0]),
+                init_voice(&normal_clips[1]),
+                init_voice(&normal_clips[2]),
+            ],
+            surface_skid: [
+                init_voice(&skid_clips[0]),
+                init_voice(&skid_clips[1]),
+                init_voice(&skid_clips[2]),
+            ],
+            rumble: init_voice(&rumble),
+            smooth_roll: [0.0; 3],
+            smooth_skid: [0.0; 3],
+            smooth_rumble: 0.0,
+        }
+    }
+
+    fn set_rumble(&mut self, rumble: Option<Arc<AudioClip>>, phase_stagger: f64) {
+        self.rumble = rumble.and_then(|c| {
+            let mut v = LoopingVoice::new(c)?;
+            let span = (v.loop_end - v.loop_start).max(1.0);
+            v.phase = v.loop_start + (phase_stagger % 1.0) * span;
+            Some(v)
+        });
+    }
+
+    fn reset(&mut self) {
+        for v in self.surface_normal.iter_mut().flatten() {
+            v.reset();
+        }
+        for v in self.surface_skid.iter_mut().flatten() {
+            v.reset();
+        }
+        if let Some(r) = &mut self.rumble {
+            r.reset();
+        }
+        self.smooth_roll = [0.0; 3];
+        self.smooth_skid = [0.0; 3];
+        self.smooth_rumble = 0.0;
+    }
+}
+
+/// Complete real-time audio mixer state (executed on the `cpal` callback or offline test thread).
 pub struct MixerState {
     pub sample_rate: f32,
     pub params: AudioVehicleParams,
     pub engine: EngineSynth,
-    surface_normal: [Option<LoopingVoice>; 3],
-    surface_skid: [Option<LoopingVoice>; 3],
+    fmod_oneshots: Option<FmodOneShotBank>,
+    wheel_banks: [WheelRoadBank; 4],
     water_normal: Option<LoopingVoice>,
     water_skid: Option<LoopingVoice>,
     wall_scrape: Option<LoopingVoice>,
     ambient_wind: Option<LoopingVoice>,
     ambient_crowd: Option<LoopingVoice>,
-    music_frontend: Option<LoopingVoice>,
-    music_service_park: Option<LoopingVoice>,
+    music_frontend: Option<StereoLoopingVoice>,
+    music_service_park: Option<StereoLoopingVoice>,
+    music_replay: Option<StereoLoopingVoice>,
     gravel_pings: Vec<Arc<AudioClip>>,
     rain_synth: ProceduralRainSynth,
     gravel_ping_countdown: i32,
     gravel_rng: u32,
-    /// Stereo early-reflection tapped delay buffer (`Reflection L` / `Reflection R`, `RBR!0x004b1bc0`).
     wall_refl_buf: Vec<f32>,
     wall_refl_write: usize,
     wall_refl_lp_l: f32,
@@ -264,12 +596,15 @@ pub struct MixerState {
     codriver_queue: VecDeque<Arc<AudioClip>>,
     active_codriver: Option<OneShotVoice>,
     codriver_gap_samples: usize,
-    // Per-sample smoothed parameters to avoid clicks/zipper artifacts.
+    codriver_env: f32,
+    /// Pre-allocated retirement queue so expired/evicted/cleared `Arc<AudioClip>`s are never
+    /// deallocated on the RT audio thread.
+    retired_clips: Vec<Arc<AudioClip>>,
+    // Smoothers to avoid zipper noise on frame-rate telemetry updates
     smooth_rpm: f32,
     smooth_throttle: f32,
     smooth_doppler: f32,
-    smooth_roll_gain: [f32; 3],
-    smooth_skid_gain: [f32; 3],
+    smooth_source_pan: f32,
     smooth_water_gain: f32,
     smooth_scrape_gain: f32,
     smooth_wind_gain: f32,
@@ -278,6 +613,7 @@ pub struct MixerState {
     smooth_refl_r: f32,
     smooth_music_fe: f32,
     smooth_music_sp: f32,
+    smooth_music_rp: f32,
     smooth_vehicle_gate: f32,
     smooth_duck: f32,
     smooth_master_vol: f32,
@@ -287,16 +623,27 @@ impl MixerState {
     #[must_use]
     pub fn new(
         sample_rate: f32,
-        engine: EngineSynth,
+        mut engine: EngineSynth,
         normal_clips: [Option<Arc<AudioClip>>; 3],
         skid_clips: [Option<Arc<AudioClip>>; 3],
     ) -> Self {
+        let sr = normalize_sample_rate(sample_rate);
+        engine.prepare(sr);
+        let mut rain_synth = ProceduralRainSynth::default();
+        rain_synth.prepare(sr);
+        let refl_len = reflection_buffer_len(sr);
+        let wheel_banks = [
+            WheelRoadBank::new(&normal_clips, &skid_clips, None, 0.00),
+            WheelRoadBank::new(&normal_clips, &skid_clips, None, 0.27),
+            WheelRoadBank::new(&normal_clips, &skid_clips, None, 0.53),
+            WheelRoadBank::new(&normal_clips, &skid_clips, None, 0.79),
+        ];
         Self {
-            sample_rate: sample_rate.max(8000.0),
+            sample_rate: sr,
             params: AudioVehicleParams::default(),
             engine,
-            surface_normal: normal_clips.map(|c| c.map(LoopingVoice::new)),
-            surface_skid: skid_clips.map(|c| c.map(LoopingVoice::new)),
+            fmod_oneshots: None,
+            wheel_banks,
             water_normal: None,
             water_skid: None,
             wall_scrape: None,
@@ -304,23 +651,25 @@ impl MixerState {
             ambient_crowd: None,
             music_frontend: None,
             music_service_park: None,
+            music_replay: None,
             gravel_pings: Vec::new(),
-            rain_synth: ProceduralRainSynth::default(),
+            rain_synth,
             gravel_ping_countdown: 2400,
             gravel_rng: 0xA341_316C,
-            wall_refl_buf: vec![0.0; 2048],
+            wall_refl_buf: vec![0.0; refl_len],
             wall_refl_write: 0,
             wall_refl_lp_l: 0.0,
             wall_refl_lp_r: 0.0,
             one_shots: Vec::with_capacity(MAX_ONE_SHOTS),
-            codriver_queue: VecDeque::with_capacity(16),
+            codriver_queue: VecDeque::with_capacity(MAX_CODRIVER_QUEUE),
             active_codriver: None,
             codriver_gap_samples: 0,
+            codriver_env: 0.0,
+            retired_clips: Vec::with_capacity(MAX_RETIRED_CLIPS),
             smooth_rpm: 1100.0,
             smooth_throttle: 0.0,
             smooth_doppler: 1.0,
-            smooth_roll_gain: [0.0; 3],
-            smooth_skid_gain: [0.0; 3],
+            smooth_source_pan: 0.0,
             smooth_water_gain: 0.0,
             smooth_scrape_gain: 0.0,
             smooth_wind_gain: 0.0,
@@ -329,23 +678,70 @@ impl MixerState {
             smooth_refl_r: 0.0,
             smooth_music_fe: 0.0,
             smooth_music_sp: 0.0,
+            smooth_music_rp: 0.0,
             smooth_vehicle_gate: 1.0,
             smooth_duck: 1.0,
             smooth_master_vol: 0.85,
         }
     }
 
-    /// Attaches spatial ambient, water, wall-scrape, music, and `IMPACT::GRUS` wheelhouse stone ping pools.
+    /// Pre-prepares all DSP chains, filters, and reflection delay buffers for the negotiated device
+    /// sample rate off the real-time audio thread (guarantees 0 RT allocations on callback #1).
+    pub fn prepare(&mut self, sample_rate: f32) {
+        let sr = normalize_sample_rate(sample_rate);
+        self.sample_rate = sr;
+        self.engine.prepare(sr);
+        self.rain_synth.prepare(sr);
+        let needed_refl = reflection_buffer_len(sr);
+        if self.wall_refl_buf.len() != needed_refl {
+            self.wall_refl_buf.resize(needed_refl, 0.0);
+            self.wall_refl_buf.fill(0.0);
+            self.wall_refl_write = 0;
+        }
+    }
+
+    /// Attaches authored FMOD discrete event bank (`gear_int`/`gear_ext`) so accepted shifts
+    /// from `FmodBankSynth::step_shift_recurrence` trigger directly on the exact accepted block
+    /// with zero RT allocations (`ngpfmod_daemon_x64:0x14000aa00`).
+    #[must_use]
+    pub fn with_fmod_oneshots(mut self, oneshots: Option<FmodOneShotBank>) -> Self {
+        self.fmod_oneshots = oneshots;
+        self
+    }
+
+    /// Attaches spatial ambient, water, wall-scrape, rumble, stereo music, and `IMPACT::GRUS`
+    /// wheelhouse stone ping pools.
     #[must_use]
     pub fn with_ambient_clips(mut self, clips: AmbientAudioClips) -> Self {
-        self.water_normal = clips.water_normal.map(LoopingVoice::new);
-        self.water_skid = clips.water_skid.map(LoopingVoice::new);
-        self.wall_scrape = clips.wall_scrape.map(LoopingVoice::new);
-        self.ambient_wind = clips.wind.map(LoopingVoice::new);
-        self.ambient_crowd = clips.crowd.map(LoopingVoice::new);
-        self.music_frontend = clips.music_frontend.map(LoopingVoice::new);
-        self.music_service_park = clips.music_service_park.map(LoopingVoice::new);
-        self.gravel_pings = clips.gravel_pings;
+        self.water_normal = clips.water_normal.and_then(LoopingVoice::new);
+        self.water_skid = clips.water_skid.and_then(LoopingVoice::new);
+        self.wall_scrape = clips.wall_scrape.and_then(LoopingVoice::new);
+        self.ambient_wind = clips.wind.and_then(LoopingVoice::new);
+        self.ambient_crowd = clips.crowd.and_then(LoopingVoice::new);
+        for (i, wb) in self.wheel_banks.iter_mut().enumerate() {
+            wb.set_rumble(clips.rumble.clone(), i as f64 * 0.27);
+        }
+        self.music_frontend = clips
+            .music_frontend_stereo
+            .and_then(StereoLoopingVoice::from_stereo)
+            .or_else(|| clips.music_frontend.and_then(StereoLoopingVoice::from_mono));
+        self.music_service_park = clips
+            .music_service_park_stereo
+            .and_then(StereoLoopingVoice::from_stereo)
+            .or_else(|| {
+                clips
+                    .music_service_park
+                    .and_then(StereoLoopingVoice::from_mono)
+            });
+        self.music_replay = clips
+            .music_replay_stereo
+            .and_then(StereoLoopingVoice::from_stereo)
+            .or_else(|| clips.music_replay.and_then(StereoLoopingVoice::from_mono));
+        self.gravel_pings = clips
+            .gravel_pings
+            .into_iter()
+            .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
+            .collect();
         self
     }
 
@@ -353,272 +749,653 @@ impl MixerState {
         self.params = params;
     }
 
-    pub fn play_one_shot(&mut self, clip: Arc<AudioClip>, gain: f32, pitch: f32) {
-        self.play_one_shot_panned(clip, gain, pitch, 0.0);
+    #[inline]
+    fn retire_clip(&mut self, clip: Arc<AudioClip>) {
+        if self.retired_clips.len() < self.retired_clips.capacity() {
+            self.retired_clips.push(clip);
+        }
+        // If retirement sink is at capacity (no off-thread consumer), drop outside hot allocations.
     }
 
+    /// Moves retired clips into an off-thread reclamation buffer without allocating on the RT thread.
+    pub fn drain_retired_into(&mut self, dst: &mut Vec<Arc<AudioClip>>) {
+        while dst.len() < dst.capacity() {
+            let Some(c) = self.retired_clips.pop() else {
+                break;
+            };
+            dst.push(c);
+        }
+    }
+
+    /// Drops retired clips (call off the real-time audio thread).
+    pub fn reclaim_retired(&mut self) {
+        self.retired_clips.clear();
+    }
+
+    /// Number of clips currently awaiting off-thread reclamation.
+    #[must_use]
+    pub fn retired_count(&self) -> usize {
+        self.retired_clips.len()
+    }
+
+    /// Triggers a centered Stage one-shot clip (paused/reset with stage).
+    pub fn play_one_shot(&mut self, clip: Arc<AudioClip>, gain: f32, pitch: f32) {
+        self.play_one_shot_on_bus(clip, gain, pitch, 0.0, VoiceBus::Stage);
+    }
+
+    /// Triggers a stereo-panned Stage one-shot clip (`pan` in `[-1.0, 1.0]`).
     pub fn play_one_shot_panned(&mut self, clip: Arc<AudioClip>, gain: f32, pitch: f32, pan: f32) {
+        self.play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
+    }
+
+    /// Triggers a crisp UI one-shot clip (unaffected by stage pause, stage reset, or co-driver ducking).
+    pub fn play_ui_one_shot(&mut self, clip: Arc<AudioClip>, gain: f32, pitch: f32) {
+        self.play_one_shot_on_bus(clip, gain, pitch, 0.0, VoiceBus::Ui);
+    }
+
+    pub fn play_one_shot_on_bus(
+        &mut self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+        pitch: f32,
+        pan: f32,
+        bus: VoiceBus,
+    ) {
+        if clip.sample_rate == 0
+            || clip.samples.is_empty()
+            || !gain.is_finite()
+            || gain <= 0.0
+            || !pitch.is_finite()
+            || pitch <= 0.0
+        {
+            self.retire_clip(clip);
+            return;
+        }
         if self.one_shots.len() >= MAX_ONE_SHOTS {
-            self.one_shots.remove(0);
+            // Prefer evicting an oldest Stage voice before touching UI clicks.
+            let evict_idx = self
+                .one_shots
+                .iter()
+                .position(|v| v.bus == VoiceBus::Stage)
+                .unwrap_or(0);
+            let evicted = self.one_shots.remove(evict_idx);
+            self.retire_clip(evicted.clip);
         }
         self.one_shots.push(OneShotVoice {
             clip,
             phase: 0.0,
             gain: gain.clamp(0.0, 2.0),
-            pitch: pitch.clamp(0.5, 2.0),
-            pan: pan.clamp(-1.0, 1.0),
+            pitch: pitch.clamp(0.25, 4.0),
+            pan: sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+            bus,
         });
     }
 
+    /// Appends a single co-driver clip to the bounded sequential speech queue (zero reallocation).
+    pub fn enqueue_codriver_clip(&mut self, clip: Arc<AudioClip>) {
+        if clip.sample_rate == 0 || clip.samples.is_empty() {
+            self.retire_clip(clip);
+            return;
+        }
+        if self.codriver_queue.len() >= MAX_CODRIVER_QUEUE {
+            self.retire_clip(clip);
+            return;
+        }
+        self.codriver_queue.push_back(clip);
+    }
+
+    /// Appends a sequence of co-driver clips without growing `codriver_queue` past `MAX_CODRIVER_QUEUE`.
     pub fn enqueue_codriver_clips(&mut self, clips: impl IntoIterator<Item = Arc<AudioClip>>) {
-        // Keep queue bounded so rapid resets never backlog stale notes.
-        if self.codriver_queue.len() > 12 {
-            self.codriver_queue.clear();
-        }
         for c in clips {
-            self.codriver_queue.push_back(c);
+            self.enqueue_codriver_clip(c);
         }
     }
 
+    /// Clears queued and active co-driver clips, retiring them off-thread (zero RT frees).
     pub fn clear_codriver_queue(&mut self) {
-        self.codriver_queue.clear();
-        self.active_codriver = None;
+        while let Some(c) = self.codriver_queue.pop_front() {
+            self.retire_clip(c);
+        }
+        if let Some(active) = self.active_codriver.take() {
+            self.retire_clip(active.clip);
+        }
         self.codriver_gap_samples = 0;
+        self.codriver_env = 0.0;
     }
 
-    /// Mixes `out.len() / channels` frames into interleaved `out` (`channels >= 1`).
-    pub fn mix_interleaved(&mut self, out: &mut [f32], channels: usize) {
-        let ch = channels.max(1);
-        let frames = out.len() / ch;
-        let sr = self.sample_rate;
-        let alpha_fast = (1.0 / (0.025 * sr)).clamp(1e-5, 0.05);
-        let alpha_surf = (1.0 / (0.060 * sr)).clamp(1e-5, 0.03);
-
-        let speed_norm = (self.params.speed_mps / 38.0).clamp(0.0, 1.0);
-        let target_roll = speed_norm * self.params.grounded_ratio * 0.28;
-        let target_skid =
-            self.params.tyre_slip.clamp(0.0, 1.0) * self.params.grounded_ratio * 0.34;
-        let active_surf = self.params.surface_class as usize;
-
-        let wet_spray = self.params.road_wetness.clamp(0.0, 1.0)
-            * speed_norm
-            * self.params.grounded_ratio
-            * 0.24;
-        let target_water = (self.params.water_depth.clamp(0.0, 1.0) * (0.18 + speed_norm * 0.52))
-            .max(wet_spray);
-        let target_scrape = self.params.scrape_intensity.clamp(0.0, 1.0) * 0.42;
-        let target_wind =
-            (self.params.wind_ambient.clamp(0.0, 1.0) * 0.14 + speed_norm * speed_norm * 0.16)
-                * if self.params.interior_view { 0.65 } else { 1.0 };
-        let target_crowd = self.params.crowd_level.clamp(0.0, 1.0) * 0.24;
-        let gravel_rate = self.params.gravel_debris_rate.clamp(0.0, 1.0);
-        let target_doppler = self.params.doppler_ratio.clamp(0.78, 1.28);
-        let target_refl_l = self.params.wall_reflection_l.clamp(0.0, 1.0);
-        let target_refl_r = self.params.wall_reflection_r.clamp(0.0, 1.0);
-        let target_music_fe = match self.params.music_mode {
-            MusicMode::Frontend | MusicMode::Replay => 0.36,
-            _ => 0.0,
-        };
-        let target_music_sp = match self.params.music_mode {
-            MusicMode::ServicePark => 0.42,
-            _ => 0.0,
-        };
-        let target_veh_gate = if self.params.vehicle_paused { 0.0 } else { 1.0 };
-
-        let refl_len = self.wall_refl_buf.len().max(1);
-        let tap_l = ((sr * 0.017) as usize).clamp(32, refl_len - 1);
-        let tap_r = ((sr * 0.023) as usize).clamp(32, refl_len - 1);
-
-        for f in 0..frames {
-            self.smooth_rpm += (self.params.engine_rpm - self.smooth_rpm) * alpha_fast;
-            self.smooth_throttle += (self.params.throttle - self.smooth_throttle) * alpha_fast;
-            self.smooth_doppler += (target_doppler - self.smooth_doppler) * alpha_fast;
-            self.smooth_water_gain += (target_water - self.smooth_water_gain) * alpha_surf;
-            self.smooth_scrape_gain += (target_scrape - self.smooth_scrape_gain) * alpha_fast;
-            self.smooth_wind_gain += (target_wind - self.smooth_wind_gain) * alpha_surf;
-            self.smooth_crowd_gain += (target_crowd - self.smooth_crowd_gain) * alpha_surf;
-            self.smooth_refl_l += (target_refl_l - self.smooth_refl_l) * alpha_surf;
-            self.smooth_refl_r += (target_refl_r - self.smooth_refl_r) * alpha_surf;
-            self.smooth_music_fe += (target_music_fe - self.smooth_music_fe) * alpha_surf;
-            self.smooth_music_sp += (target_music_sp - self.smooth_music_sp) * alpha_surf;
-            self.smooth_vehicle_gate += (target_veh_gate - self.smooth_vehicle_gate) * alpha_fast;
-
-            // 1. Engine voice with live TV camera Doppler pitch shift (`doppler_ratio`).
-            let doppler = self.smooth_doppler;
-            let smoothed = AudioVehicleParams {
-                engine_rpm: (self.smooth_rpm * doppler).clamp(400.0, 12_000.0),
-                wheel_speed_kmh: (self.params.wheel_speed_kmh * doppler).clamp(0.0, 420.0),
-                throttle: self.smooth_throttle,
-                ..self.params
-            };
-            let mut mono = if self.smooth_vehicle_gate > 1e-4 {
-                self.engine.next_sample_full(&smoothed, sr) * 0.62
+    /// Complete stage reset: retires active stage one-shots & co-driver speech, clears reflection
+    /// delay lines, rain synth, surface smoothers, and engine/FMOD shift + DSP state without
+    /// disturbing UI clicks or menu music (zero RT allocations or frees).
+    pub fn reset_stage_state(&mut self) {
+        self.clear_codriver_queue();
+        let mut i = 0;
+        while i < self.one_shots.len() {
+            if self.one_shots[i].bus == VoiceBus::Stage {
+                let removed = self.one_shots.swap_remove(i);
+                self.retire_clip(removed.clip);
             } else {
-                0.0
+                i += 1;
+            }
+        }
+        self.engine.reset_with_gear(self.params.gear_idx);
+        for wb in &mut self.wheel_banks {
+            wb.reset();
+        }
+        if let Some(v) = &mut self.water_normal {
+            v.reset();
+        }
+        if let Some(v) = &mut self.water_skid {
+            v.reset();
+        }
+        if let Some(v) = &mut self.wall_scrape {
+            v.reset();
+        }
+        self.rain_synth.reset();
+        self.gravel_ping_countdown = 2400;
+        self.gravel_rng = 0xA341_316C;
+        self.wall_refl_buf.fill(0.0);
+        self.wall_refl_write = 0;
+        self.wall_refl_lp_l = 0.0;
+        self.wall_refl_lp_r = 0.0;
+        self.smooth_rpm = sanitize_f32(self.params.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
+        self.smooth_throttle = 0.0;
+        self.smooth_doppler = 1.0;
+        self.smooth_source_pan = 0.0;
+        self.smooth_water_gain = 0.0;
+        self.smooth_scrape_gain = 0.0;
+        self.smooth_wind_gain = 0.0;
+        self.smooth_crowd_gain = 0.0;
+        self.smooth_refl_l = 0.0;
+        self.smooth_refl_r = 0.0;
+        self.smooth_duck = 1.0;
+    }
+
+    /// Mixes interleaved PCM frames directly into `output` (`channels == 0` zeroes `output` and returns;
+    /// trailing partial frames are always zeroed; surround channels `>= 2` are zeroed cleanly).
+    pub fn mix_interleaved(&mut self, output: &mut [f32], channels: usize) {
+        if channels == 0 {
+            output.fill(0.0);
+            return;
+        }
+        let sr = normalize_sample_rate(self.sample_rate);
+        // Ensure wall reflection buffer has valid size (no-op if `prepare()` was called).
+        let refl_needed = reflection_buffer_len(sr);
+        if self.wall_refl_buf.len() < refl_needed {
+            self.wall_refl_buf.resize(refl_needed, 0.0);
+            self.wall_refl_write = 0;
+        }
+
+        // Sanitize all telemetry inputs up front so non-finite inputs can never enter recursive state.
+        let p = sanitize_params(self.params);
+
+        let alpha_fast = (1.0 - (-1.0 / (0.025 * f64::from(sr))).exp()) as f32;
+        let alpha_gate = (1.0 - (-1.0 / (0.030 * f64::from(sr))).exp()) as f32;
+        let alpha_duck = (1.0 - (-1.0 / (0.045 * f64::from(sr))).exp()) as f32;
+        let alpha_music = (1.0 - (-1.0 / (0.140 * f64::from(sr))).exp()) as f32;
+        let alpha_refl_lp = (1.0 - (-std::f64::consts::TAU * 2800.0 / f64::from(sr)).exp()) as f32;
+        let codriver_env_decay = (-1.0 / (0.045 * f64::from(sr))).exp() as f32;
+
+        let target_water =
+            ((p.water_depth * 0.90).max(p.road_wetness * 0.55) * (p.speed_mps / 14.0).clamp(0.0, 1.0))
+                .clamp(0.0, 0.85);
+        let target_scrape = p.scrape_intensity * 0.55;
+        let target_wind = (p.wind_ambient * 0.22
+            + ((p.speed_mps - 12.0) / 55.0).clamp(0.0, 1.0) * 0.16)
+            * if p.interior_view { 0.55 } else { 1.0 };
+        let target_crowd = p.crowd_level * if p.interior_view { 0.22 } else { 0.36 };
+        let target_refl_l = p.wall_reflection_l * 0.34;
+        let target_refl_r = p.wall_reflection_r * 0.34;
+        let target_doppler = p.doppler_ratio;
+        let target_pan = p.source_pan;
+        let target_vehicle_gate = if p.vehicle_paused { 0.0 } else { 1.0 };
+        let (target_music_fe, target_music_sp, target_music_rp) = match p.music_mode {
+            MusicMode::Off => (0.0, 0.0, 0.0),
+            MusicMode::Frontend => (0.36, 0.0, 0.0),
+            MusicMode::ServicePark => (0.0, 0.42, 0.0),
+            MusicMode::Replay => (0.0, 0.0, 0.36),
+        };
+        let refl_len = self.wall_refl_buf.len();
+        let tap_l = ((0.017 * sr).round() as usize).clamp(1, refl_len - 1);
+        let tap_r = ((0.023 * sr).round() as usize).clamp(1, refl_len - 1);
+
+        // Per-wheel target rolling/skid/rumble gains (0=FL, 1=FR, 2=RL, 3=RR).
+        const WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
+        let mut wheel_roll_targets = [[0.0f32; 3]; 4];
+        let mut wheel_skid_targets = [[0.0f32; 3]; 4];
+        let mut wheel_rumble_targets = [0.0f32; 4];
+        let mut wheel_speed_mps = [0.0f32; 4];
+        for wi in 0..4 {
+            let (spd, grounded, surf, slip) = if p.has_per_wheel_state {
+                (
+                    p.wheel_speeds_kmh[wi] / 3.6,
+                    if p.wheel_grounded[wi] { 1.0 } else { 0.0 },
+                    p.wheel_surfaces[wi],
+                    p.wheel_slips[wi],
+                )
+            } else {
+                (p.speed_mps, p.grounded_ratio, p.surface_class, p.tyre_slip)
             };
+            wheel_speed_mps[wi] = spd;
+            let s_idx = surf.idx();
+            let roll_mag = (spd / 22.0).clamp(0.0, 1.0) * grounded * 0.085;
+            let skid_mag = slip * grounded * 0.105;
+            wheel_roll_targets[wi][s_idx] = roll_mag;
+            wheel_skid_targets[wi][s_idx] = skid_mag;
+            let rough_scale = match surf {
+                SurfaceAudioClass::Gravel => 0.075,
+                SurfaceAudioClass::Snow => 0.045,
+                SurfaceAudioClass::Tarmac => 0.022,
+            };
+            wheel_rumble_targets[wi] = (spd / 26.0).clamp(0.0, 1.0) * grounded * rough_scale;
+        }
 
-            // 2. Road rolling & tyre skid loops (Doppler-shifted on TV cameras)
-            let roll_pitch = (0.72 + speed_norm * 0.65) * doppler;
-            let skid_pitch = (0.85 + self.params.tyre_slip * 0.35) * doppler;
-            for i in 0..3 {
-                let want_r = if i == active_surf { target_roll } else { 0.0 };
-                let want_s = if i == active_surf { target_skid } else { 0.0 };
-                self.smooth_roll_gain[i] += (want_r - self.smooth_roll_gain[i]) * alpha_surf;
-                self.smooth_skid_gain[i] += (want_s - self.smooth_skid_gain[i]) * alpha_surf;
+        let mut chunks = output.chunks_exact_mut(channels);
+        for frame in chunks.by_ref() {
+            self.smooth_rpm = smooth_finite(self.smooth_rpm, p.engine_rpm, alpha_fast, 1100.0);
+            self.smooth_throttle =
+                smooth_finite(self.smooth_throttle, p.throttle, alpha_fast, 0.0);
+            self.smooth_doppler =
+                smooth_finite(self.smooth_doppler, target_doppler, alpha_fast, 1.0);
+            self.smooth_source_pan =
+                smooth_finite(self.smooth_source_pan, target_pan, alpha_fast, 0.0);
+            self.smooth_water_gain =
+                smooth_finite(self.smooth_water_gain, target_water, alpha_fast, 0.0);
+            self.smooth_scrape_gain =
+                smooth_finite(self.smooth_scrape_gain, target_scrape, alpha_fast, 0.0);
+            self.smooth_wind_gain =
+                smooth_finite(self.smooth_wind_gain, target_wind, alpha_fast, 0.0);
+            self.smooth_crowd_gain =
+                smooth_finite(self.smooth_crowd_gain, target_crowd, alpha_fast, 0.0);
+            self.smooth_refl_l = smooth_finite(self.smooth_refl_l, target_refl_l, alpha_fast, 0.0);
+            self.smooth_refl_r = smooth_finite(self.smooth_refl_r, target_refl_r, alpha_fast, 0.0);
+            self.smooth_vehicle_gate =
+                smooth_finite(self.smooth_vehicle_gate, target_vehicle_gate, alpha_gate, 1.0);
+            self.smooth_music_fe =
+                smooth_finite(self.smooth_music_fe, target_music_fe, alpha_music, 0.0);
+            self.smooth_music_sp =
+                smooth_finite(self.smooth_music_sp, target_music_sp, alpha_music, 0.0);
+            self.smooth_music_rp =
+                smooth_finite(self.smooth_music_rp, target_music_rp, alpha_music, 0.0);
+            self.smooth_master_vol =
+                smooth_finite(self.smooth_master_vol, p.master_volume, alpha_fast, 0.85);
 
-                if self.smooth_roll_gain[i] > 1e-4
-                    && let Some(v) = &mut self.surface_normal[i]
+            // 1. Engine (FMOD Studio bank or stock `.eng`): evaluate with PHYSICAL telemetry,
+            //    and pass `self.smooth_doppler` strictly to playback pitch!
+            let mut engine_params = p;
+            engine_params.engine_rpm = self.smooth_rpm;
+            engine_params.throttle = self.smooth_throttle;
+            let (eng_l, eng_r) = if self.smooth_vehicle_gate > 1e-4 {
+                let (el, er) = self
+                    .engine
+                    .next_stereo_sample_full(&engine_params, sr, self.smooth_doppler);
+                if let Some(fmod) = self.engine.fmod_synth_mut()
+                    && let Some((old_g, new_g)) = fmod.take_accepted_shift()
+                    && !p.vehicle_paused
+                    && p.master_volume > 1e-4
+                    && let Some(oneshots) = &self.fmod_oneshots
                 {
-                    mono += v.next_sample(roll_pitch, sr) * self.smooth_roll_gain[i];
-                }
-                if self.smooth_skid_gain[i] > 1e-4
-                    && let Some(v) = &mut self.surface_skid[i]
-                {
-                    mono += v.next_sample(skid_pitch, sr) * self.smooth_skid_gain[i];
-                }
-            }
-
-            // 2b. Water wading/splash, wall scraping, wind, crowd, and procedural rain (`RBR!0x004d17e0`).
-            if self.smooth_water_gain > 1e-4 {
-                if let Some(v) = &mut self.water_normal {
-                    mono += v.next_sample(0.85 + speed_norm * 0.45, sr) * self.smooth_water_gain;
-                }
-                if let Some(v) = &mut self.water_skid {
-                    mono += v.next_sample(0.9 + speed_norm * 0.35, sr)
-                        * self.smooth_water_gain
-                        * (0.35 + speed_norm * 0.65);
-                }
-            }
-            if self.smooth_scrape_gain > 1e-4
-                && let Some(v) = &mut self.wall_scrape
-            {
-                mono += v.next_sample(0.8 + speed_norm * 0.55, sr) * self.smooth_scrape_gain;
-            }
-            if self.smooth_wind_gain > 1e-4
-                && let Some(v) = &mut self.ambient_wind
-            {
-                mono += v.next_sample(0.82 + speed_norm * 0.40, sr) * self.smooth_wind_gain;
-            }
-            if self.smooth_crowd_gain > 1e-4
-                && let Some(v) = &mut self.ambient_crowd
-            {
-                mono += v.next_sample(1.0, sr) * self.smooth_crowd_gain;
-            }
-            if self.params.rain_intensity > 1e-4 {
-                mono += self.rain_synth.next_sample(
-                    self.params.rain_intensity,
-                    self.params.interior_view,
-                    sr,
-                );
-            }
-
-            // 2c. Stochastic `IMPACT::GRUS` wheelhouse gravel/stone pings (`RBR!0x004d7330`).
-            if gravel_rate > 0.04 && !self.gravel_pings.is_empty() {
-                self.gravel_ping_countdown -= 1;
-                if self.gravel_ping_countdown <= 0 {
-                    // Xorshift32 for deterministic lock-free ping scheduling & L/R wheelhouse pan.
                     let mut x = self.gravel_rng;
                     x ^= x << 13;
                     x ^= x >> 17;
                     x ^= x << 5;
                     self.gravel_rng = x;
+                    let draw = (x as f32) / (u32::MAX as f32);
+                    let mut slots: [Option<RtTriggeredClip>; 8] = Default::default();
+                    let count =
+                        oneshots.eval_gear_shift_into(p.interior_view, old_g, new_g, draw, &mut slots);
+                    for item in slots.into_iter().take(count).flatten() {
+                        if self.one_shots.len() >= MAX_ONE_SHOTS
+                            && let Some(evicted_idx) =
+                                self.one_shots.iter().position(|v| v.bus == VoiceBus::Stage)
+                        {
+                            let evicted = self.one_shots.swap_remove(evicted_idx);
+                            if self.retired_clips.len() < self.retired_clips.capacity() {
+                                self.retired_clips.push(evicted.clip);
+                            }
+                        }
+                        if self.one_shots.len() < MAX_ONE_SHOTS
+                            && item.clip.sample_rate > 0
+                            && !item.clip.samples.is_empty()
+                        {
+                            self.one_shots.push(OneShotVoice {
+                                clip: item.clip,
+                                phase: 0.0,
+                                gain: item.gain,
+                                pitch: item.pitch,
+                                pan: 0.0,
+                                bus: VoiceBus::Stage,
+                            });
+                        }
+                    }
+                }
+                let (pl, pr) = pan_gains(self.smooth_source_pan);
+                // Blend native stereo image with constant-power listener lateral pan (unity at center).
+                let center_norm = std::f32::consts::SQRT_2 * 0.62;
+                let l_out = (el * 0.72 + 0.5 * (el + er) * 0.28) * pl * center_norm;
+                let r_out = (er * 0.72 + 0.5 * (el + er) * 0.28) * pr * center_norm;
+                (l_out, r_out)
+            } else {
+                (0.0, 0.0)
+            };
 
-                    let hits_per_sec = 2.0 + gravel_rate * 18.0;
-                    let mean_gap = (sr / hits_per_sec).max(1600.0);
-                    let jitter = 0.4 + ((x & 0xFF) as f32 / 255.0) * 1.2;
-                    self.gravel_ping_countdown = (mean_gap * jitter) as i32;
+            let mut stage_l = eng_l;
+            let mut stage_r = eng_r;
 
-                    let idx = ((x >> 8) as usize) % self.gravel_pings.len();
-                    let pan = (((x >> 16) & 0xFF) as f32 / 127.5 - 1.0) * 0.65;
-                    let pitch = 0.84 + (((x >> 24) & 0xFF) as f32 / 255.0) * 0.34;
-                    let gain = (0.14 + gravel_rate * 0.26)
-                        * if self.params.interior_view { 1.0 } else { 0.72 };
-                    let clip = Arc::clone(&self.gravel_pings[idx]);
-                    self.play_one_shot_panned(clip, gain, pitch, pan);
+            // 2. Per-wheel road rolling, tyre skid, and CAR::RUMBLE (`RBR!0x004d69a0`).
+            if self.smooth_vehicle_gate > 1e-4 {
+                for wi in 0..4 {
+                    let wb = &mut self.wheel_banks[wi];
+                    let roll_pitch = (0.65 + (wheel_speed_mps[wi] / 38.0).clamp(0.0, 0.85))
+                        * self.smooth_doppler;
+                    let skid_pitch = (0.85 + (wheel_speed_mps[wi] / 45.0).clamp(0.0, 0.45))
+                        * self.smooth_doppler;
+                    let mut w_mono = 0.0f32;
+                    for si in 0..3 {
+                        wb.smooth_roll[si] = smooth_finite(
+                            wb.smooth_roll[si],
+                            wheel_roll_targets[wi][si],
+                            alpha_fast,
+                            0.0,
+                        );
+                        wb.smooth_skid[si] = smooth_finite(
+                            wb.smooth_skid[si],
+                            wheel_skid_targets[wi][si],
+                            alpha_fast,
+                            0.0,
+                        );
+                        if wb.smooth_roll[si] > 1e-4
+                            && let Some(v) = &mut wb.surface_normal[si]
+                        {
+                            w_mono += v.next_sample(sr, roll_pitch) * wb.smooth_roll[si];
+                        }
+                        if wb.smooth_skid[si] > 1e-4
+                            && let Some(v) = &mut wb.surface_skid[si]
+                        {
+                            w_mono += v.next_sample(sr, skid_pitch) * wb.smooth_skid[si];
+                        }
+                    }
+                    wb.smooth_rumble = smooth_finite(
+                        wb.smooth_rumble,
+                        wheel_rumble_targets[wi],
+                        alpha_fast,
+                        0.0,
+                    );
+                    if wb.smooth_rumble > 1e-4
+                        && let Some(r_v) = &mut wb.rumble
+                    {
+                        w_mono += r_v.next_sample(sr, roll_pitch) * wb.smooth_rumble;
+                    }
+                    let combined_pan = (WHEEL_PAN[wi] * 0.65 + self.smooth_source_pan * 0.55)
+                        .clamp(-1.0, 1.0);
+                    let (pl, pr) = pan_gains(combined_pan);
+                    stage_l += w_mono * pl;
+                    stage_r += w_mono * pr;
                 }
             }
 
-            mono *= self.smooth_vehicle_gate;
+            // 2b. Water wading/spray (`SkidWater`), wall scraping, wind, crowd, and procedural rain (`RBR!0x004d17e0`).
+            let mut env_mono = 0.0f32;
+            if self.smooth_vehicle_gate > 1e-4 {
+                if self.smooth_water_gain > 1e-4 {
+                    let wp = (0.75 + (p.speed_mps / 32.0).clamp(0.0, 0.55)) * self.smooth_doppler;
+                    if let Some(v) = &mut self.water_normal {
+                        env_mono += v.next_sample(sr, wp) * self.smooth_water_gain * 0.65;
+                    }
+                    if let Some(v) = &mut self.water_skid {
+                        let skid_w = self.smooth_water_gain
+                            * (0.35 + p.tyre_slip * 0.55 + p.road_wetness * 0.45);
+                        env_mono += v.next_sample(sr, wp * 1.08) * skid_w * 0.55;
+                    }
+                }
+                if self.smooth_scrape_gain > 1e-4
+                    && let Some(v) = &mut self.wall_scrape
+                {
+                    let sp = 0.8 + (p.speed_mps / 30.0).clamp(0.0, 0.5);
+                    env_mono += v.next_sample(sr, sp) * self.smooth_scrape_gain;
+                }
+                if self.smooth_wind_gain > 1e-4
+                    && let Some(v) = &mut self.ambient_wind
+                {
+                    let wp = 0.85 + (p.speed_mps / 55.0).clamp(0.0, 0.4);
+                    env_mono += v.next_sample(sr, wp) * self.smooth_wind_gain;
+                }
+                if self.smooth_crowd_gain > 1e-4
+                    && let Some(v) = &mut self.ambient_crowd
+                {
+                    env_mono += v.next_sample(sr, 1.0) * self.smooth_crowd_gain;
+                }
+                // Advance rain synth smoothly through its release tail even after `rain_intensity` hits 0!
+                if p.rain_intensity > 1e-4 || self.rain_synth.is_active() {
+                    env_mono += self.rain_synth.next_sample(p.rain_intensity, p.interior_view, sr);
+                }
+            }
+            stage_l += env_mono * std::f32::consts::FRAC_1_SQRT_2;
+            stage_r += env_mono * std::f32::consts::FRAC_1_SQRT_2;
+
+            // 2c. Stochastic `IMPACT::GRUS` wheelhouse gravel/stone pings (`RBR!0x004d7330`) —
+            //     strictly suppressed when `vehicle_paused` is true!
+            if !p.vehicle_paused && !self.gravel_pings.is_empty() && p.gravel_debris_rate > 0.02 {
+                self.gravel_ping_countdown -= 1;
+                if self.gravel_ping_countdown <= 0 {
+                    let mut x = self.gravel_rng;
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    self.gravel_rng = x;
+                    let idx = (x as usize) % self.gravel_pings.len();
+                    let u0 = ((x >> 8) & 0xFF) as f32 / 255.0;
+                    let u1 = ((x >> 16) & 0xFF) as f32 / 255.0;
+                    let pan = (u0 * 2.0 - 1.0) * 0.72;
+                    let pitch = 0.88 + u1 * 0.30;
+                    let gain = (0.14 + 0.22 * p.gravel_debris_rate)
+                        * if p.interior_view { 0.85 } else { 0.65 };
+                    let clip = Arc::clone(&self.gravel_pings[idx]);
+                    self.play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
+                    let pings_per_sec = 2.5 + 14.0 * p.gravel_debris_rate;
+                    let gap = (sr / pings_per_sec) * (0.45 + u0 * 1.15);
+                    self.gravel_ping_countdown = gap.clamp(900.0, sr * 1.5) as i32;
+                }
+            }
 
             // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b1bc0`: "Reflection L"/"R").
-            self.wall_refl_buf[self.wall_refl_write] = mono;
-            let idx_l = (self.wall_refl_write + refl_len - tap_l) % refl_len;
-            let idx_r = (self.wall_refl_write + refl_len - tap_r) % refl_len;
-            self.wall_refl_write = (self.wall_refl_write + 1) % refl_len;
-            self.wall_refl_lp_l += (self.wall_refl_buf[idx_l] - self.wall_refl_lp_l) * 0.32;
-            self.wall_refl_lp_r += (self.wall_refl_buf[idx_r] - self.wall_refl_lp_r) * 0.32;
+            //     Delay line sized proportionally to `sr` (exact 17 ms L / 23 ms R up to 192 kHz)
+            //     with rate-independent 2.8 kHz low-pass damping.
+            let refl_src = 0.5 * (stage_l + stage_r) * self.smooth_vehicle_gate;
+            self.wall_refl_buf[self.wall_refl_write] = if refl_src.is_finite() { refl_src } else { 0.0 };
+            let raw_l = self.wall_refl_buf[(self.wall_refl_write + refl_len - tap_l) % refl_len];
+            let raw_r = self.wall_refl_buf[(self.wall_refl_write + refl_len - tap_r) % refl_len];
+            self.wall_refl_write = if self.wall_refl_write + 1 >= refl_len {
+                0
+            } else {
+                self.wall_refl_write + 1
+            };
+            self.wall_refl_lp_l = smooth_finite(self.wall_refl_lp_l, raw_l, alpha_refl_lp, 0.0);
+            self.wall_refl_lp_r = smooth_finite(self.wall_refl_lp_r, raw_r, alpha_refl_lp, 0.0);
 
-            let mut left = mono + self.wall_refl_lp_l * (self.smooth_refl_l * 0.34);
-            let mut right = mono + self.wall_refl_lp_r * (self.smooth_refl_r * 0.34);
+            // Apply smooth vehicle pause gate to continuous vehicle + wall reflections.
+            let mut veh_l = stage_l * self.smooth_vehicle_gate + self.wall_refl_lp_l * self.smooth_refl_l;
+            let mut veh_r = stage_r * self.smooth_vehicle_gate + self.wall_refl_lp_r * self.smooth_refl_r;
 
-            // 2e. Frontend / Service Park / Replay music (`Audio/Sound.ini`, `RBR!0x004b4760`).
-            let mut music_s = 0.0f32;
-            if self.smooth_music_fe > 1e-4
-                && let Some(v) = &mut self.music_frontend
-            {
-                music_s += v.next_sample(1.0, sr) * self.smooth_music_fe;
-            }
-            if self.smooth_music_sp > 1e-4
-                && let Some(v) = &mut self.music_service_park
-            {
-                music_s += v.next_sample(1.0, sr) * self.smooth_music_sp;
-            }
-            left += music_s;
-            right += music_s;
-
-            // 3. Stereo-panned one-shot SFX (countdown, shifts, BOV, bangs, impacts, wipers, gravel pings, chimes)
+            // 3. One-shot SFX separated into Stage bus (paused when `vehicle_paused`) and UI bus (always live).
+            let mut ui_l = 0.0f32;
+            let mut ui_r = 0.0f32;
             let mut i = 0;
             while i < self.one_shots.len() {
-                if let Some((ls, rs)) = self.one_shots[i].next_sample(sr) {
-                    left += ls;
-                    right += rs;
+                let bus = self.one_shots[i].bus;
+                if bus == VoiceBus::Stage && p.vehicle_paused {
+                    i += 1;
+                    continue;
+                }
+                let pan = self.one_shots[i].pan;
+                if let Some(s) = self.one_shots[i].next_sample(sr) {
+                    let (pl, pr) = pan_gains(pan);
+                    let pl = pl * std::f32::consts::SQRT_2;
+                    let pr = pr * std::f32::consts::SQRT_2;
+                    match bus {
+                        VoiceBus::Stage => {
+                            veh_l += s * pl * self.smooth_vehicle_gate;
+                            veh_r += s * pr * self.smooth_vehicle_gate;
+                        }
+                        VoiceBus::Ui => {
+                            ui_l += s * pl;
+                            ui_r += s * pr;
+                        }
+                    }
                     i += 1;
                 } else {
-                    self.one_shots.swap_remove(i);
+                    let done = self.one_shots.swap_remove(i);
+                    self.retire_clip(done.clip);
                 }
             }
 
-            // 4. Co-driver sequential voice queue (slightly ducked engine clarity when speaking!)
-            let mut codriver_s = 0.0f32;
-            if let Some(voice) = &mut self.active_codriver {
-                if let Some((ls, _)) = voice.next_sample(sr) {
-                    codriver_s = ls;
-                } else {
-                    self.active_codriver = None;
-                    self.codriver_gap_samples = (sr * 0.03) as usize;
+            // 4. Co-driver sequential speech bus (paused cleanly when `vehicle_paused` is true so
+            //    active notes freeze in place and never leak into or duck menu music!).
+            let mut codriver_sample = 0.0f32;
+            if !p.vehicle_paused {
+                if self.active_codriver.is_none() {
+                    if self.codriver_gap_samples > 0 {
+                        self.codriver_gap_samples -= 1;
+                    } else if let Some(next_clip) = self.codriver_queue.pop_front() {
+                        self.active_codriver = Some(OneShotVoice {
+                            clip: next_clip,
+                            phase: 0.0,
+                            gain: 0.92,
+                            pitch: 1.0,
+                            pan: 0.0,
+                            bus: VoiceBus::Stage,
+                        });
+                    }
                 }
-            } else if self.codriver_gap_samples > 0 {
-                self.codriver_gap_samples -= 1;
-            } else if let Some(next_clip) = self.codriver_queue.pop_front() {
-                self.active_codriver = Some(OneShotVoice {
-                    clip: next_clip,
-                    phase: 0.0,
-                    gain: 0.95,
-                    pitch: 1.0,
-                    pan: 0.0,
-                });
+                if let Some(voice) = &mut self.active_codriver {
+                    if let Some(s) = voice.next_sample(sr) {
+                        codriver_sample = s;
+                    } else if let Some(done) = self.active_codriver.take() {
+                        self.retire_clip(done.clip);
+                        self.codriver_gap_samples = (0.045 * sr) as usize;
+                    }
+                }
             }
 
-            let target_duck = if self.active_codriver.is_some() {
+            // Track actual co-driver speech envelope so silent clips and paused speech NEVER duck!
+            let cd_mag = codriver_sample.abs();
+            self.codriver_env = if cd_mag > self.codriver_env {
+                cd_mag
+            } else {
+                self.codriver_env * codriver_env_decay
+            };
+            if !self.codriver_env.is_finite() || self.codriver_env < 1e-6 {
+                self.codriver_env = 0.0;
+            }
+            // Duck ONLY the stage vehicle bus when audible co-driver speech is active.
+            let target_duck = if !p.vehicle_paused && self.codriver_env > 1e-3 {
                 0.72
             } else {
                 1.0
             };
-            self.smooth_duck += (target_duck - self.smooth_duck) * alpha_fast;
-            self.smooth_master_vol +=
-                (self.params.master_volume - self.smooth_master_vol) * alpha_fast;
-            let out_l = ((left * self.smooth_duck + codriver_s) * self.smooth_master_vol).tanh();
-            let out_r = ((right * self.smooth_duck + codriver_s) * self.smooth_master_vol).tanh();
-            let base = f * ch;
-            if ch == 1 {
-                out[base] = 0.5 * (out_l + out_r);
+            self.smooth_duck = smooth_finite(self.smooth_duck, target_duck, alpha_duck, 1.0);
+
+            // 5. Stereo Frontend / Service Park / Replay music (`Audio/Sound.ini`, `RBR!0x004b4760`),
+            //    preserving native stereo L/R channels and NEVER ducked by paused/silent speech.
+            let mut music_l = 0.0f32;
+            let mut music_r = 0.0f32;
+            if self.smooth_music_fe > 1e-4
+                && let Some(v) = &mut self.music_frontend
+            {
+                let (ml, mr) = v.next_stereo(sr);
+                music_l += ml * self.smooth_music_fe;
+                music_r += mr * self.smooth_music_fe;
+            }
+            if self.smooth_music_sp > 1e-4
+                && let Some(v) = &mut self.music_service_park
+            {
+                let (ml, mr) = v.next_stereo(sr);
+                music_l += ml * self.smooth_music_sp;
+                music_r += mr * self.smooth_music_sp;
+            }
+            if self.smooth_music_rp > 1e-4
+                && let Some(v) = &mut self.music_replay
+            {
+                let (ml, mr) = v.next_stereo(sr);
+                music_l += ml * self.smooth_music_rp;
+                music_r += mr * self.smooth_music_rp;
+            }
+
+            // 6. Combine Stage (ducked) + Co-Driver + Music + UI, then soft-limit & master gain.
+            let raw_l = veh_l * self.smooth_duck + codriver_sample + music_l + ui_l;
+            let raw_r = veh_r * self.smooth_duck + codriver_sample + music_r + ui_r;
+            let out_l = soft_limit(raw_l * self.smooth_master_vol);
+            let out_r = soft_limit(raw_r * self.smooth_master_vol);
+
+            if channels == 1 {
+                frame[0] = 0.5 * (out_l + out_r);
             } else {
-                out[base] = out_l;
-                out[base + 1] = out_r;
-                for c in 2..ch {
-                    out[base + c] = 0.5 * (out_l + out_r);
+                frame[0] = out_l;
+                frame[1] = out_r;
+                if channels > 2 {
+                    frame[2..].fill(0.0);
                 }
             }
         }
+        // Always clear any trailing partial frame so caller sentinel/stale values never leak out.
+        chunks.into_remainder().fill(0.0);
     }
+}
+
+#[inline]
+fn reflection_buffer_len(sample_rate: f32) -> usize {
+    let sr = normalize_sample_rate(sample_rate);
+    (((f64::from(sr) * 0.032).ceil()) as usize).clamp(2048, 16_384)
+}
+
+#[inline]
+fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = sanitize_f32(pan, 0.0).clamp(-1.0, 1.0);
+    (((1.0 - p) * 0.5).sqrt(), ((1.0 + p) * 0.5).sqrt())
+}
+
+#[inline]
+fn smooth_finite(cur: f32, target: f32, alpha: f32, fallback: f32) -> f32 {
+    let base = if cur.is_finite() { cur } else { fallback };
+    let t = if target.is_finite() { target } else { fallback };
+    let next = base + (t - base) * alpha;
+    if next.is_finite() { next } else { fallback }
+}
+
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    x.tanh().clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
+    p.engine_rpm = sanitize_f32(p.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
+    p.throttle = sanitize_f32(p.throttle, 0.0).clamp(0.0, 1.0);
+    p.brake = sanitize_f32(p.brake, 0.0).clamp(0.0, 1.0);
+    p.speed_mps = sanitize_f32(p.speed_mps, 0.0).clamp(0.0, 150.0);
+    p.boost_norm = sanitize_f32(p.boost_norm, 0.0).clamp(0.0, 1.0);
+    p.wheel_speed_kmh = sanitize_f32(p.wheel_speed_kmh, 0.0).clamp(0.0, 350.0);
+    p.camera_distance_m = sanitize_f32(p.camera_distance_m, 4.5).clamp(0.0, 1500.0);
+    p.camera_cone_deg = sanitize_f32(p.camera_cone_deg, 0.0).clamp(0.0, 180.0);
+    p.tyre_slip = sanitize_f32(p.tyre_slip, 0.0).clamp(0.0, 1.0);
+    p.grounded_ratio = sanitize_f32(p.grounded_ratio, 1.0).clamp(0.0, 1.0);
+    p.scrape_intensity = sanitize_f32(p.scrape_intensity, 0.0).clamp(0.0, 1.0);
+    p.water_depth = sanitize_f32(p.water_depth, 0.0).clamp(0.0, 1.0);
+    p.road_wetness = sanitize_f32(p.road_wetness, 0.0).clamp(0.0, 1.0);
+    p.rain_intensity = sanitize_f32(p.rain_intensity, 0.0).clamp(0.0, 1.0);
+    p.wind_ambient = sanitize_f32(p.wind_ambient, 0.0).clamp(0.0, 1.0);
+    p.crowd_level = sanitize_f32(p.crowd_level, 0.0).clamp(0.0, 1.0);
+    p.gravel_debris_rate = sanitize_f32(p.gravel_debris_rate, 0.0).clamp(0.0, 1.0);
+    p.wall_reflection_l = sanitize_f32(p.wall_reflection_l, 0.0).clamp(0.0, 1.0);
+    p.wall_reflection_r = sanitize_f32(p.wall_reflection_r, 0.0).clamp(0.0, 1.0);
+    p.doppler_ratio = sanitize_f32(p.doppler_ratio, 1.0).clamp(0.70, 1.40);
+    p.master_volume = sanitize_f32(p.master_volume, 0.85).clamp(0.0, 1.5);
+    p.source_pan = sanitize_f32(p.source_pan, 0.0).clamp(-1.0, 1.0);
+    for wi in 0..4 {
+        p.wheel_speeds_kmh[wi] = sanitize_f32(p.wheel_speeds_kmh[wi], 0.0).clamp(0.0, 350.0);
+        p.wheel_slips[wi] = sanitize_f32(p.wheel_slips[wi], 0.0).clamp(0.0, 1.0);
+    }
+    p
 }
