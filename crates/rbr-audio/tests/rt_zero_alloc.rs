@@ -1155,4 +1155,69 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         assert!(rt_2map.trigger(&FmodEvalParams { distance_m: 500.0, ..Default::default() }, 0.0, 1.0));
     });
     assert_zero_rt_allocs("R12 #2 two complementary 512x512 mapped routes trigger", rt_2map_counts);
+
+    // (e) Sol R13 #6 (`curve_budget` unsorted): 32 triggers x 4 eligible instruments x 16 routes x
+    //     2048 UNSORTED fixed-parameter knots MUST complete the entire 32-command burst in < 400 us
+    //     (was 3461.8 us!) with 0 RT alloc/realloc/free!
+    let mut uns_pts: Vec<FmodCurvePoint> = (0..2048)
+        .map(|i| FmodCurvePoint {
+            x: i as f32 / 2047.0,
+            y: if i == 0 { 0.0 } else { -74.0 },
+            shape: 0.0,
+            point_type: 0,
+        })
+        .collect();
+    uns_pts.swap(1, 2);
+    let fixed_uns = FmodBoundCurve {
+        param_name: "throttle".to_string(),
+        curve: FmodCurve { points: uns_pts },
+        map: None,
+    };
+    assert!(!fixed_uns.curve.is_sorted_x());
+    let mut uns_inst = g_2map.instruments[0].clone();
+    uns_inst.base_volume_db = -65.0;
+    uns_inst.fade_curves.clear();
+    uns_inst.volume_db_curves = vec![FmodBoundCurve {
+        param_name: "distance".to_string(),
+        curve: FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 1500.0, y: -1.0, shape: 0.0, point_type: 0 },
+            ],
+        },
+        map: None,
+    }];
+    uns_inst.output_bus = FmodGuid([13; 16]);
+    uns_inst.has_authored_routing = true;
+    uns_inst.gain_paths = (0..16)
+        .map(|i| rbr_formats::fmod_studio::FmodGainPath {
+            base_volume_db: 0.001 * i as f32,
+            volume_db_curves: vec![fixed_uns.clone()],
+        })
+        .collect();
+    let mut g_uns = g_2map;
+    g_uns.instruments = vec![uns_inst; 4];
+    let mut rt_uns = FmodDiscreteRuntime::from_graph(&g_uns, &pool, 48_000.0).unwrap();
+    let p_uns_open = FmodEvalParams { distance_m: 500.0, throttle: 0.0, ..Default::default() };
+    let p_uns_closed = FmodEvalParams { distance_m: 500.0, throttle: 0.997, ..Default::default() };
+    assert!(rt_uns.trigger(&p_uns_open, 0.0, 0.85));
+    assert!(rt_uns.next_stereo_sample(48_000.0, 1.0).0 > 5e-6);
+    rt_uns.reset();
+    let mut uns_samples = [0.0f64; 11];
+    for sample in &mut uns_samples {
+        let t0 = Instant::now();
+        let c = measure_allocs(|| {
+            for _ in 0..MAX_COMMANDS_PER_BLOCK {
+                assert!(!rt_uns.trigger(&p_uns_closed, 0.0, 0.85));
+            }
+        });
+        *sample = t0.elapsed().as_secs_f64() * 1.0e6;
+        assert_zero_rt_allocs("R13 #6 32x4x16x2048 unsorted fixed knots", c);
+    }
+    uns_samples.sort_by(f64::total_cmp);
+    let uns_median_us = uns_samples[5];
+    assert!(
+        uns_median_us < 400.0,
+        "R13 #6 32x4x16x2048 unsorted fixed knots median must stay < 400 us (was 3461.8 us!), took {uns_median_us:.1} us"
+    );
 }

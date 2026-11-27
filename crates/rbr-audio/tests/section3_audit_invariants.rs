@@ -6239,6 +6239,285 @@ fn r4_closes_all_signoff_r3_findings() {
     }
 }
 
+#[test]
+fn r14_closes_all_six_signoff_r13_findings() {
+    use rbr_audio::fmod_synth::{FmodDiscreteRuntime, FmodEvalParams, FmodPcmLoop};
+    use rbr_formats::fmod_studio::{
+        FmodBoundCurve, FmodBusEffect, FmodBusNode, FmodCurve, FmodCurvePoint, FmodDspEffectKind,
+        FmodEventGraph, FmodGainPath, FmodGuid, FmodLayerInstrument, FmodMap, FmodSampleRef,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const SR: f32 = 48_000.0;
+    const TRACK: FmodGuid = FmodGuid([0xA5; 16]);
+
+    let make_curve = |param: &str, pts: &[(f32, f32)], map: Option<&[(f32, f32)]>| FmodBoundCurve {
+        param_name: param.to_string(),
+        curve: FmodCurve {
+            points: pts
+                .iter()
+                .map(|&(x, y)| FmodCurvePoint { x, y, shape: 0.0, point_type: 0 })
+                .collect(),
+        },
+        map: map.map(|m| FmodMap { points: m.to_vec() }),
+    };
+
+    let make_inst = |base_db: f32, state: f32, vols: &[FmodBoundCurve], on_track: bool| {
+        FmodLayerInstrument {
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "s".to_string(),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            is_playlist: false,
+            range_gates: vec![("state".to_string(), state, state)],
+            looping: false,
+            loop_count: 0,
+            base_volume_db: base_db,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: vols.to_vec(),
+            gain_paths: Vec::new(),
+            output_bus: if on_track { TRACK } else { FmodGuid::default() },
+            has_authored_routing: on_track,
+            pitch_semitone_curves: Vec::new(),
+        }
+    };
+
+    let make_params = |state: f32, distance_m: f32| FmodEvalParams {
+        state,
+        distance_m,
+        ..FmodEvalParams::default()
+    };
+
+    let mut base_pool = HashMap::new();
+    base_pool.insert(
+        (0, 0),
+        Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.5; 64]).unwrap()),
+    );
+
+    let assert_recovers = |label: &str, inst: FmodLayerInstrument, seed: FmodEvalParams, witness: FmodEvalParams| {
+        let graph = FmodEventGraph {
+            guid: FmodGuid([14; 16]),
+            path: format!("event:/r14_{label}"),
+            fluctuation_length_s: 0.0,
+            instruments: vec![inst],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &base_pool, SR).unwrap();
+        assert!(rt.trigger(&witness, 0.0, 0.85), "{label}: witness must trigger");
+        let direct = rt.next_stereo_sample(SR, 1.0);
+        assert!(direct.0 > 5e-6, "{label}: witness must be audible");
+        rt.reset();
+        let admitted = rt.trigger(&seed, 0.0, 0.85);
+        assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.0, 0.0));
+        rt.update_listener_bus_gains(&witness);
+        let recovered = rt.next_stereo_sample(SR, 1.0);
+        assert_eq!((admitted, recovered), (true, direct), "{label}: virtual voice recovery failed");
+    };
+
+    // 1. Sol R13 #1: f32 summation reassociation at -79.5 dB mute gate (instrument & route, plus large cancellation).
+    for routed in [false, true] {
+        let live = make_curve("distance", &[(0.0, -20.0), (100.0, -20.0), (100.0, -80.0)], None);
+        let fixed = make_curve("throttle", &[(0.0, 0.5000042_f32)], None);
+        let mut inst = make_inst(if routed { 0.0 } else { -60.0 }, 0.0, &[], false);
+        if routed {
+            inst.output_bus = TRACK;
+            inst.has_authored_routing = true;
+            inst.gain_paths = vec![FmodGainPath {
+                base_volume_db: -60.0,
+                volume_db_curves: vec![live, fixed],
+            }];
+        } else {
+            inst.volume_db_curves = vec![live, fixed];
+        }
+        assert_recovers(
+            if routed { "route_db_order" } else { "inst_db_order" },
+            inst,
+            make_params(0.0, 500.0),
+            make_params(0.0, 0.0),
+        );
+    }
+
+    // 2. Sol R13 #2: FmodMap linear-interpolation overshoot above knot max (sorted & unsorted).
+    for unsorted in [false, true] {
+        let mut map = vec![(-4.0, -1.0), (0.0, 1e-5), (1.0, 0.0)];
+        if unsorted {
+            map.push((0.5, 0.0));
+        }
+        let fade = make_curve("distance", &[(0.0, -1.0), (100.0, 1.0)], Some(&map));
+        let witness = 50.0_f32.next_down();
+        let mut inst = make_inst(3.0, 0.0, &[], false);
+        inst.fade_curves.push(fade);
+        assert_recovers(
+            if unsorted { "unsorted_map_overshoot" } else { "sorted_map_overshoot" },
+            inst,
+            make_params(0.0, 500.0),
+            make_params(0.0, witness),
+        );
+    }
+
+    // 3. Sol R13 #3: Non-finite CURV output (`shape = NaN`) passed into MAP maps to `map.points[0].1`.
+    {
+        let mut db = make_curve("distance", &[(1.0, 1.0), (2.0, 1.0)], Some(&[(0.0, 0.0), (1.0, -80.0)]));
+        db.curve.points[0].shape = f32::NAN;
+        assert_recovers(
+            "nonfinite_curv_into_map",
+            make_inst(0.0, 0.0, &[db], false),
+            make_params(0.0, 500.0),
+            make_params(0.0, 1.5),
+        );
+    }
+
+    // 4. Sol R13 #4: Single unmapped affine product guard encloses IEEE-754 f32 cancellation.
+    {
+        let db = make_curve("distance", &[(0.0, 0.0), (1.0, 1024.13)], None);
+        let fade = make_curve("distance", &[(0.0, 1.0), (1.0, 0.000067)], None);
+        let lo = 0.0_f32.next_up();
+        let hi = 1.0_f32.next_down();
+        let d0 = f64::from(db.eval(lo));
+        let dd = f64::from(db.eval(hi)) - d0;
+        let f0 = f64::from(fade.eval(lo));
+        let df = f64::from(fade.eval(hi)) - f0;
+        let u = -20.0 / (std::f64::consts::LN_10 * dd) - f0 / df;
+        let max_continuous = (f0 + df * u) * 10.0_f64.powf((d0 + dd * u - 1024.0) / 20.0);
+        let fixed_fade = (1e-5 / (max_continuous * f64::from(0.85_f32)) * (1.0 - 7e-6)) as f32;
+        let witness = 0.9915841_f32;
+        let mut inst = make_inst(-64.0, 0.0, &[], false);
+        inst.volume_db_curves = vec![make_curve("throttle", &[(0.0, -64.0)], None); 15];
+        inst.volume_db_curves.push(db);
+        inst.fade_curves = vec![make_curve("throttle", &[(0.0, fixed_fade)], None), fade];
+        assert_recovers(
+            "affine_product_f32_enclosure",
+            inst,
+            make_params(0.0, 0.0),
+            make_params(0.0, witness),
+        );
+    }
+
+    // 5. Sol R13 #5a & #5b: Virtual-voice bus-fader lifecycle (promotion + echo-tail isolation).
+    let build_pair_rt = |first: FmodLayerInstrument, mut second: FmodLayerInstrument, post: Vec<f32>, echo: bool| {
+        second.samples[0].sample_index = 1;
+        let mut first_samples = vec![0.0; 16];
+        first_samples[0] = 0.5;
+        let pool = HashMap::from([
+            ((0, 0), Arc::new(FmodPcmLoop::from_mono(48_000, first_samples).unwrap())),
+            ((0, 1), Arc::new(FmodPcmLoop::from_mono(48_000, post).unwrap())),
+        ]);
+        let effects = if echo {
+            vec![FmodBusEffect {
+                guid: FmodGuid([2; 16]),
+                dsp_type: 6,
+                bypassed: false,
+                kind: FmodDspEffectKind::Echo {
+                    delay_ms: 10.0,
+                    feedback_pct: 0.0,
+                    dry_db: 0.0,
+                    wet_db: 0.0,
+                },
+            }]
+        } else {
+            Vec::new()
+        };
+        let graph = FmodEventGraph {
+            guid: FmodGuid([15; 16]),
+            path: "event:/r14_bus_pair".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![first, second],
+            bus_effects: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            return_buses: Vec::new(),
+            track_buses: vec![FmodBusNode {
+                guid: TRACK,
+                pre_ops: Vec::new(),
+                pre_effects: effects,
+                pre_sends: Vec::new(),
+                volume_db: 0.0,
+                volume_db_curves: vec![make_curve("state", &[(0.0, -80.0), (1.0, 0.0)], None)],
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+        };
+        FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap()
+    };
+
+    // 5a: Promoted virtual voice adopts its own bus controls (both with and without track echo DSP).
+    for with_echo in [false, true] {
+        let first = make_inst(0.0, 0.0, &[], false);
+        let dist = make_curve("distance", &[(0.0, 0.0), (100.0, -80.0)], None);
+        let second = make_inst(0.0, 1.0, &[dist], true);
+        let post: Vec<f32> = (0..64).map(|i| (i + 1) as f32 / 64.0).collect();
+        let mut rt = build_pair_rt(first, second, post, with_echo);
+        let direct = make_params(1.0, 0.0);
+        assert!(rt.trigger(&direct, 0.0, 0.85));
+        for _ in 0..16 {
+            let _ = rt.next_stereo_sample(SR, 1.0);
+        }
+        let expected = rt.next_stereo_sample(SR, 1.0);
+        assert_eq!(expected, (17.0 / 64.0 * 0.85, 17.0 / 64.0 * 0.85));
+        rt.reset();
+        assert!(rt.trigger(&make_params(0.0, 0.0), 0.0, 0.85));
+        assert!(rt.trigger(&make_params(1.0, 500.0), 0.0, 0.85));
+        assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.425, 0.425));
+        for _ in 1..16 {
+            assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.0, 0.0));
+        }
+        rt.update_listener_bus_gains(&direct);
+        assert_eq!(
+            rt.next_stereo_sample(SR, 1.0),
+            expected,
+            "promoted virtual voice must adopt its own bus controls (with_echo={with_echo})"
+        );
+    }
+
+    // 5b: Silent virtual trigger must NEVER mute an active echo tail after the one-shot finishes.
+    {
+        let first = make_inst(0.0, 1.0, &[], true);
+        let mut second = make_inst(-50.0, 0.0, &[], true);
+        second.fade_curves = vec![
+            make_curve("distance", &[(0.0, 1.0), (100.0, 0.0)], None),
+            make_curve("distance", &[(0.0, 0.0), (100.0, 1.0)], None),
+            make_curve("throttle", &[(0.0, 0.005)], None),
+        ];
+        let mut rt = build_pair_rt(first, second, vec![0.5; 64], true);
+        let run_trial = |rt: &mut FmodDiscreteRuntime, inject: bool| {
+            rt.reset();
+            assert!(rt.trigger(&make_params(1.0, 0.0), 0.0, 0.85));
+            assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.425, 0.425));
+            for _ in 1..16 {
+                assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.0, 0.0));
+            }
+            assert!(rt.is_active());
+            if inject {
+                let _ = rt.trigger(&make_params(0.0, 0.0), 0.0, 0.85);
+            }
+            for _ in 16..480 {
+                assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.0, 0.0));
+            }
+            rt.next_stereo_sample(SR, 1.0)
+        };
+        let reference = run_trial(&mut rt, false);
+        assert_eq!(reference, (0.425, 0.425));
+        assert_eq!(
+            run_trial(&mut rt, true),
+            reference,
+            "silent virtual trigger must not overwrite bus fader of active echo tail"
+        );
+    }
+}
+
 // ============================================================================
 // Proptest — Randomized DSP, Mixer & Decoder invariant sweeps
 // ============================================================================

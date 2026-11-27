@@ -258,12 +258,12 @@ struct FmodVoiceLayer {
     base_pitch_semitones: f32,
     autopitch_param: Option<String>,
     autopitch_root: f32,
-    fade_curves: Vec<FmodBoundCurve>,
-    volume_db_curves: Vec<FmodBoundCurve>,
-    gain_paths: Vec<FmodGainPath>,
+    fade_curves: Vec<CompiledBoundCurve>,
+    volume_db_curves: Vec<CompiledBoundCurve>,
+    gain_paths: Vec<CompiledGainPath>,
     output_track: Option<usize>,
     has_authored_routing: bool,
-    pitch_semitone_curves: Vec<FmodBoundCurve>,
+    pitch_semitone_curves: Vec<CompiledBoundCurve>,
     // Real-time playback state
     initial_phase_frac: f64,
     phase: f64,
@@ -332,12 +332,31 @@ impl FmodVoiceLayer {
             base_pitch_semitones: sanitize_f32(inst.base_pitch_semitones, 0.0),
             autopitch_param: inst.autopitch_param.clone(),
             autopitch_root: sanitize_f32(inst.autopitch_root, 0.0),
-            fade_curves: inst.fade_curves.clone(),
-            volume_db_curves: inst.volume_db_curves.clone(),
-            gain_paths: inst.gain_paths.clone(),
+            fade_curves: inst
+                .fade_curves
+                .iter()
+                .cloned()
+                .map(CompiledBoundCurve::from_bound)
+                .collect(),
+            volume_db_curves: inst
+                .volume_db_curves
+                .iter()
+                .cloned()
+                .map(CompiledBoundCurve::from_bound)
+                .collect(),
+            gain_paths: inst
+                .gain_paths
+                .iter()
+                .map(CompiledGainPath::from_path)
+                .collect(),
             output_track,
             has_authored_routing: inst.has_authored_routing,
-            pitch_semitone_curves: inst.pitch_semitone_curves.clone(),
+            pitch_semitone_curves: inst
+                .pitch_semitone_curves
+                .iter()
+                .cloned()
+                .map(CompiledBoundCurve::from_bound)
+                .collect(),
             initial_phase_frac,
             phase,
             finite_state: FinitePlaybackState::Armed,
@@ -393,7 +412,7 @@ impl FmodVoiceLayer {
         // 2. Fade curves (`PROP pid == 4`, linear 0..1 multiplied).
         let mut fade_gain = 1.0f32;
         for fc in &self.fade_curves {
-            let fv = sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
+            let fv = sanitize_f32(fc.eval(p.get(fc.param_name())), 0.0).clamp(0.0, 1.0);
             fade_gain *= fv;
             if fade_gain <= 1e-5 {
                 self.target_gain = 0.0;
@@ -407,7 +426,7 @@ impl FmodVoiceLayer {
         // 3. Instrument + event master volume curves (`PROP pid == 0`).
         let mut common_db = self.base_volume_db + variant.volume_db;
         for vc in &self.volume_db_curves {
-            let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+            let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
             if db <= -79.5 {
                 self.target_gain = 0.0;
                 if snap {
@@ -441,7 +460,7 @@ impl FmodVoiceLayer {
                 let mut muted = path_db <= -79.5;
                 if !muted {
                     for vc in &path.volume_db_curves {
-                        let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+                        let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
                         if db <= -79.5 {
                             muted = true;
                             break;
@@ -476,7 +495,7 @@ impl FmodVoiceLayer {
         };
         let mut semitones = self.base_pitch_semitones + variant.pitch_semitones;
         for pc in &self.pitch_semitone_curves {
-            semitones += sanitize_f32(pc.eval(p.get(&pc.param_name)), 0.0);
+            semitones += sanitize_f32(pc.eval(p.get(pc.param_name())), 0.0);
         }
         let ratio = ap_ratio * 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0);
         self.target_pitch = if ratio.is_finite() {
@@ -640,13 +659,34 @@ impl FmodVoiceLayer {
     }
 }
 
+/// Compiled send route with `O(log K)` curve evaluation for both sorted and unsorted curves.
+#[derive(Debug, Clone)]
+struct CompiledSendRoute {
+    level_db: f32,
+    volume_db_curves: Vec<CompiledBoundCurve>,
+}
+
+impl CompiledSendRoute {
+    fn from_send(send: &FmodSendRoute) -> Self {
+        Self {
+            level_db: send.level_db,
+            volume_db_curves: send
+                .volume_db_curves
+                .iter()
+                .cloned()
+                .map(CompiledBoundCurve::from_bound)
+                .collect(),
+        }
+    }
+}
+
 /// One ordered operation inside a track (`GBUS`) or return (`RBUS`) pre/post-fader chain.
 #[derive(Debug, Clone)]
 enum RuntimeBusOp {
     Dsp(StereoBusDspChain),
     Send {
         target_return: usize,
-        route: FmodSendRoute,
+        route: CompiledSendRoute,
         gain: f32,
     },
 }
@@ -675,7 +715,7 @@ fn compile_bus_ops(
                     if let Some(&target_return) = return_index.get(&send.target_bus) {
                         out.push(RuntimeBusOp::Send {
                             target_return,
-                            route: send.clone(),
+                            route: CompiledSendRoute::from_send(send),
                             gain: 0.0,
                         });
                     }
@@ -701,7 +741,7 @@ fn compile_bus_ops(
         if let Some(&target_return) = return_index.get(&send.target_bus) {
             out.push(RuntimeBusOp::Send {
                 target_return,
-                route: send.clone(),
+                route: CompiledSendRoute::from_send(send),
                 gain: 0.0,
             });
         }
@@ -715,7 +755,7 @@ struct FmodRuntimeBus {
     pre_ops: Vec<RuntimeBusOp>,
     post_ops: Vec<RuntimeBusOp>,
     volume_db: f32,
-    volume_db_curves: Vec<FmodBoundCurve>,
+    volume_db_curves: Vec<CompiledBoundCurve>,
     fader_gain: f32,
 }
 
@@ -743,7 +783,12 @@ impl FmodRuntimeBus {
             pre_ops,
             post_ops,
             volume_db: sanitize_f32(node.volume_db, 0.0),
-            volume_db_curves: node.volume_db_curves.clone(),
+            volume_db_curves: node
+                .volume_db_curves
+                .iter()
+                .cloned()
+                .map(CompiledBoundCurve::from_bound)
+                .collect(),
             fader_gain: db_to_linear(sanitize_f32(node.volume_db, 0.0)),
         }
     }
@@ -791,7 +836,7 @@ impl FmodRuntimeBus {
         let mut muted = fader_db <= -79.5;
         if !muted {
             for vc in &self.volume_db_curves {
-                let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+                let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
                 if db <= -79.5 {
                     muted = true;
                     break;
@@ -892,13 +937,13 @@ impl FmodRuntimeBus {
 }
 
 #[inline]
-fn eval_send_gain(send: &FmodSendRoute, p: &FmodEvalParams) -> f32 {
+fn eval_send_gain(send: &CompiledSendRoute, p: &FmodEvalParams) -> f32 {
     let mut db = sanitize_f32(send.level_db, -80.0);
     if db <= -79.5 {
         return 0.0;
     }
     for vc in &send.volume_db_curves {
-        let cdb = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+        let cdb = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
         if cdb <= -79.5 {
             return 0.0;
         }
@@ -1130,15 +1175,325 @@ const MAX_DISCRETE_ACTIVE_VOICES: usize = 8;
 /// Relative `f32` rounding safety guard (`4 ppm`) for `O(1)` sound upper-bound rejection:
 /// wider than worst-case `f32` `powf`/mul error (`< 1.5 ppm`) so audible cues are never dropped.
 const F32_UB_GUARD: f64 = 1.000_004;
+/// Exact `f64` representation of `eval_gain`'s `1e-5_f32` hard audibility threshold.
+const AUDIBLE_FLOOR_F64: f64 = 1e-5_f32 as f64;
 
-/// Compiled automation curve caching whether `curve` and `map` have verified non-decreasing knots
-/// so sorted curves evaluate in `O(log K)` while unsorted knot tables preserve exact sequential
-/// scan semantics (Sol R8 #4).
+#[inline]
+fn f32_mul_guard(factor_count: usize) -> f64 {
+    1.0 + (factor_count.saturating_sub(1) as f64) * f64::from(f32::EPSILON)
+}
+
+#[inline]
+fn f32_sum_err(term_count: usize, abs_sum: f64) -> f64 {
+    (term_count.saturating_sub(1) as f64) * f64::from(f32::EPSILON) * abs_sum + 1.0e-12
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UnsortedInterval {
+    Const(f32),
+    Seg(u32),
+}
+
+/// Exact `O(log K)` evaluation index for unsorted curves or maps with all-finite `x` knots,
+/// built once at load time in `O(K log K)` via a linear prefix-claim sweep. Bit-for-bit
+/// identical to sequential `FmodCurve::eval` / `FmodMap::eval` on every `f32` input.
+#[derive(Debug, Clone)]
+struct UnsortedLookup {
+    xs: Vec<f32>,
+    knot_y: Vec<f32>,
+    open_action: Vec<UnsortedInterval>,
+}
+
+impl UnsortedLookup {
+    fn for_curve(curve: &rbr_formats::fmod_studio::FmodCurve) -> Option<Self> {
+        let pts = &curve.points;
+        if pts.len() < 2 || !pts.iter().all(|p| p.x.is_finite()) {
+            return None;
+        }
+        let first_x = pts[0].x;
+        let last_x = pts[pts.len() - 1].x;
+        if first_x > last_x {
+            // `x < first_x` or `x > last_x` always fires before scanning any segment.
+            return Some(Self {
+                xs: Vec::new(),
+                knot_y: Vec::new(),
+                open_action: Vec::new(),
+            });
+        }
+        let mut xs: Vec<f32> = pts.iter().map(|p| p.x).collect();
+        xs.sort_unstable_by(f32::total_cmp);
+        xs.dedup();
+        let m = xs.len();
+        let first_y = pts[0].y;
+        let last_y = pts[pts.len() - 1].y;
+        let first_idx = xs.partition_point(|&v| v < first_x);
+        let last_idx = xs.partition_point(|&v| v < last_x);
+
+        let mut knot_y = vec![last_y; m];
+        for slot in &mut knot_y[..first_idx] {
+            *slot = first_y;
+        }
+        let mut open_action = vec![UnsortedInterval::Const(last_y); m.saturating_sub(1)];
+        let open_prefix = first_idx.min(open_action.len());
+        for slot in &mut open_action[..open_prefix] {
+            *slot = UnsortedInterval::Const(first_y);
+        }
+
+        let mut knot_p = first_idx;
+        let mut open_p = first_idx;
+        for i in 0..pts.len() - 1 {
+            let p0 = pts[i];
+            let p1 = pts[i + 1];
+            let dx = p1.x - p0.x;
+            let r = xs.partition_point(|&v| v < p1.x);
+
+            let open_end = r.min(last_idx);
+            if open_end > open_p {
+                let act = if dx <= 0.0 {
+                    UnsortedInterval::Const(p0.y)
+                } else {
+                    UnsortedInterval::Seg(i as u32)
+                };
+                for slot in &mut open_action[open_p..open_end] {
+                    *slot = act;
+                }
+                open_p = open_end;
+            }
+
+            if r >= knot_p && knot_p <= last_idx {
+                let strict_end = r.min(last_idx + 1);
+                for k in knot_p..strict_end {
+                    knot_y[k] = if dx <= 0.0 || xs[k] == p0.x {
+                        p0.y
+                    } else {
+                        curve.eval_segment(i, xs[k])
+                    };
+                }
+                knot_p = strict_end;
+                if r == knot_p && r <= last_idx {
+                    if dx <= 0.0 {
+                        let cont = pts
+                            .get(i + 2)
+                            .is_some_and(|p2| p2.x <= p1.x && xs[r] >= p0.x);
+                        if !cont {
+                            knot_y[r] = if xs[r] < p0.x { p0.y } else { p1.y };
+                            knot_p = r + 1;
+                        }
+                    } else {
+                        let cont = pts.get(i + 2).is_some_and(|p2| p2.x <= p1.x);
+                        if !cont {
+                            knot_y[r] = p1.y;
+                            knot_p = r + 1;
+                        }
+                    }
+                }
+            }
+        }
+        Some(Self {
+            xs,
+            knot_y,
+            open_action,
+        })
+    }
+
+    fn for_map(map: &rbr_formats::fmod_studio::FmodMap) -> Option<Self> {
+        let pts = &map.points;
+        if pts.len() < 2 || !pts.iter().all(|&(x, _)| x.is_finite()) {
+            return None;
+        }
+        let first_x = pts[0].0;
+        let last_x = pts[pts.len() - 1].0;
+        if first_x > last_x {
+            return Some(Self {
+                xs: Vec::new(),
+                knot_y: Vec::new(),
+                open_action: Vec::new(),
+            });
+        }
+        let mut xs: Vec<f32> = pts.iter().map(|&(x, _)| x).collect();
+        xs.sort_unstable_by(f32::total_cmp);
+        xs.dedup();
+        let m = xs.len();
+        let first_y = pts[0].1;
+        let last_y = pts[pts.len() - 1].1;
+        let first_idx = xs.partition_point(|&v| v < first_x);
+        let last_idx = xs.partition_point(|&v| v < last_x);
+
+        let mut knot_y = vec![last_y; m];
+        for slot in &mut knot_y[..first_idx] {
+            *slot = first_y;
+        }
+        let mut open_action = vec![UnsortedInterval::Const(last_y); m.saturating_sub(1)];
+        let open_prefix = first_idx.min(open_action.len());
+        for slot in &mut open_action[..open_prefix] {
+            *slot = UnsortedInterval::Const(first_y);
+        }
+
+        let mut knot_p = first_idx;
+        let mut open_p = first_idx;
+        for i in 0..pts.len() - 1 {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[i + 1];
+            let dx = x1 - x0;
+            let r = xs.partition_point(|&v| v < x1);
+
+            let open_end = r.min(last_idx);
+            if open_end > open_p {
+                let act = if dx <= 0.0 {
+                    UnsortedInterval::Const(y0)
+                } else {
+                    UnsortedInterval::Seg(i as u32)
+                };
+                for slot in &mut open_action[open_p..open_end] {
+                    *slot = act;
+                }
+                open_p = open_end;
+            }
+
+            if r >= knot_p && knot_p <= last_idx {
+                let strict_end = r.min(last_idx + 1);
+                for k in knot_p..strict_end {
+                    knot_y[k] = if dx <= 0.0 || xs[k] == x0 {
+                        y0
+                    } else {
+                        map.eval_segment(i, xs[k])
+                    };
+                }
+                knot_p = strict_end;
+                if r == knot_p && r <= last_idx {
+                    if dx <= 0.0 {
+                        let cont = pts
+                            .get(i + 2)
+                            .is_some_and(|&(x2, _)| x2 <= x1 && xs[r] >= x0);
+                        if !cont {
+                            knot_y[r] = if xs[r] < x0 { y0 } else { y1 };
+                            knot_p = r + 1;
+                        }
+                    } else {
+                        let cont = pts.get(i + 2).is_some_and(|&(x2, _)| x2 <= x1);
+                        if !cont {
+                            knot_y[r] = y1;
+                            knot_p = r + 1;
+                        }
+                    }
+                }
+            }
+        }
+        Some(Self {
+            xs,
+            knot_y,
+            open_action,
+        })
+    }
+
+    #[inline]
+    fn eval_curve(&self, curve: &rbr_formats::fmod_studio::FmodCurve, x: f32) -> f32 {
+        let pts = &curve.points;
+        if pts.is_empty() {
+            return 0.0;
+        }
+        if !x.is_finite() {
+            return pts[0].y;
+        }
+        if pts.len() == 1 || x < pts[0].x {
+            return pts[0].y;
+        }
+        let last = pts[pts.len() - 1];
+        if x > last.x {
+            return last.y;
+        }
+        let pos = self.xs.partition_point(|&v| v < x);
+        if pos < self.xs.len() && self.xs[pos] == x {
+            return self.knot_y[pos];
+        }
+        if pos == 0 || pos > self.open_action.len() {
+            return last.y;
+        }
+        match self.open_action[pos - 1] {
+            UnsortedInterval::Const(y) => y,
+            UnsortedInterval::Seg(i) => curve.eval_segment(i as usize, x),
+        }
+    }
+
+    #[inline]
+    fn eval_map(&self, map: &rbr_formats::fmod_studio::FmodMap, x: f32) -> f32 {
+        let pts = &map.points;
+        if pts.is_empty() {
+            return if x.is_finite() { x } else { 0.0 };
+        }
+        if !x.is_finite() {
+            return pts[0].1;
+        }
+        if pts.len() == 1 || x < pts[0].0 {
+            return pts[0].1;
+        }
+        let last = pts[pts.len() - 1];
+        if x > last.0 {
+            return last.1;
+        }
+        let pos = self.xs.partition_point(|&v| v < x);
+        if pos < self.xs.len() && self.xs[pos] == x {
+            return self.knot_y[pos];
+        }
+        if pos == 0 || pos > self.open_action.len() {
+            return last.1;
+        }
+        match self.open_action[pos - 1] {
+            UnsortedInterval::Const(y) => y,
+            UnsortedInterval::Seg(i) => map.eval_segment(i as usize, x),
+        }
+    }
+}
+
+/// Exact `f32` maximum of `map.eval_segment(i, x)` over the open segment `(x0, x1)` (capturing
+/// IEEE-754 `y0 + (y1 - y0) * t` overshoot past `max(y0, y1)` and overflow to `f32::MAX`).
+#[inline]
+fn map_seg_interior_max(map: &rbr_formats::fmod_studio::FmodMap, i: usize) -> f32 {
+    let (x0, y0) = map.points[i];
+    let (x1, y1) = map.points[i + 1];
+    if !x0.is_finite() || !x1.is_finite() || x1 <= x0 || !y0.is_finite() || !y1.is_finite() {
+        return f32::NEG_INFINITY;
+    }
+    let dy = y1 - y0;
+    if !dy.is_finite() {
+        return if y1 > y0 { f32::MAX } else { f32::NEG_INFINITY };
+    }
+    let x_lo = next_up_f32(x0);
+    let x_hi = next_down_f32(x1);
+    if x_lo > x_hi {
+        return f32::NEG_INFINITY;
+    }
+    let a = map.eval_segment(i, x_lo);
+    let b = map.eval_segment(i, x_hi);
+    if !a.is_finite() || !b.is_finite() {
+        return f32::MAX;
+    }
+    a.max(b)
+}
+
+/// Sound global upper bound across all reachable outputs of an `FmodMap` (knots + segment
+/// interpolation endpoints).
+fn map_global_upper_bound(map: &rbr_formats::fmod_studio::FmodMap) -> f32 {
+    let mut best = map
+        .points
+        .iter()
+        .filter_map(|&(_, y)| y.is_finite().then_some(y))
+        .fold(f32::NEG_INFINITY, f32::max);
+    for i in 0..map.points.len().saturating_sub(1) {
+        best = best.max(map_seg_interior_max(map, i));
+    }
+    best
+}
+
+/// Compiled automation curve evaluating in `O(log K)` for BOTH sorted and unsorted knot tables
+/// while preserving bit-for-bit identical sequential scan semantics (Sol R8 #4, R13 #6).
 #[derive(Debug, Clone)]
 struct CompiledBoundCurve {
     inner: FmodBoundCurve,
     curve_sorted: bool,
     map_sorted: bool,
+    curve_unsorted: Option<UnsortedLookup>,
+    map_unsorted: Option<UnsortedLookup>,
 }
 
 impl CompiledBoundCurve {
@@ -1148,10 +1503,22 @@ impl CompiledBoundCurve {
             .map
             .as_ref()
             .is_some_and(rbr_formats::fmod_studio::FmodMap::is_sorted_x);
+        let curve_unsorted = if !curve_sorted {
+            UnsortedLookup::for_curve(&inner.curve)
+        } else {
+            None
+        };
+        let map_unsorted = if !map_sorted {
+            inner.map.as_ref().and_then(UnsortedLookup::for_map)
+        } else {
+            None
+        };
         Self {
             inner,
             curve_sorted,
             map_sorted,
+            curve_unsorted,
+            map_unsorted,
         }
     }
 
@@ -1164,6 +1531,8 @@ impl CompiledBoundCurve {
     fn eval_raw(&self, x: f32) -> f32 {
         if self.curve_sorted {
             self.inner.curve.eval_sorted(x)
+        } else if let Some(idx) = &self.curve_unsorted {
+            idx.eval_curve(&self.inner.curve, x)
         } else {
             self.inner.curve.eval(x)
         }
@@ -1174,7 +1543,13 @@ impl CompiledBoundCurve {
         let raw = self.eval_raw(x);
         match &self.inner.map {
             Some(m) if self.map_sorted => m.eval_sorted(raw),
-            Some(m) => m.eval(raw),
+            Some(m) => {
+                if let Some(idx) = &self.map_unsorted {
+                    idx.eval_map(m, raw)
+                } else {
+                    m.eval(raw)
+                }
+            }
             None => raw,
         }
     }
@@ -1184,16 +1559,14 @@ impl CompiledBoundCurve {
         self.inner.curve.points.iter().all(|p| p.x.is_finite())
     }
 
-    /// Sound global upper bound across all finite curve/map outputs (fallback for malformed NaN-knot curves).
+    /// Sound global upper bound across all finite curve/map outputs (including `f32` map
+    /// interpolation overshoot and fallback for malformed/non-finite curves).
     fn global_upper_bound(&self, fallback: f32) -> f32 {
         if let Some(m) = &self.inner.map
             && !m.points.is_empty()
         {
-            return m
-                .points
-                .iter()
-                .filter_map(|&(_, y)| y.is_finite().then_some(y))
-                .fold(f32::NEG_INFINITY, f32::max);
+            let ub = map_global_upper_bound(m);
+            return if ub.is_finite() { ub } else { fallback };
         }
         let max_y = self
             .inner
@@ -1205,20 +1578,56 @@ impl CompiledBoundCurve {
         if max_y.is_finite() { max_y } else { fallback }
     }
 
-    #[inline]
-    fn is_linear_at(&self, x: f32) -> bool {
-        if !self.curve_sorted {
-            return false;
+    /// If `[x_lo, x_hi]` lies inside a single finite linear (`shape == 0`) piece of a sorted,
+    /// unmapped curve, returns `Some((y_lo_exact_f64, y_hi_exact_f64, max_f32_abs_err))` such that
+    /// `|eval_f32(x) - (y_lo + (y_hi - y_lo) * s)| <= max_f32_abs_err` for all `x in [x_lo, x_hi]`.
+    fn linear_segment_f64(&self, x_lo: f32, x_hi: f32) -> Option<(f64, f64, f64)> {
+        if !self.curve_sorted || self.inner.map.is_some() {
+            return None;
         }
         let pts = &self.inner.curve.points;
-        if pts.len() <= 1 || x < pts[0].x || x >= pts[pts.len() - 1].x {
-            return true;
+        if pts.is_empty() {
+            return Some((0.0, 0.0, 0.0));
         }
-        let hi = pts.partition_point(|p| p.x <= x);
+        if pts.len() == 1 || x_hi < pts[0].x {
+            let y = pts[0].y;
+            return y.is_finite().then_some((f64::from(y), f64::from(y), 0.0));
+        }
+        let last = pts[pts.len() - 1];
+        if x_lo >= last.x {
+            let y = last.y;
+            return y.is_finite().then_some((f64::from(y), f64::from(y), 0.0));
+        }
+        let hi = pts.partition_point(|p| p.x <= x_lo);
         if hi == 0 || hi >= pts.len() {
-            return true;
+            return None;
         }
-        pts[hi - 1].shape.abs() < 1e-4
+        let p0 = pts[hi - 1];
+        let p1 = pts[hi];
+        if x_lo < p0.x || x_hi > p1.x || p0.shape.abs() >= 1e-4 || !p0.shape.is_finite() {
+            return None;
+        }
+        let dx_f32 = p1.x - p0.x;
+        let dy_f32 = p1.y - p0.y;
+        if !dx_f32.is_finite()
+            || dx_f32 <= 0.0
+            || !p0.y.is_finite()
+            || !p1.y.is_finite()
+            || !dy_f32.is_finite()
+        {
+            return None;
+        }
+        let dx = f64::from(p1.x) - f64::from(p0.x);
+        let dy = f64::from(p1.y) - f64::from(p0.y);
+        let t0 = ((f64::from(x_lo) - f64::from(p0.x)) / dx).clamp(0.0, 1.0);
+        let t1 = ((f64::from(x_hi) - f64::from(p0.x)) / dx).clamp(0.0, 1.0);
+        let y0 = f64::from(p0.y) + dy * t0;
+        let y1 = f64::from(p0.y) + dy * t1;
+        // Exact IEEE-754 worst-case error of `fl(p0.y + fl(fl(p1.y - p0.y) * fl(fl(x - p0.x) / fl(p1.x - p0.x))))`
+        // over `t in [0, 1]` is `<= 6.7 * eps * max(|p0.y|, |p1.y|)`; `8.0 * eps * max` encloses with margin.
+        let m = f64::from(p0.y).abs().max(f64::from(p1.y).abs());
+        let err = 8.0 * f64::from(f32::EPSILON) * m;
+        Some((y0, y1, err))
     }
 }
 
@@ -1328,9 +1737,10 @@ fn next_down_f32(x: f32) -> f32 {
     -next_up_f32(-x)
 }
 
-/// Temporary load-time `O(log M)` range-maximum index for a sorted `FmodMap` (dropped when
-/// `build_live_upper_bounds` returns). Unsorted maps fall back to the global finite knot max,
-/// which is a 100% sound upper bound on `FmodMap::eval`.
+/// Temporary load-time `O(log M)` exact `f32` range-maximum index for a sorted `FmodMap`
+/// (including IEEE-754 `y0 + (y1 - y0) * t` segment interior limits, dropped when
+/// `build_live_upper_bounds` returns). Unsorted maps use `map_global_upper_bound`, which
+/// covers both knots and segment interpolation endpoints.
 struct MapRangeMax<'a> {
     map: &'a rbr_formats::fmod_studio::FmodMap,
     sorted: bool,
@@ -1342,33 +1752,33 @@ struct MapRangeMax<'a> {
 impl<'a> MapRangeMax<'a> {
     fn new(map: &'a rbr_formats::fmod_studio::FmodMap, sorted: bool) -> Self {
         if !sorted || map.points.is_empty() {
-            let unsorted_max = map
-                .points
-                .iter()
-                .filter_map(|&(_, y)| y.is_finite().then_some(y))
-                .fold(f32::NEG_INFINITY, f32::max);
             return Self {
                 map,
                 sorted: false,
                 seg_size: 0,
                 seg_tree: Vec::new(),
-                unsorted_max,
+                unsorted_max: map_global_upper_bound(map),
             };
         }
         let n = map.points.len();
         let seg_size = n.next_power_of_two();
         let mut seg_tree = vec![f32::NEG_INFINITY; seg_size * 2];
-        for i in 0..n {
-            // Skip interior shadowed knots of 3+ consecutive knots at the exact same x coordinate
-            // (unreachable by `FmodMap::eval` at any float x).
-            let shadowed = i > 0
-                && i + 1 < n
-                && map.points[i - 1].0 == map.points[i].0
-                && map.points[i + 1].0 == map.points[i].0;
-            let y = map.points[i].1;
-            if !shadowed && y.is_finite() {
-                seg_tree[seg_size + i] = y;
-            }
+        for k in 0..n {
+            // Only the rightmost knot at a repeated `x` is reachable at `x == mx`; earlier knots
+            // at the same `x` are shadowed on the right and their left approach is captured by
+            // `map_seg_interior_max(map, k - 1)`.
+            let is_rightmost = k + 1 == n || map.points[k + 1].0 > map.points[k].0;
+            let knot_y = if is_rightmost && map.points[k].1.is_finite() {
+                map.points[k].1
+            } else {
+                f32::NEG_INFINITY
+            };
+            let prev_seg = if k > 0 {
+                map_seg_interior_max(map, k - 1)
+            } else {
+                f32::NEG_INFINITY
+            };
+            seg_tree[seg_size + k] = knot_y.max(prev_seg);
         }
         for i in (1..seg_size).rev() {
             seg_tree[i] = seg_tree[i * 2].max(seg_tree[i * 2 + 1]);
@@ -1404,7 +1814,7 @@ impl<'a> MapRangeMax<'a> {
         best
     }
 
-    /// Returns a 100% sound upper bound on `map.eval(y)` for all `y in [ymin, ymax]` in `O(log M)`.
+    /// Returns the exact sound `f32` upper bound on `map.eval(y)` for all `y in [ymin, ymax]` in `O(log M)`.
     fn upper_bound(&self, ymin: f32, ymax: f32) -> f32 {
         if self.map.points.is_empty() {
             return ymax;
@@ -1412,18 +1822,65 @@ impl<'a> MapRangeMax<'a> {
         if !self.sorted {
             return self.unsorted_max;
         }
-        let e_lo = self.map.eval_sorted(ymin);
-        let e_hi = self.map.eval_sorted(ymax);
+        let n = self.map.points.len();
         let mut best = f32::NEG_INFINITY;
-        if e_lo.is_finite() {
-            best = best.max(e_lo);
-        }
-        if e_hi.is_finite() {
-            best = best.max(e_hi);
+        let observe = |best: &mut f32, x: f32| {
+            let v = self.map.eval_sorted(x);
+            if v.is_finite() {
+                *best = best.max(v);
+            }
+        };
+        observe(&mut best, ymin);
+        observe(&mut best, ymax);
+        if ymin >= ymax {
+            return best;
         }
         let lo_idx = self.map.points.partition_point(|&(mx, _)| mx <= ymin);
         let hi_idx = self.map.points.partition_point(|&(mx, _)| mx <= ymax);
-        best.max(self.query_range(lo_idx, hi_idx))
+        if lo_idx == hi_idx {
+            let a = next_up_f32(ymin);
+            let b = next_down_f32(ymax);
+            if a <= b {
+                if lo_idx > 0
+                    && lo_idx < n
+                    && !(self.map.points[lo_idx].1 - self.map.points[lo_idx - 1].1).is_finite()
+                {
+                    best = best.max(map_seg_interior_max(self.map, lo_idx - 1));
+                }
+                observe(&mut best, a);
+                observe(&mut best, b);
+            }
+            return best;
+        }
+        // Left partial segment `(ymin, x_{lo_idx})`.
+        let la = next_up_f32(ymin);
+        let lb = next_down_f32(self.map.points[lo_idx].0);
+        if la <= lb {
+            if lo_idx > 0
+                && !(self.map.points[lo_idx].1 - self.map.points[lo_idx - 1].1).is_finite()
+            {
+                best = best.max(map_seg_interior_max(self.map, lo_idx - 1));
+            }
+            observe(&mut best, la);
+            observe(&mut best, lb);
+        }
+        // Exact knot `x_{lo_idx}`.
+        observe(&mut best, self.map.points[lo_idx].0);
+        // All complete interior segments `(x_{k-1}, x_k)` and knots `x_k` for `lo_idx < k < hi_idx`.
+        best = best.max(self.query_range(lo_idx + 1, hi_idx));
+        // Right partial segment `(x_{hi_idx - 1}, ymax)`.
+        let ra = next_up_f32(self.map.points[hi_idx - 1].0);
+        let rb = next_down_f32(ymax);
+        if ra <= rb {
+            if hi_idx < n
+                && !(self.map.points[hi_idx].1 - self.map.points[hi_idx - 1].1).is_finite()
+            {
+                best = best.max(map_seg_interior_max(self.map, hi_idx - 1));
+            }
+            observe(&mut best, ra);
+            observe(&mut best, rb);
+        }
+        best
     }
 }
 
@@ -1431,8 +1888,11 @@ impl<'a> MapRangeMax<'a> {
 /// individual curve on this parameter forces a hard mute (`fade <= 1e-5` or single `vol <= -79.5`).
 #[derive(Debug, Clone, Copy)]
 struct LiveParamBound {
-    max_fade: f32,
-    max_db: f32,
+    max_fade: f64,
+    max_db: f64,
+    /// Upper bound on `sum |db_i|` across all curves of this live parameter on any non-dead
+    /// coordinate (bounds worst-case `f32` summation reassociation error in `eval_gain`).
+    max_abs_db: f64,
     /// Unclamped `f64` upper bound on `fade(x) * 10^(db(x)/20)` across all non-dead segments
     /// (`f64::INFINITY` when `|db| >= 5000` so extreme dB never underflows/overflows).
     max_prod: f64,
@@ -1443,6 +1903,7 @@ impl Default for LiveParamBound {
         Self {
             max_fade: 1.0,
             max_db: 0.0,
+            max_abs_db: 0.0,
             max_prod: 1.0,
         }
     }
@@ -1463,10 +1924,11 @@ struct LiveUpperBounds {
     has_any_live_param: bool,
     /// `None` iff no reachable coordinate on `lp` can pass all instrument-level `lp` curves.
     inst_bounds: [Option<LiveParamBound>; 4],
-    /// For each `gain_paths[pi]`: `Some(sum_lp max_live_db(pi, lp))` (never rejecting finite
-    /// subtotals `<= -79.5` because fixed curves/base may lift the combined route above `-79.5`),
-    /// or `None` iff `base_volume_db <= -79.5` or some live parameter has no unmuted coordinate.
-    path_live_ub: Vec<Option<f32>>,
+    /// For each `gain_paths[pi]`: `Some((sum_lp max_live_db, sum_lp max_live_abs_db))` (never
+    /// rejecting finite subtotals `<= -79.5` because fixed curves/base may lift the combined route
+    /// above `-79.5`), or `None` iff `base_volume_db <= -79.5` or some live parameter has no
+    /// unmuted coordinate.
+    path_live_ub: Vec<Option<(f64, f64)>>,
 }
 
 #[inline]
@@ -1478,26 +1940,37 @@ fn curve_segment_ub(
     fallback: f32,
 ) -> f32 {
     if !c.all_knots_finite_x() {
-        return c.global_upper_bound(fallback);
+        return c.global_upper_bound(fallback).max(fallback);
     }
     let y_lo = c.eval_raw(x_lo);
     let y_hi = c.eval_raw(x_hi);
     if !y_lo.is_finite() || !y_hi.is_finite() {
-        return fallback;
+        // Non-finite raw output (e.g. `shape = NaN` or overflow) maps to `map.points[0].1` when a
+        // map is present, or `fallback` when unmapped; `global_upper_bound` encloses both safely.
+        return c.global_upper_bound(fallback).max(fallback);
     }
     let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
     match rmq {
         Some(r) if ymin < ymax => r.upper_bound(ymin, ymax),
-        _ => c.eval(x_lo).max(c.eval(x_hi)),
+        _ => {
+            let a = c.eval(x_lo);
+            let b = c.eval(x_hi);
+            match (a.is_finite(), b.is_finite()) {
+                (true, true) => a.max(b),
+                (true, false) => a.max(fallback),
+                (false, true) => b.max(fallback),
+                (false, false) => fallback,
+            }
+        }
     }
 }
 
 #[inline]
-fn prod_bound_f64(fade: f32, db: f32) -> f64 {
-    if !db.is_finite() || db.abs() >= 5000.0 {
+fn prod_bound_f64(fade: f64, db: f64) -> f64 {
+    if !fade.is_finite() || !db.is_finite() || db.abs() >= 5000.0 {
         f64::INFINITY
     } else {
-        (fade as f64) * 10.0f64.powf(db as f64 / 20.0)
+        fade * 10.0f64.powf(db / 20.0)
     }
 }
 
@@ -1575,38 +2048,44 @@ impl DiscreteRuntimeInstrument {
                 .iter()
                 .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
                 .collect();
+            let lp_fade_guard = f32_mul_guard(fades.len());
 
             let mut any_alive = false;
-            let mut max_fade = 0.0f32;
-            let mut max_db = f32::NEG_INFINITY;
+            let mut max_fade = 0.0f64;
+            let mut max_db = f64::NEG_INFINITY;
+            let mut max_abs_db = 0.0f64;
             let mut max_prod = 0.0f64;
 
             for &bp in &bps {
-                let mut f = 1.0f32;
+                let mut f = 1.0f64;
                 let mut dead = false;
                 for fc in &fades {
-                    f *= sanitize_f32(fc.eval(bp), 0.0).clamp(0.0, 1.0);
-                    if f <= 1e-5 {
+                    let fv = f64::from(sanitize_f32(fc.eval(bp), 0.0).clamp(0.0, 1.0));
+                    if fv <= AUDIBLE_FLOOR_F64 {
                         dead = true;
                         break;
                     }
+                    f *= fv;
                 }
-                if dead {
+                if dead || f * lp_fade_guard <= AUDIBLE_FLOOR_F64 {
                     continue;
                 }
-                let mut db = 0.0f32;
+                let mut db = 0.0f64;
+                let mut abs_db = 0.0f64;
                 for vc in &vols {
-                    let v = sanitize_f32(vc.eval(bp), -80.0);
+                    let v = f64::from(sanitize_f32(vc.eval(bp), -80.0));
                     if v <= -79.5 {
                         dead = true;
                         break;
                     }
                     db += v;
+                    abs_db += v.abs();
                 }
                 if !dead {
                     any_alive = true;
                     max_fade = max_fade.max(f);
                     max_db = max_db.max(db);
+                    max_abs_db = max_abs_db.max(abs_db);
                     max_prod = max_prod.max(prod_bound_f64(f, db));
                 }
             }
@@ -1624,27 +2103,32 @@ impl DiscreteRuntimeInstrument {
                 if x_lo > x_hi {
                     continue;
                 }
-                let mut seg_fade_ub = 1.0f32;
-                let mut seg_db_ub = 0.0f32;
+                let mut seg_fade_ub = 1.0f64;
+                let mut seg_db_ub = 0.0f64;
+                let mut seg_abs_db = 0.0f64;
                 let mut dead = false;
                 for (ci, fc) in fades.iter().enumerate() {
                     let ub = curve_segment_ub(fc, fade_rmqs[ci].as_ref(), x_lo, x_hi, 0.0);
-                    seg_fade_ub *= sanitize_f32(ub, 0.0).clamp(0.0, 1.0);
-                    if seg_fade_ub <= 1e-5 {
+                    let fv = f64::from(sanitize_f32(ub, 0.0).clamp(0.0, 1.0));
+                    if fv <= AUDIBLE_FLOOR_F64 {
                         dead = true;
                         break;
                     }
+                    seg_fade_ub *= fv;
                 }
-                if !dead {
-                    for (ci, vc) in vols.iter().enumerate() {
-                        let ub = curve_segment_ub(vc, vol_rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
-                        let ubc = sanitize_f32(ub, -80.0);
-                        if ubc <= -79.5 {
-                            dead = true;
-                            break;
-                        }
-                        seg_db_ub += ubc;
+                if dead || seg_fade_ub * lp_fade_guard <= AUDIBLE_FLOOR_F64 {
+                    continue;
+                }
+                for (ci, vc) in vols.iter().enumerate() {
+                    let ub = curve_segment_ub(vc, vol_rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
+                    let ubc = f64::from(sanitize_f32(ub, -80.0));
+                    if ubc <= -79.5 {
+                        dead = true;
+                        break;
                     }
+                    seg_db_ub += ubc;
+                    // Every non-muting curve evaluation satisfies `-79.5 < db <= ubc`.
+                    seg_abs_db += 79.5f64.max(ubc.max(0.0));
                 }
                 if dead {
                     continue;
@@ -1652,40 +2136,30 @@ impl DiscreteRuntimeInstrument {
                 any_alive = true;
                 max_fade = max_fade.max(seg_fade_ub);
                 max_db = max_db.max(seg_db_ub);
+                max_abs_db = max_abs_db.max(seg_abs_db);
 
                 // Exact closed-form analytical product bound for a single linear unmapped `(fade, db)`
-                // pair (`(f0 + df*t) * 10^((d0 + dd*t)/20)`), plus `1 ppm` `f32` interpolation guard.
+                // pair enclosing worst-case IEEE-754 `f32` linear-interpolation rounding directly.
                 let seg_prod = if single_unmapped_pair
-                    && fades[0].is_linear_at(x_lo)
-                    && vols[0].is_linear_at(x_lo)
+                    && let Some((f0_ex, f1_ex, f_err)) = fades[0].linear_segment_f64(x_lo, x_hi)
+                    && let Some((d0_ex, d1_ex, d_err)) = vols[0].linear_segment_f64(x_lo, x_hi)
+                    && (0.0..=1.0).contains(&f0_ex)
+                    && (0.0..=1.0).contains(&f1_ex)
+                    && (d0_ex + d_err).abs() < 5000.0
+                    && (d1_ex + d_err).abs() < 5000.0
                 {
-                    let f0_raw = sanitize_f32(fades[0].eval(x_lo), 0.0) as f64;
-                    let f1_raw = sanitize_f32(fades[0].eval(x_hi), 0.0) as f64;
-                    let d0 = sanitize_f32(vols[0].eval(x_lo), -80.0) as f64;
-                    let d1 = sanitize_f32(vols[0].eval(x_hi), -80.0) as f64;
-                    // Only apply the closed-form affine formula when fade stays unclamped in `(1e-5, 1.0]`!
-                    if f0_raw > 1e-5
-                        && f0_raw <= 1.0
-                        && f1_raw > 1e-5
-                        && f1_raw <= 1.0
-                        && d0 > -79.5
-                        && d1 > -79.5
-                        && d0.abs() < 5000.0
-                        && d1.abs() < 5000.0
-                    {
-                        let df = f1_raw - f0_raw;
-                        let dd = d1 - d0;
-                        let mut pmax = (f0_raw * 10.0f64.powf(d0 / 20.0))
-                            .max(f1_raw * 10.0f64.powf(d1 / 20.0));
-                        if df.abs() > 1e-12 && dd.abs() > 1e-12 {
-                            let u = (-20.0 / (std::f64::consts::LN_10 * dd) - f0_raw / df)
-                                .clamp(0.0, 1.0);
-                            pmax = pmax.max((f0_raw + df * u) * 10.0f64.powf((d0 + dd * u) / 20.0));
-                        }
-                        pmax * (1.0 + 1.0e-6)
-                    } else {
-                        prod_bound_f64(seg_fade_ub, seg_db_ub)
+                    let a0 = (f0_ex + f_err).min(1.0 + f_err);
+                    let a1 = (f1_ex + f_err).min(1.0 + f_err);
+                    let b0 = d0_ex + d_err;
+                    let b1 = d1_ex + d_err;
+                    let df = a1 - a0;
+                    let dd = b1 - b0;
+                    let mut pmax = (a0 * 10.0f64.powf(b0 / 20.0)).max(a1 * 10.0f64.powf(b1 / 20.0));
+                    if df.abs() > 1e-12 && dd.abs() > 1e-12 {
+                        let u = (-20.0 / (std::f64::consts::LN_10 * dd) - a0 / df).clamp(0.0, 1.0);
+                        pmax = pmax.max((a0 + df * u) * 10.0f64.powf((b0 + dd * u) / 20.0));
                     }
+                    pmax * (1.0 + 1.0e-12)
                 } else {
                     prod_bound_f64(seg_fade_ub, seg_db_ub)
                 };
@@ -1695,6 +2169,7 @@ impl DiscreteRuntimeInstrument {
             bounds.inst_bounds[lp.index()] = any_alive.then_some(LiveParamBound {
                 max_fade,
                 max_db,
+                max_abs_db,
                 max_prod,
             });
         }
@@ -1708,7 +2183,8 @@ impl DiscreteRuntimeInstrument {
                     bounds.path_live_ub.push(None);
                     continue;
                 }
-                let mut total_live_ub = 0.0f32;
+                let mut total_live_ub = 0.0f64;
+                let mut total_live_abs = 0.0f64;
                 let mut path_dead = false;
                 for lp in LiveParam::ALL {
                     let pcurves: Vec<&CompiledBoundCurve> = gp
@@ -1725,21 +2201,25 @@ impl DiscreteRuntimeInstrument {
                         .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
                         .collect();
                     let mut lp_alive = false;
-                    let mut lp_max_db = f32::NEG_INFINITY;
+                    let mut lp_max_db = f64::NEG_INFINITY;
+                    let mut lp_max_abs = 0.0f64;
                     for &bp in &bps {
-                        let mut db = 0.0f32;
+                        let mut db = 0.0f64;
+                        let mut abs_db = 0.0f64;
                         let mut dead = false;
                         for vc in &pcurves {
-                            let v = sanitize_f32(vc.eval(bp), -80.0);
+                            let v = f64::from(sanitize_f32(vc.eval(bp), -80.0));
                             if v <= -79.5 {
                                 dead = true;
                                 break;
                             }
                             db += v;
+                            abs_db += v.abs();
                         }
                         if !dead {
                             lp_alive = true;
                             lp_max_db = lp_max_db.max(db);
+                            lp_max_abs = lp_max_abs.max(abs_db);
                         }
                     }
                     for win in bps.windows(2) {
@@ -1748,20 +2228,23 @@ impl DiscreteRuntimeInstrument {
                         if x_lo > x_hi {
                             continue;
                         }
-                        let mut seg_db_ub = 0.0f32;
+                        let mut seg_db_ub = 0.0f64;
+                        let mut seg_abs_db = 0.0f64;
                         let mut dead = false;
                         for (ci, vc) in pcurves.iter().enumerate() {
                             let ub = curve_segment_ub(vc, rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
-                            let ubc = sanitize_f32(ub, -80.0);
+                            let ubc = f64::from(sanitize_f32(ub, -80.0));
                             if ubc <= -79.5 {
                                 dead = true;
                                 break;
                             }
                             seg_db_ub += ubc;
+                            seg_abs_db += 79.5f64.max(ubc.max(0.0));
                         }
                         if !dead {
                             lp_alive = true;
                             lp_max_db = lp_max_db.max(seg_db_ub);
+                            lp_max_abs = lp_max_abs.max(seg_abs_db);
                         }
                     }
                     if !lp_alive {
@@ -1769,8 +2252,11 @@ impl DiscreteRuntimeInstrument {
                         break;
                     }
                     total_live_ub += lp_max_db;
+                    total_live_abs += lp_max_abs;
                 }
-                bounds.path_live_ub.push((!path_dead).then_some(total_live_ub));
+                bounds
+                    .path_live_ub
+                    .push((!path_dead).then_some((total_live_ub, total_live_abs)));
             }
         }
         bounds
@@ -1797,30 +2283,37 @@ impl DiscreteRuntimeInstrument {
         if self.base_volume_db <= -79.5 || chosen.volume_db <= -79.5 {
             return false;
         }
-        let mut fixed_fade = 1.0f32;
+        let fade_guard = f32_mul_guard(self.fade_curves.len());
+        let mut fixed_fade = 1.0f64;
         for fc in &self.fade_curves {
             if LiveParam::from_name(fc.param_name()).is_none() {
-                fixed_fade *= sanitize_f32(fc.eval(p.get(fc.param_name())), 0.0).clamp(0.0, 1.0);
-                if fixed_fade <= 1e-5 {
+                let fv = f64::from(sanitize_f32(fc.eval(p.get(fc.param_name())), 0.0).clamp(0.0, 1.0));
+                if fv <= AUDIBLE_FLOOR_F64 {
                     return false;
                 }
+                fixed_fade *= fv;
             }
         }
-        let mut fixed_db = self.base_volume_db + chosen.volume_db;
+        if fixed_fade * fade_guard <= AUDIBLE_FLOOR_F64 {
+            return false;
+        }
+        let mut fixed_db = f64::from(self.base_volume_db) + f64::from(chosen.volume_db);
+        let mut abs_db_sum = f64::from(self.base_volume_db).abs() + f64::from(chosen.volume_db).abs();
         for vc in &self.volume_db_curves {
             if LiveParam::from_name(vc.param_name()).is_none() {
-                let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
+                let db = f64::from(sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0));
                 if db <= -79.5 {
                     return false;
                 }
                 fixed_db += db;
+                abs_db_sum += db.abs();
             }
         }
 
         let mut max_db = fixed_db;
         let mut max_fade = fixed_fade;
         let mut max_prod = if fixed_db.is_finite() && fixed_db.abs() < 5000.0 {
-            10.0f64.powf(fixed_db as f64 / 20.0) * (fixed_fade as f64)
+            10.0f64.powf(fixed_db / 20.0) * fixed_fade
         } else {
             f64::INFINITY
         };
@@ -1829,6 +2322,7 @@ impl DiscreteRuntimeInstrument {
                 return false;
             };
             max_db += b.max_db;
+            abs_db_sum += b.max_abs_db;
             max_fade *= b.max_fade;
             if max_prod.is_finite() && b.max_prod.is_finite() {
                 max_prod *= b.max_prod;
@@ -1836,7 +2330,15 @@ impl DiscreteRuntimeInstrument {
                 max_prod = f64::INFINITY;
             }
         }
-        if max_db <= -79.5 || max_fade <= 1e-5 {
+        if !abs_db_sum.is_finite() || abs_db_sum > 1.0e30 {
+            return true;
+        }
+        // Higham `f32` summation reassociation bound across all `2 + volume_db_curves.len()` terms
+        // (encloses any authored vs grouped evaluation order at `-79.5 dB` and in linear gain).
+        let inst_db_err = f32_sum_err(2 + self.volume_db_curves.len(), abs_db_sum);
+        let max_db_ub = max_db + inst_db_err;
+        let max_fade_ub = (max_fade * fade_guard).min(1.0);
+        if max_db_ub <= -79.5 || max_fade_ub <= AUDIBLE_FLOOR_F64 {
             return false;
         }
 
@@ -1850,49 +2352,61 @@ impl DiscreteRuntimeInstrument {
         } else {
             let mut r_ub = 0.0f64;
             for (pi, path) in self.gain_paths.iter().enumerate() {
-                let Some(live_ub) = self.live_bounds.path_live_ub.get(pi).copied().flatten() else {
+                let Some((live_ub, live_abs)) =
+                    self.live_bounds.path_live_ub.get(pi).copied().flatten()
+                else {
                     continue;
                 };
-                let mut fixed_path_db = path.base_volume_db;
-                let mut p_muted = fixed_path_db <= -79.5;
+                let mut fixed_path_db = f64::from(path.base_volume_db);
+                let mut path_abs_sum = fixed_path_db.abs() + live_abs;
+                let mut p_muted = path.base_volume_db <= -79.5;
                 if !p_muted {
                     for vc in &path.volume_db_curves {
                         if LiveParam::from_name(vc.param_name()).is_none() {
-                            let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
+                            let db = f64::from(sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0));
                             if db <= -79.5 {
                                 p_muted = true;
                                 break;
                             }
                             fixed_path_db += db;
+                            path_abs_sum += db.abs();
                         }
                     }
                 }
                 if !p_muted {
-                    // Check the mute gate on the COMBINED `(fixed + live)` route dB, matching
-                    // `eval_gain` verbatim so finite subtotals like `-85 + 42 = -43` are never dropped!
-                    let combined_db = fixed_path_db + live_ub;
+                    if !path_abs_sum.is_finite() || path_abs_sum > 1.0e30 {
+                        r_ub = 4.0;
+                        break;
+                    }
+                    let path_err = f32_sum_err(1 + path.volume_db_curves.len(), path_abs_sum);
+                    let combined_db = fixed_path_db + live_ub + path_err;
                     if combined_db > -79.5 {
-                        r_ub += 10.0f64.powf(combined_db.clamp(-80.0, 15.0) as f64 / 20.0);
+                        r_ub += 10.0f64.powf(combined_db.clamp(-80.0, 15.0) / 20.0);
                     }
                 }
             }
-            if r_ub <= 1e-5 {
+            let route_guard = 1.0 + ((self.gain_paths.len() + 4) as f64) * f64::from(f32::EPSILON);
+            let r_ub_sound = r_ub * route_guard;
+            if r_ub_sound <= AUDIBLE_FLOOR_F64 {
                 return false;
             }
-            r_ub.min(4.0)
+            r_ub_sound.min(4.0)
         };
 
-        let box_ub = (db_to_linear(max_db.clamp(-80.0, 12.0)) as f64)
-            * (max_fade as f64)
-            * route_ub
-            * (extra_gain as f64);
-        let prod_ub = max_prod * route_ub * (extra_gain as f64);
+        let eg = f64::from(extra_gain);
+        let box_ub = 10.0f64.powf(max_db_ub.clamp(-80.0, 12.0) / 20.0) * max_fade_ub * route_ub * eg;
+        let db_err_lin = if inst_db_err < 5000.0 {
+            10.0f64.powf(inst_db_err / 20.0)
+        } else {
+            f64::INFINITY
+        };
+        let prod_ub = max_prod * db_err_lin * fade_guard * route_ub * eg;
         let gain_ub = if prod_ub.is_finite() {
             box_ub.min(prod_ub)
         } else {
             box_ub
         };
-        !gain_ub.is_finite() || gain_ub * F32_UB_GUARD > 1e-5
+        !gain_ub.is_finite() || gain_ub * F32_UB_GUARD > AUDIBLE_FLOOR_F64
     }
 
     #[inline]
@@ -1972,6 +2486,7 @@ struct DiscreteActiveVoice {
     pitch: f32,
     output_track: Option<usize>,
     trigger_params: FmodEvalParams,
+    trigger_gen: u64,
 }
 
 /// Full stereo, DSP-routed, zero-RT-allocation runtime for discrete FMOD Studio events
@@ -1991,6 +2506,8 @@ pub struct FmodDiscreteRuntime {
     return_acc: Vec<[f32; 2]>,
     active_voices: [Option<DiscreteActiveVoice>; MAX_DISCRETE_ACTIVE_VOICES],
     last_trigger_params: FmodEvalParams,
+    next_trigger_gen: u64,
+    bus_owner_gen: u64,
     tail_active: bool,
     quiet_samples: usize,
     quiet_window_samples: usize,
@@ -2151,6 +2668,8 @@ impl FmodDiscreteRuntime {
             return_acc,
             active_voices: [None; MAX_DISCRETE_ACTIVE_VOICES],
             last_trigger_params: FmodEvalParams::default(),
+            next_trigger_gen: 0,
+            bus_owner_gen: 0,
             tail_active: false,
             quiet_samples: 0,
             quiet_window_samples,
@@ -2198,6 +2717,8 @@ impl FmodDiscreteRuntime {
     pub fn reset(&mut self) {
         self.active_voices = [None; MAX_DISCRETE_ACTIVE_VOICES];
         self.last_trigger_params = FmodEvalParams::default();
+        self.next_trigger_gen = 0;
+        self.bus_owner_gen = 0;
         self.tail_active = false;
         self.quiet_samples = 0;
         self.reset_dsp_only();
@@ -2210,6 +2731,43 @@ impl FmodDiscreteRuntime {
         if !self.is_active() {
             return;
         }
+        let mut newest_promoted: Option<(u64, FmodEvalParams)> = None;
+        let mut newest_audible: Option<(u64, FmodEvalParams)> = None;
+        let mut owner_voice_audible = false;
+        for v in self.active_voices.iter_mut().flatten() {
+            let was_audible = v.gain > 1e-5;
+            let mut vp = v.trigger_params;
+            vp.distance_m = live.distance_m;
+            vp.cone_angle_deg = live.cone_angle_deg;
+            vp.car_speed_kmh = live.car_speed_kmh;
+            vp.rpms = live.rpms;
+            v.gain = self.instruments[v.inst_idx].eval_gain(v.variant_idx, &vp, v.extra_gain);
+            if v.gain > 1e-5 {
+                if v.trigger_gen == self.bus_owner_gen {
+                    owner_voice_audible = true;
+                }
+                if newest_audible.is_none_or(|(g, _)| v.trigger_gen > g) {
+                    newest_audible = Some((v.trigger_gen, v.trigger_params));
+                }
+                if !was_audible && newest_promoted.is_none_or(|(g, _)| v.trigger_gen > g) {
+                    newest_promoted = Some((v.trigger_gen, v.trigger_params));
+                }
+            }
+        }
+        // Promote a virtual voice's bus controls once it becomes audible (if newer than the
+        // current bus owner, or once the previous bus owner has no remaining audible voices),
+        // while keeping silent virtual voices completely isolated from active DSP tails.
+        if let Some((tgen, params)) = newest_promoted
+            && (tgen > self.bus_owner_gen || !owner_voice_audible)
+        {
+            self.bus_owner_gen = tgen;
+            self.last_trigger_params = params;
+        } else if !owner_voice_audible
+            && let Some((tgen, params)) = newest_audible
+        {
+            self.bus_owner_gen = tgen;
+            self.last_trigger_params = params;
+        }
         let mut p = self.last_trigger_params;
         p.distance_m = live.distance_m;
         p.cone_angle_deg = live.cone_angle_deg;
@@ -2220,14 +2778,6 @@ impl FmodDiscreteRuntime {
         }
         for r in &mut self.returns {
             r.update_gains(&p);
-        }
-        for v in self.active_voices.iter_mut().flatten() {
-            let mut vp = v.trigger_params;
-            vp.distance_m = live.distance_m;
-            vp.cone_angle_deg = live.cone_angle_deg;
-            vp.car_speed_kmh = live.car_speed_kmh;
-            vp.rpms = live.rpms;
-            v.gain = self.instruments[v.inst_idx].eval_gain(v.variant_idx, &vp, v.extra_gain);
         }
     }
 
@@ -2254,7 +2804,7 @@ impl FmodDiscreteRuntime {
     ///   rejected without touching active voices or bus gains.
     /// - Potentially audible silent virtual voices (`gain == 0.0`) are admitted with zero false
     ///   negatives, never evict actively audible voices, and never overwrite an actively audible
-    ///   voice's shared bus gains.
+    ///   voice's or live DSP tail's shared bus gains.
     pub fn trigger(
         &mut self,
         p: &FmodEvalParams,
@@ -2266,11 +2816,14 @@ impl FmodDiscreteRuntime {
             return false;
         }
         let draw = sanitize_f32(random_draw_01, 0.0).clamp(0.0, 0.999999);
-        let had_audible_voice = self
-            .active_voices
-            .iter()
-            .flatten()
-            .any(|v| v.gain > 1e-5);
+        let had_audible_or_tail = self.tail_active
+            || self
+                .active_voices
+                .iter()
+                .flatten()
+                .any(|v| v.gain > 1e-5);
+        self.next_trigger_gen = self.next_trigger_gen.wrapping_add(1).max(1);
+        let trigger_gen = self.next_trigger_gen;
         let mut triggered = false;
         let mut triggered_audible = false;
         let Self {
@@ -2358,6 +2911,7 @@ impl FmodDiscreteRuntime {
                 pitch,
                 output_track: inst.output_track,
                 trigger_params: *p,
+                trigger_gen,
             });
             triggered = true;
             if gain > 1e-5 {
@@ -2365,8 +2919,9 @@ impl FmodDiscreteRuntime {
             }
         }
         if triggered {
-            // Never let silent virtual voices stomp shared bus faders of actively audible voices.
-            if triggered_audible || !had_audible_voice {
+            // Never let silent virtual voices stomp shared bus faders of actively audible voices
+            // or live DSP reverb/echo tails.
+            if triggered_audible || !had_audible_or_tail {
                 for t in &mut self.tracks {
                     t.update_gains(p);
                 }
@@ -2374,6 +2929,7 @@ impl FmodDiscreteRuntime {
                     r.update_gains(p);
                 }
                 self.last_trigger_params = *p;
+                self.bus_owner_gen = trigger_gen;
             }
             if triggered_audible {
                 self.quiet_samples = 0;
@@ -3913,5 +4469,159 @@ fn db_to_linear(db: f32) -> f32 {
         0.0
     } else {
         10.0f32.powf(db.clamp(-80.0, 24.0) / 20.0)
+    }
+}
+
+#[cfg(test)]
+mod unsorted_lookup_tests {
+    use super::*;
+    use rbr_formats::fmod_studio::{FmodCurve, FmodCurvePoint, FmodMap};
+
+    fn assert_f32_exact(a: f32, b: f32, has_powf: bool, ctx: &str) {
+        if a.is_nan() && b.is_nan() {
+            return;
+        }
+        if cfg!(miri) && has_powf {
+            // Miri intentionally injects small non-deterministic ULP perturbations into `f32::powf`.
+            let tol = 1e-5 * a.abs().max(b.abs()).max(1.0);
+            assert!(
+                (a - b).abs() <= tol,
+                "{ctx}: compiled={a:?} vs ref={b:?} (diff={}, tol={tol})",
+                (a - b).abs()
+            );
+        } else {
+            assert_eq!(a.to_bits(), b.to_bits(), "{ctx}: compiled={a:?} vs ref={b:?}");
+        }
+    }
+
+    #[test]
+    fn compiled_unsorted_curve_and_map_match_sequential_eval_bit_for_bit() {
+        let mut rng = 0x1234_5678u32;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+
+        // Explicit edge topologies: vertical step chains, decreasing x, first_x > last_x,
+        // first_x == last_x, -0.0, NaN shape, unsorted map.
+        let edge_curves: Vec<FmodBoundCurve> = vec![
+            FmodBoundCurve {
+                param_name: "distance".into(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 10.0, y: 1.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 5.0, y: 2.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 20.0, y: 3.0, shape: 0.25, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+            FmodBoundCurve {
+                param_name: "distance".into(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 20.0, y: 1.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 10.0, y: 2.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+            FmodBoundCurve {
+                param_name: "distance".into(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 0.0, y: 1.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 10.0, y: 2.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 10.0, y: 3.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 5.0, y: 4.0, shape: f32::NAN, point_type: 0 },
+                        FmodCurvePoint { x: 10.0, y: 5.0, shape: -0.5, point_type: 1 },
+                    ],
+                },
+                map: Some(FmodMap {
+                    points: vec![(0.0, -10.0), (5.0, 0.0), (5.0, -5.0), (2.0, 1.0), (5.0, 2.0)],
+                }),
+            },
+            FmodBoundCurve {
+                param_name: "distance".into(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: -0.0, y: 1.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 20.0, y: 2.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 0.0, y: 3.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        ];
+
+        for (ci, bc) in edge_curves.iter().enumerate() {
+            let compiled = CompiledBoundCurve::from_bound(bc.clone());
+            let has_powf = bc.curve.points.iter().any(|p| p.shape.is_finite() && p.shape.abs() >= 1e-4);
+            let mut qs = vec![
+                f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -10.0, -0.0, 0.0, 2.5, 5.0, 7.5,
+                10.0, 12.5, 20.0, 25.0,
+            ];
+            for pt in &bc.curve.points {
+                qs.push(next_down_f32(pt.x));
+                qs.push(pt.x);
+                qs.push(next_up_f32(pt.x));
+            }
+            for &x in &qs {
+                assert_f32_exact(
+                    compiled.eval(x),
+                    bc.eval(x),
+                    has_powf,
+                    &format!("edge[{ci}] x={x:?}"),
+                );
+            }
+        }
+
+        // Randomized unsorted curves + unsorted maps with duplicate x, steps, and shapes.
+        let xs_palette = [-2.0f32, -0.0, 0.0, 1.0, 2.0, 3.0, 5.0, 8.0];
+        let shapes = [0.0f32, 0.4, -0.4, f32::NAN];
+        for case in 0..32 {
+            let len = 2 + (next_u32() as usize % 9);
+            let mut pts = Vec::with_capacity(len);
+            for _ in 0..len {
+                let x = xs_palette[next_u32() as usize % xs_palette.len()];
+                let y = ((next_u32() % 21) as f32 - 10.0) * 0.5;
+                let shape = if case < 8 {
+                    0.0
+                } else {
+                    shapes[next_u32() as usize % shapes.len()]
+                };
+                let point_type = next_u32() % 2;
+                pts.push(FmodCurvePoint { x, y, shape, point_type });
+            }
+            let mlen = 2 + (next_u32() as usize % 6);
+            let mut mpts = Vec::with_capacity(mlen);
+            for _ in 0..mlen {
+                let mx = ((next_u32() % 9) as f32 - 4.0) * 1.25;
+                let my = ((next_u32() % 17) as f32 - 8.0) * 0.25;
+                mpts.push((mx, my));
+            }
+            let has_powf = pts.iter().any(|p| p.shape.is_finite() && p.shape.abs() >= 1e-4);
+            let bc = FmodBoundCurve {
+                param_name: "throttle".into(),
+                curve: FmodCurve { points: pts },
+                map: Some(FmodMap { points: mpts }),
+            };
+            let compiled = CompiledBoundCurve::from_bound(bc.clone());
+            for &x in &xs_palette {
+                for q in [next_down_f32(x), x, next_up_f32(x), x + 0.37] {
+                    assert_f32_exact(
+                        compiled.eval(q),
+                        bc.eval(q),
+                        has_powf,
+                        &format!("rand[{case}] x={q:?}"),
+                    );
+                }
+            }
+            assert_f32_exact(compiled.eval(f32::NAN), bc.eval(f32::NAN), has_powf, "rand NaN");
+            assert_f32_exact(compiled.eval(-100.0), bc.eval(-100.0), has_powf, "rand -100");
+            assert_f32_exact(compiled.eval(100.0), bc.eval(100.0), has_powf, "rand +100");
+        }
     }
 }

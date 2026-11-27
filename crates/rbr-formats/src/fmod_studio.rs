@@ -140,6 +140,19 @@ impl FmodCurve {
         p0.y + (p1.y - p0.y) * u
     }
 
+    /// Evaluates segment `i` (`points[i] -> points[i + 1]`) directly using the exact same
+    /// interpolation formula as [`Self::eval`].
+    #[inline]
+    #[must_use]
+    pub fn eval_segment(&self, i: usize, x: f32) -> f32 {
+        let p0 = self.points[i];
+        let p1 = self.points[i + 1];
+        let dx = p1.x - p0.x;
+        let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
+        let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
+        p0.y + (p1.y - p0.y) * u
+    }
+
     /// Evaluates the curve at parameter coordinate `x` (clamped at endpoints).
     ///
     /// Exact right-continuous semantics at vertical steps (`p0.x == p1.x`, `dx <= 0.0`):
@@ -484,6 +497,18 @@ impl FmodMap {
         if dx <= 0.0 || !dx.is_finite() {
             return y0;
         }
+        let t = ((x - x0) / dx).clamp(0.0, 1.0);
+        y0 + (y1 - y0) * t
+    }
+
+    /// Evaluates segment `i` (`points[i] -> points[i + 1]`) directly using the exact same
+    /// linear interpolation formula as [`Self::eval`].
+    #[inline]
+    #[must_use]
+    pub fn eval_segment(&self, i: usize, x: f32) -> f32 {
+        let (x0, y0) = self.points[i];
+        let (x1, y1) = self.points[i + 1];
+        let dx = x1 - x0;
         let t = ((x - x0) / dx).clamp(0.0, 1.0);
         y0 + (y1 - y0) * t
     }
