@@ -7016,6 +7016,242 @@ fn r16_closes_all_three_signoff_r15_regressions() {
     }
 }
 
+#[test]
+fn r17_closes_all_three_signoff_r16_findings() {
+    use rbr_audio::fmod_synth::{FmodDiscreteRuntime, FmodEvalParams, FmodPcmLoop};
+    use rbr_formats::fmod_studio::{
+        FmodBoundCurve, FmodBusEffect, FmodBusNode, FmodCurve, FmodCurvePoint, FmodDspEffectKind,
+        FmodEventGraph, FmodGainPath, FmodGuid, FmodLayerInstrument, FmodMap, FmodSampleRef,
+        FmodSendRoute,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const SR: f32 = 48_000.0;
+    const TRACK: FmodGuid = FmodGuid([0xD1; 16]);
+    const OWNER_TRACK: FmodGuid = FmodGuid([0xD2; 16]);
+    const RETURN_BUS: FmodGuid = FmodGuid([0xD3; 16]);
+
+    let make_curve = |param: &str, pts: &[(f32, f32)], map: Option<&[(f32, f32)]>| FmodBoundCurve {
+        param_name: param.to_string(),
+        curve: FmodCurve {
+            points: pts
+                .iter()
+                .map(|&(x, y)| FmodCurvePoint { x, y, shape: 0.0, point_type: 0 })
+                .collect(),
+        },
+        map: map.map(|m| FmodMap { points: m.to_vec() }),
+    };
+    let make_inst = |base_db: f32, state: f32, vols: &[FmodBoundCurve], on_track: bool| {
+        FmodLayerInstrument {
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "s".to_string(),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            is_playlist: false,
+            range_gates: vec![("state".to_string(), state, state)],
+            looping: false,
+            loop_count: 0,
+            base_volume_db: base_db,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: vols.to_vec(),
+            gain_paths: Vec::new(),
+            output_bus: if on_track { TRACK } else { FmodGuid::default() },
+            has_authored_routing: on_track,
+            pitch_semitone_curves: Vec::new(),
+        }
+    };
+    let make_params = |state: f32, distance_m: f32| FmodEvalParams {
+        state,
+        distance_m,
+        ..FmodEvalParams::default()
+    };
+
+    // 1. Sol R16 #1: Stateless (and even stateful unrelated-bus) DSP in all 7 positions must NOT
+    //    pin an expired owner's fader once the owner's echo drains.
+    {
+        const END: usize = 6000;
+        let node = |guid, volume_db_curves| FmodBusNode {
+            guid,
+            pre_ops: Vec::new(),
+            pre_effects: Vec::new(),
+            pre_sends: Vec::new(),
+            volume_db: 0.0,
+            volume_db_curves,
+            post_ops: Vec::new(),
+            post_effects: Vec::new(),
+            post_sends: Vec::new(),
+        };
+        let fader_eff = FmodBusEffect {
+            guid: FmodGuid([0xD4; 16]),
+            dsp_type: 1,
+            bypassed: false,
+            kind: FmodDspEffectKind::Fader { gain_db: -6.0 },
+        };
+        let old = make_inst(0.0, 1.0, &[], true);
+        let mut owner = make_inst(0.0, 0.0, &[], true);
+        owner.output_bus = OWNER_TRACK;
+        owner.samples[0].sample_index = 1;
+        let mut owner_track = node(
+            OWNER_TRACK,
+            vec![make_curve("state", &[(0.0, 0.0), (1.0, -80.0)], None)],
+        );
+        owner_track.pre_effects.push(FmodBusEffect {
+            guid: FmodGuid([0xD5; 16]),
+            dsp_type: 6,
+            bypassed: false,
+            kind: FmodDspEffectKind::Echo {
+                delay_ms: 10.0,
+                feedback_pct: 0.0,
+                dry_db: 0.0,
+                wet_db: 0.0,
+            },
+        });
+        let mut impulse = vec![0.0; 16];
+        impulse[0] = 0.25;
+        let pool = HashMap::from([
+            ((0, 0), Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.5; END + 64]).unwrap())),
+            ((0, 1), Arc::new(FmodPcmLoop::from_mono(48_000, impulse).unwrap())),
+        ]);
+        for loc in ["control", "track pre", "track post", "return pre", "return post", "master pre", "master post"] {
+            let old_track = node(
+                TRACK,
+                vec![make_curve("state", &[(0.0, -12.0), (1.0, 0.0)], None)],
+            );
+            let mut graph = FmodEventGraph {
+                guid: FmodGuid([0xD6; 16]),
+                path: format!("event:/r17_{loc}"),
+                fluctuation_length_s: 0.0,
+                instruments: vec![old.clone(), owner.clone()],
+                bus_effects: Vec::new(),
+                track_buses: vec![old_track, owner_track.clone()],
+                return_buses: Vec::new(),
+                master_pre_effects: Vec::new(),
+                master_post_effects: Vec::new(),
+            };
+            match loc {
+                "control" => {}
+                "track pre" => graph.track_buses[0].pre_effects.push(fader_eff.clone()),
+                "track post" => graph.track_buses[0].post_effects.push(fader_eff.clone()),
+                "master pre" => graph.master_pre_effects.push(fader_eff.clone()),
+                "master post" => graph.master_post_effects.push(fader_eff.clone()),
+                "return pre" | "return post" => {
+                    graph.track_buses[0].post_sends.push(FmodSendRoute {
+                        target_bus: RETURN_BUS,
+                        level_db: 0.0,
+                        volume_db_curves: Vec::new(),
+                    });
+                    let mut ret = node(RETURN_BUS, Vec::new());
+                    if loc == "return pre" {
+                        ret.pre_effects.push(fader_eff.clone());
+                    } else {
+                        ret.post_effects.push(fader_eff.clone());
+                    }
+                    graph.return_buses.push(ret);
+                }
+                _ => unreachable!(),
+            }
+            let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+            assert!(rt.trigger(&make_params(1.0, 0.0), 0.0, 1.0));
+            let expected = rt.next_stereo_sample(SR, 1.0);
+            assert!(rt.trigger(&make_params(0.0, 0.0), 0.0, 1.0));
+            let mut s479 = 0.0;
+            let mut s480 = 0.0;
+            for frame in 0..END {
+                if frame % 16 == 0 {
+                    rt.update_listener_bus_gains(&make_params(0.0, 0.0));
+                }
+                let pcm = rt.next_stereo_sample(SR, 1.0);
+                if frame == 479 {
+                    s479 = pcm.0;
+                } else if frame == 480 {
+                    s480 = pcm.0;
+                }
+            }
+            rt.update_listener_bus_gains(&make_params(0.0, 0.0));
+            let actual = rt.next_stereo_sample(SR, 1.0);
+            assert!(s480 - s479 > 0.12, "{loc}: owner echo must be preserved");
+            assert_eq!(actual, expected, "{loc}: survivor must reclaim fader after echo drains");
+        }
+    }
+
+    let assert_pool_rejected = |label: &str, cue: FmodLayerInstrument| {
+        let recoverable = make_inst(
+            0.0,
+            0.0,
+            &[make_curve("distance", &[(0.0, 0.0), (1.0, -80.0)], None)],
+            false,
+        );
+        let pool = HashMap::from([(
+            (0, 0),
+            Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.5; 64]).unwrap()),
+        )]);
+        let graph = FmodEventGraph {
+            guid: FmodGuid([0xD7; 16]),
+            path: format!("event:/r17_{label}"),
+            fluctuation_length_s: 0.0,
+            instruments: vec![recoverable, cue],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+        for _ in 0..8 {
+            assert!(rt.trigger(&make_params(0.0, 500.0), 0.0, 0.125));
+        }
+        assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.0, 0.0));
+        assert!(!rt.trigger(&make_params(1.0, 500.0), 0.0, 1.0), "{label}: must reject mute");
+        rt.update_listener_bus_gains(&make_params(0.0, 0.0));
+        assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.5, 0.5), "{label}: must not evict recoverable voices");
+    };
+
+    // 2. Sol R16 #2: Clamped ±Inf shapes behave identically to ±1.0 and reject disjoint supports.
+    for point_type in [0u32, 1u32] {
+        for shape in [f32::INFINITY, f32::NEG_INFINITY] {
+            let near = make_curve("distance", &[(0.0, 1.0), (750.0, 1.0), (750.0, 0.0)], None);
+            let mut far = make_curve("distance", &[(0.0, -80.0), (750.0, -80.0), (750.0, 0.0)], None);
+            far.curve.points[0].shape = shape;
+            far.curve.points[0].point_type = point_type;
+            let mut cue = make_inst(0.0, 1.0, &[far], false);
+            cue.fade_curves = vec![near];
+            assert_pool_rejected("clamped_inf_shape", cue);
+        }
+    }
+
+    // 3. Sol R16 #3: Unreachable MAP suffix does not open a wholly-overflowing partial MAP window.
+    {
+        let y0 = 3.0 * 2.0_f32.powi(103);
+        let b = 0.25_f32.next_down();
+        let a = b.next_down().next_down().next_down();
+        let unsorted_map = [(-1.0, y0), (0.25, f32::MAX), (0.0, -80.0), (0.25, f32::MAX)];
+        let vol = make_curve("distance", &[(0.0, a), (1500.0, b)], Some(&unsorted_map));
+        assert_pool_rejected(
+            "unsorted_map_overflow_db",
+            make_inst(0.0, 1.0, std::slice::from_ref(&vol), false),
+        );
+        let mut fade_cue = make_inst(0.0, 1.0, &[], false);
+        fade_cue.fade_curves = vec![vol.clone()];
+        assert_pool_rejected("unsorted_map_overflow_fade", fade_cue);
+        let mut route_cue = make_inst(0.0, 1.0, &[], false);
+        route_cue.has_authored_routing = true;
+        route_cue.output_bus = TRACK;
+        route_cue.gain_paths = vec![FmodGainPath {
+            base_volume_db: 0.0,
+            volume_db_curves: vec![vol],
+        }];
+        assert_pool_rejected("unsorted_map_overflow_route", route_cue);
+    }
+}
+
 // ============================================================================
 // Proptest — Randomized DSP, Mixer & Decoder invariant sweeps
 // ============================================================================

@@ -555,6 +555,24 @@ enum DspStage {
     Reverb(SimpleReverb),
 }
 
+impl DspStage {
+    /// True iff this DSP stage has filter/delay memory that can emit a nonzero ringout tail after
+    /// its input reaches `0.0`. Purely stateless/zero-input-zero-output stages (`Gain`,
+    /// `Distortion`, `Compressor`, `Limiter`) return `false`.
+    #[inline]
+    fn has_ringout_tail(&self) -> bool {
+        matches!(
+            self,
+            Self::Biquad(_)
+                | Self::OnePoleLp { .. }
+                | Self::OnePoleHp { .. }
+                | Self::ThreeEq(_)
+                | Self::Echo { .. }
+                | Self::Reverb(_)
+        )
+    }
+}
+
 /// Per-event/per-bus real-time DSP effect chain compiled from parsed FMOD Studio `LIST[BEFX]` descriptors.
 ///
 /// Provenance: ngpfmod_daemon_x64:0x1400085a0
@@ -621,6 +639,12 @@ impl BusDspChain {
     #[must_use]
     pub fn stage_count(&self) -> usize {
         self.stages.len()
+    }
+
+    /// True iff at least one active DSP stage can hold a ringout tail after input stops.
+    #[must_use]
+    pub fn has_tail_stages(&self) -> bool {
+        self.stages.iter().any(DspStage::has_ringout_tail)
     }
 
     /// Maximum single-pass delay/comb span in samples across stateful delay/reverb stages
@@ -895,9 +919,22 @@ impl BusDspChain {
     /// if a downstream gain or bus fader is muted).
     #[inline]
     pub fn process_with_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
+        self.process_inner(x_in, sample_rate, false)
+    }
+
+    /// Processes one sample and returns `(output, tail_peak)` where `tail_peak` strictly tracks
+    /// stages with filter/delay ringout memory (excluding stateless `Gain`/`Distortion`/dynamics
+    /// stages so dry throughput cannot pin an expired bus owner's tail).
+    #[inline]
+    pub fn process_with_tail_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
+        self.process_inner(x_in, sample_rate, true)
+    }
+
+    #[inline]
+    fn process_inner(&mut self, x_in: f32, sample_rate: f32, tail_only: bool) -> (f32, f32) {
         let mut x = if x_in.is_finite() { x_in } else { 0.0 };
         if self.defs.is_empty() {
-            return (x, x.abs());
+            return (x, if tail_only { 0.0 } else { x.abs() });
         }
         // Single normalized rate invariant: avoids per-sample rebuilds below 8 kHz or on NaN SR.
         let sr = normalize_sample_rate(sample_rate);
@@ -909,6 +946,7 @@ impl BusDspChain {
             if !x.is_finite() {
                 x = 0.0;
             }
+            let counts_for_peak = !tail_only || stage.has_ringout_tail();
             x = match stage {
                 DspStage::Biquad(bq) => bq.process(x),
                 DspStage::OnePoleLp { alpha, state } => {
@@ -1002,7 +1040,7 @@ impl BusDspChain {
                 }
                 DspStage::Reverb(rev) => rev.process(x),
             };
-            if x.is_finite() {
+            if counts_for_peak && x.is_finite() {
                 peak = peak.max(x.abs());
             }
         }
@@ -1042,33 +1080,33 @@ impl StereoBusDspChain {
         self.left.stage_count()
     }
 
+    pub fn has_tail_stages(&self) -> bool {
+        self.left.has_tail_stages()
+    }
+
     pub fn max_delay_samples(&self) -> usize {
         self.left.max_delay_samples()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.left.is_empty()
-    }
-
     #[inline]
     pub fn process_stereo(&mut self, l: f32, r: f32, sample_rate: f32) -> (f32, f32) {
-        self.process_stereo_with_activity(l, r, sample_rate).0
+        self.process_stereo_with_tail_activity(l, r, sample_rate).0
     }
 
     #[inline]
-    pub fn process_stereo_with_activity(
+    pub fn process_stereo_with_tail_activity(
         &mut self,
         l: f32,
         r: f32,
         sample_rate: f32,
     ) -> ((f32, f32), f32) {
-        if self.is_empty() {
+        if self.left.is_empty() {
             let sl = if l.is_finite() { l } else { 0.0 };
             let sr = if r.is_finite() { r } else { 0.0 };
-            return ((sl, sr), sl.abs().max(sr.abs()));
+            return ((sl, sr), 0.0);
         }
-        let (ol, pl) = self.left.process_with_activity(l, sample_rate);
-        let (or, pr) = self.right.process_with_activity(r, sample_rate);
+        let (ol, pl) = self.left.process_with_tail_activity(l, sample_rate);
+        let (or, pr) = self.right.process_with_tail_activity(r, sample_rate);
         ((ol, or), pl.max(pr))
     }
 }
