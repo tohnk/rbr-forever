@@ -1127,6 +1127,9 @@ impl FmodContinuousEvent {
 }
 
 const MAX_DISCRETE_ACTIVE_VOICES: usize = 8;
+/// Relative `f32` rounding safety guard (`4 ppm`) for `O(1)` sound upper-bound rejection:
+/// wider than worst-case `f32` `powf`/mul error (`< 1.5 ppm`) so audible cues are never dropped.
+const F32_UB_GUARD: f64 = 1.000_004;
 
 /// Compiled automation curve caching whether `curve` and `map` have verified non-decreasing knots
 /// so sorted curves evaluate in `O(log K)` while unsorted knot tables preserve exact sequential
@@ -1136,7 +1139,6 @@ struct CompiledBoundCurve {
     inner: FmodBoundCurve,
     curve_sorted: bool,
     map_sorted: bool,
-    map_has_steps: bool,
 }
 
 impl CompiledBoundCurve {
@@ -1146,15 +1148,10 @@ impl CompiledBoundCurve {
             .map
             .as_ref()
             .is_some_and(rbr_formats::fmod_studio::FmodMap::is_sorted_x);
-        let map_has_steps = inner
-            .map
-            .as_ref()
-            .is_some_and(|m| m.points.windows(2).any(|w| w[0].0 == w[1].0));
         Self {
             inner,
             curve_sorted,
             map_sorted,
-            map_has_steps,
         }
     }
 
@@ -1183,22 +1180,31 @@ impl CompiledBoundCurve {
     }
 
     #[inline]
-    fn bisect_lower_raw(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
-        self.inner
-            .curve
-            .bisect_lower_x_for_y_with_hint(x_lo, x_hi, target_y, self.curve_sorted)
+    fn all_knots_finite_x(&self) -> bool {
+        self.inner.curve.points.iter().all(|p| p.x.is_finite())
     }
 
-    #[inline]
-    fn bisect_upper_raw(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
-        self.inner
+    /// Sound global upper bound across all finite curve/map outputs (fallback for malformed NaN-knot curves).
+    fn global_upper_bound(&self, fallback: f32) -> f32 {
+        if let Some(m) = &self.inner.map
+            && !m.points.is_empty()
+        {
+            return m
+                .points
+                .iter()
+                .filter_map(|&(_, y)| y.is_finite().then_some(y))
+                .fold(f32::NEG_INFINITY, f32::max);
+        }
+        let max_y = self
+            .inner
             .curve
-            .bisect_upper_x_for_y_with_hint(x_lo, x_hi, target_y, self.curve_sorted)
+            .points
+            .iter()
+            .filter_map(|p| p.y.is_finite().then_some(p.y))
+            .fold(f32::NEG_INFINITY, f32::max);
+        if max_y.is_finite() { max_y } else { fallback }
     }
 
-    /// True iff this curve's active segment spanning `x` is linear (`shape.abs() < 1e-4`), so
-    /// composing it with any knot-free piecewise-linear map yields an exact affine function whose
-    /// extrema lie strictly at segment endpoints.
     #[inline]
     fn is_linear_at(&self, x: f32) -> bool {
         if !self.curve_sorted {
@@ -1248,9 +1254,9 @@ struct DiscreteRuntimeInstrument {
     output_track: Option<usize>,
     has_authored_routing: bool,
     pitch_semitone_curves: Vec<CompiledBoundCurve>,
-    /// Load-time precomputed compact witness skylines so RT `can_become_audible_on_listener_update`
-    /// runs in O(log P) time with zero heap allocations regardless of curve knot count.
-    live_witness_plan: LiveWitnessPlan,
+    /// Load-time `O(K log M)` sound upper bounds enabling strict `O(1)`, zero-allocation,
+    /// zero-false-negative virtual-voice admission in `FmodDiscreteRuntime::trigger`.
+    live_bounds: LiveUpperBounds,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1299,16 +1305,6 @@ impl LiveParam {
             Self::Rpms => (0.0, 20_000.0),
         }
     }
-
-    #[inline]
-    fn set(self, p: &mut FmodEvalParams, v: f32) {
-        match self {
-            Self::Distance => p.distance_m = v,
-            Self::ConeAngle => p.cone_angle_deg = v,
-            Self::CarSpeed => p.car_speed_kmh = v,
-            Self::Rpms => p.rpms = v,
-        }
-    }
 }
 
 #[inline]
@@ -1332,410 +1328,36 @@ fn next_down_f32(x: f32) -> f32 {
     -next_up_f32(-x)
 }
 
-const MAX_RT_DP_FRONTIER: usize = 24;
-const MAX_RT_STEP_POINTS: usize = 48;
-const MAX_PATH_3D_POINTS: usize = 128;
-const MAX_JOINT_ROUTE_POINTS: usize = 512;
-const F32_UB_GUARD: f64 = 1.000_004;
-const F32_TIE_BAND: f64 = 1.0 - 5.0e-6;
-const ROUTE_CAP_DB: f32 = 12.041_2;
-
-#[derive(Debug, Clone, Copy)]
-struct LiveParetoPoint {
-    x: f32,
-    fade: f32,
-    db: f32,
-    /// Same-segment endpoint with higher `db` (lower `fade`) for exact RT boundary bisection.
-    hi_db_x: f32,
-    /// Same-segment endpoint with higher `fade` (lower `db`) for exact RT boundary bisection.
-    hi_fade_x: f32,
-}
-
-impl LiveParetoPoint {
-    #[inline]
-    fn new(x: f32, fade: f32, db: f32) -> Self {
-        Self {
-            x,
-            fade,
-            db,
-            hi_db_x: x,
-            hi_fade_x: x,
-        }
-    }
-
-    #[inline]
-    fn with_bracket(mut self, hi_db_x: f32, hi_fade_x: f32) -> Self {
-        self.hi_db_x = hi_db_x;
-        self.hi_fade_x = hi_fade_x;
-        self
-    }
-
-    #[inline]
-    fn has_bracket(&self) -> bool {
-        self.hi_db_x != self.x || self.hi_fade_x != self.x
-    }
-}
-
-/// Unthinned 2D non-dominated Pareto skyline `(x, fade, db)` sorted by `db` descending (strictly
-/// ascending `fade`), equipped with an `O(log P)` segment tree over `fade * 10^(db/20)`.
-///
-/// For any trigger-time `(fixed_db, fixed_fade)`, applies BOTH the `-79.5 dB` prefix gate AND
-/// the `1e-5` fade suffix gate BEFORE querying the exact global maximizer in `O(log P)` time
-/// with zero thinning loss (closes Sol R8 #3 `SKYLINE_17` & R9 `FADE_GATE`).
-#[derive(Debug, Clone, Default)]
-struct Skyline2d {
-    pts: Vec<LiveParetoPoint>,
-    seg_size: usize,
-    seg_tree: Vec<(f64, usize)>,
-}
-
-impl Skyline2d {
-    fn from_points(mut pts: Vec<LiveParetoPoint>) -> Self {
-        pts.retain(|p| p.x.is_finite() && p.fade.is_finite() && p.fade > 1e-5 && p.db.is_finite());
-        if pts.is_empty() {
-            return Self::default();
-        }
-        pts.sort_by(|a, b| {
-            b.db.total_cmp(&a.db)
-                .then_with(|| b.fade.total_cmp(&a.fade))
-                .then_with(|| b.has_bracket().cmp(&a.has_bracket()))
-        });
-        let mut skyline: Vec<LiveParetoPoint> = Vec::with_capacity(pts.len().min(64));
-        let mut max_fade = f32::NEG_INFINITY;
-        for p in pts {
-            // Exact zero-epsilon dominance: only drop strictly/equally dominated points (`EPS_DOMINANCE`).
-            if p.fade > max_fade {
-                max_fade = p.fade;
-                skyline.push(p);
-            }
-        }
-        let n = skyline.len();
-        let seg_size = n.next_power_of_two();
-        let mut seg_tree = vec![(f64::NEG_INFINITY, usize::MAX); seg_size * 2];
-        for (i, p) in skyline.iter().enumerate() {
-            let prod = (p.fade as f64) * 10.0f64.powf(p.db as f64 / 20.0);
-            seg_tree[seg_size + i] = (prod, i);
-        }
-        for i in (1..seg_size).rev() {
-            let l = seg_tree[i * 2];
-            let r = seg_tree[i * 2 + 1];
-            seg_tree[i] = if l.0 >= r.0 { l } else { r };
-        }
-        Self {
-            pts: skyline,
-            seg_size,
-            seg_tree,
-        }
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.pts.is_empty()
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.pts.len()
-    }
-
-    #[inline]
-    fn leaf_prod(&self, idx: usize) -> f64 {
-        self.seg_tree[self.seg_size + idx].0
-    }
-
-    /// Visits every leaf index `idx in [lo, hi)` whose `f64` product is `>= min_prod` using a
-    /// zero-allocation stack walk over `self.seg_tree`, stopping early if `visit(idx)` returns
-    /// `true` or `budget` reaches zero (closes Sol R11 #6 `f64`/`f32` ranking inversion).
-    fn for_each_near_prod(
-        &self,
-        lo: usize,
-        hi: usize,
-        min_prod: f64,
-        budget: &mut usize,
-        visit: &mut impl FnMut(usize) -> bool,
-    ) -> bool {
-        if lo >= hi || self.seg_size == 0 || *budget == 0 || self.seg_tree[1].0 < min_prod {
-            return false;
-        }
-        let mut stack = [(0usize, 0usize, 0usize); 64];
-        let mut sp = 0usize;
-        stack[sp] = (1, 0, self.seg_size);
-        sp += 1;
-        while sp > 0 && *budget > 0 {
-            sp -= 1;
-            let (node, nl, nr) = stack[sp];
-            if nr <= lo || nl >= hi || self.seg_tree[node].0 < min_prod {
-                continue;
-            }
-            if nl + 1 == nr {
-                if nl < self.pts.len() {
-                    *budget -= 1;
-                    if visit(nl) {
-                        return true;
-                    }
-                }
-                continue;
-            }
-            let mid = nl + (nr - nl) / 2;
-            let left = node * 2;
-            let right = left + 1;
-            // Visit higher-product child first so the strongest runner-up is tested immediately.
-            if self.seg_tree[left].0 >= self.seg_tree[right].0 {
-                if mid < hi && self.seg_tree[right].0 >= min_prod && sp < stack.len() {
-                    stack[sp] = (right, mid, nr);
-                    sp += 1;
-                }
-                if lo < mid && self.seg_tree[left].0 >= min_prod && sp < stack.len() {
-                    stack[sp] = (left, nl, mid);
-                    sp += 1;
-                }
-            } else {
-                if lo < mid && self.seg_tree[left].0 >= min_prod && sp < stack.len() {
-                    stack[sp] = (left, nl, mid);
-                    sp += 1;
-                }
-                if mid < hi && self.seg_tree[right].0 >= min_prod && sp < stack.len() {
-                    stack[sp] = (right, mid, nr);
-                    sp += 1;
-                }
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn range_max_prod(&self, lo: usize, hi: usize) -> f64 {
-        if lo >= hi || self.seg_size == 0 {
-            return 0.0;
-        }
-        if lo == 0 && hi == self.pts.len() {
-            return self.seg_tree[1].0.max(0.0);
-        }
-        let mut l = lo + self.seg_size;
-        let mut r = hi + self.seg_size;
-        let mut best = 0.0f64;
-        while l < r {
-            if (l & 1) != 0 {
-                best = best.max(self.seg_tree[l].0);
-                l += 1;
-            }
-            if (r & 1) != 0 {
-                r -= 1;
-                best = best.max(self.seg_tree[r].0);
-            }
-            l >>= 1;
-            r >>= 1;
-        }
-        best
-    }
-
-    #[inline]
-    fn range_max_prod_idx(&self, lo: usize, hi: usize) -> Option<usize> {
-        if lo >= hi || self.seg_size == 0 {
-            return None;
-        }
-        let mut l = lo + self.seg_size;
-        let mut r = hi + self.seg_size;
-        let mut best = (f64::NEG_INFINITY, usize::MAX);
-        while l < r {
-            if (l & 1) != 0 {
-                if self.seg_tree[l].0 > best.0 {
-                    best = self.seg_tree[l];
-                }
-                l += 1;
-            }
-            if (r & 1) != 0 {
-                r -= 1;
-                if self.seg_tree[r].0 > best.0 {
-                    best = self.seg_tree[r];
-                }
-            }
-            l >>= 1;
-            r >>= 1;
-        }
-        (best.1 < self.pts.len()).then_some(best.1)
-    }
-
-    /// Selects up to `MAX_RT_STEP_POINTS` representative skyline indices for intermediate multi-param
-    /// DP steps (`active_count >= 3`; for `active_count <= 2`, NO thinning is performed at all!).
-    fn select_step_indices(&self, out: &mut [usize; MAX_RT_STEP_POINTS]) -> usize {
-        let n = self.pts.len();
-        if n <= MAX_RT_STEP_POINTS {
-            for (i, slot) in out.iter_mut().take(n).enumerate() {
-                *slot = i;
-            }
-            return n;
-        }
-        let mut len = 0usize;
-        let add = |out: &mut [usize; MAX_RT_STEP_POINTS], len: &mut usize, idx: usize| {
-            if *len < MAX_RT_STEP_POINTS && !out[..*len].contains(&idx) {
-                out[*len] = idx;
-                *len += 1;
-            }
-        };
-        add(out, &mut len, 0);
-        add(out, &mut len, n - 1);
-        if let Some(best) = self.range_max_prod_idx(0, n) {
-            add(out, &mut len, best);
-        }
-        let slots = MAX_RT_STEP_POINTS - len;
-        let hi_db = self.pts[0].db;
-        let lo_db = self.pts[n - 1].db;
-        for s in 1..=slots {
-            let target_db = hi_db + (lo_db - hi_db) * (s as f32 / (slots + 1) as f32);
-            let pos = self.pts.partition_point(|p| p.db > target_db);
-            let idx = if pos == 0 {
-                0
-            } else if pos >= n {
-                n - 1
-            } else if (self.pts[pos - 1].db - target_db).abs()
-                <= (self.pts[pos].db - target_db).abs()
-            {
-                pos - 1
-            } else {
-                pos
-            };
-            add(out, &mut len, idx);
-        }
-        let mut scan = 0usize;
-        while len < MAX_RT_STEP_POINTS && scan < n {
-            add(out, &mut len, scan);
-            scan += 1;
-        }
-        out[..len].sort_unstable();
-        len
-    }
-}
-
-/// 3D non-dominated Pareto point `(x, fade, inst_db, path_db)` for unattached `gain_paths` routing
-/// where `common_db` and `path_db` have independent `-79.5 dB` mute gates (closes Sol R8 #2b).
-#[derive(Debug, Clone, Copy)]
-struct LivePathPoint {
-    x: f32,
-    fade: f32,
-    inst_db: f32,
-    path_db: f32,
-    seg_lo: f32,
-    seg_hi: f32,
-}
-
-impl LivePathPoint {
-    #[inline]
-    fn new(x: f32, fade: f32, inst_db: f32, path_db: f32) -> Self {
-        Self {
-            x,
-            fade,
-            inst_db,
-            path_db,
-            seg_lo: x,
-            seg_hi: x,
-        }
-    }
-
-    #[inline]
-    fn with_seg(mut self, seg_lo: f32, seg_hi: f32) -> Self {
-        self.seg_lo = seg_lo;
-        self.seg_hi = seg_hi;
-        self
-    }
-}
-
-/// Joint multi-path Pareto point `(x, fade, inst_db, path_dbs[0..P])` enabling exact RT evaluation
-/// with arbitrary trigger-time fixed gains on any number of conditional `gain_paths` (closes Sol
-/// R10 #2, `joint_route_overlap`, R11 #3 `LINEAR_ROUTE_CAP`, and R11 #4 `WEIGHTED_CONDITIONAL_SUM`
-/// + `FOUR_CONDITIONAL_PATHS`).
-#[derive(Debug, Clone, Copy)]
-struct LiveJointRoutePoint {
-    x: f32,
-    fade: f32,
-    inst_db: f32,
-    seg_lo: f32,
-    seg_hi: f32,
-    path_db_offset: usize,
-}
-
-fn prune_3d_pareto(mut pts: Vec<LivePathPoint>, max_pts: usize) -> Vec<LivePathPoint> {
-    pts.retain(|p| {
-        p.x.is_finite()
-            && p.fade.is_finite()
-            && p.fade > 1e-5
-            && p.inst_db.is_finite()
-            && p.path_db.is_finite()
-    });
-    if pts.is_empty() {
-        return Vec::new();
-    }
-    pts.sort_by(|a, b| {
-        b.inst_db
-            .total_cmp(&a.inst_db)
-            .then_with(|| b.path_db.total_cmp(&a.path_db))
-            .then_with(|| b.fade.total_cmp(&a.fade))
-    });
-    let mut nd: Vec<LivePathPoint> = Vec::with_capacity(pts.len().min(64));
-    for p in pts {
-        // Exact zero-epsilon dominance (`EPS_DOMINANCE`).
-        let dominated = nd
-            .iter()
-            .any(|q| q.fade >= p.fade && q.inst_db >= p.inst_db && q.path_db >= p.path_db);
-        if !dominated {
-            nd.push(p);
-        }
-    }
-    if nd.len() <= max_pts {
-        return nd;
-    }
-    let mut keep = Vec::with_capacity(max_pts);
-    let mut push_best = |score: fn(&LivePathPoint) -> f32| {
-        if let Some((idx, _)) = nd
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| score(a).total_cmp(&score(b)))
-        {
-            keep.push(idx);
-        }
-    };
-    push_best(|p| p.inst_db);
-    push_best(|p| p.path_db);
-    push_best(|p| p.fade);
-    push_best(|p| p.inst_db + p.path_db);
-    push_best(|p| p.fade * 10.0f32.powf((p.inst_db + p.path_db).clamp(-160.0, 40.0) / 20.0));
-    push_best(|p| {
-        p.fade
-            * db_to_linear(p.inst_db.clamp(-80.0, 12.0))
-            * db_to_linear(p.path_db.clamp(-80.0, 15.0)).min(4.0)
-    });
-    let rem = max_pts.saturating_sub(keep.len());
-    for s in 0..rem {
-        keep.push((s * (nd.len() - 1)) / rem.max(1));
-    }
-    keep.sort_unstable();
-    keep.dedup();
-    keep.into_iter().map(|i| nd[i]).collect()
-}
-
 /// Temporary load-time `O(log M)` range-maximum index for a sorted `FmodMap` (dropped when
-/// `build_live_witness_plan` returns). Enables branch-and-bound pruning of redundant map segments
-/// (closes Sol R8 #1 512x512 load memory/CPU explosion).
+/// `build_live_upper_bounds` returns). Unsorted maps fall back to the global finite knot max,
+/// which is a 100% sound upper bound on `FmodMap::eval`.
 struct MapRangeMax<'a> {
     map: &'a rbr_formats::fmod_studio::FmodMap,
     sorted: bool,
     seg_size: usize,
-    seg_tree: Vec<(f32, usize)>,
+    seg_tree: Vec<f32>,
+    unsorted_max: f32,
 }
 
 impl<'a> MapRangeMax<'a> {
     fn new(map: &'a rbr_formats::fmod_studio::FmodMap, sorted: bool) -> Self {
         if !sorted || map.points.is_empty() {
+            let unsorted_max = map
+                .points
+                .iter()
+                .filter_map(|&(_, y)| y.is_finite().then_some(y))
+                .fold(f32::NEG_INFINITY, f32::max);
             return Self {
                 map,
                 sorted: false,
                 seg_size: 0,
                 seg_tree: Vec::new(),
+                unsorted_max,
             };
         }
         let n = map.points.len();
         let seg_size = n.next_power_of_two();
-        let mut seg_tree = vec![(f32::NEG_INFINITY, usize::MAX); seg_size * 2];
+        let mut seg_tree = vec![f32::NEG_INFINITY; seg_size * 2];
         for i in 0..n {
             // Skip interior shadowed knots of 3+ consecutive knots at the exact same x coordinate
             // (unreachable by `FmodMap::eval` at any float x).
@@ -1745,832 +1367,155 @@ impl<'a> MapRangeMax<'a> {
                 && map.points[i + 1].0 == map.points[i].0;
             let y = map.points[i].1;
             if !shadowed && y.is_finite() {
-                seg_tree[seg_size + i] = (y, i);
+                seg_tree[seg_size + i] = y;
             }
         }
         for i in (1..seg_size).rev() {
-            let l = seg_tree[i * 2];
-            let r = seg_tree[i * 2 + 1];
-            seg_tree[i] = if l.0 >= r.0 { l } else { r };
+            seg_tree[i] = seg_tree[i * 2].max(seg_tree[i * 2 + 1]);
         }
         Self {
             map,
             sorted: true,
             seg_size,
             seg_tree,
+            unsorted_max: f32::NEG_INFINITY,
         }
     }
 
-    fn query_idx_range(&self, lo: usize, hi: usize) -> (f32, Option<usize>) {
+    fn query_range(&self, lo: usize, hi: usize) -> f32 {
         if lo >= hi || self.seg_size == 0 {
-            return (f32::NEG_INFINITY, None);
+            return f32::NEG_INFINITY;
         }
         let mut l = lo + self.seg_size;
         let mut r = hi + self.seg_size;
-        let mut best = (f32::NEG_INFINITY, usize::MAX);
+        let mut best = f32::NEG_INFINITY;
         while l < r {
             if (l & 1) != 0 {
-                if self.seg_tree[l].0 > best.0 {
-                    best = self.seg_tree[l];
-                }
+                best = best.max(self.seg_tree[l]);
                 l += 1;
             }
             if (r & 1) != 0 {
                 r -= 1;
-                if self.seg_tree[r].0 > best.0 {
-                    best = self.seg_tree[r];
-                }
+                best = best.max(self.seg_tree[r]);
             }
             l >>= 1;
             r >>= 1;
         }
-        (best.0, (best.1 < self.map.points.len()).then_some(best.1))
+        best
     }
 
-    /// Returns a sound upper bound on `map.eval(y)` for `y in [ymin, ymax]` plus the winning
-    /// knot index strictly inside `(ymin, ymax]` (or `[ymin, ymax]`), in `O(log M)` time.
-    fn upper_bound_and_best_knot(&self, ymin: f32, ymax: f32) -> (f32, Option<usize>) {
+    /// Returns a 100% sound upper bound on `map.eval(y)` for all `y in [ymin, ymax]` in `O(log M)`.
+    fn upper_bound(&self, ymin: f32, ymax: f32) -> f32 {
+        if self.map.points.is_empty() {
+            return ymax;
+        }
         if !self.sorted {
-            let mut best = self.map.eval(ymin).max(self.map.eval(ymax));
-            let mut best_idx = None;
-            for (i, &(mx, my)) in self.map.points.iter().enumerate() {
-                if mx.is_finite() && mx >= ymin && mx <= ymax && my.is_finite() && my > best {
-                    best = my;
-                    best_idx = Some(i);
-                }
-            }
-            return (best, best_idx);
+            return self.unsorted_max;
         }
         let e_lo = self.map.eval_sorted(ymin);
         let e_hi = self.map.eval_sorted(ymax);
-        let mut best_y = if e_lo.is_finite() { e_lo } else { f32::NEG_INFINITY };
-        if e_hi.is_finite() {
-            best_y = best_y.max(e_hi);
+        let mut best = f32::NEG_INFINITY;
+        if e_lo.is_finite() {
+            best = best.max(e_lo);
         }
-        // Only knots with `mx > ymin` (plus rightmost knot at `ymin`, already captured by `e_lo`!)
-        // can be approached from the left within `[ymin, ymax]`.
+        if e_hi.is_finite() {
+            best = best.max(e_hi);
+        }
         let lo_idx = self.map.points.partition_point(|&(mx, _)| mx <= ymin);
         let hi_idx = self.map.points.partition_point(|&(mx, _)| mx <= ymax);
-        let (q_y, q_idx) = self.query_idx_range(lo_idx, hi_idx);
-        if q_y > best_y {
-            (q_y, q_idx)
-        } else {
-            (best_y, q_idx)
+        best.max(self.query_range(lo_idx, hi_idx))
+    }
+}
+
+/// Sound per-live-parameter upper bound over all reachable coordinates `[x_min, x_max]` where no
+/// individual curve on this parameter forces a hard mute (`fade <= 1e-5` or single `vol <= -79.5`).
+#[derive(Debug, Clone, Copy)]
+struct LiveParamBound {
+    max_fade: f32,
+    max_db: f32,
+    /// Unclamped `f64` upper bound on `fade(x) * 10^(db(x)/20)` across all non-dead segments
+    /// (`f64::INFINITY` when `|db| >= 5000` so extreme dB never underflows/overflows).
+    max_prod: f64,
+}
+
+impl Default for LiveParamBound {
+    fn default() -> Self {
+        Self {
+            max_fade: 1.0,
+            max_db: 0.0,
+            max_prod: 1.0,
         }
     }
 }
 
-/// Precomputed compact Pareto witness tables built ONCE at load time (`FmodDiscreteRuntime::from_graph`).
-/// Guarantees zero-allocation RT admission checks even on 512+ knot curves and 17+ plateau skylines
-/// while resolving mapped step boundaries, mapped same-parameter overlaps, independent `gain_paths`
-/// mute gates, weighted multi-path sums for any number of conditional paths, smooth fade/route-cap
-/// interior boundaries, and coupled multi-parameter `(fade, dB)` cutoffs within the RT budget.
+/// Load-time `O(K log M)` sound upper bounds for virtual-voice admission in `FmodDiscreteRuntime`.
+///
+/// Matches real FMOD Studio virtual-voice semantics:
+/// - **Zero false negatives (sound over-approximation):** every eligible cue that can reach
+///   `eval_gain > 1e-5` under any reachable `(distance, cone_angle, car_speed, rpms)` assignment
+///   is guaranteed to be admitted as a virtual voice and render exact PCM on listener updates.
+/// - **Strict `O(1)` RT admission:** evaluates in ~50 ns with zero heap allocations and zero loops
+///   over curve knots or skylines, keeping even 32-command bursts well below the 0.667 ms budget.
+/// - **Clean permanent-mute rejection:** rejects static mutes, fixed-parameter mutes, disjoint
+///   same-parameter supports, stepped dead maps, and closed-throttle cues provably below `1e-5`.
 #[derive(Debug, Clone, Default)]
-struct LiveWitnessPlan {
-    /// Active live parameters ordered by ascending skyline size so the largest skyline is ALWAYS
-    /// processed last and queried unthinned via `Skyline2d::query_best_for_fixed`.
-    active: [Option<LiveParam>; 4],
-    active_count: usize,
-    /// Unthinned 2D Pareto skylines `(x, fade, db)` per live parameter for instrument-level curves.
-    param_skylines: [Skyline2d; 4],
-    /// When `output_track.is_none() && !gain_paths.is_empty()`:
-    /// independent per-`gain_path`, per-live-parameter 3D Pareto skylines `(x, fade, inst_db, path_db)`.
-    path_skylines: Vec<[Vec<LivePathPoint>; 4]>,
-    /// Joint `(2 + P)`-D Pareto frontier for multi-path additive sums (`active_count == 1 && P >= 2`),
-    /// scored at RT against actual trigger-time `fixed_path_dbs[0..P]` (zero RT allocs, any `P`).
-    route_joint_pts: Vec<LiveJointRoutePoint>,
-    /// Flat contiguous per-path live dB storage (`stride = gain_paths.len()`, `NEG_INFINITY` when muted).
-    route_joint_path_dbs: Vec<f32>,
+struct LiveUpperBounds {
+    has_any_live_param: bool,
+    /// `None` iff no reachable coordinate on `lp` can pass all instrument-level `lp` curves.
+    inst_bounds: [Option<LiveParamBound>; 4],
+    /// For each `gain_paths[pi]`: `Some(sum_lp max_live_db(pi, lp))` (never rejecting finite
+    /// subtotals `<= -79.5` because fixed curves/base may lift the combined route above `-79.5`),
+    /// or `None` iff `base_volume_db <= -79.5` or some live parameter has no unmuted coordinate.
+    path_live_ub: Vec<Option<f32>>,
 }
 
-/// Bisects `c.eval(x) <= thresh` vs `c.eval(x) > thresh` on a knot-free, map-knot-free monotone
-/// interval `[x_lo, x_hi]` (works identically for BOTH mapped and unmapped curves).
-fn bisect_compiled_curve_above(
+#[inline]
+fn curve_segment_ub(
     c: &CompiledBoundCurve,
+    rmq: Option<&MapRangeMax<'_>>,
     x_lo: f32,
     x_hi: f32,
-    thresh: f32,
-) -> (f32, f32) {
-    if !x_lo.is_finite() || !x_hi.is_finite() || x_lo >= x_hi {
-        return (x_lo, x_hi);
-    }
-    let y_lo = c.eval(x_lo);
-    let y_hi = c.eval(x_hi);
-    let increasing = y_hi >= y_lo;
-    let mut a = x_lo;
-    let mut b = x_hi;
-    for _ in 0..48 {
-        let mid = a + 0.5 * (b - a);
-        if mid <= a || mid >= b {
-            break;
-        }
-        let ym = c.eval(mid);
-        let go_right = if increasing { ym <= thresh } else { ym > thresh };
-        if go_right {
-            a = mid;
-        } else {
-            b = mid;
-        }
-    }
-    (a, b)
-}
-
-#[derive(Clone, Copy)]
-enum CurveSegKind {
-    Const(f32),
-    Linear { x0: f32, y0: f32, dx: f32, dy: f32 },
-    General,
-}
-
-/// Active curve segment cached once per base segment `[x_lo, x_hi]` (`p0.x < x_lo <= x_hi < p1.x`),
-/// eliminating repeated `O(log K)` curve binary searches while remaining bit-for-bit identical to
-/// `CompiledBoundCurve::eval_raw`.
-#[derive(Clone, Copy)]
-struct SortedCurveSeg<'a> {
-    curve: &'a CompiledBoundCurve,
-    kind: CurveSegKind,
-    y_lo: f32,
-    y_hi: f32,
-    increasing: bool,
-}
-
-impl<'a> SortedCurveSeg<'a> {
-    #[inline]
-    fn new(curve: &'a CompiledBoundCurve, x_lo: f32, x_hi: f32) -> Self {
-        let kind = if !curve.curve_sorted {
-            CurveSegKind::General
-        } else {
-            let pts = &curve.inner.curve.points;
-            if pts.is_empty() {
-                CurveSegKind::Const(0.0)
-            } else if pts.len() == 1 || x_hi < pts[0].x {
-                CurveSegKind::Const(pts[0].y)
-            } else {
-                let last = pts[pts.len() - 1];
-                if x_lo >= last.x {
-                    CurveSegKind::Const(last.y)
-                } else {
-                    let hi = pts.partition_point(|p| p.x <= x_lo);
-                    if hi == 0 || hi >= pts.len() {
-                        CurveSegKind::General
-                    } else {
-                        let p0 = pts[hi - 1];
-                        let p1 = pts[hi];
-                        if p0.x < x_lo && x_hi < p1.x {
-                            let dx = p1.x - p0.x;
-                            if dx <= 0.0 || !dx.is_finite() {
-                                CurveSegKind::Const(p0.y)
-                            } else if p0.shape.abs() < 1e-4 {
-                                CurveSegKind::Linear {
-                                    x0: p0.x,
-                                    y0: p0.y,
-                                    dx,
-                                    dy: p1.y - p0.y,
-                                }
-                            } else {
-                                CurveSegKind::General
-                            }
-                        } else {
-                            CurveSegKind::General
-                        }
-                    }
-                }
-            }
-        };
-        let mut s = Self {
-            curve,
-            kind,
-            y_lo: 0.0,
-            y_hi: 0.0,
-            increasing: true,
-        };
-        s.y_lo = s.eval_raw_fast(x_lo);
-        s.y_hi = s.eval_raw_fast(x_hi);
-        s.increasing = s.y_hi >= s.y_lo;
-        s
-    }
-
-    #[inline]
-    fn is_linear(&self) -> bool {
-        matches!(self.kind, CurveSegKind::Const(_) | CurveSegKind::Linear { .. })
-    }
-
-    #[inline]
-    fn eval_raw_fast(&self, x: f32) -> f32 {
-        match self.kind {
-            CurveSegKind::Const(y) => y,
-            CurveSegKind::Linear { x0, y0, dx, dy } => {
-                if x == x0 {
-                    return y0;
-                }
-                let t = ((x - x0) / dx).clamp(0.0, 1.0);
-                y0 + dy * t
-            }
-            CurveSegKind::General => self.curve.eval_raw(x),
-        }
-    }
-
-    #[inline]
-    fn init_map_cursor(&self) -> usize {
-        if let Some(m) = &self.curve.inner.map
-            && self.curve.map_sorted
-            && self.y_lo.is_finite()
-        {
-            return m.points.partition_point(|&(px, _)| px <= self.y_lo);
-        }
-        0
-    }
-
-    #[inline]
-    fn eval_with_cursor(&self, x: f32, cursor: &mut usize) -> f32 {
-        let raw = self.eval_raw_fast(x);
-        match &self.curve.inner.map {
-            Some(m) if self.curve.map_sorted => {
-                eval_sorted_map_cursor(&m.points, raw, cursor, self.increasing)
-            }
-            Some(m) => m.eval(raw),
-            None => raw,
-        }
-    }
-
-    #[inline]
-    fn bisect_lower_fast(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
-        let CurveSegKind::Linear { x0, y0, dx, dy } = self.kind else {
-            return self.curve.bisect_lower_raw(x_lo, x_hi, target_y);
-        };
-        if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
-            return (x_lo, x_hi);
-        }
-        let inc = self.increasing;
-        if inc {
-            if self.y_lo >= target_y {
-                return (x_lo, x_lo);
-            }
-            if self.y_hi < target_y {
-                return (x_hi, x_hi);
-            }
-        } else {
-            if self.y_hi >= target_y {
-                return (x_hi, x_hi);
-            }
-            if self.y_lo < target_y {
-                return (x_lo, x_lo);
-            }
-        }
-        let mut a = x_lo;
-        let mut b = x_hi;
-        if dy.abs() > 0.0 {
-            let est = (x0 + ((target_y - y0) / dy) * dx).clamp(x_lo, x_hi);
-            let ye = self.eval_raw_fast(est);
-            if inc {
-                if ye < target_y {
-                    let e1 = next_up_f32(est).min(x_hi);
-                    if self.eval_raw_fast(e1) >= target_y {
-                        return (est, e1);
-                    }
-                } else {
-                    let e0 = next_down_f32(est).max(x_lo);
-                    if self.eval_raw_fast(e0) < target_y {
-                        return (e0, est);
-                    }
-                }
-            } else if ye >= target_y {
-                let e1 = next_up_f32(est).min(x_hi);
-                if self.eval_raw_fast(e1) < target_y {
-                    return (est, e1);
-                }
-            } else {
-                let e0 = next_down_f32(est).max(x_lo);
-                if self.eval_raw_fast(e0) >= target_y {
-                    return (e0, est);
-                }
-            }
-            let mut ca = est;
-            let mut cb = est;
-            for _ in 0..4 {
-                ca = next_down_f32(ca).max(x_lo);
-                cb = next_up_f32(cb).min(x_hi);
-            }
-            let yca = self.eval_raw_fast(ca);
-            let ycb = self.eval_raw_fast(cb);
-            let ok = if inc {
-                yca < target_y && ycb >= target_y
-            } else {
-                yca >= target_y && ycb < target_y
-            };
-            if ok {
-                a = ca;
-                b = cb;
-            }
-        }
-        for _ in 0..48 {
-            let mid = a + 0.5 * (b - a);
-            if mid <= a || mid >= b {
-                break;
-            }
-            let ym = self.eval_raw_fast(mid);
-            let go_right = if inc { ym < target_y } else { ym >= target_y };
-            if go_right {
-                a = mid;
-            } else {
-                b = mid;
-            }
-        }
-        (a, b)
-    }
-
-    #[inline]
-    fn bisect_upper_fast(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
-        let CurveSegKind::Linear { x0, y0, dx, dy } = self.kind else {
-            return self.curve.bisect_upper_raw(x_lo, x_hi, target_y);
-        };
-        if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
-            return (x_lo, x_hi);
-        }
-        let inc = self.increasing;
-        if inc {
-            if self.y_hi <= target_y {
-                return (x_hi, x_hi);
-            }
-            if self.y_lo > target_y {
-                return (x_lo, x_lo);
-            }
-        } else {
-            if self.y_lo <= target_y {
-                return (x_lo, x_lo);
-            }
-            if self.y_hi > target_y {
-                return (x_hi, x_hi);
-            }
-        }
-        let mut a = x_lo;
-        let mut b = x_hi;
-        if dy.abs() > 0.0 {
-            let est = (x0 + ((target_y - y0) / dy) * dx).clamp(x_lo, x_hi);
-            let ye = self.eval_raw_fast(est);
-            if inc {
-                if ye <= target_y {
-                    let e1 = next_up_f32(est).min(x_hi);
-                    if self.eval_raw_fast(e1) > target_y {
-                        return (est, e1);
-                    }
-                } else {
-                    let e0 = next_down_f32(est).max(x_lo);
-                    if self.eval_raw_fast(e0) <= target_y {
-                        return (e0, est);
-                    }
-                }
-            } else if ye > target_y {
-                let e1 = next_up_f32(est).min(x_hi);
-                if self.eval_raw_fast(e1) <= target_y {
-                    return (est, e1);
-                }
-            } else {
-                let e0 = next_down_f32(est).max(x_lo);
-                if self.eval_raw_fast(e0) > target_y {
-                    return (e0, est);
-                }
-            }
-            let mut ca = est;
-            let mut cb = est;
-            for _ in 0..4 {
-                ca = next_down_f32(ca).max(x_lo);
-                cb = next_up_f32(cb).min(x_hi);
-            }
-            let yca = self.eval_raw_fast(ca);
-            let ycb = self.eval_raw_fast(cb);
-            let ok = if inc {
-                yca <= target_y && ycb > target_y
-            } else {
-                yca > target_y && ycb <= target_y
-            };
-            if ok {
-                a = ca;
-                b = cb;
-            }
-        }
-        for _ in 0..48 {
-            let mid = a + 0.5 * (b - a);
-            if mid <= a || mid >= b {
-                break;
-            }
-            let ym = self.eval_raw_fast(mid);
-            let go_right = if inc { ym <= target_y } else { ym > target_y };
-            if go_right {
-                a = mid;
-            } else {
-                b = mid;
-            }
-        }
-        (a, b)
-    }
-}
-
-/// `O(1)` amortized monotone-cursor evaluation of a verified sorted `FmodMap`, bit-for-bit
-/// identical to `FmodMap::eval_sorted`.
-#[inline]
-fn eval_sorted_map_cursor(
-    pts: &[(f32, f32)],
-    x: f32,
-    cursor: &mut usize,
-    increasing: bool,
+    fallback: f32,
 ) -> f32 {
-    let n = pts.len();
-    if n == 0 {
-        return if x.is_finite() { x } else { 0.0 };
+    if !c.all_knots_finite_x() {
+        return c.global_upper_bound(fallback);
     }
-    if !x.is_finite() || n == 1 || x < pts[0].0 {
-        return pts[0].1;
+    let y_lo = c.eval_raw(x_lo);
+    let y_hi = c.eval_raw(x_hi);
+    if !y_lo.is_finite() || !y_hi.is_finite() {
+        return fallback;
     }
-    let last = pts[n - 1];
-    if x >= last.0 {
-        return last.1;
-    }
-    let mut hi = *cursor;
-    if increasing {
-        while hi < n && pts[hi].0 <= x {
-            hi += 1;
-        }
-        while hi > 0 && pts[hi - 1].0 > x {
-            hi -= 1;
-        }
-    } else {
-        while hi > 0 && pts[hi - 1].0 > x {
-            hi -= 1;
-        }
-        while hi < n && pts[hi].0 <= x {
-            hi += 1;
-        }
-    }
-    *cursor = hi;
-    if hi == 0 {
-        return pts[0].1;
-    }
-    if hi >= n {
-        return last.1;
-    }
-    let (x0, y0) = pts[hi - 1];
-    let (x1, y1) = pts[hi];
-    if x == x0 {
-        return y0;
-    }
-    let dx = x1 - x0;
-    if dx <= 0.0 || !dx.is_finite() {
-        return y0;
-    }
-    let t = ((x - x0) / dx).clamp(0.0, 1.0);
-    y0 + (y1 - y0) * t
-}
-
-/// Collects exact ascending deduplicated map-knot preimages for one `SortedCurveSeg` on
-/// `[x_lo, x_hi]`, avoiding `O(M log M)` sorting on sorted monotone segments.
-fn collect_seg_map_preimages(seg: SortedCurveSeg<'_>, x_lo: f32, x_hi: f32, out: &mut Vec<f32>) {
-    out.clear();
-    let Some(m) = &seg.curve.inner.map else {
-        return;
-    };
-    if !seg.y_lo.is_finite() || !seg.y_hi.is_finite() {
-        return;
-    }
-    let (ymin, ymax) = (seg.y_lo.min(seg.y_hi), seg.y_lo.max(seg.y_hi));
-    if ymin >= ymax {
-        return;
-    }
-    let pts = &m.points;
-    let map_sorted = seg.curve.map_sorted;
-    let has_steps = seg.curve.map_has_steps;
-    let (lo_i, hi_i) = if map_sorted {
-        (
-            pts.partition_point(|&(mx, _)| mx < ymin),
-            pts.partition_point(|&(mx, _)| mx <= ymax),
-        )
-    } else {
-        (0, pts.len())
-    };
-    let mut needs_sort = !map_sorted;
-    let push_x = |v: f32, out: &mut Vec<f32>, needs_sort: &mut bool| {
-        if let Some(&last) = out.last() {
-            if v == last {
-                return;
-            }
-            if v < last {
-                *needs_sort = true;
-            }
-        }
-        out.push(v);
-    };
-    let mut process_idx = |mi: usize, prev_mx: &mut f32| {
-        let mx = pts[mi].0;
-        if !mx.is_finite() || mx < ymin || mx > ymax {
-            return;
-        }
-        if map_sorted && mx == *prev_mx {
-            return;
-        }
-        *prev_mx = mx;
-        let is_step = has_steps
-            && ((mi > 0 && pts[mi - 1].0 == mx)
-                || (mi + 1 < pts.len() && pts[mi + 1].0 == mx));
-        let (al, bl) = seg.bisect_lower_fast(x_lo, x_hi, mx);
-        if is_step {
-            let nd = next_down_f32(al).max(x_lo);
-            if nd < al {
-                push_x(nd, out, &mut needs_sort);
-            }
-        }
-        push_x(al, out, &mut needs_sort);
-        if bl != al {
-            push_x(bl, out, &mut needs_sort);
-        }
-        if is_step {
-            let nu = next_up_f32(bl).min(x_hi);
-            if nu > bl {
-                push_x(nu, out, &mut needs_sort);
-            }
-        }
-        if seg.eval_raw_fast(bl) == mx || seg.eval_raw_fast(al) == mx {
-            let (au, bu) = seg.bisect_upper_fast(x_lo, x_hi, mx);
-            if is_step {
-                let nd = next_down_f32(au).max(x_lo);
-                push_x(nd, out, &mut needs_sort);
-            }
-            if au != al && au != bl {
-                push_x(au, out, &mut needs_sort);
-            }
-            if bu != al && bu != bl && bu != au {
-                push_x(bu, out, &mut needs_sort);
-            }
-            if is_step {
-                let nu = next_up_f32(bu).min(x_hi);
-                push_x(nu, out, &mut needs_sort);
-            }
-        }
-    };
-    let mut prev_mx = f32::NAN;
-    if !map_sorted || seg.increasing {
-        for mi in lo_i..hi_i {
-            process_idx(mi, &mut prev_mx);
-        }
-    } else {
-        for mi in (lo_i..hi_i).rev() {
-            process_idx(mi, &mut prev_mx);
-        }
-    }
-    if needs_sort {
-        out.sort_unstable_by(f32::total_cmp);
-        out.dedup();
-    }
-}
-
-/// Linear `O(n + m)` merge-dedup of two sorted `f32` slices, reusing `tmp` across segments.
-fn merge_sorted_dedup(dst: &mut Vec<f32>, src: &[f32], tmp: &mut Vec<f32>) {
-    if src.is_empty() {
-        return;
-    }
-    if dst.is_empty() {
-        dst.extend_from_slice(src);
-        return;
-    }
-    tmp.clear();
-    tmp.reserve(dst.len() + src.len());
-    let mut i = 0usize;
-    let mut j = 0usize;
-    let push_dedup = |v: f32, tmp: &mut Vec<f32>| {
-        if tmp.last() != Some(&v) {
-            tmp.push(v);
-        }
-    };
-    while i < dst.len() && j < src.len() {
-        if dst[i] <= src[j] {
-            push_dedup(dst[i], tmp);
-            i += 1;
-        } else {
-            push_dedup(src[j], tmp);
-            j += 1;
-        }
-    }
-    while i < dst.len() {
-        push_dedup(dst[i], tmp);
-        i += 1;
-    }
-    while j < src.len() {
-        push_dedup(src[j], tmp);
-        j += 1;
-    }
-    std::mem::swap(dst, tmp);
-}
-
-/// Inserts a point into a running 2D non-dominated Pareto skyline in place using EXACT zero-epsilon
-/// dominance (maintaining `db` descending / `fade` strictly ascending, `O(skyline_size)` memory).
-fn insert_running_skyline_2d(skyline: &mut Vec<LiveParetoPoint>, pt: LiveParetoPoint) {
-    if !pt.x.is_finite() || !pt.fade.is_finite() || pt.fade <= 1e-5 || !pt.db.is_finite() {
-        return;
-    }
-    let pos = skyline.partition_point(|q| q.db > pt.db);
-    if pos > 0 && skyline[pos - 1].fade >= pt.fade {
-        return;
-    }
-    if pos < skyline.len() && skyline[pos].db == pt.db && skyline[pos].fade >= pt.fade {
-        // Upgrade a degenerate knot bracket `(x, x)` if the new tie carries a continuous segment bracket.
-        if skyline[pos].fade == pt.fade && !skyline[pos].has_bracket() && pt.has_bracket() {
-            skyline[pos] = pt;
-        }
-        return;
-    }
-    let mut rm_end = pos;
-    while rm_end < skyline.len() && skyline[rm_end].fade <= pt.fade {
-        rm_end += 1;
-    }
-    if rm_end > pos {
-        skyline[pos] = pt;
-        skyline.drain(pos + 1..rm_end);
-    } else {
-        skyline.insert(pos, pt);
+    let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+    match rmq {
+        Some(r) if ymin < ymax => r.upper_bound(ymin, ymax),
+        _ => c.eval(x_lo).max(c.eval(x_hi)),
     }
 }
 
 #[inline]
-fn skyline_2d_dominates(skyline: &[LiveParetoPoint], fade_ub: f32, db_ub: f32) -> bool {
-    // Exact zero-epsilon dominance (`EPS_DOMINANCE` — never prune near `1e-5` fade gate!).
-    let hi = skyline.partition_point(|q| q.db >= db_ub);
-    hi > 0 && skyline[hi - 1].fade >= fade_ub
-}
-
-#[inline]
-fn skyline_3d_dominates(
-    running: &[LivePathPoint],
-    fade_ub: f32,
-    inst_db_ub: f32,
-    path_db_ub: f32,
-) -> bool {
-    running
-        .iter()
-        .any(|q| q.fade >= fade_ub && q.inst_db >= inst_db_ub && q.path_db >= path_db_ub)
-}
-
-/// Stack-only RT 2D Pareto DP state for instrument-level live parameters.
-#[derive(Debug, Clone, Copy)]
-struct RtParetoState {
-    fade: f32,
-    db: f32,
-    coords: [f32; 4],
-}
-
-/// Stack-only RT 3D Pareto DP state for `gain_paths` routing (`common_db` and `path_db` separate!).
-#[derive(Debug, Clone, Copy)]
-struct RtPathState {
-    fade: f32,
-    inst_db: f32,
-    path_db: f32,
-    coords: [f32; 4],
-}
-
-fn prune_rt_pareto_states(buf: &mut [RtParetoState], len: usize) -> usize {
-    if len <= 1 {
-        return len;
+fn prod_bound_f64(fade: f32, db: f32) -> f64 {
+    if !db.is_finite() || db.abs() >= 5000.0 {
+        f64::INFINITY
+    } else {
+        (fade as f64) * 10.0f64.powf(db as f64 / 20.0)
     }
-    buf[..len].sort_unstable_by(|a, b| b.db.total_cmp(&a.db).then_with(|| b.fade.total_cmp(&a.fade)));
-    let mut nd = 0usize;
-    let mut max_fade = f32::NEG_INFINITY;
-    for i in 0..len {
-        let s = buf[i];
-        if s.fade > max_fade + 1e-7 {
-            max_fade = s.fade;
-            buf[nd] = s;
-            nd += 1;
-        }
-    }
-    if nd <= MAX_RT_DP_FRONTIER {
-        return nd;
-    }
-    let mut best_all = 0usize;
-    let mut best_all_val = f32::NEG_INFINITY;
-    let mut best_above = None;
-    let mut best_above_val = f32::NEG_INFINITY;
-    for (i, s) in buf[..nd].iter().enumerate() {
-        let val = s.fade * 10.0f32.powf(s.db.clamp(-160.0, 40.0) / 20.0);
-        if val > best_all_val {
-            best_all_val = val;
-            best_all = i;
-        }
-        if s.db > -79.5 {
-            let va = s.fade * db_to_linear(s.db.clamp(-80.0, 12.0));
-            if va > best_above_val {
-                best_above_val = va;
-                best_above = Some(i);
-            }
-        }
-    }
-    let mut kept = [usize::MAX; MAX_RT_DP_FRONTIER];
-    let mut klen = 0usize;
-    let add_keep = |kept: &mut [usize; MAX_RT_DP_FRONTIER], klen: &mut usize, idx: usize| {
-        if *klen < MAX_RT_DP_FRONTIER && !kept[..*klen].contains(&idx) {
-            kept[*klen] = idx;
-            *klen += 1;
-        }
-    };
-    add_keep(&mut kept, &mut klen, 0);
-    add_keep(&mut kept, &mut klen, nd - 1);
-    add_keep(&mut kept, &mut klen, best_all);
-    if let Some(ba) = best_above {
-        add_keep(&mut kept, &mut klen, ba);
-    }
-    let rem = MAX_RT_DP_FRONTIER - klen;
-    for s in 1..=rem {
-        let idx = (s * (nd - 1)) / (rem + 1);
-        add_keep(&mut kept, &mut klen, idx);
-    }
-    let mut scan = 0usize;
-    while klen < MAX_RT_DP_FRONTIER && scan < nd {
-        add_keep(&mut kept, &mut klen, scan);
-        scan += 1;
-    }
-    kept[..klen].sort_unstable();
-    for out_i in 0..klen {
-        buf[out_i] = buf[kept[out_i]];
-    }
-    klen
-}
-
-fn prune_rt_path_states(buf: &mut [RtPathState], len: usize) -> usize {
-    if len <= 1 {
-        return len;
-    }
-    buf[..len].sort_unstable_by(|a, b| {
-        b.inst_db
-            .total_cmp(&a.inst_db)
-            .then_with(|| b.path_db.total_cmp(&a.path_db))
-            .then_with(|| b.fade.total_cmp(&a.fade))
-    });
-    let mut nd = 0usize;
-    for i in 0..len {
-        let s = buf[i];
-        let dom = buf[..nd].iter().any(|q| {
-            q.fade >= s.fade - 1e-7
-                && q.inst_db >= s.inst_db - 1e-6
-                && q.path_db >= s.path_db - 1e-6
-        });
-        if !dom {
-            buf[nd] = s;
-            nd += 1;
-        }
-    }
-    if nd <= MAX_RT_DP_FRONTIER {
-        return nd;
-    }
-    let mut kept = [usize::MAX; MAX_RT_DP_FRONTIER];
-    let mut klen = 0usize;
-    let add_keep = |kept: &mut [usize; MAX_RT_DP_FRONTIER], klen: &mut usize, idx: usize| {
-        if *klen < MAX_RT_DP_FRONTIER && !kept[..*klen].contains(&idx) {
-            kept[*klen] = idx;
-            *klen += 1;
-        }
-    };
-    let mut best_of = |score: fn(&RtPathState) -> f32| {
-        if let Some((idx, _)) = buf[..nd]
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| score(a).total_cmp(&score(b)))
-        {
-            add_keep(&mut kept, &mut klen, idx);
-        }
-    };
-    best_of(|s| s.inst_db);
-    best_of(|s| s.path_db);
-    best_of(|s| s.fade);
-    best_of(|s| s.inst_db + s.path_db);
-    best_of(|s| s.fade * 10.0f32.powf((s.inst_db + s.path_db).clamp(-160.0, 40.0) / 20.0));
-    let rem = MAX_RT_DP_FRONTIER - klen;
-    for s in 1..=rem {
-        let idx = (s * (nd - 1)) / (rem + 1);
-        add_keep(&mut kept, &mut klen, idx);
-    }
-    let mut scan = 0usize;
-    while klen < MAX_RT_DP_FRONTIER && scan < nd {
-        add_keep(&mut kept, &mut klen, scan);
-        scan += 1;
-    }
-    kept[..klen].sort_unstable();
-    for out_i in 0..klen {
-        buf[out_i] = buf[kept[out_i]];
-    }
-    klen
 }
 
 impl DiscreteRuntimeInstrument {
-    /// Builds the load-time `LiveWitnessPlan` (OFF the RT thread) using per-segment branch-and-bound
-    /// dominance pruning + `O(log M)` map range-max queries + streaming Pareto updates (`O(skyline)`
-    /// peak scratch memory — closes Sol R8 #1/#2/#3/#4).
-    fn build_live_witness_plan(
+    fn build_live_upper_bounds(
         fade_curves: &[CompiledBoundCurve],
         volume_db_curves: &[CompiledBoundCurve],
         gain_paths: &[CompiledGainPath],
         output_track: Option<usize>,
         has_authored_routing: bool,
-    ) -> LiveWitnessPlan {
-        let mut plan = LiveWitnessPlan::default();
+    ) -> LiveUpperBounds {
+        let mut bounds = LiveUpperBounds {
+            has_any_live_param: false,
+            inst_bounds: [Some(LiveParamBound::default()); 4],
+            path_live_ub: Vec::new(),
+        };
         if output_track.is_none() && gain_paths.is_empty() && has_authored_routing {
-            return plan;
+            return bounds;
         }
         for lp in LiveParam::ALL {
             let referenced = fade_curves
@@ -2583,34 +1528,21 @@ impl DiscreteRuntimeInstrument {
                         .any(|c| LiveParam::from_name(c.param_name()) == Some(lp))
                 });
             if referenced {
-                plan.active[plan.active_count] = Some(lp);
-                plan.active_count += 1;
+                bounds.has_any_live_param = true;
             }
         }
-        if plan.active_count == 0 {
-            return plan;
+        if !bounds.has_any_live_param {
+            return bounds;
         }
 
-        // Collect base curve-knot breakpoints ONLY (never globally expanding `N_curve * N_map`!).
-        let build_base_bps = |lp: LiveParam| -> Vec<f32> {
+        let collect_bps = |lp: LiveParam, curves: &[&CompiledBoundCurve]| -> Vec<f32> {
             let (x_min, x_max) = lp.range();
             let mut bps = vec![x_min, x_max];
-            let mut push_knots = |c: &CompiledBoundCurve| {
-                if LiveParam::from_name(c.param_name()) != Some(lp) {
-                    return;
-                }
+            for c in curves {
                 for pt in &c.inner.curve.points {
                     if pt.x.is_finite() && pt.x > x_min && pt.x < x_max {
                         bps.push(pt.x);
                     }
-                }
-            };
-            for c in fade_curves.iter().chain(volume_db_curves) {
-                push_knots(c);
-            }
-            for gp in gain_paths {
-                for c in &gp.volume_db_curves {
-                    push_knots(c);
                 }
             }
             bps.sort_unstable_by(f32::total_cmp);
@@ -2618,9 +1550,8 @@ impl DiscreteRuntimeInstrument {
             bps
         };
 
-        // Helper: solve the unthinned 2D Pareto skyline `(x, fade, db)` for instrument-level live
-        // curves on `lp`, streaming per base curve segment with branch-and-bound pruning.
-        let solve_inst_skyline = |lp: LiveParam, base_bps: &[f32]| -> Skyline2d {
+        // 1. Instrument-level `O(K log M)` sound upper bounds per live parameter.
+        for lp in LiveParam::ALL {
             let fades: Vec<&CompiledBoundCurve> = fade_curves
                 .iter()
                 .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
@@ -2629,6 +1560,13 @@ impl DiscreteRuntimeInstrument {
                 .iter()
                 .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
                 .collect();
+            if fades.is_empty() && vols.is_empty() {
+                continue;
+            }
+            let mut all_c: Vec<&CompiledBoundCurve> = Vec::with_capacity(fades.len() + vols.len());
+            all_c.extend_from_slice(&fades);
+            all_c.extend_from_slice(&vols);
+            let bps = collect_bps(lp, &all_c);
             let fade_rmqs: Vec<Option<MapRangeMax<'_>>> = fades
                 .iter()
                 .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
@@ -2638,2484 +1576,219 @@ impl DiscreteRuntimeInstrument {
                 .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
                 .collect();
 
-            let eval_pair = |x: f32| -> Option<LiveParetoPoint> {
-                let mut fade = 1.0f32;
+            let mut any_alive = false;
+            let mut max_fade = 0.0f32;
+            let mut max_db = f32::NEG_INFINITY;
+            let mut max_prod = 0.0f64;
+
+            for &bp in &bps {
+                let mut f = 1.0f32;
+                let mut dead = false;
                 for fc in &fades {
-                    fade *= sanitize_f32(fc.eval(x), 0.0).clamp(0.0, 1.0);
-                    if fade <= 1e-5 {
-                        return None;
+                    f *= sanitize_f32(fc.eval(bp), 0.0).clamp(0.0, 1.0);
+                    if f <= 1e-5 {
+                        dead = true;
+                        break;
                     }
+                }
+                if dead {
+                    continue;
                 }
                 let mut db = 0.0f32;
                 for vc in &vols {
-                    let v = sanitize_f32(vc.eval(x), -80.0);
+                    let v = sanitize_f32(vc.eval(bp), -80.0);
                     if v <= -79.5 {
-                        return None;
+                        dead = true;
+                        break;
                     }
                     db += v;
                 }
-                Some(LiveParetoPoint::new(x, fade, db))
-            };
-
-            let mut running: Vec<LiveParetoPoint> = Vec::with_capacity(32);
-            for &bp in base_bps {
-                if let Some(pt) = eval_pair(bp) {
-                    insert_running_skyline_2d(&mut running, pt);
+                if !dead {
+                    any_alive = true;
+                    max_fade = max_fade.max(f);
+                    max_db = max_db.max(db);
+                    max_prod = max_prod.max(prod_bound_f64(f, db));
                 }
             }
 
-            let mut seg_bps: Vec<f32> = Vec::new();
-            let mut curve_bps: Vec<f32> = Vec::new();
-            let mut merge_tmp: Vec<f32> = Vec::new();
-            let mut fade_segs: Vec<SortedCurveSeg<'_>> = Vec::with_capacity(fades.len());
-            let mut vol_segs: Vec<SortedCurveSeg<'_>> = Vec::with_capacity(vols.len());
-            let mut fade_cursors: Vec<usize> = vec![0; fades.len()];
-            let mut vol_cursors: Vec<usize> = vec![0; vols.len()];
-            let has_fade = !fades.is_empty();
-            let has_db = !vols.is_empty();
-            let all_sorted = fades.iter().chain(&vols).all(|c| c.curve_sorted);
+            let single_unmapped_pair = fades.len() == 1
+                && vols.len() == 1
+                && fades[0].inner.map.is_none()
+                && vols[0].inner.map.is_none()
+                && fades[0].curve_sorted
+                && vols[0].curve_sorted;
 
-            for win in base_bps.windows(2) {
+            for win in bps.windows(2) {
                 let x_lo = next_up_f32(win[0]);
                 let x_hi = next_down_f32(win[1]);
                 if x_lo > x_hi {
                     continue;
                 }
-
-                // Compute exact sound per-segment upper bound `(fade_ub, db_ub)` in `O(curves * log M)`
-                // AND count how many curves actually vary on `(x_lo, x_hi)`.
-                let mut fade_ub = 1.0f32;
-                let mut db_ub = 0.0f32;
+                let mut seg_fade_ub = 1.0f32;
+                let mut seg_db_ub = 0.0f32;
                 let mut dead = false;
-                let mut varying_count = 0usize;
-                let mut single_varying_map_knot: Option<(&CompiledBoundCurve, f32, f32)> = None;
-
-                if all_sorted {
-                    for (ci, fc) in fades.iter().enumerate() {
-                        let y_lo = fc.eval_raw(x_lo);
-                        let y_hi = fc.eval_raw(x_hi);
-                        if !y_lo.is_finite() || !y_hi.is_finite() {
-                            dead = true;
-                            break;
-                        }
-                        let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
-                        let (ub, best_k) = match &fade_rmqs[ci] {
-                            Some(rmq) if ymin < ymax => rmq.upper_bound_and_best_knot(ymin, ymax),
-                            _ => (fc.eval(x_lo).max(fc.eval(x_hi)), None),
-                        };
-                        let ubc = sanitize_f32(ub, 0.0).clamp(0.0, 1.0);
-                        fade_ub *= ubc;
-                        if fade_ub <= 1e-5 {
-                            dead = true;
-                            break;
-                        }
-                        if ymin < ymax {
-                            varying_count += 1;
-                            if varying_count == 1
-                                && let Some(m) = &fc.inner.map
-                                && let Some(ki) = best_k
-                            {
-                                single_varying_map_knot = Some((fc, m.points[ki].0, ub));
-                            }
-                        }
+                for (ci, fc) in fades.iter().enumerate() {
+                    let ub = curve_segment_ub(fc, fade_rmqs[ci].as_ref(), x_lo, x_hi, 0.0);
+                    seg_fade_ub *= sanitize_f32(ub, 0.0).clamp(0.0, 1.0);
+                    if seg_fade_ub <= 1e-5 {
+                        dead = true;
+                        break;
                     }
-                    if !dead {
-                        for (ci, vc) in vols.iter().enumerate() {
-                            let y_lo = vc.eval_raw(x_lo);
-                            let y_hi = vc.eval_raw(x_hi);
-                            if !y_lo.is_finite() || !y_hi.is_finite() {
+                }
+                if !dead {
+                    for (ci, vc) in vols.iter().enumerate() {
+                        let ub = curve_segment_ub(vc, vol_rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
+                        let ubc = sanitize_f32(ub, -80.0);
+                        if ubc <= -79.5 {
+                            dead = true;
+                            break;
+                        }
+                        seg_db_ub += ubc;
+                    }
+                }
+                if dead {
+                    continue;
+                }
+                any_alive = true;
+                max_fade = max_fade.max(seg_fade_ub);
+                max_db = max_db.max(seg_db_ub);
+
+                // Exact closed-form analytical product bound for a single linear unmapped `(fade, db)`
+                // pair (`(f0 + df*t) * 10^((d0 + dd*t)/20)`), plus `1 ppm` `f32` interpolation guard.
+                let seg_prod = if single_unmapped_pair
+                    && fades[0].is_linear_at(x_lo)
+                    && vols[0].is_linear_at(x_lo)
+                {
+                    let f0_raw = sanitize_f32(fades[0].eval(x_lo), 0.0) as f64;
+                    let f1_raw = sanitize_f32(fades[0].eval(x_hi), 0.0) as f64;
+                    let d0 = sanitize_f32(vols[0].eval(x_lo), -80.0) as f64;
+                    let d1 = sanitize_f32(vols[0].eval(x_hi), -80.0) as f64;
+                    // Only apply the closed-form affine formula when fade stays unclamped in `(1e-5, 1.0]`!
+                    if f0_raw > 1e-5
+                        && f0_raw <= 1.0
+                        && f1_raw > 1e-5
+                        && f1_raw <= 1.0
+                        && d0 > -79.5
+                        && d1 > -79.5
+                        && d0.abs() < 5000.0
+                        && d1.abs() < 5000.0
+                    {
+                        let df = f1_raw - f0_raw;
+                        let dd = d1 - d0;
+                        let mut pmax = (f0_raw * 10.0f64.powf(d0 / 20.0))
+                            .max(f1_raw * 10.0f64.powf(d1 / 20.0));
+                        if df.abs() > 1e-12 && dd.abs() > 1e-12 {
+                            let u = (-20.0 / (std::f64::consts::LN_10 * dd) - f0_raw / df)
+                                .clamp(0.0, 1.0);
+                            pmax = pmax.max((f0_raw + df * u) * 10.0f64.powf((d0 + dd * u) / 20.0));
+                        }
+                        pmax * (1.0 + 1.0e-6)
+                    } else {
+                        prod_bound_f64(seg_fade_ub, seg_db_ub)
+                    }
+                } else {
+                    prod_bound_f64(seg_fade_ub, seg_db_ub)
+                };
+                max_prod = max_prod.max(seg_prod);
+            }
+
+            bounds.inst_bounds[lp.index()] = any_alive.then_some(LiveParamBound {
+                max_fade,
+                max_db,
+                max_prod,
+            });
+        }
+
+        // 2. Per-`gain_path` `O(K log M)` sound live dB upper bounds (only when unattached).
+        //    Never rejects a finite subtotal `<= -79.5`: only individual curves `<= -79.5` mute!
+        if output_track.is_none() && !gain_paths.is_empty() {
+            bounds.path_live_ub = Vec::with_capacity(gain_paths.len());
+            for gp in gain_paths {
+                if gp.base_volume_db <= -79.5 {
+                    bounds.path_live_ub.push(None);
+                    continue;
+                }
+                let mut total_live_ub = 0.0f32;
+                let mut path_dead = false;
+                for lp in LiveParam::ALL {
+                    let pcurves: Vec<&CompiledBoundCurve> = gp
+                        .volume_db_curves
+                        .iter()
+                        .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
+                        .collect();
+                    if pcurves.is_empty() {
+                        continue;
+                    }
+                    let bps = collect_bps(lp, &pcurves);
+                    let rmqs: Vec<Option<MapRangeMax<'_>>> = pcurves
+                        .iter()
+                        .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
+                        .collect();
+                    let mut lp_alive = false;
+                    let mut lp_max_db = f32::NEG_INFINITY;
+                    for &bp in &bps {
+                        let mut db = 0.0f32;
+                        let mut dead = false;
+                        for vc in &pcurves {
+                            let v = sanitize_f32(vc.eval(bp), -80.0);
+                            if v <= -79.5 {
                                 dead = true;
                                 break;
                             }
-                            let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
-                            let (ub, best_k) = match &vol_rmqs[ci] {
-                                Some(rmq) if ymin < ymax => {
-                                    rmq.upper_bound_and_best_knot(ymin, ymax)
-                                }
-                                _ => (vc.eval(x_lo).max(vc.eval(x_hi)), None),
-                            };
+                            db += v;
+                        }
+                        if !dead {
+                            lp_alive = true;
+                            lp_max_db = lp_max_db.max(db);
+                        }
+                    }
+                    for win in bps.windows(2) {
+                        let x_lo = next_up_f32(win[0]);
+                        let x_hi = next_down_f32(win[1]);
+                        if x_lo > x_hi {
+                            continue;
+                        }
+                        let mut seg_db_ub = 0.0f32;
+                        let mut dead = false;
+                        for (ci, vc) in pcurves.iter().enumerate() {
+                            let ub = curve_segment_ub(vc, rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
                             let ubc = sanitize_f32(ub, -80.0);
                             if ubc <= -79.5 {
                                 dead = true;
                                 break;
                             }
-                            db_ub += ubc;
-                            if ymin < ymax {
-                                varying_count += 1;
-                                if varying_count == 1
-                                    && let Some(m) = &vc.inner.map
-                                    && let Some(ki) = best_k
-                                {
-                                    single_varying_map_knot = Some((vc, m.points[ki].0, ub));
-                                }
-                            }
-                        }
-                    }
-                    if dead || skyline_2d_dominates(&running, fade_ub, db_ub) {
-                        continue;
-                    }
-                } else {
-                    varying_count = fades.len() + vols.len();
-                }
-
-                // Always sample segment endpoints `x_lo`, `x_hi`.
-                for x in [x_lo, x_hi] {
-                    if let Some(pt) = eval_pair(x) {
-                        insert_running_skyline_2d(&mut running, pt);
-                    }
-                }
-                if all_sorted && skyline_2d_dominates(&running, fade_ub, db_ub) {
-                    continue;
-                }
-
-                // Single-varying-curve fast path (closes Sol R8 #1 `512 CURV x 512 MAP` in ~0.1 ms!):
-                // only bisect the single winning map knot `mx` (both lower & upper edges) instead of
-                // all `M` map knots!
-                if all_sorted && varying_count <= 1 {
-                    if let Some((vc, mx, _)) = single_varying_map_knot {
-                        let (al, bl) = vc.bisect_lower_raw(x_lo, x_hi, mx);
-                        let (au, bu) = vc.bisect_upper_raw(x_lo, x_hi, mx);
-                        for x in [
-                            next_down_f32(al).max(x_lo),
-                            al,
-                            bl,
-                            next_up_f32(bl).min(x_hi),
-                            next_down_f32(au).max(x_lo),
-                            au,
-                            bu,
-                            next_up_f32(bu).min(x_hi),
-                        ] {
-                            if let Some(pt) = eval_pair(x) {
-                                insert_running_skyline_2d(&mut running, pt);
-                            }
-                        }
-                        if skyline_2d_dominates(&running, fade_ub, db_ub) {
-                            continue;
-                        }
-                    }
-                    // If the winning knot wasn't reachable to `ub` (e.g. a narrow ramp right below
-                    // a step at `ymax` where `al` is slightly below `ub`), also check `ymin`/`ymax`
-                    // map knots if any map exists on the single varying curve!
-                    if let Some((vc, _, _)) = single_varying_map_knot
-                        && let Some(m) = &vc.inner.map
-                    {
-                        let y_lo = vc.eval_raw(x_lo);
-                        let y_hi = vc.eval_raw(x_hi);
-                        let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
-                        // Probe top local peaks of `m` in `[ymin, ymax]` (bounded scan).
-                        for (mi, &(mx, my)) in m.points.iter().enumerate() {
-                            if !mx.is_finite() || !my.is_finite() || mx < ymin || mx > ymax {
-                                continue;
-                            }
-                            let is_local_peak = (mi == 0 || m.points[mi - 1].1 <= my)
-                                && (mi + 1 >= m.points.len() || m.points[mi + 1].1 <= my);
-                            if !is_local_peak {
-                                continue;
-                            }
-                            let (al, bl) = vc.bisect_lower_raw(x_lo, x_hi, mx);
-                            let (au, bu) = vc.bisect_upper_raw(x_lo, x_hi, mx);
-                            for x in [
-                                next_down_f32(al).max(x_lo),
-                                al,
-                                bl,
-                                next_up_f32(bl).min(x_hi),
-                                next_down_f32(au).max(x_lo),
-                                au,
-                                bu,
-                                next_up_f32(bu).min(x_hi),
-                            ] {
-                                if let Some(pt) = eval_pair(x) {
-                                    insert_running_skyline_2d(&mut running, pt);
-                                }
-                            }
-                            if skyline_2d_dominates(&running, fade_ub, db_ub) {
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                // Multi-varying-curve segment (e.g. Sol R7 #4 opposing mapped fades/dB curves!):
-                // Cache active curve segments once, collect exact sorted map-knot preimages in
-                // O(1)/knot via linear inverse, merge linearly, and sweep with O(1) map cursors!
-                fade_segs.clear();
-                for &fc in &fades {
-                    fade_segs.push(SortedCurveSeg::new(fc, x_lo, x_hi));
-                }
-                vol_segs.clear();
-                for &vc in &vols {
-                    vol_segs.push(SortedCurveSeg::new(vc, x_lo, x_hi));
-                }
-
-                seg_bps.clear();
-                seg_bps.push(x_lo);
-                if x_hi > x_lo {
-                    seg_bps.push(x_hi);
-                }
-                for seg in fade_segs.iter().chain(&vol_segs) {
-                    collect_seg_map_preimages(*seg, x_lo, x_hi, &mut curve_bps);
-                    merge_sorted_dedup(&mut seg_bps, &curve_bps, &mut merge_tmp);
-                }
-
-                for (ci, seg) in fade_segs.iter().enumerate() {
-                    fade_cursors[ci] = seg.init_map_cursor();
-                }
-                for (ci, seg) in vol_segs.iter().enumerate() {
-                    vol_cursors[ci] = seg.init_map_cursor();
-                }
-
-                let pure_linear_vol_only =
-                    !has_fade && all_sorted && vol_segs.iter().all(SortedCurveSeg::is_linear);
-                if pure_linear_vol_only {
-                    let mut prev_ok = false;
-                    for i in 0..seg_bps.len() {
-                        let sx = seg_bps[i];
-                        let mut db = 0.0f32;
-                        let mut cur_ok = true;
-                        for (ci, seg) in vol_segs.iter().enumerate() {
-                            let v = sanitize_f32(
-                                seg.eval_with_cursor(sx, &mut vol_cursors[ci]),
-                                -80.0,
-                            );
-                            if v <= -79.5 {
-                                cur_ok = false;
-                            } else {
-                                db += v;
-                            }
-                        }
-                        if cur_ok {
-                            insert_running_skyline_2d(
-                                &mut running,
-                                LiveParetoPoint::new(sx, 1.0, db),
-                            );
-                        }
-                        // If both endpoints are audible, every affine vol curve stays > -79.5 on
-                        // the whole knot-free cell and the affine sum attains its max at endpoints.
-                        // Only narrow `-79.5` crossings when an endpoint was muted — keeping the
-                        // AUDIBLE side of each bracket (`b` for rising, `a` for falling; Sol R11 #2)!
-                        if i > 0 && (!prev_ok || !cur_ok) {
-                            let s_lo = next_up_f32(seg_bps[i - 1]);
-                            let s_hi = next_down_f32(sx);
-                            if s_lo <= s_hi {
-                                let mut ov_lo = s_lo;
-                                let mut ov_hi = s_hi;
-                                let mut sub_dead = false;
-                                for vc in &vols {
-                                    let yl = vc.eval(s_lo);
-                                    let yh = vc.eval(s_hi);
-                                    if !yl.is_finite()
-                                        || !yh.is_finite()
-                                        || (yl <= -79.5 && yh <= -79.5)
-                                    {
-                                        sub_dead = true;
-                                        break;
-                                    }
-                                    if yl <= -79.5 && yh > -79.5 {
-                                        let (_, b) =
-                                            bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                        ov_lo = ov_lo.max(b);
-                                    } else if yl > -79.5 && yh <= -79.5 {
-                                        let (a, _) =
-                                            bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                        ov_hi = ov_hi.min(a);
-                                    }
-                                }
-                                if !sub_dead && ov_lo <= ov_hi {
-                                    for gx in [ov_lo, ov_lo + 0.5 * (ov_hi - ov_lo), ov_hi] {
-                                        if let Some(pt) = eval_pair(gx) {
-                                            insert_running_skyline_2d(&mut running, pt);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        prev_ok = cur_ok;
-                    }
-                    continue;
-                }
-
-                for &sx in &seg_bps {
-                    let mut fade = 1.0f32;
-                    let mut ok = true;
-                    for (ci, seg) in fade_segs.iter().enumerate() {
-                        fade *= sanitize_f32(seg.eval_with_cursor(sx, &mut fade_cursors[ci]), 0.0)
-                            .clamp(0.0, 1.0);
-                        if fade <= 1e-5 {
-                            ok = false;
-                        }
-                    }
-                    let mut db = 0.0f32;
-                    for (ci, seg) in vol_segs.iter().enumerate() {
-                        let v =
-                            sanitize_f32(seg.eval_with_cursor(sx, &mut vol_cursors[ci]), -80.0);
-                        if v <= -79.5 {
-                            ok = false;
-                        } else {
-                            db += v;
-                        }
-                    }
-                    if ok {
-                        insert_running_skyline_2d(&mut running, LiveParetoPoint::new(sx, fade, db));
-                    }
-                }
-                let all_linear = all_sorted
-                    && fade_segs.iter().chain(&vol_segs).all(SortedCurveSeg::is_linear);
-                for swin in seg_bps.windows(2) {
-                    let s_lo = next_up_f32(swin[0]);
-                    let s_hi = next_down_f32(swin[1]);
-                    if s_lo > s_hi {
-                        continue;
-                    }
-                    // On `(s_lo, s_hi)` EVERY curve (mapped AND unmapped!) is continuous & monotone!
-                    let mut ov_lo = s_lo;
-                    let mut ov_hi = s_hi;
-                    let mut sub_dead = false;
-                    let mut s_fade_ub = 1.0f32;
-                    let mut s_db_ub = 0.0f32;
-                    for fc in &fades {
-                        let yl = fc.eval(s_lo);
-                        let yh = fc.eval(s_hi);
-                        if !yl.is_finite() || !yh.is_finite() || (yl <= 1e-5 && yh <= 1e-5) {
-                            sub_dead = true;
-                            break;
-                        }
-                        s_fade_ub *= yl.max(yh).clamp(0.0, 1.0);
-                        if yl <= 1e-5 && yh > 1e-5 {
-                            let (_, b) = bisect_compiled_curve_above(fc, s_lo, s_hi, 1e-5);
-                            ov_lo = ov_lo.max(b);
-                        } else if yl > 1e-5 && yh <= 1e-5 {
-                            let (a, _) = bisect_compiled_curve_above(fc, s_lo, s_hi, 1e-5);
-                            ov_hi = ov_hi.min(a);
-                        }
-                    }
-                    if !sub_dead {
-                        for vc in &vols {
-                            let yl = vc.eval(s_lo);
-                            let yh = vc.eval(s_hi);
-                            if !yl.is_finite() || !yh.is_finite() || (yl <= -79.5 && yh <= -79.5) {
-                                sub_dead = true;
-                                break;
-                            }
-                            s_db_ub += yl.max(yh);
-                            if yl <= -79.5 && yh > -79.5 {
-                                let (_, b) = bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                ov_lo = ov_lo.max(b);
-                            } else if yl > -79.5 && yh <= -79.5 {
-                                let (a, _) = bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                ov_hi = ov_hi.min(a);
-                            }
-                        }
-                    }
-                    if sub_dead
-                        || ov_lo > ov_hi
-                        || (all_sorted && skyline_2d_dominates(&running, s_fade_ub, s_db_ub))
-                    {
-                        continue;
-                    }
-                    let (hi_db_x, hi_fade_x) = match (eval_pair(ov_lo), eval_pair(ov_hi)) {
-                        (Some(p_lo), Some(p_hi)) => (
-                            if p_lo.db >= p_hi.db { ov_lo } else { ov_hi },
-                            if p_hi.fade >= p_lo.fade { ov_hi } else { ov_lo },
-                        ),
-                        _ => (ov_lo, ov_hi),
-                    };
-                    let span = ov_hi - ov_lo;
-                    for k in 0..=4usize {
-                        let gx = if k == 0 {
-                            ov_lo
-                        } else if k == 4 {
-                            ov_hi
-                        } else {
-                            ov_lo + span * (k as f32 / 4.0)
-                        };
-                        if let Some(pt) = eval_pair(gx) {
-                            insert_running_skyline_2d(
-                                &mut running,
-                                pt.with_bracket(hi_db_x, hi_fade_x),
-                            );
-                        }
-                    }
-                    // Golden-section refinement inserts ONLY its final winning point (in `f64` so
-                    // high `dB` never clamps!) and attaches the segment bracket `(hi_db_x, hi_fade_x)`.
-                    let mut refine_obj = |obj: fn(LiveParetoPoint) -> f64| {
-                        const INV_PHI: f32 = 0.618_034;
-                        let mut gl = ov_lo;
-                        let mut gr = ov_hi;
-                        let mut c1 = gr - (gr - gl) * INV_PHI;
-                        let mut c2 = gl + (gr - gl) * INV_PHI;
-                        let mut best_pt: Option<LiveParetoPoint> = None;
-                        let mut best_val = f64::NEG_INFINITY;
-                        let mut eval_o = |x: f32| -> f64 {
-                            match eval_pair(x) {
-                                Some(pt) => {
-                                    let v = obj(pt);
-                                    if v > best_val {
-                                        best_val = v;
-                                        best_pt = Some(pt);
-                                    }
-                                    v
-                                }
-                                None => f64::NEG_INFINITY,
-                            }
-                        };
-                        let mut s1 = eval_o(c1);
-                        let mut s2 = eval_o(c2);
-                        for _ in 0..18 {
-                            if (gr - gl) <= 1e-6 * gl.abs().max(gr.abs()).max(1.0) {
-                                break;
-                            }
-                            if s1 < s2 {
-                                gl = c1;
-                                c1 = c2;
-                                s1 = s2;
-                                c2 = gl + (gr - gl) * INV_PHI;
-                                s2 = eval_o(c2);
-                            } else {
-                                gr = c2;
-                                c2 = c1;
-                                s2 = s1;
-                                c1 = gr - (gr - gl) * INV_PHI;
-                                s1 = eval_o(c1);
-                            }
-                        }
-                        if let Some(pt) = best_pt {
-                            insert_running_skyline_2d(
-                                &mut running,
-                                pt.with_bracket(hi_db_x, hi_fade_x),
-                            );
-                        }
-                    };
-                    if has_fade && !(all_linear && fades.len() <= 1) {
-                        refine_obj(|pt| pt.fade as f64);
-                    }
-                    if has_db && !all_linear {
-                        refine_obj(|pt| pt.db as f64);
-                    }
-                    if has_fade && has_db {
-                        refine_obj(|pt| (pt.fade as f64) * 10.0f64.powf(pt.db as f64 / 20.0));
-                    }
-                }
-            }
-            Skyline2d::from_points(running)
-        };
-
-        // Helper: solve the independent 3D Pareto skyline `(x, fade, inst_db, path_db)` for one
-        // `gain_paths[pi]` on `lp` (keeps `inst_db` and `path_db` separate so their independent
-        // `-79.5 dB` mute gates never mask each other — closes Sol R8 #2a & #2b!).
-        let solve_path_skyline_3d =
-            |lp: LiveParam, base_bps: &[f32], pi: usize| -> Vec<LivePathPoint> {
-                let path = &gain_paths[pi];
-                if path.base_volume_db <= -79.5 {
-                    return Vec::new();
-                }
-                let fades: Vec<&CompiledBoundCurve> = fade_curves
-                    .iter()
-                    .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                    .collect();
-                let inst_vols: Vec<&CompiledBoundCurve> = volume_db_curves
-                    .iter()
-                    .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                    .collect();
-                let path_vols: Vec<&CompiledBoundCurve> = path
-                    .volume_db_curves
-                    .iter()
-                    .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                    .collect();
-
-                let fade_rmqs: Vec<Option<MapRangeMax<'_>>> = fades
-                    .iter()
-                    .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
-                    .collect();
-                let inst_rmqs: Vec<Option<MapRangeMax<'_>>> = inst_vols
-                    .iter()
-                    .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
-                    .collect();
-                let path_rmqs: Vec<Option<MapRangeMax<'_>>> = path_vols
-                    .iter()
-                    .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
-                    .collect();
-
-                let eval_3d = |x: f32| -> Option<LivePathPoint> {
-                    let mut fade = 1.0f32;
-                    for fc in &fades {
-                        fade *= sanitize_f32(fc.eval(x), 0.0).clamp(0.0, 1.0);
-                        if fade <= 1e-5 {
-                            return None;
-                        }
-                    }
-                    let mut inst_db = 0.0f32;
-                    for vc in &inst_vols {
-                        let v = sanitize_f32(vc.eval(x), -80.0);
-                        if v <= -79.5 {
-                            return None;
-                        }
-                        inst_db += v;
-                    }
-                    let mut path_db = 0.0f32;
-                    for vc in &path_vols {
-                        let v = sanitize_f32(vc.eval(x), -80.0);
-                        if v <= -79.5 {
-                            return None;
-                        }
-                        path_db += v;
-                    }
-                    Some(LivePathPoint::new(x, fade, inst_db, path_db))
-                };
-
-                let mut running: Vec<LivePathPoint> = Vec::with_capacity(32);
-                let push_3d = |run: &mut Vec<LivePathPoint>, pt: LivePathPoint| {
-                    // Exact zero-epsilon dominance (`EPS_DOMINANCE`).
-                    if run
-                        .iter()
-                        .any(|q| q.fade >= pt.fade && q.inst_db >= pt.inst_db && q.path_db >= pt.path_db)
-                    {
-                        return;
-                    }
-                    run.retain(|q| {
-                        !(pt.fade >= q.fade && pt.inst_db >= q.inst_db && pt.path_db >= q.path_db)
-                    });
-                    run.push(pt);
-                };
-                for &bp in base_bps {
-                    if let Some(pt) = eval_3d(bp) {
-                        push_3d(&mut running, pt);
-                    }
-                }
-                let mut seg_bps: Vec<f32> = Vec::new();
-                let mut curve_bps: Vec<f32> = Vec::new();
-                let mut merge_tmp: Vec<f32> = Vec::new();
-                let mut fade_segs: Vec<SortedCurveSeg<'_>> = Vec::with_capacity(fades.len());
-                let mut inst_segs: Vec<SortedCurveSeg<'_>> = Vec::with_capacity(inst_vols.len());
-                let mut path_segs: Vec<SortedCurveSeg<'_>> = Vec::with_capacity(path_vols.len());
-                let mut fade_cursors: Vec<usize> = vec![0; fades.len()];
-                let mut inst_cursors: Vec<usize> = vec![0; inst_vols.len()];
-                let mut path_cursors: Vec<usize> = vec![0; path_vols.len()];
-                let all_curves_for_sig: Vec<&CompiledBoundCurve> = fades
-                    .iter()
-                    .chain(&inst_vols)
-                    .chain(&path_vols)
-                    .copied()
-                    .collect();
-                let all_sorted = all_curves_for_sig.iter().all(|c| c.curve_sorted);
-                let has_fade = !fades.is_empty();
-                let has_inst_db = !inst_vols.is_empty();
-                let has_path_db = !path_vols.is_empty();
-
-                for win in base_bps.windows(2) {
-                    let x_lo = next_up_f32(win[0]);
-                    let x_hi = next_down_f32(win[1]);
-                    if x_lo > x_hi {
-                        continue;
-                    }
-
-                    // Exact sound 3D upper bound `(fade_ub, inst_db_ub, path_db_ub)` + single-varying
-                    // fast path (closes `extra_load.rs path 512`!).
-                    let mut fade_ub = 1.0f32;
-                    let mut inst_db_ub = 0.0f32;
-                    let mut path_db_ub = 0.0f32;
-                    let mut dead = false;
-                    let mut varying_count = 0usize;
-                    let mut single_varying_map_knot: Option<(&CompiledBoundCurve, f32)> = None;
-
-                    if all_sorted {
-                        for (ci, fc) in fades.iter().enumerate() {
-                            let y_lo = fc.eval_raw(x_lo);
-                            let y_hi = fc.eval_raw(x_hi);
-                            if !y_lo.is_finite() || !y_hi.is_finite() {
-                                dead = true;
-                                break;
-                            }
-                            let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
-                            let (ub, best_k) = match &fade_rmqs[ci] {
-                                Some(rmq) if ymin < ymax => rmq.upper_bound_and_best_knot(ymin, ymax),
-                                _ => (fc.eval(x_lo).max(fc.eval(x_hi)), None),
-                            };
-                            fade_ub *= sanitize_f32(ub, 0.0).clamp(0.0, 1.0);
-                            if fade_ub <= 1e-5 {
-                                dead = true;
-                                break;
-                            }
-                            if ymin < ymax {
-                                varying_count += 1;
-                                if varying_count == 1
-                                    && let Some(m) = &fc.inner.map
-                                    && let Some(ki) = best_k
-                                {
-                                    single_varying_map_knot = Some((fc, m.points[ki].0));
-                                }
-                            }
+                            seg_db_ub += ubc;
                         }
                         if !dead {
-                            for (ci, vc) in inst_vols.iter().enumerate() {
-                                let y_lo = vc.eval_raw(x_lo);
-                                let y_hi = vc.eval_raw(x_hi);
-                                if !y_lo.is_finite() || !y_hi.is_finite() {
-                                    dead = true;
-                                    break;
-                                }
-                                let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
-                                let (ub, best_k) = match &inst_rmqs[ci] {
-                                    Some(rmq) if ymin < ymax => {
-                                        rmq.upper_bound_and_best_knot(ymin, ymax)
-                                    }
-                                    _ => (vc.eval(x_lo).max(vc.eval(x_hi)), None),
-                                };
-                                let ubc = sanitize_f32(ub, -80.0);
-                                if ubc <= -79.5 {
-                                    dead = true;
-                                    break;
-                                }
-                                inst_db_ub += ubc;
-                                if ymin < ymax {
-                                    varying_count += 1;
-                                    if varying_count == 1
-                                        && let Some(m) = &vc.inner.map
-                                        && let Some(ki) = best_k
-                                    {
-                                        single_varying_map_knot = Some((vc, m.points[ki].0));
-                                    }
-                                }
-                            }
-                        }
-                        if !dead {
-                            for (ci, vc) in path_vols.iter().enumerate() {
-                                let y_lo = vc.eval_raw(x_lo);
-                                let y_hi = vc.eval_raw(x_hi);
-                                if !y_lo.is_finite() || !y_hi.is_finite() {
-                                    dead = true;
-                                    break;
-                                }
-                                let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
-                                let (ub, best_k) = match &path_rmqs[ci] {
-                                    Some(rmq) if ymin < ymax => {
-                                        rmq.upper_bound_and_best_knot(ymin, ymax)
-                                    }
-                                    _ => (vc.eval(x_lo).max(vc.eval(x_hi)), None),
-                                };
-                                let ubc = sanitize_f32(ub, -80.0);
-                                if ubc <= -79.5 {
-                                    dead = true;
-                                    break;
-                                }
-                                path_db_ub += ubc;
-                                if ymin < ymax {
-                                    varying_count += 1;
-                                    if varying_count == 1
-                                        && let Some(m) = &vc.inner.map
-                                        && let Some(ki) = best_k
-                                    {
-                                        single_varying_map_knot = Some((vc, m.points[ki].0));
-                                    }
-                                }
-                            }
-                        }
-                        if dead || skyline_3d_dominates(&running, fade_ub, inst_db_ub, path_db_ub) {
-                            continue;
-                        }
-                    } else {
-                        varying_count = all_curves_for_sig.len();
-                    }
-
-                    for x in [x_lo, x_hi] {
-                        if let Some(pt) = eval_3d(x) {
-                            push_3d(&mut running, pt);
+                            lp_alive = true;
+                            lp_max_db = lp_max_db.max(seg_db_ub);
                         }
                     }
-                    if all_sorted && skyline_3d_dominates(&running, fade_ub, inst_db_ub, path_db_ub) {
-                        continue;
-                    }
-
-                    if all_sorted && varying_count <= 1 {
-                        if let Some((vc, mx)) = single_varying_map_knot {
-                            let (al, bl) = vc.bisect_lower_raw(x_lo, x_hi, mx);
-                            let (au, bu) = vc.bisect_upper_raw(x_lo, x_hi, mx);
-                            for x in [
-                                next_down_f32(al).max(x_lo),
-                                al,
-                                bl,
-                                next_up_f32(bl).min(x_hi),
-                                next_down_f32(au).max(x_lo),
-                                au,
-                                bu,
-                                next_up_f32(bu).min(x_hi),
-                            ] {
-                                if let Some(pt) = eval_3d(x) {
-                                    push_3d(&mut running, pt);
-                                }
-                            }
-                            if skyline_3d_dominates(&running, fade_ub, inst_db_ub, path_db_ub) {
-                                continue;
-                            }
-                            if let Some(m) = &vc.inner.map {
-                                let y_lo = vc.eval_raw(x_lo);
-                                let y_hi = vc.eval_raw(x_hi);
-                                let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
-                                for (mi, &(pmx, pmy)) in m.points.iter().enumerate() {
-                                    if !pmx.is_finite() || !pmy.is_finite() || pmx < ymin || pmx > ymax {
-                                        continue;
-                                    }
-                                    let is_local_peak = (mi == 0 || m.points[mi - 1].1 <= pmy)
-                                        && (mi + 1 >= m.points.len() || m.points[mi + 1].1 <= pmy);
-                                    if !is_local_peak {
-                                        continue;
-                                    }
-                                    let (al, bl) = vc.bisect_lower_raw(x_lo, x_hi, pmx);
-                                    let (au, bu) = vc.bisect_upper_raw(x_lo, x_hi, pmx);
-                                    for x in [
-                                        next_down_f32(al).max(x_lo),
-                                        al,
-                                        bl,
-                                        next_up_f32(bl).min(x_hi),
-                                        next_down_f32(au).max(x_lo),
-                                        au,
-                                        bu,
-                                        next_up_f32(bu).min(x_hi),
-                                    ] {
-                                        if let Some(pt) = eval_3d(x) {
-                                            push_3d(&mut running, pt);
-                                        }
-                                    }
-                                    if skyline_3d_dominates(&running, fade_ub, inst_db_ub, path_db_ub) {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    fade_segs.clear();
-                    for &fc in &fades {
-                        fade_segs.push(SortedCurveSeg::new(fc, x_lo, x_hi));
-                    }
-                    inst_segs.clear();
-                    for &vc in &inst_vols {
-                        inst_segs.push(SortedCurveSeg::new(vc, x_lo, x_hi));
-                    }
-                    path_segs.clear();
-                    for &vc in &path_vols {
-                        path_segs.push(SortedCurveSeg::new(vc, x_lo, x_hi));
-                    }
-                    seg_bps.clear();
-                    seg_bps.push(x_lo);
-                    if x_hi > x_lo {
-                        seg_bps.push(x_hi);
-                    }
-                    for seg in fade_segs.iter().chain(&inst_segs).chain(&path_segs) {
-                        collect_seg_map_preimages(*seg, x_lo, x_hi, &mut curve_bps);
-                        merge_sorted_dedup(&mut seg_bps, &curve_bps, &mut merge_tmp);
-                    }
-                    for (ci, seg) in fade_segs.iter().enumerate() {
-                        fade_cursors[ci] = seg.init_map_cursor();
-                    }
-                    for (ci, seg) in inst_segs.iter().enumerate() {
-                        inst_cursors[ci] = seg.init_map_cursor();
-                    }
-                    for (ci, seg) in path_segs.iter().enumerate() {
-                        path_cursors[ci] = seg.init_map_cursor();
-                    }
-                    // Endpoint-only affine fast path is valid ONLY when at most ONE of `(inst_db, path_db)`
-                    // varies (when both vary, `route_lin.min(4.0)` creates an interior peak — Sol R11 #3!).
-                    let inst_varies = inst_segs.iter().any(|s| s.y_lo != s.y_hi);
-                    let path_varies = path_segs.iter().any(|s| s.y_lo != s.y_hi);
-                    let pure_linear_db_only = !has_fade
-                        && all_sorted
-                        && !(inst_varies && path_varies)
-                        && inst_segs
-                            .iter()
-                            .chain(&path_segs)
-                            .all(SortedCurveSeg::is_linear);
-                    if pure_linear_db_only {
-                        let mut prev_ok = false;
-                        for i in 0..seg_bps.len() {
-                            let sx = seg_bps[i];
-                            let mut inst_db = 0.0f32;
-                            let mut path_db = 0.0f32;
-                            let mut cur_ok = true;
-                            for (ci, seg) in inst_segs.iter().enumerate() {
-                                let v = sanitize_f32(
-                                    seg.eval_with_cursor(sx, &mut inst_cursors[ci]),
-                                    -80.0,
-                                );
-                                if v <= -79.5 {
-                                    cur_ok = false;
-                                } else {
-                                    inst_db += v;
-                                }
-                            }
-                            for (ci, seg) in path_segs.iter().enumerate() {
-                                let v = sanitize_f32(
-                                    seg.eval_with_cursor(sx, &mut path_cursors[ci]),
-                                    -80.0,
-                                );
-                                if v <= -79.5 {
-                                    cur_ok = false;
-                                } else {
-                                    path_db += v;
-                                }
-                            }
-                            if cur_ok {
-                                push_3d(
-                                    &mut running,
-                                    LivePathPoint::new(sx, 1.0, inst_db, path_db),
-                                );
-                            }
-                            if i > 0 && (!prev_ok || !cur_ok) {
-                                let s_lo = next_up_f32(seg_bps[i - 1]);
-                                let s_hi = next_down_f32(sx);
-                                if s_lo <= s_hi {
-                                    let mut ov_lo = s_lo;
-                                    let mut ov_hi = s_hi;
-                                    let mut sub_dead = false;
-                                    for vc in inst_vols.iter().chain(&path_vols) {
-                                        let yl = vc.eval(s_lo);
-                                        let yh = vc.eval(s_hi);
-                                        if !yl.is_finite()
-                                            || !yh.is_finite()
-                                            || (yl <= -79.5 && yh <= -79.5)
-                                        {
-                                            sub_dead = true;
-                                            break;
-                                        }
-                                        if yl <= -79.5 && yh > -79.5 {
-                                            let (_, b) =
-                                                bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                            ov_lo = ov_lo.max(b);
-                                        } else if yl > -79.5 && yh <= -79.5 {
-                                            let (a, _) =
-                                                bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                            ov_hi = ov_hi.min(a);
-                                        }
-                                    }
-                                    if !sub_dead && ov_lo <= ov_hi {
-                                        for gx in [ov_lo, ov_lo + 0.5 * (ov_hi - ov_lo), ov_hi] {
-                                            if let Some(pt) = eval_3d(gx) {
-                                                push_3d(&mut running, pt.with_seg(ov_lo, ov_hi));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            prev_ok = cur_ok;
-                        }
-                        if running.len() > MAX_PATH_3D_POINTS * 2 {
-                            running = prune_3d_pareto(running, MAX_PATH_3D_POINTS);
-                        }
-                        continue;
-                    }
-                    for &sx in &seg_bps {
-                        let mut fade = 1.0f32;
-                        let mut ok = true;
-                        for (ci, seg) in fade_segs.iter().enumerate() {
-                            fade *=
-                                sanitize_f32(seg.eval_with_cursor(sx, &mut fade_cursors[ci]), 0.0)
-                                    .clamp(0.0, 1.0);
-                            if fade <= 1e-5 {
-                                ok = false;
-                            }
-                        }
-                        let mut inst_db = 0.0f32;
-                        for (ci, seg) in inst_segs.iter().enumerate() {
-                            let v = sanitize_f32(
-                                seg.eval_with_cursor(sx, &mut inst_cursors[ci]),
-                                -80.0,
-                            );
-                            if v <= -79.5 {
-                                ok = false;
-                            } else {
-                                inst_db += v;
-                            }
-                        }
-                        let mut path_db = 0.0f32;
-                        for (ci, seg) in path_segs.iter().enumerate() {
-                            let v = sanitize_f32(
-                                seg.eval_with_cursor(sx, &mut path_cursors[ci]),
-                                -80.0,
-                            );
-                            if v <= -79.5 {
-                                ok = false;
-                            } else {
-                                path_db += v;
-                            }
-                        }
-                        if ok {
-                            push_3d(&mut running, LivePathPoint::new(sx, fade, inst_db, path_db));
-                        }
-                    }
-                    for swin in seg_bps.windows(2) {
-                        let s_lo = next_up_f32(swin[0]);
-                        let s_hi = next_down_f32(swin[1]);
-                        if s_lo > s_hi {
-                            continue;
-                        }
-                        let mut ov_lo = s_lo;
-                        let mut ov_hi = s_hi;
-                        let mut sub_dead = false;
-                        for fc in &fades {
-                            let yl = fc.eval(s_lo);
-                            let yh = fc.eval(s_hi);
-                            if !yl.is_finite() || !yh.is_finite() || (yl <= 1e-5 && yh <= 1e-5) {
-                                sub_dead = true;
-                                break;
-                            }
-                            if yl <= 1e-5 && yh > 1e-5 {
-                                let (_, b) = bisect_compiled_curve_above(fc, s_lo, s_hi, 1e-5);
-                                ov_lo = ov_lo.max(b);
-                            } else if yl > 1e-5 && yh <= 1e-5 {
-                                let (a, _) = bisect_compiled_curve_above(fc, s_lo, s_hi, 1e-5);
-                                ov_hi = ov_hi.min(a);
-                            }
-                        }
-                        if !sub_dead {
-                            for vc in inst_vols.iter().chain(&path_vols) {
-                                let yl = vc.eval(s_lo);
-                                let yh = vc.eval(s_hi);
-                                if !yl.is_finite() || !yh.is_finite() || (yl <= -79.5 && yh <= -79.5)
-                                {
-                                    sub_dead = true;
-                                    break;
-                                }
-                                if yl <= -79.5 && yh > -79.5 {
-                                    let (_, b) = bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                    ov_lo = ov_lo.max(b);
-                                } else if yl > -79.5 && yh <= -79.5 {
-                                    let (a, _) = bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                    ov_hi = ov_hi.min(a);
-                                }
-                            }
-                        }
-                        if sub_dead || ov_lo > ov_hi {
-                            continue;
-                        }
-                        let span = ov_hi - ov_lo;
-                        for k in 0..=4usize {
-                            let gx = if k == 0 {
-                                ov_lo
-                            } else if k == 4 {
-                                ov_hi
-                            } else {
-                                ov_lo + span * (k as f32 / 4.0)
-                            };
-                            if let Some(pt) = eval_3d(gx) {
-                                push_3d(&mut running, pt.with_seg(ov_lo, ov_hi));
-                            }
-                        }
-                        // Explicitly bisect the `+12.0412 dB` (`route_lin.min(4.0)`) route cap
-                        // corner when `path_db` crosses it on `[ov_lo, ov_hi]` (Sol R11 #3).
-                        if let (Some(p_lo), Some(p_hi)) = (eval_3d(ov_lo), eval_3d(ov_hi)) {
-                            let cap_target = ROUTE_CAP_DB - path.base_volume_db;
-                            if (p_lo.path_db < cap_target) != (p_hi.path_db < cap_target) {
-                                let inc = p_hi.path_db >= p_lo.path_db;
-                                let mut a = ov_lo;
-                                let mut b = ov_hi;
-                                for _ in 0..32 {
-                                    let mid = a + 0.5 * (b - a);
-                                    if mid <= a || mid >= b {
-                                        break;
-                                    }
-                                    if let Some(pm) = eval_3d(mid) {
-                                        let go_right = if inc {
-                                            pm.path_db < cap_target
-                                        } else {
-                                            pm.path_db > cap_target
-                                        };
-                                        if go_right {
-                                            a = mid;
-                                        } else {
-                                            b = mid;
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                for cx in [a, b] {
-                                    if let Some(pt) = eval_3d(cx) {
-                                        push_3d(&mut running, pt.with_seg(ov_lo, ov_hi));
-                                    }
-                                }
-                            }
-                        }
-                        // 14-step golden-section refinement inserts ONLY its final winning point.
-                        let path_base_db = path.base_volume_db;
-                        let mut refine_3d = |obj: &dyn Fn(LivePathPoint) -> f32| {
-                            const INV_PHI: f32 = 0.618_034;
-                            let mut gl = ov_lo;
-                            let mut gr = ov_hi;
-                            let mut c1 = gr - (gr - gl) * INV_PHI;
-                            let mut c2 = gl + (gr - gl) * INV_PHI;
-                            let mut best_pt: Option<LivePathPoint> = None;
-                            let mut best_val = f32::NEG_INFINITY;
-                            let mut eval_o = |x: f32| -> f32 {
-                                match eval_3d(x) {
-                                    Some(pt) => {
-                                        let v = obj(pt);
-                                        if v > best_val {
-                                            best_val = v;
-                                            best_pt = Some(pt);
-                                        }
-                                        v
-                                    }
-                                    None => f32::NEG_INFINITY,
-                                }
-                            };
-                            let mut s1 = eval_o(c1);
-                            let mut s2 = eval_o(c2);
-                            for _ in 0..14 {
-                                if (gr - gl) <= 1e-6 * gl.abs().max(gr.abs()).max(1.0) {
-                                    break;
-                                }
-                                if s1 < s2 {
-                                    gl = c1;
-                                    c1 = c2;
-                                    s1 = s2;
-                                    c2 = gl + (gr - gl) * INV_PHI;
-                                    s2 = eval_o(c2);
-                                } else {
-                                    gr = c2;
-                                    c2 = c1;
-                                    s2 = s1;
-                                    c1 = gr - (gr - gl) * INV_PHI;
-                                    s1 = eval_o(c1);
-                                }
-                            }
-                            if let Some(pt) = best_pt {
-                                push_3d(&mut running, pt.with_seg(ov_lo, ov_hi));
-                            }
-                        };
-                        if has_fade {
-                            refine_3d(&|pt| pt.fade);
-                        }
-                        if has_inst_db {
-                            refine_3d(&|pt| pt.inst_db);
-                        }
-                        if has_path_db {
-                            refine_3d(&|pt| pt.path_db);
-                        }
-                        if (has_fade && (has_inst_db || has_path_db)) || (has_inst_db && has_path_db)
-                        {
-                            refine_3d(&|pt| {
-                                pt.fade
-                                    * 10.0f32.powf((pt.inst_db + pt.path_db).clamp(-160.0, 40.0) / 20.0)
-                            });
-                            refine_3d(&|pt| {
-                                pt.fade
-                                    * db_to_linear(pt.inst_db.clamp(-80.0, 12.0))
-                                    * db_to_linear((path_base_db + pt.path_db).clamp(-80.0, 15.0))
-                                        .min(4.0)
-                            });
-                        }
-                    }
-                    if running.len() > MAX_PATH_3D_POINTS * 2 {
-                        running = prune_3d_pareto(running, MAX_PATH_3D_POINTS);
-                    }
-                }
-                prune_3d_pareto(running, MAX_PATH_3D_POINTS)
-            };
-
-        let mut base_bps: [Vec<f32>; 4] = Default::default();
-        for lp in plan.active.into_iter().take(plan.active_count).flatten() {
-            let bps = build_base_bps(lp);
-            plan.param_skylines[lp.index()] = solve_inst_skyline(lp, &bps);
-            base_bps[lp.index()] = bps;
-        }
-
-        // Order `plan.active[..active_count]` by ascending `param_skylines[lp].len()` so the
-        // LARGEST skyline is ALWAYS scheduled last and queried unthinned via `O(log P)` seg-tree!
-        let active_n = plan.active_count;
-        plan.active[..active_n].sort_by_key(|opt| {
-            opt.map_or(usize::MAX, |lp| plan.param_skylines[lp.index()].len())
-        });
-
-        if output_track.is_none() && !gain_paths.is_empty() {
-            plan.path_skylines = Vec::with_capacity(gain_paths.len());
-            for pi in 0..gain_paths.len() {
-                let mut per_lp: [Vec<LivePathPoint>; 4] = Default::default();
-                for lp in plan.active.into_iter().take(active_n).flatten() {
-                    per_lp[lp.index()] = solve_path_skyline_3d(lp, &base_bps[lp.index()], pi);
-                }
-                plan.path_skylines.push(per_lp);
-            }
-            // Joint `(2 + P)`-D Pareto frontier for multi-path additive sums (`active_n == 1`, `P >= 2`).
-            // Preserves every single-route peak, every shared mapped overlap peak (`joint_route_overlap`),
-            // every interior route-cap corner (`LINEAR_ROUTE_CAP`), and every weighted combination for
-            // arbitrary continuous fixed gains and any number of conditional paths (`WEIGHTED_CONDITIONAL_SUM`,
-            // `FOUR_CONDITIONAL_PATHS`) — scored once at RT with actual trigger-time `fixed_path_dbs`!
-            if active_n == 1
-                && gain_paths.len() >= 2
-                && let Some(lp) = plan.active[0]
-            {
-                let n_paths = gain_paths.len();
-                let bps = &base_bps[lp.index()];
-                let fades_lp: Vec<&CompiledBoundCurve> = fade_curves
-                    .iter()
-                    .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                    .collect();
-                let inst_vols_lp: Vec<&CompiledBoundCurve> = volume_db_curves
-                    .iter()
-                    .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                    .collect();
-                let path_live_curves: Vec<Vec<&CompiledBoundCurve>> = gain_paths
-                    .iter()
-                    .map(|gp| {
-                        gp.volume_db_curves
-                            .iter()
-                            .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                            .collect()
-                    })
-                    .collect();
-
-                let eval_joint = |x: f32, pdbs: &mut [f32]| -> Option<(f32, f32)> {
-                    let mut fade = 1.0f32;
-                    for fc in &fades_lp {
-                        fade *= sanitize_f32(fc.eval(x), 0.0).clamp(0.0, 1.0);
-                        if fade <= 1e-5 {
-                            return None;
-                        }
-                    }
-                    let mut inst_db = 0.0f32;
-                    for vc in &inst_vols_lp {
-                        let v = sanitize_f32(vc.eval(x), -80.0);
-                        if v <= -79.5 {
-                            return None;
-                        }
-                        inst_db += v;
-                    }
-                    let mut any_path = false;
-                    for (pi, gp) in gain_paths.iter().enumerate() {
-                        if gp.base_volume_db <= -79.5 {
-                            pdbs[pi] = f32::NEG_INFINITY;
-                            continue;
-                        }
-                        let mut live_db = 0.0f32;
-                        let mut p_muted = false;
-                        for vc in &path_live_curves[pi] {
-                            let v = sanitize_f32(vc.eval(x), -80.0);
-                            if v <= -79.5 {
-                                p_muted = true;
-                                break;
-                            }
-                            live_db += v;
-                        }
-                        if p_muted {
-                            pdbs[pi] = f32::NEG_INFINITY;
-                        } else {
-                            pdbs[pi] = live_db;
-                            any_path = true;
-                        }
-                    }
-                    any_path.then_some((fade, inst_db))
-                };
-
-                struct JointEntry {
-                    x: f32,
-                    fade: f32,
-                    inst_db: f32,
-                    seg_lo: f32,
-                    seg_hi: f32,
-                    pdbs: Vec<f32>,
-                }
-
-                let joint_dominates =
-                    |entries: &[JointEntry], fade_ub: f32, inst_ub: f32, path_ubs: &[f32]| -> bool {
-                        entries.iter().any(|q| {
-                            q.fade >= fade_ub
-                                && q.inst_db >= inst_ub
-                                && q.pdbs
-                                    .iter()
-                                    .zip(path_ubs)
-                                    .all(|(&qp, &up)| qp >= up)
-                        })
-                    };
-
-                let compact_joint = |mut entries: Vec<JointEntry>| -> Vec<JointEntry> {
-                    if entries.len() <= MAX_JOINT_ROUTE_POINTS {
-                        return entries;
-                    }
-                    entries.sort_by(|a, b| a.x.total_cmp(&b.x));
-                    let mut keep: Vec<usize> = Vec::with_capacity(MAX_JOINT_ROUTE_POINTS);
-                    let mut mark_best = |score: &dyn Fn(&JointEntry) -> f32| {
-                        if let Some((idx, _)) = entries
-                            .iter()
-                            .enumerate()
-                            .max_by(|(_, a), (_, b)| score(a).total_cmp(&score(b)))
-                        {
-                            keep.push(idx);
-                        }
-                    };
-                    mark_best(&|e| e.inst_db);
-                    mark_best(&|e| e.fade);
-                    for pi in 0..n_paths {
-                        mark_best(&|e| e.pdbs[pi]);
-                    }
-                    mark_best(&|e| {
-                        let rsum: f32 = gain_paths
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(pi, gp)| {
-                                let pdb = gp.base_volume_db + e.pdbs[pi];
-                                (e.pdbs[pi] > -79.5 && pdb > -79.5)
-                                    .then(|| db_to_linear(pdb.clamp(-80.0, 15.0)))
-                            })
-                            .sum();
-                        e.fade * db_to_linear(e.inst_db.clamp(-80.0, 12.0)) * rsum.min(4.0)
-                    });
-                    let rem = MAX_JOINT_ROUTE_POINTS.saturating_sub(keep.len());
-                    for s in 0..rem {
-                        keep.push((s * (entries.len() - 1)) / rem.max(1));
-                    }
-                    keep.sort_unstable();
-                    keep.dedup();
-                    keep.into_iter()
-                        .map(|idx| JointEntry {
-                            x: entries[idx].x,
-                            fade: entries[idx].fade,
-                            inst_db: entries[idx].inst_db,
-                            seg_lo: entries[idx].seg_lo,
-                            seg_hi: entries[idx].seg_hi,
-                            pdbs: entries[idx].pdbs.clone(),
-                        })
-                        .collect()
-                };
-
-                let mut joint_running: Vec<JointEntry> = Vec::with_capacity(32);
-                let mut scratch_pdbs = vec![f32::NEG_INFINITY; n_paths];
-                let insert_joint = |entries: &mut Vec<JointEntry>,
-                                    x: f32,
-                                    fade: f32,
-                                    inst_db: f32,
-                                    seg_lo: f32,
-                                    seg_hi: f32,
-                                    pdbs: &[f32]| {
-                    if !x.is_finite() || !fade.is_finite() || fade <= 1e-5 || !inst_db.is_finite() {
-                        return;
-                    }
-                    if entries.iter().any(|q| {
-                        q.fade >= fade
-                            && q.inst_db >= inst_db
-                            && q.pdbs.iter().zip(pdbs).all(|(&qp, &pp)| qp >= pp)
-                    }) {
-                        return;
-                    }
-                    entries.retain(|q| {
-                        !(fade >= q.fade
-                            && inst_db >= q.inst_db
-                            && pdbs.iter().zip(&q.pdbs).all(|(&pp, &qp)| pp >= qp))
-                    });
-                    entries.push(JointEntry {
-                        x,
-                        fade,
-                        inst_db,
-                        seg_lo,
-                        seg_hi,
-                        pdbs: pdbs.to_vec(),
-                    });
-                };
-
-                for &bp in bps {
-                    if let Some((f, idb)) = eval_joint(bp, &mut scratch_pdbs) {
-                        insert_joint(&mut joint_running, bp, f, idb, bp, bp, &scratch_pdbs);
-                    }
-                }
-                for per_lp in &plan.path_skylines {
-                    for pt3 in &per_lp[lp.index()] {
-                        if let Some((f, idb)) = eval_joint(pt3.x, &mut scratch_pdbs) {
-                            insert_joint(
-                                &mut joint_running,
-                                pt3.x,
-                                f,
-                                idb,
-                                pt3.seg_lo,
-                                pt3.seg_hi,
-                                &scratch_pdbs,
-                            );
-                        }
-                    }
-                }
-
-                let mut all_sum_curves: Vec<&CompiledBoundCurve> = Vec::new();
-                all_sum_curves.extend(fades_lp.iter().copied());
-                all_sum_curves.extend(inst_vols_lp.iter().copied());
-                for pcurves in &path_live_curves {
-                    all_sum_curves.extend(pcurves.iter().copied());
-                }
-                let all_sorted = all_sum_curves.iter().all(|c| c.curve_sorted);
-                let fade_rmqs: Vec<Option<MapRangeMax<'_>>> = fades_lp
-                    .iter()
-                    .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
-                    .collect();
-                let inst_rmqs: Vec<Option<MapRangeMax<'_>>> = inst_vols_lp
-                    .iter()
-                    .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
-                    .collect();
-                let path_rmqs: Vec<Vec<Option<MapRangeMax<'_>>>> = path_live_curves
-                    .iter()
-                    .map(|pcurves| {
-                        pcurves
-                            .iter()
-                            .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
-                            .collect()
-                    })
-                    .collect();
-
-                let default_rsum = |pdbs: &[f32]| -> f32 {
-                    let mut sum = 0.0f32;
-                    for (pi, gp) in gain_paths.iter().enumerate() {
-                        if pdbs[pi] > -79.5 {
-                            let pdb = gp.base_volume_db + pdbs[pi];
-                            if pdb > -79.5 {
-                                sum += db_to_linear(pdb.clamp(-80.0, 15.0));
-                            }
-                        }
-                    }
-                    sum
-                };
-
-                let mut seg_bps: Vec<f32> = Vec::new();
-                let mut curve_bps: Vec<f32> = Vec::new();
-                let mut merge_tmp: Vec<f32> = Vec::new();
-                let mut ub_pdbs = vec![f32::NEG_INFINITY; n_paths];
-                for win in bps.windows(2) {
-                    let x_lo = next_up_f32(win[0]);
-                    let x_hi = next_down_f32(win[1]);
-                    if x_lo > x_hi {
-                        continue;
-                    }
-                    if all_sorted {
-                        let mut f_ub = 1.0f32;
-                        let mut db_ub = 0.0f32;
-                        let mut dead = false;
-                        for (ci, fc) in fades_lp.iter().enumerate() {
-                            let yl = fc.eval_raw(x_lo);
-                            let yh = fc.eval_raw(x_hi);
-                            if !yl.is_finite() || !yh.is_finite() {
-                                dead = true;
-                                break;
-                            }
-                            let (ymin, ymax) = (yl.min(yh), yl.max(yh));
-                            let ub = match &fade_rmqs[ci] {
-                                Some(rmq) if ymin < ymax => {
-                                    rmq.upper_bound_and_best_knot(ymin, ymax).0
-                                }
-                                _ => fc.eval(x_lo).max(fc.eval(x_hi)),
-                            };
-                            f_ub *= sanitize_f32(ub, 0.0).clamp(0.0, 1.0);
-                            if f_ub <= 1e-5 {
-                                dead = true;
-                                break;
-                            }
-                        }
-                        if !dead {
-                            for (ci, vc) in inst_vols_lp.iter().enumerate() {
-                                let yl = vc.eval_raw(x_lo);
-                                let yh = vc.eval_raw(x_hi);
-                                if !yl.is_finite() || !yh.is_finite() {
-                                    dead = true;
-                                    break;
-                                }
-                                let (ymin, ymax) = (yl.min(yh), yl.max(yh));
-                                let ub = match &inst_rmqs[ci] {
-                                    Some(rmq) if ymin < ymax => {
-                                        rmq.upper_bound_and_best_knot(ymin, ymax).0
-                                    }
-                                    _ => vc.eval(x_lo).max(vc.eval(x_hi)),
-                                };
-                                let ubc = sanitize_f32(ub, -80.0);
-                                if ubc <= -79.5 {
-                                    dead = true;
-                                    break;
-                                }
-                                db_ub += ubc;
-                            }
-                        }
-                        if !dead {
-                            let mut any_path_ub = false;
-                            for (pi, gp) in gain_paths.iter().enumerate() {
-                                if gp.base_volume_db <= -79.5 {
-                                    ub_pdbs[pi] = f32::NEG_INFINITY;
-                                    continue;
-                                }
-                                let mut pdb_ub = 0.0f32;
-                                let mut p_dead = false;
-                                for (ci, vc) in path_live_curves[pi].iter().enumerate() {
-                                    let yl = vc.eval_raw(x_lo);
-                                    let yh = vc.eval_raw(x_hi);
-                                    if !yl.is_finite() || !yh.is_finite() {
-                                        p_dead = true;
-                                        break;
-                                    }
-                                    let (ymin, ymax) = (yl.min(yh), yl.max(yh));
-                                    let ub = match &path_rmqs[pi][ci] {
-                                        Some(rmq) if ymin < ymax => {
-                                            rmq.upper_bound_and_best_knot(ymin, ymax).0
-                                        }
-                                        _ => vc.eval(x_lo).max(vc.eval(x_hi)),
-                                    };
-                                    let ubc = sanitize_f32(ub, -80.0);
-                                    if ubc <= -79.5 {
-                                        p_dead = true;
-                                        break;
-                                    }
-                                    pdb_ub += ubc;
-                                }
-                                if p_dead {
-                                    ub_pdbs[pi] = f32::NEG_INFINITY;
-                                } else {
-                                    ub_pdbs[pi] = pdb_ub;
-                                    any_path_ub = true;
-                                }
-                            }
-                            if !any_path_ub || joint_dominates(&joint_running, f_ub, db_ub, &ub_pdbs) {
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
-                    }
-
-                    seg_bps.clear();
-                    seg_bps.push(x_lo);
-                    if x_hi > x_lo {
-                        seg_bps.push(x_hi);
-                    }
-                    for &c in &all_sum_curves {
-                        let seg = SortedCurveSeg::new(c, x_lo, x_hi);
-                        collect_seg_map_preimages(seg, x_lo, x_hi, &mut curve_bps);
-                        merge_sorted_dedup(&mut seg_bps, &curve_bps, &mut merge_tmp);
-                    }
-                    for &sx in &seg_bps {
-                        if let Some((f, idb)) = eval_joint(sx, &mut scratch_pdbs) {
-                            insert_joint(&mut joint_running, sx, f, idb, sx, sx, &scratch_pdbs);
-                        }
-                    }
-                    let inst_varies = inst_vols_lp.iter().any(|c| c.eval(x_lo) != c.eval(x_hi));
-                    let pure_linear_const_inst = fades_lp.is_empty()
-                        && all_sorted
-                        && !inst_varies
-                        && all_sum_curves.iter().all(|c| c.is_linear_at(x_lo));
-                    for swin in seg_bps.windows(2) {
-                        let s_lo = next_up_f32(swin[0]);
-                        let s_hi = next_down_f32(swin[1]);
-                        if s_lo > s_hi {
-                            continue;
-                        }
-                        let mut ov_lo = s_lo;
-                        let mut ov_hi = s_hi;
-                        let mut sub_dead = false;
-                        for fc in &fades_lp {
-                            let yl = fc.eval(s_lo);
-                            let yh = fc.eval(s_hi);
-                            if !yl.is_finite() || !yh.is_finite() || (yl <= 1e-5 && yh <= 1e-5) {
-                                sub_dead = true;
-                                break;
-                            }
-                            if yl <= 1e-5 && yh > 1e-5 {
-                                let (_, b) = bisect_compiled_curve_above(fc, s_lo, s_hi, 1e-5);
-                                ov_lo = ov_lo.max(b);
-                            } else if yl > 1e-5 && yh <= 1e-5 {
-                                let (a, _) = bisect_compiled_curve_above(fc, s_lo, s_hi, 1e-5);
-                                ov_hi = ov_hi.min(a);
-                            }
-                        }
-                        if !sub_dead {
-                            for vc in &inst_vols_lp {
-                                let yl = vc.eval(s_lo);
-                                let yh = vc.eval(s_hi);
-                                if !yl.is_finite() || !yh.is_finite() || (yl <= -79.5 && yh <= -79.5) {
-                                    sub_dead = true;
-                                    break;
-                                }
-                                if yl <= -79.5 && yh > -79.5 {
-                                    let (_, b) = bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                    ov_lo = ov_lo.max(b);
-                                } else if yl > -79.5 && yh <= -79.5 {
-                                    let (a, _) = bisect_compiled_curve_above(vc, s_lo, s_hi, -79.5);
-                                    ov_hi = ov_hi.min(a);
-                                }
-                            }
-                        }
-                        if sub_dead || ov_lo > ov_hi {
-                            continue;
-                        }
-                        // Sample exact per-path `-79.5 dB` unmute crossings inside `(ov_lo, ov_hi)`!
-                        for pcurves in &path_live_curves {
-                            for vc in pcurves {
-                                let yl = vc.eval(ov_lo);
-                                let yh = vc.eval(ov_hi);
-                                if yl.is_finite() && yh.is_finite() {
-                                    let cross = if yl <= -79.5 && yh > -79.5 {
-                                        Some(bisect_compiled_curve_above(vc, ov_lo, ov_hi, -79.5).1)
-                                    } else if yl > -79.5 && yh <= -79.5 {
-                                        Some(bisect_compiled_curve_above(vc, ov_lo, ov_hi, -79.5).0)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(cx) = cross
-                                        && let Some((f, idb)) = eval_joint(cx, &mut scratch_pdbs)
-                                    {
-                                        insert_joint(
-                                            &mut joint_running,
-                                            cx,
-                                            f,
-                                            idb,
-                                            ov_lo,
-                                            ov_hi,
-                                            &scratch_pdbs,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        if pure_linear_const_inst {
-                            for gx in [ov_lo, ov_hi] {
-                                if let Some((f, idb)) = eval_joint(gx, &mut scratch_pdbs) {
-                                    insert_joint(
-                                        &mut joint_running,
-                                        gx,
-                                        f,
-                                        idb,
-                                        ov_lo,
-                                        ov_hi,
-                                        &scratch_pdbs,
-                                    );
-                                }
-                            }
-                        } else {
-                            let span = ov_hi - ov_lo;
-                            for k in 0..=4usize {
-                                let gx = if k == 0 {
-                                    ov_lo
-                                } else if k == 4 {
-                                    ov_hi
-                                } else {
-                                    ov_lo + span * (k as f32 / 4.0)
-                                };
-                                if let Some((f, idb)) = eval_joint(gx, &mut scratch_pdbs) {
-                                    insert_joint(
-                                        &mut joint_running,
-                                        gx,
-                                        f,
-                                        idb,
-                                        ov_lo,
-                                        ov_hi,
-                                        &scratch_pdbs,
-                                    );
-                                }
-                            }
-                            // Bisect `default_route_sum(x) == 4.0` corner when `inst_db` varies
-                            // against rising routes (closes Sol R11 #3 `LINEAR_ROUTE_CAP two paths`)!
-                            let r_lo = eval_joint(ov_lo, &mut scratch_pdbs)
-                                .map_or(0.0, |_| default_rsum(&scratch_pdbs));
-                            let r_hi = eval_joint(ov_hi, &mut scratch_pdbs)
-                                .map_or(0.0, |_| default_rsum(&scratch_pdbs));
-                            if (r_lo < 4.0) != (r_hi < 4.0) {
-                                let inc = r_hi >= r_lo;
-                                let mut a = ov_lo;
-                                let mut b = ov_hi;
-                                for _ in 0..32 {
-                                    let mid = a + 0.5 * (b - a);
-                                    if mid <= a || mid >= b {
-                                        break;
-                                    }
-                                    let rm = eval_joint(mid, &mut scratch_pdbs)
-                                        .map_or(0.0, |_| default_rsum(&scratch_pdbs));
-                                    let go_right = if inc { rm < 4.0 } else { rm > 4.0 };
-                                    if go_right {
-                                        a = mid;
-                                    } else {
-                                        b = mid;
-                                    }
-                                }
-                                for cx in [a, b] {
-                                    if let Some((f, idb)) = eval_joint(cx, &mut scratch_pdbs) {
-                                        insert_joint(
-                                            &mut joint_running,
-                                            cx,
-                                            f,
-                                            idb,
-                                            ov_lo,
-                                            ov_hi,
-                                            &scratch_pdbs,
-                                        );
-                                    }
-                                }
-                            }
-                            // 14-step golden-section refinement on the default capped route product.
-                            const INV_PHI: f32 = 0.618_034;
-                            let mut gl = ov_lo;
-                            let mut gr = ov_hi;
-                            let mut c1 = gr - (gr - gl) * INV_PHI;
-                            let mut c2 = gl + (gr - gl) * INV_PHI;
-                            let mut best_x = None;
-                            let mut best_val = f32::NEG_INFINITY;
-                            let mut eval_cap = |x: f32| -> f32 {
-                                if let Some((f, idb)) = eval_joint(x, &mut scratch_pdbs) {
-                                    let v = f
-                                        * db_to_linear(idb.clamp(-80.0, 12.0))
-                                        * default_rsum(&scratch_pdbs).min(4.0);
-                                    if v > best_val {
-                                        best_val = v;
-                                        best_x = Some(x);
-                                    }
-                                    v
-                                } else {
-                                    f32::NEG_INFINITY
-                                }
-                            };
-                            let mut s1 = eval_cap(c1);
-                            let mut s2 = eval_cap(c2);
-                            for _ in 0..14 {
-                                if (gr - gl) <= 1e-6 * gl.abs().max(gr.abs()).max(1.0) {
-                                    break;
-                                }
-                                if s1 < s2 {
-                                    gl = c1;
-                                    c1 = c2;
-                                    s1 = s2;
-                                    c2 = gl + (gr - gl) * INV_PHI;
-                                    s2 = eval_cap(c2);
-                                } else {
-                                    gr = c2;
-                                    c2 = c1;
-                                    s2 = s1;
-                                    c1 = gr - (gr - gl) * INV_PHI;
-                                    s1 = eval_cap(c1);
-                                }
-                            }
-                            if let Some(bx) = best_x
-                                && let Some((f, idb)) = eval_joint(bx, &mut scratch_pdbs)
-                            {
-                                insert_joint(
-                                    &mut joint_running,
-                                    bx,
-                                    f,
-                                    idb,
-                                    ov_lo,
-                                    ov_hi,
-                                    &scratch_pdbs,
-                                );
-                            }
-                        }
-                    }
-                    if joint_running.len() > MAX_JOINT_ROUTE_POINTS * 2 {
-                        joint_running = compact_joint(joint_running);
-                    }
-                }
-                joint_running = compact_joint(joint_running);
-                plan.route_joint_pts = Vec::with_capacity(joint_running.len());
-                plan.route_joint_path_dbs = Vec::with_capacity(joint_running.len() * n_paths);
-                for entry in joint_running {
-                    let offset = plan.route_joint_path_dbs.len();
-                    plan.route_joint_path_dbs.extend_from_slice(&entry.pdbs);
-                    plan.route_joint_pts.push(LiveJointRoutePoint {
-                        x: entry.x,
-                        fade: entry.fade,
-                        inst_db: entry.inst_db,
-                        seg_lo: entry.seg_lo,
-                        seg_hi: entry.seg_hi,
-                        path_db_offset: offset,
-                    });
-                }
-            }
-        }
-        plan
-    }
-
-    #[inline]
-    fn eval_live_fade_at(&self, lp: LiveParam, x: f32) -> f32 {
-        let mut f = 1.0f32;
-        for fc in &self.fade_curves {
-            if LiveParam::from_name(fc.param_name()) == Some(lp) {
-                f *= sanitize_f32(fc.eval(x), 0.0).clamp(0.0, 1.0);
-                if f <= 1e-5 {
-                    return 0.0;
-                }
-            }
-        }
-        f
-    }
-
-    #[inline]
-    fn eval_live_inst_db_at(&self, lp: LiveParam, x: f32) -> f32 {
-        let mut db = 0.0f32;
-        for vc in &self.volume_db_curves {
-            if LiveParam::from_name(vc.param_name()) == Some(lp) {
-                let v = sanitize_f32(vc.eval(x), -80.0);
-                if v <= -79.5 {
-                    return f32::NEG_INFINITY;
-                }
-                db += v;
-            }
-        }
-        db
-    }
-
-    #[inline]
-    fn eval_weighted_route_sum_at(&self, lp: LiveParam, x: f32, fixed_path_dbs: &[f32]) -> f32 {
-        let mut sum = 0.0f32;
-        for (pi, path) in self.gain_paths.iter().enumerate() {
-            let fp = fixed_path_dbs.get(pi).copied().unwrap_or(f32::NEG_INFINITY);
-            if fp <= -79.5 {
-                continue;
-            }
-            let mut pdb = fp;
-            let mut muted = false;
-            for vc in &path.volume_db_curves {
-                if LiveParam::from_name(vc.param_name()) == Some(lp) {
-                    let v = sanitize_f32(vc.eval(x), -80.0);
-                    if v <= -79.5 {
-                        muted = true;
+                    if !lp_alive {
+                        path_dead = true;
                         break;
                     }
-                    pdb += v;
+                    total_live_ub += lp_max_db;
                 }
-            }
-            if !muted && pdb > -79.5 {
-                sum += db_to_linear(pdb.clamp(-80.0, 15.0));
+                bounds.path_live_ub.push((!path_dead).then_some(total_live_ub));
             }
         }
-        sum
+        bounds
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_bisect_fade_gate_rt(
-        &self,
-        variant_idx: usize,
-        p: &FmodEvalParams,
-        extra_gain: f32,
-        lp: LiveParam,
-        fixed_fade: f32,
-        x_a: f32,
-        x_b: f32,
-    ) -> bool {
-        if !x_a.is_finite() || !x_b.is_finite() || x_a == x_b {
-            return false;
-        }
-        let fa = fixed_fade * self.eval_live_fade_at(lp, x_a);
-        let fb = fixed_fade * self.eval_live_fade_at(lp, x_b);
-        let (mut lo, mut hi) = if fa <= 1e-5 && fb > 1e-5 {
-            (x_a, x_b)
-        } else if fb <= 1e-5 && fa > 1e-5 {
-            (x_b, x_a)
-        } else {
-            return false;
-        };
-        let x_aud_end = hi;
-        for _ in 0..32 {
-            let mid = lo + 0.5 * (hi - lo);
-            if mid == lo || mid == hi {
-                break;
-            }
-            if fixed_fade * self.eval_live_fade_at(lp, mid) > 1e-5 {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        for cand_x in [
-            hi,
-            hi + 0.25 * (x_aud_end - hi),
-            hi + 0.5 * (x_aud_end - hi),
-        ] {
-            let mut vp = *p;
-            lp.set(&mut vp, cand_x);
-            if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_bisect_sat_db_rt(
-        &self,
-        variant_idx: usize,
-        p: &FmodEvalParams,
-        extra_gain: f32,
-        lp: LiveParam,
-        fixed_db: f32,
-        x_a: f32,
-        x_b: f32,
-    ) -> bool {
-        if !x_a.is_finite() || !x_b.is_finite() || x_a == x_b {
-            return false;
-        }
-        let da = fixed_db + self.eval_live_inst_db_at(lp, x_a);
-        let db = fixed_db + self.eval_live_inst_db_at(lp, x_b);
-        let (mut lo, mut hi) = if da < 12.0 && db >= 12.0 {
-            (x_a, x_b)
-        } else if db < 12.0 && da >= 12.0 {
-            (x_b, x_a)
-        } else {
-            return false;
-        };
-        for _ in 0..32 {
-            let mid = lo + 0.5 * (hi - lo);
-            if mid == lo || mid == hi {
-                break;
-            }
-            if fixed_db + self.eval_live_inst_db_at(lp, mid) >= 12.0 {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        for cand_x in [lo, hi] {
-            let mut vp = *p;
-            lp.set(&mut vp, cand_x);
-            if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_bisect_route_cap_rt(
-        &self,
-        variant_idx: usize,
-        p: &FmodEvalParams,
-        extra_gain: f32,
-        lp: LiveParam,
-        fixed_path_dbs: &[f32],
-        x_a: f32,
-        x_b: f32,
-    ) -> bool {
-        if !x_a.is_finite() || !x_b.is_finite() || x_a == x_b {
-            return false;
-        }
-        let ra = self.eval_weighted_route_sum_at(lp, x_a, fixed_path_dbs);
-        let rb = self.eval_weighted_route_sum_at(lp, x_b, fixed_path_dbs);
-        let (mut lo, mut hi) = if ra < 4.0 && rb >= 4.0 {
-            (x_a, x_b)
-        } else if rb < 4.0 && ra >= 4.0 {
-            (x_b, x_a)
-        } else {
-            return false;
-        };
-        for _ in 0..32 {
-            let mid = lo + 0.5 * (hi - lo);
-            if mid == lo || mid == hi {
-                break;
-            }
-            if self.eval_weighted_route_sum_at(lp, mid, fixed_path_dbs) >= 4.0 {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        for cand_x in [lo, hi] {
-            let mut vp = *p;
-            lp.set(&mut vp, cand_x);
-            if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Runs the zero-allocation Pareto DP over instrument-level `Skyline2d`s.
-    /// - Exact `O(1)` global box + unclamped `f64` separable-product short-circuit with tight `4 ppm`
-    ///   `f32` guard (rejects both `wide_timing` and near-threshold `rt_branch_budget` in `~0.15 µs`).
-    /// - For `active_count == 1`: exact `O(log P)` unthinned query + `f32` tie-break (`for_each_near_prod`)
-    ///   + exact continuous RT boundary bisection (`SMOOTH_FIXED_FADE_GATE` / `+12 dB` sat).
-    /// - For `active_count == 2`: zero-alloc `O(N0 + N1)` two-pointer + monotone-deque sweep over
-    ///   pre-allocated `rt_deque` (zero binary searches, zero thinning loss, `< 30 µs` even 1 ULP below floor!).
-    /// - For `active_count >= 3`: stack-array Pareto DP (`MAX_RT_STEP_POINTS = 48`) with exact
-    ///   unthinned `O(log P)` query + `f32` tie-break on the largest/final skyline.
-    #[allow(clippy::too_many_arguments)]
-    fn test_inst_skylines_rt(
-        &self,
-        variant_idx: usize,
-        p: &FmodEvalParams,
-        extra_gain: f32,
-        fixed_fade: f32,
-        fixed_db: f32,
-        rt_deque: &mut Vec<usize>,
-    ) -> bool {
-        let active_count = self.live_witness_plan.active_count;
-        if active_count == 0 {
-            return false;
-        }
-        let mut global_max_db = fixed_db;
-        let mut global_max_fade = fixed_fade;
-        let mut global_prod = 10.0f64.powf(fixed_db as f64 / 20.0) * (fixed_fade as f64);
-        for lp in self
-            .live_witness_plan
-            .active
-            .into_iter()
-            .take(active_count)
-            .flatten()
-        {
-            let sky = &self.live_witness_plan.param_skylines[lp.index()];
-            if sky.is_empty() {
-                return false;
-            }
-            global_max_db += sky.pts[0].db;
-            global_max_fade *= sky.pts[sky.pts.len() - 1].fade;
-            global_prod *= sky.range_max_prod(0, sky.len());
-        }
-        if global_max_db <= -79.5 || global_max_fade <= 1e-5 {
-            return false;
-        }
-        // Sound `O(1)` global box + unclamped `f64` separable-product upper bound (`4 ppm` guard
-        // covers worst-case `f32` `powf`/mul rounding while rejecting `50 ppm` `rt_branch_budget` in O(1)!).
-        let box_ub = (db_to_linear(global_max_db.clamp(-80.0, 12.0)) as f64)
-            * (global_max_fade as f64)
-            * (extra_gain as f64);
-        let prod_ub = global_prod * (extra_gain as f64);
-        if (box_ub.is_finite() && box_ub * F32_UB_GUARD <= 1e-5)
-            || (prod_ub.is_finite() && prod_ub * F32_UB_GUARD <= 1e-5)
-        {
-            return false;
-        }
-
-        if active_count == 1
-            && let Some(lp0) = self.live_witness_plan.active[0]
-        {
-            let sky0 = &self.live_witness_plan.param_skylines[lp0.index()];
-            let k = sky0.pts.partition_point(|pt| fixed_db + pt.db > -79.5);
-            let fade_lo_all = sky0.pts.partition_point(|pt| fixed_fade * pt.fade <= 1e-5);
-            let fade_lo = fade_lo_all.min(k);
-            let sat = sky0.pts[..k].partition_point(|pt| fixed_db + pt.db >= 12.0);
-            if fade_lo < k {
-                if sat > fade_lo {
-                    let cand = sky0.pts[sat - 1];
-                    let mut vp = *p;
-                    lp0.set(&mut vp, cand.x);
-                    if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                        return true;
-                    }
-                }
-                let lin_lo = sat.max(fade_lo);
-                if let Some(best_idx) = sky0.range_max_prod_idx(lin_lo, k) {
-                    let cand = sky0.pts[best_idx];
-                    let mut vp = *p;
-                    lp0.set(&mut vp, cand.x);
-                    if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                        return true;
-                    }
-                    // Sol R11 #6: if the `f64` winner sits within `5 ppm` of `1e-5`, an `f32`
-                    // runner-up can beat it by 1+ ULP under `f32` playback -> scan near-threshold
-                    // leaves in `seg_tree` using the exact `f32` formula!
-                    let fixed_lin_eg = 10.0f64.powf(fixed_db as f64 / 20.0)
-                        * (fixed_fade as f64)
-                        * (extra_gain as f64);
-                    if fixed_lin_eg.is_finite() && fixed_lin_eg > 0.0 {
-                        let best_g64 = fixed_lin_eg * sky0.leaf_prod(best_idx);
-                        if best_g64 >= 1e-5 * F32_TIE_BAND {
-                            let min_prod = (1e-5 * F32_TIE_BAND) / fixed_lin_eg;
-                            let mut budget = sky0.len();
-                            if sky0.for_each_near_prod(lin_lo, k, min_prod, &mut budget, &mut |idx| {
-                                if idx == best_idx {
-                                    return false;
-                                }
-                                let pt = sky0.pts[idx];
-                                let g32 = db_to_linear((fixed_db + pt.db).clamp(-80.0, 12.0))
-                                    * (fixed_fade * pt.fade)
-                                    * extra_gain;
-                                if g32 > 1e-5 {
-                                    let mut vp2 = *p;
-                                    lp0.set(&mut vp2, pt.x);
-                                    return self.eval_gain(variant_idx, &vp2, extra_gain) > 1e-5;
-                                }
-                                false
-                            }) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            // Sol R11 #5 (`SMOOTH_FIXED_FADE_GATE`): exact RT continuous boundary bisection along
-            // same-segment brackets `(hi_db_x, hi_fade_x)` at the trigger-time fade gate & +12 dB cap!
-            if fade_lo_all < sky0.len() {
-                let pt = sky0.pts[fade_lo_all];
-                if self.try_bisect_fade_gate_rt(
-                    variant_idx,
-                    p,
-                    extra_gain,
-                    lp0,
-                    fixed_fade,
-                    pt.hi_db_x,
-                    pt.x,
-                ) {
-                    return true;
-                }
-            }
-            if fade_lo_all > 0 {
-                let pt = sky0.pts[fade_lo_all - 1];
-                if self.try_bisect_fade_gate_rt(
-                    variant_idx,
-                    p,
-                    extra_gain,
-                    lp0,
-                    fixed_fade,
-                    pt.x,
-                    pt.hi_fade_x,
-                ) {
-                    return true;
-                }
-            }
-            if sat > 0 && sat < k {
-                let pt_s = sky0.pts[sat - 1];
-                let pt_l = sky0.pts[sat];
-                if self.try_bisect_sat_db_rt(
-                    variant_idx,
-                    p,
-                    extra_gain,
-                    lp0,
-                    fixed_db,
-                    pt_s.x,
-                    pt_s.hi_fade_x,
-                ) || self.try_bisect_sat_db_rt(
-                    variant_idx,
-                    p,
-                    extra_gain,
-                    lp0,
-                    fixed_db,
-                    pt_l.hi_db_x,
-                    pt_l.x,
-                ) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        if active_count == 2
-            && let (Some(lp0), Some(lp1)) = (
-                self.live_witness_plan.active[0],
-                self.live_witness_plan.active[1],
-            )
-        {
-            let sky0 = &self.live_witness_plan.param_skylines[lp0.index()];
-            let sky1 = &self.live_witness_plan.param_skylines[lp1.index()];
-            let n0 = sky0.len();
-            let n1 = sky1.len();
-            let fixed_lin_unclamped =
-                10.0f64.powf(fixed_db as f64 / 20.0) * (fixed_fade as f64) * (extra_gain as f64);
-            let sat_lin_12 = db_to_linear(12.0);
-            // Exact zero-alloc `O(N0 + N1)` two-pointer + monotone-deque sweep over `sky0` x `sky1`
-            // (zero binary searches, zero thinning loss, `< 30 µs` even 2 ppm below the floor!).
-            rt_deque.clear();
-            let mut head = 0usize;
-            let mut k1 = n1;
-            let mut sat1 = n1;
-            let mut fade_lo1 = n1;
-            let mut next_enter = n1;
-            let mut tie_probes_left = 256usize;
-            let mut best_fade_miss: Option<(f32, usize, usize)> = None;
-
-            for i in 0..n0 {
-                let pt0 = sky0.pts[i];
-                let f0 = fixed_fade * pt0.fade;
-                if f0 <= 1e-5 {
-                    continue;
-                }
-                let d0 = fixed_db + pt0.db;
-                while k1 > 0 && d0 + sky1.pts[k1 - 1].db <= -79.5 {
-                    k1 -= 1;
-                }
-                if k1 == 0 {
-                    break;
-                }
-                while sat1 > 0 && d0 + sky1.pts[sat1 - 1].db < 12.0 {
-                    sat1 -= 1;
-                }
-                while fade_lo1 > 0 && f0 * sky1.pts[fade_lo1 - 1].fade > 1e-5 {
-                    fade_lo1 -= 1;
-                }
-                if fade_lo1 >= k1 {
-                    continue;
-                }
-                if sat1 > fade_lo1 {
-                    let cand = sky1.pts[sat1 - 1];
-                    if sat_lin_12 * (f0 * cand.fade) * extra_gain > 1e-5 * (1.0 - 5.0e-7) {
-                        let mut vp = *p;
-                        lp0.set(&mut vp, pt0.x);
-                        lp1.set(&mut vp, cand.x);
-                        if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                            return true;
-                        }
-                    }
-                }
-                let lin_lo1 = sat1.max(fade_lo1);
-                if lin_lo1 < k1 {
-                    if next_enter > k1 {
-                        next_enter = k1;
-                    }
-                    while next_enter > lin_lo1 {
-                        next_enter -= 1;
-                        let j = next_enter;
-                        let pj = sky1.leaf_prod(j);
-                        while rt_deque.len() > head
-                            && sky1.leaf_prod(rt_deque[rt_deque.len() - 1]) <= pj
-                        {
-                            rt_deque.pop();
-                        }
-                        rt_deque.push(j);
-                    }
-                    while head < rt_deque.len() && rt_deque[head] >= k1 {
-                        head += 1;
-                    }
-                    if head < rt_deque.len() {
-                        let best_j = rt_deque[head];
-                        let cand = sky1.pts[best_j];
-                        let f = f0 * cand.fade;
-                        let d = d0 + cand.db;
-                        if db_to_linear(d.clamp(-80.0, 12.0)) * f * extra_gain > 1e-5 * (1.0 - 5.0e-7)
-                        {
-                            let mut vp = *p;
-                            lp0.set(&mut vp, pt0.x);
-                            lp1.set(&mut vp, cand.x);
-                            if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                                return true;
-                            }
-                        } else if tie_probes_left > 0 && fixed_lin_unclamped.is_finite() {
-                            let p0 = sky0.leaf_prod(i);
-                            let pair_g64 = fixed_lin_unclamped * p0 * sky1.leaf_prod(best_j);
-                            if pair_g64 >= 1e-5 * F32_TIE_BAND && fixed_lin_unclamped * p0 > 0.0 {
-                                let min_p1 = (1e-5 * F32_TIE_BAND) / (fixed_lin_unclamped * p0);
-                                if sky1.for_each_near_prod(
-                                    lin_lo1,
-                                    k1,
-                                    min_p1,
-                                    &mut tie_probes_left,
-                                    &mut |idx| {
-                                        if idx == best_j {
-                                            return false;
-                                        }
-                                        let q = sky1.pts[idx];
-                                        let g32 = db_to_linear((d0 + q.db).clamp(-80.0, 12.0))
-                                            * (f0 * q.fade)
-                                            * extra_gain;
-                                        if g32 > 1e-5 {
-                                            let mut vp = *p;
-                                            lp0.set(&mut vp, pt0.x);
-                                            lp1.set(&mut vp, q.x);
-                                            return self.eval_gain(variant_idx, &vp, extra_gain)
-                                                > 1e-5;
-                                        }
-                                        false
-                                    },
-                                ) {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-                // Track strongest fade-gate boundary near-miss for 1-shot RT bisection.
-                if fade_lo1 > 0 && fade_lo1 < k1 {
-                    let miss_ub = db_to_linear((d0 + sky1.pts[fade_lo1 - 1].db).clamp(-80.0, 12.0))
-                        * (f0 * sky1.pts[fade_lo1].fade)
-                        * extra_gain;
-                    if miss_ub > 1e-5
-                        && best_fade_miss.is_none_or(|(prev_ub, _, _)| miss_ub > prev_ub)
-                    {
-                        best_fade_miss = Some((miss_ub, i, fade_lo1));
-                    }
-                }
-            }
-            if let Some((_, mi, mf)) = best_fade_miss {
-                let pt0 = sky0.pts[mi];
-                let mut p_fix = *p;
-                lp0.set(&mut p_fix, pt0.x);
-                let f0 = fixed_fade * pt0.fade;
-                let pt_hi = sky1.pts[mf];
-                let pt_lo = sky1.pts[mf - 1];
-                if self.try_bisect_fade_gate_rt(
-                    variant_idx,
-                    &p_fix,
-                    extra_gain,
-                    lp1,
-                    f0,
-                    pt_hi.hi_db_x,
-                    pt_hi.x,
-                ) || self.try_bisect_fade_gate_rt(
-                    variant_idx,
-                    &p_fix,
-                    extra_gain,
-                    lp1,
-                    f0,
-                    pt_lo.x,
-                    pt_lo.hi_fade_x,
-                ) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        let base_coords = [p.distance_m, p.cone_angle_deg, p.car_speed_kmh, p.rpms];
-        let mut cur = [RtParetoState {
-            fade: fixed_fade,
-            db: fixed_db,
-            coords: base_coords,
-        }; MAX_RT_DP_FRONTIER];
-        let mut cur_len = 1usize;
-        let mut next = [RtParetoState {
-            fade: 0.0,
-            db: -160.0,
-            coords: base_coords,
-        }; MAX_RT_DP_FRONTIER * MAX_RT_STEP_POINTS];
-
-        for step in 0..active_count {
-            let Some(lp) = self.live_witness_plan.active[step] else {
-                break;
-            };
-            let sky = &self.live_witness_plan.param_skylines[lp.index()];
-            let is_last = step + 1 == active_count;
-            if is_last {
-                // Exact `O(log P)` unthinned query on the largest/final skyline with BOTH gates
-                // + `f32` tie-break scan on knife-edge candidates!
-                let mut tie_budget = 256usize;
-                for state in &cur[..cur_len] {
-                    let k = sky.pts.partition_point(|pt| state.db + pt.db > -79.5);
-                    if k == 0 {
-                        continue;
-                    }
-                    let fade_lo = sky.pts[..k].partition_point(|pt| state.fade * pt.fade <= 1e-5);
-                    if fade_lo >= k {
-                        continue;
-                    }
-                    let sat = sky.pts[..k].partition_point(|pt| state.db + pt.db >= 12.0);
-                    if sat > fade_lo {
-                        let cand = sky.pts[sat - 1];
-                        let mut coords = state.coords;
-                        coords[lp.index()] = cand.x;
-                        let mut vp = *p;
-                        vp.distance_m = coords[0];
-                        vp.cone_angle_deg = coords[1];
-                        vp.car_speed_kmh = coords[2];
-                        vp.rpms = coords[3];
-                        if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                            return true;
-                        }
-                    }
-                    let lin_lo = sat.max(fade_lo);
-                    if let Some(best_idx) = sky.range_max_prod_idx(lin_lo, k) {
-                        let cand = sky.pts[best_idx];
-                        let mut coords = state.coords;
-                        coords[lp.index()] = cand.x;
-                        let mut vp = *p;
-                        vp.distance_m = coords[0];
-                        vp.cone_angle_deg = coords[1];
-                        vp.car_speed_kmh = coords[2];
-                        vp.rpms = coords[3];
-                        if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                            return true;
-                        }
-                        let st_lin = 10.0f64.powf(state.db as f64 / 20.0)
-                            * (state.fade as f64)
-                            * (extra_gain as f64);
-                        if tie_budget > 0
-                            && st_lin.is_finite()
-                            && st_lin > 0.0
-                            && st_lin * sky.leaf_prod(best_idx) >= 1e-5 * F32_TIE_BAND
-                        {
-                            let min_p = (1e-5 * F32_TIE_BAND) / st_lin;
-                            if sky.for_each_near_prod(lin_lo, k, min_p, &mut tie_budget, &mut |idx| {
-                                if idx == best_idx {
-                                    return false;
-                                }
-                                let pt = sky.pts[idx];
-                                let g32 = db_to_linear((state.db + pt.db).clamp(-80.0, 12.0))
-                                    * (state.fade * pt.fade)
-                                    * extra_gain;
-                                if g32 > 1e-5 {
-                                    let mut c2 = state.coords;
-                                    c2[lp.index()] = pt.x;
-                                    let mut vp2 = *p;
-                                    vp2.distance_m = c2[0];
-                                    vp2.cone_angle_deg = c2[1];
-                                    vp2.car_speed_kmh = c2[2];
-                                    vp2.rpms = c2[3];
-                                    return self.eval_gain(variant_idx, &vp2, extra_gain) > 1e-5;
-                                }
-                                false
-                            }) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                return false;
-            }
-
-            let mut step_idxs = [0usize; MAX_RT_STEP_POINTS];
-            let step_len = sky.select_step_indices(&mut step_idxs);
-            let mut nlen = 0usize;
-            for state in &cur[..cur_len] {
-                for &idx in &step_idxs[..step_len] {
-                    let pt = sky.pts[idx];
-                    let f = state.fade * pt.fade;
-                    if f <= 1e-5 {
-                        continue;
-                    }
-                    let mut coords = state.coords;
-                    coords[lp.index()] = pt.x;
-                    if nlen < next.len() {
-                        next[nlen] = RtParetoState {
-                            fade: f,
-                            db: state.db + pt.db,
-                            coords,
-                        };
-                        nlen += 1;
-                    }
-                }
-            }
-            if nlen == 0 {
-                return false;
-            }
-            cur_len = prune_rt_pareto_states(&mut next, nlen);
-            cur[..cur_len].copy_from_slice(&next[..cur_len]);
-        }
-        false
-    }
-
-    /// Zero-allocation stack-array 3D Pareto DP for one unmuted `gain_paths[pi]`, checking the
-    /// independent `common_db > -79.5` and `path_db > -79.5` mute gates separately (Sol R8 #2b).
-    #[allow(clippy::too_many_arguments)]
-    fn test_path_skyline_3d_rt(
-        &self,
-        variant_idx: usize,
-        p: &FmodEvalParams,
-        extra_gain: f32,
-        fixed_fade: f32,
-        fixed_inst_db: f32,
-        fixed_path_db: f32,
-        per_lp: &[Vec<LivePathPoint>; 4],
-    ) -> bool {
-        let active_count = self.live_witness_plan.active_count;
-        if active_count == 0 {
-            return false;
-        }
-        for lp in self
-            .live_witness_plan
-            .active
-            .into_iter()
-            .take(active_count)
-            .flatten()
-        {
-            if per_lp[lp.index()].is_empty() {
-                return false;
-            }
-        }
-        let base_coords = [p.distance_m, p.cone_angle_deg, p.car_speed_kmh, p.rpms];
-        let mut cur = [RtPathState {
-            fade: fixed_fade,
-            inst_db: fixed_inst_db,
-            path_db: fixed_path_db,
-            coords: base_coords,
-        }; MAX_RT_DP_FRONTIER];
-        let mut cur_len = 1usize;
-        let mut next = [RtPathState {
-            fade: 0.0,
-            inst_db: -160.0,
-            path_db: -160.0,
-            coords: base_coords,
-        }; MAX_RT_DP_FRONTIER * MAX_RT_STEP_POINTS];
-
-        for step in 0..active_count {
-            let Some(lp) = self.live_witness_plan.active[step] else {
-                break;
-            };
-            let pts = &per_lp[lp.index()];
-            let is_last = step + 1 == active_count;
-            if is_last {
-                // Fast scalar pre-score across ALL 3D Pareto points (no curve evals!) before
-                // verifying concrete `self.eval_gain` on winning witness candidates.
-                for state in &cur[..cur_len] {
-                    let mut best_approx = 0.0f32;
-                    let mut best_coords = state.coords;
-                    for pt in pts {
-                        let f = state.fade * pt.fade;
-                        if f <= 1e-5 {
-                            continue;
-                        }
-                        let c_db = state.inst_db + pt.inst_db;
-                        let p_db = state.path_db + pt.path_db;
-                        if c_db <= -79.5 || p_db <= -79.5 {
-                            continue;
-                        }
-                        let approx = db_to_linear(c_db.clamp(-80.0, 12.0))
-                            * db_to_linear(p_db.clamp(-80.0, 15.0)).min(4.0)
-                            * f
-                            * extra_gain;
-                        if approx > best_approx {
-                            best_approx = approx;
-                            best_coords = state.coords;
-                            best_coords[lp.index()] = pt.x;
-                        }
-                    }
-                    if best_approx > 1e-5 {
-                        let mut vp = *p;
-                        vp.distance_m = best_coords[0];
-                        vp.cone_angle_deg = best_coords[1];
-                        vp.car_speed_kmh = best_coords[2];
-                        vp.rpms = best_coords[3];
-                        if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-
-            let step_len = pts.len().min(MAX_RT_STEP_POINTS);
-            let mut nlen = 0usize;
-            for state in &cur[..cur_len] {
-                for s in 0..step_len {
-                    let idx = if pts.len() <= MAX_RT_STEP_POINTS {
-                        s
-                    } else {
-                        (s * (pts.len() - 1)) / (step_len - 1)
-                    };
-                    let pt = pts[idx];
-                    let f = state.fade * pt.fade;
-                    if f <= 1e-5 {
-                        continue;
-                    }
-                    let mut coords = state.coords;
-                    coords[lp.index()] = pt.x;
-                    if nlen < next.len() {
-                        next[nlen] = RtPathState {
-                            fade: f,
-                            inst_db: state.inst_db + pt.inst_db,
-                            path_db: state.path_db + pt.path_db,
-                            coords,
-                        };
-                        nlen += 1;
-                    }
-                }
-            }
-            if nlen == 0 {
-                return false;
-            }
-            cur_len = prune_rt_path_states(&mut next, nlen);
-            cur[..cur_len].copy_from_slice(&next[..cur_len]);
-        }
-        false
-    }
-
-    /// True iff there exists a concrete reachable live-parameter assignment `(distance_m,
-    /// cone_angle_deg, car_speed_kmh, rpms)` within `[0,1500] x [0,180] x [0,500] x [0,20000]`
-    /// where `self.eval_gain(variant_idx, &vp_witness, extra_gain) > 1e-5`.
+    /// Sound `O(1)`, zero-allocation upper-bound admission check for virtual voices on
+    /// `FmodDiscreteRuntime::trigger`.
     ///
-    /// Runs with zero RT heap allocations (reusing load-time pre-allocated `rt_deque` and
-    /// `rt_fixed_path_dbs`) and is **sound by construction** (only returns `true` after directly
-    /// verifying `self.eval_gain(variant_idx, &vp_witness, extra_gain) > 1e-5`).
+    /// Returns `false` ONLY when it is mathematically impossible for any reachable assignment of
+    /// `(distance_m, cone_angle_deg, car_speed_kmh, rpms)` in `[0,1500] x [0,180] x [0,500] x [0,20000]`
+    /// to make `self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5`.
     fn can_become_audible_on_listener_update(
         &self,
         variant_idx: usize,
         p: &FmodEvalParams,
         extra_gain: f32,
-        rt_deque: &mut Vec<usize>,
-        rt_fixed_path_dbs: &mut [f32],
     ) -> bool {
-        if self.live_witness_plan.active_count == 0 {
+        if !self.live_bounds.has_any_live_param {
             return false;
         }
         let Some(chosen) = self.variants.get(variant_idx) else {
@@ -5124,7 +1797,6 @@ impl DiscreteRuntimeInstrument {
         if self.base_volume_db <= -79.5 || chosen.volume_db <= -79.5 {
             return false;
         }
-        // Accumulate fixed (non-live) fades and volume dB once.
         let mut fixed_fade = 1.0f32;
         for fc in &self.fade_curves {
             if LiveParam::from_name(fc.param_name()).is_none() {
@@ -5145,179 +1817,82 @@ impl DiscreteRuntimeInstrument {
             }
         }
 
-        if self.output_track.is_some() || self.gain_paths.is_empty() {
-            if self.output_track.is_none() && self.has_authored_routing {
+        let mut max_db = fixed_db;
+        let mut max_fade = fixed_fade;
+        let mut max_prod = if fixed_db.is_finite() && fixed_db.abs() < 5000.0 {
+            10.0f64.powf(fixed_db as f64 / 20.0) * (fixed_fade as f64)
+        } else {
+            f64::INFINITY
+        };
+        for bound_opt in self.live_bounds.inst_bounds {
+            let Some(b) = bound_opt else {
                 return false;
+            };
+            max_db += b.max_db;
+            max_fade *= b.max_fade;
+            if max_prod.is_finite() && b.max_prod.is_finite() {
+                max_prod *= b.max_prod;
+            } else {
+                max_prod = f64::INFINITY;
             }
-            return self.test_inst_skylines_rt(
-                variant_idx,
-                p,
-                extra_gain,
-                fixed_fade,
-                fixed_db,
-                rt_deque,
-            );
+        }
+        if max_db <= -79.5 || max_fade <= 1e-5 {
+            return false;
         }
 
-        // Unattached `gain_paths` routing: record exact trigger-time `fixed_path_dbs[pi]` for
-        // every path (`NEG_INFINITY` if muted) and test each unmuted path via its 3D skyline!
-        let n_paths = self.gain_paths.len();
-        let fixed_slice = &mut rt_fixed_path_dbs[..n_paths];
-        for (pi, path) in self.gain_paths.iter().enumerate() {
-            let mut fixed_path_db = path.base_volume_db;
-            let mut p_muted = fixed_path_db <= -79.5;
-            if !p_muted {
-                for vc in &path.volume_db_curves {
-                    if LiveParam::from_name(vc.param_name()).is_none() {
-                        let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
-                        if db <= -79.5 {
-                            p_muted = true;
-                            break;
-                        }
-                        fixed_path_db += db;
-                    }
-                }
+        let route_ub = if self.output_track.is_some() {
+            1.0f64
+        } else if self.gain_paths.is_empty() {
+            if self.has_authored_routing {
+                return false;
             }
-            if p_muted {
-                fixed_slice[pi] = f32::NEG_INFINITY;
-                continue;
-            }
-            fixed_slice[pi] = fixed_path_db;
-            if let Some(per_lp) = self.live_witness_plan.path_skylines.get(pi)
-                && self.test_path_skyline_3d_rt(
-                    variant_idx,
-                    p,
-                    extra_gain,
-                    fixed_fade,
-                    fixed_db,
-                    fixed_path_db,
-                    per_lp,
-                )
-            {
-                return true;
-            }
-        }
-        // Single-path RT shifted route-cap / fade-gate bisection fallback when `active_count == 1`.
-        if self.live_witness_plan.active_count == 1
-            && let Some(lp) = self.live_witness_plan.active[0]
-        {
-            let mut tried_segs = [(f32::NAN, f32::NAN); 16];
-            let mut tried_len = 0usize;
-            for (pi, per_lp) in self.live_witness_plan.path_skylines.iter().enumerate() {
-                if fixed_slice[pi] <= -79.5 {
+            1.0f64
+        } else {
+            let mut r_ub = 0.0f64;
+            for (pi, path) in self.gain_paths.iter().enumerate() {
+                let Some(live_ub) = self.live_bounds.path_live_ub.get(pi).copied().flatten() else {
                     continue;
-                }
-                for pt in &per_lp[lp.index()] {
-                    if pt.seg_lo >= pt.seg_hi {
-                        continue;
-                    }
-                    let pair = (pt.seg_lo, pt.seg_hi);
-                    if tried_segs[..tried_len].contains(&pair) {
-                        continue;
-                    }
-                    if tried_len < tried_segs.len() {
-                        tried_segs[tried_len] = pair;
-                        tried_len += 1;
-                        if self.try_bisect_route_cap_rt(
-                            variant_idx,
-                            p,
-                            extra_gain,
-                            lp,
-                            fixed_slice,
-                            pt.seg_lo,
-                            pt.seg_hi,
-                        ) || self.try_bisect_fade_gate_rt(
-                            variant_idx,
-                            p,
-                            extra_gain,
-                            lp,
-                            fixed_fade,
-                            pt.seg_lo,
-                            pt.seg_hi,
-                        ) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        // Additive multi-path joint Pareto frontier scored with EXACT actual trigger-time
-        // `fixed_slice[0..n_paths]` (closes Sol R10 #2, `joint_route_overlap`, R11 #3, and R11 #4
-        // `WEIGHTED_CONDITIONAL_SUM` + `FOUR_CONDITIONAL_PATHS` for ANY number of paths!).
-        if self.live_witness_plan.active_count == 1
-            && let Some(lp) = self.live_witness_plan.active[0]
-            && !self.live_witness_plan.route_joint_pts.is_empty()
-        {
-            let mut tried_segs = [(f32::NAN, f32::NAN); 16];
-            let mut tried_len = 0usize;
-            for pt in &self.live_witness_plan.route_joint_pts {
-                let f = fixed_fade * pt.fade;
-                let c_db = fixed_db + pt.inst_db;
-                if f > 1e-5 && c_db > -79.5 {
-                    let pdbs = &self.live_witness_plan.route_joint_path_dbs
-                        [pt.path_db_offset..pt.path_db_offset + n_paths];
-                    let mut rsum = 0.0f32;
-                    for (pi, &live_pdb) in pdbs.iter().enumerate() {
-                        let fp = fixed_slice[pi];
-                        if fp > -79.5 && live_pdb > -79.5 {
-                            let pdb = fp + live_pdb;
-                            if pdb > -79.5 {
-                                rsum += db_to_linear(pdb.clamp(-80.0, 15.0));
+                };
+                let mut fixed_path_db = path.base_volume_db;
+                let mut p_muted = fixed_path_db <= -79.5;
+                if !p_muted {
+                    for vc in &path.volume_db_curves {
+                        if LiveParam::from_name(vc.param_name()).is_none() {
+                            let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
+                            if db <= -79.5 {
+                                p_muted = true;
+                                break;
                             }
-                        }
-                    }
-                    if rsum > 1e-5 {
-                        let approx = db_to_linear(c_db.clamp(-80.0, 12.0))
-                            * rsum.min(4.0)
-                            * f
-                            * extra_gain;
-                        if approx > 1e-5 {
-                            let mut vp = *p;
-                            lp.set(&mut vp, pt.x);
-                            if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                                return true;
-                            }
+                            fixed_path_db += db;
                         }
                     }
                 }
-                if pt.seg_lo < pt.seg_hi && tried_len < tried_segs.len() {
-                    let pair = (pt.seg_lo, pt.seg_hi);
-                    if !tried_segs[..tried_len].contains(&pair) {
-                        tried_segs[tried_len] = pair;
-                        tried_len += 1;
+                if !p_muted {
+                    // Check the mute gate on the COMBINED `(fixed + live)` route dB, matching
+                    // `eval_gain` verbatim so finite subtotals like `-85 + 42 = -43` are never dropped!
+                    let combined_db = fixed_path_db + live_ub;
+                    if combined_db > -79.5 {
+                        r_ub += 10.0f64.powf(combined_db.clamp(-80.0, 15.0) as f64 / 20.0);
                     }
                 }
             }
-            for &(s_lo, s_hi) in &tried_segs[..tried_len] {
-                if self.try_bisect_route_cap_rt(
-                    variant_idx,
-                    p,
-                    extra_gain,
-                    lp,
-                    fixed_slice,
-                    s_lo,
-                    s_hi,
-                ) || self.try_bisect_fade_gate_rt(
-                    variant_idx,
-                    p,
-                    extra_gain,
-                    lp,
-                    fixed_fade,
-                    s_lo,
-                    s_hi,
-                ) {
-                    return true;
-                }
+            if r_ub <= 1e-5 {
+                return false;
             }
-        }
-        self.test_inst_skylines_rt(
-            variant_idx,
-            p,
-            extra_gain,
-            fixed_fade,
-            fixed_db,
-            rt_deque,
-        )
+            r_ub.min(4.0)
+        };
+
+        let box_ub = (db_to_linear(max_db.clamp(-80.0, 12.0)) as f64)
+            * (max_fade as f64)
+            * route_ub
+            * (extra_gain as f64);
+        let prod_ub = max_prod * route_ub * (extra_gain as f64);
+        let gain_ub = if prod_ub.is_finite() {
+            box_ub.min(prod_ub)
+        } else {
+            box_ub
+        };
+        !gain_ub.is_finite() || gain_ub * F32_UB_GUARD > 1e-5
     }
 
     #[inline]
@@ -5403,7 +1978,8 @@ struct DiscreteActiveVoice {
 /// (`event:/gear_int`, `event:/gear_ext`, `event:/backfire_int`, `event:/backfire_ext`,
 /// `event:/blowoff_int`, `event:/blowoff_ext`). Preserves native FSB5 stereo samples,
 /// executable `GBUS -> RBUS -> MBUS` track/return/master DSP (e.g., C2 `gear_int` track reverb),
-/// and view-specific pause lifetime (`ngpfmod_daemon_x64:0x14000a4f0`).
+/// virtual-voice admission for cues that can become audible on listener movement, and
+/// view-specific pause lifetime (`ngpfmod_daemon_x64:0x14000a4f0`).
 #[derive(Debug, Clone)]
 pub struct FmodDiscreteRuntime {
     instruments: Vec<DiscreteRuntimeInstrument>,
@@ -5414,10 +1990,6 @@ pub struct FmodDiscreteRuntime {
     track_acc: Vec<[f32; 2]>,
     return_acc: Vec<[f32; 2]>,
     active_voices: [Option<DiscreteActiveVoice>; MAX_DISCRETE_ACTIVE_VOICES],
-    /// Pre-allocated RT scratch for the `O(N0 + N1)` 2-param monotone-deque sweep (zero RT allocs).
-    rt_deque: Vec<usize>,
-    /// Pre-allocated RT scratch for per-`gain_path` trigger-time fixed dB gains (zero RT allocs).
-    rt_fixed_path_dbs: Vec<f32>,
     last_trigger_params: FmodEvalParams,
     tail_active: bool,
     quiet_samples: usize,
@@ -5505,7 +2077,7 @@ impl FmodDiscreteRuntime {
                 .cloned()
                 .map(CompiledBoundCurve::from_bound)
                 .collect();
-            let live_witness_plan = DiscreteRuntimeInstrument::build_live_witness_plan(
+            let live_bounds = DiscreteRuntimeInstrument::build_live_upper_bounds(
                 &fade_curves,
                 &volume_db_curves,
                 &gain_paths,
@@ -5523,7 +2095,7 @@ impl FmodDiscreteRuntime {
                 output_track,
                 has_authored_routing: inst.has_authored_routing,
                 pitch_semitone_curves,
-                live_witness_plan,
+                live_bounds,
             });
         }
         if instruments.is_empty() {
@@ -5569,14 +2141,6 @@ impl FmodDiscreteRuntime {
         let quiet_window_samples = max_delay.saturating_add(4096);
         let track_acc = vec![[0.0; 2]; tracks.len()];
         let return_acc = vec![[0.0; 2]; returns.len()];
-        let mut max_sky_len = 0usize;
-        let mut max_gain_paths = 0usize;
-        for inst in &instruments {
-            for sky in &inst.live_witness_plan.param_skylines {
-                max_sky_len = max_sky_len.max(sky.len());
-            }
-            max_gain_paths = max_gain_paths.max(inst.gain_paths.len());
-        }
         Some(Self {
             instruments,
             tracks,
@@ -5586,8 +2150,6 @@ impl FmodDiscreteRuntime {
             track_acc,
             return_acc,
             active_voices: [None; MAX_DISCRETE_ACTIVE_VOICES],
-            rt_deque: Vec::with_capacity(max_sky_len),
-            rt_fixed_path_dbs: vec![f32::NEG_INFINITY; max_gain_paths],
             last_trigger_params: FmodEvalParams::default(),
             tail_active: false,
             quiet_samples: 0,
@@ -5686,8 +2248,13 @@ impl FmodDiscreteRuntime {
     }
 
     /// Triggers all eligible instruments into the fixed RT stereo voice pool (zero allocs/frees).
-    /// Rejected triggers (no eligible/audible instruments) leave any existing active voices and
-    /// bus gains untouched.
+    ///
+    /// Uses sound `O(1)` conservative virtual-voice admission (`can_become_audible_on_listener_update`):
+    /// - Provably silent instruments (static/fixed mutes, dead curves, below-floor bounds) are
+    ///   rejected without touching active voices or bus gains.
+    /// - Potentially audible silent virtual voices (`gain == 0.0`) are admitted with zero false
+    ///   negatives, never evict actively audible voices, and never overwrite an actively audible
+    ///   voice's shared bus gains.
     pub fn trigger(
         &mut self,
         p: &FmodEvalParams,
@@ -5699,12 +2266,16 @@ impl FmodDiscreteRuntime {
             return false;
         }
         let draw = sanitize_f32(random_draw_01, 0.0).clamp(0.0, 0.999999);
+        let had_audible_voice = self
+            .active_voices
+            .iter()
+            .flatten()
+            .any(|v| v.gain > 1e-5);
         let mut triggered = false;
+        let mut triggered_audible = false;
         let Self {
             instruments,
             active_voices,
-            rt_deque,
-            rt_fixed_path_dbs,
             ..
         } = self;
         for (inst_idx, inst) in instruments.iter().enumerate() {
@@ -5735,27 +2306,29 @@ impl FmodDiscreteRuntime {
                 }
             }
             let gain = inst.eval_gain(variant_idx, p, eg);
-            if gain <= 1e-5
-                && !inst.can_become_audible_on_listener_update(
-                    variant_idx,
-                    p,
-                    eg,
-                    rt_deque,
-                    rt_fixed_path_dbs,
-                )
-            {
+            if gain <= 1e-5 && !inst.can_become_audible_on_listener_update(variant_idx, p, eg) {
                 continue;
             }
-            let chosen = &inst.variants[variant_idx];
-            let mut semitones = inst.base_pitch_semitones + chosen.pitch_semitones;
-            for pc in &inst.pitch_semitone_curves {
-                semitones += sanitize_f32(pc.eval(p.get(pc.param_name())), 0.0);
-            }
-            let pitch = 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0).clamp(0.25, 4.0);
-            let slot = active_voices
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or_else(|| {
+            let oldest_silent = || {
+                active_voices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.is_some_and(|av| av.gain <= 1e-5))
+                    .max_by(|(_, a), (_, b)| {
+                        let pa = a.map_or(0.0, |v| v.phase);
+                        let pb = b.map_or(0.0, |v| v.phase);
+                        pa.total_cmp(&pb)
+                    })
+                    .map(|(i, _)| i)
+            };
+            let slot = if let Some(empty) = active_voices.iter().position(Option::is_none) {
+                Some(empty)
+            } else if gain <= 1e-5 {
+                // Silent virtual voices may only reuse an existing silent virtual slot.
+                oldest_silent()
+            } else {
+                // Audible voices evict silent virtual voices first, then the oldest audible voice.
+                oldest_silent().or_else(|| {
                     active_voices
                         .iter()
                         .enumerate()
@@ -5764,8 +2337,18 @@ impl FmodDiscreteRuntime {
                             let pb = b.map_or(0.0, |v| v.phase);
                             pa.total_cmp(&pb)
                         })
-                        .map_or(0, |(i, _)| i)
-                });
+                        .map(|(i, _)| i)
+                })
+            };
+            let Some(slot) = slot else {
+                continue;
+            };
+            let chosen = &inst.variants[variant_idx];
+            let mut semitones = inst.base_pitch_semitones + chosen.pitch_semitones;
+            for pc in &inst.pitch_semitone_curves {
+                semitones += sanitize_f32(pc.eval(p.get(pc.param_name())), 0.0);
+            }
+            let pitch = 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0).clamp(0.25, 4.0);
             active_voices[slot] = Some(DiscreteActiveVoice {
                 inst_idx,
                 variant_idx,
@@ -5777,18 +2360,26 @@ impl FmodDiscreteRuntime {
                 trigger_params: *p,
             });
             triggered = true;
+            if gain > 1e-5 {
+                triggered_audible = true;
+            }
         }
         if triggered {
-            for t in &mut self.tracks {
-                t.update_gains(p);
+            // Never let silent virtual voices stomp shared bus faders of actively audible voices.
+            if triggered_audible || !had_audible_voice {
+                for t in &mut self.tracks {
+                    t.update_gains(p);
+                }
+                for r in &mut self.returns {
+                    r.update_gains(p);
+                }
+                self.last_trigger_params = *p;
             }
-            for r in &mut self.returns {
-                r.update_gains(p);
-            }
-            self.last_trigger_params = *p;
-            self.quiet_samples = 0;
-            if self.has_dsp_tail {
-                self.tail_active = true;
+            if triggered_audible {
+                self.quiet_samples = 0;
+                if self.has_dsp_tail {
+                    self.tail_active = true;
+                }
             }
         }
         triggered
@@ -5816,17 +2407,19 @@ impl FmodDiscreteRuntime {
                 *slot = None;
                 continue;
             }
-            let (l, r) = pcm.sample_stereo(v.phase, inc);
-            let sl = l * v.gain;
-            let sr_val = r * v.gain;
-            if let Some(ti) = v.output_track {
-                self.track_acc[ti][0] += sl;
-                self.track_acc[ti][1] += sr_val;
-            } else {
-                master[0] += sl;
-                master[1] += sr_val;
+            if v.gain > 1e-5 {
+                let (l, r) = pcm.sample_stereo(v.phase, inc);
+                let sl = l * v.gain;
+                let sr_val = r * v.gain;
+                if let Some(ti) = v.output_track {
+                    self.track_acc[ti][0] += sl;
+                    self.track_acc[ti][1] += sr_val;
+                } else {
+                    master[0] += sl;
+                    master[1] += sr_val;
+                }
+                produced_voice = true;
             }
-            produced_voice = true;
             v.phase += inc;
             if v.phase >= pcm.samples.len() as f64 {
                 *slot = None;

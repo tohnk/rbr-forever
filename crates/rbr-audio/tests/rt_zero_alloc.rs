@@ -995,42 +995,164 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         }).fold(0.0, f64::max)
     };
     let oracle_prod = 10.0f64.powf(10.5 / 20.0) * max_iso(&fd, &dd) * max_iso(&fr, &dr);
-    for (label, ppm_below, max_us_for_4) in [
-        ("R11 #1 rt_branch_budget 50 ppm (4 inst)", 50.0e-6, 50.0),
-        ("R11 #1 rt_branch_budget 2 ppm full O(N0+N1) sweep (4 inst)", 2.0e-6, 350.0),
-    ] {
-        let fixed_f = ((1.0 - ppm_below) * 1.0e-5 / (oracle_prod * 0.85)) as f32;
-        let mut base_inst = graph_wide2.instruments[0].clone();
-        base_inst.base_volume_db = 10.5;
-        base_inst.fade_curves = vec![
-            FmodBoundCurve {
-                param_name: "throttle".to_string(),
+    // (a) 50 ppm below floor: O(1) analytical upper bound rejects cleanly in < 25 us for 4 inst!
+    let fixed_f50 = ((1.0 - 50.0e-6) * 1.0e-5 / (oracle_prod * 0.85)) as f32;
+    let mut base_inst = graph_wide2.instruments[0].clone();
+    base_inst.base_volume_db = 10.5;
+    base_inst.fade_curves = vec![
+        FmodBoundCurve {
+            param_name: "throttle".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: fixed_f50, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        },
+        fd.clone(),
+        fr.clone(),
+    ];
+    base_inst.volume_db_curves = vec![dd.clone(), dr.clone()];
+    let mut g_iso50 = graph_wide2.clone();
+    g_iso50.instruments = vec![base_inst.clone(); 4];
+    let mut rt_iso50 = FmodDiscreteRuntime::from_graph(&g_iso50, &pool, 48_000.0).unwrap();
+    let t_iso50 = Instant::now();
+    let iso50_counts = measure_allocs(|| {
+        for _ in 0..100 {
+            assert!(!rt_iso50.trigger(&p_closed, 0.0, 0.85));
+        }
+    });
+    let per_call_50_us = t_iso50.elapsed().as_secs_f64() * 1.0e6 / 100.0;
+    assert_zero_rt_allocs("R11 #1 rt_branch_budget 50 ppm (4 inst)", iso50_counts);
+    assert!(
+        per_call_50_us < 25.0,
+        "R11 #1 50 ppm (4 inst) must reject in O(1) < 25 us, took {per_call_50_us:.2} us"
+    );
+
+    // (b) Sol R12 #1 `attached_batch_budget`: 32 triggers x 4 eligible instruments at 2 ppm below
+    //     floor MUST complete the ENTIRE 32-command mailbox burst in < 150 us (4x under 0.667 ms!)
+    //     with 0 RT allocations and exact 0.0 PCM output!
+    let fixed_f2 = ((1.0 - 2.0e-6) * 1.0e-5 / (oracle_prod * 0.85)) as f32;
+    base_inst.fade_curves[0].curve.points[0].y = fixed_f2;
+    let mut g_iso2 = graph_wide2.clone();
+    g_iso2.instruments = vec![base_inst; 4];
+    let mut rt_iso2 = FmodDiscreteRuntime::from_graph(&g_iso2, &pool, 48_000.0).unwrap();
+    let t_batch32 = Instant::now();
+    let batch32_counts = measure_allocs(|| {
+        for _ in 0..32 {
+            let _ = rt_iso2.trigger(&p_closed, 0.0, 0.85);
+        }
+    });
+    let batch32_us = t_batch32.elapsed().as_secs_f64() * 1.0e6;
+    assert_zero_rt_allocs("R12 #1 attached_batch_budget 32x4 (2 ppm)", batch32_counts);
+    assert!(
+        batch32_us < 150.0,
+        "R12 #1 32-trigger burst x 4 inst must stay << 667 us (< 150 us, was 5932 us!), took {batch32_us:.2} us"
+    );
+    assert_eq!(rt_iso2.next_stereo_sample(48_000.0, 1.0), (0.0, 0.0));
+
+    // (c) Sol R12 #1 `route_budget`: 4 eligible instruments x 16 routes x 129 knots each MUST
+    //     stay < 50 us/trigger (was 1513 us!) with 0 RT allocations!
+    let mut saw_inst = graph_wide2.instruments[0].clone();
+    saw_inst.base_volume_db = -55.0;
+    saw_inst.fade_curves.clear();
+    saw_inst.volume_db_curves = vec![FmodBoundCurve {
+        param_name: "distance".to_string(),
+        curve: FmodCurve {
+            points: (0..129)
+                .map(|i| FmodCurvePoint {
+                    x: 1500.0 * i as f32 / 128.0,
+                    y: if i % 2 == 0 { 0.0 } else { -18.0 },
+                    shape: 0.0,
+                    point_type: 0,
+                })
+                .collect(),
+        },
+        map: None,
+    }];
+    saw_inst.has_authored_routing = true;
+    saw_inst.output_bus = FmodGuid([11; 16]);
+    saw_inst.gain_paths = (0..16)
+        .map(|ri| rbr_formats::fmod_studio::FmodGainPath {
+            base_volume_db: -0.1 * ri as f32,
+            volume_db_curves: vec![FmodBoundCurve {
+                param_name: "distance".to_string(),
                 curve: FmodCurve {
-                    points: vec![
-                        FmodCurvePoint { x: 0.0, y: fixed_f, shape: 0.0, point_type: 0 },
-                        FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
-                    ],
+                    points: (0..129)
+                        .map(|i| FmodCurvePoint {
+                            x: 1500.0 * i as f32 / 128.0,
+                            y: if i % 2 == 0 { -6.0 } else { 18.0 },
+                            shape: 0.0,
+                            point_type: 0,
+                        })
+                        .collect(),
                 },
                 map: None,
-            },
-            fd.clone(),
-            fr.clone(),
-        ];
-        base_inst.volume_db_curves = vec![dd.clone(), dr.clone()];
-        let mut g_iso = graph_wide2.clone();
-        g_iso.instruments = vec![base_inst; 4];
-        let mut rt_iso = FmodDiscreteRuntime::from_graph(&g_iso, &pool, 48_000.0).unwrap();
-        let t_iso = Instant::now();
-        let iso_counts = measure_allocs(|| {
-            for _ in 0..100 {
-                assert!(!rt_iso.trigger(&p_closed, 0.0, 0.85));
-            }
-        });
-        let per_call_us = t_iso.elapsed().as_secs_f64() * 1.0e6 / 100.0;
-        assert_zero_rt_allocs(label, iso_counts);
-        assert!(
-            per_call_us < max_us_for_4,
-            "{label} must stay < {max_us_for_4:.0} us/trigger (0.667 ms budget!), took {per_call_us:.2} us"
-        );
-    }
+            }],
+        })
+        .collect();
+    let mut g_saw16 = graph_wide2.clone();
+    g_saw16.instruments = vec![saw_inst; 4];
+    let mut rt_saw16 = FmodDiscreteRuntime::from_graph(&g_saw16, &pool, 48_000.0).unwrap();
+    let t_saw = Instant::now();
+    let saw_counts = measure_allocs(|| {
+        for _ in 0..100 {
+            let _ = rt_saw16.trigger(&FmodEvalParams { distance_m: 1500.0, ..Default::default() }, 0.0, 0.0001);
+        }
+    });
+    let saw_us = t_saw.elapsed().as_secs_f64() * 1.0e6 / 100.0;
+    assert_zero_rt_allocs("R12 #1 route_budget 4x16x129", saw_counts);
+    assert!(
+        saw_us < 50.0,
+        "R12 #1 4 inst x 16 routes x 129 knots must stay < 50 us/trigger (was 1513 us!), took {saw_us:.2} us"
+    );
+
+    // (d) Sol R12 #2: two complementary 512x512 mapped routes MUST load in < 50 ms & < 2 MiB
+    //     (was 2.54 s & 177 MB!) with 0 RT allocs!
+    let mut g_2map = graph_wide2;
+    g_2map.instruments[0].base_volume_db = 0.0;
+    g_2map.instruments[0].fade_curves.clear();
+    g_2map.instruments[0].volume_db_curves.clear();
+    g_2map.instruments[0].has_authored_routing = true;
+    g_2map.instruments[0].output_bus = FmodGuid([12; 16]);
+    g_2map.instruments[0].gain_paths = vec![
+        rbr_formats::fmod_studio::FmodGainPath {
+            base_volume_db: 0.0,
+            volume_db_curves: vec![saved_curves[0].clone()],
+        },
+        rbr_formats::fmod_studio::FmodGainPath {
+            base_volume_db: 0.0,
+            volume_db_curves: vec![FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: saved_curves[0].curve.clone(),
+                map: Some(rbr_formats::fmod_studio::FmodMap {
+                    points: saved_curves[0]
+                        .map
+                        .as_ref()
+                        .unwrap()
+                        .points
+                        .iter()
+                        .map(|&(x, y)| (x, -30.0 - y))
+                        .collect(),
+                }),
+            }],
+        },
+    ];
+    let t_2map = Instant::now();
+    let mut rt_2map = None;
+    let load_2map_counts = measure_allocs(|| {
+        rt_2map = FmodDiscreteRuntime::from_graph(&g_2map, &pool, 48_000.0);
+    });
+    let load_2map_ms = t_2map.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        load_2map_counts.bytes < 2 * 1024 * 1024 && load_2map_ms < 50.0,
+        "R12 #2 two complementary 512x512 mapped routes must load < 2 MiB & < 50 ms (was 177 MB, 2.54 s!): {} B, {load_2map_ms:.2} ms",
+        load_2map_counts.bytes
+    );
+    let mut rt_2map = rt_2map.unwrap();
+    let rt_2map_counts = measure_allocs(|| {
+        assert!(rt_2map.trigger(&FmodEvalParams { distance_m: 500.0, ..Default::default() }, 0.0, 1.0));
+    });
+    assert_zero_rt_allocs("R12 #2 two complementary 512x512 mapped routes trigger", rt_2map_counts);
 }
