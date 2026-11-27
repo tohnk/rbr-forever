@@ -13,6 +13,7 @@ use crate::engine_synth::EngineSynth;
 use crate::fmod_synth::FmodOneShotBank;
 
 pub const MAX_ONE_SHOTS: usize = 24;
+pub const MAX_GRAVEL_VOICES: usize = 8;
 pub const MAX_CODRIVER_QUEUE: usize = 32;
 pub const MAX_RETIRED_CLIPS: usize = 256;
 
@@ -513,6 +514,73 @@ impl OneShotVoice {
     }
 }
 
+/// Zero-`Arc` scalar voice for `IMPACT::GRUS` stone pings referencing `MixerState::gravel_pings`
+/// by index, guaranteeing gravel pings never consume retirement capacity or stall over any run length.
+#[derive(Debug, Clone, Copy)]
+struct GravelPingVoice {
+    clip_idx: usize,
+    phase: f64,
+    gain: f32,
+    pitch: f32,
+    pan: f32,
+}
+
+impl GravelPingVoice {
+    #[inline]
+    fn next_sample(&mut self, clips: &[Arc<AudioClip>], out_rate: f32) -> Option<f32> {
+        let clip = clips.get(self.clip_idx)?;
+        let len = clip.samples.len();
+        if len == 0 || clip.sample_rate == 0 || !self.phase.is_finite() {
+            self.phase = len as f64;
+            return None;
+        }
+        let sr = normalize_sample_rate(out_rate);
+        let pitch = sanitize_f32(self.pitch, 0.0);
+        if pitch <= 0.0 {
+            self.phase = len as f64;
+            return None;
+        }
+        let inc = f64::from(pitch * (clip.sample_rate as f32 / sr));
+        if !inc.is_finite() || inc <= 0.0 {
+            self.phase = len as f64;
+            return None;
+        }
+        let idx = self.phase.floor() as usize;
+        if idx >= len {
+            return None;
+        }
+        let sample = if inc <= 1.05 {
+            let a = sanitize_f32(clip.samples[idx], 0.0);
+            let b = sanitize_f32(clip.samples[(idx + 1).min(len - 1)], 0.0);
+            let frac = (self.phase - idx as f64) as f32;
+            a + (b - a) * frac
+        } else {
+            let cutoff = 0.40 / inc;
+            let half_taps: isize = ((8.0 * inc).ceil() as isize).clamp(12, 48);
+            let half_w = half_taps as f64;
+            let base = self.phase.floor() as isize;
+            let max_i = (len - 1) as isize;
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for k in -half_taps..=half_taps {
+                let si = (base + k).clamp(0, max_i) as usize;
+                let d = self.phase - (base + k) as f64;
+                let w = blackman_sinc_weight(d, cutoff, half_w);
+                acc += f64::from(sanitize_f32(clip.samples[si], 0.0)) * w;
+                wsum += w;
+            }
+            if wsum.abs() > 1e-12 {
+                (acc / wsum) as f32
+            } else {
+                0.0
+            }
+        };
+        self.phase += inc;
+        let out = sample * self.gain;
+        Some(if out.is_finite() { out } else { 0.0 })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WheelRoadBank {
     surface_normal: [Option<LoopingVoice>; 3],
@@ -604,6 +672,7 @@ pub struct MixerState {
     music_replay_tracks: Vec<StereoLoopingVoice>,
     active_replay_track: usize,
     gravel_pings: Vec<Arc<AudioClip>>,
+    gravel_voices: [Option<GravelPingVoice>; MAX_GRAVEL_VOICES],
     rain_synth: ProceduralRainSynth,
     gravel_ping_countdown: i32,
     gravel_rng: u32,
@@ -672,6 +741,7 @@ impl MixerState {
             music_replay_tracks: Vec::new(),
             active_replay_track: 0,
             gravel_pings: Vec::new(),
+            gravel_voices: [None; MAX_GRAVEL_VOICES],
             rain_synth,
             gravel_ping_countdown: 2400,
             gravel_rng: 0xA341_316C,
@@ -944,11 +1014,14 @@ impl MixerState {
         self.codriver_env = 0.0;
     }
 
-    /// Complete stage reset: retires active stage one-shots & co-driver speech, clears reflection
-    /// delay lines, ambient wind/crowd cursors, rain synth, surface smoothers, and engine/FMOD
-    /// shift + DSP + RNG state without disturbing UI clicks or menu music (zero RT allocs or frees).
-    pub fn reset_stage_state(&mut self) {
+    /// Complete stage reset aligned to explicit destination `gear_idx`: retires active stage
+    /// one-shots & co-driver speech, clears gravel pings, reflection delay lines, ambient
+    /// wind/crowd cursors, rain synth, surface smoothers, and engine/FMOD shift + DSP + RNG state
+    /// without disturbing UI clicks or menu music (zero RT allocs or frees).
+    pub fn reset_stage_state_with_gear(&mut self, gear_idx: i32) {
+        self.params.gear_idx = gear_idx;
         self.clear_codriver_queue();
+        self.gravel_voices = [None; MAX_GRAVEL_VOICES];
         let mut i = 0;
         while i < self.one_shots.len() {
             if self.one_shots[i].bus == VoiceBus::Stage {
@@ -958,7 +1031,7 @@ impl MixerState {
                 i += 1;
             }
         }
-        self.engine.reset_with_gear(self.params.gear_idx);
+        self.engine.reset_with_gear(gear_idx);
         for wb in &mut self.wheel_banks {
             wb.reset();
         }
@@ -996,6 +1069,11 @@ impl MixerState {
         self.smooth_refl_r = 0.0;
         self.smooth_vehicle_gate = if self.params.vehicle_paused { 0.0 } else { 1.0 };
         self.smooth_duck = 1.0;
+    }
+
+    /// Complete stage reset using `self.params.gear_idx`.
+    pub fn reset_stage_state(&mut self) {
+        self.reset_stage_state_with_gear(self.params.gear_idx);
     }
 
     /// Mixes interleaved PCM frames directly into `output` (`channels == 0` zeroes `output` and returns;
@@ -1243,10 +1321,29 @@ impl MixerState {
                     let pitch = 0.88 + u1 * 0.30;
                     let gain = (0.14 + 0.22 * p.gravel_debris_rate)
                         * if p.interior_view { 0.85 } else { 0.65 };
-                    if self.has_retirement_headroom() {
-                        let clip = Arc::clone(&self.gravel_pings[idx]);
-                        let _ = self.try_play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
-                    }
+                    // Scalar indexed voice pool: 0 Arc clones, 0 retirement slots consumed!
+                    let slot = self
+                        .gravel_voices
+                        .iter()
+                        .position(Option::is_none)
+                        .unwrap_or_else(|| {
+                            self.gravel_voices
+                                .iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| {
+                                    let pa = a.map_or(0.0, |v| v.phase);
+                                    let pb = b.map_or(0.0, |v| v.phase);
+                                    pa.total_cmp(&pb)
+                                })
+                                .map_or(0, |(i, _)| i)
+                        });
+                    self.gravel_voices[slot] = Some(GravelPingVoice {
+                        clip_idx: idx,
+                        phase: 0.0,
+                        gain: gain.clamp(0.0, 2.0),
+                        pitch: pitch.clamp(0.25, 4.0),
+                        pan: sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                    });
                     let pings_per_sec = 2.5 + 14.0 * p.gravel_debris_rate;
                     let gap = (sr / pings_per_sec) * (0.45 + u0 * 1.15);
                     self.gravel_ping_countdown = gap.clamp(900.0, sr * 1.5) as i32;
@@ -1272,7 +1369,23 @@ impl MixerState {
             let mut veh_l = stage_l * self.smooth_vehicle_gate + self.wall_refl_lp_l * self.smooth_refl_l;
             let mut veh_r = stage_r * self.smooth_vehicle_gate + self.wall_refl_lp_r * self.smooth_refl_r;
 
-            // 3. One-shot SFX separated into Stage bus (paused when `vehicle_paused`) and UI bus (always live).
+            // 3. One-shot SFX separated into Stage bus (paused when `vehicle_paused`) and UI bus (always live),
+            //    plus zero-Arc scalar gravel ping voices on the Stage bus.
+            if !p.vehicle_paused {
+                for slot in &mut self.gravel_voices {
+                    let Some(v) = slot.as_mut() else {
+                        continue;
+                    };
+                    let pan = v.pan;
+                    if let Some(s) = v.next_sample(&self.gravel_pings, sr) {
+                        let (pl, pr) = pan_gains(pan);
+                        veh_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        veh_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
             let mut ui_l = 0.0f32;
             let mut ui_r = 0.0f32;
             let mut i = 0;

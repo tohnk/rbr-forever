@@ -464,6 +464,11 @@ impl SimpleReverb {
         }
     }
 
+    fn max_tail_window_samples(&self) -> usize {
+        let max_comb = self.combs.iter().map(Vec::len).max().unwrap_or(0);
+        self.pre_delay_buf.len().saturating_add(max_comb)
+    }
+
     fn reset(&mut self) {
         self.pre_delay_buf.fill(0.0);
         self.pre_delay_pos = 0;
@@ -616,6 +621,20 @@ impl BusDspChain {
     #[must_use]
     pub fn stage_count(&self) -> usize {
         self.stages.len()
+    }
+
+    /// Maximum single-pass delay/comb span in samples across stateful delay/reverb stages
+    /// (used to detect silent DSP tail completion without arbitrary fixed-time truncation).
+    #[must_use]
+    pub fn max_delay_samples(&self) -> usize {
+        self.stages
+            .iter()
+            .map(|stage| match stage {
+                DspStage::Echo { buf, .. } => buf.len(),
+                DspStage::Reverb(rev) => rev.max_tail_window_samples(),
+                _ => 0,
+            })
+            .sum()
     }
 
     #[must_use]
@@ -795,9 +814,8 @@ impl BusDspChain {
                     let wet = db_to_lin(sanitize_f32(wet_db, 0.0).clamp(-80.0, 10.0));
                     let dry = db_to_lin(sanitize_f32(dry_db, 0.0).clamp(-80.0, 10.0));
                     if wet > 1e-5 || (dry - 1.0).abs() > 1e-4 {
-                        // Exact time-scaled delay length across 44.1..192 kHz (500 ms @ 192 kHz = 96,000).
-                        let d_ms = f64::from(sanitize_f32(delay_ms, 500.0).clamp(1.0, 2000.0));
                         // Preserve full authored delay up to 5000 ms across the full 8..384 kHz range.
+                        let d_ms = f64::from(sanitize_f32(delay_ms, 500.0).clamp(1.0, 5000.0));
                         let delay_samples =
                             ((d_ms * 0.001 * sr64).round() as usize).clamp(1, 1_920_000);
                         self.stages.push(DspStage::Echo {
@@ -1006,6 +1024,10 @@ impl StereoBusDspChain {
 
     pub fn stage_count(&self) -> usize {
         self.left.stage_count()
+    }
+
+    pub fn max_delay_samples(&self) -> usize {
+        self.left.max_delay_samples()
     }
 
     pub fn is_empty(&self) -> bool {

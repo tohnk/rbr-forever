@@ -13,6 +13,9 @@ pub struct ReplayRecorder {
     frames: Vec<ReplayFrame>,
     accum_s: f32,
     sample_interval_s: f32,
+    /// Cumulative unwrapped wheel rotation (radians) integrated at physics step rate so
+    /// 30 Hz replay frames never alias wheel speed modulo `TAU` (even at 160..300+ km/h).
+    accum_wheel_spin: [f32; 4],
 }
 
 impl ReplayRecorder {
@@ -30,12 +33,14 @@ impl ReplayRecorder {
             frames: Vec::with_capacity(1800),
             accum_s: 0.0,
             sample_interval_s: 1.0 / DEFAULT_SAMPLE_HZ,
+            accum_wheel_spin: [0.0; 4],
         }
     }
 
     pub fn reset(&mut self) {
         self.frames.clear();
         self.accum_s = 0.0;
+        self.accum_wheel_spin = [0.0; 4];
         self.header.stage_time_s = 0.0;
         self.header.penalties_s = 0.0;
     }
@@ -48,7 +53,13 @@ impl ReplayRecorder {
         inputs: &CarInputs,
         dt: f32,
     ) {
-        self.accum_s += dt.max(0.0);
+        let dt_pos = dt.max(0.0);
+        for (acc, w) in self.accum_wheel_spin.iter_mut().zip(&vehicle.wheels) {
+            if w.angular_velocity.is_finite() {
+                *acc += w.angular_velocity * dt_pos;
+            }
+        }
+        self.accum_s += dt_pos;
         if !self.frames.is_empty() && self.accum_s < self.sample_interval_s {
             return;
         }
@@ -58,6 +69,7 @@ impl ReplayRecorder {
             .iter()
             .find(|w| w.grounded)
             .map_or(0, |w| w.surface_id);
+        let wheel_grounded = std::array::from_fn(|i| vehicle.wheels[i].grounded);
         self.frames.push(ReplayFrame {
             time_s: race_time_s,
             car_origin_phys: vehicle.car_origin_phys.to_array(),
@@ -66,12 +78,13 @@ impl ReplayRecorder {
             engine_rpm: vehicle.engine_rpm,
             gear_idx: vehicle.gear_idx.min(255) as u8,
             surface_id,
+            flags: ReplayFrame::pack_flags(wheel_grounded, true),
             throttle: inputs.throttle,
             brake: inputs.brake,
             steer: inputs.steer,
             handbrake: inputs.handbrake,
             wheel_steer: std::array::from_fn(|i| vehicle.wheels[i].steer_angle),
-            wheel_spin: std::array::from_fn(|i| vehicle.wheels[i].spin_angle),
+            wheel_spin: self.accum_wheel_spin,
             wheel_jounce: std::array::from_fn(|i| vehicle.wheels[i].visual_jounce_z),
         });
     }

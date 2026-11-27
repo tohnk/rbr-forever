@@ -217,7 +217,7 @@ impl AtomicVehicleParams {
             .store(sanitize_f32(p.boost_norm, 0.0).to_bits(), Ordering::Relaxed);
         self.wheel_speed_kmh
             .store(sanitize_f32(p.wheel_speed_kmh, 0.0).to_bits(), Ordering::Relaxed);
-        self.gear_idx.store(p.gear_idx, Ordering::Relaxed);
+        self.gear_idx.store(p.gear_idx, Ordering::Release);
         self.camera_distance_m.store(
             sanitize_f32(p.camera_distance_m, 4.5).to_bits(),
             Ordering::Relaxed,
@@ -335,7 +335,7 @@ impl AtomicVehicleParams {
             speed_mps: f32::from_bits(self.speed_mps.load(Ordering::Relaxed)),
             boost_norm: f32::from_bits(self.boost_norm.load(Ordering::Relaxed)),
             wheel_speed_kmh: f32::from_bits(self.wheel_speed_kmh.load(Ordering::Relaxed)),
-            gear_idx: self.gear_idx.load(Ordering::Relaxed),
+            gear_idx: self.gear_idx.load(Ordering::Acquire),
             camera_distance_m: f32::from_bits(self.camera_distance_m.load(Ordering::Relaxed)),
             camera_cone_deg: f32::from_bits(self.camera_cone_deg.load(Ordering::Relaxed)),
             tyre_slip: f32::from_bits(self.tyre_slip.load(Ordering::Relaxed)),
@@ -428,18 +428,36 @@ impl AudioCommand {
     }
 }
 
+const RESET_GEN_MASK: u64 = (1u64 << 48) - 1;
+
+#[inline]
+fn pack_reset_token(gen_num: u64, gear_idx: i32) -> u64 {
+    let g16 = gear_idx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16;
+    ((gen_num & RESET_GEN_MASK) << 16) | u64::from(g16)
+}
+
+#[inline]
+fn unpack_reset_token(token: u64) -> (u64, i32) {
+    let gen_num = token >> 16;
+    let gear_idx = i32::from(token as u16 as i16);
+    (gen_num, gear_idx)
+}
+
 struct MailboxInner {
     queue: VecDeque<(u64, AudioCommand)>,
     retired: Vec<Arc<AudioClip>>,
     current_generation: u64,
+    reset_gear_idx: i32,
 }
 
 /// Bounded RT mailbox with generation-ordered stage reset and off-thread clip retirement.
 struct AudioMailbox {
     inner: Mutex<MailboxInner>,
-    /// Published strictly while holding `inner` after purging stale commands, so RT callbacks
-    /// cannot observe a reset generation and then admit a pre-reset queued command.
-    reset_generation: AtomicU64,
+    /// Single atomic `(generation << 16) | (reset_gear_idx as i16 as u16)` token published
+    /// strictly while holding `inner` BEFORE updating `shared_params.gear_idx` (Release), so
+    /// RT callbacks can never observe a post-reset gear before observing the reset token or
+    /// reset FMOD `last_gear_idx` against a stale pre-reset gear.
+    reset_token: AtomicU64,
     applied_reset_generation: AtomicU64,
 }
 
@@ -450,8 +468,9 @@ impl AudioMailbox {
                 queue: VecDeque::with_capacity(MAX_PENDING_COMMANDS),
                 retired: Vec::with_capacity(MAX_MAILBOX_RETIRED),
                 current_generation: 0,
+                reset_gear_idx: 1,
             }),
-            reset_generation: AtomicU64::new(0),
+            reset_token: AtomicU64::new(pack_reset_token(0, 1)),
             applied_reset_generation: AtomicU64::new(0),
         };
         // Pre-initialize std::sync::Mutex lazy OnceBox off the RT thread (macOS allocates 64 B on first lock).
@@ -487,15 +506,20 @@ impl AudioMailbox {
     }
 
     /// Producer-side stage reset: locks `inner`, advances generation, purges ALL pre-reset
-    /// Stage/CoDriver commands, and publishes `reset_generation` atomically before unlocking.
-    fn request_stage_reset(&self) {
+    /// Stage/CoDriver commands, publishes `(new_gen, gear_idx)` atomically via `reset_token`,
+    /// and updates `shared_params.gear_idx` (Release) before unlocking.
+    fn request_stage_reset_with_gear(&self, gear_idx: i32, shared_params: &AtomicVehicleParams) {
         let mut to_drop: Vec<Arc<AudioClip>> = Vec::new();
         if let Ok(mut inner) = self.inner.lock() {
             if !inner.retired.is_empty() {
                 to_drop.append(&mut inner.retired);
             }
-            inner.current_generation = inner.current_generation.wrapping_add(1);
-            let new_gen = inner.current_generation;
+            let mut next_gen = inner.current_generation.wrapping_add(1) & RESET_GEN_MASK;
+            if next_gen == 0 {
+                next_gen = 1;
+            }
+            inner.current_generation = next_gen;
+            inner.reset_gear_idx = gear_idx;
             let mut kept = VecDeque::with_capacity(MAX_PENDING_COMMANDS);
             while let Some((cmd_gen, cmd)) = inner.queue.pop_front() {
                 if cmd.is_ui() {
@@ -505,10 +529,19 @@ impl AudioMailbox {
                 }
             }
             inner.queue = kept;
-            self.reset_generation.store(new_gen, Ordering::Release);
+            self.reset_token
+                .store(pack_reset_token(next_gen, gear_idx), Ordering::Release);
+            shared_params.gear_idx.store(gear_idx, Ordering::Release);
         } else {
-            // Poison fallback: still ensure reset_generation advances out of band.
-            self.reset_generation.fetch_add(1, Ordering::Release);
+            // Poison fallback: advance generation & publish destination gear atomically.
+            let (prev_gen, _) = unpack_reset_token(self.reset_token.load(Ordering::Acquire));
+            let mut next_gen = prev_gen.wrapping_add(1) & RESET_GEN_MASK;
+            if next_gen == 0 {
+                next_gen = 1;
+            }
+            self.reset_token
+                .store(pack_reset_token(next_gen, gear_idx), Ordering::Release);
+            shared_params.gear_idx.store(gear_idx, Ordering::Release);
         }
         drop(to_drop);
     }
@@ -525,32 +558,54 @@ impl AudioMailbox {
         }
         drop(to_drop);
     }
+
+    /// Non-blocking off-thread retirement reclamation called on continuous telemetry updates so
+    /// retirement never stalls during quiet/command-free driving intervals.
+    fn try_reclaim_off_thread(&self) {
+        let mut to_drop: Vec<Arc<AudioClip>> = Vec::new();
+        if let Ok(mut inner) = self.inner.try_lock()
+            && !inner.retired.is_empty()
+        {
+            to_drop.append(&mut inner.retired);
+        }
+        drop(to_drop);
+    }
 }
 
 /// RT-safe synchronization step called inside the audio callback (zero allocations/frees,
-/// generation-ordered reset, and guaranteed retirement headroom before admitting clips).
+/// generation-ordered reset carrying destination gear, and guaranteed retirement headroom).
 fn sync_mixer_inputs(
     mixer: &mut MixerState,
     shared_params: &AtomicVehicleParams,
     mailbox: &AudioMailbox,
 ) {
-    mixer.set_params(shared_params.load());
-
-    // 1. Atomic out-of-band stage reset (lock-free, works even when queue is contended or full).
+    // 1. Load `shared_params` (Acquire on `gear_idx`) BEFORE loading `reset_token` (Acquire).
+    //    Because `request_stage_reset_with_gear` writes `reset_token` BEFORE `shared_params.gear_idx`
+    //    (Release), any callback observing a post-reset `gear_idx` is guaranteed to observe the new
+    //    `target_gen` and align FMOD `last_gear_idx = target_gear` without emitting a false shift!
+    let mut params = shared_params.load();
     let mut applied_gen = mailbox.applied_reset_generation.load(Ordering::Relaxed);
-    let target_gen = mailbox.reset_generation.load(Ordering::Acquire);
+    let (target_gen, target_gear) = unpack_reset_token(mailbox.reset_token.load(Ordering::Acquire));
     if target_gen != applied_gen {
-        mixer.reset_stage_state();
+        params.gear_idx = target_gear;
+        mixer.set_params(params);
+        mixer.reset_stage_state_with_gear(target_gear);
         applied_gen = target_gen;
         mailbox
             .applied_reset_generation
             .store(applied_gen, Ordering::Release);
+    } else {
+        mixer.set_params(params);
     }
 
     // 2. Bounded command drain + zero-alloc transfer of retired clips back to main-thread sink.
     if let Ok(mut inner) = mailbox.inner.try_lock() {
         if inner.current_generation != applied_gen {
-            mixer.reset_stage_state();
+            let reset_gear = inner.reset_gear_idx;
+            let mut fresh = shared_params.load();
+            fresh.gear_idx = reset_gear;
+            mixer.set_params(fresh);
+            mixer.reset_stage_state_with_gear(reset_gear);
             applied_gen = inner.current_generation;
             mailbox
                 .applied_reset_generation
@@ -566,7 +621,7 @@ fn sync_mixer_inputs(
             let owns_clip = cmd_ref.owns_clip();
 
             // Discard any stale pre-reset Stage/CoDriver command without dropping on RT thread.
-            if !is_ui && cmd_gen < applied_gen {
+            if !is_ui && cmd_gen != applied_gen {
                 if owns_clip && inner.retired.len() >= inner.retired.capacity() {
                     break;
                 }
@@ -617,7 +672,9 @@ fn sync_mixer_inputs(
                     throttle,
                     draw,
                 } => {
+                    let p = mixer.params;
                     if let Some(fmod) = mixer.engine.fmod_synth_mut() {
+                        fmod.sync_listener_from_params(&p);
                         fmod.trigger_backfire(interior, intensity, throttle, draw);
                     }
                 }
@@ -626,7 +683,9 @@ fn sync_mixer_inputs(
                     intensity,
                     draw,
                 } => {
+                    let p = mixer.params;
                     if let Some(fmod) = mixer.engine.fmod_synth_mut() {
+                        fmod.sync_listener_from_params(&p);
                         fmod.trigger_blowoff(interior, intensity, draw);
                     }
                 }
@@ -882,6 +941,7 @@ impl AudioEngine {
     /// Entering `MusicMode::Replay` from another mode runs `RBR!0x004b4760` replay selection
     /// skipping the previous replay track when another distinct track is available.
     pub fn set_music_mode(&mut self, mode: MusicMode) {
+        self.mailbox.try_reclaim_off_thread();
         let entering_replay = mode == MusicMode::Replay && self.music_mode != MusicMode::Replay;
         if entering_replay
             && let Some(chosen) = self
@@ -955,6 +1015,7 @@ impl AudioEngine {
 
     /// Pauses or resumes continuous vehicle/stage audio while keeping UI SFX and menu music active.
     pub fn set_vehicle_paused(&mut self, paused: bool) {
+        self.mailbox.try_reclaim_off_thread();
         self.vehicle_paused = paused;
         self.shared_params.set_vehicle_paused(paused);
     }
@@ -1177,6 +1238,7 @@ impl AudioEngine {
         source_pan: f32,
         wheel_pans: [f32; 4],
     ) {
+        self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = interior_view;
         self.last_throttle = sanitize_f32(inputs.throttle, 0.0).clamp(0.0, 1.0);
 
@@ -1306,6 +1368,7 @@ impl AudioEngine {
     /// Updates continuous engine and tyre roll audio from a full recorded replay telemetry frame
     /// (preserving gear, brake, per-wheel spin/surfaces, 3D camera distance/cone, Doppler, and pan).
     pub fn update_replay_frame(&mut self, frame: &ReplayAudioFrame) {
+        self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = frame.interior_view;
         let rpm = sanitize_f32(frame.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
         let throttle = sanitize_f32(frame.throttle, 0.0).clamp(0.0, 1.0);
@@ -1504,16 +1567,24 @@ impl AudioEngine {
         }
     }
 
-    /// Full ordered stage audio reset (on stage restart, replay seek, or wrap): retires active
-    /// stage one-shots & co-driver speech, resets reflection delay lines, rain synth, FMOD shift
-    /// fluctuation & DSP state, and telemetry baselines without disturbing UI clicks or menu music.
-    pub fn reset_stage_audio(&mut self) {
+    /// Full ordered stage audio reset aligned atomically to destination `gear_idx` (on stage
+    /// restart, replay seek, or wrap): retires active stage one-shots & co-driver speech, resets
+    /// gravel pings, reflection delay lines, rain synth, FMOD shift fluctuation & DSP state, and
+    /// telemetry baselines without disturbing UI clicks or menu music.
+    pub fn reset_stage_audio_with_gear(&mut self, gear_idx: i32) {
         self.prev_water_depth = 0.0;
         self.prev_broken_props = 0;
         self.wall_reflection_l = 0.0;
         self.wall_reflection_r = 0.0;
         self.doppler_ratio = 1.0;
-        self.mailbox.request_stage_reset();
+        self.mailbox
+            .request_stage_reset_with_gear(gear_idx, &self.shared_params);
+    }
+
+    /// Full ordered stage audio reset preserving the currently published `gear_idx`.
+    pub fn reset_stage_audio(&mut self) {
+        let cur_gear = self.shared_params.gear_idx.load(Ordering::Acquire);
+        self.reset_stage_audio_with_gear(cur_gear);
     }
 
     /// Smoothly mutes or unmutes the real-time mixer output lock-free.
@@ -1608,7 +1679,10 @@ fn load_clip_opt(path: &Path) -> Option<Arc<AudioClip>> {
 }
 
 fn load_stereo_clip_opt(path: &Path) -> Option<Arc<StereoAudioClip>> {
-    load_audio_file_stereo(path).ok().map(Arc::new)
+    load_audio_file_stereo(path)
+        .ok()
+        .filter(|c| c.sample_rate > 0 && !c.frames.is_empty())
+        .map(Arc::new)
 }
 
 fn load_dat_clip(
@@ -1628,7 +1702,10 @@ fn load_dat_stereo_clip(
     let (bytes, archive) = dat?;
     let entry = archive.find_by_path_suffix(path_suffix)?;
     let raw = archive.entry_bytes(bytes, entry)?;
-    decode_audio_bytes_stereo(raw).ok().map(Arc::new)
+    decode_audio_bytes_stereo(raw)
+        .ok()
+        .filter(|c| c.sample_rate > 0 && !c.frames.is_empty())
+        .map(Arc::new)
 }
 
 fn load_dat_dir_clips(
@@ -1711,7 +1788,7 @@ fn load_ambient_clips(
         .or_else(|| load_clip_opt(&game_root.join("Audio/Ambient/wind.wav")));
     let crowd = load_dat_clip(dat, "ambient/crowd.wav")
         .or_else(|| load_clip_opt(&game_root.join("Audio/Ambient/crowd.wav")));
-    let music_cfg = SoundMusicConfig::load_from_game_root(game_root);
+    let mut music_cfg = SoundMusicConfig::load_from_game_root(game_root);
 
     let music_frontend_stereo = load_music_track_stereo(
         game_root,
@@ -1739,16 +1816,43 @@ fn load_ambient_clips(
         {
             continue;
         }
-        if let Some(clip) = load_music_track_stereo(game_root, dat, path, "music/cy.ogg") {
+        let suffix = path
+            .strip_prefix("Audio/")
+            .or_else(|| path.strip_prefix("audio/"))
+            .unwrap_or(path);
+        // Load strictly the configured playable non-empty track so empty/missing tracks never
+        // shift replay voice indices relative to `replay_track_paths`.
+        if let Some(clip) = load_stereo_clip_opt(&game_root.join(path))
+            .or_else(|| load_dat_stereo_clip(dat, suffix))
+        {
             replay_track_paths.push(path.clone());
             music_replay_tracks.push(clip);
         }
+    }
+    if music_replay_tracks.is_empty()
+        && let Some(cy) = load_dat_stereo_clip(dat, "music/cy.ogg")
+    {
+        replay_track_paths.push("Audio/Music/cy.ogg".to_string());
+        music_replay_tracks.push(cy);
     }
     if music_replay_tracks.is_empty()
         && let Some(fe) = music_frontend_stereo.clone()
     {
         replay_track_paths.push(music_cfg.frontend_track.clone());
         music_replay_tracks.push(fe);
+    }
+    // Prune unplayable/empty entries from `music_cfg` so `select_replay_track` always resolves
+    // strictly to a playable track present at the exact aligned index in `music_replay_tracks`.
+    if !replay_track_paths.is_empty() {
+        music_cfg
+            .replay_numbered_tracks
+            .retain(|(_, p)| replay_track_paths.iter().any(|ok| ok.eq_ignore_ascii_case(p)));
+        music_cfg
+            .replay_tracks
+            .retain(|p| replay_track_paths.iter().any(|ok| ok.eq_ignore_ascii_case(p)));
+        if music_cfg.replay_tracks.is_empty() && music_cfg.replay_numbered_tracks.is_empty() {
+            music_cfg.replay_tracks = replay_track_paths.clone();
+        }
     }
     let music_replay_stereo = music_replay_tracks.first().cloned();
 
@@ -2170,7 +2274,7 @@ mod tests {
             pan: 0.0,
             bus: VoiceBus::Ui,
         });
-        mailbox.request_stage_reset();
+        mailbox.request_stage_reset_with_gear(1, &shared);
 
         // Also inject a synthetic stale gen-0 Stage command directly into `inner.queue` to prove
         // the RT consumer's generation fence discards it cleanly into `inner.retired`!
@@ -2206,5 +2310,60 @@ mod tests {
             "stale gen-0 Stage clip must be retired off-thread rather than dropped on RT thread"
         );
         mailbox.reclaim_off_thread();
+    }
+
+    /// Verifies Sol R2 #1 forced-interleaving invariant under Miri: even if `mixer.params` and
+    /// `shared_params` previously held gear 2 while a reset to gear 4 is requested (including
+    /// when the RT callback observes the reset token before `shared_params.gear_idx` updates),
+    /// `sync_mixer_inputs` aligns both `mixer.params.gear_idx` and `reset_stage_state_with_gear`
+    /// to destination gear 4 with zero stale-gear acknowledgement!
+    #[test]
+    fn reset_token_carries_destination_gear_atomically_across_interleaving() {
+        let engine = EngineSynth::from_eng(
+            "synthetic".to_string(),
+            &rbr_formats::eng::EngSound {
+                version: 0x100,
+                parts: Vec::new(),
+            },
+            None,
+        );
+        let mut mixer = MixerState::new(48_000.0, engine, [None, None, None], [None, None, None]);
+        let shared = AtomicVehicleParams::new(AudioVehicleParams {
+            gear_idx: 2,
+            engine_rpm: 0.0,
+            engine_running: false,
+            ..AudioVehicleParams::default()
+        });
+        let mailbox = AudioMailbox::new();
+
+        // Initial callback synchronizes to gear 2.
+        sync_mixer_inputs(&mut mixer, &shared, &mailbox);
+        assert_eq!(mixer.params.gear_idx, 2);
+
+        // Simulate the exact race window where `reset_token` publishes `(gen=1, gear=4)` BEFORE
+        // `shared.gear_idx` finishes updating from `2` to `4`!
+        mailbox
+            .reset_token
+            .store(pack_reset_token(1, 4), Ordering::Release);
+        {
+            let mut inner = mailbox.inner.lock().unwrap();
+            inner.current_generation = 1;
+            inner.reset_gear_idx = 4;
+        }
+        sync_mixer_inputs(&mut mixer, &shared, &mailbox);
+        assert_eq!(
+            mixer.params.gear_idx, 4,
+            "RT reset must apply destination gear 4 from reset_token even if shared_params still held stale gear 2"
+        );
+
+        // Now complete producer write of `shared.gear_idx = 4` and verify subsequent steady sync holds 4.
+        shared.gear_idx.store(4, Ordering::Release);
+        sync_mixer_inputs(&mut mixer, &shared, &mailbox);
+        assert_eq!(mixer.params.gear_idx, 4);
+
+        // Standard API `request_stage_reset_with_gear(5, &shared)` updates both atomically.
+        mailbox.request_stage_reset_with_gear(5, &shared);
+        sync_mixer_inputs(&mut mixer, &shared, &mailbox);
+        assert_eq!(mixer.params.gear_idx, 5);
     }
 }

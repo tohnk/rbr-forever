@@ -1111,30 +1111,29 @@ fn parse_stage_slot_from_spec(stage_spec: &str) -> u32 {
     hash % 100
 }
 
-/// Computes per-wheel linear tread speeds (km/h) from wrapped `wheel_spin` angles modulo `TAU`,
-/// taking the shortest signed angular delta in `[-PI, PI]` so wrap boundaries never spike!
+/// Computes per-wheel linear tread speeds (km/h) from recorded `wheel_spin` angles, supporting both
+/// cumulative unwrapped recordings and speed/direction-disambiguated legacy modulo-`TAU` recordings
+/// (eliminating >`PI`/frame backward wrap aliasing above ~107 km/h at 30 Hz!).
 fn compute_replay_wheel_speeds_kmh(
     prev_spin: [f32; 4],
     cur_spin: [f32; 4],
     dt_s: f32,
     fallback_speed_kmh: f32,
+    gear_idx: u8,
+    unwrapped_spin: bool,
 ) -> [f32; 4] {
     if !dt_s.is_finite() || dt_s <= 1e-4 {
         return [fallback_speed_kmh.abs().clamp(0.0, 350.0); 4];
     }
     std::array::from_fn(|i| {
-        let a = prev_spin[i];
-        let b = cur_spin[i];
-        let raw = b - a;
-        let delta = if !raw.is_finite() {
-            0.0
-        } else if (0.0..=std::f32::consts::TAU).contains(&a)
-            && (0.0..=std::f32::consts::TAU).contains(&b)
-        {
-            (raw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
-        } else {
-            raw
-        };
+        let delta = rbr_formats::replay::unwrap_replay_wheel_delta(
+            prev_spin[i],
+            cur_spin[i],
+            fallback_speed_kmh,
+            gear_idx,
+            dt_s,
+            unwrapped_spin,
+        );
         ((delta.abs() / dt_s) * 0.315 * 3.6).clamp(0.0, 350.0)
     })
 }
@@ -3066,7 +3065,7 @@ impl ViewerApp {
             rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
             rig.spectator_reset_cooldown_s = 0.0;
             if let Some(audio) = rig.audio.as_mut() {
-                audio.reset_stage_audio();
+                audio.reset_stage_audio_with_gear(rig.sim.state.gear_idx as i32);
             }
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.clear_effects();
@@ -3076,8 +3075,15 @@ impl ViewerApp {
             rrig.player.paused = false;
             rrig.prev_replay_time_s = 0.0;
             rrig.prev_replay_pos_r = None;
+            rrig.replay_just_seeked = true;
+            let init_gear = rrig
+                .player
+                .recording
+                .frames
+                .first()
+                .map_or(2, |f| f.gear_idx);
             if let Some(audio) = rrig.audio.as_mut() {
-                audio.reset_stage_audio();
+                audio.reset_stage_audio_with_gear(i32::from(init_gear));
             }
         }
     }
@@ -3258,10 +3264,13 @@ impl ViewerApp {
                         pose.frame.wheel_spin,
                         frame_dt,
                         pose.frame.speed_kmh,
+                        pose.frame.gear_idx,
+                        pose.frame.has_unwrapped_wheel_spin(),
                     )
                 };
-                // Recorded native `visual_jounce_z` bottoms out at `-0.18` on full droop (airborne).
-                let wheel_grounded = std::array::from_fn(|i| pose.frame.wheel_jounce[i] > -0.175);
+                // Use recorded per-wheel contact flags when present (eliminates airborne false-grounded
+                // contacts when car full-droop jounce is shallower than -0.175 m, e.g. stock Xsara!).
+                let wheel_grounded = pose.frame.wheel_grounded();
                 let surf_class = SurfaceAudioClass::from_surface_type(
                     rrig.surface_db
                         .material(pose.frame.surface_id)
@@ -3282,6 +3291,11 @@ impl ViewerApp {
                     } else {
                         MusicMode::Off
                     });
+                    if discontinuity {
+                        // Publish atomic `(reset_gen, new_gear)` BEFORE updating telemetry so no
+                        // audio callback can ever observe `new_gear` prior to resetting FMOD!
+                        audio.reset_stage_audio_with_gear(i32::from(new_gear));
+                    }
                     audio.update_replay_frame(&ReplayAudioFrame {
                         engine_rpm: pose.frame.engine_rpm,
                         throttle: pose.frame.throttle,
@@ -3299,11 +3313,7 @@ impl ViewerApp {
                         source_pan,
                         wheel_pans,
                     });
-                    if discontinuity {
-                        // Reset AFTER storing `gear_idx` so FMOD aligns `last_gear_idx = new_gear`
-                        // and emits zero false shift fluctuation or gear clunk on seek/wrap!
-                        audio.reset_stage_audio();
-                    } else if !rrig.player.paused && new_gear != old_gear {
+                    if !discontinuity && !rrig.player.paused && new_gear != old_gear {
                         audio.handle_stage_events(&[StageEvent::GearChanged {
                             old_gear: usize::from(old_gear),
                             new_gear: usize::from(new_gear),
@@ -3995,8 +4005,13 @@ impl ApplicationHandler for ViewerApp {
                                         rrig.prev_replay_pos_r = None;
                                         rrig.replay_just_seeked = true;
                                         self.prev_cam_eye = None;
+                                        let dest_gear = rrig
+                                            .player
+                                            .recording
+                                            .sample_at(rrig.player.time_s)
+                                            .map_or(2, |f| f.gear_idx);
                                         if let Some(audio) = rrig.audio.as_mut() {
-                                            audio.reset_stage_audio();
+                                            audio.reset_stage_audio_with_gear(i32::from(dest_gear));
                                         }
                                         return;
                                     }
@@ -4006,8 +4021,13 @@ impl ApplicationHandler for ViewerApp {
                                         rrig.prev_replay_pos_r = None;
                                         rrig.replay_just_seeked = true;
                                         self.prev_cam_eye = None;
+                                        let dest_gear = rrig
+                                            .player
+                                            .recording
+                                            .sample_at(rrig.player.time_s)
+                                            .map_or(2, |f| f.gear_idx);
                                         if let Some(audio) = rrig.audio.as_mut() {
-                                            audio.reset_stage_audio();
+                                            audio.reset_stage_audio_with_gear(i32::from(dest_gear));
                                         }
                                         return;
                                     }
@@ -4022,8 +4042,14 @@ impl ApplicationHandler for ViewerApp {
                                         rrig.prev_replay_pos_r = None;
                                         rrig.replay_just_seeked = true;
                                         self.prev_cam_eye = None;
+                                        let init_gear = rrig
+                                            .player
+                                            .recording
+                                            .frames
+                                            .first()
+                                            .map_or(2, |f| f.gear_idx);
                                         if let Some(audio) = rrig.audio.as_mut() {
-                                            audio.reset_stage_audio();
+                                            audio.reset_stage_audio_with_gear(i32::from(init_gear));
                                         }
                                         return;
                                     }
@@ -8284,7 +8310,9 @@ mod tests {
             [6.2; 4],
             [0.216_814_52; 4],
             1.0 / 30.0,
-            0.0,
+            10.2,
+            2,
+            false,
         );
         for (i, &kmh) in speeds.iter().enumerate() {
             assert!(
@@ -8292,6 +8320,34 @@ mod tests {
                 "wheel {i} wrapped spin must compute ~10.206 km/h, got {kmh:.3}"
             );
         }
+
+        // Sol R2 #3 counterexample: `0.250000 -> 4.953116` rad @ 30 Hz (160 km/h forward!) must
+        // unwrap to `+4.703116 rad` -> `160.0 km/h` (NOT shortest-arc backward `53.75 km/h`!).
+        let speeds_160 = super::compute_replay_wheel_speeds_kmh(
+            [0.25; 4],
+            [4.953_116; 4],
+            1.0 / 30.0,
+            160.0,
+            5,
+            false,
+        );
+        for (i, &kmh) in speeds_160.iter().enumerate() {
+            assert!(
+                (kmh - 160.0).abs() < 0.1,
+                "wheel {i} 160 km/h forward spin must unwrap to ~160.0 km/h (not 53.75!), got {kmh:.3}"
+            );
+        }
+
+        // Unwrapped recording mode (`unwrapped_spin = true`) computes exact speed across multiple turns!
+        let speeds_unwrapped = super::compute_replay_wheel_speeds_kmh(
+            [12.0; 4],
+            [16.703_116; 4],
+            1.0 / 30.0,
+            160.0,
+            5,
+            true,
+        );
+        assert!((speeds_unwrapped[0] - 160.0).abs() < 0.1);
 
         // 33 ms 2-frame loop with differing endpoint gears sets `pose.wrapped == true` on wrap!
         let f0 = rbr_formats::replay::ReplayFrame {
@@ -8302,6 +8358,7 @@ mod tests {
             engine_rpm: 3000.0,
             gear_idx: 2,
             surface_id: 0,
+            flags: 0,
             throttle: 0.5,
             brake: 0.0,
             steer: 0.0,

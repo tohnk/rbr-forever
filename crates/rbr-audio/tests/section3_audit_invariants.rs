@@ -3258,10 +3258,49 @@ fn r2_live_audio_engine_integration_kills_surviving_mutations() {
         "live AudioEngine GearChanged must emit RT stereo+DSP FMOD gear shift audio: diff={sh_diff:.5}"
     );
 
-    // 3. Live `AudioEngine` replay `brake` and `gear_idx` propagation (`update_replay_frame`).
-    let mut ae_rb0 = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
-    let mut ae_rb1 = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
-    let base_rf = ReplayAudioFrame {
+    // 3a. Live `AudioEngine` replay `brake`-only propagation (`Fabia_R5.bank` has authored brake squeal!).
+    if root.join("AudioFMOD/Fabia_R5.bank").is_file() {
+        let mut ae_b0 = AudioEngine::new(&root, "Skoda Fabia R5", true);
+        let mut ae_b1 = AudioEngine::new(&root, "Skoda Fabia R5", true);
+        assert!(
+            ae_b0
+                .fmod_bank
+                .as_ref()
+                .is_some_and(|b| b.bank_name.to_ascii_lowercase().contains("fabia")),
+            "expected Fabia FMOD bank, got {:?}",
+            ae_b0.fmod_bank
+        );
+        let base_rf = ReplayAudioFrame {
+            engine_rpm: 1800.0,
+            throttle: 0.0,
+            brake: 0.0,
+            speed_mps: 25.0,
+            gear_idx: 2,
+            wheel_speeds_kmh: [90.0; 4],
+            wheel_grounded: [true; 4],
+            wheel_surfaces: [SurfaceAudioClass::Tarmac; 4],
+            interior_view: false,
+            camera_distance_m: 3.0,
+            ..ReplayAudioFrame::default()
+        };
+        ae_b0.update_replay_frame(&base_rf);
+        ae_b1.update_replay_frame(&ReplayAudioFrame {
+            brake: 1.0,
+            ..base_rf
+        });
+        let b0 = ae_b0.mix_offline(9600);
+        let b1 = ae_b1.mix_offline(9600);
+        let brake_diff = rms(&b0.iter().zip(&b1).map(|(a, b)| a - b).collect::<Vec<_>>());
+        assert!(
+            brake_diff > 4e-4,
+            "live AudioEngine update_replay_frame must propagate brake-only delta on Fabia_R5: diff={brake_diff:.5}"
+        );
+    }
+
+    // 3b. Live `AudioEngine` replay `gear_idx`-only propagation (`brake` held at 0.0 on C2!).
+    let mut ae_rg0 = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    let mut ae_rg1 = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+    let base_rf_gear = ReplayAudioFrame {
         engine_rpm: 1800.0,
         throttle: 0.0,
         brake: 0.0,
@@ -3273,18 +3312,17 @@ fn r2_live_audio_engine_integration_kills_surviving_mutations() {
         interior_view: true,
         ..ReplayAudioFrame::default()
     };
-    ae_rb0.update_replay_frame(&base_rf);
-    ae_rb1.update_replay_frame(&ReplayAudioFrame {
-        brake: 1.0,
+    ae_rg0.update_replay_frame(&base_rf_gear);
+    ae_rg1.update_replay_frame(&ReplayAudioFrame {
         gear_idx: 4,
-        ..base_rf
+        ..base_rf_gear
     });
-    let r0 = ae_rb0.mix_offline(9600);
-    let r1 = ae_rb1.mix_offline(9600);
-    let rdiff = rms(&r0.iter().zip(&r1).map(|(a, b)| a - b).collect::<Vec<_>>());
+    let rg0 = ae_rg0.mix_offline(9600);
+    let rg1 = ae_rg1.mix_offline(9600);
+    let gear_diff = rms(&rg0.iter().zip(&rg1).map(|(a, b)| a - b).collect::<Vec<_>>());
     assert!(
-        rdiff > 1e-3,
-        "live AudioEngine update_replay_frame must propagate brake & gear_idx into audio: diff={rdiff:.5}"
+        gear_diff > 1e-3,
+        "live AudioEngine update_replay_frame must propagate gear_idx-only delta with brake=0: diff={gear_diff:.5}"
     );
 
     // 4. Live `AudioEngine` muted water-edge baseline WITH shipped `water_splash` loaded!
@@ -3317,6 +3355,423 @@ fn r2_live_audio_engine_integration_kills_surviving_mutations() {
         ae_w.pending_command_count() >= 1,
         "fresh unmuted water entry must trigger real water_splash clip"
     );
+}
+
+#[test]
+fn r3_closes_all_six_signoff_r2_findings() {
+    let root = game_root();
+
+    // ------------------------------------------------------------------------
+    // R2 #1: Ordered reset + destination gear handoff emits ZERO false shift
+    //        on both live restart (`reset_stage_audio_with_gear` BEFORE telemetry)
+    //        and replay seek on shipped `Citroen_C2_S1600.bank`!
+    // ------------------------------------------------------------------------
+    if root.join("AudioFMOD/Citroen_C2_S1600.bank").is_file() {
+        let mut ae_live = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+        let mut ae_ref = AudioEngine::new(&root, "Citroen C2 GT S1600", true);
+        ae_live.set_environment_audio(0.0, 0.0, 0.0);
+        ae_ref.set_environment_audio(0.0, 0.0, 0.0);
+
+        let v_g4 = VehicleState {
+            engine_rpm: 0.0,
+            stalled: true,
+            starter_active: false,
+            gear_idx: 4,
+            ..VehicleState::default()
+        };
+        let v_g2 = VehicleState {
+            gear_idx: 2,
+            ..v_g4.clone()
+        };
+        // Drive ae_live in gear 4 first, then simulate `trigger_full_restart`: reset to gear 2
+        // BEFORE calling `update_vehicle(&v_g2, ...)`, with a callback firing in between!
+        ae_live.update_vehicle(&v_g4, &CarInputs::default(), SurfaceType::Tarmac, true);
+        let _ = ae_live.mix_offline(8000);
+        ae_live.reset_stage_audio_with_gear(2);
+        let mid_block = ae_live.mix_offline(512);
+        ae_live.update_vehicle(&v_g2, &CarInputs::default(), SurfaceType::Tarmac, true);
+        let after_block = ae_live.mix_offline(9600);
+
+        // Clean reference initialized directly to gear 2 (zero shift).
+        ae_ref.reset_stage_audio_with_gear(2);
+        ae_ref.update_vehicle(&v_g2, &CarInputs::default(), SurfaceType::Tarmac, true);
+        let _ = ae_ref.mix_offline(512);
+        let ref_block = ae_ref.mix_offline(9600);
+
+        let mid_peak = mid_block.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        let after_diff = rms(
+            &after_block
+                .iter()
+                .zip(&ref_block)
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            mid_peak < 1e-5 && after_diff < 1e-5,
+            "live restart with reset_stage_audio_with_gear(2) must emit zero false 4->2 shift: mid_peak={mid_peak:.6} after_diff={after_diff:.6}"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // R2 #2: Gravel pings run indefinitely (> 60 s / > 600 pings) with ZERO
+    //        `reclaim_retired()` calls and ZERO producer commands (0 retired Arcs)!
+    // ------------------------------------------------------------------------
+    {
+        let ping_clip = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.6; 256],
+        });
+        let eng = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        let mut m = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None])
+            .with_ambient_clips(AmbientAudioClips {
+                gravel_pings: vec![ping_clip],
+                ..AmbientAudioClips::default()
+            });
+        m.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            wind_ambient: 0.0,
+            gravel_debris_rate: 1.0,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut block = vec![0.0f32; 256 * 2];
+        let total_blocks = (60 * 48_000) / 256; // 60 full seconds (> 31.887 s old 512-ping wall!)
+        let late_start_block = (50 * 48_000) / 256;
+        let mut late_active_blocks = 0usize;
+        let mut late_peak = 0.0f32;
+        for b in 0..total_blocks {
+            m.mix_interleaved(&mut block, 2);
+            if b >= late_start_block {
+                let p = block.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                if p > 0.05 {
+                    late_active_blocks += 1;
+                    late_peak = late_peak.max(p);
+                }
+            }
+        }
+        assert!(
+            late_active_blocks >= 40 && late_peak > 0.10,
+            "gravel pings must still fire past 50..60 s with zero reclaim calls: active_blocks={late_active_blocks} peak={late_peak:.4}"
+        );
+        assert_eq!(
+            m.retired_count(),
+            0,
+            "scalar gravel ping voice pool must consume 0 retirement slots"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // R2 #4: Exige `backfire_ext` honors live 3D listener `distance` & `event cone angle`
+    //        (5 m / 0 deg audible vs 500 m / 170 deg silent) AND 192/384 kHz interior dwell
+    //        fully converges to 0.0 exterior mix (zero exterior cue leak!).
+    // ------------------------------------------------------------------------
+    let exige_path = root.join("AudioFMOD/Exige_S_RGT.bank");
+    if exige_path.is_file() {
+        let resolved = ResolvedFmodBank {
+            bank_name: "Exige_S_RGT.bank".to_string(),
+            bank_path: exige_path,
+            strings_path: Some(root.join("AudioFMOD/Exige_S_RGT.strings.bank")),
+            master_volume: 1.0,
+        };
+        let render_backfire_at = |dist_m: f32, cone_deg: f32| {
+            let mut synth = FmodBankSynth::load(&root, &resolved).unwrap().0;
+            let p = AudioVehicleParams {
+                engine_rpm: 0.0,
+                engine_running: false,
+                starter_active: false,
+                interior_view: false,
+                camera_distance_m: dist_m,
+                camera_cone_deg: cone_deg,
+                ..AudioVehicleParams::default()
+            };
+            synth.sync_listener_from_params(&p);
+            assert!(synth.trigger_backfire(false, 1.0, 0.5, 0.25));
+            let mut out = Vec::with_capacity(8_000);
+            for _ in 0..8_000 {
+                let (l, r) = synth.next_stereo_sample(&p, 48_000.0, 1.0);
+                out.push(0.5 * (l + r));
+            }
+            rms(&out)
+        };
+        let near_rms = render_backfire_at(5.0, 0.0);
+        let far_rms = render_backfire_at(500.0, 170.0);
+        assert!(
+            near_rms > 0.01 && far_rms < 1e-6,
+            "Exige backfire_ext must be audible at 5 m/0 deg ({near_rms:.5}) and silent at 500 m/170 deg ({far_rms:.6})"
+        );
+
+        // Also test via full `AudioEngine` pipeline (`update_vehicle_with_camera` + `ExhaustBackfire`).
+        let mut ae_far = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
+        let mut ae_near = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
+        assert!(
+            ae_near
+                .fmod_bank
+                .as_ref()
+                .is_some_and(|b| b.bank_name.eq_ignore_ascii_case("Exige_S_RGT.bank")),
+            "expected Exige_S_RGT.bank, got {:?}",
+            ae_near.fmod_bank
+        );
+        ae_far.set_environment_audio(0.0, 0.0, 0.0);
+        ae_near.set_environment_audio(0.0, 0.0, 0.0);
+        let v_off = VehicleState {
+            engine_rpm: 0.0,
+            stalled: true,
+            starter_active: false,
+            gear_idx: 1,
+            ..VehicleState::default()
+        };
+        ae_near.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 0.0);
+        ae_far.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 170.0);
+        ae_near.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
+        ae_far.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
+        let near_ae = rms(&ae_near.mix_offline(8_000));
+        let far_ae = rms(&ae_far.mix_offline(8_000));
+        assert!(
+            near_ae > 0.005 && far_ae < 1e-6,
+            "AudioEngine Exige backfire_ext 5 m ({near_ae:.5}) vs 500 m ({far_ae:.6}) must honor 3D distance"
+        );
+
+        // High-SR (192 kHz & 384 kHz) 550 ms settled interior view must NOT leak exterior backfire!
+        for &sr in &[192_000.0f32, 384_000.0f32] {
+            let mut s_trig = FmodBankSynth::load(&root, &resolved).unwrap().0;
+            s_trig.prepare(sr);
+            let p_int = AudioVehicleParams {
+                engine_rpm: 0.0,
+                engine_running: false,
+                starter_active: false,
+                interior_view: true,
+                camera_distance_m: 5.0,
+                camera_cone_deg: 0.0,
+                ..AudioVehicleParams::default()
+            };
+            let dwell = (0.550 * sr) as usize;
+            for _ in 0..dwell {
+                let _ = s_trig.next_stereo_sample(&p_int, sr, 1.0);
+            }
+            let mut s_base = s_trig.clone();
+            assert!(s_trig.trigger_backfire(false, 1.0, 0.5, 0.25));
+            let mut peak_delta = 0.0f32;
+            for _ in 0..4096 {
+                let (l0, r0) = s_base.next_stereo_sample(&p_int, sr, 1.0);
+                let (l1, r1) = s_trig.next_stereo_sample(&p_int, sr, 1.0);
+                peak_delta = peak_delta.max((l1 - l0).abs()).max((r1 - r0).abs());
+            }
+            assert_eq!(
+                peak_delta, 0.0,
+                "Exige exterior backfire during 550 ms settled interior @ {sr} Hz must emit 0.0 delta, got {peak_delta:.9}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // R2 #5: 3,500 ms Echo exact arrival at 48 & 384 kHz + FmodDiscreteRuntime
+    //        500 ms 90% feedback Echo alive at 3.0 s (~0.442867) AND cleanly
+    //        cleared on silence so a silent retrigger emits 0.0!
+    // ------------------------------------------------------------------------
+    for &(sr, expected_idx) in &[(48_000.0f32, 168_000usize), (384_000.0f32, 1_344_000usize)] {
+        let mut echo = BusDspChain::from_effects_for_sr(
+            &[FmodBusEffect {
+                guid: make_guid(150),
+                dsp_type: 6,
+                bypassed: false,
+                kind: FmodDspEffectKind::Echo {
+                    delay_ms: 3500.0,
+                    feedback_pct: 0.0,
+                    dry_db: -80.0,
+                    wet_db: 0.0,
+                },
+            }],
+            sr,
+        );
+        let mut first_wet = None;
+        for i in 0..=expected_idx + 16 {
+            let y = echo.process(if i == 0 { 1.0 } else { 0.0 }, sr);
+            if y.abs() > 0.5 && first_wet.is_none() {
+                first_wet = Some(i);
+            }
+        }
+        assert_eq!(
+            first_wet,
+            Some(expected_idx),
+            "3500 ms Echo @ {sr} Hz must arrive at exact sample {expected_idx}, got {first_wet:?}"
+        );
+    }
+    {
+        let echo_fx = FmodBusEffect {
+            guid: make_guid(151),
+            dsp_type: 6,
+            bypassed: false,
+            kind: FmodDspEffectKind::Echo {
+                delay_ms: 500.0,
+                feedback_pct: 90.0,
+                dry_db: -80.0,
+                wet_db: 0.0,
+            },
+        };
+        let mut ref_chain = BusDspChain::from_effects_for_sr(std::slice::from_ref(&echo_fx), 48_000.0);
+        let mut ref_at_3s = 0.0f32;
+        for i in 0..=144_000 {
+            let y = ref_chain.process(if i == 0 { 1.0 } else { 0.0 }, 48_000.0);
+            if i == 144_000 {
+                ref_at_3s = y;
+            }
+        }
+
+        let mut dpool = HashMap::new();
+        let mut imp = vec![0.0f32; 16];
+        imp[0] = 1.0;
+        dpool.insert((0, 0), make_pcm_loop(48_000, imp));
+        dpool.insert((0, 1), make_pcm_loop(48_000, vec![0.0; 16]));
+        let g_tr = make_guid(152);
+        let dgraph = FmodEventGraph {
+            guid: make_guid(153),
+            path: "event:/echo_tail_test".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![
+                FmodLayerInstrument {
+                    samples: vec![FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 0,
+                        sample_name: "imp".to_string(),
+                        weight: 100.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    }],
+                    is_playlist: false,
+                    range_gates: vec![("state".to_string(), 0.5, 1.0)],
+                    looping: false,
+                    loop_count: 0,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: g_tr,
+                    has_authored_routing: true,
+                    pitch_semitone_curves: Vec::new(),
+                },
+                FmodLayerInstrument {
+                    samples: vec![FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 1,
+                        sample_name: "silent".to_string(),
+                        weight: 100.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    }],
+                    is_playlist: false,
+                    range_gates: vec![("state".to_string(), 0.0, 0.4)],
+                    looping: false,
+                    loop_count: 0,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: g_tr,
+                    has_authored_routing: true,
+                    pitch_semitone_curves: Vec::new(),
+                },
+            ],
+            bus_effects: Vec::new(),
+            track_buses: vec![FmodBusNode {
+                guid: g_tr,
+                pre_ops: vec![FmodBusOp::Dsp(echo_fx)],
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: 0.0,
+                volume_db_curves: Vec::new(),
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let mut drt = rbr_audio::FmodDiscreteRuntime::from_graph(&dgraph, &dpool, 48_000.0).unwrap();
+        let p_imp = FmodEvalParams {
+            state: 0.8,
+            ..Default::default()
+        };
+        assert!(drt.trigger(&p_imp, 0.0, 1.0));
+        let mut disc_at_3s = 0.0f32;
+        for i in 0..=144_000 {
+            let (l, _) = drt.next_stereo_sample(48_000.0, 1.0);
+            if i == 144_000 {
+                disc_at_3s = l;
+            }
+        }
+        assert!(
+            ref_at_3s > 0.40 && (disc_at_3s - ref_at_3s).abs() < 1e-4,
+            "discrete 500 ms 90% Echo at 3.0 s must match standalone chain ({ref_at_3s:.6}), got {disc_at_3s:.6}"
+        );
+        // Drain until energy-gated tail completes & clears delay lines (90% feedback decays < 1e-6 by ~70 s).
+        let mut steps = 0usize;
+        while drt.is_active() && steps < 48_000 * 90 {
+            let _ = drt.next_stereo_sample(48_000.0, 1.0);
+            steps += 1;
+        }
+        assert!(!drt.is_active(), "discrete echo tail must settle to inactive once below -120 dB");
+        // Retriggering with a silent clip MUST emit exact 0.0 (no stale echo!).
+        let p_sil = FmodEvalParams {
+            state: 0.2,
+            ..Default::default()
+        };
+        assert!(drt.trigger(&p_sil, 0.0, 1.0));
+        let mut stale_peak = 0.0f32;
+        for _ in 0..48_000 {
+            let (l, r) = drt.next_stereo_sample(48_000.0, 1.0);
+            stale_peak = stale_peak.max(l.abs()).max(r.abs());
+        }
+        assert_eq!(
+            stale_peak, 0.0,
+            "silent retrigger after discrete echo settles must emit 0.0 (no stale echo), got {stale_peak:.6}"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // R2 #6: Replay music with empty 0-frame `Music0=a.wav`, valid `Music1=b.wav (+0.2)`,
+    //        and valid `Music2=c.wav (-0.2)`: slot 1 MUST report `b.wav` AND play positive `b.wav`!
+    // ------------------------------------------------------------------------
+    {
+        let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/test_replay_music_empty_pred");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Audio/Music")).unwrap();
+        let empty_wav = build_pcm16_wav(48_000, 2, &[]);
+        let pos_b = build_pcm16_wav(48_000, 2, &vec![(0.25 * 32767.0) as i16; 4800 * 2]);
+        let neg_c = build_pcm16_wav(48_000, 2, &vec![(-0.25 * 32767.0) as i16; 4800 * 2]);
+        fs::write(tmp.join("Audio/Music/a.wav"), empty_wav).unwrap();
+        fs::write(tmp.join("Audio/Music/b.wav"), pos_b).unwrap();
+        fs::write(tmp.join("Audio/Music/c.wav"), neg_c).unwrap();
+        fs::write(
+            tmp.join("Audio/Sound.ini"),
+            "[MUSICPC::FRONTEND]\nMusic = \"Audio\\Music\\b.wav\"\n\
+             [MUSICPC::REPLAY]\nRandom = false\n\
+             Music0 = \"Audio\\Music\\a.wav\"\n\
+             Music1 = \"Audio\\Music\\b.wav\"\n\
+             Music2 = \"Audio\\Music\\c.wav\"\n",
+        )
+        .unwrap();
+
+        let mut ae = AudioEngine::new_with_stage_options(&tmp, None, "synthetic", true, 1, 0);
+        ae.set_vehicle_paused(true);
+        ae.set_music_mode(MusicMode::Replay);
+        assert_eq!(ae.replay_music_track.as_deref(), Some("Audio/Music/b.wav"));
+        let _ = ae.mix_offline(16_000);
+        let pcm = ae.mix_offline(4800);
+        let mean: f32 = pcm.iter().copied().sum::<f32>() / pcm.len() as f32;
+        assert!(
+            mean > 0.04,
+            "slot 1 with empty Music0=a.wav must report AND play positive b.wav (not negative c.wav!), got mean={mean:.6}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
 
 // ============================================================================

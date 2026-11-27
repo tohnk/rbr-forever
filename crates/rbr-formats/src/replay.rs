@@ -11,6 +11,89 @@ use crate::{FormatError, Result};
 
 const REPLAY_MAGIC: &[u8; 8] = b"RBRRPL01";
 
+/// Bitmask bit in `ReplayFrame::flags`: bits `0..4` (`0x01=FL, 0x02=FR, 0x04=RL, 0x08=RR`)
+/// carry exact recorded per-wheel `grounded` contact flags.
+pub const REPLAY_FLAG_HAS_WHEEL_GROUNDED: u8 = 0x10;
+/// Bitmask bit in `ReplayFrame::flags`: `wheel_spin` stores exact unwrapped cumulative radians
+/// (no `TAU` wrap aliasing at any speed or slip ratio).
+pub const REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN: u8 = 0x20;
+
+/// Unwraps the angular wheel displacement `cur_rad - prev_rad` across a replay interval `dt_s`.
+///
+/// - When `unwrapped_flag` is set (all recordings produced by `ReplayRecorder`) or either angle
+///   exceeds `[0, TAU]` (cumulative `.gho` / monotonic recordings), returns the exact direct delta.
+/// - For legacy recordings storing wrapped `[0, TAU)` angles, uses vehicle travel direction and
+///   `speed_kmh` to disambiguate wraps cleanly even when `|delta| > PI` (e.g. `160 km/h @ 30 Hz`).
+#[must_use]
+pub fn unwrap_replay_wheel_delta(
+    prev_rad: f32,
+    cur_rad: f32,
+    speed_kmh: f32,
+    gear_idx: u8,
+    dt_s: f32,
+    unwrapped_flag: bool,
+) -> f32 {
+    if !prev_rad.is_finite() || !cur_rad.is_finite() {
+        return 0.0;
+    }
+    let raw = cur_rad - prev_rad;
+    if unwrapped_flag {
+        return raw;
+    }
+    let both_wrapped = (0.0..=std::f32::consts::TAU).contains(&prev_rad)
+        && (0.0..=std::f32::consts::TAU).contains(&cur_rad);
+    if !both_wrapped {
+        return raw;
+    }
+    if raw.abs() < 1e-4 {
+        return 0.0;
+    }
+    let speed = if speed_kmh.is_finite() {
+        speed_kmh.abs()
+    } else {
+        0.0
+    };
+    let dt = if dt_s.is_finite() && dt_s > 1e-5 {
+        dt_s
+    } else {
+        0.0
+    };
+    if speed < 0.5 || dt <= 0.0 {
+        return (raw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+    }
+    let expected_mag = (speed / 3.6 / 0.315) * dt;
+    if gear_idx == 0 {
+        let base = if raw <= 0.0 {
+            raw
+        } else {
+            raw - std::f32::consts::TAU
+        };
+        if expected_mag < std::f32::consts::TAU {
+            base
+        } else {
+            let k = ((-expected_mag - base) / std::f32::consts::TAU)
+                .round()
+                .min(0.0);
+            base + k * std::f32::consts::TAU
+        }
+    } else {
+        let base = if raw >= 0.0 {
+            raw
+        } else {
+            raw + std::f32::consts::TAU
+        };
+        if expected_mag < std::f32::consts::TAU {
+            base
+        } else {
+            let k = ((expected_mag - base) / std::f32::consts::TAU)
+                .round()
+                .max(0.0);
+            base + k * std::f32::consts::TAU
+        }
+    }
+}
+
 /// Metadata header for a saved rally replay / ghost run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayHeader {
@@ -34,6 +117,9 @@ pub struct ReplayFrame {
     pub engine_rpm: f32,
     pub gear_idx: u8,
     pub surface_id: u8,
+    /// Packed backward-compatible telemetry flags stored in the first reserved byte of the
+    /// 108-byte `RBRRPL01` frame (`0` in legacy files; see `REPLAY_FLAG_*` constants).
+    pub flags: u8,
     pub throttle: f32,
     pub brake: f32,
     pub steer: f32,
@@ -41,6 +127,52 @@ pub struct ReplayFrame {
     pub wheel_steer: [f32; 4],
     pub wheel_spin: [f32; 4],
     pub wheel_jounce: [f32; 4],
+}
+
+impl ReplayFrame {
+    /// Packs per-wheel grounded flags + unwrapped wheel-spin flag into `ReplayFrame::flags`.
+    #[must_use]
+    pub const fn pack_flags(wheel_grounded: [bool; 4], unwrapped_wheel_spin: bool) -> u8 {
+        let mut f = REPLAY_FLAG_HAS_WHEEL_GROUNDED;
+        if wheel_grounded[0] {
+            f |= 0x01;
+        }
+        if wheel_grounded[1] {
+            f |= 0x02;
+        }
+        if wheel_grounded[2] {
+            f |= 0x04;
+        }
+        if wheel_grounded[3] {
+            f |= 0x08;
+        }
+        if unwrapped_wheel_spin {
+            f |= REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN;
+        }
+        f
+    }
+
+    /// Returns exact recorded per-wheel ground contact flags when present (`REPLAY_FLAG_HAS_WHEEL_GROUNDED`),
+    /// falling back to `wheel_jounce[i] > -0.175` for legacy files without the bitmask.
+    #[must_use]
+    pub fn wheel_grounded(&self) -> [bool; 4] {
+        if (self.flags & REPLAY_FLAG_HAS_WHEEL_GROUNDED) != 0 {
+            [
+                (self.flags & 0x01) != 0,
+                (self.flags & 0x02) != 0,
+                (self.flags & 0x04) != 0,
+                (self.flags & 0x08) != 0,
+            ]
+        } else {
+            std::array::from_fn(|i| self.wheel_jounce[i] > -0.175)
+        }
+    }
+
+    /// True when `wheel_spin` stores exact unwrapped cumulative radians.
+    #[must_use]
+    pub const fn has_unwrapped_wheel_spin(&self) -> bool {
+        (self.flags & REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN) != 0
+    }
 }
 
 /// Complete recorded rally run suitable for playback or ghost racing.
@@ -81,7 +213,8 @@ impl ReplayRecording {
             out.extend_from_slice(&f.engine_rpm.to_le_bytes());
             out.push(f.gear_idx);
             out.push(f.surface_id);
-            out.extend_from_slice(&[0u8; 2]);
+            out.push(f.flags);
+            out.push(0u8);
             out.extend_from_slice(&f.throttle.to_le_bytes());
             out.extend_from_slice(&f.brake.to_le_bytes());
             out.extend_from_slice(&f.steer.to_le_bytes());
@@ -166,7 +299,8 @@ impl ReplayRecording {
             let engine_rpm = r.read_f32()?;
             let gear_idx = r.read_u8()?;
             let surface_id = r.read_u8()?;
-            let _pad = r.read_u16()?;
+            let flags = r.read_u8()?;
+            let _pad = r.read_u8()?;
             let throttle = r.read_f32()?;
             let brake = r.read_f32()?;
             let steer = r.read_f32()?;
@@ -182,6 +316,7 @@ impl ReplayRecording {
                 engine_rpm,
                 gear_idx,
                 surface_id,
+                flags,
                 throttle,
                 brake,
                 steer,
@@ -300,21 +435,19 @@ impl ReplayRecording {
             .sqrt()
             .max(1e-6);
 
+        let avg_speed = 0.5 * (a.speed_kmh + b.speed_kmh);
+        let unwrapped_pair = a.has_unwrapped_wheel_spin() && b.has_unwrapped_wheel_spin();
         let lerp_angle_wrap = |a_rad: f32, b_rad: f32| -> f32 {
-            // Live `rbr-physics` records `wheel_spin` wrapped modulo `TAU` (`[0, TAU)`), whereas
-            // `.gho` / synthetic monotonic recordings store unwrapped cumulative radians (`> TAU`).
-            let both_wrapped = (0.0..=std::f32::consts::TAU).contains(&a_rad)
+            let delta =
+                unwrap_replay_wheel_delta(a_rad, b_rad, avg_speed, a.gear_idx, span, unwrapped_pair);
+            let both_wrapped = !unwrapped_pair
+                && (0.0..=std::f32::consts::TAU).contains(&a_rad)
                 && (0.0..=std::f32::consts::TAU).contains(&b_rad);
-            let mut delta = b_rad - a_rad;
-            if both_wrapped && delta.abs() > std::f32::consts::PI {
-                if delta > std::f32::consts::PI {
-                    delta -= std::f32::consts::TAU;
-                } else {
-                    delta += std::f32::consts::TAU;
-                }
-                (a_rad + delta * t).rem_euclid(std::f32::consts::TAU)
+            let val = a_rad + delta * t;
+            if both_wrapped {
+                val.rem_euclid(std::f32::consts::TAU)
             } else {
-                a_rad + delta * t
+                val
             }
         };
         let lerp_wheel_spin = |u: [f32; 4], v: [f32; 4]| {
@@ -334,6 +467,7 @@ impl ReplayRecording {
             engine_rpm: lerp(a.engine_rpm, b.engine_rpm),
             gear_idx: if t < 0.5 { a.gear_idx } else { b.gear_idx },
             surface_id: if t < 0.5 { a.surface_id } else { b.surface_id },
+            flags: if t < 0.5 { a.flags } else { b.flags },
             throttle: lerp(a.throttle, b.throttle),
             brake: lerp(a.brake, b.brake),
             steer: lerp(a.steer, b.steer),
@@ -768,6 +902,7 @@ impl GhoGhostFile {
                     ((speed_mps / 10.0) as u8 + 2).min(7)
                 },
                 surface_id: 0,
+                flags: REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN,
                 throttle: if speed_mps > 1.0 { 0.8 } else { 0.0 },
                 brake: 0.0,
                 steer: 0.0,
@@ -1663,6 +1798,7 @@ mod tests {
                     engine_rpm: 1200.0,
                     gear_idx: 2,
                     surface_id: 10,
+                    flags: 0,
                     throttle: 1.0,
                     brake: 0.0,
                     steer: 0.0,
@@ -1679,6 +1815,7 @@ mod tests {
                     engine_rpm: 6200.0,
                     gear_idx: 3,
                     surface_id: 10,
+                    flags: 0,
                     throttle: 1.0,
                     brake: 0.0,
                     steer: 0.2,
@@ -1800,6 +1937,7 @@ mod tests {
             engine_rpm: 2000.0,
             gear_idx: 2,
             surface_id: 0,
+            flags: 0,
             throttle: 0.0,
             brake: 0.0,
             steer: 0.0,
@@ -1835,6 +1973,40 @@ mod tests {
             diff.abs() < 1e-3,
             "wrapped wheel_spin midpoint must follow shortest arc ({expected:.4}), got {:.4}",
             mid.wheel_spin[0]
+        );
+
+        // Sol R2 #3: 160 km/h @ 30 Hz (`0.250000 -> 4.953116`, `+4.703 rad > PI`) must unwrap
+        // forward to midpoint `2.601558` (NOT backward `5.743`!) AND airborne contact flags must
+        // round-trip faithfully even when full-droop jounce is shallower than `-0.175 m` (e.g. Xsara `-0.04 m`).
+        let f_fast0 = ReplayFrame {
+            time_s: 0.0,
+            speed_kmh: 160.0,
+            gear_idx: 5,
+            flags: ReplayFrame::pack_flags([false, false, false, false], false),
+            wheel_spin: [0.25; 4],
+            wheel_jounce: [-0.04; 4],
+            ..f0
+        };
+        let f_fast1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            wheel_spin: [4.953_116; 4],
+            ..f_fast0
+        };
+        let fast_rec = ReplayRecording {
+            header: rec.header,
+            frames: vec![f_fast0, f_fast1],
+        };
+        let fast_rt = ReplayRecording::parse(&fast_rec.encode()).expect("round-trip fast replay");
+        let mid_fast = fast_rt.sample_at(0.5 / 30.0).expect("fast midpoint");
+        assert!(
+            (mid_fast.wheel_spin[0] - 2.601_558).abs() < 1e-3,
+            "160 km/h forward wrapped midpoint must be ~2.6016 (not backward 5.743!), got {:.6}",
+            mid_fast.wheel_spin[0]
+        );
+        assert_eq!(
+            mid_fast.wheel_grounded(),
+            [false, false, false, false],
+            "airborne packed wheel_grounded flags must override shallow -0.04 m jounce"
         );
     }
 }

@@ -308,6 +308,37 @@ fn rt_bounded_mailbox_stalled_consumer_voice_expiry_eviction_and_out_of_band_res
     let c_reset = measure_allocs(|| ae.mix_offline_into(&mut rt_buf, 2));
     assert_zero_rt_allocs("AudioEngine out-of-band stage reset under full queue", c_reset);
     ae.reclaim_retired();
+
+    // 3. Zero-Arc scalar gravel ping pool runs 10+ seconds with 0 RT alloc/realloc/dealloc and 0 retired clips!
+    let ping_clip = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: vec![0.4; 256],
+    });
+    let mut gravel_mixer = MixerState::new(
+        48_000.0,
+        EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic"),
+        [None, None, None],
+        [None, None, None],
+    )
+    .with_ambient_clips(rbr_audio::AmbientAudioClips {
+        gravel_pings: vec![ping_clip],
+        ..rbr_audio::AmbientAudioClips::default()
+    });
+    gravel_mixer.prepare(48_000.0);
+    gravel_mixer.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        gravel_debris_rate: 1.0,
+        ..AudioVehicleParams::default()
+    });
+    let mut gbuf = vec![0.0f32; 256 * 2];
+    let c_gravel = measure_allocs(|| {
+        for _ in 0..2000 {
+            gravel_mixer.mix_interleaved(&mut gbuf, 2);
+        }
+    });
+    assert_zero_rt_allocs("Scalar gravel ping pool 2000 blocks", c_gravel);
+    assert_eq!(gravel_mixer.retired_count(), 0);
 }
 
 /// Builds a minimal single-page OggS container with valid CRC32 carrying `segments` packets.

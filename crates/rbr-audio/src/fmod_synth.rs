@@ -775,6 +775,17 @@ impl FmodRuntimeBus {
             .sum()
     }
 
+    fn max_delay_samples(&self) -> usize {
+        self.pre_ops
+            .iter()
+            .chain(self.post_ops.iter())
+            .map(|op| match op {
+                RuntimeBusOp::Dsp(chain) => chain.max_delay_samples(),
+                RuntimeBusOp::Send { .. } => 0,
+            })
+            .sum()
+    }
+
     fn update_gains(&mut self, p: &FmodEvalParams) {
         let mut fader_db = self.volume_db;
         let mut muted = fader_db <= -79.5;
@@ -1132,7 +1143,10 @@ pub struct FmodDiscreteRuntime {
     track_acc: Vec<[f32; 2]>,
     return_acc: Vec<[f32; 2]>,
     active_voices: [Option<DiscreteActiveVoice>; MAX_DISCRETE_ACTIVE_VOICES],
-    tail_samples_remaining: usize,
+    last_trigger_params: FmodEvalParams,
+    tail_active: bool,
+    quiet_samples: usize,
+    quiet_window_samples: usize,
     has_dsp_tail: bool,
 }
 
@@ -1239,6 +1253,14 @@ impl FmodDiscreteRuntime {
             + master_pre_dsp.stage_count()
             + master_post_dsp.stage_count()
             > 0;
+        let max_delay = tracks
+            .iter()
+            .chain(&returns)
+            .map(FmodRuntimeBus::max_delay_samples)
+            .sum::<usize>()
+            .saturating_add(master_pre_dsp.max_delay_samples())
+            .saturating_add(master_post_dsp.max_delay_samples());
+        let quiet_window_samples = max_delay.saturating_add(4096);
         let track_acc = vec![[0.0; 2]; tracks.len()];
         let return_acc = vec![[0.0; 2]; returns.len()];
         Some(Self {
@@ -1250,9 +1272,36 @@ impl FmodDiscreteRuntime {
             track_acc,
             return_acc,
             active_voices: [None; MAX_DISCRETE_ACTIVE_VOICES],
-            tail_samples_remaining: 0,
+            last_trigger_params: FmodEvalParams::default(),
+            tail_active: false,
+            quiet_samples: 0,
+            quiet_window_samples,
             has_dsp_tail,
         })
+    }
+
+    fn compute_quiet_window_samples(&self) -> usize {
+        self.tracks
+            .iter()
+            .chain(&self.returns)
+            .map(FmodRuntimeBus::max_delay_samples)
+            .sum::<usize>()
+            .saturating_add(self.master_pre_dsp.max_delay_samples())
+            .saturating_add(self.master_post_dsp.max_delay_samples())
+            .saturating_add(4096)
+    }
+
+    fn reset_dsp_only(&mut self) {
+        for t in &mut self.tracks {
+            t.reset();
+        }
+        for r in &mut self.returns {
+            r.reset();
+        }
+        self.master_pre_dsp.reset();
+        self.master_post_dsp.reset();
+        self.track_acc.fill([0.0; 2]);
+        self.return_acc.fill([0.0; 2]);
     }
 
     pub fn prepare(&mut self, sample_rate: f32) {
@@ -1265,21 +1314,34 @@ impl FmodDiscreteRuntime {
         }
         self.master_pre_dsp.prepare(sr);
         self.master_post_dsp.prepare(sr);
+        self.quiet_window_samples = self.compute_quiet_window_samples();
     }
 
     pub fn reset(&mut self) {
         self.active_voices = [None; MAX_DISCRETE_ACTIVE_VOICES];
-        self.tail_samples_remaining = 0;
+        self.last_trigger_params = FmodEvalParams::default();
+        self.tail_active = false;
+        self.quiet_samples = 0;
+        self.reset_dsp_only();
+    }
+
+    /// Updates live 3D listener bus/send curves (`distance`, `event cone angle`, etc.) while an
+    /// active discrete voice or its DSP tail is playing, preserving trigger-time discrete params.
+    pub fn update_listener_bus_gains(&mut self, live: &FmodEvalParams) {
+        if !self.is_active() {
+            return;
+        }
+        let mut p = self.last_trigger_params;
+        p.distance_m = live.distance_m;
+        p.cone_angle_deg = live.cone_angle_deg;
+        p.car_speed_kmh = live.car_speed_kmh;
+        p.rpms = live.rpms;
         for t in &mut self.tracks {
-            t.reset();
+            t.update_gains(&p);
         }
         for r in &mut self.returns {
-            r.reset();
+            r.update_gains(&p);
         }
-        self.master_pre_dsp.reset();
-        self.master_post_dsp.reset();
-        self.track_acc.fill([0.0; 2]);
-        self.return_acc.fill([0.0; 2]);
     }
 
     #[must_use]
@@ -1295,7 +1357,7 @@ impl FmodDiscreteRuntime {
 
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.tail_samples_remaining > 0 || self.active_voices.iter().any(Option::is_some)
+        self.tail_active || self.active_voices.iter().any(Option::is_some)
     }
 
     /// Triggers all eligible instruments into the fixed RT stereo voice pool (zero allocs/frees).
@@ -1431,9 +1493,12 @@ impl FmodDiscreteRuntime {
                 triggered = true;
             }
         }
-        if triggered && self.has_dsp_tail {
-            // Keep DSP tail alive while triggered (refreshed to exact sample rate in `next_stereo_sample`).
-            self.tail_samples_remaining = self.tail_samples_remaining.max(1);
+        if triggered {
+            self.last_trigger_params = *p;
+            self.quiet_samples = 0;
+            if self.has_dsp_tail {
+                self.tail_active = true;
+            }
         }
         triggered
     }
@@ -1441,7 +1506,7 @@ impl FmodDiscreteRuntime {
     /// Renders one stereo sample `(L, R)` through the discrete event's full track/return/master DSP graph.
     pub fn next_stereo_sample(&mut self, out_sample_rate: f32, doppler_pitch: f32) -> (f32, f32) {
         let any_voice = self.active_voices.iter().any(Option::is_some);
-        if !any_voice && self.tail_samples_remaining == 0 {
+        if !any_voice && !self.tail_active {
             return (0.0, 0.0);
         }
         let sr = normalize_sample_rate(out_sample_rate);
@@ -1479,16 +1544,6 @@ impl FmodDiscreteRuntime {
             }
         }
 
-        if produced_voice {
-            self.tail_samples_remaining = if self.has_dsp_tail {
-                (sr * 2.5) as usize
-            } else {
-                0
-            };
-        } else if self.tail_samples_remaining > 0 {
-            self.tail_samples_remaining -= 1;
-        }
-
         for (ti, track) in self.tracks.iter_mut().enumerate() {
             let (pl, pr) = track.process_stereo(
                 self.track_acc[ti][0],
@@ -1512,7 +1567,28 @@ impl FmodDiscreteRuntime {
             master[1] += pr;
         }
         let (ml, mr) = self.master_pre_dsp.process_stereo(master[0], master[1], sr);
-        self.master_post_dsp.process_stereo(ml, mr, sr)
+        let (out_l, out_r) = self.master_post_dsp.process_stereo(ml, mr, sr);
+
+        if produced_voice {
+            self.quiet_samples = 0;
+            self.tail_active = self.has_dsp_tail;
+        } else if self.tail_active {
+            // Keep DSP tail alive as long as audible energy (> -120 dB) emerges within a full
+            // delay/comb round-trip window; once truly silent, clear delay state cleanly so a
+            // later retrigger never emits stale echo!
+            if out_l.abs().max(out_r.abs()) > 1e-6 {
+                self.quiet_samples = 0;
+            } else {
+                self.quiet_samples += 1;
+                let win = self.quiet_window_samples.max(self.compute_quiet_window_samples());
+                if self.quiet_samples >= win {
+                    self.reset_dsp_only();
+                    self.tail_active = false;
+                    self.quiet_samples = 0;
+                }
+            }
+        }
+        (out_l, out_r)
     }
 }
 
@@ -2091,7 +2167,8 @@ pub struct FmodBankSynth {
     last_gear_idx: i32,
     pending_accepted_shift: Option<(i32, i32)>,
     discrete_rng: u32,
-    smooth_int_mix: f32,
+    last_eval: FmodEvalParams,
+    smooth_int_mix: f64,
     control_countdown: usize,
 }
 
@@ -2270,6 +2347,11 @@ impl FmodBankSynth {
             last_gear_idx: 1, // Neutral
             pending_accepted_shift: None,
             discrete_rng: 0x5A17_39C1,
+            last_eval: FmodEvalParams {
+                distance_m: 4.5,
+                cone_angle_deg: 165.0,
+                ..Default::default()
+            },
             smooth_int_mix: 0.0,
             control_countdown: 0,
         };
@@ -2300,6 +2382,7 @@ impl FmodBankSynth {
             last_gear_idx: 1,
             pending_accepted_shift: None,
             discrete_rng: 0x5A17_39C1,
+            last_eval: FmodEvalParams::default(),
             smooth_int_mix: 1.0,
             control_countdown: 0,
         }
@@ -2350,6 +2433,12 @@ impl FmodBankSynth {
         self.last_gear_idx = initial_gear_idx;
         self.pending_accepted_shift = None;
         self.discrete_rng = 0x5A17_39C1;
+        self.last_eval = FmodEvalParams {
+            distance_m: 4.5,
+            cone_angle_deg: 165.0,
+            gear: (initial_gear_idx - 1) as f32,
+            ..Default::default()
+        };
         self.smooth_int_mix = 0.0;
         self.control_countdown = 0;
         for ev in [
@@ -2383,7 +2472,23 @@ impl FmodBankSynth {
         }
     }
 
-    /// Triggers authored `event:/gear_int` / `event:/gear_ext` directly in the stereo DSP runtime.
+    /// Synchronizes cached listener/vehicle parameters (`distance`, `event cone angle`, `rpms`,
+    /// `car_speed`, etc.) from `AudioVehicleParams` so discrete triggers before the first control
+    /// block still evaluate authored 3D bus attenuation curves faithfully.
+    pub fn sync_listener_from_params(&mut self, params: &AudioVehicleParams) {
+        self.last_eval.rpms = sanitize_f32(params.engine_rpm, 0.0).clamp(0.0, 20_000.0);
+        self.last_eval.throttle = sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0);
+        self.last_eval.brake = sanitize_f32(params.brake, 0.0).clamp(0.0, 1.0);
+        self.last_eval.boost = sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0);
+        self.last_eval.car_speed_kmh =
+            (sanitize_f32(params.speed_mps, 0.0) * 3.6).clamp(0.0, 500.0);
+        self.last_eval.distance_m = sanitize_f32(params.camera_distance_m, 4.5).clamp(0.0, 1500.0);
+        self.last_eval.cone_angle_deg =
+            sanitize_f32(params.camera_cone_deg, 0.0).clamp(0.0, 180.0);
+    }
+
+    /// Triggers authored `event:/gear_int` / `event:/gear_ext` directly in the stereo DSP runtime,
+    /// inheriting live 3D listener `distance` and `event cone angle` parameters.
     pub fn trigger_gear_shift(
         &mut self,
         interior: bool,
@@ -2391,6 +2496,7 @@ impl FmodBankSynth {
         new_gear_idx: i32,
         random_draw_01: f32,
     ) -> bool {
+        let mut p = self.last_eval;
         let rt = if interior {
             self.gear_int_rt.as_mut().or(self.gear_ext_rt.as_mut())
         } else {
@@ -2407,15 +2513,13 @@ impl FmodBankSynth {
         } else {
             0.0
         };
-        let p = FmodEvalParams {
-            gear: (new_gear_idx - 1) as f32,
-            state,
-            ..Default::default()
-        };
+        p.gear = (new_gear_idx - 1) as f32;
+        p.state = state;
         rt.trigger(&p, draw, 0.85)
     }
 
-    /// Triggers authored `event:/backfire_int` / `event:/backfire_ext` (`0x14000aa00`: `< 0.9 -> 0.0`).
+    /// Triggers authored `event:/backfire_int` / `event:/backfire_ext` (`0x14000aa00`: `< 0.9 -> 0.0`),
+    /// inheriting live 3D listener `distance` and `event cone angle` parameters.
     pub fn trigger_backfire(
         &mut self,
         interior: bool,
@@ -2423,6 +2527,7 @@ impl FmodBankSynth {
         throttle: f32,
         random_draw_01: f32,
     ) -> bool {
+        let mut p = self.last_eval;
         let rt = if interior {
             self.backfire_int_rt
                 .as_mut()
@@ -2441,21 +2546,20 @@ impl FmodBankSynth {
         } else {
             intensity.clamp(0.0, 1.0)
         };
-        let p = FmodEvalParams {
-            exhaustpop,
-            throttle: sanitize_f32(throttle, 0.0).clamp(0.0, 1.0),
-            ..Default::default()
-        };
+        p.exhaustpop = exhaustpop;
+        p.throttle = sanitize_f32(throttle, 0.0).clamp(0.0, 1.0);
         rt.trigger(&p, random_draw_01, 0.85)
     }
 
-    /// Triggers authored `event:/blowoff_int` / `event:/blowoff_ext` in the stereo DSP runtime.
+    /// Triggers authored `event:/blowoff_int` / `event:/blowoff_ext` in the stereo DSP runtime,
+    /// inheriting live 3D listener `distance` and `event cone angle` parameters.
     pub fn trigger_blowoff(
         &mut self,
         interior: bool,
         intensity: f32,
         random_draw_01: f32,
     ) -> bool {
+        let mut p = self.last_eval;
         let rt = if interior {
             self.blowoff_int_rt
                 .as_mut()
@@ -2469,10 +2573,7 @@ impl FmodBankSynth {
             return false;
         };
         let inten = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
-        let p = FmodEvalParams {
-            valve: inten,
-            ..Default::default()
-        };
+        p.valve = inten;
         rt.trigger(&p, random_draw_01, 0.85 * inten.clamp(0.3, 1.0))
     }
 
@@ -2675,19 +2776,13 @@ impl FmodBankSynth {
         if self.control_countdown == 0 {
             self.control_countdown = CONTROL_BLOCK_SAMPLES;
             let block_dt = CONTROL_BLOCK_SAMPLES as f32 / sr;
-            if let Some((old_g, new_g)) = self.step_shift_recurrence(params.gear_idx, block_dt) {
-                self.pending_accepted_shift = Some((old_g, new_g));
-                let draw = xorshift32(&mut self.discrete_rng);
-                self.trigger_gear_shift(params.interior_view, old_g, new_g, draw);
-            }
-
             let trans_wheel_kmh = if params.has_per_wheel_state {
                 0.25 * (wheel_speeds[0] + wheel_speeds[1] + wheel_speeds[2] + wheel_speeds[3])
             } else {
                 sanitize_f32(params.wheel_speed_kmh, 0.0).clamp(0.0, 350.0)
             };
 
-            let eval = FmodEvalParams {
+            let mut eval = FmodEvalParams {
                 rpms: sanitize_f32(params.engine_rpm, 0.0).clamp(0.0, 20_000.0),
                 throttle: sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0),
                 brake: sanitize_f32(params.brake, 0.0).clamp(0.0, 1.0),
@@ -2702,6 +2797,15 @@ impl FmodBankSynth {
                 battery: if params.starter_active { 1.0 } else { 0.0 },
                 ..Default::default()
             };
+            self.last_eval = eval;
+
+            if let Some((old_g, new_g)) = self.step_shift_recurrence(params.gear_idx, block_dt) {
+                self.pending_accepted_shift = Some((old_g, new_g));
+                eval.gear = (self.last_gear_idx - 1) as f32;
+                self.last_eval.gear = eval.gear;
+                let draw = xorshift32(&mut self.discrete_rng);
+                self.trigger_gear_shift(params.interior_view, old_g, new_g, draw);
+            }
 
             if let Some(ev) = &mut self.engine_int {
                 ev.update_targets(eval);
@@ -2728,18 +2832,33 @@ impl FmodBankSynth {
                     ev.update_targets(weval);
                 }
             }
+            for drt in [
+                self.gear_int_rt.as_mut(),
+                self.gear_ext_rt.as_mut(),
+                self.backfire_int_rt.as_mut(),
+                self.backfire_ext_rt.as_mut(),
+                self.blowoff_int_rt.as_mut(),
+                self.blowoff_ext_rt.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                drt.update_listener_bus_gains(&eval);
+            }
         }
         self.control_countdown -= 1;
 
         // Smooth per-sample gain/pitch interpolation (~4 ms) & click-free view crossfade (~25 ms).
+        // Compute view blend in `f64` so 192/384 kHz never stalls in `f32` ULP before snapping to 0/1!
         let alpha_voice = (1.0 - (-1.0 / (0.004 * f64::from(sr))).exp()) as f32;
-        let alpha_view = (1.0 - (-1.0 / (0.025 * f64::from(sr))).exp()) as f32;
-        let target_int = if params.interior_view { 1.0 } else { 0.0 };
+        let alpha_view = 1.0 - (-1.0 / (0.025 * f64::from(sr))).exp();
+        let target_int = if params.interior_view { 1.0f64 } else { 0.0f64 };
         self.smooth_int_mix += (target_int - self.smooth_int_mix) * alpha_view;
         if (target_int - self.smooth_int_mix).abs() < 1e-4 {
             self.smooth_int_mix = target_int;
         }
-        let ext_mix = 1.0 - self.smooth_int_mix;
+        let int_mix = self.smooth_int_mix as f32;
+        let ext_mix = (1.0 - self.smooth_int_mix) as f32;
 
         let mut mix_l = 0.0f32;
         let mut mix_r = 0.0f32;
@@ -2748,7 +2867,7 @@ impl FmodBankSynth {
         if !engine_paused {
             if let Some(ev) = &mut self.engine_int {
                 let active_gain = if self.engine_ext.is_some() {
-                    self.smooth_int_mix
+                    int_mix
                 } else {
                     1.0
                 };
@@ -2783,11 +2902,11 @@ impl FmodBankSynth {
             mix_r += r;
         }
         if let Some(ev) = &mut self.wind
-            && self.smooth_int_mix > 1e-4
+            && int_mix > 1e-4
         {
             let (l, r) = ev.next_stereo_sample(sr, alpha_voice, 1.0);
-            mix_l += l * self.smooth_int_mix;
-            mix_r += r * self.smooth_int_mix;
+            mix_l += l * int_mix;
+            mix_r += r * int_mix;
         }
         if let Some(ev) = &mut self.ignition {
             let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
@@ -2807,7 +2926,7 @@ impl FmodBankSynth {
             let has_ext_g = self.gear_ext_rt.is_some();
             let has_int_g = self.gear_int_rt.is_some();
             if let Some(rt) = &mut self.gear_int_rt {
-                let g = int_disc_gain(has_ext_g, self.smooth_int_mix);
+                let g = int_disc_gain(has_ext_g, int_mix);
                 if g > 1e-4 {
                     let (l, r) = rt.next_stereo_sample(sr, doppler);
                     mix_l += l * g;
@@ -2826,7 +2945,7 @@ impl FmodBankSynth {
             let has_ext_bf = self.backfire_ext_rt.is_some();
             let has_int_bf = self.backfire_int_rt.is_some();
             if let Some(rt) = &mut self.backfire_int_rt {
-                let g = int_disc_gain(has_ext_bf, self.smooth_int_mix);
+                let g = int_disc_gain(has_ext_bf, int_mix);
                 if g > 1e-4 {
                     let (l, r) = rt.next_stereo_sample(sr, doppler);
                     mix_l += l * g;
@@ -2845,7 +2964,7 @@ impl FmodBankSynth {
             let has_ext_bo = self.blowoff_ext_rt.is_some();
             let has_int_bo = self.blowoff_int_rt.is_some();
             if let Some(rt) = &mut self.blowoff_int_rt {
-                let g = int_disc_gain(has_ext_bo, self.smooth_int_mix);
+                let g = int_disc_gain(has_ext_bo, int_mix);
                 if g > 1e-4 {
                     let (l, r) = rt.next_stereo_sample(sr, doppler);
                     mix_l += l * g;
