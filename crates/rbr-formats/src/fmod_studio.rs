@@ -65,8 +65,33 @@ pub struct FmodCurve {
     pub points: Vec<FmodCurvePoint>,
 }
 
+#[inline]
+fn next_up_f32(x: f32) -> f32 {
+    if x.is_nan() || x == f32::INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return f32::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f32::from_bits(bits + 1)
+    } else {
+        f32::from_bits(bits - 1)
+    }
+}
+
+#[inline]
+fn next_down_f32(x: f32) -> f32 {
+    -next_up_f32(-x)
+}
+
 impl FmodCurve {
     /// Evaluates the curve at parameter coordinate `x` (clamped at endpoints).
+    ///
+    /// Exact right-continuous semantics at vertical steps (`p0.x == p1.x`, `dx <= 0.0`):
+    /// coordinates strictly below `step_x` evaluate the incoming segment all the way up to
+    /// `next_down_f32(step_x)`, while `x == step_x` lands on the right-most knot value at `step_x`.
     #[must_use]
     pub fn eval(&self, x: f32) -> f32 {
         if self.points.is_empty() {
@@ -86,14 +111,14 @@ impl FmodCurve {
             let p0 = self.points[i];
             let p1 = self.points[i + 1];
             let dx = p1.x - p0.x;
-            if dx.abs() < 1e-6 {
-                // Vertical step discontinuity at `p0.x == p1.x`.
-                if x <= p1.x + 1e-6 {
+            if dx <= 0.0 {
+                // Vertical step discontinuity at `p0.x == p1.x` (or non-increasing knot).
+                if x <= p1.x {
                     // Advance past consecutive steps at the same coordinate so `x == step_x`
                     // lands on the right-most knot value.
                     if let Some(p2) = self.points.get(i + 2)
-                        && (p2.x - p1.x).abs() < 1e-6
-                        && x >= p0.x - 1e-6
+                        && p2.x <= p1.x
+                        && x >= p0.x
                     {
                         continue;
                     }
@@ -103,10 +128,10 @@ impl FmodCurve {
             }
             if x <= p1.x {
                 // If `x` sits exactly on `p1.x` and an interior vertical step immediately follows,
-                // advance so the vertical step segment resolves the discontinuity cleanly.
-                if (x - p1.x).abs() < 1e-6
+                // advance so the vertical step segment resolves to the right-most knot value.
+                if x == p1.x
                     && let Some(p2) = self.points.get(i + 2)
-                    && (p2.x - p1.x).abs() < 1e-6
+                    && p2.x <= p1.x
                 {
                     continue;
                 }
@@ -116,6 +141,33 @@ impl FmodCurve {
             }
         }
         last.y
+    }
+
+    /// Bisects `self.eval(x) == target_y` on a knot-free monotone interval `[x_lo, x_hi]`,
+    /// returning the tightest straddling `f32` bracket `(a, b)` with `x_lo <= a <= b <= x_hi`.
+    #[must_use]
+    pub fn bisect_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+        if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
+            return (x_lo, x_hi);
+        }
+        let y_lo = self.eval(x_lo);
+        let y_hi = self.eval(x_hi);
+        let increasing = y_hi >= y_lo;
+        let mut a = x_lo;
+        let mut b = x_hi;
+        for _ in 0..32 {
+            let mid = a + 0.5 * (b - a);
+            if mid <= a || mid >= b {
+                break;
+            }
+            let ym = self.eval(mid);
+            if (ym < target_y) == increasing {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        (a, b)
     }
 }
 
@@ -178,11 +230,11 @@ impl FmodMap {
             let (x0, y0) = self.points[i];
             let (x1, y1) = self.points[i + 1];
             let dx = x1 - x0;
-            if dx.abs() < 1e-6 {
-                if x <= x1 + 1e-6 {
+            if dx <= 0.0 {
+                if x <= x1 {
                     if let Some(&(x2, _)) = self.points.get(i + 2)
-                        && (x2 - x1).abs() < 1e-6
-                        && x >= x0 - 1e-6
+                        && x2 <= x1
+                        && x >= x0
                     {
                         continue;
                     }
@@ -191,9 +243,9 @@ impl FmodMap {
                 continue;
             }
             if x <= x1 {
-                if (x - x1).abs() < 1e-6
+                if x == x1
                     && let Some(&(x2, _)) = self.points.get(i + 2)
-                    && (x2 - x1).abs() < 1e-6
+                    && x2 <= x1
                 {
                     continue;
                 }
@@ -224,50 +276,71 @@ impl FmodBoundCurve {
         }
     }
 
-    /// Computes the exact analytical supremum of `self.eval(x)` over `x in [lo, hi]` with zero
-    /// allocations. Valid because every `FmodCurve` segment is monotone (`apply_fmod_curve_shape`)
-    /// and `FmodMap` is piecewise-linear, so extrema lie strictly at endpoints or knots.
+    /// Computes the exact `f32`-reachable maximum of `self.eval(x)` over `x in [lo, hi]` with zero
+    /// allocations.
+    ///
+    /// Partitioning `[lo, hi]` at every curve knot separates continuous monotone segments from
+    /// vertical steps so intermediate values across a vertical step are never fabricated, while
+    /// ULP-adjacent one-sided limits (`next_up_f32` / `next_down_f32`) and per-segment `FmodMap`
+    /// knot bisection capture arbitrarily narrow ramps and transfer-map peaks exactly.
     #[must_use]
     pub fn max_in_range(&self, lo: f32, hi: f32) -> f32 {
-        let (x_min, x_max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-        let mut raw_min = f32::INFINITY;
-        let mut raw_max = f32::NEG_INFINITY;
-        let mut observe_raw = |v: f32| {
-            if v.is_finite() {
-                raw_min = raw_min.min(v);
-                raw_max = raw_max.max(v);
-            }
-        };
-        observe_raw(self.curve.eval(x_min));
-        observe_raw(self.curve.eval(x_max));
-        for pt in &self.curve.points {
-            if pt.x.is_finite() && pt.x >= x_min && pt.x <= x_max {
-                observe_raw(self.curve.eval((pt.x - 1e-4).clamp(x_min, x_max)));
-                observe_raw(self.curve.eval(pt.x));
-                observe_raw(self.curve.eval((pt.x + 1e-4).clamp(x_min, x_max)));
-            }
-        }
-        if !raw_min.is_finite() || !raw_max.is_finite() {
+        if !lo.is_finite() || !hi.is_finite() {
             return 0.0;
         }
-        match &self.map {
-            None => raw_max,
-            Some(m) => {
-                let mut best = m.eval(raw_min).max(m.eval(raw_max));
-                for &(mx, my) in &m.points {
-                    if mx.is_finite() && mx >= raw_min && mx <= raw_max {
-                        if my.is_finite() {
-                            best = best.max(my);
-                        }
-                        let mv = m.eval(mx);
-                        if mv.is_finite() {
-                            best = best.max(mv);
+        let (x_min, x_max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let mut best = f32::NEG_INFINITY;
+        let mut observe = |x: f32| {
+            let v = self.eval(x);
+            if v.is_finite() {
+                best = best.max(v);
+            }
+        };
+
+        observe(x_min);
+        if x_min == x_max {
+            return if best.is_finite() { best } else { 0.0 };
+        }
+
+        let mut cur_bp = x_min;
+        loop {
+            let mut next_bp = x_max;
+            for pt in &self.curve.points {
+                if pt.x.is_finite() && pt.x > cur_bp && pt.x < next_bp {
+                    next_bp = pt.x;
+                }
+            }
+            let x_lo = next_up_f32(cur_bp);
+            let x_hi = next_down_f32(next_bp);
+            if x_lo <= x_hi {
+                observe(x_lo);
+                observe(x_hi);
+                if let Some(m) = &self.map {
+                    let y_lo = self.curve.eval(x_lo);
+                    let y_hi = self.curve.eval(x_hi);
+                    if y_lo.is_finite() && y_hi.is_finite() {
+                        let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+                        if ymin < ymax {
+                            for &(mx, _) in &m.points {
+                                if mx.is_finite() && mx > ymin && mx < ymax {
+                                    let (a, b) = self.curve.bisect_x_for_y(x_lo, x_hi, mx);
+                                    observe(next_down_f32(a).max(x_lo));
+                                    observe(a);
+                                    observe(b);
+                                    observe(next_up_f32(b).min(x_hi));
+                                }
+                            }
                         }
                     }
                 }
-                if best.is_finite() { best } else { 0.0 }
             }
+            observe(next_bp);
+            if next_bp >= x_max {
+                break;
+            }
+            cur_bp = next_bp;
         }
+        if best.is_finite() { best } else { 0.0 }
     }
 }
 
@@ -2665,5 +2738,91 @@ mod tests {
         assert_eq!(parse_slot_hint("slot-6"), Some(6));
         assert_eq!(parse_slot_hint("Car03"), Some(3));
         assert_eq!(parse_slot_hint("Subaru Impreza"), None);
+
+        // Sol R6 #4a: Vertical `0 -> 1` step NEVER reaches a transfer-map peak at `0.5`!
+        let stepped_mapped = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![(0.0, -80.0), (0.5, 0.0), (1.0, -80.0)],
+            }),
+        };
+        assert!(
+            (stepped_mapped.max_in_range(0.0, 1500.0) - (-80.0)).abs() < 1e-4,
+            "stepped 0->1 curve must NOT include unreachable map peak at 0.5, got {}",
+            stepped_mapped.max_in_range(0.0, 1500.0)
+        );
+
+        // Positive control: continuous `0 -> 1` ramp DOES reach the map peak at `0.5` (`0 dB`)!
+        let continuous_mapped = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![(0.0, -80.0), (0.5, 0.0), (1.0, -80.0)],
+            }),
+        };
+        assert!(
+            continuous_mapped.max_in_range(0.0, 1500.0).abs() < 1e-3,
+            "continuous 0->1 ramp must find map peak 0.0 dB at raw=0.5, got {}",
+            continuous_mapped.max_in_range(0.0, 1500.0)
+        );
+
+        // Sol R6 #5: Narrow ramp `(0.99995, -80) -> (1.0, 0)` before vertical step `(1.0, -80)`
+        // MUST report its reachable left-limit near `0 dB` (NOT `-80 dB`!).
+        let narrow_ramp = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 0.99995, y: -80.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let nr_max = narrow_ramp.max_in_range(0.0, 1500.0);
+        assert!(
+            nr_max > -0.5,
+            "narrow ramp left-limit before vertical step must be near 0 dB, got {nr_max}"
+        );
+
+        // Continuous ramp + narrow ramp-to-step INSIDE FmodMap at `0.5`!
+        let mapped_narrow_step = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![
+                    (0.0, -80.0),
+                    (0.49995, -80.0),
+                    (0.5, 0.0),
+                    (0.5, -80.0),
+                    (1.0, -80.0),
+                ],
+            }),
+        };
+        assert!(
+            mapped_narrow_step.max_in_range(0.0, 1500.0) > -0.5,
+            "narrow ramp-to-step inside FmodMap must be detected, got {}",
+            mapped_narrow_step.max_in_range(0.0, 1500.0)
+        );
     }
 }

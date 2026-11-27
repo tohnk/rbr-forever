@@ -1142,58 +1142,500 @@ struct DiscreteRuntimeInstrument {
     pitch_semitone_curves: Vec<FmodBoundCurve>,
 }
 
-#[inline]
-fn live_refreshed_param_range(param_name_lower: &str) -> Option<(f32, f32)> {
-    match param_name_lower {
-        "distance" => Some((0.0, 1500.0)),
-        "event cone angle" => Some((0.0, 180.0)),
-        "car_speed" | "speed" => Some((0.0, 500.0)),
-        "rpms" | "rpm" => Some((0.0, 20_000.0)),
-        _ => None,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveParam {
+    Distance,
+    ConeAngle,
+    CarSpeed,
+    Rpms,
+}
+
+impl LiveParam {
+    const ALL: [Self; 4] = [
+        Self::Distance,
+        Self::ConeAngle,
+        Self::CarSpeed,
+        Self::Rpms,
+    ];
+
+    #[inline]
+    fn from_name(param_name_lower: &str) -> Option<Self> {
+        match param_name_lower {
+            "distance" => Some(Self::Distance),
+            "event cone angle" => Some(Self::ConeAngle),
+            "car_speed" | "speed" => Some(Self::CarSpeed),
+            "rpms" | "rpm" => Some(Self::Rpms),
+            _ => None,
+        }
     }
+
+    #[inline]
+    const fn range(self) -> (f32, f32) {
+        match self {
+            Self::Distance => (0.0, 1500.0),
+            Self::ConeAngle => (0.0, 180.0),
+            Self::CarSpeed => (0.0, 500.0),
+            Self::Rpms => (0.0, 20_000.0),
+        }
+    }
+
+    #[inline]
+    const fn get(self, p: &FmodEvalParams) -> f32 {
+        match self {
+            Self::Distance => p.distance_m,
+            Self::ConeAngle => p.cone_angle_deg,
+            Self::CarSpeed => p.car_speed_kmh,
+            Self::Rpms => p.rpms,
+        }
+    }
+
+    #[inline]
+    fn set(self, p: &mut FmodEvalParams, v: f32) {
+        match self {
+            Self::Distance => p.distance_m = v,
+            Self::ConeAngle => p.cone_angle_deg = v,
+            Self::CarSpeed => p.car_speed_kmh = v,
+            Self::Rpms => p.rpms = v,
+        }
+    }
+}
+
+#[inline]
+fn next_up_f32(x: f32) -> f32 {
+    if x.is_nan() || x == f32::INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return f32::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f32::from_bits(bits + 1)
+    } else {
+        f32::from_bits(bits - 1)
+    }
+}
+
+#[inline]
+fn next_down_f32(x: f32) -> f32 {
+    -next_up_f32(-x)
 }
 
 impl DiscreteRuntimeInstrument {
     #[inline]
-    fn has_live_refreshed_curve(&self) -> bool {
+    fn references_live_param(&self, lp: LiveParam) -> bool {
         self.fade_curves
             .iter()
             .chain(&self.volume_db_curves)
-            .any(|c| live_refreshed_param_range(&c.param_name).is_some())
+            .any(|c| LiveParam::from_name(&c.param_name) == Some(lp))
             || self.gain_paths.iter().any(|gp| {
                 gp.volume_db_curves
                     .iter()
-                    .any(|c| live_refreshed_param_range(&c.param_name).is_some())
+                    .any(|c| LiveParam::from_name(&c.param_name) == Some(lp))
             })
     }
 
     #[inline]
-    fn eval_gain(&self, variant_idx: usize, p: &FmodEvalParams, extra_gain: f32) -> f32 {
-        self.eval_gain_inner(variant_idx, p, extra_gain, false)
+    fn live_param_curve_count(&self, lp: LiveParam) -> usize {
+        self.fade_curves
+            .iter()
+            .chain(&self.volume_db_curves)
+            .filter(|c| LiveParam::from_name(&c.param_name) == Some(lp))
+            .count()
+            + self
+                .gain_paths
+                .iter()
+                .map(|gp| {
+                    gp.volume_db_curves
+                        .iter()
+                        .filter(|c| LiveParam::from_name(&c.param_name) == Some(lp))
+                        .count()
+                })
+                .sum::<usize>()
     }
 
-    /// True iff this instrument has live-refreshed spatial/continuous curves whose analytical
-    /// supremum over their reachable domain can lift the gain above the audibility floor (`1e-5`)
-    /// (rejecting permanently `-80 dB` live curves while admitting positive live-gain lifts).
+    /// Evaluates the exact multiplicative contribution of all curves referencing `lp` at `x`
+    /// (plus one optional `gain_paths[pi]` when solving multi-param routing). Used to find
+    /// per-parameter maximizing coordinates without cross-parameter trigger-time mute masking.
     #[inline]
+    fn eval_lp_factor(&self, lp: LiveParam, x: f32, single_path_idx: Option<usize>) -> f32 {
+        let mut fade = 1.0f32;
+        for fc in &self.fade_curves {
+            if LiveParam::from_name(&fc.param_name) == Some(lp) {
+                fade *= sanitize_f32(fc.eval(x), 0.0).clamp(0.0, 1.0);
+                if fade <= 1e-5 {
+                    return 0.0;
+                }
+            }
+        }
+        let mut db = 0.0f32;
+        for vc in &self.volume_db_curves {
+            if LiveParam::from_name(&vc.param_name) == Some(lp) {
+                let v = sanitize_f32(vc.eval(x), -80.0);
+                if v <= -79.5 {
+                    return 0.0;
+                }
+                db += v;
+            }
+        }
+        if let Some(pi) = single_path_idx {
+            let path = &self.gain_paths[pi];
+            if path.base_volume_db <= -79.5 {
+                return 0.0;
+            }
+            let mut pdb = path.base_volume_db;
+            for vc in &path.volume_db_curves {
+                if LiveParam::from_name(&vc.param_name) == Some(lp) {
+                    let v = sanitize_f32(vc.eval(x), -80.0);
+                    if v <= -79.5 {
+                        return 0.0;
+                    }
+                    pdb += v;
+                }
+            }
+            if pdb <= -79.5 {
+                return 0.0;
+            }
+            db += pdb;
+        }
+        fade * 10.0f32.powf(db.clamp(-160.0, 40.0) / 20.0)
+    }
+
+    /// Zero-allocation exact 1D maximizer over `lp`'s reachable domain `[lo, hi]`.
+    ///
+    /// Streams the sorted union of knots across EVERY curve referencing `lp` (no fixed knot cap),
+    /// evaluates exact knots, ULP-adjacent open-interval limits (`next_up_f32` / `next_down_f32`),
+    /// bisected `FmodMap` knot preimages, exact unmapped-curve overlap narrowing, and interior
+    /// golden-section search when multiple curves share `lp`.
+    fn maximize_live_param_1d<F>(
+        &self,
+        lp: LiveParam,
+        init_x: f32,
+        single_path_idx: Option<usize>,
+        mut score_fn: F,
+    ) -> (f32, f32)
+    where
+        F: FnMut(f32) -> f32,
+    {
+        let (x_min, x_max) = lp.range();
+        let multi_curve = self.live_param_curve_count(lp) >= 2;
+        let mut best_x = if init_x.is_finite() {
+            init_x.clamp(x_min, x_max)
+        } else {
+            x_min
+        };
+        let mut best_score = score_fn(best_x);
+        let mut consider = |x: f32| -> f32 {
+            let s = score_fn(x);
+            if s > best_score {
+                best_score = s;
+                best_x = x;
+            }
+            s
+        };
+
+        consider(x_min);
+        let mut cur_bp = x_min;
+        loop {
+            let mut next_bp = x_max;
+            for c in self.fade_curves.iter().chain(&self.volume_db_curves) {
+                if LiveParam::from_name(&c.param_name) == Some(lp) {
+                    for pt in &c.curve.points {
+                        if pt.x.is_finite() && pt.x > cur_bp && pt.x < next_bp {
+                            next_bp = pt.x;
+                        }
+                    }
+                }
+            }
+            for gp in &self.gain_paths {
+                for c in &gp.volume_db_curves {
+                    if LiveParam::from_name(&c.param_name) == Some(lp) {
+                        for pt in &c.curve.points {
+                            if pt.x.is_finite() && pt.x > cur_bp && pt.x < next_bp {
+                                next_bp = pt.x;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let x_lo = next_up_f32(cur_bp);
+            let x_hi = next_down_f32(next_bp);
+            if x_lo <= x_hi {
+                consider(x_lo);
+                consider(x_hi);
+
+                // 1. Exact FmodMap knot preimages on this knot-free continuous open sub-interval.
+                let mut probe_map_knots = |c: &FmodBoundCurve| {
+                    if LiveParam::from_name(&c.param_name) != Some(lp) {
+                        return;
+                    }
+                    let Some(m) = &c.map else {
+                        return;
+                    };
+                    let y_lo = c.curve.eval(x_lo);
+                    let y_hi = c.curve.eval(x_hi);
+                    if !y_lo.is_finite() || !y_hi.is_finite() {
+                        return;
+                    }
+                    let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+                    if ymin < ymax {
+                        for &(mx, _) in &m.points {
+                            if mx.is_finite() && mx > ymin && mx < ymax {
+                                let (a, b) = c.curve.bisect_x_for_y(x_lo, x_hi, mx);
+                                consider(next_down_f32(a).max(x_lo));
+                                consider(a);
+                                consider(b);
+                                consider(next_up_f32(b).min(x_hi));
+                            }
+                        }
+                    }
+                };
+                for c in self.fade_curves.iter().chain(&self.volume_db_curves) {
+                    probe_map_knots(c);
+                }
+                for gp in &self.gain_paths {
+                    for c in &gp.volume_db_curves {
+                        probe_map_knots(c);
+                    }
+                }
+
+                // 2. Narrow to the exact simultaneous non-muted overlap of unmapped mandatory
+                //    curves on `(x_lo, x_hi)` so even razor-thin multi-curve overlap windows inside
+                //    a wide interval are located cleanly.
+                let mut ov_lo = x_lo;
+                let mut ov_hi = x_hi;
+                let mut dead = false;
+                let mut narrow = |c: &FmodBoundCurve, thresh: f32| {
+                    if dead || c.map.is_some() || LiveParam::from_name(&c.param_name) != Some(lp) {
+                        return;
+                    }
+                    let y_lo = c.curve.eval(x_lo);
+                    let y_hi = c.curve.eval(x_hi);
+                    if !y_lo.is_finite() || !y_hi.is_finite() {
+                        return;
+                    }
+                    if y_lo <= thresh && y_hi <= thresh {
+                        dead = true;
+                    } else if y_lo <= thresh && y_hi > thresh {
+                        let (a, _) = c.curve.bisect_x_for_y(x_lo, x_hi, thresh);
+                        ov_lo = ov_lo.max(a);
+                    } else if y_lo > thresh && y_hi <= thresh {
+                        let (_, b) = c.curve.bisect_x_for_y(x_lo, x_hi, thresh);
+                        ov_hi = ov_hi.min(b);
+                    }
+                };
+                for fc in &self.fade_curves {
+                    narrow(fc, 1e-5);
+                }
+                for vc in &self.volume_db_curves {
+                    narrow(vc, -79.5);
+                }
+                if let Some(pi) = single_path_idx {
+                    for vc in &self.gain_paths[pi].volume_db_curves {
+                        narrow(vc, -79.5);
+                    }
+                }
+
+                if !dead && ov_lo <= ov_hi {
+                    consider(ov_lo);
+                    consider(ov_hi);
+                    let ov_mid = ov_lo + 0.5 * (ov_hi - ov_lo);
+                    consider(ov_mid);
+
+                    if multi_curve {
+                        // Coarse 7-point interior scan + 20-step golden-section refinement on the
+                        // winning bracket catches smooth interior extrema of shaped multi-curve sums.
+                        const N_GRID: usize = 8;
+                        let mut grid_best_k = 0usize;
+                        let mut grid_best_s = consider(ov_lo);
+                        let span = ov_hi - ov_lo;
+                        for k in 1..=N_GRID {
+                            let gx = if k == N_GRID {
+                                ov_hi
+                            } else {
+                                ov_lo + span * (k as f32 / N_GRID as f32)
+                            };
+                            let gs = consider(gx);
+                            if gs > grid_best_s {
+                                grid_best_s = gs;
+                                grid_best_k = k;
+                            }
+                        }
+                        let mut gl = if grid_best_k == 0 {
+                            ov_lo
+                        } else {
+                            ov_lo + span * ((grid_best_k - 1) as f32 / N_GRID as f32)
+                        };
+                        let mut gr = if grid_best_k >= N_GRID {
+                            ov_hi
+                        } else {
+                            ov_lo + span * ((grid_best_k + 1) as f32 / N_GRID as f32)
+                        };
+                        const INV_PHI: f32 = 0.618_034;
+                        let mut c1 = gr - (gr - gl) * INV_PHI;
+                        let mut c2 = gl + (gr - gl) * INV_PHI;
+                        let mut s1 = consider(c1);
+                        let mut s2 = consider(c2);
+                        for _ in 0..20 {
+                            if (gr - gl) <= 1e-6 * gl.abs().max(gr.abs()).max(1.0) {
+                                break;
+                            }
+                            if s1 < s2 {
+                                gl = c1;
+                                c1 = c2;
+                                s1 = s2;
+                                c2 = gl + (gr - gl) * INV_PHI;
+                                s2 = consider(c2);
+                            } else {
+                                gr = c2;
+                                c2 = c1;
+                                s2 = s1;
+                                c1 = gr - (gr - gl) * INV_PHI;
+                                s1 = consider(c1);
+                            }
+                        }
+                    }
+                }
+            }
+
+            consider(next_bp);
+            if next_bp >= x_max {
+                break;
+            }
+            cur_bp = next_bp;
+        }
+        (best_x, best_score)
+    }
+
+    /// True iff there exists a concrete reachable live-parameter assignment `(distance_m,
+    /// cone_angle_deg, car_speed_kmh, rpms)` within `[0,1500] x [0,180] x [0,500] x [0,20000]`
+    /// where `self.eval_gain(variant_idx, &vp_witness, extra_gain) > 1e-5` (zero RT allocations).
+    ///
+    /// Sound by construction: only returns `true` when verified against an actual `eval_gain`
+    /// witness, eliminating false positives from vertical steps or disjoint same-parameter curves
+    /// while capturing narrow ramps, mapped transfer peaks, and multi-parameter lifts.
     fn can_become_audible_on_listener_update(
         &self,
         variant_idx: usize,
         p: &FmodEvalParams,
         extra_gain: f32,
     ) -> bool {
-        self.has_live_refreshed_curve()
-            && self.eval_gain_inner(variant_idx, p, extra_gain, true) > 1e-5
+        let Some(chosen) = self.variants.get(variant_idx) else {
+            return false;
+        };
+        if self.base_volume_db <= -79.5 || chosen.volume_db <= -79.5 {
+            return false;
+        }
+        let mut active = [None; 4];
+        let mut active_count = 0usize;
+        for lp in LiveParam::ALL {
+            if self.references_live_param(lp) {
+                active[active_count] = Some(lp);
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            return false;
+        }
+        // Reject immediately if any fixed (non-live) curve already mutes this instrument.
+        for fc in &self.fade_curves {
+            if LiveParam::from_name(&fc.param_name).is_none()
+                && sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0) <= 1e-5
+            {
+                return false;
+            }
+        }
+        for vc in &self.volume_db_curves {
+            if LiveParam::from_name(&vc.param_name).is_none()
+                && sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0) <= -79.5
+            {
+                return false;
+            }
+        }
+
+        // Single active live parameter (including arbitrary multi-curve & multi-gain-path graphs):
+        // maximize `eval_gain` directly over exact 1D candidates!
+        if active_count == 1
+            && let Some(lp) = active[0]
+        {
+            let single_path = (self.output_track.is_none() && self.gain_paths.len() == 1).then_some(0);
+            let (_, best_gain) = self.maximize_live_param_1d(lp, lp.get(p), single_path, |x| {
+                let mut vp = *p;
+                lp.set(&mut vp, x);
+                self.eval_gain(variant_idx, &vp, extra_gain)
+            });
+            return best_gain > 1e-5;
+        }
+
+        // Multiple active live parameters (2..=4):
+        // Optimize separable per-parameter factors first (so simultaneous trigger-time mutes on
+        // different parameters never mask each other), then refine directly on `eval_gain`.
+        let solve_with_path = |path_idx: Option<usize>| -> (FmodEvalParams, f32) {
+            let mut vp = *p;
+            for lp in active.into_iter().take(active_count).flatten() {
+                let (bx, _) = self.maximize_live_param_1d(lp, lp.get(p), path_idx, |x| {
+                    self.eval_lp_factor(lp, x, path_idx)
+                });
+                lp.set(&mut vp, bx);
+            }
+            let mut g = self.eval_gain(variant_idx, &vp, extra_gain);
+            if g <= 1e-5 {
+                for lp in active.into_iter().take(active_count).flatten() {
+                    let cur = lp.get(&vp);
+                    let (bx, bg) = self.maximize_live_param_1d(lp, cur, path_idx, |x| {
+                        let mut trial = vp;
+                        lp.set(&mut trial, x);
+                        self.eval_gain(variant_idx, &trial, extra_gain)
+                    });
+                    if bg > g {
+                        lp.set(&mut vp, bx);
+                        g = bg;
+                        if g > 1e-5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            (vp, g)
+        };
+
+        if self.output_track.is_some() || self.gain_paths.is_empty() {
+            return solve_with_path(None).1 > 1e-5;
+        }
+        let mut best_vp = *p;
+        let mut best_g = 0.0f32;
+        for pi in 0..self.gain_paths.len() {
+            let (vp, g) = solve_with_path(Some(pi));
+            if g > 1e-5 {
+                return true;
+            }
+            if g > best_g {
+                best_g = g;
+                best_vp = vp;
+            }
+        }
+        // Final joint coordinate pass over summed `gain_paths` from best single-path seed.
+        for lp in active.into_iter().take(active_count).flatten() {
+            let cur = lp.get(&best_vp);
+            let (bx, bg) = self.maximize_live_param_1d(lp, cur, None, |x| {
+                let mut trial = best_vp;
+                lp.set(&mut trial, x);
+                self.eval_gain(variant_idx, &trial, extra_gain)
+            });
+            if bg > best_g {
+                lp.set(&mut best_vp, bx);
+                best_g = bg;
+                if best_g > 1e-5 {
+                    return true;
+                }
+            }
+        }
+        best_g > 1e-5
     }
 
     #[inline]
-    fn eval_gain_inner(
-        &self,
-        variant_idx: usize,
-        p: &FmodEvalParams,
-        extra_gain: f32,
-        use_live_upper_bound: bool,
-    ) -> f32 {
+    fn eval_gain(&self, variant_idx: usize, p: &FmodEvalParams, extra_gain: f32) -> f32 {
         let Some(chosen) = self.variants.get(variant_idx) else {
             return 0.0;
         };
@@ -1201,25 +1643,16 @@ impl DiscreteRuntimeInstrument {
         if self.base_volume_db <= -79.5 || chosen.volume_db <= -79.5 {
             return 0.0;
         }
-        let eval_curve = |c: &FmodBoundCurve| -> f32 {
-            if use_live_upper_bound
-                && let Some((lo, hi)) = live_refreshed_param_range(&c.param_name)
-            {
-                c.max_in_range(lo, hi)
-            } else {
-                c.eval(p.get(&c.param_name))
-            }
-        };
         let mut fade_gain = 1.0f32;
         for fc in &self.fade_curves {
-            fade_gain *= sanitize_f32(eval_curve(fc), 0.0).clamp(0.0, 1.0);
+            fade_gain *= sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
         }
         if fade_gain <= 1e-5 {
             return 0.0;
         }
         let mut common_db = self.base_volume_db + chosen.volume_db;
         for vc in &self.volume_db_curves {
-            let db = sanitize_f32(eval_curve(vc), -80.0);
+            let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
             if db <= -79.5 {
                 return 0.0;
             }
@@ -1239,7 +1672,7 @@ impl DiscreteRuntimeInstrument {
                 let mut p_muted = pdb <= -79.5;
                 if !p_muted {
                     for vc in &path.volume_db_curves {
-                        let db = sanitize_f32(eval_curve(vc), -80.0);
+                        let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
                         if db <= -79.5 {
                             p_muted = true;
                             break;

@@ -1292,7 +1292,6 @@ fn build_replay_scene_from_recording(
     let eye = scene.start_pose.position - scene.start_pose.forward * 6.0 + Vec3::Y * 2.2;
     let target = scene.start_pose.position + scene.start_pose.forward * 6.0 + Vec3::Y * 0.9;
     let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
-    let init_spin = rec.frames.first().map_or([0.0; 4], |f| f.wheel_spin);
 
     Ok((
         scene,
@@ -1305,7 +1304,7 @@ fn build_replay_scene_from_recording(
             surface_db: SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default(),
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
-            prev_replay_wheel_spin: init_spin,
+            prev_replay_wheel_spin: [0.0; 4],
             prev_replay_gear: init_gear,
             replay_just_seeked: true,
             show_hud: !cli.no_hud,
@@ -3166,7 +3165,7 @@ impl ViewerApp {
                 if discontinuity {
                     self.prev_cam_eye = None;
                     rrig.prev_replay_pos_r = None;
-                    rrig.prev_replay_wheel_spin = pose.unwrapped_wheel_spin;
+                    rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
                     rrig.prev_replay_gear = pose.frame.gear_idx;
                 }
 
@@ -3266,15 +3265,15 @@ impl ViewerApp {
                 );
 
                 let frame_dt = (pose.frame.time_s - rrig.prev_replay_time_s).max(0.0);
-                // Measure wheel speeds directly from `ReplayPlayer`'s canonical pre-unwrapped
-                // cumulative wheel trajectory (`unwrapped_spin = true`) so skipped frames or
-                // variable display cadences never re-unwrap or invent phantom revolutions!
+                // Measure wheel speeds directly from `ReplayPlayer`'s monotonic cumulative wheel
+                // travel (`pose.cumulative_wheel_travel_rad`, `unwrapped_spin = true`) so skipped
+                // frames, reversals, or variable display cadences never re-unwrap or lose tread travel!
                 let wheel_speeds_kmh = if discontinuity {
                     [pose.frame.speed_kmh.abs().clamp(0.0, 350.0); 4]
                 } else {
                     compute_replay_wheel_speeds_kmh(
                         rrig.prev_replay_wheel_spin,
-                        pose.unwrapped_wheel_spin,
+                        pose.cumulative_wheel_travel_rad,
                         frame_dt,
                         pose.frame.speed_kmh,
                         pose.frame.gear_idx,
@@ -3294,7 +3293,7 @@ impl ViewerApp {
                 let old_gear = rrig.prev_replay_gear;
                 let new_gear = pose.frame.gear_idx;
                 rrig.prev_replay_time_s = pose.frame.time_s;
-                rrig.prev_replay_wheel_spin = pose.unwrapped_wheel_spin;
+                rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
                 rrig.prev_replay_gear = new_gear;
 
                 // Always keep replay audio telemetry updated even when muted so unmute resumes cleanly.
@@ -8474,8 +8473,8 @@ mod tests {
         let p_start = sk_player.sample_at(0.0).expect("t=0");
         let p_skip = sk_player.advance(2.0 / 30.0).expect("15 Hz skip step");
         let skip_speeds = super::compute_replay_wheel_speeds_kmh(
-            p_start.unwrapped_wheel_spin,
-            p_skip.unwrapped_wheel_spin,
+            p_start.cumulative_wheel_travel_rad,
+            p_skip.cumulative_wheel_travel_rad,
             2.0 / 30.0,
             p_skip.frame.speed_kmh,
             p_skip.frame.gear_idx,
@@ -8486,6 +8485,168 @@ mod tests {
         assert_eq!(
             skip_speeds, [0.0; 4],
             "15 Hz skipped-frame playback must match cumulative 30 Hz trajectory (0 km/h, not 106.9!)"
+        );
+
+        // Sol R6 #1: NaN on frame 0 (`[NaN, 0.25, 1.25]`) must recover cleanly to `34.02 km/h`
+        // on interval `1 -> 2` for both legacy and unwrapped-flagged replays!
+        for flags in [0u8, rbr_formats::replay::REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN] {
+            let fn_rec = rbr_formats::replay::ReplayRecording {
+                header: rbr_formats::replay::ReplayHeader {
+                    stage_spec: "test".to_string(),
+                    car_path: "test".to_string(),
+                    physics_pack: "test".to_string(),
+                    stage_time_s: 2.0 / 30.0,
+                    penalties_s: 0.0,
+                    sample_hz: 30.0,
+                },
+                frames: vec![
+                    rbr_formats::replay::ReplayFrame {
+                        time_s: 0.0,
+                        speed_kmh: 34.02,
+                        flags,
+                        wheel_spin: [f32::NAN, 0.25, 0.0, 0.0],
+                        ..f_sk0
+                    },
+                    rbr_formats::replay::ReplayFrame {
+                        time_s: 1.0 / 30.0,
+                        speed_kmh: 34.02,
+                        flags,
+                        wheel_spin: [0.25, 1.25, 0.0, 0.0],
+                        ..f_sk0
+                    },
+                    rbr_formats::replay::ReplayFrame {
+                        time_s: 2.0 / 30.0,
+                        speed_kmh: 34.02,
+                        flags,
+                        wheel_spin: [1.25, 2.25, 0.0, 0.0],
+                        ..f_sk0
+                    },
+                ],
+            };
+            let fn_player = rbr_gameplay::ReplayPlayer::new(fn_rec, false);
+            let pa = fn_player.sample_at(1.25 / 30.0).expect("t=1.25/30");
+            let pb = fn_player.sample_at(1.75 / 30.0).expect("t=1.75/30");
+            let fn_speeds = super::compute_replay_wheel_speeds_kmh(
+                pa.cumulative_wheel_travel_rad,
+                pb.cumulative_wheel_travel_rad,
+                0.5 / 30.0,
+                pb.frame.speed_kmh,
+                pb.frame.gear_idx,
+                true,
+                None,
+                [false; 4],
+            );
+            assert!(
+                (fn_speeds[0] - 34.02).abs() < 0.05,
+                "flags={flags}: wheel 0 with NaN frame 0 must recover to 34.02 km/h on interval 1->2, got {:?}",
+                fn_speeds
+            );
+        }
+
+        // Sol R6 #2: Braked `+0.0002 rad` creep at 120 km/h @ 30 Hz produces the exact same
+        // `0.006804 km/h` both away from and across the `0 / TAU` wrap seam!
+        let speeds_creep_int = super::compute_replay_wheel_speeds_kmh(
+            [0.25; 4],
+            [0.2502; 4],
+            1.0 / 30.0,
+            120.0,
+            4,
+            false,
+            Some(120.0 / 3.6 / 30.0),
+            [true; 4],
+        );
+        let speeds_creep_seam = super::compute_replay_wheel_speeds_kmh(
+            [std::f32::consts::TAU - 0.0001; 4],
+            [0.0001; 4],
+            1.0 / 30.0,
+            120.0,
+            4,
+            false,
+            Some(120.0 / 3.6 / 30.0),
+            [true; 4],
+        );
+        assert!(
+            (speeds_creep_int[0] - 0.006_804).abs() < 1e-3
+                && (speeds_creep_seam[0] - 0.006_804).abs() < 1e-3,
+            "braked +0.0002 rad creep must be phase-invariant across 0/TAU seam: int={:.6} seam={:.6}",
+            speeds_creep_int[0],
+            speeds_creep_seam[0]
+        );
+
+        // Sol R6 #3: Reversal `0.25 -> 1.25 -> 0.25` preserves `34.02 km/h` tread travel at BOTH
+        // 30 Hz and 15 Hz (skipping the peak frame 1)!
+        let rev_rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "test".to_string(),
+                car_path: "test".to_string(),
+                physics_pack: "test".to_string(),
+                stage_time_s: 2.0 / 30.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+            },
+            frames: vec![
+                rbr_formats::replay::ReplayFrame {
+                    time_s: 0.0,
+                    flags: rbr_formats::replay::REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN,
+                    wheel_spin: [0.25; 4],
+                    ..f_sk0
+                },
+                rbr_formats::replay::ReplayFrame {
+                    time_s: 1.0 / 30.0,
+                    flags: rbr_formats::replay::REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN,
+                    wheel_spin: [1.25; 4],
+                    ..f_sk0
+                },
+                rbr_formats::replay::ReplayFrame {
+                    time_s: 2.0 / 30.0,
+                    flags: rbr_formats::replay::REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN,
+                    wheel_spin: [0.25; 4],
+                    ..f_sk0
+                },
+            ],
+        };
+        let rev_player = rbr_gameplay::ReplayPlayer::new(rev_rec, false);
+        let rp0 = rev_player.sample_at(0.0).expect("t=0");
+        let rp1 = rev_player.sample_at(1.0 / 30.0).expect("t=1/30");
+        let rp2 = rev_player.sample_at(2.0 / 30.0).expect("t=2/30");
+        let rev_30a = super::compute_replay_wheel_speeds_kmh(
+            rp0.cumulative_wheel_travel_rad,
+            rp1.cumulative_wheel_travel_rad,
+            1.0 / 30.0,
+            rp1.frame.speed_kmh,
+            rp1.frame.gear_idx,
+            true,
+            None,
+            [false; 4],
+        );
+        let rev_30b = super::compute_replay_wheel_speeds_kmh(
+            rp1.cumulative_wheel_travel_rad,
+            rp2.cumulative_wheel_travel_rad,
+            1.0 / 30.0,
+            rp2.frame.speed_kmh,
+            rp2.frame.gear_idx,
+            true,
+            None,
+            [false; 4],
+        );
+        let rev_15 = super::compute_replay_wheel_speeds_kmh(
+            rp0.cumulative_wheel_travel_rad,
+            rp2.cumulative_wheel_travel_rad,
+            2.0 / 30.0,
+            rp2.frame.speed_kmh,
+            rp2.frame.gear_idx,
+            true,
+            None,
+            [false; 4],
+        );
+        assert!(
+            (rev_30a[0] - 34.02).abs() < 0.05
+                && (rev_30b[0] - 34.02).abs() < 0.05
+                && (rev_15[0] - 34.02).abs() < 0.05,
+            "reversal 0.25->1.25->0.25 must report ~34.02 km/h at both 30 Hz and 15 Hz: 30a={:.3} 30b={:.3} 15={:.3}",
+            rev_30a[0],
+            rev_30b[0],
+            rev_15[0]
         );
 
         // Unwrapped recording mode (`unwrapped_spin = true`) computes exact speed across multiple turns!

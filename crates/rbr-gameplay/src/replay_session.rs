@@ -103,8 +103,11 @@ impl ReplayRecorder {
 pub struct ReplayPose {
     pub frame: ReplayFrame,
     /// Continuous cumulative unwrapped wheel spin trajectory matching `ReplayRecording::sample_at`
-    /// across all recorded intervals (prevents frame-skip aliasing in replay wheel audio).
+    /// across all recorded intervals.
     pub unwrapped_wheel_spin: [f32; 4],
+    /// Monotonic unsigned cumulative wheel angular travel (`∫ |dθ|`, radians) across all recorded
+    /// intervals so replay tyre audio preserves full tread travel even across skipped reversals.
+    pub cumulative_wheel_travel_rad: [f32; 4],
     pub body_render_mat: Mat4,
     pub render_cog_pos: Vec3,
     pub render_forward: Vec3,
@@ -122,7 +125,10 @@ impl ReplayPose {
         let render_forward =
             rbr_physics::phys_to_render(rot_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Z);
         Self {
-            unwrapped_wheel_spin: frame.wheel_spin,
+            unwrapped_wheel_spin: frame
+                .wheel_spin
+                .map(|v| if v.is_finite() { v } else { 0.0 }),
+            cumulative_wheel_travel_rad: [0.0; 4],
             frame,
             body_render_mat,
             render_cog_pos,
@@ -137,6 +143,7 @@ impl ReplayPose {
 pub struct ReplayPlayer {
     pub recording: ReplayRecording,
     cumulative_wheel_spins: Vec<[f32; 4]>,
+    cumulative_wheel_travel_rad: Vec<[f32; 4]>,
     pub time_s: f32,
     pub speed_scale: f32,
     pub paused: bool,
@@ -147,9 +154,11 @@ impl ReplayPlayer {
     #[must_use]
     pub fn new(recording: ReplayRecording, looping: bool) -> Self {
         let cumulative_wheel_spins = recording.cumulative_wheel_spins();
+        let cumulative_wheel_travel_rad = recording.cumulative_wheel_travel_rad();
         Self {
             recording,
             cumulative_wheel_spins,
+            cumulative_wheel_travel_rad,
             time_s: 0.0,
             speed_scale: 1.0,
             paused: false,
@@ -188,6 +197,9 @@ impl ReplayPlayer {
         pose.unwrapped_wheel_spin = self
             .recording
             .sample_cumulative_wheel_spin(&self.cumulative_wheel_spins, t_s);
+        pose.cumulative_wheel_travel_rad = self
+            .recording
+            .sample_cumulative_wheel_spin(&self.cumulative_wheel_travel_rad, t_s);
         Some(pose)
     }
 }

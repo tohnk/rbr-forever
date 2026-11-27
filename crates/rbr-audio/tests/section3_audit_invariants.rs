@@ -4360,6 +4360,310 @@ fn r4_closes_all_signoff_r3_findings() {
             "positive live gain must become audible upon approach to 0 m, got {}",
             near_s.0
         );
+
+        // --------------------------------------------------------------------
+        // Sol R6 #4a: Vertical `0 -> 1` step + FmodMap peak at `0.5` is silent at EVERY distance;
+        //             `trigger` MUST return `false` and preserve prior voice `(0.5, 0.5)`!
+        // Sol R6 #4b: Two continuous `distance` curves with disjoint audible ranges are silent at
+        //             EVERY distance; `trigger` MUST return `false` and preserve `(0.5, 0.5)`!
+        // --------------------------------------------------------------------
+        let build_prior_plus_silent_graph = |gid: u8, curves: Vec<rbr_formats::fmod_studio::FmodBoundCurve>| {
+            let g_bus = make_guid(gid);
+            let bus_state = rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "state".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.4, y: -80.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.8, y: 0.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            };
+            FmodEventGraph {
+                guid: make_guid(gid + 1),
+                path: format!("event:/r6_4_{gid}"),
+                fluctuation_length_s: 0.0,
+                instruments: vec![
+                    FmodLayerInstrument {
+                        samples: vec![FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 0,
+                            sample_name: "prior".to_string(),
+                            weight: 100.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        }],
+                        is_playlist: false,
+                        range_gates: vec![("state".to_string(), 0.8, 1.0)],
+                        looping: false,
+                        loop_count: 0,
+                        base_volume_db: 0.0,
+                        base_pitch_semitones: 0.0,
+                        autopitch_param: None,
+                        autopitch_root: 0.0,
+                        fade_curves: Vec::new(),
+                        volume_db_curves: Vec::new(),
+                        gain_paths: Vec::new(),
+                        output_bus: g_bus,
+                        has_authored_routing: true,
+                        pitch_semitone_curves: Vec::new(),
+                    },
+                    FmodLayerInstrument {
+                        samples: vec![FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 0,
+                            sample_name: "silent_candidate".to_string(),
+                            weight: 100.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        }],
+                        is_playlist: false,
+                        range_gates: vec![("state".to_string(), 0.2, 0.4)],
+                        looping: false,
+                        loop_count: 0,
+                        base_volume_db: 0.0,
+                        base_pitch_semitones: 0.0,
+                        autopitch_param: None,
+                        autopitch_root: 0.0,
+                        fade_curves: Vec::new(),
+                        volume_db_curves: curves,
+                        gain_paths: Vec::new(),
+                        output_bus: g_bus,
+                        has_authored_routing: true,
+                        pitch_semitone_curves: Vec::new(),
+                    },
+                ],
+                bus_effects: Vec::new(),
+                track_buses: vec![FmodBusNode {
+                    guid: g_bus,
+                    pre_ops: Vec::new(),
+                    pre_effects: Vec::new(),
+                    pre_sends: Vec::new(),
+                    volume_db: 0.0,
+                    volume_db_curves: vec![bus_state],
+                    post_ops: Vec::new(),
+                    post_effects: Vec::new(),
+                    post_sends: Vec::new(),
+                }],
+                return_buses: Vec::new(),
+                master_pre_effects: Vec::new(),
+                master_post_effects: Vec::new(),
+            }
+        };
+
+        let stepped_map_curve = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(rbr_formats::fmod_studio::FmodMap {
+                points: vec![(0.0, -80.0), (0.5, 0.0), (1.0, -80.0)],
+            }),
+        };
+        let disjoint_a = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 10.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let disjoint_b = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 20.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: 0.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        for (label, gid, curves) in [
+            ("R6#4a stepped map peak", 174u8, vec![stepped_map_curve]),
+            ("R6#4b disjoint same-param curves", 176u8, vec![disjoint_a, disjoint_b]),
+        ] {
+            let g = build_prior_plus_silent_graph(gid, curves);
+            let mut drt = rbr_audio::FmodDiscreteRuntime::from_graph(&g, &pool, 48_000.0).unwrap();
+            assert!(drt.trigger(&p_hi, 0.0, 1.0));
+            let s_before = drt.next_stereo_sample(48_000.0, 1.0);
+            assert!((s_before.0 - 0.5).abs() < 1e-4);
+            assert!(
+                !drt.trigger(&p_lo, 0.0, 1.0),
+                "{label}: permanently silent cue must be rejected"
+            );
+            let s_after = drt.next_stereo_sample(48_000.0, 1.0);
+            assert!(
+                (s_after.0 - 0.5).abs() < 1e-4 && (s_after.1 - 0.5).abs() < 1e-4,
+                "{label}: rejected cue must preserve prior voice (0.5, 0.5), got {s_after:?}"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // Sol R6 #5: Narrow ramp `(0.99995, -80) -> (1.0, 0)` before vertical step `(1.0, -80)`
+        //            MUST be admitted at 500 m and produce `~0.2396` PCM upon moving to `0.999996 m`!
+        // Plus positive controls: shaped interior overlap (`x = 250 m`) & 2-param simultaneous mute!
+        // --------------------------------------------------------------------
+        let narrow_ramp_curve = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.99995, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 1.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let make_single_inst_graph = |gid: u8, curves: Vec<rbr_formats::fmod_studio::FmodBoundCurve>| FmodEventGraph {
+            guid: make_guid(gid),
+            path: format!("event:/r6_5_{gid}"),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "s".to_string(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: Vec::new(),
+                looping: false,
+                loop_count: 0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: curves,
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+        };
+        let g_narrow = make_single_inst_graph(178, vec![narrow_ramp_curve]);
+        let mut drt_narrow =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&g_narrow, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_narrow.trigger(&p_far, 0.0, 1.0),
+            "R6 #5 narrow ramp before step must be admitted when triggered at 500 m"
+        );
+        assert_eq!(drt_narrow.next_stereo_sample(48_000.0, 1.0).0, 0.0);
+        drt_narrow.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 0.999_996,
+            ..Default::default()
+        });
+        let near_nr = drt_narrow.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            (near_nr.0 - 0.239_63).abs() < 0.01,
+            "R6 #5 narrow ramp must produce ~0.2396 PCM at 0.999996 m, got {near_nr:?}"
+        );
+
+        // Positive control: two shaped curves on `distance` that are BOTH `-80 dB` at endpoints
+        // (`0` and `500`) yet combine to `-10 dB` in the interior (`x = 250 m`)!
+        let g_interior = make_single_inst_graph(
+            179,
+            vec![
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -80.0, shape: -1.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: 0.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 1.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+            ],
+        );
+        let mut drt_interior =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&g_interior, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_interior.trigger(&p_far, 0.0, 1.0),
+            "interior-only shaped overlap at 250 m must be admitted at 500 m"
+        );
+        drt_interior.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 250.0,
+            ..Default::default()
+        });
+        assert!(drt_interior.next_stereo_sample(48_000.0, 1.0).0 > 0.1);
+
+        // Positive control: two distinct live parameters (`distance` + `event cone angle`), BOTH
+        // `-80 dB` at trigger time `(500 m, 180 deg)`, admitted and audible at `(0 m, 0 deg)`!
+        let g_two_param = make_single_inst_graph(
+            180,
+            vec![
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "event cone angle".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 180.0, y: -80.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+            ],
+        );
+        let mut drt_two =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&g_two_param, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_two.trigger(
+                &FmodEvalParams {
+                    distance_m: 500.0,
+                    cone_angle_deg: 180.0,
+                    ..Default::default()
+                },
+                0.0,
+                1.0,
+            ),
+            "2-parameter simultaneous trigger-time mute must still admit reachable (0m, 0deg) cue"
+        );
+        drt_two.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 0.0,
+            cone_angle_deg: 0.0,
+            ..Default::default()
+        });
+        assert!((drt_two.next_stereo_sample(48_000.0, 1.0).0 - 0.5).abs() < 1e-4);
     }
 }
 
