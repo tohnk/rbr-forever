@@ -128,6 +128,9 @@ impl FmodCurve {
         }
         let p0 = self.points[hi - 1];
         let p1 = self.points[hi];
+        if x == p0.x {
+            return p0.y;
+        }
         let dx = p1.x - p0.x;
         if dx <= 0.0 || !dx.is_finite() {
             return p0.y;
@@ -143,7 +146,8 @@ impl FmodCurve {
     /// coordinates strictly below `step_x` evaluate the incoming segment all the way up to
     /// `next_down_f32(step_x)`, while `x == step_x` lands on the right-most knot value at `step_x`.
     /// Uses exact sequential segment scanning so unsorted knot tables preserve identical semantics
-    /// regardless of knot count.
+    /// regardless of knot count, returning exact authored knot values at exact knot coordinates
+    /// so sequential `eval` and binary-search `eval_sorted` agree bit-for-bit on sorted curves.
     #[must_use]
     pub fn eval(&self, x: f32) -> f32 {
         if self.points.is_empty() {
@@ -179,13 +183,18 @@ impl FmodCurve {
                 continue;
             }
             if x <= p1.x {
-                // If `x` sits exactly on `p1.x` and an interior vertical step immediately follows,
-                // advance so the vertical step segment resolves to the right-most knot value.
-                if x == p1.x
-                    && let Some(p2) = self.points.get(i + 2)
-                    && p2.x <= p1.x
-                {
-                    continue;
+                // If `x` sits exactly on `p1.x`, resolve any following vertical step or return
+                // the exact authored knot `p1.y` (avoiding `p0.y + (p1.y - p0.y)` rounding drift).
+                if x == p1.x {
+                    if let Some(p2) = self.points.get(i + 2)
+                        && p2.x <= p1.x
+                    {
+                        continue;
+                    }
+                    return p1.y;
+                }
+                if x == p0.x {
+                    return p0.y;
                 }
                 let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
                 let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
@@ -196,7 +205,8 @@ impl FmodCurve {
     }
 
     /// Bisects the boundary between `eval(x) < target_y` and `eval(x) >= target_y` on a knot-free
-    /// monotone interval `[x_lo, x_hi]`, using `eval_sorted` when `sorted` is true.
+    /// monotone interval `[x_lo, x_hi]`, using `eval_sorted` when `sorted` is true and seeding a
+    /// verified closed-form bracket on linear (`shape == 0`) sorted segments.
     #[must_use]
     pub fn bisect_lower_x_for_y_with_hint(
         &self,
@@ -229,6 +239,41 @@ impl FmodCurve {
         }
         let mut a = x_lo;
         let mut b = x_hi;
+        // Closed-form verified seed on linear sorted segments: narrows `[a, b]` to ~8 ULPs in O(1)!
+        if sorted && self.points.len() >= 2 {
+            let hi = self.points.partition_point(|p| p.x <= x_lo);
+            if hi > 0 && hi < self.points.len() {
+                let p0 = self.points[hi - 1];
+                let p1 = self.points[hi];
+                let dx = p1.x - p0.x;
+                let dy = p1.y - p0.y;
+                if p0.x <= x_lo
+                    && x_hi <= p1.x
+                    && p0.shape.abs() < 1e-4
+                    && dx > 0.0
+                    && dy.abs() > 0.0
+                {
+                    let est = (p0.x + ((target_y - p0.y) / dy) * dx).clamp(x_lo, x_hi);
+                    let mut ca = est;
+                    let mut cb = est;
+                    for _ in 0..4 {
+                        ca = next_down_f32(ca).max(x_lo);
+                        cb = next_up_f32(cb).min(x_hi);
+                    }
+                    let yca = eval_at(ca);
+                    let ycb = eval_at(cb);
+                    let ok = if increasing {
+                        yca < target_y && ycb >= target_y
+                    } else {
+                        yca >= target_y && ycb < target_y
+                    };
+                    if ok {
+                        a = ca;
+                        b = cb;
+                    }
+                }
+            }
+        }
         for _ in 0..48 {
             let mid = a + 0.5 * (b - a);
             if mid <= a || mid >= b {
@@ -246,7 +291,8 @@ impl FmodCurve {
     }
 
     /// Bisects the boundary between `eval(x) <= target_y` and `eval(x) > target_y` on a knot-free
-    /// monotone interval `[x_lo, x_hi]`, using `eval_sorted` when `sorted` is true.
+    /// monotone interval `[x_lo, x_hi]`, using `eval_sorted` when `sorted` is true and seeding a
+    /// verified closed-form bracket on linear (`shape == 0`) sorted segments.
     #[must_use]
     pub fn bisect_upper_x_for_y_with_hint(
         &self,
@@ -279,6 +325,40 @@ impl FmodCurve {
         }
         let mut a = x_lo;
         let mut b = x_hi;
+        if sorted && self.points.len() >= 2 {
+            let hi = self.points.partition_point(|p| p.x <= x_lo);
+            if hi > 0 && hi < self.points.len() {
+                let p0 = self.points[hi - 1];
+                let p1 = self.points[hi];
+                let dx = p1.x - p0.x;
+                let dy = p1.y - p0.y;
+                if p0.x <= x_lo
+                    && x_hi <= p1.x
+                    && p0.shape.abs() < 1e-4
+                    && dx > 0.0
+                    && dy.abs() > 0.0
+                {
+                    let est = (p0.x + ((target_y - p0.y) / dy) * dx).clamp(x_lo, x_hi);
+                    let mut ca = est;
+                    let mut cb = est;
+                    for _ in 0..4 {
+                        ca = next_down_f32(ca).max(x_lo);
+                        cb = next_up_f32(cb).min(x_hi);
+                    }
+                    let yca = eval_at(ca);
+                    let ycb = eval_at(cb);
+                    let ok = if increasing {
+                        yca <= target_y && ycb > target_y
+                    } else {
+                        yca > target_y && ycb <= target_y
+                    };
+                    if ok {
+                        a = ca;
+                        b = cb;
+                    }
+                }
+            }
+        }
         for _ in 0..48 {
             let mid = a + 0.5 * (b - a);
             if mid <= a || mid >= b {
@@ -397,6 +477,9 @@ impl FmodMap {
         }
         let (x0, y0) = self.points[hi - 1];
         let (x1, y1) = self.points[hi];
+        if x == x0 {
+            return y0;
+        }
         let dx = x1 - x0;
         if dx <= 0.0 || !dx.is_finite() {
             return y0;
@@ -437,11 +520,16 @@ impl FmodMap {
                 continue;
             }
             if x <= x1 {
-                if x == x1
-                    && let Some(&(x2, _)) = self.points.get(i + 2)
-                    && x2 <= x1
-                {
-                    continue;
+                if x == x1 {
+                    if let Some(&(x2, _)) = self.points.get(i + 2)
+                        && x2 <= x1
+                    {
+                        continue;
+                    }
+                    return y1;
+                }
+                if x == x0 {
+                    return y0;
                 }
                 let t = ((x - x0) / dx).clamp(0.0, 1.0);
                 return y0 + (y1 - y0) * t;
@@ -3161,5 +3249,25 @@ mod tests {
         assert!(!unsorted_map.is_sorted_x());
         assert_eq!(unsorted_curve.eval(3.0), 0.0);
         assert_eq!(unsorted_map.eval(3.0), 0.0);
+
+        // Sol R9 `SORTED_KNOT`: sequential `eval` and binary-search `eval_sorted` MUST agree
+        // bit-for-bit with exact authored knot values (avoiding `p0.y + (p1.y - p0.y)` drift!).
+        let knot_curve = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: next_down_f32(0.25), shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 2.0, y: 0.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![(0.0, -80.0), (0.25, -80.0), (0.25, 0.0), (1.0, 0.0)],
+            }),
+        };
+        assert_eq!(knot_curve.curve.eval(1.0), next_down_f32(0.25));
+        assert_eq!(knot_curve.curve.eval_sorted(1.0), next_down_f32(0.25));
+        assert_eq!(knot_curve.eval(1.0), -80.0);
+        assert_eq!(knot_curve.max_in_range(1.0, 1.0), -80.0);
     }
 }

@@ -1308,7 +1308,7 @@ fn next_down_f32(x: f32) -> f32 {
 }
 
 const MAX_RT_DP_FRONTIER: usize = 24;
-const MAX_RT_STEP_POINTS: usize = 24;
+const MAX_RT_STEP_POINTS: usize = 48;
 const MAX_PATH_3D_POINTS: usize = 128;
 
 #[derive(Debug, Clone, Copy)]
@@ -1321,8 +1321,9 @@ struct LiveParetoPoint {
 /// Unthinned 2D non-dominated Pareto skyline `(x, fade, db)` sorted by `db` descending (strictly
 /// ascending `fade`), equipped with an `O(log P)` segment tree over `fade * 10^(db/20)`.
 ///
-/// For any trigger-time `fixed_db`, the exact global maximizer over ALL `P` Pareto points is
-/// found in `O(log P)` time with zero thinning loss (closes Sol R8 #3 `SKYLINE_17`).
+/// For any trigger-time `(fixed_db, fixed_fade)`, applies BOTH the `-79.5 dB` prefix gate AND
+/// the `1e-5` fade suffix gate BEFORE querying the exact global maximizer in `O(log P)` time
+/// with zero thinning loss (closes Sol R8 #3 `SKYLINE_17` & R9 `FADE_GATE`).
 #[derive(Debug, Clone, Default)]
 struct Skyline2d {
     pts: Vec<LiveParetoPoint>,
@@ -1340,7 +1341,8 @@ impl Skyline2d {
         let mut skyline: Vec<LiveParetoPoint> = Vec::with_capacity(pts.len().min(64));
         let mut max_fade = f32::NEG_INFINITY;
         for p in pts {
-            if p.fade > max_fade + 1e-7 {
+            // Exact zero-epsilon dominance: only drop strictly/equally dominated points (`EPS_DOMINANCE`).
+            if p.fade > max_fade {
                 max_fade = p.fade;
                 skyline.push(p);
             }
@@ -1401,29 +1403,37 @@ impl Skyline2d {
         (best.1 < self.pts.len()).then_some(best.1)
     }
 
-    /// Returns the exact global optimum candidates for `fixed_db`:
-    /// 1. The highest-fade point in the `+12 dB` saturated prefix (`db >= 12 - fixed_db`), and
-    /// 2. The exact `argmax(fade * 10^(db/20))` in the unclamped audible range `(-79.5 - fixed_db, 12 - fixed_db)`.
+    /// Returns the exact global optimum candidates for `(fixed_db, fixed_fade)`:
+    /// restricts to BOTH `fixed_db + pt.db > -79.5` (prefix `..k`) AND `fixed_fade * pt.fade > 1e-5`
+    /// (suffix `fade_lo..`, valid because `pts` has strictly ascending `fade`), then returns:
+    /// 1. The highest-fade point in the `+12 dB` saturated range `fade_lo..sat`, and
+    /// 2. The exact `argmax(fade * 10^(db/20))` in the unclamped audible range `sat.max(fade_lo)..k`.
     #[inline]
-    fn query_best_for_fixed_db(
+    fn query_best_for_fixed(
         &self,
         fixed_db: f32,
+        fixed_fade: f32,
     ) -> (Option<LiveParetoPoint>, Option<LiveParetoPoint>) {
         if self.pts.is_empty() {
             return (None, None);
         }
-        let k = self.pts.partition_point(|p| p.db > -79.5 - fixed_db);
+        let k = self.pts.partition_point(|p| fixed_db + p.db > -79.5);
         if k == 0 {
             return (None, None);
         }
-        let sat = self.pts[..k].partition_point(|p| p.db >= 12.0 - fixed_db);
-        let sat_cand = (sat > 0).then(|| self.pts[sat - 1]);
-        let lin_cand = self.range_max_prod_idx(sat, k).map(|idx| self.pts[idx]);
+        let fade_lo = self.pts[..k].partition_point(|p| fixed_fade * p.fade <= 1e-5);
+        if fade_lo >= k {
+            return (None, None);
+        }
+        let sat = self.pts[..k].partition_point(|p| fixed_db + p.db >= 12.0);
+        let sat_cand = (sat > fade_lo).then(|| self.pts[sat - 1]);
+        let lin_lo = sat.max(fade_lo);
+        let lin_cand = self.range_max_prod_idx(lin_lo, k).map(|idx| self.pts[idx]);
         (sat_cand, lin_cand)
     }
 
     /// Selects up to `MAX_RT_STEP_POINTS` representative skyline indices for intermediate multi-param
-    /// DP steps (the largest skyline is always scheduled last and queried unthinned via `query_best_for_fixed_db`).
+    /// DP steps (`active_count >= 3`; for `active_count <= 2`, NO thinning is performed at all!).
     fn select_step_indices(&self, out: &mut [usize; MAX_RT_STEP_POINTS]) -> usize {
         let n = self.pts.len();
         if n <= MAX_RT_STEP_POINTS {
@@ -1502,11 +1512,10 @@ fn prune_3d_pareto(mut pts: Vec<LivePathPoint>, max_pts: usize) -> Vec<LivePathP
     });
     let mut nd: Vec<LivePathPoint> = Vec::with_capacity(pts.len().min(64));
     for p in pts {
-        let dominated = nd.iter().any(|q| {
-            q.fade >= p.fade - 1e-7
-                && q.inst_db >= p.inst_db - 1e-6
-                && q.path_db >= p.path_db - 1e-6
-        });
+        // Exact zero-epsilon dominance (`EPS_DOMINANCE`).
+        let dominated = nd
+            .iter()
+            .any(|q| q.fade >= p.fade && q.inst_db >= p.inst_db && q.path_db >= p.path_db);
         if !dominated {
             nd.push(p);
         }
@@ -1514,7 +1523,6 @@ fn prune_3d_pareto(mut pts: Vec<LivePathPoint>, max_pts: usize) -> Vec<LivePathP
     if nd.len() <= max_pts {
         return nd;
     }
-    // Retain exact extremes on each axis + best combined product + evenly spaced points.
     let mut keep = Vec::with_capacity(max_pts);
     let mut push_best = |score: fn(&LivePathPoint) -> f32| {
         if let Some((idx, _)) = nd
@@ -1653,7 +1661,7 @@ impl<'a> MapRangeMax<'a> {
 #[derive(Debug, Clone, Default)]
 struct LiveWitnessPlan {
     /// Active live parameters ordered by ascending skyline size so the largest skyline is ALWAYS
-    /// processed last and queried unthinned via `Skyline2d::query_best_for_fixed_db`.
+    /// processed last and queried unthinned via `Skyline2d::query_best_for_fixed`.
     active: [Option<LiveParam>; 4],
     active_count: usize,
     /// Unthinned 2D Pareto skylines `(x, fade, db)` per live parameter for instrument-level curves.
@@ -1661,9 +1669,60 @@ struct LiveWitnessPlan {
     /// When `output_track.is_none() && !gain_paths.is_empty()`:
     /// independent per-`gain_path`, per-live-parameter 3D Pareto skylines `(x, fade, inst_db, path_db)`.
     path_skylines: Vec<[Vec<LivePathPoint>; 4]>,
-    /// Additive fallback witnesses when `active_count == 1` and multiple overlapping live
-    /// `gain_paths` sum to cross `1e-5` when no single path alone clears `1e-5`.
-    single_param_route_sum_witnesses: Vec<f32>,
+    /// Additive fallback skyline when `active_count == 1` and multiple overlapping live
+    /// `gain_paths` sum to cross `1e-5` when no single path alone clears `1e-5` (`MAPPED_ROUTE_SUM`).
+    single_param_route_sum_skyline: Skyline2d,
+}
+
+type SegmentSig = Vec<(u8, u32, u32, u32, u32)>;
+
+/// Exact normalized segment signature for a list of sorted curves over a base segment `(a, b)`.
+/// Returns `Some(sig)` iff EVERY varying curve's active segment begins at `a` and ends at `b`,
+/// meaning any other segment with the identical signature has the exact same `(fade, db)` image
+/// up to affine reparameterization (eliminates `O(N_curve * N_map)` work on repeated opposing
+/// mapped segments such as `extra_load opposing 512`).
+fn compute_exact_segment_signature(
+    curves: &[&CompiledBoundCurve],
+    win_a: f32,
+    win_b: f32,
+    x_lo: f32,
+    x_hi: f32,
+) -> Option<SegmentSig> {
+    if win_b - win_a < 1e-3 {
+        return None;
+    }
+    let mut sig = Vec::with_capacity(curves.len());
+    for c in curves {
+        if !c.curve_sorted {
+            return None;
+        }
+        let y_lo = c.eval_raw(x_lo);
+        let y_hi = c.eval_raw(x_hi);
+        if !y_lo.is_finite() || !y_hi.is_finite() {
+            return None;
+        }
+        if y_lo == y_hi {
+            sig.push((0u8, y_lo.to_bits(), 0, 0, 0));
+        } else {
+            let hi = c.inner.curve.points.partition_point(|p| p.x <= x_lo);
+            if hi == 0 || hi >= c.inner.curve.points.len() {
+                return None;
+            }
+            let p0 = c.inner.curve.points[hi - 1];
+            let p1 = c.inner.curve.points[hi];
+            if p0.x != win_a || p1.x != win_b {
+                return None;
+            }
+            sig.push((
+                1u8,
+                p0.y.to_bits(),
+                p1.y.to_bits(),
+                p0.shape.to_bits(),
+                p0.point_type,
+            ));
+        }
+    }
+    Some(sig)
 }
 
 /// Bisects `c.eval(x) <= thresh` vs `c.eval(x) > thresh` on a knot-free, map-knot-free monotone
@@ -1698,27 +1757,21 @@ fn bisect_compiled_curve_above(
     (a, b)
 }
 
-/// Inserts a point into a running 2D non-dominated Pareto skyline in place (maintaining `db`
-/// descending / `fade` strictly ascending, keeping memory `O(skyline_size)` during streaming).
+/// Inserts a point into a running 2D non-dominated Pareto skyline in place using EXACT zero-epsilon
+/// dominance (maintaining `db` descending / `fade` strictly ascending, `O(skyline_size)` memory).
 fn insert_running_skyline_2d(skyline: &mut Vec<LiveParetoPoint>, pt: LiveParetoPoint) {
     if !pt.x.is_finite() || !pt.fade.is_finite() || pt.fade <= 1e-5 || !pt.db.is_finite() {
         return;
     }
     let pos = skyline.partition_point(|q| q.db > pt.db);
-    // Check if any point at `..pos` (which has `q.db > pt.db`) or equal `db` at `pos` already
-    // dominates `pt` (`q.fade >= pt.fade - 1e-7`).
-    if pos > 0 && skyline[pos - 1].fade >= pt.fade - 1e-7 {
+    if pos > 0 && skyline[pos - 1].fade >= pt.fade {
         return;
     }
-    if pos < skyline.len()
-        && (skyline[pos].db - pt.db).abs() <= 1e-6
-        && skyline[pos].fade >= pt.fade - 1e-7
-    {
+    if pos < skyline.len() && skyline[pos].db == pt.db && skyline[pos].fade >= pt.fade {
         return;
     }
-    // Remove all subsequent points `pos..` dominated by `pt` (`q.db <= pt.db && q.fade <= pt.fade + 1e-7`).
     let mut rm_end = pos;
-    while rm_end < skyline.len() && skyline[rm_end].fade <= pt.fade + 1e-7 {
+    while rm_end < skyline.len() && skyline[rm_end].fade <= pt.fade {
         rm_end += 1;
     }
     if rm_end > pos {
@@ -1731,10 +1784,21 @@ fn insert_running_skyline_2d(skyline: &mut Vec<LiveParetoPoint>, pt: LiveParetoP
 
 #[inline]
 fn skyline_2d_dominates(skyline: &[LiveParetoPoint], fade_ub: f32, db_ub: f32) -> bool {
-    // Since `skyline` is sorted by `db` descending and `fade` ascending, any point with
-    // `q.db >= db_ub - 1e-6` is in `..hi`; the one with highest `fade` is `hi - 1`.
-    let hi = skyline.partition_point(|q| q.db >= db_ub - 1e-6);
-    hi > 0 && skyline[hi - 1].fade >= fade_ub - 1e-6
+    // Exact zero-epsilon dominance (`EPS_DOMINANCE` — never prune near `1e-5` fade gate!).
+    let hi = skyline.partition_point(|q| q.db >= db_ub);
+    hi > 0 && skyline[hi - 1].fade >= fade_ub
+}
+
+#[inline]
+fn skyline_3d_dominates(
+    running: &[LivePathPoint],
+    fade_ub: f32,
+    inst_db_ub: f32,
+    path_db_ub: f32,
+) -> bool {
+    running
+        .iter()
+        .any(|q| q.fade >= fade_ub && q.inst_db >= inst_db_ub && q.path_db >= path_db_ub)
 }
 
 /// Stack-only RT 2D Pareto DP state for instrument-level live parameters.
@@ -1994,6 +2058,9 @@ impl DiscreteRuntimeInstrument {
             }
 
             let mut seg_bps: Vec<f32> = Vec::new();
+            let mut seen_sigs: HashSet<SegmentSig> = HashSet::new();
+            let all_curves_for_sig: Vec<&CompiledBoundCurve> =
+                fades.iter().chain(&vols).copied().collect();
             let has_fade = !fades.is_empty();
             let has_db = !vols.is_empty();
             let all_sorted = fades.iter().chain(&vols).all(|c| c.curve_sorted);
@@ -2002,6 +2069,18 @@ impl DiscreteRuntimeInstrument {
                 let x_lo = next_up_f32(win[0]);
                 let x_hi = next_down_f32(win[1]);
                 if x_lo > x_hi {
+                    continue;
+                }
+                if all_sorted
+                    && let Some(sig) = compute_exact_segment_signature(
+                        &all_curves_for_sig,
+                        win[0],
+                        win[1],
+                        x_lo,
+                        x_hi,
+                    )
+                    && !seen_sigs.insert(sig)
+                {
                     continue;
                 }
 
@@ -2333,6 +2412,19 @@ impl DiscreteRuntimeInstrument {
                     .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
                     .collect();
 
+                let fade_rmqs: Vec<Option<MapRangeMax<'_>>> = fades
+                    .iter()
+                    .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
+                    .collect();
+                let inst_rmqs: Vec<Option<MapRangeMax<'_>>> = inst_vols
+                    .iter()
+                    .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
+                    .collect();
+                let path_rmqs: Vec<Option<MapRangeMax<'_>>> = path_vols
+                    .iter()
+                    .map(|c| c.inner.map.as_ref().map(|m| MapRangeMax::new(m, c.map_sorted)))
+                    .collect();
+
                 let eval_3d = |x: f32| -> Option<LivePathPoint> {
                     let mut fade = 1.0f32;
                     for fc in &fades {
@@ -2367,17 +2459,15 @@ impl DiscreteRuntimeInstrument {
 
                 let mut running: Vec<LivePathPoint> = Vec::with_capacity(32);
                 let push_3d = |run: &mut Vec<LivePathPoint>, pt: LivePathPoint| {
-                    if run.iter().any(|q| {
-                        q.fade >= pt.fade - 1e-7
-                            && q.inst_db >= pt.inst_db - 1e-6
-                            && q.path_db >= pt.path_db - 1e-6
-                    }) {
+                    // Exact zero-epsilon dominance (`EPS_DOMINANCE`).
+                    if run
+                        .iter()
+                        .any(|q| q.fade >= pt.fade && q.inst_db >= pt.inst_db && q.path_db >= pt.path_db)
+                    {
                         return;
                     }
                     run.retain(|q| {
-                        !(pt.fade >= q.fade - 1e-7
-                            && pt.inst_db >= q.inst_db - 1e-6
-                            && pt.path_db >= q.path_db - 1e-6)
+                        !(pt.fade >= q.fade && pt.inst_db >= q.inst_db && pt.path_db >= q.path_db)
                     });
                     run.push(pt);
                 };
@@ -2387,16 +2477,217 @@ impl DiscreteRuntimeInstrument {
                     }
                 }
                 let mut seg_bps: Vec<f32> = Vec::new();
+                let mut seen_sigs: HashSet<SegmentSig> = HashSet::new();
+                let all_curves_for_sig: Vec<&CompiledBoundCurve> = fades
+                    .iter()
+                    .chain(&inst_vols)
+                    .chain(&path_vols)
+                    .copied()
+                    .collect();
+                let all_sorted = all_curves_for_sig.iter().all(|c| c.curve_sorted);
+                let has_fade = !fades.is_empty();
+                let has_inst_db = !inst_vols.is_empty();
+                let has_path_db = !path_vols.is_empty();
+
                 for win in base_bps.windows(2) {
                     let x_lo = next_up_f32(win[0]);
                     let x_hi = next_down_f32(win[1]);
                     if x_lo > x_hi {
                         continue;
                     }
+                    if all_sorted
+                        && let Some(sig) = compute_exact_segment_signature(
+                            &all_curves_for_sig,
+                            win[0],
+                            win[1],
+                            x_lo,
+                            x_hi,
+                        )
+                        && !seen_sigs.insert(sig)
+                    {
+                        continue;
+                    }
+
+                    // Exact sound 3D upper bound `(fade_ub, inst_db_ub, path_db_ub)` + single-varying
+                    // fast path (closes `extra_load.rs path 512`!).
+                    let mut fade_ub = 1.0f32;
+                    let mut inst_db_ub = 0.0f32;
+                    let mut path_db_ub = 0.0f32;
+                    let mut dead = false;
+                    let mut varying_count = 0usize;
+                    let mut single_varying_map_knot: Option<(&CompiledBoundCurve, f32)> = None;
+
+                    if all_sorted {
+                        for (ci, fc) in fades.iter().enumerate() {
+                            let y_lo = fc.eval_raw(x_lo);
+                            let y_hi = fc.eval_raw(x_hi);
+                            if !y_lo.is_finite() || !y_hi.is_finite() {
+                                dead = true;
+                                break;
+                            }
+                            let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+                            let (ub, best_k) = match &fade_rmqs[ci] {
+                                Some(rmq) if ymin < ymax => rmq.upper_bound_and_best_knot(ymin, ymax),
+                                _ => (fc.eval(x_lo).max(fc.eval(x_hi)), None),
+                            };
+                            fade_ub *= sanitize_f32(ub, 0.0).clamp(0.0, 1.0);
+                            if fade_ub <= 1e-5 {
+                                dead = true;
+                                break;
+                            }
+                            if ymin < ymax {
+                                varying_count += 1;
+                                if varying_count == 1
+                                    && let Some(m) = &fc.inner.map
+                                    && let Some(ki) = best_k
+                                {
+                                    single_varying_map_knot = Some((fc, m.points[ki].0));
+                                }
+                            }
+                        }
+                        if !dead {
+                            for (ci, vc) in inst_vols.iter().enumerate() {
+                                let y_lo = vc.eval_raw(x_lo);
+                                let y_hi = vc.eval_raw(x_hi);
+                                if !y_lo.is_finite() || !y_hi.is_finite() {
+                                    dead = true;
+                                    break;
+                                }
+                                let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+                                let (ub, best_k) = match &inst_rmqs[ci] {
+                                    Some(rmq) if ymin < ymax => {
+                                        rmq.upper_bound_and_best_knot(ymin, ymax)
+                                    }
+                                    _ => (vc.eval(x_lo).max(vc.eval(x_hi)), None),
+                                };
+                                let ubc = sanitize_f32(ub, -80.0);
+                                if ubc <= -79.5 {
+                                    dead = true;
+                                    break;
+                                }
+                                inst_db_ub += ubc;
+                                if ymin < ymax {
+                                    varying_count += 1;
+                                    if varying_count == 1
+                                        && let Some(m) = &vc.inner.map
+                                        && let Some(ki) = best_k
+                                    {
+                                        single_varying_map_knot = Some((vc, m.points[ki].0));
+                                    }
+                                }
+                            }
+                        }
+                        if !dead {
+                            for (ci, vc) in path_vols.iter().enumerate() {
+                                let y_lo = vc.eval_raw(x_lo);
+                                let y_hi = vc.eval_raw(x_hi);
+                                if !y_lo.is_finite() || !y_hi.is_finite() {
+                                    dead = true;
+                                    break;
+                                }
+                                let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+                                let (ub, best_k) = match &path_rmqs[ci] {
+                                    Some(rmq) if ymin < ymax => {
+                                        rmq.upper_bound_and_best_knot(ymin, ymax)
+                                    }
+                                    _ => (vc.eval(x_lo).max(vc.eval(x_hi)), None),
+                                };
+                                let ubc = sanitize_f32(ub, -80.0);
+                                if ubc <= -79.5 {
+                                    dead = true;
+                                    break;
+                                }
+                                path_db_ub += ubc;
+                                if ymin < ymax {
+                                    varying_count += 1;
+                                    if varying_count == 1
+                                        && let Some(m) = &vc.inner.map
+                                        && let Some(ki) = best_k
+                                    {
+                                        single_varying_map_knot = Some((vc, m.points[ki].0));
+                                    }
+                                }
+                            }
+                        }
+                        if dead || skyline_3d_dominates(&running, fade_ub, inst_db_ub, path_db_ub) {
+                            continue;
+                        }
+                    } else {
+                        varying_count = all_curves_for_sig.len();
+                    }
+
+                    for x in [x_lo, x_hi] {
+                        if let Some(pt) = eval_3d(x) {
+                            push_3d(&mut running, pt);
+                        }
+                    }
+                    if all_sorted && skyline_3d_dominates(&running, fade_ub, inst_db_ub, path_db_ub) {
+                        continue;
+                    }
+
+                    if all_sorted && varying_count <= 1 {
+                        if let Some((vc, mx)) = single_varying_map_knot {
+                            let (al, bl) = vc.bisect_lower_raw(x_lo, x_hi, mx);
+                            let (au, bu) = vc.bisect_upper_raw(x_lo, x_hi, mx);
+                            for x in [
+                                next_down_f32(al).max(x_lo),
+                                al,
+                                bl,
+                                next_up_f32(bl).min(x_hi),
+                                next_down_f32(au).max(x_lo),
+                                au,
+                                bu,
+                                next_up_f32(bu).min(x_hi),
+                            ] {
+                                if let Some(pt) = eval_3d(x) {
+                                    push_3d(&mut running, pt);
+                                }
+                            }
+                            if skyline_3d_dominates(&running, fade_ub, inst_db_ub, path_db_ub) {
+                                continue;
+                            }
+                            if let Some(m) = &vc.inner.map {
+                                let y_lo = vc.eval_raw(x_lo);
+                                let y_hi = vc.eval_raw(x_hi);
+                                let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+                                for (mi, &(pmx, pmy)) in m.points.iter().enumerate() {
+                                    if !pmx.is_finite() || !pmy.is_finite() || pmx < ymin || pmx > ymax {
+                                        continue;
+                                    }
+                                    let is_local_peak = (mi == 0 || m.points[mi - 1].1 <= pmy)
+                                        && (mi + 1 >= m.points.len() || m.points[mi + 1].1 <= pmy);
+                                    if !is_local_peak {
+                                        continue;
+                                    }
+                                    let (al, bl) = vc.bisect_lower_raw(x_lo, x_hi, pmx);
+                                    let (au, bu) = vc.bisect_upper_raw(x_lo, x_hi, pmx);
+                                    for x in [
+                                        next_down_f32(al).max(x_lo),
+                                        al,
+                                        bl,
+                                        next_up_f32(bl).min(x_hi),
+                                        next_down_f32(au).max(x_lo),
+                                        au,
+                                        bu,
+                                        next_up_f32(bu).min(x_hi),
+                                    ] {
+                                        if let Some(pt) = eval_3d(x) {
+                                            push_3d(&mut running, pt);
+                                        }
+                                    }
+                                    if skyline_3d_dominates(&running, fade_ub, inst_db_ub, path_db_ub) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     seg_bps.clear();
                     seg_bps.push(x_lo);
                     seg_bps.push(x_hi);
-                    for c in fades.iter().chain(&inst_vols).chain(&path_vols) {
+                    for c in &all_curves_for_sig {
                         let Some(m) = &c.inner.map else {
                             continue;
                         };
@@ -2472,17 +2763,70 @@ impl DiscreteRuntimeInstrument {
                             continue;
                         }
                         let span = ov_hi - ov_lo;
-                        for k in 0..=4usize {
+                        for k in 0..=8usize {
                             let gx = if k == 0 {
                                 ov_lo
-                            } else if k == 4 {
+                            } else if k == 8 {
                                 ov_hi
                             } else {
-                                ov_lo + span * (k as f32 / 4.0)
+                                ov_lo + span * (k as f32 / 8.0)
                             };
                             if let Some(pt) = eval_3d(gx) {
                                 push_3d(&mut running, pt);
                             }
+                        }
+                        // 14-step golden-section refinement captures interior smooth trade-offs
+                        // between fade, inst_db, and path_db (closes Sol R9 `ROUTE_INTERIOR`!).
+                        let mut refine_3d = |obj: fn(LivePathPoint) -> f32| {
+                            const INV_PHI: f32 = 0.618_034;
+                            let mut gl = ov_lo;
+                            let mut gr = ov_hi;
+                            let mut c1 = gr - (gr - gl) * INV_PHI;
+                            let mut c2 = gl + (gr - gl) * INV_PHI;
+                            let eval_o = |x: f32, run: &mut Vec<LivePathPoint>| -> f32 {
+                                match eval_3d(x) {
+                                    Some(pt) => {
+                                        push_3d(run, pt);
+                                        obj(pt)
+                                    }
+                                    None => f32::NEG_INFINITY,
+                                }
+                            };
+                            let mut s1 = eval_o(c1, &mut running);
+                            let mut s2 = eval_o(c2, &mut running);
+                            for _ in 0..14 {
+                                if (gr - gl) <= 1e-6 * gl.abs().max(gr.abs()).max(1.0) {
+                                    break;
+                                }
+                                if s1 < s2 {
+                                    gl = c1;
+                                    c1 = c2;
+                                    s1 = s2;
+                                    c2 = gl + (gr - gl) * INV_PHI;
+                                    s2 = eval_o(c2, &mut running);
+                                } else {
+                                    gr = c2;
+                                    c2 = c1;
+                                    s2 = s1;
+                                    c1 = gr - (gr - gl) * INV_PHI;
+                                    s1 = eval_o(c1, &mut running);
+                                }
+                            }
+                        };
+                        if has_fade {
+                            refine_3d(|pt| pt.fade);
+                        }
+                        if has_inst_db {
+                            refine_3d(|pt| pt.inst_db);
+                        }
+                        if has_path_db {
+                            refine_3d(|pt| pt.path_db);
+                        }
+                        if (has_fade && (has_inst_db || has_path_db)) || (has_inst_db && has_path_db)
+                        {
+                            refine_3d(|pt| {
+                                pt.fade * 10.0f32.powf((pt.inst_db + pt.path_db).clamp(-160.0, 40.0) / 20.0)
+                            });
                         }
                     }
                     if running.len() > MAX_PATH_3D_POINTS * 2 {
@@ -2578,6 +2922,15 @@ impl DiscreteRuntimeInstrument {
                         insert_running_skyline_2d(&mut sum_running, pt);
                     }
                 }
+                // Seed from EVERY witness already discovered in independent `path_skylines`
+                // (closes Sol R9 `MAPPED_ROUTE_SUM` where mapped paths peak at interior map knots!).
+                for per_lp in &plan.path_skylines {
+                    for pt3 in &per_lp[lp.index()] {
+                        if let Some(pt) = eval_sum(pt3.x) {
+                            insert_running_skyline_2d(&mut sum_running, pt);
+                        }
+                    }
+                }
                 for win in bps.windows(2) {
                     let x_lo = next_up_f32(win[0]);
                     let x_hi = next_down_f32(win[1]);
@@ -2589,18 +2942,19 @@ impl DiscreteRuntimeInstrument {
                         }
                     }
                 }
-                let sky = Skyline2d::from_points(sum_running);
-                let mut idxs = [0usize; MAX_RT_STEP_POINTS];
-                let ilen = sky.select_step_indices(&mut idxs);
-                plan.single_param_route_sum_witnesses =
-                    idxs[..ilen].iter().map(|&i| sky.pts[i].x).collect();
+                plan.single_param_route_sum_skyline = Skyline2d::from_points(sum_running);
             }
         }
         plan
     }
 
-    /// Runs the zero-allocation stack-array 2D Pareto DP over instrument-level `Skyline2d`s,
-    /// querying the final (largest) skyline unthinned in `O(log P)` time.
+    /// Runs the zero-allocation stack-array 2D Pareto DP over instrument-level `Skyline2d`s.
+    /// - For `active_count == 1`: exact `O(log P)` unthinned query with BOTH `db` and `fade` gates.
+    /// - For `active_count == 2`: iterates ALL points of the smaller skyline `sky0` unthinned and
+    ///   queries `sky1` in `O(log P2)` (zero thinning loss on BOTH parameters — closes Sol R9
+    ///   `TWO_WIDE_PARAMS`!).
+    /// - For `active_count >= 3`: stack-array Pareto DP (`MAX_RT_STEP_POINTS = 48`) with exact
+    ///   unthinned `O(log P)` query on the largest/final skyline.
     fn test_inst_skylines_rt(
         &self,
         variant_idx: usize,
@@ -2625,6 +2979,75 @@ impl DiscreteRuntimeInstrument {
             }
         }
 
+        if active_count == 1
+            && let Some(lp0) = self.live_witness_plan.active[0]
+        {
+            let sky0 = &self.live_witness_plan.param_skylines[lp0.index()];
+            let (sat_cand, lin_cand) = sky0.query_best_for_fixed(fixed_db, fixed_fade);
+            for cand in [sat_cand, lin_cand].into_iter().flatten() {
+                let mut vp = *p;
+                lp0.set(&mut vp, cand.x);
+                if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if active_count == 2
+            && let (Some(lp0), Some(lp1)) = (
+                self.live_witness_plan.active[0],
+                self.live_witness_plan.active[1],
+            )
+        {
+            let sky0 = &self.live_witness_plan.param_skylines[lp0.index()];
+            let sky1 = &self.live_witness_plan.param_skylines[lp1.index()];
+            let mut best_approx = 0.0f32;
+            let mut best_x0 = 0.0f32;
+            let mut best_x1 = 0.0f32;
+            for pt0 in &sky0.pts {
+                let f0 = fixed_fade * pt0.fade;
+                if f0 <= 1e-5 {
+                    continue;
+                }
+                let d0 = fixed_db + pt0.db;
+                let (sat_cand, lin_cand) = sky1.query_best_for_fixed(d0, f0);
+                for cand in [sat_cand, lin_cand].into_iter().flatten() {
+                    let f = f0 * cand.fade;
+                    if f <= 1e-5 {
+                        continue;
+                    }
+                    let d = d0 + cand.db;
+                    if d <= -79.5 {
+                        continue;
+                    }
+                    let approx = db_to_linear(d.clamp(-80.0, 12.0)) * f * extra_gain;
+                    if approx > best_approx {
+                        best_approx = approx;
+                        best_x0 = pt0.x;
+                        best_x1 = cand.x;
+                        if approx > 1e-5 {
+                            let mut vp = *p;
+                            lp0.set(&mut vp, best_x0);
+                            lp1.set(&mut vp, best_x1);
+                            if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            if best_approx > 0.0 {
+                let mut vp = *p;
+                lp0.set(&mut vp, best_x0);
+                lp1.set(&mut vp, best_x1);
+                if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         let base_coords = [p.distance_m, p.cone_angle_deg, p.car_speed_kmh, p.rpms];
         let mut cur = [RtParetoState {
             fade: fixed_fade,
@@ -2645,9 +3068,9 @@ impl DiscreteRuntimeInstrument {
             let sky = &self.live_witness_plan.param_skylines[lp.index()];
             let is_last = step + 1 == active_count;
             if is_last {
-                // Exact `O(log P)` unthinned query on the largest/final skyline!
+                // Exact `O(log P)` unthinned query on the largest/final skyline with BOTH gates!
                 for state in &cur[..cur_len] {
-                    let (sat_cand, lin_cand) = sky.query_best_for_fixed_db(state.db);
+                    let (sat_cand, lin_cand) = sky.query_best_for_fixed(state.db, state.fade);
                     for cand in [sat_cand, lin_cand].into_iter().flatten() {
                         if state.fade * cand.fade > 1e-5 {
                             let mut coords = state.coords;
@@ -2908,15 +3331,19 @@ impl DiscreteRuntimeInstrument {
             }
         }
         // Additive multi-path sum fallback (when two overlapping live paths only clear `1e-5`
-        // together).
+        // together, e.g. Sol R9 `MAPPED_ROUTE_SUM`).
         if self.live_witness_plan.active_count == 1
             && let Some(lp) = self.live_witness_plan.active[0]
         {
-            for &x in &self.live_witness_plan.single_param_route_sum_witnesses {
-                let mut vp = *p;
-                lp.set(&mut vp, x);
-                if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
-                    return true;
+            let sum_sky = &self.live_witness_plan.single_param_route_sum_skyline;
+            for f_gate in [fixed_fade, 1.0f32] {
+                let (sat_c, lin_c) = sum_sky.query_best_for_fixed(fixed_db, f_gate);
+                for cand in [sat_c, lin_c].into_iter().flatten() {
+                    let mut vp = *p;
+                    lp.set(&mut vp, cand.x);
+                    if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
+                        return true;
+                    }
                 }
             }
         }

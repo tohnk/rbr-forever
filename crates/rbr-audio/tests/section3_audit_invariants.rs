@@ -5125,6 +5125,177 @@ fn r4_closes_all_signoff_r3_findings() {
             r8_2b_pcm > 8e-5,
             "R8 #2b separate-gate cue must yield ~8.89e-5 PCM at 250 m, got {r8_2b_pcm}"
         );
+
+        // --------------------------------------------------------------------
+        // Sol R9 regressions (all 6 cases from `round9_regressions.rs`):
+        // 1. `FADE_GATE`: range-max must apply `fixed_fade * live_fade > 1e-5` gate BEFORE selecting winner
+        // 2. `MAPPED_ROUTE_SUM`: two sub-threshold mapped paths summing above `1e-5` at interior map knot
+        // 3. `ROUTE_INTERIOR`: fallback path peaking between quarter samples (`72.5 m`)
+        // 4. `EPS_DOMINANCE`: zero-epsilon branch-and-bound dominance near `1e-5` fade gate
+        // 5. `SORTED_KNOT`: bit-for-bit agreement between `eval`, `eval_sorted`, `max_in_range`, and runtime
+        // 6. `TWO_WIDE_PARAMS`: 27 x 28 plateaus across two live params without intermediate thinning loss
+        // --------------------------------------------------------------------
+        // 1. FADE_GATE
+        let mut g_fg = make_single_inst_graph(
+            191,
+            vec![rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 10.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: 10.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            }],
+        );
+        g_fg.instruments[0].fade_curves = vec![
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "exhaustpop".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.001, shape: 0.0, point_type: 0 }],
+                },
+                map: None,
+            },
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.009, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: 0.009, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: 0.012, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 200.0, y: 0.012, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 200.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        ];
+        let mut drt_fg = rbr_audio::FmodDiscreteRuntime::from_graph(&g_fg, &pool, 48_000.0).unwrap();
+        assert!(drt_fg.trigger(&p_far, 0.0, 1.0), "R9 FADE_GATE must admit reachable 150 m plateau");
+        drt_fg.update_listener_bus_gains(&FmodEvalParams { distance_m: 150.0, ..Default::default() });
+        assert!((drt_fg.next_stereo_sample(48_000.0, 1.0).0 - 6e-6).abs() < 1e-7);
+
+        // 2. MAPPED_ROUTE_SUM
+        let mapped_p = rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 400.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(rbr_formats::fmod_studio::FmodMap {
+                points: vec![(0.0, -80.0), (0.25, -55.0), (1.0, -80.0)],
+            }),
+        };
+        let mut g_mrs = make_single_inst_graph(192, Vec::new());
+        g_mrs.instruments[0].base_volume_db = -50.0;
+        g_mrs.instruments[0].has_authored_routing = true;
+        g_mrs.instruments[0].output_bus = make_guid(193);
+        g_mrs.instruments[0].gain_paths = vec![
+            rbr_formats::fmod_studio::FmodGainPath {
+                base_volume_db: 0.0,
+                volume_db_curves: vec![mapped_p.clone()],
+            },
+            rbr_formats::fmod_studio::FmodGainPath {
+                base_volume_db: 0.0,
+                volume_db_curves: vec![mapped_p],
+            },
+        ];
+        let mut drt_mrs = rbr_audio::FmodDiscreteRuntime::from_graph(&g_mrs, &pool, 48_000.0).unwrap();
+        assert!(drt_mrs.trigger(&p_far, 0.0, 1.0), "R9 MAPPED_ROUTE_SUM must admit dual mapped sum at 100 m");
+        drt_mrs.update_listener_bus_gains(&FmodEvalParams { distance_m: 100.0, ..Default::default() });
+        assert!(drt_mrs.next_stereo_sample(48_000.0, 1.0).0 > 5e-6);
+
+        // 3. ROUTE_INTERIOR
+        let mut g_ri = make_single_inst_graph(194, Vec::new());
+        g_ri.instruments[0].has_authored_routing = true;
+        g_ri.instruments[0].output_bus = make_guid(195);
+        g_ri.instruments[0].fade_curves.push(rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        });
+        g_ri.instruments[0].gain_paths = vec![rbr_formats::fmod_studio::FmodGainPath {
+            base_volume_db: 0.0,
+            volume_db_curves: vec![rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -60.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            }],
+        }];
+        let mut drt_ri = rbr_audio::FmodDiscreteRuntime::from_graph(&g_ri, &pool, 48_000.0).unwrap();
+        assert!(drt_ri.trigger(&p_far, 0.0, 0.0002), "R9 ROUTE_INTERIOR must find interior peak at 72.5 m");
+        drt_ri.update_listener_bus_gains(&FmodEvalParams { distance_m: 72.5, ..Default::default() });
+        assert!(drt_ri.next_stereo_sample(48_000.0, 1.0).0 > 5e-6);
+
+        // 4. EPS_DOMINANCE
+        let mut g_eps = make_single_inst_graph(196, Vec::new());
+        g_eps.instruments[0].fade_curves.push(rbr_formats::fmod_studio::FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: rbr_formats::fmod_studio::FmodCurve {
+                points: vec![
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    rbr_formats::fmod_studio::FmodCurvePoint { x: 400.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(rbr_formats::fmod_studio::FmodMap {
+                points: vec![(0.0, 10.10e-6), (0.25, 10.95e-6), (1.0, 10.10e-6)],
+            }),
+        });
+        let mut drt_eps = rbr_audio::FmodDiscreteRuntime::from_graph(&g_eps, &pool, 48_000.0).unwrap();
+        assert!(drt_eps.trigger(&p_far, 0.0, 0.95), "R9 EPS_DOMINANCE must not falsely prune near 1e-5 fade gate");
+        drt_eps.update_listener_bus_gains(&FmodEvalParams { distance_m: 100.0, ..Default::default() });
+        assert!(drt_eps.next_stereo_sample(48_000.0, 1.0).0 > 5e-6);
+
+        // 6. TWO_WIDE_PARAMS (27 x 28 plateaus across distance & rpms, unique witness at (22, 0))
+        let mut g_2w = make_single_inst_graph(197, Vec::new());
+        g_2w.instruments[0].base_volume_db = -24.5;
+        let add_pl = |inst: &mut FmodLayerInstrument, param: &str, n: i32, w: f32, f: fn(i32) -> (f32, f32)| {
+            let mut fp = Vec::new();
+            let mut dp = Vec::new();
+            for i in 0..n {
+                let s = w * i as f32;
+                let (fv, dv) = f(i);
+                fp.push(rbr_formats::fmod_studio::FmodCurvePoint { x: s, y: fv, shape: 0.0, point_type: 0 });
+                dp.push(rbr_formats::fmod_studio::FmodCurvePoint { x: s, y: dv, shape: 0.0, point_type: 0 });
+                if i < n - 1 {
+                    fp.push(rbr_formats::fmod_studio::FmodCurvePoint { x: s + w, y: fv, shape: 0.0, point_type: 0 });
+                    dp.push(rbr_formats::fmod_studio::FmodCurvePoint { x: s + w, y: dv, shape: 0.0, point_type: 0 });
+                }
+            }
+            inst.fade_curves.push(rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: param.to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve { points: fp },
+                map: None,
+            });
+            inst.volume_db_curves.push(rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: param.to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve { points: dp },
+                map: None,
+            });
+        };
+        add_pl(&mut g_2w.instruments[0], "distance", 27, 10.0, |i| (1.4f32.powi(i - 26), -10.0 - 2.0 * i as f32));
+        add_pl(&mut g_2w.instruments[0], "rpms", 28, 100.0, |i| (0.5 + 0.01 * i as f32, -1.25 * i as f32));
+        let mut drt_2w = rbr_audio::FmodDiscreteRuntime::from_graph(&g_2w, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_2w.trigger(&FmodEvalParams { distance_m: 500.0, rpms: 50.0, ..Default::default() }, 0.0, 0.68),
+            "R9 TWO_WIDE_PARAMS (27x28) must retain (22, 0) witness without thinning"
+        );
+        drt_2w.update_listener_bus_gains(&FmodEvalParams { distance_m: 225.0, rpms: 50.0, ..Default::default() });
+        assert!(drt_2w.next_stereo_sample(48_000.0, 1.0).0 > 5e-6);
     }
 }
 

@@ -818,4 +818,65 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         assert!(rt_mapped.trigger(&FmodEvalParams { distance_m: 500.0, ..Default::default() }, 0.0, 1.0));
     });
     assert_zero_rt_allocs("512x512 mapped discrete trigger", rt_counts);
+
+    // Also verify `extra_load` `"path"` (512x512 inside `gain_paths`) AND `"opposing"` (two
+    // opposing 512x512 alternating mapped curves) stay < 2 MiB & < 50 ms at load time and 0 RT allocs!
+    let mut graph_path_512 = graph_mapped.clone();
+    graph_path_512.instruments[0].output_bus = FmodGuid([9; 16]);
+    graph_path_512.instruments[0].has_authored_routing = true;
+    let saved_curves = std::mem::take(&mut graph_path_512.instruments[0].volume_db_curves);
+    graph_path_512.instruments[0].gain_paths = vec![rbr_formats::fmod_studio::FmodGainPath {
+        base_volume_db: 0.0,
+        volume_db_curves: saved_curves.clone(),
+    }];
+    let t_path = Instant::now();
+    let mut rt_path = None;
+    let load_path_counts = measure_allocs(|| {
+        rt_path = FmodDiscreteRuntime::from_graph(&graph_path_512, &pool, 48_000.0);
+    });
+    let load_path_ms = t_path.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        load_path_counts.bytes < 2 * 1024 * 1024 && load_path_ms < 50.0,
+        "512x512 path mapped load must stay < 2 MiB & < 50 ms: {} B, {load_path_ms:.2} ms",
+        load_path_counts.bytes
+    );
+    let mut rt_path = rt_path.unwrap();
+    let rt_path_counts = measure_allocs(|| {
+        assert!(rt_path.trigger(&FmodEvalParams { distance_m: 500.0, ..Default::default() }, 0.0, 1.0));
+    });
+    assert_zero_rt_allocs("512x512 path mapped discrete trigger", rt_path_counts);
+
+    let opp_map: Vec<(f32, f32)> = saved_curves[0]
+        .map
+        .as_ref()
+        .unwrap()
+        .points
+        .iter()
+        .map(|&(x, y)| (x, -30.0 - y))
+        .collect();
+    let mut graph_opp = graph_mapped;
+    graph_opp.instruments[0].volume_db_curves = vec![
+        saved_curves[0].clone(),
+        FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: saved_curves[0].curve.clone(),
+            map: Some(rbr_formats::fmod_studio::FmodMap { points: opp_map }),
+        },
+    ];
+    let t_opp = Instant::now();
+    let mut rt_opp = None;
+    let load_opp_counts = measure_allocs(|| {
+        rt_opp = FmodDiscreteRuntime::from_graph(&graph_opp, &pool, 48_000.0);
+    });
+    let load_opp_ms = t_opp.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        load_opp_counts.bytes < 2 * 1024 * 1024 && load_opp_ms < 50.0,
+        "512x512 opposing mapped load must stay < 2 MiB & < 50 ms: {} B, {load_opp_ms:.2} ms",
+        load_opp_counts.bytes
+    );
+    let mut rt_opp = rt_opp.unwrap();
+    let rt_opp_counts = measure_allocs(|| {
+        assert!(rt_opp.trigger(&FmodEvalParams { distance_m: 500.0, ..Default::default() }, 0.0, 1.0));
+    });
+    assert_zero_rt_allocs("512x512 opposing mapped discrete trigger", rt_opp_counts);
 }
