@@ -92,6 +92,7 @@ impl FmodCurve {
     /// Exact right-continuous semantics at vertical steps (`p0.x == p1.x`, `dx <= 0.0`):
     /// coordinates strictly below `step_x` evaluate the incoming segment all the way up to
     /// `next_down_f32(step_x)`, while `x == step_x` lands on the right-most knot value at `step_x`.
+    /// Uses `O(log K)` binary search on sorted curves with an exact linear fallback.
     #[must_use]
     pub fn eval(&self, x: f32) -> f32 {
         if self.points.is_empty() {
@@ -104,8 +105,21 @@ impl FmodCurve {
             return self.points[0].y;
         }
         let last = self.points[self.points.len() - 1];
-        if x > last.x {
+        if x >= last.x {
             return last.y;
+        }
+        if self.points.len() > 8 {
+            let hi = self.points.partition_point(|p| p.x <= x);
+            if hi > 0 && hi < self.points.len() {
+                let p0 = self.points[hi - 1];
+                let p1 = self.points[hi];
+                let dx = p1.x - p0.x;
+                if p0.x <= x && x < p1.x && dx > 0.0 && dx.is_finite() {
+                    let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
+                    let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
+                    return p0.y + (p1.y - p0.y) * u;
+                }
+            }
         }
         for i in 0..self.points.len() - 1 {
             let p0 = self.points[i];
@@ -143,31 +157,100 @@ impl FmodCurve {
         last.y
     }
 
-    /// Bisects `self.eval(x) == target_y` on a knot-free monotone interval `[x_lo, x_hi]`,
-    /// returning the tightest straddling `f32` bracket `(a, b)` with `x_lo <= a <= b <= x_hi`.
+    /// Bisects the boundary between `self.eval(x) < target_y` and `self.eval(x) >= target_y`
+    /// on a knot-free monotone interval `[x_lo, x_hi]` (`x_lo <= a <= b <= x_hi`).
+    ///
+    /// Crucial when a shaped curve rounds to `target_y` (e.g. `1.0`) on an entire flat plateau
+    /// before its final knot: returns the exact `f32` edge where `eval(x)` transitions from
+    /// `< target_y` to `== target_y`.
     #[must_use]
-    pub fn bisect_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+    pub fn bisect_lower_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
         if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
             return (x_lo, x_hi);
         }
         let y_lo = self.eval(x_lo);
         let y_hi = self.eval(x_hi);
         let increasing = y_hi >= y_lo;
+        if increasing {
+            if y_lo >= target_y {
+                return (x_lo, x_lo);
+            }
+            if y_hi < target_y {
+                return (x_hi, x_hi);
+            }
+        } else {
+            if y_hi >= target_y {
+                return (x_hi, x_hi);
+            }
+            if y_lo < target_y {
+                return (x_lo, x_lo);
+            }
+        }
         let mut a = x_lo;
         let mut b = x_hi;
-        for _ in 0..32 {
+        for _ in 0..48 {
             let mid = a + 0.5 * (b - a);
             if mid <= a || mid >= b {
                 break;
             }
             let ym = self.eval(mid);
-            if (ym < target_y) == increasing {
+            let go_right = if increasing { ym < target_y } else { ym >= target_y };
+            if go_right {
                 a = mid;
             } else {
                 b = mid;
             }
         }
         (a, b)
+    }
+
+    /// Bisects the boundary between `self.eval(x) <= target_y` and `self.eval(x) > target_y`
+    /// on a knot-free monotone interval `[x_lo, x_hi]` (`x_lo <= a <= b <= x_hi`).
+    #[must_use]
+    pub fn bisect_upper_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+        if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
+            return (x_lo, x_hi);
+        }
+        let y_lo = self.eval(x_lo);
+        let y_hi = self.eval(x_hi);
+        let increasing = y_hi >= y_lo;
+        if increasing {
+            if y_hi <= target_y {
+                return (x_hi, x_hi);
+            }
+            if y_lo > target_y {
+                return (x_lo, x_lo);
+            }
+        } else {
+            if y_lo <= target_y {
+                return (x_lo, x_lo);
+            }
+            if y_hi > target_y {
+                return (x_hi, x_hi);
+            }
+        }
+        let mut a = x_lo;
+        let mut b = x_hi;
+        for _ in 0..48 {
+            let mid = a + 0.5 * (b - a);
+            if mid <= a || mid >= b {
+                break;
+            }
+            let ym = self.eval(mid);
+            let go_right = if increasing { ym <= target_y } else { ym > target_y };
+            if go_right {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        (a, b)
+    }
+
+    /// Alias for [`Self::bisect_lower_x_for_y`].
+    #[must_use]
+    pub fn bisect_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+        self.bisect_lower_x_for_y(x_lo, x_hi, target_y)
     }
 }
 
@@ -223,8 +306,20 @@ impl FmodMap {
             return self.points[0].1;
         }
         let last = self.points[self.points.len() - 1];
-        if x > last.0 {
+        if x >= last.0 {
             return last.1;
+        }
+        if self.points.len() > 8 {
+            let hi = self.points.partition_point(|&(px, _)| px <= x);
+            if hi > 0 && hi < self.points.len() {
+                let (x0, y0) = self.points[hi - 1];
+                let (x1, y1) = self.points[hi];
+                let dx = x1 - x0;
+                if x0 <= x && x < x1 && dx > 0.0 && dx.is_finite() {
+                    let t = ((x - x0) / dx).clamp(0.0, 1.0);
+                    return y0 + (y1 - y0) * t;
+                }
+            }
         }
         for i in 0..self.points.len() - 1 {
             let (x0, y0) = self.points[i];
@@ -302,14 +397,41 @@ impl FmodBoundCurve {
             return if best.is_finite() { best } else { 0.0 };
         }
 
+        let is_sorted = self
+            .curve
+            .points
+            .windows(2)
+            .all(|w| w[0].x.is_finite() && w[1].x.is_finite() && w[0].x <= w[1].x);
+        let mut sorted_cursor = if is_sorted {
+            self.curve.points.partition_point(|p| p.x <= x_min)
+        } else {
+            0
+        };
+
         let mut cur_bp = x_min;
         loop {
-            let mut next_bp = x_max;
-            for pt in &self.curve.points {
-                if pt.x.is_finite() && pt.x > cur_bp && pt.x < next_bp {
-                    next_bp = pt.x;
+            let next_bp = if is_sorted {
+                while sorted_cursor < self.curve.points.len()
+                    && self.curve.points[sorted_cursor].x <= cur_bp
+                {
+                    sorted_cursor += 1;
                 }
-            }
+                if sorted_cursor < self.curve.points.len()
+                    && self.curve.points[sorted_cursor].x < x_max
+                {
+                    self.curve.points[sorted_cursor].x
+                } else {
+                    x_max
+                }
+            } else {
+                let mut nb = x_max;
+                for pt in &self.curve.points {
+                    if pt.x.is_finite() && pt.x > cur_bp && pt.x < nb {
+                        nb = pt.x;
+                    }
+                }
+                nb
+            };
             let x_lo = next_up_f32(cur_bp);
             let x_hi = next_down_f32(next_bp);
             if x_lo <= x_hi {
@@ -321,13 +443,23 @@ impl FmodBoundCurve {
                     if y_lo.is_finite() && y_hi.is_finite() {
                         let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
                         if ymin < ymax {
+                            // Include `mx == ymin` and `mx == ymax` because a shaped curve can round
+                            // to an endpoint raw value on an entire flat plateau before its knot
+                            // (Sol R7 #3), hiding a map step right at `ymin` or `ymax`!
                             for &(mx, _) in &m.points {
-                                if mx.is_finite() && mx > ymin && mx < ymax {
-                                    let (a, b) = self.curve.bisect_x_for_y(x_lo, x_hi, mx);
-                                    observe(next_down_f32(a).max(x_lo));
-                                    observe(a);
-                                    observe(b);
-                                    observe(next_up_f32(b).min(x_hi));
+                                if mx.is_finite() && mx >= ymin && mx <= ymax {
+                                    let (al, bl) =
+                                        self.curve.bisect_lower_x_for_y(x_lo, x_hi, mx);
+                                    observe(next_down_f32(al).max(x_lo));
+                                    observe(al);
+                                    observe(bl);
+                                    observe(next_up_f32(bl).min(x_hi));
+                                    let (au, bu) =
+                                        self.curve.bisect_upper_x_for_y(x_lo, x_hi, mx);
+                                    observe(next_down_f32(au).max(x_lo));
+                                    observe(au);
+                                    observe(bu);
+                                    observe(next_up_f32(bu).min(x_hi));
                                 }
                             }
                         }
@@ -2823,6 +2955,72 @@ mod tests {
             mapped_narrow_step.max_in_range(0.0, 1500.0) > -0.5,
             "narrow ramp-to-step inside FmodMap must be detected, got {}",
             mapped_narrow_step.max_in_range(0.0, 1500.0)
+        );
+
+        // Sol R7 #3: Shaped `0 -> 1` curve rounds to `1.0` on a plateau before its final knot,
+        // while `FmodMap` ramps up right below `1.0` and steps down at `1.0`!
+        let shaped_plateau_step = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: -1.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![
+                    (0.0, -80.0),
+                    (0.999_9, -80.0),
+                    (1.0, 0.0),
+                    (1.0, -80.0),
+                ],
+            }),
+        };
+        assert!(
+            shaped_plateau_step.max_in_range(0.0, 1500.0) > -0.1,
+            "R7 #3 shaped curve rounding to 1.0 early must detect map step at mx == ymax, got {}",
+            shaped_plateau_step.max_in_range(0.0, 1500.0)
+        );
+        // Even an ultra-narrow 17-ULP ramp `(0.999_999, -80) -> (1.0, 0)` hits exact `-80/17 = -4.706 dB`!
+        let shaped_ultra_narrow = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: shaped_plateau_step.curve.clone(),
+            map: Some(FmodMap {
+                points: vec![
+                    (0.0, -80.0),
+                    (0.999_999, -80.0),
+                    (1.0, 0.0),
+                    (1.0, -80.0),
+                ],
+            }),
+        };
+        assert!(
+            (shaped_ultra_narrow.max_in_range(0.0, 1500.0) - (-4.705_88)).abs() < 0.05,
+            "17-ULP map ramp before plateau must hit exact -4.706 dB maximum, got {}",
+            shaped_ultra_narrow.max_in_range(0.0, 1500.0)
+        );
+        // Symmetric `mx == ymin` plateau case (convex `shape = +1.0` rounding to `0.0` near x = 0):
+        let shaped_ymin_step = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 1.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![
+                    (0.0, -80.0),
+                    (0.0, 0.0),
+                    (1e-6, -80.0),
+                    (1.0, -80.0),
+                ],
+            }),
+        };
+        assert!(
+            shaped_ymin_step.max_in_range(0.0, 1500.0) > -1.0,
+            "symmetric mx == ymin plateau must detect map peak just above 0.0, got {}",
+            shaped_ymin_step.max_in_range(0.0, 1500.0)
         );
     }
 }

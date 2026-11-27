@@ -87,8 +87,10 @@ pub fn unwrap_replay_wheel_delta(
     if !both_wrapped {
         return raw;
     }
-    let shortest =
-        (raw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    let tau_f64 = f64::from(std::f32::consts::TAU);
+    let pi_f64 = 0.5 * tau_f64;
+    let raw_f64 = f64::from(cur_rad) - f64::from(prev_rad);
+    let shortest = ((raw_f64 + pi_f64).rem_euclid(tau_f64) - pi_f64) as f32;
     if wheel_braked && shortest.abs() < 1e-3 {
         return shortest;
     }
@@ -562,17 +564,27 @@ impl ReplayRecording {
     }
 
     /// Samples an interpolated [`ReplayFrame`] at playback timestamp `t_s` (smooth pose & wheels).
+    /// Non-finite `wheel_spin` entries are sanitized so rendered wheels and ghosts never receive
+    /// `NaN` or `±Inf` rotation transforms.
     #[must_use]
     pub fn sample_at(&self, t_s: f32) -> Option<ReplayFrame> {
         if self.frames.is_empty() {
             return None;
         }
-        if self.frames.len() == 1 || t_s <= self.frames[0].time_s {
-            return Some(self.frames[0]);
+        let sanitize_frame_wheels = |mut f: ReplayFrame| -> ReplayFrame {
+            for v in &mut f.wheel_spin {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            f
+        };
+        if !t_s.is_finite() || self.frames.len() == 1 || t_s <= self.frames[0].time_s {
+            return Some(sanitize_frame_wheels(self.frames[0]));
         }
         let last = *self.frames.last()?;
         if t_s >= last.time_s {
-            return Some(last);
+            return Some(sanitize_frame_wheels(last));
         }
         let idx = self
             .frames
@@ -618,11 +630,23 @@ impl ReplayRecording {
         let lerp_angle_wrap = |wi: usize| -> f32 {
             let a_rad = a.wheel_spin[wi];
             let b_rad = b.wheel_spin[wi];
+            if !a_rad.is_finite() && !b_rad.is_finite() {
+                return 0.0;
+            }
+            if !a_rad.is_finite() {
+                return b_rad;
+            }
+            if !b_rad.is_finite() {
+                return a_rad;
+            }
             let delta = Self::canonical_interval_wheel_delta(&a, &b, wi);
             let both_wrapped = !unwrapped_pair
                 && (0.0..=std::f32::consts::TAU).contains(&a_rad)
                 && (0.0..=std::f32::consts::TAU).contains(&b_rad);
             let val = a_rad + delta * t;
+            if !val.is_finite() {
+                return if t < 0.5 { a_rad } else { b_rad };
+            }
             if both_wrapped {
                 val.rem_euclid(std::f32::consts::TAU)
             } else {
@@ -2358,44 +2382,88 @@ mod tests {
         let sk_travel = sk_rec.cumulative_wheel_travel_rad();
         assert_eq!(sk_travel[0], sk_travel[2]);
 
-        // Sol R6 #1: A non-finite wheel_spin at frame 0 (`[NaN, 0.25, 1.25]`) must NEVER poison
-        // subsequent finite intervals in either legacy or unwrapped-flagged replays!
-        for flags in [0u8, REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN] {
-            let fn0 = ReplayFrame {
-                time_s: 0.0,
-                speed_kmh: 34.02,
-                gear_idx: 2,
-                flags,
-                wheel_spin: [f32::NAN, 0.25, 0.0, 0.0],
-                ..f0
-            };
-            let fn1 = ReplayFrame {
-                time_s: 1.0 / 30.0,
-                wheel_spin: [0.25, 1.25, 0.0, 0.0],
-                ..fn0
-            };
-            let fn2 = ReplayFrame {
-                time_s: 2.0 / 30.0,
-                wheel_spin: [1.25, 2.25, 0.0, 0.0],
-                ..fn0
-            };
-            let nan_rec = ReplayRecording {
-                header: fast_rec.header.clone(),
-                frames: vec![fn0, fn1, fn2],
-            };
-            let nan_cum = nan_rec.cumulative_wheel_spins();
-            let nan_tr = nan_rec.cumulative_wheel_travel_rad();
-            assert!(
-                nan_cum[2][0].is_finite() && (nan_cum[2][0] - nan_cum[1][0] - 1.0).abs() < 1e-4,
-                "flags={flags}: NaN frame 0 must not poison interval 1->2 cumulative spin: {:?}",
-                nan_cum
-            );
-            assert!(
-                nan_tr[2][0].is_finite() && (nan_tr[2][0] - nan_tr[1][0] - 1.0).abs() < 1e-4,
-                "flags={flags}: NaN frame 0 must not poison interval 1->2 wheel travel: {:?}",
-                nan_tr
-            );
+        // Sol R6 #1 & R7 #1: Non-finite wheel_spin at frame 0 (`[NaN, 0.25, 1.25]` and
+        // `[inf, 0.25, 1.25]`) must NEVER poison audio trajectories OR pass non-finite wheel
+        // angles to the renderer at `0`, `DT/2`, `DT`, or `next_up(DT)`!
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for flags in [0u8, REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN] {
+                let fn0 = ReplayFrame {
+                    time_s: 0.0,
+                    speed_kmh: 34.02,
+                    gear_idx: 2,
+                    flags,
+                    wheel_spin: [bad, 0.25, 0.0, 0.0],
+                    ..f0
+                };
+                let fn1 = ReplayFrame {
+                    time_s: 1.0 / 30.0,
+                    wheel_spin: [0.25, 1.25, 0.0, 0.0],
+                    ..fn0
+                };
+                let fn2 = ReplayFrame {
+                    time_s: 2.0 / 30.0,
+                    wheel_spin: [1.25, 2.25, 0.0, 0.0],
+                    ..fn0
+                };
+                let nan_rec = ReplayRecording {
+                    header: fast_rec.header.clone(),
+                    frames: vec![fn0, fn1, fn2],
+                };
+                let nan_cum = nan_rec.cumulative_wheel_spins();
+                let nan_tr = nan_rec.cumulative_wheel_travel_rad();
+                assert!(
+                    nan_cum[2][0].is_finite() && (nan_cum[2][0] - nan_cum[1][0] - 1.0).abs() < 1e-4,
+                    "bad={bad} flags={flags}: non-finite frame 0 must not poison interval 1->2 cumulative spin: {:?}",
+                    nan_cum
+                );
+                assert!(
+                    nan_tr[2][0].is_finite() && (nan_tr[2][0] - nan_tr[1][0] - 1.0).abs() < 1e-4,
+                    "bad={bad} flags={flags}: non-finite frame 0 must not poison interval 1->2 wheel travel: {:?}",
+                    nan_tr
+                );
+                let dt = 1.0f32 / 30.0;
+                for ts in [0.0, dt * 0.5, dt, f32::from_bits(dt.to_bits() + 1), 2.0 * dt] {
+                    let sampled = nan_rec.sample_at(ts).expect("sample");
+                    assert!(
+                        sampled.wheel_spin[0].is_finite(),
+                        "bad={bad} flags={flags} t={ts}: sample_at must emit finite render wheel_spin, got {}",
+                        sampled.wheel_spin[0]
+                    );
+                }
+                assert!(
+                    (nan_rec.sample_at(dt).unwrap().wheel_spin[0] - 0.25).abs() < 1e-5,
+                    "bad={bad} flags={flags}: sample_at(DT) must land continuously on 0.25"
+                );
+            }
         }
+
+        // Exact `0 -> TAU` and `TAU -> 0` braked seam lock must produce exact `0.0` (no f32 residue!).
+        assert_eq!(
+            unwrap_replay_wheel_delta(
+                0.0,
+                std::f32::consts::TAU,
+                120.0,
+                4,
+                1.0 / 30.0,
+                false,
+                Some(120.0 / 3.6 / 30.0),
+                true,
+            ),
+            0.0
+        );
+        assert_eq!(
+            unwrap_replay_wheel_delta(
+                std::f32::consts::TAU,
+                0.0,
+                120.0,
+                4,
+                1.0 / 30.0,
+                false,
+                Some(120.0 / 3.6 / 30.0),
+                true,
+            ),
+            0.0
+        );
 
         // Sol R6 #2: Braked tiny creep (`+0.0002 rad`) at 120 km/h @ 30 Hz MUST be invariant under
         // circular phase rotation across the `0 / TAU` seam AND agree continuously with rendering

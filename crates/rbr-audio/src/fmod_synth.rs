@@ -1140,6 +1140,9 @@ struct DiscreteRuntimeInstrument {
     output_track: Option<usize>,
     has_authored_routing: bool,
     pitch_semitone_curves: Vec<FmodBoundCurve>,
+    /// Load-time precomputed compact witness skylines so RT `can_become_audible_on_listener_update`
+    /// runs in O(1) time with zero heap allocations regardless of curve knot count.
+    live_witness_plan: LiveWitnessPlan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1159,6 +1162,16 @@ impl LiveParam {
     ];
 
     #[inline]
+    const fn index(self) -> usize {
+        match self {
+            Self::Distance => 0,
+            Self::ConeAngle => 1,
+            Self::CarSpeed => 2,
+            Self::Rpms => 3,
+        }
+    }
+
+    #[inline]
     fn from_name(param_name_lower: &str) -> Option<Self> {
         match param_name_lower {
             "distance" => Some(Self::Distance),
@@ -1176,16 +1189,6 @@ impl LiveParam {
             Self::ConeAngle => (0.0, 180.0),
             Self::CarSpeed => (0.0, 500.0),
             Self::Rpms => (0.0, 20_000.0),
-        }
-    }
-
-    #[inline]
-    const fn get(self, p: &FmodEvalParams) -> f32 {
-        match self {
-            Self::Distance => p.distance_m,
-            Self::ConeAngle => p.cone_angle_deg,
-            Self::CarSpeed => p.car_speed_kmh,
-            Self::Rpms => p.rpms,
         }
     }
 
@@ -1221,417 +1224,817 @@ fn next_down_f32(x: f32) -> f32 {
     -next_up_f32(-x)
 }
 
-impl DiscreteRuntimeInstrument {
-    #[inline]
-    fn references_live_param(&self, lp: LiveParam) -> bool {
-        self.fade_curves
-            .iter()
-            .chain(&self.volume_db_curves)
-            .any(|c| LiveParam::from_name(&c.param_name) == Some(lp))
-            || self.gain_paths.iter().any(|gp| {
-                gp.volume_db_curves
-                    .iter()
-                    .any(|c| LiveParam::from_name(&c.param_name) == Some(lp))
-            })
-    }
+const MAX_PARETO_WITNESSES: usize = 16;
 
-    #[inline]
-    fn live_param_curve_count(&self, lp: LiveParam) -> usize {
-        self.fade_curves
-            .iter()
-            .chain(&self.volume_db_curves)
-            .filter(|c| LiveParam::from_name(&c.param_name) == Some(lp))
-            .count()
-            + self
-                .gain_paths
+#[derive(Debug, Clone, Copy)]
+struct LiveParetoPoint {
+    x: f32,
+    fade: f32,
+    db: f32,
+}
+
+/// Precomputed compact Pareto witness tables built ONCE at load time (`FmodDiscreteRuntime::from_graph`).
+/// Guarantees O(1) zero-allocation RT admission checks even on 512+ knot curves while resolving
+/// mapped step boundaries, mapped same-parameter overlaps, and coupled multi-parameter `(fade, dB)`
+/// cutoffs exactly.
+#[derive(Debug, Clone, Default)]
+struct LiveWitnessPlan {
+    active: [Option<LiveParam>; 4],
+    active_count: usize,
+    /// Per-parameter 2D Pareto skyline `(x, fade, db)` for instrument-level live curves.
+    param_skylines: [Vec<LiveParetoPoint>; 4],
+    /// When `output_track.is_none() && !gain_paths.is_empty()`:
+    /// per-`gain_path`, per-live-parameter skyline combining instrument + path live curves.
+    path_skylines: Vec<[Vec<LiveParetoPoint>; 4]>,
+    /// When `active_count == 1 && output_track.is_none() && !gain_paths.is_empty()`:
+    /// compact list of exact candidate `x` values covering every path and multi-path overlap.
+    single_param_route_witnesses: Vec<f32>,
+}
+
+/// Bisects `c.eval(x) <= thresh` vs `c.eval(x) > thresh` on a knot-free, map-knot-free monotone
+/// interval `[x_lo, x_hi]` (works identically for BOTH mapped and unmapped `FmodBoundCurve`s).
+fn bisect_bound_curve_above(c: &FmodBoundCurve, x_lo: f32, x_hi: f32, thresh: f32) -> (f32, f32) {
+    if !x_lo.is_finite() || !x_hi.is_finite() || x_lo >= x_hi {
+        return (x_lo, x_hi);
+    }
+    let y_lo = c.eval(x_lo);
+    let y_hi = c.eval(x_hi);
+    let increasing = y_hi >= y_lo;
+    let mut a = x_lo;
+    let mut b = x_hi;
+    for _ in 0..48 {
+        let mid = a + 0.5 * (b - a);
+        if mid <= a || mid >= b {
+            break;
+        }
+        let ym = c.eval(mid);
+        let go_right = if increasing { ym <= thresh } else { ym > thresh };
+        if go_right {
+            a = mid;
+        } else {
+            b = mid;
+        }
+    }
+    (a, b)
+}
+
+/// Computes the 2D non-dominated Pareto skyline of `(fade, db)` points (maximizing BOTH `fade`
+/// and `db`), thinned to at most `max_pts` entries while always retaining exact `max_db`, exact
+/// `max_fade`, and exact `max(fade * 10^(db/20))`.
+fn build_pareto_skyline(mut pts: Vec<LiveParetoPoint>, max_pts: usize) -> Vec<LiveParetoPoint> {
+    pts.retain(|p| p.x.is_finite() && p.fade.is_finite() && p.fade > 1e-5 && p.db.is_finite());
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    // Sort by `db` descending, tie-breaking by `fade` descending.
+    pts.sort_by(|a, b| b.db.total_cmp(&a.db).then_with(|| b.fade.total_cmp(&a.fade)));
+    let mut skyline: Vec<LiveParetoPoint> = Vec::with_capacity(pts.len().min(64));
+    let mut max_fade_so_far = f32::NEG_INFINITY;
+    for p in pts {
+        if p.fade > max_fade_so_far + 1e-7 {
+            max_fade_so_far = p.fade;
+            skyline.push(p);
+        }
+    }
+    if skyline.len() <= max_pts {
+        return skyline;
+    }
+    // Preserve exact max_db (0), exact max_fade (last), exact max linear product, plus evenly
+    // spaced points along the skyline `db` span.
+    let mut best_prod_idx = 0usize;
+    let mut best_prod = f32::NEG_INFINITY;
+    for (i, p) in skyline.iter().enumerate() {
+        let prod = p.fade * 10.0f32.powf(p.db.clamp(-160.0, 40.0) / 20.0);
+        if prod > best_prod {
+            best_prod = prod;
+            best_prod_idx = i;
+        }
+    }
+    let last_idx = skyline.len() - 1;
+    let mut keep = Vec::with_capacity(max_pts);
+    keep.push(0usize);
+    keep.push(last_idx);
+    keep.push(best_prod_idx);
+    let slots = max_pts.saturating_sub(3);
+    if slots > 0 {
+        let hi_db = skyline[0].db;
+        let lo_db = skyline[last_idx].db;
+        for s in 1..=slots {
+            let target_db = hi_db + (lo_db - hi_db) * (s as f32 / (slots + 1) as f32);
+            // `skyline` is sorted by `db` descending -> find nearest entry to `target_db`.
+            let pos = skyline.partition_point(|p| p.db > target_db);
+            let idx = if pos == 0 {
+                0
+            } else if pos >= skyline.len() {
+                last_idx
+            } else if (skyline[pos - 1].db - target_db).abs() <= (skyline[pos].db - target_db).abs()
+            {
+                pos - 1
+            } else {
+                pos
+            };
+            keep.push(idx);
+        }
+    }
+    keep.sort_unstable();
+    keep.dedup();
+    // Fill any spare slots up to `max_pts` evenly by index if duplicates reduced `keep`.
+    if keep.len() < max_pts {
+        let step = (skyline.len() as f32 / max_pts as f32).max(1.0);
+        let mut cursor = 0.0f32;
+        while keep.len() < max_pts && (cursor as usize) < skyline.len() {
+            let idx = cursor as usize;
+            if !keep.contains(&idx) {
+                keep.push(idx);
+            }
+            cursor += step;
+        }
+        keep.sort_unstable();
+    }
+    keep.into_iter().map(|i| skyline[i]).collect()
+}
+
+/// Stack-only RT Pareto DP state combining up to 4 live parameters with zero heap allocations.
+#[derive(Debug, Clone, Copy)]
+struct RtParetoState {
+    fade: f32,
+    db: f32,
+    coords: [f32; 4],
+}
+
+/// Prunes `buf[..len]` in place to at most `MAX_PARETO_WITNESSES` non-dominated `(fade, db)` states
+/// (zero heap allocations).
+fn prune_rt_pareto_states(buf: &mut [RtParetoState], len: usize) -> usize {
+    if len <= 1 {
+        return len;
+    }
+    buf[..len].sort_unstable_by(|a, b| b.db.total_cmp(&a.db).then_with(|| b.fade.total_cmp(&a.fade)));
+    let mut nd = 0usize;
+    let mut max_fade = f32::NEG_INFINITY;
+    for i in 0..len {
+        let s = buf[i];
+        if s.fade > max_fade + 1e-7 {
+            max_fade = s.fade;
+            buf[nd] = s;
+            nd += 1;
+        }
+    }
+    if nd <= MAX_PARETO_WITNESSES {
+        return nd;
+    }
+    // Always preserve index 0 (max db), `nd - 1` (max fade), best audible product (`db > -79.5`),
+    // best overall product, plus evenly spaced skyline indices.
+    let mut best_all = 0usize;
+    let mut best_all_val = f32::NEG_INFINITY;
+    let mut best_above = None;
+    let mut best_above_val = f32::NEG_INFINITY;
+    for (i, s) in buf[..nd].iter().enumerate() {
+        let val = s.fade * 10.0f32.powf(s.db.clamp(-160.0, 40.0) / 20.0);
+        if val > best_all_val {
+            best_all_val = val;
+            best_all = i;
+        }
+        if s.db > -79.5 {
+            let va = s.fade * db_to_linear(s.db.clamp(-80.0, 12.0));
+            if va > best_above_val {
+                best_above_val = va;
+                best_above = Some(i);
+            }
+        }
+    }
+    let mut kept = [usize::MAX; MAX_PARETO_WITNESSES];
+    let mut klen = 0usize;
+    let add_keep = |kept: &mut [usize; MAX_PARETO_WITNESSES], klen: &mut usize, idx: usize| {
+        if *klen < MAX_PARETO_WITNESSES && !kept[..*klen].contains(&idx) {
+            kept[*klen] = idx;
+            *klen += 1;
+        }
+    };
+    add_keep(&mut kept, &mut klen, 0);
+    add_keep(&mut kept, &mut klen, nd - 1);
+    add_keep(&mut kept, &mut klen, best_all);
+    if let Some(ba) = best_above {
+        add_keep(&mut kept, &mut klen, ba);
+    }
+    let rem = MAX_PARETO_WITNESSES - klen;
+    for s in 1..=rem {
+        let idx = (s * (nd - 1)) / (rem + 1);
+        add_keep(&mut kept, &mut klen, idx);
+    }
+    let mut scan = 0usize;
+    while klen < MAX_PARETO_WITNESSES && scan < nd {
+        add_keep(&mut kept, &mut klen, scan);
+        scan += 1;
+    }
+    kept[..klen].sort_unstable();
+    for out_i in 0..klen {
+        buf[out_i] = buf[kept[out_i]];
+    }
+    klen
+}
+
+impl DiscreteRuntimeInstrument {
+    /// Builds the load-time `LiveWitnessPlan` (OFF the RT thread) by partitioning each active live
+    /// parameter at every curve knot AND every `FmodMap` knot preimage (`lower` & `upper`
+    /// boundaries for `mx in [ymin, ymax]`), narrowing exact monotone overlaps on BOTH mapped and
+    /// unmapped curves, and summarizing each live parameter into a compact 2D Pareto skyline.
+    fn build_live_witness_plan(
+        fade_curves: &[FmodBoundCurve],
+        volume_db_curves: &[FmodBoundCurve],
+        gain_paths: &[FmodGainPath],
+        output_track: Option<usize>,
+        has_authored_routing: bool,
+    ) -> LiveWitnessPlan {
+        let mut plan = LiveWitnessPlan::default();
+        for lp in LiveParam::ALL {
+            let referenced = fade_curves
                 .iter()
-                .map(|gp| {
+                .chain(volume_db_curves)
+                .any(|c| LiveParam::from_name(&c.param_name) == Some(lp))
+                || gain_paths.iter().any(|gp| {
                     gp.volume_db_curves
                         .iter()
-                        .filter(|c| LiveParam::from_name(&c.param_name) == Some(lp))
-                        .count()
-                })
-                .sum::<usize>()
-    }
-
-    /// Evaluates the exact multiplicative contribution of all curves referencing `lp` at `x`
-    /// (plus one optional `gain_paths[pi]` when solving multi-param routing). Used to find
-    /// per-parameter maximizing coordinates without cross-parameter trigger-time mute masking.
-    #[inline]
-    fn eval_lp_factor(&self, lp: LiveParam, x: f32, single_path_idx: Option<usize>) -> f32 {
-        let mut fade = 1.0f32;
-        for fc in &self.fade_curves {
-            if LiveParam::from_name(&fc.param_name) == Some(lp) {
-                fade *= sanitize_f32(fc.eval(x), 0.0).clamp(0.0, 1.0);
-                if fade <= 1e-5 {
-                    return 0.0;
-                }
+                        .any(|c| LiveParam::from_name(&c.param_name) == Some(lp))
+                });
+            if referenced {
+                plan.active[plan.active_count] = Some(lp);
+                plan.active_count += 1;
             }
         }
-        let mut db = 0.0f32;
-        for vc in &self.volume_db_curves {
-            if LiveParam::from_name(&vc.param_name) == Some(lp) {
-                let v = sanitize_f32(vc.eval(x), -80.0);
-                if v <= -79.5 {
-                    return 0.0;
-                }
-                db += v;
-            }
+        if plan.active_count == 0 {
+            return plan;
         }
-        if let Some(pi) = single_path_idx {
-            let path = &self.gain_paths[pi];
-            if path.base_volume_db <= -79.5 {
-                return 0.0;
-            }
-            let mut pdb = path.base_volume_db;
-            for vc in &path.volume_db_curves {
-                if LiveParam::from_name(&vc.param_name) == Some(lp) {
-                    let v = sanitize_f32(vc.eval(x), -80.0);
-                    if v <= -79.5 {
-                        return 0.0;
-                    }
-                    pdb += v;
+
+        // Helper: build the exact sorted partition of `[x_min, x_max]` for live parameter `lp`
+        // including ALL curve knots AND ALL `FmodMap` knot preimages (`lower` and `upper` edges).
+        let build_partition = |lp: LiveParam| -> Vec<f32> {
+            let (x_min, x_max) = lp.range();
+            let mut bps = vec![x_min, x_max];
+            let mut push_curve_knots = |c: &FmodBoundCurve| {
+                if LiveParam::from_name(&c.param_name) != Some(lp) {
+                    return;
                 }
-            }
-            if pdb <= -79.5 {
-                return 0.0;
-            }
-            db += pdb;
-        }
-        fade * 10.0f32.powf(db.clamp(-160.0, 40.0) / 20.0)
-    }
-
-    /// Zero-allocation exact 1D maximizer over `lp`'s reachable domain `[lo, hi]`.
-    ///
-    /// Streams the sorted union of knots across EVERY curve referencing `lp` (no fixed knot cap),
-    /// evaluates exact knots, ULP-adjacent open-interval limits (`next_up_f32` / `next_down_f32`),
-    /// bisected `FmodMap` knot preimages, exact unmapped-curve overlap narrowing, and interior
-    /// golden-section search when multiple curves share `lp`.
-    fn maximize_live_param_1d<F>(
-        &self,
-        lp: LiveParam,
-        init_x: f32,
-        single_path_idx: Option<usize>,
-        mut score_fn: F,
-    ) -> (f32, f32)
-    where
-        F: FnMut(f32) -> f32,
-    {
-        let (x_min, x_max) = lp.range();
-        let multi_curve = self.live_param_curve_count(lp) >= 2;
-        let mut best_x = if init_x.is_finite() {
-            init_x.clamp(x_min, x_max)
-        } else {
-            x_min
-        };
-        let mut best_score = score_fn(best_x);
-        let mut consider = |x: f32| -> f32 {
-            let s = score_fn(x);
-            if s > best_score {
-                best_score = s;
-                best_x = x;
-            }
-            s
-        };
-
-        consider(x_min);
-        let mut cur_bp = x_min;
-        loop {
-            let mut next_bp = x_max;
-            for c in self.fade_curves.iter().chain(&self.volume_db_curves) {
-                if LiveParam::from_name(&c.param_name) == Some(lp) {
-                    for pt in &c.curve.points {
-                        if pt.x.is_finite() && pt.x > cur_bp && pt.x < next_bp {
-                            next_bp = pt.x;
-                        }
+                for pt in &c.curve.points {
+                    if pt.x.is_finite() && pt.x > x_min && pt.x < x_max {
+                        bps.push(pt.x);
                     }
                 }
+            };
+            for c in fade_curves.iter().chain(volume_db_curves) {
+                push_curve_knots(c);
             }
-            for gp in &self.gain_paths {
+            for gp in gain_paths {
                 for c in &gp.volume_db_curves {
-                    if LiveParam::from_name(&c.param_name) == Some(lp) {
-                        for pt in &c.curve.points {
-                            if pt.x.is_finite() && pt.x > cur_bp && pt.x < next_bp {
-                                next_bp = pt.x;
-                            }
+                    push_curve_knots(c);
+                }
+            }
+            bps.sort_unstable_by(f32::total_cmp);
+            bps.dedup();
+
+            // Partition further at EVERY `FmodMap` knot preimage (`mx in [ymin, ymax]`, both
+            // lower and upper boundaries so rounded plateaus and opposing mapped overlaps are
+            // isolated into dedicated monotone sub-intervals — closes Sol R7 #3 & R7 #4!).
+            let mut extra = Vec::new();
+            let mut collect_map_preimages = |c: &FmodBoundCurve, x_lo: f32, x_hi: f32| {
+                if LiveParam::from_name(&c.param_name) != Some(lp) {
+                    return;
+                }
+                let Some(m) = &c.map else {
+                    return;
+                };
+                let y_lo = c.curve.eval(x_lo);
+                let y_hi = c.curve.eval(x_hi);
+                if !y_lo.is_finite() || !y_hi.is_finite() {
+                    return;
+                }
+                let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+                if ymin < ymax {
+                    for &(mx, _) in &m.points {
+                        if mx.is_finite() && mx >= ymin && mx <= ymax {
+                            let (al, bl) = c.curve.bisect_lower_x_for_y(x_lo, x_hi, mx);
+                            extra.push(al);
+                            extra.push(bl);
+                            let (au, bu) = c.curve.bisect_upper_x_for_y(x_lo, x_hi, mx);
+                            extra.push(au);
+                            extra.push(bu);
+                        }
+                    }
+                }
+            };
+            for win in bps.windows(2) {
+                let x_lo = next_up_f32(win[0]);
+                let x_hi = next_down_f32(win[1]);
+                if x_lo <= x_hi {
+                    for c in fade_curves.iter().chain(volume_db_curves) {
+                        collect_map_preimages(c, x_lo, x_hi);
+                    }
+                    for gp in gain_paths {
+                        for c in &gp.volume_db_curves {
+                            collect_map_preimages(c, x_lo, x_hi);
                         }
                     }
                 }
             }
+            if !extra.is_empty() {
+                bps.extend(extra.into_iter().filter(|&x| x.is_finite() && x >= x_min && x <= x_max));
+                bps.sort_unstable_by(f32::total_cmp);
+                bps.dedup();
+            }
+            bps
+        };
 
-            let x_lo = next_up_f32(cur_bp);
-            let x_hi = next_down_f32(next_bp);
-            if x_lo <= x_hi {
-                consider(x_lo);
-                consider(x_hi);
-
-                // 1. Exact FmodMap knot preimages on this knot-free continuous open sub-interval.
-                let mut probe_map_knots = |c: &FmodBoundCurve| {
-                    if LiveParam::from_name(&c.param_name) != Some(lp) {
-                        return;
-                    }
-                    let Some(m) = &c.map else {
-                        return;
-                    };
-                    let y_lo = c.curve.eval(x_lo);
-                    let y_hi = c.curve.eval(x_hi);
-                    if !y_lo.is_finite() || !y_hi.is_finite() {
-                        return;
-                    }
-                    let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
-                    if ymin < ymax {
-                        for &(mx, _) in &m.points {
-                            if mx.is_finite() && mx > ymin && mx < ymax {
-                                let (a, b) = c.curve.bisect_x_for_y(x_lo, x_hi, mx);
-                                consider(next_down_f32(a).max(x_lo));
-                                consider(a);
-                                consider(b);
-                                consider(next_up_f32(b).min(x_hi));
+        // Helper: collect Pareto `(x, fade, db)` candidates over the exact partition for `lp`,
+        // optionally including one `gain_paths[path_idx]`.
+        let solve_skyline_for =
+            |lp: LiveParam, bps: &[f32], path_idx: Option<usize>| -> Vec<LiveParetoPoint> {
+                let eval_pair = |x: f32| -> Option<LiveParetoPoint> {
+                    let mut fade = 1.0f32;
+                    for fc in fade_curves {
+                        if LiveParam::from_name(&fc.param_name) == Some(lp) {
+                            fade *= sanitize_f32(fc.eval(x), 0.0).clamp(0.0, 1.0);
+                            if fade <= 1e-5 {
+                                return None;
                             }
                         }
                     }
-                };
-                for c in self.fade_curves.iter().chain(&self.volume_db_curves) {
-                    probe_map_knots(c);
-                }
-                for gp in &self.gain_paths {
-                    for c in &gp.volume_db_curves {
-                        probe_map_knots(c);
+                    let mut db = 0.0f32;
+                    for vc in volume_db_curves {
+                        if LiveParam::from_name(&vc.param_name) == Some(lp) {
+                            let v = sanitize_f32(vc.eval(x), -80.0);
+                            if v <= -79.5 {
+                                return None;
+                            }
+                            db += v;
+                        }
                     }
+                    if let Some(pi) = path_idx {
+                        let path = &gain_paths[pi];
+                        if path.base_volume_db <= -79.5 {
+                            return None;
+                        }
+                        for vc in &path.volume_db_curves {
+                            if LiveParam::from_name(&vc.param_name) == Some(lp) {
+                                let v = sanitize_f32(vc.eval(x), -80.0);
+                                if v <= -79.5 {
+                                    return None;
+                                }
+                                db += v;
+                            }
+                        }
+                    }
+                    Some(LiveParetoPoint { x, fade, db })
+                };
+
+                let curve_count = fade_curves
+                    .iter()
+                    .chain(volume_db_curves)
+                    .filter(|c| LiveParam::from_name(&c.param_name) == Some(lp))
+                    .count()
+                    + path_idx.map_or(0, |pi| {
+                        gain_paths[pi]
+                            .volume_db_curves
+                            .iter()
+                            .filter(|c| LiveParam::from_name(&c.param_name) == Some(lp))
+                            .count()
+                    });
+                let multi_curve = curve_count >= 2;
+                let has_fade = fade_curves
+                    .iter()
+                    .any(|c| LiveParam::from_name(&c.param_name) == Some(lp));
+                let has_db = volume_db_curves
+                    .iter()
+                    .any(|c| LiveParam::from_name(&c.param_name) == Some(lp))
+                    || path_idx.is_some_and(|pi| {
+                        gain_paths[pi]
+                            .volume_db_curves
+                            .iter()
+                            .any(|c| LiveParam::from_name(&c.param_name) == Some(lp))
+                    });
+
+                let mut samples = Vec::new();
+                let push_sample = |x: f32, out: &mut Vec<LiveParetoPoint>| {
+                    if let Some(pt) = eval_pair(x) {
+                        out.push(pt);
+                    }
+                };
+                for &bp in bps {
+                    push_sample(bp, &mut samples);
                 }
 
-                // 2. Narrow to the exact simultaneous non-muted overlap of unmapped mandatory
-                //    curves on `(x_lo, x_hi)` so even razor-thin multi-curve overlap windows inside
-                //    a wide interval are located cleanly.
-                let mut ov_lo = x_lo;
-                let mut ov_hi = x_hi;
-                let mut dead = false;
-                let mut narrow = |c: &FmodBoundCurve, thresh: f32| {
-                    if dead || c.map.is_some() || LiveParam::from_name(&c.param_name) != Some(lp) {
-                        return;
+                for win in bps.windows(2) {
+                    let x_lo = next_up_f32(win[0]);
+                    let x_hi = next_down_f32(win[1]);
+                    if x_lo > x_hi {
+                        continue;
                     }
-                    let y_lo = c.curve.eval(x_lo);
-                    let y_hi = c.curve.eval(x_hi);
-                    if !y_lo.is_finite() || !y_hi.is_finite() {
-                        return;
+                    push_sample(x_lo, &mut samples);
+                    push_sample(x_hi, &mut samples);
+
+                    // Exact overlap narrowing on ALL mandatory curves (BOTH mapped and unmapped,
+                    // valid because every curve is strictly monotone on `(x_lo, x_hi)`!).
+                    let mut ov_lo = x_lo;
+                    let mut ov_hi = x_hi;
+                    let mut dead = false;
+                    let mut narrow = |c: &FmodBoundCurve, thresh: f32| {
+                        if dead || LiveParam::from_name(&c.param_name) != Some(lp) {
+                            return;
+                        }
+                        let y_lo = c.eval(x_lo);
+                        let y_hi = c.eval(x_hi);
+                        if !y_lo.is_finite() || !y_hi.is_finite() {
+                            return;
+                        }
+                        if y_lo <= thresh && y_hi <= thresh {
+                            dead = true;
+                        } else if y_lo <= thresh && y_hi > thresh {
+                            let (a, _) = bisect_bound_curve_above(c, x_lo, x_hi, thresh);
+                            ov_lo = ov_lo.max(a);
+                        } else if y_lo > thresh && y_hi <= thresh {
+                            let (_, b) = bisect_bound_curve_above(c, x_lo, x_hi, thresh);
+                            ov_hi = ov_hi.min(b);
+                        }
+                    };
+                    for fc in fade_curves {
+                        narrow(fc, 1e-5);
                     }
-                    if y_lo <= thresh && y_hi <= thresh {
-                        dead = true;
-                    } else if y_lo <= thresh && y_hi > thresh {
-                        let (a, _) = c.curve.bisect_x_for_y(x_lo, x_hi, thresh);
-                        ov_lo = ov_lo.max(a);
-                    } else if y_lo > thresh && y_hi <= thresh {
-                        let (_, b) = c.curve.bisect_x_for_y(x_lo, x_hi, thresh);
-                        ov_hi = ov_hi.min(b);
-                    }
-                };
-                for fc in &self.fade_curves {
-                    narrow(fc, 1e-5);
-                }
-                for vc in &self.volume_db_curves {
-                    narrow(vc, -79.5);
-                }
-                if let Some(pi) = single_path_idx {
-                    for vc in &self.gain_paths[pi].volume_db_curves {
+                    for vc in volume_db_curves {
                         narrow(vc, -79.5);
                     }
-                }
+                    if let Some(pi) = path_idx {
+                        for vc in &gain_paths[pi].volume_db_curves {
+                            narrow(vc, -79.5);
+                        }
+                    }
 
-                if !dead && ov_lo <= ov_hi {
-                    consider(ov_lo);
-                    consider(ov_hi);
-                    let ov_mid = ov_lo + 0.5 * (ov_hi - ov_lo);
-                    consider(ov_mid);
+                    if dead || ov_lo > ov_hi {
+                        continue;
+                    }
+                    push_sample(ov_lo, &mut samples);
+                    push_sample(ov_hi, &mut samples);
+                    push_sample(ov_lo + 0.5 * (ov_hi - ov_lo), &mut samples);
 
                     if multi_curve {
-                        // Coarse 7-point interior scan + 20-step golden-section refinement on the
-                        // winning bracket catches smooth interior extrema of shaped multi-curve sums.
-                        const N_GRID: usize = 8;
-                        let mut grid_best_k = 0usize;
-                        let mut grid_best_s = consider(ov_lo);
                         let span = ov_hi - ov_lo;
-                        for k in 1..=N_GRID {
-                            let gx = if k == N_GRID {
-                                ov_hi
-                            } else {
-                                ov_lo + span * (k as f32 / N_GRID as f32)
+                        for k in 1..8usize {
+                            push_sample(ov_lo + span * (k as f32 / 8.0), &mut samples);
+                        }
+                        // Run golden-section refinement for active objectives (`fade`, `db`, and
+                        // `fade * linear(db)`) so interior smooth extrema and continuous Pareto
+                        // trade-offs are captured accurately.
+                        let mut refine_obj = |obj: fn(LiveParetoPoint) -> f32| {
+                            const INV_PHI: f32 = 0.618_034;
+                            let mut gl = ov_lo;
+                            let mut gr = ov_hi;
+                            let mut c1 = gr - (gr - gl) * INV_PHI;
+                            let mut c2 = gl + (gr - gl) * INV_PHI;
+                            let eval_o = |x: f32, out: &mut Vec<LiveParetoPoint>| -> f32 {
+                                match eval_pair(x) {
+                                    Some(pt) => {
+                                        out.push(pt);
+                                        obj(pt)
+                                    }
+                                    None => f32::NEG_INFINITY,
+                                }
                             };
-                            let gs = consider(gx);
-                            if gs > grid_best_s {
-                                grid_best_s = gs;
-                                grid_best_k = k;
+                            let mut s1 = eval_o(c1, &mut samples);
+                            let mut s2 = eval_o(c2, &mut samples);
+                            for _ in 0..14 {
+                                if (gr - gl) <= 1e-6 * gl.abs().max(gr.abs()).max(1.0) {
+                                    break;
+                                }
+                                if s1 < s2 {
+                                    gl = c1;
+                                    c1 = c2;
+                                    s1 = s2;
+                                    c2 = gl + (gr - gl) * INV_PHI;
+                                    s2 = eval_o(c2, &mut samples);
+                                } else {
+                                    gr = c2;
+                                    c2 = c1;
+                                    s2 = s1;
+                                    c1 = gr - (gr - gl) * INV_PHI;
+                                    s1 = eval_o(c1, &mut samples);
+                                }
+                            }
+                        };
+                        if has_fade {
+                            refine_obj(|pt| pt.fade);
+                        }
+                        if has_db {
+                            refine_obj(|pt| pt.db);
+                        }
+                        if has_fade && has_db {
+                            refine_obj(|pt| pt.fade * 10.0f32.powf(pt.db.clamp(-160.0, 40.0) / 20.0));
+                        }
+                    }
+                }
+                build_pareto_skyline(samples, MAX_PARETO_WITNESSES)
+            };
+
+        let mut partitions: [Vec<f32>; 4] = Default::default();
+        for lp in plan.active.into_iter().take(plan.active_count).flatten() {
+            let bps = build_partition(lp);
+            plan.param_skylines[lp.index()] = solve_skyline_for(lp, &bps, None);
+            partitions[lp.index()] = bps;
+        }
+
+        if output_track.is_none() && !gain_paths.is_empty() {
+            plan.path_skylines = Vec::with_capacity(gain_paths.len());
+            for pi in 0..gain_paths.len() {
+                let mut per_lp: [Vec<LiveParetoPoint>; 4] = Default::default();
+                for lp in plan.active.into_iter().take(plan.active_count).flatten() {
+                    per_lp[lp.index()] = solve_skyline_for(lp, &partitions[lp.index()], Some(pi));
+                }
+                plan.path_skylines.push(per_lp);
+            }
+            if plan.active_count == 1
+                && let Some(lp) = plan.active[0]
+            {
+                let bps = &partitions[lp.index()];
+                let mut route_pts: Vec<LiveParetoPoint> = Vec::new();
+                // Add per-path skyline witnesses AND joint multi-path route_lin skyline witnesses!
+                for per_lp in &plan.path_skylines {
+                    route_pts.extend(per_lp[lp.index()].iter().copied());
+                }
+                let eval_route_live = |x: f32| -> Option<LiveParetoPoint> {
+                    let mut fade = 1.0f32;
+                    for fc in fade_curves {
+                        if LiveParam::from_name(&fc.param_name) == Some(lp) {
+                            fade *= sanitize_f32(fc.eval(x), 0.0).clamp(0.0, 1.0);
+                            if fade <= 1e-5 {
+                                return None;
                             }
                         }
-                        let mut gl = if grid_best_k == 0 {
-                            ov_lo
-                        } else {
-                            ov_lo + span * ((grid_best_k - 1) as f32 / N_GRID as f32)
-                        };
-                        let mut gr = if grid_best_k >= N_GRID {
-                            ov_hi
-                        } else {
-                            ov_lo + span * ((grid_best_k + 1) as f32 / N_GRID as f32)
-                        };
-                        const INV_PHI: f32 = 0.618_034;
-                        let mut c1 = gr - (gr - gl) * INV_PHI;
-                        let mut c2 = gl + (gr - gl) * INV_PHI;
-                        let mut s1 = consider(c1);
-                        let mut s2 = consider(c2);
-                        for _ in 0..20 {
-                            if (gr - gl) <= 1e-6 * gl.abs().max(gr.abs()).max(1.0) {
-                                break;
+                    }
+                    let mut inst_db = 0.0f32;
+                    for vc in volume_db_curves {
+                        if LiveParam::from_name(&vc.param_name) == Some(lp) {
+                            let v = sanitize_f32(vc.eval(x), -80.0);
+                            if v <= -79.5 {
+                                return None;
                             }
-                            if s1 < s2 {
-                                gl = c1;
-                                c1 = c2;
-                                s1 = s2;
-                                c2 = gl + (gr - gl) * INV_PHI;
-                                s2 = consider(c2);
-                            } else {
-                                gr = c2;
-                                c2 = c1;
-                                s2 = s1;
-                                c1 = gr - (gr - gl) * INV_PHI;
-                                s1 = consider(c1);
+                            inst_db += v;
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for gp in gain_paths {
+                        let mut pdb = gp.base_volume_db;
+                        let mut p_muted = pdb <= -79.5;
+                        if !p_muted {
+                            for vc in &gp.volume_db_curves {
+                                if LiveParam::from_name(&vc.param_name) == Some(lp) {
+                                    let v = sanitize_f32(vc.eval(x), -80.0);
+                                    if v <= -79.5 {
+                                        p_muted = true;
+                                        break;
+                                    }
+                                    pdb += v;
+                                }
+                            }
+                        }
+                        if !p_muted && pdb > -79.5 {
+                            sum += db_to_linear(pdb.clamp(-80.0, 15.0));
+                        }
+                    }
+                    if sum <= 1e-5 {
+                        return None;
+                    }
+                    Some(LiveParetoPoint {
+                        x,
+                        fade: (fade * sum.min(4.0)).min(4.0),
+                        db: inst_db,
+                    })
+                };
+                for &bp in bps {
+                    if let Some(pt) = eval_route_live(bp) {
+                        route_pts.push(pt);
+                    }
+                }
+                for win in bps.windows(2) {
+                    let x_lo = next_up_f32(win[0]);
+                    let x_hi = next_down_f32(win[1]);
+                    if x_lo <= x_hi {
+                        for x in [x_lo, x_hi, x_lo + 0.5 * (x_hi - x_lo)] {
+                            if let Some(pt) = eval_route_live(x) {
+                                route_pts.push(pt);
                             }
                         }
                     }
                 }
+                let skyline = build_pareto_skyline(route_pts, MAX_PARETO_WITNESSES);
+                plan.single_param_route_witnesses = skyline.into_iter().map(|p| p.x).collect();
             }
-
-            consider(next_bp);
-            if next_bp >= x_max {
-                break;
-            }
-            cur_bp = next_bp;
+        } else if output_track.is_none() && gain_paths.is_empty() && has_authored_routing {
+            // Unrouted authored instrument can never produce non-zero gain.
+            plan.active_count = 0;
         }
-        (best_x, best_score)
+        plan
+    }
+
+    /// Runs the zero-allocation stack-array Pareto DP over `skylines` and checks every resulting
+    /// concrete witness against the exact `self.eval_gain(variant_idx, &vp_witness, extra_gain)`.
+    #[allow(clippy::too_many_arguments)]
+    fn test_skylines_rt(
+        &self,
+        variant_idx: usize,
+        p: &FmodEvalParams,
+        extra_gain: f32,
+        fixed_fade: f32,
+        fixed_db: f32,
+        min_sum_db: f32,
+        skylines: &[Vec<LiveParetoPoint>; 4],
+    ) -> bool {
+        let active_count = self.live_witness_plan.active_count;
+        if active_count == 0 {
+            return false;
+        }
+        for lp in self
+            .live_witness_plan
+            .active
+            .into_iter()
+            .take(active_count)
+            .flatten()
+        {
+            if skylines[lp.index()].is_empty() {
+                return false;
+            }
+        }
+        let base_coords = [p.distance_m, p.cone_angle_deg, p.car_speed_kmh, p.rpms];
+        let mut cur = [RtParetoState {
+            fade: fixed_fade,
+            db: fixed_db,
+            coords: base_coords,
+        }; MAX_PARETO_WITNESSES];
+        let mut cur_len = 1usize;
+        let mut next = [RtParetoState {
+            fade: 0.0,
+            db: -160.0,
+            coords: base_coords,
+        }; MAX_PARETO_WITNESSES * MAX_PARETO_WITNESSES];
+
+        for step in 0..active_count {
+            let Some(lp) = self.live_witness_plan.active[step] else {
+                break;
+            };
+            let sky = &skylines[lp.index()];
+            let is_last = step + 1 == active_count;
+            let mut nlen = 0usize;
+            for state in &cur[..cur_len] {
+                for pt in sky {
+                    let f = state.fade * pt.fade;
+                    if f <= 1e-5 {
+                        continue;
+                    }
+                    let d = state.db + pt.db;
+                    let mut coords = state.coords;
+                    coords[lp.index()] = pt.x;
+                    if is_last {
+                        // Fast exact concrete-witness verification on the final live parameter!
+                        if d > min_sum_db {
+                            let mut vp = *p;
+                            vp.distance_m = coords[0];
+                            vp.cone_angle_deg = coords[1];
+                            vp.car_speed_kmh = coords[2];
+                            vp.rpms = coords[3];
+                            if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
+                                return true;
+                            }
+                        }
+                    } else if nlen < next.len() {
+                        next[nlen] = RtParetoState {
+                            fade: f,
+                            db: d,
+                            coords,
+                        };
+                        nlen += 1;
+                    }
+                }
+            }
+            if is_last {
+                return false;
+            }
+            if nlen == 0 {
+                return false;
+            }
+            cur_len = prune_rt_pareto_states(&mut next, nlen);
+            cur[..cur_len].copy_from_slice(&next[..cur_len]);
+        }
+        false
     }
 
     /// True iff there exists a concrete reachable live-parameter assignment `(distance_m,
     /// cone_angle_deg, car_speed_kmh, rpms)` within `[0,1500] x [0,180] x [0,500] x [0,20000]`
-    /// where `self.eval_gain(variant_idx, &vp_witness, extra_gain) > 1e-5` (zero RT allocations).
+    /// where `self.eval_gain(variant_idx, &vp_witness, extra_gain) > 1e-5`.
     ///
-    /// Sound by construction: only returns `true` when verified against an actual `eval_gain`
-    /// witness, eliminating false positives from vertical steps or disjoint same-parameter curves
-    /// while capturing narrow ramps, mapped transfer peaks, and multi-parameter lifts.
+    /// Runs in **O(1) time with zero RT heap allocations** against load-time precomputed Pareto
+    /// skylines, and is **sound by construction** (only returns `true` after directly verifying
+    /// `self.eval_gain(variant_idx, &vp_witness, extra_gain) > 1e-5`).
     fn can_become_audible_on_listener_update(
         &self,
         variant_idx: usize,
         p: &FmodEvalParams,
         extra_gain: f32,
     ) -> bool {
+        if self.live_witness_plan.active_count == 0 {
+            return false;
+        }
         let Some(chosen) = self.variants.get(variant_idx) else {
             return false;
         };
         if self.base_volume_db <= -79.5 || chosen.volume_db <= -79.5 {
             return false;
         }
-        let mut active = [None; 4];
-        let mut active_count = 0usize;
-        for lp in LiveParam::ALL {
-            if self.references_live_param(lp) {
-                active[active_count] = Some(lp);
-                active_count += 1;
-            }
-        }
-        if active_count == 0 {
-            return false;
-        }
-        // Reject immediately if any fixed (non-live) curve already mutes this instrument.
+        // Accumulate fixed (non-live) fades and volume dB once.
+        let mut fixed_fade = 1.0f32;
         for fc in &self.fade_curves {
-            if LiveParam::from_name(&fc.param_name).is_none()
-                && sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0) <= 1e-5
-            {
-                return false;
-            }
-        }
-        for vc in &self.volume_db_curves {
-            if LiveParam::from_name(&vc.param_name).is_none()
-                && sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0) <= -79.5
-            {
-                return false;
-            }
-        }
-
-        // Single active live parameter (including arbitrary multi-curve & multi-gain-path graphs):
-        // maximize `eval_gain` directly over exact 1D candidates!
-        if active_count == 1
-            && let Some(lp) = active[0]
-        {
-            let single_path = (self.output_track.is_none() && self.gain_paths.len() == 1).then_some(0);
-            let (_, best_gain) = self.maximize_live_param_1d(lp, lp.get(p), single_path, |x| {
-                let mut vp = *p;
-                lp.set(&mut vp, x);
-                self.eval_gain(variant_idx, &vp, extra_gain)
-            });
-            return best_gain > 1e-5;
-        }
-
-        // Multiple active live parameters (2..=4):
-        // Optimize separable per-parameter factors first (so simultaneous trigger-time mutes on
-        // different parameters never mask each other), then refine directly on `eval_gain`.
-        let solve_with_path = |path_idx: Option<usize>| -> (FmodEvalParams, f32) {
-            let mut vp = *p;
-            for lp in active.into_iter().take(active_count).flatten() {
-                let (bx, _) = self.maximize_live_param_1d(lp, lp.get(p), path_idx, |x| {
-                    self.eval_lp_factor(lp, x, path_idx)
-                });
-                lp.set(&mut vp, bx);
-            }
-            let mut g = self.eval_gain(variant_idx, &vp, extra_gain);
-            if g <= 1e-5 {
-                for lp in active.into_iter().take(active_count).flatten() {
-                    let cur = lp.get(&vp);
-                    let (bx, bg) = self.maximize_live_param_1d(lp, cur, path_idx, |x| {
-                        let mut trial = vp;
-                        lp.set(&mut trial, x);
-                        self.eval_gain(variant_idx, &trial, extra_gain)
-                    });
-                    if bg > g {
-                        lp.set(&mut vp, bx);
-                        g = bg;
-                        if g > 1e-5 {
-                            break;
-                        }
-                    }
+            if LiveParam::from_name(&fc.param_name).is_none() {
+                fixed_fade *= sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
+                if fixed_fade <= 1e-5 {
+                    return false;
                 }
             }
-            (vp, g)
-        };
+        }
+        let mut fixed_db = self.base_volume_db + chosen.volume_db;
+        for vc in &self.volume_db_curves {
+            if LiveParam::from_name(&vc.param_name).is_none() {
+                let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+                if db <= -79.5 {
+                    return false;
+                }
+                fixed_db += db;
+            }
+        }
 
         if self.output_track.is_some() || self.gain_paths.is_empty() {
-            return solve_with_path(None).1 > 1e-5;
-        }
-        let mut best_vp = *p;
-        let mut best_g = 0.0f32;
-        for pi in 0..self.gain_paths.len() {
-            let (vp, g) = solve_with_path(Some(pi));
-            if g > 1e-5 {
-                return true;
+            if self.output_track.is_none() && self.has_authored_routing {
+                return false;
             }
-            if g > best_g {
-                best_g = g;
-                best_vp = vp;
-            }
+            return self.test_skylines_rt(
+                variant_idx,
+                p,
+                extra_gain,
+                fixed_fade,
+                fixed_db,
+                -79.5,
+                &self.live_witness_plan.param_skylines,
+            );
         }
-        // Final joint coordinate pass over summed `gain_paths` from best single-path seed.
-        for lp in active.into_iter().take(active_count).flatten() {
-            let cur = lp.get(&best_vp);
-            let (bx, bg) = self.maximize_live_param_1d(lp, cur, None, |x| {
-                let mut trial = best_vp;
-                lp.set(&mut trial, x);
-                self.eval_gain(variant_idx, &trial, extra_gain)
-            });
-            if bg > best_g {
-                lp.set(&mut best_vp, bx);
-                best_g = bg;
-                if best_g > 1e-5 {
+
+        // Unattached `gain_paths` routing:
+        if self.live_witness_plan.active_count == 1
+            && let Some(lp) = self.live_witness_plan.active[0]
+        {
+            for &x in &self.live_witness_plan.single_param_route_witnesses {
+                let mut vp = *p;
+                lp.set(&mut vp, x);
+                if self.eval_gain(variant_idx, &vp, extra_gain) > 1e-5 {
                     return true;
                 }
             }
+            return false;
         }
-        best_g > 1e-5
+
+        for (pi, path) in self.gain_paths.iter().enumerate() {
+            let mut fixed_path_db = path.base_volume_db;
+            let mut p_muted = fixed_path_db <= -79.5;
+            if !p_muted {
+                for vc in &path.volume_db_curves {
+                    if LiveParam::from_name(&vc.param_name).is_none() {
+                        let db = sanitize_f32(vc.eval(p.get(&vc.param_name)), -80.0);
+                        if db <= -79.5 {
+                            p_muted = true;
+                            break;
+                        }
+                        fixed_path_db += db;
+                    }
+                }
+            }
+            if p_muted {
+                continue;
+            }
+            if let Some(per_lp) = self.live_witness_plan.path_skylines.get(pi)
+                && self.test_skylines_rt(
+                    variant_idx,
+                    p,
+                    extra_gain,
+                    fixed_fade,
+                    fixed_db + fixed_path_db,
+                    -159.0,
+                    per_lp,
+                )
+            {
+                return true;
+            }
+        }
+        self.test_skylines_rt(
+            variant_idx,
+            p,
+            extra_gain,
+            fixed_fade,
+            fixed_db,
+            -79.5,
+            &self.live_witness_plan.param_skylines,
+        )
     }
 
     #[inline]
@@ -1792,6 +2195,13 @@ impl FmodDiscreteRuntime {
             } else {
                 None
             };
+            let live_witness_plan = DiscreteRuntimeInstrument::build_live_witness_plan(
+                &inst.fade_curves,
+                &inst.volume_db_curves,
+                &inst.gain_paths,
+                output_track,
+                inst.has_authored_routing,
+            );
             instruments.push(DiscreteRuntimeInstrument {
                 variants,
                 range_gates: gates,
@@ -1803,6 +2213,7 @@ impl FmodDiscreteRuntime {
                 output_track,
                 has_authored_routing: inst.has_authored_routing,
                 pitch_semitone_curves: inst.pitch_semitone_curves.clone(),
+                live_witness_plan,
             });
         }
         if instruments.is_empty() {

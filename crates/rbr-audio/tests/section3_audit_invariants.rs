@@ -4664,6 +4664,295 @@ fn r4_closes_all_signoff_r3_findings() {
             ..Default::default()
         });
         assert!((drt_two.next_stereo_sample(48_000.0, 1.0).0 - 0.5).abs() < 1e-4);
+
+        // --------------------------------------------------------------------
+        // Sol R7 #3: Shaped `0 -> 1` curve rounding to `1.0` before final knot + map ramp-to-step
+        //            at `1.0`: MUST be admitted at 500 m and audible (~0.492 PCM) at 490 m!
+        // --------------------------------------------------------------------
+        let g_r7_3 = make_single_inst_graph(
+            181,
+            vec![rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: -1.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: Some(rbr_formats::fmod_studio::FmodMap {
+                    points: vec![
+                        (0.0, -80.0),
+                        (0.999_9, -80.0),
+                        (1.0, 0.0),
+                        (1.0, -80.0),
+                    ],
+                }),
+            }],
+        );
+        let mut drt_r7_3 =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&g_r7_3, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_r7_3.trigger(&p_far, 0.0, 1.0),
+            "R7 #3 shaped curve with map step at raw maximum must be admitted at 500 m"
+        );
+        drt_r7_3.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 490.0,
+            ..Default::default()
+        });
+        let r7_3_pcm = drt_r7_3.next_stereo_sample(48_000.0, 1.0).0;
+        assert!(
+            r7_3_pcm > 0.45,
+            "R7 #3 cue must produce ~0.492 PCM at 490 m, got {r7_3_pcm}"
+        );
+
+        // --------------------------------------------------------------------
+        // Sol R7 #4: Opposing mapped `distance` fades (AND opposing mapped dB curves) overlapping
+        //            strictly over `237..245 m` MUST be admitted at 249 m and audible at 241 m!
+        // --------------------------------------------------------------------
+        let linear_dist_01 = rbr_formats::fmod_studio::FmodCurve {
+            points: vec![
+                rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+            ],
+        };
+        let mut g_r7_4_fade = make_single_inst_graph(182, Vec::new());
+        g_r7_4_fade.instruments[0].fade_curves = vec![
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: linear_dist_01.clone(),
+                map: Some(rbr_formats::fmod_studio::FmodMap {
+                    points: vec![
+                        (0.0, 1.0),
+                        (237.0 / 500.0, 1.0),
+                        (245.0 / 500.0, 0.0),
+                        (1.0, 0.0),
+                    ],
+                }),
+            },
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: linear_dist_01.clone(),
+                map: Some(rbr_formats::fmod_studio::FmodMap {
+                    points: vec![
+                        (0.0, 0.0),
+                        (237.0 / 500.0, 0.0),
+                        (245.0 / 500.0, 1.0),
+                        (1.0, 1.0),
+                    ],
+                }),
+            },
+        ];
+        let mut drt_r7_4_fade =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&g_r7_4_fade, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_r7_4_fade.trigger(
+                &FmodEvalParams {
+                    distance_m: 249.0,
+                    ..Default::default()
+                },
+                0.0,
+                1.0,
+            ),
+            "R7 #4 opposing mapped distance fades over 237..245 m must be admitted at 249 m"
+        );
+        drt_r7_4_fade.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 241.0,
+            ..Default::default()
+        });
+        assert!(
+            (drt_r7_4_fade.next_stereo_sample(48_000.0, 1.0).0 - 0.125).abs() < 1e-3,
+            "R7 #4 opposing mapped fades must produce 0.125 PCM at 241 m"
+        );
+
+        let g_r7_4_db = make_single_inst_graph(
+            183,
+            vec![
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: linear_dist_01.clone(),
+                    map: Some(rbr_formats::fmod_studio::FmodMap {
+                        points: vec![
+                            (0.0, -35.0),
+                            (237.0 / 500.0, -35.0),
+                            (245.0 / 500.0, -80.0),
+                            (1.0, -80.0),
+                        ],
+                    }),
+                },
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: linear_dist_01,
+                    map: Some(rbr_formats::fmod_studio::FmodMap {
+                        points: vec![
+                            (0.0, -80.0),
+                            (237.0 / 500.0, -80.0),
+                            (237.5 / 500.0, -35.0),
+                            (1.0, -35.0),
+                        ],
+                    }),
+                },
+            ],
+        );
+        let mut drt_r7_4_db =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&g_r7_4_db, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_r7_4_db.trigger(
+                &FmodEvalParams {
+                    distance_m: 249.0,
+                    ..Default::default()
+                },
+                0.0,
+                1.0,
+            ),
+            "R7 #4 opposing mapped dB curves overlapping around 237.5 m must be admitted at 249 m"
+        );
+        drt_r7_4_db.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 237.5,
+            ..Default::default()
+        });
+        assert!(drt_r7_4_db.next_stereo_sample(48_000.0, 1.0).0 > 1e-4);
+
+        // --------------------------------------------------------------------
+        // Sol R7 #5: Coupled multi-parameter `(fade, dB)` Pareto trade-off on `(distance, rpms)`:
+        //            each parameter offers `(fade=1.0, -42 dB)` vs `(fade=0.5, -38 dB)`.
+        //            Single-param factor prefers `(1.0, -42 dB)` -> `-84 dB` muted, and single
+        //            coordinate flips give `-80 dB` muted, while switching BOTH gives `-76 dB`
+        //            (audible)! Plus continuous trade-off variant!
+        // --------------------------------------------------------------------
+        let mut g_r7_5 = make_single_inst_graph(
+            184,
+            vec![
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -42.0, shape: 0.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: -38.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "rpms".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -42.0, shape: 0.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 5000.0, y: -38.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+            ],
+        );
+        g_r7_5.instruments[0].fade_curves = vec![
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 1.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 100.0, y: 0.5, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "rpms".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 1.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 5000.0, y: 0.5, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        ];
+        let mut drt_r7_5 =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&g_r7_5, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_r7_5.trigger(
+                &FmodEvalParams {
+                    distance_m: 0.0,
+                    rpms: 0.0,
+                    ..Default::default()
+                },
+                0.0,
+                1.0,
+            ),
+            "R7 #5 coupled (distance, rpms) Pareto trade-off must be admitted from (-42, -42) muted seed"
+        );
+        drt_r7_5.update_listener_bus_gains(&FmodEvalParams {
+            distance_m: 100.0,
+            rpms: 5000.0,
+            ..Default::default()
+        });
+        assert!(
+            drt_r7_5.next_stereo_sample(48_000.0, 1.0).0 > 1.5e-5,
+            "R7 #5 coupled cue must become audible at (100 m, 5000 RPM)"
+        );
+
+        // Continuous interior Pareto trade-off: neither `max_fade` (-90 dB muted) nor `max_db`
+        // (`fade = 0.01`, gain `3.16e-6 < 1e-5`) is audible; only the interior `(d~280, r~2800)`!
+        let mut g_r7_5_cont = make_single_inst_graph(
+            185,
+            vec![
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -45.0, shape: 0.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: -35.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+                rbr_formats::fmod_studio::FmodBoundCurve {
+                    param_name: "rpms".to_string(),
+                    curve: rbr_formats::fmod_studio::FmodCurve {
+                        points: vec![
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: -45.0, shape: 0.0, point_type: 0 },
+                            rbr_formats::fmod_studio::FmodCurvePoint { x: 5000.0, y: -35.0, shape: 0.0, point_type: 0 },
+                        ],
+                    },
+                    map: None,
+                },
+            ],
+        );
+        g_r7_5_cont.instruments[0].fade_curves = vec![
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "distance".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 1.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 500.0, y: 0.1, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "rpms".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 1.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 5000.0, y: 0.1, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        ];
+        let mut drt_r7_5_cont =
+            rbr_audio::FmodDiscreteRuntime::from_graph(&g_r7_5_cont, &pool, 48_000.0).unwrap();
+        assert!(
+            drt_r7_5_cont.trigger(
+                &FmodEvalParams {
+                    distance_m: 0.0,
+                    rpms: 0.0,
+                    ..Default::default()
+                },
+                0.0,
+                1.0,
+            ),
+            "continuous interior Pareto trade-off must be admitted from muted endpoints"
+        );
     }
 }
 

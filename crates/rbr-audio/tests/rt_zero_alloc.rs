@@ -627,3 +627,139 @@ fn bounded_file_read_and_vorbis_expanded_vq_rejected_before_allocation() {
         vq_counts.bytes
     );
 }
+
+#[test]
+fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
+    use rbr_audio::fmod_synth::{FmodDiscreteRuntime, FmodEvalParams, FmodPcmLoop};
+    use rbr_formats::fmod_studio::{
+        FmodBoundCurve, FmodCurve, FmodCurvePoint, FmodEventGraph, FmodLayerInstrument,
+        FmodSampleRef,
+    };
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    let mut pool = HashMap::new();
+    pool.insert(
+        (0, 0),
+        Arc::new(FmodPcmLoop {
+            sample_rate: 48_000.0,
+            samples: vec![0.5; 256],
+            stereo: None,
+            loop_start: 0.0,
+            loop_end: 256.0,
+            fade_len: 0.0,
+        }),
+    );
+
+    // Two 512-knot disjoint distance curves (Sol R7 #2 timing counterexample):
+    // Curve A audible on `[0..200 m]`, Curve B audible on `[300..500 m]` -> permanently silent!
+    let mut pts_a = Vec::with_capacity(512);
+    let mut pts_b = Vec::with_capacity(512);
+    for i in 0..512 {
+        let x = (i as f32 / 511.0) * 500.0;
+        let ya = if x <= 200.0 { -10.0 - (i % 7) as f32 } else { -80.0 };
+        let yb = if x >= 300.0 { -10.0 - (i % 5) as f32 } else { -80.0 };
+        pts_a.push(FmodCurvePoint { x, y: ya, shape: 0.0, point_type: 0 });
+        pts_b.push(FmodCurvePoint { x, y: yb, shape: 0.0, point_type: 0 });
+    }
+    let graph = FmodEventGraph {
+        guid: FmodGuid([7; 16]),
+        path: "event:/rt_512_knot_timing".to_string(),
+        fluctuation_length_s: 0.0,
+        instruments: vec![FmodLayerInstrument {
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "tone".to_string(),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            is_playlist: false,
+            range_gates: Vec::new(),
+            looping: false,
+            loop_count: 0,
+            base_volume_db: 0.0,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: vec![
+                FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: FmodCurve { points: pts_a },
+                    map: None,
+                },
+                FmodBoundCurve {
+                    param_name: "distance".to_string(),
+                    curve: FmodCurve { points: pts_b },
+                    map: None,
+                },
+            ],
+            gain_paths: Vec::new(),
+            output_bus: FmodGuid::default(),
+            has_authored_routing: false,
+            pitch_semitone_curves: Vec::new(),
+        }],
+        bus_effects: Vec::new(),
+        track_buses: Vec::new(),
+        return_buses: Vec::new(),
+        master_pre_effects: Vec::new(),
+        master_post_effects: Vec::new(),
+    };
+    let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, 48_000.0).unwrap();
+    let p = FmodEvalParams {
+        distance_m: 250.0,
+        ..Default::default()
+    };
+
+    let t0 = Instant::now();
+    let counts = measure_allocs(|| {
+        for _ in 0..1000 {
+            assert!(!rt.trigger(&p, 0.0, 1.0));
+        }
+    });
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_zero_rt_allocs("512-knot disjoint discrete trigger admission", counts);
+    assert!(
+        elapsed_ms < 10.0,
+        "1000 rejected triggers on two 512-knot disjoint curves must stay far under 10 ms, took {elapsed_ms:.3} ms"
+    );
+
+    // Also test non-disjoint 512-knot curves (so a witness IS evaluated via `eval_gain` on every
+    // trigger, yet rejected because combined `base_volume_db + curves` stays below `1e-5`)!
+    let mut pts_c = Vec::with_capacity(512);
+    let mut pts_d = Vec::with_capacity(512);
+    for i in 0..512 {
+        let x = (i as f32 / 511.0) * 500.0;
+        pts_c.push(FmodCurvePoint { x, y: -35.0 - (i % 5) as f32, shape: 0.0, point_type: 0 });
+        pts_d.push(FmodCurvePoint { x, y: -35.0 - ((i + 2) % 5) as f32, shape: 0.0, point_type: 0 });
+    }
+    let mut graph_ov = graph;
+    graph_ov.instruments[0].base_volume_db = -20.0; // -20 + -35 + -35 = -90 dB -> rejected after witness eval!
+    graph_ov.instruments[0].volume_db_curves = vec![
+        FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve { points: pts_c },
+            map: None,
+        },
+        FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve { points: pts_d },
+            map: None,
+        },
+    ];
+    let mut rt_ov = FmodDiscreteRuntime::from_graph(&graph_ov, &pool, 48_000.0).unwrap();
+    let t1 = Instant::now();
+    let counts_ov = measure_allocs(|| {
+        for _ in 0..1000 {
+            assert!(!rt_ov.trigger(&p, 0.0, 1.0));
+        }
+    });
+    let elapsed_ov_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_zero_rt_allocs("512-knot overlapping discrete trigger admission", counts_ov);
+    assert!(
+        elapsed_ov_ms < 10.0,
+        "1000 rejected witness-eval triggers on two 512-knot curves must stay far under 10 ms, took {elapsed_ov_ms:.3} ms"
+    );
+}
