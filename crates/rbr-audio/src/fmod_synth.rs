@@ -820,11 +820,77 @@ impl FmodRuntimeBus {
             .sum()
     }
 
-    fn has_tail_stages(&self) -> bool {
+    fn has_stateful_stages(&self) -> bool {
         self.pre_ops
             .iter()
             .chain(self.post_ops.iter())
-            .any(|op| matches!(op, RuntimeBusOp::Dsp(chain) if chain.has_tail_stages()))
+            .any(|op| matches!(op, RuntimeBusOp::Dsp(chain) if chain.has_stateful_stages()))
+    }
+
+    /// Conservative ringout span in samples for signal entering this bus under current live
+    /// fader/send gains (`return_ringout` must already hold values for indices `> min_dst_return`).
+    fn live_ringout_samples(
+        &self,
+        return_ringout: &[usize],
+        min_dst_return: Option<usize>,
+    ) -> usize {
+        let mut dsp_sum = 0usize;
+        let mut max_span = 0usize;
+        for op in &self.pre_ops {
+            match op {
+                RuntimeBusOp::Dsp(chain) => {
+                    dsp_sum = dsp_sum.saturating_add(chain.ringout_samples());
+                }
+                RuntimeBusOp::Send {
+                    target_return,
+                    route,
+                    gain,
+                } => {
+                    let send_active = *gain > 1e-6
+                        || (dsp_sum > 0
+                            && route.level_db > -79.5
+                            && !route.volume_db_curves.is_empty());
+                    if send_active
+                        && *target_return < return_ringout.len()
+                        && min_dst_return.is_none_or(|min| *target_return > min)
+                    {
+                        max_span = max_span
+                            .max(dsp_sum.saturating_add(return_ringout[*target_return]));
+                    }
+                }
+            }
+        }
+        max_span = max_span.max(dsp_sum);
+        let fader_active = self.fader_gain > 1e-6
+            || (dsp_sum > 0 && self.volume_db > -79.5 && !self.volume_db_curves.is_empty());
+        if fader_active {
+            for op in &self.post_ops {
+                match op {
+                    RuntimeBusOp::Dsp(chain) => {
+                        dsp_sum = dsp_sum.saturating_add(chain.ringout_samples());
+                    }
+                    RuntimeBusOp::Send {
+                        target_return,
+                        route,
+                        gain,
+                    } => {
+                        let send_active = *gain > 1e-6
+                            || (dsp_sum > 0
+                                && route.level_db > -79.5
+                                && !route.volume_db_curves.is_empty());
+                        if send_active
+                            && *target_return < return_ringout.len()
+                            && min_dst_return.is_none_or(|min| *target_return > min)
+                        {
+                            max_span = max_span
+                                .max(dsp_sum.saturating_add(return_ringout[*target_return]));
+                        }
+                    }
+                }
+            }
+            max_span = max_span.max(dsp_sum);
+        }
+        max_span
     }
 
     fn max_delay_samples(&self) -> usize {
@@ -890,7 +956,7 @@ impl FmodRuntimeBus {
         for op in &mut self.pre_ops {
             match op {
                 RuntimeBusOp::Dsp(chain) => {
-                    let ((nl, nr), p) = chain.process_stereo_with_tail_activity(l, r, sr);
+                    let ((nl, nr), p) = chain.process_stereo_with_state_activity(l, r, sr);
                     l = nl;
                     r = nr;
                     dsp_peak = dsp_peak.max(p);
@@ -917,7 +983,7 @@ impl FmodRuntimeBus {
         for op in &mut self.post_ops {
             match op {
                 RuntimeBusOp::Dsp(chain) => {
-                    let ((nl, nr), p) = chain.process_stereo_with_tail_activity(l, r, sr);
+                    let ((nl, nr), p) = chain.process_stereo_with_state_activity(l, r, sr);
                     l = nl;
                     r = nr;
                     dsp_peak = dsp_peak.max(p);
@@ -2770,23 +2836,26 @@ pub struct FmodDiscreteRuntime {
     master_post_dsp: StereoBusDspChain,
     track_acc: Vec<[f32; 2]>,
     return_acc: Vec<[f32; 2]>,
-    /// Pre-allocated reachability masks identifying which track & return buses were fed by the
-    /// current `bus_owner_gen` (zero RT allocs; isolates owner echo/reverb tails from dry or
-    /// unrelated-bus survivors in `next_stereo_sample`, Sol R16 #1).
-    owner_tracks: Vec<bool>,
-    owner_returns: Vec<bool>,
-    owner_has_tail_dsp: bool,
-    owner_bus_tail_active: bool,
-    owner_quiet_samples: usize,
-    owner_quiet_window_samples: usize,
+    /// Pre-allocated per-bus conservative ringout windows (samples) derived strictly from authored
+    /// DSP parameters and live send/fader gains (zero RT allocations).
+    track_ringout_samples: Vec<usize>,
+    return_ringout_samples: Vec<usize>,
+    /// Feed-driven conservative ringout countdowns (samples) for the current `bus_owner_gen` and
+    /// across any generation; never renewed by mixed survivor output on shared buses.
+    owner_tail_remaining: usize,
+    any_tail_remaining: usize,
     active_voices: [Option<DiscreteActiveVoice>; MAX_DISCRETE_ACTIVE_VOICES],
     last_trigger_params: FmodEvalParams,
     next_trigger_gen: u64,
     bus_owner_gen: u64,
+    built_sr: f32,
     tail_active: bool,
     quiet_samples: usize,
     quiet_window_samples: usize,
-    has_dsp_tail: bool,
+    /// True iff any bus (track, return, master pre/post) contains a stateful DSP stage
+    /// (filters, echo, reverb, or dynamics `Compressor`/`Limiter`) that must drain/release
+    /// while idle before `next_stereo_sample` goes dormant.
+    has_stateful_dsp: bool,
 }
 
 impl FmodDiscreteRuntime {
@@ -2915,9 +2984,12 @@ impl FmodDiscreteRuntime {
                     StereoBusDspChain::from_effects_for_sr(&ev.master_post_effects, sr),
                 )
             };
-        let has_dsp_tail = tracks.iter().chain(&returns).any(FmodRuntimeBus::has_tail_stages)
-            || master_pre_dsp.has_tail_stages()
-            || master_post_dsp.has_tail_stages();
+        let has_stateful_dsp = tracks
+            .iter()
+            .chain(&returns)
+            .any(FmodRuntimeBus::has_stateful_stages)
+            || master_pre_dsp.has_stateful_stages()
+            || master_post_dsp.has_stateful_stages();
         let max_delay = tracks
             .iter()
             .chain(&returns)
@@ -2928,9 +3000,9 @@ impl FmodDiscreteRuntime {
         let quiet_window_samples = max_delay.saturating_add(4096);
         let track_acc = vec![[0.0; 2]; tracks.len()];
         let return_acc = vec![[0.0; 2]; returns.len()];
-        let owner_tracks = vec![false; tracks.len()];
-        let owner_returns = vec![false; returns.len()];
-        Some(Self {
+        let track_ringout_samples = vec![0usize; tracks.len()];
+        let return_ringout_samples = vec![0usize; returns.len()];
+        let mut rt = Self {
             instruments,
             tracks,
             returns,
@@ -2938,21 +3010,31 @@ impl FmodDiscreteRuntime {
             master_post_dsp,
             track_acc,
             return_acc,
-            owner_tracks,
-            owner_returns,
-            owner_has_tail_dsp: false,
-            owner_bus_tail_active: false,
-            owner_quiet_samples: 0,
-            owner_quiet_window_samples: 4096,
+            track_ringout_samples,
+            return_ringout_samples,
+            owner_tail_remaining: 0,
+            any_tail_remaining: 0,
             active_voices: [None; MAX_DISCRETE_ACTIVE_VOICES],
             last_trigger_params: FmodEvalParams::default(),
             next_trigger_gen: 0,
             bus_owner_gen: 0,
+            built_sr: sr,
             tail_active: false,
             quiet_samples: 0,
             quiet_window_samples,
-            has_dsp_tail,
-        })
+            has_stateful_dsp,
+        };
+        rt.refresh_bus_ringout_windows();
+        Some(rt)
+    }
+
+    fn compute_has_stateful_dsp(&self) -> bool {
+        self.tracks
+            .iter()
+            .chain(&self.returns)
+            .any(FmodRuntimeBus::has_stateful_stages)
+            || self.master_pre_dsp.has_stateful_stages()
+            || self.master_post_dsp.has_stateful_stages()
     }
 
     fn compute_quiet_window_samples(&self) -> usize {
@@ -2966,64 +3048,19 @@ impl FmodDiscreteRuntime {
             .saturating_add(4096)
     }
 
-    /// Recomputes which track & return buses are reachable from active audible voices of
-    /// `self.bus_owner_gen` using pre-allocated buffers (zero RT allocations).
-    fn refresh_owner_bus_reachability(&mut self) {
-        self.owner_tracks.fill(false);
-        self.owner_returns.fill(false);
-        for v in self.active_voices.iter().flatten() {
-            if v.trigger_gen == self.bus_owner_gen
-                && v.gain > 1e-5
-                && let Some(ti) = v.output_track
-                && ti < self.owner_tracks.len()
-            {
-                self.owner_tracks[ti] = true;
-            }
+    /// Recomputes per-bus conservative ringout windows (samples) from authored DSP parameters and
+    /// current live send/fader gains using pre-allocated buffers (zero RT allocations).
+    fn refresh_bus_ringout_windows(&mut self) {
+        // `self.returns` is topologically sorted (every valid send targets `ri_dst > ri`),
+        // so reverse iteration computes transitive live-send ringout in a single pass.
+        for ri in (0..self.returns.len()).rev() {
+            self.return_ringout_samples[ri] =
+                self.returns[ri].live_ringout_samples(&self.return_ringout_samples, Some(ri));
         }
-        for (ti, track) in self.tracks.iter().enumerate() {
-            if self.owner_tracks[ti] {
-                for op in track.pre_ops.iter().chain(&track.post_ops) {
-                    if let RuntimeBusOp::Send { target_return, .. } = op
-                        && *target_return < self.owner_returns.len()
-                    {
-                        self.owner_returns[*target_return] = true;
-                    }
-                }
-            }
+        for ti in 0..self.tracks.len() {
+            self.track_ringout_samples[ti] =
+                self.tracks[ti].live_ringout_samples(&self.return_ringout_samples, None);
         }
-        // `self.returns` is topologically sorted, so one forward pass marks all transitive sends.
-        for (ri, rbus) in self.returns.iter().enumerate() {
-            if self.owner_returns[ri] {
-                for op in rbus.pre_ops.iter().chain(&rbus.post_ops) {
-                    if let RuntimeBusOp::Send { target_return, .. } = op
-                        && *target_return > ri
-                        && *target_return < self.owner_returns.len()
-                    {
-                        self.owner_returns[*target_return] = true;
-                    }
-                }
-            }
-        }
-        self.recompute_owner_tail_metrics();
-    }
-
-    fn recompute_owner_tail_metrics(&mut self) {
-        let mut has_tail = false;
-        let mut delay_sum = 0usize;
-        for (ti, track) in self.tracks.iter().enumerate() {
-            if self.owner_tracks[ti] {
-                has_tail |= track.has_tail_stages();
-                delay_sum = delay_sum.saturating_add(track.max_delay_samples());
-            }
-        }
-        for (ri, rbus) in self.returns.iter().enumerate() {
-            if self.owner_returns[ri] {
-                has_tail |= rbus.has_tail_stages();
-                delay_sum = delay_sum.saturating_add(rbus.max_delay_samples());
-            }
-        }
-        self.owner_has_tail_dsp = has_tail;
-        self.owner_quiet_window_samples = delay_sum.saturating_add(4096);
     }
 
     fn reset_dsp_only(&mut self) {
@@ -3041,6 +3078,7 @@ impl FmodDiscreteRuntime {
 
     pub fn prepare(&mut self, sample_rate: f32) {
         let sr = normalize_sample_rate(sample_rate);
+        let sr_changed = (self.built_sr - sr).abs() > 0.5;
         for t in &mut self.tracks {
             t.prepare(sr);
         }
@@ -3049,8 +3087,14 @@ impl FmodDiscreteRuntime {
         }
         self.master_pre_dsp.prepare(sr);
         self.master_post_dsp.prepare(sr);
+        self.built_sr = sr;
+        self.has_stateful_dsp = self.compute_has_stateful_dsp();
         self.quiet_window_samples = self.compute_quiet_window_samples();
-        self.recompute_owner_tail_metrics();
+        self.refresh_bus_ringout_windows();
+        if sr_changed {
+            self.owner_tail_remaining = 0;
+            self.any_tail_remaining = 0;
+        }
     }
 
     pub fn reset(&mut self) {
@@ -3058,15 +3102,12 @@ impl FmodDiscreteRuntime {
         self.last_trigger_params = FmodEvalParams::default();
         self.next_trigger_gen = 0;
         self.bus_owner_gen = 0;
-        self.owner_tracks.fill(false);
-        self.owner_returns.fill(false);
-        self.owner_has_tail_dsp = false;
-        self.owner_bus_tail_active = false;
-        self.owner_quiet_samples = 0;
-        self.owner_quiet_window_samples = 4096;
+        self.owner_tail_remaining = 0;
+        self.any_tail_remaining = 0;
         self.tail_active = false;
         self.quiet_samples = 0;
         self.reset_dsp_only();
+        self.refresh_bus_ringout_windows();
     }
 
     /// Updates live 3D listener bus/send AND active-voice instrument curves (`distance`,
@@ -3101,20 +3142,21 @@ impl FmodDiscreteRuntime {
         }
         // Transfer bus ownership when:
         // 1. A newly promoted virtual voice is newer than the current owner (or no owner voice or
-        //    owner-bus stateful DSP tail remains), OR
-        // 2. Both the owner's voices AND its stateful track/return DSP tails have finished
-        //    (`!owner_voice_audible && !self.owner_bus_tail_active`), letting any surviving audible
-        //    voice reclaim its bus controls without ever cutting an active echo/reverb tail or
-        //    getting stalled by stateless/unrelated-bus DSP (Sol R14 #1, R15 #1, R16 #1).
+        //    feed-driven conservative ringout hold remains), OR
+        // 2. Both the owner's voices AND its feed-driven conservative ringout countdown have
+        //    finished (`!owner_voice_audible && self.owner_tail_remaining == 0`), letting any
+        //    surviving audible voice reclaim its bus controls without ever being pinned by mixed
+        //    survivor output on a shared DSP bus (Exit #2 conservative bound).
         let mut owner_changed = false;
         if let Some((tgen, params)) = newest_promoted
-            && (tgen > self.bus_owner_gen || (!owner_voice_audible && !self.owner_bus_tail_active))
+            && (tgen > self.bus_owner_gen
+                || (!owner_voice_audible && self.owner_tail_remaining == 0))
         {
             self.bus_owner_gen = tgen;
             self.last_trigger_params = params;
             owner_changed = true;
         } else if !owner_voice_audible
-            && !self.owner_bus_tail_active
+            && self.owner_tail_remaining == 0
             && let Some((tgen, params)) = newest_audible
         {
             self.bus_owner_gen = tgen;
@@ -3122,9 +3164,7 @@ impl FmodDiscreteRuntime {
             owner_changed = true;
         }
         if owner_changed {
-            self.refresh_owner_bus_reachability();
-            self.owner_bus_tail_active = self.owner_has_tail_dsp;
-            self.owner_quiet_samples = 0;
+            self.owner_tail_remaining = 0;
         }
         let mut p = self.last_trigger_params;
         p.distance_m = live.distance_m;
@@ -3137,6 +3177,7 @@ impl FmodDiscreteRuntime {
         for r in &mut self.returns {
             r.update_gains(&p);
         }
+        self.refresh_bus_ringout_windows();
     }
 
     #[must_use]
@@ -3174,7 +3215,7 @@ impl FmodDiscreteRuntime {
             return false;
         }
         let draw = sanitize_f32(random_draw_01, 0.0).clamp(0.0, 0.999999);
-        let had_audible_or_tail = self.owner_bus_tail_active
+        let had_audible_or_tail = self.any_tail_remaining > 0
             || self
                 .active_voices
                 .iter()
@@ -3278,7 +3319,7 @@ impl FmodDiscreteRuntime {
         }
         if triggered {
             // Never let silent virtual voices stomp shared bus faders of actively audible voices
-            // or live DSP reverb/echo tails.
+            // or any still-draining ringout tail from an earlier generation.
             if triggered_audible || !had_audible_or_tail {
                 for t in &mut self.tracks {
                     t.update_gains(p);
@@ -3286,15 +3327,14 @@ impl FmodDiscreteRuntime {
                 for r in &mut self.returns {
                     r.update_gains(p);
                 }
+                self.refresh_bus_ringout_windows();
                 self.last_trigger_params = *p;
                 self.bus_owner_gen = trigger_gen;
-                self.refresh_owner_bus_reachability();
-                self.owner_bus_tail_active = triggered_audible && self.owner_has_tail_dsp;
-                self.owner_quiet_samples = 0;
+                self.owner_tail_remaining = 0;
             }
             if triggered_audible {
                 self.quiet_samples = 0;
-                if self.has_dsp_tail {
+                if self.has_stateful_dsp {
                     self.tail_active = true;
                 }
             }
@@ -3309,12 +3349,16 @@ impl FmodDiscreteRuntime {
             return (0.0, 0.0);
         }
         let sr = normalize_sample_rate(out_sample_rate);
+        if (self.built_sr - sr).abs() > 0.5 {
+            self.prepare(sr);
+        }
+        self.owner_tail_remaining = self.owner_tail_remaining.saturating_sub(1);
+        self.any_tail_remaining = self.any_tail_remaining.saturating_sub(1);
         self.track_acc.fill([0.0; 2]);
         self.return_acc.fill([0.0; 2]);
         let mut master = [0.0f32; 2];
 
         let mut produced_any_voice = false;
-        let mut produced_owner_voice = false;
         for slot in &mut self.active_voices {
             let Some(mut v) = *slot else {
                 continue;
@@ -3332,14 +3376,20 @@ impl FmodDiscreteRuntime {
                 if let Some(ti) = v.output_track {
                     self.track_acc[ti][0] += sl;
                     self.track_acc[ti][1] += sr_val;
+                    if sl.abs().max(sr_val.abs()) > 1e-7 {
+                        let ringout = self.track_ringout_samples.get(ti).copied().unwrap_or(0);
+                        if ringout > 0 {
+                            self.any_tail_remaining = self.any_tail_remaining.max(ringout);
+                            if v.trigger_gen == self.bus_owner_gen {
+                                self.owner_tail_remaining = self.owner_tail_remaining.max(ringout);
+                            }
+                        }
+                    }
                 } else {
                     master[0] += sl;
                     master[1] += sr_val;
                 }
                 produced_any_voice = true;
-                if v.trigger_gen == self.bus_owner_gen {
-                    produced_owner_voice = true;
-                }
             }
             v.phase += inc;
             if v.phase >= pcm.samples.len() as f64 {
@@ -3350,7 +3400,6 @@ impl FmodDiscreteRuntime {
         }
 
         let mut all_dsp_activity = 0.0f32;
-        let mut owner_bus_dsp_activity = 0.0f32;
         for (ti, track) in self.tracks.iter_mut().enumerate() {
             let ((pl, pr), act) = track.process_stereo_with_activity(
                 self.track_acc[ti][0],
@@ -3360,9 +3409,6 @@ impl FmodDiscreteRuntime {
                 None,
             );
             all_dsp_activity = all_dsp_activity.max(act);
-            if self.owner_tracks.get(ti).copied().unwrap_or(false) {
-                owner_bus_dsp_activity = owner_bus_dsp_activity.max(act);
-            }
             master[0] += pl;
             master[1] += pr;
         }
@@ -3375,38 +3421,20 @@ impl FmodDiscreteRuntime {
                 Some(ri),
             );
             all_dsp_activity = all_dsp_activity.max(act);
-            if self.owner_returns.get(ri).copied().unwrap_or(false) {
-                owner_bus_dsp_activity = owner_bus_dsp_activity.max(act);
-            }
             master[0] += pl;
             master[1] += pr;
         }
         let ((ml, mr), act_pre) = self
             .master_pre_dsp
-            .process_stereo_with_tail_activity(master[0], master[1], sr);
+            .process_stereo_with_state_activity(master[0], master[1], sr);
         let ((out_l, out_r), act_post) = self
             .master_post_dsp
-            .process_stereo_with_tail_activity(ml, mr, sr);
+            .process_stereo_with_state_activity(ml, mr, sr);
         all_dsp_activity = all_dsp_activity.max(act_pre).max(act_post);
 
-        // Track bus-owner track/return stateful DSP ringout separately from master/unrelated buses
-        // so stateless or surviving-voice DSP stages never pin an expired owner's fader (Sol R16 #1).
-        if produced_owner_voice || (self.owner_bus_tail_active && owner_bus_dsp_activity > 1e-6) {
-            self.owner_quiet_samples = 0;
-            if produced_owner_voice {
-                self.owner_bus_tail_active = self.owner_has_tail_dsp;
-            }
-        } else if self.owner_bus_tail_active {
-            self.owner_quiet_samples += 1;
-            if self.owner_quiet_samples >= self.owner_quiet_window_samples {
-                self.owner_bus_tail_active = false;
-                self.owner_quiet_samples = 0;
-            }
-        }
-
-        if produced_any_voice || (self.has_dsp_tail && all_dsp_activity > 1e-6) {
+        if produced_any_voice || (self.has_stateful_dsp && all_dsp_activity > 1e-6) {
             self.quiet_samples = 0;
-            self.tail_active = self.has_dsp_tail;
+            self.tail_active = self.has_stateful_dsp;
         } else if self.tail_active {
             self.quiet_samples += 1;
             let win = self.quiet_window_samples.max(self.compute_quiet_window_samples());
@@ -3414,6 +3442,8 @@ impl FmodDiscreteRuntime {
                 self.reset_dsp_only();
                 self.tail_active = false;
                 self.quiet_samples = 0;
+                self.owner_tail_remaining = 0;
+                self.any_tail_remaining = 0;
             }
         }
         (out_l, out_r)

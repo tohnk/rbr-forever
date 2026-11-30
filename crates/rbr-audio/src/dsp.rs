@@ -42,14 +42,19 @@ fn db_to_lin(db: f32) -> f32 {
 /// Computes rate-independent exponential smoothing coefficient `1 - exp(-1 / (tau_s * sr))` in `f64`
 /// without cancellation or rate-dependent artificial floors.
 #[inline]
-fn exp_smooth_coef(tau_s: f64, sr: f64) -> f32 {
+fn exp_smooth_coef_f64(tau_s: f64, sr: f64) -> f64 {
     let denom = (tau_s * sr).max(1e-9);
     let a = -(-1.0 / denom).exp_m1();
     if a.is_finite() {
-        (a as f32).clamp(0.0, 1.0)
+        a.clamp(0.0, 1.0)
     } else {
         1.0
     }
+}
+
+#[inline]
+fn exp_smooth_coef(tau_s: f64, sr: f64) -> f32 {
+    exp_smooth_coef_f64(tau_s, sr) as f32
 }
 
 /// Direct Form II Transposed second-order IIR biquad filter using `f64` coefficients and states
@@ -240,6 +245,25 @@ impl Biquad {
             0.0
         }
     }
+
+    /// Conservative analytical impulse-response settling bound in samples (to `-120 dB`)
+    /// derived strictly from the biquad's pole radius (`z^2 + a1*z + a2 = 0`).
+    pub(crate) fn ringout_samples(&self, sr: f32) -> usize {
+        let disc = self.a1 * self.a1 - 4.0 * self.a2;
+        let r = if disc <= 0.0 {
+            self.a2.max(0.0).sqrt()
+        } else {
+            0.5 * (self.a1.abs() + disc.sqrt())
+        };
+        if !r.is_finite() || r <= 1e-6 {
+            return 0;
+        }
+        let cap = (f64::from(normalize_sample_rate(sr)) * 0.5).ceil() as usize;
+        if r >= 1.0 - 1e-7 {
+            return cap;
+        }
+        ((-15.0 / r.ln()).ceil() as usize).clamp(1, cap)
+    }
 }
 
 /// True Linkwitz-Riley 3-band crossover supporting FMOD's 12 dB/oct (LR2), 24 dB/oct (LR4), and
@@ -328,6 +352,22 @@ impl ThreeEqCrossover {
         {
             f.reset();
         }
+    }
+
+    fn ringout_samples(&self, sr: f32) -> usize {
+        let stages = match self.slope {
+            ThreeEqSlope::Slope12Db => 1,
+            ThreeEqSlope::Slope24Db => 2,
+            ThreeEqSlope::Slope48Db => 4,
+        };
+        let cap = (f64::from(normalize_sample_rate(sr)) * 0.5).ceil() as usize;
+        let mut sum = 0usize;
+        for i in 0..stages {
+            sum = sum
+                .saturating_add(self.low_lp[i].ringout_samples(sr))
+                .saturating_add(self.high_lp[i].ringout_samples(sr));
+        }
+        sum.min(cap)
     }
 
     #[inline]
@@ -469,6 +509,38 @@ impl SimpleReverb {
         self.pre_delay_buf.len().saturating_add(max_comb)
     }
 
+    fn ringout_samples(&self, sr: f32) -> usize {
+        let w = f64::from(self.wet.max(0.0));
+        if w <= 1e-6 {
+            return 0;
+        }
+        let max_rev = (f64::from(normalize_sample_rate(sr)) * 30.0).ceil() as usize;
+        let mut span = if self.early_gain > 1e-6 {
+            self.early_tap_offset
+        } else {
+            0
+        };
+        let late_w = w * f64::from(self.late_gain.max(0.0));
+        if late_w > 1e-6 {
+            let ratio = 1e-6 / late_w;
+            for i in 0..4 {
+                let fb = f64::from(self.fb[i].clamp(0.0, 0.985));
+                let cycles = if fb <= 1e-6 || ratio >= 1.0 {
+                    1usize
+                } else {
+                    1usize
+                        .saturating_add((ratio.ln() / fb.ln()).ceil().max(0.0) as usize)
+                        .min(1000)
+                };
+                let comb_span = self
+                    .late_tap_offset
+                    .saturating_add(self.combs[i].len().saturating_mul(cycles));
+                span = span.max(comb_span);
+            }
+        }
+        span.min(max_rev)
+    }
+
     fn reset(&mut self) {
         self.pre_delay_buf.fill(0.0);
         self.pre_delay_pos = 0;
@@ -532,18 +604,18 @@ enum DspStage {
         mix: f32,
     },
     Compressor {
-        thresh: f32,
-        slope: f32,
-        att_a: f32,
-        rel_a: f32,
+        thresh: f64,
+        slope: f64,
+        att_a: f64,
+        rel_a: f64,
         makeup: f32,
-        env: f32,
+        env: f64,
     },
     Limiter {
-        ceiling: f32,
+        ceiling: f64,
         makeup: f32,
-        rel_a: f32,
-        gain: f32,
+        rel_a: f64,
+        gain: f64,
     },
     Echo {
         buf: Vec<f32>,
@@ -556,6 +628,13 @@ enum DspStage {
 }
 
 impl DspStage {
+    /// True iff this DSP stage retains any internal state across samples (filters, delays, reverb,
+    /// OR dynamics release envelopes `Compressor`/`Limiter`) that must drain/release while idle.
+    #[inline]
+    fn has_state(&self) -> bool {
+        !matches!(self, Self::Gain(_) | Self::Distortion { .. })
+    }
+
     /// True iff this DSP stage has filter/delay memory that can emit a nonzero ringout tail after
     /// its input reaches `0.0`. Purely stateless/zero-input-zero-output stages (`Gain`,
     /// `Distortion`, `Compressor`, `Limiter`) return `false`.
@@ -571,6 +650,82 @@ impl DspStage {
                 | Self::Reverb(_)
         )
     }
+
+    /// Conservative analytical ringout duration in samples (to `-120 dB`) after input stops,
+    /// derived strictly from authored DSP parameters (zero dependence on runtime audio mix).
+    fn ringout_samples(&self, sr: f32) -> usize {
+        let sr = normalize_sample_rate(sr);
+        match self {
+            Self::Gain(_)
+            | Self::Distortion { .. }
+            | Self::Compressor { .. }
+            | Self::Limiter { .. } => 0,
+            Self::Biquad(bq) => bq.ringout_samples(sr),
+            Self::OnePoleLp { alpha, .. } => {
+                let r = (1.0 - f64::from(*alpha)).clamp(0.0, 1.0);
+                if r <= 1e-6 {
+                    0
+                } else {
+                    let cap = (f64::from(sr) * 0.25).ceil() as usize;
+                    let ln_r = r.ln();
+                    if ln_r < -1e-9 {
+                        ((-13.815_510_557_964_274 / ln_r).ceil() as usize).clamp(1, cap)
+                    } else {
+                        cap
+                    }
+                }
+            }
+            Self::OnePoleHp { alpha, .. } => {
+                let r = f64::from(*alpha).clamp(0.0, 1.0);
+                if r <= 1e-6 {
+                    0
+                } else {
+                    let cap = (f64::from(sr) * 0.25).ceil() as usize;
+                    let ln_r = r.ln();
+                    if ln_r < -1e-9 {
+                        ((-13.815_510_557_964_274 / ln_r).ceil() as usize).clamp(1, cap)
+                    } else {
+                        cap
+                    }
+                }
+            }
+            Self::ThreeEq(eq) => eq.ringout_samples(sr),
+            Self::Echo {
+                buf,
+                feedback,
+                wet,
+                ..
+            } => {
+                let w = f64::from((*wet).max(0.0));
+                if w <= 1e-6 || buf.is_empty() {
+                    0
+                } else {
+                    let fb = f64::from((*feedback).clamp(0.0, 0.92));
+                    if fb <= 1e-6 {
+                        buf.len()
+                    } else {
+                        let ratio = 1e-6 / w;
+                        let extra = if ratio < 1.0 {
+                            (ratio.ln() / fb.ln()).ceil().max(0.0) as usize
+                        } else {
+                            0
+                        };
+                        let taps = 1usize.saturating_add(extra).min(200);
+                        let max_echo = (f64::from(sr) * 30.0).ceil() as usize;
+                        buf.len().saturating_mul(taps).min(max_echo)
+                    }
+                }
+            }
+            Self::Reverb(rev) => rev.ringout_samples(sr),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ActivityMode {
+    AllOutput,
+    RingoutOnly,
+    StatefulDrain,
 }
 
 /// Per-event/per-bus real-time DSP effect chain compiled from parsed FMOD Studio `LIST[BEFX]` descriptors.
@@ -641,10 +796,34 @@ impl BusDspChain {
         self.stages.len()
     }
 
+    /// True iff at least one active DSP stage retains state across samples (filters, delays,
+    /// reverb, or dynamics `Compressor`/`Limiter`) and needs idle draining/release before sleep.
+    #[must_use]
+    pub fn has_stateful_stages(&self) -> bool {
+        self.stages.iter().any(DspStage::has_state)
+    }
+
     /// True iff at least one active DSP stage can hold a ringout tail after input stops.
     #[must_use]
     pub fn has_tail_stages(&self) -> bool {
         self.stages.iter().any(DspStage::has_ringout_tail)
+    }
+
+    /// Conservative series ringout duration in samples across all ringout stages in this chain
+    /// (zero for purely stateless or dynamics-only chains).
+    #[must_use]
+    pub fn ringout_samples(&self) -> usize {
+        if self.stages.is_empty() {
+            return 0;
+        }
+        let sr = normalize_sample_rate(self.built_sr);
+        let max_chain = (f64::from(sr) * 30.0).ceil() as usize;
+        self.stages
+            .iter()
+            .fold(0usize, |acc, stage| {
+                acc.saturating_add(stage.ringout_samples(sr))
+            })
+            .min(max_chain)
     }
 
     /// Maximum single-pass delay/comb span in samples across stateful delay/reverb stages
@@ -794,13 +973,15 @@ impl BusDspChain {
                     release_ms,
                     gain_makeup_db,
                 } => {
-                    let thresh = db_to_lin(sanitize_f32(threshold_db, 0.0).clamp(-60.0, 0.0))
-                        .max(1e-4);
-                    let slope = (1.0 - 1.0 / sanitize_f32(ratio, 2.5).max(1.0)).clamp(0.0, 0.98);
+                    let thresh = f64::from(
+                        db_to_lin(sanitize_f32(threshold_db, 0.0).clamp(-60.0, 0.0)).max(1e-4),
+                    );
+                    let slope =
+                        f64::from((1.0 - 1.0 / sanitize_f32(ratio, 2.5).max(1.0)).clamp(0.0, 0.98));
                     let att_s = f64::from(sanitize_f32(attack_ms, 20.0).clamp(0.1, 500.0)) * 0.001;
                     let rel_s = f64::from(sanitize_f32(release_ms, 200.0).clamp(10.0, 5000.0)) * 0.001;
-                    let att_a = exp_smooth_coef(att_s, sr64);
-                    let rel_a = exp_smooth_coef(rel_s, sr64);
+                    let att_a = exp_smooth_coef_f64(att_s, sr64);
+                    let rel_a = exp_smooth_coef_f64(rel_s, sr64);
                     let makeup = db_to_lin(sanitize_f32(gain_makeup_db, 0.0).clamp(-30.0, 30.0));
                     self.stages.push(DspStage::Compressor {
                         thresh,
@@ -816,12 +997,13 @@ impl BusDspChain {
                     ceiling_db,
                     max_gain_db,
                 } => {
-                    let ceiling =
-                        db_to_lin(sanitize_f32(ceiling_db, 0.0).clamp(-24.0, 0.0)).max(1e-4);
+                    let ceiling = f64::from(
+                        db_to_lin(sanitize_f32(ceiling_db, 0.0).clamp(-24.0, 0.0)).max(1e-4),
+                    );
                     let makeup = db_to_lin(sanitize_f32(max_gain_db, 0.0).clamp(0.0, 12.0));
                     let rel_s =
                         f64::from(sanitize_f32(release_ms, 10.0).clamp(1.0, 1000.0)) * 0.001;
-                    let rel_a = exp_smooth_coef(rel_s, sr64);
+                    let rel_a = exp_smooth_coef_f64(rel_s, sr64);
                     self.stages.push(DspStage::Limiter {
                         ceiling,
                         makeup,
@@ -919,22 +1101,36 @@ impl BusDspChain {
     /// if a downstream gain or bus fader is muted).
     #[inline]
     pub fn process_with_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
-        self.process_inner(x_in, sample_rate, false)
+        self.process_inner(x_in, sample_rate, ActivityMode::AllOutput)
     }
 
     /// Processes one sample and returns `(output, tail_peak)` where `tail_peak` strictly tracks
     /// stages with filter/delay ringout memory (excluding stateless `Gain`/`Distortion`/dynamics
-    /// stages so dry throughput cannot pin an expired bus owner's tail).
+    /// stages).
     #[inline]
     pub fn process_with_tail_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
-        self.process_inner(x_in, sample_rate, true)
+        self.process_inner(x_in, sample_rate, ActivityMode::RingoutOnly)
+    }
+
+    /// Processes one sample and returns `(output, state_activity)` where `state_activity` tracks
+    /// filter/delay ringout output AND dynamics envelope/gain release (`Compressor::env`,
+    /// `Limiter::1 - gain`), while ignoring stateless `Gain`/`Distortion`.
+    #[inline]
+    pub fn process_with_state_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
+        self.process_inner(x_in, sample_rate, ActivityMode::StatefulDrain)
     }
 
     #[inline]
-    fn process_inner(&mut self, x_in: f32, sample_rate: f32, tail_only: bool) -> (f32, f32) {
+    fn process_inner(&mut self, x_in: f32, sample_rate: f32, mode: ActivityMode) -> (f32, f32) {
         let mut x = if x_in.is_finite() { x_in } else { 0.0 };
         if self.defs.is_empty() {
-            return (x, if tail_only { 0.0 } else { x.abs() });
+            return (
+                x,
+                match mode {
+                    ActivityMode::AllOutput => x.abs(),
+                    ActivityMode::RingoutOnly | ActivityMode::StatefulDrain => 0.0,
+                },
+            );
         }
         // Single normalized rate invariant: avoids per-sample rebuilds below 8 kHz or on NaN SR.
         let sr = normalize_sample_rate(sample_rate);
@@ -946,7 +1142,10 @@ impl BusDspChain {
             if !x.is_finite() {
                 x = 0.0;
             }
-            let counts_for_peak = !tail_only || stage.has_ringout_tail();
+            let counts_for_output_peak = match mode {
+                ActivityMode::AllOutput => true,
+                ActivityMode::RingoutOnly | ActivityMode::StatefulDrain => stage.has_ringout_tail(),
+            };
             x = match stage {
                 DspStage::Biquad(bq) => bq.process(x),
                 DspStage::OnePoleLp { alpha, state } => {
@@ -986,19 +1185,25 @@ impl BusDspChain {
                     makeup,
                     env,
                 } => {
-                    let level = x.abs();
+                    let level = f64::from(x.abs());
                     let coef = if level > *env { *att_a } else { *rel_a };
                     let next_env = *env + (level - *env) * coef;
-                    *env = if next_env.is_finite() && next_env >= 0.0 {
+                    *env = if next_env.is_finite() && next_env >= 1e-25 {
                         next_env
                     } else {
                         0.0
                     };
                     let gain = if *env > *thresh {
-                        (*thresh / *env).powf(*slope)
+                        (*thresh / *env).powf(*slope) as f32
                     } else {
                         1.0
                     };
+                    if matches!(mode, ActivityMode::StatefulDrain) {
+                        // Track active gain reduction (`1 - gain > 1e-4` -> `> 1e-6` scaled) so
+                        // the compressor releases authentically back to unity gain without holding
+                        // `is_active()` for seconds of silent sub-threshold detector decay.
+                        peak = peak.max((1.0 - gain).abs() * 1e-2);
+                    }
                     x * gain * *makeup
                 }
                 DspStage::Limiter {
@@ -1008,20 +1213,31 @@ impl BusDspChain {
                     gain,
                 } => {
                     let pre = x * *makeup;
-                    let mag = pre.abs();
-                    let needed = if mag > *ceiling { *ceiling / mag } else { 1.0 };
+                    let mag = f64::from(pre.abs());
+                    let needed = if mag > *ceiling {
+                        (*ceiling / mag).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                     if needed < *gain {
                         // Instantaneous peak-ceiling attack guarantees |out| <= ceiling from sample 0.
                         *gain = needed;
                     } else {
                         let next_g = *gain + (needed - *gain) * *rel_a;
-                        *gain = if next_g.is_finite() {
-                            next_g.clamp(0.0, 1.0)
-                        } else {
+                        *gain = if !next_g.is_finite() {
                             1.0
+                        } else if (needed - next_g).abs() < 1e-12 {
+                            needed
+                        } else {
+                            next_g.clamp(0.0, 1.0)
                         };
                     }
-                    pre * *gain
+                    if matches!(mode, ActivityMode::StatefulDrain) {
+                        // Hold idle release until limiter gain recovers within `1e-4` (<0.001 dB)
+                        // of unity, then allow the quiet window to complete and reset to `1.0`.
+                        peak = peak.max(((1.0 - *gain).abs() as f32) * 1e-2);
+                    }
+                    pre * (*gain as f32)
                 }
                 DspStage::Echo {
                     buf,
@@ -1040,7 +1256,7 @@ impl BusDspChain {
                 }
                 DspStage::Reverb(rev) => rev.process(x),
             };
-            if counts_for_peak && x.is_finite() {
+            if counts_for_output_peak && x.is_finite() {
                 peak = peak.max(x.abs());
             }
         }
@@ -1080,8 +1296,12 @@ impl StereoBusDspChain {
         self.left.stage_count()
     }
 
-    pub fn has_tail_stages(&self) -> bool {
-        self.left.has_tail_stages()
+    pub fn has_stateful_stages(&self) -> bool {
+        self.left.has_stateful_stages()
+    }
+
+    pub fn ringout_samples(&self) -> usize {
+        self.left.ringout_samples()
     }
 
     pub fn max_delay_samples(&self) -> usize {
@@ -1090,11 +1310,11 @@ impl StereoBusDspChain {
 
     #[inline]
     pub fn process_stereo(&mut self, l: f32, r: f32, sample_rate: f32) -> (f32, f32) {
-        self.process_stereo_with_tail_activity(l, r, sample_rate).0
+        self.process_stereo_with_state_activity(l, r, sample_rate).0
     }
 
     #[inline]
-    pub fn process_stereo_with_tail_activity(
+    pub fn process_stereo_with_state_activity(
         &mut self,
         l: f32,
         r: f32,
@@ -1105,8 +1325,8 @@ impl StereoBusDspChain {
             let sr = if r.is_finite() { r } else { 0.0 };
             return ((sl, sr), 0.0);
         }
-        let (ol, pl) = self.left.process_with_tail_activity(l, sample_rate);
-        let (or, pr) = self.right.process_with_tail_activity(r, sample_rate);
+        let (ol, pl) = self.left.process_with_state_activity(l, sample_rate);
+        let (or, pr) = self.right.process_with_state_activity(r, sample_rate);
         ((ol, or), pl.max(pr))
     }
 }

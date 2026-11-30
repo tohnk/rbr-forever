@@ -7252,6 +7252,536 @@ fn r17_closes_all_three_signoff_r16_findings() {
     }
 }
 
+#[test]
+fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
+    use rbr_audio::dsp::BusDspChain;
+    use rbr_audio::fmod_synth::{FmodBankSynth, FmodDiscreteRuntime, FmodEvalParams, FmodPcmLoop};
+    use rbr_audio::mixer::AudioVehicleParams;
+    use rbr_formats::bnk::FmodVorbisCodebookTable;
+    use rbr_formats::fmod_studio::{
+        FmodBoundCurve, FmodBusEffect, FmodBusNode, FmodBusOp, FmodCurve, FmodCurvePoint,
+        FmodDspEffectKind, FmodEventGraph, FmodGuid, FmodLayerInstrument, FmodSampleRef,
+        FmodSendRoute, FmodStudioProject, ResolvedFmodBank,
+    };
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::Arc;
+
+    const SR: f32 = 48_000.0;
+    const OLD: FmodGuid = FmodGuid([0xE1; 16]);
+    const ECHO: FmodGuid = FmodGuid([0xE2; 16]);
+    const RET: FmodGuid = FmodGuid([0xE3; 16]);
+    const DOWN: f32 = 0.3;
+    const UP: f32 = 0.8;
+
+    let curve = |param: &str, pts: &[(f32, f32)]| FmodBoundCurve {
+        param_name: param.to_string(),
+        curve: FmodCurve {
+            points: pts
+                .iter()
+                .map(|&(x, y)| FmodCurvePoint {
+                    x,
+                    y,
+                    shape: 0.0,
+                    point_type: 0,
+                })
+                .collect(),
+        },
+        map: None,
+    };
+    let track = |guid: FmodGuid, volume_db_curves: Vec<FmodBoundCurve>| FmodBusNode {
+        guid,
+        pre_ops: Vec::new(),
+        pre_effects: Vec::new(),
+        pre_sends: Vec::new(),
+        volume_db: 0.0,
+        volume_db_curves,
+        post_ops: Vec::new(),
+        post_effects: Vec::new(),
+        post_sends: Vec::new(),
+    };
+    let fx = |dsp_type: u32, kind: FmodDspEffectKind| FmodBusEffect {
+        guid: FmodGuid([dsp_type as u8; 16]),
+        dsp_type,
+        bypassed: false,
+        kind,
+    };
+    let echo_op = |delay_ms: f32| {
+        FmodBusOp::Dsp(fx(
+            6,
+            FmodDspEffectKind::Echo {
+                delay_ms,
+                feedback_pct: 0.0,
+                dry_db: 0.0,
+                wet_db: 0.0,
+            },
+        ))
+    };
+    let send_op = |target_bus: FmodGuid, level_db: f32| {
+        FmodBusOp::Send(FmodSendRoute {
+            target_bus,
+            level_db,
+            volume_db_curves: Vec::new(),
+        })
+    };
+    let voice = |state: f32, sample_index: usize, bus: FmodGuid, vols: Vec<FmodBoundCurve>| {
+        FmodLayerInstrument {
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index,
+                sample_name: format!("v{sample_index}"),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            is_playlist: false,
+            range_gates: vec![("state".to_string(), state, state)],
+            looping: false,
+            loop_count: 0,
+            base_volume_db: 0.0,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: vols,
+            gain_paths: Vec::new(),
+            output_bus: bus,
+            has_authored_routing: true,
+            pitch_semitone_curves: Vec::new(),
+        }
+    };
+    let params = |state: f32, distance_m: f32| FmodEvalParams {
+        state,
+        distance_m,
+        ..FmodEvalParams::default()
+    };
+    let make_rt = |instruments: Vec<FmodLayerInstrument>,
+                   track_buses: Vec<FmodBusNode>,
+                   return_buses: Vec<FmodBusNode>,
+                   master_post_effects: Vec<FmodBusEffect>,
+                   samples: Vec<Vec<f32>>| {
+        let graph = FmodEventGraph {
+            guid: FmodGuid([0xE9; 16]),
+            path: "event:/r18_exit2".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments,
+            bus_effects: Vec::new(),
+            track_buses,
+            return_buses,
+            master_pre_effects: Vec::new(),
+            master_post_effects,
+        };
+        let pool: HashMap<_, _> = samples
+            .into_iter()
+            .enumerate()
+            .map(|(i, pcm)| ((0, i), Arc::new(FmodPcmLoop::from_mono(SR as u32, pcm).unwrap())))
+            .collect();
+        FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap()
+    };
+    let assert_pcm = |label: &str, actual: (f32, f32), expected: f32| {
+        assert!(
+            (actual.0 - expected).abs() < 1e-5 && (actual.1 - expected).abs() < 1e-5,
+            "{label}: expected ({expected}, {expected}), got {actual:?}"
+        );
+    };
+    let tap = || {
+        let mut s = vec![0.0; 32];
+        s[0] = 0.25;
+        s
+    };
+
+    // 1. Blocker #1: Compressor & Limiter release while idle across track, return, and master,
+    //    plus f64 limiter release never stagnates at long release_ms (1000 ms).
+    for effect in [
+        fx(
+            18,
+            FmodDspEffectKind::Compressor {
+                threshold_db: -20.0,
+                ratio: 4.0,
+                attack_ms: 0.1,
+                release_ms: 30.0,
+                gain_makeup_db: 0.0,
+            },
+        ),
+        fx(
+            11,
+            FmodDspEffectKind::Limiter {
+                release_ms: 30.0,
+                ceiling_db: -12.0,
+                max_gain_db: 0.0,
+            },
+        ),
+    ] {
+        for placement in ["track", "return", "master"] {
+            let mut bus = track(OLD, Vec::new());
+            let mut ret = track(RET, Vec::new());
+            let mut master = Vec::new();
+            match placement {
+                "track" => bus.pre_ops.push(FmodBusOp::Dsp(effect.clone())),
+                "return" => {
+                    bus.pre_ops.push(send_op(RET, 0.0));
+                    bus.volume_db = -80.0;
+                    ret.pre_ops.push(FmodBusOp::Dsp(effect.clone()));
+                }
+                "master" => master.push(effect.clone()),
+                _ => unreachable!(),
+            }
+            let samples = vec![vec![0.8; 2048], vec![0.05; 64]];
+            let mut fresh = make_rt(
+                vec![
+                    voice(DOWN, 0, OLD, Vec::new()),
+                    voice(UP, 1, OLD, Vec::new()),
+                ],
+                vec![bus.clone()],
+                vec![ret.clone()],
+                master.clone(),
+                samples.clone(),
+            );
+            let mut used = fresh.clone();
+            assert!(fresh.trigger(&params(UP, 0.0), 0.0, 1.0));
+            assert!(used.trigger(&params(DOWN, 0.0), 0.0, 1.0));
+            for _ in 0..2048 + SR as usize {
+                used.next_stereo_sample(SR, 1.0);
+            }
+            assert!(
+                !used.is_active(),
+                "type={} {placement}: dynamics must finish releasing within 1 s",
+                effect.dsp_type
+            );
+            assert!(used.trigger(&params(UP, 0.0), 0.0, 1.0));
+            let expected = fresh.next_stereo_sample(SR, 1.0);
+            let actual = used.next_stereo_sample(SR, 1.0);
+            assert_pcm("dynamics fresh", expected, 0.05);
+            assert_pcm(&format!("type={} {placement}", effect.dsp_type), actual, expected.0);
+        }
+    }
+    {
+        // Limiter with 1000 ms release at 48 kHz must recover to unity without f32 ULP stagnation.
+        let mut lim = BusDspChain::from_effects_for_sr(
+            &[fx(
+                11,
+                FmodDspEffectKind::Limiter {
+                    release_ms: 1000.0,
+                    ceiling_db: -12.0,
+                    max_gain_db: 0.0,
+                },
+            )],
+            SR,
+        );
+        let _ = lim.process(1.0, SR);
+        let mut state_act = 1.0;
+        for _ in 0..(SR as usize * 12) {
+            state_act = lim.process_with_state_activity(0.0, SR).1;
+        }
+        assert!(
+            state_act < 1e-6,
+            "1000 ms limiter must not stagnate below unity in f32: state_act={state_act}"
+        );
+    }
+
+    // 2. Blocker #2 (R16-1): Survivor on shared stateful track, shared return, and muted owner
+    //    send reclaims fader after owner's conservative ringout expires.
+    for route in ["distinct_track", "shared_track", "shared_return", "muted_send"] {
+        let mut old_track = track(OLD, vec![curve("state", &[(DOWN, -12.0), (UP, 0.0)])]);
+        let mut wet_track = track(ECHO, Vec::new());
+        wet_track.pre_ops.push(echo_op(10.0));
+        let mut ret = track(RET, Vec::new());
+        let (owner_bus, returns) = match route {
+            "distinct_track" | "shared_track" => {
+                old_track.pre_ops.push(echo_op(10.0));
+                (if route == "distinct_track" { ECHO } else { OLD }, Vec::new())
+            }
+            "shared_return" | "muted_send" => {
+                old_track.pre_ops.push(send_op(RET, 0.0));
+                wet_track
+                    .post_ops
+                    .push(send_op(RET, if route == "muted_send" { -80.0 } else { 0.0 }));
+                ret.pre_ops.push(echo_op(10.0));
+                (ECHO, vec![ret])
+            }
+            _ => unreachable!(),
+        };
+        let samples = vec![vec![0.125; 12_000], tap()];
+        let mut reference = make_rt(
+            vec![
+                voice(UP, 0, OLD, Vec::new()),
+                voice(DOWN, 1, owner_bus, Vec::new()),
+            ],
+            vec![old_track, wet_track],
+            returns,
+            Vec::new(),
+            samples,
+        );
+        let mut overlap = reference.clone();
+        assert!(reference.trigger(&params(UP, 0.0), 0.0, 1.0));
+        assert!(overlap.trigger(&params(UP, 0.0), 0.0, 1.0));
+        assert!(overlap.trigger(&params(DOWN, 0.0), 0.0, 1.0));
+        let (mut end_ref, mut end_overlap) = ((0.0, 0.0), (0.0, 0.0));
+        for frame in 0..=10_240 {
+            if frame % 32 == 0 {
+                overlap.update_listener_bus_gains(&params(DOWN, 0.0));
+            }
+            end_ref = reference.next_stereo_sample(SR, 1.0);
+            end_overlap = overlap.next_stereo_sample(SR, 1.0);
+        }
+        assert!(end_ref.0 >= 0.25);
+        assert_pcm(route, end_overlap, end_ref.0);
+    }
+
+    // 3. Blocker #3: Same-generation promoted virtual layer feeds a new track or return echo and
+    //    holds its fader through the exact 100 ms tap.
+    for on_return in [false, true] {
+        const EARLIER: usize = 9600;
+        const TAP: usize = 4800;
+        let mut wet_track = track(ECHO, Vec::new());
+        let mut wet = track(
+            if on_return { RET } else { ECHO },
+            vec![curve("state", &[(DOWN, 0.0), (UP, -80.0)])],
+        );
+        wet.pre_ops.push(echo_op(100.0));
+        let (tracks, returns) = if on_return {
+            wet_track.post_ops.push(send_op(RET, 0.0));
+            (vec![track(OLD, Vec::new()), wet_track], vec![wet])
+        } else {
+            (vec![track(OLD, Vec::new()), wet], Vec::new())
+        };
+        let mut wet_sample = tap();
+        wet_sample.resize(3200, 0.0);
+        let samples = vec![
+            vec![0.125; EARLIER + TAP + 512],
+            vec![0.0625; 3840],
+            wet_sample,
+        ];
+        for initially_virtual in [false, true] {
+            let mut rt = make_rt(
+                vec![
+                    voice(UP, 0, OLD, Vec::new()),
+                    voice(DOWN, 1, OLD, Vec::new()),
+                    voice(
+                        DOWN,
+                        2,
+                        ECHO,
+                        vec![curve("distance", &[(0.0, 0.0), (100.0, -80.0)])],
+                    ),
+                ],
+                tracks.clone(),
+                returns.clone(),
+                Vec::new(),
+                samples.clone(),
+            );
+            assert!(rt.trigger(&params(UP, 100.0), 0.0, 1.0));
+            for _ in 0..EARLIER {
+                rt.next_stereo_sample(SR, 1.0);
+            }
+            assert!(rt.trigger(
+                &params(DOWN, if initially_virtual { 100.0 } else { 0.0 }),
+                0.0,
+                1.0
+            ));
+            rt.update_listener_bus_gains(&params(DOWN, 0.0));
+            assert_pcm(
+                "promoted frame 0",
+                rt.next_stereo_sample(SR, 1.0),
+                if on_return { 0.6875 } else { 0.4375 },
+            );
+            let mut actual = (0.0, 0.0);
+            for frame in 1..=TAP {
+                if frame % 32 == 0 {
+                    rt.update_listener_bus_gains(&params(DOWN, 0.0));
+                }
+                actual = rt.next_stereo_sample(SR, 1.0);
+            }
+            assert_pcm(
+                &format!("same_gen_promotion on_return={on_return} virtual={initially_virtual}"),
+                actual,
+                0.375,
+            );
+        }
+    }
+
+    // 4. Blocker #4: Silent virtual trigger cannot overwrite bus faders while a preceding owner's
+    //    echo tail is still draining after an intervening dry generation ended.
+    {
+        const LATE_TAP: usize = 28_800;
+        let mut wet = track(
+            ECHO,
+            vec![curve("state", &[(0.2, 0.0), (0.4, 0.0), (UP, -80.0)])],
+        );
+        wet.pre_ops.push(echo_op(600.0));
+        let mut first = tap();
+        first.resize(3840, 0.0);
+        let samples = vec![first, vec![0.125; 4800], vec![0.125; 4800]];
+        for with_virtual in [false, true] {
+            let mut rt = make_rt(
+                vec![
+                    voice(0.2, 0, ECHO, Vec::new()),
+                    voice(0.4, 1, OLD, Vec::new()),
+                    voice(
+                        UP,
+                        2,
+                        OLD,
+                        vec![curve("distance", &[(0.0, 0.0), (100.0, -80.0)])],
+                    ),
+                ],
+                vec![wet.clone(), track(OLD, Vec::new())],
+                Vec::new(),
+                Vec::new(),
+                samples.clone(),
+            );
+            for frame in 0..=LATE_TAP {
+                if frame == 0 {
+                    assert!(rt.trigger(&params(0.2, 100.0), 0.0, 1.0));
+                } else if frame == 9600 {
+                    assert!(rt.trigger(&params(0.4, 100.0), 0.0, 1.0));
+                } else if frame == 19_200 && with_virtual {
+                    assert!(rt.trigger(&params(UP, 100.0), 0.0, 1.0));
+                }
+                if frame % 32 == 0 {
+                    rt.update_listener_bus_gains(&params(UP, 100.0));
+                }
+                let actual = rt.next_stereo_sample(SR, 1.0);
+                if frame == LATE_TAP {
+                    assert_pcm(
+                        &format!("prior_owner_tail with_virtual={with_virtual}"),
+                        actual,
+                        0.25,
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Shipped RSF bank regression checks:
+    //    (a) `208R2_BM.bank` `event:/gear_ext` repeats bit-for-bit after 1 s of silence.
+    let root = game_root();
+    let p208bm = root.join("AudioFMOD/208R2_BM.bank");
+    if p208bm.is_file() {
+        let codebooks = FmodVorbisCodebookTable::load_from_game_root(&root).unwrap();
+        let bytes = fs::read(&p208bm).unwrap();
+        let strings = fs::read(p208bm.with_extension("strings.bank")).unwrap();
+        let project = FmodStudioProject::parse(&bytes, Some(&strings)).unwrap();
+        let graph = project.event("event:/gear_ext").unwrap();
+        let mut pool = HashMap::new();
+        for s in graph.instruments.iter().flat_map(|i| &i.samples) {
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                pool.entry((s.snd_index, s.sample_index))
+                && let Ok(dec) = project
+                    .bank
+                    .decode_sample(&bytes, s.snd_index, s.sample_index, &codebooks)
+                && let Some(pcm) = FmodPcmLoop::from_decoded(dec)
+            {
+                e.insert(Arc::new(pcm));
+            }
+        }
+        let mut rt = FmodDiscreteRuntime::from_graph(graph, &pool, SR).unwrap();
+        let p = FmodEvalParams {
+            state: 0.8,
+            gear: 2.0,
+            exhaustpop: 1.0,
+            valve: 1.0,
+            throttle: 0.0,
+            distance_m: 4.5,
+            cone_angle_deg: 165.0,
+            rpms: 6000.0,
+            car_speed_kmh: 100.0,
+            ..FmodEvalParams::default()
+        };
+        assert!(rt.trigger(&p, 0.5, 0.85));
+        let mut first = Vec::new();
+        for i in 0..(SR as usize * 8) {
+            if !rt.is_active() {
+                break;
+            }
+            if i % 16 == 0 {
+                rt.update_listener_bus_gains(&p);
+            }
+            first.push(rt.next_stereo_sample(SR, 1.0));
+        }
+        assert!(!rt.is_active(), "208R2_BM gear_ext must settle to idle");
+        for _ in 0..SR as usize {
+            assert_eq!(rt.next_stereo_sample(SR, 1.0), (0.0, 0.0));
+        }
+        assert!(rt.trigger(&p, 0.5, 0.85));
+        let mut max_delta = 0.0f32;
+        for (i, &expected) in first.iter().enumerate() {
+            if i % 16 == 0 {
+                rt.update_listener_bus_gains(&p);
+            }
+            let x = rt.next_stereo_sample(SR, 1.0);
+            max_delta = max_delta
+                .max((x.0 - expected.0).abs())
+                .max((x.1 - expected.1).abs());
+        }
+        assert!(
+            max_delta < 1e-6,
+            "208R2_BM gear_ext dynamics must repeat bit-for-bit after silence: max_delta={max_delta}"
+        );
+    }
+
+    //    (b) `i20_R5_A.bank` & `i20_R5_B.bank` `event:/blowoff_int` via production `FmodBankSynth`
+    //        never pin the surviving cue's fader after the shorter cue's LowpassSimple settles.
+    for name in ["i20_R5_A", "i20_R5_B"] {
+        let bank_path = root.join("AudioFMOD").join(format!("{name}.bank"));
+        if !bank_path.is_file() {
+            continue;
+        }
+        let resolved = ResolvedFmodBank {
+            bank_name: name.to_string(),
+            strings_path: Some(bank_path.with_extension("strings.bank")),
+            bank_path,
+            master_volume: 1.0,
+        };
+        let (mut synth, _, _) = FmodBankSynth::load(&root, &resolved).unwrap();
+        synth.prepare(SR);
+        let mut p = AudioVehicleParams {
+            interior_view: true,
+            gear_idx: 1,
+            engine_running: true,
+            engine_rpm: 7_600.0,
+            camera_distance_m: 0.0,
+            camera_cone_deg: 0.0,
+            throttle: 0.0,
+            ..AudioVehicleParams::default()
+        };
+        for _ in 0..(SR as usize / 3) {
+            synth.next_stereo_sample(&p, SR, 1.0);
+        }
+        let mut views = [synth.clone(), synth.clone(), synth.clone(), synth];
+        for idx in [1, 3] {
+            views[idx].sync_listener_from_params(&p);
+            assert!(views[idx].trigger_blowoff(true, 1.0, 0.0));
+        }
+        const SECOND: usize = 33_600;
+        const OBSERVE_FROM: usize = SECOND + 27_000;
+        let mut worst_delta = 0.0f32;
+        let mut long_still_active = false;
+        for i in 0..(SECOND + 34_000) {
+            if i == 64 {
+                p.interior_view = false;
+            } else if i == SECOND {
+                p.interior_view = true;
+                p.engine_rpm = 5_400.0;
+                for j in [2, 3] {
+                    views[j].sync_listener_from_params(&p);
+                    assert!(views[j].trigger_blowoff(true, 0.4, 0.999));
+                }
+            }
+            let s = views.each_mut().map(|v| v.next_stereo_sample(&p, SR, 1.0).0);
+            if i >= OBSERVE_FROM {
+                let alone = s[1] - s[0];
+                let overlap = s[3] - s[0];
+                long_still_active |= views[1].is_discrete_int_active();
+                worst_delta = worst_delta.max((alone - overlap).abs());
+            }
+        }
+        assert!(long_still_active, "{name}: surviving blowoff cue should still be active");
+        assert!(
+            worst_delta < 1e-5,
+            "{name}: surviving blowoff cue must not be pinned by expired shorter cue: delta={worst_delta}"
+        );
+    }
+}
+
 // ============================================================================
 // Proptest — Randomized DSP, Mixer & Decoder invariant sweeps
 // ============================================================================
