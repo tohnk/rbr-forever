@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Engineering & Reverse-Engineering Workflow
 
-Updated: 2026-11-23  
-Goals & Roadmap: [plan.md](plan.md) · Implementation Archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
+Updated: 2026-11-30  
+Goals & Roadmap: [plan.md](plan.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md) · Implementation Archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
 
 This document defines the repeatable procedures, provenance conventions, SQLite map workflows, and verification gates followed across every phase and pillar of the reconstruction.
 
@@ -19,7 +19,7 @@ This document defines the repeatable procedures, provenance conventions, SQLite 
    - In `analysis/knowledge/claims.jsonl`, mark `rerbr_comparison` as `"deferred (holdout oracle)"` for clean-room pillars while `out/ref/rerbr/` remains quarantined.
    - Use the **2-way** CodeQL → SQLite self-audit (`analysis/recovery/index.sqlite` ↔ `out/codeql/ours.sqlite`) during active phases to uncover unmapped binary hooks, unparsed `.lsp`/`.ini` keys, and unanchored heuristics without ever consulting `out/ref/rerbr/`.
 3. **Held-out `rerbr` oracle audit (postponed — no fixed unlock point):**
-   - `out/ref/rerbr/` stays strictly quarantined across active phases with **no fixed unlock point**. At major phase boundaries (e.g. end of Phase 3), evaluate with the user whether the clean-room reconstruction is mature enough to unlock `rerbr` for a 3-way comparison or whether large gaps remain and quarantine should continue.
+   - `out/ref/rerbr/` stays strictly quarantined across active phases with **no fixed unlock point**. At major milestone boundaries, evaluate with the user whether the clean-room reconstruction is mature enough to unlock `rerbr` for a 3-way comparison or whether quarantine should continue.
    - Only when explicitly authorized by the user, unlock read-only `out/ref/rerbr/` to run the 3-way CodeQL → SQLite diff (`index.sqlite` ↔ `ours.sqlite` ↔ `rerbr.sqlite`) plus targeted behavioral verification against our shipped binaries.
 
 ---
@@ -57,7 +57,7 @@ For every completed pillar, update the curated knowledge files before rebuilding
    - `build_map.py` applies `symbols.jsonl` onto `functions` (updating `name`, `subsystem_id`, `decompile_status`, `coverage_level`, and `notes`), validates that every `(artifact_id, va)` exists in `functions` (failing loudly on stale/typo VAs), records `impl_refs` in notes/FTS, and indexes named symbols in `knowledge_fts`.
    - Coverage scale: `L0` raw discovery → `L1` identified role → `L2` partially decompiled → `L3` fully decompiled/modeled → `L4` verified by supported claim & tests (`G` = tracked open/narrowed gap).
 2. **`analysis/knowledge/claims.jsonl`:**
-   - Append a curated claim summarizing verified mechanics, predictions, `rerbr_comparison` (`"deferred (holdout oracle — Pillar 6)"` during clean-room pillars, filled in during the Pillar 6 audit), limitations, `subjects`, and `rests_on` links (every referenced `function`, `binary_hook`, `pe_import`, `pe_export`, `asset_format`, or `file` must resolve).
+   - Append a curated claim summarizing verified mechanics, predictions, `rerbr_comparison` (`"deferred (holdout oracle)"` while `out/ref/rerbr/` remains quarantined; only populated if the user unlocks the oracle at a future milestone), limitations, `subjects`, and `rests_on` links (every referenced `function`, `binary_hook`, `pe_import`, `pe_export`, `asset_format`, or `file` must resolve).
 3. **`analysis/knowledge/gaps.jsonl`:**
    - Narrow or close resolved gaps and add any newly uncovered unknowns with concrete `next_check` actions. Never place forward-looking `rerbr` implementation hints into open/narrowed gaps.
 4. **Rebuild invariants:** `build_map.py` must pass `PRAGMA foreign_key_check`, `PRAGMA integrity_check`, ontology completeness checks, and report **`Unresolved claim_support links: 0`**.
@@ -72,7 +72,7 @@ To keep our idiomatic Rust architecture cleanly joinable to the binary map (wher
 /// Provenance: rbr_sse_non4gb:0x00535310, rbr_sse_non4gb:0x005334d0, ngp_dll:0x1005b520
 ```
 
-- Use canonical `artifact_id` names from `analysis/recovery/index.sqlite` (`rbr_sse_non4gb`, `ngp_dll`, `hedgehog3d_dll`, `locomotion_dll`, `rbr_rx_dll`) and lowercase 8-hex-digit VAs (`0x00535310`, `0x1005b520`).
+- Use canonical `artifact_id` names from `analysis/recovery/index.sqlite` (`rbr_sse_non4gb`, `ngp_dll`, `hedgehog3d_dll`, `locomotion_dll`, `rbr_rx_dll`, `ngpfmod_daemon_x64`, `fmod_dll_x64`, `pacenote_dll`, `rbrhud_dll`, `rbrcontrols_dll`) and lowercase hex VAs (`0x00535310`, `0x1005b520`, `0x1400085a0`).
 - Where a routine is an intentional temporary simplification rather than a binary port, tag it explicitly (`/// Provenance: heuristic — deferred to <pillar>`).
 
 ---
@@ -105,12 +105,13 @@ Use the locally installed CodeQL Rust toolchain (`codeql` + `codeql/rust-all`) i
 
 ---
 
-## 6. Per-Pillar Verification Gate
+## 6. Per-Pillar & Per-Section Verification Gate
 
-A pillar is complete only when all of the following pass:
+A pillar or Phase 5 audit section is complete only when all of the following pass:
 
-1. **Discriminating Tests:** New tests exercise the pillar's real mechanics against authentic RSF assets / binaries and fail under the previous simplified model.
+1. **Discriminating Tests & Mandatory Tooling:** New tests exercise the real mechanics against authentic RSF assets / binaries and fail without the fix. Use installed verification tools (`clippy`, `rust-analyzer`, `Miri`, `Kani`, `proptest`, `cargo-fuzz` under `out/fuzz_*`, `Unicorn` under `out/unicorn_*`, `CodeQL`, `REA / Ghidra`) whenever they can decide or stress-test a claim; never invoke `lldb` or interactive process-control debuggers autonomously unless explicitly requested by the user.
 2. **Full Test Suite:** `cargo test --workspace --release` passes with `0` failures across all workspace crates.
 3. **Release Build:** `cargo build --release -p rbr-viewer` compiles cleanly.
-4. **SQLite Recovery Map:** `symbols.jsonl`, `claims.jsonl`, and `gaps.jsonl` are updated and `python3 analysis/tools/build_map.py` succeeds with `0` unresolved `claim_support` links.
+4. **SQLite Recovery Map:** When binary knowledge changes, update `symbols.jsonl`, `claims.jsonl`, and `gaps.jsonl` and verify `python3 analysis/tools/build_map.py` succeeds with `0` unresolved `claim_support` links.
 5. **Mandatory Rust Clippy:** `cargo clippy --workspace --all-targets -- -D warnings` passes with **zero warnings** across all workspace crates.
+6. **Clean Archive Separation:** Record completed implementation milestones in [plan-archive.md](plan-archive.md) and completed Phase 5 audit passes strictly in [audit-archive.md](audit-archive.md) (never mix audit logs into `plan-archive.md`). For the user-stepped Phase 5 review workflow, see [plan.md](plan.md) and [reviewer-workflow.md](reviewer-workflow.md).
