@@ -3868,10 +3868,12 @@ impl FmodOneShotBank {
         random_draw_01: f32,
         out: &mut [Option<RtTriggeredClip>],
     ) -> usize {
+        // `NgpFmodDaemon.exe` (`0x14000a4f0`): `gear_int` and `gear_ext` are view-isolated
+        // independently of whether the opposite camera view has playable instruments.
         let ev = if interior {
-            self.gear_int.as_ref().or(self.gear_ext.as_ref())
+            self.gear_int.as_ref()
         } else {
-            self.gear_ext.as_ref().or(self.gear_int.as_ref())
+            self.gear_ext.as_ref()
         };
         let Some(ev) = ev else {
             return 0;
@@ -3903,9 +3905,9 @@ impl FmodOneShotBank {
         random_draw_01: f32,
     ) -> DiscreteEventOutcome {
         let ev = if interior {
-            self.gear_int.as_ref().or(self.gear_ext.as_ref())
+            self.gear_int.as_ref()
         } else {
-            self.gear_ext.as_ref().or(self.gear_int.as_ref())
+            self.gear_ext.as_ref()
         };
         let Some(ev) = ev else {
             return DiscreteEventOutcome::EventMissing;
@@ -3937,9 +3939,9 @@ impl FmodOneShotBank {
         random_draw_01: f32,
     ) -> DiscreteEventOutcome {
         let ev = if interior {
-            self.backfire_int.as_ref().or(self.backfire_ext.as_ref())
+            self.backfire_int.as_ref()
         } else {
-            self.backfire_ext.as_ref().or(self.backfire_int.as_ref())
+            self.backfire_ext.as_ref()
         };
         let Some(ev) = ev else {
             return DiscreteEventOutcome::EventMissing;
@@ -3968,9 +3970,9 @@ impl FmodOneShotBank {
         random_draw_01: f32,
     ) -> DiscreteEventOutcome {
         let ev = if interior {
-            self.blowoff_int.as_ref().or(self.blowoff_ext.as_ref())
+            self.blowoff_int.as_ref()
         } else {
-            self.blowoff_ext.as_ref().or(self.blowoff_int.as_ref())
+            self.blowoff_ext.as_ref()
         };
         let Some(ev) = ev else {
             return DiscreteEventOutcome::EventMissing;
@@ -4347,6 +4349,9 @@ impl FmodBankSynth {
 
     /// Triggers authored `event:/gear_int` / `event:/gear_ext` directly in the stereo DSP runtime,
     /// inheriting live 3D listener `distance` and `event cone angle` parameters.
+    ///
+    /// Strictly honors `NgpFmodDaemon.exe` (`0x14000a4f0`) view isolation: never falls back to the
+    /// opposite camera view when the active view's event has no playable samples.
     pub fn trigger_gear_shift(
         &mut self,
         interior: bool,
@@ -4356,9 +4361,9 @@ impl FmodBankSynth {
     ) -> bool {
         let mut p = self.last_eval;
         let rt = if interior {
-            self.gear_int_rt.as_mut().or(self.gear_ext_rt.as_mut())
+            self.gear_int_rt.as_mut()
         } else {
-            self.gear_ext_rt.as_mut().or(self.gear_int_rt.as_mut())
+            self.gear_ext_rt.as_mut()
         };
         let Some(rt) = rt else {
             return false;
@@ -4387,13 +4392,9 @@ impl FmodBankSynth {
     ) -> bool {
         let mut p = self.last_eval;
         let rt = if interior {
-            self.backfire_int_rt
-                .as_mut()
-                .or(self.backfire_ext_rt.as_mut())
+            self.backfire_int_rt.as_mut()
         } else {
-            self.backfire_ext_rt
-                .as_mut()
-                .or(self.backfire_int_rt.as_mut())
+            self.backfire_ext_rt.as_mut()
         };
         let Some(rt) = rt else {
             return false;
@@ -4419,13 +4420,9 @@ impl FmodBankSynth {
     ) -> bool {
         let mut p = self.last_eval;
         let rt = if interior {
-            self.blowoff_int_rt
-                .as_mut()
-                .or(self.blowoff_ext_rt.as_mut())
+            self.blowoff_int_rt.as_mut()
         } else {
-            self.blowoff_ext_rt
-                .as_mut()
-                .or(self.blowoff_int_rt.as_mut())
+            self.blowoff_ext_rt.as_mut()
         };
         let Some(rt) = rt else {
             return false;
@@ -4721,31 +4718,22 @@ impl FmodBankSynth {
         let mut mix_l = 0.0f32;
         let mut mix_r = 0.0f32;
 
-        // `0x14000a4f0`: pause inactive interior/exterior event once crossfade finishes (freezes phase!).
+        // `0x14000a4f0`: pause inactive interior/exterior event once crossfade finishes (freezes
+        // phase!) independently of whether the opposite view's slot is populated.
         if !engine_paused {
-            if let Some(ev) = &mut self.engine_int {
-                let active_gain = if self.engine_ext.is_some() {
-                    int_mix
-                } else {
-                    1.0
-                };
-                if active_gain > 1e-4 {
-                    let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
-                    mix_l += l * active_gain;
-                    mix_r += r * active_gain;
-                }
+            if let Some(ev) = &mut self.engine_int
+                && int_mix > 1e-4
+            {
+                let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
+                mix_l += l * int_mix;
+                mix_r += r * int_mix;
             }
-            if let Some(ev) = &mut self.engine_ext {
-                let active_gain = if self.engine_int.is_some() {
-                    ext_mix
-                } else {
-                    1.0
-                };
-                if active_gain > 1e-4 {
-                    let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
-                    mix_l += l * active_gain;
-                    mix_r += r * active_gain;
-                }
+            if let Some(ev) = &mut self.engine_ext
+                && ext_mix > 1e-4
+            {
+                let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
+                mix_l += l * ext_mix;
+                mix_r += r * ext_mix;
             }
             if let Some(ev) = &mut self.turbo {
                 let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
@@ -4773,69 +4761,34 @@ impl FmodBankSynth {
         }
 
         // Discrete view-specific stereo+DSP runtimes (`gear_int/ext`, `backfire_int/ext`, `blowoff_int/ext`)
-        // honoring daemon `0x14000a4f0` view-specific pause lifetime (freeze inactive view's cursor & DSP tail!).
-        let int_disc_gain = |has_ext: bool, smooth_int: f32| -> f32 {
-            if has_ext { smooth_int } else { 1.0 }
-        };
-        let ext_disc_gain = |has_int: bool, ext_m: f32| -> f32 {
-            if has_int { ext_m } else { 1.0 }
-        };
-        {
-            let has_ext_g = self.gear_ext_rt.is_some();
-            let has_int_g = self.gear_int_rt.is_some();
-            if let Some(rt) = &mut self.gear_int_rt {
-                let g = int_disc_gain(has_ext_g, int_mix);
-                if g > 1e-4 {
-                    let (l, r) = rt.next_stereo_sample(sr, doppler);
-                    mix_l += l * g;
-                    mix_r += r * g;
-                }
+        // honoring daemon `0x14000a4f0` view-specific pause lifetime independently of whether the
+        // opposite camera view has playable samples (freeze inactive view's cursor & DSP tail!).
+        if int_mix > 1e-4 {
+            for rt in [
+                self.gear_int_rt.as_mut(),
+                self.backfire_int_rt.as_mut(),
+                self.blowoff_int_rt.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let (l, r) = rt.next_stereo_sample(sr, doppler);
+                mix_l += l * int_mix;
+                mix_r += r * int_mix;
             }
-            if let Some(rt) = &mut self.gear_ext_rt {
-                let g = ext_disc_gain(has_int_g, ext_mix);
-                if g > 1e-4 {
-                    let (l, r) = rt.next_stereo_sample(sr, doppler);
-                    mix_l += l * g;
-                    mix_r += r * g;
-                }
-            }
-
-            let has_ext_bf = self.backfire_ext_rt.is_some();
-            let has_int_bf = self.backfire_int_rt.is_some();
-            if let Some(rt) = &mut self.backfire_int_rt {
-                let g = int_disc_gain(has_ext_bf, int_mix);
-                if g > 1e-4 {
-                    let (l, r) = rt.next_stereo_sample(sr, doppler);
-                    mix_l += l * g;
-                    mix_r += r * g;
-                }
-            }
-            if let Some(rt) = &mut self.backfire_ext_rt {
-                let g = ext_disc_gain(has_int_bf, ext_mix);
-                if g > 1e-4 {
-                    let (l, r) = rt.next_stereo_sample(sr, doppler);
-                    mix_l += l * g;
-                    mix_r += r * g;
-                }
-            }
-
-            let has_ext_bo = self.blowoff_ext_rt.is_some();
-            let has_int_bo = self.blowoff_int_rt.is_some();
-            if let Some(rt) = &mut self.blowoff_int_rt {
-                let g = int_disc_gain(has_ext_bo, int_mix);
-                if g > 1e-4 {
-                    let (l, r) = rt.next_stereo_sample(sr, doppler);
-                    mix_l += l * g;
-                    mix_r += r * g;
-                }
-            }
-            if let Some(rt) = &mut self.blowoff_ext_rt {
-                let g = ext_disc_gain(has_int_bo, ext_mix);
-                if g > 1e-4 {
-                    let (l, r) = rt.next_stereo_sample(sr, doppler);
-                    mix_l += l * g;
-                    mix_r += r * g;
-                }
+        }
+        if ext_mix > 1e-4 {
+            for rt in [
+                self.gear_ext_rt.as_mut(),
+                self.backfire_ext_rt.as_mut(),
+                self.blowoff_ext_rt.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let (l, r) = rt.next_stereo_sample(sr, doppler);
+                mix_l += l * ext_mix;
+                mix_r += r * ext_mix;
             }
         }
 

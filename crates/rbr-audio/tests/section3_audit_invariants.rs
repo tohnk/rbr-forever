@@ -7782,6 +7782,139 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
     }
 }
 
+#[test]
+fn r19_daemon_0x14000a4f0_one_sided_view_pause_isolation() {
+    use rbr_audio::fmod_synth::{DiscreteEventOutcome, FmodBankSynth};
+    use rbr_audio::mixer::AudioVehicleParams;
+    use rbr_formats::fmod_studio::ResolvedFmodBank;
+
+    const SR: f32 = 48_000.0;
+    let root = game_root();
+
+    // All three shipped banks with `gear_int` populated and `gear_ext` empty must keep `gear_int`
+    // strictly paused and silent in exterior camera (`NgpFmodDaemon.exe` `0x14000a4f0`).
+    for bank in ["126p_Grp2", "i20_R5_A", "i20_R5_B"] {
+        let bank_path = root.join("AudioFMOD").join(format!("{bank}.bank"));
+        if !bank_path.is_file() {
+            continue;
+        }
+        let resolved = ResolvedFmodBank {
+            bank_name: bank.to_string(),
+            strings_path: Some(bank_path.with_extension("strings.bank")),
+            bank_path,
+            master_volume: 1.0,
+        };
+        let (mut synth, _, oneshots) = FmodBankSynth::load(&root, &resolved).unwrap();
+        synth.prepare(SR);
+
+        // OneShot evaluation must not fall back from exterior to interior.
+        assert!(
+            !matches!(
+                oneshots.eval_gear_shift(false, 2, 3, 0.5),
+                DiscreteEventOutcome::Triggered(_)
+            ),
+            "{bank}: exterior eval_gear_shift must not trigger interior gear clips"
+        );
+
+        for interior_view in [true, false] {
+            let p = AudioVehicleParams {
+                interior_view,
+                engine_running: true,
+                engine_rpm: 6000.0,
+                gear_idx: 1,
+                speed_mps: 100.0 / 3.6,
+                camera_distance_m: if interior_view { 0.0 } else { 4.5 },
+                camera_cone_deg: if interior_view { 0.0 } else { 165.0 },
+                ..AudioVehicleParams::default()
+            };
+            let mut control = synth.clone();
+            for _ in 0..16_000 {
+                control.next_stereo_sample(&p, SR, 1.0);
+            }
+
+            // Telemetry-driven exterior shift must not activate `gear_int_rt`.
+            if !interior_view {
+                let mut live = control.clone();
+                let shifted = AudioVehicleParams { gear_idx: 3, ..p };
+                for _ in 0..16_000 {
+                    live.next_stereo_sample(&shifted, SR, 1.0);
+                    assert!(
+                        !live.is_discrete_int_active(),
+                        "{bank}: exterior gear telemetry must not activate interior discrete runtime"
+                    );
+                }
+            }
+
+            let mut triggered = control.clone();
+            triggered.sync_listener_from_params(&p);
+            let accepted = triggered.trigger_gear_shift(interior_view, 2, 3, 0.5);
+            let mut peak = 0.0f32;
+            for _ in 0..24_000 {
+                let a = control.next_stereo_sample(&p, SR, 1.0);
+                let b = triggered.next_stereo_sample(&p, SR, 1.0);
+                peak = peak.max((a.0 - b.0).abs()).max((a.1 - b.1).abs());
+            }
+            if interior_view {
+                assert!(accepted && peak > 0.05, "{bank}: interior gear cue must play (accepted={accepted}, peak={peak})");
+            } else {
+                assert!(
+                    !accepted && peak == 0.0,
+                    "{bank}: exterior camera must reject/silence interior-only gear cue (accepted={accepted}, peak={peak})"
+                );
+            }
+        }
+
+        // Triggering `gear_int` while interior, then switching to settled exterior must pause its
+        // cursor and mute output until returning to interior (`0x14000a4f0`).
+        let p_int = AudioVehicleParams {
+            interior_view: true,
+            engine_running: true,
+            engine_rpm: 6000.0,
+            gear_idx: 1,
+            speed_mps: 100.0 / 3.6,
+            camera_distance_m: 0.0,
+            camera_cone_deg: 0.0,
+            ..AudioVehicleParams::default()
+        };
+        let p_ext = AudioVehicleParams {
+            interior_view: false,
+            camera_distance_m: 4.5,
+            camera_cone_deg: 165.0,
+            ..p_int
+        };
+        let mut ctrl = synth.clone();
+        for _ in 0..16_000 {
+            ctrl.next_stereo_sample(&p_int, SR, 1.0);
+        }
+        let mut active = ctrl.clone();
+        active.sync_listener_from_params(&p_int);
+        assert!(active.trigger_gear_shift(true, 2, 3, 0.5));
+        // Advance 32 samples in interior so voice is mid-clip, then settle into exterior view.
+        for _ in 0..32 {
+            ctrl.next_stereo_sample(&p_int, SR, 1.0);
+            active.next_stereo_sample(&p_int, SR, 1.0);
+        }
+        for _ in 0..16_000 {
+            ctrl.next_stereo_sample(&p_ext, SR, 1.0);
+            active.next_stereo_sample(&p_ext, SR, 1.0);
+        }
+        assert!(
+            active.is_discrete_int_active(),
+            "{bank}: paused interior gear cue must stay frozen while in exterior view"
+        );
+        let mut ext_leak = 0.0f32;
+        for _ in 0..12_000 {
+            let a = ctrl.next_stereo_sample(&p_ext, SR, 1.0);
+            let b = active.next_stereo_sample(&p_ext, SR, 1.0);
+            ext_leak = ext_leak.max((a.0 - b.0).abs()).max((a.1 - b.1).abs());
+        }
+        assert!(
+            ext_leak < 1e-6,
+            "{bank}: paused interior gear cue must not leak in settled exterior view: leak={ext_leak}"
+        );
+    }
+}
+
 // ============================================================================
 // Proptest — Randomized DSP, Mixer & Decoder invariant sweeps
 // ============================================================================
