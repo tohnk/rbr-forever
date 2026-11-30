@@ -13,6 +13,10 @@ analysis/cache/
 *.sqlite-shm
 *.db
 
+# Peer exchange lock and atomic publish temp files
+agent-exchange.md.lock
+agent-exchange.md.pending
+
 # macOS / editor / Python cache noise
 .DS_Store
 *.swp
