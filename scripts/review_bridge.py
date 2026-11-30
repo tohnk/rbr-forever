@@ -880,10 +880,13 @@ class ReviewBridge:
             "--job",
             job_id,
         ]
+        worker_env = dict(os.environ)
+        worker_env["PWD"] = str(self.root)
         with open(log_path, "ab") as log_fh:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(self.root),
+                env=worker_env,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
@@ -1056,9 +1059,12 @@ class ReviewBridge:
             if self.sandbox_runner is not None:
                 proc = self.sandbox_runner(cmd)
             else:
+                run_env = dict(os.environ)
+                run_env["PWD"] = str(self.root)
                 proc = subprocess.run(
                     cmd,
                     cwd=str(self.root),
+                    env=run_env,
                     capture_output=True,
                     text=True,
                 )
