@@ -3,7 +3,7 @@
 Updated: 2026-11-30  
 Project plan: [plan.md](plan.md) · Core RE workflow: [workflow.md](workflow.md) · Phases 1–4 archive: [plan-archive.md](plan-archive.md) · Audit archive: [audit-archive.md](audit-archive.md)
 
-This instruction file applies specifically to the **sandboxed GPT-6.2 Sol reviewer** running via `scripts/opencode-sandbox` (loaded alongside your global `~/.config/opencode/AGENTS.md`). It is intentionally not named `AGENTS.md` so Antigravity and unsandboxed sessions do not auto-load it.
+This instruction file applies specifically to the **sandboxed GPT-6.2 Sol reviewer (`openai/gpt-6.2-sol#max`, max reasoning effort)** running via `scripts/opencode-sandbox` (loaded alongside your global `~/.config/opencode/AGENTS.md`). It is intentionally not named `AGENTS.md` so Antigravity and unsandboxed sessions do not auto-load it.
 
 ---
 

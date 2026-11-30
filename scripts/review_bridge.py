@@ -90,6 +90,11 @@ _COMPLETED_TASK_RE = re.compile(
     + r'\[Message\](?:\s+timestamp=\S+)?\s+sender=(\S+)(?:\s+priority=\S+)?\s+'
     + r'content=Task id "([^"]+)" (?:finished|was canceled|was cancelled) with result:\s*(?:\r?\n|\Z)'
 )
+_TIMER_TASK_DESC_RE = re.compile(r"^Task Description:\s*Timer:", re.M)
+_SENDER_MSG_RE = re.compile(
+    r"^" + _SYSTEM_MSG_PREAMBLE
+    + r"\[Message\](?:\s+timestamp=\S+)?\s+sender=(\S+)(?:\s+priority=\S+)?\s+content="
+)
 _BLOCKING_COUNT_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?\*{0,2}blocking_count\*{0,2}\s*:\s*(\d+)\b")
 _SESSION_ID_RE = re.compile(r"^session_id:\s*(\S+)\s*$", re.M)
 _REPLY_FILE_RE = re.compile(r"^reply_file:\s*(.+?)\s*$", re.M)
@@ -413,13 +418,20 @@ def _active_running_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]
         tm = _TASK_ID_RE.search(content)
         if tm:
             tid = tm.group(1)
+            is_oneshot_timer = bool(_TIMER_TASK_DESC_RE.search(content))
             done = False
             for later in records[idx + 1 :]:
                 if later.get("type") == "SYSTEM_MESSAGE":
-                    m = _COMPLETED_TASK_RE.match(str(later.get("content") or ""))
+                    later_content = str(later.get("content") or "")
+                    m = _COMPLETED_TASK_RE.match(later_content)
                     if m and m.group(1) == m.group(2) == tid:
                         done = True
                         break
+                    if is_oneshot_timer:
+                        sm = _SENDER_MSG_RE.match(later_content)
+                        if sm and sm.group(1) == tid:
+                            done = True
+                            break
             if done:
                 continue
         active.append(rec)
@@ -767,21 +779,32 @@ class ReviewBridge:
         if not cfg or not cfg.get("enabled"):
             return "unarmed"
         if payload.get("conversationId") != cfg.get("conversation_id"):
+            self.note("notify-waiter-skipped", reason="other-session", entry_id=entry_id)
             return "other-session"
         latest = self.latest_gemini_entry()
         if latest is None or entry_id != latest["id"] or entry_id <= int(cfg.get("floor_entry_id") or 0):
+            self.note("notify-waiter-skipped", reason="entry-mismatch", entry_id=entry_id)
             return "entry-mismatch"
         job_id = self.make_job_id(cfg["conversation_id"], entry_id)
         existing = read_json(self.job_path(job_id))
         if isinstance(existing, dict) and existing.get("state") in ("queued", "running", "reviewed"):
+            self.note("notify-waiter-skipped", reason="already-admitted", entry_id=entry_id)
             return "already-admitted"
         tpath = payload.get("transcriptPath")
         if isinstance(tpath, str) and tpath and Path(tpath).is_file():
             try:
                 records = _parse_jsonl_lf(Path(tpath))
             except BridgeError:
+                self.note("notify-waiter-skipped", reason="bad-transcript", entry_id=entry_id)
                 return "bad-transcript"
-            if _active_running_steps(records):
+            active_steps = _active_running_steps(records)
+            if active_steps:
+                self.note(
+                    "notify-waiter-skipped",
+                    reason="other-running-tasks",
+                    entry_id=entry_id,
+                    active_steps=[s.get("step_index") for s in active_steps[:5]],
+                )
                 return "other-running-tasks"
         token = {
             "version": 1,

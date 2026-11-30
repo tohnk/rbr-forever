@@ -584,6 +584,101 @@ class WaiterEdgeCaseTests(unittest.TestCase):
         self.assertEqual(review_waiter.main(["--timeout", "inf"]), 4)
         self.assertEqual(review_waiter.main(["--poll", "0.1"]), 4)
 
+    def test_oneshot_timer_completion_and_waiter_skip_logging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            conv_id = "conv-timer-001"
+            bridge.arm(conv_id)
+            exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: REGRESSION_REVIEW\naudit_round: 1\ninner_round: 1\nblocking_history: []\nopen_tickets: [T-1]\n\nFixed.",
+            )
+
+            # A fired one-shot Timer emits sender=<tid> content=<Prompt>, not 'Task id ... finished'
+            fired_timer_transcript = _write_transcript(
+                Path(tmp) / "fired_timer.jsonl",
+                [
+                    {
+                        "step_index": 10,
+                        "type": "GENERIC",
+                        "status": "RUNNING",
+                        "content": (
+                            "Created At: 2026-11-30T10:00:00Z\n"
+                            "Tool is running as a background task with task id: conv-timer-001/task-10\n"
+                            "Task Description: Timer: 6m, Prompt: Check status\n"
+                        ),
+                    },
+                    {
+                        "step_index": 11,
+                        "type": "SYSTEM_MESSAGE",
+                        "status": "DONE",
+                        "content": (
+                            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+                            "It is provided by the system as important information to pay attention to.\n\n"
+                            "<SYSTEM_MESSAGE>\n"
+                            "[Message] timestamp=2026-11-30T10:06:00Z sender=conv-timer-001/task-10 "
+                            "priority=MESSAGE_PRIORITY_HIGH content=Check status\n"
+                            "</SYSTEM_MESSAGE>"
+                        ),
+                    },
+                ],
+            )
+            self.assertEqual(review_bridge._active_running_steps(review_bridge._parse_jsonl_lf(fired_timer_transcript)), [])
+
+            waiter_cmd = "python3 -B scripts/review_waiter.py --entry 3 --poll 5"
+            self.assertEqual(
+                bridge.pre_tool(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "stepIdx": 20,
+                        "transcriptPath": str(fired_timer_transcript),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": waiter_cmd}},
+                    }
+                ),
+                "armed",
+            )
+
+            # An unfired timer still blocks pre_tool and logs notify-waiter-skipped
+            unfired_transcript = _write_transcript(
+                Path(tmp) / "unfired_timer.jsonl",
+                [
+                    {
+                        "step_index": 12,
+                        "type": "GENERIC",
+                        "status": "RUNNING",
+                        "content": (
+                            "Created At: 2026-11-30T10:10:00Z\n"
+                            "Tool is running as a background task with task id: conv-timer-001/task-12\n"
+                            "Task Description: Timer: 6m, Prompt: Pending\n"
+                        ),
+                    },
+                ],
+            )
+            self.assertEqual(
+                bridge.pre_tool(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "stepIdx": 21,
+                        "transcriptPath": str(unfired_transcript),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": waiter_cmd}},
+                    }
+                ),
+                "other-running-tasks",
+            )
+            events = [json.loads(l) for l in (state_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(events[-1]["event"], "notify-waiter-skipped")
+            self.assertEqual(events[-1]["reason"], "other-running-tasks")
+            self.assertEqual(events[-1]["active_steps"], [12])
+
 
 if __name__ == "__main__":
     unittest.main()
