@@ -59,6 +59,9 @@ SIGN_IN_MARGIN = 600.0  # renew OAuth token when within 10 minutes of expiry
 SIGN_IN_TIMEOUT = 60.0
 UPSTREAM_TIMEOUT = 900.0
 ERROR_BODY_CAP = 1_048_576
+DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_CHUNK_TRAILER_LINES = 64
+MAX_CHUNK_TRAILER_BYTES = 65_536
 DEFAULT_KEY_FILE = Path.home() / ".config" / "rbr-review" / "openai.key"
 KEY_FILE_ENV = "RBR_SANDBOX_OPENAI_KEY_FILE"
 
@@ -149,6 +152,15 @@ class DeadlinePassed(ProxyError):
     """Run's monotonic deadline passed between request admission and upstream dispatch."""
 
 
+class BodyError(ProxyError):
+    """Malformed, negative-length, or oversized HTTP request body."""
+
+    def __init__(self, status: int, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
 def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
@@ -188,9 +200,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def open_upstream(
     request: urllib.request.Request, context: ssl.SSLContext, timeout: float = UPSTREAM_TIMEOUT
 ) -> Any:
-    return urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=context)).open(
-        request, timeout=timeout
-    )
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        NoRedirect(),
+        urllib.request.HTTPSHandler(context=context),
+    ).open(request, timeout=timeout)
 
 
 def scrub(text: str, hidden: tuple[str, ...] | list[str] = ()) -> str:
@@ -614,10 +628,15 @@ class OpenAISignIn:
         self.cred_id: str | None = None
         self.cred_value: dict[str, Any] | None = None
         self.handed: list[str] = []
+        self._persist_dirty: bool = False
 
     def _remember(self, secret: Any) -> None:
         if isinstance(secret, str) and len(secret) >= 8 and secret not in self.handed:
             self.handed.append(secret)
+
+    def _secrets_locked(self) -> tuple[str, ...]:
+        """Snapshot handed secrets when `self.lock` is already held (avoids re-acquiring non-reentrant lock)."""
+        return tuple(self.handed)
 
     def _run_export(self) -> list[dict[str, Any]]:
         for sub in ("home", "data", "state", "cache", "config", "config/opencode"):
@@ -684,7 +703,7 @@ class OpenAISignIn:
                 raw = err.read(ERROR_BODY_CAP)
             finally:
                 close_quietly(err)
-            summary = error_summary(raw, self.secrets())
+            summary = error_summary(raw, self._secrets_locked())
             if status in (400, 401) or summary.get("code") == "invalid_grant":
                 raise AuthError(
                     "This ChatGPT sign-in has expired or was revoked. Connect again via `./scripts/opencode-sandbox auth login`."
@@ -791,26 +810,42 @@ class OpenAISignIn:
         if isinstance(self.cred_id, str) and self.cred_id:
             try:
                 self.persist_fn(self.cred_id, updated)
+                self._persist_dirty = False
             except Exception:
-                pass  # in-memory token stays valid for this run even if DB write fails
+                # Keep newer in-memory rotated credentials authoritative for this run instead of
+                # overwriting them from stale disk on the next near-expiry bearer() or force_refresh().
+                self._persist_dirty = True
         return new_access
+
+    def _reload_active_if_clean_locked(self) -> None:
+        if self.cred_value is not None and self._persist_dirty:
+            return
+        cred_id, val, token, exp_sec = self._read_active()
+        if self.cred_value is not None and self.expires > exp_sec and self.token is not None:
+            return
+        self.cred_id, self.cred_value, self.token, self.expires = cred_id, val, token, exp_sec
 
     def bearer(self) -> str:
         with self.lock:
             now = self.clock()
             if self.token is None or self.expires - now < SIGN_IN_MARGIN:
-                cred_id, val, token, exp_sec = self._read_active()
-                self.cred_id, self.cred_value, self.token, self.expires = cred_id, val, token, exp_sec
-                if exp_sec - self.clock() < SIGN_IN_MARGIN:
+                self._reload_active_if_clean_locked()
+                if self.expires - self.clock() < SIGN_IN_MARGIN:
                     return self._refresh_locked()
             assert self.token is not None
             return self.token
 
-    def force_refresh(self) -> str:
+    def force_refresh(self, failed_token: str | None = None) -> str:
         with self.lock:
+            if (
+                failed_token is not None
+                and self.token is not None
+                and self.token != failed_token
+                and self.expires - self.clock() >= SIGN_IN_MARGIN
+            ):
+                return self.token
             self.expires = 0.0
-            cred_id, val, token, exp_sec = self._read_active()
-            self.cred_id, self.cred_value, self.token, self.expires = cred_id, val, token, exp_sec
+            self._reload_active_if_clean_locked()
             return self._refresh_locked()
 
     def stale(self) -> None:
@@ -819,7 +854,7 @@ class OpenAISignIn:
 
     def secrets(self) -> tuple[str, ...]:
         with self.lock:
-            return tuple(self.handed)
+            return self._secrets_locked()
 
 
 def load_openai_credential(
@@ -829,12 +864,19 @@ def load_openai_credential(
     key_file: Path | None = None,
 ) -> StaticKey | OpenAISignIn:
     """Resolve OpenAI credential outside Seatbelt: private chmod-600 key file wins over quarantined OAuth."""
+    explicit = key_file is not None
     chosen = key_file
     if chosen is None:
         env_path = os.environ.get(KEY_FILE_ENV)
-        chosen = Path(env_path) if env_path else DEFAULT_KEY_FILE
+        if env_path:
+            explicit = True
+            chosen = Path(env_path)
+        else:
+            chosen = DEFAULT_KEY_FILE
     if chosen.exists():
         return StaticKey(read_key_file(chosen))
+    if explicit:
+        raise AuthError(f"configured OpenAI key file not found at {chosen}")
     sign_in = OpenAISignIn(auth_home, opencode_bin=opencode_bin)
     sign_in.bearer()  # validate/refresh upfront before launching sandboxed server
     return sign_in
@@ -861,6 +903,7 @@ class OpenAIProxy(ThreadingHTTPServer):
         upstream: str = OPENAI_UPSTREAM,
         max_requests: int = DEFAULT_MAX_REQUESTS,
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
         deadline: float | None = None,
         port: int = 0,
     ) -> None:
@@ -879,6 +922,7 @@ class OpenAIProxy(ThreadingHTTPServer):
         self.upstream = upstream.rstrip("/")
         self.max_requests = max_requests
         self.max_tokens = max_tokens
+        self.max_request_bytes = max(1, int(max_request_bytes))
         self.deadline = deadline
         self.context = tls_context()
         self.lock = threading.Lock()
@@ -1014,17 +1058,77 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
         pass
 
     def _read_body(self) -> bytes:
-        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+        max_bytes = getattr(getattr(self, "server", None), "max_request_bytes", DEFAULT_MAX_REQUEST_BYTES)
+        te_vals = (
+            self.headers.get_all("Transfer-Encoding")
+            if hasattr(self.headers, "get_all")
+            else ([self.headers.get("Transfer-Encoding")] if self.headers.get("Transfer-Encoding") else [])
+        ) or []
+        te_joined = ",".join(str(v) for v in te_vals).lower()
+        if te_vals and "chunked" not in te_joined:
+            raise BodyError(400, "unsupported Transfer-Encoding")
+        if "chunked" in te_joined:
             parts: list[bytes] = []
+            total = 0
             while True:
-                size_line = self.rfile.readline().split(b";")[0].strip()
-                size = int(size_line or b"0", 16)
-                if not size:
-                    self.rfile.readline()
+                raw_size_line = self.rfile.readline(4096)
+                if not raw_size_line or (len(raw_size_line) == 4096 and not raw_size_line.endswith(b"\n")):
+                    raise BodyError(400, "malformed or overly long chunk header")
+                size_tok = raw_size_line.split(b";", 1)[0].strip()
+                if not re.fullmatch(rb"[0-9a-fA-F]{1,16}", size_tok):
+                    raise BodyError(400, "invalid chunk size")
+                size = int(size_tok, 16)
+                if size == 0:
+                    trailer_lines = 0
+                    trailer_bytes = 0
+                    while True:
+                        tline = self.rfile.readline(8192)
+                        if not tline:
+                            raise BodyError(400, "truncated chunked terminator")
+                        if tline in (b"\r\n", b"\n"):
+                            break
+                        trailer_lines += 1
+                        trailer_bytes += len(tline)
+                        if trailer_lines > MAX_CHUNK_TRAILER_LINES or trailer_bytes > MAX_CHUNK_TRAILER_BYTES:
+                            raise BodyError(400, "chunked trailer section exceeds limit")
+                        if len(tline) == 8192 and not tline.endswith(b"\n"):
+                            raise BodyError(400, "overly long chunked trailer line")
                     return b"".join(parts)
-                parts.append(self.rfile.read(size))
-                self.rfile.readline()
-        return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if total + size > max_bytes:
+                    raise BodyError(413, f"request body exceeds limit ({max_bytes} bytes)")
+                chunk = self.rfile.read(size)
+                if len(chunk) != size:
+                    raise BodyError(400, "truncated chunked request body")
+                eol = self.rfile.readline(8)
+                if eol not in (b"\r\n", b"\n"):
+                    raise BodyError(400, "missing chunk CRLF terminator")
+                parts.append(chunk)
+                total += size
+
+        cl_vals = (
+            self.headers.get_all("Content-Length")
+            if hasattr(self.headers, "get_all")
+            else ([self.headers.get("Content-Length")] if self.headers.get("Content-Length") is not None else [])
+        ) or []
+        if not cl_vals:
+            return b""
+        cleaned_cls: set[str] = set()
+        for raw_cl in cl_vals:
+            s = str(raw_cl).strip()
+            if not re.fullmatch(r"[0-9]{1,18}", s):
+                raise BodyError(400, "invalid Content-Length header")
+            cleaned_cls.add(str(int(s)))
+        if len(cleaned_cls) != 1:
+            raise BodyError(400, "conflicting Content-Length headers")
+        length = int(next(iter(cleaned_cls)))
+        if length > max_bytes:
+            raise BodyError(413, f"request body exceeds limit ({max_bytes} bytes)")
+        if length == 0:
+            return b""
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise BodyError(400, "truncated request body")
+        return data
 
     def _reply_json(self, status: int, message: str) -> None:
         body = json.dumps({"error": {"code": status, "message": message}}).encode("utf-8")
@@ -1207,12 +1311,16 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         server = self.server
-        raw = self._read_body()
-        size = len(raw)
         path_only = self.path.split("?")[0]
         if path_only not in server.endpoints or "?" in self.path:
-            self._refuse(404, f"only POST {', '.join(sorted(server.endpoints))} is forwarded", size)
+            self._refuse(404, f"only POST {', '.join(sorted(server.endpoints))} is forwarded", 0)
             return
+        try:
+            raw = self._read_body()
+        except BodyError as err:
+            self._refuse(err.status, err.reason, 0)
+            return
+        size = len(raw)
         try:
             req_obj = json.loads(raw)
         except ValueError:
@@ -1241,6 +1349,14 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
         retried_refresh = False
         self.replied = False
 
+        def _remaining_timeout() -> float:
+            if server.deadline is None:
+                return UPSTREAM_TIMEOUT
+            rem = server.deadline - time.monotonic()
+            if rem <= 0.0:
+                raise DeadlinePassed()
+            return min(UPSTREAM_TIMEOUT, rem)
+
         try:
             token = server.bearer()
             if past(server.deadline):
@@ -1248,10 +1364,12 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
             headers = self._build_upstream_headers(token)
 
             def _send(hdrs: dict[str, str]) -> Any:
+                req_timeout = _remaining_timeout()
                 try:
                     return open_upstream(
                         urllib.request.Request(target, data=raw, headers=hdrs, method="POST"),
                         server.context,
+                        timeout=req_timeout,
                     )
                 except urllib.error.HTTPError as err:
                     return err
@@ -1260,7 +1378,7 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
             status = upstream.status if hasattr(upstream, "status") else upstream.code
 
             # OpenAI chatgpt-token-sharing returns 401 or generic 400 (no error type/code) on expired OAuth JWTs.
-            # Retry ONCE cleanly after forcing an OAuth token refresh before sending any bytes to client.
+            # Retry ONCE cleanly after forcing an OAuth token refresh (deduplicated by `failed_token`).
             if isinstance(server.credential, OpenAISignIn) and status in (400, 401):
                 peek_raw = upstream.read(ERROR_BODY_CAP)
                 peek_summary = error_summary(peek_raw, server.secrets())
@@ -1268,8 +1386,7 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
                 if should_refresh:
                     closing = close_quietly(upstream)
                     upstream = None
-                    server.credential.stale()
-                    new_token = server.credential.force_refresh()
+                    new_token = server.credential.force_refresh(failed_token=token)
                     if past(server.deadline):
                         raise DeadlinePassed()
                     retried_refresh = True
@@ -1322,10 +1439,23 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
                     reader = getattr(upstream, "read1", upstream.read)
+                    upstream_sock = getattr(getattr(getattr(upstream, "fp", None), "raw", None), "_sock", None)
                     while True:
+                        if past(server.deadline):
+                            raise DeadlinePassed()
+                        if server.deadline is not None and upstream_sock is not None and hasattr(upstream_sock, "settimeout"):
+                            rem = server.deadline - time.monotonic()
+                            if rem <= 0.0:
+                                raise DeadlinePassed()
+                            try:
+                                upstream_sock.settimeout(min(UPSTREAM_TIMEOUT, max(0.05, rem)))
+                            except OSError:
+                                pass
                         chunk = reader(65536)
                         if not chunk:
                             break
+                        if past(server.deadline):
+                            raise DeadlinePassed()
                         tail = (tail + chunk)[-262144:]
                         stream.feed(chunk)
                         sent += self._pass_on(mask.feed(chunk))

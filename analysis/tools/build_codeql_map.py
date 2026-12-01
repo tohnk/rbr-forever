@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import urllib.parse
 import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -521,9 +522,28 @@ def collect_real_lsp_keys() -> dict[str, int]:
     return dict(key_counts)
 
 
+def open_recovery_ro(db_path: Path = RECOVERY_DB) -> sqlite3.Connection:
+    """Open the recovery map strictly read-only (`?mode=ro` + `PRAGMA query_only = ON`)."""
+    resolved = db_path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SQLite recovery map not found: {resolved}")
+    encoded = urllib.parse.quote(str(resolved), safe="/")
+    conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
+    conn.execute("PRAGMA query_only = ON;")
+    return conn
+
+
 def run_two_way_audit(ours_db: Path, report_json: Path | None) -> None:
     oc = sqlite3.connect(ours_db)
-    rc = sqlite3.connect(RECOVERY_DB)
+    rc = open_recovery_ro(RECOVERY_DB)
+    try:
+        _run_two_way_audit_impl(oc, rc, report_json)
+    finally:
+        oc.close()
+        rc.close()
+
+
+def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, report_json: Path | None) -> None:
 
     print("\n=== OURS.SQLITE SUMMARY ===")
     for tbl in ("crates", "functions", "types", "call_edges", "string_keys", "numeric_constants", "va_anchors"):
@@ -799,9 +819,6 @@ def run_two_way_audit(ours_db: Path, report_json: Path | None) -> None:
         }
         report_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"\nWrote JSON audit report to {report_json}", flush=True)
-
-    oc.close()
-    rc.close()
 
 
 def main() -> int:

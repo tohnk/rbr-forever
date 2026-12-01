@@ -425,6 +425,116 @@ class MapQueryTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0], 1)
             conn.close()
 
+    def test_t1_7_build_map_rerbr_redaction_and_fts_exclusion(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        cur = conn.cursor()
+        sentinel_sub = "RERBR_SENTINEL_SUBSYSTEM_ALPHA"
+        sentinel_fmt = "RERBR_SENTINEL_FORMAT_BETA"
+        sentinel_clm = "RERBR_SENTINEL_CLAIM_GAMMA"
+        sentinel_gap = "RERBR_SENTINEL_GAP_DELTA"
+
+        # Default quarantined build: sanitize_rerbr_field blanks all 4 fields and populate_knowledge_fts omits them
+        self.assertEqual(build_map.sanitize_rerbr_field(sentinel_sub), "")
+        self.assertEqual(build_map.sanitize_rerbr_field(sentinel_sub, unlock_rerbr=True), sentinel_sub)
+
+        # Even if a table still has rerbr_* strings populated, populate_knowledge_fts(unlock_rerbr=False) excludes them!
+        cur.execute(
+            "INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s1', 'Sub1', 1, ?, 'Clean sub desc')",
+            (sentinel_sub,),
+        )
+        cur.execute(
+            "INSERT INTO asset_formats(id, extension, container, family, file_count, total_bytes, parse_status, subsystem_id, rerbr_status, notes) "
+            "VALUES ('loose:.ini', '.ini', 'loose', 'config', 1, 10, 'inventoried', 's1', ?, 'Clean fmt notes')",
+            (sentinel_fmt,),
+        )
+        cur.execute(
+            "INSERT INTO claims(id, subsystem_id, status, statement, prediction, rerbr_comparison) "
+            "VALUES ('C1', 's1', 'supported', 'Clean statement', 'Clean pred', ?)",
+            (sentinel_clm,),
+        )
+        cur.execute(
+            "INSERT INTO gaps(id, status, impact, title, description, next_check, rerbr_notes) "
+            "VALUES ('G1', 'open', 'low', 'Gap1', 'Clean gap desc', 'Check next', ?)",
+            (sentinel_gap,),
+        )
+        cnt_q = build_map.populate_knowledge_fts(cur, unlock_rerbr=False)
+        self.assertEqual(cnt_q, 4)
+        for token in (sentinel_sub, sentinel_fmt, sentinel_clm, sentinel_gap):
+            hits = cur.execute("SELECT entity_id FROM knowledge_fts WHERE knowledge_fts MATCH ?", (token,)).fetchall()
+            self.assertEqual(hits, [], f"quarantined FTS unexpectedly indexed {token}")
+
+        # Unlocked build DOES index them when explicitly requested
+        cur.execute("DELETE FROM knowledge_fts")
+        cnt_u = build_map.populate_knowledge_fts(cur, unlock_rerbr=True)
+        self.assertEqual(cnt_u, 4)
+        for token in (sentinel_sub, sentinel_fmt, sentinel_clm, sentinel_gap):
+            hits = cur.execute("SELECT entity_id FROM knowledge_fts WHERE knowledge_fts MATCH ?", (token,)).fetchall()
+            self.assertEqual(len(hits), 1, f"unlocked FTS missed {token}")
+        conn.close()
+
+    def test_t1_7_t1_11_4_t1_11_7_map_query_authorizer_refs_and_codeql_ro(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # URI-escaping test: path containing '#' and '?' must open cleanly
+            weird_dir = Path(tmp) / "dir#1?q=2"
+            weird_dir.mkdir()
+            db_path = weird_dir / "index.sqlite"
+            self._build_fixture_db(db_path)
+
+            # Seed quarantined rerbr_comparison content in an un-redacted fixture DB to test query-time defense-in-depth
+            rw = sqlite3.connect(db_path)
+            rw.execute("UPDATE claims SET rerbr_comparison = 'SECRET_RERBR_LEAK' WHERE id = 'CLM-SUSP-1'")
+            rw.commit()
+            rw.close()
+
+            # 1) ATTACH DATABASE MUST be denied and MUST NOT create a file on disk
+            pwn_file = Path(tmp) / "pwn_attached.sqlite"
+            rc, _, err = self._run_cli(db_path, "sql", f"ATTACH DATABASE '{pwn_file}' AS pwn")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("denied", err.lower())
+            self.assertFalse(pwn_file.exists(), "ATTACH DATABASE created file on disk!")
+
+            # 2) PRAGMA query_only = OFF MUST be denied
+            rc, _, _ = self._run_cli(db_path, "sql", "PRAGMA query_only = OFF")
+            self.assertNotEqual(rc, 0)
+
+            # 3) Direct SELECT of quarantined rerbr_* columns and SELECT * FROM claims MUST be denied
+            for q in (
+                "SELECT rerbr_comparison FROM claims",
+                "SELECT * FROM claims",
+                "SELECT rerbr_reference FROM subsystems",
+                "SELECT rerbr_notes FROM gaps",
+                "SELECT rerbr_status FROM asset_formats",
+            ):
+                rc, out, _ = self._run_cli(db_path, "sql", q)
+                self.assertNotEqual(rc, 0, f"quarantined query succeeded: {q}")
+                self.assertNotIn("SECRET_RERBR_LEAK", out)
+
+            # 4) WITH RECURSIVE and FTS still work cleanly under authorizer
+            rc, out, _ = self._run_cli(
+                db_path, "sql", "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 3) SELECT n FROM c"
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("3", out)
+
+            # 5) T1-11.4: refs <art>:<va> pairs artifact with source/target VAs (no cross-artifact false match)
+            # hk_susp has source ngp_dll:0x10059fe0 -> target rbr_sse_non4gb:0x0052e090 (5431440 == 0x0052e090)
+            rc_wrong, out_wrong, _ = self._run_cli(db_path, "refs", "rbr:0x10059fe0")
+            self.assertEqual(rc_wrong, 0)
+            self.assertNotIn("hk_susp", out_wrong)
+            rc_tgt, out_tgt, _ = self._run_cli(db_path, "refs", f"rbr:0x{5431440:08x}")
+            self.assertEqual(rc_tgt, 0)
+            self.assertIn("hk_susp", out_tgt)
+
+            # 6) T1-11.7: build_codeql_map.open_recovery_ro opens RECOVERY_DB strictly read-only
+            ro_conn = build_codeql_map.open_recovery_ro(db_path)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_conn.execute("DELETE FROM claims")
+            finally:
+                ro_conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

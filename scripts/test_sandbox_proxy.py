@@ -8,9 +8,11 @@ All upstreams are local fakes on 127.0.0.1; zero external network calls or real 
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
+import socket
 import socketserver
 import sqlite3
 import sys
@@ -543,6 +545,280 @@ class ProxySafetyTests(unittest.TestCase):
             cred = sp.load_openai_credential(auth_home=Path(tmp) / "auth", key_file=kf)
             self.assertIsInstance(cred, sp.StaticKey)
             self.assertEqual(cred.bearer(), SECRET_KEY)
+
+    def test_t1_4_open_upstream_ignores_env_proxies(self) -> None:
+        ScriptedHandler.status = 200
+        ScriptedHandler.headers = {"Content-Type": "application/json"}
+        ScriptedHandler.body = b'{"ok":true}'
+        poison_env = {
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+            "http_proxy": "http://127.0.0.1:1",
+            "https_proxy": "http://127.0.0.1:1",
+            "ALL_PROXY": "http://127.0.0.1:1",
+        }
+        with mock.patch.dict(os.environ, poison_env):
+            status, _, body = _post(self.proxy.port, "/v1/responses", {"model": MODEL, "input": PROMPT})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True})
+
+    def test_t1_9_refresh_http_error_no_deadlock_persist_dirty_and_401_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as auth_tmp:
+            auth_home = Path(auth_tmp)
+            now_box = [1_800_000_000.0]
+
+            # 1) _run_refresh HTTPError inside self.lock MUST NOT self-deadlock, and must scrub secrets!
+            def export_expired() -> list[dict]:
+                return [
+                    {
+                        "id": "cred_1",
+                        "integrationID": "openai",
+                        "active": True,
+                        "value": {
+                            "type": "oauth",
+                            "refresh": OAUTH_REFRESH_1,
+                            "access": OAUTH_ACCESS_1,
+                            "expires": int((now_box[0] - 10) * 1000),
+                            "metadata": {"clientID": "cid_test"},
+                        },
+                    }
+                ]
+
+            err_body = io.BytesIO(f'{{"error":"invalid_grant","leak":"{OAUTH_REFRESH_1}"}}'.encode("utf-8"))
+            http_err = urllib.error.HTTPError("https://auth.openai.com/oauth/token", 401, "Unauthorized", {}, err_body)
+            sign_in_err = sp.OpenAISignIn(auth_home, export_fn=export_expired, clock=lambda: now_box[0])
+            done = threading.Event()
+            raised: list[BaseException] = []
+
+            def worker() -> None:
+                try:
+                    with mock.patch.object(sp, "open_upstream", side_effect=http_err):
+                        sign_in_err.bearer()
+                except BaseException as exc:
+                    raised.append(exc)
+                finally:
+                    done.set()
+
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            self.assertTrue(done.wait(timeout=3.0), "OpenAISignIn._run_refresh deadlocked on HTTPError!")
+            self.assertEqual(len(raised), 1)
+            self.assertIsInstance(raised[0], sp.AuthError)
+            self.assertNotIn(OAUTH_REFRESH_1, str(raised[0]))
+
+            # 2) Failed persist_fn keeps rotated in-memory refresh token across near-expiry & force_refresh
+            seen_refreshes: list[str] = []
+
+            def rotating_refresh(val: dict) -> dict:
+                seen_refreshes.append(val["refresh"])
+                n = len(seen_refreshes)
+                return {
+                    "access_token": f"eyJ_access_rot_{n}",
+                    "refresh_token": f"rt_rot_{n}",
+                    "expires_in": 300,
+                }
+
+            def failing_persist(_cid: str, _val: dict) -> None:
+                raise OSError("disk full")
+
+            sign_in_dirty = sp.OpenAISignIn(
+                auth_home,
+                export_fn=export_expired,
+                refresh_fn=rotating_refresh,
+                persist_fn=failing_persist,
+                clock=lambda: now_box[0],
+            )
+            tok1 = sign_in_dirty.bearer()
+            self.assertEqual(tok1, "eyJ_access_rot_1")
+            self.assertEqual(seen_refreshes, [OAUTH_REFRESH_1])
+            # Advance clock near expiry -> must use in-memory rt_rot_1, NOT stale disk OAUTH_REFRESH_1!
+            now_box[0] += 250.0
+            tok2 = sign_in_dirty.bearer()
+            self.assertEqual(tok2, "eyJ_access_rot_2")
+            self.assertEqual(seen_refreshes, [OAUTH_REFRESH_1, "rt_rot_1"])
+
+            # 3) Concurrent force_refresh(failed_token=...) refreshes ONLY ONCE
+            refresh_count = [0]
+            entered = threading.Event()
+            release = threading.Event()
+
+            def slow_refresh(_val: dict) -> dict:
+                refresh_count[0] += 1
+                entered.set()
+                release.wait(timeout=3.0)
+                return {"access_token": OAUTH_ACCESS_2, "refresh_token": OAUTH_REFRESH_2, "expires_in": 3600}
+
+            sign_in_dedup = sp.OpenAISignIn(
+                auth_home,
+                export_fn=lambda: [
+                    {
+                        "id": "cred_1",
+                        "integrationID": "openai",
+                        "active": True,
+                        "value": {
+                            "type": "oauth",
+                            "refresh": OAUTH_REFRESH_1,
+                            "access": OAUTH_ACCESS_1,
+                            "expires": int((now_box[0] + 3600) * 1000),
+                        },
+                    }
+                ],
+                refresh_fn=slow_refresh,
+                persist_fn=lambda _c, _v: None,
+                clock=lambda: now_box[0],
+            )
+            self.assertEqual(sign_in_dedup.bearer(), OAUTH_ACCESS_1)
+            results: list[str] = []
+
+            def do_force() -> None:
+                results.append(sign_in_dedup.force_refresh(failed_token=OAUTH_ACCESS_1))
+
+            t1 = threading.Thread(target=do_force)
+            t2 = threading.Thread(target=do_force)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+            t2.start()
+            time.sleep(0.05)
+            release.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertEqual(refresh_count[0], 1)
+            self.assertEqual(results, [OAUTH_ACCESS_2, OAUTH_ACCESS_2])
+
+    def test_t1_9_body_framing_validation_limits_and_chunked_trailers(self) -> None:
+        # 1) Invalid path rejected 404 BEFORE reading oversized Content-Length
+        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as sock:
+            sock.sendall(
+                b"POST /v1/badpath HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 999999999999\r\n\r\n"
+            )
+            resp = sock.recv(4096)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 404"), resp)
+
+        # 2) Negative Content-Length rejected 400 (never passed to rfile.read(-1))
+        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as sock:
+            sock.sendall(
+                b"POST /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: -1\r\n\r\n"
+            )
+            resp = sock.recv(4096)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp)
+
+        # 3) Body exceeding max_request_bytes rejected 413
+        old_cap = self.proxy.max_request_bytes
+        self.proxy.max_request_bytes = 64
+        try:
+            status, _, _ = _post(self.proxy.port, "/v1/responses", {"model": MODEL, "input": "x" * 200})
+            self.assertEqual(status, 413)
+        finally:
+            self.proxy.max_request_bytes = old_cap
+
+        # 4) Chunked request with multi-line trailers consumes trailers without desyncing keep-alive
+        ScriptedHandler.status = 200
+        ScriptedHandler.headers = {"Content-Type": "application/json"}
+        ScriptedHandler.body = b'{"ok":true}'
+        payload = json.dumps({"model": MODEL, "input": "hi"}).encode("utf-8")
+        req1 = (
+            b"POST /v1/responses HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Connection: keep-alive\r\n\r\n"
+            + f"{len(payload):x}\r\n".encode("ascii")
+            + payload
+            + b"\r\n0\r\nX-Trailer-1: a\r\nX-Trailer-2: b\r\n\r\n"
+        )
+        req2 = (
+            b"POST /v1/responses HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+            + payload
+        )
+        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as sock:
+            sock.sendall(req1)
+            buf = b""
+            while b"\r\n0\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            self.assertTrue(buf.startswith(b"HTTP/1.1 200"), buf)
+            sock.sendall(req2)
+            buf2 = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf2 += chunk
+            self.assertTrue(buf2.startswith(b"HTTP/1.1 200"), buf2)
+
+    def test_t1_11_8_missing_explicit_key_file_and_streaming_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist.key"
+            with self.assertRaisesRegex(sp.AuthError, "not found"):
+                sp.load_openai_credential(auth_home=Path(tmp) / "auth", key_file=missing)
+            with mock.patch.dict(os.environ, {sp.KEY_FILE_ENV: str(missing)}):
+                with self.assertRaisesRegex(sp.AuthError, "not found"):
+                    sp.load_openai_credential(auth_home=Path(tmp) / "auth")
+
+        # Streaming deadline clamp: slow upstream stalling past server.deadline must abort promptly
+        class SlowStreamHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    self.wfile.write(b'data: {"chunk":1}\n\n')
+                    self.wfile.flush()
+                    time.sleep(5.0)
+                except OSError:
+                    pass
+
+        slow_srv = _start(QuietRawServer(("127.0.0.1", 0), SlowStreamHandler))
+        try:
+            dl_proxy = _start(
+                sp.OpenAIProxy(
+                    allowed_models=(MODEL,),
+                    credential=sp.StaticKey(SECRET_KEY),
+                    log_path=Path(self.tmp.name) / "dl.jsonl",
+                    upstream=f"http://127.0.0.1:{slow_srv.server_address[1]}/v1",
+                    deadline=time.monotonic() + 0.35,
+                )
+            )
+            try:
+                t0 = time.monotonic()
+                conn = http.client.HTTPConnection("127.0.0.1", dl_proxy.port, timeout=5)
+                try:
+                    conn.request(
+                        "POST",
+                        "/v1/responses",
+                        body=json.dumps({"model": MODEL}),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    try:
+                        resp.read()
+                    except http.client.IncompleteRead:
+                        pass
+                finally:
+                    conn.close()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.0, f"streaming deadline did not abort promptly ({elapsed:.2f}s)")
+                self.assertGreaterEqual(dl_proxy.summary()["failed"], 1)
+            finally:
+                dl_proxy.shutdown()
+                dl_proxy.server_close()
+        finally:
+            slow_srv.shutdown()
+            slow_srv.server_close()
 
 
 if __name__ == "__main__":

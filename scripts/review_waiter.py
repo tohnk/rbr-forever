@@ -163,6 +163,7 @@ def wait_for_review(
     bound_entry = int(initial_job.get("entry_id") or 0)
     short_id = bound_id[:12]
     first_dead_at: datetime.datetime | None = None
+    first_no_pid_at: datetime.datetime | None = None
 
     def _pair_disabled_exit() -> tuple[int, str] | None:
         cur_cfg = read_json(sdir / "config.json")
@@ -187,6 +188,7 @@ def wait_for_review(
         assert job is not None
         worker_pid = job.get("worker_pid")
         if isinstance(worker_pid, int) and not isinstance(worker_pid, bool) and worker_pid > 0:
+            first_no_pid_at = None
             if not alive_checker(worker_pid):
                 if first_dead_at is None:
                     first_dead_at = now
@@ -204,6 +206,22 @@ def wait_for_review(
                     )
             else:
                 first_dead_at = None
+        else:
+            first_dead_at = None
+            if first_no_pid_at is None:
+                first_no_pid_at = now
+            if (now - first_no_pid_at).total_seconds() >= dead_grace:
+                pair_gone = _pair_disabled_exit()
+                if pair_gone is not None:
+                    return pair_gone
+                latest = find_job(sdir, conv_id, entry=bound_entry, job_id=bound_id)
+                latest_term = _classify_terminal(latest, bound_entry, short_id)
+                if latest_term is not None:
+                    return latest_term
+                return 2, (
+                    f"NOTIFY: review worker for handoff #{bound_entry} (job={short_id}) never recorded a worker PID "
+                    "(possible spawn failure); notify the user and end the turn."
+                )
 
         if (now - started).total_seconds() >= timeout:
             pair_gone = _pair_disabled_exit()

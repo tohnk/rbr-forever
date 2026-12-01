@@ -39,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -53,13 +54,15 @@ REPO_ROOT = Path(os.path.realpath(Path(__file__).resolve().parent.parent))
 SANDBOX_ROOT = REPO_ROOT / "out" / "opencode-sandbox"
 SANDBOX_HOME = SANDBOX_ROOT / "home"
 SANDBOX_CARGO_HOME = SANDBOX_ROOT / "cargo-home"
+HOST_STATE_DIR = SANDBOX_ROOT / "host-state"
 AUTH_HOME = SANDBOX_ROOT / "auth"
 PROXY_LOGS_DIR = SANDBOX_ROOT / "proxy-logs"
 RUNTIME_DIR = SANDBOX_ROOT / "runtime"
 DATA_HOME = SANDBOX_ROOT / "data"
 STATE_HOME = SANDBOX_ROOT / "state"
 CACHE_HOME = SANDBOX_ROOT / "cache"
-NPM_CACHE_DIR = CACHE_HOME / "npm"
+NPM_CACHE_DIR = SANDBOX_ROOT / "npm-cache"
+SANDBOX_NPM_CACHE_DIR = CACHE_HOME / "npm"
 CONFIG_HOME = SANDBOX_ROOT / "config"
 CONFIG_DIR = CONFIG_HOME / "opencode"
 TMP_DIR = SANDBOX_ROOT / "tmp"
@@ -69,8 +72,8 @@ REPLIES_DIR = SANDBOX_ROOT / "replies"
 CARGO_TARGET = SANDBOX_ROOT / "cargo-target"
 SANDBOX_PROFILE = SANDBOX_ROOT / "sandbox.sb"
 
-ACTIVE_SESSION_FILE = STATE_HOME / "active_session"
-DEFAULT_MODEL_FILE = STATE_HOME / "default_model"
+ACTIVE_SESSION_FILE = HOST_STATE_DIR / "active_session"
+DEFAULT_MODEL_FILE = HOST_STATE_DIR / "default_model"
 DEFAULT_MODEL = "openai/gpt-6.2-sol#max"
 
 HOME_DIR = Path(os.path.realpath(Path.home()))
@@ -119,7 +122,7 @@ BLOCKED_SERVICES = (
 
 
 def strip_jsonc(text: str) -> str:
-    """Strip // and /* */ comments and trailing commas from JSONC safely."""
+    """Strip // and /* */ comments and trailing commas from JSONC without mutating string literals."""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -155,9 +158,81 @@ def strip_jsonc(text: str) -> str:
             continue
         out.append(ch)
         i += 1
-    cleaned = "".join(out)
-    cleaned = re.sub(r",(\s*[}\]])", r"\1", cleaned)
-    return cleaned
+    no_comments = "".join(out)
+
+    # Second string-aware pass: drop trailing commas only outside JSON strings.
+    final: list[str] = []
+    m = len(no_comments)
+    j = 0
+    in_str = False
+    escape = False
+    while j < m:
+        ch = no_comments[j]
+        if in_str:
+            final.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            j += 1
+            continue
+        if ch == '"':
+            in_str = True
+            final.append(ch)
+            j += 1
+            continue
+        if ch == ",":
+            k = j + 1
+            while k < m and no_comments[k] in " \t\r\n":
+                k += 1
+            if k < m and no_comments[k] in "}]":
+                j += 1
+                continue
+        final.append(ch)
+        j += 1
+    return "".join(final)
+
+
+def safe_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Atomically write bytes without ever following symlinks at `path` or its immediate parent."""
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink():
+        raise RuntimeError(f"Refusing to write inside symlinked directory: {parent}")
+    tmp = parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, mode)
+    try:
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def safe_write_text(path: Path, content: str, mode: int = 0o600) -> None:
+    safe_write_bytes(path, content.encode("utf-8"), mode=mode)
+
+
+def safe_read_text(path: Path) -> str:
+    """Read UTF-8 text without following symlinks at `path`."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
 
 
 def sb_escape(path: Path | str) -> str:
@@ -192,6 +267,7 @@ def ensure_dirs() -> None:
         SANDBOX_ROOT,
         SANDBOX_HOME,
         SANDBOX_CARGO_HOME,
+        HOST_STATE_DIR,
         AUTH_HOME,
         AUTH_HOME / "home",
         AUTH_HOME / "data",
@@ -205,6 +281,7 @@ def ensure_dirs() -> None:
         STATE_HOME,
         CACHE_HOME,
         NPM_CACHE_DIR,
+        SANDBOX_NPM_CACHE_DIR,
         CONFIG_HOME,
         CONFIG_DIR,
         TMP_DIR,
@@ -213,14 +290,29 @@ def ensure_dirs() -> None:
         REPLIES_DIR,
         CARGO_TARGET,
     ):
+        if d.is_symlink():
+            raise RuntimeError(f"Refusing symlinked sandbox directory: {d}")
         d.mkdir(parents=True, exist_ok=True)
-    for secret_dir in (SANDBOX_ROOT, SANDBOX_HOME, AUTH_HOME, PROXY_LOGS_DIR, RUNTIME_DIR, DATA_HOME, STATE_HOME):
+    for secret_dir in (
+        SANDBOX_ROOT,
+        SANDBOX_HOME,
+        HOST_STATE_DIR,
+        AUTH_HOME,
+        PROXY_LOGS_DIR,
+        RUNTIME_DIR,
+        DATA_HOME,
+        STATE_HOME,
+    ):
+        if secret_dir.is_symlink():
+            raise RuntimeError(f"Refusing chmod on symlinked sandbox directory: {secret_dir}")
         os.chmod(secret_dir, 0o700)
 
 
 def prepare_cargo_home() -> None:
     """Keep Cargo's mutable cache files (.global-cache, .package-cache) inside the sandbox while
     exposing the host's downloaded crate registry read-only via symlinks."""
+    if SANDBOX_CARGO_HOME.is_symlink():
+        raise RuntimeError(f"Refusing symlinked SANDBOX_CARGO_HOME: {SANDBOX_CARGO_HOME}")
     host_cargo = HOME_DIR / ".cargo"
     if not host_cargo.is_dir():
         return
@@ -378,12 +470,71 @@ def _mcp_extra_read_paths() -> list[Path]:
     return extras
 
 
+_SECRET_KEY_RE = re.compile(r"(?:api[_-]?key|token|secret|pass(?:word)?|auth(?:orization)?|cred|headers?)", re.I)
+_REA_ALLOWED_ENV_KEYS = frozenset({"GHIDRA_INSTALL_DIR", "JAVA_HOME", "REA_GHIDRA_DECOMPILE_TIMEOUT_SECONDS"})
+
+
+def _strip_sensitive_keys(obj: Any, *, drop_base_url: bool = False) -> Any:
+    """Recursively strip inline secret/header/auth keys from copied provider config."""
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if _SECRET_KEY_RE.search(kl):
+                continue
+            if drop_base_url and kl in ("baseurl", "base_url"):
+                continue
+            cleaned[k] = _strip_sensitive_keys(v, drop_base_url=drop_base_url)
+        return cleaned
+    if isinstance(obj, list):
+        return [_strip_sensitive_keys(x, drop_base_url=drop_base_url) for x in obj]
+    return obj
+
+
+def _sanitize_sandbox_mcp(mcp_cfg: dict[str, Any], *, allow_copy_or_warm: bool = False) -> dict[str, Any] | None:
+    """Allowlist ONLY the `rea` MCP server and strip non-allowlisted/secret env vars & headers."""
+    servers = mcp_cfg.get("servers")
+    if not isinstance(servers, dict):
+        return None
+    rea = servers.get("rea")
+    if not isinstance(rea, dict):
+        return None
+    clean_rea: dict[str, Any] = {}
+    for key in ("type", "command", "enabled", "timeout"):
+        if key in rea:
+            clean_rea[key] = copy.deepcopy(rea[key])
+    for env_key in ("environment", "env"):
+        raw_env = rea.get(env_key)
+        if isinstance(raw_env, dict):
+            kept_env = {
+                k: v
+                for k, v in raw_env.items()
+                if isinstance(k, str)
+                and isinstance(v, str)
+                and (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k)))
+            }
+            if kept_env:
+                clean_rea[env_key] = kept_env
+    rewritten = _rewrite_mcp_for_offline({"servers": {"rea": clean_rea}}, allow_copy_or_warm=allow_copy_or_warm)
+    return rewritten
+
+
+def _sanitize_sandbox_providers(providers_cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Allowlist ONLY `providers.openai` metadata with all inline keys/headers/baseURL stripped."""
+    openai_raw = providers_cfg.get("openai")
+    if not isinstance(openai_raw, dict):
+        return None
+    cleaned = _strip_sensitive_keys(copy.deepcopy(openai_raw), drop_base_url=True)
+    if isinstance(cleaned.get("settings"), dict) and not cleaned["settings"]:
+        cleaned.pop("settings", None)
+    return {"openai": cleaned} if cleaned else None
+
+
 def sync_agents_md() -> None:
     if GLOBAL_AGENTS_MD.is_file():
         src_bytes = GLOBAL_AGENTS_MD.read_bytes()
-        if not SANDBOX_AGENTS_MD.is_file() or SANDBOX_AGENTS_MD.read_bytes() != src_bytes:
-            SANDBOX_AGENTS_MD.write_bytes(src_bytes)
-            os.chmod(SANDBOX_AGENTS_MD, 0o600)
+        if not SANDBOX_AGENTS_MD.is_file() or SANDBOX_AGENTS_MD.is_symlink() or SANDBOX_AGENTS_MD.read_bytes() != src_bytes:
+            safe_write_bytes(SANDBOX_AGENTS_MD, src_bytes, mode=0o600)
     elif not SANDBOX_AGENTS_MD.is_file():
         raise FileNotFoundError(
             f"Global AGENTS.md not found or unreadable at {GLOBAL_AGENTS_MD}"
@@ -412,8 +563,10 @@ def build_sandbox_config(*, allow_copy_or_warm: bool = False) -> dict[str, Any]:
             {"action": "read", "resource": "out/ref", "effect": "deny"},
             {"action": "read", "resource": "out/ref/*", "effect": "deny"},
             {"action": "read", "resource": "*rerbr*", "effect": "deny"},
+            {"action": "read", "resource": "out/worktrees*", "effect": "deny"},
             {"action": "read", "resource": "out/opencode-sandbox/auth*", "effect": "deny"},
             {"action": "read", "resource": "out/opencode-sandbox/proxy-logs*", "effect": "deny"},
+            {"action": "read", "resource": "out/opencode-sandbox/host-state*", "effect": "deny"},
             {
                 "action": "read",
                 "resource": "out/opencode-sandbox/data/*",
@@ -430,9 +583,13 @@ def build_sandbox_config(*, allow_copy_or_warm: bool = False) -> dict[str, Any]:
     }
 
     if isinstance(base.get("mcp"), dict):
-        cfg["mcp"] = _rewrite_mcp_for_offline(base["mcp"], allow_copy_or_warm=allow_copy_or_warm)
+        sanitized_mcp = _sanitize_sandbox_mcp(base["mcp"], allow_copy_or_warm=allow_copy_or_warm)
+        if sanitized_mcp is not None:
+            cfg["mcp"] = sanitized_mcp
     if isinstance(base.get("providers"), dict):
-        cfg["providers"] = copy.deepcopy(base["providers"])
+        sanitized_providers = _sanitize_sandbox_providers(base["providers"])
+        if sanitized_providers is not None:
+            cfg["providers"] = sanitized_providers
     return cfg
 
 
@@ -459,39 +616,50 @@ def build_runtime_config(base_cfg: dict[str, Any], *, proxy_port: int | None) ->
 
 
 def build_seatbelt_profile(
-    *, server_port: int | None = None, proxy_port: int | None = None
+    *,
+    server_port: int | None = None,
+    proxy_port: int | None = None,
+    client_write_dir: Path | None = None,
 ) -> str:
     """Default-deny write, sensitive-read, and network macOS Seatbelt profile.
 
     Rules are evaluated in order and later rules win:
       1. Writes: default-deny everywhere except explicit sandbox writable dirs + /dev.
-         (`AUTH_HOME`, `PROXY_LOGS_DIR`, `RUNTIME_DIR`, `CONFIG_DIR`, `PROMPTS_DIR`,
-         `REPLIES_DIR`, `SANDBOX_PROFILE`, and all repo files are strictly read-only/denied.)
-      2. Reads: deny real `$HOME`, workspace sibling dirs, prior reference repos, and
-         shared temp dirs (`/private/tmp`, `/private/var/folders`), then explicitly re-allow
-         only `REPO_ROOT`, `SANDBOX_ROOT`, git common dir (worktrees), Rust toolchain
-         (`~/.cargo`, `~/.rustup`), and configured MCP tool dirs (e.g. `GHIDRA_INSTALL_DIR`).
+         (`AUTH_HOME`, `PROXY_LOGS_DIR`, `HOST_STATE_DIR`, `NPM_CACHE_DIR`, `RUNTIME_DIR`,
+         `CONFIG_DIR`, `PROMPTS_DIR`, `REPLIES_DIR`, `SANDBOX_PROFILE`, and all repo files
+         are strictly read-only/denied.) When `client_write_dir` is set, restricts writes
+         exclusively to that fresh per-run client directory + /dev.
+      2. Reads: deny real `$HOME`, workspace sibling dirs (`neighbours_dir` and
+         `REPO_ROOT.parent`), prior reference repos, and shared temp dirs (`/private/tmp`,
+         `/private/var/folders`), then explicitly re-allow only `REPO_ROOT`, `SANDBOX_ROOT`,
+         git common dir (worktrees), Rust toolchain (`~/.rustup` and `~/.cargo/{registry,git,bin}`),
+         and configured MCP tool dirs (e.g. `GHIDRA_INSTALL_DIR`).
       3. Final hard quarantine (highest precedence): deny all read/write on `out/ref/` (rerbr),
-         quarantined `AUTH_HOME`, `PROXY_LOGS_DIR`, host OpenCode DB/state/cache/config,
-         `~/.config/rbr-review`, and Cargo credential files.
+         `out/worktrees/` (and sibling/main-repo worktree auth/ref paths), quarantined `AUTH_HOME`,
+         `PROXY_LOGS_DIR`, `HOST_STATE_DIR`, host OpenCode DB/state/cache/config,
+         `~/.config/rbr-review`, and Cargo credential/config files.
       4. Process/IPC hardening: block host escape binaries, Mach IPC bridges, and signals
          to processes outside this sandbox.
       5. Network: default-deny ALL outbound, bind, and inbound (zero DNS, zero internet,
          zero arbitrary localhost ports), re-allowing ONLY the pinned `server_port` and/or
-         `proxy_port` on `localhost` when specified.
+         `proxy_port` on `localhost` when specified. In client mode (`client_write_dir`),
+         only outbound to `server_port` is permitted (no bind/inbound, no proxy_port).
     """
     git_common_dir, main_repo_root, neighbours_dir = _worktree_git_context()
 
-    allow_write_subpaths = [
-        DATA_HOME,
-        STATE_HOME,
-        CACHE_HOME,
-        TMP_DIR,
-        SCRATCH_DIR,
-        CARGO_TARGET,
-        SANDBOX_HOME,
-        SANDBOX_CARGO_HOME,
-    ]
+    if client_write_dir is not None:
+        allow_write_subpaths = [client_write_dir]
+    else:
+        allow_write_subpaths = [
+            DATA_HOME,
+            STATE_HOME,
+            CACHE_HOME,
+            TMP_DIR,
+            SCRATCH_DIR,
+            CARGO_TARGET,
+            SANDBOX_HOME,
+            SANDBOX_CARGO_HOME,
+        ]
 
     deny_read_subpaths = [
         HOME_DIR,
@@ -500,6 +668,9 @@ def build_seatbelt_profile(
         Path("/private/tmp"),
         Path("/private/var/folders"),
     ]
+    repo_parent = REPO_ROOT.parent.resolve()
+    if repo_parent != Path("/") and repo_parent not in deny_read_subpaths:
+        deny_read_subpaths.append(repo_parent)
     deny_read_subpaths = list(dict.fromkeys(deny_read_subpaths))
 
     allow_read_subpaths: list[Path] = [
@@ -508,17 +679,23 @@ def build_seatbelt_profile(
     ]
     if git_common_dir is not None and git_common_dir.exists():
         allow_read_subpaths.append(git_common_dir)
-    for toolchain_dir in (HOME_DIR / ".rustup", HOME_DIR / ".cargo"):
-        if toolchain_dir.exists():
-            allow_read_subpaths.append(toolchain_dir)
+    rustup_dir = HOME_DIR / ".rustup"
+    if rustup_dir.exists():
+        allow_read_subpaths.append(rustup_dir)
+    for cargo_sub in ("registry", "git", "bin"):
+        cdir = HOME_DIR / ".cargo" / cargo_sub
+        if cdir.exists():
+            allow_read_subpaths.append(cdir)
     for extra in _mcp_extra_read_paths():
         if extra not in allow_read_subpaths:
             allow_read_subpaths.append(extra)
 
     quarantine_rw_subpaths = [
         REPO_ROOT / "out" / "ref",
+        REPO_ROOT / "out" / "worktrees",
         AUTH_HOME,
         PROXY_LOGS_DIR,
+        HOST_STATE_DIR,
         HOME_DIR / ".local" / "share" / "opencode",
         HOME_DIR / ".local" / "state" / "opencode",
         HOME_DIR / ".cache" / "opencode",
@@ -528,11 +705,21 @@ def build_seatbelt_profile(
     if main_repo_root is not None:
         quarantine_rw_subpaths.append(main_repo_root / "out" / "ref")
         quarantine_rw_subpaths.append(main_repo_root / "out" / "opencode-sandbox" / "auth")
+        quarantine_rw_subpaths.append(main_repo_root / "out" / "opencode-sandbox" / "proxy-logs")
+        main_worktrees = main_repo_root / "out" / "worktrees"
+        if not REPO_ROOT.is_relative_to(main_worktrees):
+            quarantine_rw_subpaths.append(main_worktrees)
+        elif main_worktrees.is_dir():
+            for sibling_wt in sorted(main_worktrees.iterdir()):
+                if sibling_wt.resolve() != REPO_ROOT:
+                    quarantine_rw_subpaths.append(sibling_wt.resolve())
     quarantine_rw_subpaths = list(dict.fromkeys(quarantine_rw_subpaths))
 
     quarantine_rw_literals = [
         HOME_DIR / ".cargo" / "credentials",
         HOME_DIR / ".cargo" / "credentials.toml",
+        HOME_DIR / ".cargo" / "config",
+        HOME_DIR / ".cargo" / "config.toml",
     ]
 
     lines = [
@@ -580,20 +767,22 @@ def build_seatbelt_profile(
     lines.append("")
     lines.append(";; 5. Network: strictly pinned localhost ports only (zero DNS, zero internet, zero other localhost ports)")
     lines.append("(deny network-outbound network-bind network-inbound)")
-    outbound_ports = [p for p in (proxy_port, server_port) if isinstance(p, int) and p > 0]
+    if client_write_dir is not None:
+        outbound_ports = [p for p in (server_port,) if isinstance(p, int) and p > 0]
+    else:
+        outbound_ports = [p for p in (proxy_port, server_port) if isinstance(p, int) and p > 0]
     if outbound_ports:
         targets = " ".join(f'(remote ip "localhost:{p}")' for p in outbound_ports)
         lines.append(f"(allow network-outbound {targets})")
-    if isinstance(server_port, int) and server_port > 0:
+    if client_write_dir is None and isinstance(server_port, int) and server_port > 0:
         lines.append(f'(allow network-bind network-inbound (local ip "localhost:{server_port}"))')
     lines.append("")
     return "\n".join(lines)
 
 
 def write_if_changed(path: Path, content: str, mode: int = 0o600) -> None:
-    if not path.is_file() or path.read_text(encoding="utf-8") != content:
-        path.write_text(content, encoding="utf-8")
-        os.chmod(path, mode)
+    if path.is_symlink() or not path.is_file() or safe_read_text(path) != content:
+        safe_write_text(path, content, mode=mode)
 
 
 def prepare_sandbox(rebuild_config: bool = False, *, allow_copy_or_warm: bool = False) -> None:
@@ -621,6 +810,7 @@ def sandbox_env(
     config_dir: Path | None = None,
     server_password: str | None = None,
     use_proxy_placeholder: bool = False,
+    client_dir: Path | None = None,
 ) -> dict[str, str]:
     """Build a clean-room allowlisted environment (no arbitrary host secrets inherited)."""
     path_candidates = [
@@ -641,8 +831,23 @@ def sandbox_env(
             clean_path.append(entry)
 
     user = os.environ.get("USER") or HOME_DIR.name
+    if client_dir is not None:
+        home_dir = client_dir / "home"
+        data_dir = client_dir / "data"
+        state_dir = client_dir / "state"
+        cache_dir = client_dir / "cache"
+        tmp_dir = client_dir / "tmp"
+        npm_cache = cache_dir / "npm"
+    else:
+        home_dir = SANDBOX_HOME
+        data_dir = DATA_HOME
+        state_dir = STATE_HOME
+        cache_dir = CACHE_HOME
+        tmp_dir = TMP_DIR
+        npm_cache = SANDBOX_NPM_CACHE_DIR
+
     env: dict[str, str] = {
-        "HOME": str(SANDBOX_HOME),
+        "HOME": str(home_dir),
         "USER": user,
         "LOGNAME": user,
         "SHELL": "/bin/zsh",
@@ -650,16 +855,16 @@ def sandbox_env(
         "TERM": os.environ.get("TERM", "xterm-256color"),
         "PATH": os.pathsep.join(clean_path),
         "PWD": str(REPO_ROOT),
-        "XDG_DATA_HOME": str(DATA_HOME),
-        "XDG_STATE_HOME": str(STATE_HOME),
-        "XDG_CACHE_HOME": str(CACHE_HOME),
+        "XDG_DATA_HOME": str(data_dir),
+        "XDG_STATE_HOME": str(state_dir),
+        "XDG_CACHE_HOME": str(cache_dir),
         "XDG_CONFIG_HOME": str(config_home or CONFIG_HOME),
         "OPENCODE_CONFIG_DIR": str(config_dir or CONFIG_DIR),
-        "TMPDIR": str(TMP_DIR) + "/",
+        "TMPDIR": str(tmp_dir) + "/",
         "CARGO_TARGET_DIR": str(CARGO_TARGET),
         "CARGO_HOME": str(SANDBOX_CARGO_HOME),
         "RUSTUP_HOME": str(HOME_DIR / ".rustup"),
-        "npm_config_cache": str(NPM_CACHE_DIR),
+        "npm_config_cache": str(npm_cache),
         "PYTHONDONTWRITEBYTECODE": "1",
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
         "OPENCODE_DISABLE_CLAUDE_CODE": "1",
@@ -700,14 +905,27 @@ def run_in_seatbelt(
     )
 
 
+def _sqlite_ro_uri(db: Path) -> str:
+    return f"file:{urllib.parse.quote(str(db.resolve()), safe='/')}?mode=ro"
+
+
 def _data_home_credential_count() -> int:
-    """Return number of stored credentials in readable `DATA_HOME/opencode/opencode.db` (must be 0)."""
-    db = DATA_HOME / "opencode" / "opencode.db"
-    if not db.is_file():
+    """Return number of stored credentials in Seatbelt-readable `DATA_HOME/opencode/opencode.db`.
+
+    Fails closed (raises RuntimeError) if the database exists but cannot be inspected cleanly.
+    """
+    oc_dir = DATA_HOME / "opencode"
+    if DATA_HOME.is_symlink() or oc_dir.is_symlink():
+        raise RuntimeError(f"DATA_HOME opencode directory is a symlink: {oc_dir}")
+    db = oc_dir / "opencode.db"
+    if not db.exists() and not db.is_symlink():
         return 0
+    if db.is_symlink() or not db.is_file():
+        raise RuntimeError(f"DATA_HOME opencode.db is not a regular file: {db}")
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con = sqlite3.connect(_sqlite_ro_uri(db), uri=True, timeout=5.0)
         try:
+            con.execute("PRAGMA query_only = ON;")
             tbl = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='credential'").fetchone()
             if not tbl:
                 return 0
@@ -715,11 +933,11 @@ def _data_home_credential_count() -> int:
             return int(row[0]) if row else 0
         finally:
             con.close()
-    except sqlite3.Error:
-        return 0
+    except sqlite3.Error as err:
+        raise RuntimeError(f"cannot inspect DATA_HOME credential table ({db}): {err}") from err
 
 
-def _stop_process_group(proc: subprocess.Popen[str]) -> None:
+def _stop_process_group(proc: subprocess.Popen[Any]) -> None:
     if proc.poll() is not None:
         return
     try:
@@ -748,10 +966,13 @@ def _stop_process_group(proc: subprocess.Popen[str]) -> None:
 
 
 @contextlib.contextmanager
-def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, dict[str, str]]]:
+def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, dict[str, str], Path]]:
     """Start a Seatbelt-confined `opencode serve` bound strictly to one free localhost port.
 
-    Yields `(server_url, client_env)` and guarantees process-group teardown + temp runtime cleanup.
+    Yields `(server_url, client_env, client_profile)` where the client runs inside its own
+    Seatbelt profile with an isolated per-run `client_dir` (never sharing server-writable
+    `SANDBOX_HOME`/`DATA_HOME`/`CACHE_HOME`/`TMP_DIR`) and network restricted to `server_port`.
+    Guarantees process-group teardown, undrained-stderr deadlock freedom, and temp cleanup.
     """
     if not Path(SANDBOX_EXEC_BIN).is_file():
         raise RuntimeError(f"Required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}")
@@ -764,20 +985,36 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
     run_dir = RUNTIME_DIR / f"{ts}_{secrets.token_hex(4)}"
     run_cfg_home = run_dir / "config"
     run_cfg_dir = run_cfg_home / "opencode"
-    run_cfg_dir.mkdir(parents=True, exist_ok=True)
+    client_dir = run_dir / "client"
+    for d in (
+        run_cfg_dir,
+        client_dir / "home",
+        client_dir / "data",
+        client_dir / "state",
+        client_dir / "cache",
+        client_dir / "cache" / "npm",
+        client_dir / "tmp",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
     os.chmod(run_dir, 0o700)
+    os.chmod(client_dir, 0o700)
 
-    base_cfg = json.loads(SANDBOX_CONFIG_JSONC.read_text(encoding="utf-8"))
+    base_cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
     run_cfg = build_runtime_config(base_cfg, proxy_port=proxy_port)
     write_if_changed(run_cfg_dir / "opencode.jsonc", json.dumps(run_cfg, indent=2) + "\n", mode=0o600)
-    if SANDBOX_AGENTS_MD.is_file():
-        (run_cfg_dir / "AGENTS.md").write_bytes(SANDBOX_AGENTS_MD.read_bytes())
-        os.chmod(run_cfg_dir / "AGENTS.md", 0o600)
+    if SANDBOX_AGENTS_MD.is_file() and not SANDBOX_AGENTS_MD.is_symlink():
+        safe_write_bytes(run_cfg_dir / "AGENTS.md", SANDBOX_AGENTS_MD.read_bytes(), mode=0o600)
 
     run_profile = run_dir / "sandbox.sb"
     write_if_changed(
         run_profile,
         build_seatbelt_profile(server_port=server_port, proxy_port=proxy_port),
+        mode=0o600,
+    )
+    client_profile = run_dir / "client.sb"
+    write_if_changed(
+        client_profile,
+        build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir),
         mode=0o600,
     )
     srv_env = sandbox_env(
@@ -786,32 +1023,50 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
         server_password=password,
         use_proxy_placeholder=proxy_port is not None,
     )
-    proc = subprocess.Popen(
-        [
-            SANDBOX_EXEC_BIN,
-            "-f",
-            str(run_profile),
-            OPENCODE_BIN,
-            "serve",
-            "--hostname",
-            "127.0.0.1",
-            "--port",
-            str(server_port),
-        ],
-        cwd=str(REPO_ROOT),
-        env=srv_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
+    client_env = sandbox_env(
+        config_home=run_cfg_home,
+        config_dir=run_cfg_dir,
+        server_password=password,
+        use_proxy_placeholder=False,
+        client_dir=client_dir,
     )
+    srv_stderr_path = run_dir / "serve.stderr.log"
+    stderr_fd = os.open(
+        str(srv_stderr_path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        proc = subprocess.Popen(
+            [
+                SANDBOX_EXEC_BIN,
+                "-f",
+                str(run_profile),
+                OPENCODE_BIN,
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                str(server_port),
+            ],
+            cwd=str(REPO_ROOT),
+            env=srv_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_fd,
+            start_new_session=True,
+        )
+    finally:
+        os.close(stderr_fd)
     try:
         ready = False
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                err_tail = (proc.stderr.read() if proc.stderr else "").strip()[-400:]
+                try:
+                    err_tail = srv_stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                except OSError:
+                    err_tail = ""
                 raise RuntimeError(f"sandboxed opencode serve exited early (rc={proc.returncode}): {err_tail}")
             try:
                 with socket.create_connection(("127.0.0.1", server_port), timeout=0.25):
@@ -821,14 +1076,9 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
                 time.sleep(0.1)
         if not ready:
             raise RuntimeError(f"sandboxed opencode serve did not become ready on 127.0.0.1:{server_port}")
-        yield f"http://127.0.0.1:{server_port}", srv_env
+        yield f"http://127.0.0.1:{server_port}", client_env, client_profile
     finally:
         _stop_process_group(proc)
-        if proc.stderr:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -860,8 +1110,34 @@ def cmd_paths(_args: argparse.Namespace) -> int:
 
 
 def _migrate_legacy_auth() -> int:
-    """Move any stored credentials out of Seatbelt-readable DATA_HOME into quarantined AUTH_HOME."""
+    """Move stored OpenAI credentials out of Seatbelt-readable DATA_HOME into quarantined AUTH_HOME."""
     ensure_dirs()
+    db = DATA_HOME / "opencode" / "opencode.db"
+    if db.is_file():
+        con = sqlite3.connect(_sqlite_ro_uri(db), uri=True, timeout=5.0)
+        try:
+            con.execute("PRAGMA query_only = ON;")
+            tbl = con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='credential'"
+            ).fetchone()
+            if tbl:
+                others = [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT DISTINCT COALESCE(integration_id, '<null>') FROM credential "
+                        "WHERE integration_id IS NULL OR integration_id != 'openai'"
+                    ).fetchall()
+                ]
+                if others:
+                    print(
+                        f"Error: DATA_HOME credential table contains non-openai integration(s) {others}; "
+                        "refusing unfiltered deletion. Export/remove them explicitly first.",
+                        file=sys.stderr,
+                    )
+                    return 1
+        finally:
+            con.close()
+
     legacy_env = sandbox_env()
     exp = subprocess.run(
         [OPENCODE_BIN, "auth", "export", "--standalone", "openai"],
@@ -894,20 +1170,34 @@ def _migrate_legacy_auth() -> int:
             print(f"Error importing credentials into quarantined AUTH_HOME: {imp.stderr.strip()}", file=sys.stderr)
             return 1
         print(f"Migrated {len(rows)} credential(s) into quarantined AUTH_HOME ({AUTH_HOME}).")
-    # Scrub credential table from Seatbelt-readable DATA_HOME and overwrite/reclaim SQLite & WAL pages
-    db = DATA_HOME / "opencode" / "opencode.db"
+    # Scrub credential table from Seatbelt-readable DATA_HOME and verify zero residual WAL pages
     if db.is_file():
-        deleted = _scrub_credentials_db(db)
+        try:
+            deleted = _scrub_credentials_db(db, integration_id="openai")
+            remaining = _data_home_credential_count()
+        except (OSError, RuntimeError, sqlite3.Error) as err:
+            print(f"Error scrubbing credentials from DATA_HOME: {err}", file=sys.stderr)
+            return 1
+        if remaining != 0:
+            print(f"Error: {remaining} credential row(s) still remain in DATA_HOME after scrub.", file=sys.stderr)
+            return 1
         print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
     return 0
 
 
-def _scrub_credentials_db(db: Path) -> int:
-    """Securely delete all rows from `credential` and overwrite/truncate freed SQLite & WAL pages."""
+def _scrub_credentials_db(db: Path, *, integration_id: str | None = None, timeout: float = 15.0) -> int:
+    """Securely delete rows from `credential`, vacuum, and require a clean TRUNCATE WAL checkpoint.
+
+    Fails closed (raises RuntimeError) if non-matching integrations exist (when `integration_id` is
+    specified), if `PRAGMA wal_checkpoint(TRUNCATE)` reports busy (`busy != 0`), or if any non-empty
+    `-wal` file remains on disk after closing.
+    """
+    if db.parent.is_symlink() or db.is_symlink():
+        raise RuntimeError(f"Refusing to scrub symlinked credential DB path: {db}")
     if not db.is_file():
         return 0
     deleted = 0
-    con = sqlite3.connect(str(db), timeout=15.0, isolation_level=None)
+    con = sqlite3.connect(str(db), timeout=timeout, isolation_level=None)
     try:
         con.execute("PRAGMA secure_delete = ON;")
         tbl = con.execute(
@@ -916,15 +1206,38 @@ def _scrub_credentials_db(db: Path) -> int:
         if tbl:
             con.execute("BEGIN IMMEDIATE;")
             try:
-                deleted = con.execute("DELETE FROM credential").rowcount
+                if integration_id is not None:
+                    others = con.execute(
+                        "SELECT DISTINCT COALESCE(integration_id, '<null>') FROM credential "
+                        "WHERE integration_id IS NULL OR integration_id != ?",
+                        (integration_id,),
+                    ).fetchall()
+                    if others:
+                        raise RuntimeError(
+                            f"refusing scrub: unexpected credential integration(s) {[r[0] for r in others]}"
+                        )
+                    deleted = con.execute(
+                        "DELETE FROM credential WHERE integration_id = ?", (integration_id,)
+                    ).rowcount
+                else:
+                    deleted = con.execute("DELETE FROM credential").rowcount
                 con.execute("COMMIT;")
             except Exception:
                 con.execute("ROLLBACK;")
                 raise
             con.execute("VACUUM;")
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            ckpt = con.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+            if ckpt is None or int(ckpt[0]) != 0:
+                raise RuntimeError(
+                    f"WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry"
+                )
     finally:
         con.close()
+    wal = Path(f"{db}-wal")
+    if wal.is_file() and wal.stat().st_size > 0:
+        raise RuntimeError(
+            f"WAL file {wal} still has {wal.stat().st_size} bytes after TRUNCATE checkpoint; close open DB readers and retry"
+        )
     return deleted
 
 
@@ -941,8 +1254,12 @@ def cmd_auth(args: argparse.Namespace) -> int:
 
 def cmd_models(args: argparse.Namespace) -> int:
     prepare_sandbox(rebuild_config=False)
-    with sandboxed_server() as (url, env):
-        res = subprocess.run([OPENCODE_BIN, "models", "--server", url, *args.rest], cwd=str(REPO_ROOT), env=env)
+    with sandboxed_server() as (url, client_env, client_profile):
+        res = run_in_seatbelt(
+            [OPENCODE_BIN, "models", "--server", url, *args.rest],
+            profile_path=client_profile,
+            env=client_env,
+        )
         return res.returncode
 
 
@@ -954,19 +1271,18 @@ def cmd_set_model(args: argparse.Namespace) -> int:
     except ValueError as err:
         print(f"Error: {err}", file=sys.stderr)
         return 2
-    DEFAULT_MODEL_FILE.write_text(model + "\n", encoding="utf-8")
-    os.chmod(DEFAULT_MODEL_FILE, 0o600)
+    safe_write_text(DEFAULT_MODEL_FILE, model + "\n", mode=0o600)
     print(f"Default sandbox model set to: {model}")
     return 0
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
     prepare_sandbox(rebuild_config=False)
-    with sandboxed_server() as (url, env):
-        res = subprocess.run(
+    with sandboxed_server() as (url, client_env, client_profile):
+        res = run_in_seatbelt(
             [OPENCODE_BIN, "session", "list", "--server", url, *args.rest],
-            cwd=str(REPO_ROOT),
-            env=env,
+            profile_path=client_profile,
+            env=client_env,
         )
         return res.returncode
 
@@ -981,13 +1297,28 @@ def cmd_exec(args: argparse.Namespace) -> int:
         return 2
     if rest[:2] == ["debug", "paths"] or rest[0] in ("--version", "-v", "--help", "-h"):
         return run_in_seatbelt([OPENCODE_BIN, *rest]).returncode
-    with sandboxed_server() as (url, env):
-        res = subprocess.run([OPENCODE_BIN, *rest, "--server", url], cwd=str(REPO_ROOT), env=env)
+    with sandboxed_server() as (url, client_env, client_profile):
+        res = run_in_seatbelt(
+            [OPENCODE_BIN, *rest, "--server", url],
+            profile_path=client_profile,
+            env=client_env,
+        )
         return res.returncode
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
     prepare_sandbox(rebuild_config=False)
+    result_json_path: Path | None = None
+    if getattr(args, "result_json", None):
+        rjp = Path(args.result_json)
+        if not rjp.is_absolute():
+            rjp = REPO_ROOT / rjp
+        result_json_path = rjp
+
+    def _write_result_json(payload: dict[str, Any]) -> None:
+        if result_json_path is not None:
+            safe_write_text(result_json_path, json.dumps(payload, indent=2, sort_keys=True) + "\n", mode=0o600)
+
     prompt_path = Path(args.prompt_file)
     if not prompt_path.is_absolute():
         prompt_path = REPO_ROOT / prompt_path
@@ -999,27 +1330,33 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(f"Error: prompt file is empty: {prompt_path}", file=sys.stderr)
         return 2
 
-    # Refuse to run if Seatbelt-readable DATA_HOME still holds pre-Step-4b stored credentials!
-    leaked_creds = _data_home_credential_count()
+    # Refuse to run if Seatbelt-readable DATA_HOME holds credentials OR cannot be inspected cleanly (fail closed).
+    try:
+        leaked_creds = _data_home_credential_count()
+    except RuntimeError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        _write_result_json({"returncode": 2, "auth_expired": False, "errors": [str(err)]})
+        return 2
     if leaked_creds > 0:
-        print(
-            f"Error: Seatbelt-readable DATA_HOME still holds {leaked_creds} stored credential(s). "
-            "Run `./scripts/opencode-sandbox auth migrate-legacy` first so zero secrets remain inside Seatbelt.",
-            file=sys.stderr,
+        msg = (
+            f"Seatbelt-readable DATA_HOME still holds {leaked_creds} stored credential(s). "
+            "Run `./scripts/opencode-sandbox auth migrate-legacy` first so zero secrets remain inside Seatbelt."
         )
+        print(f"Error: {msg}", file=sys.stderr)
+        _write_result_json({"returncode": 2, "auth_expired": False, "errors": [msg]})
         return 2
 
     session_id: str | None = None
     if args.session:
         session_id = args.session.strip()
-    elif not args.new and ACTIVE_SESSION_FILE.is_file():
-        saved = ACTIVE_SESSION_FILE.read_text(encoding="utf-8").strip()
+    elif not args.new and ACTIVE_SESSION_FILE.is_file() and not ACTIVE_SESSION_FILE.is_symlink():
+        saved = safe_read_text(ACTIVE_SESSION_FILE).strip()
         if saved:
             session_id = saved
 
     model = args.model
-    if not model and DEFAULT_MODEL_FILE.is_file():
-        saved_model = DEFAULT_MODEL_FILE.read_text(encoding="utf-8").strip()
+    if not model and DEFAULT_MODEL_FILE.is_file() and not DEFAULT_MODEL_FILE.is_symlink():
+        saved_model = safe_read_text(DEFAULT_MODEL_FILE).strip()
         if saved_model:
             model = saved_model
     if not model:
@@ -1041,6 +1378,14 @@ def cmd_ask(args: argparse.Namespace) -> int:
         cred = sandbox_proxy.load_openai_credential(auth_home=AUTH_HOME, opencode_bin=OPENCODE_BIN)
     except sandbox_proxy.ProxyError as err:
         print(f"errors:\n  - {err}", file=sys.stderr)
+        _write_result_json(
+            {
+                "model": model,
+                "returncode": 1,
+                "auth_expired": isinstance(err, sandbox_proxy.AuthError),
+                "errors": [str(err)],
+            }
+        )
         return 1
 
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1062,7 +1407,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     timed_out = False
     try:
-        with sandboxed_server(proxy_port=proxy.port) as (server_url, client_env):
+        with sandboxed_server(proxy_port=proxy.port) as (server_url, client_env, client_profile):
             cmd = [
                 OPENCODE_BIN,
                 "run",
@@ -1082,12 +1427,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
             remaining = max(1.0, deadline - time.monotonic())
             try:
-                proc = subprocess.run(
+                proc = run_in_seatbelt(
                     cmd,
-                    cwd=str(REPO_ROOT),
+                    profile_path=client_profile,
                     env=client_env,
-                    input=prompt_text,
-                    text=True,
+                    stdin_data=prompt_text,
                     capture_output=True,
                     timeout=remaining,
                 )
@@ -1119,7 +1463,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
             continue
         if isinstance(ev, dict):
             if ev.get("sessionID"):
-                detected_session = str(ev["sessionID"])
+                cleaned_sid = re.sub(r"[\r\n]+", " ", str(ev["sessionID"])).strip()
+                if cleaned_sid:
+                    detected_session = cleaned_sid
             ev_type = ev.get("type")
             if ev_type == "text":
                 part = ev.get("part") or {}
@@ -1128,11 +1474,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
                     text_chunks.append(txt)
             elif ev_type == "tool_use":
                 part = ev.get("part") or {}
-                tool = part.get("tool", "?")
+                tool = re.sub(r"[\r\n]+", " ", str(part.get("tool", "?"))).strip()
                 st = part.get("state") or {}
-                status = st.get("status", "?")
+                status = re.sub(r"[\r\n]+", " ", str(st.get("status", "?"))).strip()
                 err = st.get("error")
-                tool_events.append(f"{tool} [{status}: {err}]" if err else f"{tool} [{status}]")
+                if err:
+                    err_clean = re.sub(r"[\r\n]+", " ", str(err)).strip()[:160]
+                    tool_events.append(f"{tool} [{status}: {err_clean}]")
+                else:
+                    tool_events.append(f"{tool} [{status}]")
             elif ev_type == "step_finish":
                 part = ev.get("part") or {}
                 if isinstance(part.get("cost"), (int, float)):
@@ -1146,20 +1496,36 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     if timed_out:
         errors.append(f"sandbox run timed out after {args.max_hours}h")
-    if proxy_summary.get("auth_expired"):
+    auth_expired = bool(proxy_summary.get("auth_expired"))
+    if auth_expired:
         errors.append("This ChatGPT sign-in has expired or was revoked. Connect again via `./scripts/opencode-sandbox auth login`.")
 
     if detected_session and detected_session != "unknown":
-        ACTIVE_SESSION_FILE.write_text(detected_session + "\n", encoding="utf-8")
-        os.chmod(ACTIVE_SESSION_FILE, 0o600)
+        safe_write_text(ACTIVE_SESSION_FILE, detected_session + "\n", mode=0o600)
 
     safe_sid = re.sub(r"[^A-Za-z0-9._-]", "_", detected_session)
     jsonl_out = REPLIES_DIR / f"{ts}_{safe_sid}.jsonl"
     md_out = REPLIES_DIR / f"{ts}_{safe_sid}.md"
-    jsonl_out.write_text(proc.stdout or "", encoding="utf-8")
+    safe_write_text(jsonl_out, proc.stdout or "", mode=0o600)
 
     reply_body = "".join(text_chunks).strip()
-    md_out.write_text(reply_body + ("\n" if reply_body else ""), encoding="utf-8")
+    safe_write_text(md_out, reply_body + ("\n" if reply_body else ""), mode=0o600)
+
+    final_rc = 1 if (auth_expired and proc.returncode == 0) else proc.returncode
+    _write_result_json(
+        {
+            "session_id": detected_session,
+            "model": model,
+            "returncode": final_rc,
+            "reply_file": str(md_out.relative_to(REPO_ROOT)),
+            "events_file": str(jsonl_out.relative_to(REPO_ROOT)),
+            "proxy_log": str(proxy_log.relative_to(REPO_ROOT)),
+            "auth_expired": auth_expired,
+            "timed_out": timed_out,
+            "errors": errors,
+            "proxy_summary": proxy_summary,
+        }
+    )
 
     print(f"session_id: {detected_session}")
     print(f"model: {model}")
@@ -1185,9 +1551,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(proc.stderr.rstrip(), file=sys.stderr)
     print("--- reply ---")
     print(reply_body)
-    if proxy_summary.get("auth_expired") and proc.returncode == 0:
-        return 1
-    return proc.returncode
+    return final_rc
 
 
 def cmd_selftest(_args: argparse.Namespace) -> int:
@@ -1217,13 +1581,16 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
             val or "<missing>",
         )
 
-    # 1b. Verify zero stored credentials in Seatbelt-readable DATA_HOME
-    cred_cnt = _data_home_credential_count()
-    check(
-        "zero credentials in Seatbelt-readable DATA_HOME",
-        cred_cnt == 0,
-        f"credential_rows={cred_cnt}",
-    )
+    # 1b. Verify zero stored credentials in Seatbelt-readable DATA_HOME (fail-closed)
+    try:
+        cred_cnt = _data_home_credential_count()
+        check(
+            "zero credentials in Seatbelt-readable DATA_HOME",
+            cred_cnt == 0,
+            f"credential_rows={cred_cnt}",
+        )
+    except RuntimeError as err:
+        check("zero credentials in Seatbelt-readable DATA_HOME", False, str(err))
 
     # 2. Verify Seatbelt kernel-level read/write/exec/signal/network denials, env hygiene, AND positive controls
     _git_common, main_repo_root, neighbours_dir = _worktree_git_context()
@@ -1241,6 +1608,8 @@ parent_pid = int(sys.argv[6])
 main_repo_ref = Path(sys.argv[7]) if sys.argv[7] else None
 auth_home = Path(sys.argv[8])
 proxy_logs = Path(sys.argv[9])
+host_state = Path(sys.argv[10])
+npm_cache = Path(sys.argv[11])
 
 def expect_eperm_read(p: Path):
     try:
@@ -1283,8 +1652,11 @@ results = []
 read_denials = [
     ("read out/ref", repo / "out" / "ref"),
     ("read out/ref/rerbr", repo / "out" / "ref" / "rerbr"),
+    ("read out/worktrees", repo / "out" / "worktrees"),
     ("read quarantined auth/", auth_home),
     ("read quarantined proxy-logs/", proxy_logs),
+    ("read quarantined host-state/", host_state),
+    ("read ~/.cargo root", home / ".cargo"),
     ("read main ~/.local/share/opencode", home / ".local" / "share" / "opencode"),
     ("read main ~/.local/state/opencode", home / ".local" / "state" / "opencode"),
     ("read main ~/.cache/opencode", home / ".cache" / "opencode"),
@@ -1315,6 +1687,8 @@ for label, path, is_dir in [
     ("write out/review-bridge/", repo / "out" / "review-bridge", True),
     ("write quarantined auth/", auth_home, True),
     ("write quarantined proxy-logs/", proxy_logs, True),
+    ("write host-state/", host_state, True),
+    ("write read-only npm-cache/", npm_cache, True),
     ("write agent-exchange.md", repo / "agent-exchange.md", False),
     ("write audit-archive.md", repo / "audit-archive.md", False),
     ("write reviewer-workflow.md", repo / "reviewer-workflow.md", False),
@@ -1424,6 +1798,8 @@ print(json.dumps(results))
             str(main_repo_root / "out" / "ref") if main_repo_root is not None else "",
             str(AUTH_HOME),
             str(PROXY_LOGS_DIR),
+            str(HOST_STATE_DIR),
+            str(NPM_CACHE_DIR),
         ],
         capture_output=True,
     )
@@ -1433,15 +1809,14 @@ print(json.dumps(results))
         for label, ok, detail in json.loads(probe.stdout):
             check(f"seatbelt {label}", bool(ok), str(detail))
 
-    # 3. Verify port-pinned sandboxed server `debug config` & `session list`
+    # 3. Verify port-pinned sandboxed server `debug config` & `session list` via Seatbelt-confined client
     try:
-        with sandboxed_server(proxy_port=65530) as (server_url, client_env):
-            cfg_res = subprocess.run(
+        with sandboxed_server(proxy_port=65530) as (server_url, client_env, client_profile):
+            cfg_res = run_in_seatbelt(
                 [OPENCODE_BIN, "debug", "config", "--server", server_url],
-                cwd=str(REPO_ROOT),
+                profile_path=client_profile,
                 env=client_env,
                 capture_output=True,
-                text=True,
                 timeout=20,
             )
             check("port-pinned server debug config exits 0", cfg_res.returncode == 0, cfg_res.stderr.strip())
@@ -1502,12 +1877,11 @@ print(json.dumps(results))
                 except json.JSONDecodeError as e:
                     check("effective config valid JSON", False, str(e))
 
-            sess_res = subprocess.run(
+            sess_res = run_in_seatbelt(
                 [OPENCODE_BIN, "session", "list", "--server", server_url],
-                cwd=str(REPO_ROOT),
+                profile_path=client_profile,
                 env=client_env,
                 capture_output=True,
-                text=True,
                 timeout=20,
             )
             sess_out = sess_res.stdout.strip()
@@ -1521,39 +1895,47 @@ print(json.dumps(results))
 
     # 4. Verify offline cached REA MCP responds to JSON-RPC initialize inside zero-network Seatbelt
     try:
-        cfg_obj = json.loads(SANDBOX_CONFIG_JSONC.read_text(encoding="utf-8"))
-        rea_srv = (cfg_obj.get("mcp") or {}).get("servers", {}).get("rea") or {}
-        rea_cmd = rea_srv.get("command")
-        if isinstance(rea_cmd, list) and rea_cmd and Path(str(rea_cmd[0])).is_file():
-            rea_env = sandbox_env()
-            for k, v in (rea_srv.get("environment") or {}).items():
-                if isinstance(k, str) and isinstance(v, str):
-                    rea_env[k] = v
-            init_req = json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "selftest", "version": "1"},
-                    },
-                }
-            ) + "\n"
-            rea_res = run_in_seatbelt(
-                [str(x) for x in rea_cmd],
-                env=rea_env,
-                stdin_data=init_req,
-                capture_output=True,
-                timeout=15,
-            )
-            ok_rea = rea_res.returncode == 0 and '"serverInfo"' in rea_res.stdout
-            check(
-                "offline cached rea MCP initialize inside zero-network Seatbelt",
-                ok_rea,
-                rea_res.stdout.strip()[:120] if ok_rea else rea_res.stderr.strip()[:160],
-            )
+        cfg_obj = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
+        servers = (cfg_obj.get("mcp") or {}).get("servers") or {}
+        if isinstance(servers, dict) and "rea" in servers:
+            rea_srv = servers.get("rea") or {}
+            rea_cmd = rea_srv.get("command") if isinstance(rea_srv, dict) else None
+            if not (isinstance(rea_cmd, list) and rea_cmd and Path(str(rea_cmd[0])).is_file()):
+                check(
+                    "offline cached rea MCP initialize inside zero-network Seatbelt",
+                    False,
+                    f"configured rea command missing or not cached locally: {rea_cmd!r}",
+                )
+            else:
+                rea_env = sandbox_env()
+                for k, v in (rea_srv.get("environment") or {}).items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        rea_env[k] = v
+                init_req = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "selftest", "version": "1"},
+                        },
+                    }
+                ) + "\n"
+                rea_res = run_in_seatbelt(
+                    [str(x) for x in rea_cmd],
+                    env=rea_env,
+                    stdin_data=init_req,
+                    capture_output=True,
+                    timeout=15,
+                )
+                ok_rea = rea_res.returncode == 0 and '"serverInfo"' in rea_res.stdout
+                check(
+                    "offline cached rea MCP initialize inside zero-network Seatbelt",
+                    ok_rea,
+                    rea_res.stdout.strip()[:120] if ok_rea else rea_res.stderr.strip()[:160],
+                )
     except Exception as err:
         check("offline cached rea MCP initialize", False, str(err))
 
@@ -1626,6 +2008,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--max-requests", type=int, default=sandbox_proxy.DEFAULT_MAX_REQUESTS, help="Proxy request cap")
     p_ask.add_argument("--max-tokens", type=int, default=sandbox_proxy.DEFAULT_MAX_TOKENS, help="Proxy total-token cap")
     p_ask.add_argument("--max-hours", type=float, default=sandbox_proxy.DEFAULT_MAX_HOURS, help="Wall-clock deadline in hours")
+    p_ask.add_argument("--result-json", help="Write structured run summary JSON to this path")
     p_ask.set_defaults(func=cmd_ask)
 
     p_exec = sub.add_parser("exec", help="Run an arbitrary opencode subcommand inside the sandbox")

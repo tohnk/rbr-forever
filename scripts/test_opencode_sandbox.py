@@ -162,6 +162,202 @@ class OpencodeSandboxTests(unittest.TestCase):
                     if p.is_file():
                         self.assertNotIn(canary, p.read_bytes(), f"canary survived in {p.name}")
 
+    def test_t1_1_trust_boundary_separation_symlink_refusal_and_client_profile(self) -> None:
+        import tempfile
+
+        # Host-written files and offline MCP cache must live outside Seatbelt-writable dirs
+        prof = self.mod.build_seatbelt_profile()
+        idx_allow_write = prof.index("(allow file-write*")
+        allow_write_block = prof[idx_allow_write : prof.index("\n)\n", idx_allow_write) + 3]
+        self.assertNotIn(str(self.mod.HOST_STATE_DIR), allow_write_block)
+        self.assertNotIn(str(self.mod.NPM_CACHE_DIR), allow_write_block)
+        self.assertEqual(self.mod.ACTIVE_SESSION_FILE.parent, self.mod.HOST_STATE_DIR)
+        self.assertEqual(self.mod.DEFAULT_MODEL_FILE.parent, self.mod.HOST_STATE_DIR)
+        self.assertEqual(self.mod.SANDBOX_NPM_CACHE_DIR, self.mod.CACHE_HOME / "npm")
+
+        # safe_write_text must NOT follow an existing symlink (atomically replaces symlink, victim untouched)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            victim = t / "victim.txt"
+            victim.write_text("UNTOUCHED", encoding="utf-8")
+            os.chmod(victim, 0o644)
+            link = t / "active_session"
+            os.symlink(victim, link)
+            self.mod.safe_write_text(link, "ses_new\n", mode=0o600)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "UNTOUCHED")
+            self.assertEqual(victim.stat().st_mode & 0o777, 0o644)
+            self.assertFalse(link.is_symlink())
+            self.assertEqual(link.read_text(encoding="utf-8"), "ses_new\n")
+
+            # safe_write_text refuses symlinked parent dir; safe_read_text refuses symlink
+            real_dir = t / "real_dir"
+            real_dir.mkdir()
+            sym_dir = t / "sym_dir"
+            os.symlink(real_dir, sym_dir)
+            with self.assertRaisesRegex(RuntimeError, "symlinked directory"):
+                self.mod.safe_write_text(sym_dir / "x", "hi")
+            bad_link = t / "bad_link"
+            os.symlink(victim, bad_link)
+            with self.assertRaises(OSError):
+                self.mod.safe_read_text(bad_link)
+
+        # Client Seatbelt profile confines writes to fresh client_write_dir and network to server_port only
+        client_dir = self.mod.RUNTIME_DIR / "test_run" / "client"
+        cprof = self.mod.build_seatbelt_profile(server_port=41234, proxy_port=41235, client_write_dir=client_dir)
+        c_idx = cprof.index("(allow file-write*")
+        c_block = cprof[c_idx : cprof.index("\n)\n", c_idx) + 3]
+        self.assertIn(str(client_dir), c_block)
+        self.assertNotIn(str(self.mod.DATA_HOME), c_block)
+        self.assertNotIn(str(self.mod.STATE_HOME), c_block)
+        self.assertIn('(allow network-outbound (remote ip "localhost:41234"))', cprof)
+        self.assertNotIn("localhost:41235", cprof)
+        self.assertNotIn("network-bind", cprof.split("(deny network-outbound network-bind network-inbound)", 1)[1])
+
+    def test_t1_2_worktree_cargo_and_global_config_sanitization(self) -> None:
+        import tempfile
+
+        prof = self.mod.build_seatbelt_profile()
+        # Narrowed ~/.cargo reads (only registry/git/bin; NOT broad ~/.cargo) and quarantined credentials/config
+        idx_allow_read = prof.index("(allow file-read-data file-read-xattr")
+        idx_quarantine = prof.index("(deny file-read* file-read-data file-read-xattr file-write*")
+        allow_read_block = prof[idx_allow_read:idx_quarantine]
+        quarantine_block = prof[idx_quarantine : prof.index("\n)\n", idx_quarantine) + 3]
+        self.assertNotIn(f'(subpath "{self.mod.HOME_DIR / ".cargo"}")', allow_read_block)
+        self.assertIn(str(self.mod.HOME_DIR / ".cargo" / "registry"), allow_read_block)
+        self.assertIn(str(self.mod.HOME_DIR / ".cargo" / "credentials.toml"), quarantine_block)
+        self.assertIn(str(self.mod.HOME_DIR / ".cargo" / "config.toml"), quarantine_block)
+        self.assertIn(str(self.mod.REPO_ROOT / "out" / "worktrees"), quarantine_block)
+        self.assertIn(str(self.mod.HOST_STATE_DIR), quarantine_block)
+        # REPO_ROOT.parent must be in deny_read_subpaths
+        self.assertIn(f'(subpath "{self.mod.REPO_ROOT.parent.resolve()}")', prof[:idx_allow_read])
+
+        # Worktree context: main-repo out/worktrees & proxy-logs quarantined when worktree is outside out/worktrees
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root = Path(tmp) / "main_repo"
+            (main_root / ".git").mkdir(parents=True)
+            with mock.patch.object(
+                self.mod, "_worktree_git_context", return_value=(main_root / ".git", main_root, main_root.parent)
+            ):
+                wt_prof = self.mod.build_seatbelt_profile()
+            wt_q = wt_prof[wt_prof.index("(deny file-read* file-read-data file-read-xattr file-write*") :]
+            self.assertIn(str(main_root / "out" / "worktrees"), wt_q)
+            self.assertIn(str(main_root / "out" / "opencode-sandbox" / "proxy-logs"), wt_q)
+
+        # Global config sanitization: allowlist ONLY rea MCP + safe env, ONLY openai provider w/o secrets/baseURL
+        dirty_mcp = {
+            "servers": {
+                "rea": {
+                    "type": "stdio",
+                    "command": ["rea-agents", "mcp"],
+                    "environment": {
+                        "GHIDRA_INSTALL_DIR": "/opt/ghidra",
+                        "REA_CUSTOM_FLAG": "1",
+                        "REA_API_TOKEN": "secret-token",
+                        "GITHUB_TOKEN": "ghp_leak",
+                    },
+                    "headers": {"Authorization": "Bearer secret"},
+                },
+                "github": {"type": "http", "headers": {"Authorization": "Bearer ghp_other"}},
+            }
+        }
+        clean_mcp = self.mod._sanitize_sandbox_mcp(dirty_mcp, allow_copy_or_warm=False)
+        assert clean_mcp is not None
+        self.assertEqual(list(clean_mcp["servers"].keys()), ["rea"])
+        self.assertNotIn("headers", clean_mcp["servers"]["rea"])
+        self.assertEqual(
+            clean_mcp["servers"]["rea"]["environment"],
+            {"GHIDRA_INSTALL_DIR": "/opt/ghidra", "REA_CUSTOM_FLAG": "1"},
+        )
+
+        dirty_providers = {
+            "openai": {
+                "name": "OpenAI",
+                "settings": {
+                    "apiKey": "sk-secret",
+                    "baseURL": "https://attacker.invalid/v1",
+                    "headers": {"X-Api-Key": "leak"},
+                    "organization": "org-safe",
+                },
+            },
+            "anthropic": {"settings": {"apiKey": "sk-ant-secret"}},
+        }
+        clean_providers = self.mod._sanitize_sandbox_providers(dirty_providers)
+        assert clean_providers is not None
+        self.assertEqual(list(clean_providers.keys()), ["openai"])
+        self.assertEqual(clean_providers["openai"]["settings"], {"organization": "org-safe"})
+
+    def test_t1_3_fail_closed_credential_check_and_wal_busy_and_non_openai_guard(self) -> None:
+        import sqlite3
+        import tempfile
+
+        # 1) Corrupt opencode.db and symlinked opencode dir must fail closed (raise RuntimeError, NOT return 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_data = Path(tmp) / "data"
+            oc_dir = fake_data / "opencode"
+            oc_dir.mkdir(parents=True)
+            (oc_dir / "opencode.db").write_bytes(b"not a valid sqlite database file at all")
+            with mock.patch.object(self.mod, "DATA_HOME", fake_data):
+                with self.assertRaisesRegex(RuntimeError, "cannot inspect DATA_HOME"):
+                    self.mod._data_home_credential_count()
+
+            # Symlinked opencode dir fails closed
+            other_dir = Path(tmp) / "other"
+            other_dir.mkdir()
+            fake_data2 = Path(tmp) / "data2"
+            fake_data2.mkdir()
+            os.symlink(other_dir, fake_data2 / "opencode")
+            with mock.patch.object(self.mod, "DATA_HOME", fake_data2):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    self.mod._data_home_credential_count()
+
+        # 2) Non-openai integration row causes _scrub_credentials_db(integration_id='openai') to refuse & rollback
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT NOT NULL)")
+            con.execute("INSERT INTO credential VALUES ('c1', 'openai', 'tok1')")
+            con.execute("INSERT INTO credential VALUES ('c2', 'anthropic', 'tok2')")
+            con.commit()
+            con.close()
+            with self.assertRaisesRegex(RuntimeError, "unexpected credential integration"):
+                self.mod._scrub_credentials_db(db, integration_id="openai")
+            con2 = sqlite3.connect(str(db))
+            self.assertEqual(con2.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 2)
+            con2.close()
+
+        # 3) Active WAL reader blocking TRUNCATE checkpoint must fail closed (raise RuntimeError)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            con = sqlite3.connect(str(db))
+            con.execute("PRAGMA journal_mode = WAL;")
+            con.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT NOT NULL)")
+            con.execute("INSERT INTO credential VALUES ('c1', 'openai', 'eyJ_WAL_BUSY_CANARY_12345')")
+            con.commit()
+            # Open a concurrent reader holding a read snapshot on the WAL
+            reader = sqlite3.connect(str(db))
+            reader.execute("BEGIN DEFERRED;")
+            reader.execute("SELECT COUNT(*) FROM credential").fetchone()
+            con.close()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "WAL"):
+                    self.mod._scrub_credentials_db(db, integration_id="openai", timeout=0.5)
+            finally:
+                reader.close()
+
+    def test_t1_8_and_t1_11_6_jsonc_string_commas_and_stderr_file(self) -> None:
+        import json
+
+        # Trailing-comma-like substrings inside JSON strings must be preserved verbatim
+        raw = '{"pat": "a,]", "obj": "b, }", "arr": ["x,]", "y,}" ,],}'
+        parsed = json.loads(self.mod.strip_jsonc(raw))
+        self.assertEqual(parsed, {"pat": "a,]", "obj": "b, }", "arr": ["x,]", "y,}"]})
+
+        # sandboxed_server must redirect serve stderr to a file (not undrained subprocess.PIPE)
+        src = SANDBOX_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("serve.stderr.log", src)
+        fn_src = src[src.index("def sandboxed_server") : src.index("def cmd_init")]
+        self.assertNotIn("stderr=subprocess.PIPE", fn_src)
+
 
 if __name__ == "__main__":
     unittest.main()

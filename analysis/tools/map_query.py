@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -78,13 +79,54 @@ def parse_target(spec: str, artifact_opt: str | None = None) -> tuple[str | None
     return resolve_artifact(artifact_opt), parse_va(s)
 
 
+QUARANTINED_RERBR_COLUMNS: frozenset[str] = frozenset(
+    {
+        "rerbr_reference",
+        "rerbr_status",
+        "rerbr_comparison",
+        "rerbr_notes",
+    }
+)
+_SQLITE_RECURSIVE = getattr(sqlite3, "SQLITE_RECURSIVE", 33)
+
+
+def _readonly_authorizer(
+    action: int,
+    arg1: str | None,
+    arg2: str | None,
+    _db_name: str | None,
+    _trigger_name: str | None,
+) -> int:
+    """Strict read-only SQLite authorizer: blocks ATTACH, PRAGMA, DML/DDL, and quarantined rerbr_* columns."""
+    if action in (sqlite3.SQLITE_SELECT, _SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION:
+        fn = (arg2 or "").lower()
+        if fn == "load_extension":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        # FTS5 internally checks read-only `PRAGMA data_version` (no argument) when querying shadow tables.
+        if (arg1 or "").lower() == "data_version" and arg2 is None:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_READ:
+        col = (arg2 or "").lower()
+        if col in QUARANTINED_RERBR_COLUMNS or col.startswith("rerbr_"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
 def open_ro(db_path: Path) -> sqlite3.Connection:
     resolved = db_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"SQLite recovery map not found: {resolved}")
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    encoded = urllib.parse.quote(str(resolved), safe="/")
+    conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON;")
+    conn.set_authorizer(_readonly_authorizer)
     return conn
 
 
@@ -365,12 +407,15 @@ def cmd_refs(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         for s in str_refs:
             print(f"  {s['artifact_id']}:{_fmt_va(s['func_va'])} [{s['cov']}] {s['name']} -> {s['value']!r}")
 
-    hook_cond = "(target_va = ? OR target_func_va = ? OR handler_va = ? OR source_func_va = ?)"
-    hook_params: list[Any] = [va, va, va, va]
     if art:
-        hook_cond += " AND (source_artifact_id = ? OR target_artifact_id = ?)"
-        hook_params.extend([art, art])
-    hook_params.append(args.limit)
+        hook_cond = (
+            "((target_artifact_id = ? AND (target_va = ? OR target_func_va = ?)) "
+            "OR (source_artifact_id = ? AND (handler_va = ? OR source_func_va = ?)))"
+        )
+        hook_params: list[Any] = [art, va, va, art, va, va, args.limit]
+    else:
+        hook_cond = "(target_va = ? OR target_func_va = ? OR handler_va = ? OR source_func_va = ?)"
+        hook_params = [va, va, va, va, args.limit]
     hooks = conn.execute(
         f"""
         SELECT id, source_artifact_id, source_func_va, target_artifact_id, target_va,
@@ -864,7 +909,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fr.add_argument("--limit", type=int, default=40)
 
     p_sql = sub.add_parser("sql", help="Run a read-only SQL query against the recovery map")
-    p_sql.add_argument("query", help="Read-only SELECT / WITH / PRAGMA query")
+    p_sql.add_argument("query", help="Read-only SELECT / WITH query (ATTACH, PRAGMA, writes, and rerbr_* columns denied)")
     p_sql.add_argument("--limit", type=int, default=200)
 
     return p
@@ -892,7 +937,11 @@ def main(argv: list[str] | None = None) -> int:
         }
         return dispatch[args.command](conn, args)
     except (ValueError, sqlite3.Error) as err:
-        print(f"map_query: {err}", file=sys.stderr)
+        msg = str(err)
+        if "not authorized" in msg.lower() or "prohibited" in msg.lower():
+            print(f"map_query: readonly authorizer denied query ({msg})", file=sys.stderr)
+        else:
+            print(f"map_query: {msg}", file=sys.stderr)
         return 2
     finally:
         conn.close()

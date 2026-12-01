@@ -185,7 +185,8 @@ def post(
     base: int,
     body: str,
 ) -> dict[str, int]:
-    body = body.strip()
+    # Normalize CRLF and bare CR before marker validation so universal-newline reads cannot reveal hidden markers.
+    body = body.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not body:
         raise Rejected("empty entry")
     if MARKER.search(body):

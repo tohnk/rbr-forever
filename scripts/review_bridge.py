@@ -127,9 +127,17 @@ _CMD_EXIT_ZERO_RE = re.compile(r"^Command exited with code 0\.\r?$", re.M)
 _CMD_COMPLETED_AT_RE = re.compile(r"^Completed At:\s*(\S+)\r?$", re.M)
 _EXCHANGE_POST_RECEIPT_RE = re.compile(r"^posted id=(\d+) revision=(\d+) seen_peer_id=(\d+)$")
 _BLOCKING_COUNT_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?\*{0,2}blocking_count\*{0,2}\s*:\s*(\d+)\b")
+_CLEAN_VERDICT_RE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?(?:\*{1,2}|`)?REGRESSION_REVIEW\s*:\s*CLEAN(?:\*{1,2}|`)?(?:\s|$)"
+)
 _SESSION_ID_RE = re.compile(r"^session_id:\s*(\S+)\s*$", re.M)
 _REPLY_FILE_RE = re.compile(r"^reply_file:\s*(.+?)\s*$", re.M)
 _AUTH_ERROR_RE = re.compile(r"provider\.auth|sign-in has expired|revoked|Connect again", re.I)
+_SCRUB_SECRET_RE = re.compile(
+    r"(?i)\b(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|\b(?:sk|pk|rk|ak|tr|or|key|tok|sess)[-_][A-Za-z0-9._~+/=-]{8,}"
+    r"|[A-Za-z0-9_+=-]{32,}"
+)
 
 
 class BridgeError(Exception):
@@ -310,12 +318,18 @@ def parse_mode_header(body: str) -> dict[str, Any]:
     kv: dict[str, str] = {}
     lines = body.splitlines()
     idx = 0
-    # Skip leading blank lines or optional single fenced ```text header wrapper if present
+    # Skip leading blank lines and optional single fenced ```[text] header wrapper if present
     while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    in_fence = False
+    if idx < len(lines) and re.fullmatch(r"```[A-Za-z0-9_-]*", lines[idx].strip()):
+        in_fence = True
         idx += 1
     while idx < len(lines):
         line = lines[idx].strip()
         if not line:
+            break
+        if in_fence and line == "```":
             break
         m = re.match(r"^([a-z_]+)\s*:\s*(.*)$", line)
         if not m:
@@ -739,22 +753,50 @@ def _unwrap_tool_arg_str(val: Any) -> str | None:
     return val
 
 
-def _active_running_steps_indexed(records: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+def _step_text_with_full_fallback(
+    records: list[dict[str, Any]],
+    pos: int,
+    rec: dict[str, Any],
+    *,
+    compact_path: Path | str | None = None,
+    full_cache: dict[str, Any] | None = None,
+) -> str:
+    if compact_path is not None and _content_truncated(rec):
+        try:
+            resolved = _resolve_antigravity_step_content(compact_path, records, pos, rec, full_cache)
+            if isinstance(resolved, str):
+                return resolved
+        except BridgeError:
+            pass
+    return str(rec.get("content") or "")
+
+
+def _active_running_steps_indexed(
+    records: list[dict[str, Any]],
+    *,
+    compact_path: Path | str | None = None,
+    full_cache: dict[str, Any] | None = None,
+) -> list[tuple[int, dict[str, Any]]]:
     """Return `(pos, step)` for all RUNNING transcript steps whose background task ID has not completed."""
     active: list[tuple[int, dict[str, Any]]] = []
     for idx, rec in enumerate(records):
         if rec.get("status") != "RUNNING":
             continue
-        content = str(rec.get("content") or "")
+        content = _step_text_with_full_fallback(
+            records, idx, rec, compact_path=compact_path, full_cache=full_cache
+        )
         tm = _TASK_ID_RE.search(content)
         if tm:
             tid = tm.group(1)
             timer_m = _ONE_SHOT_TIMER_DESC_RE.search(content)
             timer_prompt = timer_m.group(1).strip() if timer_m else None
             done = False
-            for later in records[idx + 1 :]:
+            for later_pos in range(idx + 1, len(records)):
+                later = records[later_pos]
                 if later.get("type") == "SYSTEM_MESSAGE":
-                    later_content = str(later.get("content") or "")
+                    later_content = _step_text_with_full_fallback(
+                        records, later_pos, later, compact_path=compact_path, full_cache=full_cache
+                    )
                     m = _COMPLETED_TASK_RE.match(later_content)
                     if m and m.group(1) == m.group(2) == tid:
                         done = True
@@ -774,9 +816,19 @@ def _active_running_steps_indexed(records: list[dict[str, Any]]) -> list[tuple[i
     return active
 
 
-def _active_running_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _active_running_steps(
+    records: list[dict[str, Any]],
+    *,
+    compact_path: Path | str | None = None,
+    full_cache: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Return all RUNNING transcript steps whose background task ID has not completed."""
-    return [rec for _idx, rec in _active_running_steps_indexed(records)]
+    return [
+        rec
+        for _idx, rec in _active_running_steps_indexed(
+            records, compact_path=compact_path, full_cache=full_cache
+        )
+    ]
 
 
 def _originating_waiter_command_match(
@@ -1498,17 +1550,31 @@ def build_prompt_markdown(
     )
 
 
+def _scrub_diagnostic(text: str, max_chars: int = 400) -> str:
+    cleaned = _SCRUB_SECRET_RE.sub("[redacted]", text.strip())
+    if len(cleaned) > max_chars:
+        return cleaned[-max_chars:]
+    return cleaned
+
+
 def _extract_sandbox_reply(stdout: str) -> tuple[str | None, str | None, str]:
-    """Parse `scripts/opencode-sandbox ask` output -> (session_id, reply_file, reply_body)."""
-    session_m = _SESSION_ID_RE.search(stdout)
-    reply_file_m = _REPLY_FILE_RE.search(stdout)
-    marker = "--- reply ---\n"
-    if marker in stdout:
-        body = stdout.split(marker, 1)[1].strip()
-    elif "--- reply ---" in stdout:
-        body = stdout.split("--- reply ---", 1)[1].strip()
+    """Parse `scripts/opencode-sandbox ask` output -> (session_id, reply_file, reply_body).
+
+    Matches `session_id:` and `reply_file:` strictly in the header before the delimiter.
+    """
+    marker_re = re.compile(r"^--- reply ---\r?$", re.M)
+    matches = list(marker_re.finditer(stdout))
+    if matches:
+        # Use the header preceding the first standalone delimiter line, or if multiple delimiters appear
+        # (e.g., from an uncleaned tool_summary), locate the delimiter that immediately follows the header block.
+        m = matches[0]
+        header = stdout[: m.start()]
+        body = stdout[m.end() :].strip()
     else:
+        header = stdout
         body = ""
+    session_m = _SESSION_ID_RE.search(header)
+    reply_file_m = _REPLY_FILE_RE.search(header)
     return (
         session_m.group(1) if session_m else None,
         reply_file_m.group(1) if reply_file_m else None,
@@ -1517,8 +1583,10 @@ def _extract_sandbox_reply(stdout: str) -> tuple[str | None, str | None, str]:
 
 
 def _sanitize_reply_for_exchange(reply_body: str, reply_file: str | None) -> str:
-    """Neutralize accidental raw exchange markers and keep posted body within exchange.MAX_ENTRY_BYTES."""
-    safe = exchange.MARKER.sub(lambda m: " " + m.group(0), reply_body.strip())
+    """Normalize line endings, neutralize raw exchange markers (including line 1), and enforce byte budget."""
+    normalized = reply_body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    # Use non-whitespace Markdown quote prefix `> ` so exchange.post()'s `body.strip()` never un-neutralizes line 1.
+    safe = exchange.MARKER.sub(lambda m: "> " + m.group(0), normalized)
     encoded = safe.encode("utf-8")
     if len(encoded) <= exchange.MAX_ENTRY_BYTES:
         return safe
@@ -1535,10 +1603,17 @@ def _sanitize_reply_for_exchange(reply_body: str, reply_file: str | None) -> str
 def _extract_blocking_count(reply_body: str, mode: str) -> int | None:
     if mode != "REGRESSION_REVIEW":
         return None
-    if re.search(r"(?m)^\s*REGRESSION_REVIEW\s*:\s*CLEAN\b", reply_body):
-        return 0
-    m = _BLOCKING_COUNT_RE.search(reply_body)
-    return int(m.group(1)) if m else None
+    best_pos = -1
+    best_val: int | None = None
+    for m in _BLOCKING_COUNT_RE.finditer(reply_body):
+        if m.start() >= best_pos:
+            best_pos = m.start()
+            best_val = int(m.group(1))
+    for m in _CLEAN_VERDICT_RE.finditer(reply_body):
+        if m.start() >= best_pos:
+            best_pos = m.start()
+            best_val = 0
+    return best_val
 
 
 class ReviewBridge:
@@ -1681,6 +1756,18 @@ class ReviewBridge:
             self.note("released", job_id=tid, entry_id=cur.get("entry_id"), worker_pid=wpid, forced=force)
             return cur
 
+    def _mark_spawn_failed(self, job_id: str, expected_attempt: int, err: Exception) -> None:
+        with FileLock(self.job_lock_path(job_id)):
+            cur = read_json(self.job_path(job_id))
+            if not isinstance(cur, dict):
+                return
+            if cur.get("state") == "queued" and int(cur.get("attempt") or 1) == expected_attempt:
+                cur["state"] = "failed"
+                cur["worker_pid"] = None
+                cur["error"] = f"failed to spawn worker: {err}"
+                cur["finished_at"] = utc_now_iso()
+                atomic_json(self.job_path(job_id), cur)
+
     def retry(self, job_id: str) -> dict[str, Any]:
         """Re-dispatch a failed or auth_expired job without requiring a new exchange handoff."""
         with FileLock(self.state / BRIDGE_LOCK):
@@ -1710,7 +1797,18 @@ class ReviewBridge:
                 cur["finished_at"] = None
                 cur["retried_at"] = utc_now_iso()
                 atomic_json(self.job_path(job_id), cur)
-            pid = self._spawn_worker(job_id)
+            try:
+                pid = self._spawn_worker(job_id, attempt=new_attempt)
+            except Exception as err:
+                self._mark_spawn_failed(job_id, new_attempt, err)
+                self.note(
+                    "worker-spawn-failed",
+                    job_id=job_id,
+                    entry_id=cur.get("entry_id"),
+                    attempt=new_attempt,
+                    error=str(err),
+                )
+                raise BridgeError(f"failed to spawn worker for job {job_id}: {err}") from err
             latest = self._record_spawned_pid(job_id, pid, new_attempt) or cur
             self.note(
                 "retried",
@@ -1885,7 +1983,8 @@ class ReviewBridge:
             self.note("notify-waiter-skipped", reason="no-user-turn", entry_id=entry_id)
             return "no-user-turn"
         last_user = records[user_indices[-1]]
-        active_steps = _active_running_steps(records)
+        full_cache: dict[str, Any] = {}
+        active_steps = _active_running_steps(records, compact_path=Path(tpath), full_cache=full_cache)
         if active_steps:
             self.note(
                 "notify-waiter-skipped",
@@ -2026,7 +2125,10 @@ class ReviewBridge:
             or last_user["step_index"] != token["last_user_step_index"]
         ):
             return None
-        active = _active_running_steps_indexed(compact)
+        tpath = payload.get("transcriptPath")
+        if not isinstance(tpath, str) or not tpath:
+            return None
+        active = _active_running_steps_indexed(compact, compact_path=Path(tpath), full_cache=full_cache)
         if len(active) != 1:
             return None
         step_pos, running = active[0]
@@ -2042,9 +2144,6 @@ class ReviewBridge:
         if type(tail_step) is not int or tail_step <= run_idx:
             return None
         if not _originating_waiter_command_match(compact, step_pos, last_u_idx, expected_cmd, pre_step_idx=pre_idx):
-            return None
-        tpath = payload.get("transcriptPath")
-        if not isinstance(tpath, str) or not tpath:
             return None
         try:
             content = _resolve_antigravity_step_content(tpath, compact, step_pos, running, full_cache)
@@ -2254,7 +2353,7 @@ class ReviewBridge:
                     f"Antigravity transcript repeats handoff #{prior['entry_id']}'s response timestamp and digest"
                 )
 
-    def _spawn_worker(self, job_id: str) -> int | None:
+    def _spawn_worker(self, job_id: str, *, attempt: int | None = None) -> int | None:
         if self.worker_launcher is not None:
             return self.worker_launcher(job_id)
         log_path = self.job_dir(job_id) / "worker.log"
@@ -2271,6 +2370,8 @@ class ReviewBridge:
             "--job",
             job_id,
         ]
+        if attempt is not None:
+            cmd.extend(["--attempt", str(attempt)])
         worker_env = dict(os.environ)
         worker_env["PWD"] = str(self.root)
         with open(log_path, "ab") as log_fh:
@@ -2363,7 +2464,7 @@ class ReviewBridge:
                 return "background-work"
             waiter_token, waiter_turn = verified
         else:
-            active_steps = _active_running_steps(compact)
+            active_steps = _active_running_steps(compact, compact_path=Path(tpath), full_cache=full_cache)
             if active_steps:
                 self.note(
                     "deferred",
@@ -2507,7 +2608,18 @@ class ReviewBridge:
                 atomic_json(self.job_path(job_id), job)
             if waiter_identity is not None:
                 self._consume_notify_waiter(waiter_identity)
-            pid = self._spawn_worker(job_id)
+            try:
+                pid = self._spawn_worker(job_id, attempt=attempt)
+            except Exception as err:
+                self._mark_spawn_failed(job_id, attempt, err)
+                self.note(
+                    "worker-spawn-failed",
+                    job_id=job_id,
+                    entry_id=entry_id,
+                    attempt=attempt,
+                    error=str(err),
+                )
+                raise BridgeError(f"failed to spawn worker for job {job_id}: {err}") from err
             latest_job = self._record_spawned_pid(job_id, pid, attempt) or job
             self.note(
                 "queued",
@@ -2521,37 +2633,55 @@ class ReviewBridge:
             )
             return "queued"
 
-    def run_worker(self, job_id: str) -> dict[str, Any]:
+    def run_worker(self, job_id: str, *, expected_attempt: int | None = None) -> dict[str, Any]:
         """Run Seatbelt-isolated GPT review and publish reply to `agent-exchange.md` outside Seatbelt."""
         jpath = self.job_path(job_id)
+        my_pid = os.getpid()
         with FileLock(self.job_lock_path(job_id)):
             job = read_json(jpath)
             if not isinstance(job, dict):
                 raise BridgeError(f"job not found: {job_id}")
-            if job.get("state") not in ("queued", "running"):
-                raise BridgeError(f"job {job_id} is not runnable (state={job.get('state')!r})")
+            if job.get("state") != "queued":
+                raise BridgeError(f"job {job_id} is not queued (state={job.get('state')!r})")
             attempt = int(job.get("attempt") or 1)
+            if expected_attempt is not None and attempt != expected_attempt:
+                raise BridgeError(
+                    f"job {job_id} attempt mismatch (expected {expected_attempt}, found {attempt})"
+                )
             job["state"] = "running"
-            job["worker_pid"] = os.getpid()
+            job["worker_pid"] = my_pid
             job["started_at"] = utc_now_iso()
             atomic_json(jpath, job)
 
-        def _commit_terminal(updates: dict[str, Any]) -> dict[str, Any]:
+        def _owns_running_job(cur_job: Any) -> bool:
+            return (
+                isinstance(cur_job, dict)
+                and cur_job.get("state") == "running"
+                and int(cur_job.get("attempt") or 1) == attempt
+                and cur_job.get("worker_pid") == my_pid
+            )
+
+        def _commit_terminal(updates: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             with FileLock(self.job_lock_path(job_id)):
                 cur_job = read_json(jpath)
-                if not isinstance(cur_job, dict):
-                    return {**job, **updates}
-                if int(cur_job.get("attempt") or 1) != attempt:
-                    return cur_job
+                if not _owns_running_job(cur_job):
+                    return (cur_job if isinstance(cur_job, dict) else {**job, **updates}), False
                 cur_job.update(updates)
                 atomic_json(jpath, cur_job)
-                return cur_job
+                return cur_job, True
 
         entry_id = int(job["entry_id"])
+        expected_entry_sha = job.get("entry_sha256") if isinstance(job.get("entry_sha256"), str) else None
         mode = str(job["mode"])
         model = str(job.get("model") or DEFAULT_MODEL)
         prompt_file = str(job["prompt_file"])
         title = f"RBR Review #{entry_id} ({mode})"
+        result_json_path = self.job_dir(job_id) / f"sandbox-result-a{attempt}.json"
+        try:
+            if result_json_path.exists() or result_json_path.is_symlink():
+                result_json_path.unlink()
+        except OSError:
+            pass
         cmd = [
             str(self.sandbox_bin),
             "ask",
@@ -2560,6 +2690,8 @@ class ReviewBridge:
             title,
             "-m",
             model,
+            "--result-json",
+            str(result_json_path),
             prompt_file,
         ]
 
@@ -2577,100 +2709,198 @@ class ReviewBridge:
                     text=True,
                 )
         except Exception as err:
-            final = _commit_terminal(
+            final, committed = _commit_terminal(
                 {
                     "state": "failed",
                     "error": f"sandbox launch error: {err}",
                     "finished_at": utc_now_iso(),
                 }
             )
-            self.note("worker-failed", job_id=job_id, entry_id=entry_id, error=final.get("error"))
+            if committed:
+                self.note("worker-failed", job_id=job_id, entry_id=entry_id, error=final.get("error"))
+            else:
+                self.note("worker-aborted-stale", job_id=job_id, entry_id=entry_id, attempt=attempt, worker_pid=my_pid)
             return final
 
         stdout_raw = proc.stdout or ""
-        session_id, reply_file, reply_body = _extract_sandbox_reply(stdout_raw)
-        stdout_header = stdout_raw.split("--- reply ---", 1)[0]
         stderr_text = (proc.stderr or "").strip()
-        common = {
+        stderr_tail = _scrub_diagnostic(stderr_text) if stderr_text else None
+
+        result_json: dict[str, Any] | None = None
+        if result_json_path.is_file() and not result_json_path.is_symlink():
+            parsed_rj = read_json(result_json_path)
+            if isinstance(parsed_rj, dict):
+                result_json = parsed_rj
+
+        if result_json is not None:
+            session_id = result_json.get("session_id") if isinstance(result_json.get("session_id"), str) else None
+            reply_file = result_json.get("reply_file") if isinstance(result_json.get("reply_file"), str) else None
+            reply_body = ""
+            if reply_file:
+                replies_root = (self.root / "out" / "opencode-sandbox" / "replies").resolve()
+                cand = Path(reply_file) if Path(reply_file).is_absolute() else (self.root / reply_file)
+                if cand.exists() and not cand.is_symlink():
+                    try:
+                        resolved_cand = cand.resolve()
+                        if resolved_cand.is_relative_to(replies_root) and resolved_cand.is_file():
+                            reply_body = resolved_cand.read_text(encoding="utf-8", errors="replace").strip()
+                    except OSError:
+                        reply_body = ""
+            is_auth_expired = bool(result_json.get("auth_expired")) or (
+                (proc.returncode != 0 or not reply_body) and bool(_AUTH_ERROR_RE.search(stderr_text))
+            )
+        else:
+            session_id, reply_file, reply_body = _extract_sandbox_reply(stdout_raw)
+            stdout_header = stdout_raw.split("--- reply ---", 1)[0]
+            header_non_tool = "\n".join(
+                ln for ln in stdout_header.splitlines() if not ln.startswith("tool_summary:")
+            )
+            is_auth_expired = (proc.returncode != 0 or not reply_body) and bool(
+                _AUTH_ERROR_RE.search(stderr_text) or _AUTH_ERROR_RE.search(header_non_tool)
+            )
+
+        common: dict[str, Any] = {
             "session_id": session_id,
             "reply_file": reply_file,
             "returncode": proc.returncode,
         }
 
-        if (proc.returncode != 0 or not reply_body) and (
-            _AUTH_ERROR_RE.search(stderr_text) or _AUTH_ERROR_RE.search(stdout_header)
-        ):
-            final = _commit_terminal(
-                {
-                    **common,
-                    "state": "auth_expired",
-                    "error": "ChatGPT/OpenAI sign-in expired or revoked; run `./scripts/opencode-sandbox auth login`.",
-                    "finished_at": utc_now_iso(),
-                }
-            )
-            self.note("auth-expired", job_id=job_id, entry_id=entry_id, session_id=session_id)
+        if is_auth_expired:
+            if stderr_tail:
+                print(f"review-bridge worker auth_expired (rc={proc.returncode}): {stderr_tail}", file=sys.stderr)
+            updates: dict[str, Any] = {
+                **common,
+                "state": "auth_expired",
+                "error": "ChatGPT/OpenAI sign-in expired or revoked; run `./scripts/opencode-sandbox auth login`.",
+                "finished_at": utc_now_iso(),
+            }
+            if stderr_tail:
+                updates["stderr_tail"] = stderr_tail
+            final, committed = _commit_terminal(updates)
+            if committed:
+                self.note(
+                    "auth-expired",
+                    job_id=job_id,
+                    entry_id=entry_id,
+                    session_id=session_id,
+                    stderr_tail=stderr_tail,
+                )
+            else:
+                self.note("worker-aborted-stale", job_id=job_id, entry_id=entry_id, attempt=attempt, worker_pid=my_pid)
             return final
 
         if proc.returncode != 0 or not reply_body:
-            final = _commit_terminal(
-                {
-                    **common,
-                    "state": "failed",
-                    "error": (
-                        f"sandbox exited with code {proc.returncode}"
-                        + ("" if reply_body else " (empty reply)")
-                    ),
-                    "finished_at": utc_now_iso(),
-                }
-            )
-            self.note("worker-failed", job_id=job_id, entry_id=entry_id, returncode=proc.returncode)
-            return final
-
-        # Post GPT's reply outside Seatbelt via locked exchange.py (retry once on receipt-only revision bump).
-        safe_body = _sanitize_reply_for_exchange(reply_body, reply_file)
-        posted: dict[str, int] | None = None
-        last_err: str | None = None
-        for _attempt in range(2):
-            try:
-                cur = exchange.Exchange(self.exchange_file)
-                posted = exchange.post(
-                    self.exchange_file,
-                    self.history_file,
-                    exchange.REVIEWER,
-                    "no",
-                    cur.revision,
-                    safe_body,
-                )
-                break
-            except exchange.Changed as err:
-                last_err = str(err)
-                continue
-            except exchange.Rejected as err:
-                last_err = str(err)
-                break
-
-        if posted is None:
-            final = _commit_terminal(
-                {
-                    **common,
-                    "state": "failed",
-                    "error": f"could not post reply to agent-exchange.md: {last_err}",
-                    "finished_at": utc_now_iso(),
-                }
-            )
-            self.note("worker-post-failed", job_id=job_id, entry_id=entry_id, error=final.get("error"))
-            return final
-
-        blocking_count = _extract_blocking_count(reply_body, mode)
-        final = _commit_terminal(
-            {
+            if stderr_tail:
+                print(f"review-bridge worker failed (rc={proc.returncode}): {stderr_tail}", file=sys.stderr)
+            updates = {
                 **common,
-                "state": "reviewed",
-                "gpt_entry_id": posted["id"],
-                "blocking_count": blocking_count,
+                "state": "failed",
+                "error": (
+                    f"sandbox exited with code {proc.returncode}"
+                    + ("" if reply_body else " (empty reply)")
+                ),
                 "finished_at": utc_now_iso(),
             }
-        )
+            if stderr_tail:
+                updates["stderr_tail"] = stderr_tail
+            final, committed = _commit_terminal(updates)
+            if committed:
+                self.note(
+                    "worker-failed",
+                    job_id=job_id,
+                    entry_id=entry_id,
+                    returncode=proc.returncode,
+                    stderr_tail=stderr_tail,
+                )
+            else:
+                self.note("worker-aborted-stale", job_id=job_id, entry_id=entry_id, attempt=attempt, worker_pid=my_pid)
+            return final
+
+        # Post GPT's reply outside Seatbelt under job.lock -> exchange.lock after re-verifying ownership
+        # and that this job's gemini entry_id has not been superseded by a newer handoff.
+        safe_body = _sanitize_reply_for_exchange(reply_body, reply_file)
+        blocking_count = _extract_blocking_count(reply_body, mode)
+        with FileLock(self.job_lock_path(job_id)):
+            cur_job = read_json(jpath)
+            if not _owns_running_job(cur_job):
+                self.note(
+                    "worker-aborted-stale",
+                    job_id=job_id,
+                    entry_id=entry_id,
+                    attempt=attempt,
+                    worker_pid=my_pid,
+                    observed_state=cur_job.get("state") if isinstance(cur_job, dict) else None,
+                )
+                return cur_job if isinstance(cur_job, dict) else job
+
+            posted: dict[str, int] | None = None
+            last_err: str | None = None
+            superseded_msg: str | None = None
+            for _attempt in range(2):
+                try:
+                    cur_ex = exchange.Exchange(self.exchange_file)
+                    cur_impl = cur_ex.entries[exchange.IMPLEMENTER]
+                    cur_impl_id = int(cur_impl["id"])
+                    cur_impl_sha = hashlib.sha256(cur_impl["body"].encode("utf-8")).hexdigest()
+                    if cur_impl_id != entry_id or (expected_entry_sha and cur_impl_sha != expected_entry_sha):
+                        superseded_msg = (
+                            f"handoff #{entry_id} superseded before publish "
+                            f"(current gemini entry is #{cur_impl_id})"
+                        )
+                        break
+                    posted = exchange.post(
+                        self.exchange_file,
+                        self.history_file,
+                        exchange.REVIEWER,
+                        "no",
+                        cur_ex.revision,
+                        safe_body,
+                    )
+                    break
+                except exchange.Changed as err:
+                    last_err = str(err)
+                    continue
+                except exchange.Rejected as err:
+                    last_err = str(err)
+                    break
+
+            if superseded_msg is not None:
+                cur_job.update(
+                    {
+                        **common,
+                        "state": "failed",
+                        "error": superseded_msg,
+                        "finished_at": utc_now_iso(),
+                    }
+                )
+                atomic_json(jpath, cur_job)
+                self.note("worker-superseded", job_id=job_id, entry_id=entry_id, error=superseded_msg)
+                return cur_job
+
+            if posted is None:
+                cur_job.update(
+                    {
+                        **common,
+                        "state": "failed",
+                        "error": f"could not post reply to agent-exchange.md: {last_err}",
+                        "finished_at": utc_now_iso(),
+                    }
+                )
+                atomic_json(jpath, cur_job)
+                self.note("worker-post-failed", job_id=job_id, entry_id=entry_id, error=cur_job.get("error"))
+                return cur_job
+
+            cur_job.update(
+                {
+                    **common,
+                    "state": "reviewed",
+                    "gpt_entry_id": posted["id"],
+                    "blocking_count": blocking_count,
+                    "finished_at": utc_now_iso(),
+                }
+            )
+            atomic_json(jpath, cur_job)
+
         self.note(
             "reviewed",
             job_id=job_id,
@@ -2679,7 +2909,7 @@ class ReviewBridge:
             gpt_entry_id=posted["id"],
             blocking_count=blocking_count,
         )
-        return final
+        return cur_job
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2703,6 +2933,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_worker = sub.add_parser("worker")
     p_worker.add_argument("--job", required=True)
+    p_worker.add_argument("--attempt", type=int, default=None)
 
     p_release = sub.add_parser("release")
     p_release.add_argument("--job", default=None)
@@ -2749,7 +2980,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(bridge.retry(args.job), indent=2))
             return 0
         if args.command == "worker":
-            res = bridge.run_worker(args.job)
+            res = bridge.run_worker(args.job, expected_attempt=args.attempt)
             print(json.dumps(res, indent=2))
             return 0 if res.get("state") == "reviewed" else 1
     except Exception as err:
