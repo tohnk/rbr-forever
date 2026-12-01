@@ -461,10 +461,103 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
             .project_replay_frames_continuous(&frames, t, init_d)
             .expect("track-88_M legacy CFH projection");
         assert!(
-            (proj.distance_m - 257.322).abs() < 5.0,
+            (proj.distance_m - 257.322).abs() < 2.0,
             "legacy unflagged track-88_M CFH near Start must stay at ~257.32 m, not jump to 9.86 m, got {:.3} m",
             proj.distance_m
         );
+    }
+
+    // 8. Shipped Bergheim (`Maps/151-Bergheim/track-151_O`): long-arc CFH recovery onto `693.593 m`
+    //    from `prev = 767.442 m` (`73.85 m` delta, catches `±60 m` endpoint clipping at `707.442 m`)
+    //    AND `prev = 752.0 m` (`58.4 m` delta, catches `±45 m` endpoint clipping at `707.0 m`),
+    //    plus Lap 2 long-arc recovery `1290.0 m -> 1216.674 m`, in BOTH flagged (`0x80`) and
+    //    legacy unflagged (`0x00`) modes!
+    if !bergheim_dl.is_empty() {
+        let init_d = bergheim_dl.samples().first().map_or(0.0, |s| s.distance_m);
+        for &(pre_arc, rec_arc) in &[
+            (767.442_f32, 693.593_f32),
+            (752.0_f32, 693.593_f32),
+            (1290.0_f32, 1216.674_f32),
+        ] {
+            let (p_pre, _) = bergheim_dl.sample_at_distance(pre_arc).unwrap();
+            let (p_rec, _) = bergheim_dl.sample_at_distance(rec_arc).unwrap();
+            assert!(
+                p_pre.distance(p_rec) > 25.0,
+                "Bergheim {pre_arc} -> {rec_arc} test requires >25 m 3D jump, got {:.3} m",
+                p_pre.distance(p_rec)
+            );
+            let mut base_frames = Vec::new();
+            let mut t = 0.0_f32;
+            let mut d = init_d;
+            while d < pre_arc {
+                let (p, _) = bergheim_dl.sample_at_distance(d).unwrap();
+                base_frames.push(ReplayFrame {
+                    time_s: t,
+                    car_origin_phys: (p + cog_height).to_array(),
+                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    speed_kmh: 50.0,
+                    engine_rpm: 3000.0,
+                    gear_idx: 2,
+                    surface_id: 0,
+                    flags: 0,
+                    throttle: 0.5,
+                    brake: 0.0,
+                    steer: 0.0,
+                    handbrake: 0.0,
+                    wheel_steer: [0.0; 4],
+                    wheel_spin: [0.0; 4],
+                    wheel_jounce: [0.0; 4],
+                });
+                d = (d + 5.0).min(pre_arc);
+                t += 1.0 / 30.0;
+            }
+            base_frames.push(ReplayFrame {
+                time_s: t,
+                car_origin_phys: (p_pre + cog_height).to_array(),
+                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                speed_kmh: 5.0,
+                engine_rpm: 1500.0,
+                gear_idx: 1,
+                surface_id: 0,
+                flags: 0,
+                throttle: 0.0,
+                brake: 1.0,
+                steer: 0.0,
+                handbrake: 0.0,
+                wheel_steer: [0.0; 4],
+                wheel_spin: [0.0; 4],
+                wheel_jounce: [0.0; 4],
+            });
+            let cfh_t = t + 1.0 / 30.0;
+            for flag in [REPLAY_FLAG_RESET_ON_TRACK, 0u8] {
+                let mut frames = base_frames.clone();
+                frames.push(ReplayFrame {
+                    time_s: cfh_t,
+                    car_origin_phys: (p_rec + cog_height).to_array(),
+                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    speed_kmh: 0.0,
+                    engine_rpm: 1200.0,
+                    gear_idx: 1,
+                    surface_id: 0,
+                    flags: flag,
+                    throttle: 0.0,
+                    brake: 0.0,
+                    steer: 0.0,
+                    handbrake: 0.0,
+                    wheel_steer: [0.0; 4],
+                    wheel_spin: [0.0; 4],
+                    wheel_jounce: [0.0; 4],
+                });
+                let (proj, _) = bergheim_dl
+                    .project_replay_frames_continuous(&frames, cfh_t, init_d)
+                    .expect("Bergheim long-arc CFH projection");
+                assert!(
+                    (proj.distance_m - rec_arc).abs() < 1.0,
+                    "Bergheim CFH {pre_arc:.1} -> {rec_arc:.3} (flag=0x{flag:02x}) must land on true centerline (not clipped window endpoint), got {:.3} m",
+                    proj.distance_m
+                );
+            }
+        }
     }
 }
 

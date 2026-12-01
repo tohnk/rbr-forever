@@ -432,12 +432,7 @@ impl DrivelineTrack {
             if f.is_reset_to_start() {
                 proj = self.project_first_pass(pos, initial_dist_m);
             } else if f.is_reset_on_track() {
-                let local = self.project_continuous(pos, proj, 60.0, 60.0);
-                proj = if local.lateral_offset_m <= 15.0 {
-                    local
-                } else {
-                    self.project(pos, None)
-                };
+                proj = self.project_on_track_recovery(pos, proj);
             } else if move_m > 25.0 {
                 proj = self.reanchor_after_unflagged_jump(pos, proj, start_pos, initial_dist_m);
             } else {
@@ -450,16 +445,105 @@ impl DrivelineTrack {
         Some((proj, prev_pos))
     }
 
+    /// Projects an on-track recovery pose (`pos_phys`, e.g. Call for Help or spectator reset)
+    /// onto the genuine driveline pass closest in arc length to `prev`.
+    ///
+    /// Unlike a fixed-width clamped window (`project_continuous(pos, prev, W, W)`), which can
+    /// accept an artificial boundary endpoint `prev ± W` whenever the true recovery point sits
+    /// just outside `±W` (e.g. Bergheim `767.442 -> 693.593 m`, where `707.442 m` has `13.463 m`
+    /// horizontal error `< 15 m` while the true centerline at `693.593 m` has `0.000 m`), this
+    /// scans all genuine centerline passes within `2.0 m` (weighted 3D distance) of the global
+    /// optimum, collapses each contiguous pass to its true local minimum, and chooses the pass
+    /// closest in arc length to `prev.distance_m`.
+    #[must_use]
+    pub fn project_on_track_recovery(
+        &self,
+        pos_phys: Vec3,
+        prev: DrivelineProjection,
+    ) -> DrivelineProjection {
+        let global = self.project(pos_phys, None);
+        if self.samples.len() < 2
+            || !pos_phys.is_finite()
+            || !prev.distance_m.is_finite()
+            || global.lateral_offset_m > 15.0
+        {
+            return global;
+        }
+        let gd = pos_phys - global.nearest_point;
+        let global_w = (gd.x * gd.x + gd.y * gd.y + 0.35 * gd.z * gd.z).sqrt();
+        // Match only genuine overlapping passes of the same physical road location (e.g. Bergheim
+        // Lap 1 vs Lap 2) while rejecting distinct parallel hairpin legs and window endpoints.
+        let enter_w = global_w + 2.0;
+        let exit_w = global_w + 6.0;
+
+        let seg_count = self.samples.len() - 1;
+        let mut best_overall: Option<DrivelineProjection> = None;
+        let mut best_arc_delta = f32::INFINITY;
+
+        let mut in_pass = false;
+        let mut pass_best_w_sq = f32::INFINITY;
+        let mut pass_best_seg = 0usize;
+
+        let mut flush_pass = |seg: usize| {
+            let cand = self.project_range_clamped(
+                pos_phys,
+                seg,
+                seg + 1,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+            );
+            let arc_delta = (cand.distance_m - prev.distance_m).abs();
+            if arc_delta < best_arc_delta {
+                best_arc_delta = arc_delta;
+                best_overall = Some(cand);
+            }
+        };
+
+        for i in 0..seg_count {
+            let a = self.samples[i];
+            let b = self.samples[i + 1];
+            let ab = b.position - a.position;
+            let ab_len_sq = ab.length_squared();
+            let t = if ab_len_sq > 1e-6 {
+                ((pos_phys - a.position).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pt = a.position + ab * t;
+            let diff = pos_phys - pt;
+            let w_sq = diff.x * diff.x + diff.y * diff.y + 0.35 * diff.z * diff.z;
+            let w = w_sq.sqrt();
+            if !in_pass {
+                if w <= enter_w {
+                    in_pass = true;
+                    pass_best_w_sq = w_sq;
+                    pass_best_seg = i;
+                }
+            } else if w > exit_w {
+                flush_pass(pass_best_seg);
+                in_pass = false;
+                pass_best_w_sq = f32::INFINITY;
+            } else if w_sq < pass_best_w_sq {
+                pass_best_w_sq = w_sq;
+                pass_best_seg = i;
+            }
+        }
+        if in_pass {
+            flush_pass(pass_best_seg);
+        }
+
+        best_overall.unwrap_or(global)
+    }
+
     /// Re-anchors an unflagged `> 25 m` pose jump:
-    /// 1. Check the active arc (`±60 m` around `prev`) FIRST so an on-track Call-for-Help
-    ///    recovery whose destination happens to lie near stage Start (e.g. `track-88_M` at
-    ///    `257.322 m`, `12.1 m` from spawn, even after drifting inside the adjacent curve) or on a
-    ///    later lap (`Bergheim` Lap 2 at `1216.674 m`) retains its destination arc instead of
-    ///    snapping back to Start.
-    ///    Only prefer Start over a valid active-arc match if the car landed directly on the exact
-    ///    spawn pose (`< 1.0 m` from `start_pos` and strictly > 2 m closer to Start than to `prev`).
-    /// 2. Else if within `15 m` of `start_pos` -> anchor on Start / Lap 1 (`project_first_pass`).
-    /// 3. Else -> global projection.
+    /// 1. Exact landing on stage Start (`< 1.5 m` from frame-0 spawn) -> anchor on Start / Lap 1
+    ///    (`project_first_pass`).
+    /// 2. Otherwise project via [`Self::project_on_track_recovery`] onto the genuine centerline
+    ///    pass closest in arc length to `prev` (never accepting a clamped window endpoint, so
+    ///    Bergheim `767.442 -> 693.593 m`, Bergheim Lap 2 `1216.674 m`, and `track-88_M`
+    ///    `303.929 -> 257.322 m` all land on their exact recovery centerline).
+    /// 3. If the recovered pass jumped `> 200 m` away from `prev` and landed within `15 m` of
+    ///    `start_pos` (approximate near-Start respawn), anchor on Start / Lap 1.
     #[must_use]
     pub fn reanchor_after_unflagged_jump(
         &self,
@@ -473,18 +557,14 @@ impl DrivelineTrack {
         } else {
             f32::INFINITY
         };
-        let local = self.project_continuous(pos_phys, prev, 60.0, 60.0);
-        if local.lateral_offset_m <= 15.0 {
-            if dist_to_start < 1.0 && dist_to_start + 2.0 < local.lateral_offset_m {
-                return self.project_first_pass(pos_phys, initial_dist_m);
-            }
-            return local;
+        if dist_to_start < 1.5 {
+            return self.project_first_pass(pos_phys, initial_dist_m);
         }
-        if dist_to_start <= 15.0 {
-            self.project_first_pass(pos_phys, initial_dist_m)
-        } else {
-            self.project(pos_phys, None)
+        let rec = self.project_on_track_recovery(pos_phys, prev);
+        if (rec.distance_m - prev.distance_m).abs() > 200.0 && dist_to_start <= 15.0 {
+            return self.project_first_pass(pos_phys, initial_dist_m);
         }
+        rec
     }
 
     /// Walks a sequence of positions chronologically from `initial_dist_m` to recover the

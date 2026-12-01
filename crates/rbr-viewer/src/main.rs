@@ -2719,14 +2719,9 @@ fn advance_replay_tv_projection(
     let pose_reset_start = (pose_flags & rbr_formats::replay::REPLAY_FLAG_RESET_TO_START) != 0;
     let pose_reset_track = (pose_flags & rbr_formats::replay::REPLAY_FLAG_RESET_ON_TRACK) != 0;
 
-    let project_on_track_reset = |pos: Vec3, prev: Option<DrivelineProjection>| {
-        if let Some(p) = prev {
-            let local = driveline.project_continuous(pos, p, 60.0, 60.0);
-            if local.lateral_offset_m <= 15.0 {
-                return local;
-            }
-        }
-        driveline.project(pos, None)
+    let project_on_track_reset = |pos: Vec3, prev: Option<DrivelineProjection>| match prev {
+        Some(p) => driveline.project_on_track_recovery(pos, p),
+        None => driveline.project(pos, None),
     };
 
     if discontinuity {
@@ -2749,34 +2744,46 @@ fn advance_replay_tv_projection(
         return (proj, true);
     }
 
-    // Check explicit reset markers on the current sampled pose AND any recorded frames crossed
-    // inside `(prev_time_s, current_time_s]` (handles low-FPS / fast-forward steps that skip over
-    // the exact reset frame timestamp).
-    let mut saw_reset_start = pose_reset_start;
-    let mut saw_reset_track = pose_reset_track;
+    // Check explicit reset markers on any recorded frames crossed inside `(prev_time_s,
+    // current_time_s]` in chronological order, then let an explicit flag on the final sampled pose
+    // override (handles low-FPS / fast-forward steps that skip over the exact reset frame).
+    #[derive(Clone, Copy)]
+    enum CrossedReset {
+        Start,
+        OnTrack,
+    }
+    let mut crossed_reset: Option<CrossedReset> = None;
     if current_time_s > prev_time_s && !frames.is_empty() {
         let lo = frames.partition_point(|f| f.time_s <= prev_time_s);
         let hi = frames.partition_point(|f| f.time_s <= current_time_s);
         for f in &frames[lo..hi] {
             if f.is_reset_to_start() {
-                saw_reset_start = true;
+                crossed_reset = Some(CrossedReset::Start);
             } else if f.is_reset_on_track() {
-                saw_reset_track = true;
+                crossed_reset = Some(CrossedReset::OnTrack);
             }
         }
     }
-
-    if saw_reset_start {
-        let proj = driveline.project_first_pass(car_pos_phys, init_dist);
-        *prev_proj = Some(proj);
-        *prev_car_pos = Some(car_pos_phys);
-        return (proj, true);
+    if pose_reset_start {
+        crossed_reset = Some(CrossedReset::Start);
+    } else if pose_reset_track {
+        crossed_reset = Some(CrossedReset::OnTrack);
     }
-    if saw_reset_track {
-        let proj = project_on_track_reset(car_pos_phys, *prev_proj);
-        *prev_proj = Some(proj);
-        *prev_car_pos = Some(car_pos_phys);
-        return (proj, true);
+
+    match crossed_reset {
+        Some(CrossedReset::Start) => {
+            let proj = driveline.project_first_pass(car_pos_phys, init_dist);
+            *prev_proj = Some(proj);
+            *prev_car_pos = Some(car_pos_phys);
+            return (proj, true);
+        }
+        Some(CrossedReset::OnTrack) => {
+            let proj = project_on_track_reset(car_pos_phys, *prev_proj);
+            *prev_proj = Some(proj);
+            *prev_car_pos = Some(car_pos_phys);
+            return (proj, true);
+        }
+        None => {}
     }
 
     let step_move = prev_car_pos.map_or(0.0, |p| {
@@ -9963,6 +9970,170 @@ mod tests {
                     "Bergheim Lap 2 CFH seek must select Lap 2 TV camera"
                 );
             }
+
+            // (B2) Bergheim long-arc CFH onto `693.593 m` from `767.442 m` (`73.85 m` delta,
+            //      catches `±60 m` endpoint clipping onto `707.442 m` / camera `39119`!) AND from
+            //      `752.0 m` (`58.4 m` delta, catches `±45 m` endpoint clipping!), asserting the
+            //      authored TV camera (`39118`) and eye position on the VERY FIRST recovered frame
+            //      at 10 Hz playback (3 recorded 30 Hz frames per update) and on seek!
+            let (p_693, tan_693) = berg_dl.sample_at_distance(693.593).unwrap();
+            let mut b693_ref = rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(
+                Some(&berg_dls),
+                &berg_dl,
+            );
+            let tv_693 = b693_ref.evaluate(
+                693.593,
+                p_693 + glam::Vec3::new(0.0, 0.0, 0.45),
+                glam::Vec3::ZERO,
+                0.0,
+            );
+            b693_ref.reset();
+            let tv_707 = b693_ref.evaluate(
+                707.442,
+                p_693 + glam::Vec3::new(0.0, 0.0, 0.45),
+                glam::Vec3::ZERO,
+                0.0,
+            );
+            assert_ne!(
+                tv_693.active_cam_id, tv_707.active_cam_id,
+                "693.593 m and clipped 707.442 m must belong to distinct Bergheim TV camera zones"
+            );
+            assert!(
+                tv_693.eye_render.distance(tv_707.eye_render) > 40.0,
+                "693.593 m vs clipped 707.442 m TV cameras must have >40 m eye separation"
+            );
+
+            for &pre_arc in &[767.442_f32, 752.0_f32] {
+                let (p_pre, _) = berg_dl.sample_at_distance(pre_arc).unwrap();
+                assert!(
+                    p_pre.distance(p_693) > 25.0,
+                    "Bergheim {pre_arc} -> 693.593 requires >25 m 3D jump, got {:.3} m",
+                    p_pre.distance(p_693)
+                );
+                let mut f30 = Vec::new();
+                let mut t = 0.0_f32;
+                let mut d = init_d;
+                while d < pre_arc {
+                    f30.push(frame_at(t, berg_dl.sample_at_distance(d).unwrap().0, 45.0, 0));
+                    d = (d + 5.0).min(pre_arc);
+                    t += 1.0 / 30.0;
+                }
+                f30.push(frame_at(t, p_pre, 5.0, 0));
+                let cfh_t = t + 1.0 / 30.0;
+
+                for flag in [rbr_formats::replay::REPLAY_FLAG_RESET_ON_TRACK, 0u8] {
+                    let mut frames = f30.clone();
+                    frames.push(frame_at(cfh_t, p_693, 0.0, flag));
+                    for k in 1..=4 {
+                        frames.push(frame_at(
+                            cfh_t + (k as f32) / 30.0,
+                            p_693 + tan_693 * (0.05 * k as f32),
+                            2.0,
+                            0,
+                        ));
+                    }
+                    let rec = rbr_formats::replay::ReplayRecording {
+                        header: rbr_formats::replay::ReplayHeader {
+                            stage_spec: "Maps/151-Bergheim/track-151_O".to_string(),
+                            car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                            physics_pack: "default".to_string(),
+                            stage_time_s: cfh_t + 4.0 / 30.0,
+                            penalties_s: 0.0,
+                            sample_hz: 30.0,
+                        },
+                        frames,
+                    };
+                    let mut b693_app =
+                        make_replay_app("track-151_O", berg_dl.clone(), &berg_dls, rec);
+
+                    // 1. 10 Hz live playback (`dt = 0.10 s`, 3 recorded frames per update): check
+                    //    the VERY FIRST recovered frame!
+                    {
+                        let rrig = b693_app.replay_rig.as_mut().unwrap();
+                        rrig.player.time_s = cfh_t - 0.025;
+                        rrig.replay_just_seeked = true;
+                    }
+                    b693_app.update_frame(0.0);
+                    let pre_d = b693_app
+                        .replay_rig
+                        .as_ref()
+                        .unwrap()
+                        .tv_driveline_proj
+                        .unwrap()
+                        .distance_m;
+                    assert!(
+                        (pre_d - pre_arc).abs() < 2.0,
+                        "Bergheim pre-CFH anchor must sit at ~{pre_arc:.1} m, got {pre_d:.3} m"
+                    );
+                    b693_app.update_frame(0.10);
+                    let first_d = b693_app
+                        .replay_rig
+                        .as_ref()
+                        .unwrap()
+                        .tv_driveline_proj
+                        .unwrap()
+                        .distance_m;
+                    assert!(
+                        (first_d - 693.593).abs() < 2.0,
+                        "Bergheim {pre_arc:.1} -> 693.593 FIRST recovered 10 Hz frame (flag=0x{flag:02x}) must project to ~693.59 m (not clipped endpoint), got {first_d:.3} m"
+                    );
+                    assert!(
+                        b693_app.camera.eye.distance(tv_693.eye_render) < 1.0,
+                        "Bergheim {pre_arc:.1} -> 693.593 FIRST recovered 10 Hz frame (flag=0x{flag:02x}) must select camera {} (eye error {:.3} m)",
+                        tv_693.active_cam_id,
+                        b693_app.camera.eye.distance(tv_693.eye_render)
+                    );
+
+                    // 2. First-frame step landing directly ON the reset timestamp (`cfh_t + 0.005`):
+                    {
+                        let rrig = b693_app.replay_rig.as_mut().unwrap();
+                        rrig.player.time_s = cfh_t - 0.025;
+                        rrig.replay_just_seeked = true;
+                    }
+                    b693_app.update_frame(0.0);
+                    b693_app.update_frame(0.030);
+                    let exact_d = b693_app
+                        .replay_rig
+                        .as_ref()
+                        .unwrap()
+                        .tv_driveline_proj
+                        .unwrap()
+                        .distance_m;
+                    assert!(
+                        (exact_d - 693.593).abs() < 1.0,
+                        "Bergheim {pre_arc:.1} -> 693.593 exact reset frame (flag=0x{flag:02x}) must project to 693.593 m, got {exact_d:.3} m"
+                    );
+                    assert!(
+                        b693_app.camera.eye.distance(tv_693.eye_render) < 1.0,
+                        "Bergheim {pre_arc:.1} -> 693.593 exact reset frame (flag=0x{flag:02x}) must select camera {}",
+                        tv_693.active_cam_id
+                    );
+
+                    // 3. Direct seek to `cfh_t + 0.075` (after `0x80` bit clears on sampled frame):
+                    {
+                        let rrig = b693_app.replay_rig.as_mut().unwrap();
+                        rrig.player.time_s = cfh_t + 0.075;
+                        rrig.replay_just_seeked = true;
+                    }
+                    b693_app.update_frame(0.0);
+                    let seek_d = b693_app
+                        .replay_rig
+                        .as_ref()
+                        .unwrap()
+                        .tv_driveline_proj
+                        .unwrap()
+                        .distance_m;
+                    assert!(
+                        (seek_d - 693.593).abs() < 2.0,
+                        "Bergheim {pre_arc:.1} -> 693.593 post-reset seek (flag=0x{flag:02x}) must project to ~693.59 m, got {seek_d:.3} m"
+                    );
+                    assert!(
+                        b693_app.camera.eye.distance(tv_693.eye_render) < 1.0,
+                        "Bergheim {pre_arc:.1} -> 693.593 post-reset seek (flag=0x{flag:02x}) must select camera {}",
+                        tv_693.active_cam_id
+                    );
+                }
+            }
         }
 
         // --- Part C: Shipped `Maps/track-88_M` (`A9`):
@@ -10047,15 +10218,19 @@ mod tests {
         }
 
         // (C2) Explicit `REPLAY_FLAG_RESET_TO_START` respawn across overlapping Start/Finish
-        //      (`505.7 m -> 9.859 m`, only `5.68 m` in 3D space!):
+        //      (`505.7 m -> 9.859 m`, only `5.68 m` in 3D space!) at 30 Hz cadence, tested at
+        //      `respawn_t + 0.075` AFTER the sampled frame's `0x40` bit has cleared so BOTH the
+        //      live crossed-frame scan (`frames[lo..hi]`) AND seek-prefix scan
+        //      (`project_replay_frames_continuous`) are independently required:
         {
+            let (_, tan_88_start) = t88_dl.sample_at_distance(9.859).unwrap();
             let mut f = Vec::new();
             let mut t = 0.0_f32;
             let mut d = 9.859_f32;
             while d <= 505.7 {
                 f.push(frame_at(t, t88_dl.sample_at_distance(d).unwrap().0, 45.0, 0));
-                d += 4.0;
-                t += 0.25;
+                d += 1.0;
+                t += 1.0 / 30.0;
             }
             let respawn_t = t;
             f.push(frame_at(
@@ -10064,24 +10239,37 @@ mod tests {
                 0.0,
                 rbr_formats::replay::REPLAY_FLAG_RESET_TO_START,
             ));
-            f.push(frame_at(respawn_t + 0.25, p_88_start, 2.0, 0));
+            for k in 1..=4 {
+                f.push(frame_at(
+                    respawn_t + (k as f32) / 30.0,
+                    p_88_start + tan_88_start * (0.05 * k as f32),
+                    2.0,
+                    0,
+                ));
+            }
             let rec = rbr_formats::replay::ReplayRecording {
                 header: rbr_formats::replay::ReplayHeader {
                     stage_spec: "Maps/track-88_M".to_string(),
                     car_path: "Cars/XSARA/XSARA.sgc".to_string(),
                     physics_pack: "default".to_string(),
-                    stage_time_s: respawn_t + 0.25,
+                    stage_time_s: respawn_t + 4.0 / 30.0,
                     penalties_s: 0.0,
-                    sample_hz: 4.0,
+                    sample_hz: 30.0,
                 },
                 frames: f,
             };
+            // Precondition: at `respawn_t + 0.075`, `sample_at` no longer carries `0x40`!
+            assert!(
+                !rec.sample_at(respawn_t + 0.075)
+                    .unwrap()
+                    .is_reset_to_start(),
+                "C2 probe timestamp must sit after the sampled 0x40 flag clears"
+            );
             let mut app88_r = make_replay_app("track-88_M", t88_dl.clone(), &t88_dls, rec);
             {
                 let rrig = app88_r.replay_rig.as_mut().unwrap();
-                // Start before the `0.25 s` interval midpoint (`t = 0.20 < 0.5`) so `sample_at`
-                // stays on pre-respawn `~505.7 m` before live playback crosses `respawn_t`.
-                rrig.player.time_s = respawn_t - 0.20;
+                // Start before the 30 Hz snap midpoint (`respawn_t - 0.025`), still at `~505.7 m`.
+                rrig.player.time_s = respawn_t - 0.025;
                 rrig.replay_just_seeked = true;
             }
             app88_r.update_frame(0.0);
@@ -10096,9 +10284,9 @@ mod tests {
                 pre_respawn_d > 480.0,
                 "pre-respawn frame must stay near ~505.7 m before crossing respawn_t, got {pre_respawn_d:.3} m"
             );
-            for _ in 0..18 {
-                app88_r.update_frame(1.0 / 60.0);
-            }
+            // Single coarse 10 Hz live step jumps across `respawn_t` directly to `respawn_t + 0.075`
+            // (where `pose_flags == 0`), exercising the live crossed-frame scan independently!
+            app88_r.update_frame(0.10);
             let live_d = app88_r
                 .replay_rig
                 .as_ref()
@@ -10108,11 +10296,13 @@ mod tests {
                 .distance_m;
             assert!(
                 (live_d - 9.859).abs() < 5.0,
-                "explicit REPLAY_FLAG_RESET_TO_START across 5.68 m loop gap must re-anchor to ~9.86 m in live playback, got {live_d:.3} m"
+                "explicit REPLAY_FLAG_RESET_TO_START across 5.68 m loop gap must re-anchor to ~9.86 m in live 10 Hz playback after 0x40 clears, got {live_d:.3} m"
             );
+            // Direct seek to `respawn_t + 0.075` (where `pose_flags == 0`), exercising the
+            // seek-prefix `project_replay_frames_continuous` Start handler independently!
             {
                 let rrig = app88_r.replay_rig.as_mut().unwrap();
-                rrig.player.time_s = respawn_t + 0.10;
+                rrig.player.time_s = respawn_t + 0.075;
                 rrig.replay_just_seeked = true;
             }
             app88_r.update_frame(0.0);
@@ -10125,7 +10315,7 @@ mod tests {
                 .distance_m;
             assert!(
                 (seek_d - 9.859).abs() < 5.0,
-                "explicit REPLAY_FLAG_RESET_TO_START across 5.68 m loop gap must re-anchor to ~9.86 m on seek, got {seek_d:.3} m"
+                "explicit REPLAY_FLAG_RESET_TO_START across 5.68 m loop gap must re-anchor to ~9.86 m on seek after 0x40 clears, got {seek_d:.3} m"
             );
         }
 
