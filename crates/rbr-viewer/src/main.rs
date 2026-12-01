@@ -45,8 +45,8 @@ use rbr_formats::replay::{
 use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
-    BannerKind, DeterministicReplayConfig, DrivelineTrack, ReplayPlayer, ReplayPose,
-    ReplayRecorder, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
+    BannerKind, DeterministicReplayConfig, DrivelineProjection, DrivelineTrack, ReplayPlayer,
+    ReplayPose, ReplayRecorder, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
     TracksideTvCameraController, UdpTelemetryBroadcaster, format_stage_time,
     simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
@@ -407,7 +407,7 @@ struct ReplayRig {
     stage_name: String,
     player: ReplayPlayer,
     driveline: DrivelineTrack,
-    tv_driveline_hint: Option<usize>,
+    tv_driveline_proj: Option<DrivelineProjection>,
     tv_cam: TracksideTvCameraController,
     audio: Option<AudioEngine>,
     surface_db: SurfaceDatabase,
@@ -1306,7 +1306,7 @@ fn build_replay_scene_from_recording(
             stage_name,
             player: ReplayPlayer::new(rec, true),
             driveline,
-            tv_driveline_hint: None,
+            tv_driveline_proj: None,
             tv_cam,
             audio,
             surface_db: SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default(),
@@ -2191,16 +2191,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .samples()
                     .first()
                     .map_or(0.0, |s| s.distance_m);
-                let hint = rrig.driveline.project_trajectory_hint(
-                    rrig.player
-                        .recording
-                        .frames
-                        .iter()
-                        .take_while(|f| f.time_s <= mid_t)
-                        .map(|f| Vec3::from(f.car_origin_phys)),
-                    init_dist,
-                );
-                let dist_m = rrig.driveline.project(car_pos_phys, hint).distance_m;
+                let proj = rrig
+                    .driveline
+                    .project_trajectory_continuous(
+                        rrig.player
+                            .recording
+                            .frames
+                            .iter()
+                            .take_while(|f| f.time_s <= mid_t)
+                            .map(|f| Vec3::from(f.car_origin_phys)),
+                        init_dist,
+                    )
+                    .map_or_else(
+                        || rrig.driveline.project(car_pos_phys, None),
+                        |prev| rrig.driveline.project_continuous(car_pos_phys, prev, 15.0, 25.0),
+                    );
+                let dist_m = proj.distance_m;
                 let tv = rrig.tv_cam.evaluate(dist_m, car_pos_phys, Vec3::ZERO, 1.0);
                 eprintln!(
                     "TV camera active: cam_id={} zone={}/{} fov={:.1} deg (authored_dls={})",
@@ -2314,6 +2320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut pacenotes_called = Vec::<String>::new();
         let mut drive_test_effect_frames: Vec<([WheelEffectInput; 4], f32)> = Vec::new();
         let capture_effects = cli.screenshot.is_some();
+        let mut drive_test_recorded_finish = false;
 
         for step in 0..total_steps {
             let mut inp = driveline_autopilot(rig);
@@ -2371,8 +2378,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ));
                 }
                 let events = rig.session.update(&rig.sim.state, &inp, dt_60);
-                rig.recorder
-                    .record_step(rig.session.race_time_s, &rig.sim.state, &inp, dt_60);
+                if matches!(rig.session.phase, StagePhase::Running) {
+                    rig.recorder
+                        .record_step(rig.session.race_time_s, &rig.sim.state, &inp, dt_60);
+                } else if !drive_test_recorded_finish
+                    && let StagePhase::Finished(res) = &rig.session.phase
+                {
+                    drive_test_recorded_finish = true;
+                    rig.recorder
+                        .record_final_step(res.raw_time_s, &rig.sim.state, &inp);
+                }
                 for ev in &events {
                     if let StageEvent::PaceNoteAudio { label, clips } = ev {
                         pacenotes_called.push(format!("{label} ({} clips)", clips.len()));
@@ -2463,14 +2478,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bytes.len(),
                 );
             } else {
-                rig.recorder.record_final_step(
-                    rig.session.race_time_s,
-                    &rig.sim.state,
-                    &rig.last_inputs,
-                );
-                let rec = rig
-                    .recorder
-                    .finish(rig.session.race_time_s, rig.session.penalties_s);
+                if !drive_test_recorded_finish && matches!(rig.session.phase, StagePhase::Running) {
+                    rig.recorder.record_final_step(
+                        rig.session.race_time_s,
+                        &rig.sim.state,
+                        &rig.last_inputs,
+                    );
+                }
+                let (final_raw_s, final_penalties_s) = match &rig.session.phase {
+                    StagePhase::Finished(res) => (res.raw_time_s, res.penalties_s),
+                    _ => (rig.session.race_time_s, rig.session.penalties_s),
+                };
+                let rec = rig.recorder.finish(final_raw_s, final_penalties_s);
                 rec.save_to_file(rpl_out)?;
                 eprintln!(
                     "Saved replay {} ({} frames, {:.2}s)",
@@ -2902,7 +2921,6 @@ impl ViewerApp {
                 // Release frontend audio stream before opening the stage AudioEngine stream.
                 self.menu_audio = None;
                 self.pause_menu_open = false;
-                self.stage_results_dismissed = false;
                 self.prev_cam_eye = None;
 
                 let next_cli = apply_launch_drive_to_cli(
@@ -2919,8 +2937,10 @@ impl ViewerApp {
                 let pn_lead = self.menu.pacenote_lead_s;
                 match build_scene_and_rig(&next_cli, Some((&voice_pack, &pn_style, pn_lead))) {
                     Ok((mut new_scene, mut new_rig)) => {
+                        let committed_token = self.menu.commit_launched_drive();
+                        self.stage_results_dismissed = false;
                         if let Some(rig) = new_rig.as_mut() {
-                            rig.run_attempt_token = self.menu.active_run_attempt_token();
+                            rig.run_attempt_token = committed_token;
                             rig.sim.ffb_settings = self.menu.ffb_settings;
                             if let Some(setup_ov) = setup_override {
                                 match setup_ov {
@@ -2960,7 +2980,7 @@ impl ViewerApp {
                         self.keys_down.clear();
                     }
                     Err(err) => {
-                        self.menu.clear_active_run_attempt();
+                        self.menu.cancel_pending_launch();
                         self.menu.open = true;
                         self.menu.status_message = Some(format!("LOAD FAILED: {err}"));
                     }
@@ -2969,9 +2989,10 @@ impl ViewerApp {
             MenuCommand::LaunchReplay { replay_path } => {
                 self.menu_audio = None;
                 self.pause_menu_open = false;
-                self.school_tracker = None;
                 match build_replay_scene_and_rig(&self.cli, &replay_path) {
                     Ok((new_scene, new_rrig)) => {
+                        self.school_tracker = None;
+                        self.menu.clear_active_run_attempt();
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
                         self.replay_rig = Some(new_rrig);
@@ -2987,7 +3008,6 @@ impl ViewerApp {
             MenuCommand::LaunchReplayRecording { recording, label } => {
                 self.menu_audio = None;
                 self.pause_menu_open = false;
-                self.school_tracker = None;
                 let mut rcli = self.cli.clone();
                 rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
                 match build_replay_scene_from_recording(
@@ -2997,6 +3017,8 @@ impl ViewerApp {
                     &rcli.condition,
                 ) {
                     Ok((new_scene, new_rrig)) => {
+                        self.school_tracker = None;
+                        self.menu.clear_active_run_attempt();
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
                         self.replay_rig = Some(new_rrig);
@@ -3038,13 +3060,11 @@ impl ViewerApp {
                                 self.menu.countdown_enabled,
                                 setup_override,
                             );
-                            self.menu.active_run_mode = ActiveRunMode::SingleStage;
-                            self.menu.clear_active_run_attempt();
+                            self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
                             self.execute_menu_command(drive_cmd, event_loop);
                         } else {
                             self.menu_audio = None;
                             self.pause_menu_open = false;
-                            self.school_tracker = None;
                             rcli.tv_cam = true;
                             match build_replay_scene_from_recording(
                                 &rcli,
@@ -3053,6 +3073,8 @@ impl ViewerApp {
                                 &resolved_cond,
                             ) {
                                 Ok((new_scene, new_rrig)) => {
+                                    self.school_tracker = None;
+                                    self.menu.clear_active_run_attempt();
                                     self.camera =
                                         Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                                     self.rig = None;
@@ -3122,7 +3144,7 @@ impl ViewerApp {
             rrig.prev_replay_time_s = 0.0;
             rrig.prev_replay_pos_r = None;
             rrig.replay_just_seeked = true;
-            rrig.tv_driveline_hint = None;
+            rrig.tv_driveline_proj = None;
             rrig.tv_cam.reset();
             let init_gear = rrig
                 .player
@@ -3217,7 +3239,7 @@ impl ViewerApp {
                         .samples()
                         .first()
                         .map_or(0.0, |s| s.distance_m);
-                    rrig.tv_driveline_hint = rrig.driveline.project_trajectory_hint(
+                    rrig.tv_driveline_proj = rrig.driveline.project_trajectory_continuous(
                         rrig.player
                             .recording
                             .frames
@@ -3230,8 +3252,19 @@ impl ViewerApp {
 
                 // Keep continuous lap-aware driveline projection updated across camera modes.
                 let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
-                let proj = rrig.driveline.project(car_pos_phys, rrig.tv_driveline_hint);
-                rrig.tv_driveline_hint = Some(proj.segment_index);
+                let proj = match rrig.tv_driveline_proj {
+                    Some(prev) => rrig.driveline.project_continuous(car_pos_phys, prev, 15.0, 25.0),
+                    None => {
+                        let init_dist = rrig
+                            .driveline
+                            .samples()
+                            .first()
+                            .map_or(0.0, |s| s.distance_m);
+                        rrig.driveline
+                            .project_near_distance(car_pos_phys, init_dist, 80.0)
+                    }
+                };
+                rrig.tv_driveline_proj = Some(proj);
 
                 // Compute replay camera FIRST so 3D distance, cone angle, Doppler, and pan reflect
                 // the current frame's actual listener pose.
@@ -3505,9 +3538,10 @@ impl ViewerApp {
                 rig.recorder
                     .record_step(rig.session.race_time_s, &rig.sim.state, &inputs, dt);
                 if let Some(tracker) = self.school_tracker.as_mut() {
-                    tracker.update_with_telemetry(
+                    tracker.update_with_inputs(
                         rig.sim.state.speed_kmh,
                         rig.sim.state.angular_vel_phys.z,
+                        inputs.throttle,
                         inputs.brake,
                         inputs.handbrake,
                         Some(rig.session.projection.distance_m),
@@ -3524,9 +3558,10 @@ impl ViewerApp {
                 rig.pb_submitted = true;
                 self.stage_results_dismissed = false;
                 if let Some(tracker) = self.school_tracker.as_mut() {
-                    tracker.update_with_telemetry(
+                    tracker.update_with_inputs(
                         rig.sim.state.speed_kmh,
                         rig.sim.state.angular_vel_phys.z,
+                        inputs.throttle,
                         inputs.brake,
                         inputs.handbrake,
                         Some(rig.session.projection.distance_m),
@@ -3541,10 +3576,15 @@ impl ViewerApp {
                     let _ = rec.save_to_file(explicit);
                 }
                 let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
-                let school_eval = self
-                    .school_tracker
-                    .as_ref()
-                    .map(SchoolTriggerSession::evaluate_pass);
+                let school_eval = match (&self.school_tracker, &self.menu.active_run_mode) {
+                    (Some(tracker), ActiveRunMode::RallySchool { lesson_idx }) => self
+                        .menu
+                        .school
+                        .lessons
+                        .get(*lesson_idx)
+                        .map(|lesson| tracker.evaluate_exercise_grade(res.total_time_s, lesson)),
+                    _ => None,
+                };
                 let attempt_token = rig.run_attempt_token.take();
                 let (is_pb, mode_banner) = self.menu.submit_finish(
                     &rig.stage_spec,
@@ -8827,11 +8867,16 @@ mod tests {
         );
         menu.active_tab = super::MenuTab::Rally;
 
-        // 1. Launch SS1 via Enter -> allocates token 1.
+        // 1. Launch SS1 via Enter -> staged only until build_scene_and_rig succeeds.
         let cmd1 = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(matches!(cmd1, super::MenuCommand::LaunchDrive { .. }));
-        let mut rig_token = menu.active_run_attempt_token();
+        assert!(
+            menu.active_run_attempt_token().is_none(),
+            "staging a launch must not allocate/mutate attempt token before build succeeds"
+        );
+        let mut rig_token = menu.commit_launched_drive();
         assert!(rig_token.is_some());
+        assert_eq!(menu.active_run_attempt_token(), rig_token);
         let ss1_spec = menu
             .active_campaign
             .as_ref()
@@ -8840,6 +8885,36 @@ mod tests {
             .unwrap()
             .stage_spec
             .clone();
+
+        // 1a. Finding 3 regression: while SS1 is still unconsumed, attempting a relaunch that fails
+        // to load (same mode OR cross-mode SingleStage) must preserve both `active_run_mode` and
+        // the live rig's unconsumed `active_run_attempt_token` so Esc-resuming and finishing SS1
+        // still credits SS1!
+        let cmd_fail_same = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(cmd_fail_same, super::MenuCommand::LaunchDrive { .. }));
+        menu.cancel_pending_launch();
+        assert_eq!(menu.active_run_mode, super::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            menu.active_run_attempt_token(),
+            rig_token,
+            "failed Rally relaunch must not invalidate the retained rig's attempt token"
+        );
+
+        menu.active_tab = super::MenuTab::SingleStage;
+        let cmd_fail_cross = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(cmd_fail_cross, super::MenuCommand::LaunchDrive { .. }));
+        menu.cancel_pending_launch();
+        assert_eq!(
+            menu.active_run_mode,
+            super::ActiveRunMode::RallyCampaign,
+            "failed cross-mode SingleStage launch must not clobber retained RallyCampaign mode"
+        );
+        assert_eq!(
+            menu.active_run_attempt_token(),
+            rig_token,
+            "failed cross-mode SingleStage launch must not clear retained RallyCampaign attempt token"
+        );
+        menu.active_tab = super::MenuTab::Rally;
 
         // Finish SS1 once -> consumes token and advances campaign to SS2 (idx = 1).
         let _ = menu.submit_finish(
@@ -8904,7 +8979,7 @@ mod tests {
         // 2. Launch SS2 -> finish opens Service Park -> duplicate finish must not double-bill or overwrite!
         let cmd2 = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(matches!(cmd2, super::MenuCommand::LaunchDrive { .. }));
-        let mut ss2_tok = menu.active_run_attempt_token();
+        let mut ss2_tok = menu.commit_launched_drive();
         let ss2_spec = menu
             .active_campaign
             .as_ref()
@@ -8971,7 +9046,7 @@ mod tests {
         }
         let cmd_last = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(matches!(cmd_last, super::MenuCommand::LaunchDrive { .. }));
-        let mut last_tok = menu.active_run_attempt_token();
+        let mut last_tok = menu.commit_launched_drive();
         let last_spec = menu
             .active_campaign
             .as_ref()
@@ -9026,13 +9101,20 @@ mod tests {
             .championship_points;
         assert_eq!(pts_once, pts_twice, "re-finishing final stage must not double championship points");
 
-        // 3. Hotseat Driver 1 finishes -> advances to Driver 2 -> stale re-finish MUST NOT score Driver 2!
+        // 3. Hotseat Driver 1 launches -> failed relaunch preserves Driver 1 token -> first finish
+        // succeeds and advances to Driver 2 -> stale re-finish MUST NOT score Driver 2!
         menu.active_campaign = None;
         let _ = menu.handle_key(winit::keyboard::KeyCode::KeyH, false);
         assert!(menu.active_hotseat.is_some());
         let hs_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(matches!(hs_cmd, super::MenuCommand::LaunchDrive { .. }));
-        let mut d1_tok = menu.active_run_attempt_token();
+        let mut d1_tok = menu.commit_launched_drive();
+        let hs_fail_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(hs_fail_cmd, super::MenuCommand::LaunchDrive { .. }));
+        menu.cancel_pending_launch();
+        assert_eq!(menu.active_run_mode, super::ActiveRunMode::Hotseat);
+        assert_eq!(menu.active_run_attempt_token(), d1_tok);
+
         let hs_spec = menu.active_hotseat.as_ref().unwrap().stage_spec.clone();
         let _ = menu.submit_finish(
             &hs_spec,
@@ -9067,6 +9149,75 @@ mod tests {
             hs.drivers[1].last_stage_time_s.is_none(),
             "stale Driver 1 re-finish must not score Driver 2 before Driver 2 launches"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn section4_g1_6_viewer_school_submit_finish_uses_retail_judged_medal() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_s4_school_grade_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            None,
+            None,
+            "dry",
+            false,
+            true,
+        );
+        menu.active_tab = super::MenuTab::School;
+        let b3_idx = menu
+            .school
+            .lessons
+            .iter()
+            .position(|l| l.code == "B3")
+            .expect("B3 lesson present");
+        menu.selected_lesson = b3_idx;
+        let cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(cmd, super::MenuCommand::LaunchDrive { .. }));
+        let tok = menu.commit_launched_drive();
+        assert!(tok.is_none());
+
+        // Retail failure (e.g. 82 km/h speed-window miss or 12 s > 10 s limit) awards NO medal.
+        let (_, fail_banner) = menu.submit_finish(
+            "Maps/track-83_M",
+            12.0,
+            0.0,
+            None,
+            None,
+            "Impreza",
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            Some(Err("TOO SLOW (12.00s > 10.00s LIMIT)".to_string())),
+            None,
+        );
+        assert!(fail_banner.as_deref().is_some_and(|b| b.contains("FAILED")));
+        assert_eq!(menu.school.lessons[b3_idx].medal, rbr_gameplay::SchoolMedal::None);
+
+        // Retail Silver (9.5 s on B3: 9.0 < 9.5 <= 10.0) must persist Silver, NOT be upgraded to
+        // Gold by any legacy 24 s threshold!
+        let (_, pass_banner) = menu.submit_finish(
+            "Maps/track-83_M",
+            9.5,
+            0.0,
+            None,
+            None,
+            "Impreza",
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            Some(Ok(rbr_gameplay::SchoolMedal::Silver)),
+            None,
+        );
+        assert!(pass_banner.as_deref().is_some_and(|b| b.contains("SILVER MEDAL")));
+        assert_eq!(menu.school.lessons[b3_idx].medal, rbr_gameplay::SchoolMedal::Silver);
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

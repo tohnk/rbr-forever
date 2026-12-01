@@ -17,7 +17,11 @@ use rbr_physics::{
     VehicleStateFingerprint,
 };
 
-use crate::driveline::DrivelineTrack;
+use crate::driveline::{DrivelineProjection, DrivelineTrack};
+
+/// Retail maximum linear speed (m/s) permitting Call-for-Help recovery (`RBR!0x004e7767`,
+/// `0x0072dcdc = 1.5f`). Above this speed, `0x004e7730` returns `0` with error code `4`.
+const RETAIL_CFH_MAX_SPEED_MPS: f32 = 1.5;
 
 /// Configuration controlling deterministic `.rpl` re-simulation.
 #[derive(Debug, Clone)]
@@ -159,14 +163,19 @@ pub fn simulate_rpl_deterministically(
     let mut tick_acc: u64 = 0;
     let hz_u64 = u64::from(input_hz);
     let mut last_car_in = CarInputs::default();
-    let mut dl_hint_seg = opts
+    let project_start = |dl: &DrivelineTrack| {
+        let init_dist = dl.samples().first().map_or(0.0, |s| s.distance_m);
+        dl.project_near_distance(start_pos_phys, init_dist, 80.0)
+    };
+    let mut dl_proj: Option<DrivelineProjection> = opts
         .driveline
         .as_ref()
         .filter(|dl| !dl.is_empty())
-        .map(|dl| dl.project(start_pos_phys, None).segment_index);
+        .map(project_start);
 
     'packets: for pkt in &rpl.packets {
         let ctrl = pkt.decode_controls();
+        let mut cfh_triggered_in_pkt = false;
         for rep in 0..pkt.repeat_count {
             if input_frames_simulated >= max_input_frames {
                 break 'packets;
@@ -184,37 +193,53 @@ pub fn simulate_rpl_deterministically(
                     sim.select_gear(usize::from(ctrl.direct_gear));
                     shift_events += 1;
                 }
-                // Preserve retail `RBR!0x0048d20b..0x0048d218` distinction:
-                // - `RPL_FLAG_RESPAWN` (`0x40` -> car flag `0x20`): direct car reset.
-                // - `RPL_FLAG_CALL_FOR_HELP` (`0x20` -> car flag `0x10`): spline-based driveline
-                //   recovery (`RBR!0x004e7730` / `0x004e6dd0` / `0x004e5530`).
+                // `RPL_FLAG_RESPAWN` (`0x40` -> car flag `0x20`): direct car reset virtual
+                // (`RBR!0x0048d214..0x0048d218`), distinct from guarded CFH recovery.
                 if (ctrl.flags & RPL_FLAG_RESPAWN) != 0 {
                     sim.reset_to_pose(stage, start_pos_phys, start_fwd_phys, false);
-                    dl_hint_seg = opts
+                    prev_pos = sim.state.cog_pos_phys;
+                    dl_proj = opts
                         .driveline
                         .as_ref()
                         .filter(|dl| !dl.is_empty())
-                        .map(|dl| dl.project(start_pos_phys, None).segment_index);
-                } else if (ctrl.flags & RPL_FLAG_CALL_FOR_HELP) != 0 {
-                    if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
-                        let proj = dl.project(sim.state.cog_pos_phys, dl_hint_seg);
-                        dl_hint_seg = Some(proj.segment_index);
-                        let (rec_pos, rec_fwd) = dl
-                            .sample_at_distance(proj.distance_m)
-                            .unwrap_or((proj.nearest_point, proj.forward_tangent));
-                        sim.reset_to_pose(stage, rec_pos, rec_fwd, false);
-                    } else {
-                        let cur_pos = Vec3::new(
-                            sim.state.cog_pos_phys.x,
-                            sim.state.cog_pos_phys.y,
-                            start_pos_phys.z,
-                        );
-                        let cur_fwd = (sim.state.orientation_phys * Vec3::NEG_Y)
-                            .truncate()
-                            .extend(0.0)
-                            .normalize_or(start_fwd_phys);
-                        sim.reset_to_pose(stage, cur_pos, cur_fwd, false);
-                    }
+                        .map(project_start);
+                }
+            }
+
+            // `RPL_FLAG_CALL_FOR_HELP` (`0x20` -> car flag `0x10`): guarded spline recovery
+            // (`RBR!0x004e7730` / `0x004e6dd0` / `0x004e5530`). Retail rejects recovery whenever
+            // linear speed exceeds `1.5 m/s` (`0x004e7767`, `0x0072dcdc`). Evaluating across
+            // repeated frames inside an RLE packet preserves delayed recovery once speed drops
+            // below `1.5 m/s`, firing at most once per packet.
+            if (ctrl.flags & RPL_FLAG_RESPAWN) == 0
+                && (ctrl.flags & RPL_FLAG_CALL_FOR_HELP) != 0
+                && !cfh_triggered_in_pkt
+                && sim.state.linear_vel_phys.length() <= RETAIL_CFH_MAX_SPEED_MPS
+            {
+                cfh_triggered_in_pkt = true;
+                if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
+                    let proj = match dl_proj {
+                        Some(prev) => dl.project_continuous(sim.state.cog_pos_phys, prev, 20.0, 30.0),
+                        None => dl.project(sim.state.cog_pos_phys, None),
+                    };
+                    dl_proj = Some(proj);
+                    let (rec_pos, rec_fwd) = dl
+                        .sample_at_distance(proj.distance_m)
+                        .unwrap_or((proj.nearest_point, proj.forward_tangent));
+                    sim.reset_to_pose(stage, rec_pos, rec_fwd, false);
+                    prev_pos = sim.state.cog_pos_phys;
+                } else {
+                    let cur_pos = Vec3::new(
+                        sim.state.cog_pos_phys.x,
+                        sim.state.cog_pos_phys.y,
+                        start_pos_phys.z,
+                    );
+                    let cur_fwd = (sim.state.orientation_phys * Vec3::NEG_Y)
+                        .truncate()
+                        .extend(0.0)
+                        .normalize_or(start_fwd_phys);
+                    sim.reset_to_pose(stage, cur_pos, cur_fwd, false);
+                    prev_pos = sim.state.cog_pos_phys;
                 }
             }
 
@@ -235,12 +260,16 @@ pub fn simulate_rpl_deterministically(
                 sim.step_fixed_once(stage, car_in);
                 physics_steps_simulated += 1;
                 let pos = sim.state.cog_pos_phys;
-                distance_traveled_m += pos.distance(prev_pos);
+                let step_move = pos.distance(prev_pos);
+                distance_traveled_m += step_move;
                 prev_pos = pos;
                 max_speed_kmh = max_speed_kmh.max(sim.state.speed_kmh);
                 if physics_steps_simulated.is_multiple_of(sample_stride_steps) {
                     if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
-                        dl_hint_seg = Some(dl.project(pos, dl_hint_seg).segment_index);
+                        dl_proj = Some(match dl_proj {
+                            Some(prev) => dl.project_continuous(pos, prev, 15.0, 25.0),
+                            None => dl.project(pos, None),
+                        });
                     }
                     let t_s = physics_steps_simulated as f32 * FIXED_DT;
                     last_sampled_fp = push_replay_sample(

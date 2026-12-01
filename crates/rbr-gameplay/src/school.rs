@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use rbr_formats::dls::DlsFile;
+use rbr_formats::dls::{DlsFile, DlsSchoolExercise, DlsSchoolGate, DlsSchoolSpeedZone};
 use rbr_formats::ini::IniDoc;
 use rbr_formats::locale::LocaleStringTable;
 
@@ -67,6 +67,23 @@ impl RallySchoolLesson {
         } else {
             SchoolMedal::None
         };
+        if self.best_time_s.is_none_or(|b| time_s < b) {
+            self.best_time_s = Some(time_s);
+        }
+        if earned > self.medal {
+            self.medal = earned;
+        }
+        earned
+    }
+
+    /// Records a pre-judged Rally School attempt whose [`SchoolMedal`] was computed by the
+    /// retail exercise judge ([`SchoolTriggerSession::evaluate_exercise_grade`], `RBR!0x004982e0`).
+    /// Rejects non-finite, non-positive (`<= 0.0`), or failing (`SchoolMedal::None`) attempts
+    /// without mutating `best_time_s` or `medal`.
+    pub fn record_graded_attempt(&mut self, time_s: f32, earned: SchoolMedal) -> SchoolMedal {
+        if !time_s.is_finite() || time_s <= 0.0 || earned == SchoolMedal::None {
+            return SchoolMedal::None;
+        }
         if self.best_time_s.is_none_or(|b| time_s < b) {
             self.best_time_s = Some(time_s);
         }
@@ -192,8 +209,8 @@ impl RallySchoolCurriculum {
 }
 
 /// Live scripted Rally School trigger & objective evaluator (`RBR!0x005a43a0`,
-/// `CRallySchoolDecorator` `0x0059d560`, `CSchoolAwardUI` `0x005a0e00`,
-/// `0x00498840` / `0x00498bb0` / `0x00498e10`).
+/// `CRallySchoolDecorator` `0x0059d560`, `CSchoolAwardUI` `0x005a0e00` / `0x005a20b3`,
+/// exercise judge `0x004982e0` / `0x00498840` / `0x00498bb0` / `0x00498e10` / `0x00497dd0`).
 #[derive(Debug, Clone)]
 pub struct SchoolTriggerSession {
     pub lesson_code: String,
@@ -206,8 +223,8 @@ pub struct SchoolTriggerSession {
     pub stop_gate_dist_m: Option<f32>,
     pub stop_gate_tolerance_m: f32,
     pub brake_stop_completed: bool,
-    /// Authored type-3 braking/control gates `(distance_m, outer_tolerance_m)` (`RBR!0x00498c2b`,
-    /// e.g. `A6` `track-73_M.dls` four type-3 gates).
+    /// Authored type-3 handbrake control gates `(distance_m, outer_tolerance_m)` (`RBR!0x00498c2b`:
+    /// checks control `+8` / RPL byte 6 handbrake `> 0.04` ONLY — never footbrake).
     pub braking_gates_m: Vec<(f32, f32)>,
     pub braking_gates_hit: Vec<bool>,
     pub used_braking_control: bool,
@@ -218,12 +235,17 @@ pub struct SchoolTriggerSession {
     pub reached_target_speed: bool,
     pub off_track_time_s: f32,
     pub failed_reason: Option<String>,
+    exercise: Option<DlsSchoolExercise>,
+    gate_grades: Vec<u8>,
+    zone_status: Vec<i8>,
+    zone_visited: Vec<bool>,
+    prev_dist_m: Option<f32>,
     saw_driveline_distance: bool,
 }
 
 impl SchoolTriggerSession {
     /// Creates a scripted Rally School exercise tracker tailored to `lesson` using its authored
-    /// gate defaults (when no `.dls` file is supplied).
+    /// `.dls` exercise defaults when no `.dls` file is supplied.
     ///
     /// Provenance: rbr_sse_non4gb:0x005a43a0, rbr_sse_non4gb:0x0059d560, rbr_sse_non4gb:0x00498840
     #[must_use]
@@ -234,19 +256,24 @@ impl SchoolTriggerSession {
     /// Creates a scripted Rally School exercise tracker backed directly by the stage's parsed
     /// `.dls` exercise block (`hdr[16]`, `RBR!0x00498840`) when available.
     ///
-    /// Provenance: rbr_sse_non4gb:0x00498840, rbr_sse_non4gb:0x00498bb0, rbr_sse_non4gb:0x00498e10
+    /// Provenance: rbr_sse_non4gb:0x004982e0, rbr_sse_non4gb:0x00498840, rbr_sse_non4gb:0x00498bb0, rbr_sse_non4gb:0x00498e10
     #[must_use]
     pub fn for_lesson_with_dls(lesson: &RallySchoolLesson, dls: Option<&DlsFile>) -> Self {
         let low = lesson.title.to_ascii_lowercase();
         let requires_handbrake =
             low.contains("handbrake") || lesson.code == "A1" || lesson.code == "A8";
 
+        let exercise = dls
+            .and_then(DlsFile::school_exercise)
+            .cloned()
+            .or_else(|| default_school_exercise(&lesson.code));
+
         let (requires_brake_stop, stop_gate_dist_m, stop_gate_tolerance_m, braking_gates_m) =
-            if let Some(ex) = dls.and_then(DlsFile::school_exercise) {
+            if let Some(ex) = &exercise {
                 let stop_gate = ex
                     .gates
                     .iter()
-                    .find(|g| g.gate_type == 4 || g.gate_type == 5);
+                    .find(|g| (g.gate_type == 4 || g.gate_type == 5) && (g.flags & 0x4) == 0);
                 let (req_stop, stop_d, stop_tol) = if let Some(g) = stop_gate {
                     (true, Some(g.distance_m), g.thresholds_m[2].max(10.0))
                 } else {
@@ -255,7 +282,7 @@ impl SchoolTriggerSession {
                 let type3_gates: Vec<(f32, f32)> = if !requires_handbrake {
                     ex.gates
                         .iter()
-                        .filter(|g| g.gate_type == 3)
+                        .filter(|g| g.gate_type == 3 && (g.flags & 0x4) == 0)
                         .map(|g| (g.distance_m, g.thresholds_m[2].max(8.0)))
                         .collect()
                 } else {
@@ -263,34 +290,33 @@ impl SchoolTriggerSession {
                 };
                 (req_stop, stop_d, stop_tol, type3_gates)
             } else {
-                // Authored shipped `.dls` defaults (do NOT flag `A2` "Left-Foot Braking", which
-                // has no type-4/5 stop gate and no type-3 braking gate in `track-77_M.dls`).
-                match lesson.code.as_str() {
-                    "B3" => (true, Some(160.392), 34.1, Vec::new()),
-                    "A5" => (true, Some(164.68), 26.7, Vec::new()),
-                    "A6" => (
-                        false,
-                        None,
-                        0.0,
-                        vec![
-                            (38.03, 19.4),
-                            (78.40, 19.1),
-                            (121.64, 19.4),
-                            (148.81, 20.4),
-                        ],
-                    ),
-                    _ => (false, None, 0.0, Vec::new()),
-                }
+                (false, None, 0.0, Vec::new())
             };
 
-        let target_min_speed_kmh = if lesson.code == "B1" {
+        let authored_zone_min = exercise
+            .as_ref()
+            .and_then(|ex| {
+                ex.speed_zones
+                    .iter()
+                    .filter(|z| z.min_speed_kmh > 0.0)
+                    .map(|z| z.min_speed_kmh)
+                    .reduce(f32::max)
+            });
+
+        let target_min_speed_kmh = if let Some(zmin) = authored_zone_min {
+            zmin
+        } else if lesson.code == "B1" {
             45.0
         } else if lesson.is_advanced {
             75.0
         } else {
             60.0
         };
+
+        let gate_count = exercise.as_ref().map_or(0, |ex| ex.gates.len());
+        let zone_count = exercise.as_ref().map_or(0, |ex| ex.speed_zones.len());
         let braking_gates_hit = vec![false; braking_gates_m.len()];
+
         Self {
             lesson_code: lesson.code.clone(),
             lesson_title: lesson.title.clone(),
@@ -310,6 +336,11 @@ impl SchoolTriggerSession {
             reached_target_speed: false,
             off_track_time_s: 0.0,
             failed_reason: None,
+            exercise,
+            gate_grades: vec![0; gate_count],
+            zone_status: vec![0; zone_count],
+            zone_visited: vec![false; zone_count],
+            prev_dist_m: None,
             saw_driveline_distance: false,
         }
     }
@@ -323,16 +354,53 @@ impl SchoolTriggerSession {
         off_track: bool,
         dt: f32,
     ) {
-        self.update_with_telemetry(speed_kmh, yaw_rate_rad_s, 0.0, handbrake, None, off_track, dt);
+        self.update_with_inputs(
+            speed_kmh,
+            yaw_rate_rad_s,
+            0.0,
+            0.0,
+            handbrake,
+            None,
+            off_track,
+            dt,
+        );
     }
 
-    /// Updates scripted Rally School gate criteria with full footbrake and driveline distance
-    /// telemetry (`RBR!0x00498bb0` `> 0.04` control gates, `RBR!0x00498e10` `<= 1.0 km/h` stop gate).
+    /// Updates scripted Rally School gate criteria with footbrake, handbrake, and driveline
+    /// distance telemetry.
     #[allow(clippy::too_many_arguments)]
     pub fn update_with_telemetry(
         &mut self,
         speed_kmh: f32,
         yaw_rate_rad_s: f32,
+        brake: f32,
+        handbrake: f32,
+        driveline_dist_m: Option<f32>,
+        off_track: bool,
+        dt: f32,
+    ) {
+        self.update_with_inputs(
+            speed_kmh,
+            yaw_rate_rad_s,
+            0.0,
+            brake,
+            handbrake,
+            driveline_dist_m,
+            off_track,
+            dt,
+        );
+    }
+
+    /// Updates scripted Rally School gate & speed-zone criteria with full control inputs
+    /// (`throttle`, `brake`, `handbrake`) and driveline distance, matching retail `RBR!0x00498bb0`
+    /// (`> 0.04` control gates: types `1/6` brake, `2/7` throttle, `3/8` handbrake only),
+    /// `RBR!0x00498e10` (`<= 1.0 km/h` stop gates: types `4/5`), and `RBR!0x00497dd0` speed windows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_inputs(
+        &mut self,
+        speed_kmh: f32,
+        yaw_rate_rad_s: f32,
+        throttle: f32,
         brake: f32,
         handbrake: f32,
         driveline_dist_m: Option<f32>,
@@ -346,6 +414,11 @@ impl SchoolTriggerSession {
         };
         let yaw_rate_rad_s = if yaw_rate_rad_s.is_finite() {
             yaw_rate_rad_s
+        } else {
+            0.0
+        };
+        let throttle = if throttle.is_finite() {
+            throttle.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -369,43 +442,83 @@ impl SchoolTriggerSession {
         if handbrake > 0.35 && speed_kmh > 20.0 {
             self.used_handbrake = true;
         }
-
-        // Type-4/type-5 stop-box gate (`RBR!0x00498e10`): speed <= 1.0 km/h after reaching speed,
-        // inside the authored stop-box distance tolerance when driveline distance is supplied.
-        if self.requires_brake_stop
-            && self.reached_target_speed
-            && !self.brake_stop_completed
-            && speed_kmh <= 1.0
-        {
-            let in_stop_box = match (driveline_dist_m, self.stop_gate_dist_m) {
-                (Some(d), Some(target_d)) if d.is_finite() => {
-                    (d - target_d).abs() <= self.stop_gate_tolerance_m
-                }
-                _ => true,
-            };
-            if in_stop_box {
-                self.brake_stop_completed = true;
-            }
-        }
-
-        // Type-3 braking/control gates (`RBR!0x00498c2b`: control threshold `0x0072e950 = 0.04`).
-        let brake_control_active = brake > 0.04 || handbrake > 0.04;
-        if brake_control_active
-            || (self.reached_target_speed && (self.peak_speed_kmh - speed_kmh) >= 20.0)
-        {
+        // Retail `0x00498c2b` type-3 gates strictly check control `+8` (RPL byte 6 = handbrake > 0.04).
+        if handbrake > 0.04 {
             self.used_braking_control = true;
         }
+
         if let Some(d) = driveline_dist_m
             && d.is_finite()
         {
             self.saw_driveline_distance = true;
-            if brake_control_active {
-                for (i, &(gate_d, tol_m)) in self.braking_gates_m.iter().enumerate() {
-                    if !self.braking_gates_hit[i] && (d - gate_d).abs() <= tol_m {
-                        self.braking_gates_hit[i] = true;
+            let prev_d = self.prev_dist_m.unwrap_or(d);
+
+            if let Some(ex) = &self.exercise {
+                let mut type3_idx = 0usize;
+                for (gi, g) in ex.gates.iter().enumerate() {
+                    let is_req_type3 =
+                        !self.requires_handbrake && g.gate_type == 3 && (g.flags & 0x4) == 0;
+                    // Exact retail control & speed predicates (`0x00498bb0` & `0x00498e10`):
+                    // types 1/6 -> brake (+0x4), types 2/7 -> throttle (+0x0),
+                    // types 3/8 -> handbrake (+0x8, ONLY handbrake!), types 4/5 -> speed <= 1 km/h.
+                    let triggered = match g.gate_type {
+                        1 | 6 => brake > 0.04,
+                        2 | 7 => throttle > 0.04,
+                        3 | 8 => handbrake > 0.04,
+                        4 => speed_kmh <= 1.0 && !off_track,
+                        5 => speed_kmh <= 1.0,
+                        _ => false,
+                    };
+                    if triggered {
+                        let grade = eval_retail_gate_grade(g, d);
+                        if grade > self.gate_grades[gi] {
+                            self.gate_grades[gi] = grade;
+                        }
+                        if (g.gate_type == 4 || g.gate_type == 5)
+                            && (g.flags & 0x4) == 0
+                            && grade > 0
+                        {
+                            self.brake_stop_completed = true;
+                        }
+                        if is_req_type3 && grade > 0 && type3_idx < self.braking_gates_hit.len() {
+                            self.braking_gates_hit[type3_idx] = true;
+                        }
+                    }
+                    if is_req_type3 {
+                        type3_idx += 1;
+                    }
+                }
+
+                // Retail speed-zone check (`RBR!0x00498ea3` -> `0x00497dd0`): check min/max
+                // window only while `d` is inside `[z.start_m, z.end_m]`, or once if a single
+                // forward step jumped completely over a narrow unvisited zone (`prev_d < start`
+                // and `d > end`). Braking after exiting `z.end_m` must never fail the zone!
+                for (zi, z) in ex.speed_zones.iter().enumerate() {
+                    let in_zone = d >= z.start_m && d <= z.end_m;
+                    let jumped_over_zone =
+                        !self.zone_visited[zi] && prev_d < z.start_m && d > z.end_m;
+                    if in_zone || jumped_over_zone {
+                        self.zone_visited[zi] = true;
+                        if z.min_speed_kmh > 0.0
+                            && z.max_speed_kmh > 0.0
+                            && self.zone_status[zi] == 0
+                        {
+                            if speed_kmh < z.min_speed_kmh {
+                                self.zone_status[zi] = -1;
+                            } else if speed_kmh > z.max_speed_kmh {
+                                self.zone_status[zi] = 1;
+                            }
+                        }
                     }
                 }
             }
+            self.prev_dist_m = Some(d);
+        } else if self.requires_brake_stop
+            && self.reached_target_speed
+            && !self.brake_stop_completed
+            && speed_kmh <= 1.0
+        {
+            self.brake_stop_completed = true;
         }
 
         if off_track {
@@ -421,6 +534,22 @@ impl SchoolTriggerSession {
     pub fn hud_objective_prompt(&self) -> String {
         if let Some(fail) = &self.failed_reason {
             return format!("SCHOOL [{}] FAIL: {fail}", self.lesson_code);
+        }
+        if let Some(ex) = &self.exercise {
+            for (zi, z) in ex.speed_zones.iter().enumerate() {
+                if self.zone_status[zi] < 0 {
+                    return format!(
+                        "SCHOOL [{}] FAIL: BELOW {:.0} KM/H SPEED WINDOW",
+                        self.lesson_code, z.min_speed_kmh
+                    );
+                }
+                if self.zone_status[zi] > 0 {
+                    return format!(
+                        "SCHOOL [{}] FAIL: ABOVE {:.0} KM/H SPEED WINDOW",
+                        self.lesson_code, z.max_speed_kmh
+                    );
+                }
+            }
         }
         if !self.reached_target_speed {
             return format!(
@@ -445,14 +574,14 @@ impl SchoolTriggerSession {
                 let hit = self.braking_gates_hit.iter().filter(|&&h| h).count();
                 if hit < self.braking_gates_m.len() {
                     return format!(
-                        "SCHOOL [{}]: BRAKE AT GATES ({hit}/{})",
+                        "SCHOOL [{}]: HANDBRAKE AT GATES ({hit}/{})",
                         self.lesson_code,
                         self.braking_gates_m.len()
                     );
                 }
             } else if !self.used_braking_control {
                 return format!(
-                    "SCHOOL [{}]: EXECUTE CONTROLLED BRAKING",
+                    "SCHOOL [{}]: EXECUTE HANDBRAKE CONTROL [SPACE]",
                     self.lesson_code
                 );
             }
@@ -463,11 +592,168 @@ impl SchoolTriggerSession {
         )
     }
 
-    /// Evaluates whether all scripted triggers were satisfied upon crossing Finish.
+    /// Evaluates whether all scripted gate & speed-window criteria were satisfied (non-time
+    /// portion of `RBR!0x004982e0`).
     pub fn evaluate_pass(&self) -> Result<(), String> {
+        self.evaluate_gates_and_zones().map(|_| ())
+    }
+
+    /// Evaluates the complete retail Rally School award grade (`RBR!0x004982e0` + `0x005a20b3`),
+    /// combining per-gate grades (including prohibition gates), speed-window checks (`0x00497dd0`),
+    /// and authored `.dls` exercise time thresholds (`[t0, t1, t2]`).
+    ///
+    /// Returns `Ok(SchoolMedal::{Gold,Silver,Bronze})` on pass (`grade 1..=4`) or `Err(reason)`
+    /// on failure (`grade 0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004982e0, rbr_sse_non4gb:0x005a20b3
+    pub fn evaluate_exercise_grade(
+        &self,
+        elapsed_time_s: f32,
+        lesson: &RallySchoolLesson,
+    ) -> Result<SchoolMedal, String> {
+        if !elapsed_time_s.is_finite() || elapsed_time_s <= 0.0 {
+            return Err("INVALID RUN TIME".to_string());
+        }
+        let mut grade = self.evaluate_gates_and_zones()?;
+
+        // Retail time-threshold grading (`RBR!0x00498354..0x004983ab`):
+        // if an exercise block is present:
+        //   if all 3 authored thresholds > 0:
+        //     elapsed > t2 || elapsed > t1 => grade 0 (FAIL)
+        //     elapsed > t0                 => grade 3 (Silver)
+        //     elapsed <= t0                => grade 4 (Gold)
+        //   else (untimed exercise such as B1/B2/A1 with `[0, 0, 0]`):
+        //     time_grade = 4 (jumps straight to `0x004983a6: mov eax, 4`).
+        let time_grade = if let Some(ex) = &self.exercise {
+            if ex.time_thresholds_s.iter().all(|&t| t.is_finite() && t > 0.0) {
+                let [t0, t1, t2] = ex.time_thresholds_s;
+                if elapsed_time_s > t2 || elapsed_time_s > t1 {
+                    return Err(format!(
+                        "OVER EXERCISE TIME LIMIT ({elapsed_time_s:.2}S > {t1:.1}S)"
+                    ));
+                } else if elapsed_time_s > t0 {
+                    3u8
+                } else {
+                    4u8
+                }
+            } else {
+                4u8
+            }
+        } else if elapsed_time_s <= lesson.gold_time_s {
+            4u8
+        } else if elapsed_time_s <= lesson.silver_time_s {
+            3u8
+        } else if elapsed_time_s <= lesson.bronze_time_s {
+            2u8
+        } else {
+            return Err(format!(
+                "OVER TARGET TIME ({elapsed_time_s:.2}S > {:.1}S)",
+                lesson.bronze_time_s
+            ));
+        };
+
+        grade = grade.min(time_grade);
+        match grade {
+            0 => Err("EXERCISE OBJECTIVE NOT MET".to_string()),
+            1 | 2 => Ok(SchoolMedal::Bronze),
+            3 => Ok(SchoolMedal::Silver),
+            _ => Ok(SchoolMedal::Gold),
+        }
+    }
+
+    fn evaluate_gates_and_zones(&self) -> Result<u8, String> {
         if let Some(reason) = &self.failed_reason {
             return Err(reason.clone());
         }
+
+        if self.saw_driveline_distance
+            && let Some(ex) = &self.exercise
+        {
+            let mut grade = 4u8;
+            let mut fail_reason: Option<String> = None;
+
+            // 1. Per-gate grades (`RBR!0x00498310..0x00498350`).
+            for (gi, g) in ex.gates.iter().enumerate() {
+                let raw = self.gate_grades[gi];
+                let eff = if (g.flags & 0x4) != 0 {
+                    // Prohibition gate: passes (4) iff forbidden input was NOT triggered.
+                    if raw == 0 { 4 } else { 0 }
+                } else {
+                    raw
+                };
+                if eff == 0 && fail_reason.is_none() {
+                    fail_reason = Some(if (g.flags & 0x4) != 0 {
+                        "FORBIDDEN CONTROL INPUT IN EXERCISE ZONE".to_string()
+                    } else {
+                        match g.gate_type {
+                            4 | 5 => "CONTROLLED BRAKE STOP (<=1 KM/H) NOT COMPLETED".to_string(),
+                            3 => {
+                                let hit = self.braking_gates_hit.iter().filter(|&&h| h).count();
+                                format!(
+                                    "HANDBRAKE GATES NOT COMPLETED ({hit}/{})",
+                                    self.braking_gates_m.len().max(1)
+                                )
+                            }
+                            1 => "BRAKE GATE NOT COMPLETED".to_string(),
+                            2 => "THROTTLE GATE NOT COMPLETED".to_string(),
+                            _ => "EXERCISE GATE NOT COMPLETED".to_string(),
+                        }
+                    });
+                }
+                grade = grade.min(eff);
+            }
+
+            // 2. Speed-zone windows (`RBR!0x004983b3..0x004983d2`).
+            for (zi, z) in ex.speed_zones.iter().enumerate() {
+                if self.zone_status[zi] < 0 {
+                    grade = 0;
+                    fail_reason = Some(format!(
+                        "BELOW AUTHORED SPEED WINDOW ({:.0} KM/H)",
+                        z.min_speed_kmh
+                    ));
+                    break;
+                }
+                if self.zone_status[zi] > 0 {
+                    grade = 0;
+                    fail_reason = Some(format!(
+                        "EXCEEDED AUTHORED SPEED WINDOW ({:.0} KM/H)",
+                        z.max_speed_kmh
+                    ));
+                    break;
+                }
+                if z.min_speed_kmh > 0.0
+                    && !self.zone_visited[zi]
+                    && self.peak_speed_kmh < z.min_speed_kmh
+                {
+                    grade = 0;
+                    fail_reason = Some(format!(
+                        "BELOW AUTHORED SPEED WINDOW ({:.0} KM/H)",
+                        z.min_speed_kmh
+                    ));
+                    break;
+                }
+            }
+
+            if ex.gates.is_empty() && ex.speed_zones.is_empty() {
+                if !self.reached_target_speed {
+                    return Err(format!(
+                        "BELOW TARGET SPEED ({:.0}/{:.0} KM/H)",
+                        self.peak_speed_kmh, self.target_min_speed_kmh
+                    ));
+                }
+                if self.requires_handbrake && !self.used_handbrake {
+                    return Err("HANDBRAKE TECHNIQUE NOT EXECUTED".to_string());
+                }
+            }
+
+            return if grade == 0 {
+                Err(fail_reason.unwrap_or_else(|| "EXERCISE OBJECTIVE NOT MET".to_string()))
+            } else {
+                Ok(grade)
+            };
+        }
+
+        // Legacy / distance-free fallback (`update()` without driveline position).
         if !self.reached_target_speed {
             return Err(format!(
                 "BELOW TARGET SPEED ({:.0}/{:.0} KM/H)",
@@ -480,20 +766,166 @@ impl SchoolTriggerSession {
         if self.requires_brake_stop && !self.brake_stop_completed {
             return Err("CONTROLLED BRAKE STOP (<=1 KM/H) NOT COMPLETED".to_string());
         }
-        if !self.braking_gates_m.is_empty() {
-            if self.saw_driveline_distance {
-                let hit = self.braking_gates_hit.iter().filter(|&&h| h).count();
-                if hit < self.braking_gates_m.len() {
-                    return Err(format!(
-                        "BRAKING GATES NOT COMPLETED ({hit}/{})",
-                        self.braking_gates_m.len()
-                    ));
-                }
-            } else if !self.used_braking_control {
-                return Err("CONTROLLED BRAKING NOT EXECUTED".to_string());
-            }
+        if !self.braking_gates_m.is_empty() && !self.used_braking_control {
+            return Err("HANDBRAKE GATES NOT EXECUTED".to_string());
         }
-        Ok(())
+        Ok(4)
+    }
+}
+
+/// Evaluates retail `RBR!0x004986a0` radial distance grade (`0..=4`) for one school gate.
+fn eval_retail_gate_grade(gate: &DlsSchoolGate, cur_dist_m: f32) -> u8 {
+    let diff = cur_dist_m - gate.distance_m;
+    let abs_diff = diff.abs();
+    if abs_diff <= gate.thresholds_m[0] {
+        4
+    } else if abs_diff <= gate.thresholds_m[1] && gate.grade_tiers >= 2 {
+        3
+    } else if abs_diff <= gate.thresholds_m[2] && gate.grade_tiers >= 3 {
+        if diff < 0.0 { 1 } else { 2 }
+    } else {
+        0
+    }
+}
+
+/// Authored `.dls` exercise defaults mirroring the shipped Rally School `.dls` files
+/// (`track-{73,75,76,77,78,83,84,86}_M.dls`) when `for_lesson` is called without a `.dls`.
+fn default_school_exercise(code: &str) -> Option<DlsSchoolExercise> {
+    match code {
+        "B3" => Some(DlsSchoolExercise {
+            gates: vec![
+                DlsSchoolGate {
+                    gate_type: 6,
+                    grade_tiers: 1,
+                    distance_m: 79.90,
+                    thresholds_m: [36.4, 41.4, 46.4],
+                    flags: 0x4,
+                },
+                DlsSchoolGate {
+                    gate_type: 8,
+                    grade_tiers: 1,
+                    distance_m: 84.53,
+                    thresholds_m: [36.4, 41.4, 46.4],
+                    flags: 0x4,
+                },
+                DlsSchoolGate {
+                    gate_type: 4,
+                    grade_tiers: 3,
+                    distance_m: 160.392,
+                    thresholds_m: [18.1, 28.1, 34.1],
+                    flags: 0x1,
+                },
+            ],
+            speed_zones: vec![DlsSchoolSpeedZone {
+                target_speed_kmh: 100.0,
+                start_m: 113.31,
+                end_m: 115.91,
+                min_speed_kmh: 87.0,
+                max_speed_kmh: 130.0,
+            }],
+            time_thresholds_s: [9.0, 10.0, 11.0],
+        }),
+        "A5" => Some(DlsSchoolExercise {
+            gates: vec![
+                DlsSchoolGate {
+                    gate_type: 6,
+                    grade_tiers: 1,
+                    distance_m: 89.19,
+                    thresholds_m: [34.1, 39.1, 44.1],
+                    flags: 0x4,
+                },
+                DlsSchoolGate {
+                    gate_type: 8,
+                    grade_tiers: 1,
+                    distance_m: 95.93,
+                    thresholds_m: [32.3, 37.3, 42.3],
+                    flags: 0x4,
+                },
+                DlsSchoolGate {
+                    gate_type: 4,
+                    grade_tiers: 3,
+                    distance_m: 164.68,
+                    thresholds_m: [11.3, 20.5, 26.7],
+                    flags: 0x1,
+                },
+            ],
+            speed_zones: vec![DlsSchoolSpeedZone {
+                target_speed_kmh: 100.0,
+                start_m: 122.78,
+                end_m: 124.58,
+                min_speed_kmh: 90.0,
+                max_speed_kmh: 130.0,
+            }],
+            time_thresholds_s: [9.0, 10.0, 11.0],
+        }),
+        "A6" => Some(DlsSchoolExercise {
+            gates: vec![
+                DlsSchoolGate {
+                    gate_type: 3,
+                    grade_tiers: 3,
+                    distance_m: 38.03,
+                    thresholds_m: [9.3, 15.4, 19.4],
+                    flags: 0x0,
+                },
+                DlsSchoolGate {
+                    gate_type: 3,
+                    grade_tiers: 3,
+                    distance_m: 78.40,
+                    thresholds_m: [9.2, 15.0, 19.1],
+                    flags: 0x0,
+                },
+                DlsSchoolGate {
+                    gate_type: 3,
+                    grade_tiers: 3,
+                    distance_m: 121.64,
+                    thresholds_m: [8.7, 13.9, 19.4],
+                    flags: 0x0,
+                },
+                DlsSchoolGate {
+                    gate_type: 3,
+                    grade_tiers: 3,
+                    distance_m: 148.81,
+                    thresholds_m: [9.5, 14.3, 20.4],
+                    flags: 0x0,
+                },
+            ],
+            speed_zones: Vec::new(),
+            time_thresholds_s: [13.0, 15.0, 18.0],
+        }),
+        "A2" => Some(DlsSchoolExercise {
+            gates: vec![
+                DlsSchoolGate {
+                    gate_type: 8,
+                    grade_tiers: 1,
+                    distance_m: 200.06,
+                    thresholds_m: [35.7, 40.7, 45.7],
+                    flags: 0x4,
+                },
+                DlsSchoolGate {
+                    gate_type: 1,
+                    grade_tiers: 1,
+                    distance_m: 216.22,
+                    thresholds_m: [25.9, 30.9, 35.9],
+                    flags: 0x0,
+                },
+                DlsSchoolGate {
+                    gate_type: 2,
+                    grade_tiers: 1,
+                    distance_m: 220.46,
+                    thresholds_m: [35.2, 40.2, 45.2],
+                    flags: 0x0,
+                },
+            ],
+            speed_zones: vec![DlsSchoolSpeedZone {
+                target_speed_kmh: 110.0,
+                start_m: 162.06,
+                end_m: 165.46,
+                min_speed_kmh: 90.0,
+                max_speed_kmh: 120.0,
+            }],
+            time_thresholds_s: [13.0, 17.0, 20.0],
+        }),
+        _ => None,
     }
 }
 

@@ -179,11 +179,10 @@ impl DrivelineTrack {
 
     /// Projects `pos_phys` onto the driveline.
     ///
-    /// - When `hint_seg` is `Some(hint)`, searches a strictly arc-length-bounded continuous window
-    ///   around `hint` (`[-45 m, +85 m]`, at least `[-2, +3]` segments) WITHOUT falling back to a
-    ///   global full-track scan. This prevents multi-lap circuits (e.g. `Maps/151-Bergheim`) and
-    ///   looping stages (e.g. Rally School `Maps/track-88_M`, `track-89_M`) from teleporting onto
-    ///   another lap or across start/finish proximity when drifting or going off-track.
+    /// - When `hint_seg` is `Some(hint)`, searches a strictly distance-clamped local band around
+    ///   segment `hint` (`[samples[hint].distance_m - 15 m, samples[hint+1].distance_m + 20 m]`),
+    ///   clamping each boundary segment's parameter `t` so long segments can never admit distant
+    ///   legs or crossings (e.g. `Maps/track-88_M`, `Maps/track-89_M`, `Maps/151-Bergheim`).
     /// - When `hint_seg` is `None`, performs an explicit global scan over the full driveline
     ///   (intended for initial anchoring without a distance hint, or explicit re-anchoring).
     #[must_use]
@@ -220,10 +219,46 @@ impl DrivelineTrack {
         let seg_count = self.samples.len() - 1;
         if let Some(hint) = hint_seg {
             let h = hint.min(seg_count - 1);
-            let (start, end) = self.arc_window_around(h, 45.0, 85.0);
-            return self.project_range(pos_phys, start, end);
+            let min_d = self.samples[h].distance_m - 15.0;
+            let max_d = self.samples[h + 1].distance_m + 20.0;
+            return self.project_distance_window(pos_phys, min_d, max_d);
         }
-        self.project_range(pos_phys, 0, seg_count)
+        self.project_range_clamped(pos_phys, 0, seg_count, f32::NEG_INFINITY, f32::INFINITY)
+    }
+
+    /// Projects `pos_phys` continuously from a prior [`DrivelineProjection`], strictly clamping
+    /// candidate arc-length progress to `[prev.distance_m - max_back_m, prev.distance_m + max_fwd_m]`
+    /// (including partial sub-segment clamping on long driveline segments).
+    #[must_use]
+    pub fn project_continuous(
+        &self,
+        pos_phys: Vec3,
+        prev: DrivelineProjection,
+        max_back_m: f32,
+        max_fwd_m: f32,
+    ) -> DrivelineProjection {
+        if self.samples.len() < 2 {
+            return self.project(pos_phys, Some(prev.segment_index));
+        }
+        if !pos_phys.is_finite() {
+            return prev;
+        }
+        let anchor_d = if prev.distance_m.is_finite() {
+            prev.distance_m
+        } else {
+            self.samples[prev.segment_index.min(self.samples.len() - 1)].distance_m
+        };
+        let back = if max_back_m.is_finite() {
+            max_back_m.max(0.0)
+        } else {
+            15.0
+        };
+        let fwd = if max_fwd_m.is_finite() {
+            max_fwd_m.max(0.0)
+        } else {
+            25.0
+        };
+        self.project_distance_window(pos_phys, anchor_d - back, anchor_d + fwd)
     }
 
     /// Projects `pos_phys` preferring segments within `±window_m` driveline arc length of
@@ -248,78 +283,109 @@ impl DrivelineTrack {
                 .min(self.samples.len() - 2);
             return self.project(pos_phys, Some(seg));
         }
-        let seg_count = self.samples.len() - 1;
-        let anchor_seg = self
-            .samples
-            .partition_point(|s| s.distance_m < target_dist_m)
-            .saturating_sub(1)
-            .min(seg_count - 1);
         let w = window_m.max(20.0);
-        let (start, end) = self.arc_window_around(anchor_seg, w, w);
-        let local = self.project_range(pos_phys, start, end);
+        let local = self.project_distance_window(pos_phys, target_dist_m - w, target_dist_m + w);
         if local.lateral_offset_m <= 45.0 {
             local
         } else {
-            self.project_range(pos_phys, 0, seg_count)
+            let seg_count = self.samples.len() - 1;
+            self.project_range_clamped(pos_phys, 0, seg_count, f32::NEG_INFINITY, f32::INFINITY)
         }
     }
 
     /// Walks a sequence of positions chronologically from `initial_dist_m` to recover the
-    /// lap-continuous `segment_index` hint at the final position (used after replay seek/wrap).
+    /// lap-continuous [`DrivelineProjection`] at the final position (used after replay seek/wrap).
+    #[must_use]
+    pub fn project_trajectory_continuous(
+        &self,
+        positions: impl IntoIterator<Item = Vec3>,
+        initial_dist_m: f32,
+    ) -> Option<DrivelineProjection> {
+        if self.samples.len() < 2 {
+            return None;
+        }
+        let mut iter = positions.into_iter();
+        let mut prev_pos = iter.next()?;
+        let mut proj = self.project_near_distance(prev_pos, initial_dist_m, 80.0);
+        for pos in iter {
+            let move_m = if pos.is_finite() && prev_pos.is_finite() {
+                (pos - prev_pos).length()
+            } else {
+                0.0
+            };
+            let max_back = (move_m * 2.5 + 8.0).clamp(8.0, 25.0);
+            let max_fwd = (move_m * 2.5 + 12.0).clamp(12.0, 35.0);
+            proj = self.project_continuous(pos, proj, max_back, max_fwd);
+            prev_pos = pos;
+        }
+        Some(proj)
+    }
+
+    /// Walks a sequence of positions chronologically from `initial_dist_m` to recover the
+    /// lap-continuous `segment_index` hint at the final position.
     #[must_use]
     pub fn project_trajectory_hint(
         &self,
         positions: impl IntoIterator<Item = Vec3>,
         initial_dist_m: f32,
     ) -> Option<usize> {
-        if self.samples.len() < 2 {
-            return None;
-        }
-        let mut iter = positions.into_iter();
-        let first = iter.next()?;
-        let mut hint = self
-            .project_near_distance(first, initial_dist_m, 120.0)
-            .segment_index;
-        for pos in iter {
-            hint = self.project(pos, Some(hint)).segment_index;
-        }
-        Some(hint)
+        self.project_trajectory_continuous(positions, initial_dist_m)
+            .map(|p| p.segment_index)
     }
 
-    fn arc_window_around(&self, hint: usize, back_m: f32, fwd_m: f32) -> (usize, usize) {
+    fn project_distance_window(
+        &self,
+        pos_phys: Vec3,
+        min_dist_m: f32,
+        max_dist_m: f32,
+    ) -> DrivelineProjection {
         let seg_count = self.samples.len() - 1;
-        let hint = hint.min(seg_count - 1);
-        let d_hint_lo = self.samples[hint].distance_m;
-        let d_hint_hi = self.samples[hint + 1].distance_m;
+        let first_d = self.samples[0].distance_m;
+        let last_d = self.samples[seg_count].distance_m;
+        let min_d = min_dist_m.clamp(first_d, last_d);
+        let max_d = max_dist_m.clamp(min_d, last_d);
 
-        let min_start = hint.saturating_sub(2);
-        let mut start = min_start;
-        while start > 0 && (d_hint_lo - self.samples[start].distance_m) < back_m {
-            start -= 1;
-        }
-
-        let min_end = (hint + 3).min(seg_count);
-        let mut end = min_end;
-        while end < seg_count && (self.samples[end].distance_m - d_hint_hi) < fwd_m {
-            end += 1;
-        }
-
-        (start, end.max(start + 1).min(seg_count))
+        let start = self
+            .samples
+            .partition_point(|s| s.distance_m < min_d)
+            .saturating_sub(1)
+            .min(seg_count - 1);
+        let end = self
+            .samples
+            .partition_point(|s| s.distance_m <= max_d)
+            .clamp(start + 1, seg_count);
+        self.project_range_clamped(pos_phys, start, end, min_d, max_d)
     }
 
-    fn project_range(&self, pos_phys: Vec3, start: usize, end: usize) -> DrivelineProjection {
+    fn project_range_clamped(
+        &self,
+        pos_phys: Vec3,
+        start: usize,
+        end: usize,
+        min_dist_m: f32,
+        max_dist_m: f32,
+    ) -> DrivelineProjection {
         let mut best_dist_sq = f32::INFINITY;
         let mut best = DrivelineProjection::default();
 
         for i in start..end {
             let a = self.samples[i];
             let b = self.samples[i + 1];
+            let seg_span = b.distance_m - a.distance_m;
+            let (t_min, t_max) = if seg_span > 1e-5 && (min_dist_m.is_finite() || max_dist_m.is_finite()) {
+                let lo = ((min_dist_m - a.distance_m) / seg_span).clamp(0.0, 1.0);
+                let hi = ((max_dist_m - a.distance_m) / seg_span).clamp(lo, 1.0);
+                (lo, hi)
+            } else {
+                (0.0, 1.0)
+            };
+
             let ab = b.position - a.position;
             let ab_len_sq = ab.length_squared();
             let t = if ab_len_sq > 1e-6 {
-                ((pos_phys - a.position).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+                ((pos_phys - a.position).dot(ab) / ab_len_sq).clamp(t_min, t_max)
             } else {
-                0.0
+                t_min
             };
             let pt = a.position + ab * t;
             let diff = pos_phys - pt;
@@ -334,7 +400,7 @@ impl DrivelineTrack {
                     a.tangent.lerp(b.tangent, t).normalize_or(Vec3::NEG_Y)
                 };
                 best = DrivelineProjection {
-                    distance_m: a.distance_m + (b.distance_m - a.distance_m) * t,
+                    distance_m: a.distance_m + seg_span * t,
                     nearest_point: pt,
                     forward_tangent: seg_dir,
                     lateral_offset_m: horiz_off,

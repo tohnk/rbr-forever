@@ -164,6 +164,51 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
             sess.projection.distance_m
         );
     }
+
+    // 4. Full 60 Hz (32 km/h, 0.15 m/step) centerline traces on shipped `track-89_M` and `track-88_M`:
+    //    must NEVER jump legs (e.g. 55.65->176.49 m, 303.37->420.10 m) or false-finish at 261 m!
+    for stem in ["Maps/track-89_M", "Maps/track-88_M"] {
+        let base = root.join(stem);
+        let dl = DrivelineTrack::load_for_stage(&base);
+        let dls = DlsFile::parse(&std::fs::read(base.with_extension("dls")).unwrap()).unwrap();
+        let markers = dls.stage_markers().expect("stage markers");
+        let (p0, _) = dl.sample_at_distance(markers.start_m).unwrap();
+        let mut s = StageSession::load_for_stage(&root, &base, p0, true);
+        let mut hint_proj = dl.project_near_distance(p0, markers.start_m, 80.0);
+        let mut arc = markers.start_m;
+        let mut finished_at_arc = None;
+        while arc <= markers.finish_m + 5.0 {
+            let (pos, tan) = dl.sample_at_distance(arc).unwrap();
+            let next_hint = dl.project(pos, Some(hint_proj.segment_index));
+            assert!(
+                (next_hint.distance_m - hint_proj.distance_m).abs() < 25.0,
+                "{stem} direct hinted project jumped at arc={arc:.2}: {} -> {}",
+                hint_proj.distance_m,
+                next_hint.distance_m
+            );
+            hint_proj = next_hint;
+
+            let prev_d = s.projection.distance_m;
+            let v = vehicle_at(pos, tan * 8.9);
+            let evs = s.update(&v, &CarInputs::default(), 1.0 / 60.0);
+            assert!(
+                (s.projection.distance_m - prev_d).abs() < 15.0,
+                "{stem} StageSession jumped at arc={arc:.2}: {prev_d:.3} -> {:.3}",
+                s.projection.distance_m
+            );
+            if evs.iter().any(|e| matches!(e, StageEvent::StageFinished { .. })) {
+                finished_at_arc = Some(arc);
+                break;
+            }
+            arc += 0.15;
+        }
+        let fin_arc = finished_at_arc.expect("centerline trace must eventually reach Finish");
+        assert!(
+            (fin_arc - markers.finish_m).abs() < 5.0,
+            "{stem} emitted StageFinished prematurely at arc={fin_arc:.2} vs authored finish {:.2}",
+            markers.finish_m
+        );
+    }
 }
 
 #[test]
@@ -354,7 +399,41 @@ fn g1_3_jump_start_immediate_running_slow_backward_roll_reset_steps_and_cfh_guar
         "speed > 1.0 m/s during countdown must match retail RBR!0x00579590"
     );
 
-    // 7. CFH returns None in Finished phase as well.
+    // 7. Slow forward gravity roll behind authored `.dls` Start beam (`A5` spawn ~5.47 m vs
+    //    authored start beam 10.170 m at 0.289 m/s) must NOT false-start before crossing the beam!
+    if let Some(root) = game_root() {
+        let a5_base = root.join("Maps/track-86_M");
+        let a5_dl = DrivelineTrack::load_for_stage(&a5_base);
+        let (spawn_p, _) = a5_dl.sample_at_distance(5.47).unwrap();
+        let mut a5_sess = StageSession::load_for_stage(&root, &a5_base, spawn_p, false);
+        assert!(a5_sess.markers.start_m > 9.5);
+        // Coast gently at 0.289 m/s past 5.828 m (+0.36 m from spawn, still > 4 m before start beam).
+        for step in 1..=25 {
+            let d = 5.47 + step as f32 * 0.029;
+            let (p, tan) = a5_dl.sample_at_distance(d).unwrap();
+            let v = vehicle_at(p, tan * 0.289);
+            let evs = a5_sess.update(&v, &CarInputs::default(), 0.1);
+            assert!(
+                !a5_sess.false_start
+                    && !evs.iter().any(|e| matches!(e, StageEvent::FalseStart { .. })),
+                "slow forward roll at d={d:.3}m (0.289 m/s) before authored start {:.3}m must not false-start",
+                a5_sess.markers.start_m
+            );
+        }
+        assert!(matches!(a5_sess.phase, StagePhase::Countdown { .. }));
+        // Crossing the authored start beam (10.170 m) while rem > 0 DOES trigger false start!
+        let (p_cross, tan_cross) = a5_dl.sample_at_distance(a5_sess.markers.start_m + 0.15).unwrap();
+        let v_cross = vehicle_at(p_cross, tan_cross * 0.5);
+        let cross_evs = a5_sess.update(&v_cross, &CarInputs::default(), 0.1);
+        assert!(
+            a5_sess.false_start
+                && matches!(a5_sess.phase, StagePhase::Running)
+                && cross_evs.iter().any(|e| matches!(e, StageEvent::FalseStart { .. })),
+            "crossing authored start beam during countdown must trigger false start & enter Running"
+        );
+    }
+
+    // 8. CFH returns None in Finished phase as well.
     sess.phase = StagePhase::Finished(rbr_gameplay::StageResult {
         raw_time_s: 30.0,
         penalties_s: 0.0,
@@ -674,26 +753,76 @@ fn g1_6_school_b3_stop_box_a6_type3_gates_a2_no_false_flag_and_invalid_times() {
         DlsFile::parse(&bytes).ok()
     };
 
-    // B3 (Gravel Braking, track-83_M): type-4 stop gate at 160.392 m ± 34.1 m.
+    // B3 (Gravel Braking, track-83_M): type-4 stop gate at 160.392 m ± 34.1 m,
+    // speed window 87..130 km/h at 113.31..115.91 m, authored times [9.0, 10.0, 11.0] s.
     let b3 = school.lessons.iter().find(|l| l.code == "B3").unwrap();
     let dls_b3 = dls_for(83);
     if let Some(d) = &dls_b3 {
         let ex = d.school_exercise().expect("track-83_M exercise block");
         assert!(ex.gates.iter().any(|g| g.gate_type == 4 && (g.distance_m - 160.392).abs() < 0.1));
+        assert!(ex.gates.iter().any(|g| g.gate_type == 6 && (g.flags & 0x4) != 0));
     }
     let mut tr_b3 = SchoolTriggerSession::for_lesson_with_dls(b3, dls_b3.as_ref());
     assert!(tr_b3.requires_brake_stop);
-    // Flat-out 90 km/h with no stop MUST FAIL!
-    tr_b3.update_with_telemetry(90.0, 0.0, 0.0, 0.0, Some(160.0), false, 0.5);
-    assert!(tr_b3.evaluate_pass().is_err(), "B3 must fail at 90 km/h with no stop");
-    // Stopping far outside stop box (d = 50 m) MUST FAIL!
-    tr_b3.update_with_telemetry(0.5, 0.0, 1.0, 0.0, Some(50.0), false, 0.5);
+    // Stopping far outside stop box (d = 50 m, before entering speed window) MUST NOT satisfy stop box!
+    tr_b3.update_with_inputs(0.5, 0.0, 0.0, 0.0, 0.0, Some(50.0), false, 0.2);
     assert!(tr_b3.evaluate_pass().is_err(), "B3 stop outside 160.39±34.1m must not satisfy stop box");
-    // Stopping <= 1.0 km/h inside stop box (d = 162 m) MUST PASS!
-    tr_b3.update_with_telemetry(0.8, 0.0, 1.0, 0.0, Some(162.0), false, 0.5);
-    assert!(tr_b3.evaluate_pass().is_ok(), "B3 must pass after <=1 km/h stop inside stop box");
+    // Passing speed window [113.31..115.91] at 100 km/h and crossing 160 m flat-out with no stop MUST FAIL!
+    tr_b3.update_with_inputs(100.0, 0.0, 1.0, 0.0, 0.0, Some(114.5), false, 0.2);
+    tr_b3.update_with_inputs(90.0, 0.0, 0.0, 0.0, 0.0, Some(160.0), false, 0.2);
+    assert!(tr_b3.evaluate_pass().is_err(), "B3 must fail at 90 km/h with no stop");
+    // Stopping <= 1.0 km/h inside stop box (d = 162 m) MUST PASS for <= 9.0s (Gold) & 9.5s (Silver),
+    // and FAIL (grade 0) at 12.0s (> 10.0s retail limit)!
+    tr_b3.update_with_inputs(0.8, 0.0, 0.0, 1.0, 0.0, Some(162.0), false, 0.2);
+    assert!(tr_b3.evaluate_pass().is_ok(), "B3 valid run failed: {:?}", tr_b3.evaluate_pass());
+    assert_eq!(tr_b3.evaluate_exercise_grade(8.8, b3), Ok(SchoolMedal::Gold));
+    assert_eq!(tr_b3.evaluate_exercise_grade(9.5, b3), Ok(SchoolMedal::Silver));
+    assert!(
+        tr_b3.evaluate_exercise_grade(12.0, b3).is_err(),
+        "B3 at 12.0s (> 10.0s authored limit) must return grade 0 (Fail), not Gold"
+    );
 
-    // A6 (Tarmac Braking, track-73_M): four type-3 gates, NO type-4 stop gate.
+    // B3 prohibition gate (`gate[0]: type=6, flags=0x4` at 79.904 ± 36.4 m): braking early inside
+    // the acceleration corridor must fail even if speed window + stop box + time all succeed!
+    let mut tr_b3_early_brake = SchoolTriggerSession::for_lesson_with_dls(b3, dls_b3.as_ref());
+    tr_b3_early_brake.update_with_inputs(80.0, 0.0, 0.0, 0.5, 0.0, Some(80.0), false, 0.2);
+    tr_b3_early_brake.update_with_inputs(100.0, 0.0, 1.0, 0.0, 0.0, Some(114.5), false, 0.2);
+    tr_b3_early_brake.update_with_inputs(0.5, 0.0, 0.0, 1.0, 0.0, Some(160.39), false, 0.2);
+    assert!(
+        tr_b3_early_brake.evaluate_exercise_grade(8.5, b3).is_err(),
+        "B3 braking inside type-6 prohibition gate (flags=0x4) must fail with grade 0"
+    );
+
+    // B3 & A5 at 82 km/h in authored 87/90 km/h minimum speed windows MUST fail (grade 0)
+    // even after a perfect stop inside the box within 8.5s!
+    let mut tr_b3_slow = SchoolTriggerSession::for_lesson_with_dls(b3, dls_b3.as_ref());
+    tr_b3_slow.update_with_inputs(82.0, 0.0, 1.0, 0.0, 0.0, Some(114.5), false, 0.2);
+    tr_b3_slow.update_with_inputs(0.5, 0.0, 0.0, 1.0, 0.0, Some(160.39), false, 0.2);
+    assert!(
+        tr_b3_slow.evaluate_exercise_grade(8.5, b3).is_err(),
+        "B3 at 82 km/h (< 87 km/h speed window) must fail with grade 0"
+    );
+
+    let a5 = school.lessons.iter().find(|l| l.code == "A5").unwrap();
+    let dls_a5 = dls_for(86);
+    let mut tr_a5_slow = SchoolTriggerSession::for_lesson_with_dls(a5, dls_a5.as_ref());
+    tr_a5_slow.update_with_inputs(82.0, 0.0, 1.0, 0.0, 0.0, Some(123.5), false, 0.2);
+    tr_a5_slow.update_with_inputs(0.5, 0.0, 0.0, 1.0, 0.0, Some(164.68), false, 0.2);
+    assert!(
+        tr_a5_slow.evaluate_exercise_grade(8.5, a5).is_err(),
+        "A5 at 82 km/h (< 90 km/h speed window) must fail with grade 0"
+    );
+    let mut tr_a5_overtime = SchoolTriggerSession::for_lesson_with_dls(a5, dls_a5.as_ref());
+    tr_a5_overtime.update_with_inputs(100.0, 0.0, 1.0, 0.0, 0.0, Some(123.5), false, 0.2);
+    tr_a5_overtime.update_with_inputs(0.5, 0.0, 0.0, 1.0, 0.0, Some(164.68), false, 0.2);
+    assert!(
+        tr_a5_overtime.evaluate_exercise_grade(12.0, a5).is_err(),
+        "A5 at 12.0s (> 10.0s authored limit) must fail with grade 0"
+    );
+    assert_eq!(tr_a5_overtime.evaluate_exercise_grade(8.8, a5), Ok(SchoolMedal::Gold));
+
+    // A6 (track-73_M): four type-3 gates strictly check handbrake (+0x8 / RPL byte 6 > 0.04),
+    // NOT footbrake (`RBR!0x00498c2b`), with authored time thresholds [13.0, 15.0, 18.0] s.
     let a6 = school.lessons.iter().find(|l| l.code == "A6").unwrap();
     let dls_a6 = dls_for(73);
     if let Some(d) = &dls_a6 {
@@ -707,19 +836,28 @@ fn g1_6_school_b3_stop_box_a6_type3_gates_a2_no_false_flag_and_invalid_times() {
     tr_a6_legacy.update(90.0, 0.0, 0.0, false, 0.5);
     assert!(
         tr_a6_legacy.evaluate_pass().is_err(),
-        "A6 must fail at flat-out 90 km/h with zero braking"
+        "A6 must fail at flat-out 90 km/h with zero handbrake"
     );
 
-    let mut tr_a6 = SchoolTriggerSession::for_lesson_with_dls(a6, dls_a6.as_ref());
-    tr_a6.update_with_telemetry(90.0, 0.0, 0.0, 0.0, Some(38.0), false, 0.2);
-    assert!(tr_a6.evaluate_pass().is_err(), "A6 without braking at type-3 gates must fail");
+    // Footbrake-only input (brake = 1.0, handbrake = 0.0) MUST NOT credit A6 type-3 gates!
+    let mut tr_a6_footbrake_only = SchoolTriggerSession::for_lesson_with_dls(a6, dls_a6.as_ref());
     for gate_d in [38.0_f32, 78.4, 121.6, 148.8] {
-        tr_a6.update_with_telemetry(80.0, 0.0, 0.6, 0.0, Some(gate_d), false, 0.2);
+        tr_a6_footbrake_only.update_with_inputs(80.0, 0.0, 0.0, 1.0, 0.0, Some(gate_d), false, 0.2);
     }
     assert!(
-        tr_a6.evaluate_pass().is_ok(),
-        "A6 must pass once target speed and all 4 type-3 braking gates are satisfied"
+        tr_a6_footbrake_only.evaluate_pass().is_err()
+            && tr_a6_footbrake_only.evaluate_exercise_grade(12.0, a6).is_err(),
+        "A6 type-3 gates (RBR!0x00498c2b control +8) must NOT credit footbrake-only input"
     );
+
+    // Handbrake > 0.04 at all 4 type-3 gates passes with authored time limits [13.0, 15.0, 18.0].
+    let mut tr_a6 = SchoolTriggerSession::for_lesson_with_dls(a6, dls_a6.as_ref());
+    for gate_d in [38.0_f32, 78.4, 121.6, 148.8] {
+        tr_a6.update_with_inputs(80.0, 0.0, 0.0, 0.0, 0.6, Some(gate_d), false, 0.2);
+    }
+    assert_eq!(tr_a6.evaluate_exercise_grade(12.5, a6), Ok(SchoolMedal::Gold));
+    assert_eq!(tr_a6.evaluate_exercise_grade(14.5, a6), Ok(SchoolMedal::Silver));
+    assert!(tr_a6.evaluate_exercise_grade(16.0, a6).is_err());
 
     // A2 (Left-Foot Braking, track-77_M): NO type-4/5 stop gate, must NOT be falsely flagged!
     let a2 = school.lessons.iter().find(|l| l.code == "A2").unwrap();
@@ -729,7 +867,7 @@ fn g1_6_school_b3_stop_box_a6_type3_gates_a2_no_false_flag_and_invalid_times() {
         !tr_a2.requires_brake_stop,
         "A2 (Left-Foot Braking) must not be flagged as requires_brake_stop"
     );
-    tr_a2.update(90.0, 0.0, 0.0, false, 0.5);
+    tr_a2.update(95.0, 0.0, 0.0, false, 0.5);
     assert!(tr_a2.evaluate_pass().is_ok(), "A2 must pass without a full stop");
 }
 
@@ -856,17 +994,84 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
     };
 
     let res_plain = run_with_flag(0);
-    let res_cfh = run_with_flag(RPL_FLAG_CALL_FOR_HELP);
+    let res_cfh_moving = run_with_flag(RPL_FLAG_CALL_FOR_HELP);
     let res_respawn = run_with_flag(RPL_FLAG_RESPAWN);
 
-    let plain_y = res_plain.recording.frames.last().unwrap().car_origin_phys[1];
-    let cfh_y = res_cfh.recording.frames.last().unwrap().car_origin_phys[1];
-    let respawn_y = res_respawn.recording.frames.last().unwrap().car_origin_phys[1];
+    let last_plain = res_plain.recording.frames.last().unwrap();
+    let last_cfh_moving = res_cfh_moving.recording.frames.last().unwrap();
+    let last_respawn = res_respawn.recording.frames.last().unwrap();
+
+    let plain_y = last_plain.car_origin_phys[1];
+    let respawn_y = last_respawn.car_origin_phys[1];
 
     assert!(plain_y < -15.0, "car should drive well past spawn (-10m), got y={plain_y}");
+    // 4a. Moving rejection (`RBR!0x004e7730`, speed > 1.5 m/s = 5.4 km/h): 0x20 MUST be rejected
+    //     so moving car preserves its speed and pose (matching the no-flag control)!
     assert!(
-        (cfh_y - plain_y).abs() < 2.0,
-        "RPL_FLAG_CALL_FOR_HELP (0x20) must recover onto nearest driveline (~{plain_y:.2}), not spawn (-10); got {cfh_y:.2}"
+        last_plain.speed_kmh > 15.0 && (last_cfh_moving.speed_kmh - last_plain.speed_kmh).abs() < 0.5,
+        "RPL_FLAG_CALL_FOR_HELP (0x20) above 1.5 m/s must be rejected per RBR!0x004e7730: plain={:.2} km/h vs cfh={:.2} km/h",
+        last_plain.speed_kmh,
+        last_cfh_moving.speed_kmh
+    );
+    assert!(
+        (last_cfh_moving.car_origin_phys[1] - plain_y).abs() < 0.1,
+        "rejected moving CFH must not alter car position"
+    );
+    // 4b. Delayed stationary recovery (`<= 1.5 m/s`): steer off centerline, brake to stop, then
+    //     assert `0x20` recovers onto driveline centerline (`|x| < 1.0`, near current y, NOT spawn!).
+    let run_stationary_cfh = |with_cfh: bool| {
+        let mut rec = RplInputRecorder::new();
+        // Accelerate with steering to drift laterally off centerline (`x != 0`, `y < -15`).
+        for _ in 0..450 {
+            rec.push_frame(
+                RplControlFrame {
+                    throttle: 1.0,
+                    steer: 0.35,
+                    ..RplControlFrame::default()
+                },
+                [0.0; 3],
+            );
+        }
+        // Brake firmly to a full standstill (`speed <= 1.5 m/s`).
+        for _ in 0..750 {
+            rec.push_frame(
+                RplControlFrame {
+                    brake: 1.0,
+                    handbrake: 1.0,
+                    ..RplControlFrame::default()
+                },
+                [0.0; 3],
+            );
+        }
+        // Fire `0x20` once stationary!
+        rec.push_frame(
+            RplControlFrame {
+                brake: 1.0,
+                flags: if with_cfh { RPL_FLAG_CALL_FOR_HELP } else { 0 },
+                ..RplControlFrame::default()
+            },
+            [0.0; 3],
+        );
+        let rpl = RplReplayFile::parse(&rec.finish("StationaryCfh", 1, 0, 0, 0, 300, None).encode_v8())
+            .unwrap();
+        let mut opts = DeterministicReplayConfig::new("flat", "car", "pack");
+        opts.driveline = Some(dl.clone());
+        simulate_rpl_deterministically(&rpl, &stage, &car_cfg, tyre.clone(), start_pos, Vec3::NEG_Y, &opts)
+    };
+    let stopped_no_cfh = run_stationary_cfh(false);
+    let stopped_with_cfh = run_stationary_cfh(true);
+    let stopped_pos = stopped_no_cfh.recording.frames.last().unwrap().car_origin_phys;
+    let recovered_pos = stopped_with_cfh.recording.frames.last().unwrap().car_origin_phys;
+    assert!(
+        stopped_pos[0].abs() > 1.5 && stopped_pos[1] < -15.0,
+        "car must stop off-centerline downstage before testing CFH, got {:?}",
+        stopped_pos
+    );
+    assert!(
+        recovered_pos[0].abs() < 0.5 && (recovered_pos[1] - stopped_pos[1]).abs() < 2.0,
+        "stationary 0x20 CFH must recover onto nearest driveline centerline (x≈0, y≈{:.2}), got {:?}",
+        stopped_pos[1],
+        recovered_pos
     );
     assert!(
         (respawn_y - (-10.0)).abs() < 1.5,
@@ -874,7 +1079,6 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
     );
 
     // Trailing non-stride frame must preserve actual controls, not CarInputs::default() zeros!
-    let last_plain = res_plain.recording.frames.last().unwrap();
     assert!(
         last_plain.throttle > 0.5 && last_plain.brake > 0.1 && last_plain.steer < -0.2 && last_plain.handbrake > 0.2,
         "trailing flush frame must preserve final controls, got thr={} brk={} str={} hb={}",
@@ -892,21 +1096,28 @@ fn g1_8_tv_camera_same_zone_restart_snap_and_fixed_angle_plus_node_target_dls() 
     let mut tv = TracksideTvCameraController::from_dls_or_driveline(None, &dl);
     let mut fresh = TracksideTvCameraController::from_dls_or_driveline(None, &dl);
 
-    let f_140 = tv.evaluate(140.0, Vec3::new(0.0, -140.0, 0.0), Vec3::new(0.0, -20.0, 0.0), 0.016);
-    assert_eq!(f_140.zone_index, 0);
-
-    // Explicit reset() snaps cleanly in same zone (Zone 0).
-    tv.reset();
-    let f_reset = tv.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
+    // 1a. Sub-25m same-zone restart (14 m -> 0 m): discriminates `reset()` independently from the
+    //     25 m discontinuity guard! Without `reset()`, 14 m lags smoothly; with `reset()`, it snaps.
+    let f_14 = tv.evaluate(14.0, Vec3::new(0.0, -14.0, 0.0), Vec3::ZERO, 0.016);
+    assert_eq!(f_14.zone_index, 0);
+    let mut tv_no_reset = tv.clone();
+    let f_no_reset = tv_no_reset.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
     let f_fresh = fresh.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
-    assert_eq!(f_reset.zone_index, 0);
     assert!(
-        (f_reset.target_render - f_fresh.target_render).length() < 1e-4,
-        "same-zone reset() must match fresh aim exactly"
+        (f_no_reset.target_render - f_fresh.target_render).length() > 8.0,
+        "14 m shift without reset() should stay within smooth pan window (< 25 m)"
+    );
+    tv.reset();
+    let f_reset_14 = tv.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
+    assert_eq!(f_reset_14.zone_index, 0);
+    assert!(
+        (f_reset_14.target_render - f_fresh.target_render).length() < 1e-4,
+        "same-zone reset() on 14 m restart must snap exactly to fresh aim"
     );
 
-    // Even without explicit reset(), >25 m jump inside same zone snaps immediately.
-    let _ = tv.evaluate(140.0, Vec3::new(0.0, -140.0, 0.0), Vec3::ZERO, 0.016);
+    // 1b. Large (> 25 m) same-zone jump (140 m -> 0 m) snaps immediately even without `reset()`.
+    let f_140 = tv.evaluate(140.0, Vec3::new(0.0, -140.0, 0.0), Vec3::new(0.0, -20.0, 0.0), 0.016);
+    assert_eq!(f_140.zone_index, 0);
     let f_jump = tv.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
     assert!(
         (f_jump.target_render - f_fresh.target_render).length() < 1e-4,

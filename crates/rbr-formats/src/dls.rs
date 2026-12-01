@@ -106,13 +106,16 @@ pub struct DlsTvCameraZone {
 /// `RBR!0x00498840`, 40 bytes on disk).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DlsSchoolGate {
-    /// Gate kind (`4` / `5` = stop-box `<= 1 km/h` gate in `0x00498e10`; `1/2/3/6/7/8` = control
-    /// activation gate `> 0.04` in `0x00498bb0`).
+    /// Gate kind (`4` / `5` = stop-box `<= 1 km/h` gate in `0x00498e10`; `1/6` = brake,
+    /// `2/7` = throttle, `3/8` = handbrake `> 0.04` in `0x00498bb0`).
     pub gate_type: u32,
     pub grade_tiers: u32,
     pub distance_m: f32,
     /// Graded radial tolerances `[gold_m, silver_m, bronze_m]` evaluated by `RBR!0x004986a0`.
     pub thresholds_m: [f32; 3],
+    /// Gate flag word (`word 6`, stored at `gate+0xc` in `RBR!0x00498840`; bit `0x4` marks a
+    /// prohibition gate evaluated inverted in `RBR!0x00498310`).
+    pub flags: u32,
 }
 
 /// One authored Rally School speed zone parsed from an animation set's exercise block (`hdr[16]`,
@@ -545,6 +548,7 @@ impl DlsFile {
                                     Ok(thr0),
                                     Ok(thr1),
                                     Ok(thr2),
+                                    Ok(flags),
                                     Ok(_),
                                 ) = (
                                     exr.read_u32(),
@@ -553,7 +557,8 @@ impl DlsFile {
                                     exr.read_f32(),
                                     exr.read_f32(),
                                     exr.read_f32(),
-                                    exr.skip(16),
+                                    exr.read_u32(),
+                                    exr.skip(12),
                                 )
                                 else {
                                     ok = false;
@@ -564,6 +569,7 @@ impl DlsFile {
                                     grade_tiers,
                                     distance_m,
                                     thresholds_m: [thr0, thr1, thr2],
+                                    flags,
                                 });
                             }
                             let mut speed_zones = Vec::with_capacity(nz);

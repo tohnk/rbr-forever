@@ -127,7 +127,7 @@ pub struct StageSession {
     pub projection: DrivelineProjection,
     pub total_steps: u32,
     start_pos_phys: Vec3,
-    start_fwd_phys: Vec3,
+    prev_car_pos_phys: Vec3,
     start_dist_m: f32,
     last_beep_sent: Option<u8>,
     prev_gear_idx: usize,
@@ -176,7 +176,8 @@ impl StageSession {
             && let Ok(btb) = BtbStage::load_metadata(stage_base)
         {
             let driveline = DrivelineTrack::load_for_stage(stage_base);
-            let initial_proj = driveline.project(start_pos_phys, None);
+            let init_dist = driveline.samples().first().map_or(0.0, |s| s.distance_m);
+            let initial_proj = driveline.project_near_distance(start_pos_phys, init_dist, 80.0);
             let markers = btb
                 .stage_markers
                 .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
@@ -203,7 +204,8 @@ impl StageSession {
         let stage_index = parse_stage_index(&stage_name);
 
         let driveline = DrivelineTrack::load_for_stage(stage_base);
-        let initial_proj = driveline.project(start_pos_phys, None);
+        let init_dist = driveline.samples().first().map_or(0.0, |s| s.distance_m);
+        let initial_proj = driveline.project_near_distance(start_pos_phys, init_dist, 80.0);
 
         let dls_opt = fs::read(stage_base.with_extension("dls"))
             .ok()
@@ -247,8 +249,7 @@ impl StageSession {
         start_pos_phys: Vec3,
         skip_countdown: bool,
     ) -> Self {
-        let projection = driveline.project_near_distance(start_pos_phys, markers.start_m, 120.0);
-        let start_fwd_phys = projection.forward_tangent.normalize_or(Vec3::NEG_Y);
+        let projection = driveline.project_near_distance(start_pos_phys, markers.start_m, 80.0);
         let start_dist_m = if (projection.distance_m - markers.start_m).abs() < 150.0 {
             projection.distance_m
         } else {
@@ -292,7 +293,7 @@ impl StageSession {
             projection,
             total_steps: 0,
             start_pos_phys,
-            start_fwd_phys,
+            prev_car_pos_phys: start_pos_phys,
             start_dist_m,
             last_beep_sent: None,
             prev_gear_idx: 2,
@@ -309,8 +310,8 @@ impl StageSession {
     pub fn reset(&mut self) {
         self.projection =
             self.driveline
-                .project_near_distance(self.start_pos_phys, self.markers.start_m, 120.0);
-        self.start_fwd_phys = self.projection.forward_tangent.normalize_or(Vec3::NEG_Y);
+                .project_near_distance(self.start_pos_phys, self.markers.start_m, 80.0);
+        self.prev_car_pos_phys = self.start_pos_phys;
         self.pacenotes.seek_to_distance(self.start_dist_m);
         self.total_steps = 0;
         self.race_time_s = 0.0;
@@ -409,7 +410,8 @@ impl StageSession {
 
         self.projection = self
             .driveline
-            .project(pos, Some(self.projection.segment_index));
+            .project_continuous(pos, self.projection, 10.0, 10.0);
+        self.prev_car_pos_phys = pos;
         self.pacenotes.seek_to_distance(self.projection.distance_m);
         self.prev_vel_phys = Vec3::ZERO;
         self.banner = Some(StageBanner {
@@ -439,7 +441,8 @@ impl StageSession {
 
         self.projection = self
             .driveline
-            .project(pos, Some(self.projection.segment_index));
+            .project_continuous(pos, self.projection, 10.0, 10.0);
+        self.prev_car_pos_phys = pos;
         self.pacenotes.seek_to_distance(self.projection.distance_m);
         self.prev_vel_phys = Vec3::ZERO;
         self.banner = Some(StageBanner {
@@ -520,10 +523,26 @@ impl StageSession {
 
         let mut events = Vec::new();
 
-        // Update driveline projection.
-        self.projection = self
-            .driveline
-            .project(vehicle.cog_pos_phys, Some(self.projection.segment_index));
+        // Update driveline projection continuously bounded from prior projected distance so
+        // looping/self-crossing stages (e.g. `track-88_M`, `track-89_M`, `track-151_O`) never
+        // jump legs even on long segments.
+        let prev_dist_m = self.projection.distance_m;
+        let move_m = if vehicle.cog_pos_phys.is_finite() && self.prev_car_pos_phys.is_finite() {
+            (vehicle.cog_pos_phys - self.prev_car_pos_phys).length()
+        } else {
+            0.0
+        };
+        let max_back_m = (move_m * 2.5 + 8.0).clamp(8.0, 25.0);
+        let max_fwd_m = (move_m * 2.5 + 12.0).clamp(12.0, 35.0);
+        self.projection = self.driveline.project_continuous(
+            vehicle.cog_pos_phys,
+            self.projection,
+            max_back_m,
+            max_fwd_m,
+        );
+        if vehicle.cog_pos_phys.is_finite() {
+            self.prev_car_pos_phys = vehicle.cog_pos_phys;
+        }
 
         // 1. Mechanical & chassis audio triggers (active in all phases so revving at the start line works!).
         if vehicle.gear_idx != self.prev_gear_idx {
@@ -573,16 +592,24 @@ impl StageSession {
             let rem = *remaining_s;
 
             // Authentic jump-start / false-start detection:
-            // - Start beam / forward creep (`RBR!0x004783b0` case 0x15, via `0x00572fc0`): forward
-            //   displacement > 0.35 m or crossing `start_dist_m + 0.35` while `rem > 0.0` (no 50 ms
-            //   exemption). Slow backward rolls stay negative along `start_fwd_phys` and do NOT fire.
+            // - Start beam (`RBR!0x004783b0` case 0x15, via `0x00572fc0`): triggers when crossing
+            //   the authored `.dls` `markers.start_m` beam while `rem > 0.0` (no 50 ms exemption).
+            //   When spawned behind `markers.start_m` (e.g. A5 spawn 5.47 m vs beam 10.17 m), a
+            //   slow gravity roll behind the beam stays legal unless speed exceeds 1.0 m/s.
+            //   When spawned directly on/past `markers.start_m`, require +0.35 m forward crossing
+            //   beyond `start_dist_m` so stationary settle jitter does not false-trigger.
             // - Motion trigger (`RBR!0x00579590`): unsigned speed magnitude > 1.0 m/s while
             //   `0.0 < rem < 4.0`.
             // - Penalty & immediate start (`RBR!0x00579430`): add remaining countdown to
             //   `race_time_s`, add +10 s penalty, clear countdown, and enter `Running` immediately.
-            let forward_creep_m =
-                (vehicle.cog_pos_phys - self.start_pos_phys).dot(self.start_fwd_phys);
-            let crossed_start_beam = self.projection.distance_m > self.start_dist_m + 0.35;
+            let beam_threshold_m = if self.start_dist_m + 0.35 < self.markers.start_m {
+                self.markers.start_m
+            } else {
+                self.start_dist_m + 0.35
+            };
+            let crossed_start_beam = self.projection.distance_m >= beam_threshold_m
+                && (self.projection.distance_m > self.start_dist_m + 0.05
+                    || prev_dist_m < beam_threshold_m);
             let speed_mps = vehicle
                 .linear_vel_phys
                 .length()
@@ -591,7 +618,7 @@ impl StageSession {
 
             if !self.false_start
                 && rem > 0.0
-                && (forward_creep_m > 0.35 || crossed_start_beam || moved_too_fast)
+                && (crossed_start_beam || moved_too_fast)
             {
                 self.false_start = true;
                 self.race_time_s += rem;

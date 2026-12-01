@@ -209,9 +209,12 @@ pub struct LauncherMenu {
     pub selected_replay_row: usize,
 
     pub active_run_mode: ActiveRunMode,
+    /// Staged target run mode queued by `MenuCommand::LaunchDrive` until `build_scene_and_rig`
+    /// succeeds, so a failed relaunch never revokes the retained rig's mode or attempt token.
+    pending_launch_mode: Option<ActiveRunMode>,
     /// Monotonic counter issuing one-shot run attempt tokens for launched Campaign / Hotseat slots.
     next_run_attempt_token: u64,
-    /// Unconsumed token for the currently launched Campaign stage slot or Hotseat driver turn.
+    /// Unconsumed token for the currently loaded Campaign stage slot or Hotseat driver turn.
     active_run_attempt_token: Option<u64>,
 }
 
@@ -396,6 +399,7 @@ impl LauncherMenu {
             replay_items: Vec::new(),
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
+            pending_launch_mode: None,
             next_run_attempt_token: 1,
             active_run_attempt_token: None,
         };
@@ -1035,14 +1039,45 @@ impl LauncherMenu {
         tok
     }
 
-    /// Returns the unconsumed attempt token for the most recently launched Campaign / Hotseat run.
+    /// Stages the intended run mode for an upcoming `MenuCommand::LaunchDrive` without mutating
+    /// the currently loaded rig's mode or attempt token until the replacement rig finishes loading.
+    pub fn prepare_launch_mode(&mut self, mode: ActiveRunMode) {
+        self.pending_launch_mode = Some(mode);
+    }
+
+    /// Commits a staged `MenuCommand::LaunchDrive` after the new `DrivingRig` has loaded cleanly,
+    /// updating `active_run_mode` and returning a fresh one-shot attempt token for Campaign/Hotseat.
+    pub fn commit_launched_drive(&mut self) -> Option<u64> {
+        let mode = self
+            .pending_launch_mode
+            .take()
+            .unwrap_or(ActiveRunMode::SingleStage);
+        self.active_run_mode = mode;
+        match self.active_run_mode {
+            ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => {
+                Some(self.allocate_run_attempt_token())
+            }
+            ActiveRunMode::SingleStage | ActiveRunMode::RallySchool { .. } => {
+                self.active_run_attempt_token = None;
+                None
+            }
+        }
+    }
+
+    /// Discards a staged `MenuCommand::LaunchDrive` when scene/rig loading fails, preserving the
+    /// retained rig's `active_run_mode` and unconsumed `active_run_attempt_token` intact.
+    pub fn cancel_pending_launch(&mut self) {
+        self.pending_launch_mode = None;
+    }
+
+    /// Returns the unconsumed attempt token for the currently loaded Campaign / Hotseat rig.
+    #[cfg(test)]
     #[must_use]
     pub const fn active_run_attempt_token(&self) -> Option<u64> {
         self.active_run_attempt_token
     }
 
-    /// Invalidates any unconsumed Campaign / Hotseat run attempt token (e.g. on launch failure or
-    /// switching to an unrelated single-stage / ghost run).
+    /// Invalidates any unconsumed Campaign / Hotseat run attempt token when exiting the mode.
     pub fn clear_active_run_attempt(&mut self) {
         self.active_run_attempt_token = None;
     }
@@ -1064,7 +1099,7 @@ impl LauncherMenu {
         car_name: &str,
         replay_path: Option<String>,
         damage_after_stage: VehicleDamageState,
-        school_trigger_result: Option<Result<(), String>>,
+        school_trigger_result: Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
     ) -> (bool, Option<String>) {
         let total_time_s = raw_time_s + penalties_s;
@@ -1146,18 +1181,32 @@ impl LauncherMenu {
                 if let Some(lesson) = self.school.lessons.get_mut(lesson_idx) {
                     let code = lesson.code.clone();
                     let bronze = lesson.bronze_time_s;
-                    if let Some(Err(reason)) = school_trigger_result {
-                        banner_note = Some(format!("SCHOOL {code} FAILED: {reason}"));
-                    } else {
-                        let medal = lesson.record_attempt(total_time_s);
-                        let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
-                        banner_note = Some(match medal {
-                            SchoolMedal::None => format!(
-                                "SCHOOL {code}: TRY AGAIN (TARGET {})",
-                                format_stage_time(bronze)
-                            ),
-                            m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
-                        });
+                    match school_trigger_result {
+                        Some(Err(reason)) => {
+                            banner_note = Some(format!("SCHOOL {code} FAILED: {reason}"));
+                        }
+                        Some(Ok(judged_medal)) => {
+                            let medal = lesson.record_graded_attempt(total_time_s, judged_medal);
+                            let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
+                            banner_note = Some(match medal {
+                                SchoolMedal::None => format!(
+                                    "SCHOOL {code}: TRY AGAIN (TARGET {})",
+                                    format_stage_time(bronze)
+                                ),
+                                m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
+                            });
+                        }
+                        None => {
+                            let medal = lesson.record_attempt(total_time_s);
+                            let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
+                            banner_note = Some(match medal {
+                                SchoolMedal::None => format!(
+                                    "SCHOOL {code}: TRY AGAIN (TARGET {})",
+                                    format_stage_time(bronze)
+                                ),
+                                m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
+                            });
+                        }
                     }
                 }
             }
@@ -1333,8 +1382,7 @@ impl LauncherMenu {
                     (self.current_stage().cloned(), self.current_car().cloned())
                 {
                     self.reload_setup_for_selected_car();
-                    self.active_run_mode = ActiveRunMode::SingleStage;
-                    self.clear_active_run_attempt();
+                    self.prepare_launch_mode(ActiveRunMode::SingleStage);
                     let stage_spec = st.spec;
                     let car_sgc = car.sgc_rel_path;
                     let ghost_replay = if self.ghost_enabled {
@@ -1391,8 +1439,7 @@ impl LauncherMenu {
                             &stage_spec,
                             &condition,
                         );
-                        self.active_run_mode = ActiveRunMode::Hotseat;
-                        let _ = self.allocate_run_attempt_token();
+                        self.prepare_launch_mode(ActiveRunMode::Hotseat);
                         self.open = false;
                         return MenuCommand::LaunchDrive {
                             stage_spec,
@@ -1547,8 +1594,7 @@ impl LauncherMenu {
                         &st.stage_spec,
                         &st.condition,
                     );
-                    self.active_run_mode = ActiveRunMode::RallyCampaign;
-                    let _ = self.allocate_run_attempt_token();
+                    self.prepare_launch_mode(ActiveRunMode::RallyCampaign);
                     self.open = false;
                     return MenuCommand::LaunchDrive {
                         stage_spec: st.stage_spec,
@@ -1615,10 +1661,9 @@ impl LauncherMenu {
                     None
                 };
 
-                self.active_run_mode = ActiveRunMode::RallySchool {
+                self.prepare_launch_mode(ActiveRunMode::RallySchool {
                     lesson_idx: self.selected_lesson,
-                };
-                self.clear_active_run_attempt();
+                });
                 self.open = false;
                 return MenuCommand::LaunchDrive {
                     stage_spec,
@@ -2211,8 +2256,7 @@ impl LauncherMenu {
                                     &st.spec,
                                     &condition,
                                 );
-                                self.active_run_mode = ActiveRunMode::SingleStage;
-                                self.clear_active_run_attempt();
+                                self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                 self.open = false;
                                 return MenuCommand::LaunchDrive {
                                     stage_spec: st.spec,
@@ -2250,8 +2294,7 @@ impl LauncherMenu {
                                         &stage_spec,
                                         "dry",
                                     );
-                                    self.active_run_mode = ActiveRunMode::SingleStage;
-                                    self.clear_active_run_attempt();
+                                    self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                     return MenuCommand::LaunchDrive {
                                         stage_spec,
                                         car_sgc,
