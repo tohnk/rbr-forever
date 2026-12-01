@@ -1,6 +1,6 @@
 # RSF RBR Reconstruction — Independent Reviewer & Correctness Auditor Workflow
 
-Updated: 2026-11-30  
+Updated: 2026-12-01  
 Project plan: [plan.md](plan.md) · Core RE workflow: [workflow.md](workflow.md) · Phases 1–4 archive: [plan-archive.md](plan-archive.md) · Audit archive: [audit-archive.md](audit-archive.md)
 
 This instruction file applies specifically to the **sandboxed GPT-6.2 Sol reviewer (`openai/gpt-6.2-sol#max`, max reasoning effort)** running via `scripts/opencode-sandbox` (loaded alongside your global `~/.config/opencode/AGENTS.md`). It is intentionally not named `AGENTS.md` so Antigravity and unsandboxed sessions do not auto-load it.
@@ -54,8 +54,8 @@ Audits proceed bottom-up by crate dependency order (seeded by the 2-way CodeQL s
    - **2a:** Tyres, surfaces, suspension/steering kinematics (`tyre.rs`, `surface.rs`, `car_config.rs`).
    - **2b:** Drivetrain, engine/turbo/ALS, active diffs, brakes, thermal ODEs, wear/hydrolock/punctures (`drivetrain.rs` and related paths).
    - **2c:** Terrain/body collision, KSH breakable props, full vehicle tick (`collision.rs`, `body_collision.rs`, `vehicle.rs`).
-3. **Section 3 — `rbr-audio` *(in progress — paused on `audit/rbr-audio@0fe1883`)*:** `decoder.rs`, `dsp.rs`, `engine_synth.rs`, `fmod_synth.rs`, `mixer.rs`, `lib.rs` (+ caller wiring). Oracles: DSP parameter sweeps, finite sample bounds, RT callback zero-alloc checks, Miri, Kani, FMOD routing/reflection/Doppler verification.
-4. **Section 4 — `rbr-gameplay` *(pending — forest-first 2-mode workflow)*:** `stage_loop.rs`, `rally.rs`, `school.rs`, `pacenotes.rs`, `deterministic_replay.rs`, `replay_session.rs`, `telemetry.rs`, `driveline.rs`, `tv_camera.rs`. Oracles: state-machine/restart-leak audit, replay determinism, jump-start/penalty/leaderboard/AI-bulletin/Rally School edge cases.
+3. **Section 3 — `rbr-audio` *(done — `bfde04f`)*:** `decoder.rs`, `dsp.rs`, `engine_synth.rs`, `fmod_synth.rs`, `mixer.rs`, `lib.rs` (+ caller wiring). Oracles: 57-bank census, `NgpFmodDaemon.exe` `0x14000a4f0` camera-pause parity, RT zero-alloc (`7/7`), Miri, Kani (`6/6`), `section3_audit_invariants` (`32/32`).
+4. **Section 4 — `rbr-gameplay` *(in progress — forest-first 2-mode workflow)*:** `stage_loop.rs`, `rally.rs`, `school.rs`, `pacenotes.rs`, `deterministic_replay.rs`, `replay_session.rs`, `telemetry.rs`, `driveline.rs`, `tv_camera.rs`. Oracles: state-machine/restart-leak audit, replay determinism, jump-start/penalty/leaderboard/AI-bulletin/Rally School edge cases.
 5. **Section 5 — `rbr-render` & `rbr-viewer` *(pending — forest-first 2-mode workflow)*:** `renderer.rs`, `scene.rs`, `car_loader.rs`, `stage_loader.rs`, `btb_loader.rs`, `effects.rs`, `particle_atlas.rs`, `windscreen.rs`, `mirror.rs`, `live_world.rs`, `hud.rs`, `camera.rs`, `.wgsl` shaders, `input.rs`, `menu.rs`, `main.rs`. Oracles: cross-crate coordinate/handedness/unit contracts, GPU resource lifecycle, input/rebinding/pause/restart wiring, headless Metal render checks.
 6. **Section 6 — Cross-Cutting Integration Pass *(pending — forest-first 2-mode workflow)*:** Workspace-wide contracts (units, handedness, telemetry/audio wiring, `rbr-inspect`), multi-stage restart soak tests, Miri on `unsafe`/low-level byte paths, deferred item cleanup.
 
