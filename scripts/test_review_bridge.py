@@ -29,7 +29,8 @@ import review_waiter  # noqa: E402
 def _make_workspace(tmp: str) -> tuple[Path, Path, Path]:
     root = Path(tmp).resolve()
     (root / "scripts").mkdir(parents=True, exist_ok=True)
-    # Create placeholder scripts so canonical path resolution matches <root>/scripts/review_waiter.py
+    # Create placeholder scripts so canonical path resolution matches <root>/scripts/{exchange,review_waiter,opencode-sandbox}
+    (root / "scripts" / "exchange.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     (root / "scripts" / "review_waiter.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     (root / "scripts" / "opencode-sandbox").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     ex_file = root / "agent-exchange.md"
@@ -41,6 +42,141 @@ def _make_workspace(tmp: str) -> tuple[Path, Path, Path]:
 def _write_transcript(path: Path, records: list[dict]) -> Path:
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
     return path
+
+
+def _now_utc_z() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _make_handoff_records(
+    *,
+    entry_id: int,
+    revision: int,
+    seen_peer_id: int,
+    user_input: str = "run review",
+    t_now: str | None = None,
+    base_step: int = 1,
+    reply: str = "yes",
+    waiter_cmd: str | None = None,
+    conv_id: str = "conv-test",
+    final_text: str = "Posted handoff for review.",
+    wrap_user_request: bool = True,
+) -> tuple[list[dict], int, int]:
+    """Build realistic Antigravity transcript records for a handoff turn.
+    Returns `(records, pre_waiter_step_idx, tail_step_idx)`."""
+    ts = t_now or _now_utc_z()
+    user_content = f"<USER_REQUEST>\n{user_input}\n</USER_REQUEST>" if wrap_user_request else user_input
+    post_cmd = (
+        f"python3 -B scripts/exchange.py post --from gemini --reply {reply} "
+        f"--base-revision {revision - 1} < out/tmp/handoff-{entry_id}.md"
+    )
+    recs: list[dict] = [
+        {
+            "step_index": base_step,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": ts,
+            "content": user_content,
+        },
+        {
+            "step_index": base_step + 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": ts,
+            "content": "",
+            "tool_calls": [
+                {
+                    "name": "run_command",
+                    "args": {"CommandLine": json.dumps(post_cmd)},
+                }
+            ],
+        },
+        {
+            "step_index": base_step + 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": ts,
+            "content": (
+                f"Created At: {ts}\n"
+                f"Completed At: {ts}\n"
+                "Command exited with code 0.\n\n"
+                "Command output:\n"
+                f"posted id={entry_id} revision={revision} seen_peer_id={seen_peer_id}\n"
+            ),
+        },
+    ]
+    pre_step = base_step + 4
+    next_step = base_step + 3
+    if waiter_cmd is not None:
+        recs.append(
+            {
+                "step_index": next_step,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": ts,
+                "content": "",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": json.dumps(waiter_cmd)},
+                    }
+                ],
+            }
+        )
+        pre_step = next_step + 1
+        recs.append(
+            {
+                "step_index": pre_step,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": ts,
+                "content": (
+                    f"Created At: {ts}\n"
+                    f"Tool is running as a background task with task id: {conv_id}/task-{pre_step}\n"
+                    f"Task Description: {waiter_cmd}\n"
+                ),
+            }
+        )
+        next_step = pre_step + 1
+    recs.append(
+        {
+            "step_index": next_step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": ts,
+            "content": final_text,
+        }
+    )
+    return recs, pre_step, next_step
+
+
+def _stop_payload(
+    *,
+    conv_id: str,
+    root: Path,
+    transcript: Path,
+    user_input: str = "run review",
+    fully_idle: bool = True,
+    **extra,
+) -> dict:
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": conv_id,
+        "cwd": str(root),
+        "terminationReason": "NO_TOOL_CALL",
+        "continuationActive": False,
+        "fullyIdle": fully_idle,
+        "transcriptPath": str(transcript),
+        "lastUserInput": user_input,
+    }
+    payload.update(extra)
+    return payload
 
 
 class ExchangeTests(unittest.TestCase):
@@ -279,10 +415,19 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
             self.assertEqual(entry_id, 3)
 
             waiter_cmd = f"python3 -B scripts/review_waiter.py --entry {entry_id} --poll 5"
-            transcript = _write_transcript(
-                Path(tmp) / "transcript.jsonl",
-                [{"type": "USER_INPUT", "content": "run review"}],
+            t_now = _now_utc_z()
+            pre_recs, pre_step, _ = _make_handoff_records(
+                entry_id=entry_id,
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="run review",
+                t_now=t_now,
+                base_step=8,
+                waiter_cmd=None,
+                conv_id=conv_id,
             )
+            # PreToolUse runs right before the waiter step (after the post receipt, before tail)
+            pre_transcript = _write_transcript(Path(tmp) / "pre_transcript.jsonl", pre_recs[:-1])
 
             # PreToolUse arms one-shot waiter token
             pre_outcome = bridge.pre_tool(
@@ -291,7 +436,7 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
                     "conversationId": conv_id,
                     "cwd": str(root),
                     "stepIdx": 12,
-                    "transcriptPath": str(transcript),
+                    "transcriptPath": str(pre_transcript),
                     "toolCall": {"name": "run_command", "args": {"CommandLine": waiter_cmd}},
                 }
             )
@@ -301,26 +446,34 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
             # Stop with an unrelated running task MUST defer (fail closed!)
             bad_transcript = _write_transcript(
                 Path(tmp) / "bad_transcript.jsonl",
-                [
-                    {"type": "USER_INPUT", "content": "run review"},
+                pre_recs[:-1]
+                + [
                     {
                         "step_index": 99,
+                        "source": "MODEL",
+                        "type": "GENERIC",
                         "status": "RUNNING",
-                        "command": "cargo test --workspace",
-                        "content": "Tool is running as a background task with task id: conv/task-99",
+                        "created_at": t_now,
+                        "content": "Tool is running as a background task with task id: conv/task-99\nTask Description: cargo test --workspace",
+                    },
+                    {
+                        "step_index": 100,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": t_now,
+                        "content": "Waiting.",
                     },
                 ],
             )
             bad_stop = bridge.hook(
-                {
-                    "hookEventName": "Stop",
-                    "conversationId": conv_id,
-                    "cwd": str(root),
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                    "fullyIdle": False,
-                    "transcriptPath": str(bad_transcript),
-                }
+                _stop_payload(
+                    conv_id=conv_id,
+                    root=root,
+                    transcript=bad_transcript,
+                    user_input="run review",
+                    fully_idle=False,
+                )
             )
             self.assertEqual(bad_stop, "background-work")
             self.assertEqual(launched, [])
@@ -328,43 +481,40 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
             self.assertTrue(bridge.notify_waiter_path().is_file())
 
             # Stop with the exact armed notify-waiter task running -> queues job & consumes token!
-            good_transcript = _write_transcript(
-                Path(tmp) / "good_transcript.jsonl",
-                [
-                    {"type": "USER_INPUT", "content": "run review"},
-                    {
-                        "step_index": 12,
-                        "status": "RUNNING",
-                        "command": waiter_cmd,
-                        "content": f"Tool is running as a background task with task id: conv/task-12\n{waiter_cmd}",
-                    },
-                ],
+            good_recs, good_pre_step, _ = _make_handoff_records(
+                entry_id=entry_id,
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="run review",
+                t_now=t_now,
+                base_step=8,
+                waiter_cmd=waiter_cmd,
+                conv_id=conv_id,
             )
+            self.assertEqual(good_pre_step, 12)
+            good_transcript = _write_transcript(Path(tmp) / "good_transcript.jsonl", good_recs)
             stop_outcome = bridge.hook(
-                {
-                    "hookEventName": "Stop",
-                    "conversationId": conv_id,
-                    "cwd": str(root),
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                    "fullyIdle": False,
-                    "transcriptPath": str(good_transcript),
-                }
+                _stop_payload(
+                    conv_id=conv_id,
+                    root=root,
+                    transcript=good_transcript,
+                    user_input="run review",
+                    fully_idle=False,
+                )
             )
             self.assertEqual(stop_outcome, "queued")
             self.assertEqual(len(launched), 1)
             self.assertFalse(bridge.notify_waiter_path().is_file())
 
-            # Duplicate Stop for same entry is ignored
+            # Duplicate Stop for same entry is ignored (even on a later turn with no new receipt)
             dup = bridge.hook(
-                {
-                    "hookEventName": "Stop",
-                    "conversationId": conv_id,
-                    "cwd": str(root),
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                    "fullyIdle": True,
-                }
+                _stop_payload(
+                    conv_id=conv_id,
+                    root=root,
+                    transcript=good_transcript,
+                    user_input="run review",
+                    fully_idle=True,
+                )
             )
             self.assertEqual(dup, "already-admitted")
 
@@ -424,7 +574,7 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
                 sandbox_runner=auth_fail_runner,
             )
             bridge.arm("conv-auth")
-            exchange.post(
+            posted = exchange.post(
                 ex_file,
                 state_dir / "exchange-history.jsonl",
                 "gemini",
@@ -432,17 +582,15 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
                 1,
                 "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [F1-1]\n\nTicket.",
             )
+            recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="auth check",
+            )
+            tr = _write_transcript(Path(tmp) / "auth.jsonl", recs)
             self.assertEqual(
-                bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": "conv-auth",
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": True,
-                    }
-                ),
+                bridge.hook(_stop_payload(conv_id="conv-auth", root=root, transcript=tr, user_input="auth check")),
                 "queued",
             )
             job = bridge.run_worker(launched[0])
@@ -468,7 +616,7 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
                 worker_launcher=lambda _jid: 999,
             )
             bridge.arm("conv-strict")
-            exchange.post(
+            posted = exchange.post(
                 ex_file,
                 state_dir / "exchange-history.jsonl",
                 "gemini",
@@ -476,33 +624,23 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
                 1,
                 "No mode header at all.",
             )
+            recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="bad header",
+            )
+            tr = _write_transcript(Path(tmp) / "strict.jsonl", recs)
             # Subagent ignored
             self.assertEqual(
                 bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": "conv-strict",
-                        "agentId": "sub-1",
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": True,
-                    }
+                    _stop_payload(conv_id="conv-strict", root=root, transcript=tr, user_input="bad header", agentId="sub-1")
                 ),
                 "subagent",
             )
             # Main session Stop with missing mode header marks job rejected
             self.assertEqual(
-                bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": "conv-strict",
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": True,
-                    }
-                ),
+                bridge.hook(_stop_payload(conv_id="conv-strict", root=root, transcript=tr, user_input="bad header")),
                 "rejected",
             )
             code, line = review_waiter.wait_for_review(entry=3, state_dir=state_dir, poll=1.0, timeout=5.0)
@@ -604,6 +742,14 @@ class WaiterEdgeCaseTests(unittest.TestCase):
                 Path(tmp) / "fired_timer.jsonl",
                 [
                     {
+                        "step_index": 9,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "created_at": "2026-11-30T10:00:00Z",
+                        "content": "go",
+                    },
+                    {
                         "step_index": 10,
                         "type": "GENERIC",
                         "status": "RUNNING",
@@ -649,6 +795,14 @@ class WaiterEdgeCaseTests(unittest.TestCase):
             unfired_transcript = _write_transcript(
                 Path(tmp) / "unfired_timer.jsonl",
                 [
+                    {
+                        "step_index": 9,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "created_at": "2026-11-30T10:00:00Z",
+                        "content": "go",
+                    },
                     {
                         "step_index": 12,
                         "type": "GENERIC",
@@ -737,7 +891,7 @@ class WaiterEdgeCaseTests(unittest.TestCase):
             )
             bridge_holder.append(bridge)
             bridge.arm("conv-fast")
-            exchange.post(
+            posted = exchange.post(
                 ex_file,
                 state_dir / "exchange-history.jsonl",
                 "gemini",
@@ -745,16 +899,14 @@ class WaiterEdgeCaseTests(unittest.TestCase):
                 1,
                 "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
             )
-            outcome = bridge.hook(
-                {
-                    "hookEventName": "Stop",
-                    "conversationId": "conv-fast",
-                    "cwd": str(root),
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                    "fullyIdle": True,
-                }
+            recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="fast check",
             )
+            tr = _write_transcript(Path(tmp) / "fast.jsonl", recs)
+            outcome = bridge.hook(_stop_payload(conv_id="conv-fast", root=root, transcript=tr, user_input="fast check"))
             self.assertEqual(outcome, "queued")
             job_id = bridge.make_job_id("conv-fast", 3)
             saved = review_bridge.read_json(bridge.job_path(job_id))
@@ -815,7 +967,7 @@ class WaiterEdgeCaseTests(unittest.TestCase):
             )
             conv_id = "conv-strict-waiter"
             bridge.arm(conv_id)
-            exchange.post(
+            posted = exchange.post(
                 ex_file,
                 state_dir / "exchange-history.jsonl",
                 "gemini",
@@ -824,7 +976,18 @@ class WaiterEdgeCaseTests(unittest.TestCase):
                 "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
             )
             waiter_cmd = "python3 -B scripts/review_waiter.py --entry 3 --poll 5"
-            clean_tr = _write_transcript(Path(tmp) / "clean.jsonl", [{"type": "USER_INPUT", "content": "go"}])
+            t_now = _now_utc_z()
+            base_recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="go",
+                t_now=t_now,
+                base_step=11,
+                waiter_cmd=None,
+                conv_id=conv_id,
+            )
+            clean_tr = _write_transcript(Path(tmp) / "clean.jsonl", base_recs[:-1])
             self.assertEqual(
                 bridge.pre_tool(
                     {
@@ -839,114 +1002,83 @@ class WaiterEdgeCaseTests(unittest.TestCase):
                 "armed",
             )
 
-            # 1) Same step_index but DIFFERENT command must NOT pass (closes old `or idx_matches` hole)
+            # 1) Same step_index but DIFFERENT command must NOT pass
             wrong_cmd_tr = _write_transcript(
                 Path(tmp) / "wrong_cmd.jsonl",
-                [
-                    {"type": "USER_INPUT", "content": "go"},
+                base_recs[:-1]
+                + [
                     {
                         "step_index": 15,
+                        "source": "MODEL",
+                        "type": "GENERIC",
                         "status": "RUNNING",
-                        "command": "cargo test --workspace",
-                        "content": "Tool is running as a background task with task id: conv/t15",
+                        "created_at": t_now,
+                        "content": "Tool is running as a background task with task id: conv/t15\nTask Description: cargo test --workspace",
+                    },
+                    {
+                        "step_index": 16,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": t_now,
+                        "content": "done",
                     },
                 ],
             )
             self.assertEqual(
-                bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": conv_id,
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": False,
-                        "transcriptPath": str(wrong_cmd_tr),
-                    }
-                ),
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=wrong_cmd_tr, user_input="go", fully_idle=False)),
                 "background-work",
             )
 
-            # 2) Substring mention inside another line must NOT pass (closes old `in step_content` hole)
+            # 2) Substring mention inside another line must NOT pass
             substr_tr = _write_transcript(
                 Path(tmp) / "substr.jsonl",
-                [
-                    {"type": "USER_INPUT", "content": "go"},
+                base_recs[:-1]
+                + [
                     {
                         "step_index": 15,
+                        "source": "MODEL",
+                        "type": "GENERIC",
                         "status": "RUNNING",
-                        "content": f"Tool is running as a background task with task id: conv/t15\necho {waiter_cmd} && cargo test",
+                        "created_at": t_now,
+                        "content": f"Tool is running as a background task with task id: conv/t15\nTask Description: echo {waiter_cmd} && cargo test",
+                    },
+                    {
+                        "step_index": 16,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": t_now,
+                        "content": "done",
                     },
                 ],
             )
             self.assertEqual(
-                bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": conv_id,
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": False,
-                        "transcriptPath": str(substr_tr),
-                    }
-                ),
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=substr_tr, user_input="go", fully_idle=False)),
                 "background-work",
             )
 
             # 3) fullyIdle=True with an active RUNNING task in transcriptPath MUST defer
             self.assertEqual(
-                bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": conv_id,
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": True,
-                        "transcriptPath": str(wrong_cmd_tr),
-                    }
-                ),
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=wrong_cmd_tr, user_input="go", fully_idle=True)),
                 "background-work",
             )
 
-            # 4) Real Antigravity transcript shape: CommandLine on preceding MODEL PLANNER_RESPONSE tool_calls
-            planner_tr = _write_transcript(
-                Path(tmp) / "planner_tc.jsonl",
-                [
-                    {"step_index": 13, "type": "USER_INPUT", "content": "go"},
-                    {
-                        "step_index": 14,
-                        "type": "PLANNER_RESPONSE",
-                        "source": "MODEL",
-                        "status": "DONE",
-                        "tool_calls": [
-                            {
-                                "name": "run_command",
-                                "args": {"CommandLine": json.dumps(waiter_cmd)},
-                            }
-                        ],
-                    },
-                    {
-                        "step_index": 15,
-                        "type": "GENERIC",
-                        "status": "RUNNING",
-                        "content": "Tool is running as a background task with task id: conv/t15",
-                    },
-                ],
+            # 4) Real Antigravity transcript shape: CommandLine on preceding MODEL PLANNER_RESPONSE + Task Description header
+            planner_recs, pre_step, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="go",
+                t_now=t_now,
+                base_step=11,
+                waiter_cmd=waiter_cmd,
+                conv_id=conv_id,
             )
+            self.assertEqual(pre_step, 15)
+            planner_tr = _write_transcript(Path(tmp) / "planner_tc.jsonl", planner_recs)
             self.assertEqual(
-                bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": conv_id,
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": False,
-                        "transcriptPath": str(planner_tr),
-                    }
-                ),
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=planner_tr, user_input="go", fully_idle=False)),
                 "queued",
             )
             self.assertEqual(len(launched), 1)
@@ -964,7 +1096,7 @@ class WaiterEdgeCaseTests(unittest.TestCase):
                 alive_checker=lambda _pid: alive[0],
             )
             bridge.arm("conv-rel")
-            exchange.post(
+            posted = exchange.post(
                 ex_file,
                 state_dir / "exchange-history.jsonl",
                 "gemini",
@@ -972,17 +1104,15 @@ class WaiterEdgeCaseTests(unittest.TestCase):
                 1,
                 "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
             )
+            recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="rel check",
+            )
+            tr = _write_transcript(Path(tmp) / "rel.jsonl", recs)
             self.assertEqual(
-                bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": "conv-rel",
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": True,
-                    }
-                ),
+                bridge.hook(_stop_payload(conv_id="conv-rel", root=root, transcript=tr, user_input="rel check")),
                 "queued",
             )
             job_id = launched[0]
@@ -1105,7 +1235,7 @@ class WaiterEdgeCaseTests(unittest.TestCase):
             root, state_dir, ex_file = _make_workspace(tmp)
             bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir, worker_launcher=lambda _j: 11111)
             bridge.arm("conv-race")
-            exchange.post(
+            posted = exchange.post(
                 ex_file,
                 state_dir / "exchange-history.jsonl",
                 "gemini",
@@ -1113,7 +1243,14 @@ class WaiterEdgeCaseTests(unittest.TestCase):
                 1,
                 "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nV1.",
             )
-            real_latest = bridge.latest_gemini_entry
+            recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="race check",
+            )
+            tr = _write_transcript(Path(tmp) / "race.jsonl", recs)
+            real_read = bridge._read_exchange
             calls = [0]
 
             def mutated_on_second_read():
@@ -1127,21 +1264,596 @@ class WaiterEdgeCaseTests(unittest.TestCase):
                         2,
                         "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-2]\n\nV2.",
                     )
-                return real_latest()
+                return real_read()
 
-            with mock.patch.object(bridge, "latest_gemini_entry", side_effect=mutated_on_second_read):
+            with mock.patch.object(bridge, "_read_exchange", side_effect=mutated_on_second_read):
                 outcome = bridge.hook(
-                    {
-                        "hookEventName": "Stop",
-                        "conversationId": "conv-race",
-                        "cwd": str(root),
-                        "terminationReason": "NO_TOOL_CALL",
-                        "continuationActive": False,
-                        "fullyIdle": True,
-                    }
+                    _stop_payload(conv_id="conv-race", root=root, transcript=tr, user_input="race check")
                 )
             self.assertEqual(outcome, "exchange-changed")
             self.assertIsNone(bridge.active_job())
+
+
+class StopTranscriptReceiptBindingTests(unittest.TestCase):
+    def test_parse_exchange_post_command_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _, _ = _make_workspace(tmp)
+            ok = review_bridge.parse_exchange_post_command(
+                "python3 -B scripts/exchange.py post --from gemini --reply yes --base-revision 3 < out/tmp/h4.md",
+                root=root,
+                cwd=root,
+            )
+            self.assertIsNotNone(ok)
+            assert ok is not None
+            self.assertEqual(ok["author"], "gemini")
+            self.assertEqual(ok["reply"], "yes")
+            self.assertEqual(ok["base_revision"], 3)
+
+            # Supports --flag=val, optional --file agent-exchange.md and --history inside root
+            ok2 = review_bridge.parse_exchange_post_command(
+                "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3 scripts/exchange.py "
+                "--file=agent-exchange.md --history out/review-bridge/exchange-history.jsonl "
+                "post --from=gemini --reply=no --base-revision=0",
+                root=root,
+                cwd=root,
+            )
+            self.assertIsNotNone(ok2)
+
+            bad_cmds = [
+                # Shell metacharacters / pipes / heredocs / output redirection
+                "cat h.md | python3 -B scripts/exchange.py post --from gemini --reply yes --base-revision 1",
+                "python3 -B scripts/exchange.py post --from gemini --reply yes --base-revision 1 <<EOF",
+                "python3 -B scripts/exchange.py post --from gemini --reply yes --base-revision 1 && echo ok",
+                "python3 -B scripts/exchange.py post --from gemini --reply yes --base-revision 1 > /tmp/out",
+                # Wrong author
+                "python3 -B scripts/exchange.py post --from gpt --reply no --base-revision 1",
+                # Non-canonical --file or out-of-root redirection
+                "python3 -B scripts/exchange.py --file other.md post --from gemini --reply yes --base-revision 1",
+                "python3 -B scripts/exchange.py post --from gemini --reply yes --base-revision 1 < /etc/hosts",
+                # Wrong subcommand or missing --base-revision
+                "python3 -B scripts/exchange.py receipt --from gemini --base-revision 1",
+                "python3 -B scripts/exchange.py post --from gemini --reply yes",
+            ]
+            for bad in bad_cmds:
+                self.assertIsNone(review_bridge.parse_exchange_post_command(bad, root=root, cwd=root), msg=bad)
+
+    def test_mixed_camel_and_legacy_payload_fails_closed_and_cli_allows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir, worker_launcher=lambda _j: 111)
+            bridge.arm("conv-mix")
+            posted = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+            )
+            recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="mix test",
+            )
+            tr = _write_transcript(Path(tmp) / "mix.jsonl", recs)
+
+            # Mixed Stop payload (camelCase + legacy snake_case agent_id/session_id) fails closed
+            mixed_stop = _stop_payload(
+                conv_id="conv-mix", root=root, transcript=tr, user_input="mix test", agent_id="legacy-sub"
+            )
+            with self.assertRaisesRegex(review_bridge.BridgeError, "mixed Antigravity and legacy"):
+                bridge.hook(mixed_stop)
+
+            # Mixed PreToolUse payload also fails closed
+            with self.assertRaisesRegex(review_bridge.BridgeError, "mixed Antigravity and legacy"):
+                bridge.pre_tool(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-mix",
+                        "session_id": "conv-mix",
+                        "cwd": str(root),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -B scripts/review_waiter.py --entry 3"}},
+                    }
+                )
+
+            # CLI wrapper always catches BridgeError, records hook-error, and emits {"decision": "allow"}
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "review_bridge.py"), "--root", str(root), "--state-dir", str(state_dir), "hook"],
+                input=json.dumps(mixed_stop),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+            events = [json.loads(l) for l in (state_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(events[-1]["event"], "hook-error")
+            self.assertIn("mixed", events[-1]["error"])
+
+    def test_user_input_truncation_and_full_transcript_cross_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            launched: list[str] = []
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda j: (launched.append(j) or 222),
+            )
+            bridge.arm("conv-trunc")
+            posted = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+            )
+            t_now = _now_utc_z()
+            prompt_text = "Please verify the entire steering torque curve and NGP suspension model."
+            full_user = f"<USER_REQUEST>\n{prompt_text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nextra\n</ADDITIONAL_METADATA>"
+            full_tail = "Full untruncated Gemini final response text."
+            # Build compact user truncation that swallows `</USER_REQUEST>` (requires transcript_full.jsonl)
+            u_pre = full_user[:24]
+            u_suf = full_user[-18:]
+            u_mid_bytes = len(full_user[24 : len(full_user) - 18].encode("utf-8"))
+            compact_user = f"{u_pre}\n<truncated {u_mid_bytes} bytes>\n{u_suf}"
+            # Build compact tail truncation with exact UTF-8 byte count (14 bytes: " Gemini final ")
+            compact_tail = "Full untruncated\n<truncated 14 bytes>\nresponse text."
+
+            full_recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input=prompt_text,
+                t_now=t_now,
+                final_text=full_tail,
+            )
+            full_recs[0]["content"] = full_user
+            compact_recs = [dict(r) for r in full_recs]
+            compact_recs[0]["content"] = compact_user
+            compact_recs[0]["truncated_fields"] = ["content"]
+            compact_recs[-1]["content"] = compact_tail
+            compact_recs[-1]["truncated_fields"] = ["content"]
+
+            tdir = Path(tmp) / "logs"
+            tdir.mkdir()
+            compact_path = _write_transcript(tdir / "transcript.jsonl", compact_recs)
+            full_path = tdir / "transcript_full.jsonl"
+
+            # Without sibling transcript_full.jsonl -> fails closed on truncated USER_INPUT
+            with self.assertRaisesRegex(review_bridge.BridgeError, "does not match Stop lastUserInput"):
+                bridge.hook(_stop_payload(conv_id="conv-trunc", root=root, transcript=compact_path, user_input=prompt_text))
+
+            # With mismatched byte count in compact tail -> fails closed even when full exists
+            _write_transcript(full_path, full_recs)
+            bad_byte_recs = [dict(r) for r in compact_recs]
+            bad_byte_recs[-1]["content"] = "Full untruncated\n<truncated 999 bytes>\nresponse text."
+            bad_compact = _write_transcript(tdir / "bad_bytes.jsonl", bad_byte_recs)
+            # Symlink/sibling name is transcript_full.jsonl in same dir
+            with self.assertRaisesRegex(review_bridge.BridgeError, "transcript_full.jsonl does not match"):
+                bridge.hook(_stop_payload(conv_id="conv-trunc", root=root, transcript=bad_compact, user_input=prompt_text))
+
+            # Wrong lastUserInput fails closed
+            with self.assertRaisesRegex(review_bridge.BridgeError, "does not match Stop lastUserInput"):
+                bridge.hook(_stop_payload(conv_id="conv-trunc", root=root, transcript=compact_path, user_input="wrong prompt"))
+
+            # Non-string lastUserInput fails closed
+            with self.assertRaisesRegex(review_bridge.BridgeError, "invalid lastUserInput"):
+                bridge.hook(_stop_payload(conv_id="conv-trunc", root=root, transcript=compact_path, user_input=123))  # type: ignore[arg-type]
+
+            # Exact paired transcript_full.jsonl passes and records untruncated response sha256!
+            self.assertEqual(
+                bridge.hook(_stop_payload(conv_id="conv-trunc", root=root, transcript=compact_path, user_input=prompt_text)),
+                "queued",
+            )
+            self.assertEqual(len(launched), 1)
+            job = review_bridge.read_json(bridge.job_path(launched[0]))
+            self.assertEqual(
+                job["antigravity_transcript"]["response_sha256"],
+                review_bridge.hashlib.sha256(full_tail.encode("utf-8")).hexdigest(),
+            )
+
+    def test_receipt_binding_rejects_prepost_prior_turn_spoof_batch_revision_timestamps_and_wakeup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir, worker_launcher=lambda _j: 333)
+            conv_id = "conv-rcpt"
+            bridge.arm(conv_id)
+            posted = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+            )
+            t_now = _now_utc_z()
+            rev = posted["revision"]
+            eid = posted["id"]
+            seen = posted["seen_peer_id"]
+
+            # 1) Missing transcriptPath fails closed
+            p_no_tr = _stop_payload(conv_id=conv_id, root=root, transcript=Path(tmp) / "missing.jsonl", user_input="go")
+            with self.assertRaisesRegex(review_bridge.BridgeError, "no readable transcriptPath"):
+                bridge.hook(p_no_tr)
+
+            # 2) Same-minute pre-post response (no receipt in current turn) fails closed
+            prepost_tr = _write_transcript(
+                Path(tmp) / "prepost.jsonl",
+                [
+                    {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": t_now, "content": "go"},
+                    {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t_now, "content": "early"},
+                ],
+            )
+            with self.assertRaisesRegex(review_bridge.BridgeError, "no verified exit-0 exchange.py post receipt"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=prepost_tr, user_input="go"))
+
+            # 3) Receipt from a PRIOR turn (before last USER_INPUT) fails closed
+            recs, _, _ = _make_handoff_records(entry_id=eid, revision=rev, seen_peer_id=seen, user_input="turn 1", t_now=t_now)
+            prior_turn_recs = recs + [
+                {"step_index": 20, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": t_now, "content": "turn 2"},
+                {"step_index": 21, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t_now, "content": "unrelated reply"},
+            ]
+            prior_tr = _write_transcript(Path(tmp) / "prior.jsonl", prior_turn_recs)
+            with self.assertRaisesRegex(review_bridge.BridgeError, "posted in an earlier Antigravity turn"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=prior_tr, user_input="turn 2"))
+
+            # 4) Spoofed `echo posted id=...` stdout fails closed
+            spoof_recs = [dict(r) for r in recs]
+            spoof_recs[1]["tool_calls"] = [{"name": "run_command", "args": {"CommandLine": f"echo posted id={eid} revision={rev} seen_peer_id={seen}"}}]
+            spoof_tr = _write_transcript(Path(tmp) / "spoof.jsonl", spoof_recs)
+            with self.assertRaisesRegex(review_bridge.BridgeError, "no verified exit-0 exchange.py post receipt"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=spoof_tr, user_input="turn 1"))
+
+            # 5) Multi-tool PLANNER_RESPONSE batch (non-standalone) fails closed
+            batch_recs = [dict(r) for r in recs]
+            batch_recs[1] = dict(recs[1])
+            batch_recs[1]["tool_calls"] = recs[1]["tool_calls"] + [{"name": "read_file", "args": {"Path": "/tmp/x"}}]
+            batch_tr = _write_transcript(Path(tmp) / "batch.jsonl", batch_recs)
+            with self.assertRaisesRegex(review_bridge.BridgeError, "no verified exit-0 exchange.py post receipt"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=batch_tr, user_input="turn 1"))
+
+            # 6) Revision mismatch vs locked exchange fails closed
+            bad_rev_recs, _, _ = _make_handoff_records(entry_id=eid, revision=rev + 5, seen_peer_id=seen, user_input="turn 1", t_now=t_now)
+            bad_rev_tr = _write_transcript(Path(tmp) / "bad_rev.jsonl", bad_rev_recs)
+            with self.assertRaisesRegex(review_bridge.BridgeError, "disagrees with locked exchange revision"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=bad_rev_tr, user_input="turn 1"))
+
+            # 7) seen_peer_id mismatch fails closed
+            bad_seen_recs, _, _ = _make_handoff_records(entry_id=eid, revision=rev, seen_peer_id=seen + 7, user_input="turn 1", t_now=t_now)
+            bad_seen_tr = _write_transcript(Path(tmp) / "bad_seen.jsonl", bad_seen_recs)
+            with self.assertRaisesRegex(review_bridge.BridgeError, "disagrees with locked entry seen_peer_id"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=bad_seen_tr, user_input="turn 1"))
+
+            # 8) Reversed receipt timestamps (`created_at > Completed At`) fails closed
+            t_plus = (datetime.datetime.fromisoformat(t_now) + datetime.timedelta(seconds=10)).isoformat().replace("+00:00", "Z")
+            rev_ts_recs = [dict(r) for r in recs]
+            rev_ts_recs[2] = dict(recs[2], created_at=t_plus)
+            rev_ts_recs[2]["content"] = (
+                f"Created At: {t_plus}\nCompleted At: {t_now}\nCommand exited with code 0.\n\n"
+                f"Command output:\nposted id={eid} revision={rev} seen_peer_id={seen}\n"
+            )
+            rev_ts_tr = _write_transcript(Path(tmp) / "rev_ts.jsonl", rev_ts_recs)
+            with self.assertRaisesRegex(review_bridge.BridgeError, "reversed timestamps"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=rev_ts_tr, user_input="turn 1"))
+
+            # 9) Post-waiter wakeup turn (waiter already completed before tail) refuses first capture!
+            waiter_cmd = f"python3 -B scripts/review_waiter.py --entry {eid} --poll 5"
+            wakeup_recs, w_step, tail_step = _make_handoff_records(
+                entry_id=eid, revision=rev, seen_peer_id=seen, user_input="turn 1", t_now=t_now, waiter_cmd=waiter_cmd, conv_id=conv_id
+            )
+            wakeup_recs.insert(
+                -1,
+                {
+                    "step_index": tail_step,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": t_now,
+                    "content": f'[Message] sender={conv_id}/task-{w_step} content=Task id "{conv_id}/task-{w_step}" finished with result:\nNOTIFY: done',
+                },
+            )
+            wakeup_recs[-1]["step_index"] = tail_step + 1
+            wakeup_tr = _write_transcript(Path(tmp) / "wakeup.jsonl", wakeup_recs)
+            with self.assertRaisesRegex(review_bridge.BridgeError, "post-waiter wakeup turn"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=wakeup_tr, user_input="turn 1", fully_idle=True))
+
+    def test_post_compaction_checkpoint_binding_and_unanchored_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            launched: list[str] = []
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda j: (launched.append(j) or 444),
+            )
+            conv_id = "conv-compact"
+            bridge.arm(conv_id)
+            posted = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+            )
+            t_now = _now_utc_z()
+            waiter_cmd = f"python3 -B scripts/review_waiter.py --entry {posted['id']} --poll 5"
+
+            # Insert a verified SYSTEM/DONE CHECKPOINT between USER_INPUT and post+waiter+tail
+            cp_rec = {
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": t_now,
+                "content": "# Resuming from a compaction\nSummary of prior steps.",
+            }
+            recs, pre_step, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="long session",
+                t_now=t_now,
+                base_step=1,
+                waiter_cmd=None,
+                conv_id=conv_id,
+            )
+            # Re-index steps after USER_INPUT (1) -> CHECKPOINT (2) -> post_call (3) -> post_res (4) -> tail (5)
+            idle_compact_recs = [
+                recs[0],
+                cp_rec,
+                dict(recs[1], step_index=3),
+                dict(recs[2], step_index=4),
+                dict(recs[3], step_index=5),
+            ]
+            idle_tr = _write_transcript(Path(tmp) / "idle_compact.jsonl", idle_compact_recs)
+
+            # 1) Unanchored fullyIdle=True Stop without lastUserInput MUST refuse first capture!
+            no_ui_idle = _stop_payload(conv_id=conv_id, root=root, transcript=idle_tr, fully_idle=True)
+            no_ui_idle.pop("lastUserInput")
+            with self.assertRaisesRegex(review_bridge.BridgeError, "no lastUserInput or verified notify-waiter token"):
+                bridge.hook(no_ui_idle)
+
+            # 2) Same compacted turn WITH armed PreToolUse notify-waiter -> succeeds with post-compaction-checkpoint!
+            pre_tr = _write_transcript(Path(tmp) / "pre_compact.jsonl", idle_compact_recs[:-1])
+            self.assertEqual(
+                bridge.pre_tool(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "stepIdx": 6,
+                        "transcriptPath": str(pre_tr),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": waiter_cmd}},
+                    }
+                ),
+                "armed",
+            )
+            waiter_compact_recs = [
+                recs[0],
+                cp_rec,
+                dict(recs[1], step_index=3),
+                dict(recs[2], step_index=4),
+                {
+                    "step_index": 5,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": t_now,
+                    "content": "",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(waiter_cmd)}}],
+                },
+                {
+                    "step_index": 6,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": t_now,
+                    "content": (
+                        f"Created At: {t_now}\n"
+                        f"Tool is running as a background task with task id: {conv_id}/task-6\n"
+                        f"Task Description: {waiter_cmd}\n"
+                    ),
+                },
+                dict(recs[3], step_index=7),
+            ]
+            waiter_tr = _write_transcript(Path(tmp) / "waiter_compact.jsonl", waiter_compact_recs)
+            no_ui_waiter = _stop_payload(conv_id=conv_id, root=root, transcript=waiter_tr, fully_idle=False)
+            no_ui_waiter["lastUserInput"] = ""
+            self.assertEqual(bridge.hook(no_ui_waiter), "queued")
+            job = review_bridge.read_json(bridge.job_path(launched[0]))
+            self.assertEqual(job["antigravity_transcript"]["turn_binding"], "post-compaction-checkpoint")
+            self.assertEqual(job["antigravity_transcript"]["checkpoint_step_index"], 2)
+
+            # 3) Subsequent compacted Stop without lastUserInput for already-admitted entry cleanly returns already-admitted
+            self.assertEqual(bridge.hook(no_ui_idle), "already-admitted")
+
+    def test_stale_transcript_replay_and_token_replacement_race(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            launched: list[str] = []
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda j: (launched.append(j) or 555),
+            )
+            conv_id = "conv-fresh"
+            bridge.arm(conv_id)
+            p3 = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nR1.",
+            )
+            t_now = _now_utc_z()
+            recs3, _, tail3 = _make_handoff_records(
+                entry_id=p3["id"], revision=p3["revision"], seen_peer_id=p3["seen_peer_id"], user_input="r1", t_now=t_now, base_step=10
+            )
+            tr3 = _write_transcript(Path(tmp) / "tr3.jsonl", recs3)
+            self.assertEqual(bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr3, user_input="r1")), "queued")
+            # Mark job 3 terminal so next entry can be tested
+            j3 = review_bridge.read_json(bridge.job_path(launched[0]))
+            j3["state"] = "reviewed"
+            review_bridge.atomic_json(bridge.job_path(launched[0]), j3)
+
+            # Post entry #4, then try replaying a transcript whose tail step_index <= tail3!
+            p4 = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                p3["revision"],
+                "mode: AUDIT_TRIAGE\naudit_round: 2\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-2]\n\nR2.",
+            )
+            stale_recs4, _, stale_tail4 = _make_handoff_records(
+                entry_id=p4["id"], revision=p4["revision"], seen_peer_id=p4["seen_peer_id"], user_input="r2", t_now=t_now, base_step=5
+            )
+            self.assertLessEqual(stale_tail4, tail3)
+            stale_tr4 = _write_transcript(Path(tmp) / "stale4.jsonl", stale_recs4)
+            with self.assertRaisesRegex(review_bridge.BridgeError, "did not advance past handoff #3"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=stale_tr4, user_input="r2"))
+
+            # Advancing step_index succeeds, AND mid-flight notify-waiter token replacement defers & preserves new token
+            waiter4 = f"python3 -B scripts/review_waiter.py --entry {p4['id']} --poll 5"
+            fresh_recs4, pre_step4, _ = _make_handoff_records(
+                entry_id=p4["id"],
+                revision=p4["revision"],
+                seen_peer_id=p4["seen_peer_id"],
+                user_input="r2",
+                t_now=t_now,
+                base_step=tail3 + 1,
+                waiter_cmd=waiter4,
+                conv_id=conv_id,
+            )
+            pre_tr4 = _write_transcript(Path(tmp) / "pre4.jsonl", fresh_recs4[:3])
+            self.assertEqual(
+                bridge.pre_tool(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "stepIdx": pre_step4,
+                        "transcriptPath": str(pre_tr4),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": waiter4}},
+                    }
+                ),
+                "armed",
+            )
+            fresh_tr4 = _write_transcript(Path(tmp) / "fresh4.jsonl", fresh_recs4)
+
+            # Simulate concurrent PreToolUse replacing notify-waiter.json right before BRIDGE_LOCK check
+            real_matches = bridge._matches_notify_waiter
+
+            def replace_token_then_check(tok):
+                replacement = dict(tok, token_id="replacement-token-999")
+                review_bridge.atomic_json(bridge.notify_waiter_path(), replacement)
+                return real_matches(tok)
+
+            with mock.patch.object(bridge, "_matches_notify_waiter", side_effect=replace_token_then_check):
+                outcome = bridge.hook(
+                    _stop_payload(conv_id=conv_id, root=root, transcript=fresh_tr4, user_input="r2", fully_idle=False)
+                )
+            self.assertEqual(outcome, "background-work")
+            # Replacement token MUST remain intact!
+            self.assertEqual(review_bridge.read_json(bridge.notify_waiter_path())["token_id"], "replacement-token-999")
+
+    def test_truncated_waiter_resolution_prefix_collision_and_reused_entry_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            launched: list[str] = []
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda j: (launched.append(j) or 666),
+            )
+            conv_id = "conv-edge"
+            bridge.arm(conv_id)
+            p3 = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nBody A.",
+            )
+            t_now = _now_utc_z()
+            waiter_cmd = f"python3 -B scripts/review_waiter.py --entry {p3['id']} --poll 5"
+
+            # 1) Prefix collision: finishing `task-120` must NOT hide still-running `task-12`
+            prefix_recs = [
+                {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": t_now, "content": "go"},
+                {
+                    "step_index": 12,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": t_now,
+                    "content": f"Tool is running as a background task with task id: {conv_id}/task-12\nTask Description: slow",
+                },
+                {
+                    "step_index": 13,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": t_now,
+                    "content": f'[Message] sender={conv_id}/task-120 content=Task id "{conv_id}/task-120" finished with result:\nOK',
+                },
+            ]
+            self.assertEqual([r["step_index"] for r in review_bridge._active_running_steps(prefix_recs)], [12])
+
+            # 2) Truncated RUNNING notify-waiter step resolved via sibling transcript_full.jsonl
+            tdir = Path(tmp) / "tr_waiter"
+            tdir.mkdir()
+            full_recs, pre_step, _ = _make_handoff_records(
+                entry_id=p3["id"],
+                revision=p3["revision"],
+                seen_peer_id=p3["seen_peer_id"],
+                user_input="go",
+                t_now=t_now,
+                base_step=10,
+                waiter_cmd=waiter_cmd,
+                conv_id=conv_id,
+            )
+            pre_tr = _write_transcript(tdir / "pre.jsonl", full_recs[:3])
+            self.assertEqual(
+                bridge.pre_tool(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "stepIdx": pre_step,
+                        "transcriptPath": str(pre_tr),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": waiter_cmd}},
+                    }
+                ),
+                "armed",
+            )
+            full_waiter_content = full_recs[4]["content"]
+            pre_s = f"Created At: {t_now}\n"
+            suf_s = f"\nTask Description: {waiter_cmd}\n"
+            mid_bytes = len(full_waiter_content[len(pre_s) : len(full_waiter_content) - len(suf_s)].encode("utf-8"))
+            compact_recs = [dict(r) for r in full_recs]
+            compact_recs[4] = dict(
+                full_recs[4],
+                content=f"{pre_s}\n<truncated {mid_bytes} bytes>\n{suf_s}",
+                truncated_fields=["content"],
+            )
+            compact_tr = _write_transcript(tdir / "transcript.jsonl", compact_recs)
+            _write_transcript(tdir / "transcript_full.jsonl", full_recs)
+            self.assertEqual(
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=compact_tr, user_input="go", fully_idle=False)),
+                "queued",
+            )
+            self.assertEqual(len(launched), 1)
+
+            # 3) Entry ID reused with mutated body fails closed!
+            mutated = ex_file.read_text(encoding="utf-8").replace("Body A.", "Body B TAMPERED.")
+            ex_file.write_text(mutated, encoding="utf-8")
+            with self.assertRaisesRegex(review_bridge.BridgeError, "reused with different contents"):
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=compact_tr, user_input="go", fully_idle=True))
 
 
 if __name__ == "__main__":

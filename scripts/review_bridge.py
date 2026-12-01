@@ -9,10 +9,15 @@ Enforces the strict one-way, user-prompted 2-mode workflow in `plan.md` & `revie
   un-admitted `gemini` handoff with zero other running background tasks. Always prints
   `{"decision": "allow"}`.
 - `Stop`: validates normal Antigravity completion (`NO_TOOL_CALL`, `continuationActive=false`,
-  paired `conversationId`, `fullyIdle=true` or exact one-shot notify-waiter token), parses the
-  required 2-mode state header (`mode`, `audit_round`, `inner_round`, `blocking_history`,
-  `open_tickets`), writes a mode-scoped prompt under `out/review-bridge/jobs/<id>/prompt.md`,
-  spawns a detached `worker` subprocess, and ALWAYS prints `{"decision": "allow"}`.
+  paired `conversationId`, non-mixed camelCase schema, `fullyIdle=true` or exact one-shot
+  notify-waiter token), binds the Stop strictly to the Antigravity transcript (`USER_INPUT` +
+  `lastUserInput` or post-compaction `SYSTEM` `CHECKPOINT` + live waiter, `transcript_full.jsonl`
+  cross-verification when truncated, standalone current-turn `scripts/exchange.py post` receipt
+  matching locked revision/`seen_peer_id`/causal timestamps, and monotonic freshness across jobs),
+  parses the required 2-mode state header (`mode`, `audit_round`, `inner_round`,
+  `blocking_history`, `open_tickets`), writes a mode-scoped prompt under
+  `out/review-bridge/jobs/<id>/prompt.md`, spawns a detached `worker` subprocess, and ALWAYS
+  prints `{"decision": "allow"}`.
 - `worker`: runs `./scripts/opencode-sandbox ask --new ...` (preserving macOS Seatbelt quarantine
   of `out/ref/rerbr/`), posts GPT's reply to `agent-exchange.md` *outside* Seatbelt via
   `scripts/exchange.py post --from gpt --reply no`, and marks `job.json` terminal (`reviewed`,
@@ -71,7 +76,25 @@ QUALITATIVE_SIGNALS = frozenset({
     "domain_escape_drift",
 })
 
+_LEGACY_STOP_KEYS = frozenset({
+    "session_id",
+    "hook_event_name",
+    "stop_hook_active",
+    "background_tasks",
+    "session_crons",
+    "last_assistant_message",
+    "agent_id",
+})
+_ADMITTED_JOB_STATES = frozenset({
+    "queued",
+    "running",
+    "reviewed",
+    "rejected",
+    "failed",
+    "auth_expired",
+})
 _SHELL_META_CHARS = frozenset(";|&$`><\n\r\0()")
+_EXCHANGE_FORBIDDEN_META = frozenset(";|&$`>\n\r\0()")
 _WAITER_FLAG_BOUNDS: dict[str, tuple[float, float]] = {
     "--poll": (1.0, 300.0),
     "--timeout": (1.0, 86400.0),
@@ -80,6 +103,7 @@ _WAITER_FLAG_BOUNDS: dict[str, tuple[float, float]] = {
 }
 _ALLOWED_WAITER_FLAGS = frozenset({"--entry", *_WAITER_FLAG_BOUNDS})
 
+_TRUNC_MARKER_RE = re.compile(r"\n<truncated (\d+) bytes>\n")
 _TASK_ID_RE = re.compile(r"^Tool is running as a background task with task id:\s*(\S+)\s*$", re.M)
 _SYSTEM_MSG_PREAMBLE = (
     r"(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user\. "
@@ -99,6 +123,9 @@ _TIMER_FIRED_RE = re.compile(
     + r"\[Message\](?:\s+timestamp=\S+)?\s+sender=(\S+)(?:\s+priority=\S+)?\s+content=(.*)\Z",
     re.S,
 )
+_CMD_EXIT_ZERO_RE = re.compile(r"^Command exited with code 0\.\r?$", re.M)
+_CMD_COMPLETED_AT_RE = re.compile(r"^Completed At:\s*(\S+)\r?$", re.M)
+_EXCHANGE_POST_RECEIPT_RE = re.compile(r"^posted id=(\d+) revision=(\d+) seen_peer_id=(\d+)$")
 _BLOCKING_COUNT_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?\*{0,2}blocking_count\*{0,2}\s*:\s*(\d+)\b")
 _SESSION_ID_RE = re.compile(r"^session_id:\s*(\S+)\s*$", re.M)
 _REPLY_FILE_RE = re.compile(r"^reply_file:\s*(.+?)\s*$", re.M)
@@ -391,6 +418,278 @@ def parse_notify_waiter_command(
     return entry_id, command.strip()
 
 
+def _parse_iso_seconds(text: str) -> float:
+    dt = datetime.datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        raise ValueError(f"timestamp missing timezone: {text!r}")
+    return dt.timestamp()
+
+
+def _notify_waiter_identity(token: Any) -> tuple[Any, ...] | None:
+    if not isinstance(token, dict):
+        return None
+    return (
+        token.get("token_id"),
+        token.get("conversation_id"),
+        token.get("entry_id"),
+        token.get("command"),
+        token.get("cwd"),
+        token.get("pre_step_idx"),
+        token.get("last_user_turns"),
+        token.get("last_user_step_index"),
+        token.get("armed_at"),
+    )
+
+
+def parse_exchange_post_command(
+    command: str | None, *, root: Path, cwd: Path | None = None
+) -> dict[str, Any] | None:
+    """Parse a standalone implementer handoff post command:
+      `python3 [-B] scripts/exchange.py [--file agent-exchange.md] [--history ...] post --from gemini --reply yes|no --base-revision R [< <in-root-file>]`
+
+    Fail-closed rules:
+    - Rejects shell chaining/substitution/output-redirection metacharacters and heredocs (`<<`),
+      permitting at most one `< <path>` stdin redirection resolving strictly inside `root`.
+    - Requires a python3 executable, optional `-B`, `<root>/scripts/exchange.py`, optional `--file`
+      resolving strictly to `<root>/agent-exchange.md`, optional `--history` inside `root`,
+      subcommand `post`, `--from gemini`, `--reply yes|no`, and non-negative integer `--base-revision`.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return None
+    if any(ch in _EXCHANGE_FORBIDDEN_META for ch in command):
+        return None
+    if "<<" in command or command.count("<") > 1:
+        return None
+    root_path = root.resolve()
+    try:
+        base_dir = cwd.resolve() if cwd is not None else root_path
+    except OSError:
+        return None
+    if not base_dir.is_relative_to(root_path):
+        return None
+    if "<" in command:
+        cmd_part, redir_part = command.split("<", 1)
+        try:
+            redir_tokens = shlex.split(redir_part)
+        except ValueError:
+            return None
+        if len(redir_tokens) != 1 or redir_tokens[0].startswith("-"):
+            return None
+        try:
+            if not (base_dir / redir_tokens[0]).resolve().is_relative_to(root_path):
+                return None
+        except OSError:
+            return None
+    else:
+        cmd_part = command
+    try:
+        tokens = shlex.split(cmd_part)
+    except ValueError:
+        return None
+    if len(tokens) < 4:
+        return None
+    exe_name = Path(tokens[0]).name
+    if not (exe_name == "python3" or re.fullmatch(r"python3\.\d+", exe_name)):
+        return None
+    idx = 1
+    if idx < len(tokens) and tokens[idx] == "-B":
+        idx += 1
+    if idx >= len(tokens) or tokens[idx].startswith("-"):
+        return None
+    try:
+        script_path = (base_dir / tokens[idx]).resolve()
+    except OSError:
+        return None
+    if script_path != (root_path / "scripts" / "exchange.py").resolve():
+        return None
+    idx += 1
+
+    def consume_opt(allowed: set[str], seen: set[str]) -> tuple[str, str] | None:
+        nonlocal idx
+        tok = tokens[idx]
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            step = 1
+        else:
+            flag = tok
+            if idx + 1 >= len(tokens):
+                return None
+            val = tokens[idx + 1]
+            step = 2
+        if flag not in allowed or flag in seen:
+            return None
+        seen.add(flag)
+        idx += step
+        return flag, val
+
+    global_seen: set[str] = set()
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        parsed_opt = consume_opt({"--file", "--history"}, global_seen)
+        if parsed_opt is None:
+            return None
+        flag, val = parsed_opt
+        if not val:
+            return None
+        try:
+            target = (base_dir / val).resolve()
+        except OSError:
+            return None
+        if flag == "--file" and target != (root_path / "agent-exchange.md").resolve():
+            return None
+        if flag == "--history" and not target.is_relative_to(root_path):
+            return None
+
+    if idx >= len(tokens) or tokens[idx] != "post":
+        return None
+    idx += 1
+
+    post_seen: set[str] = set()
+    author: str | None = None
+    reply: str | None = None
+    base_rev: int | None = None
+    while idx < len(tokens):
+        if not tokens[idx].startswith("-"):
+            return None
+        parsed_opt = consume_opt({"--from", "--reply", "--base-revision"}, post_seen)
+        if parsed_opt is None:
+            return None
+        flag, val = parsed_opt
+        if flag == "--from":
+            if val != exchange.IMPLEMENTER:
+                return None
+            author = val
+        elif flag == "--reply":
+            if val not in ("yes", "no"):
+                return None
+            reply = val
+        elif flag == "--base-revision":
+            if not val.isdigit():
+                return None
+            base_rev = int(val)
+    if author is None or reply is None or base_rev is None:
+        return None
+    return {"author": author, "reply": reply, "base_revision": base_rev, "command": command.strip()}
+
+
+def _is_user_turn_boundary(entry: dict[str, Any]) -> bool:
+    return entry.get("type") == "USER_INPUT" or entry.get("source") in ("USER", "USER_EXPLICIT")
+
+
+def _is_final_planner_response(entry: dict[str, Any]) -> bool:
+    if entry.get("source") != "MODEL" or entry.get("type") != "PLANNER_RESPONSE":
+        return False
+    if entry.get("status") != "DONE":
+        return False
+    if entry.get("tool_calls"):
+        return False
+    return isinstance(entry.get("content"), str)
+
+
+def _content_truncated(entry: dict[str, Any]) -> bool:
+    trunc = entry.get("truncated_fields")
+    return isinstance(trunc, list) and "content" in trunc
+
+
+def _truncated_matches_full(compact_text: Any, full_text: Any) -> bool:
+    """Strict content + exact UTF-8 omission-size correlation between compact and full transcript records."""
+    if not isinstance(compact_text, str) or not isinstance(full_text, str) or not compact_text or not full_text:
+        return False
+    m = _TRUNC_MARKER_RE.search(compact_text)
+    if not m:
+        return False
+    declared_bytes = int(m.group(1))
+    if declared_bytes <= 0:
+        return False
+    prefix = compact_text[: m.start()]
+    suffix = compact_text[m.end() :]
+    if not prefix and not suffix:
+        return False
+    if not (full_text.startswith(prefix) and full_text.endswith(suffix)):
+        return False
+    if len(full_text) < len(prefix) + len(suffix):
+        return False
+    end_idx = len(full_text) - len(suffix) if suffix else len(full_text)
+    mid = full_text[len(prefix) : end_idx]
+    return len(mid.encode("utf-8")) == declared_bytes
+
+
+def _load_raw_full_transcript(
+    compact_path: Path | str, full_cache: dict[str, Any] | None = None
+) -> tuple[str, list[dict[str, Any]] | None, BridgeError | None]:
+    """Read sibling `transcript_full.jsonl` at most once per Stop into `full_cache`."""
+    if full_cache is not None and "status" in full_cache:
+        return full_cache["status"], full_cache.get("raw_records"), full_cache.get("error")
+    path = Path(compact_path)
+    full = path.with_name("transcript_full.jsonl")
+    if full == path or not full.is_file():
+        status, records, err = "missing", None, None
+    else:
+        try:
+            records = _parse_jsonl_lf(full)
+            status, err = "ok", None
+        except BridgeError as parse_err:
+            status, records, err = "error", None, parse_err
+    if full_cache is not None:
+        full_cache["status"] = status
+        full_cache["raw_records"] = records
+        full_cache["error"] = err
+    return status, records, err
+
+
+def _load_paired_full_transcript(
+    compact_path: Path | str,
+    compact: list[dict[str, Any]],
+    full_cache: dict[str, Any] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Load sibling `transcript_full.jsonl` when present, distinct, and length-matched to `compact`."""
+    status, records, err = _load_raw_full_transcript(compact_path, full_cache)
+    if status == "error":
+        assert err is not None
+        raise err
+    if status != "ok" or records is None or len(records) != len(compact):
+        return None
+    return records
+
+
+def _resolve_antigravity_step_content(
+    compact_path: Path | str,
+    compact: list[dict[str, Any]],
+    step_pos: int,
+    rec: dict[str, Any],
+    full_cache: dict[str, Any] | None = None,
+) -> str | None:
+    """Return verified untruncated `content` for a compact transcript step, resolving truncated content
+    strictly against the paired sibling `transcript_full.jsonl` record at `step_pos`."""
+    content = rec.get("content")
+    if not isinstance(content, str):
+        return None
+    if not _content_truncated(rec):
+        return content
+    full_records = _load_paired_full_transcript(compact_path, compact, full_cache)
+    if full_records is None or step_pos >= len(full_records):
+        return None
+    full_rec = full_records[step_pos]
+    if (
+        full_rec.get("step_index") != rec.get("step_index")
+        or full_rec.get("type") != rec.get("type")
+        or full_rec.get("status") != rec.get("status")
+        or not isinstance(rec.get("created_at"), str)
+        or not rec.get("created_at")
+        or full_rec.get("created_at") != rec.get("created_at")
+        or _content_truncated(full_rec)
+        or not _truncated_matches_full(content, full_rec.get("content", ""))
+    ):
+        return None
+    return full_rec["content"]
+
+
+def _background_task_header(content: Any) -> str:
+    """Return the header portion of a GENERIC step strictly before any `Command output:` section."""
+    if not isinstance(content, str):
+        return ""
+    return content.split("\nCommand output:", 1)[0].split("\r\nCommand output:", 1)[0]
+
+
 def _parse_jsonl_lf(path: Path) -> list[dict[str, Any]]:
     try:
         raw = path.read_bytes()
@@ -483,28 +782,31 @@ def _active_running_steps(records: list[dict[str, Any]]) -> list[dict[str, Any]]
 def _originating_waiter_command_match(
     records: list[dict[str, Any]],
     step_pos: int,
+    last_u_idx: int,
     expected_cmd: str,
-    pre_step_idx: int,
+    pre_step_idx: int | None = None,
 ) -> bool:
     """Return True if the originating completed MODEL PLANNER_RESPONSE for `records[step_pos]`
-    invoked a `run_command` whose stripped CommandLine equals `expected_cmd` with
-    `planner_step <= pre_step_idx <= running_step`."""
-    if not expected_cmd or type(pre_step_idx) is not int or pre_step_idx < 0:
+    invoked a `run_command` whose stripped CommandLine equals `expected_cmd` (and, when
+    `pre_step_idx` is supplied, satisfies `planner_step <= pre_step_idx <= running_step`)."""
+    if not expected_cmd:
         return False
     run_step = records[step_pos].get("step_index")
-    if type(run_step) is not int:
-        return False
-    for p in range(step_pos - 1, -1, -1):
+    for p in range(step_pos - 1, last_u_idx, -1):
         prev = records[p]
         ptype = prev.get("type")
-        if ptype == "USER_INPUT":
-            return False
         if ptype in ("SYSTEM_MESSAGE", "CHECKPOINT", "GENERIC"):
             continue
         if ptype == "PLANNER_RESPONSE" and prev.get("source") == "MODEL" and prev.get("status") == "DONE":
-            p_step = prev.get("step_index")
-            if type(p_step) is not int or not (p_step <= pre_step_idx <= run_step):
-                return False
+            if pre_step_idx is not None:
+                p_step = prev.get("step_index")
+                if (
+                    type(pre_step_idx) is not int
+                    or type(p_step) is not int
+                    or type(run_step) is not int
+                    or not (p_step <= pre_step_idx <= run_step)
+                ):
+                    return False
             tcs = prev.get("tool_calls")
             if isinstance(tcs, list):
                 for tc in tcs:
@@ -519,6 +821,578 @@ def _originating_waiter_command_match(
             return False
         return False
     return False
+
+
+def _originating_exchange_post_call(
+    compact: list[dict[str, Any]],
+    step_pos: int,
+    last_u_idx: int,
+    root: Path | None,
+    cwd: Path | None = None,
+) -> tuple[Any, str, dict[str, Any]] | None:
+    """Correlate a current-turn `GENERIC` tool-result step at `step_pos` to its sole originating
+    completed standalone `PLANNER_RESPONSE` `run_command` invoking `scripts/exchange.py post --from gemini ...`."""
+    if root is None or step_pos <= last_u_idx:
+        return None
+    for nxt in range(step_pos + 1, len(compact)):
+        ntype = compact[nxt].get("type")
+        if ntype in ("SYSTEM_MESSAGE", "CHECKPOINT"):
+            continue
+        if ntype == "GENERIC":
+            return None
+        break
+    for p in range(step_pos - 1, last_u_idx, -1):
+        rec = compact[p]
+        rtype = rec.get("type")
+        if rtype in ("SYSTEM_MESSAGE", "CHECKPOINT"):
+            continue
+        if rtype == "GENERIC":
+            return None
+        if rtype == "PLANNER_RESPONSE" and rec.get("source") == "MODEL":
+            if rec.get("status") != "DONE":
+                return None
+            p_created = rec.get("created_at")
+            if not isinstance(p_created, str) or not p_created.strip():
+                return None
+            tcs = rec.get("tool_calls")
+            if not isinstance(tcs, list) or len(tcs) != 1:
+                return None
+            tc = tcs[0]
+            if not isinstance(tc, dict) or tc.get("name") != "run_command":
+                return None
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                return None
+            cmd = _unwrap_tool_arg_str(args.get("CommandLine"))
+            parsed = parse_exchange_post_command(cmd, root=root, cwd=cwd) if cmd else None
+            if parsed is None:
+                return None
+            return rec.get("step_index"), p_created, parsed
+        return None
+    return None
+
+
+def _extract_antigravity_post_receipt(
+    compact_path: Path | str,
+    compact: list[dict[str, Any]],
+    step_pos: int,
+    rec: dict[str, Any],
+    full_cache: dict[str, Any] | None = None,
+    allow_full_fallback: bool = True,
+) -> dict[str, Any] | None:
+    """Extract a verified standalone `exchange.py post` receipt from a completed `GENERIC` step."""
+    if rec.get("type") != "GENERIC" or rec.get("status") != "DONE":
+        return None
+    created_at = rec.get("created_at")
+    if not isinstance(created_at, str) or not created_at.strip():
+        return None
+    if not allow_full_fallback and _content_truncated(rec):
+        return None
+    content = _resolve_antigravity_step_content(compact_path, compact, step_pos, rec, full_cache)
+    if not isinstance(content, str):
+        return None
+    if not _CMD_EXIT_ZERO_RE.search(content):
+        return None
+    if "\nCommand output:\n" in content:
+        out_body = content.split("\nCommand output:\n", 1)[1].strip()
+    elif "\r\nCommand output:\r\n" in content:
+        out_body = content.split("\r\nCommand output:\r\n", 1)[1].strip()
+    else:
+        return None
+    rm = _EXCHANGE_POST_RECEIPT_RE.fullmatch(out_body)
+    if not rm:
+        return None
+    comp_matches = _CMD_COMPLETED_AT_RE.findall(content)
+    if not comp_matches:
+        return None
+    completed_at = comp_matches[-1].strip()
+    if not completed_at:
+        return None
+    return {
+        "id": int(rm.group(1)),
+        "revision": int(rm.group(2)),
+        "seen_peer_id": int(rm.group(3)),
+        "step_index": rec.get("step_index"),
+        "pos": step_pos,
+        "created_at": created_at,
+        "completed_at": completed_at,
+    }
+
+
+def _is_waiter_command_for_entry(
+    cmd: Any,
+    entry_id: int,
+    root: Path | None,
+    *,
+    cwd: Path | None = None,
+    planner_step: Any = None,
+    step_index: Any = None,
+    trusted_launches: tuple[dict[str, Any], ...] = (),
+) -> str | None:
+    if root is None or not isinstance(cmd, str) or not cmd.strip():
+        return None
+    stripped = cmd.strip()
+    parsed = parse_notify_waiter_command(stripped, root=root, cwd=cwd)
+    if parsed is not None and parsed[0] == entry_id:
+        return parsed[1]
+    for tl in trusted_launches:
+        if tl.get("entry_id") != entry_id or tl.get("command") != stripped:
+            continue
+        pre_step = tl.get("pre_step_idx")
+        if (
+            type(pre_step) is not int
+            or type(planner_step) is not int
+            or type(step_index) is not int
+            or not (planner_step <= pre_step <= step_index)
+        ):
+            continue
+        parsed_t = parse_notify_waiter_command(stripped, root=root, cwd=tl.get("cwd"))
+        if parsed_t is not None and parsed_t[0] == entry_id:
+            return parsed_t[1]
+    return None
+
+
+def _has_completed_notify_waiter_for_entry(
+    compact_path: Path | str,
+    compact: list[dict[str, Any]],
+    post_pos: int,
+    tail_idx: int,
+    entry_id: int,
+    *,
+    root: Path | None,
+    cwd: Path | None = None,
+    full_cache: dict[str, Any] | None = None,
+    trusted_launches: tuple[dict[str, Any], ...] = (),
+) -> bool:
+    """Return True if a canonical `review_waiter.py --entry <entry_id>` launched in `(post_pos, tail_idx)`
+    already completed before `tail_idx` (prevents post-waiter wakeup turns from performing first capture)."""
+    if root is None:
+        return False
+    pos = post_pos + 1
+    while pos < tail_idx:
+        rec = compact[pos]
+        if (
+            rec.get("type") != "PLANNER_RESPONSE"
+            or rec.get("source") != "MODEL"
+            or rec.get("status") != "DONE"
+        ):
+            pos += 1
+            continue
+        tcs = rec.get("tool_calls")
+        if not isinstance(tcs, list) or not tcs:
+            pos += 1
+            continue
+        run_cmds: list[str] = []
+        for tc in tcs:
+            if isinstance(tc, dict) and tc.get("name") == "run_command" and isinstance(tc.get("args"), dict):
+                cmd = _unwrap_tool_arg_str(tc["args"].get("CommandLine"))
+                if isinstance(cmd, str) and cmd.strip():
+                    run_cmds.append(cmd.strip())
+        batch_generics: list[tuple[int, dict[str, Any]]] = []
+        scan = pos + 1
+        while scan < tail_idx:
+            srec = compact[scan]
+            stype = srec.get("type")
+            if stype in ("SYSTEM_MESSAGE", "CHECKPOINT"):
+                scan += 1
+                continue
+            if stype == "GENERIC":
+                batch_generics.append((scan, srec))
+                scan += 1
+                continue
+            break
+        if run_cmds and batch_generics:
+            all_done = len(batch_generics) == len(tcs) and all(g.get("status") == "DONE" for _, g in batch_generics)
+            p_step = rec.get("step_index")
+            for g_pos, g_rec in batch_generics:
+                g_step = g_rec.get("step_index")
+                waiter_cmds: list[str] = []
+                for cmd in run_cmds:
+                    matched = _is_waiter_command_for_entry(
+                        cmd,
+                        entry_id,
+                        root,
+                        cwd=cwd,
+                        planner_step=p_step,
+                        step_index=g_step,
+                        trusted_launches=trusted_launches,
+                    )
+                    if matched is not None:
+                        waiter_cmds.append(matched)
+                if not waiter_cmds:
+                    continue
+                if all_done:
+                    return True
+                if g_rec.get("status") == "RUNNING":
+                    resolved = _resolve_antigravity_step_content(compact_path, compact, g_pos, g_rec, full_cache)
+                    if isinstance(resolved, str):
+                        content = resolved
+                        resolved_from_full = True
+                    else:
+                        content = g_rec.get("content") if isinstance(g_rec.get("content"), str) else ""
+                        resolved_from_full = False
+                    header = _background_task_header(content)
+                    tm = _TASK_ID_RE.search(header)
+                    if not tm:
+                        continue
+                    desc_lines = [
+                        line.split(":", 1)[1].strip()
+                        for line in header.splitlines()
+                        if line.startswith("Task Description:")
+                    ]
+                    standalone_batch = len(tcs) == 1 and len(batch_generics) == 1
+                    if desc_lines:
+                        if not any(d in waiter_cmds for d in desc_lines):
+                            continue
+                    elif not (standalone_batch and _content_truncated(g_rec) and not resolved_from_full):
+                        continue
+                    tid = tm.group(1)
+                    for later_pos in range(g_pos + 1, tail_idx):
+                        later = compact[later_pos]
+                        if later.get("type") != "SYSTEM_MESSAGE":
+                            continue
+                        ltext = _resolve_antigravity_step_content(compact_path, compact, later_pos, later, full_cache)
+                        if not isinstance(ltext, str):
+                            ltext = str(later.get("content") or "")
+                        m = _COMPLETED_TASK_RE.match(ltext)
+                        if m and m.group(1) == m.group(2) == tid:
+                            return True
+        pos = scan
+    return False
+
+
+def _scan_antigravity_post_receipts(
+    compact_path: Path | str,
+    compact: list[dict[str, Any]],
+    last_u_idx: int,
+    tail_idx: int,
+    *,
+    root: Path | None = None,
+    full_cache: dict[str, Any] | None = None,
+    cwd: Path | None = None,
+    trusted_waiter_launches: tuple[dict[str, Any], ...] = (),
+) -> list[dict[str, Any]]:
+    """Scan an Antigravity transcript for verified standalone `scripts/exchange.py post` receipts."""
+    receipts: list[dict[str, Any]] = []
+    if root is not None:
+        for pos in range(last_u_idx + 1, tail_idx):
+            rec = compact[pos]
+            if rec.get("type") != "GENERIC" or rec.get("status") != "DONE":
+                continue
+            origin = _originating_exchange_post_call(compact, pos, last_u_idx, root, cwd=cwd)
+            if origin is None:
+                continue
+            planner_step, planner_created_at, parsed = origin
+            r = _extract_antigravity_post_receipt(compact_path, compact, pos, rec, full_cache, allow_full_fallback=True)
+            if r is None:
+                continue
+            if parsed["base_revision"] + 1 != r["revision"]:
+                continue
+            r["in_current_turn"] = True
+            r["planner_step_index"] = planner_step
+            r["planner_created_at"] = planner_created_at
+            r["base_revision"] = parsed["base_revision"]
+            r["reply"] = parsed["reply"]
+            r["completed_waiter_before_tail"] = _has_completed_notify_waiter_for_entry(
+                compact_path,
+                compact,
+                pos,
+                tail_idx,
+                r["id"],
+                root=root,
+                cwd=cwd,
+                full_cache=full_cache,
+                trusted_launches=trusted_waiter_launches,
+            )
+            receipts.append(r)
+    for pos in range(0, last_u_idx):
+        rec = compact[pos]
+        if rec.get("type") != "GENERIC" or rec.get("status") != "DONE":
+            continue
+        r = _extract_antigravity_post_receipt(compact_path, compact, pos, rec, full_cache=None, allow_full_fallback=False)
+        if r is not None:
+            r["in_current_turn"] = False
+            receipts.append(r)
+    return receipts
+
+
+def _antigravity_user_input_matches(
+    transcript_content: Any, expected_user_input: Any, *, truncated: bool = False
+) -> bool:
+    """Verify Stop `lastUserInput` matches the transcript's last USER_INPUT content."""
+    if not isinstance(transcript_content, str) or not isinstance(expected_user_input, str) or not expected_user_input:
+        return False
+    if not truncated:
+        if transcript_content == expected_user_input:
+            return True
+        wrapped = f"<USER_REQUEST>\n{expected_user_input}\n</USER_REQUEST>"
+        return transcript_content == wrapped or transcript_content.startswith(wrapped + "\n<")
+    if _truncated_matches_full(transcript_content, expected_user_input):
+        return True
+    if not transcript_content.startswith("<USER_REQUEST>\n"):
+        return False
+    match = _TRUNC_MARKER_RE.search(transcript_content)
+    if not match:
+        return False
+    declared_bytes = int(match.group(1))
+    if declared_bytes <= 0:
+        return False
+    pre = transcript_content[len("<USER_REQUEST>\n") : match.start()]
+    suf = transcript_content[match.end() :]
+    if not pre or not expected_user_input.startswith(pre):
+        return False
+    end_tag = "\n</USER_REQUEST>"
+    if end_tag not in suf:
+        return False
+    inner_suf = suf.split(end_tag, 1)[0]
+    if inner_suf and not expected_user_input.endswith(inner_suf):
+        return False
+    if len(expected_user_input) < len(pre) + len(inner_suf):
+        return False
+    end_idx = len(expected_user_input) - len(inner_suf) if inner_suf else len(expected_user_input)
+    mid = expected_user_input[len(pre) : end_idx]
+    return len(mid.encode("utf-8")) == declared_bytes
+
+
+def _verify_antigravity_user_input(
+    compact_path: Path | str,
+    compact: list[dict[str, Any]],
+    last_u_idx: int,
+    user_turns: int,
+    expected_user_input: str,
+    *,
+    label: str = "Stop",
+    full_cache: dict[str, Any] | None = None,
+) -> None:
+    """Verify `last_user` matches `expected_user_input`, resolving truncated prompts strictly via `transcript_full.jsonl`."""
+    last_user = compact[last_u_idx]
+    u_content = last_user.get("content")
+    if not isinstance(u_content, str):
+        raise BridgeError(f"Antigravity transcript last USER_INPUT has no content to match {label} lastUserInput")
+    truncated = _content_truncated(last_user)
+    if _antigravity_user_input_matches(u_content, expected_user_input, truncated=truncated):
+        return
+    if truncated:
+        full_records = _load_paired_full_transcript(compact_path, compact, full_cache)
+        if full_records is not None:
+            full_user_indices = [i for i, r in enumerate(full_records) if _is_user_turn_boundary(r)]
+            full_last_user = full_records[last_u_idx]
+            if (
+                len(full_user_indices) == user_turns
+                and full_user_indices
+                and full_user_indices[-1] == last_u_idx
+                and not _content_truncated(full_last_user)
+                and last_user.get("step_index") == full_last_user.get("step_index")
+                and isinstance(last_user.get("created_at"), str)
+                and bool(last_user.get("created_at"))
+                and last_user.get("created_at") == full_last_user.get("created_at")
+                and _truncated_matches_full(u_content, full_last_user.get("content", ""))
+                and _antigravity_user_input_matches(full_last_user["content"], expected_user_input, truncated=False)
+            ):
+                return
+    raise BridgeError(f"Antigravity transcript last USER_INPUT does not match {label} lastUserInput")
+
+
+def _find_verified_compaction_checkpoint(
+    compact: list[dict[str, Any]], last_u_idx: int, tail_idx: int
+) -> tuple[int, dict[str, Any]] | None:
+    """Locate the latest verified SYSTEM compaction CHECKPOINT strictly inside `(last_u_idx, tail_idx)`."""
+    if not (0 <= last_u_idx < tail_idx < len(compact)):
+        return None
+    last_user = compact[last_u_idx]
+    tail = compact[tail_idx]
+    u_content = last_user.get("content")
+    if not isinstance(u_content, str) or not u_content.strip():
+        return None
+    u_ts = last_user.get("created_at")
+    t_ts = tail.get("created_at")
+    if not (isinstance(u_ts, str) and u_ts.strip() and isinstance(t_ts, str) and t_ts.strip()):
+        return None
+    try:
+        u_sec = _parse_iso_seconds(u_ts)
+        t_sec = _parse_iso_seconds(t_ts)
+    except ValueError:
+        return None
+    if u_sec > t_sec:
+        return None
+    u_step = last_user.get("step_index")
+    t_step = tail.get("step_index")
+    if type(u_step) is not int or type(t_step) is not int or not (u_step < t_step):
+        return None
+    for idx in range(tail_idx - 1, last_u_idx, -1):
+        rec = compact[idx]
+        if rec.get("type") != "CHECKPOINT" or rec.get("source") != "SYSTEM":
+            continue
+        if rec.get("status") != "DONE":
+            return None
+        content = rec.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return None
+        cp_step = rec.get("step_index")
+        if type(cp_step) is not int or not (u_step < cp_step < t_step):
+            return None
+        cp_ts = rec.get("created_at")
+        if not isinstance(cp_ts, str) or not cp_ts.strip():
+            return None
+        try:
+            cp_sec = _parse_iso_seconds(cp_ts)
+        except ValueError:
+            return None
+        if not (u_sec <= cp_sec <= t_sec):
+            return None
+        return idx, rec
+    return None
+
+
+def _extract_antigravity_response_with_meta(
+    transcript_path: str | Path,
+    *,
+    expected_user_input: Any = None,
+    require_user_input: bool = True,
+    allow_compaction_fallback: bool = True,
+    root: Path | None = None,
+    cwd: Path | None = None,
+    preloaded_compact: list[dict[str, Any]] | None = None,
+    full_cache: dict[str, Any] | None = None,
+    trusted_waiter_launches: tuple[dict[str, Any], ...] = (),
+) -> tuple[str, dict[str, Any]]:
+    """Read and cross-verify the final assistant PLANNER_RESPONSE and turn-binding metadata."""
+    if not isinstance(transcript_path, (str, Path)) or not str(transcript_path):
+        raise BridgeError("Antigravity completion event has no transcriptPath")
+    path = Path(transcript_path)
+    if preloaded_compact is not None:
+        compact = preloaded_compact
+    else:
+        if not path.is_file():
+            raise BridgeError(f"Antigravity transcript file not found: {path}")
+        compact = _parse_jsonl_lf(path)
+    if not compact:
+        raise BridgeError(f"Antigravity transcript is empty: {path}")
+    user_indices = [i for i, r in enumerate(compact) if _is_user_turn_boundary(r)]
+    if not user_indices or user_indices[-1] >= len(compact) - 1:
+        raise BridgeError("Antigravity transcript has no USER_INPUT turn boundary before the final response")
+    last_u_idx = user_indices[-1]
+    last_user = compact[last_u_idx]
+    tail_idx = len(compact) - 1
+    tail = compact[tail_idx]
+    if not _is_final_planner_response(tail):
+        raise BridgeError("Antigravity transcript tail is not a completed final PLANNER_RESPONSE without tool calls")
+
+    compact_turns = len(user_indices)
+    if full_cache is None:
+        full_cache = {}
+    compaction_cp: tuple[int, dict[str, Any]] | None = None
+    turn_binding = "none"
+    if expected_user_input is not None and not isinstance(expected_user_input, str):
+        raise BridgeError("Antigravity Stop event has invalid lastUserInput to bind the final turn")
+    if isinstance(expected_user_input, str) and expected_user_input:
+        _verify_antigravity_user_input(
+            path, compact, last_u_idx, compact_turns, expected_user_input, label="Stop", full_cache=full_cache
+        )
+        turn_binding = "lastUserInput"
+    elif require_user_input:
+        if allow_compaction_fallback:
+            compaction_cp = _find_verified_compaction_checkpoint(compact, last_u_idx, tail_idx)
+        if compaction_cp is None:
+            raise BridgeError("Antigravity Stop event has no lastUserInput to bind the final turn")
+        turn_binding = "post-compaction-checkpoint"
+
+    tail_truncated = _content_truncated(tail)
+    content = tail["content"]
+
+    if tail_truncated:
+        full_status, full_records, full_err = _load_raw_full_transcript(path, full_cache)
+        if full_status == "missing":
+            raise BridgeError(
+                "Antigravity transcript final response is truncated and no matching transcript_full.jsonl is available"
+            )
+        if full_status == "error":
+            assert full_err is not None
+            raise full_err
+        assert full_records is not None
+        full_user_indices = [i for i, r in enumerate(full_records) if _is_user_turn_boundary(r)]
+        full_tail = full_records[-1] if full_records else None
+        full_last_user = full_records[full_user_indices[-1]] if full_user_indices else None
+
+        same_meta = (
+            full_tail is not None
+            and full_last_user is not None
+            and len(full_records) == len(compact)
+            and len(full_user_indices) == compact_turns
+            and full_user_indices[-1] == last_u_idx
+            and _is_final_planner_response(full_tail)
+            and not _content_truncated(full_tail)
+            and not _content_truncated(full_last_user)
+            and tail.get("step_index") == full_tail.get("step_index")
+            and last_user.get("step_index") == full_last_user.get("step_index")
+            and isinstance(tail.get("created_at"), str)
+            and bool(tail.get("created_at"))
+            and tail.get("created_at") == full_tail.get("created_at")
+            and last_user.get("created_at") == full_last_user.get("created_at")
+        )
+        user_text_ok = False
+        if same_meta and isinstance(last_user.get("content"), str) and isinstance(full_last_user.get("content"), str):
+            if _content_truncated(last_user):
+                user_text_ok = _truncated_matches_full(last_user["content"], full_last_user["content"])
+            else:
+                user_text_ok = last_user["content"] == full_last_user["content"]
+            if user_text_ok and isinstance(expected_user_input, str) and expected_user_input:
+                user_text_ok = _antigravity_user_input_matches(
+                    full_last_user["content"], expected_user_input, truncated=False
+                )
+        cp_ok = True
+        if compaction_cp is not None:
+            cp_idx, cp_rec = compaction_cp
+            full_cp_match = (
+                _find_verified_compaction_checkpoint(full_records, last_u_idx, tail_idx) if same_meta else None
+            )
+            full_cp = (
+                full_cp_match[1] if full_cp_match is not None and full_cp_match[0] == cp_idx else None
+            )
+            cp_ok = (
+                full_cp is not None
+                and not _content_truncated(full_cp)
+                and cp_rec.get("step_index") == full_cp.get("step_index")
+                and cp_rec.get("created_at") == full_cp.get("created_at")
+                and (
+                    _truncated_matches_full(cp_rec["content"], full_cp["content"])
+                    if _content_truncated(cp_rec)
+                    else cp_rec["content"] == full_cp["content"]
+                )
+            )
+        resp_text_ok = same_meta and _truncated_matches_full(tail["content"], full_tail["content"])
+        if not (same_meta and user_text_ok and resp_text_ok and cp_ok):
+            raise BridgeError(
+                "Antigravity compact transcript response is truncated and transcript_full.jsonl does not match the current final turn"
+            )
+        content = full_tail["content"]
+
+    post_receipts = _scan_antigravity_post_receipts(
+        path,
+        compact,
+        last_u_idx,
+        tail_idx,
+        root=root,
+        full_cache=full_cache,
+        cwd=cwd,
+        trusted_waiter_launches=trusted_waiter_launches,
+    )
+    meta: dict[str, Any] = {
+        "step_index": tail.get("step_index"),
+        "created_at": tail.get("created_at"),
+        "user_turns": compact_turns,
+        "last_user_step_index": last_user.get("step_index"),
+        "last_user_created_at": last_user.get("created_at"),
+        "transcript_len": len(compact),
+        "tail_pos": tail_idx,
+        "post_receipts": post_receipts,
+        "response_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        "turn_binding": turn_binding,
+    }
+    if compaction_cp is not None:
+        meta["checkpoint_step_index"] = compaction_cp[1].get("step_index")
+        meta["checkpoint_created_at"] = compaction_cp[1].get("created_at")
+    return content, meta
 
 
 def _mode_instructions(meta: dict[str, Any]) -> str:
@@ -738,12 +1612,15 @@ class ReviewBridge:
         with open(self.state / EVENTS_FILE, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
 
-    def latest_gemini_entry(self) -> dict[str, Any] | None:
+    def _read_exchange(self) -> exchange.Exchange | None:
         try:
-            cur = exchange.Exchange(self.exchange_file)
-            return cur.entries[exchange.IMPLEMENTER]
+            return exchange.Exchange(self.exchange_file)
         except Exception:
             return None
+
+    def latest_gemini_entry(self) -> dict[str, Any] | None:
+        cur = self._read_exchange()
+        return cur.entries[exchange.IMPLEMENTER] if cur is not None else None
 
     def make_job_id(self, conversation_id: str, entry_id: int) -> str:
         raw = f"{self.root}\0{conversation_id}\0{entry_id}".encode("utf-8")
@@ -946,9 +1823,16 @@ class ReviewBridge:
 
     def pre_tool(self, payload: dict[str, Any]) -> str:
         """Antigravity PreToolUse hook: arm one-shot notify-waiter token only on canonical waiter command."""
-        if not isinstance(payload, dict) or payload.get("hookEventName") != "PreToolUse":
+        if not isinstance(payload, dict):
             return "ignored"
-        if payload.get("agentId") or payload.get("agent_id"):
+        mixed = _LEGACY_STOP_KEYS & set(payload)
+        if mixed:
+            raise BridgeError(
+                f"ambiguous mixed Antigravity and legacy PreToolUse payload fields: {', '.join(sorted(mixed))}"
+            )
+        if payload.get("hookEventName") != "PreToolUse":
+            return "ignored"
+        if payload.get("agentId"):
             return "other-session"
         tool_call = payload.get("toolCall")
         if not isinstance(tool_call, dict) or tool_call.get("name") != "run_command":
@@ -980,7 +1864,7 @@ class ReviewBridge:
             return "entry-mismatch"
         job_id = self.make_job_id(cfg["conversation_id"], entry_id)
         existing = read_json(self.job_path(job_id))
-        if isinstance(existing, dict) and existing.get("state") in ("queued", "running", "reviewed"):
+        if isinstance(existing, dict) and existing.get("state") in _ADMITTED_JOB_STATES:
             self.note("notify-waiter-skipped", reason="already-admitted", entry_id=entry_id)
             return "already-admitted"
         pre_step_idx = payload.get("stepIdx")
@@ -996,6 +1880,11 @@ class ReviewBridge:
         except BridgeError:
             self.note("notify-waiter-skipped", reason="bad-transcript", entry_id=entry_id)
             return "bad-transcript"
+        user_indices = [i for i, r in enumerate(records) if _is_user_turn_boundary(r)]
+        if not user_indices or type(records[user_indices[-1]].get("step_index")) is not int:
+            self.note("notify-waiter-skipped", reason="no-user-turn", entry_id=entry_id)
+            return "no-user-turn"
+        last_user = records[user_indices[-1]]
         active_steps = _active_running_steps(records)
         if active_steps:
             self.note(
@@ -1013,59 +1902,357 @@ class ReviewBridge:
             "command": canonical_cmd,
             "cwd": str(cwd_resolved),
             "pre_step_idx": pre_step_idx,
+            "last_user_turns": len(user_indices),
+            "last_user_step_index": last_user["step_index"],
             "armed_at": utc_now_iso(),
         }
         with FileLock(self.state / NOTIFY_WAITER_LOCK):
             atomic_json(self.notify_waiter_path(), token)
-        self.note("notify-waiter-armed", entry_id=entry_id, conversation_id=cfg["conversation_id"])
+        self.note(
+            "notify-waiter-armed",
+            entry_id=entry_id,
+            conversation_id=cfg["conversation_id"],
+            pre_step_idx=pre_step_idx,
+            command=canonical_cmd,
+            cwd=str(cwd_resolved),
+        )
         return "armed"
 
+    def _trusted_waiter_launches(self, cfg: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+        """Collect validated PreToolUse waiter launches for this pairing (supports relative child-dir launches)."""
+        conv_id = cfg.get("conversation_id")
+        candidates: list[dict[str, Any]] = []
+        armed = read_json(self.notify_waiter_path())
+        if isinstance(armed, dict):
+            candidates.append(armed)
+        ev_file = self.state / EVENTS_FILE
+        if ev_file.is_file():
+            try:
+                for line in ev_file.read_text(encoding="utf-8").splitlines()[-200:]:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict) and rec.get("event") == "notify-waiter-armed":
+                        candidates.append(rec)
+            except OSError:
+                pass
+        launches: list[dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        for cand in candidates:
+            if cand.get("conversation_id") != conv_id:
+                continue
+            eid = cand.get("entry_id")
+            pre_step = cand.get("pre_step_idx")
+            cmd = cand.get("command")
+            raw_cwd = cand.get("cwd")
+            if type(eid) is not int or type(pre_step) is not int or pre_step < 0 or not isinstance(cmd, str):
+                continue
+            if not isinstance(raw_cwd, str) or not raw_cwd:
+                continue
+            try:
+                cwd_resolved = Path(raw_cwd).resolve()
+            except OSError:
+                continue
+            if not cwd_resolved.is_relative_to(self.root):
+                continue
+            parsed = parse_notify_waiter_command(cmd, root=self.root, cwd=cwd_resolved)
+            if parsed is None or parsed[0] != eid:
+                continue
+            key_tuple = (eid, pre_step, parsed[1], str(cwd_resolved))
+            if key_tuple in seen:
+                continue
+            seen.add(key_tuple)
+            launches.append(
+                {
+                    "entry_id": eid,
+                    "pre_step_idx": pre_step,
+                    "command": parsed[1],
+                    "cwd": cwd_resolved,
+                }
+            )
+        return tuple(launches)
+
+    def _matches_notify_waiter(self, token: dict[str, Any]) -> bool:
+        expected = _notify_waiter_identity(token)
+        if expected is None:
+            return False
+        cur = read_json(self.notify_waiter_path())
+        return _notify_waiter_identity(cur) == expected
+
     def _verify_notify_waiter(
-        self, cfg: dict[str, Any], payload: dict[str, Any], entry_id: int
-    ) -> dict[str, Any] | None:
+        self,
+        cfg: dict[str, Any],
+        payload: dict[str, Any],
+        entry_id: int,
+        *,
+        compact: list[dict[str, Any]],
+        full_cache: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], tuple[int, int, int, int, int, int]] | None:
+        """Fail-closed verification at Stop (fullyIdle=False) that the ONLY active background task
+        is the exact one-shot notify-waiter armed by PreToolUse in the current user turn."""
         token = read_json(self.notify_waiter_path())
         if not isinstance(token, dict):
             return None
         if token.get("conversation_id") != cfg.get("conversation_id"):
             return None
-        if token.get("entry_id") != entry_id:
+        if token.get("entry_id") != entry_id or entry_id <= int(cfg.get("floor_entry_id") or 0):
             return None
-        pre_idx = token.get("pre_step_idx")
-        expected_cmd = str(token.get("command") or "").strip()
-        if type(pre_idx) is not int or pre_idx < 0 or not expected_cmd:
-            return None
-        tpath = payload.get("transcriptPath")
-        if not isinstance(tpath, str) or not tpath or not Path(tpath).is_file():
+        armed_cwd = token.get("cwd")
+        if not isinstance(armed_cwd, str) or not armed_cwd:
             return None
         try:
-            records = _parse_jsonl_lf(Path(tpath))
-        except BridgeError:
+            armed_cwd_resolved = Path(armed_cwd).resolve()
+        except OSError:
             return None
-        active = _active_running_steps_indexed(records)
+        if not armed_cwd_resolved.is_relative_to(self.root):
+            return None
+        parsed = parse_notify_waiter_command(token.get("command"), root=self.root, cwd=armed_cwd_resolved)
+        if parsed is None or parsed[0] != entry_id:
+            return None
+        expected_cmd = parsed[1]
+
+        user_indices = [i for i, r in enumerate(compact) if _is_user_turn_boundary(r)]
+        if not user_indices:
+            return None
+        last_u_idx = user_indices[-1]
+        user_turns = len(user_indices)
+        last_user = compact[last_u_idx]
+        if (
+            type(token.get("last_user_turns")) is not int
+            or type(token.get("last_user_step_index")) is not int
+            or type(last_user.get("step_index")) is not int
+            or user_turns != token["last_user_turns"]
+            or last_user["step_index"] != token["last_user_step_index"]
+        ):
+            return None
+        active = _active_running_steps_indexed(compact)
         if len(active) != 1:
             return None
-        step_pos, step = active[0]
-        raw_cmd = step.get("command")
-        direct_cmd_ok = False
-        if isinstance(raw_cmd, str) and raw_cmd.strip():
-            direct_cmd_ok = raw_cmd.strip() == expected_cmd
-        else:
-            step_lines = [ln.strip() for ln in str(step.get("content") or "").splitlines()]
-            direct_cmd_ok = expected_cmd in step_lines
-        direct_match = step.get("step_index") == pre_idx and direct_cmd_ok
-        planner_match = _originating_waiter_command_match(records, step_pos, expected_cmd, pre_idx)
-        if not (direct_match or planner_match):
+        step_pos, running = active[0]
+        if step_pos <= last_u_idx or step_pos >= len(compact) - 1:
             return None
-        return token
+        if running.get("type") != "GENERIC":
+            return None
+        pre_idx = token.get("pre_step_idx")
+        run_idx = running.get("step_index")
+        if type(pre_idx) is not int or pre_idx < 0 or type(run_idx) is not int or run_idx < pre_idx:
+            return None
+        tail_step = compact[-1].get("step_index")
+        if type(tail_step) is not int or tail_step <= run_idx:
+            return None
+        if not _originating_waiter_command_match(compact, step_pos, last_u_idx, expected_cmd, pre_step_idx=pre_idx):
+            return None
+        tpath = payload.get("transcriptPath")
+        if not isinstance(tpath, str) or not tpath:
+            return None
+        try:
+            content = _resolve_antigravity_step_content(tpath, compact, step_pos, running, full_cache)
+        except BridgeError:
+            return None
+        if not isinstance(content, str):
+            return None
+        header = _background_task_header(content)
+        expected_line = f"Task Description: {expected_cmd}"
+        if not _TASK_ID_RE.search(header) or expected_line not in header.splitlines():
+            return None
+        turn_tuple = (user_turns, last_user["step_index"], pre_idx, run_idx, len(compact), tail_step)
+        return token, turn_tuple
 
-    def _consume_notify_waiter(self, token_id: str) -> None:
+    def _consume_notify_waiter(self, expected_identity: tuple[Any, ...] | None) -> bool:
+        if expected_identity is None:
+            return False
         with FileLock(self.state / NOTIFY_WAITER_LOCK):
             cur = read_json(self.notify_waiter_path())
-            if isinstance(cur, dict) and cur.get("token_id") == token_id:
-                try:
-                    self.notify_waiter_path().unlink()
-                except FileNotFoundError:
-                    pass
+            if _notify_waiter_identity(cur) != expected_identity:
+                return False
+            try:
+                self.notify_waiter_path().unlink()
+            except FileNotFoundError:
+                return False
+            return True
+
+    def _check_turn_entry_binding(
+        self,
+        entry: dict[str, Any],
+        meta: dict[str, Any],
+        *,
+        current_revision: int | None = None,
+    ) -> None:
+        """Bind an Antigravity Stop turn to the selected exchange entry by BOTH wall-clock window
+        `[last_user_created_at, created_at]` AND a verified current-turn standalone `scripts/exchange.py post`
+        invocation+receipt pair matching locked publication identity and monotonic timestamps."""
+        if not isinstance(meta, dict):
+            raise BridgeError("Antigravity capture is missing turn metadata")
+        updated_str = entry.get("updated")
+        resp_str = meta.get("created_at")
+        user_str = meta.get("last_user_created_at")
+        if not (
+            isinstance(updated_str, str)
+            and updated_str
+            and isinstance(resp_str, str)
+            and resp_str
+            and isinstance(user_str, str)
+            and user_str
+        ):
+            raise BridgeError(
+                "Antigravity turn-entry binding requires valid entry updated, user created_at, and response created_at timestamps"
+            )
+        try:
+            u_floor = _parse_iso_seconds(updated_str)
+            resp_sec = _parse_iso_seconds(resp_str)
+            user_sec = _parse_iso_seconds(user_str)
+        except ValueError as err:
+            raise BridgeError(f"unparseable timestamp during Antigravity turn-entry binding: {err}") from err
+        has_seconds = bool(re.search(r"T\d\d:\d\d:\d\d", updated_str))
+        u_ceil = u_floor + (1.0 if has_seconds else 60.0)
+        if resp_sec < u_floor:
+            raise BridgeError(
+                f"Antigravity transcript response ({resp_str}) predates handoff #{entry['id']} ({updated_str}); "
+                "refusing to attach an earlier response to a newer handoff"
+            )
+        if u_ceil < user_sec:
+            raise BridgeError(
+                f"Handoff #{entry['id']} ({updated_str}) predates the current Antigravity turn ({user_str}); "
+                "refusing to attach an unrelated later-turn response"
+            )
+        receipts = meta.get("post_receipts")
+        if not isinstance(receipts, list):
+            raise BridgeError("Antigravity capture is missing verified exchange.py post receipt inventory")
+        cur_matches = [
+            r for r in receipts if isinstance(r, dict) and r.get("id") == entry["id"] and r.get("in_current_turn")
+        ]
+        if not cur_matches:
+            prior_matches = [
+                r
+                for r in receipts
+                if isinstance(r, dict) and r.get("id") == entry["id"] and not r.get("in_current_turn")
+            ]
+            if prior_matches:
+                raise BridgeError(
+                    f"Handoff #{entry['id']} was posted in an earlier Antigravity turn "
+                    f"(step {prior_matches[-1].get('step_index')}); refusing to attach a later turn's response"
+                )
+            raise BridgeError(
+                f"Current Antigravity turn has no verified exit-0 exchange.py post receipt for handoff #{entry['id']}; "
+                "refusing to attach a pre-post or unrelated turn response"
+            )
+        rec = cur_matches[-1]
+        if rec.get("completed_waiter_before_tail"):
+            raise BridgeError(
+                f"Refusing first capture of handoff #{entry['id']} from a post-waiter wakeup turn; "
+                "the original handoff Stop was not captured"
+            )
+        if current_revision is not None and rec.get("revision") != current_revision:
+            raise BridgeError(
+                f"Exchange post receipt revision ({rec.get('revision')}) for handoff #{entry['id']} disagrees with "
+                f"locked exchange revision ({current_revision})"
+            )
+        if rec.get("seen_peer_id") != entry.get("seen"):
+            raise BridgeError(
+                f"Exchange post receipt seen_peer_id ({rec.get('seen_peer_id')}) for handoff #{entry['id']} disagrees with "
+                f"locked entry seen_peer_id ({entry.get('seen')})"
+            )
+        if rec.get("reply") != entry.get("reply"):
+            raise BridgeError(
+                f"Exchange post receipt reply ({rec.get('reply')!r}) for handoff #{entry['id']} disagrees with "
+                f"locked entry reply ({entry.get('reply')!r})"
+            )
+        r_created_s = rec.get("created_at")
+        r_completed_s = rec.get("completed_at")
+        if not (
+            isinstance(r_created_s, str)
+            and r_created_s.strip()
+            and isinstance(r_completed_s, str)
+            and r_completed_s.strip()
+        ):
+            raise BridgeError(
+                f"Verified exchange.py post receipt for handoff #{entry['id']} lacks explicit created_at/completed_at timestamps"
+            )
+        try:
+            r_created_sec = _parse_iso_seconds(r_created_s)
+            r_completed_sec = _parse_iso_seconds(r_completed_s)
+        except ValueError as err:
+            raise BridgeError(f"unparseable receipt timestamp during Antigravity turn-entry binding: {err}") from err
+        p_created_s = rec.get("planner_created_at")
+        if not (isinstance(p_created_s, str) and p_created_s.strip()):
+            raise BridgeError(
+                f"Verified exchange.py post invocation for handoff #{entry['id']} lacks planner created_at timestamp"
+            )
+        try:
+            p_created_sec = _parse_iso_seconds(p_created_s)
+        except ValueError as err:
+            raise BridgeError(f"unparseable planner timestamp during Antigravity turn-entry binding: {err}") from err
+        if p_created_sec < user_sec or p_created_sec > r_created_sec or p_created_sec > resp_sec:
+            raise BridgeError(
+                f"Exchange post planner timestamp ({p_created_s}) for handoff #{entry['id']} violates causal order "
+                f"[{user_str} <= planner <= {r_created_s} <= {resp_str}]"
+            )
+        if r_created_sec > r_completed_sec:
+            raise BridgeError(
+                f"Exchange post receipt for handoff #{entry['id']} has reversed timestamps "
+                f"(created_at={r_created_s} > completed_at={r_completed_s})"
+            )
+        if r_completed_sec < u_floor or r_created_sec > u_ceil:
+            raise BridgeError(
+                f"Exchange post receipt for handoff #{entry['id']} ({r_created_s}..{r_completed_s}) does not match "
+                f"entry publication minute ({updated_str})"
+            )
+        if r_created_sec < user_sec or r_completed_sec < user_sec:
+            raise BridgeError(
+                f"Exchange post receipt for handoff #{entry['id']} ({r_created_s}..{r_completed_s}) predates current turn ({user_str})"
+            )
+        if r_completed_sec > resp_sec:
+            raise BridgeError(
+                f"Antigravity transcript response ({resp_str}) predates handoff #{entry['id']} post completion ({r_completed_s}); "
+                "refusing to attach a pre-post response"
+            )
+        meta["entry_updated"] = updated_str
+        meta["post_step_index"] = rec.get("step_index")
+
+    def _check_transcript_freshness(
+        self, conversation_id: str, entry_id: int, meta: dict[str, Any]
+    ) -> None:
+        """Reject replaying a stale Antigravity transcript from an earlier captured handoff."""
+        step_idx = meta.get("step_index")
+        t_len = meta.get("transcript_len")
+        created_at = meta.get("created_at")
+        resp_sha = meta.get("response_sha256")
+        for prior in self.all_jobs():
+            if prior.get("conversation_id") != conversation_id:
+                continue
+            if int(prior.get("entry_id") or 0) >= entry_id:
+                continue
+            pmeta = prior.get("antigravity_transcript")
+            if not isinstance(pmeta, dict):
+                continue
+            p_step = pmeta.get("step_index")
+            p_len = pmeta.get("transcript_len")
+            p_created = pmeta.get("created_at")
+            if type(step_idx) is int and type(p_step) is int and step_idx <= p_step:
+                raise BridgeError(
+                    f"Antigravity transcript step_index {step_idx} did not advance past handoff #{prior['entry_id']}'s {p_step}"
+                )
+            if (
+                not (type(step_idx) is int and type(p_step) is int)
+                and type(t_len) is int
+                and type(p_len) is int
+                and t_len <= p_len
+                and (not created_at or not p_created or created_at <= p_created)
+            ):
+                raise BridgeError(
+                    f"Antigravity transcript did not advance past handoff #{prior['entry_id']} (stale transcript replay refused)"
+                )
+            if (
+                created_at
+                and p_created
+                and created_at == p_created
+                and resp_sha
+                and pmeta.get("response_sha256") == resp_sha
+            ):
+                raise BridgeError(
+                    f"Antigravity transcript repeats handoff #{prior['entry_id']}'s response timestamp and digest"
+                )
 
     def _spawn_worker(self, job_id: str) -> int | None:
         if self.worker_launcher is not None:
@@ -1100,9 +2287,14 @@ class ReviewBridge:
             return proc.pid
 
     def hook(self, payload: dict[str, Any]) -> str:
-        """Antigravity Stop hook: validate completion, create job, launch detached sandbox worker."""
+        """Antigravity Stop hook: validate completion, transcript & post receipt binding, create job, launch worker."""
         if not isinstance(payload, dict):
             return "bad-payload"
+        mixed = _LEGACY_STOP_KEYS & set(payload)
+        if mixed:
+            raise BridgeError(
+                f"ambiguous mixed Antigravity and legacy Stop payload fields: {', '.join(sorted(mixed))}"
+            )
         cfg = self.load_config()
         if not cfg:
             return "unarmed"
@@ -1112,7 +2304,7 @@ class ReviewBridge:
         if cfg.get("root") != str(self.root):
             self.note("skipped", reason="root-mismatch")
             return "root-mismatch"
-        if payload.get("agentId") or payload.get("agent_id"):
+        if payload.get("agentId"):
             return "subagent"
         if payload.get("conversationId") != cfg.get("conversation_id"):
             return "other-session"
@@ -1141,27 +2333,37 @@ class ReviewBridge:
             return "reply-not-requested"
         entry_sha256 = hashlib.sha256(latest["body"].encode("utf-8")).hexdigest()
 
+        job_id = self.make_job_id(cfg["conversation_id"], entry_id)
+        pre_existing = read_json(self.job_path(job_id))
+        if isinstance(pre_existing, dict):
+            if pre_existing.get("entry_sha256") and pre_existing.get("entry_sha256") != entry_sha256:
+                raise BridgeError(f"published entry #{entry_id} was reused with different contents")
+            if pre_existing.get("state") in _ADMITTED_JOB_STATES:
+                return "already-admitted"
+
         idle = payload.get("fullyIdle")
         if type(idle) is not bool:
             self.note("skipped", reason="missing-fully-idle")
             return "missing-fully-idle"
+
+        tpath = payload.get("transcriptPath")
+        if not isinstance(tpath, str) or not tpath or not Path(tpath).is_file():
+            raise BridgeError("Antigravity Stop event has no readable transcriptPath")
+        compact = _parse_jsonl_lf(Path(tpath))
+        full_cache: dict[str, Any] = {}
+
         waiter_token: dict[str, Any] | None = None
+        waiter_turn: tuple[int, int, int, int, int, int] | None = None
         if not idle:
-            waiter_token = self._verify_notify_waiter(cfg, payload, entry_id)
-            if waiter_token is None:
+            verified = self._verify_notify_waiter(
+                cfg, payload, entry_id, compact=compact, full_cache=full_cache
+            )
+            if verified is None:
                 self.note("deferred", reason="background-work", entry_id=entry_id)
                 return "background-work"
-        elif "transcriptPath" in payload:
-            tpath = payload.get("transcriptPath")
-            if not isinstance(tpath, str) or not tpath or not Path(tpath).is_file():
-                self.note("deferred", reason="bad-transcript", entry_id=entry_id)
-                return "bad-transcript"
-            try:
-                records = _parse_jsonl_lf(Path(tpath))
-            except BridgeError:
-                self.note("deferred", reason="bad-transcript", entry_id=entry_id)
-                return "bad-transcript"
-            active_steps = _active_running_steps(records)
+            waiter_token, waiter_turn = verified
+        else:
+            active_steps = _active_running_steps(compact)
             if active_steps:
                 self.note(
                     "deferred",
@@ -1171,11 +2373,43 @@ class ReviewBridge:
                 )
                 return "background-work"
 
-        job_id = self.make_job_id(cfg["conversation_id"], entry_id)
-        with FileLock(self.state / BRIDGE_LOCK):
-            latest_locked = self.latest_gemini_entry()
+        trusted_launches = self._trusted_waiter_launches(cfg)
+        _response_text, tmeta = _extract_antigravity_response_with_meta(
+            tpath,
+            expected_user_input=payload.get("lastUserInput"),
+            require_user_input=True,
+            allow_compaction_fallback=True,
+            root=self.root,
+            cwd=cwd_resolved,
+            preloaded_compact=compact,
+            full_cache=full_cache,
+            trusted_waiter_launches=trusted_launches,
+        )
+        if waiter_turn is not None:
+            nw_turns, nw_u_step, nw_pre_step, nw_run_step, nw_len, nw_tail_step = waiter_turn
             if (
-                latest_locked is None
+                tmeta.get("user_turns") != nw_turns
+                or tmeta.get("last_user_step_index") != nw_u_step
+                or tmeta.get("transcript_len") != nw_len
+                or type(tmeta.get("step_index")) is not int
+                or tmeta["step_index"] != nw_tail_step
+                or tmeta["step_index"] <= nw_run_step
+                or tmeta["step_index"] <= nw_pre_step
+            ):
+                raise BridgeError(
+                    "Antigravity transcript turn changed between notify-waiter verification and response extraction"
+                )
+        elif tmeta.get("turn_binding") == "post-compaction-checkpoint":
+            tmeta["compaction_skip_only"] = True
+
+        waiter_identity = _notify_waiter_identity(waiter_token) if waiter_token is not None else None
+
+        with FileLock(self.state / BRIDGE_LOCK):
+            locked_ex = self._read_exchange()
+            latest_locked = locked_ex.entries[exchange.IMPLEMENTER] if locked_ex is not None else None
+            if (
+                locked_ex is None
+                or latest_locked is None
                 or int(latest_locked["id"]) != entry_id
                 or latest_locked.get("reply") != "yes"
                 or hashlib.sha256(latest_locked["body"].encode("utf-8")).hexdigest() != entry_sha256
@@ -1183,18 +2417,34 @@ class ReviewBridge:
                 self.note("skipped", reason="exchange-changed", entry_id=entry_id)
                 return "exchange-changed"
 
+            if waiter_token is not None and not self._matches_notify_waiter(waiter_token):
+                self.note("deferred", reason="notify-waiter-mismatch", entry_id=entry_id)
+                return "background-work"
+
             existing = read_json(self.job_path(job_id))
-            if isinstance(existing, dict) and existing.get("state") in (
-                "queued",
-                "running",
-                "reviewed",
-                "rejected",
-            ):
-                return "already-admitted"
+            if isinstance(existing, dict):
+                if existing.get("entry_sha256") and existing.get("entry_sha256") != entry_sha256:
+                    raise BridgeError(f"published entry #{entry_id} was reused with different contents")
+                if existing.get("state") in _ADMITTED_JOB_STATES:
+                    return "already-admitted"
+
+            if tmeta.get("compaction_skip_only"):
+                raise BridgeError(
+                    "Antigravity Stop event has no lastUserInput or verified notify-waiter token to capture a new handoff"
+                )
+            self._check_turn_entry_binding(latest_locked, tmeta, current_revision=locked_ex.revision)
+            self._check_transcript_freshness(cfg["conversation_id"], entry_id, tmeta)
+
             running = self.active_job()
             if running is not None:
                 self.note("deferred", reason="active-round-in-progress", active_job=running.get("job_id"), entry_id=entry_id)
                 return "round-busy"
+
+            transcript_record = {
+                k: v
+                for k, v in tmeta.items()
+                if k not in ("post_receipts", "compaction_skip_only")
+            }
 
             try:
                 meta = parse_mode_header(latest_locked["body"])
@@ -1206,6 +2456,7 @@ class ReviewBridge:
                     "conversation_id": cfg["conversation_id"],
                     "entry_id": entry_id,
                     "entry_sha256": entry_sha256,
+                    "antigravity_transcript": transcript_record,
                     "state": "rejected",
                     "error": str(err),
                     "created_at": utc_now_iso(),
@@ -1213,8 +2464,8 @@ class ReviewBridge:
                 }
                 with FileLock(self.job_lock_path(job_id)):
                     atomic_json(self.job_path(job_id), rejected_job)
-                if waiter_token is not None:
-                    self._consume_notify_waiter(waiter_token["token_id"])
+                if waiter_identity is not None:
+                    self._consume_notify_waiter(waiter_identity)
                 self.note("rejected", job_id=job_id, entry_id=entry_id, reason=str(err))
                 return "rejected"
 
@@ -1243,6 +2494,7 @@ class ReviewBridge:
                 "open_tickets": meta["open_tickets"],
                 "model": cfg.get("model", DEFAULT_MODEL),
                 "prompt_file": str(prompt_path),
+                "antigravity_transcript": transcript_record,
                 "state": "queued",
                 "worker_pid": None,
                 "gpt_entry_id": None,
@@ -1253,8 +2505,8 @@ class ReviewBridge:
             }
             with FileLock(self.job_lock_path(job_id)):
                 atomic_json(self.job_path(job_id), job)
-            if waiter_token is not None:
-                self._consume_notify_waiter(waiter_token["token_id"])
+            if waiter_identity is not None:
+                self._consume_notify_waiter(waiter_identity)
             pid = self._spawn_worker(job_id)
             latest_job = self._record_spawned_pid(job_id, pid, attempt) or job
             self.note(
@@ -1265,6 +2517,7 @@ class ReviewBridge:
                 attempt=attempt,
                 worker_pid=latest_job.get("worker_pid"),
                 notify_waiter=waiter_token is not None,
+                turn_binding=tmeta.get("turn_binding"),
             )
             return "queued"
 
