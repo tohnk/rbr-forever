@@ -177,7 +177,7 @@ impl StageSession {
         {
             let driveline = DrivelineTrack::load_for_stage(stage_base);
             let init_dist = driveline.samples().first().map_or(0.0, |s| s.distance_m);
-            let initial_proj = driveline.project_near_distance(start_pos_phys, init_dist, 80.0);
+            let initial_proj = driveline.project_first_pass(start_pos_phys, init_dist);
             let markers = btb
                 .stage_markers
                 .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
@@ -205,7 +205,7 @@ impl StageSession {
 
         let driveline = DrivelineTrack::load_for_stage(stage_base);
         let init_dist = driveline.samples().first().map_or(0.0, |s| s.distance_m);
-        let initial_proj = driveline.project_near_distance(start_pos_phys, init_dist, 80.0);
+        let initial_proj = driveline.project_first_pass(start_pos_phys, init_dist);
 
         let dls_opt = fs::read(stage_base.with_extension("dls"))
             .ok()
@@ -712,42 +712,57 @@ impl StageSession {
             }
 
             // Check Finish crossing.
-            if dist >= self.markers.finish_m {
-                let result = StageResult {
-                    raw_time_s: self.race_time_s,
-                    penalties_s: self.penalties_s,
-                    total_time_s: self.total_time_s(),
-                    split1_s: self.split1_s,
-                    split2_s: self.split2_s,
-                    false_start: self.false_start,
-                    resets_count: self.resets_count,
-                    impact_count: self.impact_count,
-                    tyres_changed: self.tyres_changed,
-                    max_speed_kmh: self.max_speed_kmh,
-                };
-                let subtitle = if result.penalties_s > 0.0 {
-                    format!(
-                        "{} (INCL +{:.0}s PEN)",
-                        format_stage_time(result.total_time_s),
-                        result.penalties_s
-                    )
-                } else {
-                    format_stage_time(result.total_time_s)
-                };
-                self.banner = Some(StageBanner {
-                    title: "STAGE FINISH!".to_string(),
-                    subtitle,
-                    kind: BannerKind::Finish,
-                    remaining_s: f32::INFINITY,
-                });
-                events.push(StageEvent::StageFinished {
-                    total_time_s: result.total_time_s,
-                });
-                self.phase = StagePhase::Finished(result);
+            if dist >= self.markers.finish_m
+                && let Some(ev) = self.finish_now()
+            {
+                events.push(ev);
             }
         }
 
         events
+    }
+
+    /// Immediately completes a `Running` stage at the current `race_time_s` and emits
+    /// [`StageEvent::StageFinished`] — used both when crossing `markers.finish_m` and when an
+    /// authored Rally School type-4 stop gate accepts a stop (`RBR!0x00498e10` -> `0x00499110`).
+    ///
+    /// Returns `None` if the session is not currently in [`StagePhase::Running`].
+    pub fn finish_now(&mut self) -> Option<StageEvent> {
+        if !matches!(self.phase, StagePhase::Running) {
+            return None;
+        }
+        let result = StageResult {
+            raw_time_s: self.race_time_s,
+            penalties_s: self.penalties_s,
+            total_time_s: self.total_time_s(),
+            split1_s: self.split1_s,
+            split2_s: self.split2_s,
+            false_start: self.false_start,
+            resets_count: self.resets_count,
+            impact_count: self.impact_count,
+            tyres_changed: self.tyres_changed,
+            max_speed_kmh: self.max_speed_kmh,
+        };
+        let subtitle = if result.penalties_s > 0.0 {
+            format!(
+                "{} (INCL +{:.0}s PEN)",
+                format_stage_time(result.total_time_s),
+                result.penalties_s
+            )
+        } else {
+            format_stage_time(result.total_time_s)
+        };
+        self.banner = Some(StageBanner {
+            title: "STAGE FINISH!".to_string(),
+            subtitle,
+            kind: BannerKind::Finish,
+            remaining_s: f32::INFINITY,
+        });
+        let ev = StageEvent::StageFinished {
+            total_time_s: result.total_time_s,
+        };
+        self.phase = StagePhase::Finished(result);
+        Some(ev)
     }
 }
 

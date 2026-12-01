@@ -293,6 +293,78 @@ impl DrivelineTrack {
         }
     }
 
+    /// Projects `pos_phys` onto the **earliest** driveline pass at or after `min_dist_m` that
+    /// approaches within `20 m` of `pos_phys`, descending to that pass's exact local minimum and
+    /// stopping once the road diverges by more than `25 m` from that minimum.
+    ///
+    /// Unlike a fixed `±80 m` window around `0.0 m`, this handles both stages whose authored
+    /// start line lies further down a lead-in (e.g. `track-10_O` at `86.967 m`) and
+    /// self-intersecting / looping stages (`track-88_M`, `track-89_M`, `Bergheim`) where a later
+    /// pass returns within metres of Start.
+    #[must_use]
+    pub fn project_first_pass(&self, pos_phys: Vec3, min_dist_m: f32) -> DrivelineProjection {
+        if self.samples.len() < 2 || !pos_phys.is_finite() {
+            return self.project(pos_phys, None);
+        }
+        let seg_count = self.samples.len() - 1;
+        let start_seg = if min_dist_m.is_finite() {
+            self.samples
+                .partition_point(|s| s.distance_m < min_dist_m)
+                .saturating_sub(1)
+                .min(seg_count - 1)
+        } else {
+            0
+        };
+
+        let mut best_sq = f32::MAX;
+        let mut best_seg = 0usize;
+        let mut entered_pass = false;
+
+        for i in start_seg..seg_count {
+            let a = &self.samples[i];
+            let b = &self.samples[i + 1];
+            let ab = b.position - a.position;
+            let len_sq = ab.length_squared();
+            let t = if len_sq > 1e-8 {
+                ((pos_phys - a.position).dot(ab) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pt = a.position + ab * t;
+            let d_sq = (pos_phys - pt).length_squared();
+            if d_sq < best_sq {
+                best_sq = d_sq;
+                best_seg = i;
+            }
+            let d = d_sq.sqrt();
+            if !entered_pass {
+                if d <= 20.0 {
+                    entered_pass = true;
+                }
+            } else if d > best_sq.sqrt() + 25.0 {
+                break;
+            }
+        }
+
+        if !entered_pass {
+            return self.project_range_clamped(
+                pos_phys,
+                0,
+                seg_count,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+            );
+        }
+
+        self.project_range_clamped(
+            pos_phys,
+            best_seg,
+            best_seg + 1,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+        )
+    }
+
     /// Walks a sequence of positions chronologically from `initial_dist_m` to recover the
     /// lap-continuous [`DrivelineProjection`] at the final position (used after replay seek/wrap).
     #[must_use]
@@ -306,16 +378,30 @@ impl DrivelineTrack {
         }
         let mut iter = positions.into_iter();
         let mut prev_pos = iter.next()?;
-        let mut proj = self.project_near_distance(prev_pos, initial_dist_m, 80.0);
+        let start_pos = prev_pos;
+        let mut proj = self.project_first_pass(prev_pos, initial_dist_m);
         for pos in iter {
             let move_m = if pos.is_finite() && prev_pos.is_finite() {
                 (pos - prev_pos).length()
             } else {
                 0.0
             };
-            let max_back = (move_m * 2.5 + 8.0).clamp(8.0, 25.0);
-            let max_fwd = (move_m * 2.5 + 12.0).clamp(12.0, 35.0);
-            proj = self.project_continuous(pos, proj, max_back, max_fwd);
+            // Re-anchor on recorded pose teleports/respawns (e.g. `.rpl` `0x40` reset back to
+            // start) while keeping continuous projection for ordinary vehicle motion.
+            if move_m > 25.0 {
+                proj = if start_pos.is_finite()
+                    && pos.is_finite()
+                    && (pos - start_pos).length() <= 15.0
+                {
+                    self.project_first_pass(pos, initial_dist_m)
+                } else {
+                    self.project(pos, None)
+                };
+            } else {
+                let max_back = (move_m * 2.5 + 8.0).clamp(8.0, 25.0);
+                let max_fwd = (move_m * 2.5 + 12.0).clamp(12.0, 35.0);
+                proj = self.project_continuous(pos, proj, max_back, max_fwd);
+            }
             prev_pos = pos;
         }
         Some(proj)

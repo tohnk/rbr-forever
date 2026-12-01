@@ -165,7 +165,7 @@ pub fn simulate_rpl_deterministically(
     let mut last_car_in = CarInputs::default();
     let project_start = |dl: &DrivelineTrack| {
         let init_dist = dl.samples().first().map_or(0.0, |s| s.distance_m);
-        dl.project_near_distance(start_pos_phys, init_dist, 80.0)
+        dl.project_first_pass(start_pos_phys, init_dist)
     };
     let mut dl_proj: Option<DrivelineProjection> = opts
         .driveline
@@ -173,9 +173,15 @@ pub fn simulate_rpl_deterministically(
         .filter(|dl| !dl.is_empty())
         .map(project_start);
 
+    // Stream-level latches for `RPL_FLAG_CALL_FOR_HELP` (`0x20`) and `RPL_FLAG_RESPAWN` (`0x40`)
+    // tracked across the unpacked input stream rather than per RLE packet so splitting an RLE
+    // run (e.g. `[4]` vs `[2, 2]` vs `[1, 1, 1, 1]`) produces bit-for-bit identical trajectories
+    // (`RBR!0x0049af10` / `0x0049a130` -> `0x0048d130` -> `0x004e92bc` -> `0x004e7730`).
+    let mut cfh_latched = false;
+    let mut respawn_latched = false;
+
     'packets: for pkt in &rpl.packets {
         let ctrl = pkt.decode_controls();
-        let mut cfh_triggered_in_pkt = false;
         for rep in 0..pkt.repeat_count {
             if input_frames_simulated >= max_input_frames {
                 break 'packets;
@@ -193,30 +199,38 @@ pub fn simulate_rpl_deterministically(
                     sim.select_gear(usize::from(ctrl.direct_gear));
                     shift_events += 1;
                 }
-                // `RPL_FLAG_RESPAWN` (`0x40` -> car flag `0x20`): direct car reset virtual
-                // (`RBR!0x0048d214..0x0048d218`), distinct from guarded CFH recovery.
-                if (ctrl.flags & RPL_FLAG_RESPAWN) != 0 {
-                    sim.reset_to_pose(stage, start_pos_phys, start_fwd_phys, false);
-                    prev_pos = sim.state.cog_pos_phys;
-                    dl_proj = opts
-                        .driveline
-                        .as_ref()
-                        .filter(|dl| !dl.is_empty())
-                        .map(project_start);
-                }
+            }
+
+            // `RPL_FLAG_RESPAWN` (`0x40` -> car flag `0x20`): direct car reset virtual
+            // (`RBR!0x0048d214..0x0048d218`), distinct from guarded CFH recovery.
+            let respawn_flag = (ctrl.flags & RPL_FLAG_RESPAWN) != 0;
+            if !respawn_flag {
+                respawn_latched = false;
+            } else if !respawn_latched {
+                respawn_latched = true;
+                cfh_latched = false;
+                sim.reset_to_pose(stage, start_pos_phys, start_fwd_phys, false);
+                prev_pos = sim.state.cog_pos_phys;
+                dl_proj = opts
+                    .driveline
+                    .as_ref()
+                    .filter(|dl| !dl.is_empty())
+                    .map(project_start);
             }
 
             // `RPL_FLAG_CALL_FOR_HELP` (`0x20` -> car flag `0x10`): guarded spline recovery
             // (`RBR!0x004e7730` / `0x004e6dd0` / `0x004e5530`). Retail rejects recovery whenever
-            // linear speed exceeds `1.5 m/s` (`0x004e7767`, `0x0072dcdc`). Evaluating across
-            // repeated frames inside an RLE packet preserves delayed recovery once speed drops
-            // below `1.5 m/s`, firing at most once per packet.
-            if (ctrl.flags & RPL_FLAG_RESPAWN) == 0
-                && (ctrl.flags & RPL_FLAG_CALL_FOR_HELP) != 0
-                && !cfh_triggered_in_pkt
+            // linear speed exceeds `1.5 m/s` (`0x004e7767`, `0x0072dcdc`). Tracking `cfh_latched`
+            // across the unpacked flag stream (independent of RLE packet boundaries) preserves
+            // delayed recovery once speed drops <= `1.5 m/s` and fires at most once per held run.
+            let cfh_flag = (ctrl.flags & RPL_FLAG_CALL_FOR_HELP) != 0;
+            if !cfh_flag {
+                cfh_latched = false;
+            } else if !respawn_flag
+                && !cfh_latched
                 && sim.state.linear_vel_phys.length() <= RETAIL_CFH_MAX_SPEED_MPS
             {
-                cfh_triggered_in_pkt = true;
+                cfh_latched = true;
                 if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
                     let proj = match dl_proj {
                         Some(prev) => dl.project_continuous(sim.state.cog_pos_phys, prev, 20.0, 30.0),

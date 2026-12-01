@@ -595,6 +595,18 @@ impl ReplayRecording {
         let span = (b.time_s - a.time_s).max(1e-5);
         let t = ((t_s - a.time_s) / span).clamp(0.0, 1.0);
 
+        // Snap across recorded pose teleports (e.g. `0x40` respawn or `0x20` CFH reset) rather
+        // than linearly interpolating the car across the stage between pre- and post-reset frames.
+        let dx = b.car_origin_phys[0] - a.car_origin_phys[0];
+        let dy = b.car_origin_phys[1] - a.car_origin_phys[1];
+        let dz = b.car_origin_phys[2] - a.car_origin_phys[2];
+        let jump_m = (dx * dx + dy * dy + dz * dz).sqrt();
+        if jump_m.is_finite() && jump_m > 25.0 && jump_m > span * 120.0 {
+            let mut snapped = sanitize_frame_wheels(if t < 0.5 { a } else { b });
+            snapped.time_s = t_s;
+            return Some(snapped);
+        }
+
         let lerp = |x: f32, y: f32| x + (y - x) * t;
         let lerp3 = |x: [f32; 3], y: [f32; 3]| [lerp(x[0], y[0]), lerp(x[1], y[1]), lerp(x[2], y[2])];
         let lerp4 = |x: [f32; 4], y: [f32; 4]| {

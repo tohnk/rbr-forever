@@ -9,9 +9,10 @@ use rbr_formats::catalog::GameCatalog;
 use rbr_formats::dls::{DlsCalloutNote, DlsFile, DlsStageMarkers};
 use rbr_formats::pacenote::PaceNoteCatalog;
 use rbr_formats::replay::{
-    RPL_FLAG_CALL_FOR_HELP, RPL_FLAG_RESPAWN, ReplayFrame, ReplayHeader, ReplayRecording,
-    RplControlFrame, RplInputRecorder, RplReplayFile,
+    GhoGhostFile, RPL_FLAG_CALL_FOR_HELP, RPL_FLAG_RESPAWN, ReplayFrame, ReplayHeader,
+    ReplayRecording, RplControlFrame, RplInputPacket, RplInputRecorder, RplReplayFile,
 };
+use rbr_formats::vfs::read_rbz_entry;
 use rbr_formats::season::{
     AiDriverProfile, AiDriverRoster, SeasonData, SeasonRally, SeasonRallySetup, SeasonStageSlot,
     StageParTimes,
@@ -165,20 +166,23 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
         );
     }
 
-    // 4. Full 60 Hz (32 km/h, 0.15 m/step) centerline traces on shipped `track-89_M` and `track-88_M`:
-    //    must NEVER jump legs (e.g. 55.65->176.49 m, 303.37->420.10 m) or false-finish at 261 m!
+    // 4. Full 60 Hz (32 km/h, 0.15 m/step) traces with realistic +0.45 m CoG height offset on
+    //    shipped `track-89_M` and `track-88_M`: must NEVER jump legs (e.g. 55.65->176.49 m,
+    //    303.37->420.10 m) or false-finish at 261 m!
+    let cog_height = Vec3::new(0.0, 0.0, 0.45);
     for stem in ["Maps/track-89_M", "Maps/track-88_M"] {
         let base = root.join(stem);
         let dl = DrivelineTrack::load_for_stage(&base);
         let dls = DlsFile::parse(&std::fs::read(base.with_extension("dls")).unwrap()).unwrap();
         let markers = dls.stage_markers().expect("stage markers");
         let (p0, _) = dl.sample_at_distance(markers.start_m).unwrap();
-        let mut s = StageSession::load_for_stage(&root, &base, p0, true);
-        let mut hint_proj = dl.project_near_distance(p0, markers.start_m, 80.0);
+        let mut s = StageSession::load_for_stage(&root, &base, p0 + cog_height, true);
+        let mut hint_proj = dl.project_near_distance(p0 + cog_height, markers.start_m, 80.0);
         let mut arc = markers.start_m;
         let mut finished_at_arc = None;
         while arc <= markers.finish_m + 5.0 {
-            let (pos, tan) = dl.sample_at_distance(arc).unwrap();
+            let (raw_pos, tan) = dl.sample_at_distance(arc).unwrap();
+            let pos = raw_pos + cog_height;
             let next_hint = dl.project(pos, Some(hint_proj.segment_index));
             assert!(
                 (next_hint.distance_m - hint_proj.distance_m).abs() < 25.0,
@@ -207,6 +211,30 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
             (fin_arc - markers.finish_m).abs() < 5.0,
             "{stem} emitted StageFinished prematurely at arc={fin_arc:.2} vs authored finish {:.2}",
             markers.finish_m
+        );
+    }
+
+    // 5. Shipped `Maps/track-10_O`: `project_trajectory_continuous` must re-anchor back to Start
+    //    (~87 m) after a recorded `0x40` respawn teleport from downstage (~279 m)!
+    let t10_base = root.join("Maps/track-10_O");
+    let t10_dl = DrivelineTrack::load_for_stage(&t10_base);
+    if !t10_dl.is_empty() {
+        let init_d = t10_dl.samples().first().map_or(0.0, |s| s.distance_m);
+        let mut trace = Vec::new();
+        let mut d = 86.967_f32;
+        while d <= 279.5 {
+            trace.push(t10_dl.sample_at_distance(d).unwrap().0 + cog_height);
+            d += 2.0;
+        }
+        let (respawn_pos, _) = t10_dl.sample_at_distance(86.967).unwrap();
+        trace.push(respawn_pos + cog_height);
+        let proj_after_respawn = t10_dl
+            .project_trajectory_continuous(trace, init_d)
+            .expect("track-10_O trajectory projection");
+        assert!(
+            (proj_after_respawn.distance_m - 86.967).abs() < 5.0,
+            "track-10_O trajectory must re-anchor near 86.97 m after 0x40 respawn, got {:.3} m",
+            proj_after_respawn.distance_m
         );
     }
 }
@@ -869,6 +897,117 @@ fn g1_6_school_b3_stop_box_a6_type3_gates_a2_no_false_flag_and_invalid_times() {
     );
     tr_a2.update(95.0, 0.0, 0.0, false, 0.5);
     assert!(tr_a2.evaluate_pass().is_ok(), "A2 must pass without a full stop");
+
+    // 3. Retail type-4 stop-gate immediate finish (`RBR!0x00498e10` -> `0x00499110`):
+    //    feed shipped instructor `.gho` trajectories for B3 (`rse2.gho` on `track-83_M`) and
+    //    A5 (`rse11.gho` on `track-86_M`) through `StageSession` + `SchoolTriggerSession`:
+    //    both must trigger `triggered_finish_event()` + `session.finish_now()` right at the
+    //    authored stop box (~161–169 m, well before `markers.finish_m`) and grade Gold!
+    if let Some(root) = game_root() {
+        let ghosts_rbz = root.join("ghosts.rbz");
+        for (code, tid, ghost_entry) in [
+            ("B3", 83u32, "Ghosts/rse2.gho"),
+            ("A5", 86u32, "Ghosts/rse11.gho"),
+        ] {
+            let lesson = school.lessons.iter().find(|l| l.code == code).unwrap();
+            let base = root.join(format!("Maps/track-{tid}_M"));
+            let dls = DlsFile::parse(&std::fs::read(base.with_extension("dls")).unwrap()).unwrap();
+            let gho_bytes = read_rbz_entry(&ghosts_rbz, ghost_entry).expect("instructor ghost");
+            let gho = GhoGhostFile::parse(&gho_bytes).expect("parse instructor ghost");
+            let rec = gho.to_replay_recording(&format!("Maps/track-{tid}_M"), "Impreza");
+            assert!(rec.frames.len() > 20);
+            let p0 = Vec3::from(rec.frames[0].car_origin_phys);
+            let mut sess = StageSession::load_for_stage(&root, &base, p0, true);
+            let mut tracker = SchoolTriggerSession::for_lesson_with_dls(lesson, Some(&dls));
+            let mut finished_dist = None;
+            let mut prev_t = rec.frames[0].time_s;
+            let mut prev_p = p0;
+            for f in &rec.frames[1..] {
+                let dt = (f.time_s - prev_t).max(1e-4);
+                let pos = Vec3::from(f.car_origin_phys);
+                let vel = (pos - prev_p) / dt;
+                let v = vehicle_at(pos, vel);
+                let _ = sess.update(&v, &CarInputs::default(), dt);
+                if matches!(sess.phase, StagePhase::Running) {
+                    tracker.update_with_inputs(
+                        v.speed_kmh,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        Some(sess.projection.distance_m),
+                        sess.is_off_track(),
+                        dt,
+                    );
+                    if tracker.triggered_finish_event() {
+                        let ev = sess.finish_now();
+                        assert!(matches!(ev, Some(StageEvent::StageFinished { .. })));
+                        finished_dist = Some(sess.projection.distance_m);
+                        break;
+                    }
+                }
+                prev_t = f.time_s;
+                prev_p = pos;
+            }
+            let fin_d = finished_dist.unwrap_or_else(|| {
+                panic!("{code} instructor ghost must finish immediately at stop box, stayed {:?}", sess.phase)
+            });
+            assert!(
+                fin_d < sess.markers.finish_m - 5.0,
+                "{code} stop-gate finish ({fin_d:.2} m) must precede generic finish marker ({:.2} m)",
+                sess.markers.finish_m
+            );
+            let StagePhase::Finished(res) = &sess.phase else {
+                panic!("{code} must be Finished after stop-gate trigger");
+            };
+            assert_eq!(
+                tracker.evaluate_exercise_grade(res.total_time_s, lesson),
+                Ok(SchoolMedal::Gold),
+                "{code} instructor ghost must earn Gold at stop-gate time {:.3}s",
+                res.total_time_s
+            );
+        }
+    }
+
+    // 4. `save_progress` / `load_progress` must preserve the saved judged medal (e.g. B3 9.5 s
+    //    Silver must reload as Silver, NOT be promoted to Gold by the legacy 24 s fallback),
+    //    while legacy INI files without a `medal` key retain the time-only fallback!
+    let tmp_ini = std::env::temp_dir().join(format!("rbr_s4_school_reload_{}.ini", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_ini);
+    {
+        let mut saver = RallySchoolCurriculum::build(None);
+        let b3_mut = saver.lessons.iter_mut().find(|l| l.code == "B3").unwrap();
+        assert_eq!(b3_mut.record_graded_attempt(9.5, SchoolMedal::Silver), SchoolMedal::Silver);
+        let a5_mut = saver.lessons.iter_mut().find(|l| l.code == "A5").unwrap();
+        a5_mut.best_time_s = Some(12.0);
+        a5_mut.medal = SchoolMedal::None;
+        saver.save_progress(&tmp_ini).expect("save school.ini");
+    }
+    let mut reloaded = RallySchoolCurriculum::build(None);
+    reloaded.load_progress(&tmp_ini);
+    let b3_reloaded = reloaded.lessons.iter().find(|l| l.code == "B3").unwrap();
+    assert_eq!(
+        b3_reloaded.medal,
+        SchoolMedal::Silver,
+        "reloaded B3 9.5 s Silver must remain Silver, not be upgraded to Gold!"
+    );
+    assert!((b3_reloaded.best_time_s.unwrap() - 9.5).abs() < 1e-3);
+    let a5_reloaded = reloaded.lessons.iter().find(|l| l.code == "A5").unwrap();
+    assert_eq!(
+        a5_reloaded.medal,
+        SchoolMedal::None,
+        "reloaded A5 medal=\"-\" must remain None, not be upgraded to Gold!"
+    );
+    // Legacy INI without `medal` field retains time-only fallback.
+    std::fs::write(&tmp_ini, "[B3]\nbest_time_s = 23.500\n").unwrap();
+    let mut legacy_reload = RallySchoolCurriculum::build(None);
+    legacy_reload.load_progress(&tmp_ini);
+    assert_eq!(
+        legacy_reload.lessons.iter().find(|l| l.code == "B3").unwrap().medal,
+        SchoolMedal::Gold,
+        "legacy INI without medal field must keep time-only fallback"
+    );
+    let _ = std::fs::remove_file(&tmp_ini);
 }
 
 #[test]
@@ -1077,6 +1216,131 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
         (respawn_y - (-10.0)).abs() < 1.5,
         "RPL_FLAG_RESPAWN (0x40) must remain distinct and reset to spawn (~ -10), got {respawn_y:.2}"
     );
+
+    // 4c. RLE packet-boundary invariance + delayed `rep > 0` CFH retry across the 1.5 m/s gate:
+    //     Find the exact 100 Hz braking tick where speed straddles 1.5 m/s (above 1.5 m/s on
+    //     tick 0, dropping <= 1.5 m/s on tick 1..3), then encode the exact same 4 `0x20` ticks
+    //     as `[4]`, `[2, 2]`, and `[1, 1, 1, 1]` and verify bit-for-bit identical simulation
+    //     output (final fingerprint, trajectory hash, and recovery pose) AND that delayed
+    //     recovery actually fires on `rep > 0` (differing from a plain no-`0x20` run)!
+    {
+        let accel_ctrl = RplControlFrame {
+            throttle: 1.0,
+            steer: 0.35,
+            ..RplControlFrame::default()
+        };
+        let brake_ctrl = RplControlFrame {
+            brake: 1.0,
+            handbrake: 1.0,
+            ..RplControlFrame::default()
+        };
+        let cfh_brake_ctrl = RplControlFrame {
+            brake: 1.0,
+            handbrake: 1.0,
+            flags: RPL_FLAG_CALL_FOR_HELP,
+            ..RplControlFrame::default()
+        };
+        let make_rpl = |pkts: Vec<RplInputPacket>| {
+            let mut rpl = RplInputRecorder::new().finish("CfhSplit", 1, 0, 0, 0, 100, None);
+            rpl.total_frames = pkts.iter().map(|p| u32::from(p.repeat_count)).sum();
+            rpl.packets = pkts;
+            RplReplayFile::parse(&rpl.encode_v8()).unwrap()
+        };
+        // Locate braking step count (at 100 Hz) where speed crosses 1.5 m/s (5.4 km/h) so
+        // the 4-tick `0x20` window starts > 1.5 m/s on tick 0 (`rep == 0`) and drops <= 1.5 m/s
+        // on tick 1..3.
+        let probe_rpl = make_rpl(vec![
+            RplInputPacket {
+                repeat_count: 150,
+                state_crc8: 0,
+                inputs: accel_ctrl.quantize(),
+            },
+            RplInputPacket {
+                repeat_count: 250,
+                state_crc8: 0,
+                inputs: brake_ctrl.quantize(),
+            },
+        ]);
+        let mut probe_opts = DeterministicReplayConfig::new("flat", "car", "pack");
+        probe_opts.driveline = Some(dl.clone());
+        probe_opts.sample_hz = 100.0;
+        let probe_res = simulate_rpl_deterministically(
+            &probe_rpl,
+            &stage,
+            &car_cfg,
+            tyre.clone(),
+            start_pos,
+            Vec3::NEG_Y,
+            &probe_opts,
+        );
+        let cross_idx = probe_res
+            .recording
+            .frames
+            .windows(2)
+            .position(|w| w[0].speed_kmh > 5.45 && w[1].speed_kmh <= 5.40)
+            .expect("braking trace must cross 1.5 m/s (5.4 km/h)");
+        // Start the 4-tick `0x20` window on the tick BEFORE crossing so tick 0 (`rep == 0`) is
+        // strictly > 1.5 m/s and tick 1..3 drop <= 1.5 m/s.
+        let brake_before_cfh = (cross_idx as u16).saturating_sub(151).max(1);
+        let run_rle_split = |cfh_splits: &[u16], use_cfh: bool| {
+            let mut pkts = vec![
+                RplInputPacket {
+                    repeat_count: 150,
+                    state_crc8: 0,
+                    inputs: accel_ctrl.quantize(),
+                },
+                RplInputPacket {
+                    repeat_count: brake_before_cfh,
+                    state_crc8: 0,
+                    inputs: brake_ctrl.quantize(),
+                },
+            ];
+            let c = if use_cfh { cfh_brake_ctrl } else { brake_ctrl };
+            for &rep in cfh_splits {
+                pkts.push(RplInputPacket {
+                    repeat_count: rep,
+                    state_crc8: 0,
+                    inputs: c.quantize(),
+                });
+            }
+            pkts.push(RplInputPacket {
+                repeat_count: 10,
+                state_crc8: 0,
+                inputs: brake_ctrl.quantize(),
+            });
+            let rpl = make_rpl(pkts);
+            let mut opts = DeterministicReplayConfig::new("flat", "car", "pack");
+            opts.driveline = Some(dl.clone());
+            simulate_rpl_deterministically(&rpl, &stage, &car_cfg, tyre.clone(), start_pos, Vec3::NEG_Y, &opts)
+        };
+        let plain = run_rle_split(&[4], false);
+        let run_4 = run_rle_split(&[4], true);
+        let run_2_2 = run_rle_split(&[2, 2], true);
+        let run_1_1_1_1 = run_rle_split(&[1, 1, 1, 1], true);
+
+        let plain_x = plain.recording.frames.last().unwrap().car_origin_phys[0];
+        let rec_x = run_4.recording.frames.last().unwrap().car_origin_phys[0];
+        assert!(
+            plain_x.abs() > 1.0 && rec_x.abs() < 0.5,
+            "delayed 0x20 retry on rep > 0 across 1.5 m/s must recover off-centerline car: plain_x={plain_x:.3}, rec_x={rec_x:.3}"
+        );
+        assert_eq!(
+            run_4.summary.final_fingerprint, run_2_2.summary.final_fingerprint,
+            "RLE split [4] vs [2, 2] on 0x20 straddling 1.5 m/s must yield identical final_fingerprint"
+        );
+        assert_eq!(
+            run_4.summary.trajectory_hash_u64, run_2_2.summary.trajectory_hash_u64,
+            "RLE split [4] vs [2, 2] on 0x20 straddling 1.5 m/s must yield identical trajectory_hash_u64"
+        );
+        assert_eq!(
+            run_4.summary.final_fingerprint, run_1_1_1_1.summary.final_fingerprint,
+            "RLE split [4] vs [1, 1, 1, 1] on 0x20 straddling 1.5 m/s must yield identical final_fingerprint"
+        );
+        assert_eq!(
+            run_4.summary.trajectory_hash_u64, run_1_1_1_1.summary.trajectory_hash_u64,
+            "RLE split [4] vs [1, 1, 1, 1] on 0x20 straddling 1.5 m/s must yield identical trajectory_hash_u64"
+        );
+    }
 
     // Trailing non-stride frame must preserve actual controls, not CarInputs::default() zeros!
     assert!(

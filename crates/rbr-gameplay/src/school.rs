@@ -27,6 +27,19 @@ impl SchoolMedal {
             Self::Gold => "GOLD",
         }
     }
+
+    /// Parses a persisted `school.ini` medal label (`"GOLD"`, `"SILVER"`, `"BRONZE"`, `"-"`,
+    /// or `"NONE"`), case-insensitively.
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw.trim().trim_matches('"').to_ascii_uppercase().as_str() {
+            "GOLD" => Some(Self::Gold),
+            "SILVER" => Some(Self::Silver),
+            "BRONZE" => Some(Self::Bronze),
+            "-" | "NONE" => Some(Self::None),
+            _ => None,
+        }
+    }
 }
 
 /// One structured Rally School exercise backed by shipped RBR text, setups, and instructor ghosts.
@@ -184,8 +197,23 @@ impl RallySchoolCurriculum {
         for lesson in &mut self.lessons {
             if let Some(sec) = doc.section(&lesson.code)
                 && let Some(t) = sec.get_f32("best_time_s")
+                && t.is_finite()
+                && t > 0.0
             {
-                lesson.record_attempt(t);
+                if let Some(raw_medal) = sec.get_unquoted("medal")
+                    && let Some(saved_medal) = SchoolMedal::parse_label(raw_medal)
+                {
+                    if saved_medal == SchoolMedal::None {
+                        if lesson.best_time_s.is_none_or(|b| t < b) {
+                            lesson.best_time_s = Some(t);
+                        }
+                    } else {
+                        lesson.record_graded_attempt(t, saved_medal);
+                    }
+                } else {
+                    // Legacy `school.ini` without a saved `medal` key: retain time-only fallback.
+                    lesson.record_attempt(t);
+                }
             }
         }
     }
@@ -590,6 +618,37 @@ impl SchoolTriggerSession {
             "SCHOOL [{}]: OBJECTIVE MET - PUSH TO FINISH!",
             self.lesson_code
         )
+    }
+
+    /// Returns `true` when an authored type-4 stop gate has been accepted (`RBR!0x00498e10` ->
+    /// `0x00499110`), signaling that the Rally School exercise should emit its finish event
+    /// immediately at the current stage clock rather than waiting for the generic finish marker.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00498e10, rbr_sse_non4gb:0x00499110
+    #[must_use]
+    pub fn triggered_finish_event(&self) -> bool {
+        if let Some(ex) = &self.exercise {
+            if !self.saw_driveline_distance {
+                return false;
+            }
+            for (gi, g) in ex.gates.iter().enumerate() {
+                if g.gate_type != 4 {
+                    continue;
+                }
+                let raw = self.gate_grades.get(gi).copied().unwrap_or(0);
+                let accepted = if (g.flags & 0x4) != 0 {
+                    raw == 0
+                } else {
+                    raw > 0
+                };
+                if accepted {
+                    return true;
+                }
+            }
+            false
+        } else {
+            self.requires_brake_stop && self.brake_stop_completed
+        }
     }
 
     /// Evaluates whether all scripted gate & speed-window criteria were satisfied (non-time
