@@ -379,6 +379,93 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
             );
         }
     }
+
+    // 7. Shipped `Maps/track-88_M`: legacy UNFLAGGED CFH recovery at `257.322 m` (`30.1 m` jump
+    //    whose destination lies only `12.1 m` from Start!) must retain `~257.32 m`, NOT snap to
+    //    Start (`9.859 m`)!
+    {
+        let init_d = a8_dl.samples().first().map_or(0.0, |s| s.distance_m);
+        let (p_spawn, _) = a8_dl.sample_at_distance(9.859).unwrap();
+        let (p_257, tan_257) = a8_dl.sample_at_distance(257.322).unwrap();
+        assert!(
+            p_257.distance(p_spawn) < 15.0,
+            "track-88_M 257.322 m crossing should lie within 15 m of spawn, got {:.3} m",
+            p_257.distance(p_spawn)
+        );
+        let left_257 = Vec3::Z.cross(tan_257).normalize_or(Vec3::X);
+        let mut frames = Vec::new();
+        let mut t = 0.0_f32;
+        let mut d = 9.859_f32;
+        while d <= 257.322 {
+            let (p, _) = a8_dl.sample_at_distance(d).unwrap();
+            frames.push(ReplayFrame {
+                time_s: t,
+                car_origin_phys: (p + cog_height).to_array(),
+                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                speed_kmh: 45.0,
+                engine_rpm: 3000.0,
+                gear_idx: 2,
+                surface_id: 0,
+                flags: 0,
+                throttle: 0.5,
+                brake: 0.0,
+                steer: 0.0,
+                handbrake: 0.0,
+                wheel_steer: [0.0; 4],
+                wheel_spin: [0.0; 4],
+                wheel_jounce: [0.0; 4],
+            });
+            d += 4.0;
+            t += 0.25;
+        }
+        // Drift 30.1 m off-track in small steps, then unflagged CFH jump back to 257.322 m!
+        for step in 1..=7 {
+            let off_p = p_257 + left_257 * (step as f32 * 4.3);
+            frames.push(ReplayFrame {
+                time_s: t,
+                car_origin_phys: (off_p + cog_height).to_array(),
+                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                speed_kmh: 5.0,
+                engine_rpm: 1500.0,
+                gear_idx: 1,
+                surface_id: 0,
+                flags: 0,
+                throttle: 0.0,
+                brake: 1.0,
+                steer: 0.0,
+                handbrake: 0.0,
+                wheel_steer: [0.0; 4],
+                wheel_spin: [0.0; 4],
+                wheel_jounce: [0.0; 4],
+            });
+            t += 0.25;
+        }
+        frames.push(ReplayFrame {
+            time_s: t,
+            car_origin_phys: (p_257 + cog_height).to_array(),
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 0.0,
+            engine_rpm: 1200.0,
+            gear_idx: 2,
+            surface_id: 0,
+            flags: 0, // Unflagged legacy replay!
+            throttle: 0.0,
+            brake: 0.0,
+            steer: 0.0,
+            handbrake: 0.0,
+            wheel_steer: [0.0; 4],
+            wheel_spin: [0.0; 4],
+            wheel_jounce: [0.0; 4],
+        });
+        let (proj, _) = a8_dl
+            .project_replay_frames_continuous(&frames, t, init_d)
+            .expect("track-88_M legacy CFH projection");
+        assert!(
+            (proj.distance_m - 257.322).abs() < 5.0,
+            "legacy unflagged track-88_M CFH near Start must stay at ~257.32 m, not jump to 9.86 m, got {:.3} m",
+            proj.distance_m
+        );
+    }
 }
 
 #[test]
@@ -1125,6 +1212,30 @@ fn g1_6_school_b3_stop_box_a6_type3_gates_a2_no_false_flag_and_invalid_times() {
     );
     tr_a2.update(95.0, 0.0, 0.0, false, 0.5);
     assert!(tr_a2.evaluate_pass().is_ok(), "A2 must pass without a full stop");
+
+    // A9 (`track-88_M`) & A10 (`track-89_M`): time-only `.dls` exercises (`gates=[]`, `zones=[]`,
+    // `times=[35, 40, 50]`): a clean 30.0 s run at 62.3 km/h peak (< 75 km/h!) MUST earn Gold per
+    // retail `RBR!0x004982e0`, NEVER fail with synthetic `BELOW TARGET SPEED`!
+    for (code, tid) in [("A9", 88u32), ("A10", 89u32)] {
+        let lesson = school.lessons.iter().find(|l| l.code == code).unwrap();
+        let dls = dls_for(tid);
+        let mut tr = SchoolTriggerSession::for_lesson_with_dls(lesson, dls.as_ref());
+        tr.update_with_inputs(62.3, 0.0, 0.6, 0.0, 0.0, Some(250.0), false, 0.5);
+        assert_eq!(
+            tr.evaluate_exercise_grade(30.0, lesson),
+            Ok(SchoolMedal::Gold),
+            "{code} clean 30.0 s run at 62.3 km/h peak must award Gold per RBR!0x004982e0"
+        );
+        assert_eq!(
+            tr.evaluate_exercise_grade(37.5, lesson),
+            Ok(SchoolMedal::Silver),
+            "{code} 37.5 s run (35 < t <= 40) must award Silver"
+        );
+        assert!(
+            tr.evaluate_exercise_grade(42.0, lesson).is_err(),
+            "{code} 42.0 s run (> 40 s limit) must fail"
+        );
+    }
 
     // 3. Retail type-4 stop-gate immediate finish (`RBR!0x00498e10` -> `0x00499110`):
     //    feed shipped instructor `.gho` trajectories for B3 (`rse2.gho` on `track-83_M`) and

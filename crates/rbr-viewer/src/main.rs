@@ -2721,7 +2721,7 @@ fn advance_replay_tv_projection(
 
     let project_on_track_reset = |pos: Vec3, prev: Option<DrivelineProjection>| {
         if let Some(p) = prev {
-            let local = driveline.project_continuous(pos, p, 45.0, 45.0);
+            let local = driveline.project_continuous(pos, p, 60.0, 60.0);
             if local.lateral_offset_m <= 15.0 {
                 return local;
             }
@@ -9611,6 +9611,36 @@ mod tests {
             "reloaded viewer school profile must preserve Silver medal instead of promoting to Gold"
         );
 
+        // 4. Production `ViewerApp::update_frame` on A9 (`track-88_M`, time-only `.dls` `[35, 40, 50]`
+        //    with zero authored gates or speed zones): a clean 30.0 s finish with peak speed
+        //    ~62.3 km/h (< 75 km/h) MUST earn Gold, NEVER `FAILED: BELOW TARGET SPEED`!
+        let (mut app_a9, a9_idx) = build_school_app("Maps/track-88_M", "A9");
+        let a9_dl = app_a9.rig.as_ref().unwrap().session.driveline.clone();
+        let a9_finish_m = app_a9.rig.as_ref().unwrap().session.markers.finish_m;
+        let (p_pre_fin, tan_pre_fin) = a9_dl.sample_at_distance(a9_finish_m - 0.1).unwrap();
+        {
+            let rig = app_a9.rig.as_mut().unwrap();
+            rig.sim
+                .reset_to_pose(&rig.stage_collision, p_pre_fin, tan_pre_fin, false);
+            let vel = tan_pre_fin * (62.3 / 3.6);
+            rig.sim.state.linear_vel_phys = vel;
+            rig.sim.state.speed_kmh = 62.3;
+            rig.sim.state.forward_speed_mps = 62.3 / 3.6;
+            rig.session.projection = a9_dl.project_near_distance(p_pre_fin, a9_finish_m - 0.1, 15.0);
+            rig.session.race_time_s = 30.0 - (1.0 / 60.0);
+        }
+        app_a9.keys_down.insert(winit::keyboard::KeyCode::KeyW);
+        app_a9.update_frame(1.0 / 60.0);
+        assert!(
+            matches!(app_a9.rig.as_ref().unwrap().session.phase, rbr_gameplay::StagePhase::Finished(_)),
+            "A9 crossing finish line in ViewerApp::update_frame must transition to Finished"
+        );
+        assert_eq!(
+            app_a9.menu.school.lessons[a9_idx].medal,
+            rbr_gameplay::SchoolMedal::Gold,
+            "A9 30.0 s run at 62.3 km/h peak in ViewerApp::update_frame must award Gold (no synthetic 75 km/h floor)"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 
@@ -9933,6 +9963,233 @@ mod tests {
                     "Bergheim Lap 2 CFH seek must select Lap 2 TV camera"
                 );
             }
+        }
+
+        // --- Part C: Shipped `Maps/track-88_M` (`A9`):
+        //     (1) Legacy UNFLAGGED CFH at `257.322 m` (`30.1 m` jump whose destination lies only
+        //         `12.1 m` from spawn) must keep `~257.32 m` in BOTH live playback and seek.
+        //     (2) Explicit `REPLAY_FLAG_RESET_TO_START` respawn from `505.7 m` back to `9.859 m`
+        //         (only `5.68 m` in 3D space — strictly `< 25 m`!) must re-anchor to `9.859 m`
+        //         in BOTH live playback and seek (catches removing explicit Start-marker handling!).
+        //     (3) Live `ViewerApp::trigger_call_for_help` AND spectator recovery in `update_frame`
+        //         must each emit a `REPLAY_FLAG_RESET_ON_TRACK` frame in `rig.recorder`! ---
+        let t88_base = root.join("Maps/track-88_M");
+        let t88_dl = rbr_gameplay::DrivelineTrack::load_for_stage(&t88_base);
+        let t88_dls =
+            rbr_formats::dls::DlsFile::parse(&std::fs::read(t88_base.with_extension("dls")).unwrap())
+                .unwrap();
+        let (p_88_start, _) = t88_dl.sample_at_distance(9.859).unwrap();
+        let (p_88_257, tan_88_257) = t88_dl.sample_at_distance(257.322).unwrap();
+        let left_88_257 = glam::Vec3::Z.cross(tan_88_257).normalize_or(glam::Vec3::X);
+
+        // (C1) Legacy unflagged CFH near Start on `track-88_M`:
+        {
+            let mut f = Vec::new();
+            let mut t = 0.0_f32;
+            let mut d = 9.859_f32;
+            while d <= 257.322 {
+                f.push(frame_at(t, t88_dl.sample_at_distance(d).unwrap().0, 45.0, 0));
+                d += 4.0;
+                t += 0.25;
+            }
+            for step in 1..=7 {
+                f.push(frame_at(t, p_88_257 + left_88_257 * (step as f32 * 4.3), 5.0, 0));
+                t += 0.25;
+            }
+            let cfh_t = t;
+            f.push(frame_at(cfh_t, p_88_257, 0.0, 0)); // unflagged!
+            f.push(frame_at(cfh_t + 0.25, p_88_257 + tan_88_257 * 0.5, 5.0, 0));
+            let rec = rbr_formats::replay::ReplayRecording {
+                header: rbr_formats::replay::ReplayHeader {
+                    stage_spec: "Maps/track-88_M".to_string(),
+                    car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                    physics_pack: "default".to_string(),
+                    stage_time_s: cfh_t + 0.25,
+                    penalties_s: 0.0,
+                    sample_hz: 4.0,
+                },
+                frames: f,
+            };
+            let mut app88 = make_replay_app("track-88_M", t88_dl.clone(), &t88_dls, rec);
+            {
+                let rrig = app88.replay_rig.as_mut().unwrap();
+                // Start before the `0.25 s` interval midpoint (`t = 0.20 < 0.5`) so live playback
+                // genuinely crosses the unflagged 30.1 m CFH jump in the non-discontinuity path.
+                rrig.player.time_s = cfh_t - 0.20;
+                rrig.replay_just_seeked = true;
+            }
+            app88.update_frame(0.0);
+            let pre_cfh_pos = app88.replay_rig.as_ref().unwrap().prev_tv_car_pos_phys.unwrap();
+            assert!(
+                pre_cfh_pos.distance(p_88_257) > 25.0,
+                "pre-CFH pose must still be >25 m away from recovery point before crossing cfh_t, got {:.3} m",
+                pre_cfh_pos.distance(p_88_257)
+            );
+            for _ in 0..18 {
+                app88.update_frame(1.0 / 60.0);
+            }
+            let live_d = app88.replay_rig.as_ref().unwrap().tv_driveline_proj.unwrap().distance_m;
+            assert!(
+                (live_d - 257.322).abs() < 2.0,
+                "track-88_M legacy unflagged CFH live playback must retain ~257.32 m, got {live_d:.3} m"
+            );
+            {
+                let rrig = app88.replay_rig.as_mut().unwrap();
+                rrig.player.time_s = cfh_t + 0.10;
+                rrig.replay_just_seeked = true;
+            }
+            app88.update_frame(0.0);
+            let seek_d = app88.replay_rig.as_ref().unwrap().tv_driveline_proj.unwrap().distance_m;
+            assert!(
+                (seek_d - 257.322).abs() < 2.0,
+                "track-88_M legacy unflagged CFH seek must retain ~257.32 m, got {seek_d:.3} m"
+            );
+        }
+
+        // (C2) Explicit `REPLAY_FLAG_RESET_TO_START` respawn across overlapping Start/Finish
+        //      (`505.7 m -> 9.859 m`, only `5.68 m` in 3D space!):
+        {
+            let mut f = Vec::new();
+            let mut t = 0.0_f32;
+            let mut d = 9.859_f32;
+            while d <= 505.7 {
+                f.push(frame_at(t, t88_dl.sample_at_distance(d).unwrap().0, 45.0, 0));
+                d += 4.0;
+                t += 0.25;
+            }
+            let respawn_t = t;
+            f.push(frame_at(
+                respawn_t,
+                p_88_start,
+                0.0,
+                rbr_formats::replay::REPLAY_FLAG_RESET_TO_START,
+            ));
+            f.push(frame_at(respawn_t + 0.25, p_88_start, 2.0, 0));
+            let rec = rbr_formats::replay::ReplayRecording {
+                header: rbr_formats::replay::ReplayHeader {
+                    stage_spec: "Maps/track-88_M".to_string(),
+                    car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                    physics_pack: "default".to_string(),
+                    stage_time_s: respawn_t + 0.25,
+                    penalties_s: 0.0,
+                    sample_hz: 4.0,
+                },
+                frames: f,
+            };
+            let mut app88_r = make_replay_app("track-88_M", t88_dl.clone(), &t88_dls, rec);
+            {
+                let rrig = app88_r.replay_rig.as_mut().unwrap();
+                // Start before the `0.25 s` interval midpoint (`t = 0.20 < 0.5`) so `sample_at`
+                // stays on pre-respawn `~505.7 m` before live playback crosses `respawn_t`.
+                rrig.player.time_s = respawn_t - 0.20;
+                rrig.replay_just_seeked = true;
+            }
+            app88_r.update_frame(0.0);
+            let pre_respawn_d = app88_r
+                .replay_rig
+                .as_ref()
+                .unwrap()
+                .tv_driveline_proj
+                .unwrap()
+                .distance_m;
+            assert!(
+                pre_respawn_d > 480.0,
+                "pre-respawn frame must stay near ~505.7 m before crossing respawn_t, got {pre_respawn_d:.3} m"
+            );
+            for _ in 0..18 {
+                app88_r.update_frame(1.0 / 60.0);
+            }
+            let live_d = app88_r
+                .replay_rig
+                .as_ref()
+                .unwrap()
+                .tv_driveline_proj
+                .unwrap()
+                .distance_m;
+            assert!(
+                (live_d - 9.859).abs() < 5.0,
+                "explicit REPLAY_FLAG_RESET_TO_START across 5.68 m loop gap must re-anchor to ~9.86 m in live playback, got {live_d:.3} m"
+            );
+            {
+                let rrig = app88_r.replay_rig.as_mut().unwrap();
+                rrig.player.time_s = respawn_t + 0.10;
+                rrig.replay_just_seeked = true;
+            }
+            app88_r.update_frame(0.0);
+            let seek_d = app88_r
+                .replay_rig
+                .as_ref()
+                .unwrap()
+                .tv_driveline_proj
+                .unwrap()
+                .distance_m;
+            assert!(
+                (seek_d - 9.859).abs() < 5.0,
+                "explicit REPLAY_FLAG_RESET_TO_START across 5.68 m loop gap must re-anchor to ~9.86 m on seek, got {seek_d:.3} m"
+            );
+        }
+
+        // (C3) Live viewer recovery producers (`trigger_call_for_help` + real physics spectator-zone
+        //      recovery inside `ViewerApp::update_frame`) must each emit one
+        //      `REPLAY_FLAG_RESET_ON_TRACK` frame!
+        {
+            let mut cli = test_cli_args(root.clone());
+            cli.stage = Some("Maps/track-88_M".to_string());
+            cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+            cli.drive = true;
+            cli.no_countdown = true;
+            cli.no_audio = true;
+            cli.no_hud = true;
+            let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build track-88 rig");
+            let mut live_app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, rig, None);
+            live_app.update_frame(0.05); // frame 0 baseline
+            let count_marks = |app: &super::ViewerApp| {
+                app.rig
+                    .as_ref()
+                    .unwrap()
+                    .recorder
+                    .finish(1.0, 0.0)
+                    .frames
+                    .iter()
+                    .filter(|f| f.is_reset_on_track())
+                    .count()
+            };
+            assert_eq!(count_marks(&live_app), 0);
+
+            live_app.trigger_call_for_help();
+            live_app.update_frame(0.05);
+            assert_eq!(
+                count_marks(&live_app),
+                1,
+                "ViewerApp::trigger_call_for_help must emit one REPLAY_FLAG_RESET_ON_TRACK frame"
+            );
+
+            // Place the car 8 m off-track inside a real SpectatorZone volume so 300 Hz physics in
+            // `rig.sim.update` genuinely raises `spectator_zone_hit = true` and `ViewerApp::update_frame`
+            // runs the real spectator-recovery + `rig.recorder.mark_reset_on_track()` path.
+            {
+                let r = live_app.rig.as_mut().unwrap();
+                let off_pos = p_88_257 + left_88_257 * 8.0;
+                r.sim.reset_to_pose(&r.stage_collision, off_pos, tan_88_257, false);
+                let cog = r.sim.state.cog_pos_phys;
+                r.stage_collision.add_synthetic_prop_box(
+                    cog - glam::Vec3::splat(2.0),
+                    cog + glam::Vec3::splat(2.0),
+                    200,
+                    rbr_physics::CollisionObjectKind::SpectatorZone { prop_id: 999 },
+                );
+                r.spectator_reset_cooldown_s = 0.0;
+            }
+            live_app.update_frame(0.05);
+            assert!(
+                live_app.rig.as_ref().unwrap().spectator_reset_cooldown_s > 0.0,
+                "ViewerApp::update_frame must have fired spectator recovery and armed cooldown"
+            );
+            assert_eq!(
+                count_marks(&live_app),
+                2,
+                "ViewerApp::update_frame spectator recovery must emit one REPLAY_FLAG_RESET_ON_TRACK frame"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

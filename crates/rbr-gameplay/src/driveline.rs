@@ -432,7 +432,7 @@ impl DrivelineTrack {
             if f.is_reset_to_start() {
                 proj = self.project_first_pass(pos, initial_dist_m);
             } else if f.is_reset_on_track() {
-                let local = self.project_continuous(pos, proj, 45.0, 45.0);
+                let local = self.project_continuous(pos, proj, 60.0, 60.0);
                 proj = if local.lateral_offset_m <= 15.0 {
                     local
                 } else {
@@ -451,9 +451,14 @@ impl DrivelineTrack {
     }
 
     /// Re-anchors an unflagged `> 25 m` pose jump:
-    /// 1. If back within `15 m` of stage start -> anchor on Start / Lap 1 (`project_first_pass`).
-    /// 2. Else if within `15 m` of the current lap's `±45 m` arc (on-track CFH recovery) ->
-    ///    preserve the active lap/arc instead of jumping to an overlapping earlier lap.
+    /// 1. Check the active arc (`±60 m` around `prev`) FIRST so an on-track Call-for-Help
+    ///    recovery whose destination happens to lie near stage Start (e.g. `track-88_M` at
+    ///    `257.322 m`, `12.1 m` from spawn, even after drifting inside the adjacent curve) or on a
+    ///    later lap (`Bergheim` Lap 2 at `1216.674 m`) retains its destination arc instead of
+    ///    snapping back to Start.
+    ///    Only prefer Start over a valid active-arc match if the car landed directly on the exact
+    ///    spawn pose (`< 1.0 m` from `start_pos` and strictly > 2 m closer to Start than to `prev`).
+    /// 2. Else if within `15 m` of `start_pos` -> anchor on Start / Lap 1 (`project_first_pass`).
     /// 3. Else -> global projection.
     #[must_use]
     pub fn reanchor_after_unflagged_jump(
@@ -463,15 +468,20 @@ impl DrivelineTrack {
         start_pos: Vec3,
         initial_dist_m: f32,
     ) -> DrivelineProjection {
-        if start_pos.is_finite()
-            && pos_phys.is_finite()
-            && (pos_phys - start_pos).length() <= 15.0
-        {
-            return self.project_first_pass(pos_phys, initial_dist_m);
-        }
-        let local = self.project_continuous(pos_phys, prev, 45.0, 45.0);
+        let dist_to_start = if start_pos.is_finite() && pos_phys.is_finite() {
+            (pos_phys - start_pos).length()
+        } else {
+            f32::INFINITY
+        };
+        let local = self.project_continuous(pos_phys, prev, 60.0, 60.0);
         if local.lateral_offset_m <= 15.0 {
-            local
+            if dist_to_start < 1.0 && dist_to_start + 2.0 < local.lateral_offset_m {
+                return self.project_first_pass(pos_phys, initial_dist_m);
+            }
+            return local;
+        }
+        if dist_to_start <= 15.0 {
+            self.project_first_pass(pos_phys, initial_dist_m)
         } else {
             self.project(pos_phys, None)
         }

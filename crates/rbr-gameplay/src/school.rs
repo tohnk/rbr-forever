@@ -635,7 +635,12 @@ impl SchoolTriggerSession {
                 }
             }
         }
-        if !self.reached_target_speed {
+        if self
+            .exercise
+            .as_ref()
+            .is_none_or(|ex| ex.speed_zones.iter().any(|z| z.min_speed_kmh > 0.0))
+            && !self.reached_target_speed
+        {
             return format!(
                 "SCHOOL [{}]: REACH {:.0} KM/H (PEAK {:.0})",
                 self.lesson_code, self.target_min_speed_kmh, self.peak_speed_kmh
@@ -849,18 +854,10 @@ impl SchoolTriggerSession {
                 }
             }
 
-            if ex.gates.is_empty() && ex.speed_zones.is_empty() {
-                if !self.reached_target_speed {
-                    return Err(format!(
-                        "BELOW TARGET SPEED ({:.0}/{:.0} KM/H)",
-                        self.peak_speed_kmh, self.target_min_speed_kmh
-                    ));
-                }
-                if self.requires_handbrake && !self.used_handbrake {
-                    return Err("HANDBRAKE TECHNIQUE NOT EXECUTED".to_string());
-                }
-            }
-
+            // Retail `RBR!0x004982e0` starts at grade 4 and applies ONLY authored gates,
+            // speed zones, and time thresholds — time-only exercises with `gates.is_empty() &&
+            // speed_zones.is_empty()` (e.g. A9 `track-88_M`, A10 `track-89_M`, B5, A12) must
+            // NEVER enforce a synthetic minimum peak-speed floor.
             return if grade == 0 {
                 Err(fail_reason.unwrap_or_else(|| "EXERCISE OBJECTIVE NOT MET".to_string()))
             } else {
@@ -1035,29 +1032,29 @@ fn default_school_exercise(code: &str) -> Option<DlsSchoolExercise> {
                 DlsSchoolGate {
                     gate_type: 3,
                     grade_tiers: 3,
-                    distance_m: 44.6,
-                    thresholds_m: [9.3, 15.4, 19.4],
+                    distance_m: 44.552,
+                    thresholds_m: [13.6, 20.4, 26.6],
                     flags: 0x0,
                 },
                 DlsSchoolGate {
                     gate_type: 3,
                     grade_tiers: 3,
-                    distance_m: 97.4,
-                    thresholds_m: [9.2, 15.0, 19.1],
+                    distance_m: 97.424,
+                    thresholds_m: [10.7, 18.1, 25.0],
                     flags: 0x0,
                 },
                 DlsSchoolGate {
                     gate_type: 3,
                     grade_tiers: 3,
-                    distance_m: 149.4,
-                    thresholds_m: [8.7, 13.9, 19.4],
+                    distance_m: 149.409,
+                    thresholds_m: [15.6, 21.0, 25.8],
                     flags: 0x0,
                 },
                 DlsSchoolGate {
                     gate_type: 3,
                     grade_tiers: 3,
-                    distance_m: 185.8,
-                    thresholds_m: [9.5, 14.3, 20.4],
+                    distance_m: 185.809,
+                    thresholds_m: [10.7, 16.4, 20.5],
                     flags: 0x0,
                 },
             ],
