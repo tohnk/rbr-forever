@@ -295,11 +295,13 @@ class BuildMapAndCodeQLHelperTests(unittest.TestCase):
 
 
 class MapQueryTests(unittest.TestCase):
-    def _build_fixture_db(self, path: Path) -> None:
+    def _build_fixture_db(self, path: Path, *, quarantined: bool = True) -> None:
         conn = sqlite3.connect(path)
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         conn.execute("PRAGMA foreign_keys = ON;")
+        if quarantined:
+            conn.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
         sha = "a" * 64
         conn.execute(
             "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES ('ngp_dll', 'dll', 'Plugins/NGP.dll', 1024, ?, 'x86', 32, 268435456, 'NGP physics')",
@@ -534,6 +536,38 @@ class MapQueryTests(unittest.TestCase):
                     ro_conn.execute("DELETE FROM claims")
             finally:
                 ro_conn.close()
+
+    def test_r2_finding3_map_query_rejects_unredacted_or_unversioned_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Unversioned / legacy DB (missing metadata rerbr_quarantined='true') with legacy FTS content
+            legacy_db = Path(tmp) / "legacy_index.sqlite"
+            self._build_fixture_db(legacy_db, quarantined=False)
+            rw = sqlite3.connect(legacy_db)
+            rw.execute(
+                "INSERT INTO knowledge_fts(entity_type, entity_id, title, body) "
+                "VALUES ('claim', 'CLM-OLD', 'old', 'RERBR_LEGACY_FTS_SECRET_TOKEN')"
+            )
+            rw.commit()
+            rw.close()
+
+            rc_fts, out_fts, err_fts = self._run_cli(legacy_db, "fts", "RERBR_LEGACY_FTS_SECRET_TOKEN")
+            self.assertEqual(rc_fts, 2)
+            self.assertNotIn("RERBR_LEGACY_FTS_SECRET_TOKEN", out_fts)
+            self.assertIn("rerbr-redacted", err_fts)
+
+            rc_sql, out_sql, err_sql = self._run_cli(legacy_db, "sql", "SELECT body FROM knowledge_fts")
+            self.assertEqual(rc_sql, 2)
+            self.assertNotIn("RERBR_LEGACY_FTS_SECRET_TOKEN", out_sql)
+            self.assertIn("build_map.py", err_sql)
+
+            # 2) Explicitly unlocked DB (rerbr_quarantined='false') is ALSO rejected by map_query
+            rw2 = sqlite3.connect(legacy_db)
+            rw2.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'false')")
+            rw2.commit()
+            rw2.close()
+            rc_u, _, err_u = self._run_cli(legacy_db, "sql", "SELECT id FROM claims")
+            self.assertEqual(rc_u, 2)
+            self.assertIn("rerbr-redacted", err_u)
 
 
 if __name__ == "__main__":

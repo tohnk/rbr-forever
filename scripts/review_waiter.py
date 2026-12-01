@@ -164,6 +164,10 @@ def wait_for_review(
     short_id = bound_id[:12]
     first_dead_at: datetime.datetime | None = None
     first_no_pid_at: datetime.datetime | None = None
+    last_attempt: Any = initial_job.get("attempt")
+
+    def _valid_pid(val: Any) -> int | None:
+        return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
 
     def _pair_disabled_exit() -> tuple[int, str] | None:
         cur_cfg = read_json(sdir / "config.json")
@@ -186,8 +190,14 @@ def wait_for_review(
             return term
 
         assert job is not None
-        worker_pid = job.get("worker_pid")
-        if isinstance(worker_pid, int) and not isinstance(worker_pid, bool) and worker_pid > 0:
+        cur_attempt = job.get("attempt")
+        if cur_attempt != last_attempt:
+            first_dead_at = None
+            first_no_pid_at = None
+            last_attempt = cur_attempt
+
+        worker_pid = _valid_pid(job.get("worker_pid"))
+        if worker_pid is not None:
             first_no_pid_at = None
             if not alive_checker(worker_pid):
                 if first_dead_at is None:
@@ -200,10 +210,24 @@ def wait_for_review(
                     latest_term = _classify_terminal(latest, bound_entry, short_id)
                     if latest_term is not None:
                         return latest_term
-                    return 2, (
-                        f"NOTIFY: review worker for handoff #{bound_entry} (job={short_id}) exited "
-                        "before marking the job terminal; notify the user and end the turn."
-                    )
+                    assert latest is not None
+                    latest_attempt = latest.get("attempt")
+                    latest_pid = _valid_pid(latest.get("worker_pid"))
+                    if latest_attempt != last_attempt:
+                        first_dead_at = None
+                        first_no_pid_at = None
+                        last_attempt = latest_attempt
+                    elif latest_pid is not None and alive_checker(latest_pid):
+                        first_dead_at = None
+                        first_no_pid_at = None
+                    elif latest_pid is None:
+                        first_dead_at = None
+                        first_no_pid_at = now
+                    else:
+                        return 2, (
+                            f"NOTIFY: review worker for handoff #{bound_entry} (job={short_id}) exited "
+                            "before marking the job terminal; notify the user and end the turn."
+                        )
             else:
                 first_dead_at = None
         else:
@@ -218,10 +242,21 @@ def wait_for_review(
                 latest_term = _classify_terminal(latest, bound_entry, short_id)
                 if latest_term is not None:
                     return latest_term
-                return 2, (
-                    f"NOTIFY: review worker for handoff #{bound_entry} (job={short_id}) never recorded a worker PID "
-                    "(possible spawn failure); notify the user and end the turn."
-                )
+                assert latest is not None
+                latest_attempt = latest.get("attempt")
+                latest_pid = _valid_pid(latest.get("worker_pid"))
+                if latest_attempt != last_attempt:
+                    first_dead_at = None
+                    first_no_pid_at = None
+                    last_attempt = latest_attempt
+                elif latest_pid is not None:
+                    first_no_pid_at = None
+                    first_dead_at = None if alive_checker(latest_pid) else now
+                else:
+                    return 2, (
+                        f"NOTIFY: review worker for handoff #{bound_entry} (job={short_id}) never recorded a worker PID "
+                        "(possible spawn failure); notify the user and end the turn."
+                    )
 
         if (now - started).total_seconds() >= timeout:
             pair_gone = _pair_disabled_exit()

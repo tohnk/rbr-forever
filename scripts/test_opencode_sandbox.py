@@ -358,6 +358,249 @@ class OpencodeSandboxTests(unittest.TestCase):
         fn_src = src[src.index("def sandboxed_server") : src.index("def cmd_init")]
         self.assertNotIn("stderr=subprocess.PIPE", fn_src)
 
+    def test_r2_finding1_stale_config_rebuilt_on_normal_prepare_and_validated(self) -> None:
+        import json
+        import tempfile
+
+        # Dirty variants must fail _sandbox_config_is_clean()
+        clean_base = self.mod.build_sandbox_config(allow_copy_or_warm=False)
+        self.assertTrue(self.mod._sandbox_config_is_clean(clean_base))
+        bad_provider = {**clean_base, "providers": {"openai": {"settings": {"headers": {"X-Auth": "secret"}}}}}
+        self.assertFalse(self.mod._sandbox_config_is_clean(bad_provider))
+        bad_mcp = {**clean_base, "mcp": {"servers": {"rea": {"command": ["rea-agents", "mcp"]}, "github": {"type": "http"}}}}
+        self.assertFalse(self.mod._sandbox_config_is_clean(bad_mcp))
+        bad_writable_rea = {
+            **clean_base,
+            "mcp": {"servers": {"rea": {"command": [str(self.mod.CACHE_HOME / "npm" / "_npx" / "x" / "rea-agents"), "mcp"]}}},
+        }
+        self.assertFalse(self.mod._sandbox_config_is_clean(bad_writable_rea))
+
+        # prepare_sandbox(rebuild_config=False) must detect and rebuild a stale pre-patch config file
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_cfg_dir = t / "config" / "opencode"
+            fake_cfg_dir.mkdir(parents=True)
+            fake_cfg_file = fake_cfg_dir / "opencode.jsonc"
+            fake_cfg_file.write_text(json.dumps(bad_provider), encoding="utf-8")
+            fake_profile = t / "sandbox.sb"
+            with (
+                mock.patch.object(self.mod, "SANDBOX_CONFIG_JSONC", fake_cfg_file),
+                mock.patch.object(self.mod, "CONFIG_DIR", fake_cfg_dir),
+                mock.patch.object(self.mod, "SANDBOX_PROFILE", fake_profile),
+                mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()),
+                mock.patch.object(self.mod, "ensure_dirs"),
+                mock.patch.object(self.mod, "prepare_cargo_home"),
+                mock.patch.object(self.mod, "sync_agents_md"),
+            ):
+                self.mod.prepare_sandbox(rebuild_config=False)
+            rebuilt = json.loads(fake_cfg_file.read_text(encoding="utf-8"))
+            self.assertTrue(self.mod._sandbox_config_is_clean(rebuilt))
+            self.assertNotIn("providers", rebuilt)
+
+    def test_r2_finding2_wal_busy_preserves_rows_sets_pending_marker_and_gates_sessions_models_exec(self) -> None:
+        import argparse
+        import sqlite3
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_data = t / "data"
+            fake_host_state = t / "host-state"
+            fake_host_state.mkdir()
+            oc_dir = fake_data / "opencode"
+            oc_dir.mkdir(parents=True)
+            db = oc_dir / "opencode.db"
+            pending = fake_host_state / ".legacy_scrub_pending"
+
+            con = sqlite3.connect(str(db))
+            con.execute("PRAGMA journal_mode = WAL;")
+            con.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT NOT NULL)")
+            con.execute("INSERT INTO credential VALUES ('c1', 'openai', 'eyJ_BUSY_WAL_SECRET')")
+            con.commit()
+            reader = sqlite3.connect(str(db))
+            reader.execute("BEGIN DEFERRED;")
+            reader.execute("SELECT COUNT(*) FROM credential").fetchone()
+            con.close()
+
+            with (
+                mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", pending),
+            ):
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "WAL"):
+                        self.mod._scrub_credentials_db(db, integration_id="openai", timeout=0.5)
+                    # Row count MUST remain 1 (failed BEFORE delete!) AND pending marker must be present
+                    self.assertEqual(self.mod._data_home_credential_count(), 1)
+                    self.assertTrue(pending.is_file())
+                    with self.assertRaisesRegex(RuntimeError, "pending cleanup marker"):
+                        self.mod._ensure_no_data_home_credentials()
+
+                    # cmd_sessions, cmd_models, cmd_exec must ALL fail closed (rc=2) without starting a server
+                    with (
+                        mock.patch.object(self.mod, "prepare_sandbox"),
+                        mock.patch.object(self.mod, "run_in_seatbelt") as mock_run,
+                    ):
+                        self.assertEqual(self.mod.cmd_sessions(argparse.Namespace(rest=[])), 2)
+                        self.assertEqual(self.mod.cmd_models(argparse.Namespace(rest=[])), 2)
+                        self.assertEqual(self.mod.cmd_exec(argparse.Namespace(rest=["debug", "paths"])), 2)
+                        mock_run.assert_not_called()
+                finally:
+                    reader.close()
+
+                # After closing reader, retry scrub succeeds, clears pending marker, and allows launch gate
+                deleted = self.mod._scrub_credentials_db(db, integration_id="openai", timeout=2.0)
+                self.assertEqual(deleted, 1)
+                self.assertFalse(pending.exists())
+                self.mod._ensure_no_data_home_credentials()
+
+    def test_r2_finding3_unredacted_recovery_index_quarantined_in_seatbelt(self) -> None:
+        import sqlite3
+        import tempfile
+
+        schema = (self.mod.REPO_ROOT / "analysis" / "recovery" / "schema.sql").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "index.sqlite"
+            con = sqlite3.connect(str(db))
+            con.executescript(schema)
+            con.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s', 'S', 1, 'LEAK', 'd')")
+            con.commit()
+            con.close()
+
+            with mock.patch.object(self.mod, "RECOVERY_INDEX_DB", db):
+                self.assertFalse(self.mod._recovery_index_is_verified_redacted(db))
+                prof_dirty = self.mod.build_seatbelt_profile()
+                q_block = prof_dirty[prof_dirty.index("(deny file-read* file-read-data file-read-xattr file-write*") :]
+                self.assertIn(f'(literal "{db}")', q_block)
+
+            # Now mark redacted AND clear rerbr_reference -> verified clean, NOT quarantined
+            con2 = sqlite3.connect(str(db))
+            con2.execute("UPDATE subsystems SET rerbr_reference = ''")
+            con2.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            con2.commit()
+            con2.close()
+            with mock.patch.object(self.mod, "RECOVERY_INDEX_DB", db):
+                self.assertTrue(self.mod._recovery_index_is_verified_redacted(db))
+                prof_clean = self.mod.build_seatbelt_profile()
+                q_block2 = prof_clean[prof_clean.index("(deny file-read* file-read-data file-read-xattr file-write*") :]
+                self.assertNotIn(f'(literal "{db}")', q_block2)
+
+    def test_r2_finding4_and_finding8_legacy_state_refusal_and_structured_early_errors(self) -> None:
+        import argparse
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_state = t / "state"
+            fake_host = t / "host-state"
+            fake_data = t / "data"
+            fake_state.mkdir()
+            fake_host.mkdir()
+            fake_data.mkdir()
+            (fake_state / "active_session").write_text("ses_legacy_1\n", encoding="utf-8")
+            (fake_state / "default_model").write_text("openai/gpt-6-luna\n", encoding="utf-8")
+            prompt = t / "prompt.md"
+            prompt.write_text("review this\n", encoding="utf-8")
+            rj = t / "result.json"
+
+            with (
+                mock.patch.object(self.mod, "STATE_HOME", fake_state),
+                mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host),
+                mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                mock.patch.object(self.mod, "ACTIVE_SESSION_FILE", fake_host / "active_session"),
+                mock.patch.object(self.mod, "DEFAULT_MODEL_FILE", fake_host / "default_model"),
+                mock.patch.object(self.mod, "LEGACY_ACTIVE_SESSION_FILE", fake_state / "active_session"),
+                mock.patch.object(self.mod, "LEGACY_DEFAULT_MODEL_FILE", fake_state / "default_model"),
+                mock.patch.object(self.mod, "HOST_STATE_MIGRATED_MARKER", fake_host / ".state_v2_ready"),
+                mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", fake_host / ".legacy_scrub_pending"),
+                mock.patch.object(self.mod, "prepare_sandbox"),
+            ):
+                # 1) Missing prompt emits structured --result-json (Finding 8)
+                rc_miss = self.mod.cmd_ask(
+                    argparse.Namespace(
+                        prompt_file=str(t / "missing.md"),
+                        session=None,
+                        new=False,
+                        model=None,
+                        title=None,
+                        thinking=False,
+                        max_requests=10,
+                        max_tokens=1000,
+                        max_hours=1.0,
+                        result_json=str(rj),
+                    )
+                )
+                self.assertEqual(rc_miss, 2)
+                d_miss = json.loads(rj.read_text(encoding="utf-8"))
+                self.assertEqual(d_miss["auth_expired"], False)
+                self.assertEqual(d_miss["error_kind"], "config_error")
+
+                # 2) Plain ask on upgraded sandbox refuses legacy session selection explicitly (Finding 4)
+                rc_leg = self.mod.cmd_ask(
+                    argparse.Namespace(
+                        prompt_file=str(prompt),
+                        session=None,
+                        new=False,
+                        model=None,
+                        title=None,
+                        thinking=False,
+                        max_requests=10,
+                        max_tokens=1000,
+                        max_hours=1.0,
+                        result_json=str(rj),
+                    )
+                )
+                self.assertEqual(rc_leg, 2)
+                d_leg = json.loads(rj.read_text(encoding="utf-8"))
+                self.assertEqual(d_leg["error_kind"], "upgrade_required")
+                self.assertEqual(d_leg["auth_expired"], False)
+
+                # 3) Missing explicit key file emits auth_expired=False, error_kind=config_error (Finding 8)
+                with mock.patch.dict(os.environ, {"RBR_SANDBOX_OPENAI_KEY_FILE": str(t / "no_such.key")}):
+                    rc_kf = self.mod.cmd_ask(
+                        argparse.Namespace(
+                            prompt_file=str(prompt),
+                            session=None,
+                            new=True,
+                            model="openai/gpt-6.2-sol#max",
+                            title=None,
+                            thinking=False,
+                            max_requests=10,
+                            max_tokens=1000,
+                            max_hours=1.0,
+                            result_json=str(rj),
+                        )
+                    )
+                self.assertEqual(rc_kf, 1)
+                d_kf = json.loads(rj.read_text(encoding="utf-8"))
+                self.assertEqual(d_kf["auth_expired"], False)
+                self.assertEqual(d_kf["error_kind"], "config_error")
+
+    def test_r2_finding6_selftest_resolves_path_rea_cmd_and_rejects_npx_or_writable(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            exe = bindir / "rea-agents"
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(exe, 0o755)
+
+            # PATH-resolvable direct executable MUST succeed
+            resolved, err = self.mod._resolve_rea_selftest_cmd(["rea-agents", "mcp"], str(bindir))
+            self.assertEqual(err, "")
+            self.assertEqual(resolved, [str(exe), "mcp"])
+
+            # Unrewritten npx wrapper MUST be rejected
+            npx_res, npx_err = self.mod._resolve_rea_selftest_cmd(["npx", "-y", "rea-agents@1.0.0", "mcp"], str(bindir))
+            self.assertIsNone(npx_res)
+            self.assertIn("npx", npx_err)
+
+            # Missing bare command MUST be rejected
+            miss_res, miss_err = self.mod._resolve_rea_selftest_cmd(["no-such-rea-bin", "mcp"], str(bindir))
+            self.assertIsNone(miss_res)
+            self.assertIn("not found", miss_err)
+
 
 if __name__ == "__main__":
     unittest.main()

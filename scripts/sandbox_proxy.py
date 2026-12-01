@@ -148,6 +148,10 @@ class AuthError(ProxyError):
     """Credential missing, expired, or revoked (formatted so review_bridge classifies auth_expired)."""
 
 
+class CredentialConfigError(AuthError):
+    """Explicit key-file configuration/permission/missing error (distinct from expired OAuth sign-in)."""
+
+
 class DeadlinePassed(ProxyError):
     """Run's monotonic deadline passed between request admission and upstream dispatch."""
 
@@ -544,11 +548,11 @@ def read_key_file(path: Path) -> str:
         mode = path.stat().st_mode
         key = path.read_text(encoding="utf-8").strip()
     except OSError as error:
-        raise AuthError(f"cannot read key file at {path}: {type(error).__name__}") from None
+        raise CredentialConfigError(f"cannot read key file at {path}: {type(error).__name__}") from None
     if mode & 0o077:
-        raise AuthError(f"{path} is readable by other users; run `chmod 600 {path}` first")
+        raise CredentialConfigError(f"{path} is readable by other users; run `chmod 600 {path}` first")
     if not key or any(ch.isspace() for ch in key):
-        raise AuthError(f"{path} must hold a single-line API key without whitespace")
+        raise CredentialConfigError(f"{path} must hold a single-line API key without whitespace")
     return key
 
 
@@ -876,7 +880,7 @@ def load_openai_credential(
     if chosen.exists():
         return StaticKey(read_key_file(chosen))
     if explicit:
-        raise AuthError(f"configured OpenAI key file not found at {chosen}")
+        raise CredentialConfigError(f"configured OpenAI key file not found at {chosen}")
     sign_in = OpenAISignIn(auth_home, opencode_bin=opencode_bin)
     sign_in.bearer()  # validate/refresh upfront before launching sandboxed server
     return sign_in
@@ -1062,12 +1066,19 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
         te_vals = (
             self.headers.get_all("Transfer-Encoding")
             if hasattr(self.headers, "get_all")
-            else ([self.headers.get("Transfer-Encoding")] if self.headers.get("Transfer-Encoding") else [])
+            else ([self.headers.get("Transfer-Encoding")] if self.headers.get("Transfer-Encoding") is not None else [])
         ) or []
-        te_joined = ",".join(str(v) for v in te_vals).lower()
-        if te_vals and "chunked" not in te_joined:
-            raise BodyError(400, "unsupported Transfer-Encoding")
-        if "chunked" in te_joined:
+        cl_vals = (
+            self.headers.get_all("Content-Length")
+            if hasattr(self.headers, "get_all")
+            else ([self.headers.get("Content-Length")] if self.headers.get("Content-Length") is not None else [])
+        ) or []
+        if te_vals:
+            te_tokens = [tok.strip().lower() for val in te_vals for tok in str(val).split(",") if tok.strip()]
+            if te_tokens != ["chunked"]:
+                raise BodyError(400, "unsupported or invalid Transfer-Encoding header")
+            if cl_vals:
+                raise BodyError(400, "ambiguous request with both Transfer-Encoding and Content-Length")
             parts: list[bytes] = []
             total = 0
             while True:
@@ -1105,11 +1116,6 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
                 parts.append(chunk)
                 total += size
 
-        cl_vals = (
-            self.headers.get_all("Content-Length")
-            if hasattr(self.headers, "get_all")
-            else ([self.headers.get("Content-Length")] if self.headers.get("Content-Length") is not None else [])
-        ) or []
         if not cl_vals:
             return b""
         cleaned_cls: set[str] = set()
@@ -1259,10 +1265,30 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
                 pass
         self.close_connection = True
 
+    @staticmethod
+    def _clamp_upstream_socket(resp: Any, deadline: float | None) -> None:
+        if deadline is None:
+            return
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise DeadlinePassed()
+        fp = getattr(resp, "fp", None)
+        sock = getattr(getattr(fp, "raw", None), "_sock", None)
+        if sock is None and fp is not None:
+            sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(min(UPSTREAM_TIMEOUT, max(0.05, rem)))
+            except OSError:
+                pass
+
     def _upstream_error(
         self, upstream: Any, status: int, hidden: tuple[str, ...], message_override: str | None = None
     ) -> tuple[int, dict[str, Any]]:
+        self._clamp_upstream_socket(upstream, self.server.deadline)
         raw = upstream.read(ERROR_BODY_CAP)
+        if past(self.server.deadline):
+            raise DeadlinePassed()
         summary = error_summary(raw, hidden)
         body = error_reply(status, summary, message_override=message_override)
         self.send_response(status)
@@ -1358,6 +1384,8 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
             return min(UPSTREAM_TIMEOUT, rem)
 
         try:
+            if past(server.deadline):
+                raise DeadlinePassed()
             token = server.bearer()
             if past(server.deadline):
                 raise DeadlinePassed()
@@ -1380,12 +1408,17 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
             # OpenAI chatgpt-token-sharing returns 401 or generic 400 (no error type/code) on expired OAuth JWTs.
             # Retry ONCE cleanly after forcing an OAuth token refresh (deduplicated by `failed_token`).
             if isinstance(server.credential, OpenAISignIn) and status in (400, 401):
+                self._clamp_upstream_socket(upstream, server.deadline)
                 peek_raw = upstream.read(ERROR_BODY_CAP)
+                if past(server.deadline):
+                    raise DeadlinePassed()
                 peek_summary = error_summary(peek_raw, server.secrets())
                 should_refresh = status == 401 or (status == 400 and not peek_summary)
                 if should_refresh:
                     closing = close_quietly(upstream)
                     upstream = None
+                    if past(server.deadline):
+                        raise DeadlinePassed()
                     new_token = server.credential.force_refresh(failed_token=token)
                     if past(server.deadline):
                         raise DeadlinePassed()
@@ -1439,29 +1472,26 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
                     reader = getattr(upstream, "read1", upstream.read)
-                    upstream_sock = getattr(getattr(getattr(upstream, "fp", None), "raw", None), "_sock", None)
                     while True:
+                        self._clamp_upstream_socket(upstream, server.deadline)
+                        chunk = reader(65536)
                         if past(server.deadline):
                             raise DeadlinePassed()
-                        if server.deadline is not None and upstream_sock is not None and hasattr(upstream_sock, "settimeout"):
-                            rem = server.deadline - time.monotonic()
-                            if rem <= 0.0:
-                                raise DeadlinePassed()
-                            try:
-                                upstream_sock.settimeout(min(UPSTREAM_TIMEOUT, max(0.05, rem)))
-                            except OSError:
-                                pass
-                        chunk = reader(65536)
                         if not chunk:
                             break
-                        if past(server.deadline):
-                            raise DeadlinePassed()
                         tail = (tail + chunk)[-262144:]
                         stream.feed(chunk)
                         sent += self._pass_on(mask.feed(chunk))
+                    if past(server.deadline):
+                        raise DeadlinePassed()
                     sent += self._pass_on(mask.end())
+                    if past(server.deadline):
+                        raise DeadlinePassed()
         except Exception as err:
-            failure = err
+            if isinstance(err, TimeoutError) and past(server.deadline):
+                failure = DeadlinePassed()
+            else:
+                failure = err
         finally:
             if upstream is not None:
                 closing = close_quietly(upstream)

@@ -126,6 +126,20 @@ def open_ro(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON;")
+    try:
+        row = conn.execute("SELECT value FROM metadata WHERE key = 'rerbr_quarantined'").fetchone()
+    except sqlite3.Error as err:
+        conn.close()
+        raise sqlite3.DatabaseError(
+            f"SQLite recovery map missing verified quarantine metadata ({err}); "
+            "rebuild with `python3 -B analysis/tools/build_map.py`"
+        ) from err
+    if row is None or str(row[0]) != "true":
+        conn.close()
+        raise sqlite3.DatabaseError(
+            "SQLite recovery map is not verified rerbr-redacted (metadata rerbr_quarantined != 'true'); "
+            "rebuild with `python3 -B analysis/tools/build_map.py`"
+        )
     conn.set_authorizer(_readonly_authorizer)
     return conn
 

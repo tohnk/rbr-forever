@@ -2732,9 +2732,18 @@ class ReviewBridge:
             if isinstance(parsed_rj, dict):
                 result_json = parsed_rj
 
+        result_error_kind: str | None = None
+        result_error_detail: str | None = None
         if result_json is not None:
             session_id = result_json.get("session_id") if isinstance(result_json.get("session_id"), str) else None
             reply_file = result_json.get("reply_file") if isinstance(result_json.get("reply_file"), str) else None
+            if isinstance(result_json.get("error_kind"), str) and result_json["error_kind"].strip():
+                result_error_kind = result_json["error_kind"].strip()
+            raw_errs = result_json.get("errors")
+            if isinstance(raw_errs, list):
+                first_err = next((str(e).strip() for e in raw_errs if isinstance(e, str) and e.strip()), None)
+                if first_err:
+                    result_error_detail = _scrub_diagnostic(first_err)
             reply_body = ""
             if reply_file:
                 replies_root = (self.root / "out" / "opencode-sandbox" / "replies").resolve()
@@ -2746,9 +2755,12 @@ class ReviewBridge:
                             reply_body = resolved_cand.read_text(encoding="utf-8", errors="replace").strip()
                     except OSError:
                         reply_body = ""
-            is_auth_expired = bool(result_json.get("auth_expired")) or (
-                (proc.returncode != 0 or not reply_body) and bool(_AUTH_ERROR_RE.search(stderr_text))
-            )
+            # Structured boolean `auth_expired` from `--result-json` is authoritative (never overridden by stderr prose).
+            raw_auth_flag = result_json.get("auth_expired")
+            if isinstance(raw_auth_flag, bool):
+                is_auth_expired = raw_auth_flag
+            else:
+                is_auth_expired = (proc.returncode != 0 or not reply_body) and bool(_AUTH_ERROR_RE.search(stderr_text))
         else:
             session_id, reply_file, reply_body = _extract_sandbox_reply(stdout_raw)
             stdout_header = stdout_raw.split("--- reply ---", 1)[0]
@@ -2764,6 +2776,8 @@ class ReviewBridge:
             "reply_file": reply_file,
             "returncode": proc.returncode,
         }
+        if result_error_kind is not None:
+            common["error_kind"] = result_error_kind
 
         if is_auth_expired:
             if stderr_tail:
@@ -2792,13 +2806,18 @@ class ReviewBridge:
         if proc.returncode != 0 or not reply_body:
             if stderr_tail:
                 print(f"review-bridge worker failed (rc={proc.returncode}): {stderr_tail}", file=sys.stderr)
+            if result_error_detail:
+                fail_err = (
+                    f"{result_error_kind}: {result_error_detail}"
+                    if result_error_kind
+                    else result_error_detail
+                )
+            else:
+                fail_err = f"sandbox exited with code {proc.returncode}" + ("" if reply_body else " (empty reply)")
             updates = {
                 **common,
                 "state": "failed",
-                "error": (
-                    f"sandbox exited with code {proc.returncode}"
-                    + ("" if reply_body else " (empty reply)")
-                ),
+                "error": fail_err,
                 "finished_at": utc_now_iso(),
             }
             if stderr_tail:
@@ -2810,6 +2829,7 @@ class ReviewBridge:
                     job_id=job_id,
                     entry_id=entry_id,
                     returncode=proc.returncode,
+                    error_kind=result_error_kind,
                     stderr_tail=stderr_tail,
                 )
             else:

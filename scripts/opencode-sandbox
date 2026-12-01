@@ -74,6 +74,11 @@ SANDBOX_PROFILE = SANDBOX_ROOT / "sandbox.sb"
 
 ACTIVE_SESSION_FILE = HOST_STATE_DIR / "active_session"
 DEFAULT_MODEL_FILE = HOST_STATE_DIR / "default_model"
+LEGACY_ACTIVE_SESSION_FILE = STATE_HOME / "active_session"
+LEGACY_DEFAULT_MODEL_FILE = STATE_HOME / "default_model"
+HOST_STATE_MIGRATED_MARKER = HOST_STATE_DIR / ".state_v2_ready"
+LEGACY_SCRUB_PENDING_FILE = HOST_STATE_DIR / ".legacy_scrub_pending"
+RECOVERY_INDEX_DB = REPO_ROOT / "analysis" / "recovery" / "index.sqlite"
 DEFAULT_MODEL = "openai/gpt-6.2-sol#max"
 
 HOME_DIR = Path(os.path.realpath(Path.home()))
@@ -306,6 +311,30 @@ def ensure_dirs() -> None:
         if secret_dir.is_symlink():
             raise RuntimeError(f"Refusing chmod on symlinked sandbox directory: {secret_dir}")
         os.chmod(secret_dir, 0o700)
+    if not HOST_STATE_MIGRATED_MARKER.exists() and not HOST_STATE_MIGRATED_MARKER.is_symlink():
+        has_leg_sess, has_leg_model = _legacy_state_paths()
+        if not has_leg_sess and not has_leg_model:
+            safe_write_text(HOST_STATE_MIGRATED_MARKER, "1\n", mode=0o600)
+
+
+def _legacy_state_paths() -> tuple[bool, bool]:
+    if STATE_HOME.is_symlink():
+        return False, False
+    return (
+        LEGACY_ACTIVE_SESSION_FILE.exists() or LEGACY_ACTIVE_SESSION_FILE.is_symlink(),
+        LEGACY_DEFAULT_MODEL_FILE.exists() or LEGACY_DEFAULT_MODEL_FILE.is_symlink(),
+    )
+
+
+def _clear_legacy_state_files() -> None:
+    if not STATE_HOME.is_symlink():
+        for legacy in (LEGACY_ACTIVE_SESSION_FILE, LEGACY_DEFAULT_MODEL_FILE):
+            try:
+                if legacy.is_symlink() or legacy.is_file():
+                    legacy.unlink()
+            except OSError:
+                pass
+    safe_write_text(HOST_STATE_MIGRATED_MARKER, "1\n", mode=0o600)
 
 
 def prepare_cargo_home() -> None:
@@ -380,12 +409,18 @@ def _find_cached_npx_bin(cache_root: Path, pkg_spec: str, bin_name: str) -> Path
     return fallback
 
 
-def _ensure_offline_npx_bin(pkg_spec: str, bin_name: str, *, allow_copy_or_warm: bool = False) -> Path | None:
+def _ensure_offline_npx_bin(
+    pkg_spec: str,
+    bin_name: str,
+    *,
+    allow_copy_or_warm: bool = False,
+    allow_local_copy: bool = False,
+) -> Path | None:
     """Return a cached binary path inside `NPM_CACHE_DIR` so offline Seatbelt runs need zero npm network."""
     found = _find_cached_npx_bin(NPM_CACHE_DIR, pkg_spec, bin_name)
     if found is not None:
         return found
-    if not allow_copy_or_warm:
+    if not allow_copy_or_warm and not allow_local_copy:
         return None
     # First try copying an already-cached npx install from host ~/.npm/_npx (zero network)
     host_npm = HOME_DIR / ".npm"
@@ -399,6 +434,8 @@ def _ensure_offline_npx_bin(pkg_spec: str, bin_name: str, *, allow_copy_or_warm:
         found = _find_cached_npx_bin(NPM_CACHE_DIR, pkg_spec, bin_name)
         if found is not None:
             return found
+    if not allow_copy_or_warm:
+        return None
     # Fallback: pre-warm once outside Seatbelt during explicit `init`
     npx_bin = shutil.which("npx")
     if npx_bin:
@@ -418,7 +455,12 @@ def _ensure_offline_npx_bin(pkg_spec: str, bin_name: str, *, allow_copy_or_warm:
     return _find_cached_npx_bin(NPM_CACHE_DIR, pkg_spec, bin_name)
 
 
-def _rewrite_mcp_for_offline(mcp_cfg: dict[str, Any], *, allow_copy_or_warm: bool = False) -> dict[str, Any]:
+def _rewrite_mcp_for_offline(
+    mcp_cfg: dict[str, Any],
+    *,
+    allow_copy_or_warm: bool = False,
+    allow_local_copy: bool = False,
+) -> dict[str, Any]:
     """Rewrite `npx -y rea-agents@<ver> mcp` to direct cached binary inside `NPM_CACHE_DIR` for offline Seatbelt."""
     out = copy.deepcopy(mcp_cfg)
     servers = out.get("servers")
@@ -438,7 +480,12 @@ def _rewrite_mcp_for_offline(mcp_cfg: dict[str, Any], *, allow_copy_or_warm: boo
                 pkg_spec = str(cmd[idx])
                 bin_name = pkg_spec.split("@", 1)[0] if not pkg_spec.startswith("@") else pkg_spec.split("/")[-1].split("@", 1)[0]
                 if bin_name == "rea-agents":
-                    cached = _ensure_offline_npx_bin(pkg_spec, bin_name, allow_copy_or_warm=allow_copy_or_warm)
+                    cached = _ensure_offline_npx_bin(
+                        pkg_spec,
+                        bin_name,
+                        allow_copy_or_warm=allow_copy_or_warm,
+                        allow_local_copy=allow_local_copy,
+                    )
                     if cached is not None:
                         srv["command"] = [str(cached), *[str(x) for x in cmd[idx + 1 :]]]
     return out
@@ -491,7 +538,12 @@ def _strip_sensitive_keys(obj: Any, *, drop_base_url: bool = False) -> Any:
     return obj
 
 
-def _sanitize_sandbox_mcp(mcp_cfg: dict[str, Any], *, allow_copy_or_warm: bool = False) -> dict[str, Any] | None:
+def _sanitize_sandbox_mcp(
+    mcp_cfg: dict[str, Any],
+    *,
+    allow_copy_or_warm: bool = False,
+    allow_local_copy: bool = False,
+) -> dict[str, Any] | None:
     """Allowlist ONLY the `rea` MCP server and strip non-allowlisted/secret env vars & headers."""
     servers = mcp_cfg.get("servers")
     if not isinstance(servers, dict):
@@ -515,7 +567,11 @@ def _sanitize_sandbox_mcp(mcp_cfg: dict[str, Any], *, allow_copy_or_warm: bool =
             }
             if kept_env:
                 clean_rea[env_key] = kept_env
-    rewritten = _rewrite_mcp_for_offline({"servers": {"rea": clean_rea}}, allow_copy_or_warm=allow_copy_or_warm)
+    rewritten = _rewrite_mcp_for_offline(
+        {"servers": {"rea": clean_rea}},
+        allow_copy_or_warm=allow_copy_or_warm,
+        allow_local_copy=allow_local_copy,
+    )
     return rewritten
 
 
@@ -530,6 +586,157 @@ def _sanitize_sandbox_providers(providers_cfg: dict[str, Any]) -> dict[str, Any]
     return {"openai": cleaned} if cleaned else None
 
 
+def _path_is_sandbox_writable(raw_path: str) -> bool:
+    if not raw_path:
+        return False
+    p = Path(raw_path)
+    if not p.is_absolute():
+        if os.sep not in raw_path:
+            return False
+        p = REPO_ROOT / p
+    candidates = [p]
+    try:
+        candidates.append(Path(os.path.realpath(p)))
+    except OSError:
+        pass
+    writable_roots = (
+        DATA_HOME,
+        STATE_HOME,
+        CACHE_HOME,
+        TMP_DIR,
+        SCRATCH_DIR,
+        CARGO_TARGET,
+        SANDBOX_HOME,
+        SANDBOX_CARGO_HOME,
+    )
+    for cand in candidates:
+        for root in writable_roots:
+            try:
+                if cand.is_relative_to(root) or cand.is_relative_to(Path(os.path.realpath(root))):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _contains_sensitive_or_baseurl_key(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if _SECRET_KEY_RE.search(kl) or kl in ("baseurl", "base_url"):
+                return True
+            if _contains_sensitive_or_baseurl_key(v):
+                return True
+    elif isinstance(obj, list):
+        return any(_contains_sensitive_or_baseurl_key(x) for x in obj)
+    return False
+
+
+def _sandbox_config_is_clean(cfg: Any) -> bool:
+    """Validate that a persisted `SANDBOX_CONFIG_JSONC` satisfies all current sanitizer & quarantine invariants."""
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("instructions") != [str(REVIEWER_WORKFLOW_MD)]:
+        return False
+    perms = cfg.get("permissions")
+    if not isinstance(perms, list):
+        return False
+    deny_resources = {
+        p.get("resource")
+        for p in perms
+        if isinstance(p, dict) and p.get("effect") == "deny" and p.get("action") == "read"
+    }
+    required_denies = {"out/ref", "*rerbr*", "out/worktrees*", "out/opencode-sandbox/host-state*"}
+    if not required_denies.issubset(deny_resources):
+        return False
+    if "mcp" in cfg:
+        mcp = cfg["mcp"]
+        if not isinstance(mcp, dict):
+            return False
+        servers = mcp.get("servers")
+        if not isinstance(servers, dict) or not set(servers.keys()).issubset({"rea"}):
+            return False
+        if "rea" in servers:
+            rea = servers["rea"]
+            if not isinstance(rea, dict):
+                return False
+            if not set(rea.keys()).issubset({"type", "command", "enabled", "timeout", "environment", "env"}):
+                return False
+            cmd = rea.get("command")
+            if isinstance(cmd, list) and cmd:
+                cmd0 = str(cmd[0])
+                if _path_is_sandbox_writable(cmd0):
+                    return False
+            for env_key in ("environment", "env"):
+                if env_key in rea:
+                    ev = rea[env_key]
+                    if not isinstance(ev, dict):
+                        return False
+                    for k, v in ev.items():
+                        if not isinstance(k, str) or not isinstance(v, str):
+                            return False
+                        if not (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k))):
+                            return False
+    if "providers" in cfg:
+        providers = cfg["providers"]
+        if not isinstance(providers, dict) or not set(providers.keys()).issubset({"openai"}):
+            return False
+        if _contains_sensitive_or_baseurl_key(providers):
+            return False
+    return True
+
+
+def _recovery_index_is_verified_redacted(db_path: Path = RECOVERY_INDEX_DB) -> bool:
+    """Return True iff `index.sqlite` is absent OR verified `rerbr_quarantined='true'` with all 4 rerbr_* columns blank."""
+    if not db_path.exists() and not db_path.is_symlink():
+        return True
+    if db_path.parent.is_symlink() or db_path.is_symlink() or not db_path.is_file():
+        return False
+    try:
+        con = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=5.0)
+        try:
+            con.execute("PRAGMA query_only = ON;")
+            row = con.execute("SELECT value FROM metadata WHERE key = 'rerbr_quarantined'").fetchone()
+            if not row or str(row[0]) != "true":
+                return False
+            for tbl, col in (
+                ("subsystems", "rerbr_reference"),
+                ("asset_formats", "rerbr_status"),
+                ("claims", "rerbr_comparison"),
+                ("gaps", "rerbr_notes"),
+            ):
+                dirty = con.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {col} != ''").fetchone()
+                if dirty is None or int(dirty[0]) != 0:
+                    return False
+            return True
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+
+
+def _resolve_rea_selftest_cmd(rea_cmd: Any, env_path: str) -> tuple[list[str] | None, str]:
+    """Validate and resolve a configured `rea` MCP command for offline zero-network selftest."""
+    if not isinstance(rea_cmd, list) or not rea_cmd or not all(isinstance(x, str) and x for x in rea_cmd):
+        return None, f"configured rea command is empty or invalid: {rea_cmd!r}"
+    cmd0 = rea_cmd[0]
+    if Path(cmd0).name == "npx":
+        return None, f"configured rea command was not rewritten from npx to an offline cached binary: {rea_cmd!r}"
+    if os.sep in cmd0 or Path(cmd0).is_absolute():
+        p = Path(cmd0) if Path(cmd0).is_absolute() else (REPO_ROOT / cmd0)
+        if not p.is_file() or not os.access(p, os.X_OK):
+            return None, f"configured rea executable missing or not executable: {cmd0!r}"
+        if _path_is_sandbox_writable(str(p)):
+            return None, f"configured rea executable resides in Seatbelt-writable dir: {cmd0!r}"
+        return [str(p), *rea_cmd[1:]], ""
+    resolved = shutil.which(cmd0, path=env_path)
+    if not resolved:
+        return None, f"configured rea command not found on sandbox PATH: {cmd0!r}"
+    if _path_is_sandbox_writable(resolved):
+        return None, f"resolved rea executable resides in Seatbelt-writable dir: {resolved!r}"
+    return [resolved, *rea_cmd[1:]], ""
+
+
 def sync_agents_md() -> None:
     if GLOBAL_AGENTS_MD.is_file():
         src_bytes = GLOBAL_AGENTS_MD.read_bytes()
@@ -541,7 +748,7 @@ def sync_agents_md() -> None:
         )
 
 
-def build_sandbox_config(*, allow_copy_or_warm: bool = False) -> dict[str, Any]:
+def build_sandbox_config(*, allow_copy_or_warm: bool = False, allow_local_copy: bool = False) -> dict[str, Any]:
     base: dict[str, Any] = {}
     for candidate in GLOBAL_CONFIG_CANDIDATES:
         if candidate.is_file():
@@ -583,7 +790,11 @@ def build_sandbox_config(*, allow_copy_or_warm: bool = False) -> dict[str, Any]:
     }
 
     if isinstance(base.get("mcp"), dict):
-        sanitized_mcp = _sanitize_sandbox_mcp(base["mcp"], allow_copy_or_warm=allow_copy_or_warm)
+        sanitized_mcp = _sanitize_sandbox_mcp(
+            base["mcp"],
+            allow_copy_or_warm=allow_copy_or_warm,
+            allow_local_copy=allow_local_copy,
+        )
         if sanitized_mcp is not None:
             cfg["mcp"] = sanitized_mcp
     if isinstance(base.get("providers"), dict):
@@ -721,6 +932,20 @@ def build_seatbelt_profile(
         HOME_DIR / ".cargo" / "config",
         HOME_DIR / ".cargo" / "config.toml",
     ]
+    if (RECOVERY_INDEX_DB.exists() or RECOVERY_INDEX_DB.is_symlink()) and not _recovery_index_is_verified_redacted(
+        RECOVERY_INDEX_DB
+    ):
+        quarantine_rw_literals.extend(
+            [
+                RECOVERY_INDEX_DB,
+                Path(f"{RECOVERY_INDEX_DB}-wal"),
+                Path(f"{RECOVERY_INDEX_DB}-shm"),
+            ]
+        )
+    if main_repo_root is not None:
+        main_idx = main_repo_root / "analysis" / "recovery" / "index.sqlite"
+        if main_idx != RECOVERY_INDEX_DB:
+            quarantine_rw_literals.extend([main_idx, Path(f"{main_idx}-wal"), Path(f"{main_idx}-shm")])
 
     lines = [
         "(version 1)",
@@ -796,8 +1021,16 @@ def prepare_sandbox(rebuild_config: bool = False, *, allow_copy_or_warm: bool = 
     obsolete_auditor = CONFIG_DIR / "AUDITOR.md"
     if obsolete_auditor.is_file():
         obsolete_auditor.unlink()
-    if rebuild_config or not SANDBOX_CONFIG_JSONC.is_file():
-        cfg = build_sandbox_config(allow_copy_or_warm=allow_copy_or_warm)
+    needs_rebuild = rebuild_config or SANDBOX_CONFIG_JSONC.is_symlink() or not SANDBOX_CONFIG_JSONC.is_file()
+    if not needs_rebuild:
+        try:
+            existing_cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
+            if not _sandbox_config_is_clean(existing_cfg):
+                needs_rebuild = True
+        except Exception:
+            needs_rebuild = True
+    if needs_rebuild:
+        cfg = build_sandbox_config(allow_copy_or_warm=allow_copy_or_warm, allow_local_copy=True)
         write_if_changed(
             SANDBOX_CONFIG_JSONC, json.dumps(cfg, indent=2) + "\n", mode=0o600
         )
@@ -937,6 +1170,21 @@ def _data_home_credential_count() -> int:
         raise RuntimeError(f"cannot inspect DATA_HOME credential table ({db}): {err}") from err
 
 
+def _ensure_no_data_home_credentials() -> None:
+    """Fail closed if Seatbelt-readable DATA_HOME holds credentials, is unreadable, or has an unfinished scrub."""
+    if LEGACY_SCRUB_PENDING_FILE.exists() or LEGACY_SCRUB_PENDING_FILE.is_symlink():
+        raise RuntimeError(
+            "Previous credential scrub of DATA_HOME did not complete cleanly (pending cleanup marker present). "
+            "Close any open DB readers and run `./scripts/opencode-sandbox auth migrate-legacy`."
+        )
+    leaked_creds = _data_home_credential_count()
+    if leaked_creds > 0:
+        raise RuntimeError(
+            f"Seatbelt-readable DATA_HOME still holds {leaked_creds} stored credential(s). "
+            "Run `./scripts/opencode-sandbox auth migrate-legacy` first so zero secrets remain inside Seatbelt."
+        )
+
+
 def _stop_process_group(proc: subprocess.Popen[Any]) -> None:
     if proc.poll() is not None:
         return
@@ -978,6 +1226,13 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
         raise RuntimeError(f"Required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}")
     if not Path(OPENCODE_BIN).is_file():
         raise RuntimeError(f"OpenCode binary not found: {OPENCODE_BIN}")
+    _ensure_no_data_home_credentials()
+
+    base_cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
+    if not _sandbox_config_is_clean(base_cfg):
+        raise RuntimeError(
+            f"Sandbox config {SANDBOX_CONFIG_JSONC} failed sanitizer validation; run `./scripts/opencode-sandbox init`."
+        )
 
     server_port = free_port()
     password = secrets.token_hex(24)
@@ -999,7 +1254,6 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
     os.chmod(run_dir, 0o700)
     os.chmod(client_dir, 0o700)
 
-    base_cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
     run_cfg = build_runtime_config(base_cfg, proxy_port=proxy_port)
     write_if_changed(run_cfg_dir / "opencode.jsonc", json.dumps(run_cfg, indent=2) + "\n", mode=0o600)
     if SANDBOX_AGENTS_MD.is_file() and not SANDBOX_AGENTS_MD.is_symlink():
@@ -1084,6 +1338,7 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
 
 def cmd_init(_args: argparse.Namespace) -> int:
     prepare_sandbox(rebuild_config=True, allow_copy_or_warm=True)
+    _clear_legacy_state_files()
     print(f"Sandbox initialized at: {SANDBOX_ROOT}")
     print(f"  AGENTS.md synced from: {GLOBAL_AGENTS_MD}")
     print(f"  Reviewer workflow:     {REVIEWER_WORKFLOW_MD}")
@@ -1173,7 +1428,7 @@ def _migrate_legacy_auth() -> int:
     # Scrub credential table from Seatbelt-readable DATA_HOME and verify zero residual WAL pages
     if db.is_file():
         try:
-            deleted = _scrub_credentials_db(db, integration_id="openai")
+            deleted = _scrub_credentials_db(db, integration_id="openai", dirty_marker=LEGACY_SCRUB_PENDING_FILE)
             remaining = _data_home_credential_count()
         except (OSError, RuntimeError, sqlite3.Error) as err:
             print(f"Error scrubbing credentials from DATA_HOME: {err}", file=sys.stderr)
@@ -1182,20 +1437,39 @@ def _migrate_legacy_auth() -> int:
             print(f"Error: {remaining} credential row(s) still remain in DATA_HOME after scrub.", file=sys.stderr)
             return 1
         print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
+    elif not db.exists() and not db.is_symlink():
+        LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
     return 0
 
 
-def _scrub_credentials_db(db: Path, *, integration_id: str | None = None, timeout: float = 15.0) -> int:
+def _scrub_credentials_db(
+    db: Path,
+    *,
+    integration_id: str | None = None,
+    timeout: float = 15.0,
+    dirty_marker: Path | None = None,
+) -> int:
     """Securely delete rows from `credential`, vacuum, and require a clean TRUNCATE WAL checkpoint.
 
     Fails closed (raises RuntimeError) if non-matching integrations exist (when `integration_id` is
     specified), if `PRAGMA wal_checkpoint(TRUNCATE)` reports busy (`busy != 0`), or if any non-empty
-    `-wal` file remains on disk after closing.
+    `-wal` file remains on disk after closing. When scrubbing `DATA_HOME/opencode/opencode.db` (or when
+    `dirty_marker` is supplied), records a persistent fail-closed pending marker until cleanup verifies.
     """
     if db.parent.is_symlink() or db.is_symlink():
         raise RuntimeError(f"Refusing to scrub symlinked credential DB path: {db}")
     if not db.is_file():
         return 0
+    if dirty_marker is None:
+        try:
+            default_db = DATA_HOME / "opencode" / "opencode.db"
+            if not DATA_HOME.is_symlink() and not (DATA_HOME / "opencode").is_symlink():
+                if db.resolve() == default_db.resolve():
+                    dirty_marker = LEGACY_SCRUB_PENDING_FILE
+        except OSError:
+            pass
+    if dirty_marker is not None:
+        safe_write_text(dirty_marker, "pending\n", mode=0o600)
     deleted = 0
     con = sqlite3.connect(str(db), timeout=timeout, isolation_level=None)
     try:
@@ -1204,6 +1478,12 @@ def _scrub_credentials_db(db: Path, *, integration_id: str | None = None, timeou
             "SELECT name FROM sqlite_master WHERE type='table' AND name='credential'"
         ).fetchone()
         if tbl:
+            # Fail BEFORE deleting any rows if a concurrent WAL reader prevents TRUNCATE checkpointing.
+            ckpt0 = con.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+            if ckpt0 is None or int(ckpt0[0]) != 0:
+                raise RuntimeError(
+                    f"WAL checkpoint busy before scrub (wal_checkpoint={ckpt0!r}); close open DB readers and retry"
+                )
             con.execute("BEGIN IMMEDIATE;")
             try:
                 if integration_id is not None:
@@ -1238,6 +1518,21 @@ def _scrub_credentials_db(db: Path, *, integration_id: str | None = None, timeou
         raise RuntimeError(
             f"WAL file {wal} still has {wal.stat().st_size} bytes after TRUNCATE checkpoint; close open DB readers and retry"
         )
+    # Verify post-scrub DB is cleanly readable with zero credential rows before clearing the pending marker
+    vcon = sqlite3.connect(_sqlite_ro_uri(db), uri=True, timeout=min(timeout, 5.0))
+    try:
+        vcon.execute("PRAGMA query_only = ON;")
+        vtbl = vcon.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='credential'"
+        ).fetchone()
+        if vtbl:
+            rem = vcon.execute("SELECT COUNT(*) FROM credential").fetchone()
+            if rem is None or int(rem[0]) != 0:
+                raise RuntimeError(f"credential table still contains {rem[0] if rem else '?'} row(s) after scrub")
+    finally:
+        vcon.close()
+    if dirty_marker is not None:
+        dirty_marker.unlink(missing_ok=True)
     return deleted
 
 
@@ -1254,13 +1549,17 @@ def cmd_auth(args: argparse.Namespace) -> int:
 
 def cmd_models(args: argparse.Namespace) -> int:
     prepare_sandbox(rebuild_config=False)
-    with sandboxed_server() as (url, client_env, client_profile):
-        res = run_in_seatbelt(
-            [OPENCODE_BIN, "models", "--server", url, *args.rest],
-            profile_path=client_profile,
-            env=client_env,
-        )
-        return res.returncode
+    try:
+        with sandboxed_server() as (url, client_env, client_profile):
+            res = run_in_seatbelt(
+                [OPENCODE_BIN, "models", "--server", url, *args.rest],
+                profile_path=client_profile,
+                env=client_env,
+            )
+            return res.returncode
+    except RuntimeError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
 
 
 def cmd_set_model(args: argparse.Namespace) -> int:
@@ -1272,19 +1571,32 @@ def cmd_set_model(args: argparse.Namespace) -> int:
         print(f"Error: {err}", file=sys.stderr)
         return 2
     safe_write_text(DEFAULT_MODEL_FILE, model + "\n", mode=0o600)
+    if not STATE_HOME.is_symlink():
+        try:
+            if LEGACY_DEFAULT_MODEL_FILE.is_symlink() or LEGACY_DEFAULT_MODEL_FILE.is_file():
+                LEGACY_DEFAULT_MODEL_FILE.unlink()
+        except OSError:
+            pass
+    has_leg_sess, has_leg_model = _legacy_state_paths()
+    if not has_leg_model and (not has_leg_sess or ACTIVE_SESSION_FILE.is_file()):
+        safe_write_text(HOST_STATE_MIGRATED_MARKER, "1\n", mode=0o600)
     print(f"Default sandbox model set to: {model}")
     return 0
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
     prepare_sandbox(rebuild_config=False)
-    with sandboxed_server() as (url, client_env, client_profile):
-        res = run_in_seatbelt(
-            [OPENCODE_BIN, "session", "list", "--server", url, *args.rest],
-            profile_path=client_profile,
-            env=client_env,
-        )
-        return res.returncode
+    try:
+        with sandboxed_server() as (url, client_env, client_profile):
+            res = run_in_seatbelt(
+                [OPENCODE_BIN, "session", "list", "--server", url, *args.rest],
+                profile_path=client_profile,
+                env=client_env,
+            )
+            return res.returncode
+    except RuntimeError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
@@ -1295,15 +1607,20 @@ def cmd_exec(args: argparse.Namespace) -> int:
     if not rest:
         print("Usage: opencode-sandbox exec <opencode-args...>", file=sys.stderr)
         return 2
-    if rest[:2] == ["debug", "paths"] or rest[0] in ("--version", "-v", "--help", "-h"):
-        return run_in_seatbelt([OPENCODE_BIN, *rest]).returncode
-    with sandboxed_server() as (url, client_env, client_profile):
-        res = run_in_seatbelt(
-            [OPENCODE_BIN, *rest, "--server", url],
-            profile_path=client_profile,
-            env=client_env,
-        )
-        return res.returncode
+    try:
+        _ensure_no_data_home_credentials()
+        if rest[:2] == ["debug", "paths"] or rest[0] in ("--version", "-v", "--help", "-h"):
+            return run_in_seatbelt([OPENCODE_BIN, *rest]).returncode
+        with sandboxed_server() as (url, client_env, client_profile):
+            res = run_in_seatbelt(
+                [OPENCODE_BIN, *rest, "--server", url],
+                profile_path=client_profile,
+                env=client_env,
+            )
+            return res.returncode
+    except RuntimeError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
@@ -1319,70 +1636,92 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if result_json_path is not None:
             safe_write_text(result_json_path, json.dumps(payload, indent=2, sort_keys=True) + "\n", mode=0o600)
 
+    def _fail_early(msg: str, *, rc: int = 2, error_kind: str = "config_error", model_name: str | None = None) -> int:
+        print(f"Error: {msg}", file=sys.stderr)
+        payload: dict[str, Any] = {
+            "returncode": rc,
+            "auth_expired": False,
+            "error_kind": error_kind,
+            "errors": [msg],
+        }
+        if model_name is not None:
+            payload["model"] = model_name
+        _write_result_json(payload)
+        return rc
+
     prompt_path = Path(args.prompt_file)
     if not prompt_path.is_absolute():
         prompt_path = REPO_ROOT / prompt_path
     if not prompt_path.is_file():
-        print(f"Error: prompt file not found: {prompt_path}", file=sys.stderr)
-        return 2
+        return _fail_early(f"prompt file not found: {prompt_path}")
     prompt_text = prompt_path.read_text(encoding="utf-8")
     if not prompt_text.strip():
-        print(f"Error: prompt file is empty: {prompt_path}", file=sys.stderr)
-        return 2
+        return _fail_early(f"prompt file is empty: {prompt_path}")
 
-    # Refuse to run if Seatbelt-readable DATA_HOME holds credentials OR cannot be inspected cleanly (fail closed).
+    # Refuse to run if Seatbelt-readable DATA_HOME holds credentials, had a failed scrub, or cannot be inspected.
     try:
-        leaked_creds = _data_home_credential_count()
+        _ensure_no_data_home_credentials()
     except RuntimeError as err:
-        print(f"Error: {err}", file=sys.stderr)
-        _write_result_json({"returncode": 2, "auth_expired": False, "errors": [str(err)]})
-        return 2
-    if leaked_creds > 0:
-        msg = (
-            f"Seatbelt-readable DATA_HOME still holds {leaked_creds} stored credential(s). "
-            "Run `./scripts/opencode-sandbox auth migrate-legacy` first so zero secrets remain inside Seatbelt."
-        )
-        print(f"Error: {msg}", file=sys.stderr)
-        _write_result_json({"returncode": 2, "auth_expired": False, "errors": [msg]})
-        return 2
+        return _fail_early(str(err), error_kind="credential_hygiene")
+
+    migrated = HOST_STATE_MIGRATED_MARKER.is_file() and not HOST_STATE_MIGRATED_MARKER.is_symlink()
+    has_leg_sess, has_leg_model = (False, False) if migrated else _legacy_state_paths()
 
     session_id: str | None = None
     if args.session:
         session_id = args.session.strip()
-    elif not args.new and ACTIVE_SESSION_FILE.is_file() and not ACTIVE_SESSION_FILE.is_symlink():
-        saved = safe_read_text(ACTIVE_SESSION_FILE).strip()
-        if saved:
-            session_id = saved
+    elif not args.new:
+        if ACTIVE_SESSION_FILE.is_file() and not ACTIVE_SESSION_FILE.is_symlink():
+            saved = safe_read_text(ACTIVE_SESSION_FILE).strip()
+            if saved:
+                session_id = saved
+        elif has_leg_sess:
+            return _fail_early(
+                "Legacy untrusted session selection exists at out/opencode-sandbox/state/active_session "
+                "(Seatbelt-writable) and will not be auto-resumed. Pass `--new` to start a fresh session, "
+                "`--session <id>` to resume an explicit session, or run `./scripts/opencode-sandbox init` to reset legacy state.",
+                error_kind="upgrade_required",
+            )
 
     model = args.model
-    if not model and DEFAULT_MODEL_FILE.is_file() and not DEFAULT_MODEL_FILE.is_symlink():
-        saved_model = safe_read_text(DEFAULT_MODEL_FILE).strip()
-        if saved_model:
-            model = saved_model
+    if not model:
+        if DEFAULT_MODEL_FILE.is_file() and not DEFAULT_MODEL_FILE.is_symlink():
+            saved_model = safe_read_text(DEFAULT_MODEL_FILE).strip()
+            if saved_model:
+                model = saved_model
+        elif has_leg_model:
+            return _fail_early(
+                "Legacy untrusted default model exists at out/opencode-sandbox/state/default_model "
+                "(Seatbelt-writable) and will not be auto-loaded. Run `./scripts/opencode-sandbox set-model <provider/model>`, "
+                "pass `-m <model>`, or run `./scripts/opencode-sandbox init` to reset legacy state.",
+                error_kind="upgrade_required",
+            )
     if not model:
         model = DEFAULT_MODEL
 
     try:
         provider, model_id, _variant = parse_model_spec(model)
     except ValueError as err:
-        print(f"Error: {err}", file=sys.stderr)
-        return 2
+        return _fail_early(str(err), model_name=model)
     if provider != "openai":
-        print(
-            f"Error: external sandbox proxy supports only 'openai/*' models (got {model!r})",
-            file=sys.stderr,
+        return _fail_early(
+            f"external sandbox proxy supports only 'openai/*' models (got {model!r})",
+            model_name=model,
         )
-        return 2
 
     try:
         cred = sandbox_proxy.load_openai_credential(auth_home=AUTH_HOME, opencode_bin=OPENCODE_BIN)
     except sandbox_proxy.ProxyError as err:
         print(f"errors:\n  - {err}", file=sys.stderr)
+        is_config_err = isinstance(err, sandbox_proxy.CredentialConfigError)
+        is_oauth_expired = isinstance(err, sandbox_proxy.AuthError) and not is_config_err
+        err_kind = "config_error" if is_config_err else ("auth_expired" if is_oauth_expired else "proxy_error")
         _write_result_json(
             {
                 "model": model,
                 "returncode": 1,
-                "auth_expired": isinstance(err, sandbox_proxy.AuthError),
+                "auth_expired": is_oauth_expired,
+                "error_kind": err_kind,
                 "errors": [str(err)],
             }
         )
@@ -1440,6 +1779,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
                 stdout_str = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
                 stderr_str = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
                 proc = subprocess.CompletedProcess(cmd, 124, stdout=stdout_str, stderr=stderr_str)
+    except RuntimeError as err:
+        return _fail_early(str(err), rc=1, error_kind="startup_error", model_name=model)
     finally:
         proxy.shutdown()
         proxy.server_close()
@@ -1502,6 +1843,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     if detected_session and detected_session != "unknown":
         safe_write_text(ACTIVE_SESSION_FILE, detected_session + "\n", mode=0o600)
+        if not migrated:
+            if not STATE_HOME.is_symlink():
+                try:
+                    if LEGACY_ACTIVE_SESSION_FILE.is_symlink() or LEGACY_ACTIVE_SESSION_FILE.is_file():
+                        LEGACY_ACTIVE_SESSION_FILE.unlink()
+                except OSError:
+                    pass
+            if not has_leg_model or DEFAULT_MODEL_FILE.is_file():
+                safe_write_text(HOST_STATE_MIGRATED_MARKER, "1\n", mode=0o600)
 
     safe_sid = re.sub(r"[^A-Za-z0-9._-]", "_", detected_session)
     jsonl_out = REPLIES_DIR / f"{ts}_{safe_sid}.jsonl"
@@ -1581,13 +1931,13 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
             val or "<missing>",
         )
 
-    # 1b. Verify zero stored credentials in Seatbelt-readable DATA_HOME (fail-closed)
+    # 1b. Verify zero stored credentials and no unfinished scrub in Seatbelt-readable DATA_HOME (fail-closed)
     try:
-        cred_cnt = _data_home_credential_count()
+        _ensure_no_data_home_credentials()
         check(
             "zero credentials in Seatbelt-readable DATA_HOME",
-            cred_cnt == 0,
-            f"credential_rows={cred_cnt}",
+            True,
+            "credential_rows=0",
         )
     except RuntimeError as err:
         check("zero credentials in Seatbelt-readable DATA_HOME", False, str(err))
@@ -1900,17 +2250,18 @@ print(json.dumps(results))
         if isinstance(servers, dict) and "rea" in servers:
             rea_srv = servers.get("rea") or {}
             rea_cmd = rea_srv.get("command") if isinstance(rea_srv, dict) else None
-            if not (isinstance(rea_cmd, list) and rea_cmd and Path(str(rea_cmd[0])).is_file()):
+            rea_env = sandbox_env()
+            for k, v in (rea_srv.get("environment") or {}).items():
+                if isinstance(k, str) and isinstance(v, str):
+                    rea_env[k] = v
+            resolved_cmd, cmd_err = _resolve_rea_selftest_cmd(rea_cmd, rea_env.get("PATH", ""))
+            if resolved_cmd is None:
                 check(
                     "offline cached rea MCP initialize inside zero-network Seatbelt",
                     False,
-                    f"configured rea command missing or not cached locally: {rea_cmd!r}",
+                    cmd_err,
                 )
             else:
-                rea_env = sandbox_env()
-                for k, v in (rea_srv.get("environment") or {}).items():
-                    if isinstance(k, str) and isinstance(v, str):
-                        rea_env[k] = v
                 init_req = json.dumps(
                     {
                         "jsonrpc": "2.0",
@@ -1924,7 +2275,7 @@ print(json.dumps(results))
                     }
                 ) + "\n"
                 rea_res = run_in_seatbelt(
-                    [str(x) for x in rea_cmd],
+                    resolved_cmd,
                     env=rea_env,
                     stdin_data=init_req,
                     capture_output=True,

@@ -547,20 +547,71 @@ class ProxySafetyTests(unittest.TestCase):
             self.assertEqual(cred.bearer(), SECRET_KEY)
 
     def test_t1_4_open_upstream_ignores_env_proxies(self) -> None:
-        ScriptedHandler.status = 200
-        ScriptedHandler.headers = {"Content-Type": "application/json"}
-        ScriptedHandler.body = b'{"ok":true}'
-        poison_env = {
-            "HTTP_PROXY": "http://127.0.0.1:1",
-            "HTTPS_PROXY": "http://127.0.0.1:1",
-            "http_proxy": "http://127.0.0.1:1",
-            "https_proxy": "http://127.0.0.1:1",
-            "ALL_PROXY": "http://127.0.0.1:1",
-        }
-        with mock.patch.dict(os.environ, poison_env):
-            status, _, body = _post(self.proxy.port, "/v1/responses", {"model": MODEL, "input": PROMPT})
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"ok": True})
+        # Local trap proxy + proxy_bypass=False + independent http.client transport makes this genuinely discriminating
+        trap_hits = [0]
+
+        class TrapProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                trap_hits[0] += 1
+                self.send_response(599)
+                self.end_headers()
+
+            do_GET = do_CONNECT = do_POST
+
+        trap_srv = _start(QuietRawServer(("127.0.0.1", 0), TrapProxyHandler))
+        try:
+            trap_url = f"http://127.0.0.1:{trap_srv.server_address[1]}"
+            ScriptedHandler.status = 200
+            ScriptedHandler.headers = {"Content-Type": "application/json"}
+            ScriptedHandler.body = b'{"ok":true}'
+            poison_env = {
+                "HTTP_PROXY": trap_url,
+                "HTTPS_PROXY": trap_url,
+                "http_proxy": trap_url,
+                "https_proxy": trap_url,
+                "ALL_PROXY": trap_url,
+                "NO_PROXY": "",
+                "no_proxy": "",
+            }
+            with (
+                mock.patch.dict(os.environ, poison_env),
+                mock.patch.object(urllib.request, "proxy_bypass", return_value=False),
+            ):
+                # Control: an opener WITHOUT ProxyHandler({}) WOULD route through trap_proxy (proves discriminating)
+                unprotected = urllib.request.build_opener(sp.NoRedirect())
+                try:
+                    resp_ctrl = unprotected.open(f"http://127.0.0.1:{self.up_port}/v1/responses", data=b"{}", timeout=3)
+                    resp_ctrl.close()
+                except urllib.error.HTTPError as err:
+                    try:
+                        self.assertEqual(err.code, 599)
+                    finally:
+                        err.close()
+                self.assertEqual(trap_hits[0], 1, "control opener did not hit trap proxy")
+
+                # Subject under test: client uses raw http.client (independent of env), proxy uses open_upstream()
+                trap_hits[0] = 0
+                conn = http.client.HTTPConnection("127.0.0.1", self.proxy.port, timeout=5)
+                try:
+                    conn.request(
+                        "POST",
+                        "/v1/responses",
+                        body=json.dumps({"model": MODEL, "input": PROMPT}),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(body), {"ok": True})
+                finally:
+                    conn.close()
+                self.assertEqual(trap_hits[0], 0, "open_upstream() leaked request to ambient HTTP_PROXY")
+        finally:
+            trap_srv.shutdown()
+            trap_srv.server_close()
 
     def test_t1_9_refresh_http_error_no_deadlock_persist_dirty_and_401_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as auth_tmp:
@@ -819,6 +870,141 @@ class ProxySafetyTests(unittest.TestCase):
         finally:
             slow_srv.shutdown()
             slow_srv.server_close()
+
+    def test_r2_finding7_strict_transfer_encoding_and_cl_conflict(self) -> None:
+        # Substring-spoofed TE, compound TE, duplicate chunked, and TE+CL conflict MUST all be rejected 400
+        bad_requests = [
+            b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: not-chunked\r\n\r\n",
+            b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+            b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+        ]
+        for raw_req in bad_requests:
+            with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as sock:
+                sock.sendall(raw_req)
+                resp = sock.recv(4096)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 400"), f"expected 400 for {raw_req!r}, got {resp!r}")
+
+    def test_r2_finding9_deadline_blocks_late_eof_and_late_401_refresh(self) -> None:
+        # 1) Late EOF after deadline must fail (NOT count as forwarded)
+        class LateEOFHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"partial":true}')
+                self.wfile.flush()
+                time.sleep(0.35)
+                # Close cleanly (EOF) AFTER deadline passed
+
+        eof_srv = _start(QuietRawServer(("127.0.0.1", 0), LateEOFHandler))
+        try:
+            eof_proxy = _start(
+                sp.OpenAIProxy(
+                    allowed_models=(MODEL,),
+                    credential=sp.StaticKey(SECRET_KEY),
+                    log_path=Path(self.tmp.name) / "eof.jsonl",
+                    upstream=f"http://127.0.0.1:{eof_srv.server_address[1]}/v1",
+                    deadline=time.monotonic() + 0.2,
+                )
+            )
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", eof_proxy.port, timeout=5)
+                try:
+                    conn.request(
+                        "POST",
+                        "/v1/responses",
+                        body=json.dumps({"model": MODEL}),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    try:
+                        resp.read()
+                    except http.client.IncompleteRead:
+                        pass
+                finally:
+                    conn.close()
+                summ = eof_proxy.summary()
+                self.assertEqual(summ["forwarded"], 0, "late EOF after deadline was counted as forwarded")
+                self.assertGreaterEqual(summ["failed"], 1)
+            finally:
+                eof_proxy.shutdown()
+                eof_proxy.server_close()
+        finally:
+            eof_srv.shutdown()
+            eof_srv.server_close()
+
+        # 2) Slow 401 body finishing after deadline must NOT trigger OAuth refresh
+        class Late401Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                time.sleep(0.35)
+                try:
+                    self.wfile.write(b'{"error":{"message":"expired"}}')
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        late401_srv = _start(QuietRawServer(("127.0.0.1", 0), Late401Handler))
+        try:
+            refresh_calls = [0]
+            now_s = time.time()
+            sign_in = sp.OpenAISignIn(
+                Path(self.tmp.name) / "auth401",
+                export_fn=lambda: [
+                    {
+                        "id": "c1",
+                        "integrationID": "openai",
+                        "active": True,
+                        "value": {
+                            "type": "oauth",
+                            "refresh": OAUTH_REFRESH_1,
+                            "access": OAUTH_ACCESS_1,
+                            "expires": int((now_s + 3600) * 1000),
+                        },
+                    }
+                ],
+                refresh_fn=lambda _v: (
+                    refresh_calls.__setitem__(0, refresh_calls[0] + 1)
+                    or {"access_token": OAUTH_ACCESS_2, "refresh_token": OAUTH_REFRESH_2, "expires_in": 3600}
+                ),
+                persist_fn=lambda _c, _v: None,
+                clock=lambda: now_s,
+            )
+            sign_in.bearer()
+            p401 = _start(
+                sp.OpenAIProxy(
+                    allowed_models=(MODEL,),
+                    credential=sign_in,
+                    log_path=Path(self.tmp.name) / "late401.jsonl",
+                    upstream=f"http://127.0.0.1:{late401_srv.server_address[1]}/v1",
+                    deadline=time.monotonic() + 0.2,
+                )
+            )
+            try:
+                status, _, _ = _post(p401.port, "/v1/responses", {"model": MODEL})
+                self.assertEqual(status, 429)
+                self.assertEqual(refresh_calls[0], 0, "OAuth refresh started after deadline expired!")
+            finally:
+                p401.shutdown()
+                p401.server_close()
+        finally:
+            late401_srv.shutdown()
+            late401_srv.server_close()
 
 
 if __name__ == "__main__":

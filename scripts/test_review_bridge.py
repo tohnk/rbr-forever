@@ -2266,6 +2266,117 @@ class StopTranscriptReceiptBindingTests(unittest.TestCase):
             1,
         )
 
+    def test_r2_finding5_waiter_reread_sees_live_pid_and_attempt_change(self) -> None:
+        for grace in (0.0, 15.0):
+            with self.subTest(dead_grace=grace), tempfile.TemporaryDirectory() as tmp:
+                root, state_dir, _ = _make_workspace(tmp)
+                bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+                bridge.arm("conv-r2f5")
+
+                job_path = state_dir / "jobs" / "job_race" / "job.json"
+                queued_no_pid = {
+                    "job_id": "job_race",
+                    "conversation_id": "conv-r2f5",
+                    "entry_id": 11,
+                    "attempt": 1,
+                    "mode": "REGRESSION_REVIEW",
+                    "state": "queued",
+                    "worker_pid": None,
+                    "created_at": "2026-12-01T10:00:00+00:00",
+                }
+                running_live = {**queued_no_pid, "state": "running", "worker_pid": 424242}
+                reviewed_done = {**running_live, "state": "reviewed", "gpt_entry_id": 12}
+                review_bridge.atomic_json(job_path, queued_no_pid)
+
+                # Simulate find_job returning queued(None) up until the grace-expiry re-read,
+                # where the re-read sees running(live PID) and the next iteration sees reviewed!
+                calls = [0]
+                real_find = review_waiter.find_job
+
+                def scripted_find(*args, **kwargs):
+                    calls[0] += 1
+                    # Call 1 = initial_job; Call 2 = iter1 job; Call 3 = iter1 grace re-read (for grace=0)
+                    # For grace=15 with poll=5: Call 1=init, 2=t0, 3=t5, 4=t10, 5=t15(loop), 6=t15(re-read) -> live!
+                    reread_call = 3 if grace == 0.0 else 6
+                    if calls[0] == reread_call:
+                        review_bridge.atomic_json(job_path, running_live)
+                    elif calls[0] > reread_call:
+                        review_bridge.atomic_json(job_path, reviewed_done)
+                    return real_find(*args, **kwargs)
+
+                fake_now = [datetime.datetime(2026, 12, 1, 10, 0, 0, tzinfo=datetime.timezone.utc)]
+
+                def adv_sleep(sec: float) -> None:
+                    fake_now[0] = fake_now[0] + datetime.timedelta(seconds=sec)
+
+                with mock.patch.object(review_waiter, "find_job", side_effect=scripted_find):
+                    rc, msg = review_waiter.wait_for_review(
+                        state_dir=state_dir,
+                        entry=11,
+                        poll=5.0,
+                        timeout=300.0,
+                        dead_grace=grace,
+                        sleep=adv_sleep,
+                        clock=lambda: fake_now[0],
+                        alive_checker=lambda pid: pid == 424242,
+                    )
+                self.assertEqual(rc, 0, f"expected wait->reviewed (0), got ({rc}, {msg!r})")
+                self.assertIn("gpt_entry_id=12", msg)
+
+    def test_r2_finding8_structured_result_json_authoritative_over_stderr_prose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            conv_id = "conv-r2f8"
+
+            # Timeout with structured auth_expired=False must stay state="failed" even if stderr mentions "revoked"
+            def timeout_with_revoked_stderr(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                rj_path = Path(cmd[cmd.index("--result-json") + 1])
+                rj_path.write_text(
+                    json.dumps(
+                        {
+                            "returncode": 124,
+                            "auth_expired": False,
+                            "timed_out": True,
+                            "error_kind": "timeout",
+                            "errors": ["sandbox run timed out after 1.0h"],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(
+                    cmd, 124, stdout="", stderr="warning: client prose mentioned revoked certificate"
+                )
+
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda _j: os.getpid(),
+                sandbox_runner=timeout_with_revoked_stderr,
+            )
+            bridge.arm(conv_id)
+            p3 = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: REGRESSION_REVIEW\naudit_round: 1\ninner_round: 1\nblocking_history: []\nopen_tickets: [T1-10]\n\nFix.",
+            )
+            t_now = _now_utc_z()
+            recs, _, _ = _make_handoff_records(
+                entry_id=p3["id"], revision=p3["revision"], seen_peer_id=p3["seen_peer_id"], user_input="go", t_now=t_now
+            )
+            tr = _write_transcript(Path(tmp) / "tr_r2f8.jsonl", recs)
+            self.assertEqual(
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr, user_input="go", fully_idle=True)),
+                "queued",
+            )
+            jid = bridge.make_job_id(conv_id, p3["id"])
+            res = bridge.run_worker(jid)
+            self.assertEqual(res["state"], "failed")
+            self.assertEqual(res.get("error_kind"), "timeout")
+            self.assertIn("timed out", res.get("error", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
