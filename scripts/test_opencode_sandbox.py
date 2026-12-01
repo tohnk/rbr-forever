@@ -58,22 +58,46 @@ class OpencodeSandboxTests(unittest.TestCase):
         self.assertIn(f'(subpath "{self.mod.SCRATCH_DIR}")', allow_write_block)
         self.assertIn(f'(subpath "{self.mod.SANDBOX_CARGO_HOME}")', allow_write_block)
 
-        # Final hard quarantine overrides earlier allow-reads
+        # Final hard quarantine overrides earlier allow-reads (must include specific file-read-data/xattr ops!)
         idx_allow_read = prof.index("(allow file-read-data file-read-xattr")
-        idx_quarantine = prof.index("(deny file-read* file-write*")
+        idx_quarantine = prof.index("(deny file-read* file-read-data file-read-xattr file-write*")
         self.assertLess(idx_allow_read, idx_quarantine)
         quarantine_block = prof[idx_quarantine : prof.index("\n)\n", idx_quarantine) + 3]
         self.assertIn(str(self.mod.REPO_ROOT / "out" / "ref"), quarantine_block)
+        self.assertIn(str(self.mod.AUTH_HOME), quarantine_block)
+        self.assertIn(str(self.mod.PROXY_LOGS_DIR), quarantine_block)
         self.assertIn(str(self.mod.GLOBAL_CONFIG_DIR), quarantine_block)
         self.assertIn("credentials.toml", quarantine_block)
 
-        # Escape binaries, Mach services, and signal isolation present
+        # Escape binaries, Mach services, signal isolation, and zero-network default present
         for prog in ("/usr/bin/open", "/usr/bin/osascript", "/usr/bin/pbpaste", "/usr/bin/security"):
             self.assertIn(prog, prof)
         for svc in ("com.apple.SecurityServer", "com.apple.pasteboard.1", "com.apple.coreservices.appleevents"):
             self.assertIn(svc, prof)
         self.assertIn("(deny signal)", prof)
         self.assertIn("(allow signal (target same-sandbox))", prof)
+        self.assertIn("(deny network-outbound network-bind network-inbound)", prof)
+        self.assertNotIn("localhost:*", prof)
+        self.assertNotIn("(allow network-outbound", prof)
+
+        # Port-pinned profile allows ONLY the two exact localhost ports (no wildcard!)
+        pinned = self.mod.build_seatbelt_profile(server_port=41234, proxy_port=41235)
+        self.assertIn('(allow network-outbound (remote ip "localhost:41235") (remote ip "localhost:41234"))', pinned)
+        self.assertIn('(allow network-bind network-inbound (local ip "localhost:41234"))', pinned)
+        self.assertNotIn("localhost:*", pinned)
+
+    def test_runtime_config_injects_proxy_placeholder_and_parse_model_spec(self) -> None:
+        base = {"instructions": ["reviewer-workflow.md"]}
+        rt = self.mod.build_runtime_config(base, proxy_port=45678)
+        self.assertEqual(rt["providers"]["openai"]["settings"]["baseURL"], "http://127.0.0.1:45678/v1")
+        self.assertEqual(rt["providers"]["openai"]["settings"]["apiKey"], self.mod.sandbox_proxy.PLACEHOLDER_KEY)
+        self.assertEqual(rt["providers"]["openai"]["settings"]["transport"], "http")
+        self.assertNotIn("providers", base)  # must not mutate caller dict
+
+        self.assertEqual(self.mod.parse_model_spec("openai/gpt-6.2-sol#max"), ("openai", "gpt-6.2-sol", "max"))
+        self.assertEqual(self.mod.parse_model_spec("openai/gpt-6-luna"), ("openai", "gpt-6-luna", None))
+        with self.assertRaises(ValueError):
+            self.mod.parse_model_spec("gpt-6.2-sol")
 
     def test_sandbox_env_is_clean_room_allowlist(self) -> None:
         poison = {
