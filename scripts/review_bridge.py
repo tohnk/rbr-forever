@@ -1792,6 +1792,8 @@ class ReviewBridge:
                 cur["attempt"] = new_attempt
                 cur["worker_pid"] = None
                 cur["error"] = None
+                cur.pop("error_kind", None)
+                cur.pop("stderr_tail", None)
                 cur["returncode"] = None
                 cur["started_at"] = None
                 cur["finished_at"] = None
@@ -2914,11 +2916,14 @@ class ReviewBridge:
                 {
                     **common,
                     "state": "reviewed",
+                    "error": None,
                     "gpt_entry_id": posted["id"],
                     "blocking_count": blocking_count,
                     "finished_at": utc_now_iso(),
                 }
             )
+            cur_job.pop("error_kind", None)
+            cur_job.pop("stderr_tail", None)
             atomic_json(jpath, cur_job)
 
         self.note(

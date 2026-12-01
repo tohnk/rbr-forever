@@ -2377,6 +2377,94 @@ class StopTranscriptReceiptBindingTests(unittest.TestCase):
             self.assertEqual(res.get("error_kind"), "timeout")
             self.assertIn("timed out", res.get("error", ""))
 
+    def test_r3_finding6_retry_clears_error_kind_and_stderr_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            conv_id = "conv-r3f6"
+            replies_dir = root / "out" / "opencode-sandbox" / "replies"
+            replies_dir.mkdir(parents=True)
+            clean_reply = replies_dir / "ok.md"
+            clean_reply.write_text("blocking_count: 0\nREGRESSION_REVIEW: CLEAN\nAll clean.\n", encoding="utf-8")
+
+            attempt_n = [0]
+
+            def fail_then_succeed(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                attempt_n[0] += 1
+                rj_path = Path(cmd[cmd.index("--result-json") + 1])
+                if attempt_n[0] == 1:
+                    rj_path.write_text(
+                        json.dumps(
+                            {
+                                "returncode": 1,
+                                "auth_expired": False,
+                                "error_kind": "config_error",
+                                "errors": ["bad key file"],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="stderr failure line")
+                rj_path.write_text(
+                    json.dumps(
+                        {
+                            "session_id": "ses_retry_ok",
+                            "reply_file": "out/opencode-sandbox/replies/ok.md",
+                            "returncode": 0,
+                            "auth_expired": False,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda _j: os.getpid(),
+                sandbox_runner=fail_then_succeed,
+            )
+            bridge.arm(conv_id)
+            p3 = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: REGRESSION_REVIEW\naudit_round: 1\ninner_round: 2\nblocking_history: [10]\nopen_tickets: [T1-10]\n\nFix.",
+            )
+            t_now = _now_utc_z()
+            recs, _, _ = _make_handoff_records(
+                entry_id=p3["id"], revision=p3["revision"], seen_peer_id=p3["seen_peer_id"], user_input="go", t_now=t_now
+            )
+            tr = _write_transcript(Path(tmp) / "tr_r3f6.jsonl", recs)
+            self.assertEqual(
+                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr, user_input="go", fully_idle=True)),
+                "queued",
+            )
+            jid = bridge.make_job_id(conv_id, p3["id"])
+
+            # Attempt 1 fails with config_error + stderr_tail
+            res1 = bridge.run_worker(jid)
+            self.assertEqual(res1["state"], "failed")
+            self.assertEqual(res1.get("error_kind"), "config_error")
+            self.assertIn("stderr failure line", res1.get("stderr_tail", ""))
+
+            # retry() MUST clear error_kind and stderr_tail immediately under lock
+            queued = bridge.retry(jid)
+            self.assertEqual(queued["state"], "queued")
+            self.assertNotIn("error_kind", queued)
+            self.assertNotIn("stderr_tail", queued)
+
+            # Attempt 2 succeeds -> final job.json and status() have NO stale error_kind / stderr_tail
+            res2 = bridge.run_worker(jid)
+            self.assertEqual(res2["state"], "reviewed")
+            self.assertNotIn("error_kind", res2)
+            self.assertNotIn("stderr_tail", res2)
+            self.assertIsNone(res2.get("error"))
+            st_job = bridge.status()["jobs"][-1]
+            self.assertNotIn("error_kind", st_job)
+            self.assertNotIn("stderr_tail", st_job)
+
 
 if __name__ == "__main__":
     unittest.main()

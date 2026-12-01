@@ -547,7 +547,7 @@ def read_key_file(path: Path) -> str:
     try:
         mode = path.stat().st_mode
         key = path.read_text(encoding="utf-8").strip()
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         raise CredentialConfigError(f"cannot read key file at {path}: {type(error).__name__}") from None
     if mode & 0o077:
         raise CredentialConfigError(f"{path} is readable by other users; run `chmod 600 {path}` first")
@@ -785,14 +785,18 @@ class OpenAISignIn:
         exp_sec = float(expires) / 1000.0 if float(expires) > 1e11 else float(expires)
         return row.get("id"), val, token, exp_sec
 
-    def _refresh_locked(self) -> str:
+    def _refresh_locked(self, *, deadline: float | None = None) -> str:
         if self.cred_value is None:
+            if past(deadline):
+                raise DeadlinePassed()
             cred_id, val, token, exp_sec = self._read_active()
             self.cred_id, self.cred_value, self.token, self.expires = cred_id, val, token, exp_sec
         assert self.cred_value is not None
         if self.cred_value.get("type") == "api":
             assert self.token is not None
             return self.token
+        if past(deadline):
+            raise DeadlinePassed()
         refreshed = self.refresh_fn(self.cred_value)
         new_access = str(refreshed["access_token"])
         if any(c.isspace() for c in new_access):
@@ -829,18 +833,24 @@ class OpenAISignIn:
             return
         self.cred_id, self.cred_value, self.token, self.expires = cred_id, val, token, exp_sec
 
-    def bearer(self) -> str:
+    def bearer(self, *, deadline: float | None = None) -> str:
         with self.lock:
+            if past(deadline):
+                raise DeadlinePassed()
             now = self.clock()
             if self.token is None or self.expires - now < SIGN_IN_MARGIN:
                 self._reload_active_if_clean_locked()
+                if past(deadline):
+                    raise DeadlinePassed()
                 if self.expires - self.clock() < SIGN_IN_MARGIN:
-                    return self._refresh_locked()
+                    return self._refresh_locked(deadline=deadline)
             assert self.token is not None
             return self.token
 
-    def force_refresh(self, failed_token: str | None = None) -> str:
+    def force_refresh(self, failed_token: str | None = None, *, deadline: float | None = None) -> str:
         with self.lock:
+            if past(deadline):
+                raise DeadlinePassed()
             if (
                 failed_token is not None
                 and self.token is not None
@@ -850,7 +860,9 @@ class OpenAISignIn:
                 return self.token
             self.expires = 0.0
             self._reload_active_if_clean_locked()
-            return self._refresh_locked()
+            if past(deadline):
+                raise DeadlinePassed()
+            return self._refresh_locked(deadline=deadline)
 
     def stale(self) -> None:
         with self.lock:
@@ -956,6 +968,8 @@ class OpenAIProxy(ThreadingHTTPServer):
         return int(self.server_address[1])
 
     def bearer(self) -> str:
+        if isinstance(self.credential, OpenAISignIn):
+            return self.credential.bearer(deadline=self.deadline)
         return self.credential.bearer()
 
     def secrets(self) -> tuple[str, ...]:
@@ -1419,7 +1433,7 @@ class OpenAIProxyHandler(BaseHTTPRequestHandler):
                     upstream = None
                     if past(server.deadline):
                         raise DeadlinePassed()
-                    new_token = server.credential.force_refresh(failed_token=token)
+                    new_token = server.credential.force_refresh(failed_token=token, deadline=server.deadline)
                     if past(server.deadline):
                         raise DeadlinePassed()
                     retried_refresh = True

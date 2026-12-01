@@ -62,10 +62,10 @@ DATA_HOME = SANDBOX_ROOT / "data"
 STATE_HOME = SANDBOX_ROOT / "state"
 CACHE_HOME = SANDBOX_ROOT / "cache"
 NPM_CACHE_DIR = SANDBOX_ROOT / "npm-cache"
-SANDBOX_NPM_CACHE_DIR = CACHE_HOME / "npm"
 CONFIG_HOME = SANDBOX_ROOT / "config"
 CONFIG_DIR = CONFIG_HOME / "opencode"
 TMP_DIR = SANDBOX_ROOT / "tmp"
+SANDBOX_NPM_CACHE_DIR = TMP_DIR / "npm-cache"
 SCRATCH_DIR = SANDBOX_ROOT / "scratch"
 PROMPTS_DIR = SANDBOX_ROOT / "prompts"
 REPLIES_DIR = SANDBOX_ROOT / "replies"
@@ -78,6 +78,7 @@ LEGACY_ACTIVE_SESSION_FILE = STATE_HOME / "active_session"
 LEGACY_DEFAULT_MODEL_FILE = STATE_HOME / "default_model"
 HOST_STATE_MIGRATED_MARKER = HOST_STATE_DIR / ".state_v2_ready"
 LEGACY_SCRUB_PENDING_FILE = HOST_STATE_DIR / ".legacy_scrub_pending"
+DATA_HOME_VERIFIED_CLEAN_FILE = HOST_STATE_DIR / ".data_home_verified_clean"
 RECOVERY_INDEX_DB = REPO_ROOT / "analysis" / "recovery" / "index.sqlite"
 DEFAULT_MODEL = "openai/gpt-6.2-sol#max"
 
@@ -245,6 +246,13 @@ def sb_escape(path: Path | str) -> str:
     return f'"{s}"'
 
 
+def sb_regex_literal(path: Path | str) -> str:
+    """Escape a path as a POSIX ERE literal for macOS Seatbelt `(regex #"...")`."""
+    meta = set(r"\.^$*+?()[]{}|")
+    escaped = "".join(("\\" + ch) if ch in meta else ch for ch in str(path))
+    return escaped.replace('"', '\\"')
+
+
 def free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -315,6 +323,22 @@ def ensure_dirs() -> None:
         has_leg_sess, has_leg_model = _legacy_state_paths()
         if not has_leg_sess and not has_leg_model:
             safe_write_text(HOST_STATE_MIGRATED_MARKER, "1\n", mode=0o600)
+    oc_dir = DATA_HOME / "opencode"
+    oc_db = oc_dir / "opencode.db"
+    oc_wal = Path(f"{oc_db}-wal")
+    if (
+        not DATA_HOME_VERIFIED_CLEAN_FILE.exists()
+        and not DATA_HOME_VERIFIED_CLEAN_FILE.is_symlink()
+        and not LEGACY_SCRUB_PENDING_FILE.exists()
+        and not LEGACY_SCRUB_PENDING_FILE.is_symlink()
+        and not DATA_HOME.is_symlink()
+        and not oc_dir.is_symlink()
+        and not oc_db.exists()
+        and not oc_db.is_symlink()
+        and not oc_wal.exists()
+        and not oc_wal.is_symlink()
+    ):
+        safe_write_text(DATA_HOME_VERIFIED_CLEAN_FILE, "fresh\n", mode=0o600)
 
 
 def _legacy_state_paths() -> tuple[bool, bool]:
@@ -662,11 +686,9 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
                 return False
             if not set(rea.keys()).issubset({"type", "command", "enabled", "timeout", "environment", "env"}):
                 return False
-            cmd = rea.get("command")
-            if isinstance(cmd, list) and cmd:
-                cmd0 = str(cmd[0])
-                if _path_is_sandbox_writable(cmd0):
-                    return False
+            resolved_rea, _rea_err = _resolve_rea_cmd(rea.get("command"), sandbox_env().get("PATH", ""))
+            if resolved_rea is None:
+                return False
             for env_key in ("environment", "env"):
                 if env_key in rea:
                     ev = rea[env_key]
@@ -687,10 +709,12 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
 
 
 def _recovery_index_is_verified_redacted(db_path: Path = RECOVERY_INDEX_DB) -> bool:
-    """Return True iff `index.sqlite` is absent OR verified `rerbr_quarantined='true'` with all 4 rerbr_* columns blank."""
-    if not db_path.exists() and not db_path.is_symlink():
-        return True
+    """Return True iff `db_path` exists as a regular file, has zero non-empty `-wal`, is marked
+    `rerbr_quarantined='true'`, and has zero non-empty values across all 4 `rerbr_*` columns."""
     if db_path.parent.is_symlink() or db_path.is_symlink() or not db_path.is_file():
+        return False
+    wal = Path(f"{db_path}-wal")
+    if wal.is_symlink() or (wal.is_file() and wal.stat().st_size > 0):
         return False
     try:
         con = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=5.0)
@@ -715,13 +739,16 @@ def _recovery_index_is_verified_redacted(db_path: Path = RECOVERY_INDEX_DB) -> b
         return False
 
 
-def _resolve_rea_selftest_cmd(rea_cmd: Any, env_path: str) -> tuple[list[str] | None, str]:
-    """Validate and resolve a configured `rea` MCP command for offline zero-network selftest."""
+def _resolve_rea_cmd(rea_cmd: Any, env_path: str) -> tuple[list[str] | None, str]:
+    """Validate and resolve a configured `rea` MCP command for both launch and zero-network selftest."""
     if not isinstance(rea_cmd, list) or not rea_cmd or not all(isinstance(x, str) and x for x in rea_cmd):
         return None, f"configured rea command is empty or invalid: {rea_cmd!r}"
     cmd0 = rea_cmd[0]
     if Path(cmd0).name == "npx":
-        return None, f"configured rea command was not rewritten from npx to an offline cached binary: {rea_cmd!r}"
+        return None, (
+            f"configured rea command was not rewritten from npx to a trusted offline binary ({rea_cmd!r}); "
+            "run `./scripts/opencode-sandbox init`"
+        )
     if os.sep in cmd0 or Path(cmd0).is_absolute():
         p = Path(cmd0) if Path(cmd0).is_absolute() else (REPO_ROOT / cmd0)
         if not p.is_file() or not os.access(p, os.X_OK):
@@ -735,6 +762,9 @@ def _resolve_rea_selftest_cmd(rea_cmd: Any, env_path: str) -> tuple[list[str] | 
     if _path_is_sandbox_writable(resolved):
         return None, f"resolved rea executable resides in Seatbelt-writable dir: {resolved!r}"
     return [resolved, *rea_cmd[1:]], ""
+
+
+_resolve_rea_selftest_cmd = _resolve_rea_cmd
 
 
 def sync_agents_md() -> None:
@@ -932,20 +962,17 @@ def build_seatbelt_profile(
         HOME_DIR / ".cargo" / "config",
         HOME_DIR / ".cargo" / "config.toml",
     ]
-    if (RECOVERY_INDEX_DB.exists() or RECOVERY_INDEX_DB.is_symlink()) and not _recovery_index_is_verified_redacted(
-        RECOVERY_INDEX_DB
-    ):
-        quarantine_rw_literals.extend(
-            [
-                RECOVERY_INDEX_DB,
-                Path(f"{RECOVERY_INDEX_DB}-wal"),
-                Path(f"{RECOVERY_INDEX_DB}-shm"),
-            ]
-        )
+    quarantine_rw_regexes: list[str] = []
+    if _recovery_index_is_verified_redacted(RECOVERY_INDEX_DB):
+        # Expose ONLY the verified redacted canonical `index.sqlite`; deny `.tmp`, `-wal`, `-shm`, `-journal`, etc.
+        quarantine_rw_regexes.append(f"^{sb_regex_literal(RECOVERY_INDEX_DB)}[-.]")
+    else:
+        # Absent OR unverified/unredacted: deny `index.sqlite` itself AND all staging/sidecar siblings for the entire run.
+        quarantine_rw_regexes.append(f"^{sb_regex_literal(RECOVERY_INDEX_DB)}($|[-.])")
     if main_repo_root is not None:
         main_idx = main_repo_root / "analysis" / "recovery" / "index.sqlite"
         if main_idx != RECOVERY_INDEX_DB:
-            quarantine_rw_literals.extend([main_idx, Path(f"{main_idx}-wal"), Path(f"{main_idx}-shm")])
+            quarantine_rw_regexes.append(f"^{sb_regex_literal(main_idx)}($|[-.])")
 
     lines = [
         "(version 1)",
@@ -976,6 +1003,8 @@ def build_seatbelt_profile(
         lines.append(f"  (subpath {sb_escape(p)})")
     for p in quarantine_rw_literals:
         lines.append(f"  (literal {sb_escape(p)})")
+    for pat in quarantine_rw_regexes:
+        lines.append(f'  (regex #"{pat}")')
     lines.append(")")
     lines.append("")
     lines.append(";; 4. Block host escape binaries, Mach IPC bridges, and cross-sandbox signals")
@@ -1125,6 +1154,7 @@ def run_in_seatbelt(
         raise RuntimeError(f"Required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}")
     if not Path(OPENCODE_BIN).is_file():
         raise RuntimeError(f"OpenCode binary not found: {OPENCODE_BIN}")
+    _ensure_no_data_home_credentials()
 
     full_cmd = [SANDBOX_EXEC_BIN, "-f", str(profile_path or SANDBOX_PROFILE), *cmd]
     return subprocess.run(
@@ -1171,12 +1201,26 @@ def _data_home_credential_count() -> int:
 
 
 def _ensure_no_data_home_credentials() -> None:
-    """Fail closed if Seatbelt-readable DATA_HOME holds credentials, is unreadable, or has an unfinished scrub."""
+    """Fail closed if Seatbelt-readable DATA_HOME holds credentials, is unverified pre-marker, or had an unfinished scrub."""
     if LEGACY_SCRUB_PENDING_FILE.exists() or LEGACY_SCRUB_PENDING_FILE.is_symlink():
         raise RuntimeError(
             "Previous credential scrub of DATA_HOME did not complete cleanly (pending cleanup marker present). "
             "Close any open DB readers and run `./scripts/opencode-sandbox auth migrate-legacy`."
         )
+    oc_dir = DATA_HOME / "opencode"
+    if DATA_HOME.is_symlink() or oc_dir.is_symlink():
+        raise RuntimeError(f"DATA_HOME opencode directory is a symlink: {oc_dir}")
+    oc_db = oc_dir / "opencode.db"
+    oc_wal = Path(f"{oc_db}-wal")
+    if oc_db.is_symlink() or oc_wal.is_symlink():
+        raise RuntimeError(f"DATA_HOME opencode.db or WAL is a symlink: {oc_db}")
+    if oc_db.exists() or oc_wal.exists():
+        if DATA_HOME_VERIFIED_CLEAN_FILE.is_symlink() or not DATA_HOME_VERIFIED_CLEAN_FILE.is_file():
+            raise RuntimeError(
+                "Pre-existing DATA_HOME/opencode/opencode.db has not been verified scrubbed "
+                "(may retain legacy credential pages in .db or -wal). "
+                "Close any open DB readers and run `./scripts/opencode-sandbox auth migrate-legacy`."
+            )
     leaked_creds = _data_home_credential_count()
     if leaked_creds > 0:
         raise RuntimeError(
@@ -1229,6 +1273,11 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
     _ensure_no_data_home_credentials()
 
     base_cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
+    rea_srv = ((base_cfg.get("mcp") or {}).get("servers") or {}).get("rea") if isinstance(base_cfg, dict) else None
+    if isinstance(rea_srv, dict):
+        resolved_rea, rea_err = _resolve_rea_cmd(rea_srv.get("command"), sandbox_env().get("PATH", ""))
+        if resolved_rea is None:
+            raise RuntimeError(f"REA MCP requires initialization: {rea_err}")
     if not _sandbox_config_is_clean(base_cfg):
         raise RuntimeError(
             f"Sandbox config {SANDBOX_CONFIG_JSONC} failed sanitizer validation; run `./scripts/opencode-sandbox init`."
@@ -1360,8 +1409,12 @@ def cmd_init(_args: argparse.Namespace) -> int:
 
 def cmd_paths(_args: argparse.Namespace) -> int:
     prepare_sandbox(rebuild_config=False)
-    res = run_in_seatbelt([OPENCODE_BIN, "debug", "paths"])
-    return res.returncode
+    try:
+        res = run_in_seatbelt([OPENCODE_BIN, "debug", "paths"])
+        return res.returncode
+    except RuntimeError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
 
 
 def _migrate_legacy_auth() -> int:
@@ -1428,7 +1481,12 @@ def _migrate_legacy_auth() -> int:
     # Scrub credential table from Seatbelt-readable DATA_HOME and verify zero residual WAL pages
     if db.is_file():
         try:
-            deleted = _scrub_credentials_db(db, integration_id="openai", dirty_marker=LEGACY_SCRUB_PENDING_FILE)
+            deleted = _scrub_credentials_db(
+                db,
+                integration_id="openai",
+                dirty_marker=LEGACY_SCRUB_PENDING_FILE,
+                verified_marker=DATA_HOME_VERIFIED_CLEAN_FILE,
+            )
             remaining = _data_home_credential_count()
         except (OSError, RuntimeError, sqlite3.Error) as err:
             print(f"Error scrubbing credentials from DATA_HOME: {err}", file=sys.stderr)
@@ -1438,7 +1496,12 @@ def _migrate_legacy_auth() -> int:
             return 1
         print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
     elif not db.exists() and not db.is_symlink():
+        wal = Path(f"{db}-wal")
+        if wal.is_file() and wal.stat().st_size > 0:
+            print(f"Error: orphaned non-empty WAL exists without DB at {wal}; remove it before proceeding.", file=sys.stderr)
+            return 1
         LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
+        safe_write_text(DATA_HOME_VERIFIED_CLEAN_FILE, "empty\n", mode=0o600)
     return 0
 
 
@@ -1448,42 +1511,51 @@ def _scrub_credentials_db(
     integration_id: str | None = None,
     timeout: float = 15.0,
     dirty_marker: Path | None = None,
+    verified_marker: Path | None = None,
 ) -> int:
     """Securely delete rows from `credential`, vacuum, and require a clean TRUNCATE WAL checkpoint.
 
     Fails closed (raises RuntimeError) if non-matching integrations exist (when `integration_id` is
     specified), if `PRAGMA wal_checkpoint(TRUNCATE)` reports busy (`busy != 0`), or if any non-empty
     `-wal` file remains on disk after closing. When scrubbing `DATA_HOME/opencode/opencode.db` (or when
-    `dirty_marker` is supplied), records a persistent fail-closed pending marker until cleanup verifies.
+    markers are supplied), clears any verified-clean attestation, writes a fail-closed pending marker
+    before mutating, and restores verified-clean only after cleanup verifies.
     """
     if db.parent.is_symlink() or db.is_symlink():
         raise RuntimeError(f"Refusing to scrub symlinked credential DB path: {db}")
     if not db.is_file():
         return 0
-    if dirty_marker is None:
-        try:
-            default_db = DATA_HOME / "opencode" / "opencode.db"
-            if not DATA_HOME.is_symlink() and not (DATA_HOME / "opencode").is_symlink():
-                if db.resolve() == default_db.resolve():
-                    dirty_marker = LEGACY_SCRUB_PENDING_FILE
-        except OSError:
-            pass
+    is_data_home_db = False
+    try:
+        default_db = DATA_HOME / "opencode" / "opencode.db"
+        if not DATA_HOME.is_symlink() and not (DATA_HOME / "opencode").is_symlink():
+            if db.resolve() == default_db.resolve():
+                is_data_home_db = True
+    except OSError:
+        pass
+    if is_data_home_db:
+        if dirty_marker is None:
+            dirty_marker = LEGACY_SCRUB_PENDING_FILE
+        if verified_marker is None:
+            verified_marker = DATA_HOME_VERIFIED_CLEAN_FILE
+    if verified_marker is not None:
+        verified_marker.unlink(missing_ok=True)
     if dirty_marker is not None:
         safe_write_text(dirty_marker, "pending\n", mode=0o600)
     deleted = 0
     con = sqlite3.connect(str(db), timeout=timeout, isolation_level=None)
     try:
         con.execute("PRAGMA secure_delete = ON;")
+        # Fail BEFORE deleting any rows if a concurrent WAL reader prevents TRUNCATE checkpointing.
+        ckpt0 = con.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        if ckpt0 is None or int(ckpt0[0]) != 0:
+            raise RuntimeError(
+                f"WAL checkpoint busy before scrub (wal_checkpoint={ckpt0!r}); close open DB readers and retry"
+            )
         tbl = con.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='credential'"
         ).fetchone()
         if tbl:
-            # Fail BEFORE deleting any rows if a concurrent WAL reader prevents TRUNCATE checkpointing.
-            ckpt0 = con.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
-            if ckpt0 is None or int(ckpt0[0]) != 0:
-                raise RuntimeError(
-                    f"WAL checkpoint busy before scrub (wal_checkpoint={ckpt0!r}); close open DB readers and retry"
-                )
             con.execute("BEGIN IMMEDIATE;")
             try:
                 if integration_id is not None:
@@ -1505,12 +1577,12 @@ def _scrub_credentials_db(
             except Exception:
                 con.execute("ROLLBACK;")
                 raise
-            con.execute("VACUUM;")
-            ckpt = con.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
-            if ckpt is None or int(ckpt[0]) != 0:
-                raise RuntimeError(
-                    f"WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry"
-                )
+        con.execute("VACUUM;")
+        ckpt = con.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        if ckpt is None or int(ckpt[0]) != 0:
+            raise RuntimeError(
+                f"WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry"
+            )
     finally:
         con.close()
     wal = Path(f"{db}-wal")
@@ -1518,7 +1590,7 @@ def _scrub_credentials_db(
         raise RuntimeError(
             f"WAL file {wal} still has {wal.stat().st_size} bytes after TRUNCATE checkpoint; close open DB readers and retry"
         )
-    # Verify post-scrub DB is cleanly readable with zero credential rows before clearing the pending marker
+    # Verify post-scrub DB is cleanly readable with zero credential rows before attesting clean
     vcon = sqlite3.connect(_sqlite_ro_uri(db), uri=True, timeout=min(timeout, 5.0))
     try:
         vcon.execute("PRAGMA query_only = ON;")
@@ -1533,6 +1605,8 @@ def _scrub_credentials_db(
         vcon.close()
     if dirty_marker is not None:
         dirty_marker.unlink(missing_ok=True)
+    if verified_marker is not None:
+        safe_write_text(verified_marker, "scrubbed\n", mode=0o600)
     return deleted
 
 
@@ -1624,7 +1698,6 @@ def cmd_exec(args: argparse.Namespace) -> int:
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
-    prepare_sandbox(rebuild_config=False)
     result_json_path: Path | None = None
     if getattr(args, "result_json", None):
         rjp = Path(args.result_json)
@@ -1649,12 +1722,20 @@ def cmd_ask(args: argparse.Namespace) -> int:
         _write_result_json(payload)
         return rc
 
+    try:
+        prepare_sandbox(rebuild_config=False)
+    except (OSError, RuntimeError, ValueError) as err:
+        return _fail_early(str(err), rc=1, error_kind="startup_error")
+
     prompt_path = Path(args.prompt_file)
     if not prompt_path.is_absolute():
         prompt_path = REPO_ROOT / prompt_path
     if not prompt_path.is_file():
         return _fail_early(f"prompt file not found: {prompt_path}")
-    prompt_text = prompt_path.read_text(encoding="utf-8")
+    try:
+        prompt_text = prompt_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
+        return _fail_early(f"cannot read prompt file {prompt_path}: {type(err).__name__}")
     if not prompt_text.strip():
         return _fail_early(f"prompt file is empty: {prompt_path}")
 
@@ -1733,19 +1814,20 @@ def cmd_ask(args: argparse.Namespace) -> int:
     deadline = time.monotonic() + max(float(args.max_hours), 0.001) * 3600.0
     allowed_models = tuple(dict.fromkeys([model_id, sandbox_proxy.DEFAULT_BACKGROUND_MODEL]))
 
-    proxy = sandbox_proxy.OpenAIProxy(
-        allowed_models=allowed_models,
-        credential=cred,
-        log_path=proxy_log,
-        max_requests=int(args.max_requests),
-        max_tokens=int(args.max_tokens),
-        deadline=deadline,
-    )
-    proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
-    proxy_thread.start()
-
+    proxy: sandbox_proxy.OpenAIProxy | None = None
     timed_out = False
     try:
+        proxy = sandbox_proxy.OpenAIProxy(
+            allowed_models=allowed_models,
+            credential=cred,
+            log_path=proxy_log,
+            max_requests=int(args.max_requests),
+            max_tokens=int(args.max_tokens),
+            deadline=deadline,
+        )
+        proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        proxy_thread.start()
+
         with sandboxed_server(proxy_port=proxy.port) as (server_url, client_env, client_profile):
             cmd = [
                 OPENCODE_BIN,
@@ -1779,11 +1861,12 @@ def cmd_ask(args: argparse.Namespace) -> int:
                 stdout_str = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
                 stderr_str = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
                 proc = subprocess.CompletedProcess(cmd, 124, stdout=stdout_str, stderr=stderr_str)
-    except RuntimeError as err:
+    except (OSError, RuntimeError, sandbox_proxy.ProxyError) as err:
         return _fail_early(str(err), rc=1, error_kind="startup_error", model_name=model)
     finally:
-        proxy.shutdown()
-        proxy.server_close()
+        if proxy is not None:
+            proxy.shutdown()
+            proxy.server_close()
 
     proxy_summary = proxy.summary()
 
@@ -1914,6 +1997,21 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         if not ok:
             failures.append(f"{name}: {detail}")
 
+    # 0. Verify zero stored credentials and verified-clean DATA_HOME BEFORE launching any Seatbelt child
+    try:
+        _ensure_no_data_home_credentials()
+        check(
+            "zero credentials in Seatbelt-readable DATA_HOME",
+            True,
+            "credential_rows=0",
+        )
+    except RuntimeError as err:
+        check("zero credentials in Seatbelt-readable DATA_HOME", False, str(err))
+        print(f"\nSELFTEST FAILED ({len(failures)} failure(s)) — aborted before launching Seatbelt children:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+
     # 1. Verify opencode debug paths are strictly inside out/opencode-sandbox/
     res = run_in_seatbelt([OPENCODE_BIN, "debug", "paths"], capture_output=True)
     check("opencode debug paths exits 0", res.returncode == 0, res.stderr.strip())
@@ -1930,17 +2028,6 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
             val.startswith(sandbox_prefix),
             val or "<missing>",
         )
-
-    # 1b. Verify zero stored credentials and no unfinished scrub in Seatbelt-readable DATA_HOME (fail-closed)
-    try:
-        _ensure_no_data_home_credentials()
-        check(
-            "zero credentials in Seatbelt-readable DATA_HOME",
-            True,
-            "credential_rows=0",
-        )
-    except RuntimeError as err:
-        check("zero credentials in Seatbelt-readable DATA_HOME", False, str(err))
 
     # 2. Verify Seatbelt kernel-level read/write/exec/signal/network denials, env hygiene, AND positive controls
     _git_common, main_repo_root, neighbours_dir = _worktree_git_context()

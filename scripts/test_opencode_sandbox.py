@@ -173,7 +173,8 @@ class OpencodeSandboxTests(unittest.TestCase):
         self.assertNotIn(str(self.mod.NPM_CACHE_DIR), allow_write_block)
         self.assertEqual(self.mod.ACTIVE_SESSION_FILE.parent, self.mod.HOST_STATE_DIR)
         self.assertEqual(self.mod.DEFAULT_MODEL_FILE.parent, self.mod.HOST_STATE_DIR)
-        self.assertEqual(self.mod.SANDBOX_NPM_CACHE_DIR, self.mod.CACHE_HOME / "npm")
+        self.assertEqual(self.mod.SANDBOX_NPM_CACHE_DIR, self.mod.TMP_DIR / "npm-cache")
+        self.assertNotEqual(self.mod.sandbox_env()["npm_config_cache"], str(self.mod.CACHE_HOME / "npm"))
 
         # safe_write_text must NOT follow an existing symlink (atomically replaces symlink, victim untouched)
         with tempfile.TemporaryDirectory() as tmp:
@@ -363,7 +364,8 @@ class OpencodeSandboxTests(unittest.TestCase):
         import tempfile
 
         # Dirty variants must fail _sandbox_config_is_clean()
-        clean_base = self.mod.build_sandbox_config(allow_copy_or_warm=False)
+        with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
+            clean_base = self.mod.build_sandbox_config(allow_copy_or_warm=False)
         self.assertTrue(self.mod._sandbox_config_is_clean(clean_base))
         bad_provider = {**clean_base, "providers": {"openai": {"settings": {"headers": {"X-Auth": "secret"}}}}}
         self.assertFalse(self.mod._sandbox_config_is_clean(bad_provider))
@@ -411,6 +413,7 @@ class OpencodeSandboxTests(unittest.TestCase):
             oc_dir.mkdir(parents=True)
             db = oc_dir / "opencode.db"
             pending = fake_host_state / ".legacy_scrub_pending"
+            verified = fake_host_state / ".data_home_verified_clean"
 
             con = sqlite3.connect(str(db))
             con.execute("PRAGMA journal_mode = WAL;")
@@ -425,6 +428,7 @@ class OpencodeSandboxTests(unittest.TestCase):
             with (
                 mock.patch.object(self.mod, "DATA_HOME", fake_data),
                 mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", pending),
+                mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", verified),
             ):
                 try:
                     with self.assertRaisesRegex(RuntimeError, "WAL"):
@@ -432,6 +436,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                     # Row count MUST remain 1 (failed BEFORE delete!) AND pending marker must be present
                     self.assertEqual(self.mod._data_home_credential_count(), 1)
                     self.assertTrue(pending.is_file())
+                    self.assertFalse(verified.exists())
                     with self.assertRaisesRegex(RuntimeError, "pending cleanup marker"):
                         self.mod._ensure_no_data_home_credentials()
 
@@ -447,10 +452,11 @@ class OpencodeSandboxTests(unittest.TestCase):
                 finally:
                     reader.close()
 
-                # After closing reader, retry scrub succeeds, clears pending marker, and allows launch gate
+                # After closing reader, retry scrub succeeds, clears pending marker, writes verified marker, and allows gate
                 deleted = self.mod._scrub_credentials_db(db, integration_id="openai", timeout=2.0)
                 self.assertEqual(deleted, 1)
                 self.assertFalse(pending.exists())
+                self.assertTrue(verified.is_file())
                 self.mod._ensure_no_data_home_credentials()
 
     def test_r2_finding3_unredacted_recovery_index_quarantined_in_seatbelt(self) -> None:
@@ -460,6 +466,7 @@ class OpencodeSandboxTests(unittest.TestCase):
         schema = (self.mod.REPO_ROOT / "analysis" / "recovery" / "schema.sql").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "index.sqlite"
+            esc = self.mod.sb_regex_literal(db)
             con = sqlite3.connect(str(db))
             con.executescript(schema)
             con.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s', 'S', 1, 'LEAK', 'd')")
@@ -470,9 +477,9 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.assertFalse(self.mod._recovery_index_is_verified_redacted(db))
                 prof_dirty = self.mod.build_seatbelt_profile()
                 q_block = prof_dirty[prof_dirty.index("(deny file-read* file-read-data file-read-xattr file-write*") :]
-                self.assertIn(f'(literal "{db}")', q_block)
+                self.assertIn(f'(regex #"^{esc}($|[-.])")', q_block)
 
-            # Now mark redacted AND clear rerbr_reference -> verified clean, NOT quarantined
+            # Now mark redacted AND clear rerbr_reference -> verified clean: canonical allowed, staging/sidecars denied
             con2 = sqlite3.connect(str(db))
             con2.execute("UPDATE subsystems SET rerbr_reference = ''")
             con2.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
@@ -482,7 +489,8 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.assertTrue(self.mod._recovery_index_is_verified_redacted(db))
                 prof_clean = self.mod.build_seatbelt_profile()
                 q_block2 = prof_clean[prof_clean.index("(deny file-read* file-read-data file-read-xattr file-write*") :]
-                self.assertNotIn(f'(literal "{db}")', q_block2)
+                self.assertNotIn(f'(regex #"^{esc}($|[-.])")', q_block2)
+                self.assertIn(f'(regex #"^{esc}[-.]")', q_block2)
 
     def test_r2_finding4_and_finding8_legacy_state_refusal_and_structured_early_errors(self) -> None:
         import argparse
@@ -600,6 +608,191 @@ class OpencodeSandboxTests(unittest.TestCase):
             miss_res, miss_err = self.mod._resolve_rea_selftest_cmd(["no-such-rea-bin", "mcp"], str(bindir))
             self.assertIsNone(miss_res)
             self.assertIn("not found", miss_err)
+
+    def test_r3_finding1_pre_marker_dirty_wal_and_paths_selftest_gated(self) -> None:
+        import argparse
+        import sqlite3
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_data = t / "data"
+            fake_host = t / "host-state"
+            fake_host.mkdir()
+            oc_dir = fake_data / "opencode"
+            oc_dir.mkdir(parents=True)
+            db = oc_dir / "opencode.db"
+            pending = fake_host / ".legacy_scrub_pending"
+            verified = fake_host / ".data_home_verified_clean"
+
+            # Reproduce interrupted pre-marker scrub: 0 visible rows, non-empty WAL holding legacy token, NO pending marker!
+            con = sqlite3.connect(str(db))
+            con.execute("PRAGMA journal_mode = WAL;")
+            con.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT NOT NULL)")
+            con.execute("INSERT INTO credential VALUES ('c1', 'openai', 'eyJ_OLD_PREMARKER_WAL_SECRET')")
+            con.commit()
+            reader = sqlite3.connect(str(db))
+            reader.execute("BEGIN DEFERRED;")
+            reader.execute("SELECT COUNT(*) FROM credential").fetchone()
+            con.execute("DELETE FROM credential")
+            con.commit()
+            con.close()
+            self.assertGreater(Path(f"{db}-wal").stat().st_size, 0)
+
+            with (
+                mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", pending),
+                mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", verified),
+            ):
+                try:
+                    # Visible row count is 0, no pending marker, yet gate MUST fail closed!
+                    self.assertEqual(self.mod._data_home_credential_count(), 0)
+                    with self.assertRaisesRegex(RuntimeError, "not been verified scrubbed"):
+                        self.mod._ensure_no_data_home_credentials()
+
+                    # cmd_paths AND cmd_selftest MUST refuse before launching ANY Seatbelt child!
+                    with (
+                        mock.patch.object(self.mod, "prepare_sandbox"),
+                        mock.patch.object(self.mod.subprocess, "run") as mock_subrun,
+                    ):
+                        self.assertEqual(self.mod.cmd_paths(argparse.Namespace()), 2)
+                        self.assertEqual(self.mod.cmd_selftest(argparse.Namespace()), 1)
+                        mock_subrun.assert_not_called()
+                finally:
+                    reader.close()
+
+                # Verified scrub clears WAL, writes verified-clean attestation, and re-enables gate
+                self.mod._scrub_credentials_db(db, integration_id="openai", timeout=2.0)
+                self.assertTrue(verified.is_file())
+                self.mod._ensure_no_data_home_credentials()
+
+    def test_r3_finding2_recovery_staging_and_absent_canonical_quarantined(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_idx = Path(tmp) / "index.sqlite"
+            esc = self.mod.sb_regex_literal(missing_idx)
+            with mock.patch.object(self.mod, "RECOVERY_INDEX_DB", missing_idx):
+                # Absent index.sqlite must NOT be verified; entire prefix (index.sqlite + .tmp + sidecars) denied!
+                self.assertFalse(self.mod._recovery_index_is_verified_redacted(missing_idx))
+                prof = self.mod.build_seatbelt_profile()
+                q_block = prof[prof.index("(deny file-read* file-read-data file-read-xattr file-write*") :]
+                self.assertIn(f'(regex #"^{esc}($|[-.])")', q_block)
+
+    def test_r3_finding3_npx_repair_rejected_at_launch_and_non_legacy_npm_cache(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            global_cfg = t / "global.jsonc"
+            global_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcp": {"servers": {"rea": {"type": "stdio", "command": ["npx", "-y", "rea-agents@9.9.9", "mcp"]}}},
+                        "providers": {"openai": {"settings": {"headers": {"X-Secret": "leak"}}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_cfg_dir = t / "config" / "opencode"
+            fake_cfg_dir.mkdir(parents=True)
+            fake_cfg_file = fake_cfg_dir / "opencode.jsonc"
+            fake_cfg_file.write_text('{"providers":{"openai":{"settings":{"apiKey":"sk-old"}}}}', encoding="utf-8")
+            empty_npm = t / "empty-npm"
+            empty_npm.mkdir()
+            empty_home = t / "empty-home"
+            empty_home.mkdir()
+
+            with (
+                mock.patch.object(self.mod, "SANDBOX_CONFIG_JSONC", fake_cfg_file),
+                mock.patch.object(self.mod, "CONFIG_DIR", fake_cfg_dir),
+                mock.patch.object(self.mod, "SANDBOX_PROFILE", t / "sandbox.sb"),
+                mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", (global_cfg,)),
+                mock.patch.object(self.mod, "NPM_CACHE_DIR", empty_npm),
+                mock.patch.object(self.mod, "HOME_DIR", empty_home),
+                mock.patch.object(self.mod, "ensure_dirs"),
+                mock.patch.object(self.mod, "prepare_cargo_home"),
+                mock.patch.object(self.mod, "sync_agents_md"),
+                mock.patch.object(self.mod, "_ensure_no_data_home_credentials"),
+            ):
+                self.mod.prepare_sandbox(rebuild_config=False)
+                rebuilt = json.loads(fake_cfg_file.read_text(encoding="utf-8"))
+                # Secrets stripped, yet unresolved npx MUST fail _sandbox_config_is_clean() AND sandboxed_server()
+                self.assertNotIn("providers", rebuilt)
+                self.assertFalse(self.mod._sandbox_config_is_clean(rebuilt))
+                with self.assertRaisesRegex(RuntimeError, "REA MCP requires initialization"):
+                    with self.mod.sandboxed_server():
+                        pass
+
+    def test_r3_finding4_undecodable_keyfile_and_proxy_bind_failure_write_result_json(self) -> None:
+        import argparse
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_state = t / "state"
+            fake_host = t / "host-state"
+            fake_data = t / "data"
+            fake_state.mkdir()
+            fake_host.mkdir()
+            fake_data.mkdir()
+            (fake_host / ".state_v2_ready").write_text("1\n", encoding="utf-8")
+            prompt = t / "prompt.md"
+            prompt.write_text("review\n", encoding="utf-8")
+            rj = t / "result.json"
+
+            # 1) Undecodable binary key file -> rc=1, auth_expired=False, error_kind="config_error"
+            bad_kf = t / "bad.key"
+            bad_kf.write_bytes(b"\xff\xfe\xfd\n")
+            os.chmod(bad_kf, 0o600)
+
+            common_patches = [
+                mock.patch.object(self.mod, "STATE_HOME", fake_state),
+                mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host),
+                mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                mock.patch.object(self.mod, "HOST_STATE_MIGRATED_MARKER", fake_host / ".state_v2_ready"),
+                mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", fake_host / ".legacy_scrub_pending"),
+                mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", fake_host / ".data_home_verified_clean"),
+                mock.patch.object(self.mod, "PROXY_LOGS_DIR", t / "logs"),
+                mock.patch.object(self.mod, "prepare_sandbox"),
+            ]
+            ns = argparse.Namespace(
+                prompt_file=str(prompt),
+                session=None,
+                new=True,
+                model="openai/gpt-6.2-sol#max",
+                title=None,
+                thinking=False,
+                max_requests=10,
+                max_tokens=1000,
+                max_hours=1.0,
+                result_json=str(rj),
+            )
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], common_patches[4], common_patches[5], common_patches[6], common_patches[7]:
+                with mock.patch.dict(os.environ, {"RBR_SANDBOX_OPENAI_KEY_FILE": str(bad_kf)}):
+                    rc_bad = self.mod.cmd_ask(ns)
+                self.assertEqual(rc_bad, 1)
+                d_bad = json.loads(rj.read_text(encoding="utf-8"))
+                self.assertEqual(d_bad["auth_expired"], False)
+                self.assertEqual(d_bad["error_kind"], "config_error")
+
+                # 2) Proxy bind PermissionError -> rc=1, auth_expired=False, error_kind="startup_error"
+                good_kf = t / "good.key"
+                good_kf.write_text("sk-test-valid-key-123456\n", encoding="utf-8")
+                os.chmod(good_kf, 0o600)
+                rj.unlink()
+                with (
+                    mock.patch.dict(os.environ, {"RBR_SANDBOX_OPENAI_KEY_FILE": str(good_kf)}),
+                    mock.patch.object(self.mod.sandbox_proxy, "OpenAIProxy", side_effect=PermissionError("bind EPERM")),
+                ):
+                    rc_bind = self.mod.cmd_ask(ns)
+                self.assertEqual(rc_bind, 1)
+                d_bind = json.loads(rj.read_text(encoding="utf-8"))
+                self.assertEqual(d_bind["auth_expired"], False)
+                self.assertEqual(d_bind["error_kind"], "startup_error")
+                self.assertIn("EPERM", d_bind["errors"][0])
 
 
 if __name__ == "__main__":

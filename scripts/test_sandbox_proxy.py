@@ -1006,6 +1006,55 @@ class ProxySafetyTests(unittest.TestCase):
             late401_srv.shutdown()
             late401_srv.server_close()
 
+    def test_r3_finding4_undecodable_keyfile_and_finding5_reload_crosses_deadline(self) -> None:
+        # Finding 4: undecodable binary key file raises CredentialConfigError (NOT raw UnicodeDecodeError)
+        with tempfile.TemporaryDirectory() as tmp:
+            kf = Path(tmp) / "binary.key"
+            kf.write_bytes(b"\xff\xfe\xfd\n")
+            os.chmod(kf, 0o600)
+            with self.assertRaises(sp.CredentialConfigError):
+                sp.read_key_file(kf)
+
+        # Finding 5: if _reload_active_if_clean_locked() crosses deadline inside self.lock,
+        # force_refresh() and bearer() MUST raise DeadlinePassed WITHOUT calling refresh_fn!
+        mono = [100.0]
+        dl = 105.0
+        refresh_calls = [0]
+
+        def slow_export() -> list[dict]:
+            mono[0] = 106.0  # crosses deadline during reload!
+            return [
+                {
+                    "id": "c1",
+                    "integrationID": "openai",
+                    "active": True,
+                    "value": {
+                        "type": "oauth",
+                        "refresh": OAUTH_REFRESH_1,
+                        "access": OAUTH_ACCESS_1,
+                        "expires": int((time.time() - 10) * 1000),
+                    },
+                }
+            ]
+
+        sign_in = sp.OpenAISignIn(
+            Path(self.tmp.name) / "auth_r3f5",
+            export_fn=slow_export,
+            refresh_fn=lambda _v: (
+                refresh_calls.__setitem__(0, refresh_calls[0] + 1)
+                or {"access_token": OAUTH_ACCESS_2, "refresh_token": OAUTH_REFRESH_2, "expires_in": 3600}
+            ),
+            persist_fn=lambda _c, _v: None,
+        )
+        with mock.patch.object(sp.time, "monotonic", side_effect=lambda: mono[0]):
+            with self.assertRaises(sp.DeadlinePassed):
+                sign_in.force_refresh(failed_token=OAUTH_ACCESS_1, deadline=dl)
+            self.assertEqual(refresh_calls[0], 0, "force_refresh started refresh after reload crossed deadline!")
+            mono[0] = 100.0
+            with self.assertRaises(sp.DeadlinePassed):
+                sign_in.bearer(deadline=dl)
+            self.assertEqual(refresh_calls[0], 0, "bearer started refresh after reload crossed deadline!")
+
 
 if __name__ == "__main__":
     unittest.main()
