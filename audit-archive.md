@@ -5,7 +5,7 @@ Active plan: [plan.md](plan.md) · Implementation archive (Phases 1–4): [plan-
 
 ---
 
-Lightweight ledger of completed audit passes (which crates/modules were audited, at which merge commit, with which verification oracles, and any deferred gap/divergence IDs). Individual bug fixes and regression tests live in git history and the workspace test suites rather than here.
+Lightweight ledger of completed audit passes (which crates/modules or tooling files were audited, at which merge commit, with which verification oracles, and all durable `Deferred` items / gap / divergence IDs—e.g. `DEF-*`—so deferred findings are never silently lost once `agent-exchange.md` rotates). Individual bug fixes and regression tests live in git history and the workspace test suites rather than here.
 
 ## Phase 5 — Post–Phase 4 Correctness & Binary-Fidelity Audits
 
