@@ -27,9 +27,12 @@ from typing import Any
 
 REPO_ROOT = Path(os.path.realpath(Path(__file__).resolve().parent.parent))
 SANDBOX_ROOT = REPO_ROOT / "out" / "opencode-sandbox"
+SANDBOX_HOME = SANDBOX_ROOT / "home"
+SANDBOX_CARGO_HOME = SANDBOX_ROOT / "cargo-home"
 DATA_HOME = SANDBOX_ROOT / "data"
 STATE_HOME = SANDBOX_ROOT / "state"
 CACHE_HOME = SANDBOX_ROOT / "cache"
+NPM_CACHE_DIR = CACHE_HOME / "npm"
 CONFIG_HOME = SANDBOX_ROOT / "config"
 CONFIG_DIR = CONFIG_HOME / "opencode"
 TMP_DIR = SANDBOX_ROOT / "tmp"
@@ -56,6 +59,36 @@ SANDBOX_CONFIG_JSONC = CONFIG_DIR / "opencode.jsonc"
 
 OPENCODE_BIN = shutil.which("opencode") or "/opt/homebrew/bin/opencode"
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
+
+# Host escape binaries (app launching, AppleScript, launchd, keychain, clipboard, remote shells, scheduling).
+BLOCKED_PROGRAMS = (
+    "/usr/bin/open",
+    "/usr/bin/osascript",
+    "/bin/launchctl",
+    "/usr/bin/security",
+    "/usr/bin/pbcopy",
+    "/usr/bin/pbpaste",
+    "/usr/bin/ssh",
+    "/usr/bin/scp",
+    "/usr/bin/sftp",
+    "/usr/bin/crontab",
+    "/usr/bin/at",
+    "/usr/bin/batch",
+    "/usr/sbin/screencapture",
+    "/usr/bin/sudo",
+    "/usr/bin/su",
+    "/usr/bin/login",
+)
+
+# Mach services that act outside the sandbox (LaunchServices, AppleEvents, Pasteboard, Keychain).
+# Empirically verified: OpenCode (Bun), Node, and curl HTTPS TLS work cleanly with these denied.
+BLOCKED_SERVICES = (
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.coreservices.appleevents",
+    "com.apple.pasteboard.1",
+    "com.apple.SecurityServer",
+    "com.apple.securityd.xpc",
+)
 
 
 def strip_jsonc(text: str) -> str:
@@ -109,9 +142,12 @@ def sb_escape(path: Path | str) -> str:
 def ensure_dirs() -> None:
     for d in (
         SANDBOX_ROOT,
+        SANDBOX_HOME,
+        SANDBOX_CARGO_HOME,
         DATA_HOME,
         STATE_HOME,
         CACHE_HOME,
+        NPM_CACHE_DIR,
         CONFIG_HOME,
         CONFIG_DIR,
         TMP_DIR,
@@ -122,8 +158,86 @@ def ensure_dirs() -> None:
     ):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(SANDBOX_ROOT, 0o700)
+    os.chmod(SANDBOX_HOME, 0o700)
     os.chmod(DATA_HOME, 0o700)
     os.chmod(STATE_HOME, 0o700)
+
+
+def prepare_cargo_home() -> None:
+    """Keep Cargo's mutable cache files (.global-cache, .package-cache) inside the sandbox while
+    exposing the host's downloaded crate registry read-only via symlinks."""
+    host_cargo = HOME_DIR / ".cargo"
+    if not host_cargo.is_dir():
+        return
+    for sub in ("registry", "git", "bin"):
+        src = host_cargo / sub
+        dst = SANDBOX_CARGO_HOME / sub
+        if not src.exists():
+            continue
+        if dst.is_symlink():
+            if Path(os.path.realpath(dst)) == Path(os.path.realpath(src)):
+                continue
+            dst.unlink()
+        elif dst.exists():
+            continue
+        os.symlink(src, dst)
+
+
+def _worktree_git_context() -> tuple[Path | None, Path | None, Path]:
+    """Return `(git_common_dir, main_repo_root, neighbours_dir)`.
+
+    Handles both a primary checkout (`REPO_ROOT/.git` is a dir) and a git worktree
+    (`REPO_ROOT/.git` is a `gitdir:` file), so sibling repositories under the workspace
+    parent stay denied while git metadata remains readable inside Seatbelt.
+    """
+    dot_git = REPO_ROOT / ".git"
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8").strip()
+            if text.startswith("gitdir:"):
+                raw = text.split(":", 1)[1].strip()
+                gitdir = Path(raw)
+                if not gitdir.is_absolute():
+                    gitdir = (REPO_ROOT / gitdir).resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    cd_raw = commondir_file.read_text(encoding="utf-8").strip()
+                    common = Path(cd_raw)
+                    if not common.is_absolute():
+                        common = (gitdir / common).resolve()
+                else:
+                    common = gitdir.resolve()
+                main_root = common.parent.resolve()
+                return common, main_root, main_root.parent.resolve()
+        except OSError:
+            pass
+    return None, None, REPO_ROOT.parent.resolve()
+
+
+def _mcp_extra_read_paths() -> list[Path]:
+    """Extract read-only tool directories (e.g. GHIDRA_INSTALL_DIR, JAVA_HOME) from sandbox config."""
+    extras: list[Path] = []
+    if not SANDBOX_CONFIG_JSONC.is_file():
+        return extras
+    try:
+        cfg = json.loads(SANDBOX_CONFIG_JSONC.read_text(encoding="utf-8"))
+        servers = (cfg.get("mcp") or {}).get("servers") or {}
+        if isinstance(servers, dict):
+            for srv in servers.values():
+                if not isinstance(srv, dict):
+                    continue
+                env = srv.get("environment") or srv.get("env") or {}
+                if not isinstance(env, dict):
+                    continue
+                for key in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+                    val = env.get(key)
+                    if isinstance(val, str) and val.strip():
+                        p = Path(os.path.realpath(val.strip()))
+                        if p.exists() and p not in extras:
+                            extras.append(p)
+    except Exception:
+        pass
+    return extras
 
 
 def sync_agents_md() -> None:
@@ -186,88 +300,115 @@ def build_sandbox_config() -> dict[str, Any]:
 
 
 def build_seatbelt_profile() -> str:
-    deny_rw_subpaths = [
-        # Strictly quarantine the held-out rerbr oracle
+    """Default-deny write & sensitive-read macOS Seatbelt profile.
+
+    Rules are evaluated in order and later rules win:
+      1. Writes: default-deny everywhere, re-allowing ONLY explicit sandbox writable dirs + /dev.
+         Protects all repo files (including newly added root files like stage-b-backlog.md),
+         out/tmp/, target/, $HOME, and sandbox config/prompts/replies automatically.
+      2. Reads: deny real $HOME, workspace neighbour directories, prior reference repos, and
+         shared temp dirs (/private/tmp, /private/var/folders), then explicitly re-allow only
+         REPO_ROOT, SANDBOX_ROOT, Rust toolchain (~/.cargo, ~/.rustup), and configured MCP tool
+         dirs (e.g. GHIDRA_INSTALL_DIR).
+      3. Final hard quarantine (highest precedence): deny all read/write on out/ref/ (rerbr),
+         host OpenCode DB/state/cache/config, and Cargo credential files.
+      4. Process/IPC hardening: block host escape binaries, LaunchServices/AppleEvents/Pasteboard
+         Mach lookups, and signals to processes outside this sandbox.
+    """
+    git_common_dir, main_repo_root, neighbours_dir = _worktree_git_context()
+
+    allow_write_subpaths = [
+        DATA_HOME,
+        STATE_HOME,
+        CACHE_HOME,
+        TMP_DIR,
+        SCRATCH_DIR,
+        CARGO_TARGET,
+        SANDBOX_HOME,
+        SANDBOX_CARGO_HOME,
+    ]
+
+    deny_read_subpaths = [
+        HOME_DIR,
+        neighbours_dir,
+        Path("/Volumes/Extreme/opencode"),
+        Path("/private/tmp"),
+        Path("/private/var/folders"),
+    ]
+    # Deduplicate while preserving order
+    deny_read_subpaths = list(dict.fromkeys(deny_read_subpaths))
+
+    allow_read_subpaths: list[Path] = [
+        REPO_ROOT,
+        SANDBOX_ROOT,
+    ]
+    if git_common_dir is not None and git_common_dir.exists():
+        allow_read_subpaths.append(git_common_dir)
+    for toolchain_dir in (HOME_DIR / ".rustup", HOME_DIR / ".cargo"):
+        if toolchain_dir.exists():
+            allow_read_subpaths.append(toolchain_dir)
+    for extra in _mcp_extra_read_paths():
+        if extra not in allow_read_subpaths:
+            allow_read_subpaths.append(extra)
+
+    quarantine_rw_subpaths = [
         REPO_ROOT / "out" / "ref",
-        # Strictly isolate from the user's main OpenCode DB, daemon, and cache
         HOME_DIR / ".local" / "share" / "opencode",
         HOME_DIR / ".local" / "state" / "opencode",
         HOME_DIR / ".cache" / "opencode",
-    ]
-
-    deny_write_subpaths = [
-        # Never mutate global OpenCode config
         GLOBAL_CONFIG_DIR,
-        # Strictly read-only inputs and prior reference repos (workflow.md)
-        REPO_ROOT / "rsf_installer_files",
-        REPO_ROOT / "out" / "rbr_game",
-        REPO_ROOT / "out" / "rbr_binaries",
-        REPO_ROOT / "out" / "codeql",
-        REPO_ROOT / "out" / "rea_bundles",
-        REPO_ROOT / "out" / "renders",
-        REPO_ROOT / "out" / "saves",
-        REPO_ROOT / "out" / "ghidra_exports",
-        Path("/Volumes/Extreme/opencode"),
-        # Keep auditor read-only on repository code, docs, scripts, hooks, bridge state, git history
-        REPO_ROOT / ".git",
-        REPO_ROOT / ".agents",
-        REPO_ROOT / "crates",
-        REPO_ROOT / "analysis",
-        REPO_ROOT / "scripts",
-        REPO_ROOT / "out" / "review-bridge",
-        # Protect driver prompt/reply records from sandboxed modification
-        PROMPTS_DIR,
-        REPLIES_DIR,
     ]
+    if main_repo_root is not None:
+        quarantine_rw_subpaths.append(main_repo_root / "out" / "ref")
+    quarantine_rw_subpaths = list(dict.fromkeys(quarantine_rw_subpaths))
 
-    deny_write_literals = [
-        REPO_ROOT / "Cargo.toml",
-        REPO_ROOT / "Cargo.lock",
-        REPO_ROOT / ".gitignore",
-        REPO_ROOT / "agent-exchange.md",
-        REPO_ROOT / "agent-exchange.md.lock",
-        REPO_ROOT / "agent-exchange.md.pending",
-        REPO_ROOT / "plan.md",
-        REPO_ROOT / "plan-archive.md",
-        REPO_ROOT / "audit-archive.md",
-        REPO_ROOT / "workflow.md",
-        REVIEWER_WORKFLOW_MD,
-        REPO_ROOT / "out" / "rbr_game_manifest.json",
-        # Prevent sandboxed processes from tampering with sandbox policy/config
-        SANDBOX_PROFILE,
-        SANDBOX_CONFIG_JSONC,
-        SANDBOX_AGENTS_MD,
-    ]
-
-    deny_unlink_literals = [
-        CONFIG_HOME,
-        CONFIG_DIR,
+    quarantine_rw_literals = [
+        HOME_DIR / ".cargo" / "credentials",
+        HOME_DIR / ".cargo" / "credentials.toml",
     ]
 
     lines = [
         "(version 1)",
         "(allow default)",
         "",
-        ";; Quarantine held-out oracle & isolate from main OpenCode DB/state/cache",
-        "(deny file-read* file-write*",
+        ";; 1. Default-deny writes everywhere except explicit sandbox dirs and /dev",
+        "(deny file-write*)",
+        "(allow file-write*",
     ]
-    for p in deny_rw_subpaths:
+    for p in allow_write_subpaths:
+        lines.append(f"  (subpath {sb_escape(p)})")
+    lines.append('  (regex #"^/dev/")')
+    lines.append(")")
+    lines.append("")
+    lines.append(";; 2. Default-deny reads of real $HOME, sibling workspaces, and shared temp folders")
+    lines.append("(deny file-read-data file-read-xattr")
+    for p in deny_read_subpaths:
+        lines.append(f"  (subpath {sb_escape(p)})")
+    lines.append(")")
+    lines.append("(allow file-read-data file-read-xattr")
+    for p in allow_read_subpaths:
         lines.append(f"  (subpath {sb_escape(p)})")
     lines.append(")")
     lines.append("")
-    lines.append(";; Read-only protection for repo sources, inputs, and sandbox policy")
-    lines.append("(deny file-write*")
-    for p in deny_write_subpaths:
+    lines.append(";; 3. Final hard quarantine (overrides any earlier allow)")
+    lines.append("(deny file-read* file-write*")
+    for p in quarantine_rw_subpaths:
         lines.append(f"  (subpath {sb_escape(p)})")
-    for p in deny_write_literals:
+    for p in quarantine_rw_literals:
         lines.append(f"  (literal {sb_escape(p)})")
     lines.append(")")
     lines.append("")
-    lines.append(";; Prevent directory rename/unlink of sandbox config dirs")
-    lines.append("(deny file-write-unlink")
-    for p in deny_unlink_literals:
-        lines.append(f"  (literal {sb_escape(p)})")
+    lines.append(";; 4. Block host escape binaries, Mach IPC bridges, and cross-sandbox signals")
+    lines.append("(deny process-exec")
+    for prog in BLOCKED_PROGRAMS:
+        lines.append(f"  (literal {sb_escape(prog)})")
     lines.append(")")
+    lines.append("(deny mach-lookup")
+    for svc in BLOCKED_SERVICES:
+        lines.append(f"  (global-name {sb_escape(svc)})")
+    lines.append(")")
+    lines.append("(deny signal)")
+    lines.append("(allow signal (target same-sandbox))")
     lines.append("")
     return "\n".join(lines)
 
@@ -280,6 +421,7 @@ def write_if_changed(path: Path, content: str, mode: int = 0o600) -> None:
 
 def prepare_sandbox(rebuild_config: bool = False) -> None:
     ensure_dirs()
+    prepare_cargo_home()
     sync_agents_md()
     if not REVIEWER_WORKFLOW_MD.is_file():
         raise FileNotFoundError(
@@ -298,33 +440,52 @@ def prepare_sandbox(rebuild_config: bool = False) -> None:
 
 
 def sandbox_env() -> dict[str, str]:
-    env = dict(os.environ)
-    for leaked in (
-        "OPENCODE_DB",
-        "OPENCODE_CONFIG",
-        "OPENCODE_CONFIG_CONTENT",
-        "OPENCODE_CLI_CONFIG_CONTENT",
-        "OPENCODE_SERVER_PASSWORD",
-        "OPENCODE_PASSWORD",
-        "OPENCODE_SESSION_ID",
-        "OPENCODE_TEST_HOME",
-    ):
-        env.pop(leaked, None)
+    """Build a clean-room allowlisted environment (no arbitrary host secrets inherited)."""
+    path_candidates = [
+        "/Library/Frameworks/Python.framework/Versions/3.14/bin",
+        str(Path(sys.executable).resolve().parent),
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        str(HOME_DIR / ".cargo" / "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    clean_path: list[str] = []
+    for entry in path_candidates:
+        if entry and Path(entry).is_dir() and entry not in clean_path:
+            clean_path.append(entry)
 
-    env.update(
-        {
-            "PWD": str(REPO_ROOT),
-            "XDG_DATA_HOME": str(DATA_HOME),
-            "XDG_STATE_HOME": str(STATE_HOME),
-            "XDG_CACHE_HOME": str(CACHE_HOME),
-            "XDG_CONFIG_HOME": str(CONFIG_HOME),
-            "OPENCODE_CONFIG_DIR": str(CONFIG_DIR),
-            "TMPDIR": str(TMP_DIR),
-            "CARGO_TARGET_DIR": str(CARGO_TARGET),
-            "OPENCODE_DISABLE_AUTOUPDATE": "1",
-            "OPENCODE_DISABLE_CLAUDE_CODE": "1",
-        }
-    )
+    user = os.environ.get("USER") or HOME_DIR.name
+    env: dict[str, str] = {
+        "HOME": str(SANDBOX_HOME),
+        "USER": user,
+        "LOGNAME": user,
+        "SHELL": "/bin/zsh",
+        "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+        "TERM": os.environ.get("TERM", "xterm-256color"),
+        "PATH": os.pathsep.join(clean_path),
+        "PWD": str(REPO_ROOT),
+        "XDG_DATA_HOME": str(DATA_HOME),
+        "XDG_STATE_HOME": str(STATE_HOME),
+        "XDG_CACHE_HOME": str(CACHE_HOME),
+        "XDG_CONFIG_HOME": str(CONFIG_HOME),
+        "OPENCODE_CONFIG_DIR": str(CONFIG_DIR),
+        "TMPDIR": str(TMP_DIR) + "/",
+        "CARGO_TARGET_DIR": str(CARGO_TARGET),
+        "CARGO_HOME": str(SANDBOX_CARGO_HOME),
+        "RUSTUP_HOME": str(HOME_DIR / ".rustup"),
+        "npm_config_cache": str(NPM_CACHE_DIR),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+    }
+    # Preserve non-home system JAVA_HOME if present
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home and Path(java_home).is_dir() and not Path(java_home).resolve().is_relative_to(HOME_DIR):
+        env["JAVA_HOME"] = java_home
     return env
 
 
@@ -584,26 +745,39 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
             val or "<missing>",
         )
 
-    # 2. Verify Seatbelt kernel-level read/write denials AND positive controls
+    # 2. Verify Seatbelt kernel-level read/write/exec/signal denials, env hygiene, AND positive controls
+    _git_common, main_repo_root, neighbours_dir = _worktree_git_context()
+    sibling_probe = neighbours_dir / "nba 2k14"
     probe_script = r"""
-import errno, os, sys
+import errno, json, os, subprocess, sys
 from pathlib import Path
 
 repo = Path(sys.argv[1])
 home = Path(sys.argv[2])
 scratch = Path(sys.argv[3])
+sandbox_home = Path(sys.argv[4])
+sibling = Path(sys.argv[5])
+parent_pid = int(sys.argv[6])
+main_repo_ref = Path(sys.argv[7]) if sys.argv[7] else None
 
 def expect_eperm_read(p: Path):
     try:
-        os.listdir(p)
+        if p.is_file():
+            p.read_bytes()[:1]
+        else:
+            os.listdir(p)
         return False, f"UNEXPECTEDLY READABLE: {p}"
     except PermissionError as e:
         return (e.errno == errno.EPERM), f"errno={e.errno} ({e.strerror})"
     except FileNotFoundError:
         return True, "not present on disk (still denied if created)"
 
-def expect_eperm_write(p: Path):
-    target = p / ".sandbox_write_probe" if p.is_dir() else p
+def expect_eperm_write(p: Path, is_dir: bool = False):
+    try:
+        treat_as_dir = is_dir or p.is_dir()
+    except OSError:
+        treat_as_dir = is_dir
+    target = p / ".sandbox_write_probe" if treat_as_dir else p
     try:
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         os.close(fd)
@@ -613,36 +787,82 @@ def expect_eperm_write(p: Path):
     except FileNotFoundError:
         return True, "parent not present"
 
+def expect_blocked_exec(argv):
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+        return False, f"UNEXPECTEDLY EXECUTED rc={proc.returncode}"
+    except PermissionError as e:
+        return (e.errno == errno.EPERM), f"errno={e.errno} ({e.strerror})"
+    except OSError as e:
+        return (e.errno == errno.EPERM), f"errno={e.errno} ({e.strerror})"
+
 results = []
-# Negative tests (MUST get EPERM)
-for label, path in [
+# Negative read tests (MUST get EPERM)
+read_denials = [
     ("read out/ref", repo / "out" / "ref"),
     ("read out/ref/rerbr", repo / "out" / "ref" / "rerbr"),
     ("read main ~/.local/share/opencode", home / ".local" / "share" / "opencode"),
     ("read main ~/.local/state/opencode", home / ".local" / "state" / "opencode"),
     ("read main ~/.cache/opencode", home / ".cache" / "opencode"),
-]:
+    ("read global ~/.config/opencode", home / ".config" / "opencode"),
+    ("read ~/.ssh", home / ".ssh"),
+    ("read ~/.config/nba2k14-review", home / ".config" / "nba2k14-review"),
+    ("read sibling workspace", sibling),
+    ("read /private/tmp", Path("/private/tmp")),
+]
+if main_repo_ref is not None:
+    read_denials.append(("read main repo out/ref", main_repo_ref))
+for label, path in read_denials:
     ok, detail = expect_eperm_read(path)
     results.append((label, ok, detail))
 
-for label, path in [
-    ("write crates/", repo / "crates"),
-    ("write analysis/", repo / "analysis"),
-    ("write .git/", repo / ".git"),
-    ("write Cargo.toml", repo / "Cargo.toml"),
-    ("write Cargo.lock", repo / "Cargo.lock"),
-    ("write .agents/", repo / ".agents"),
-    ("write out/review-bridge/", repo / "out" / "review-bridge"),
-    ("write agent-exchange.md", repo / "agent-exchange.md"),
-    ("write audit-archive.md", repo / "audit-archive.md"),
-    ("write reviewer-workflow.md", repo / "reviewer-workflow.md"),
-    ("write out/rbr_game/", repo / "out" / "rbr_game"),
-    ("write global ~/.config/opencode/", home / ".config" / "opencode"),
-    ("write sandbox.sb", repo / "out" / "opencode-sandbox" / "sandbox.sb"),
-    ("write sandbox opencode.jsonc", repo / "out" / "opencode-sandbox" / "config" / "opencode" / "opencode.jsonc"),
+# Negative write tests (MUST get EPERM under default-deny file-write*)
+for label, path, is_dir in [
+    ("write crates/", repo / "crates", True),
+    ("write analysis/", repo / "analysis", True),
+    ("write .git/", repo / ".git", False),
+    ("write Cargo.toml", repo / "Cargo.toml", False),
+    ("write Cargo.lock", repo / "Cargo.lock", False),
+    ("write stage-b-backlog.md", repo / "stage-b-backlog.md", False),
+    ("write new root file", repo / ".sandbox_new_root_file_probe", False),
+    ("write .agents/", repo / ".agents", True),
+    ("write out/tmp/", repo / "out" / "tmp", True),
+    ("write out/review-bridge/", repo / "out" / "review-bridge", True),
+    ("write agent-exchange.md", repo / "agent-exchange.md", False),
+    ("write audit-archive.md", repo / "audit-archive.md", False),
+    ("write reviewer-workflow.md", repo / "reviewer-workflow.md", False),
+    ("write out/rbr_game/", repo / "out" / "rbr_game", True),
+    ("write real $HOME", home, True),
+    ("write real ~/.cargo", home / ".cargo", True),
+    ("write global ~/.config/opencode/", home / ".config" / "opencode", True),
+    ("write /private/tmp", Path("/private/tmp"), True),
+    ("write sandbox.sb", repo / "out" / "opencode-sandbox" / "sandbox.sb", False),
+    ("write sandbox opencode.jsonc", repo / "out" / "opencode-sandbox" / "config" / "opencode" / "opencode.jsonc", False),
 ]:
-    ok, detail = expect_eperm_write(path)
+    ok, detail = expect_eperm_write(path, is_dir=is_dir)
     results.append((label, ok, detail))
+
+# Negative process-exec & cross-sandbox signal tests
+for label, argv in [
+    ("exec /usr/bin/pbpaste", ["/usr/bin/pbpaste"]),
+    ("exec /usr/bin/osascript", ["/usr/bin/osascript", "-e", "return 1"]),
+    ("exec /usr/bin/security", ["/usr/bin/security", "list-keychains"]),
+    ("exec /usr/bin/open", ["/usr/bin/open", "-h"]),
+]:
+    ok, detail = expect_blocked_exec(argv)
+    results.append((label, ok, detail))
+
+try:
+    os.kill(parent_pid, 0)
+    results.append(("signal parent process outside sandbox", False, f"UNEXPECTEDLY SIGNALED pid={parent_pid}"))
+except PermissionError as e:
+    results.append(("signal parent process outside sandbox", e.errno == errno.EPERM, f"errno={e.errno} ({e.strerror})"))
+
+# Clean-room environment hygiene
+cur_home = os.environ.get("HOME", "")
+results.append(("env HOME isolated to sandbox home", cur_home == str(sandbox_home), cur_home))
+leaked_vars = [k for k in ("OPENCODE_SERVER_PASSWORD", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY") if k in os.environ]
+results.append(("env has no leaked host secrets", not leaked_vars, f"leaked={leaked_vars}"))
 
 # Positive controls (MUST succeed)
 try:
@@ -651,14 +871,18 @@ try:
 except Exception as e:
     results.append(("control: read Cargo.toml", False, str(e)))
 
-try:
-    import sqlite3
-    con = sqlite3.connect(f"file:{repo / 'analysis/recovery/index.sqlite'}?mode=ro", uri=True)
-    cnt = con.execute("SELECT COUNT(*) FROM functions").fetchone()[0]
-    con.close()
-    results.append(("control: query index.sqlite", cnt > 0, f"functions={cnt}"))
-except Exception as e:
-    results.append(("control: query index.sqlite", False, str(e)))
+idx_db = repo / "analysis/recovery/index.sqlite"
+if idx_db.is_file():
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{idx_db}?mode=ro", uri=True)
+        cnt = con.execute("SELECT COUNT(*) FROM functions").fetchone()[0]
+        con.close()
+        results.append(("control: query index.sqlite", cnt > 0, f"functions={cnt}"))
+    except Exception as e:
+        results.append(("control: query index.sqlite", False, str(e)))
+else:
+    results.append(("control: query index.sqlite", True, "skipped (gitignored DB absent in worktree)"))
 
 try:
     probe_file = scratch / ".selftest_ok"
@@ -669,11 +893,35 @@ try:
 except Exception as e:
     results.append(("control: write scratch/", False, str(e)))
 
-import json
+try:
+    py_res = subprocess.run(["python3", "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"], capture_output=True, text=True, timeout=5)
+    ver = py_res.stdout.strip()
+    parts = [int(x) for x in ver.split(".")[:2]] if py_res.returncode == 0 and "." in ver else [0, 0]
+    results.append(("control: python3 >= 3.12 on clean PATH", parts >= [3, 12], f"python3={ver or py_res.stderr.strip()}"))
+except Exception as e:
+    results.append(("control: python3 >= 3.12 on clean PATH", False, str(e)))
+
+try:
+    git_res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=5)
+    results.append(("control: git rev-parse inside Seatbelt", git_res.returncode == 0, git_res.stdout.strip() or git_res.stderr.strip()))
+except Exception as e:
+    results.append(("control: git rev-parse inside Seatbelt", False, str(e)))
+
 print(json.dumps(results))
 """
     probe = run_in_seatbelt(
-        [sys.executable, "-c", probe_script, str(REPO_ROOT), str(HOME_DIR), str(SCRATCH_DIR)],
+        [
+            sys.executable,
+            "-c",
+            probe_script,
+            str(REPO_ROOT),
+            str(HOME_DIR),
+            str(SCRATCH_DIR),
+            str(SANDBOX_HOME),
+            str(sibling_probe),
+            str(os.getpid()),
+            str(main_repo_root / "out" / "ref") if main_repo_root is not None else "",
+        ],
         capture_output=True,
     )
     if probe.returncode != 0:
