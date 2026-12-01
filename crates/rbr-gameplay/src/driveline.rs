@@ -55,6 +55,27 @@ impl Default for DrivelineProjection {
     }
 }
 
+/// Incremental recorded-frame cursor for continuous replay driveline projection.
+///
+/// Commits state ONLY at consumed recorded frames (`frames[0..next_frame_idx]`) and derives each
+/// displayed pose ephemerally from that committed recorded-frame projection using one shared rule
+/// for both live playback and seek. Because intermediate render ticks never mutate recorded-frame
+/// state, live playback at any cadence (`10/20/30/60/120 Hz`, variable `dt`) is bit-for-bit
+/// identical to direct seek at the same timestamp.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplayDrivelineCursor {
+    /// Number of recorded frames folded so far (`0..=frames.len()`).
+    pub next_frame_idx: usize,
+    /// Committed driveline projection at `frames[next_frame_idx - 1]` (`None` before frame 0).
+    pub recorded_proj: Option<DrivelineProjection>,
+    /// Physics position of `frames[next_frame_idx - 1]`.
+    pub recorded_pos: Option<Vec3>,
+    /// Upcoming discontinuity frame index (`frames[next_frame_idx]`) if the previous display
+    /// sample forward-snapped (`t >= 0.5`) onto it, preventing duplicate TV camera resets when
+    /// `current_time_s` crosses that frame on the next tick.
+    pub snapped_ahead_idx: Option<usize>,
+}
+
 /// Ordered stage driveline polyline loaded from `.lbs` (primary) or `.trk` (fallback).
 #[derive(Debug, Clone)]
 pub struct DrivelineTrack {
@@ -474,6 +495,131 @@ impl DrivelineTrack {
             prev_pos = Vec3::from(f.car_origin_phys);
         }
         Some((proj, prev_pos))
+    }
+
+    /// Advances `cursor` to `current_time_s` over `frames` and derives the displayed driveline
+    /// projection for `(car_pos_phys, pose_flags)` using one unified recorded-frame fold and one
+    /// shared pure display-derivation rule for both live playback and seek.
+    ///
+    /// Returns `(displayed_proj, reanchored)` where `reanchored` signals the caller to snap
+    /// [`crate::TracksideTvCameraController::reset`].
+    #[must_use]
+    pub fn advance_replay_cursor(
+        &self,
+        frames: &[rbr_formats::replay::ReplayFrame],
+        current_time_s: f32,
+        car_pos_phys: Vec3,
+        pose_flags: u8,
+        cursor: &mut ReplayDrivelineCursor,
+        discontinuity: bool,
+    ) -> (DrivelineProjection, bool) {
+        let init_dist = self.samples.first().map_or(0.0, |s| s.distance_m);
+        let start_pos = frames
+            .first()
+            .map_or(Vec3::NAN, |f| Vec3::from(f.car_origin_phys));
+
+        // 1. Fold recorded frames `frames[0..hi]` monotonically (incrementally during forward live
+        //    playback; from 0 on seek/wrap/first frame).
+        let hi = frames.partition_point(|f| f.time_s <= current_time_s);
+        let must_reset = discontinuity
+            || cursor.recorded_proj.is_none()
+            || hi < cursor.next_frame_idx
+            || cursor.next_frame_idx > frames.len();
+        if must_reset {
+            *cursor = ReplayDrivelineCursor::default();
+        }
+
+        let mut reanchored = must_reset;
+        if hi > cursor.next_frame_idx {
+            let mut idx = cursor.next_frame_idx;
+            if idx == 0 {
+                let first_pos = Vec3::from(frames[0].car_origin_phys);
+                cursor.recorded_proj = Some(self.project_first_pass(first_pos, init_dist));
+                cursor.recorded_pos = Some(first_pos);
+                idx = 1;
+            }
+            let mut proj = cursor.recorded_proj.expect("initialized at idx == 0");
+            let mut prev_pos = cursor.recorded_pos.expect("initialized at idx == 0");
+            for (offset, f) in frames[idx..hi].iter().enumerate() {
+                let frame_idx = idx + offset;
+                let (next_proj, frame_reanchored) =
+                    self.step_replay_frame_projection(f, proj, prev_pos, start_pos, init_dist);
+                proj = next_proj;
+                if frame_reanchored && cursor.snapped_ahead_idx != Some(frame_idx) {
+                    reanchored = true;
+                }
+                prev_pos = Vec3::from(f.car_origin_phys);
+            }
+            cursor.recorded_proj = Some(proj);
+            cursor.recorded_pos = Some(prev_pos);
+            cursor.next_frame_idx = hi;
+            if cursor.snapped_ahead_idx.is_some_and(|s| s < hi) {
+                cursor.snapped_ahead_idx = None;
+            }
+        }
+
+        // 2. Pure display derivation from committed `(recorded_proj, recorded_pos)` — identical
+        //    across live playback and direct seek, never written back into `cursor.recorded_proj`.
+        let pose_reset_start =
+            (pose_flags & rbr_formats::replay::REPLAY_FLAG_RESET_TO_START) != 0;
+        let pose_reset_track =
+            (pose_flags & rbr_formats::replay::REPLAY_FLAG_RESET_ON_TRACK) != 0;
+
+        let Some(rec_proj) = cursor.recorded_proj else {
+            return (self.project_first_pass(car_pos_phys, init_dist), true);
+        };
+        let rec_pos = cursor.recorded_pos.unwrap_or(car_pos_phys);
+        let display_move = if rec_pos.is_finite() && car_pos_phys.is_finite() {
+            (car_pos_phys - rec_pos).length()
+        } else {
+            0.0
+        };
+
+        let snapped_ahead = hi < frames.len()
+            && (pose_reset_start || pose_reset_track || display_move > 25.0)
+            && {
+                let next_pos = Vec3::from(frames[hi].car_origin_phys);
+                next_pos.is_finite()
+                    && car_pos_phys.is_finite()
+                    && (car_pos_phys - next_pos).length() < 1e-3
+            };
+
+        let (displayed, display_reanchored) = if pose_reset_start {
+            (self.project_first_pass(car_pos_phys, init_dist), true)
+        } else if pose_reset_track {
+            (self.project_on_track_recovery(car_pos_phys, rec_proj), true)
+        } else if display_move > 25.0 {
+            (
+                self.reanchor_after_unflagged_jump(car_pos_phys, rec_proj, start_pos, init_dist),
+                true,
+            )
+        } else if display_move <= 1e-4 {
+            (rec_proj, false)
+        } else {
+            let max_back = (display_move * 2.5 + 8.0).clamp(8.0, 25.0);
+            let max_fwd = (display_move * 2.5 + 12.0).clamp(12.0, 35.0);
+            (
+                self.project_continuous(car_pos_phys, rec_proj, max_back, max_fwd),
+                false,
+            )
+        };
+
+        if snapped_ahead {
+            if cursor.snapped_ahead_idx != Some(hi) {
+                reanchored = true;
+                cursor.snapped_ahead_idx = Some(hi);
+            }
+        } else if display_reanchored && !must_reset {
+            let same_reset_frame = hi > 0
+                && cursor.next_frame_idx == hi
+                && display_move <= 25.0
+                && (frames[hi - 1].is_reset_to_start() || frames[hi - 1].is_reset_on_track());
+            if !same_reset_frame {
+                reanchored = true;
+            }
+        }
+
+        (displayed, reanchored)
     }
 
     /// Projects an on-track recovery pose (`pos_phys`, e.g. Call for Help or spectator reset)

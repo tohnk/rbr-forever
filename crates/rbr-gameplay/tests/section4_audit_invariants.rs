@@ -574,6 +574,45 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
                     saw_reanchor && (step_proj.distance_m - proj.distance_m).abs() < 1e-4,
                     "step_replay_frame_projection must match project_replay_frames_continuous and flag reanchor"
                 );
+                // `advance_replay_cursor` live incremental playback across 10/30/60 Hz must match
+                // direct seek bit-for-bit at every timestamp (and never mutate recorded history).
+                for &dt in &[0.10_f32, 1.0 / 30.0, 1.0 / 60.0] {
+                    let mut live_cur = rbr_gameplay::ReplayDrivelineCursor::default();
+                    let mut seek_cur = rbr_gameplay::ReplayDrivelineCursor::default();
+                    let mut cur_t = (cfh_t - 0.15).max(0.0);
+                    let mut first = true;
+                    while cur_t <= cfh_t + 0.01 {
+                        let f_idx = frames
+                            .partition_point(|f| f.time_s <= cur_t)
+                            .saturating_sub(1);
+                        let pos = Vec3::from(frames[f_idx].car_origin_phys);
+                        let fl = frames[f_idx].flags;
+                        let (lp, _) = bergheim_dl.advance_replay_cursor(
+                            &frames,
+                            cur_t,
+                            pos,
+                            fl,
+                            &mut live_cur,
+                            first,
+                        );
+                        let (sp, _) = bergheim_dl.advance_replay_cursor(
+                            &frames,
+                            cur_t,
+                            pos,
+                            fl,
+                            &mut seek_cur,
+                            true,
+                        );
+                        assert!(
+                            (lp.distance_m - sp.distance_m).abs() < 1e-5,
+                            "advance_replay_cursor live ({:.5}) vs seek ({:.5}) must be identical at dt={dt} t={cur_t:.4}",
+                            lp.distance_m,
+                            sp.distance_m
+                        );
+                        first = false;
+                        cur_t += dt;
+                    }
+                }
             }
         }
     }

@@ -21,7 +21,9 @@ pub use deterministic_replay::{
     DeterministicRunSummary, simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 
-pub use driveline::{DrivelineProjection, DrivelineSample, DrivelineTrack};
+pub use driveline::{
+    DrivelineProjection, DrivelineSample, DrivelineTrack, ReplayDrivelineCursor,
+};
 pub use pacenotes::{HudPaceNote, PaceNoteScheduler, PaceNoteTrigger};
 pub use rally::{
     AiBulletinKind, AiStageBulletin, CHAMPIONSHIP_POINTS, HotseatDriver, HotseatMode,

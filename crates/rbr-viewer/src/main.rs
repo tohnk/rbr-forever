@@ -45,10 +45,10 @@ use rbr_formats::replay::{
 use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
-    BannerKind, DeterministicReplayConfig, DrivelineProjection, DrivelineTrack, ReplayPlayer,
-    ReplayPose, ReplayRecorder, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
-    TracksideTvCameraController, UdpTelemetryBroadcaster, format_stage_time,
-    simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
+    BannerKind, DeterministicReplayConfig, DrivelineProjection, DrivelineTrack,
+    ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder, SchoolTriggerSession,
+    StageEvent, StagePhase, StageSession, TracksideTvCameraController, UdpTelemetryBroadcaster,
+    format_stage_time, simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -408,7 +408,7 @@ struct ReplayRig {
     player: ReplayPlayer,
     driveline: DrivelineTrack,
     tv_driveline_proj: Option<DrivelineProjection>,
-    prev_tv_car_pos_phys: Option<Vec3>,
+    tv_driveline_cursor: ReplayDrivelineCursor,
     tv_cam: TracksideTvCameraController,
     audio: Option<AudioEngine>,
     surface_db: SurfaceDatabase,
@@ -1308,7 +1308,7 @@ fn build_replay_scene_from_recording(
             player: ReplayPlayer::new(rec, true),
             driveline,
             tv_driveline_proj: None,
-            prev_tv_car_pos_phys: None,
+            tv_driveline_cursor: ReplayDrivelineCursor::default(),
             tv_cam,
             audio,
             surface_db: SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default(),
@@ -2188,17 +2188,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let aspect = cli.width as f32 / cli.height.max(1) as f32;
             let cam = if cli.tv_cam {
                 let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
-                let mut proj_slot = None;
-                let mut prev_pos_slot = None;
-                let (proj, _) = advance_replay_tv_projection(
-                    &rrig.driveline,
+                let mut cursor = ReplayDrivelineCursor::default();
+                let (proj, _) = rrig.driveline.advance_replay_cursor(
                     &rrig.player.recording.frames,
-                    0.0,
                     mid_t,
                     car_pos_phys,
                     pose.frame.flags,
-                    &mut proj_slot,
-                    &mut prev_pos_slot,
+                    &mut cursor,
                     true,
                 );
                 let dist_m = proj.distance_m;
@@ -2691,130 +2687,6 @@ struct ViewerApp {
     prev_cam_eye: Option<Vec3>,
     last_frame: Instant,
     last_title_update: Instant,
-}
-
-/// Advances continuous lap-aware driveline projection for replay TV cameras while honoring
-/// explicit pose-reset markers (`REPLAY_FLAG_RESET_TO_START` / `REPLAY_FLAG_RESET_ON_TRACK`,
-/// including short `< 25 m` start respawns) and preserving the active lap/arc across on-track
-/// Call-for-Help recoveries (e.g. Bergheim Lap 2) during both live playback and seek/loop.
-///
-/// Returns `(projection, reanchored)` where `reanchored` is `true` on seek/wrap or pose reset so
-/// the caller can snap [`TracksideTvCameraController::reset`].
-#[allow(clippy::too_many_arguments)]
-fn advance_replay_tv_projection(
-    driveline: &DrivelineTrack,
-    frames: &[rbr_formats::replay::ReplayFrame],
-    prev_time_s: f32,
-    current_time_s: f32,
-    car_pos_phys: Vec3,
-    pose_flags: u8,
-    prev_proj: &mut Option<DrivelineProjection>,
-    prev_car_pos: &mut Option<Vec3>,
-    discontinuity: bool,
-) -> (DrivelineProjection, bool) {
-    let init_dist = driveline.samples().first().map_or(0.0, |s| s.distance_m);
-    let start_pos = frames
-        .first()
-        .map_or(Vec3::NAN, |f| Vec3::from(f.car_origin_phys));
-    let pose_reset_start = (pose_flags & rbr_formats::replay::REPLAY_FLAG_RESET_TO_START) != 0;
-    let pose_reset_track = (pose_flags & rbr_formats::replay::REPLAY_FLAG_RESET_ON_TRACK) != 0;
-
-    let project_on_track_reset = |pos: Vec3, prev: Option<DrivelineProjection>| match prev {
-        Some(p) => driveline.project_on_track_recovery(pos, p),
-        None => driveline.project(pos, None),
-    };
-
-    if discontinuity || prev_proj.is_none() {
-        let prefix = driveline.project_replay_frames_continuous(frames, current_time_s, init_dist);
-        let proj = if pose_reset_start {
-            driveline.project_first_pass(car_pos_phys, init_dist)
-        } else if pose_reset_track {
-            project_on_track_reset(car_pos_phys, prefix.map(|(p, _)| p))
-        } else if let Some((prev, lp)) = prefix {
-            if lp.is_finite() && car_pos_phys.is_finite() && (car_pos_phys - lp).length() > 25.0 {
-                driveline.reanchor_after_unflagged_jump(car_pos_phys, prev, start_pos, init_dist)
-            } else {
-                driveline.project_continuous(car_pos_phys, prev, 15.0, 25.0)
-            }
-        } else {
-            driveline.project_first_pass(car_pos_phys, init_dist)
-        };
-        *prev_proj = Some(proj);
-        *prev_car_pos = Some(car_pos_phys);
-        return (proj, true);
-    }
-
-    // Step through every recorded frame crossed inside `(prev_time_s, current_time_s]` using the
-    // exact same `DrivelineTrack::step_replay_frame_projection` rule used by seek so low-FPS /
-    // fast-forward playback (e.g. 10 Hz stepping across a 25.3 m adjacent recorded jump whose net
-    // 10 Hz displacement is < 25 m) always matches 30 Hz playback and direct seek.
-    let mut proj = prev_proj.expect("handled prev_proj.is_none() above");
-    let mut cursor_pos = prev_car_pos.unwrap_or(car_pos_phys);
-    let mut reanchored = false;
-
-    if current_time_s > prev_time_s && !frames.is_empty() {
-        let lo = frames.partition_point(|f| f.time_s <= prev_time_s);
-        let hi = frames.partition_point(|f| f.time_s <= current_time_s);
-        for (offset, f) in frames[lo..hi].iter().enumerate() {
-            let f_pos = Vec3::from(f.car_origin_phys);
-            // If the first crossed frame jumped >25 m from `frames[lo - 1]` and the previous tick
-            // had not already snapped forward onto `f_pos`, compare against `frames[lo - 1]` so an
-            // interpolated prior sample cannot mask the recorded adjacent jump.
-            let step_prev_pos = if offset == 0 && lo > 0 {
-                let adj_prev = Vec3::from(frames[lo - 1].car_origin_phys);
-                let already_snapped = f_pos.is_finite()
-                    && cursor_pos.is_finite()
-                    && (f_pos - cursor_pos).length() < 1.0;
-                let adj_jump = f_pos.is_finite()
-                    && adj_prev.is_finite()
-                    && (f_pos - adj_prev).length() > 25.0;
-                if !already_snapped && adj_jump {
-                    adj_prev
-                } else {
-                    cursor_pos
-                }
-            } else {
-                cursor_pos
-            };
-            let (next_proj, frame_reanchored) = driveline.step_replay_frame_projection(
-                f,
-                proj,
-                step_prev_pos,
-                start_pos,
-                init_dist,
-            );
-            proj = next_proj;
-            reanchored |= frame_reanchored;
-            if f_pos.is_finite() {
-                cursor_pos = f_pos;
-            }
-        }
-    }
-
-    // Apply the final displayed pose (handles sub-frame interpolation as well as `t >= 0.5`
-    // forward-snap onto the next discontinuity frame `frames[hi]`).
-    let final_move = if cursor_pos.is_finite() && car_pos_phys.is_finite() {
-        (car_pos_phys - cursor_pos).length()
-    } else {
-        0.0
-    };
-    let proj = if pose_reset_start {
-        reanchored = true;
-        driveline.project_first_pass(car_pos_phys, init_dist)
-    } else if pose_reset_track {
-        reanchored = true;
-        driveline.project_on_track_recovery(car_pos_phys, proj)
-    } else if final_move > 25.0 {
-        reanchored = true;
-        driveline.reanchor_after_unflagged_jump(car_pos_phys, proj, start_pos, init_dist)
-    } else {
-        let max_back = (final_move * 2.5 + 8.0).clamp(8.0, 25.0);
-        let max_fwd = (final_move * 2.5 + 12.0).clamp(12.0, 35.0);
-        driveline.project_continuous(car_pos_phys, proj, max_back, max_fwd)
-    };
-    *prev_proj = Some(proj);
-    *prev_car_pos = Some(car_pos_phys);
-    (proj, reanchored)
 }
 
 /// Applies the transactional outcome of a `MenuCommand::LaunchDrive` build, committing the staged
@@ -3343,7 +3215,7 @@ impl ViewerApp {
             rrig.prev_replay_pos_r = None;
             rrig.replay_just_seeked = true;
             rrig.tv_driveline_proj = None;
-            rrig.prev_tv_car_pos_phys = None;
+            rrig.tv_driveline_cursor = ReplayDrivelineCursor::default();
             rrig.tv_cam.reset();
             let init_gear = rrig
                 .player
@@ -3435,20 +3307,19 @@ impl ViewerApp {
                     rrig.tv_cam.reset();
                 }
 
-                // Keep continuous lap-aware driveline projection updated across camera modes,
-                // re-anchoring cleanly on seek/wrap or recorded pose teleports (`0x40` respawn).
+                // Keep continuous lap-aware driveline projection updated across camera modes via
+                // one committed recorded-frame cursor + pure display derivation shared identically
+                // by live playback and seek/wrap.
                 let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
-                let (proj, reanchored) = advance_replay_tv_projection(
-                    &rrig.driveline,
+                let (proj, reanchored) = rrig.driveline.advance_replay_cursor(
                     &rrig.player.recording.frames,
-                    rrig.prev_replay_time_s,
                     pose.frame.time_s,
                     car_pos_phys,
                     pose.frame.flags,
-                    &mut rrig.tv_driveline_proj,
-                    &mut rrig.prev_tv_car_pos_phys,
+                    &mut rrig.tv_driveline_cursor,
                     discontinuity,
                 );
+                rrig.tv_driveline_proj = Some(proj);
                 if reanchored && !discontinuity {
                     self.prev_cam_eye = None;
                     rrig.tv_cam.reset();
@@ -9673,7 +9544,7 @@ mod tests {
                 player: rbr_gameplay::ReplayPlayer::new(rec, false),
                 driveline: dl,
                 tv_driveline_proj: None,
-                prev_tv_car_pos_phys: None,
+                tv_driveline_cursor: rbr_gameplay::ReplayDrivelineCursor::default(),
                 tv_cam,
                 audio: None,
                 surface_db: rbr_physics::SurfaceDatabase::default(),
@@ -10346,6 +10217,142 @@ mod tests {
                     "Bergheim legacy 10 Hz ({d_10hz:.3} m) and direct seek ({d_seek:.3} m) must agree"
                 );
             }
+
+            // (B4) Bergheim off-road bend-cut (`d = 675 m -> [-396.439, -423.746, 66.444] -> 705 m`)
+            //      across cameras `39118 -> 39119`: proves exact bit-for-bit live-vs-seek parity
+            //      across ALL 5 cadences (`10, 20, 30, 60, 120 Hz`) at EVERY render tick, including
+            //      ticks where a mismatched `25 m` vs `13 m` final projection window would cause a
+            //      `63.565 m` camera eye discrepancy!
+            {
+                let (p_675, _) = berg_dl.sample_at_distance(675.0).unwrap();
+                let (p_705, _) = berg_dl.sample_at_distance(705.0).unwrap();
+                let p_cut_mid = glam::Vec3::new(-396.439_45, -423.746_25, 66.444_42 - 0.45);
+                let mut f_cut = Vec::new();
+                let mut t = 0.0_f32;
+                let mut d = init_d;
+                while d < 675.0 {
+                    f_cut.push(frame_at(t, berg_dl.sample_at_distance(d).unwrap().0, 48.0, 0));
+                    d = (d + 5.0).min(675.0);
+                    t += 1.0 / 30.0;
+                }
+                let cut_start_t = t;
+                // Step smoothly at ~0.44 m per 30 Hz frame (~47.5 km/h) from `p_675` through
+                // `p_cut_mid` and out to `p_705`.
+                for &(a, b) in &[(p_675, p_cut_mid), (p_cut_mid, p_705)] {
+                    let seg_steps = ((a.distance(b) / 0.44).ceil() as usize).max(1);
+                    for s in 1..=seg_steps {
+                        let frac = s as f32 / seg_steps as f32;
+                        f_cut.push(frame_at(t, a.lerp(b, frac), 47.4, 0));
+                        t += 1.0 / 30.0;
+                    }
+                }
+                let cut_end_t = t - 1.0 / 30.0;
+                let rec_cut = rbr_formats::replay::ReplayRecording {
+                    header: rbr_formats::replay::ReplayHeader {
+                        stage_spec: "Maps/151-Bergheim/track-151_O".to_string(),
+                        car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                        physics_pack: "default".to_string(),
+                        stage_time_s: cut_end_t,
+                        penalties_s: 0.0,
+                        sample_hz: 30.0,
+                    },
+                    frames: f_cut,
+                };
+
+                // Precondition: confirm this trajectory genuinely crosses the critical bend where
+                // a mismatched `(15, 25)` vs `(8, 13)` window causes a >10 m arc & >40 m camera
+                // split (catching any future reintroduction of asymmetric live vs seek windows!).
+                let mut saw_sensitive_tick = false;
+                let mut pre_cursor = rbr_gameplay::ReplayDrivelineCursor::default();
+                let mut ref_tv = rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(
+                    Some(&berg_dls),
+                    &berg_dl,
+                );
+                let mut probe_t = cut_start_t;
+                while probe_t <= cut_end_t {
+                    let sample = rec_cut.sample_at(probe_t).unwrap();
+                    let pos = glam::Vec3::from(sample.car_origin_phys);
+                    let (disp, _) = berg_dl.advance_replay_cursor(
+                        &rec_cut.frames,
+                        probe_t,
+                        pos,
+                        sample.flags,
+                        &mut pre_cursor,
+                        false,
+                    );
+                    if let Some(rec_p) = pre_cursor.recorded_proj {
+                        let wide = berg_dl.project_continuous(pos, rec_p, 15.0, 25.0);
+                        if (wide.distance_m - disp.distance_m).abs() > 10.0 {
+                            ref_tv.reset();
+                            let tv_disp = ref_tv.evaluate(disp.distance_m, pos, glam::Vec3::ZERO, 0.0);
+                            ref_tv.reset();
+                            let tv_wide = ref_tv.evaluate(wide.distance_m, pos, glam::Vec3::ZERO, 0.0);
+                            if tv_disp.active_cam_id != tv_wide.active_cam_id
+                                && tv_disp.eye_render.distance(tv_wide.eye_render) > 40.0
+                            {
+                                saw_sensitive_tick = true;
+                                break;
+                            }
+                        }
+                    }
+                    probe_t += 0.05;
+                }
+                assert!(
+                    saw_sensitive_tick,
+                    "B4 precondition: Bergheim curve-cut trajectory must exercise the 39118/39119 window-sensitive region"
+                );
+
+                // Verify live playback vs direct seek agree bit-for-bit across all 5 cadences!
+                let mut seek_app =
+                    make_replay_app("track-151_O", berg_dl.clone(), &berg_dls, rec_cut.clone());
+                for &hz in &[10.0_f32, 20.0, 30.0, 60.0, 120.0] {
+                    let dt = 1.0 / hz;
+                    let mut live_app =
+                        make_replay_app("track-151_O", berg_dl.clone(), &berg_dls, rec_cut.clone());
+                    {
+                        let rrig = live_app.replay_rig.as_mut().unwrap();
+                        rrig.player.time_s = cut_start_t;
+                        rrig.replay_just_seeked = true;
+                    }
+                    live_app.update_frame(0.0);
+                    while live_app.replay_rig.as_ref().unwrap().player.time_s + dt < cut_end_t {
+                        live_app.update_frame(dt);
+                        let now_t = live_app.replay_rig.as_ref().unwrap().player.time_s;
+                        let live_d = live_app
+                            .replay_rig
+                            .as_ref()
+                            .unwrap()
+                            .tv_driveline_proj
+                            .unwrap()
+                            .distance_m;
+                        let live_eye = live_app.camera.eye;
+
+                        {
+                            let srig = seek_app.replay_rig.as_mut().unwrap();
+                            srig.player.time_s = now_t;
+                            srig.replay_just_seeked = true;
+                        }
+                        seek_app.update_frame(0.0);
+                        let seek_d = seek_app
+                            .replay_rig
+                            .as_ref()
+                            .unwrap()
+                            .tv_driveline_proj
+                            .unwrap()
+                            .distance_m;
+                        let seek_eye = seek_app.camera.eye;
+                        assert!(
+                            (live_d - seek_d).abs() < 1e-4,
+                            "Bergheim curve-cut live ({live_d:.4} m) vs seek ({seek_d:.4} m) diverged at {hz:.0} Hz t={now_t:.6}s"
+                        );
+                        assert!(
+                            live_eye.distance(seek_eye) < 1e-3,
+                            "Bergheim curve-cut TV camera eye diverged by {:.3} m at {hz:.0} Hz t={now_t:.6}s",
+                            live_eye.distance(seek_eye)
+                        );
+                    }
+                }
+            }
         }
 
         // --- Part C: Shipped `Maps/track-88_M` (`A9`):
@@ -10402,7 +10409,13 @@ mod tests {
                 rrig.replay_just_seeked = true;
             }
             app88.update_frame(0.0);
-            let pre_cfh_pos = app88.replay_rig.as_ref().unwrap().prev_tv_car_pos_phys.unwrap();
+            let pre_cfh_pos = app88
+                .replay_rig
+                .as_ref()
+                .unwrap()
+                .tv_driveline_cursor
+                .recorded_pos
+                .unwrap();
             assert!(
                 pre_cfh_pos.distance(p_88_257) > 25.0,
                 "pre-CFH pose must still be >25 m away from recovery point before crossing cfh_t, got {:.3} m",
