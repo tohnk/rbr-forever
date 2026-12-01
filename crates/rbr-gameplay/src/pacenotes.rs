@@ -34,21 +34,28 @@ pub struct PaceNoteTrigger {
 #[derive(Debug, Clone)]
 pub struct PaceNoteScheduler {
     notes: Vec<DlsCalloutNote>,
+    /// Car driveline distance at which each note was fired (`None` if unfired/re-armed).
+    fired_at_dist_m: Vec<Option<f32>>,
     catalog: PaceNoteCatalog,
     /// Co-driver callout lead time in seconds (`RBR!0x004783b0` `DAT_01660b74`, default `2.5 s`).
     callout_lead_s: f32,
     next_idx: usize,
+    prev_dist_m: Option<f32>,
     active: Option<HudPaceNote>,
 }
 
 impl PaceNoteScheduler {
     #[must_use]
-    pub fn new(notes: Vec<DlsCalloutNote>, catalog: PaceNoteCatalog) -> Self {
+    pub fn new(mut notes: Vec<DlsCalloutNote>, catalog: PaceNoteCatalog) -> Self {
+        notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        let fired_at_dist_m = vec![None; notes.len()];
         Self {
             notes,
+            fired_at_dist_m,
             catalog,
             callout_lead_s: 2.5,
             next_idx: 0,
+            prev_dist_m: None,
             active: None,
         }
     }
@@ -56,7 +63,9 @@ impl PaceNoteScheduler {
     /// Adjusts the co-driver callout lead time (`0.5..=6.0 s`, matching `RBR!0x004783b0`
     /// `DAT_01660b74`, `0.5 s` per square).
     pub fn set_callout_lead_s(&mut self, lead_s: f32) {
-        self.callout_lead_s = lead_s.clamp(0.5, 6.0);
+        if lead_s.is_finite() {
+            self.callout_lead_s = lead_s.clamp(0.5, 6.0);
+        }
     }
 
     /// Hot-swaps the active RSF voice pack & pacenote style catalog mid-stage.
@@ -82,9 +91,16 @@ impl PaceNoteScheduler {
 
     /// Resets the scheduler to the start of a stage (or post-recovery driveline distance).
     pub fn seek_to_distance(&mut self, current_dist_m: f32) {
+        let dist = if current_dist_m.is_finite() {
+            current_dist_m
+        } else {
+            0.0
+        };
         self.next_idx = self
             .notes
-            .partition_point(|n| n.distance_m < current_dist_m + 5.0);
+            .partition_point(|n| n.distance_m < dist + 5.0);
+        self.fired_at_dist_m.fill(None);
+        self.prev_dist_m = Some(dist);
         self.active = None;
     }
 
@@ -92,22 +108,27 @@ impl PaceNoteScheduler {
     /// the start line before the car moves).
     #[must_use]
     pub fn peek_next(&self, current_dist_m: f32) -> Option<HudPaceNote> {
-        let idx = self.next_idx;
-        let note = *self.notes.get(idx)?;
-        let (label, short_code, severity, direction) =
-            self.catalog.format_callout(note.note_id, note.flags)?;
-        let next_gap_m = self.gap_to_following(idx);
-        Some(HudPaceNote {
-            note_id: note.note_id,
-            label,
-            short_code,
-            severity,
-            direction,
-            note_distance_m: note.distance_m,
-            distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-            next_gap_m: next_gap_m.and_then(quantize_callout_distance),
-            age_s: 0.0,
-        })
+        let mut idx = self.next_idx;
+        while let Some(&note) = self.notes.get(idx) {
+            if let Some((label, short_code, severity, direction)) =
+                self.catalog.format_callout(note.note_id, note.flags)
+            {
+                let next_gap_m = self.gap_to_following(idx);
+                return Some(HudPaceNote {
+                    note_id: note.note_id,
+                    label,
+                    short_code,
+                    severity,
+                    direction,
+                    note_distance_m: note.distance_m,
+                    distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
+                    next_gap_m: next_gap_m.and_then(quantize_callout_distance),
+                    age_s: 0.0,
+                });
+            }
+            idx += 1;
+        }
+        None
     }
 
     /// Advances the scheduler for the car's current driveline distance and ground speed (m/s),
@@ -119,18 +140,40 @@ impl PaceNoteScheduler {
         dt: f32,
     ) -> Vec<PaceNoteTrigger> {
         let mut fired = Vec::new();
+        if !current_dist_m.is_finite() {
+            return fired;
+        }
+        let speed_mps = if speed_mps.is_finite() { speed_mps } else { 0.0 };
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
 
         // Speed-adaptive co-driver lead distance (`RBR!0x004783b0`: `DAT_01660b74 * v_mps + pos`,
-        // floored at ~40 m off the line and capped at 145 m at flat-out WRC pace).
+        // floored at ~38 m off the line and capped at 145 m at flat-out WRC pace).
         let lead_m = (38.0 + speed_mps.max(0.0) * self.callout_lead_s).clamp(38.0, 145.0);
 
-        // Re-arm visited notes if the driver reverses back before a missed corner
-        // (`ReadMe.PaceNote.txt`: PaceNote Plugin callout handler rewind behavior).
-        while self.next_idx > 0
-            && current_dist_m + lead_m + 18.0 < self.notes[self.next_idx - 1].distance_m
-        {
-            self.next_idx -= 1;
+        // Re-arm visited notes ONLY when the car physically moves backwards along the driveline
+        // AND retreats well behind both where the note was called and its lead trigger point
+        // (`ReadMe.PaceNote.txt`). Braking while moving forward shrinks `lead_m` without reversing
+        // and must NEVER re-arm an already-called corner.
+        let moving_backward = self
+            .prev_dist_m
+            .is_some_and(|prev| current_dist_m < prev);
+        if moving_backward {
+            while self.next_idx > 0 {
+                let prev_i = self.next_idx - 1;
+                let note_dist = self.notes[prev_i].distance_m;
+                let rearm_below = self.fired_at_dist_m[prev_i]
+                    .map_or(note_dist - (lead_m + 18.0), |fired_d| {
+                        (fired_d - 18.0).min(note_dist - (lead_m + 18.0))
+                    });
+                if current_dist_m < rearm_below {
+                    self.fired_at_dist_m[prev_i] = None;
+                    self.next_idx -= 1;
+                } else {
+                    break;
+                }
+            }
         }
+        self.prev_dist_m = Some(current_dist_m);
 
         // Catch up if the car somehow jumped far ahead (skip notes > 18m behind the car).
         while self.next_idx < self.notes.len()
@@ -144,6 +187,7 @@ impl PaceNoteScheduler {
         {
             let idx = self.next_idx;
             let note = self.notes[idx];
+            self.fired_at_dist_m[idx] = Some(current_dist_m);
             self.next_idx += 1;
 
             let Some((label, short_code, severity, direction)) =
@@ -177,7 +221,7 @@ impl PaceNoteScheduler {
 
         // Update live countdown distance and expire active badge well past the corner.
         if let Some(active) = &mut self.active {
-            active.age_s += dt.max(0.0);
+            active.age_s += dt;
             active.distance_ahead_m = (active.note_distance_m - current_dist_m).max(0.0);
             let passed_by_m = current_dist_m - active.note_distance_m;
             if passed_by_m > 22.0 && active.age_s > 1.2 {
@@ -190,7 +234,11 @@ impl PaceNoteScheduler {
 
     fn gap_to_following(&self, idx: usize) -> Option<f32> {
         let cur = self.notes.get(idx)?;
-        let next = self.notes.get(idx + 1)?;
+        let next = self.notes.get(idx + 1..)?.iter().find(|n| {
+            self.catalog
+                .format_callout(n.note_id, n.flags)
+                .is_some()
+        })?;
         let gap = next.distance_m - cur.distance_m;
         (1.0..=550.0).contains(&gap).then_some(gap)
     }

@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::Path;
 
+use rbr_formats::dls::DlsFile;
 use rbr_formats::ini::IniDoc;
 use rbr_formats::locale::LocaleStringTable;
 
@@ -52,7 +53,11 @@ pub struct RallySchoolLesson {
 
 impl RallySchoolLesson {
     /// Evaluates medal grade for a completed run time `time_s` and updates personal best.
+    /// Rejects non-finite or non-positive (`<= 0.0`) times without mutating `best_time_s` or `medal`.
     pub fn record_attempt(&mut self, time_s: f32) -> SchoolMedal {
+        if !time_s.is_finite() || time_s <= 0.0 {
+            return SchoolMedal::None;
+        }
         let earned = if time_s <= self.gold_time_s {
             SchoolMedal::Gold
         } else if time_s <= self.silver_time_s {
@@ -187,14 +192,25 @@ impl RallySchoolCurriculum {
 }
 
 /// Live scripted Rally School trigger & objective evaluator (`RBR!0x005a43a0`,
-/// `CRallySchoolDecorator` `0x0059d560`, `CSchoolAwardUI` `0x005a0e00`).
+/// `CRallySchoolDecorator` `0x0059d560`, `CSchoolAwardUI` `0x005a0e00`,
+/// `0x00498840` / `0x00498bb0` / `0x00498e10`).
 #[derive(Debug, Clone)]
 pub struct SchoolTriggerSession {
     pub lesson_code: String,
     pub lesson_title: String,
     pub target_min_speed_kmh: f32,
     pub requires_handbrake: bool,
+    /// True only for lessons whose authored `.dls` exercise contains a type-4/type-5 stop-box
+    /// gate (`RBR!0x00498e10`: `speed_kmh <= 1.0`, e.g. `B3` at `160.392 m`, `A5` at `164.68 m`).
     pub requires_brake_stop: bool,
+    pub stop_gate_dist_m: Option<f32>,
+    pub stop_gate_tolerance_m: f32,
+    pub brake_stop_completed: bool,
+    /// Authored type-3 braking/control gates `(distance_m, outer_tolerance_m)` (`RBR!0x00498c2b`,
+    /// e.g. `A6` `track-73_M.dls` four type-3 gates).
+    pub braking_gates_m: Vec<(f32, f32)>,
+    pub braking_gates_hit: Vec<bool>,
+    pub used_braking_control: bool,
     pub max_off_track_s: f32,
     pub peak_speed_kmh: f32,
     pub peak_yaw_rate_rad_s: f32,
@@ -202,17 +218,71 @@ pub struct SchoolTriggerSession {
     pub reached_target_speed: bool,
     pub off_track_time_s: f32,
     pub failed_reason: Option<String>,
+    saw_driveline_distance: bool,
 }
 
 impl SchoolTriggerSession {
-    /// Creates a scripted Rally School exercise tracker tailored to `lesson`.
+    /// Creates a scripted Rally School exercise tracker tailored to `lesson` using its authored
+    /// gate defaults (when no `.dls` file is supplied).
     ///
-    /// Provenance: rbr_sse_non4gb:0x005a43a0, rbr_sse_non4gb:0x0059d560
+    /// Provenance: rbr_sse_non4gb:0x005a43a0, rbr_sse_non4gb:0x0059d560, rbr_sse_non4gb:0x00498840
     #[must_use]
     pub fn for_lesson(lesson: &RallySchoolLesson) -> Self {
+        Self::for_lesson_with_dls(lesson, None)
+    }
+
+    /// Creates a scripted Rally School exercise tracker backed directly by the stage's parsed
+    /// `.dls` exercise block (`hdr[16]`, `RBR!0x00498840`) when available.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00498840, rbr_sse_non4gb:0x00498bb0, rbr_sse_non4gb:0x00498e10
+    #[must_use]
+    pub fn for_lesson_with_dls(lesson: &RallySchoolLesson, dls: Option<&DlsFile>) -> Self {
         let low = lesson.title.to_ascii_lowercase();
-        let requires_handbrake = low.contains("handbrake") || lesson.code == "A1" || lesson.code == "A8";
-        let requires_brake_stop = low.contains("braking") || lesson.code == "B3" || lesson.code == "A6";
+        let requires_handbrake =
+            low.contains("handbrake") || lesson.code == "A1" || lesson.code == "A8";
+
+        let (requires_brake_stop, stop_gate_dist_m, stop_gate_tolerance_m, braking_gates_m) =
+            if let Some(ex) = dls.and_then(DlsFile::school_exercise) {
+                let stop_gate = ex
+                    .gates
+                    .iter()
+                    .find(|g| g.gate_type == 4 || g.gate_type == 5);
+                let (req_stop, stop_d, stop_tol) = if let Some(g) = stop_gate {
+                    (true, Some(g.distance_m), g.thresholds_m[2].max(10.0))
+                } else {
+                    (false, None, 0.0)
+                };
+                let type3_gates: Vec<(f32, f32)> = if !requires_handbrake {
+                    ex.gates
+                        .iter()
+                        .filter(|g| g.gate_type == 3)
+                        .map(|g| (g.distance_m, g.thresholds_m[2].max(8.0)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (req_stop, stop_d, stop_tol, type3_gates)
+            } else {
+                // Authored shipped `.dls` defaults (do NOT flag `A2` "Left-Foot Braking", which
+                // has no type-4/5 stop gate and no type-3 braking gate in `track-77_M.dls`).
+                match lesson.code.as_str() {
+                    "B3" => (true, Some(160.392), 34.1, Vec::new()),
+                    "A5" => (true, Some(164.68), 26.7, Vec::new()),
+                    "A6" => (
+                        false,
+                        None,
+                        0.0,
+                        vec![
+                            (38.03, 19.4),
+                            (78.40, 19.1),
+                            (121.64, 19.4),
+                            (148.81, 20.4),
+                        ],
+                    ),
+                    _ => (false, None, 0.0, Vec::new()),
+                }
+            };
+
         let target_min_speed_kmh = if lesson.code == "B1" {
             45.0
         } else if lesson.is_advanced {
@@ -220,12 +290,19 @@ impl SchoolTriggerSession {
         } else {
             60.0
         };
+        let braking_gates_hit = vec![false; braking_gates_m.len()];
         Self {
             lesson_code: lesson.code.clone(),
             lesson_title: lesson.title.clone(),
             target_min_speed_kmh,
             requires_handbrake,
             requires_brake_stop,
+            stop_gate_dist_m,
+            stop_gate_tolerance_m,
+            brake_stop_completed: false,
+            braking_gates_m,
+            braking_gates_hit,
+            used_braking_control: false,
             max_off_track_s: 4.5,
             peak_speed_kmh: 0.0,
             peak_yaw_rate_rad_s: 0.0,
@@ -233,10 +310,11 @@ impl SchoolTriggerSession {
             reached_target_speed: false,
             off_track_time_s: 0.0,
             failed_reason: None,
+            saw_driveline_distance: false,
         }
     }
 
-    /// Updates scripted Rally School gate criteria each frame from vehicle state and driveline offset.
+    /// Updates scripted Rally School gate criteria each frame from speed, yaw, and handbrake.
     pub fn update(
         &mut self,
         speed_kmh: f32,
@@ -245,6 +323,44 @@ impl SchoolTriggerSession {
         off_track: bool,
         dt: f32,
     ) {
+        self.update_with_telemetry(speed_kmh, yaw_rate_rad_s, 0.0, handbrake, None, off_track, dt);
+    }
+
+    /// Updates scripted Rally School gate criteria with full footbrake and driveline distance
+    /// telemetry (`RBR!0x00498bb0` `> 0.04` control gates, `RBR!0x00498e10` `<= 1.0 km/h` stop gate).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_telemetry(
+        &mut self,
+        speed_kmh: f32,
+        yaw_rate_rad_s: f32,
+        brake: f32,
+        handbrake: f32,
+        driveline_dist_m: Option<f32>,
+        off_track: bool,
+        dt: f32,
+    ) {
+        let speed_kmh = if speed_kmh.is_finite() {
+            speed_kmh.max(0.0)
+        } else {
+            0.0
+        };
+        let yaw_rate_rad_s = if yaw_rate_rad_s.is_finite() {
+            yaw_rate_rad_s
+        } else {
+            0.0
+        };
+        let brake = if brake.is_finite() {
+            brake.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let handbrake = if handbrake.is_finite() {
+            handbrake.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+
         self.peak_speed_kmh = self.peak_speed_kmh.max(speed_kmh);
         self.peak_yaw_rate_rad_s = self.peak_yaw_rate_rad_s.max(yaw_rate_rad_s.abs());
         if self.peak_speed_kmh >= self.target_min_speed_kmh {
@@ -253,8 +369,47 @@ impl SchoolTriggerSession {
         if handbrake > 0.35 && speed_kmh > 20.0 {
             self.used_handbrake = true;
         }
+
+        // Type-4/type-5 stop-box gate (`RBR!0x00498e10`): speed <= 1.0 km/h after reaching speed,
+        // inside the authored stop-box distance tolerance when driveline distance is supplied.
+        if self.requires_brake_stop
+            && self.reached_target_speed
+            && !self.brake_stop_completed
+            && speed_kmh <= 1.0
+        {
+            let in_stop_box = match (driveline_dist_m, self.stop_gate_dist_m) {
+                (Some(d), Some(target_d)) if d.is_finite() => {
+                    (d - target_d).abs() <= self.stop_gate_tolerance_m
+                }
+                _ => true,
+            };
+            if in_stop_box {
+                self.brake_stop_completed = true;
+            }
+        }
+
+        // Type-3 braking/control gates (`RBR!0x00498c2b`: control threshold `0x0072e950 = 0.04`).
+        let brake_control_active = brake > 0.04 || handbrake > 0.04;
+        if brake_control_active
+            || (self.reached_target_speed && (self.peak_speed_kmh - speed_kmh) >= 20.0)
+        {
+            self.used_braking_control = true;
+        }
+        if let Some(d) = driveline_dist_m
+            && d.is_finite()
+        {
+            self.saw_driveline_distance = true;
+            if brake_control_active {
+                for (i, &(gate_d, tol_m)) in self.braking_gates_m.iter().enumerate() {
+                    if !self.braking_gates_hit[i] && (d - gate_d).abs() <= tol_m {
+                        self.braking_gates_hit[i] = true;
+                    }
+                }
+            }
+        }
+
         if off_track {
-            self.off_track_time_s += dt.max(0.0);
+            self.off_track_time_s += dt;
             if self.off_track_time_s > self.max_off_track_s && self.failed_reason.is_none() {
                 self.failed_reason = Some("LEFT SCHOOL COURSE BOUNDARY".to_string());
             }
@@ -279,6 +434,29 @@ impl SchoolTriggerSession {
                 self.lesson_code
             );
         }
+        if self.requires_brake_stop && !self.brake_stop_completed {
+            return format!(
+                "SCHOOL [{}]: BRAKE TO FULL STOP (<=1 KM/H) IN STOP ZONE",
+                self.lesson_code
+            );
+        }
+        if !self.braking_gates_m.is_empty() {
+            if self.saw_driveline_distance {
+                let hit = self.braking_gates_hit.iter().filter(|&&h| h).count();
+                if hit < self.braking_gates_m.len() {
+                    return format!(
+                        "SCHOOL [{}]: BRAKE AT GATES ({hit}/{})",
+                        self.lesson_code,
+                        self.braking_gates_m.len()
+                    );
+                }
+            } else if !self.used_braking_control {
+                return format!(
+                    "SCHOOL [{}]: EXECUTE CONTROLLED BRAKING",
+                    self.lesson_code
+                );
+            }
+        }
         format!(
             "SCHOOL [{}]: OBJECTIVE MET - PUSH TO FINISH!",
             self.lesson_code
@@ -298,6 +476,22 @@ impl SchoolTriggerSession {
         }
         if self.requires_handbrake && !self.used_handbrake {
             return Err("HANDBRAKE TECHNIQUE NOT EXECUTED".to_string());
+        }
+        if self.requires_brake_stop && !self.brake_stop_completed {
+            return Err("CONTROLLED BRAKE STOP (<=1 KM/H) NOT COMPLETED".to_string());
+        }
+        if !self.braking_gates_m.is_empty() {
+            if self.saw_driveline_distance {
+                let hit = self.braking_gates_hit.iter().filter(|&&h| h).count();
+                if hit < self.braking_gates_m.len() {
+                    return Err(format!(
+                        "BRAKING GATES NOT COMPLETED ({hit}/{})",
+                        self.braking_gates_m.len()
+                    ));
+                }
+            } else if !self.used_braking_control {
+                return Err("CONTROLLED BRAKING NOT EXECUTED".to_string());
+            }
         }
         Ok(())
     }

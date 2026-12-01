@@ -127,6 +127,7 @@ pub struct StageSession {
     pub projection: DrivelineProjection,
     pub total_steps: u32,
     start_pos_phys: Vec3,
+    start_fwd_phys: Vec3,
     start_dist_m: f32,
     last_beep_sent: Option<u8>,
     prev_gear_idx: usize,
@@ -246,7 +247,8 @@ impl StageSession {
         start_pos_phys: Vec3,
         skip_countdown: bool,
     ) -> Self {
-        let projection = driveline.project(start_pos_phys, None);
+        let projection = driveline.project_near_distance(start_pos_phys, markers.start_m, 120.0);
+        let start_fwd_phys = projection.forward_tangent.normalize_or(Vec3::NEG_Y);
         let start_dist_m = if (projection.distance_m - markers.start_m).abs() < 150.0 {
             projection.distance_m
         } else {
@@ -290,6 +292,7 @@ impl StageSession {
             projection,
             total_steps: 0,
             start_pos_phys,
+            start_fwd_phys,
             start_dist_m,
             last_beep_sent: None,
             prev_gear_idx: 2,
@@ -304,8 +307,12 @@ impl StageSession {
 
     /// Resets the stage run cleanly back to the start line (used on `R` full restart).
     pub fn reset(&mut self) {
-        self.projection = self.driveline.project(self.start_pos_phys, None);
+        self.projection =
+            self.driveline
+                .project_near_distance(self.start_pos_phys, self.markers.start_m, 120.0);
+        self.start_fwd_phys = self.projection.forward_tangent.normalize_or(Vec3::NEG_Y);
         self.pacenotes.seek_to_distance(self.start_dist_m);
+        self.total_steps = 0;
         self.race_time_s = 0.0;
         self.penalties_s = 0.0;
         self.false_start = false;
@@ -385,61 +392,63 @@ impl StageSession {
     }
 
     /// Computes a Call-for-Help recovery respawn pose `(pos_phys, fwd_phys)` on the nearest
-    /// driveline centerline point, applying the standard `+5s` penalty while the stage is running.
-    pub fn trigger_call_for_help(&mut self) -> (Vec3, Vec3, StageEvent) {
-        let penalty_s = if matches!(self.phase, StagePhase::Running) {
-            self.penalties_s += CALL_FOR_HELP_PENALTY_S;
-            self.resets_count += 1;
-            CALL_FOR_HELP_PENALTY_S
-        } else {
-            0.0
-        };
+    /// driveline centerline point, applying the standard `+5s` penalty. Returns `None` without
+    /// mutating session state when the stage is not actively [`StagePhase::Running`].
+    pub fn trigger_call_for_help(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
+        if !matches!(self.phase, StagePhase::Running) {
+            return None;
+        }
+        let penalty_s = CALL_FOR_HELP_PENALTY_S;
+        self.penalties_s += penalty_s;
+        self.resets_count += 1;
 
         let (pos, fwd) = self
             .driveline
             .sample_at_distance(self.projection.distance_m)
             .unwrap_or((self.projection.nearest_point, self.projection.forward_tangent));
 
+        self.projection = self
+            .driveline
+            .project(pos, Some(self.projection.segment_index));
         self.pacenotes.seek_to_distance(self.projection.distance_m);
         self.prev_vel_phys = Vec3::ZERO;
-        if penalty_s > 0.0 {
-            self.banner = Some(StageBanner {
-                title: "CALL FOR HELP".to_string(),
-                subtitle: format!("+{penalty_s:.0}s PENALTY"),
-                kind: BannerKind::Warning,
-                remaining_s: 2.5,
-            });
-        }
-        (pos, fwd, StageEvent::CallForHelpReset { penalty_s })
+        self.banner = Some(StageBanner {
+            title: "CALL FOR HELP".to_string(),
+            subtitle: format!("+{penalty_s:.0}s PENALTY"),
+            kind: BannerKind::Warning,
+            remaining_s: 2.5,
+        });
+        Some((pos, fwd, StageEvent::CallForHelpReset { penalty_s }))
     }
 
     /// Automatic spectator-zone safety recovery (`RBR!0x004e8fa0`): returns the car to the nearest
-    /// driveline centerline point and applies the `+5s` recovery penalty while running.
-    pub fn trigger_spectator_recovery(&mut self) -> (Vec3, Vec3, StageEvent) {
-        let penalty_s = if matches!(self.phase, StagePhase::Running) {
-            self.penalties_s += CALL_FOR_HELP_PENALTY_S;
-            self.resets_count += 1;
-            CALL_FOR_HELP_PENALTY_S
-        } else {
-            0.0
-        };
+    /// driveline centerline point and applies the `+5s` recovery penalty. Returns `None` outside
+    /// [`StagePhase::Running`].
+    pub fn trigger_spectator_recovery(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
+        if !matches!(self.phase, StagePhase::Running) {
+            return None;
+        }
+        let penalty_s = CALL_FOR_HELP_PENALTY_S;
+        self.penalties_s += penalty_s;
+        self.resets_count += 1;
 
         let (pos, fwd) = self
             .driveline
             .sample_at_distance(self.projection.distance_m)
             .unwrap_or((self.projection.nearest_point, self.projection.forward_tangent));
 
+        self.projection = self
+            .driveline
+            .project(pos, Some(self.projection.segment_index));
         self.pacenotes.seek_to_distance(self.projection.distance_m);
         self.prev_vel_phys = Vec3::ZERO;
-        if penalty_s > 0.0 {
-            self.banner = Some(StageBanner {
-                title: "SPECTATOR ZONE".to_string(),
-                subtitle: format!("+{penalty_s:.0}s PENALTY"),
-                kind: BannerKind::Warning,
-                remaining_s: 2.5,
-            });
-        }
-        (pos, fwd, StageEvent::CallForHelpReset { penalty_s })
+        self.banner = Some(StageBanner {
+            title: "SPECTATOR ZONE".to_string(),
+            subtitle: format!("+{penalty_s:.0}s PENALTY"),
+            kind: BannerKind::Warning,
+            remaining_s: 2.5,
+        });
+        Some((pos, fwd, StageEvent::CallForHelpReset { penalty_s }))
     }
 
     /// Records a mid-stage roadside spare-wheel change, applying `+90 s` per replaced tyre while
@@ -489,7 +498,11 @@ impl StageSession {
         inputs: &CarInputs,
         dt: f32,
     ) -> Vec<StageEvent> {
-        let dt = dt.clamp(0.0, 0.1);
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         self.total_steps = self.total_steps.wrapping_add(1);
         self.bov_cooldown_s = (self.bov_cooldown_s - dt).max(0.0);
         self.backfire_cooldown_s = (self.backfire_cooldown_s - dt).max(0.0);
@@ -553,147 +566,158 @@ impl StageSession {
         }
 
         // 2. Stage lifecycle state machine.
-        match &mut self.phase {
-            StagePhase::Countdown { remaining_s } => {
-                *remaining_s -= dt;
+        let was_running = matches!(self.phase, StagePhase::Running);
+        let mut jump_started_this_tick = false;
+        if let StagePhase::Countdown { remaining_s } = &mut self.phase {
+            *remaining_s -= dt;
+            let rem = *remaining_s;
 
-                // Authentic jump-start / false-start detection (`RBR!0x004783b0` case 0x15):
-                // triggers when creeping > 0.35 m off the line OR crossing the `.dls` start beam
-                // before `GO!`, applying the authentic +10 s penalty (`FUN_00579430`).
-                let creep_m = (vehicle.cog_pos_phys - self.start_pos_phys)
-                    .truncate()
-                    .length();
-                let crossed_start_beam = self.projection.distance_m > self.start_dist_m + 0.35;
-                if !self.false_start && (creep_m > 0.35 || crossed_start_beam) && *remaining_s > 0.05 {
-                    self.false_start = true;
-                    self.penalties_s += FALSE_START_PENALTY_S;
+            // Authentic jump-start / false-start detection:
+            // - Start beam / forward creep (`RBR!0x004783b0` case 0x15, via `0x00572fc0`): forward
+            //   displacement > 0.35 m or crossing `start_dist_m + 0.35` while `rem > 0.0` (no 50 ms
+            //   exemption). Slow backward rolls stay negative along `start_fwd_phys` and do NOT fire.
+            // - Motion trigger (`RBR!0x00579590`): unsigned speed magnitude > 1.0 m/s while
+            //   `0.0 < rem < 4.0`.
+            // - Penalty & immediate start (`RBR!0x00579430`): add remaining countdown to
+            //   `race_time_s`, add +10 s penalty, clear countdown, and enter `Running` immediately.
+            let forward_creep_m =
+                (vehicle.cog_pos_phys - self.start_pos_phys).dot(self.start_fwd_phys);
+            let crossed_start_beam = self.projection.distance_m > self.start_dist_m + 0.35;
+            let speed_mps = vehicle
+                .linear_vel_phys
+                .length()
+                .max(vehicle.forward_speed_mps.abs());
+            let moved_too_fast = rem < 4.0 && speed_mps > 1.0;
+
+            if !self.false_start
+                && rem > 0.0
+                && (forward_creep_m > 0.35 || crossed_start_beam || moved_too_fast)
+            {
+                self.false_start = true;
+                self.race_time_s += rem;
+                self.penalties_s += FALSE_START_PENALTY_S;
+                self.phase = StagePhase::Running;
+                self.banner = Some(StageBanner {
+                    title: "JUMP START!".to_string(),
+                    subtitle: format!("+{FALSE_START_PENALTY_S:.0}S PENALTY"),
+                    kind: BannerKind::Warning,
+                    remaining_s: 3.0,
+                });
+                events.push(StageEvent::FalseStart {
+                    penalty_s: FALSE_START_PENALTY_S,
+                });
+                jump_started_this_tick = true;
+            } else if rem > 0.0 {
+                let count_digit = rem.ceil().clamp(1.0, 3.0) as u8;
+                if self.last_beep_sent != Some(count_digit) {
+                    self.last_beep_sent = Some(count_digit);
+                    events.push(StageEvent::CountdownBeep(count_digit));
                     self.banner = Some(StageBanner {
-                        title: "JUMP START!".to_string(),
-                        subtitle: format!("+{FALSE_START_PENALTY_S:.0}S PENALTY"),
-                        kind: BannerKind::Warning,
-                        remaining_s: 2.2,
-                    });
-                    events.push(StageEvent::FalseStart {
-                        penalty_s: FALSE_START_PENALTY_S,
+                        title: count_digit.to_string(),
+                        subtitle: "HOLD BRAKE / HANDBRAKE".to_string(),
+                        kind: BannerKind::Countdown,
+                        remaining_s: 0.95,
                     });
                 }
-
-                if *remaining_s > 0.0 {
-                    let count_digit = remaining_s.ceil().clamp(1.0, 3.0) as u8;
-                    if self.last_beep_sent != Some(count_digit) {
-                        self.last_beep_sent = Some(count_digit);
-                        events.push(StageEvent::CountdownBeep(count_digit));
-                        if !self.false_start {
-                            self.banner = Some(StageBanner {
-                                title: count_digit.to_string(),
-                                subtitle: "HOLD BRAKE / HANDBRAKE".to_string(),
-                                kind: BannerKind::Countdown,
-                                remaining_s: 0.95,
-                            });
-                        }
-                    }
-                } else {
-                    self.phase = StagePhase::Running;
-                    self.last_beep_sent = Some(0);
-                    events.push(StageEvent::CountdownBeep(0));
-                    self.banner = Some(StageBanner {
-                        title: "GO!".to_string(),
-                        subtitle: if self.false_start {
-                            format!("FALSE START +{FALSE_START_PENALTY_S:.0}s")
-                        } else {
-                            self.stage_name.clone()
-                        },
-                        kind: BannerKind::Go,
-                        remaining_s: 1.4,
-                    });
-                }
+            } else {
+                self.phase = StagePhase::Running;
+                self.last_beep_sent = Some(0);
+                events.push(StageEvent::CountdownBeep(0));
+                self.banner = Some(StageBanner {
+                    title: "GO!".to_string(),
+                    subtitle: self.stage_name.clone(),
+                    kind: BannerKind::Go,
+                    remaining_s: 1.4,
+                });
             }
-            StagePhase::Running => {
+        }
+
+        if matches!(self.phase, StagePhase::Running) && (was_running || jump_started_this_tick) {
+            if was_running {
                 self.race_time_s += dt;
-                self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
-                let dist = self.projection.distance_m;
-
-                // Check Split 1 & Split 2 crossings.
-                if self.split1_s.is_none()
-                    && let Some(s1_m) = self.markers.split1_m
-                    && dist >= s1_m
-                {
-                    let t = self.total_time_s();
-                    self.split1_s = Some(t);
-                    self.banner = Some(StageBanner {
-                        title: "SPLIT 1".to_string(),
-                        subtitle: format_stage_time(t),
-                        kind: BannerKind::Split,
-                        remaining_s: 3.0,
-                    });
-                    events.push(StageEvent::SplitCrossed {
-                        split_index: 1,
-                        time_s: t,
-                    });
-                }
-
-                if self.split2_s.is_none()
-                    && let Some(s2_m) = self.markers.split2_m
-                    && dist >= s2_m
-                {
-                    let t = self.total_time_s();
-                    self.split2_s = Some(t);
-                    self.banner = Some(StageBanner {
-                        title: "SPLIT 2".to_string(),
-                        subtitle: format_stage_time(t),
-                        kind: BannerKind::Split,
-                        remaining_s: 3.0,
-                    });
-                    events.push(StageEvent::SplitCrossed {
-                        split_index: 2,
-                        time_s: t,
-                    });
-                }
-
-                // Update co-driver pacenotes along the driveline.
-                for trig in self.pacenotes.update(dist, vehicle.forward_speed_mps, dt) {
-                    events.push(StageEvent::PaceNoteAudio {
-                        label: trig.hud_note.label,
-                        clips: trig.voice_clips,
-                    });
-                }
-
-                // Check Finish crossing.
-                if dist >= self.markers.finish_m {
-                    let result = StageResult {
-                        raw_time_s: self.race_time_s,
-                        penalties_s: self.penalties_s,
-                        total_time_s: self.total_time_s(),
-                        split1_s: self.split1_s,
-                        split2_s: self.split2_s,
-                        false_start: self.false_start,
-                        resets_count: self.resets_count,
-                        impact_count: self.impact_count,
-                        tyres_changed: self.tyres_changed,
-                        max_speed_kmh: self.max_speed_kmh,
-                    };
-                    let subtitle = if result.penalties_s > 0.0 {
-                        format!(
-                            "{} (INCL +{:.0}s PEN)",
-                            format_stage_time(result.total_time_s),
-                            result.penalties_s
-                        )
-                    } else {
-                        format_stage_time(result.total_time_s)
-                    };
-                    self.banner = Some(StageBanner {
-                        title: "STAGE FINISH!".to_string(),
-                        subtitle,
-                        kind: BannerKind::Finish,
-                        remaining_s: f32::INFINITY,
-                    });
-                    events.push(StageEvent::StageFinished {
-                        total_time_s: result.total_time_s,
-                    });
-                    self.phase = StagePhase::Finished(result);
-                }
             }
-            StagePhase::Finished(_) => {}
+            self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
+            let dist = self.projection.distance_m;
+
+            // Check Split 1 & Split 2 crossings.
+            if self.split1_s.is_none()
+                && let Some(s1_m) = self.markers.split1_m
+                && dist >= s1_m
+            {
+                let t = self.total_time_s();
+                self.split1_s = Some(t);
+                self.banner = Some(StageBanner {
+                    title: "SPLIT 1".to_string(),
+                    subtitle: format_stage_time(t),
+                    kind: BannerKind::Split,
+                    remaining_s: 3.0,
+                });
+                events.push(StageEvent::SplitCrossed {
+                    split_index: 1,
+                    time_s: t,
+                });
+            }
+
+            if self.split2_s.is_none()
+                && let Some(s2_m) = self.markers.split2_m
+                && dist >= s2_m
+            {
+                let t = self.total_time_s();
+                self.split2_s = Some(t);
+                self.banner = Some(StageBanner {
+                    title: "SPLIT 2".to_string(),
+                    subtitle: format_stage_time(t),
+                    kind: BannerKind::Split,
+                    remaining_s: 3.0,
+                });
+                events.push(StageEvent::SplitCrossed {
+                    split_index: 2,
+                    time_s: t,
+                });
+            }
+
+            // Update co-driver pacenotes along the driveline.
+            for trig in self.pacenotes.update(dist, vehicle.forward_speed_mps, dt) {
+                events.push(StageEvent::PaceNoteAudio {
+                    label: trig.hud_note.label,
+                    clips: trig.voice_clips,
+                });
+            }
+
+            // Check Finish crossing.
+            if dist >= self.markers.finish_m {
+                let result = StageResult {
+                    raw_time_s: self.race_time_s,
+                    penalties_s: self.penalties_s,
+                    total_time_s: self.total_time_s(),
+                    split1_s: self.split1_s,
+                    split2_s: self.split2_s,
+                    false_start: self.false_start,
+                    resets_count: self.resets_count,
+                    impact_count: self.impact_count,
+                    tyres_changed: self.tyres_changed,
+                    max_speed_kmh: self.max_speed_kmh,
+                };
+                let subtitle = if result.penalties_s > 0.0 {
+                    format!(
+                        "{} (INCL +{:.0}s PEN)",
+                        format_stage_time(result.total_time_s),
+                        result.penalties_s
+                    )
+                } else {
+                    format_stage_time(result.total_time_s)
+                };
+                self.banner = Some(StageBanner {
+                    title: "STAGE FINISH!".to_string(),
+                    subtitle,
+                    kind: BannerKind::Finish,
+                    remaining_s: f32::INFINITY,
+                });
+                events.push(StageEvent::StageFinished {
+                    total_time_s: result.total_time_s,
+                });
+                self.phase = StagePhase::Finished(result);
+            }
         }
 
         events
@@ -811,7 +835,9 @@ mod tests {
 
         // Spectator-zone recovery applies `+5s` penalty while running and displays SPECTATOR ZONE banner.
         let prev_pen = sess.penalties_s;
-        let (respawn_pos, _respawn_fwd, ev) = sess.trigger_spectator_recovery();
+        let (respawn_pos, _respawn_fwd, ev) = sess
+            .trigger_spectator_recovery()
+            .expect("spectator recovery must succeed while Running");
         assert!((sess.penalties_s - (prev_pen + CALL_FOR_HELP_PENALTY_S)).abs() < 1e-4);
         assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if penalty_s > 0.0));
         assert!(respawn_pos.is_finite());

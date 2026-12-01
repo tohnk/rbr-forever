@@ -29,6 +29,17 @@ pub struct DrivelineProjection {
     pub lateral_offset_m: f32,
     /// Segment start index inside [`DrivelineTrack::samples`].
     pub segment_index: usize,
+    /// Normalized interpolation parameter `0.0..=1.0` along `segment_index`.
+    pub segment_t: f32,
+}
+
+impl DrivelineProjection {
+    /// Continuous driveline spline parameter (`segment_index + segment_t`), matching RBR
+    /// `carInfo+0x13c` (`RBR!0x00579590`, NGP `stage_.progress_` at `NGP!0x100ccf70`).
+    #[must_use]
+    pub fn spline_param(&self) -> f32 {
+        self.segment_index as f32 + self.segment_t
+    }
 }
 
 impl Default for DrivelineProjection {
@@ -39,6 +50,7 @@ impl Default for DrivelineProjection {
             forward_tangent: Vec3::NEG_Y,
             lateral_offset_m: 0.0,
             segment_index: 0,
+            segment_t: 0.0,
         }
     }
 }
@@ -111,10 +123,11 @@ impl DrivelineTrack {
     #[must_use]
     pub fn from_samples(mut samples: Vec<DrivelineSample>) -> Self {
         if samples.len() >= 2 {
-            // Check whether stored distances are monotonically increasing and non-zero.
-            let stored_valid = samples
-                .windows(2)
-                .all(|w| w[0].distance_m.is_finite() && w[1].distance_m >= w[0].distance_m)
+            // Check whether stored distances are finite, monotonically non-decreasing, and non-zero.
+            let stored_valid = samples.iter().all(|s| s.distance_m.is_finite())
+                && samples
+                    .windows(2)
+                    .all(|w| w[1].distance_m >= w[0].distance_m)
                 && samples.last().is_some_and(|s| s.distance_m > 1.0);
 
             if !stored_valid {
@@ -164,12 +177,31 @@ impl DrivelineTrack {
         self.samples.last().map_or(0.0, |s| s.distance_m)
     }
 
-    /// Projects `pos_phys` onto the driveline, searching near `hint_seg` first for O(1) steady-state
-    /// cost and falling back to a full scan when off-track or teleported.
+    /// Projects `pos_phys` onto the driveline.
+    ///
+    /// - When `hint_seg` is `Some(hint)`, searches a strictly arc-length-bounded continuous window
+    ///   around `hint` (`[-45 m, +85 m]`, at least `[-2, +3]` segments) WITHOUT falling back to a
+    ///   global full-track scan. This prevents multi-lap circuits (e.g. `Maps/151-Bergheim`) and
+    ///   looping stages (e.g. Rally School `Maps/track-88_M`, `track-89_M`) from teleporting onto
+    ///   another lap or across start/finish proximity when drifting or going off-track.
+    /// - When `hint_seg` is `None`, performs an explicit global scan over the full driveline
+    ///   (intended for initial anchoring without a distance hint, or explicit re-anchoring).
     #[must_use]
     pub fn project(&self, pos_phys: Vec3, hint_seg: Option<usize>) -> DrivelineProjection {
         if self.samples.is_empty() {
             return DrivelineProjection::default();
+        }
+        if !pos_phys.is_finite() {
+            let idx = hint_seg.map_or(0, |h| h.min(self.samples.len() - 1));
+            let s = self.samples[idx];
+            return DrivelineProjection {
+                distance_m: s.distance_m,
+                nearest_point: s.position,
+                forward_tangent: s.tangent.normalize_or(Vec3::NEG_Y),
+                lateral_offset_m: 0.0,
+                segment_index: idx.min(self.samples.len().saturating_sub(2)),
+                segment_t: 0.0,
+            };
         }
         if self.samples.len() == 1 {
             let s = self.samples[0];
@@ -181,19 +213,98 @@ impl DrivelineTrack {
                 forward_tangent: s.tangent.normalize_or(Vec3::NEG_Y),
                 lateral_offset_m: (dx * dx + dy * dy).sqrt(),
                 segment_index: 0,
+                segment_t: 0.0,
             };
         }
 
         let seg_count = self.samples.len() - 1;
         if let Some(hint) = hint_seg {
-            let start = hint.saturating_sub(24);
-            let end = (hint + 48).min(seg_count);
-            let local = self.project_range(pos_phys, start, end);
-            if local.lateral_offset_m < 45.0 {
-                return local;
-            }
+            let h = hint.min(seg_count - 1);
+            let (start, end) = self.arc_window_around(h, 45.0, 85.0);
+            return self.project_range(pos_phys, start, end);
         }
         self.project_range(pos_phys, 0, seg_count)
+    }
+
+    /// Projects `pos_phys` preferring segments within `±window_m` driveline arc length of
+    /// `target_dist_m` (used at stage start/reset so looping/multi-lap spawns always anchor on
+    /// Lap 1 / Start rather than a nearby Finish or later lap). Falls back to global projection
+    /// only when `pos_phys` is more than `45 m` laterally away from the local window.
+    #[must_use]
+    pub fn project_near_distance(
+        &self,
+        pos_phys: Vec3,
+        target_dist_m: f32,
+        window_m: f32,
+    ) -> DrivelineProjection {
+        if self.samples.len() < 2 || !target_dist_m.is_finite() {
+            return self.project(pos_phys, None);
+        }
+        if !pos_phys.is_finite() {
+            let seg = self
+                .samples
+                .partition_point(|s| s.distance_m < target_dist_m)
+                .saturating_sub(1)
+                .min(self.samples.len() - 2);
+            return self.project(pos_phys, Some(seg));
+        }
+        let seg_count = self.samples.len() - 1;
+        let anchor_seg = self
+            .samples
+            .partition_point(|s| s.distance_m < target_dist_m)
+            .saturating_sub(1)
+            .min(seg_count - 1);
+        let w = window_m.max(20.0);
+        let (start, end) = self.arc_window_around(anchor_seg, w, w);
+        let local = self.project_range(pos_phys, start, end);
+        if local.lateral_offset_m <= 45.0 {
+            local
+        } else {
+            self.project_range(pos_phys, 0, seg_count)
+        }
+    }
+
+    /// Walks a sequence of positions chronologically from `initial_dist_m` to recover the
+    /// lap-continuous `segment_index` hint at the final position (used after replay seek/wrap).
+    #[must_use]
+    pub fn project_trajectory_hint(
+        &self,
+        positions: impl IntoIterator<Item = Vec3>,
+        initial_dist_m: f32,
+    ) -> Option<usize> {
+        if self.samples.len() < 2 {
+            return None;
+        }
+        let mut iter = positions.into_iter();
+        let first = iter.next()?;
+        let mut hint = self
+            .project_near_distance(first, initial_dist_m, 120.0)
+            .segment_index;
+        for pos in iter {
+            hint = self.project(pos, Some(hint)).segment_index;
+        }
+        Some(hint)
+    }
+
+    fn arc_window_around(&self, hint: usize, back_m: f32, fwd_m: f32) -> (usize, usize) {
+        let seg_count = self.samples.len() - 1;
+        let hint = hint.min(seg_count - 1);
+        let d_hint_lo = self.samples[hint].distance_m;
+        let d_hint_hi = self.samples[hint + 1].distance_m;
+
+        let min_start = hint.saturating_sub(2);
+        let mut start = min_start;
+        while start > 0 && (d_hint_lo - self.samples[start].distance_m) < back_m {
+            start -= 1;
+        }
+
+        let min_end = (hint + 3).min(seg_count);
+        let mut end = min_end;
+        while end < seg_count && (self.samples[end].distance_m - d_hint_hi) < fwd_m {
+            end += 1;
+        }
+
+        (start, end.max(start + 1).min(seg_count))
     }
 
     fn project_range(&self, pos_phys: Vec3, start: usize, end: usize) -> DrivelineProjection {
@@ -228,6 +339,7 @@ impl DrivelineTrack {
                     forward_tangent: seg_dir,
                     lateral_offset_m: horiz_off,
                     segment_index: i,
+                    segment_t: t,
                 };
             }
         }

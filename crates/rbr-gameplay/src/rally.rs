@@ -316,11 +316,13 @@ impl RallyCampaign {
         let slots = rally.stages_for_tier(season_tier);
         let mut itinerary = Vec::new();
         for (idx, slot) in slots.iter().enumerate() {
+            let exact_prefix = format!("track-{}_", slot.stage_id);
+            let exact_stem = format!("track-{}", slot.stage_id);
+            let exact_num = slot.stage_id.to_string();
             let matched = catalog.stages.iter().find(|s| {
-                s.spec
-                    .to_ascii_lowercase()
-                    .contains(&format!("track-{}", slot.stage_id))
-                    || s.spec == slot.stage_id.to_string()
+                let low = s.spec.replace('\\', "/").to_ascii_lowercase();
+                let leaf = low.rsplit('/').next().unwrap_or(low.as_str());
+                leaf.starts_with(&exact_prefix) || leaf == exact_stem || low == exact_num
             });
             let (stage_spec, stage_name, surface_hint) = if let Some(st) = matched {
                 (
@@ -453,6 +455,9 @@ impl RallyCampaign {
         damage_after_stage: VehicleDamageState,
         repair_tree: Option<&RepairPartTree>,
     ) {
+        if self.rally_finished || self.active_service_park.is_some() {
+            return;
+        }
         let Some(stage) = self.itinerary.get(self.current_stage_idx).cloned() else {
             self.rally_finished = true;
             return;
@@ -602,8 +607,13 @@ impl RallyCampaign {
     fn advance_stage(&mut self) {
         if self.current_stage_idx + 1 >= self.itinerary.len() {
             self.rally_finished = true;
-            // Award WRC championship points to top 8 overall finishers.
-            for (rank, entry) in self.standings.iter_mut().enumerate() {
+            // Award WRC championship points only to classified (non-retired) finishers.
+            for (rank, entry) in self
+                .standings
+                .iter_mut()
+                .filter(|e| !e.retired)
+                .enumerate()
+            {
                 let pts = CHAMPIONSHIP_POINTS.get(rank).copied().unwrap_or(0);
                 entry.championship_points += pts;
                 *self
@@ -722,11 +732,18 @@ impl HotseatSession {
         condition: String,
         driver_names: Vec<String>,
     ) -> Self {
-        let names = if driver_names.len() < 2 {
-            vec!["DRIVER 1".to_string(), "DRIVER 2".to_string()]
-        } else {
-            driver_names
-        };
+        let mut names = driver_names;
+        if names.is_empty() {
+            names.push("DRIVER 1".to_string());
+        }
+        if names.len() == 1 {
+            let p2 = if names[0].eq_ignore_ascii_case("DRIVER 2") {
+                "DRIVER 1".to_string()
+            } else {
+                "DRIVER 2".to_string()
+            };
+            names.push(p2);
+        }
         let drivers = names
             .into_iter()
             .take(4)
@@ -796,6 +813,13 @@ impl HotseatSession {
 
     /// Records the active driver's stage run and advances to the next human driver (or completes the round).
     pub fn record_active_driver_run(&mut self, raw_time_s: f32, penalties_s: f32) -> String {
+        if self.round_complete {
+            return if self.mode == HotseatMode::RbcChallenge {
+                "RBC SESSION ALREADY COMPLETE".to_string()
+            } else {
+                "HOTSEAT ROUND ALREADY COMPLETE".to_string()
+            };
+        }
         let total = raw_time_s + penalties_s;
         if let Some(d) = self.drivers.get_mut(self.active_driver_idx) {
             d.last_stage_time_s = Some(total);

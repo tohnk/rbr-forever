@@ -17,6 +17,8 @@ use rbr_physics::{
     VehicleStateFingerprint,
 };
 
+use crate::driveline::DrivelineTrack;
+
 /// Configuration controlling deterministic `.rpl` re-simulation.
 #[derive(Debug, Clone)]
 pub struct DeterministicReplayConfig {
@@ -29,6 +31,10 @@ pub struct DeterministicReplayConfig {
     pub apply_embedded_setup: bool,
     /// Optional cap on simulated input frames (`None` simulates the entire `.rpl`).
     pub max_input_frames: Option<usize>,
+    /// Optional stage driveline used by `RPL_FLAG_CALL_FOR_HELP` (`0x20`) to recover onto the
+    /// nearest continuous spline pose (`RBR!0x004e7730` / `0x004e6dd0` / `0x004e5530`), distinct
+    /// from `RPL_FLAG_RESPAWN` (`0x40`).
+    pub driveline: Option<DrivelineTrack>,
 }
 
 impl DeterministicReplayConfig {
@@ -45,6 +51,7 @@ impl DeterministicReplayConfig {
             sample_hz: 30.0,
             apply_embedded_setup: true,
             max_input_frames: None,
+            driveline: None,
         }
     }
 }
@@ -151,6 +158,12 @@ pub fn simulate_rpl_deterministically(
     let mut prev_pos = sim.state.cog_pos_phys;
     let mut tick_acc: u64 = 0;
     let hz_u64 = u64::from(input_hz);
+    let mut last_car_in = CarInputs::default();
+    let mut dl_hint_seg = opts
+        .driveline
+        .as_ref()
+        .filter(|dl| !dl.is_empty())
+        .map(|dl| dl.project(start_pos_phys, None).segment_index);
 
     'packets: for pkt in &rpl.packets {
         let ctrl = pkt.decode_controls();
@@ -171,8 +184,37 @@ pub fn simulate_rpl_deterministically(
                     sim.select_gear(usize::from(ctrl.direct_gear));
                     shift_events += 1;
                 }
-                if (ctrl.flags & (RPL_FLAG_RESPAWN | RPL_FLAG_CALL_FOR_HELP)) != 0 {
+                // Preserve retail `RBR!0x0048d20b..0x0048d218` distinction:
+                // - `RPL_FLAG_RESPAWN` (`0x40` -> car flag `0x20`): direct car reset.
+                // - `RPL_FLAG_CALL_FOR_HELP` (`0x20` -> car flag `0x10`): spline-based driveline
+                //   recovery (`RBR!0x004e7730` / `0x004e6dd0` / `0x004e5530`).
+                if (ctrl.flags & RPL_FLAG_RESPAWN) != 0 {
                     sim.reset_to_pose(stage, start_pos_phys, start_fwd_phys, false);
+                    dl_hint_seg = opts
+                        .driveline
+                        .as_ref()
+                        .filter(|dl| !dl.is_empty())
+                        .map(|dl| dl.project(start_pos_phys, None).segment_index);
+                } else if (ctrl.flags & RPL_FLAG_CALL_FOR_HELP) != 0 {
+                    if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
+                        let proj = dl.project(sim.state.cog_pos_phys, dl_hint_seg);
+                        dl_hint_seg = Some(proj.segment_index);
+                        let (rec_pos, rec_fwd) = dl
+                            .sample_at_distance(proj.distance_m)
+                            .unwrap_or((proj.nearest_point, proj.forward_tangent));
+                        sim.reset_to_pose(stage, rec_pos, rec_fwd, false);
+                    } else {
+                        let cur_pos = Vec3::new(
+                            sim.state.cog_pos_phys.x,
+                            sim.state.cog_pos_phys.y,
+                            start_pos_phys.z,
+                        );
+                        let cur_fwd = (sim.state.orientation_phys * Vec3::NEG_Y)
+                            .truncate()
+                            .extend(0.0)
+                            .normalize_or(start_fwd_phys);
+                        sim.reset_to_pose(stage, cur_pos, cur_fwd, false);
+                    }
                 }
             }
 
@@ -185,6 +227,7 @@ pub fn simulate_rpl_deterministically(
                 auto_shift: false,
                 ..CarInputs::default()
             };
+            last_car_in = car_in;
 
             tick_acc = tick_acc.saturating_add(300);
             while tick_acc >= hz_u64 {
@@ -196,6 +239,9 @@ pub fn simulate_rpl_deterministically(
                 prev_pos = pos;
                 max_speed_kmh = max_speed_kmh.max(sim.state.speed_kmh);
                 if physics_steps_simulated.is_multiple_of(sample_stride_steps) {
+                    if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
+                        dl_hint_seg = Some(dl.project(pos, dl_hint_seg).segment_index);
+                    }
                     let t_s = physics_steps_simulated as f32 * FIXED_DT;
                     last_sampled_fp = push_replay_sample(
                         &mut frames,
@@ -219,7 +265,7 @@ pub fn simulate_rpl_deterministically(
             &mut frames,
             &mut hash,
             &sim,
-            CarInputs::default(),
+            last_car_in,
             duration_s,
         );
     }

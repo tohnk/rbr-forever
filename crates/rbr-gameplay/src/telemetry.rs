@@ -19,6 +19,10 @@ pub const NGP_TELEMETRY_PACKET_SIZE: usize = 664;
 /// Default NGP UDP telemetry target (`127.0.0.1:6776`, compatible with SimHub / Rallysimfans tools).
 pub const NGP_DEFAULT_UDP_ADDR: &str = "127.0.0.1:6776";
 
+/// Exact `NGP.dll` conversion constants (`NGP!0x101608f0`, `0x101608f8`, consumed by `0x100ccf70`).
+const NGP_RAD_TO_DEG: f32 = 57.295_778;
+const NGP_GRAVITY_MPS2: f32 = 9.81;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TireSegmentTelemetry {
     pub temperature: f32,
@@ -96,19 +100,49 @@ pub struct NgpTelemetryPacket {
 
 impl NgpTelemetryPacket {
     /// Builds a telemetry packet from the current stage session & vehicle simulation state.
+    ///
+    /// Matches `NGP.dll!0x100b6bb0` + `0x100ccf70`:
+    /// - Linear & angular accelerations are finite-differenced in world space before rotating into
+    ///   the vehicle body frame (`R^-1 * dv_world/dt`, preserving centripetal `omega x v`).
+    /// - Body-frame `(x, y, z)` maps onto wire `(surge, sway, heave)` and `(roll, pitch, yaw)` as
+    ///   `(-y, -x, +z)`.
+    /// - Wire linear accelerations are in G's (`/ 9.81`), angular velocities in `deg/s`, and
+    ///   angular accelerations in `deg/s^2`.
+    /// - When `prev_world_vel` / `prev_world_ang_vel` is `None` (initial packet or after restart /
+    ///   recovery reset), accelerations emit cleanly as `0.0`.
+    /// - `stage_progress` emits the continuous driveline spline parameter (`segment_index + t`),
+    ///   matching `carInfo+0x13c` (`RBR!0x00579590`, `NGP!0x100ccf70`).
+    ///
+    /// Provenance: ngp_dll:0x100b6bb0, ngp_dll:0x100ccf70, rbr_sse_non4gb:0x00579590
     #[must_use]
     pub fn from_live(
         session: &StageSession,
         vehicle: &VehicleState,
         inputs: &CarInputs,
-        prev_local_vel: Vec3,
+        prev_world_vel: Option<Vec3>,
+        prev_world_ang_vel: Option<Vec3>,
         dt: f32,
     ) -> Self {
         let inv_rot = vehicle.orientation_phys.inverse();
         let local_vel = inv_rot * vehicle.linear_vel_phys;
         let local_ang = inv_rot * vehicle.angular_vel_phys;
-        let inv_dt = if dt > 1e-4 { 1.0 / dt } else { 0.0 };
-        let local_acc = (local_vel - prev_local_vel) * inv_dt;
+        let inv_dt = if dt.is_finite() && dt > 1e-4 {
+            1.0 / dt
+        } else {
+            0.0
+        };
+        let local_lin_acc = match prev_world_vel {
+            Some(prev_v) if inv_dt > 0.0 => {
+                inv_rot * ((vehicle.linear_vel_phys - prev_v) * inv_dt)
+            }
+            _ => Vec3::ZERO,
+        };
+        let local_ang_acc = match prev_world_ang_vel {
+            Some(prev_w) if inv_dt > 0.0 => {
+                inv_rot * ((vehicle.angular_vel_phys - prev_w) * inv_dt)
+            }
+            _ => Vec3::ZERO,
+        };
         let (yaw_rad, pitch_rad, roll_rad) = vehicle.orientation_phys.to_euler(EulerRot::ZXY);
 
         // NGP TelemetryData uses RBR gear numbering: 0=R, 1=N, 2=1st, 3=2nd, ... (exact match!).
@@ -143,7 +177,7 @@ impl NgpTelemetryPacket {
         Self {
             total_steps: session.total_steps,
             stage_index: session.stage_index,
-            stage_progress: session.progress_01(),
+            stage_progress: session.projection.spline_param(),
             stage_race_time: session.race_time_s,
             stage_driveline_location: session.projection.distance_m,
             stage_distance_to_end: session.distance_to_finish_m(),
@@ -165,19 +199,19 @@ impl NgpTelemetryPacket {
             yaw_deg: yaw_rad.to_degrees(),
             velocities: MotionTelemetry {
                 surge: -local_vel.y,
-                sway: local_vel.x,
+                sway: -local_vel.x,
                 heave: local_vel.z,
-                roll: local_ang.y,
-                pitch: local_ang.x,
-                yaw: local_ang.z,
+                roll: -local_ang.y * NGP_RAD_TO_DEG,
+                pitch: -local_ang.x * NGP_RAD_TO_DEG,
+                yaw: local_ang.z * NGP_RAD_TO_DEG,
             },
             accelerations: MotionTelemetry {
-                surge: -local_acc.y,
-                sway: local_acc.x,
-                heave: local_acc.z,
-                roll: 0.0,
-                pitch: 0.0,
-                yaw: 0.0,
+                surge: -local_lin_acc.y / NGP_GRAVITY_MPS2,
+                sway: -local_lin_acc.x / NGP_GRAVITY_MPS2,
+                heave: local_lin_acc.z / NGP_GRAVITY_MPS2,
+                roll: -local_ang_acc.y * NGP_RAD_TO_DEG,
+                pitch: -local_ang_acc.x * NGP_RAD_TO_DEG,
+                yaw: local_ang_acc.z * NGP_RAD_TO_DEG,
             },
             engine_rpm: vehicle.engine_rpm,
             radiator_coolant_temp: vehicle.radiator_coolant_temp_k,
@@ -293,7 +327,8 @@ impl NgpTelemetryPacket {
 pub struct UdpTelemetryBroadcaster {
     socket: UdpSocket,
     target: SocketAddr,
-    prev_local_vel: Vec3,
+    prev_world_vel: Option<Vec3>,
+    prev_world_ang_vel: Option<Vec3>,
 }
 
 impl UdpTelemetryBroadcaster {
@@ -303,8 +338,16 @@ impl UdpTelemetryBroadcaster {
         Ok(Self {
             socket,
             target,
-            prev_local_vel: Vec3::ZERO,
+            prev_world_vel: None,
+            prev_world_ang_vel: None,
         })
+    }
+
+    /// Clears the finite-difference motion baseline across stage restarts and Call-for-Help /
+    /// spectator pose recoveries so the next packet emits `0.0` acceleration instead of a spike.
+    pub fn reset(&mut self) {
+        self.prev_world_vel = None;
+        self.prev_world_ang_vel = None;
     }
 
     pub fn send_live(
@@ -314,8 +357,16 @@ impl UdpTelemetryBroadcaster {
         inputs: &CarInputs,
         dt: f32,
     ) {
-        let pkt = NgpTelemetryPacket::from_live(session, vehicle, inputs, self.prev_local_vel, dt);
-        self.prev_local_vel = vehicle.orientation_phys.inverse() * vehicle.linear_vel_phys;
+        let pkt = NgpTelemetryPacket::from_live(
+            session,
+            vehicle,
+            inputs,
+            self.prev_world_vel,
+            self.prev_world_ang_vel,
+            dt,
+        );
+        self.prev_world_vel = Some(vehicle.linear_vel_phys);
+        self.prev_world_ang_vel = Some(vehicle.angular_vel_phys);
         let bytes = pkt.encode_le();
         let _ = self.socket.send_to(&bytes, self.target);
     }
@@ -427,7 +478,8 @@ mod tests {
             &session,
             &vehicle,
             &CarInputs::default(),
-            Vec3::ZERO,
+            None,
+            None,
             1.0 / 60.0,
         );
         assert!((pkt.engine_temp - 382.5).abs() < 1e-4);

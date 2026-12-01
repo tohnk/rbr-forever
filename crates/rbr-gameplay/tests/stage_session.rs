@@ -70,33 +70,53 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
 
     let inputs = CarInputs::default();
 
-    // 1. Countdown: creep early -> false start (+10s), then tick through 3..2..1..GO!
+    // 1a. Clean countdown without movement ticks through 3..2..1..GO! -> Running.
     let mut saw_beeps = Vec::new();
-    let mut saw_false_start = false;
-    for step in 0..40 {
-        let pos = if (5..10).contains(&step) {
-            Vec3::new(0.0, -1.5, 0.0)
-        } else {
-            Vec3::ZERO
-        };
-        let v = make_vehicle_at(pos, 0.0, 2, 1200.0);
+    for _step in 0..40 {
+        let v = make_vehicle_at(Vec3::ZERO, 0.0, 2, 1200.0);
         for ev in session.update(&v, &inputs, 0.1) {
-            match ev {
-                StageEvent::CountdownBeep(d) => saw_beeps.push(d),
-                StageEvent::FalseStart { penalty_s } => {
-                    assert!((penalty_s - 10.0).abs() < 1e-4);
-                    saw_false_start = true;
-                }
-                _ => {}
+            if let StageEvent::CountdownBeep(d) = ev {
+                saw_beeps.push(d);
             }
         }
         if matches!(session.phase, StagePhase::Running) {
             break;
         }
     }
-    assert!(saw_false_start, "expected false start penalty");
+    assert!(!session.false_start, "stationary car must not false-start");
     assert_eq!(saw_beeps, vec![3, 2, 1, 0]);
     assert!(matches!(session.phase, StagePhase::Running));
+
+    // 1b. Reset and creep early -> false start (+10s) immediately enters Running (`RBR!0x00579430`).
+    session.reset();
+    let mut saw_false_start = false;
+    for step in 0..40 {
+        let pos = if step == 5 {
+            Vec3::new(0.0, -1.5, 0.0)
+        } else {
+            Vec3::ZERO
+        };
+        let v = make_vehicle_at(pos, 0.0, 2, 1200.0);
+        for ev in session.update(&v, &inputs, 0.1) {
+            if let StageEvent::FalseStart { penalty_s } = ev {
+                assert!((penalty_s - 10.0).abs() < 1e-4);
+                saw_false_start = true;
+            }
+        }
+        if matches!(session.phase, StagePhase::Running) {
+            assert_eq!(
+                step, 5,
+                "jump-start must transition immediately to Running on the triggering step"
+            );
+            break;
+        }
+    }
+    assert!(saw_false_start, "expected false start penalty");
+    assert!(matches!(session.phase, StagePhase::Running));
+    assert!(
+        session.race_time_s > 2.0,
+        "remaining countdown must be folded into race_time_s per RBR!0x00579430"
+    );
 
     // 2. Drive through pacenotes, splits, Call-for-Help, and finish.
     let mut fired_notes = Vec::new();
@@ -118,7 +138,9 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
         }
         if i == 40 && !called_help {
             assert!(session.is_off_track());
-            let (respawn_pos, respawn_fwd, ev) = session.trigger_call_for_help();
+            let (respawn_pos, respawn_fwd, ev) = session
+                .trigger_call_for_help()
+                .expect("CFH must succeed while Running");
             assert!((respawn_pos.x).abs() < 1e-3);
             assert!(respawn_fwd.y < -0.9);
             assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if (penalty_s - 5.0).abs() < 1e-4));
