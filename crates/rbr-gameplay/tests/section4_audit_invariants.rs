@@ -4,21 +4,26 @@
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 
-use glam::{Quat, Vec3};
+use glam::{EulerRot, Quat, Vec3};
 use rbr_formats::catalog::GameCatalog;
 use rbr_formats::dls::{DlsCalloutNote, DlsFile, DlsStageMarkers};
 use rbr_formats::pacenote::PaceNoteCatalog;
 use rbr_formats::replay::{
     GhoGhostFile, REPLAY_FLAG_RESET_ON_TRACK, REPLAY_FLAG_RESET_TO_START, RPL_FLAG_CALL_FOR_HELP,
-    RPL_FLAG_RESPAWN, ReplayFrame, ReplayHeader, ReplayRecording, RplControlFrame, RplInputPacket,
-    RplInputRecorder, RplReplayFile,
+    RPL_FLAG_DIRECT_GEAR, RPL_FLAG_RESPAWN, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayFrame,
+    ReplayHeader, ReplayRecording, RplControlFrame, RplInputPacket, RplInputRecorder,
+    RplReplayFile,
 };
 use rbr_formats::vfs::read_rbz_entry;
 use rbr_formats::season::{
     AiDriverProfile, AiDriverRoster, SeasonData, SeasonRally, SeasonRallySetup, SeasonStageSlot,
     StageParTimes,
 };
-use rbr_gameplay::stage_loop::{CALL_FOR_HELP_PENALTY_S, FALSE_START_PENALTY_S};
+use rbr_gameplay::stage_loop::{
+    CALL_FOR_HELP_MAX_SPEED_MPS, CALL_FOR_HELP_PENALTY_S, FALSE_START_PENALTY_S,
+    OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S, OUTSIDE_ASSISTANCE_PENALTY_REDUCED_S,
+    OUTSIDE_ASSISTANCE_PENALTY_SAFE_S, OutsideAssistanceRule,
+};
 use rbr_gameplay::{
     DeterministicReplayConfig, DrivelineSample, DrivelineTrack, HotseatSession, NgpTelemetryPacket,
     PaceNoteScheduler, RallyCampaign, RallySchoolCurriculum, ReplayPlayer, ReplayPose,
@@ -2001,4 +2006,492 @@ fn g1_8_tv_camera_same_zone_restart_snap_and_fixed_angle_plus_node_target_dls() 
         node_target_checked >= 15,
         "expected >=15 verified shipped node-target .dls cuts, checked {node_target_checked}"
     );
+}
+
+#[test]
+fn g2_1_ngp_telemetry_angles_total_clock_and_car_index() {
+    let dl = straight_driveline(50, 10.0);
+    let markers = DlsStageMarkers {
+        start_m: 0.0,
+        split1_m: None,
+        split2_m: None,
+        finish_m: 450.0,
+        stop_control_m: None,
+    };
+    let mut sess = StageSession::from_parts(
+        "TelemetryStage".to_string(),
+        41,
+        dl,
+        markers,
+        PaceNoteScheduler::new(Vec::new(), PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"))),
+        Vec3::ZERO,
+        true,
+    );
+    sess.set_car_index(5);
+    sess.race_time_s = 0.0625;
+    sess.penalties_s = 10.0;
+
+    let read_f32 = |buf: &[u8; 664], off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    let read_i32 = |buf: &[u8; 664], off: usize| i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+
+    // Exact `NGP.dll!0x100b6bb0` + `0x100ccf70` orientation checks (including compound pose
+    // where sign/offset tweaks on ZXY Euler diverge from retail signed vector angles).
+    let cases: &[(&str, Quat, f32, f32, f32)] = &[
+        ("identity", Quat::IDENTITY, 0.0, 0.0, -90.0),
+        ("pure nose-up RotX(-15)", Quat::from_rotation_x((-15.0_f32).to_radians()), 0.0, 15.0, -90.0),
+        ("pure bank-left RotY(+20)", Quat::from_rotation_y((20.0_f32).to_radians()), -20.0, 0.0, -90.0),
+        ("pure yaw CCW RotZ(+30)", Quat::from_rotation_z((30.0_f32).to_radians()), 0.0, 0.0, -120.0),
+        (
+            "compound ZXY(45, -10, 12)",
+            Quat::from_euler(
+                EulerRot::ZXY,
+                45.0_f32.to_radians(),
+                (-10.0_f32).to_radians(),
+                12.0_f32.to_radians(),
+            ),
+            -11.815,
+            10.0,
+            -134.136,
+        ),
+    ];
+
+    for &(label, q, exp_roll, exp_pitch, exp_yaw) in cases {
+        let veh = VehicleState {
+            orientation_phys: q,
+            ..VehicleState::default()
+        };
+        let pkt = NgpTelemetryPacket::from_live(
+            &sess,
+            &veh,
+            &CarInputs::default(),
+            None,
+            None,
+            1.0 / 60.0,
+        );
+        let wire = pkt.encode_le();
+        // Wire offsets: 12 = stage_.raceTime_, 56 = car_.index_, 76/80/84 = roll/pitch/yaw.
+        let wire_race_time = read_f32(&wire, 12);
+        let wire_car_index = read_i32(&wire, 56);
+        let wire_roll = read_f32(&wire, 76);
+        let wire_pitch = read_f32(&wire, 80);
+        let wire_yaw = read_f32(&wire, 84);
+        assert!(
+            (wire_race_time - 10.0625).abs() < 1e-4,
+            "{label}: stage_.raceTime_ must emit total_time_s (10.0625), got {wire_race_time}"
+        );
+        assert_eq!(wire_car_index, 5, "{label}: car_.index_ must emit resolved slot 5");
+        assert!(
+            (wire_roll - exp_roll).abs() < 0.01
+                && (wire_pitch - exp_pitch).abs() < 0.01
+                && (wire_yaw - exp_yaw).abs() < 0.01,
+            "{label}: expected NGP ({exp_roll:.3}, {exp_pitch:.3}, {exp_yaw:.3}), got ({wire_roll:.3}, {wire_pitch:.3}, {wire_yaw:.3})"
+        );
+    }
+
+    // `StageSession::reset()` must preserve `car_index` while zeroing elapsed time & penalties.
+    sess.reset();
+    let pkt_after_reset = NgpTelemetryPacket::from_live(
+        &sess,
+        &VehicleState::default(),
+        &CarInputs::default(),
+        None,
+        None,
+        1.0 / 60.0,
+    );
+    assert_eq!(pkt_after_reset.car_index, 5);
+    assert!((pkt_after_reset.stage_race_time - 0.0).abs() < 1e-6);
+}
+
+#[test]
+fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
+    let make_sess = || {
+        let dl = straight_driveline(60, 10.0);
+        let markers = DlsStageMarkers {
+            start_m: 0.0,
+            split1_m: None,
+            split2_m: None,
+            finish_m: 500.0,
+            stop_control_m: None,
+        };
+        StageSession::from_parts(
+            "CFHStage".to_string(),
+            12,
+            dl,
+            markers,
+            PaceNoteScheduler::new(Vec::new(), PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"))),
+            Vec3::ZERO,
+            true,
+        )
+    };
+
+    // 1. Verify exact retail `RBR!0x00576710` penalty table across all damage indices & season tiers.
+    for (lvl, expected) in [
+        (0u8, OUTSIDE_ASSISTANCE_PENALTY_SAFE_S),
+        (1, OUTSIDE_ASSISTANCE_PENALTY_SAFE_S),
+        (2, OUTSIDE_ASSISTANCE_PENALTY_REDUCED_S),
+        (3, OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S),
+    ] {
+        assert_eq!(OutsideAssistanceRule::from_damage_level(lvl).penalty_s(), expected);
+    }
+    for (tier, expected) in [(1u8, 10.0_f32), (2, 20.0), (3, 35.0)] {
+        let mut s = make_sess();
+        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(tier));
+        // Preserve across `reset()`.
+        s.reset();
+        assert_eq!(s.outside_assistance_penalty_s(), expected);
+        let (_, _, ev_cfh) = s
+            .trigger_call_for_help_at_velocity(Vec3::ZERO)
+            .expect("stationary CFH must succeed");
+        assert_eq!(ev_cfh, StageEvent::CallForHelpReset { penalty_s: expected });
+        let (_, _, ev_spec) = s
+            .trigger_spectator_recovery()
+            .expect("spectator recovery must succeed");
+        assert_eq!(ev_spec, StageEvent::CallForHelpReset { penalty_s: expected });
+        assert!((s.penalties_s - expected * 2.0).abs() < 1e-4);
+    }
+    assert_eq!(CALL_FOR_HELP_PENALTY_S, 10.0);
+    assert_eq!(CALL_FOR_HELP_MAX_SPEED_MPS, 1.5);
+
+    // 2. Retail `RBR!0x004e7730` 3D speed gate: reject > 1.5 m/s (horizontal, vertical-only,
+    //    or NaN) with ZERO state mutation; accept at exact 1.5 m/s (vertical or 3D norm).
+    let mut sess = make_sess();
+    let fast_horiz = VehicleState {
+        cog_pos_phys: Vec3::new(20.0, -50.0, 0.0),
+        linear_vel_phys: Vec3::new(0.0, -55.56, 0.0), // 200 km/h
+        forward_speed_mps: 55.56,
+        ..VehicleState::default()
+    };
+    let _ = sess.update(&fast_horiz, &CarInputs::default(), 0.05);
+    let pen_before = sess.penalties_s;
+    let resets_before = sess.resets_count;
+    let dist_before = sess.projection.distance_m;
+    assert!(
+        sess.trigger_call_for_help().is_none(),
+        "200 km/h horizontal velocity must reject manual CFH"
+    );
+    assert!(
+        sess.trigger_call_for_help_at_velocity(Vec3::new(0.0, 0.0, 1.501)).is_none(),
+        "vertical-only velocity > 1.5 m/s must reject manual CFH"
+    );
+    assert!(
+        sess.trigger_call_for_help_at_velocity(Vec3::new(f32::NAN, 0.0, 0.0)).is_none(),
+        "non-finite velocity must reject manual CFH"
+    );
+    assert_eq!(sess.penalties_s, pen_before);
+    assert_eq!(sess.resets_count, resets_before);
+    assert_eq!(sess.projection.distance_m, dist_before);
+    assert!(sess.banner.is_none());
+
+    // Exact 1.5 m/s boundary passes (vertical-only and 3-4-5 diagonal norm).
+    assert!(
+        sess.trigger_call_for_help_at_velocity(Vec3::new(0.0, 0.0, -1.5)).is_some(),
+        "exact 1.5 m/s vertical velocity must pass RBR!0x004e7730 <= 1.5 gate"
+    );
+    assert!(
+        sess.trigger_call_for_help_at_velocity(Vec3::new(0.9, -1.2, 0.0)).is_some(),
+        "exact 1.5 m/s 3D norm must pass RBR!0x004e7730 <= 1.5 gate"
+    );
+
+    // Spectator recovery is NOT speed-gated even when last observed speed was 200 km/h.
+    let _ = sess.update(&fast_horiz, &CarInputs::default(), 0.05);
+    assert!(
+        sess.trigger_spectator_recovery().is_some(),
+        "spectator recovery must still execute at high speed"
+    );
+}
+
+#[test]
+fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&root).expect("open game root");
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).expect("load surfaces");
+    let (pack_name, pack_src) =
+        rbr_physics::resolve_physics_for_car(&root, None, None).expect("resolve physics pack");
+    let cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_src, StageSurface::Tarmac)
+        .expect("load car physics config");
+    let stage = flat_test_stage_with_surfaces(37, surfaces.clone());
+    let tyre = surfaces.tyre_for_surface(StageSurface::Tarmac);
+    let opts = DeterministicReplayConfig::new("flat", "default", &pack_name);
+
+    let make_rpl = |packets: Vec<RplInputPacket>| -> RplReplayFile {
+        let mut rpl = RplInputRecorder::new().finish("ShiftSplit", 10, 0, 0, 0, 300, None);
+        rpl.total_frames = packets.iter().map(|p| u32::from(p.repeat_count)).sum();
+        rpl.packets = packets;
+        RplReplayFile::parse(&rpl.encode_v8()).expect("parse encoded v8 rpl")
+    };
+    let pkt = |repeat_count: u16, ctrl: RplControlFrame| RplInputPacket {
+        repeat_count,
+        state_crc8: 0,
+        inputs: ctrl.quantize(),
+    };
+    let throttle_ctrl = |flags: u8, direct_gear: u8| RplControlFrame {
+        flags,
+        throttle: 1.0,
+        direct_gear,
+        ..RplControlFrame::default()
+    };
+
+    // 1. Coalesced `[repeat=2, SHIFT_UP]` vs split `[1, SHIFT_UP], [1, SHIFT_UP]`:
+    //    must dispatch BOTH upshifts (`2 -> 3 -> 4`) with bit-exact identical trajectory!
+    let rpl_up_coal = make_rpl(vec![
+        pkt(30, throttle_ctrl(0, 0)),
+        pkt(2, throttle_ctrl(RPL_FLAG_SHIFT_UP, 0)),
+        pkt(150, throttle_ctrl(0, 0)),
+    ]);
+    let rpl_up_split = make_rpl(vec![
+        pkt(30, throttle_ctrl(0, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_UP, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_UP, 0)),
+        pkt(150, throttle_ctrl(0, 0)),
+    ]);
+    let res_up_coal = simulate_rpl_deterministically(
+        &rpl_up_coal,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_up_split = simulate_rpl_deterministically(
+        &rpl_up_split,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(res_up_coal.summary.shift_events, 2, "two expanded SHIFT_UP ticks must execute 2 upshifts");
+    assert_eq!(res_up_split.summary.shift_events, 2);
+    assert_eq!(res_up_coal.summary.final_fingerprint.gear_idx, 4);
+    assert_eq!(res_up_coal.summary.final_fingerprint, res_up_split.summary.final_fingerprint);
+    assert_eq!(res_up_coal.summary.trajectory_hash_u64, res_up_split.summary.trajectory_hash_u64);
+
+    // 2. Coalesced `[repeat=2, SHIFT_DOWN]` after reaching gear 4 vs split `[1, DOWN], [1, DOWN]`:
+    let rpl_dn_coal = make_rpl(vec![
+        pkt(30, throttle_ctrl(0, 0)),
+        pkt(2, throttle_ctrl(RPL_FLAG_SHIFT_UP, 0)),
+        pkt(60, throttle_ctrl(0, 0)),
+        pkt(2, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
+        pkt(90, throttle_ctrl(0, 0)),
+    ]);
+    let rpl_dn_split = make_rpl(vec![
+        pkt(30, throttle_ctrl(0, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_UP, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_UP, 0)),
+        pkt(60, throttle_ctrl(0, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
+        pkt(90, throttle_ctrl(0, 0)),
+    ]);
+    let res_dn_coal = simulate_rpl_deterministically(
+        &rpl_dn_coal,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_dn_split = simulate_rpl_deterministically(
+        &rpl_dn_split,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(res_dn_coal.summary.shift_events, 4);
+    assert_eq!(res_dn_coal.summary.final_fingerprint.gear_idx, 2);
+    assert_eq!(res_dn_coal.summary.final_fingerprint, res_dn_split.summary.final_fingerprint);
+    assert_eq!(res_dn_coal.summary.trajectory_hash_u64, res_dn_split.summary.trajectory_hash_u64);
+
+    // 3. Repeated `RPL_FLAG_DIRECT_GEAR` (gear 4 held for 3 ticks) vs split `[1, 1, 1]`:
+    //    bit-exact identical AND counts 1 actual target_gear change (not 3 redundant holds!).
+    let rpl_dg_coal = make_rpl(vec![
+        pkt(30, throttle_ctrl(0, 0)),
+        pkt(3, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 4)),
+        pkt(90, throttle_ctrl(0, 0)),
+    ]);
+    let rpl_dg_split = make_rpl(vec![
+        pkt(30, throttle_ctrl(0, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 4)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 4)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 4)),
+        pkt(90, throttle_ctrl(0, 0)),
+    ]);
+    let res_dg_coal = simulate_rpl_deterministically(
+        &rpl_dg_coal,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_dg_split = simulate_rpl_deterministically(
+        &rpl_dg_split,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(res_dg_coal.summary.shift_events, 1);
+    assert_eq!(res_dg_split.summary.shift_events, 1);
+    assert_eq!(res_dg_coal.summary.final_fingerprint, res_dg_split.summary.final_fingerprint);
+    assert_eq!(res_dg_coal.summary.trajectory_hash_u64, res_dg_split.summary.trajectory_hash_u64);
+
+    // 4. Vetoed downshift into Reverse while moving forward > 3 m/s (coalesced vs split):
+    //    accelerate to > 15 m/s in 1st, shift to Neutral (1), then issue 2 ticks of SHIFT_DOWN
+    //    (requesting Reverse 0 -> vetoed by forward-speed lockout!).
+    let rpl_veto_coal = make_rpl(vec![
+        pkt(360, throttle_ctrl(0, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)),
+        pkt(2, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
+        pkt(60, throttle_ctrl(0, 0)),
+    ]);
+    let rpl_veto_split = make_rpl(vec![
+        pkt(360, throttle_ctrl(0, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)),
+        pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
+        pkt(60, throttle_ctrl(0, 0)),
+    ]);
+    let res_veto_coal = simulate_rpl_deterministically(
+        &rpl_veto_coal,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_veto_split = simulate_rpl_deterministically(
+        &rpl_veto_split,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(
+        res_veto_coal.summary.shift_events, 1,
+        "only Neutral selection (2->1) should count; vetoed Reverse downshifts must not count"
+    );
+    assert_eq!(res_veto_coal.summary.final_fingerprint.gear_idx, 1);
+    assert_eq!(res_veto_coal.summary.final_fingerprint, res_veto_split.summary.final_fingerprint);
+    assert_eq!(res_veto_coal.summary.trajectory_hash_u64, res_veto_split.summary.trajectory_hash_u64);
+}
+
+#[test]
+fn g2_4_rally_campaign_carries_championship_points_across_rallies() {
+    let make_rally = |name: &str, s0: u32, s1: u32| SeasonRally {
+        name: name.to_string(),
+        setup: SeasonRallySetup::default(),
+        stages: vec![
+            SeasonStageSlot {
+                season_tier: 1,
+                stage_index: 0,
+                stage_id: s0,
+                time_of_day: 0,
+                tint_set: 0,
+                hour: 9,
+                minute: 0,
+            },
+            SeasonStageSlot {
+                season_tier: 1,
+                stage_index: 1,
+                stage_id: s1,
+                time_of_day: 0,
+                tint_set: 0,
+                hour: 11,
+                minute: 0,
+            },
+        ],
+    };
+    let season = SeasonData {
+        rallies: vec![
+            make_rally("Canberra", 10, 11),
+            make_rally("England", 20, 21),
+        ],
+    };
+    let ai = AiDriverRoster {
+        drivers: vec![AiDriverProfile {
+            name: "R. Burns".to_string(),
+            codriver: "R. Reid".to_string(),
+            photo_id: 0,
+            technique: 9,
+            temperament: 0,
+            gravel_skill: 9,
+            tarmac_skill: 9,
+            snow_skill: 9,
+            wet_skill: 9,
+            speed: 9,
+            endurance: 9,
+            physical_condition: 9,
+            history_string_id: 0,
+            nationality: 1,
+        }],
+    };
+
+    // Rally 0: Player wins (10 pts), R. Burns P2 (8 pts).
+    let mut r0 = RallyCampaign::from_season_index(
+        &season,
+        0,
+        1,
+        &GameCatalog::default(),
+        &StageParTimes::default(),
+        ai.clone(),
+        "Player",
+    )
+    .unwrap();
+    r0.record_player_stage_finish(120.0, 0.0, VehicleDamageState::default(), None);
+    r0.record_player_stage_finish(120.0, 0.0, VehicleDamageState::default(), None);
+    assert!(r0.rally_finished);
+    assert_eq!(r0.championship_points.get("Player"), Some(&10));
+    assert_eq!(r0.championship_points.get("R. Burns"), Some(&8));
+
+    // Rally 1 seeded with carried-over points: mid-rally save_summary must preserve (10, 8),
+    // NOT overwrite them with 0, and finishing Rally 1 must accumulate to (20, 16).
+    let mut r1 = RallyCampaign::from_season_index(
+        &season,
+        1,
+        1,
+        &GameCatalog::default(),
+        &StageParTimes::default(),
+        ai,
+        "Player",
+    )
+    .unwrap()
+    .with_prior_championship_points(&r0.championship_points);
+    assert_eq!(r1.championship_points.get("Player"), Some(&10));
+    assert_eq!(r1.standings.iter().find(|s| s.is_player).unwrap().championship_points, 10);
+    assert_eq!(r1.standings.iter().find(|s| s.driver_name == "R. Burns").unwrap().championship_points, 8);
+
+    let tmp_ini = std::env::temp_dir().join("rbr_g2_4_campaign_carryover.ini");
+    r1.record_player_stage_finish(120.0, 0.0, VehicleDamageState::default(), None);
+    assert!(!r1.rally_finished);
+    r1.save_summary(&tmp_ini).unwrap();
+    let mid_saved = RallyCampaign::load_saved_points(&tmp_ini);
+    assert_eq!(mid_saved.get("Player"), Some(&10), "Rally 1 SS1 save must not wipe Rally 0 points");
+    assert_eq!(mid_saved.get("R. Burns"), Some(&8));
+
+    r1.record_player_stage_finish(120.0, 0.0, VehicleDamageState::default(), None);
+    assert!(r1.rally_finished);
+    assert_eq!(r1.championship_points.get("Player"), Some(&20));
+    assert_eq!(r1.championship_points.get("R. Burns"), Some(&16));
+    assert_eq!(r1.standings.iter().find(|s| s.is_player).unwrap().championship_points, 20);
+    assert_eq!(r1.standings.iter().find(|s| s.driver_name == "R. Burns").unwrap().championship_points, 16);
+    r1.save_summary(&tmp_ini).unwrap();
+    let end_saved = RallyCampaign::load_saved_points(&tmp_ini);
+    let _ = std::fs::remove_file(&tmp_ini);
+    assert_eq!(end_saved.get("Player"), Some(&20));
+    assert_eq!(end_saved.get("R. Burns"), Some(&16));
 }

@@ -440,6 +440,28 @@ impl RallyCampaign {
         ))
     }
 
+    /// Seeds carried-over Championship points from prior rallies in the same season into both the
+    /// campaign-level `championship_points` map and each matching entry in `standings`.
+    pub fn seed_championship_points(&mut self, prior_points: &BTreeMap<String, u32>) {
+        self.championship_points = prior_points.clone();
+        for entry in &mut self.standings {
+            entry.championship_points = prior_points
+                .get(&entry.driver_name)
+                .copied()
+                .unwrap_or(0);
+        }
+    }
+
+    /// Builder-style helper returning `self` seeded with prior-rally Championship points.
+    #[must_use]
+    pub fn with_prior_championship_points(
+        mut self,
+        prior_points: &BTreeMap<String, u32>,
+    ) -> Self {
+        self.seed_championship_points(prior_points);
+        self
+    }
+
     #[must_use]
     pub fn current_stage(&self) -> Option<&RallyStageEntry> {
         self.itinerary.get(self.current_stage_idx)

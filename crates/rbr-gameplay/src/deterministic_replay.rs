@@ -71,6 +71,8 @@ pub struct DeterministicRunSummary {
     pub duration_s: f32,
     pub distance_traveled_m: f32,
     pub max_speed_kmh: f32,
+    /// Number of accepted gear-target transitions produced by dispatched `.rpl` shift / direct-gear
+    /// requests across all expanded input ticks (`RBR!0x0049af10` -> `0x00537a80`).
     pub shift_events: usize,
     pub applied_embedded_setup: bool,
     pub final_fingerprint: VehicleStateFingerprint,
@@ -188,22 +190,37 @@ pub fn simulate_rpl_deterministically(
 
     'packets: for pkt in &rpl.packets {
         let ctrl = pkt.decode_controls();
-        for rep in 0..pkt.repeat_count {
+        for _rep in 0..pkt.repeat_count {
             if input_frames_simulated >= max_input_frames {
                 break 'packets;
             }
-            if rep == 0 && ctrl.flags != 0 {
+            // Dispatch shift / direct-gear flags on EVERY expanded input tick rather than gating
+            // on `rep == 0`, matching retail `CReplayManager` (`RBR!0x0049af10` -> `0x0048d130` ->
+            // `0x004e91f0` -> `0x00537f20` -> `0x00537a80`) and guaranteeing strict RLE split
+            // invariance (`[2]` == `[1, 1]`). Count `shift_events` only when `target_gear`
+            // actually changes so redundant holds and vetoed shifts (e.g. Reverse lockout) stay
+            // distinct from accepted gear transitions.
+            if ctrl.flags != 0 {
                 if (ctrl.flags & RPL_FLAG_SHIFT_UP) != 0 {
+                    let prev_target = sim.state.target_gear;
                     sim.shift_up();
-                    shift_events += 1;
+                    if sim.state.target_gear != prev_target {
+                        shift_events += 1;
+                    }
                 }
                 if (ctrl.flags & RPL_FLAG_SHIFT_DOWN) != 0 {
+                    let prev_target = sim.state.target_gear;
                     sim.shift_down();
-                    shift_events += 1;
+                    if sim.state.target_gear != prev_target {
+                        shift_events += 1;
+                    }
                 }
                 if (ctrl.flags & RPL_FLAG_DIRECT_GEAR) != 0 {
+                    let prev_target = sim.state.target_gear;
                     sim.select_gear(usize::from(ctrl.direct_gear));
-                    shift_events += 1;
+                    if sim.state.target_gear != prev_target {
+                        shift_events += 1;
+                    }
                 }
             }
 

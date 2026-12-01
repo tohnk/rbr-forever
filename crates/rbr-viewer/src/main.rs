@@ -46,9 +46,10 @@ use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
     BannerKind, DeterministicReplayConfig, DrivelineProjection, DrivelineTrack,
-    ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder, SchoolTriggerSession,
-    StageEvent, StagePhase, StageSession, TracksideTvCameraController, UdpTelemetryBroadcaster,
-    format_stage_time, simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
+    OutsideAssistanceRule, ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder,
+    SchoolTriggerSession, StageEvent, StagePhase, StageSession, TracksideTvCameraController,
+    UdpTelemetryBroadcaster, format_stage_time, simulate_rpl_deterministically,
+    verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -625,7 +626,7 @@ fn build_driving_rig(
         start_fwd_phys,
     );
 
-    let session = if let Some((voice, style, lead_s)) = pacenote_opts {
+    let mut session = if let Some((voice, style, lead_s)) = pacenote_opts {
         StageSession::load_for_stage_with_pacenotes(
             &cli.game_root,
             &stage_base,
@@ -646,6 +647,9 @@ fn build_driving_rig(
 
     let headless_audio = cli.no_audio || cli.screenshot.is_some() || cli.drive_test_secs.is_some();
     let car_slot = resolve_car_slot_from_cars_ini(&cli.game_root, car_sgc);
+    if let Some(slot) = car_slot {
+        session.set_car_index(slot as i32);
+    }
     let stage_music_slot = parse_stage_slot_from_spec(stage_stem);
     let audio = if cli.no_audio && cli.drive_test_secs.is_none() {
         None
@@ -2712,6 +2716,21 @@ fn apply_launch_drive_outcome<T, E: std::fmt::Display>(
     }
 }
 
+/// Resolves the retail `CSigOutsideAssistance` penalty rule (`RBR!0x00576710`) for the currently
+/// committed launcher mode: Championship stages use the active campaign's `season_tier` (`1/2/3`
+/// -> `+10/+20/+35 s`), while non-campaign modes default to Safe/Off (`+10 s`).
+fn outside_assistance_rule_for_menu(menu: &LauncherMenu) -> OutsideAssistanceRule {
+    if menu.active_run_mode == ActiveRunMode::RallyCampaign {
+        let tier = menu
+            .active_campaign
+            .as_ref()
+            .map_or(menu.season_tier, |c| c.season_tier);
+        OutsideAssistanceRule::SeasonTier(tier)
+    } else {
+        OutsideAssistanceRule::DamageOffOrSafe
+    }
+}
+
 /// Updates the active Rally School exercise tracker on a `Running` physics tick (passing the 3D
 /// car-to-spline offset for retail `B1`/`A5` `< 2.0 m` L-infinity yard stops) and immediately
 /// completes `session` when an authored type-4 stop gate accepts the stop (`RBR!0x00498e10` ->
@@ -3016,6 +3035,8 @@ impl ViewerApp {
                 {
                     if let Some(rig) = new_rig.as_mut() {
                         rig.run_attempt_token = committed_token;
+                        rig.session
+                            .set_outside_assistance_rule(outside_assistance_rule_for_menu(&self.menu));
                         rig.sim.ffb_settings = self.menu.ffb_settings;
                         if let Some(setup_ov) = setup_override {
                             match setup_ov {
@@ -3170,7 +3191,9 @@ impl ViewerApp {
 
     fn trigger_call_for_help(&mut self) {
         if let Some(rig) = self.rig.as_mut()
-            && let Some((pos, fwd, ev)) = rig.session.trigger_call_for_help()
+            && let Some((pos, fwd, ev)) = rig
+                .session
+                .trigger_call_for_help_at_velocity(rig.sim.state.linear_vel_phys)
         {
             rig.sim
                 .reset_to_pose(&rig.stage_collision, pos, fwd, false);
@@ -10605,6 +10628,273 @@ mod tests {
                 2,
                 "ViewerApp::update_frame spectator recovery must emit one REPLAY_FLAG_RESET_ON_TRACK frame"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn section4_outer2_g2_viewer_telemetry_cfh_and_campaign_points() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.exists() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_s4_outer2_g2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("create tmp saves");
+
+        // 1. G2-1 viewer car_index wiring across car switch (`Cars.ini` slot 0 XSARA -> slot 5 impreza03).
+        {
+            let mut cli0 = test_cli_args(root.clone());
+            cli0.stage = Some("Maps/track-88_M".to_string());
+            cli0.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+            cli0.drive = true;
+            cli0.no_countdown = true;
+            cli0.no_audio = true;
+            cli0.no_hud = true;
+            let (_s0, rig0) = super::build_scene_and_rig(&cli0, None).expect("build XSARA rig");
+            let r0 = rig0.expect("XSARA rig");
+            let pkt0 = rbr_gameplay::NgpTelemetryPacket::from_live(
+                &r0.session,
+                &r0.sim.state,
+                &rbr_physics::CarInputs::default(),
+                None,
+                None,
+                1.0 / 60.0,
+            );
+            let wire0 = pkt0.encode_le();
+            assert_eq!(i32::from_le_bytes(wire0[56..60].try_into().unwrap()), 0);
+
+            let mut cli5 = cli0.clone();
+            cli5.car = Some("Cars/impreza03/impreza03.sgc".to_string());
+            let (_s5, rig5) = super::build_scene_and_rig(&cli5, None).expect("build impreza03 rig");
+            let r5 = rig5.expect("impreza03 rig");
+            let pkt5 = rbr_gameplay::NgpTelemetryPacket::from_live(
+                &r5.session,
+                &r5.sim.state,
+                &rbr_physics::CarInputs::default(),
+                None,
+                None,
+                1.0 / 60.0,
+            );
+            let wire5 = pkt5.encode_le();
+            assert_eq!(
+                i32::from_le_bytes(wire5[56..60].try_into().unwrap()),
+                5,
+                "changing car to Cars/impreza03/impreza03.sgc must emit Cars.ini slot 5 at wire offset 56"
+            );
+        }
+
+        // 2. G2-2 viewer live CFH speed gate (reject > 1.5 m/s with zero side effects; accept <= 1.5 m/s
+        //    with exact retail +10 s penalty, and +20/+35 s in Championship Season Tier 2/3).
+        {
+            let mut cli = test_cli_args(root.clone());
+            cli.stage = Some("Maps/track-88_M".to_string());
+            cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+            cli.drive = true;
+            cli.no_countdown = true;
+            cli.no_audio = true;
+            cli.no_hud = true;
+            let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build track-88 rig");
+            let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, rig, None);
+            app.update_frame(0.05);
+
+            // Inject 200 km/h horizontal velocity -> ViewerApp::trigger_call_for_help must reject.
+            let pos_before = {
+                let r = app.rig.as_mut().unwrap();
+                r.sim.state.linear_vel_phys = glam::Vec3::new(0.0, -55.56, 0.0);
+                r.sim.state.cog_pos_phys
+            };
+            app.trigger_call_for_help();
+            {
+                let r = app.rig.as_ref().unwrap();
+                assert_eq!(r.session.resets_count, 0, "high-speed CFH must not increment resets_count");
+                assert!((r.session.penalties_s - 0.0).abs() < 1e-6, "high-speed CFH must add 0 penalty");
+                assert_eq!(r.sim.state.cog_pos_phys, pos_before, "high-speed CFH must not teleport car");
+            }
+            // Inject vertical-only 2.0 m/s -> must also reject.
+            app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::new(0.0, 0.0, 2.0);
+            app.trigger_call_for_help();
+            assert_eq!(app.rig.as_ref().unwrap().session.resets_count, 0);
+
+            // Stop car (<= 1.5 m/s) -> must execute CFH with exact +10 s retail penalty.
+            app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
+            app.trigger_call_for_help();
+            {
+                let r = app.rig.as_ref().unwrap();
+                assert_eq!(r.session.resets_count, 1);
+                assert!(
+                    (r.session.penalties_s - 10.0).abs() < 1e-4,
+                    "default Safe/Off CFH must charge +10 s, got {}",
+                    r.session.penalties_s
+                );
+            }
+
+            // Championship Season Tier 2 (+20 s) and Tier 3 (+35 s) wiring via
+            // `outside_assistance_rule_for_menu` + live `trigger_call_for_help`.
+            app.menu.active_run_mode = super::ActiveRunMode::RallyCampaign;
+            app.menu.season_tier = 2;
+            let rule_t2 = super::outside_assistance_rule_for_menu(&app.menu);
+            assert_eq!(rule_t2, rbr_gameplay::OutsideAssistanceRule::SeasonTier(2));
+            app.rig
+                .as_mut()
+                .unwrap()
+                .session
+                .set_outside_assistance_rule(rule_t2);
+            app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
+            app.trigger_call_for_help();
+            assert!(
+                (app.rig.as_ref().unwrap().session.penalties_s - 30.0).abs() < 1e-4,
+                "Tier 2 CFH must add +20 s (10 + 20 = 30), got {}",
+                app.rig.as_ref().unwrap().session.penalties_s
+            );
+            app.menu.season_tier = 3;
+            let rule_t3 = super::outside_assistance_rule_for_menu(&app.menu);
+            assert_eq!(rule_t3, rbr_gameplay::OutsideAssistanceRule::SeasonTier(3));
+            app.rig
+                .as_mut()
+                .unwrap()
+                .session
+                .set_outside_assistance_rule(rule_t3);
+            app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
+            app.trigger_call_for_help();
+            assert!(
+                (app.rig.as_ref().unwrap().session.penalties_s - 65.0).abs() < 1e-4,
+                "Tier 3 CFH must add +35 s (30 + 35 = 65), got {}",
+                app.rig.as_ref().unwrap().session.penalties_s
+            );
+        }
+
+        // 3. G2-4 real launcher Enter -> commit -> finish Championship points carryover across
+        //    Canberra (rally 0) -> England (rally 1) + on-disk `campaign.ini` persistence + wrap reset.
+        {
+            let mut menu = super::LauncherMenu::new(
+                &root,
+                tmp_saves.clone(),
+                None,
+                None,
+                "dry",
+                false,
+                true,
+            );
+            menu.active_tab = super::MenuTab::Rally;
+            menu.selected_rally_idx = 0;
+            menu.season_tier = 1;
+            menu.active_campaign = None;
+
+            let complete_stage = |menu: &mut super::LauncherMenu, time_s: f32| {
+                let cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+                let stage_spec = match cmd {
+                    super::MenuCommand::LaunchDrive { stage_spec, .. } => stage_spec,
+                    other => panic!("expected LaunchDrive on Rally Enter, got {other:?}"),
+                };
+                let tok = menu.commit_launched_drive();
+                menu.submit_finish(
+                    &stage_spec,
+                    time_s,
+                    0.0,
+                    None,
+                    None,
+                    "XSARA",
+                    None,
+                    rbr_physics::VehicleDamageState::default(),
+                    None,
+                    tok,
+                );
+                // If Service Park opened after this stage, commit it via Enter so next stage can launch.
+                if menu
+                    .active_campaign
+                    .as_ref()
+                    .is_some_and(|c| c.active_service_park.is_some())
+                {
+                    let sp_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+                    assert!(matches!(sp_cmd, super::MenuCommand::None));
+                }
+            };
+
+            // Launch and complete every stage of Rally 0 (Canberra) with fast player times (P1 = 10 pts).
+            complete_stage(&mut menu, 60.0);
+            let r0_len = menu.active_campaign.as_ref().unwrap().itinerary.len();
+            for _ in 1..r0_len {
+                complete_stage(&mut menu, 60.0);
+            }
+            let r0_camp = menu.active_campaign.as_ref().unwrap();
+            assert!(r0_camp.rally_finished, "Rally 0 must be finished");
+            let player_name = menu.active_profile_name().to_string();
+            let top_ai_name = r0_camp
+                .standings
+                .iter()
+                .find(|s| !s.is_player && !s.retired && s.championship_points == 8)
+                .expect("expected P2 AI driver with 8 points after Rally 0")
+                .driver_name
+                .clone();
+            assert_eq!(r0_camp.championship_points.get(&player_name), Some(&10));
+            let saved_r0 =
+                rbr_gameplay::RallyCampaign::load_saved_points(&tmp_saves.join("campaign.ini"));
+            assert_eq!(saved_r0.get(&player_name), Some(&10));
+            assert_eq!(saved_r0.get(&top_ai_name), Some(&8));
+
+            // Advance via Enter to Rally 1 (England) and finish SS1 -> points must NOT be overwritten with 0!
+            complete_stage(&mut menu, 60.0);
+            let r1_mid = menu.active_campaign.as_ref().unwrap();
+            assert_eq!(r1_mid.rally_index, 1);
+            assert!(!r1_mid.rally_finished);
+            assert_eq!(
+                r1_mid.championship_points.get(&player_name),
+                Some(&10),
+                "in-memory season map must carry Rally 0 player points into Rally 1"
+            );
+            assert_eq!(
+                r1_mid.standings.iter().find(|s| s.is_player).unwrap().championship_points,
+                10,
+                "Rally 1 standings must carry Rally 0 player points"
+            );
+            assert_eq!(
+                r1_mid
+                    .standings
+                    .iter()
+                    .find(|s| s.driver_name == top_ai_name)
+                    .unwrap()
+                    .championship_points,
+                8
+            );
+            let saved_r1_ss1 =
+                rbr_gameplay::RallyCampaign::load_saved_points(&tmp_saves.join("campaign.ini"));
+            assert_eq!(
+                saved_r1_ss1.get(&player_name),
+                Some(&10),
+                "England SS1 save_summary must not overwrite Canberra points with 0"
+            );
+            assert_eq!(saved_r1_ss1.get(&top_ai_name), Some(&8));
+
+            // Finish remaining stages of Rally 1 -> cumulative player points must reach 20!
+            let r1_len = r1_mid.itinerary.len();
+            for _ in 1..r1_len {
+                complete_stage(&mut menu, 60.0);
+            }
+            let r1_done = menu.active_campaign.as_ref().unwrap();
+            assert!(r1_done.rally_finished);
+            assert_eq!(r1_done.championship_points.get(&player_name), Some(&20));
+            let saved_r1_done =
+                rbr_gameplay::RallyCampaign::load_saved_points(&tmp_saves.join("campaign.ini"));
+            assert_eq!(saved_r1_done.get(&player_name), Some(&20));
+
+            // Wrapping past the final rally back to Rally 0 must start a fresh season at 0 points.
+            let last_rally_idx = menu.season.rallies.len().saturating_sub(1);
+            menu.selected_rally_idx = last_rally_idx;
+            if let Some(c) = menu.active_campaign.as_mut() {
+                c.rally_index = last_rally_idx;
+                c.rally_finished = true;
+            }
+            let wrap_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+            assert!(matches!(wrap_cmd, super::MenuCommand::LaunchDrive { .. }));
+            let fresh_s0 = menu.active_campaign.as_ref().unwrap();
+            assert_eq!(fresh_s0.rally_index, 0);
+            assert_eq!(fresh_s0.championship_points.get(&player_name).copied().unwrap_or(0), 0);
+            assert_eq!(fresh_s0.standings.iter().find(|s| s.is_player).unwrap().championship_points, 0);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

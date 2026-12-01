@@ -15,12 +15,72 @@ use crate::pacenotes::{HudPaceNote, PaceNoteScheduler};
 
 /// Penalty seconds for rolling past the start threshold during countdown.
 pub const FALSE_START_PENALTY_S: f32 = 10.0;
-/// Penalty seconds for invoking Call-for-Help recovery back to the driveline.
-pub const CALL_FOR_HELP_PENALTY_S: f32 = 5.0;
+/// Retail `RBR!0x00576710` (`CSigOutsideAssistance`) penalty for Damage Off/Safe (`0`/`1`) or
+/// Championship Novice (`season_tier == 1`).
+pub const OUTSIDE_ASSISTANCE_PENALTY_SAFE_S: f32 = 10.0;
+/// Retail `RBR!0x00576710` (`CSigOutsideAssistance`) penalty for Damage Reduced (`2`) or
+/// Championship Pro (`season_tier == 2`).
+pub const OUTSIDE_ASSISTANCE_PENALTY_REDUCED_S: f32 = 20.0;
+/// Retail `RBR!0x00576710` (`CSigOutsideAssistance`) penalty for Damage Realistic (`3`) or
+/// Championship Champion (`season_tier == 3`).
+pub const OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S: f32 = 35.0;
+/// Default Call-for-Help / non-retirement spectator recovery penalty (`10.0 s`, Damage Off/Safe
+/// or Championship Novice, `RBR!0x00576710`).
+pub const CALL_FOR_HELP_PENALTY_S: f32 = OUTSIDE_ASSISTANCE_PENALTY_SAFE_S;
+/// Retail Call-for-Help 3D linear-speed rejection threshold (`1.5 m/s` = `5.4 km/h`,
+/// `RBR!0x004e7730` / `0x0072dcdc`).
+pub const CALL_FOR_HELP_MAX_SPEED_MPS: f32 = 1.5;
 /// Penalty seconds per tyre replaced during a mid-stage roadside spare wheel change.
 pub const SPARE_TYRE_CHANGE_PENALTY_S: f32 = 90.0;
 /// Default rally start countdown duration (seconds; emits `3`, `2`, `1`, `GO!`).
 pub const DEFAULT_COUNTDOWN_S: f32 = 3.2;
+
+/// Retail outside-assistance (`CSigOutsideAssistance`, `RBR!0x00576710`) penalty tier rule
+/// shared by manual Call-for-Help (`RBR!0x004e91f0`) and non-retirement spectator recovery
+/// (`RBR!0x004e8fa0` -> `0x004e8df0`).
+///
+/// Provenance: rbr_sse_4gb:0x00576710, rbr_sse_4gb:0x004e8df0, rbr_sse_4gb:0x004e8fa0
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutsideAssistanceRule {
+    /// Non-season damage indices `0` (Off) or `1` (Safe) -> `+10 s`.
+    #[default]
+    DamageOffOrSafe,
+    /// Non-season damage index `2` (Reduced) -> `+20 s`.
+    DamageReduced,
+    /// Non-season damage index `3` (Realistic) -> `+35 s`.
+    DamageRealistic,
+    /// Championship / Season difficulty tier (`1` Novice -> `+10 s`, `2` Pro -> `+20 s`,
+    /// `3` Champion -> `+35 s`; maps `1..=3` onto retail `0..=2` at `*(0x007d6128) + 0x8e84`).
+    SeasonTier(u8),
+}
+
+impl OutsideAssistanceRule {
+    /// Maps retail non-season damage level (`DAT_01660850`: `0` Off, `1` Safe, `2` Reduced,
+    /// `3` Realistic) to its `RBR!0x00576710` outside-assistance penalty tier.
+    #[must_use]
+    pub const fn from_damage_level(level: u8) -> Self {
+        match level {
+            0 | 1 => Self::DamageOffOrSafe,
+            2 => Self::DamageReduced,
+            _ => Self::DamageRealistic,
+        }
+    }
+
+    /// Returns the exact retail outside-assistance time penalty in seconds (`RBR!0x00576710`).
+    #[must_use]
+    pub const fn penalty_s(self) -> f32 {
+        match self {
+            Self::DamageOffOrSafe => OUTSIDE_ASSISTANCE_PENALTY_SAFE_S,
+            Self::DamageReduced => OUTSIDE_ASSISTANCE_PENALTY_REDUCED_S,
+            Self::DamageRealistic => OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S,
+            Self::SeasonTier(tier) => match tier {
+                0 | 1 => OUTSIDE_ASSISTANCE_PENALTY_SAFE_S,
+                2 => OUTSIDE_ASSISTANCE_PENALTY_REDUCED_S,
+                _ => OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S,
+            },
+        }
+    }
+}
 
 /// Finalized stage timing summary once the car crosses the `.dls` Finish marker (`note_id = 22`).
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +170,10 @@ pub enum StageEvent {
 pub struct StageSession {
     pub stage_name: String,
     pub stage_index: i32,
+    /// Resolved `Cars/Cars.ini` slot index (`0..=7`) emitted as NGP `car_.index_` (`NGP!0x100ccf70`).
+    pub car_index: i32,
+    /// Retail `RBR!0x00576710` outside-assistance penalty tier for Call-for-Help / spectator recovery.
+    pub assistance_rule: OutsideAssistanceRule,
     pub driveline: DrivelineTrack,
     pub markers: DlsStageMarkers,
     pub pacenotes: PaceNoteScheduler,
@@ -276,6 +340,8 @@ impl StageSession {
         Self {
             stage_name,
             stage_index,
+            car_index: 0,
+            assistance_rule: OutsideAssistanceRule::default(),
             driveline,
             markers,
             pacenotes,
@@ -392,14 +458,54 @@ impl StageSession {
         self.projection.lateral_offset_m > 14.0
     }
 
+    /// Sets the `Cars/Cars.ini` slot index emitted in NGP UDP telemetry (`car_.index_`,
+    /// `NGP!0x100ccf70`). Preserved across [`Self::reset`].
+    pub fn set_car_index(&mut self, car_index: i32) {
+        self.car_index = car_index;
+    }
+
+    /// Configures the retail `RBR!0x00576710` outside-assistance penalty tier for Call-for-Help
+    /// and non-retirement spectator recovery. Preserved across [`Self::reset`].
+    pub fn set_outside_assistance_rule(&mut self, rule: OutsideAssistanceRule) {
+        self.assistance_rule = rule;
+    }
+
+    /// Active outside-assistance penalty in seconds (`10` / `20` / `35 s`, `RBR!0x00576710`).
+    #[must_use]
+    pub const fn outside_assistance_penalty_s(&self) -> f32 {
+        self.assistance_rule.penalty_s()
+    }
+
     /// Computes a Call-for-Help recovery respawn pose `(pos_phys, fwd_phys)` on the nearest
-    /// driveline centerline point, applying the standard `+5s` penalty. Returns `None` without
-    /// mutating session state when the stage is not actively [`StagePhase::Running`].
+    /// driveline centerline point using the session's last observed 3D linear velocity
+    /// (`self.prev_vel_phys`), applying the retail `RBR!0x004e7730` `<= 1.5 m/s` speed gate and
+    /// `RBR!0x00576710` outside-assistance penalty (`10`/`20`/`35 s`).
+    ///
+    /// Returns `None` without mutating session state when not [`StagePhase::Running`] or when 3D
+    /// speed exceeds `1.5 m/s` (including vertical velocity alone).
+    ///
+    /// Provenance: rbr_sse_4gb:0x004e7730, rbr_sse_4gb:0x00576710
     pub fn trigger_call_for_help(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
+        self.trigger_call_for_help_at_velocity(self.prev_vel_phys)
+    }
+
+    /// Same as [`Self::trigger_call_for_help`], checking the supplied live 3D linear velocity
+    /// `linear_vel_phys` against the exact retail `<= 1.5 m/s` gate (`RBR!0x004e7730`) before any
+    /// state mutation.
+    ///
+    /// Provenance: rbr_sse_4gb:0x004e7730, rbr_sse_4gb:0x00576710
+    pub fn trigger_call_for_help_at_velocity(
+        &mut self,
+        linear_vel_phys: Vec3,
+    ) -> Option<(Vec3, Vec3, StageEvent)> {
         if !matches!(self.phase, StagePhase::Running) {
             return None;
         }
-        let penalty_s = CALL_FOR_HELP_PENALTY_S;
+        let speed_mps = linear_vel_phys.length();
+        if !speed_mps.is_finite() || speed_mps > CALL_FOR_HELP_MAX_SPEED_MPS {
+            return None;
+        }
+        let penalty_s = self.assistance_rule.penalty_s();
         self.penalties_s += penalty_s;
         self.resets_count += 1;
 
@@ -423,14 +529,17 @@ impl StageSession {
         Some((pos, fwd, StageEvent::CallForHelpReset { penalty_s }))
     }
 
-    /// Automatic spectator-zone safety recovery (`RBR!0x004e8fa0`): returns the car to the nearest
-    /// driveline centerline point and applies the `+5s` recovery penalty. Returns `None` outside
+    /// Automatic spectator-zone safety recovery (`RBR!0x004e8fa0` -> `0x004e8df0`): returns the
+    /// car to the nearest driveline centerline point and applies the active retail
+    /// `RBR!0x00576710` outside-assistance penalty (`10`/`20`/`35 s`). Returns `None` outside
     /// [`StagePhase::Running`].
+    ///
+    /// Provenance: rbr_sse_4gb:0x004e8fa0, rbr_sse_4gb:0x004e8df0, rbr_sse_4gb:0x00576710
     pub fn trigger_spectator_recovery(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
         if !matches!(self.phase, StagePhase::Running) {
             return None;
         }
-        let penalty_s = CALL_FOR_HELP_PENALTY_S;
+        let penalty_s = self.assistance_rule.penalty_s();
         self.penalties_s += penalty_s;
         self.resets_count += 1;
 

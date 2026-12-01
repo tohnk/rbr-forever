@@ -138,12 +138,21 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
         }
         if i == 40 && !called_help {
             assert!(session.is_off_track());
+            // Retail `RBR!0x004e7730` rejects manual CFH above 1.5 m/s (here 25 m/s).
+            assert!(
+                session.trigger_call_for_help().is_none(),
+                "CFH must be rejected at 25 m/s (> 1.5 m/s retail gate)"
+            );
+            // Bring car to exact 1.5 m/s boundary while off-track -> CFH succeeds with +10 s
+            // (`RBR!0x00576710` Damage Off/Safe tier).
+            let stopped = make_vehicle_at(Vec3::new(lat, -dist, 0.0), 1.5, 2, 1200.0);
+            let _ = session.update(&stopped, &inputs, 0.05);
             let (respawn_pos, respawn_fwd, ev) = session
                 .trigger_call_for_help()
-                .expect("CFH must succeed while Running");
+                .expect("CFH must succeed while Running at <= 1.5 m/s");
             assert!((respawn_pos.x).abs() < 1e-3);
             assert!(respawn_fwd.y < -0.9);
-            assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if (penalty_s - 5.0).abs() < 1e-4));
+            assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if (penalty_s - 10.0).abs() < 1e-4));
             called_help = true;
         }
     }
@@ -158,7 +167,7 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
     let StagePhase::Finished(res) = &session.phase else {
         panic!("expected StagePhase::Finished");
     };
-    assert!((res.penalties_s - 15.0).abs() < 1e-4); // 10s false start + 5s call for help
+    assert!((res.penalties_s - 20.0).abs() < 1e-4); // 10s false start + 10s call for help
     assert_eq!(res.resets_count, 1);
     assert_eq!(format_stage_time(65.43), "01:05.43");
 

@@ -8,7 +8,7 @@
 
 use std::net::{SocketAddr, UdpSocket};
 
-use glam::{EulerRot, Vec3};
+use glam::{Quat, Vec3};
 use rbr_physics::{CarInputs, VehicleState};
 
 use crate::stage_loop::StageSession;
@@ -22,6 +22,18 @@ pub const NGP_DEFAULT_UDP_ADDR: &str = "127.0.0.1:6776";
 /// Exact `NGP.dll` conversion constants (`NGP!0x101608f0`, `0x101608f8`, consumed by `0x100ccf70`).
 const NGP_RAD_TO_DEG: f32 = 57.295_778;
 const NGP_GRAVITY_MPS2: f32 = 9.81;
+
+/// Signed angle from `a` to `b` about `axis` in `[-pi, pi]`, matching `NGP.dll!0x1002e570`
+/// (`atan2(|a x b|, a . b)`, negated when `axis . (a x b) < 0.0`).
+#[inline]
+fn ngp_signed_vector_angle(a: Vec3, b: Vec3, axis: Vec3) -> f32 {
+    let cross = a.cross(b);
+    let mut ang = cross.length().atan2(a.dot(b));
+    if axis.dot(cross) < 0.0 {
+        ang = -ang;
+    }
+    ang
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TireSegmentTelemetry {
@@ -110,10 +122,17 @@ impl NgpTelemetryPacket {
     ///   angular accelerations in `deg/s^2`.
     /// - When `prev_world_vel` / `prev_world_ang_vel` is `None` (initial packet or after restart /
     ///   recovery reset), accelerations emit cleanly as `0.0`.
+    /// - Orientation angles (`roll_deg`, `pitch_deg`, `yaw_deg`) use the exact signed vector-angle
+    ///   projection from `NGP.dll!0x100b6bb0` + `0x1002e570` (NOT `EulerRot::ZXY`):
+    ///   `roll = angle(+X, R^-1 * -Z, +Y) - pi/2`, `pitch = angle(+Y, R^-1 * +Z, +X) - pi/2`,
+    ///   `yaw = angle(R * +Y, +X, +Z)`, converted to degrees via `NGP_RAD_TO_DEG`.
+    /// - `stage_race_time` emits `session.total_time_s()` (elapsed time + penalties), matching
+    ///   `CHUD+0x140` (`RBR!0x00579430`, `0x00576710`, `NGP!0x100ccf70`).
+    /// - `car_index` emits `session.car_index` (resolved `Cars.ini` slot, matching `NGP!0x100ccf70`).
     /// - `stage_progress` emits the continuous driveline spline parameter (`segment_index + t`),
     ///   matching `carInfo+0x13c` (`RBR!0x00579590`, `NGP!0x100ccf70`).
     ///
-    /// Provenance: ngp_dll:0x100b6bb0, ngp_dll:0x100ccf70, rbr_sse_non4gb:0x00579590
+    /// Provenance: ngp_dll:0x1002e570, ngp_dll:0x100b6bb0, ngp_dll:0x100ccf70, rbr_sse_non4gb:0x00579590
     #[must_use]
     pub fn from_live(
         session: &StageSession,
@@ -123,7 +142,14 @@ impl NgpTelemetryPacket {
         prev_world_ang_vel: Option<Vec3>,
         dt: f32,
     ) -> Self {
-        let inv_rot = vehicle.orientation_phys.inverse();
+        let rot = if vehicle.orientation_phys.is_finite()
+            && vehicle.orientation_phys.length_squared() > 1e-12
+        {
+            vehicle.orientation_phys.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let inv_rot = rot.inverse();
         let local_vel = inv_rot * vehicle.linear_vel_phys;
         let local_ang = inv_rot * vehicle.angular_vel_phys;
         let inv_dt = if dt.is_finite() && dt > 1e-4 {
@@ -143,7 +169,17 @@ impl NgpTelemetryPacket {
             }
             _ => Vec3::ZERO,
         };
-        let (yaw_rad, pitch_rad, roll_rad) = vehicle.orientation_phys.to_euler(EulerRot::ZXY);
+
+        // Exact `NGP.dll!0x100b6bb0` + `0x1002e570` orientation projection:
+        // world-to-body (`R^-1`) gravity vectors for roll/pitch and body-to-world (`R`) +Y for yaw.
+        let local_up = inv_rot * Vec3::Z;
+        let local_down = inv_rot * Vec3::NEG_Z;
+        let car_y_world = rot * Vec3::Y;
+        let roll_rad =
+            ngp_signed_vector_angle(Vec3::X, local_down, Vec3::Y) - std::f32::consts::FRAC_PI_2;
+        let pitch_rad =
+            ngp_signed_vector_angle(Vec3::Y, local_up, Vec3::X) - std::f32::consts::FRAC_PI_2;
+        let yaw_rad = ngp_signed_vector_angle(car_y_world, Vec3::X, Vec3::Z);
 
         // NGP TelemetryData uses RBR gear numbering: 0=R, 1=N, 2=1st, 3=2nd, ... (exact match!).
         let suspensions = std::array::from_fn(|i| {
@@ -178,7 +214,7 @@ impl NgpTelemetryPacket {
             total_steps: session.total_steps,
             stage_index: session.stage_index,
             stage_progress: session.projection.spline_param(),
-            stage_race_time: session.race_time_s,
+            stage_race_time: session.total_time_s(),
             stage_driveline_location: session.projection.distance_m,
             stage_distance_to_end: session.distance_to_finish_m(),
             steering: inputs.steer,
@@ -189,14 +225,14 @@ impl NgpTelemetryPacket {
             gear: vehicle.gear_idx as i32,
             footbrake_pressure: vehicle.footbrake_pressure_pa,
             handbrake_pressure: vehicle.handbrake_pressure_pa,
-            car_index: 0,
+            car_index: session.car_index,
             speed_kph: vehicle.speed_kmh,
             pos_x: vehicle.cog_pos_phys.x,
             pos_y: vehicle.cog_pos_phys.y,
             pos_z: vehicle.cog_pos_phys.z,
-            roll_deg: roll_rad.to_degrees(),
-            pitch_deg: pitch_rad.to_degrees(),
-            yaw_deg: yaw_rad.to_degrees(),
+            roll_deg: roll_rad * NGP_RAD_TO_DEG,
+            pitch_deg: pitch_rad * NGP_RAD_TO_DEG,
+            yaw_deg: yaw_rad * NGP_RAD_TO_DEG,
             velocities: MotionTelemetry {
                 surge: -local_vel.y,
                 sway: -local_vel.x,

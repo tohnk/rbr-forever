@@ -1561,9 +1561,18 @@ impl LauncherMenu {
                 self.status_message = Some("SELECT A CHAMPIONSHIP RALLY TO BEGIN".to_string());
             }
             KeyCode::Enter | KeyCode::Space => {
-                if self.active_campaign.as_ref().is_some_and(|c| c.rally_finished) {
-                    // Advance to next rally in the 6-rally Championship season!
-                    let next_idx = (self.selected_rally_idx + 1) % self.season.rallies.len().max(1);
+                let mut carried_points = None;
+                if let Some(prev) = self.active_campaign.as_ref()
+                    && prev.rally_finished
+                {
+                    // Advance to next rally in the 6-rally Championship season, carrying over
+                    // accumulated points across same-season rallies; wrapping back to rally 0
+                    // begins a new season at 0 points.
+                    let total_rallies = self.season.rallies.len().max(1);
+                    let next_idx = (prev.rally_index + 1) % total_rallies;
+                    if next_idx > 0 && prev.season_tier == self.season_tier {
+                        carried_points = Some(prev.championship_points.clone());
+                    }
                     self.selected_rally_idx = next_idx;
                     self.active_campaign = None;
                 }
@@ -1577,7 +1586,11 @@ impl LauncherMenu {
                         &self.par_times,
                         self.ai_roster.clone(),
                         &player_name,
-                    );
+                    )
+                    .map(|camp| match carried_points.as_ref() {
+                        Some(pts) => camp.with_prior_championship_points(pts),
+                        None => camp,
+                    });
                     if let Some(camp) = self.active_campaign.as_ref() {
                         for st in &camp.itinerary {
                             self.record_stage_sidecar_expectation(&st.stage_spec);
