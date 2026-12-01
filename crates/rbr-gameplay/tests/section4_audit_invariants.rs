@@ -556,6 +556,24 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
                     "Bergheim CFH {pre_arc:.1} -> {rec_arc:.3} (flag=0x{flag:02x}) must land on true centerline (not clipped window endpoint), got {:.3} m",
                     proj.distance_m
                 );
+                // Stepping chronologically via `step_replay_frame_projection` must match
+                // `project_replay_frames_continuous` bit-for-bit and signal `reanchored == true`.
+                let start_pos = Vec3::from(frames[0].car_origin_phys);
+                let mut step_proj = bergheim_dl.project_first_pass(start_pos, init_d);
+                let mut prev_pos = start_pos;
+                let mut saw_reanchor = false;
+                for f in &frames[1..] {
+                    let (np, re) = bergheim_dl.step_replay_frame_projection(
+                        f, step_proj, prev_pos, start_pos, init_d,
+                    );
+                    step_proj = np;
+                    saw_reanchor |= re;
+                    prev_pos = Vec3::from(f.car_origin_phys);
+                }
+                assert!(
+                    saw_reanchor && (step_proj.distance_m - proj.distance_m).abs() < 1e-4,
+                    "step_replay_frame_projection must match project_replay_frames_continuous and flag reanchor"
+                );
             }
         }
     }

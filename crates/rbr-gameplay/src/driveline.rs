@@ -400,6 +400,51 @@ impl DrivelineTrack {
         Some(proj)
     }
 
+    /// Advances a continuous replay driveline projection across one recorded frame transition
+    /// (`prev_pos -> frame.car_origin_phys`), honoring explicit pose-reset markers
+    /// ([`rbr_formats::replay::REPLAY_FLAG_RESET_TO_START`] `0x40` and
+    /// [`rbr_formats::replay::REPLAY_FLAG_RESET_ON_TRACK`] `0x80`) as well as legacy unflagged
+    /// `> 25 m` jumps.
+    ///
+    /// Shared by both seek-prefix reconstruction ([`Self::project_replay_frames_continuous`]) and
+    /// live viewer playback so any playback framerate (e.g. 10 Hz crossing multiple 30 Hz recorded
+    /// frames) produces the exact same transition as direct seek.
+    ///
+    /// Returns `(next_proj, reanchored)`.
+    #[must_use]
+    pub fn step_replay_frame_projection(
+        &self,
+        frame: &rbr_formats::replay::ReplayFrame,
+        prev_proj: DrivelineProjection,
+        prev_pos: Vec3,
+        start_pos: Vec3,
+        initial_dist_m: f32,
+    ) -> (DrivelineProjection, bool) {
+        let pos = Vec3::from(frame.car_origin_phys);
+        let move_m = if pos.is_finite() && prev_pos.is_finite() {
+            (pos - prev_pos).length()
+        } else {
+            0.0
+        };
+        if frame.is_reset_to_start() {
+            (self.project_first_pass(pos, initial_dist_m), true)
+        } else if frame.is_reset_on_track() {
+            (self.project_on_track_recovery(pos, prev_proj), true)
+        } else if move_m > 25.0 {
+            (
+                self.reanchor_after_unflagged_jump(pos, prev_proj, start_pos, initial_dist_m),
+                true,
+            )
+        } else {
+            let max_back = (move_m * 2.5 + 8.0).clamp(8.0, 25.0);
+            let max_fwd = (move_m * 2.5 + 12.0).clamp(12.0, 35.0);
+            (
+                self.project_continuous(pos, prev_proj, max_back, max_fwd),
+                false,
+            )
+        }
+    }
+
     /// Walks recorded [`rbr_formats::replay::ReplayFrame`]s up to `max_time_s` chronologically,
     /// honoring explicit [`rbr_formats::replay::REPLAY_FLAG_RESET_TO_START`] (`0x40`) and
     /// [`rbr_formats::replay::REPLAY_FLAG_RESET_ON_TRACK`] (`0x80`) markers (including short
@@ -423,24 +468,10 @@ impl DrivelineTrack {
         let mut prev_pos = start_pos;
         let mut proj = self.project_first_pass(start_pos, initial_dist_m);
         for f in iter {
-            let pos = Vec3::from(f.car_origin_phys);
-            let move_m = if pos.is_finite() && prev_pos.is_finite() {
-                (pos - prev_pos).length()
-            } else {
-                0.0
-            };
-            if f.is_reset_to_start() {
-                proj = self.project_first_pass(pos, initial_dist_m);
-            } else if f.is_reset_on_track() {
-                proj = self.project_on_track_recovery(pos, proj);
-            } else if move_m > 25.0 {
-                proj = self.reanchor_after_unflagged_jump(pos, proj, start_pos, initial_dist_m);
-            } else {
-                let max_back = (move_m * 2.5 + 8.0).clamp(8.0, 25.0);
-                let max_fwd = (move_m * 2.5 + 12.0).clamp(12.0, 35.0);
-                proj = self.project_continuous(pos, proj, max_back, max_fwd);
-            }
-            prev_pos = pos;
+            let (next_proj, _) =
+                self.step_replay_frame_projection(f, proj, prev_pos, start_pos, initial_dist_m);
+            proj = next_proj;
+            prev_pos = Vec3::from(f.car_origin_phys);
         }
         Some((proj, prev_pos))
     }

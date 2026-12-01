@@ -2724,7 +2724,7 @@ fn advance_replay_tv_projection(
         None => driveline.project(pos, None),
     };
 
-    if discontinuity {
+    if discontinuity || prev_proj.is_none() {
         let prefix = driveline.project_replay_frames_continuous(frames, current_time_s, init_dist);
         let proj = if pose_reset_start {
             driveline.project_first_pass(car_pos_phys, init_dist)
@@ -2744,78 +2744,77 @@ fn advance_replay_tv_projection(
         return (proj, true);
     }
 
-    // Check explicit reset markers on any recorded frames crossed inside `(prev_time_s,
-    // current_time_s]` in chronological order, then let an explicit flag on the final sampled pose
-    // override (handles low-FPS / fast-forward steps that skip over the exact reset frame).
-    #[derive(Clone, Copy)]
-    enum CrossedReset {
-        Start,
-        OnTrack,
-    }
-    let mut crossed_reset: Option<CrossedReset> = None;
+    // Step through every recorded frame crossed inside `(prev_time_s, current_time_s]` using the
+    // exact same `DrivelineTrack::step_replay_frame_projection` rule used by seek so low-FPS /
+    // fast-forward playback (e.g. 10 Hz stepping across a 25.3 m adjacent recorded jump whose net
+    // 10 Hz displacement is < 25 m) always matches 30 Hz playback and direct seek.
+    let mut proj = prev_proj.expect("handled prev_proj.is_none() above");
+    let mut cursor_pos = prev_car_pos.unwrap_or(car_pos_phys);
+    let mut reanchored = false;
+
     if current_time_s > prev_time_s && !frames.is_empty() {
         let lo = frames.partition_point(|f| f.time_s <= prev_time_s);
         let hi = frames.partition_point(|f| f.time_s <= current_time_s);
-        for f in &frames[lo..hi] {
-            if f.is_reset_to_start() {
-                crossed_reset = Some(CrossedReset::Start);
-            } else if f.is_reset_on_track() {
-                crossed_reset = Some(CrossedReset::OnTrack);
+        for (offset, f) in frames[lo..hi].iter().enumerate() {
+            let f_pos = Vec3::from(f.car_origin_phys);
+            // If the first crossed frame jumped >25 m from `frames[lo - 1]` and the previous tick
+            // had not already snapped forward onto `f_pos`, compare against `frames[lo - 1]` so an
+            // interpolated prior sample cannot mask the recorded adjacent jump.
+            let step_prev_pos = if offset == 0 && lo > 0 {
+                let adj_prev = Vec3::from(frames[lo - 1].car_origin_phys);
+                let already_snapped = f_pos.is_finite()
+                    && cursor_pos.is_finite()
+                    && (f_pos - cursor_pos).length() < 1.0;
+                let adj_jump = f_pos.is_finite()
+                    && adj_prev.is_finite()
+                    && (f_pos - adj_prev).length() > 25.0;
+                if !already_snapped && adj_jump {
+                    adj_prev
+                } else {
+                    cursor_pos
+                }
+            } else {
+                cursor_pos
+            };
+            let (next_proj, frame_reanchored) = driveline.step_replay_frame_projection(
+                f,
+                proj,
+                step_prev_pos,
+                start_pos,
+                init_dist,
+            );
+            proj = next_proj;
+            reanchored |= frame_reanchored;
+            if f_pos.is_finite() {
+                cursor_pos = f_pos;
             }
         }
     }
-    if pose_reset_start {
-        crossed_reset = Some(CrossedReset::Start);
+
+    // Apply the final displayed pose (handles sub-frame interpolation as well as `t >= 0.5`
+    // forward-snap onto the next discontinuity frame `frames[hi]`).
+    let final_move = if cursor_pos.is_finite() && car_pos_phys.is_finite() {
+        (car_pos_phys - cursor_pos).length()
+    } else {
+        0.0
+    };
+    let proj = if pose_reset_start {
+        reanchored = true;
+        driveline.project_first_pass(car_pos_phys, init_dist)
     } else if pose_reset_track {
-        crossed_reset = Some(CrossedReset::OnTrack);
-    }
-
-    match crossed_reset {
-        Some(CrossedReset::Start) => {
-            let proj = driveline.project_first_pass(car_pos_phys, init_dist);
-            *prev_proj = Some(proj);
-            *prev_car_pos = Some(car_pos_phys);
-            return (proj, true);
-        }
-        Some(CrossedReset::OnTrack) => {
-            let proj = project_on_track_reset(car_pos_phys, *prev_proj);
-            *prev_proj = Some(proj);
-            *prev_car_pos = Some(car_pos_phys);
-            return (proj, true);
-        }
-        None => {}
-    }
-
-    let step_move = prev_car_pos.map_or(0.0, |p| {
-        if p.is_finite() && car_pos_phys.is_finite() {
-            (car_pos_phys - p).length()
-        } else {
-            0.0
-        }
-    });
-    if step_move > 25.0 {
-        let proj = match *prev_proj {
-            Some(prev) => {
-                driveline.reanchor_after_unflagged_jump(car_pos_phys, prev, start_pos, init_dist)
-            }
-            None => driveline.project_first_pass(car_pos_phys, init_dist),
-        };
-        *prev_proj = Some(proj);
-        *prev_car_pos = Some(car_pos_phys);
-        return (proj, true);
-    }
-
-    let proj = match *prev_proj {
-        Some(prev) => {
-            let max_back = (step_move * 2.5 + 8.0).clamp(8.0, 25.0);
-            let max_fwd = (step_move * 2.5 + 12.0).clamp(12.0, 35.0);
-            driveline.project_continuous(car_pos_phys, prev, max_back, max_fwd)
-        }
-        None => driveline.project_first_pass(car_pos_phys, init_dist),
+        reanchored = true;
+        driveline.project_on_track_recovery(car_pos_phys, proj)
+    } else if final_move > 25.0 {
+        reanchored = true;
+        driveline.reanchor_after_unflagged_jump(car_pos_phys, proj, start_pos, init_dist)
+    } else {
+        let max_back = (final_move * 2.5 + 8.0).clamp(8.0, 25.0);
+        let max_fwd = (final_move * 2.5 + 12.0).clamp(12.0, 35.0);
+        driveline.project_continuous(car_pos_phys, proj, max_back, max_fwd)
     };
     *prev_proj = Some(proj);
     *prev_car_pos = Some(car_pos_phys);
-    (proj, false)
+    (proj, reanchored)
 }
 
 /// Applies the transactional outcome of a `MenuCommand::LaunchDrive` build, committing the staged
@@ -10133,6 +10132,219 @@ mod tests {
                         tv_693.active_cam_id
                     );
                 }
+            }
+
+            // (B3) Bergheim 10 Hz legacy cadence parity (`1405.049 m -> 1365.211 m`, unflagged):
+            //      an adjacent 30 Hz recorded CFH jump is `25.4 m > 25.0 m`, while the single
+            //      10 Hz display step spans only `24.4 m < 25.0 m` net displacement. Live 10 Hz
+            //      playback must step crossed recorded frames and select camera `39123` (`1365.211 m`)
+            //      matching 30 Hz playback and direct seek (never clamping at `1380.049 m` / `39124`!).
+            {
+                let (p_1365, tan_1365) = berg_dl.sample_at_distance(1365.211).unwrap();
+                let (p_1405, _) = berg_dl.sample_at_distance(1405.049).unwrap();
+                let mut b1365_ref = rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(
+                    Some(&berg_dls),
+                    &berg_dl,
+                );
+                let tv_1365 = b1365_ref.evaluate(
+                    1365.211,
+                    p_1365 + glam::Vec3::new(0.0, 0.0, 0.45),
+                    glam::Vec3::ZERO,
+                    0.0,
+                );
+                b1365_ref.reset();
+                let tv_1380 = b1365_ref.evaluate(
+                    1380.049,
+                    p_1365 + glam::Vec3::new(0.0, 0.0, 0.45),
+                    glam::Vec3::ZERO,
+                    0.0,
+                );
+                assert_ne!(
+                    tv_1365.active_cam_id, tv_1380.active_cam_id,
+                    "1365.211 m and clamped 1380.049 m must belong to distinct Bergheim TV camera zones"
+                );
+                assert!(
+                    tv_1365.eye_render.distance(tv_1380.eye_render) > 40.0,
+                    "1365.211 m vs clamped 1380.049 m TV cameras must have >40 m eye separation"
+                );
+
+                // Drive continuously to `1405.049 m`, then step to `24.4 m -> 24.9 m -> 25.4 m`
+                // away from `p_1365` along the `p_1365 -> p_1405` ray so the anchor remains near
+                // `1405 m`, the 10 Hz net display step is `< 25 m`, and the adjacent 30 Hz CFH
+                // jump is `> 25 m`.
+                let ray = (p_1405 - p_1365).normalize();
+                let p_off_0 = p_1365 + ray * 24.4;
+                let p_off_1 = p_1365 + ray * 24.9;
+                let p_off_2 = p_1365 + ray * 25.4;
+                assert!(
+                    p_off_0.distance(p_1365) < 25.0 && p_off_2.distance(p_1365) > 25.0,
+                    "B3 precondition: 10 Hz net step must be <25 m ({:.3}) while adjacent 30 Hz jump is >25 m ({:.3})",
+                    p_off_0.distance(p_1365),
+                    p_off_2.distance(p_1365)
+                );
+
+                let mut f_leg = Vec::new();
+                let mut t = 0.0_f32;
+                let mut d = init_d;
+                while d < 1405.049 {
+                    f_leg.push(frame_at(t, berg_dl.sample_at_distance(d).unwrap().0, 45.0, 0));
+                    d = (d + 5.0).min(1405.049);
+                    t += 1.0 / 30.0;
+                }
+                // Walk smoothly from `p_1405` to `p_off_0` in <=3 m steps (keeping continuous anchor
+                // around ~1400-1405 m without triggering any early jump).
+                let approach_steps = ((p_1405.distance(p_off_0) / 2.5).ceil() as usize).max(1);
+                for s in 0..=approach_steps {
+                    let frac = s as f32 / approach_steps as f32;
+                    f_leg.push(frame_at(t, p_1405.lerp(p_off_0, frac), 35.0, 0));
+                    t += 1.0 / 30.0;
+                }
+                let t_10hz_start = t - 1.0 / 30.0; // exact timestamp of `p_off_0` (`24.4 m` from `p_1365`)
+                f_leg.push(frame_at(t, p_off_1, 35.0, 0));
+                t += 1.0 / 30.0;
+                f_leg.push(frame_at(t, p_off_2, 35.0, 0));
+                t += 1.0 / 30.0;
+                let cfh_t = t;
+                // Legacy UNFLAGGED CFH frame (`flags = 0`) jumping 25.4 m to `1365.211 m`!
+                f_leg.push(frame_at(cfh_t, p_1365, 0.0, 0));
+                for k in 1..=3 {
+                    f_leg.push(frame_at(
+                        cfh_t + (k as f32) / 30.0,
+                        p_1365 + tan_1365 * (0.02 * k as f32),
+                        2.0,
+                        0,
+                    ));
+                }
+                let rec_leg = rbr_formats::replay::ReplayRecording {
+                    header: rbr_formats::replay::ReplayHeader {
+                        stage_spec: "Maps/151-Bergheim/track-151_O".to_string(),
+                        car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                        physics_pack: "default".to_string(),
+                        stage_time_s: cfh_t + 3.0 / 30.0,
+                        penalties_s: 0.0,
+                        sample_hz: 30.0,
+                    },
+                    frames: f_leg,
+                };
+
+                // 1. 10 Hz live playback (`dt = 0.10 s`, net display step 24.4 m < 25.0 m):
+                let mut app_10hz =
+                    make_replay_app("track-151_O", berg_dl.clone(), &berg_dls, rec_leg.clone());
+                {
+                    let rrig = app_10hz.replay_rig.as_mut().unwrap();
+                    rrig.player.time_s = t_10hz_start;
+                    rrig.replay_just_seeked = true;
+                }
+                app_10hz.update_frame(0.0);
+                let pre_anchor = app_10hz
+                    .replay_rig
+                    .as_ref()
+                    .unwrap()
+                    .tv_driveline_proj
+                    .unwrap()
+                    .distance_m;
+                assert!(
+                    pre_anchor > 1395.0,
+                    "B3 precondition: pre-CFH anchor must sit >1395 m so un-reanchored clamp would hit ~1380 m, got {pre_anchor:.3} m"
+                );
+                app_10hz.update_frame(0.10);
+                let d_10hz = app_10hz
+                    .replay_rig
+                    .as_ref()
+                    .unwrap()
+                    .tv_driveline_proj
+                    .unwrap()
+                    .distance_m;
+                assert!(
+                    (d_10hz - 1365.211).abs() < 1.0,
+                    "Bergheim legacy 10 Hz first recovered frame must land on 1365.211 m (not clamped ~1380 m), got {d_10hz:.3} m"
+                );
+                assert!(
+                    app_10hz.camera.eye.distance(tv_1365.eye_render) < 1.0,
+                    "Bergheim legacy 10 Hz first recovered frame must select camera {} (eye error {:.3} m)",
+                    tv_1365.active_cam_id,
+                    app_10hz.camera.eye.distance(tv_1365.eye_render)
+                );
+
+                // 2. 10 Hz forward-snap (`t = cfh_t - 0.005`, snaps before `cfh_t`, net 24.4 m < 25 m)
+                //    followed by a step crossing `cfh_t`:
+                let mut app_snap =
+                    make_replay_app("track-151_O", berg_dl.clone(), &berg_dls, rec_leg.clone());
+                {
+                    let rrig = app_snap.replay_rig.as_mut().unwrap();
+                    rrig.player.time_s = t_10hz_start;
+                    rrig.replay_just_seeked = true;
+                }
+                app_snap.update_frame(0.0);
+                app_snap.update_frame((cfh_t - 0.005) - t_10hz_start);
+                let d_snap = app_snap
+                    .replay_rig
+                    .as_ref()
+                    .unwrap()
+                    .tv_driveline_proj
+                    .unwrap()
+                    .distance_m;
+                assert!(
+                    (d_snap - 1365.211).abs() < 1.0
+                        && app_snap.camera.eye.distance(tv_1365.eye_render) < 1.0,
+                    "Bergheim legacy forward-snap before cfh_t must land on 1365.211 m / camera {}, got {d_snap:.3} m",
+                    tv_1365.active_cam_id
+                );
+                app_snap.update_frame(0.02);
+                let d_after_snap = app_snap
+                    .replay_rig
+                    .as_ref()
+                    .unwrap()
+                    .tv_driveline_proj
+                    .unwrap()
+                    .distance_m;
+                assert!(
+                    (d_after_snap - 1365.211).abs() < 1.0,
+                    "Bergheim step crossing cfh_t after forward-snap must remain on 1365.211 m, got {d_after_snap:.3} m"
+                );
+
+                // 3. 30 Hz live playback & direct seek at the exact same timestamp must agree:
+                let mut app_30hz =
+                    make_replay_app("track-151_O", berg_dl.clone(), &berg_dls, rec_leg);
+                {
+                    let rrig = app_30hz.replay_rig.as_mut().unwrap();
+                    rrig.player.time_s = t_10hz_start;
+                    rrig.replay_just_seeked = true;
+                }
+                app_30hz.update_frame(0.0);
+                for _ in 0..3 {
+                    app_30hz.update_frame(1.0 / 30.0);
+                }
+                let d_30hz = app_30hz
+                    .replay_rig
+                    .as_ref()
+                    .unwrap()
+                    .tv_driveline_proj
+                    .unwrap()
+                    .distance_m;
+                assert!(
+                    (d_30hz - d_10hz).abs() < 0.2
+                        && app_30hz.camera.eye.distance(tv_1365.eye_render) < 1.0,
+                    "Bergheim legacy 10 Hz ({d_10hz:.3} m) and 30 Hz ({d_30hz:.3} m) playback must agree"
+                );
+                {
+                    let rrig = app_30hz.replay_rig.as_mut().unwrap();
+                    rrig.player.time_s = t_10hz_start + 0.10;
+                    rrig.replay_just_seeked = true;
+                }
+                app_30hz.update_frame(0.0);
+                let d_seek = app_30hz
+                    .replay_rig
+                    .as_ref()
+                    .unwrap()
+                    .tv_driveline_proj
+                    .unwrap()
+                    .distance_m;
+                assert!(
+                    (d_seek - d_10hz).abs() < 0.2
+                        && app_30hz.camera.eye.distance(tv_1365.eye_render) < 1.0,
+                    "Bergheim legacy 10 Hz ({d_10hz:.3} m) and direct seek ({d_seek:.3} m) must agree"
+                );
             }
         }
 
