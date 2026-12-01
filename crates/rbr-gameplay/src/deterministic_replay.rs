@@ -8,8 +8,9 @@
 
 use glam::Vec3;
 use rbr_formats::replay::{
-    RPL_FLAG_CALL_FOR_HELP, RPL_FLAG_DIRECT_GEAR, RPL_FLAG_RESPAWN, RPL_FLAG_SHIFT_DOWN,
-    RPL_FLAG_SHIFT_UP, ReplayFrame, ReplayHeader, ReplayRecording, RplReplayFile,
+    REPLAY_FLAG_RESET_ON_TRACK, REPLAY_FLAG_RESET_TO_START, RPL_FLAG_CALL_FOR_HELP,
+    RPL_FLAG_DIRECT_GEAR, RPL_FLAG_RESPAWN, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayFrame,
+    ReplayHeader, ReplayRecording, RplReplayFile,
 };
 use rbr_formats::setup::CarSetupDoc;
 use rbr_physics::{
@@ -152,6 +153,7 @@ pub fn simulate_rpl_deterministically(
         &sim,
         CarInputs::default(),
         0.0,
+        0,
     );
 
     let mut input_frames_simulated = 0usize;
@@ -175,10 +177,14 @@ pub fn simulate_rpl_deterministically(
 
     // Stream-level latches for `RPL_FLAG_CALL_FOR_HELP` (`0x20`) and `RPL_FLAG_RESPAWN` (`0x40`)
     // tracked across the unpacked input stream rather than per RLE packet so splitting an RLE
-    // run (e.g. `[4]` vs `[2, 2]` vs `[1, 1, 1, 1]`) produces bit-for-bit identical trajectories
-    // (`RBR!0x0049af10` / `0x0049a130` -> `0x0048d130` -> `0x004e92bc` -> `0x004e7730`).
+    // run (e.g. `[4]` vs `[2, 2]` vs `[1, 1, 1, 1]`) produces bit-for-bit identical trajectories.
+    // Retail decodes every expanded tick (`RBR!0x0049af10` / `0x0049a130` -> `0x0048d130`) and
+    // gates CFH on linear speed <= `1.5 m/s` (`0x004e7730`); note that in retail playback mode 2,
+    // `0x004e928c..0x004e9293` branches around those live-mode triggers, so native replay-mode
+    // recovery timing beyond `0x004e7730` is separate from this RLE-invariant resimulator.
     let mut cfh_latched = false;
     let mut respawn_latched = false;
+    let mut pending_reset_flags: u8 = 0;
 
     'packets: for pkt in &rpl.packets {
         let ctrl = pkt.decode_controls();
@@ -209,6 +215,8 @@ pub fn simulate_rpl_deterministically(
             } else if !respawn_latched {
                 respawn_latched = true;
                 cfh_latched = false;
+                pending_reset_flags = (pending_reset_flags & !REPLAY_FLAG_RESET_ON_TRACK)
+                    | REPLAY_FLAG_RESET_TO_START;
                 sim.reset_to_pose(stage, start_pos_phys, start_fwd_phys, false);
                 prev_pos = sim.state.cog_pos_phys;
                 dl_proj = opts
@@ -231,6 +239,7 @@ pub fn simulate_rpl_deterministically(
                 && sim.state.linear_vel_phys.length() <= RETAIL_CFH_MAX_SPEED_MPS
             {
                 cfh_latched = true;
+                pending_reset_flags |= REPLAY_FLAG_RESET_ON_TRACK;
                 if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
                     let proj = match dl_proj {
                         Some(prev) => dl.project_continuous(sim.state.cog_pos_phys, prev, 20.0, 30.0),
@@ -286,12 +295,14 @@ pub fn simulate_rpl_deterministically(
                         });
                     }
                     let t_s = physics_steps_simulated as f32 * FIXED_DT;
+                    let reset_flags = std::mem::take(&mut pending_reset_flags);
                     last_sampled_fp = push_replay_sample(
                         &mut frames,
                         &mut hash,
                         &sim,
                         car_in,
                         t_s,
+                        reset_flags,
                     );
                 }
             }
@@ -303,13 +314,18 @@ pub fn simulate_rpl_deterministically(
     let duration_s = physics_steps_simulated as f32 * FIXED_DT;
     let last_t = frames.last().map_or(0.0, |f| f.time_s);
     let final_fp = sim.state.fingerprint();
-    if (duration_s - last_t).abs() > 1e-4 || final_fp != last_sampled_fp {
+    if (duration_s - last_t).abs() > 1e-4
+        || final_fp != last_sampled_fp
+        || pending_reset_flags != 0
+    {
+        let reset_flags = std::mem::take(&mut pending_reset_flags);
         push_replay_sample(
             &mut frames,
             &mut hash,
             &sim,
             last_car_in,
             duration_s,
+            reset_flags,
         );
     }
 
@@ -393,6 +409,7 @@ fn push_replay_sample(
     sim: &VehicleSim,
     inputs: CarInputs,
     time_s: f32,
+    extra_flags: u8,
 ) -> VehicleStateFingerprint {
     let st = &sim.state;
     let surface_id = st
@@ -409,7 +426,7 @@ fn push_replay_sample(
         engine_rpm: st.engine_rpm,
         gear_idx: st.gear_idx.min(255) as u8,
         surface_id,
-        flags: ReplayFrame::pack_flags(wheel_grounded, true),
+        flags: ReplayFrame::pack_flags(wheel_grounded, true) | extra_flags,
         throttle: inputs.throttle,
         brake: inputs.brake,
         steer: inputs.steer,

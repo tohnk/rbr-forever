@@ -127,25 +127,27 @@ impl RallySchoolCurriculum {
             setup: &'static str,
             gold: f32,
         }
-        // Stage IDs & ghosts match `ghosts.rbz` (`rse0.gho`..`rse15.gho`) and `bstrings.eng`.
+        // Exact retail 17-lesson stage ID table (`RBR!0x005657f0`, indices `0..=16`), matching
+        // `Strings/bstrings.eng` (`B1..B6`, `A1..A6`, `A8..A12`) and `ghosts.rbz` (`rse*.gho`).
+        // Provenance: rbr_sse_non4gb:0x005694ed, rbr_sse_non4gb:0x005657f0
         let specs = [
-            Spec { code: "B1", adv: false, title: "Basic Control", stage_id: 80, surface: "Gravel", ghost: Some("Ghosts/rse0.gho"), setup: "Physics/school/gravel.lsp", gold: 28.0 },
-            Spec { code: "B2", adv: false, title: "Moderate Speed Handling", stage_id: 87, surface: "Gravel", ghost: Some("Ghosts/rse1.gho"), setup: "Physics/school/gravel.lsp", gold: 52.0 },
-            Spec { code: "B3", adv: false, title: "Gravel Braking", stage_id: 83, surface: "Gravel", ghost: Some("Ghosts/rse2.gho"), setup: "Physics/school/gravel.lsp", gold: 24.0 },
-            Spec { code: "B4", adv: false, title: "Corner Sequencing", stage_id: 82, surface: "Gravel", ghost: Some("Ghosts/rse3.gho"), setup: "Physics/school/gravel.lsp", gold: 45.0 },
-            Spec { code: "B5", adv: false, title: "Basic Graduation Test", stage_id: 71, surface: "Gravel", ghost: Some("Ghosts/rb_71.gho"), setup: "Physics/school/gravel.lsp", gold: 86.0 },
-            Spec { code: "B6", adv: false, title: "Richard Burns Demo", stage_id: 74, surface: "Gravel", ghost: Some("Ghosts/rse5.gho"), setup: "Physics/school/gravel.lsp", gold: 78.0 },
-            Spec { code: "A1", adv: true, title: "Gravel Handbrake Turn", stage_id: 78, surface: "Gravel", ghost: Some("Ghosts/rse6.gho"), setup: "Physics/school/gravel.lsp", gold: 34.0 },
-            Spec { code: "A2", adv: true, title: "Left-Foot Braking", stage_id: 77, surface: "Gravel", ghost: Some("Ghosts/rse7.gho"), setup: "Physics/school/gravel.lsp", gold: 26.0 },
-            Spec { code: "A3", adv: true, title: "Lift-Off Oversteer", stage_id: 76, surface: "Gravel", ghost: Some("Ghosts/rse8.gho"), setup: "Physics/school/gravel.lsp", gold: 27.0 },
-            Spec { code: "A4", adv: true, title: "Powerslide", stage_id: 84, surface: "Gravel", ghost: Some("Ghosts/rse9.gho"), setup: "Physics/school/gravel.lsp", gold: 30.0 },
-            Spec { code: "A5", adv: true, title: "Tarmac Handling", stage_id: 86, surface: "Tarmac", ghost: Some("Ghosts/rse11.gho"), setup: "Physics/school/tarmac.lsp", gold: 22.0 },
-            Spec { code: "A6", adv: true, title: "Tarmac Braking", stage_id: 73, surface: "Tarmac", ghost: Some("Ghosts/rse12.gho"), setup: "Physics/school/tarmac.lsp", gold: 29.0 },
-            Spec { code: "A8", adv: true, title: "Tarmac Handbrake Turn", stage_id: 88, surface: "Tarmac", ghost: Some("Ghosts/rse13.gho"), setup: "Physics/school/tarmac.lsp", gold: 44.0 },
-            Spec { code: "A9", adv: true, title: "Soft Suspension Feel", stage_id: 75, surface: "Gravel", ghost: Some("Ghosts/rse15.gho"), setup: "Physics/school/sfgravel.lsp", gold: 28.0 },
-            Spec { code: "A10", adv: true, title: "Stiff Suspension Feel", stage_id: 75, surface: "Gravel", ghost: Some("Ghosts/rse15.gho"), setup: "Physics/school/tarmac.lsp", gold: 28.0 },
-            Spec { code: "A11", adv: true, title: "Scandinavian Flick", stage_id: 84, surface: "Gravel", ghost: Some("Ghosts/rse9.gho"), setup: "Physics/school/gravel.lsp", gold: 32.0 },
-            Spec { code: "A12", adv: true, title: "Final Rally School Test", stage_id: 71, surface: "Gravel", ghost: Some("Ghosts/rb_71.gho"), setup: "Physics/school/gravel.lsp", gold: 82.0 },
+            Spec { code: "B1", adv: false, title: "Basic Control", stage_id: 81, surface: "Gravel", ghost: None, setup: "Physics/school/gravel.lsp", gold: 28.0 },
+            Spec { code: "B2", adv: false, title: "Moderate Speed Handling", stage_id: 87, surface: "Gravel", ghost: Some("Ghosts/rse1.gho"), setup: "Physics/school/gravel.lsp", gold: 70.0 },
+            Spec { code: "B3", adv: false, title: "Gravel Braking", stage_id: 83, surface: "Gravel", ghost: Some("Ghosts/rse2.gho"), setup: "Physics/school/gravel.lsp", gold: 9.0 },
+            Spec { code: "B4", adv: false, title: "Corner Sequencing", stage_id: 82, surface: "Gravel", ghost: Some("Ghosts/rse3.gho"), setup: "Physics/school/gravel.lsp", gold: 25.0 },
+            Spec { code: "B5", adv: false, title: "Basic Graduation Test", stage_id: 80, surface: "Gravel", ghost: Some("Ghosts/rse0.gho"), setup: "Physics/school/gravel.lsp", gold: 90.0 },
+            Spec { code: "B6", adv: false, title: "Richard Burns Demo", stage_id: 79, surface: "Gravel", ghost: None, setup: "Physics/school/gravel.lsp", gold: 78.0 },
+            Spec { code: "A1", adv: true, title: "Gravel Handbrake Turn", stage_id: 78, surface: "Gravel", ghost: Some("Ghosts/rse6.gho"), setup: "Physics/school/gravel.lsp", gold: 17.0 },
+            Spec { code: "A2", adv: true, title: "Left-Foot Braking", stage_id: 77, surface: "Gravel", ghost: Some("Ghosts/rse7.gho"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
+            Spec { code: "A3", adv: true, title: "Lift-Off Oversteer", stage_id: 76, surface: "Gravel", ghost: Some("Ghosts/rse8.gho"), setup: "Physics/school/gravel.lsp", gold: 12.0 },
+            Spec { code: "A4", adv: true, title: "Powerslide", stage_id: 84, surface: "Gravel", ghost: Some("Ghosts/rse9.gho"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
+            Spec { code: "A5", adv: true, title: "Tarmac Handling", stage_id: 85, surface: "Tarmac", ghost: None, setup: "Physics/school/tarmac.lsp", gold: 22.0 },
+            Spec { code: "A6", adv: true, title: "Tarmac Braking", stage_id: 86, surface: "Tarmac", ghost: Some("Ghosts/rse11.gho"), setup: "Physics/school/tarmac.lsp", gold: 9.0 },
+            Spec { code: "A8", adv: true, title: "Tarmac Handbrake Turn", stage_id: 73, surface: "Tarmac", ghost: Some("Ghosts/rse12.gho"), setup: "Physics/school/tarmac.lsp", gold: 13.0 },
+            Spec { code: "A9", adv: true, title: "Soft Suspension Feel", stage_id: 88, surface: "Gravel", ghost: Some("Ghosts/rse13.gho"), setup: "Physics/school/sfgravel.lsp", gold: 35.0 },
+            Spec { code: "A10", adv: true, title: "Stiff Suspension Feel", stage_id: 89, surface: "Gravel", ghost: None, setup: "Physics/school/tarmac.lsp", gold: 35.0 },
+            Spec { code: "A11", adv: true, title: "Scandinavian Flick", stage_id: 75, surface: "Gravel", ghost: Some("Ghosts/rse15.gho"), setup: "Physics/school/gravel.lsp", gold: 11.0 },
+            Spec { code: "A12", adv: true, title: "Final Rally School Test", stage_id: 74, surface: "Gravel", ghost: Some("Ghosts/rse5.gho"), setup: "Physics/school/gravel.lsp", gold: 80.0 },
         ];
 
         let lessons = specs
@@ -246,8 +248,13 @@ pub struct SchoolTriggerSession {
     pub target_min_speed_kmh: f32,
     pub requires_handbrake: bool,
     /// True only for lessons whose authored `.dls` exercise contains a type-4/type-5 stop-box
-    /// gate (`RBR!0x00498e10`: `speed_kmh <= 1.0`, e.g. `B3` at `160.392 m`, `A5` at `164.68 m`).
+    /// gate (`RBR!0x00498e10`: `speed_kmh <= 1.0`, e.g. `B1` at `25.0 m`, `B3` at `160.39 m`,
+    /// `A5` at `27.54 m`, `A6` at `164.68 m`).
     pub requires_brake_stop: bool,
+    /// True for yard-parking lessons (`B1` idx 0 / `track-81_M` and `A5` idx 10 / `track-85_M`)
+    /// where retail `RBR!0x00499033..0x004990c9` additionally requires the L-infinity norm of the
+    /// 3D car-to-spline offset (`RBR!0x00497b10`: `max(|dx|, |dy|, |dz|)`) to be strictly `< 2.0 m`.
+    pub requires_yard_stop_linf_2m: bool,
     pub stop_gate_dist_m: Option<f32>,
     pub stop_gate_tolerance_m: f32,
     pub brake_stop_completed: bool,
@@ -296,6 +303,8 @@ impl SchoolTriggerSession {
             .cloned()
             .or_else(|| default_school_exercise(&lesson.code));
 
+        let requires_yard_stop_linf_2m = lesson.code == "B1" || lesson.code == "A5";
+
         let (requires_brake_stop, stop_gate_dist_m, stop_gate_tolerance_m, braking_gates_m) =
             if let Some(ex) = &exercise {
                 let stop_gate = ex
@@ -307,15 +316,12 @@ impl SchoolTriggerSession {
                 } else {
                     (false, None, 0.0)
                 };
-                let type3_gates: Vec<(f32, f32)> = if !requires_handbrake {
-                    ex.gates
-                        .iter()
-                        .filter(|g| g.gate_type == 3 && (g.flags & 0x4) == 0)
-                        .map(|g| (g.distance_m, g.thresholds_m[2].max(8.0)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let type3_gates: Vec<(f32, f32)> = ex
+                    .gates
+                    .iter()
+                    .filter(|g| g.gate_type == 3 && (g.flags & 0x4) == 0)
+                    .map(|g| (g.distance_m, g.thresholds_m[2].max(8.0)))
+                    .collect();
                 (req_stop, stop_d, stop_tol, type3_gates)
             } else {
                 (false, None, 0.0, Vec::new())
@@ -351,6 +357,7 @@ impl SchoolTriggerSession {
             target_min_speed_kmh,
             requires_handbrake,
             requires_brake_stop,
+            requires_yard_stop_linf_2m,
             stop_gate_dist_m,
             stop_gate_tolerance_m,
             brake_stop_completed: false,
@@ -435,6 +442,41 @@ impl SchoolTriggerSession {
         off_track: bool,
         dt: f32,
     ) {
+        self.update_with_pose_inputs(
+            speed_kmh,
+            yaw_rate_rad_s,
+            throttle,
+            brake,
+            handbrake,
+            driveline_dist_m,
+            None,
+            off_track,
+            dt,
+        );
+    }
+
+    /// Updates scripted Rally School gate & speed-zone criteria with full control inputs,
+    /// driveline distance, and optional 3D car-to-spline offset (`spline_pos - car_pos`,
+    /// physics metres).
+    ///
+    /// For yard-parking lessons (`B1` idx 0 / `track-81_M` and `A5` idx 10 / `track-85_M`),
+    /// enforces retail `RBR!0x00499033..0x004990c9` + `0x00497b10`: a type-4 stop is accepted
+    /// strictly when `speed_kmh <= 1.0` AND `max(|dx|, |dy|, |dz|) < 2.0` (strictly `< 2.0 m`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00497b10, rbr_sse_non4gb:0x00498bb0, rbr_sse_non4gb:0x00498e10, rbr_sse_non4gb:0x00499033
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_pose_inputs(
+        &mut self,
+        speed_kmh: f32,
+        yaw_rate_rad_s: f32,
+        throttle: f32,
+        brake: f32,
+        handbrake: f32,
+        driveline_dist_m: Option<f32>,
+        spline_offset_phys: Option<[f32; 3]>,
+        off_track: bool,
+        dt: f32,
+    ) {
         let speed_kmh = if speed_kmh.is_finite() {
             speed_kmh.max(0.0)
         } else {
@@ -462,6 +504,19 @@ impl SchoolTriggerSession {
         };
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
 
+        // Retail `RBR!0x00499033..0x004990c9` + `0x00497b10`: L-infinity norm strictly `< 2.0 m`
+        // for B1 (idx 0) and A5 (idx 10); for other lessons retail leaves `offset_linf = 0.0`.
+        let yard_stop_position_ok = if self.requires_yard_stop_linf_2m {
+            spline_offset_phys.is_some_and(|[dx, dy, dz]| {
+                dx.is_finite()
+                    && dy.is_finite()
+                    && dz.is_finite()
+                    && dx.abs().max(dy.abs()).max(dz.abs()) < 2.0
+            })
+        } else {
+            !off_track
+        };
+
         self.peak_speed_kmh = self.peak_speed_kmh.max(speed_kmh);
         self.peak_yaw_rate_rad_s = self.peak_yaw_rate_rad_s.max(yaw_rate_rad_s.abs());
         if self.peak_speed_kmh >= self.target_min_speed_kmh {
@@ -484,16 +539,17 @@ impl SchoolTriggerSession {
             if let Some(ex) = &self.exercise {
                 let mut type3_idx = 0usize;
                 for (gi, g) in ex.gates.iter().enumerate() {
-                    let is_req_type3 =
-                        !self.requires_handbrake && g.gate_type == 3 && (g.flags & 0x4) == 0;
+                    let is_req_type3 = g.gate_type == 3 && (g.flags & 0x4) == 0;
                     // Exact retail control & speed predicates (`0x00498bb0` & `0x00498e10`):
                     // types 1/6 -> brake (+0x4), types 2/7 -> throttle (+0x0),
-                    // types 3/8 -> handbrake (+0x8, ONLY handbrake!), types 4/5 -> speed <= 1 km/h.
+                    // types 3/8 -> handbrake (+0x8, ONLY handbrake!),
+                    // type 4 -> speed <= 1 km/h AND (L-inf < 2.0 m on B1/A5, else !off_track),
+                    // type 5 -> speed <= 1 km/h.
                     let triggered = match g.gate_type {
                         1 | 6 => brake > 0.04,
                         2 | 7 => throttle > 0.04,
                         3 | 8 => handbrake > 0.04,
-                        4 => speed_kmh <= 1.0 && !off_track,
+                        4 => speed_kmh <= 1.0 && yard_stop_position_ok,
                         5 => speed_kmh <= 1.0,
                         _ => false,
                     };
@@ -848,22 +904,34 @@ fn eval_retail_gate_grade(gate: &DlsSchoolGate, cur_dist_m: f32) -> u8 {
 }
 
 /// Authored `.dls` exercise defaults mirroring the shipped Rally School `.dls` files
-/// (`track-{73,75,76,77,78,83,84,86}_M.dls`) when `for_lesson` is called without a `.dls`.
+/// (`RBR!0x005657f0`: B1=`81`, B3=`83`, A1=`78`, A2=`77`, A5=`85`, A6=`86`, A8=`73`)
+/// when `for_lesson` is called without a `.dls`.
 fn default_school_exercise(code: &str) -> Option<DlsSchoolExercise> {
     match code {
+        "B1" => Some(DlsSchoolExercise {
+            gates: vec![DlsSchoolGate {
+                gate_type: 4,
+                grade_tiers: 1,
+                distance_m: 24.995,
+                thresholds_m: [7.0, 12.0, 17.0],
+                flags: 0x1,
+            }],
+            speed_zones: Vec::new(),
+            time_thresholds_s: [0.0, 0.0, 0.0],
+        }),
         "B3" => Some(DlsSchoolExercise {
             gates: vec![
                 DlsSchoolGate {
                     gate_type: 6,
                     grade_tiers: 1,
-                    distance_m: 79.90,
+                    distance_m: 79.904,
                     thresholds_m: [36.4, 41.4, 46.4],
                     flags: 0x4,
                 },
                 DlsSchoolGate {
                     gate_type: 8,
                     grade_tiers: 1,
-                    distance_m: 84.53,
+                    distance_m: 84.534,
                     thresholds_m: [36.4, 41.4, 46.4],
                     flags: 0x4,
                 },
@@ -885,25 +953,36 @@ fn default_school_exercise(code: &str) -> Option<DlsSchoolExercise> {
             time_thresholds_s: [9.0, 10.0, 11.0],
         }),
         "A5" => Some(DlsSchoolExercise {
+            gates: vec![DlsSchoolGate {
+                gate_type: 4,
+                grade_tiers: 1,
+                distance_m: 27.538,
+                thresholds_m: [7.3, 12.3, 17.3],
+                flags: 0x1,
+            }],
+            speed_zones: Vec::new(),
+            time_thresholds_s: [0.0, 0.0, 0.0],
+        }),
+        "A6" => Some(DlsSchoolExercise {
             gates: vec![
                 DlsSchoolGate {
                     gate_type: 6,
                     grade_tiers: 1,
-                    distance_m: 89.19,
+                    distance_m: 89.190,
                     thresholds_m: [34.1, 39.1, 44.1],
                     flags: 0x4,
                 },
                 DlsSchoolGate {
                     gate_type: 8,
                     grade_tiers: 1,
-                    distance_m: 95.93,
+                    distance_m: 95.930,
                     thresholds_m: [32.3, 37.3, 42.3],
                     flags: 0x4,
                 },
                 DlsSchoolGate {
                     gate_type: 4,
                     grade_tiers: 3,
-                    distance_m: 164.68,
+                    distance_m: 164.676,
                     thresholds_m: [11.3, 20.5, 26.7],
                     flags: 0x1,
                 },
@@ -917,39 +996,73 @@ fn default_school_exercise(code: &str) -> Option<DlsSchoolExercise> {
             }],
             time_thresholds_s: [9.0, 10.0, 11.0],
         }),
-        "A6" => Some(DlsSchoolExercise {
+        "A8" => Some(DlsSchoolExercise {
             gates: vec![
                 DlsSchoolGate {
                     gate_type: 3,
                     grade_tiers: 3,
-                    distance_m: 38.03,
+                    distance_m: 38.027,
                     thresholds_m: [9.3, 15.4, 19.4],
                     flags: 0x0,
                 },
                 DlsSchoolGate {
                     gate_type: 3,
                     grade_tiers: 3,
-                    distance_m: 78.40,
+                    distance_m: 78.401,
                     thresholds_m: [9.2, 15.0, 19.1],
                     flags: 0x0,
                 },
                 DlsSchoolGate {
                     gate_type: 3,
                     grade_tiers: 3,
-                    distance_m: 121.64,
+                    distance_m: 121.641,
                     thresholds_m: [8.7, 13.9, 19.4],
                     flags: 0x0,
                 },
                 DlsSchoolGate {
                     gate_type: 3,
                     grade_tiers: 3,
-                    distance_m: 148.81,
+                    distance_m: 148.811,
                     thresholds_m: [9.5, 14.3, 20.4],
                     flags: 0x0,
                 },
             ],
             speed_zones: Vec::new(),
             time_thresholds_s: [13.0, 15.0, 18.0],
+        }),
+        "A1" => Some(DlsSchoolExercise {
+            gates: vec![
+                DlsSchoolGate {
+                    gate_type: 3,
+                    grade_tiers: 3,
+                    distance_m: 44.6,
+                    thresholds_m: [9.3, 15.4, 19.4],
+                    flags: 0x0,
+                },
+                DlsSchoolGate {
+                    gate_type: 3,
+                    grade_tiers: 3,
+                    distance_m: 97.4,
+                    thresholds_m: [9.2, 15.0, 19.1],
+                    flags: 0x0,
+                },
+                DlsSchoolGate {
+                    gate_type: 3,
+                    grade_tiers: 3,
+                    distance_m: 149.4,
+                    thresholds_m: [8.7, 13.9, 19.4],
+                    flags: 0x0,
+                },
+                DlsSchoolGate {
+                    gate_type: 3,
+                    grade_tiers: 3,
+                    distance_m: 185.8,
+                    thresholds_m: [9.5, 14.3, 20.4],
+                    flags: 0x0,
+                },
+            ],
+            speed_zones: Vec::new(),
+            time_thresholds_s: [17.0, 19.0, 20.0],
         }),
         "A2" => Some(DlsSchoolExercise {
             gates: vec![

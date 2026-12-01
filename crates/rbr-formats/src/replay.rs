@@ -17,6 +17,14 @@ pub const REPLAY_FLAG_HAS_WHEEL_GROUNDED: u8 = 0x10;
 /// Bitmask bit in `ReplayFrame::flags`: `wheel_spin` stores exact unwrapped cumulative radians
 /// (no `TAU` wrap aliasing at any speed or slip ratio).
 pub const REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN: u8 = 0x20;
+/// Bitmask bit in `ReplayFrame::flags`: car pose was reset back to stage Start (e.g. `.rpl`
+/// `0x40` respawn), so replay sampling must snap instead of interpolating and TV cameras must
+/// re-anchor on Start / Lap 1.
+pub const REPLAY_FLAG_RESET_TO_START: u8 = 0x40;
+/// Bitmask bit in `ReplayFrame::flags`: car pose was recovered onto the active driveline arc
+/// (e.g. Call for Help `0x20` or spectator recovery), so replay sampling must snap instead of
+/// interpolating while TV cameras preserve the active lap/arc.
+pub const REPLAY_FLAG_RESET_ON_TRACK: u8 = 0x80;
 
 /// Projects a physics-space displacement `disp_phys` onto the car's forward axis (`rot * (0, -1, 0)`
 /// in RBR RH Z-up physics space). Returns `Some(signed_longitudinal_m)` whenever the total chassis
@@ -208,6 +216,24 @@ impl ReplayFrame {
     #[must_use]
     pub const fn has_unwrapped_wheel_spin(&self) -> bool {
         (self.flags & REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN) != 0
+    }
+
+    /// True when this frame captured a reset back to stage Start (e.g. `.rpl` `0x40` respawn).
+    #[must_use]
+    pub const fn is_reset_to_start(&self) -> bool {
+        (self.flags & REPLAY_FLAG_RESET_TO_START) != 0
+    }
+
+    /// True when this frame captured an on-track recovery (e.g. Call for Help `0x20` / spectator).
+    #[must_use]
+    pub const fn is_reset_on_track(&self) -> bool {
+        (self.flags & REPLAY_FLAG_RESET_ON_TRACK) != 0
+    }
+
+    /// True when this frame captured any discontinuous pose reset (start respawn or on-track CFH).
+    #[must_use]
+    pub const fn is_pose_reset(&self) -> bool {
+        (self.flags & (REPLAY_FLAG_RESET_TO_START | REPLAY_FLAG_RESET_ON_TRACK)) != 0
     }
 }
 
@@ -595,13 +621,15 @@ impl ReplayRecording {
         let span = (b.time_s - a.time_s).max(1e-5);
         let t = ((t_s - a.time_s) / span).clamp(0.0, 1.0);
 
-        // Snap across recorded pose teleports (e.g. `0x40` respawn or `0x20` CFH reset) rather
-        // than linearly interpolating the car across the stage between pre- and post-reset frames.
+        // Snap across recorded pose resets (explicit `REPLAY_FLAG_RESET_*` bit on frame `b`, even
+        // for short < 25 m respawns, OR heuristic fallback for unflagged legacy recordings with a
+        // non-physical jump > 25 m and > 120 m/s) instead of linearly interpolating through resets.
         let dx = b.car_origin_phys[0] - a.car_origin_phys[0];
         let dy = b.car_origin_phys[1] - a.car_origin_phys[1];
         let dz = b.car_origin_phys[2] - a.car_origin_phys[2];
         let jump_m = (dx * dx + dy * dy + dz * dz).sqrt();
-        if jump_m.is_finite() && jump_m > 25.0 && jump_m > span * 120.0 {
+        let teleport_jump = jump_m.is_finite() && jump_m > 25.0 && jump_m > span * 120.0;
+        if b.is_pose_reset() || teleport_jump {
             let mut snapped = sanitize_frame_wheels(if t < 0.5 { a } else { b });
             snapped.time_s = t_s;
             return Some(snapped);

@@ -386,17 +386,10 @@ impl DrivelineTrack {
             } else {
                 0.0
             };
-            // Re-anchor on recorded pose teleports/respawns (e.g. `.rpl` `0x40` reset back to
-            // start) while keeping continuous projection for ordinary vehicle motion.
+            // Re-anchor on recorded pose teleports/respawns while preserving the active lap for
+            // on-track CFH recoveries (e.g. Bergheim Lap 2 recovery back to `1216.674 m`).
             if move_m > 25.0 {
-                proj = if start_pos.is_finite()
-                    && pos.is_finite()
-                    && (pos - start_pos).length() <= 15.0
-                {
-                    self.project_first_pass(pos, initial_dist_m)
-                } else {
-                    self.project(pos, None)
-                };
+                proj = self.reanchor_after_unflagged_jump(pos, proj, start_pos, initial_dist_m);
             } else {
                 let max_back = (move_m * 2.5 + 8.0).clamp(8.0, 25.0);
                 let max_fwd = (move_m * 2.5 + 12.0).clamp(12.0, 35.0);
@@ -405,6 +398,83 @@ impl DrivelineTrack {
             prev_pos = pos;
         }
         Some(proj)
+    }
+
+    /// Walks recorded [`rbr_formats::replay::ReplayFrame`]s up to `max_time_s` chronologically,
+    /// honoring explicit [`rbr_formats::replay::REPLAY_FLAG_RESET_TO_START`] (`0x40`) and
+    /// [`rbr_formats::replay::REPLAY_FLAG_RESET_ON_TRACK`] (`0x80`) markers (including short
+    /// `< 25 m` start respawns) while preserving the active lap/arc on CFH recoveries and
+    /// self-intersecting stages.
+    ///
+    /// Returns `(projection, last_frame_pos_phys)`.
+    #[must_use]
+    pub fn project_replay_frames_continuous(
+        &self,
+        frames: &[rbr_formats::replay::ReplayFrame],
+        max_time_s: f32,
+        initial_dist_m: f32,
+    ) -> Option<(DrivelineProjection, Vec3)> {
+        if self.samples.len() < 2 {
+            return None;
+        }
+        let mut iter = frames.iter().take_while(|f| f.time_s <= max_time_s);
+        let first = iter.next()?;
+        let start_pos = Vec3::from(first.car_origin_phys);
+        let mut prev_pos = start_pos;
+        let mut proj = self.project_first_pass(start_pos, initial_dist_m);
+        for f in iter {
+            let pos = Vec3::from(f.car_origin_phys);
+            let move_m = if pos.is_finite() && prev_pos.is_finite() {
+                (pos - prev_pos).length()
+            } else {
+                0.0
+            };
+            if f.is_reset_to_start() {
+                proj = self.project_first_pass(pos, initial_dist_m);
+            } else if f.is_reset_on_track() {
+                let local = self.project_continuous(pos, proj, 45.0, 45.0);
+                proj = if local.lateral_offset_m <= 15.0 {
+                    local
+                } else {
+                    self.project(pos, None)
+                };
+            } else if move_m > 25.0 {
+                proj = self.reanchor_after_unflagged_jump(pos, proj, start_pos, initial_dist_m);
+            } else {
+                let max_back = (move_m * 2.5 + 8.0).clamp(8.0, 25.0);
+                let max_fwd = (move_m * 2.5 + 12.0).clamp(12.0, 35.0);
+                proj = self.project_continuous(pos, proj, max_back, max_fwd);
+            }
+            prev_pos = pos;
+        }
+        Some((proj, prev_pos))
+    }
+
+    /// Re-anchors an unflagged `> 25 m` pose jump:
+    /// 1. If back within `15 m` of stage start -> anchor on Start / Lap 1 (`project_first_pass`).
+    /// 2. Else if within `15 m` of the current lap's `±45 m` arc (on-track CFH recovery) ->
+    ///    preserve the active lap/arc instead of jumping to an overlapping earlier lap.
+    /// 3. Else -> global projection.
+    #[must_use]
+    pub fn reanchor_after_unflagged_jump(
+        &self,
+        pos_phys: Vec3,
+        prev: DrivelineProjection,
+        start_pos: Vec3,
+        initial_dist_m: f32,
+    ) -> DrivelineProjection {
+        if start_pos.is_finite()
+            && pos_phys.is_finite()
+            && (pos_phys - start_pos).length() <= 15.0
+        {
+            return self.project_first_pass(pos_phys, initial_dist_m);
+        }
+        let local = self.project_continuous(pos_phys, prev, 45.0, 45.0);
+        if local.lateral_offset_m <= 15.0 {
+            local
+        } else {
+            self.project(pos_phys, None)
+        }
     }
 
     /// Walks a sequence of positions chronologically from `initial_dist_m` to recover the

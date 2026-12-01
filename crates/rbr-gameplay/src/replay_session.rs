@@ -1,7 +1,10 @@
 //! Live replay recording (30 Hz), smooth replay playback, and ghost car pose sampling.
 
 use glam::{Mat4, Quat, Vec3};
-use rbr_formats::replay::{ReplayFrame, ReplayHeader, ReplayRecording};
+use rbr_formats::replay::{
+    REPLAY_FLAG_RESET_ON_TRACK, REPLAY_FLAG_RESET_TO_START, ReplayFrame, ReplayHeader,
+    ReplayRecording,
+};
 use rbr_physics::{CarInputs, VehicleState, body_to_render_mat4};
 
 const DEFAULT_SAMPLE_HZ: f32 = 30.0;
@@ -13,6 +16,7 @@ pub struct ReplayRecorder {
     frames: Vec<ReplayFrame>,
     accum_s: f32,
     sample_interval_s: f32,
+    pending_reset_flags: u8,
 }
 
 impl ReplayRecorder {
@@ -30,14 +34,29 @@ impl ReplayRecorder {
             frames: Vec::with_capacity(1800),
             accum_s: 0.0,
             sample_interval_s: 1.0 / DEFAULT_SAMPLE_HZ,
+            pending_reset_flags: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.frames.clear();
         self.accum_s = 0.0;
+        self.pending_reset_flags = 0;
         self.header.stage_time_s = 0.0;
         self.header.penalties_s = 0.0;
+    }
+
+    /// Flags the next recorded frame as an on-track pose recovery (e.g. Call for Help or
+    /// spectator recovery) so replay playback snaps cleanly while preserving the active lap/arc.
+    pub fn mark_reset_on_track(&mut self) {
+        self.pending_reset_flags |= REPLAY_FLAG_RESET_ON_TRACK;
+    }
+
+    /// Flags the next recorded frame as a respawn back to stage Start so replay playback snaps
+    /// cleanly and re-anchors TV cameras on Start / Lap 1.
+    pub fn mark_reset_to_start(&mut self) {
+        self.pending_reset_flags =
+            (self.pending_reset_flags & !REPLAY_FLAG_RESET_ON_TRACK) | REPLAY_FLAG_RESET_TO_START;
     }
 
     /// Samples a frame whenever `sample_interval_s` elapses (or immediately for frame 0).
@@ -96,6 +115,8 @@ impl ReplayRecorder {
             .find(|w| w.grounded)
             .map_or(0, |w| w.surface_id);
         let wheel_grounded = std::array::from_fn(|i| vehicle.wheels[i].grounded);
+        let reset_flags = self.pending_reset_flags;
+        self.pending_reset_flags = 0;
         self.frames.push(ReplayFrame {
             time_s: race_time_s,
             car_origin_phys: vehicle.car_origin_phys.to_array(),
@@ -104,7 +125,7 @@ impl ReplayRecorder {
             engine_rpm: vehicle.engine_rpm,
             gear_idx: vehicle.gear_idx.min(255) as u8,
             surface_id,
-            flags: ReplayFrame::pack_flags(wheel_grounded, true),
+            flags: ReplayFrame::pack_flags(wheel_grounded, true) | reset_flags,
             throttle: inputs.throttle,
             brake: inputs.brake,
             steer: inputs.steer,
