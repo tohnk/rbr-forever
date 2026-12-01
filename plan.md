@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Plan & Roadmap
 
 Updated: 2026-12-01  
-Procedures, RE Methodology & Verification Gates: [workflow.md](workflow.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
+Procedures, RE Methodology & Verification Gates: [workflow.md](workflow.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md) · Stage B Retail-Bug Backlog: [stage-b-backlog.md](stage-b-backlog.md)
 
 ---
 
@@ -95,12 +95,17 @@ open_tickets: [<ID>, ...]
    - `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings)
    - Merge into `main` with `--no-ff`, then record the completed pass in [audit-archive.md](audit-archive.md) (never [plan-archive.md](plan-archive.md)) and update this table in a separate commit on `main`.
 
-### Policy for Original-Game Bugs vs. Faithful Quirks
-Keep **Stage A (faithful baseline)** cleanly separated from **Stage B (post-baseline improvements)**:
-- **Tier 1 (Always fix — engine/safety bugs):** Panics, OOMs, UB, div-by-zero/`NaN`/`Inf` blowups, resource leaks, stage-restart state leaks. Keep matching the binary on valid domain inputs; guard only degenerate inputs at the boundary.
-- **Tier 2 (Keep faithful by default):** NGP 7.5 physics approximations/constants and format quirks that setups, lap times, handling feel, or community RSF/BTB mods depend on.
-- **Tier 3 (Gray zone — surface to user first):** Unintended original bugs affecting gameplay; either keep faithful or gate behind an explicit `FidelityMode` flag (`AuthenticNgp75` default) so Unicorn parity stays intact.
-- **Zero undocumented divergences:** If an intentional deviation is ever introduced, create and track it in `analysis/knowledge/divergences.jsonl` with original `(artifact_id, va)`, category, `AuthenticNgp75` applicability, and any Unicorn domain filter (none exist yet).
+### Policy for Original-Game Bugs vs. Faithful Quirks (Stage A vs. Stage B)
+Keep **Stage A (1:1 faithful baseline)** cleanly separated from **Stage B (post-baseline improvements)** so Phase 5 fidelity remains strictly measurable and taggable as a 1:1 baseline before any Stage B changes land:
+
+| Category | Scope | Stage A (1:1 Faithful Baseline) | Stage B (Post-Baseline) |
+| --- | --- | --- | --- |
+| **Cat. 1 — Our Implementation Bugs & Fidelity Gaps** | Bugs, state leaks, crashes, or behavioral/numerical mismatches introduced by our Rust code relative to the shipped binaries/assets. | **Fix now (Must-Fix).** | — |
+| **Cat. 2 — Original-Game Gameplay/Physics Bugs & Quirks (Tier 2/3)** | Retail RBR/NGP 7.5 physics approximations, constants, format quirks, or unintended retail bugs that affect driving, setups, timing, or rules. | **Keep faithful 1:1** (do not "improve" away from the binary; surface unintended retail gameplay bugs to the user if noticed). | Optional fixes strictly gated behind an explicit `FidelityMode` flag (`AuthenticNgp75` stays default so Unicorn/binary parity stays intact). |
+| **Cat. 3a — Original-Game Crashes / UB / OOM / `NaN` (Tier 1 Boundary Safety)** | Inputs where the original C++ binary segfaults, hits UB, OOMs, or divides by zero into `NaN`/`Inf` (no valid retail output exists). | **Guard safely at the boundary** (return `Err` / safe fallback on degenerate inputs) while keeping **100% 1:1 input-output parity on all valid inputs**. | Revisit if richer UX/recovery is desired. |
+| **Cat. 3b — Original-Game Non-Gameplay Glitches** | Non-crashing retail menu, UI, string, or cosmetic glitches that produce a defined output on valid inputs without changing driving/physics/stage rules. | **Defer — keep faithful (or untouched) and log in [stage-b-backlog.md](stage-b-backlog.md)** with `(artifact_id, va)` and impact. | Fix freely on top of the tagged Stage A 1:1 baseline. |
+
+- **Zero undocumented divergences:** If an intentional Stage A deviation from a valid retail behavior is ever approved by the user, create and track it in `analysis/knowledge/divergences.jsonl` with original `(artifact_id, va)`, category, `AuthenticNgp75` applicability, and any Unicorn domain filter (none exist yet).
 
 ### Deferred Checkpoint — Held-Out `rerbr` Oracle & 3-Way CodeQL Audit
 **Postponed (no fixed unlock point).** Keep `out/ref/rerbr/` quarantined throughout Phase 5 unless explicitly unlocked by the user at a future milestone.

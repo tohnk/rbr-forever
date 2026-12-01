@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Independent Reviewer & Correctness Auditor Workflow
 
 Updated: 2026-12-01  
-Project plan: [plan.md](plan.md) · Core RE workflow: [workflow.md](workflow.md) · Phases 1–4 archive: [plan-archive.md](plan-archive.md) · Audit archive: [audit-archive.md](audit-archive.md)
+Project plan: [plan.md](plan.md) · Core RE workflow: [workflow.md](workflow.md) · Phases 1–4 archive: [plan-archive.md](plan-archive.md) · Audit archive: [audit-archive.md](audit-archive.md) · Stage B backlog: [stage-b-backlog.md](stage-b-backlog.md)
 
 This instruction file applies specifically to the **sandboxed GPT-6.2 Sol reviewer (`openai/gpt-6.2-sol#max`, max reasoning effort)** running via `scripts/opencode-sandbox` (loaded alongside your global `~/.config/opencode/AGENTS.md`). It is intentionally not named `AGENTS.md` so Antigravity and unsandboxed sessions do not auto-load it.
 
@@ -139,10 +139,11 @@ List independent checks that came back clean in a single brief line at the end. 
 
 ---
 
-## 5. Policy for Original-Game Bugs vs. Faithful Quirks
+## 5. Policy for Original-Game Bugs vs. Faithful Quirks (Stage A vs. Stage B)
 
-Keep **Stage A (faithful baseline)** cleanly separated from **Stage B (post-baseline improvements)**:
+Keep **Stage A (1:1 faithful baseline)** cleanly separated from **Stage B (post-baseline improvements)** so Phase 5 stays strictly verifiable against the shipped binaries before any Stage B changes land:
 
-- **Tier 1 (Always fix — engine/safety bugs):** Panics, OOMs, UB, div-by-zero/`NaN`/`Inf` blowups, resource leaks, stage-restart state leaks. Keep matching the original binary on valid domain inputs; guard degenerate inputs cleanly at the boundary.
-- **Tier 2 (Keep faithful by default):** NGP 7.5 physics approximations/constants and format quirks that setups, lap times, handling feel, or community RSF/BTB mods depend on. Report discrepancies from the binary as Must-Fix; do *not* recommend "improving" faithful NGP 7.5 physics constants.
-- **Tier 3 (Gray zone — flag for user decision):** Unintended original-game bugs affecting gameplay. Flag clearly with binary VA and gameplay impact so Neon can surface it to the user (keep faithful or gate behind `FidelityMode`, default `AuthenticNgp75`, and create/track in `analysis/knowledge/divergences.jsonl` when needed).
+- **Category 1 (Our implementation bugs & fidelity gaps — Always Must-Fix):** Any crash, state leak, logic bug, or behavioral/numerical mismatch introduced by our Rust code relative to the shipped binaries/assets.
+- **Category 2 (Original-game gameplay/physics bugs & quirks — Tier 2/3, Keep faithful 1:1):** NGP 7.5 physics approximations/constants, format quirks, and unintended original-game bugs that affect driving, setups, timing, or stage rules. Do *not* recommend "improving" faithful binary behavior in Stage A. If an unintended retail gameplay bug is discovered, flag it clearly with `(artifact_id, va)` and gameplay impact for the user (keep faithful in Stage A; optional Stage B fix only behind `FidelityMode` with `AuthenticNgp75` default, tracked in `analysis/knowledge/divergences.jsonl` if ever diverged).
+- **Category 3a (Original-game crashes / UB / OOM / `NaN` — Tier 1 Boundary Safety):** Inputs where the original C++ binary segfaults, hits UB, OOMs, or divides by zero into `NaN`/`Inf`. Guard cleanly at the boundary (return `Err` / safe fallback) without changing **1:1 input-output behavior on any valid input**.
+- **Category 3b (Original-game non-gameplay glitches — Defer to Stage B):** Non-crashing retail menu, UI, string, or cosmetic glitches that produce a defined output on valid inputs without affecting driving/physics/rules. Do *not* block Stage A on fixing these; defer them to [stage-b-backlog.md](stage-b-backlog.md) with `(artifact_id, va)` and impact so they can be fixed after the Stage A 1:1 baseline is tagged.
