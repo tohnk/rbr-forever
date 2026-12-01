@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import copy
 import datetime as dt
+import errno
 import json
 import os
 import re
@@ -743,9 +744,16 @@ def _recovery_index_is_verified_redacted(db_path: Path = RECOVERY_INDEX_DB) -> b
         return False
 
 
-def _stage_verified_recovery_snapshot(dest_dir: Path, src_db: Path = RECOVERY_INDEX_DB) -> Path | None:
-    """Stage an immutable, host-owned copy/CoW-clone of `src_db` inside `dest_dir`, verify the
-    staged snapshot itself is `rerbr`-redacted, and return its path (or None if absent/unverified)."""
+def _stage_verified_recovery_snapshot(
+    dest_dir: Path,
+    src_db: Path = RECOVERY_INDEX_DB,
+    *,
+    staging_root: Path | None = None,
+) -> Path | None:
+    """Stage an isolated host-owned copy/CoW-clone of `src_db` inside quarantined
+    `HOST_STATE_DIR/recovery-staging` (unreadable by all issued Seatbelt profiles), verify the
+    staged snapshot itself is `rerbr`-redacted, and ONLY THEN atomically publish it to
+    `dest_dir/index.sqlite` (or return None if absent/unverified)."""
     if src_db.parent.is_symlink() or src_db.is_symlink() or not src_db.is_file():
         return None
     try:
@@ -758,88 +766,134 @@ def _stage_verified_recovery_snapshot(dest_dir: Path, src_db: Path = RECOVERY_IN
         return None
     if dest_dir.is_symlink():
         raise RuntimeError(f"Refusing to stage recovery snapshot inside symlinked dir: {dest_dir}")
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(dest_dir, 0o700)
-    snap = dest_dir / "index.sqlite"
 
-    def _cleanup_snap() -> None:
+    stage_root = staging_root if staging_root is not None else (HOST_STATE_DIR / "recovery-staging")
+    if stage_root.parent.is_symlink() or stage_root.is_symlink():
+        raise RuntimeError(f"Refusing to stage recovery snapshot inside symlinked staging root: {stage_root}")
+    stage_root.mkdir(parents=True, exist_ok=True)
+    os.chmod(stage_root, 0o700)
+
+    stage_dir = stage_root / f"stage_{os.getpid()}_{secrets.token_hex(6)}"
+    os.mkdir(stage_dir, 0o700)
+    stage_snap = stage_dir / "index.sqlite"
+
+    def _cleanup_paths(base: Path) -> None:
         for suffix in ("", "-wal", "-shm", "-journal"):
-            p = Path(f"{snap}{suffix}")
+            p = Path(f"{base}{suffix}")
             try:
                 if p.exists() or p.is_symlink():
                     p.unlink()
             except OSError:
                 pass
 
-    _cleanup_snap()
-    # Copy/clone into isolated host-owned snapshot FIRST, then verify the snapshot itself (zero TOCTOU).
-    cloned = False
-    if Path("/bin/cp").is_file() and not src_db.is_symlink():
-        try:
-            cp_res = subprocess.run(
-                ["/bin/cp", "-cP", str(src_db), str(snap)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-            )
-            cloned = (
-                cp_res.returncode == 0
-                and not snap.is_symlink()
-                and snap.is_file()
-                and stat.S_ISREG(os.lstat(snap).st_mode)
-            )
-        except Exception:
-            cloned = False
-    if not cloned:
-        _cleanup_snap()
-        try:
-            src_fd = os.open(str(src_db), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
-            return None
-        try:
-            st = os.fstat(src_fd)
-            if not stat.S_ISREG(st.st_mode):
-                return None
-            dst_fd = os.open(
-                str(snap),
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            try:
-                with os.fdopen(src_fd, "rb") as s_fh, os.fdopen(dst_fd, "wb") as d_fh:
-                    src_fd = -1
-                    dst_fd = -1
-                    shutil.copyfileobj(s_fh, d_fh, length=1024 * 1024)
-            finally:
-                if dst_fd >= 0:
-                    os.close(dst_fd)
-        except OSError:
-            _cleanup_snap()
-            return None
-        finally:
-            if src_fd >= 0:
-                os.close(src_fd)
-    # If the source DB header had WAL mode (bytes 18..20 == 2,2), convert the isolated snapshot to
-    # DELETE journal mode before chmod 0o400 so `?mode=ro` readers inside Seatbelt never need `-shm`.
     try:
-        os.chmod(snap, 0o600)
-        with snap.open("rb") as fh:
-            hdr = fh.read(20)
-        if len(hdr) == 20 and hdr[:16] == b"SQLite format 3\x00" and hdr[18:20] == b"\x02\x02":
-            wcon = sqlite3.connect(str(snap), timeout=5.0)
+        # 1) Copy/clone strictly into quarantined host-only `stage_dir` (NEVER into Seatbelt-readable `dest_dir`).
+        cloned = False
+        if Path("/bin/cp").is_file() and not src_db.is_symlink():
             try:
-                wcon.execute("PRAGMA journal_mode = DELETE;")
+                cp_res = subprocess.run(
+                    ["/bin/cp", "-cP", str(src_db), str(stage_snap)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+                cloned = (
+                    cp_res.returncode == 0
+                    and not stage_snap.is_symlink()
+                    and stage_snap.is_file()
+                    and stat.S_ISREG(os.lstat(stage_snap).st_mode)
+                )
+            except Exception:
+                cloned = False
+        if not cloned:
+            _cleanup_paths(stage_snap)
+            try:
+                src_fd = os.open(str(src_db), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError:
+                return None
+            try:
+                st = os.fstat(src_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+                dst_fd = os.open(
+                    str(stage_snap),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    with os.fdopen(src_fd, "rb") as s_fh, os.fdopen(dst_fd, "wb") as d_fh:
+                        src_fd = -1
+                        dst_fd = -1
+                        shutil.copyfileobj(s_fh, d_fh, length=1024 * 1024)
+                finally:
+                    if dst_fd >= 0:
+                        os.close(dst_fd)
+            except OSError:
+                return None
             finally:
-                wcon.close()
+                if src_fd >= 0:
+                    os.close(src_fd)
+
+        # 2) Convert WAL-header copy to DELETE journal mode strictly inside quarantined `stage_dir`,
+        #    then chmod 0o400 and verify redaction BEFORE any file is created under `dest_dir`.
+        try:
+            os.chmod(stage_snap, 0o600)
+            with stage_snap.open("rb") as fh:
+                hdr = fh.read(20)
+            if len(hdr) == 20 and hdr[:16] == b"SQLite format 3\x00" and hdr[18:20] == b"\x02\x02":
+                wcon = sqlite3.connect(str(stage_snap), timeout=5.0)
+                try:
+                    wcon.execute("PRAGMA journal_mode = DELETE;")
+                finally:
+                    wcon.close()
+            os.chmod(stage_snap, 0o400)
+        except (OSError, sqlite3.Error):
+            return None
+
+        if not _recovery_index_is_verified_redacted(stage_snap):
+            return None
+
+        # 3) Verified redacted: NOW create `dest_dir` and atomically publish the verified snapshot.
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest_dir, 0o700)
+        snap = dest_dir / "index.sqlite"
+        _cleanup_paths(snap)
+        try:
+            os.replace(stage_snap, snap)
+        except OSError as err:
+            if err.errno != errno.EXDEV:
+                raise
+            # Cross-filesystem fallback copies ONLY the already-verified `stage_snap` and renames atomically.
+            tmp_pub = dest_dir / f".verified_{secrets.token_hex(4)}.tmp"
+            try:
+                v_fd = os.open(str(stage_snap), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    p_fd = os.open(
+                        str(tmp_pub),
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    try:
+                        with os.fdopen(v_fd, "rb") as s_fh, os.fdopen(p_fd, "wb") as d_fh:
+                            v_fd = -1
+                            p_fd = -1
+                            shutil.copyfileobj(s_fh, d_fh, length=1024 * 1024)
+                    finally:
+                        if p_fd >= 0:
+                            os.close(p_fd)
+                finally:
+                    if v_fd >= 0:
+                        os.close(v_fd)
+                os.chmod(tmp_pub, 0o400)
+                os.replace(tmp_pub, snap)
+            except BaseException:
+                tmp_pub.unlink(missing_ok=True)
+                raise
         os.chmod(snap, 0o400)
-    except (OSError, sqlite3.Error):
-        _cleanup_snap()
-        return None
-    if not _recovery_index_is_verified_redacted(snap):
-        _cleanup_snap()
-        return None
-    return snap
+        return snap
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _resolve_rea_cmd(rea_cmd: Any, env_path: str) -> tuple[list[str] | None, str]:
@@ -1062,6 +1116,7 @@ def build_seatbelt_profile(
         quarantine_rw_subpaths.append(main_repo_root / "out" / "ref")
         quarantine_rw_subpaths.append(main_repo_root / "out" / "opencode-sandbox" / "auth")
         quarantine_rw_subpaths.append(main_repo_root / "out" / "opencode-sandbox" / "proxy-logs")
+        quarantine_rw_subpaths.append(main_repo_root / "out" / "opencode-sandbox" / "host-state")
         main_worktrees = main_repo_root / "out" / "worktrees"
         if not REPO_ROOT.is_relative_to(main_worktrees):
             quarantine_rw_subpaths.append(main_worktrees)
@@ -1406,82 +1461,83 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
     run_cfg_home = run_dir / "config"
     run_cfg_dir = run_cfg_home / "opencode"
     client_dir = run_dir / "client"
-    for d in (
-        run_cfg_dir,
-        client_dir / "home",
-        client_dir / "data",
-        client_dir / "state",
-        client_dir / "cache",
-        client_dir / "cache" / "npm",
-        client_dir / "tmp",
-    ):
-        d.mkdir(parents=True, exist_ok=True)
-    os.chmod(run_dir, 0o700)
-    os.chmod(client_dir, 0o700)
-
-    recovery_snap = _stage_verified_recovery_snapshot(run_dir / "recovery-map", RECOVERY_INDEX_DB)
-
-    run_cfg = build_runtime_config(base_cfg, proxy_port=proxy_port)
-    write_if_changed(run_cfg_dir / "opencode.jsonc", json.dumps(run_cfg, indent=2) + "\n", mode=0o600)
-    if SANDBOX_AGENTS_MD.is_file() and not SANDBOX_AGENTS_MD.is_symlink():
-        safe_write_bytes(run_cfg_dir / "AGENTS.md", SANDBOX_AGENTS_MD.read_bytes(), mode=0o600)
-
-    run_profile = run_dir / "sandbox.sb"
-    write_if_changed(
-        run_profile,
-        build_seatbelt_profile(server_port=server_port, proxy_port=proxy_port),
-        mode=0o600,
-    )
-    client_profile = run_dir / "client.sb"
-    write_if_changed(
-        client_profile,
-        build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir),
-        mode=0o600,
-    )
-    srv_env = sandbox_env(
-        config_home=run_cfg_home,
-        config_dir=run_cfg_dir,
-        server_password=password,
-        use_proxy_placeholder=proxy_port is not None,
-        recovery_snapshot=recovery_snap,
-    )
-    client_env = sandbox_env(
-        config_home=run_cfg_home,
-        config_dir=run_cfg_dir,
-        server_password=password,
-        use_proxy_placeholder=False,
-        client_dir=client_dir,
-        recovery_snapshot=recovery_snap,
-    )
-    srv_stderr_path = run_dir / "serve.stderr.log"
-    stderr_fd = os.open(
-        str(srv_stderr_path),
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
+    proc: subprocess.Popen[Any] | None = None
     try:
-        proc = subprocess.Popen(
-            [
-                SANDBOX_EXEC_BIN,
-                "-f",
-                str(run_profile),
-                OPENCODE_BIN,
-                "serve",
-                "--hostname",
-                "127.0.0.1",
-                "--port",
-                str(server_port),
-            ],
-            cwd=str(REPO_ROOT),
-            env=srv_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=stderr_fd,
-            start_new_session=True,
+        for d in (
+            run_cfg_dir,
+            client_dir / "home",
+            client_dir / "data",
+            client_dir / "state",
+            client_dir / "cache",
+            client_dir / "cache" / "npm",
+            client_dir / "tmp",
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        os.chmod(run_dir, 0o700)
+        os.chmod(client_dir, 0o700)
+
+        recovery_snap = _stage_verified_recovery_snapshot(run_dir / "recovery-map", RECOVERY_INDEX_DB)
+
+        run_cfg = build_runtime_config(base_cfg, proxy_port=proxy_port)
+        write_if_changed(run_cfg_dir / "opencode.jsonc", json.dumps(run_cfg, indent=2) + "\n", mode=0o600)
+        if SANDBOX_AGENTS_MD.is_file() and not SANDBOX_AGENTS_MD.is_symlink():
+            safe_write_bytes(run_cfg_dir / "AGENTS.md", SANDBOX_AGENTS_MD.read_bytes(), mode=0o600)
+
+        run_profile = run_dir / "sandbox.sb"
+        write_if_changed(
+            run_profile,
+            build_seatbelt_profile(server_port=server_port, proxy_port=proxy_port),
+            mode=0o600,
         )
-    finally:
-        os.close(stderr_fd)
-    try:
+        client_profile = run_dir / "client.sb"
+        write_if_changed(
+            client_profile,
+            build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir),
+            mode=0o600,
+        )
+        srv_env = sandbox_env(
+            config_home=run_cfg_home,
+            config_dir=run_cfg_dir,
+            server_password=password,
+            use_proxy_placeholder=proxy_port is not None,
+            recovery_snapshot=recovery_snap,
+        )
+        client_env = sandbox_env(
+            config_home=run_cfg_home,
+            config_dir=run_cfg_dir,
+            server_password=password,
+            use_proxy_placeholder=False,
+            client_dir=client_dir,
+            recovery_snapshot=recovery_snap,
+        )
+        srv_stderr_path = run_dir / "serve.stderr.log"
+        stderr_fd = os.open(
+            str(srv_stderr_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            proc = subprocess.Popen(
+                [
+                    SANDBOX_EXEC_BIN,
+                    "-f",
+                    str(run_profile),
+                    OPENCODE_BIN,
+                    "serve",
+                    "--hostname",
+                    "127.0.0.1",
+                    "--port",
+                    str(server_port),
+                ],
+                cwd=str(REPO_ROOT),
+                env=srv_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_fd,
+                start_new_session=True,
+            )
+        finally:
+            os.close(stderr_fd)
         ready = False
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
@@ -1501,7 +1557,8 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
             raise RuntimeError(f"sandboxed opencode serve did not become ready on 127.0.0.1:{server_port}")
         yield f"http://127.0.0.1:{server_port}", client_env, client_profile
     finally:
-        _stop_process_group(proc)
+        if proc is not None:
+            _stop_process_group(proc)
         shutil.rmtree(run_dir, ignore_errors=True)
 
 

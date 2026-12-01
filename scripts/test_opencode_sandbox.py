@@ -803,85 +803,88 @@ class OpencodeSandboxTests(unittest.TestCase):
             t = Path(tmp)
             canonical = t / "index.sqlite"
             snap_dir = t / "run_1" / "recovery-map"
+            fake_host = t / "host-state"
+            fake_host.mkdir()
 
-            # 1) Unredacted source DB MUST NOT produce a staged snapshot (and must clean up any temp file)
-            con = sqlite3.connect(str(canonical))
-            con.executescript(schema)
-            con.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s', 'S', 1, 'SECRET_ORACLE', 'd')")
-            con.commit()
-            con.close()
-            self.assertIsNone(self.mod._stage_verified_recovery_snapshot(snap_dir, canonical))
-            self.assertFalse((snap_dir / "index.sqlite").exists())
+            with mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host):
+                # 1) Unredacted source DB MUST NOT produce a staged snapshot (and must clean up any temp file)
+                con = sqlite3.connect(str(canonical))
+                con.executescript(schema)
+                con.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s', 'S', 1, 'SECRET_ORACLE', 'd')")
+                con.commit()
+                con.close()
+                self.assertIsNone(self.mod._stage_verified_recovery_snapshot(snap_dir, canonical))
+                self.assertFalse((snap_dir / "index.sqlite").exists())
 
-            # 2) Verified redacted source DB stages a host-owned snapshot that survives BOTH in-place write & os.replace!
-            con2 = sqlite3.connect(str(canonical))
-            con2.execute("UPDATE subsystems SET rerbr_reference = ''")
-            con2.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
-            con2.commit()
-            con2.close()
-            snap = self.mod._stage_verified_recovery_snapshot(snap_dir, canonical)
-            self.assertIsNotNone(snap)
-            assert snap is not None
-            self.assertTrue(snap.is_file())
-            self.assertEqual(snap.stat().st_mode & 0o777, 0o400)
+                # 2) Verified redacted source DB stages a host-owned snapshot that survives BOTH in-place write & os.replace!
+                con2 = sqlite3.connect(str(canonical))
+                con2.execute("UPDATE subsystems SET rerbr_reference = ''")
+                con2.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+                con2.commit()
+                con2.close()
+                snap = self.mod._stage_verified_recovery_snapshot(snap_dir, canonical)
+                self.assertIsNotNone(snap)
+                assert snap is not None
+                self.assertTrue(snap.is_file())
+                self.assertEqual(snap.stat().st_mode & 0o777, 0o400)
 
-            # In-place mutation of canonical MUST NOT affect staged snapshot!
-            con_mut = sqlite3.connect(str(canonical))
-            con_mut.execute("UPDATE subsystems SET rerbr_reference = 'INPLACE_MUTATION_LEAK'")
-            con_mut.commit()
-            con_mut.close()
-            self.assertTrue(self.mod._recovery_index_is_verified_redacted(snap))
-            scon_mut = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
-            self.assertEqual(scon_mut.execute("SELECT rerbr_reference FROM subsystems WHERE id='s'").fetchone()[0], "")
-            scon_mut.close()
+                # In-place mutation of canonical MUST NOT affect staged snapshot!
+                con_mut = sqlite3.connect(str(canonical))
+                con_mut.execute("UPDATE subsystems SET rerbr_reference = 'INPLACE_MUTATION_LEAK'")
+                con_mut.commit()
+                con_mut.close()
+                self.assertTrue(self.mod._recovery_index_is_verified_redacted(snap))
+                scon_mut = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
+                self.assertEqual(scon_mut.execute("SELECT rerbr_reference FROM subsystems WHERE id='s'").fetchone()[0], "")
+                scon_mut.close()
 
-            # Atomically replace canonical with an UNREDACTED DB (simulating build_map.py --unlock-rerbr mid-run)
-            replacement = t / "index.sqlite.tmp"
-            con3 = sqlite3.connect(str(replacement))
-            con3.executescript(schema)
-            con3.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s', 'S', 1, 'POST_REPLACE_LEAK', 'd')")
-            con3.commit()
-            con3.close()
-            os.replace(replacement, canonical)
+                # Atomically replace canonical with an UNREDACTED DB (simulating build_map.py --unlock-rerbr mid-run)
+                replacement = t / "index.sqlite.tmp"
+                con3 = sqlite3.connect(str(replacement))
+                con3.executescript(schema)
+                con3.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s', 'S', 1, 'POST_REPLACE_LEAK', 'd')")
+                con3.commit()
+                con3.close()
+                os.replace(replacement, canonical)
 
-            # Staged snapshot MUST remain verified redacted with ZERO leaked data!
-            self.assertTrue(self.mod._recovery_index_is_verified_redacted(snap))
-            scon = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
-            val = scon.execute("SELECT rerbr_reference FROM subsystems WHERE id='s'").fetchone()[0]
-            scon.close()
-            self.assertEqual(val, "")
+                # Staged snapshot MUST remain verified redacted with ZERO leaked data!
+                self.assertTrue(self.mod._recovery_index_is_verified_redacted(snap))
+                scon = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
+                val = scon.execute("SELECT rerbr_reference FROM subsystems WHERE id='s'").fetchone()[0]
+                scon.close()
+                self.assertEqual(val, "")
 
-            # 3) WAL-header redacted DB (checkpointed empty -wal) converts snapshot to DELETE mode so
-            #    ?mode=ro works inside a read-only directory (no -shm creation needed under Seatbelt)
-            wal_src = t / "wal_index.sqlite"
-            wcon = sqlite3.connect(str(wal_src))
-            wcon.execute("PRAGMA journal_mode = WAL;")
-            wcon.executescript(schema)
-            wcon.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('w', 'W', 1, '', 'd')")
-            wcon.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
-            wcon.commit()
-            wcon.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            wcon.close()
-            wal_snap_dir = t / "run_wal" / "recovery-map"
-            wal_snap = self.mod._stage_verified_recovery_snapshot(wal_snap_dir, wal_src)
-            self.assertIsNotNone(wal_snap)
-            assert wal_snap is not None
-            os.chmod(wal_snap_dir, 0o500)
-            try:
-                ro_wal = sqlite3.connect(f"file:{wal_snap}?mode=ro", uri=True)
-                self.assertEqual(ro_wal.execute("SELECT id FROM subsystems").fetchone()[0], "w")
-                ro_wal.close()
-            finally:
-                os.chmod(wal_snap_dir, 0o700)
+                # 3) WAL-header redacted DB (checkpointed empty -wal) converts snapshot to DELETE mode so
+                #    ?mode=ro works inside a read-only directory (no -shm creation needed under Seatbelt)
+                wal_src = t / "wal_index.sqlite"
+                wcon = sqlite3.connect(str(wal_src))
+                wcon.execute("PRAGMA journal_mode = WAL;")
+                wcon.executescript(schema)
+                wcon.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('w', 'W', 1, '', 'd')")
+                wcon.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+                wcon.commit()
+                wcon.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                wcon.close()
+                wal_snap_dir = t / "run_wal" / "recovery-map"
+                wal_snap = self.mod._stage_verified_recovery_snapshot(wal_snap_dir, wal_src)
+                self.assertIsNotNone(wal_snap)
+                assert wal_snap is not None
+                os.chmod(wal_snap_dir, 0o500)
+                try:
+                    ro_wal = sqlite3.connect(f"file:{wal_snap}?mode=ro", uri=True)
+                    self.assertEqual(ro_wal.execute("SELECT id FROM subsystems").fetchone()[0], "w")
+                    ro_wal.close()
+                finally:
+                    os.chmod(wal_snap_dir, 0o700)
 
-            # 4) Symlinked source DB fails closed (returns None)
-            sym_src = t / "sym_index.sqlite"
-            sym_src.symlink_to(wal_src)
-            self.assertIsNone(self.mod._stage_verified_recovery_snapshot(t / "run_sym" / "recovery-map", sym_src))
+                # 4) Symlinked source DB fails closed (returns None)
+                sym_src = t / "sym_index.sqlite"
+                sym_src.symlink_to(wal_src)
+                self.assertIsNone(self.mod._stage_verified_recovery_snapshot(t / "run_sym" / "recovery-map", sym_src))
 
-            # sandbox_env exposes the verified snapshot path via RBR_RECOVERY_DB
-            env = self.mod.sandbox_env(recovery_snapshot=snap)
-            self.assertEqual(env.get("RBR_RECOVERY_DB"), str(snap))
+                # sandbox_env exposes the verified snapshot path via RBR_RECOVERY_DB
+                env = self.mod.sandbox_env(recovery_snapshot=snap)
+                self.assertEqual(env.get("RBR_RECOVERY_DB"), str(snap))
 
     def test_r4_finding2_proxy_thread_start_failure_does_not_hang_cleanup(self) -> None:
         import argparse
@@ -1014,6 +1017,173 @@ class OpencodeSandboxTests(unittest.TestCase):
                 with self.assertRaises(ReachedFreePort):
                     with self.mod.sandboxed_server():
                         pass
+
+    def test_r5_finding1_unverified_snapshot_never_readable_before_verification(self) -> None:
+        import json
+        import sqlite3
+        import subprocess
+        import sys
+        import tempfile
+
+        schema = (self.mod.REPO_ROOT / "analysis" / "recovery" / "schema.sql").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Resolve realpath (/private/var/folders/...) so Seatbelt vnode rules match fake_root & fake_host exactly
+            t = Path(os.path.realpath(tmp))
+            fake_root = t / "sandbox-root"
+            fake_host = fake_root / "host-state"
+            fake_runtime = fake_root / "runtime"
+            fake_host.mkdir(parents=True)
+            fake_runtime.mkdir(parents=True)
+            dest_unred = fake_runtime / "run_unred" / "recovery-map"
+            dest_red = fake_runtime / "run_red" / "recovery-map"
+
+            # Unredacted (legacy) candidate DB
+            legacy_db = t / "legacy_index.sqlite"
+            con = sqlite3.connect(str(legacy_db))
+            con.executescript(schema)
+            con.execute(
+                "INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) "
+                "VALUES ('s', 'S', 1, 'LEGACY_RERBR_LEAK', 'd')"
+            )
+            con.commit()
+            con.close()
+
+            # Valid redacted candidate DB
+            good_db = t / "good_index.sqlite"
+            con2 = sqlite3.connect(str(good_db))
+            con2.executescript(schema)
+            con2.execute(
+                "INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) "
+                "VALUES ('s', 'S', 1, '', 'd')"
+            )
+            con2.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            con2.commit()
+            con2.close()
+
+            # Check whether nested /usr/bin/sandbox-exec can run in this environment (True on host, False inside Seatbelt)
+            can_run_seatbelt = False
+            if Path(self.mod.SANDBOX_EXEC_BIN).is_file():
+                probe_nest = subprocess.run(
+                    [self.mod.SANDBOX_EXEC_BIN, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                    capture_output=True,
+                )
+                can_run_seatbelt = probe_nest.returncode == 0
+
+            with (
+                mock.patch.object(self.mod, "SANDBOX_ROOT", fake_root),
+                mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host),
+                mock.patch.object(self.mod, "RUNTIME_DIR", fake_runtime),
+            ):
+                # Pre-issue all 3 Seatbelt profile kinds BEFORE staging starts (simulating overlapping sandboxes)
+                client_dir = fake_runtime / "existing_client"
+                client_dir.mkdir()
+                issued_profiles = {
+                    "default": self.mod.build_seatbelt_profile(),
+                    "server": self.mod.build_seatbelt_profile(server_port=45001, proxy_port=45002),
+                    "client": self.mod.build_seatbelt_profile(server_port=45001, client_write_dir=client_dir),
+                }
+                host_deny_line = f"  (subpath {self.mod.sb_escape(fake_host)})"
+                for kind, prof_text in issued_profiles.items():
+                    rule3 = prof_text.split(";; 3. Final hard quarantine", 1)[1].split(";; 4.", 1)[0]
+                    self.assertIn(host_deny_line, rule3, f"{kind} profile Rule 3 must deny HOST_STATE_DIR")
+
+                orig_verify = self.mod._recovery_index_is_verified_redacted
+                observed: list[dict[str, object]] = []
+
+                def spy_verify(candidate: Path) -> bool:
+                    # At the exact moment verification runs:
+                    # 1) candidate MUST live strictly inside quarantined HOST_STATE_DIR/recovery-staging
+                    c_res = candidate.resolve()
+                    h_res = (fake_host / "recovery-staging").resolve()
+                    r_res = fake_runtime.resolve()
+                    self.assertTrue(c_res.is_relative_to(h_res), f"candidate not under HOST_STATE_DIR: {c_res}")
+                    self.assertFalse(c_res.is_relative_to(r_res), f"candidate leaked into runtime/ before verify: {c_res}")
+                    # 2) Neither dest_dir/index.sqlite may exist before verification completes
+                    self.assertFalse((dest_unred / "index.sqlite").exists())
+                    self.assertFalse((dest_red / "index.sqlite").exists())
+                    # 3) On unsandboxed host, prove ALL 3 pre-issued Seatbelt profiles get EPERM reading staged candidate!
+                    seatbelt_eperm: bool | None = None
+                    if can_run_seatbelt:
+                        for kind, prof_text in issued_profiles.items():
+                            sb_file = t / f"issued_{kind}.sb"
+                            sb_file.write_text(prof_text, encoding="utf-8")
+                            chk = subprocess.run(
+                                [
+                                    self.mod.SANDBOX_EXEC_BIN,
+                                    "-f",
+                                    str(sb_file),
+                                    sys.executable,
+                                    "-c",
+                                    "import errno, sys\ntry:\n open(sys.argv[1], 'rb').read(16)\n sys.exit(9)\nexcept PermissionError as e:\n sys.exit(0 if e.errno == errno.EPERM else 8)\n",
+                                    str(candidate),
+                                ],
+                                capture_output=True,
+                            )
+                            self.assertEqual(
+                                chk.returncode,
+                                0,
+                                f"pre-issued {kind} Seatbelt profile read staged file! rc={chk.returncode}",
+                            )
+                        seatbelt_eperm = True
+                    res = orig_verify(candidate)
+                    observed.append({"path": c_res, "verified": res, "seatbelt_eperm": seatbelt_eperm})
+                    return res
+
+                with mock.patch.object(self.mod, "_recovery_index_is_verified_redacted", side_effect=spy_verify):
+                    # Case A: Unredacted DB -> rejected, NEVER appears in runtime/, staging dir cleaned up
+                    self.assertIsNone(self.mod._stage_verified_recovery_snapshot(dest_unred, legacy_db))
+                    self.assertFalse(dest_unred.exists())
+                    self.assertEqual(list((fake_host / "recovery-staging").iterdir()), [])
+
+                    # Case B: Verified redacted DB -> verified in HOST_STATE_DIR, then atomically published to dest_red
+                    pub = self.mod._stage_verified_recovery_snapshot(dest_red, good_db)
+                    self.assertEqual(pub, dest_red / "index.sqlite")
+                    assert pub is not None
+                    self.assertTrue(pub.is_file())
+                    self.assertEqual(pub.stat().st_mode & 0o777, 0o400)
+                    self.assertEqual(list((fake_host / "recovery-staging").iterdir()), [])
+
+                # Positive control on unsandboxed host: the SAME pre-issued profile CAN read `pub` AFTER publish
+                # (proving mid-verification EPERM came strictly from HOST_STATE_DIR Rule 3 quarantine).
+                if can_run_seatbelt:
+                    sb_def = t / "issued_default.sb"
+                    pos = subprocess.run(
+                        [
+                            self.mod.SANDBOX_EXEC_BIN,
+                            "-f",
+                            str(sb_def),
+                            sys.executable,
+                            "-c",
+                            "import sys; hdr = open(sys.argv[1], 'rb').read(16); assert hdr == b'SQLite format 3\\x00', hdr",
+                            str(pub),
+                        ],
+                        capture_output=True,
+                    )
+                    self.assertEqual(pos.returncode, 0, f"positive control read of published snapshot failed: {pos.stderr}")
+
+                self.assertEqual(len(observed), 2)
+                self.assertFalse(observed[0]["verified"])
+                self.assertTrue(observed[1]["verified"])
+                if can_run_seatbelt:
+                    self.assertTrue(observed[0]["seatbelt_eperm"])
+                    self.assertTrue(observed[1]["seatbelt_eperm"])
+
+                # Also confirm sandboxed_server() cleans up run_dir if subprocess.Popen fails
+                with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
+                    clean_cfg = self.mod.build_sandbox_config(allow_copy_or_warm=False)
+                cfg_file = t / "opencode.jsonc"
+                cfg_file.write_text(json.dumps(clean_cfg), encoding="utf-8")
+                before_runs = set(fake_runtime.iterdir())
+                with (
+                    mock.patch.object(self.mod, "SANDBOX_CONFIG_JSONC", cfg_file),
+                    mock.patch.object(self.mod, "RECOVERY_INDEX_DB", t / "absent.sqlite"),
+                    mock.patch.object(self.mod, "_ensure_no_data_home_credentials"),
+                    mock.patch.object(self.mod.subprocess, "Popen", side_effect=OSError("spawn fail")),
+                ):
+                    with self.assertRaises(OSError):
+                        with self.mod.sandboxed_server():
+                            pass
+                self.assertEqual(set(fake_runtime.iterdir()), before_runs)
 
 
 if __name__ == "__main__":
