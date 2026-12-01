@@ -679,6 +679,470 @@ class WaiterEdgeCaseTests(unittest.TestCase):
             self.assertEqual(events[-1]["reason"], "other-running-tasks")
             self.assertEqual(events[-1]["active_steps"], [12])
 
+    def test_oneshot_timer_requires_exact_prompt_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wrong_prompt_transcript = _write_transcript(
+                Path(tmp) / "wrong_timer_prompt.jsonl",
+                [
+                    {
+                        "step_index": 10,
+                        "type": "GENERIC",
+                        "status": "RUNNING",
+                        "content": (
+                            "Tool is running as a background task with task id: conv-t/task-10\n"
+                            "Task Description: Timer: 30s, Prompt: Exact prompt text\n"
+                        ),
+                    },
+                    {
+                        "step_index": 11,
+                        "type": "SYSTEM_MESSAGE",
+                        "status": "DONE",
+                        "content": (
+                            "<SYSTEM_MESSAGE>\n"
+                            "[Message] timestamp=2026-12-01T10:00:30Z sender=conv-t/task-10 "
+                            "priority=MESSAGE_PRIORITY_HIGH content=Some other message\n"
+                            "</SYSTEM_MESSAGE>"
+                        ),
+                    },
+                ],
+            )
+            active = review_bridge._active_running_steps(review_bridge._parse_jsonl_lf(wrong_prompt_transcript))
+            self.assertEqual(len(active), 1)
+            self.assertEqual(active[0]["step_index"], 10)
+
+    def test_fast_worker_state_not_clobbered_by_hook_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            bridge_holder: list[review_bridge.ReviewBridge] = []
+
+            def fast_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="session_id: ses_fast\nreply_file: out/opencode-sandbox/replies/fast.md\n--- reply ---\nConfirmed.\n",
+                    stderr="",
+                )
+
+            def sync_launcher(job_id: str) -> int:
+                # Simulates a worker that finishes completely BEFORE hook() records worker_pid.
+                res = bridge_holder[0].run_worker(job_id)
+                self.assertEqual(res["state"], "reviewed")
+                return 77777
+
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=sync_launcher,
+                sandbox_runner=fast_runner,
+            )
+            bridge_holder.append(bridge)
+            bridge.arm("conv-fast")
+            exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+            )
+            outcome = bridge.hook(
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "conv-fast",
+                    "cwd": str(root),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "continuationActive": False,
+                    "fullyIdle": True,
+                }
+            )
+            self.assertEqual(outcome, "queued")
+            job_id = bridge.make_job_id("conv-fast", 3)
+            saved = review_bridge.read_json(bridge.job_path(job_id))
+            self.assertEqual(saved["state"], "reviewed")
+            self.assertEqual(saved["gpt_entry_id"], 4)
+            self.assertEqual(saved["worker_pid"], os.getpid())
+
+    def test_pretool_fails_closed_on_missing_transcript_and_bad_step(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            bridge.arm("conv-pre")
+            exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+            )
+            cmd = "python3 -B scripts/review_waiter.py --entry 3 --poll 5"
+            # Missing transcriptPath must fail closed (never arm token)
+            res_missing = bridge.pre_tool(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-pre",
+                    "cwd": str(root),
+                    "stepIdx": 5,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                }
+            )
+            self.assertEqual(res_missing, "no-transcript")
+            self.assertFalse(bridge.notify_waiter_path().is_file())
+
+            # Non-int / negative stepIdx must fail closed
+            transcript = _write_transcript(Path(tmp) / "ok.jsonl", [{"type": "USER_INPUT", "content": "hi"}])
+            res_bad_step = bridge.pre_tool(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-pre",
+                    "cwd": str(root),
+                    "stepIdx": -1,
+                    "transcriptPath": str(transcript),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                }
+            )
+            self.assertEqual(res_bad_step, "bad-step")
+            self.assertFalse(bridge.notify_waiter_path().is_file())
+
+    def test_strict_waiter_matching_and_fully_idle_transcript_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            launched: list[str] = []
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda jid: (launched.append(jid) or os.getpid()),
+            )
+            conv_id = "conv-strict-waiter"
+            bridge.arm(conv_id)
+            exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+            )
+            waiter_cmd = "python3 -B scripts/review_waiter.py --entry 3 --poll 5"
+            clean_tr = _write_transcript(Path(tmp) / "clean.jsonl", [{"type": "USER_INPUT", "content": "go"}])
+            self.assertEqual(
+                bridge.pre_tool(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "stepIdx": 15,
+                        "transcriptPath": str(clean_tr),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": waiter_cmd}},
+                    }
+                ),
+                "armed",
+            )
+
+            # 1) Same step_index but DIFFERENT command must NOT pass (closes old `or idx_matches` hole)
+            wrong_cmd_tr = _write_transcript(
+                Path(tmp) / "wrong_cmd.jsonl",
+                [
+                    {"type": "USER_INPUT", "content": "go"},
+                    {
+                        "step_index": 15,
+                        "status": "RUNNING",
+                        "command": "cargo test --workspace",
+                        "content": "Tool is running as a background task with task id: conv/t15",
+                    },
+                ],
+            )
+            self.assertEqual(
+                bridge.hook(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "fullyIdle": False,
+                        "transcriptPath": str(wrong_cmd_tr),
+                    }
+                ),
+                "background-work",
+            )
+
+            # 2) Substring mention inside another line must NOT pass (closes old `in step_content` hole)
+            substr_tr = _write_transcript(
+                Path(tmp) / "substr.jsonl",
+                [
+                    {"type": "USER_INPUT", "content": "go"},
+                    {
+                        "step_index": 15,
+                        "status": "RUNNING",
+                        "content": f"Tool is running as a background task with task id: conv/t15\necho {waiter_cmd} && cargo test",
+                    },
+                ],
+            )
+            self.assertEqual(
+                bridge.hook(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "fullyIdle": False,
+                        "transcriptPath": str(substr_tr),
+                    }
+                ),
+                "background-work",
+            )
+
+            # 3) fullyIdle=True with an active RUNNING task in transcriptPath MUST defer
+            self.assertEqual(
+                bridge.hook(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "fullyIdle": True,
+                        "transcriptPath": str(wrong_cmd_tr),
+                    }
+                ),
+                "background-work",
+            )
+
+            # 4) Real Antigravity transcript shape: CommandLine on preceding MODEL PLANNER_RESPONSE tool_calls
+            planner_tr = _write_transcript(
+                Path(tmp) / "planner_tc.jsonl",
+                [
+                    {"step_index": 13, "type": "USER_INPUT", "content": "go"},
+                    {
+                        "step_index": 14,
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "status": "DONE",
+                        "tool_calls": [
+                            {
+                                "name": "run_command",
+                                "args": {"CommandLine": json.dumps(waiter_cmd)},
+                            }
+                        ],
+                    },
+                    {
+                        "step_index": 15,
+                        "type": "GENERIC",
+                        "status": "RUNNING",
+                        "content": "Tool is running as a background task with task id: conv/t15",
+                    },
+                ],
+            )
+            self.assertEqual(
+                bridge.hook(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": conv_id,
+                        "cwd": str(root),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "fullyIdle": False,
+                        "transcriptPath": str(planner_tr),
+                    }
+                ),
+                "queued",
+            )
+            self.assertEqual(len(launched), 1)
+
+    def test_release_wedged_worker_and_retry_failed_job(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            launched: list[str] = []
+            alive = [True]
+
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda jid: (launched.append(jid) or 54321),
+                alive_checker=lambda _pid: alive[0],
+            )
+            bridge.arm("conv-rel")
+            exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+            )
+            self.assertEqual(
+                bridge.hook(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "conv-rel",
+                        "cwd": str(root),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "fullyIdle": True,
+                    }
+                ),
+                "queued",
+            )
+            job_id = launched[0]
+
+            # Cannot release while worker PID is alive without force=True
+            with self.assertRaises(review_bridge.BridgeError):
+                bridge.release(job_id)
+
+            # Simulate worker crash (SIGKILL): round_report flags wedged, release transitions to failed
+            alive[0] = False
+            report = "\n".join(bridge.round_report("conv-rel"))
+            self.assertIn("worker_alive=False", report)
+            self.assertIn("wedged", report)
+
+            released = bridge.release()
+            self.assertEqual(released["state"], "failed")
+            self.assertIn("exited before marking job terminal", released["error"])
+            self.assertIsNone(bridge.active_job())
+
+            # Retry re-dispatches failed job with attempt=2
+            retried = bridge.retry(job_id)
+            self.assertEqual(retried["state"], "queued")
+            self.assertEqual(retried["attempt"], 2)
+            self.assertEqual(len(launched), 2)
+
+            # Cannot retry while active
+            with self.assertRaises(review_bridge.BridgeError):
+                bridge.retry(job_id)
+
+    def test_waiter_rechecks_pairing_before_exit_and_prefers_active_job(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, _ = _make_workspace(tmp)
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            bridge.arm("conv-w")
+
+            # Active older job (#4) vs terminal newer job (#5): unscoped find_job prefers active
+            review_bridge.atomic_json(
+                state_dir / "jobs" / "job4" / "job.json",
+                {
+                    "job_id": "job4",
+                    "conversation_id": "conv-w",
+                    "entry_id": 4,
+                    "mode": "AUDIT_TRIAGE",
+                    "state": "running",
+                    "worker_pid": 99999,
+                    "created_at": "2026-12-01T10:00:00+00:00",
+                },
+            )
+            review_bridge.atomic_json(
+                state_dir / "jobs" / "job5" / "job.json",
+                {
+                    "job_id": "job5",
+                    "conversation_id": "conv-w",
+                    "entry_id": 5,
+                    "mode": "AUDIT_TRIAGE",
+                    "state": "reviewed",
+                    "gpt_entry_id": 6,
+                    "created_at": "2026-12-01T11:00:00+00:00",
+                },
+            )
+            picked = review_waiter.find_job(state_dir, "conv-w")
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked["job_id"], "job4")
+
+            # Disabling pairing right as dead_grace triggers must return exit 4, NOT exit 2
+            now = [datetime.datetime(2026, 12, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)]
+
+            def fake_clock() -> datetime.datetime:
+                return now[0]
+
+            def fake_sleep(sec: float) -> None:
+                now[0] = now[0] + datetime.timedelta(seconds=sec)
+
+            checks = [0]
+
+            def dead_and_turn_off(_pid: int) -> bool:
+                checks[0] += 1
+                if checks[0] >= 2:
+                    bridge.off()
+                return False
+
+            code, line = review_waiter.wait_for_review(
+                entry=4,
+                state_dir=state_dir,
+                poll=5.0,
+                timeout=60.0,
+                dead_grace=5.0,
+                clock=fake_clock,
+                sleep=fake_sleep,
+                alive_checker=dead_and_turn_off,
+            )
+            self.assertEqual(code, 4)
+            self.assertIn("turned off", line)
+
+            # Same check at timeout: disabling pairing right as timeout hits returns exit 4, NOT exit 5
+            bridge.arm("conv-w")
+            t_checks = [0]
+
+            def live_then_turn_off(_pid: int) -> bool:
+                t_checks[0] += 1
+                if t_checks[0] >= 2:
+                    bridge.off()
+                return True
+
+            code2, line2 = review_waiter.wait_for_review(
+                entry=4,
+                state_dir=state_dir,
+                poll=5.0,
+                timeout=5.0,
+                clock=fake_clock,
+                sleep=fake_sleep,
+                alive_checker=live_then_turn_off,
+            )
+            self.assertEqual(code2, 4)
+            self.assertIn("turned off", line2)
+
+    def test_hook_detects_midflight_exchange_change_under_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir, worker_launcher=lambda _j: 11111)
+            bridge.arm("conv-race")
+            exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nV1.",
+            )
+            real_latest = bridge.latest_gemini_entry
+            calls = [0]
+
+            def mutated_on_second_read():
+                calls[0] += 1
+                if calls[0] == 2:
+                    exchange.post(
+                        ex_file,
+                        state_dir / "exchange-history.jsonl",
+                        "gemini",
+                        "yes",
+                        2,
+                        "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-2]\n\nV2.",
+                    )
+                return real_latest()
+
+            with mock.patch.object(bridge, "latest_gemini_entry", side_effect=mutated_on_second_read):
+                outcome = bridge.hook(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "conv-race",
+                        "cwd": str(root),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "fullyIdle": True,
+                    }
+                )
+            self.assertEqual(outcome, "exchange-changed")
+            self.assertIsNone(bridge.active_job())
+
 
 if __name__ == "__main__":
     unittest.main()

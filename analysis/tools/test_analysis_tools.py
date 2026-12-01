@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Fixture-based unit tests for RBR's analysis tooling:
+`graph_triage.py`, `build_map.py`, `build_codeql_map.py`, and `map_query.py`.
+
+Strictly self-contained in temporary directories; never mutates tracked files or `analysis/recovery/index.sqlite`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sqlite3
+import struct
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+ROOT = TOOLS_DIR.parent.parent
+SCHEMA_PATH = ROOT / "analysis" / "recovery" / "schema.sql"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import build_codeql_map  # noqa: E402
+import build_map  # noqa: E402
+import graph_triage  # noqa: E402
+import map_query  # noqa: E402
+
+
+def _build_synthetic_pe32(
+    *,
+    image_base: int = 0x10000000,
+    text_rva: int = 0x1000,
+    rdata_rva: int = 0x2000,
+    text_payload: bytes = b"\x90" * 0x200,
+    rdata_payload: bytes = b"\x00" * 0x400,
+) -> bytes:
+    """Build a minimal valid PE32 image with `.text` and `.rdata` sections for deterministic unit tests."""
+    dos_hdr = bytearray(0x80)
+    dos_hdr[0:2] = b"MZ"
+    struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+
+    pe_sig = b"PE\x00\x00"
+    coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+    opt = bytearray(0xE0)
+    struct.pack_into("<H", opt, 0, 0x010B)  # PE32 magic
+    struct.pack_into("<I", opt, 28, image_base)
+
+    text_off = 0x400
+    text_padded = text_payload.ljust(0x400, b"\x00")
+    rdata_off = text_off + len(text_padded)
+    rdata_padded = rdata_payload.ljust(0x400, b"\x00")
+
+    def sec_hdr(name: bytes, vsz: int, vaddr: int, rsz: int, rptr: int, chars: int) -> bytes:
+        return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00"), vsz, vaddr, rsz, rptr, 0, 0, 0, 0, chars)
+
+    secs = (
+        sec_hdr(b".text", len(text_padded), text_rva, len(text_padded), text_off, 0x60000020)
+        + sec_hdr(b".rdata", len(rdata_padded), rdata_rva, len(rdata_padded), rdata_off, 0x40000040)
+    )
+    hdrs = bytes(dos_hdr) + pe_sig + coff + bytes(opt) + secs
+    assert len(hdrs) <= text_off
+    return hdrs.ljust(text_off, b"\x00") + text_padded + rdata_padded
+
+
+def _build_synthetic_rtti_pe32() -> tuple[bytes, int, int, int, int]:
+    """Create a PE32 with a real 32-bit MSVC RTTI class `CBase -> CCarPhysics`, 2 vtable slots, and 1 ctor."""
+    image_base = 0x10000000
+    text_va = image_base + 0x1000
+    rdata_va = image_base + 0x2000
+
+    ctor_va = text_va + 0x00
+    vfn0_va = text_va + 0x40
+    vfn1_va = text_va + 0x80
+
+    # Lay out .rdata structures:
+    # 0x000: TypeDescriptor for CCarPhysics (.?AVCCarPhysics@@\0 at +8)
+    # 0x040: TypeDescriptor for CBase (.?AVCBase@@\0 at +8)
+    # 0x080: BaseClassDescriptor[0] -> td_derived
+    # 0x0A0: BaseClassDescriptor[1] -> td_base
+    # 0x0C0: BaseClassArray -> [bcd0, bcd1]
+    # 0x0D0: ClassHierarchyDescriptor (sig=0, attr=0, num_bases=2, pBaseArr)
+    # 0x0F0: CompleteObjectLocator (sig=0, voff=0, cdoff=0, pTD=td_derived, pCHD=chd)
+    # 0x120: vtable meta pointer (col_va), followed at 0x124 by [vfn0_va, vfn1_va, 0]
+    rdata = bytearray(0x400)
+    td_derived = rdata_va + 0x000
+    td_base = rdata_va + 0x040
+    bcd0 = rdata_va + 0x080
+    bcd1 = rdata_va + 0x0A0
+    barr = rdata_va + 0x0C0
+    chd = rdata_va + 0x0D0
+    col = rdata_va + 0x0F0
+    vtable_va = rdata_va + 0x124
+
+    rdata[0x008 : 0x008 + len(b".?AVCCarPhysics@@\x00")] = b".?AVCCarPhysics@@\x00"
+    rdata[0x048 : 0x048 + len(b".?AVCBase@@\x00")] = b".?AVCBase@@\x00"
+    struct.pack_into("<I", rdata, 0x080, td_derived)
+    struct.pack_into("<I", rdata, 0x0A0, td_base)
+    struct.pack_into("<II", rdata, 0x0C0, bcd0, bcd1)
+    struct.pack_into("<IIII", rdata, 0x0D0, 0, 0, 2, barr)
+    struct.pack_into("<IIIII", rdata, 0x0F0, 0, 0, 0, td_derived, chd)
+    struct.pack_into("<IIII", rdata, 0x120, col, vfn0_va, vfn1_va, 0)
+
+    # Embed `mov dword ptr [ecx], vtable_va` inside ctor_va
+    text = bytearray(b"\x90" * 0x200)
+    text[0x04:0x0A] = b"\xC7\x01" + struct.pack("<I", vtable_va)
+    text[0x10] = 0xC3
+    text[0x40] = 0xC3
+    text[0x80] = 0xC3
+
+    pe = _build_synthetic_pe32(
+        image_base=image_base,
+        text_payload=bytes(text),
+        rdata_payload=bytes(rdata),
+    )
+    return pe, ctor_va, vfn0_va, vfn1_va, vtable_va
+
+
+class GraphTriageTests(unittest.TestCase):
+    def test_demangle_msvc_rtti(self) -> None:
+        self.assertEqual(graph_triage.demangle_msvc_rtti(".?AVCCarPhysics@@"), "CCarPhysics")
+        self.assertEqual(graph_triage.demangle_msvc_rtti(".?AVCFoo@NBar@@"), "NBar::CFoo")
+        self.assertEqual(graph_triage.demangle_msvc_rtti(".?AUSurfaceMat@NGP@@"), "NGP::SurfaceMat")
+        self.assertEqual(
+            graph_triage.demangle_msvc_rtti(".?AV?$CConnectionBase@ABVCSigTyreNoise@@@@"),
+            "CConnectionBase<ABVCSigTyreNoise>",
+        )
+
+    def test_pe_parsing_and_msvc32_rtti_recovery(self) -> None:
+        pe, ctor_va, vfn0_va, vfn1_va, vtable_va = _build_synthetic_rtti_pe32()
+        img_base, secs = graph_triage.parse_pe_sections(pe)
+        self.assertEqual(img_base, 0x10000000)
+        self.assertIn(".text", secs)
+        self.assertIn(".rdata", secs)
+
+        raw = graph_triage.read_pe_va(pe, secs, vtable_va, 8)
+        self.assertEqual(raw, struct.pack("<II", vfn0_va, vfn1_va))
+
+        ram_set = {ctor_va, vfn0_va, vfn1_va}
+        ram_ranges = [(ctor_va, ctor_va + 0x40), (vfn0_va, vfn0_va + 0x40), (vfn1_va, vfn1_va + 0x40)]
+        rtti = graph_triage.parse_msvc32_rtti_and_ctors(pe, ram_set, ram_ranges)
+        self.assertEqual(len(rtti["classes"]), 1)
+        cls = rtti["classes"][0]
+        self.assertEqual(cls["demangled"], "CCarPhysics")
+        self.assertEqual(cls["bases"], ["CBase"])
+        self.assertEqual(cls["vtable_va"], vtable_va)
+        self.assertEqual(cls["slot_count"], 2)
+        self.assertEqual(rtti["vtable_slots"], [("CCarPhysics", vtable_va, 0, vfn0_va), ("CCarPhysics", vtable_va, 1, vfn1_va)])
+        self.assertEqual(rtti["ctors"], [("CCarPhysics", vtable_va, ctor_va)])
+
+    def test_detect_static_lib_bands_protects_game_windows(self) -> None:
+        text_start = 0x00400000
+        text_end = 0x0040C000
+        funcs = [
+            {"va": 0x00401000, "name": "FUN_game", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 200},
+            {"va": 0x00405000, "name": "FUN_zlib1", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 200},
+            {"va": 0x00405200, "name": "FUN_zlib2", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 200},
+            {"va": 0x00409000, "name": "FUN_d3dx1", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 200},
+            {"va": 0x00409200, "name": "FUN_d3dx2", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 200},
+        ]
+        fstrs = {
+            0x00401000: ["PhysicsEngine", "TrackSettings", "zlib inflate 1.2.3", "incorrect header check"],
+            0x00405000: ["inflate 1.2.3"],
+            0x00405200: ["incorrect header check"],
+            0x00409000: ["Direct3DShaderValidator"],
+            0x00409200: ["Shader Assembler"],
+        }
+        bands = graph_triage.detect_static_lib_bands(
+            "rbr_sse_non4gb", text_start, text_end, funcs, fstrs, {}, curated_vas=set(), ngp_patched_vas=set()
+        )
+        labels = [b[2] for b in bands]
+        self.assertIn("zlib_lib", labels)
+        self.assertIn("d3dx9_lib", labels)
+        # First window holds game strings -> must NOT be labeled a third-party library band
+        self.assertFalse(any(s <= 0x00401000 < e for s, e, _ in bands))
+
+    def test_ngp_infra_closure_never_swallows_fnptr_runtime_handler(self) -> None:
+        """Verify graph_triage invariant #3: fnptr_ref from an NGP patch installer to a runtime hook handler
+        must NOT classify the runtime handler into plugin_infra_or_patcher."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            pe_path = troot / "out" / "rbr_game" / "Plugins" / "NGP.dll"
+            pe_path.parent.mkdir(parents=True, exist_ok=True)
+            pe_bytes = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=b"\x90" * 0x200)
+            pe_path.write_bytes(pe_bytes)
+            sha = hashlib.sha256(pe_bytes).hexdigest()
+
+            patcher_va = 0x1008C7A0  # In NGP_PATCH_INSTALLERS
+            helper_va = 0x1008C900   # Direct exclusive callee of patcher -> should be plugin_infra_or_patcher
+            handler_va = 0x10059FE0  # Runtime hook handler referenced via fnptr_ref -> MUST stay in_scope_game
+
+            exp_dir = troot / "out" / "ghidra_exports"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            export_json = {
+                "program": {"name": "NGP.dll", "ghidra_version": "12.2", "sha256": sha},
+                "segments": [{"name": ".text", "start": 0x10001000, "end": 0x10120000}],
+                "entry_points": [{"va": patcher_va}],
+                "strings": [],
+                "symbols": [],
+                "func_strings": [],
+                "func_sym_refs": [],
+                "functions": [
+                    {"va": patcher_va, "name": "FUN_patcher", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "thunk_target_ext": False, "thunk_target_ns": "", "thunk_target_name": "", "body_bytes": 200, "body_ranges": 1, "insn_count": 40, "indirect_calls": 0},
+                    {"va": helper_va, "name": "FUN_helper", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "thunk_target_ext": False, "thunk_target_ns": "", "thunk_target_name": "", "body_bytes": 120, "body_ranges": 1, "insn_count": 25, "indirect_calls": 0},
+                    {"va": handler_va, "name": "FUN_handler", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "thunk_target_ext": False, "thunk_target_ns": "", "thunk_target_name": "", "body_bytes": 300, "body_ranges": 1, "insn_count": 60, "indirect_calls": 0},
+                ],
+                "call_edges": [
+                    {"caller": patcher_va, "callee": helper_va, "callee_ext": False, "kind": "call"},
+                    {"caller": patcher_va, "callee": handler_va, "callee_ext": False, "kind": "fnptr_ref"},
+                ],
+            }
+            (exp_dir / "ngp_dll.json").write_text(json.dumps(export_json), encoding="utf-8")
+
+            conn = sqlite3.connect(":memory:")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            conn.execute("PRAGMA foreign_keys = ON;")
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, 'dll', 'out/rbr_game/Plugins/NGP.dll', ?, ?, 'x86', 32, 268435456, 'test')",
+                ("ngp_dll", len(pe_bytes), sha),
+            )
+            cur.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES ('physics_ngp', 'Physics', 1, 'desc')")
+            cur.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES ('rev1', 'ngp_dll', 'test', '1')")
+            for va, nm in [(patcher_va, "FUN_patcher"), (helper_va, "FUN_helper"), (handler_va, "FUN_handler")]:
+                cur.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification) VALUES ('ngp_dll', 'rev1', 'ram', ?, ?, 'local')",
+                    (va, nm),
+                )
+            cur.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, target_artifact_id, target_va, handler_va, hook_kind, status, summary) VALUES ('hk1', 'ngp_dll', ?, 'ngp_dll', ?, ?, 'call_patch', 'verified', 'test hook')",
+                (patcher_va, 0x10001000, handler_va),
+            )
+
+            def ensure_rev(art_id: str, tool: str, ver: str, digest: str | None) -> str:
+                rid = f"{art_id}:{tool}:{ver}"
+                cur.execute(
+                    "INSERT OR IGNORE INTO analysis_revisions(id, artifact_id, tool, tool_version, profile_digest) VALUES (?, ?, ?, ?, ?)",
+                    (rid, art_id, tool, ver, digest),
+                )
+                return rid
+
+            stats = graph_triage.ingest_ghidra_and_triage(cur, troot, exp_dir, ensure_rev)
+            self.assertEqual(stats["exports_loaded"], 1)
+            buckets = dict(cur.execute("SELECT entry_va, triage_bucket FROM function_triage WHERE artifact_id='ngp_dll'").fetchall())
+            self.assertEqual(buckets[patcher_va], "plugin_infra_or_patcher")
+            self.assertEqual(buckets[helper_va], "plugin_infra_or_patcher")
+            self.assertEqual(buckets[handler_va], "in_scope_game")
+            conn.close()
+
+
+class BuildMapAndCodeQLHelperTests(unittest.TestCase):
+    def test_build_map_helpers(self) -> None:
+        self.assertEqual(build_map.parse_addr("0x00535310"), ("ram", 0x00535310))
+        self.assertEqual(build_map.parse_addr("EXTERNAL:0x14"), ("external", 0x14))
+        self.assertEqual(build_map.containing_func([0x100, 0x200, 0x300], 0x400, 0x250), 0x200)
+        self.assertIsNone(build_map.containing_func([0x100, 0x200], 0x400, 0x50))
+        self.assertIsNone(build_map.containing_func([0x100, 0x200], 0x400, 0x400))
+
+        pe = _build_synthetic_pe32(image_base=0x00400000, text_rva=0x1000, text_payload=b"\xE8\x11\x22\x33\x44")
+        img_base, t_va, t_rp, t_sz = build_map.get_text_section(pe)
+        self.assertEqual((img_base, t_va, t_rp, t_sz), (0x00400000, 0x00401000, 0x400, 0x400))
+        self.assertEqual(build_map.file_offset_to_va(pe, 0x400), 0x00401000)
+        self.assertEqual(build_map.pe_section_and_byte(pe, 0x00401000), (".text", 0xE8))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "good.jsonl"
+            good.write_text("# comment\n\n{\"a\": 1}\n", encoding="utf-8")
+            self.assertEqual(build_map.load_jsonl(good), [{"a": 1}])
+            bad = Path(tmp) / "bad.jsonl"
+            bad.write_text("{not-json}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_map.load_jsonl(bad)
+
+    def test_codeql_map_helpers(self) -> None:
+        self.assertEqual(build_codeql_map.infer_crate("crates/rbr-physics/src/tyre.rs"), "rbr-physics")
+        self.assertEqual(build_codeql_map.unquote_rust_string('"hello\\nworld"'), "hello\nworld")
+        self.assertEqual(build_codeql_map.unquote_rust_string('r#"raw"str"#'), 'raw"str')
+        self.assertEqual(build_codeql_map.parse_numeric_literal("3.14_f32", "float"), 3.14)
+        self.assertEqual(build_codeql_map.parse_numeric_literal("0x10_u32", "int"), 16.0)
+        self.assertEqual(build_codeql_map.parse_numeric_literal("0b1010", "int"), 10.0)
+
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x00535310, ""), "rbr_sse_non4gb")
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x14000A4F0, ""), "ngpfmod_daemon_x64")
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10059FE0, ""), "ngp_dll")
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10012000, "rbr_rx btb loader"), "rbr_rx_dll")
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10020000, "hedgehog sgc mesh"), "hedgehog3d_dll")
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10030000, "locomotion sga bone"), "locomotion_dll")
+
+        pairs = build_codeql_map.RE_PROV_PAIR.findall("/// Provenance: rbr_sse_non4gb:0x00535310, NGP!0x1005b520")
+        self.assertEqual(pairs, [("rbr_sse_non4gb", "00535310"), ("NGP", "1005b520")])
+
+
+class MapQueryTests(unittest.TestCase):
+    def _build_fixture_db(self, path: Path) -> None:
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        conn.execute("PRAGMA foreign_keys = ON;")
+        sha = "a" * 64
+        conn.execute(
+            "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES ('ngp_dll', 'dll', 'Plugins/NGP.dll', 1024, ?, 'x86', 32, 268435456, 'NGP physics')",
+            (sha,),
+        )
+        conn.execute(
+            "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES ('rbr_sse_non4gb', 'executable', 'RBR.exe', 2048, ?, 'x86', 32, 4194304, 'RBR exe')",
+            ("b" * 64,),
+        )
+        conn.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES ('physics_ngp', 'NGP Physics', 1, 'Tire and suspension math')")
+        conn.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES ('rev_ngp', 'ngp_dll', 'test', '1')")
+        conn.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES ('rev_rbr', 'rbr_sse_non4gb', 'test', '1')")
+        conn.execute(
+            "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, size_bytes, name, classification, subsystem_id, decompile_status, coverage_level, notes) VALUES ('ngp_dll', 'rev_ngp', 'ram', 268804064, 512, 'ngp_eval_suspension', 'local', 'physics_ngp', 'ok', 'L4', 'Verified suspension')"
+        )
+        conn.execute(
+            "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, size_bytes, name, classification, subsystem_id, decompile_status, coverage_level, notes) VALUES ('ngp_dll', 'rev_ngp', 'ram', 268804608, 256, 'FUN_1005a200', 'local', 'physics_ngp', 'not_attempted', 'L0', '')"
+        )
+        conn.execute(
+            "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, insn_count, in_deg, out_deg, rtti_class, rtti_role, rtti_domain, display_name, inferred_subsystem, is_hook_handler, triage_bucket, triage_reason) VALUES ('ngp_dll', 268804064, 'FUN_10059fe0', 512, 100, 1, 1, 'CSuspension', 'vfn_00', 'physics_vehicle', 'ngp_eval_suspension', 'physics_ngp', 1, 'in_scope_game', 'curated_L4')"
+        )
+        conn.execute(
+            "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, insn_count, in_deg, out_deg, display_name, inferred_subsystem, triage_bucket, triage_reason) VALUES ('ngp_dll', 268804608, 'FUN_1005a200', 256, 50, 1, 0, 'FUN_1005a200', 'physics_ngp', 'in_scope_game', 'callee_of_in_scope')"
+        )
+        conn.execute(
+            "INSERT INTO call_edges(artifact_id, caller_va, callee_space, callee_va, edge_kind) VALUES ('ngp_dll', 268804064, 'ram', 268804608, 'direct')"
+        )
+        conn.execute(
+            "INSERT INTO func_strings(artifact_id, func_va, str_va, value) VALUES ('ngp_dll', 268804064, 269000000, 'SpringStiffness_NGP')"
+        )
+        conn.execute(
+            "INSERT INTO func_imports(artifact_id, func_va, dll_name, api_name) VALUES ('ngp_dll', 268804064, 'KERNEL32.DLL', 'QueryPerformanceCounter')"
+        )
+        conn.execute(
+            "INSERT INTO rtti_classes(artifact_id, vtable_va, col_va, demangled_name, raw_mangled, domain, bases_json, slot_count, ctor_count, covered_fns, total_own_bytes) VALUES ('ngp_dll', 269100000, 269099900, 'CSuspension', '.?AVCSuspension@@', 'physics_vehicle', '[]', 1, 1, 0, 512)"
+        )
+        conn.execute(
+            "INSERT INTO vtable_slots(artifact_id, class_name, vtable_va, slot_idx, func_va) VALUES ('ngp_dll', 'CSuspension', 269100000, 0, 268804064)"
+        )
+        conn.execute(
+            "INSERT INTO class_ctors(artifact_id, class_name, vtable_va, func_va) VALUES ('ngp_dll', 'CSuspension', 269100000, 268804064)"
+        )
+        conn.execute(
+            "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, source_module_label, target_artifact_id, target_va, target_func_va, handler_va, hook_kind, status, summary) VALUES ('hk_susp', 'ngp_dll', 268800000, 'Next Generation Physics', 'rbr_sse_non4gb', 5431440, 5431440, 268804064, 'call_patch', 'verified', 'Hooks suspension')"
+        )
+        conn.execute(
+            "INSERT INTO claims(id, subsystem_id, status, statement) VALUES ('CLM-SUSP-1', 'physics_ngp', 'supported', 'Bumpstop progressive curve verified against NGP.dll')"
+        )
+        conn.execute(
+            "INSERT INTO claim_subjects(claim_id, artifact_id, va, role) VALUES ('CLM-SUSP-1', 'ngp_dll', 268804064, 'subject')"
+        )
+        conn.execute(
+            "INSERT INTO knowledge_fts(entity_type, entity_id, title, body) VALUES ('claim', 'CLM-SUSP-1', 'physics_ngp supported', 'Bumpstop progressive curve verified against NGP.dll')"
+        )
+        conn.commit()
+        conn.close()
+
+    def _run_cli(self, db_path: Path, *cli_args: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = map_query.main(["--db", str(db_path), *cli_args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_all_subcommands_and_readonly_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "index.sqlite"
+            self._build_fixture_db(db_path)
+
+            rc, out, _ = self._run_cli(db_path, "show", "ngp:0x10059fe0")
+            self.assertEqual(rc, 0)
+            self.assertIn("ngp_eval_suspension", out)
+            self.assertIn("SpringStiffness_NGP", out)
+            self.assertIn("hk_susp", out)
+            self.assertIn("CLM-SUSP-1", out)
+
+            rc, out, _ = self._run_cli(db_path, "outline", "ngp:0x10059fe0", "--depth", "2")
+            self.assertEqual(rc, 0)
+            self.assertIn("ngp_eval_suspension", out)
+            self.assertIn("FUN_1005a200", out)
+
+            rc, out, _ = self._run_cli(db_path, "class", "Susp", "--methods")
+            self.assertEqual(rc, 0)
+            self.assertIn("CSuspension", out)
+            self.assertIn("vfn[00] 0x10059fe0", out)
+
+            rc, out, _ = self._run_cli(db_path, "hooks", "--module", "Physics")
+            self.assertEqual(rc, 0)
+            self.assertIn("hk_susp", out)
+
+            rc, out, _ = self._run_cli(db_path, "strings", "SpringStiffness")
+            self.assertEqual(rc, 0)
+            self.assertIn("0x10059fe0", out)
+
+            rc, out, _ = self._run_cli(db_path, "fts", "Bumpstop")
+            self.assertEqual(rc, 0)
+            self.assertIn("CLM-SUSP-1", out)
+
+            rc, out, _ = self._run_cli(db_path, "frontier", "--kind", "l34")
+            self.assertEqual(rc, 0)
+            self.assertIn("FUN_1005a200", out)
+
+            rc, out, _ = self._run_cli(db_path, "sql", "SELECT id FROM claims")
+            self.assertEqual(rc, 0)
+            self.assertIn("CLM-SUSP-1", out)
+
+            # Read-only enforcement: DML MUST fail and leave DB untouched
+            rc, _, err = self._run_cli(db_path, "sql", "DELETE FROM claims")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("readonly", err.lower())
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0], 1)
+            conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

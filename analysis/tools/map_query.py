@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""Read-only CLI query helper for RSF RBR's SQLite recovery map (`analysis/recovery/index.sqlite`).
+
+Modeled on NBA 2K14's `model_query.py` / `model_show.py` / `model_outline.py` and adapted to
+RBR's multi-binary Schema v2 (artifacts, binary_hooks, rtti_classes, function_triage, knowledge_fts).
+
+Always opens the database strictly read-only (`?mode=ro` + `PRAGMA query_only = ON`).
+
+Usage:
+  python3 -B analysis/tools/map_query.py show <artifact>:<va>
+  python3 -B analysis/tools/map_query.py outline <artifact>:<va> [--depth 3]
+  python3 -B analysis/tools/map_query.py class <pattern> [--methods]
+  python3 -B analysis/tools/map_query.py hooks [--module PAT] [--target VA] [--unmapped]
+  python3 -B analysis/tools/map_query.py strings <pattern> [--artifact ART]
+  python3 -B analysis/tools/map_query.py fts <query> [--type claim|gap|symbol|subsystem|asset_format]
+  python3 -B analysis/tools/map_query.py frontier [--kind summary|l34|ngp|rtti|gray]
+  python3 -B analysis/tools/map_query.py sql "<SELECT ...>"
+"""
+
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_DB = ROOT / "analysis" / "recovery" / "index.sqlite"
+
+ARTIFACT_ALIASES: dict[str, str] = {
+    "rbr": "rbr_sse_non4gb",
+    "rbr_sse": "rbr_sse_non4gb",
+    "rbr_sse_non4gb": "rbr_sse_non4gb",
+    "ngp": "ngp_dll",
+    "ngp_dll": "ngp_dll",
+    "hh": "hedgehog3d_dll",
+    "hedgehog": "hedgehog3d_dll",
+    "hedgehog3d_dll": "hedgehog3d_dll",
+    "lm": "locomotion_dll",
+    "locomotion": "locomotion_dll",
+    "locomotion_dll": "locomotion_dll",
+    "rx": "rbr_rx_dll",
+    "rbr_rx": "rbr_rx_dll",
+    "rbr_rx_dll": "rbr_rx_dll",
+    "ngpfmod": "ngpfmod_daemon_x64",
+    "fmod_daemon": "ngpfmod_daemon_x64",
+    "ngpfmod_daemon_x64": "ngpfmod_daemon_x64",
+    "fmod": "fmod_dll_x64",
+    "fmod_dll_x64": "fmod_dll_x64",
+}
+
+
+def resolve_artifact(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    return ARTIFACT_ALIASES.get(s.lower(), s)
+
+
+def parse_va(raw: str) -> int:
+    s = raw.strip()
+    if s.lower().startswith("0x"):
+        return int(s, 16)
+    return int(s, 16)
+
+
+def parse_target(spec: str, artifact_opt: str | None = None) -> tuple[str | None, int]:
+    """Parse `<artifact>:<va>`, `<artifact>!<va>`, or bare `<va>`."""
+    s = spec.strip()
+    for sep in (":", "!"):
+        if sep in s:
+            art_part, va_part = s.split(sep, 1)
+            return resolve_artifact(art_part), parse_va(va_part)
+    return resolve_artifact(artifact_opt), parse_va(s)
+
+
+def open_ro(db_path: Path) -> sqlite3.Connection:
+    resolved = db_path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SQLite recovery map not found: {resolved}")
+    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON;")
+    return conn
+
+
+def _fmt_va(va: int | None) -> str:
+    if va is None:
+        return "-"
+    return f"0x{va:08x}"
+
+
+def _resolve_func_matches(conn: sqlite3.Connection, art: str | None, va: int) -> list[sqlite3.Row]:
+    if art:
+        return conn.execute(
+            """
+            SELECT f.artifact_id, f.entry_va, f.entry_hex, f.name, f.size_bytes,
+                   f.classification, f.subsystem_id, f.decompile_status, f.coverage_level, f.notes,
+                   ft.display_name, ft.body_bytes, ft.insn_count, ft.in_deg, ft.out_deg,
+                   ft.rtti_class, ft.rtti_role, ft.rtti_domain, ft.inferred_subsystem,
+                   ft.is_ngp_patched, ft.ngp_patch_sites, ft.ngp_patch_modules, ft.ngp_bypass_status,
+                   ft.is_hook_handler, ft.triage_bucket, ft.triage_reason, ft.island_id
+            FROM functions f
+            LEFT JOIN function_triage ft
+              ON ft.artifact_id = f.artifact_id AND ft.entry_va = f.entry_va
+            WHERE f.artifact_id = ? AND f.address_space = 'ram' AND f.entry_va = ?
+            """,
+            (art, va),
+        ).fetchall()
+    return conn.execute(
+        """
+        SELECT f.artifact_id, f.entry_va, f.entry_hex, f.name, f.size_bytes,
+               f.classification, f.subsystem_id, f.decompile_status, f.coverage_level, f.notes,
+               ft.display_name, ft.body_bytes, ft.insn_count, ft.in_deg, ft.out_deg,
+               ft.rtti_class, ft.rtti_role, ft.rtti_domain, ft.inferred_subsystem,
+               ft.is_ngp_patched, ft.ngp_patch_sites, ft.ngp_patch_modules, ft.ngp_bypass_status,
+               ft.is_hook_handler, ft.triage_bucket, ft.triage_reason, ft.island_id
+        FROM functions f
+        LEFT JOIN function_triage ft
+          ON ft.artifact_id = f.artifact_id AND ft.entry_va = f.entry_va
+        WHERE f.address_space = 'ram' AND f.entry_va = ?
+        ORDER BY f.artifact_id
+        """,
+        (va,),
+    ).fetchall()
+
+
+def cmd_show(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    art, va = parse_target(args.target, args.artifact)
+    rows = _resolve_func_matches(conn, art, va)
+    if not rows:
+        label = f"{art}:{_fmt_va(va)}" if art else _fmt_va(va)
+        print(f"Function not found: {label}", file=sys.stderr)
+        return 1
+    if len(rows) > 1 and not art:
+        print(f"Ambiguous VA {_fmt_va(va)} matched {len(rows)} artifacts (pass <artifact>:<va>):")
+        for r in rows:
+            print(f"  {r['artifact_id']}:{r['entry_hex']}  {r['display_name'] or r['name']}  ({r['coverage_level']})")
+        return 2
+
+    row = rows[0]
+    a = row["artifact_id"]
+    ev = row["entry_va"]
+    disp = row["display_name"] or row["name"]
+    sz = row["body_bytes"] if row["body_bytes"] is not None else row["size_bytes"]
+    print(f"=== {a}:{row['entry_hex']}  {disp} ===")
+    print(
+        f"name={row['name']}  cov={row['coverage_level']}  decompile={row['decompile_status']}  "
+        f"size={sz}B  insns={row['insn_count'] if row['insn_count'] is not None else '-'}  "
+        f"deg=({row['in_deg'] or 0} in, {row['out_deg'] or 0} out)"
+    )
+    print(
+        f"subsystem={row['subsystem_id'] or '-'} (inferred={row['inferred_subsystem'] or '-'})  "
+        f"bucket={row['triage_bucket'] or '-'} ({row['triage_reason'] or '-'})  island={row['island_id'] or '-'}"
+    )
+    if row["rtti_class"]:
+        print(f"rtti={row['rtti_class']}  role={row['rtti_role']}  domain={row['rtti_domain']}")
+    if row["is_ngp_patched"] or row["is_hook_handler"] or row["ngp_bypass_status"]:
+        print(
+            f"ngp_patched={row['is_ngp_patched']} (sites={row['ngp_patch_sites']}, mods={row['ngp_patch_modules'] or '-'})  "
+            f"bypass={row['ngp_bypass_status'] or '-'}  hook_handler={row['is_hook_handler']}"
+        )
+    if row["notes"]:
+        print(f"notes: {row['notes']}")
+
+    callers = conn.execute(
+        """
+        SELECT ce.caller_va, ce.edge_kind, COALESCE(ft.display_name, f.name, '') AS name,
+               COALESCE(f.coverage_level, 'L0') AS cov
+        FROM call_edges ce
+        LEFT JOIN functions f
+          ON f.artifact_id = ce.artifact_id AND f.address_space = 'ram' AND f.entry_va = ce.caller_va
+        LEFT JOIN function_triage ft
+          ON ft.artifact_id = ce.artifact_id AND ft.entry_va = ce.caller_va
+        WHERE ce.artifact_id = ? AND ce.callee_space = 'ram' AND ce.callee_va = ?
+        ORDER BY ce.caller_va
+        LIMIT ?
+        """,
+        (a, ev, args.limit),
+    ).fetchall()
+    print(f"\nCallers ({len(callers)} shown, limit={args.limit}):")
+    for c in callers:
+        print(f"  <- {_fmt_va(c['caller_va'])} [{c['edge_kind']}] {c['cov']} {c['name']}")
+
+    callees = conn.execute(
+        """
+        SELECT ce.callee_space, ce.callee_va, ce.edge_kind,
+               COALESCE(NULLIF(ft.display_name, ''), NULLIF(f.name, ''), NULLIF(ce.callee_name, ''), '') AS name,
+               ce.callee_ns, COALESCE(f.coverage_level, '') AS cov
+        FROM call_edges ce
+        LEFT JOIN functions f
+          ON f.artifact_id = ce.artifact_id AND f.address_space = ce.callee_space AND f.entry_va = ce.callee_va
+        LEFT JOIN function_triage ft
+          ON ft.artifact_id = ce.artifact_id AND ce.callee_space = 'ram' AND ft.entry_va = ce.callee_va
+        WHERE ce.artifact_id = ? AND ce.caller_va = ?
+        ORDER BY ce.callee_space, ce.callee_va
+        LIMIT ?
+        """,
+        (a, ev, args.limit),
+    ).fetchall()
+    print(f"\nCallees ({len(callees)} shown, limit={args.limit}):")
+    for c in callees:
+        tgt = _fmt_va(c["callee_va"]) if c["callee_space"] == "ram" else f"EXT:{c['callee_ns']}!{c['name']}"
+        lbl = f"{c['cov']} {c['name']}" if c["callee_space"] == "ram" else ""
+        print(f"  -> {tgt} [{c['edge_kind']}] {lbl}".rstrip())
+
+    strs = conn.execute(
+        "SELECT str_va, value FROM func_strings WHERE artifact_id = ? AND func_va = ? ORDER BY str_va LIMIT ?",
+        (a, ev, args.limit),
+    ).fetchall()
+    if strs:
+        print(f"\nStrings ({len(strs)} shown):")
+        for s in strs:
+            print(f"  {_fmt_va(s['str_va'])}  {s['value']!r}")
+
+    imps = conn.execute(
+        "SELECT dll_name, api_name FROM func_imports WHERE artifact_id = ? AND func_va = ? ORDER BY dll_name, api_name LIMIT ?",
+        (a, ev, args.limit),
+    ).fetchall()
+    if imps:
+        print(f"\nImports ({len(imps)} shown):")
+        for imp in imps:
+            print(f"  {imp['dll_name']}!{imp['api_name']}")
+
+    hooks = conn.execute(
+        """
+        SELECT id, source_artifact_id, source_func_va, target_artifact_id, target_va, target_func_va,
+               handler_va, hook_kind, status, source_module_label, summary
+        FROM binary_hooks
+        WHERE (target_artifact_id = ? AND target_func_va = ?)
+           OR (source_artifact_id = ? AND (source_func_va = ? OR handler_va = ?))
+        ORDER BY id
+        LIMIT ?
+        """,
+        (a, ev, a, ev, ev, args.limit),
+    ).fetchall()
+    if hooks:
+        print(f"\nBinary hooks ({len(hooks)} shown):")
+        for h in hooks:
+            print(
+                f"  {h['id']} [{h['hook_kind']}/{h['status']}] "
+                f"{h['source_artifact_id']}:{_fmt_va(h['handler_va'] or h['source_func_va'])} -> "
+                f"{h['target_artifact_id']}:{_fmt_va(h['target_va'])} ({h['source_module_label'] or '-'}) {h['summary']}"
+            )
+
+    claims = conn.execute(
+        """
+        SELECT c.id, c.status, c.subsystem_id, cs.role, c.statement
+        FROM claim_subjects cs
+        JOIN claims c ON c.id = cs.claim_id
+        WHERE cs.artifact_id = ? AND cs.va = ?
+        ORDER BY c.id
+        """,
+        (a, ev),
+    ).fetchall()
+    if claims:
+        print(f"\nClaims ({len(claims)}):")
+        for c in claims:
+            print(f"  {c['id']} [{c['status']}/{c['subsystem_id']}/{c['role']}]: {c['statement'][:160]}")
+
+    gaps = conn.execute(
+        """
+        SELECT g.id, g.status, g.impact, g.title
+        FROM gap_artifacts ga
+        JOIN gaps g ON g.id = ga.gap_id
+        WHERE ga.artifact_id = ? AND ga.va = ?
+        ORDER BY g.id
+        """,
+        (a, ev),
+    ).fetchall()
+    if gaps:
+        print(f"\nGaps ({len(gaps)}):")
+        for g in gaps:
+            print(f"  {g['id']} [{g['status']}/{g['impact']}]: {g['title']}")
+
+    return 0
+
+
+def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    art, va = parse_target(args.target, args.artifact)
+    rows = _resolve_func_matches(conn, art, va)
+    if not rows:
+        print(f"Function not found: {args.target}", file=sys.stderr)
+        return 1
+    if len(rows) > 1 and not art:
+        print(f"Ambiguous VA {_fmt_va(va)}; specify <artifact>:<va>", file=sys.stderr)
+        return 2
+    a = rows[0]["artifact_id"]
+
+    meta_cache: dict[int, sqlite3.Row | None] = {}
+
+    def get_meta(fva: int) -> sqlite3.Row | None:
+        if fva not in meta_cache:
+            r = conn.execute(
+                """
+                SELECT f.entry_va, f.name, f.coverage_level,
+                       COALESCE(ft.display_name, f.name) AS display_name,
+                       COALESCE(ft.body_bytes, f.size_bytes, 0) AS body_bytes,
+                       COALESCE(ft.in_deg, 0) AS in_deg,
+                       COALESCE(ft.triage_bucket, '') AS bucket,
+                       COALESCE(ft.is_ngp_patched, 0) AS patched,
+                       COALESCE(ft.rtti_class, '') AS rtti_class
+                FROM functions f
+                LEFT JOIN function_triage ft
+                  ON ft.artifact_id = f.artifact_id AND ft.entry_va = f.entry_va
+                WHERE f.artifact_id = ? AND f.address_space = 'ram' AND f.entry_va = ?
+                """,
+                (a, fva),
+            ).fetchone()
+            meta_cache[fva] = r
+        return meta_cache[fva]
+
+    def sample_strings(fva: int) -> str:
+        srows = conn.execute(
+            "SELECT value FROM func_strings WHERE artifact_id = ? AND func_va = ? ORDER BY str_va LIMIT 2",
+            (a, fva),
+        ).fetchall()
+        return " | ".join(repr(r["value"][:40]) for r in srows)
+
+    visited: set[int] = set()
+    printed = [0]
+
+    def walk(fva: int, depth: int, edge_kind: str) -> None:
+        if printed[0] >= args.max_nodes:
+            return
+        printed[0] += 1
+        indent = "  " * depth
+        m = get_meta(fva)
+        if m is None:
+            print(f"{indent}[{edge_kind}] {_fmt_va(fva)} (not in functions)")
+            return
+        flags = []
+        if m["patched"]:
+            flags.append("NGP-PATCHED")
+        if m["rtti_class"]:
+            flags.append(m["rtti_class"])
+        tag = f" ({', '.join(flags)})" if flags else ""
+        hints = sample_strings(fva) if args.hints else ""
+        hint_s = f"  -- {hints}" if hints else ""
+        prefix = f"[{edge_kind}] " if depth > 0 else ""
+
+        if fva in visited:
+            print(f"{indent}{prefix}{_fmt_va(fva)} {m['display_name']} [seen]")
+            return
+        visited.add(fva)
+
+        shared = depth > 0 and m["in_deg"] > args.max_callers
+        shared_tag = f" [shared in_deg={m['in_deg']}]" if shared else ""
+        print(
+            f"{indent}{prefix}{_fmt_va(fva)} {m['display_name']} "
+            f"[{m['coverage_level']} {m['body_bytes']}B {m['bucket'] or '-'}]{tag}{shared_tag}{hint_s}"
+        )
+        if shared or depth >= args.depth:
+            return
+
+        edges = conn.execute(
+            """
+            SELECT DISTINCT callee_va, edge_kind
+            FROM call_edges
+            WHERE artifact_id = ? AND caller_va = ? AND callee_space = 'ram'
+              AND edge_kind IN ('direct', 'tail', 'vtable', 'fnptr')
+            ORDER BY callee_va
+            """,
+            (a, fva),
+        ).fetchall()
+        for e in edges:
+            if printed[0] >= args.max_nodes:
+                print(f"{indent}  ... (node cap {args.max_nodes} reached)")
+                return
+            walk(e["callee_va"], depth + 1, e["edge_kind"])
+
+    print(f"=== Call outline: {a}:{_fmt_va(va)} (depth={args.depth}, max_callers={args.max_callers}) ===")
+    walk(va, 0, "root")
+    return 0
+
+
+def cmd_class(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    art = resolve_artifact(args.artifact)
+    pat = f"%{args.pattern}%"
+    params: list[Any] = [pat, pat]
+    where = "(demangled_name LIKE ? OR raw_mangled LIKE ?)"
+    if art:
+        where += " AND artifact_id = ?"
+        params.append(art)
+    params.append(args.limit)
+    rows = conn.execute(
+        f"""
+        SELECT artifact_id, vtable_va, vtable_hex, demangled_name, domain, bases_json,
+               slot_count, ctor_count, covered_fns, total_own_bytes
+        FROM rtti_classes
+        WHERE {where}
+        ORDER BY total_own_bytes DESC, demangled_name
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+    print(f"Matched {len(rows)} RTTI classes (limit={args.limit}):")
+    for r in rows:
+        print(
+            f"  {r['artifact_id']}:{r['vtable_hex']}  {r['demangled_name']}  "
+            f"[{r['domain']}] slots={r['slot_count']} ctors={r['ctor_count']} "
+            f"cov={r['covered_fns']} own={r['total_own_bytes']}B bases={r['bases_json']}"
+        )
+        if args.methods:
+            ctors = conn.execute(
+                "SELECT func_va FROM class_ctors WHERE artifact_id = ? AND vtable_va = ? ORDER BY func_va",
+                (r["artifact_id"], r["vtable_va"]),
+            ).fetchall()
+            for c in ctors:
+                print(f"      ctor {_fmt_va(c['func_va'])}")
+            slots = conn.execute(
+                "SELECT slot_idx, func_va FROM vtable_slots WHERE artifact_id = ? AND vtable_va = ? ORDER BY slot_idx",
+                (r["artifact_id"], r["vtable_va"]),
+            ).fetchall()
+            for s in slots:
+                print(f"      vfn[{s['slot_idx']:02d}] {_fmt_va(s['func_va'])}")
+    return 0
+
+
+def cmd_hooks(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    if args.unmapped:
+        rows = conn.execute(
+            """
+            SELECT entry_hex, body_bytes, ngp_patch_sites, ngp_patch_modules,
+                   ngp_bypass_status, triage_bucket, display_name
+            FROM v_unmapped_ngp_targets
+            LIMIT ?
+            """,
+            (args.limit,),
+        ).fetchall()
+        print(f"Unmapped NGP targets ({len(rows)} shown, limit={args.limit}):")
+        for r in rows:
+            print(
+                f"  {r['entry_hex']} {r['body_bytes']:>5}B sites={r['ngp_patch_sites']} "
+                f"[{r['triage_bucket']}] {r['display_name']} ({r['ngp_patch_modules'] or '-'}) "
+                f"bypass={r['ngp_bypass_status'] or '-'}"
+            )
+        return 0
+
+    conds: list[str] = []
+    params: list[Any] = []
+    if args.artifact:
+        art = resolve_artifact(args.artifact)
+        conds.append("(source_artifact_id = ? OR target_artifact_id = ?)")
+        params.extend([art, art])
+    if args.module:
+        conds.append("source_module_label LIKE ?")
+        params.append(f"%{args.module}%")
+    if args.target:
+        tva = parse_va(args.target)
+        conds.append("(target_va = ? OR target_func_va = ?)")
+        params.extend([tva, tva])
+    if args.handler:
+        hva = parse_va(args.handler)
+        conds.append("handler_va = ?")
+        params.append(hva)
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
+    params.append(args.limit)
+    rows = conn.execute(
+        f"""
+        SELECT id, source_artifact_id, source_func_va, target_artifact_id, target_va,
+               target_func_va, handler_va, hook_kind, status, source_module_label, summary
+        FROM binary_hooks
+        {where}
+        ORDER BY source_artifact_id, target_va, id
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+    print(f"Matched {len(rows)} binary hooks (limit={args.limit}):")
+    for h in rows:
+        print(
+            f"  {h['id']} [{h['hook_kind']}/{h['status']}] "
+            f"{h['source_artifact_id']}:{_fmt_va(h['handler_va'] or h['source_func_va'])} -> "
+            f"{h['target_artifact_id']}:{_fmt_va(h['target_va'])} (fn={_fmt_va(h['target_func_va'])}) "
+            f"[{h['source_module_label'] or '-'}] {h['summary']}"
+        )
+    return 0
+
+
+def cmd_strings(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    art = resolve_artifact(args.artifact)
+    params: list[Any] = [f"%{args.pattern}%"]
+    where = "fs.value LIKE ?"
+    if art:
+        where += " AND fs.artifact_id = ?"
+        params.append(art)
+    params.append(args.limit)
+    rows = conn.execute(
+        f"""
+        SELECT fs.artifact_id, fs.func_va, fs.str_va, fs.value,
+               COALESCE(ft.display_name, f.name, '') AS name,
+               COALESCE(f.coverage_level, 'L0') AS cov,
+               COALESCE(ft.triage_bucket, '') AS bucket
+        FROM func_strings fs
+        LEFT JOIN functions f
+          ON f.artifact_id = fs.artifact_id AND f.address_space = 'ram' AND f.entry_va = fs.func_va
+        LEFT JOIN function_triage ft
+          ON ft.artifact_id = fs.artifact_id AND ft.entry_va = fs.func_va
+        WHERE {where}
+        ORDER BY fs.artifact_id, fs.func_va
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+    if rows:
+        print(f"Matched {len(rows)} function string xrefs (limit={args.limit}):")
+        for r in rows:
+            print(
+                f"  {r['artifact_id']}:{_fmt_va(r['func_va'])} [{r['cov']} {r['bucket'] or '-'}] "
+                f"{r['name']}  @{_fmt_va(r['str_va'])} {r['value']!r}"
+            )
+        return 0
+
+    # Fallback: raw strings table if no function xref matched
+    sparams: list[Any] = [f"%{args.pattern}%"]
+    swhere = "value LIKE ?"
+    if art:
+        swhere += " AND artifact_id = ?"
+        sparams.append(art)
+    sparams.append(args.limit)
+    srows = conn.execute(
+        f"SELECT artifact_id, va_hex, value FROM strings WHERE {swhere} ORDER BY artifact_id, va LIMIT ?",
+        sparams,
+    ).fetchall()
+    print(f"No func_strings xrefs matched; {len(srows)} raw strings matched (limit={args.limit}):")
+    for r in srows:
+        print(f"  {r['artifact_id']}:{r['va_hex']}  {r['value']!r}")
+    return 0
+
+
+def cmd_fts(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    conds = ["knowledge_fts MATCH ?"]
+    params: list[Any] = [args.query]
+    if args.type:
+        conds.append("entity_type = ?")
+        params.append(args.type)
+    params.append(args.limit)
+    rows = conn.execute(
+        f"""
+        SELECT entity_type, entity_id, title,
+               snippet(knowledge_fts, 3, '[', ']', '...', 24) AS snip
+        FROM knowledge_fts
+        WHERE {' AND '.join(conds)}
+        ORDER BY bm25(knowledge_fts)
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+    print(f"FTS matches for {args.query!r} ({len(rows)} shown, limit={args.limit}):")
+    for r in rows:
+        print(f"  [{r['entity_type']}] {r['entity_id']} — {r['title']}")
+        if r["snip"]:
+            print(f"      {r['snip']}")
+    return 0
+
+
+def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    art = resolve_artifact(args.artifact)
+    kind = args.kind
+    if kind == "summary":
+        print("=== Core Engine Summary (v_core_engine_summary) ===")
+        for r in conn.execute("SELECT * FROM v_core_engine_summary ORDER BY artifact_id"):
+            if art and r["artifact_id"] != art:
+                continue
+            print(
+                f"  {r['artifact_id']:20s} fns={r['core_fns']:>5} ({r['core_kb']:>6.1f} KB, >128B={r['substantive_fns_gt128']:>4})  "
+                f"L3/L4={r['l34_fns']:>3} ({r['l34_kb']:>5.1f} KB / {r['l34_pct_kb']:>4.1f}%)"
+            )
+        print("\n=== Subsystem Coverage (v_subsystem_coverage) ===")
+        for r in conn.execute("SELECT * FROM v_subsystem_coverage"):
+            if args.subsystem and r["subsystem_id"] != args.subsystem:
+                continue
+            print(
+                f"  {r['subsystem_id']:22s} fns={r['core_fns']:>5} ({r['core_kb']:>6.1f} KB)  "
+                f"L3/L4={r['l34_fns']:>3} ({r['l34_kb']:>5.1f} KB / {r['l34_pct_kb']:>4.1f}%)"
+            )
+        return 0
+
+    if kind == "l34":
+        conds: list[str] = []
+        params: list[Any] = []
+        if art:
+            conds.append("artifact_id = ?")
+            params.append(art)
+        if args.subsystem:
+            conds.append("inferred_subsystem = ?")
+            params.append(args.subsystem)
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        params.append(args.limit)
+        rows = conn.execute(f"SELECT * FROM v_l34_frontier {where} LIMIT ?", params).fetchall()
+        print(f"=== L3/L4 Frontier ({len(rows)} shown) ===")
+        for r in rows:
+            print(
+                f"  {r['artifact_id']}:{r['entry_hex']} {r['body_bytes']:>5}B "
+                f"l34_callers={r['called_by_l34_count']} sub={r['inferred_subsystem'] or '-'} "
+                f"{r['display_name']}  ({r['calling_l34_fns'] or ''})"
+            )
+        return 0
+
+    if kind == "ngp":
+        rows = conn.execute("SELECT * FROM v_ngp_core_uncovered LIMIT ?", (args.limit,)).fetchall()
+        print(f"=== NGP Core Uncovered ({len(rows)} shown) ===")
+        for r in rows:
+            print(
+                f"  ngp_dll:{r['entry_hex']} {r['body_bytes']:>5}B deg=({r['in_deg']},{r['out_deg']}) "
+                f"handler={r['is_hook_handler']} {r['display_name']}  {r['sample_strings'] or ''}"
+            )
+        return 0
+
+    if kind == "rtti":
+        params = []
+        where = ""
+        if art:
+            where = "WHERE artifact_id = ?"
+            params.append(art)
+        params.append(args.limit)
+        rows = conn.execute(f"SELECT * FROM v_uncovered_rtti_classes {where} LIMIT ?", params).fetchall()
+        print(f"=== Uncovered RTTI Classes ({len(rows)} shown) ===")
+        for r in rows:
+            print(
+                f"  {r['artifact_id']}:{r['vtable_hex']} [{r['domain']}] {r['demangled_name']} "
+                f"slots={r['slot_count']} ctors={r['ctor_count']} own={r['own_kb']}KB"
+            )
+        return 0
+
+    params = []
+    where = ""
+    if art:
+        where = "WHERE artifact_id = ?"
+        params.append(art)
+    params.append(args.limit)
+    rows = conn.execute(f"SELECT * FROM v_gray_zone_audit {where} LIMIT ?", params).fetchall()
+    print(f"=== Gray-Zone Audit ({len(rows)} shown) ===")
+    for r in rows:
+        print(
+            f"  {r['artifact_id']}:{r['entry_hex']} {r['body_bytes']:>5}B deg=({r['in_deg']},{r['out_deg']}) "
+            f"{r['display_name']}  {r['sample_strings'] or ''}"
+        )
+    return 0
+
+
+def cmd_sql(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    cur = conn.execute(args.query)
+    cols = [d[0] for d in (cur.description or ())]
+    if cols:
+        print("\t".join(cols))
+    count = 0
+    for row in cur:
+        if count >= args.limit:
+            print(f"... (truncated at --limit {args.limit})")
+            break
+        print("\t".join("" if v is None else str(v) for v in row))
+        count += 1
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to recovery index.sqlite (opened read-only)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_show = sub.add_parser("show", help="Show function details, neighbors, strings, imports, hooks, claims, gaps")
+    p_show.add_argument("target", help="<artifact>:<va> or <va> (e.g. ngp:0x10059fe0)")
+    p_show.add_argument("--artifact", default=None)
+    p_show.add_argument("--limit", type=int, default=30)
+
+    p_out = sub.add_parser("outline", help="Print a bounded call tree with size, coverage, RTTI, and string hints")
+    p_out.add_argument("target", help="<artifact>:<va> or <va>")
+    p_out.add_argument("--artifact", default=None)
+    p_out.add_argument("--depth", type=int, default=3)
+    p_out.add_argument("--max-callers", type=int, default=12)
+    p_out.add_argument("--max-nodes", type=int, default=80)
+    p_out.add_argument("--no-hints", dest="hints", action="store_false", default=True)
+
+    p_cls = sub.add_parser("class", help="Search RTTI classes, vtables, slots, and constructors")
+    p_cls.add_argument("pattern", help="Substring match on demangled or raw RTTI name")
+    p_cls.add_argument("--artifact", default=None)
+    p_cls.add_argument("--methods", action="store_true", help="Also list vtable slots and constructors")
+    p_cls.add_argument("--limit", type=int, default=40)
+
+    p_hooks = sub.add_parser("hooks", help="Query cross-binary hooks or unmapped NGP targets")
+    p_hooks.add_argument("--artifact", default=None)
+    p_hooks.add_argument("--module", default=None)
+    p_hooks.add_argument("--target", default=None)
+    p_hooks.add_argument("--handler", default=None)
+    p_hooks.add_argument("--unmapped", action="store_true")
+    p_hooks.add_argument("--limit", type=int, default=50)
+
+    p_str = sub.add_parser("strings", help="Search string literals and functions referencing them")
+    p_str.add_argument("pattern", help="Substring match on string value")
+    p_str.add_argument("--artifact", default=None)
+    p_str.add_argument("--limit", type=int, default=40)
+
+    p_fts = sub.add_parser("fts", help="Full-text search over knowledge_fts")
+    p_fts.add_argument("query", help="FTS5 MATCH query")
+    p_fts.add_argument("--type", choices=("subsystem", "claim", "gap", "asset_format", "symbol"), default=None)
+    p_fts.add_argument("--limit", type=int, default=25)
+
+    p_fr = sub.add_parser("frontier", help="Show Schema v2 coverage summary or gap queues")
+    p_fr.add_argument("--kind", choices=("summary", "l34", "ngp", "rtti", "gray"), default="summary")
+    p_fr.add_argument("--artifact", default=None)
+    p_fr.add_argument("--subsystem", default=None)
+    p_fr.add_argument("--limit", type=int, default=40)
+
+    p_sql = sub.add_parser("sql", help="Run a read-only SQL query against the recovery map")
+    p_sql.add_argument("query", help="Read-only SELECT / WITH / PRAGMA query")
+    p_sql.add_argument("--limit", type=int, default=200)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        conn = open_ro(args.db)
+    except (OSError, sqlite3.Error) as err:
+        print(f"map_query: {err}", file=sys.stderr)
+        return 2
+    try:
+        dispatch = {
+            "show": cmd_show,
+            "outline": cmd_outline,
+            "class": cmd_class,
+            "hooks": cmd_hooks,
+            "strings": cmd_strings,
+            "fts": cmd_fts,
+            "frontier": cmd_frontier,
+            "sql": cmd_sql,
+        }
+        return dispatch[args.command](conn, args)
+    except (ValueError, sqlite3.Error) as err:
+        print(f"map_query: {err}", file=sys.stderr)
+        return 2
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

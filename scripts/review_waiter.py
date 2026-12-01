@@ -90,6 +90,10 @@ def find_job(
         matches.append(job)
     if not matches:
         return None
+    if entry is None and job_id is None:
+        active = [j for j in matches if j.get("state") in ("queued", "running")]
+        if active:
+            matches = active
     return max(matches, key=lambda j: (int(j.get("entry_id") or 0), str(j.get("created_at") or "")))
 
 
@@ -160,14 +164,20 @@ def wait_for_review(
     short_id = bound_id[:12]
     first_dead_at: datetime.datetime | None = None
 
-    while True:
-        now = clock()
-        cfg = read_json(sdir / "config.json")
-        if not isinstance(cfg, dict) or cfg.get("enabled") is not True or cfg.get("conversation_id") != conv_id:
+    def _pair_disabled_exit() -> tuple[int, str] | None:
+        cur_cfg = read_json(sdir / "config.json")
+        if not isinstance(cur_cfg, dict) or cur_cfg.get("enabled") is not True or cur_cfg.get("conversation_id") != conv_id:
             return 4, (
                 f"NOTIFY: review pairing changed or turned off while watching handoff #{bound_entry} "
                 f"(job={short_id}); notify the user and end the turn."
             )
+        return None
+
+    while True:
+        now = clock()
+        pair_gone = _pair_disabled_exit()
+        if pair_gone is not None:
+            return pair_gone
 
         job = find_job(sdir, conv_id, entry=bound_entry, job_id=bound_id)
         term = _classify_terminal(job, bound_entry, short_id)
@@ -181,6 +191,9 @@ def wait_for_review(
                 if first_dead_at is None:
                     first_dead_at = now
                 if (now - first_dead_at).total_seconds() >= dead_grace:
+                    pair_gone = _pair_disabled_exit()
+                    if pair_gone is not None:
+                        return pair_gone
                     latest = find_job(sdir, conv_id, entry=bound_entry, job_id=bound_id)
                     latest_term = _classify_terminal(latest, bound_entry, short_id)
                     if latest_term is not None:
@@ -193,6 +206,9 @@ def wait_for_review(
                 first_dead_at = None
 
         if (now - started).total_seconds() >= timeout:
+            pair_gone = _pair_disabled_exit()
+            if pair_gone is not None:
+                return pair_gone
             latest = find_job(sdir, conv_id, entry=bound_entry, job_id=bound_id)
             latest_term = _classify_terminal(latest, bound_entry, short_id)
             if latest_term is not None:
