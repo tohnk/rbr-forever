@@ -607,6 +607,59 @@ class BridgeHookAndWorkerTests(unittest.TestCase):
             self.assertIsNone(exchange.MARKER.search(safe))
             self.assertIn("out/opencode-sandbox/replies/big.md", safe)
 
+    def test_worker_does_not_misclassify_reply_prose_quoting_auth_strings(self) -> None:
+        """T1-3: A successful rc=0 review quoting 'revoked' / 'Connect again' / 'provider.auth'
+        inside its reply body MUST be posted as reviewed, never falsely marked auth_expired."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            launched: list[str] = []
+
+            def prose_quoting_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "session_id: ses_prose_ok\n"
+                        "reply_file: out/opencode-sandbox/replies/prose.md\n"
+                        "--- reply ---\n"
+                        "Confirmed T1-3: sandbox_proxy.py emits 'This ChatGPT sign-in has expired or was revoked. "
+                        "Connect again.' and _AUTH_ERROR_RE checks provider.auth.\n"
+                    ),
+                    stderr="",
+                )
+
+            bridge = review_bridge.ReviewBridge(
+                root=root,
+                state_dir=state_dir,
+                worker_launcher=lambda jid: (launched.append(jid) or 23456),
+                sandbox_runner=prose_quoting_runner,
+            )
+            bridge.arm("conv-prose")
+            posted = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T1-3]\n\nTriage T1-3.",
+            )
+            recs, _, _ = _make_handoff_records(
+                entry_id=posted["id"],
+                revision=posted["revision"],
+                seen_peer_id=posted["seen_peer_id"],
+                user_input="triage prose",
+            )
+            tr = _write_transcript(Path(tmp) / "prose.jsonl", recs)
+            self.assertEqual(
+                bridge.hook(_stop_payload(conv_id="conv-prose", root=root, transcript=tr, user_input="triage prose")),
+                "queued",
+            )
+            job = bridge.run_worker(launched[0])
+            self.assertEqual(job["state"], "reviewed")
+            self.assertEqual(job["gpt_entry_id"], 4)
+            cur = exchange.Exchange(ex_file)
+            self.assertIn("Confirmed T1-3", cur.entries["gpt"]["body"])
+
     def test_stop_rejects_missing_mode_header_and_subagent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root, state_dir, ex_file = _make_workspace(tmp)

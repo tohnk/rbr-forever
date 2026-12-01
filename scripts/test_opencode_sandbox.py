@@ -124,6 +124,44 @@ class OpencodeSandboxTests(unittest.TestCase):
         self.assertEqual(env["OPENCODE_CONFIG_DIR"], str(self.mod.CONFIG_DIR))
         self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
 
+    def test_scrub_credentials_db_zeroes_raw_db_and_wal_pages(self) -> None:
+        """T1-2: _scrub_credentials_db must remove credential rows AND leave zero canary bytes in .db / .db-wal."""
+        import sqlite3
+        import tempfile
+
+        canary = b"eyJ_CANARY_OAUTH_SECRET_TOKEN_9876543210_MUST_BE_WIPED"
+        for mode in ("DELETE", "WAL"):
+            with self.subTest(journal_mode=mode), tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / "opencode.db"
+                con = sqlite3.connect(str(db))
+                con.execute(f"PRAGMA journal_mode = {mode};")
+                con.execute(
+                    "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT NOT NULL)"
+                )
+                con.execute(
+                    "INSERT INTO credential VALUES ('c1', 'openai', ?)",
+                    (canary.decode("ascii"),),
+                )
+                con.commit()
+                con.close()
+
+                # Sanity check: canary exists in raw DB/WAL bytes before scrubbing
+                before_bytes = b"".join(
+                    p.read_bytes() for p in (db, Path(f"{db}-wal")) if p.is_file()
+                )
+                self.assertIn(canary, before_bytes)
+
+                deleted = self.mod._scrub_credentials_db(db)
+                self.assertEqual(deleted, 1)
+
+                con2 = sqlite3.connect(str(db))
+                self.assertEqual(con2.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 0)
+                con2.close()
+
+                for p in (db, Path(f"{db}-wal"), Path(f"{db}-shm")):
+                    if p.is_file():
+                        self.assertNotIn(canary, p.read_bytes(), f"canary survived in {p.name}")
+
 
 if __name__ == "__main__":
     unittest.main()

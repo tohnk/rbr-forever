@@ -2587,7 +2587,9 @@ class ReviewBridge:
             self.note("worker-failed", job_id=job_id, entry_id=entry_id, error=final.get("error"))
             return final
 
-        session_id, reply_file, reply_body = _extract_sandbox_reply(proc.stdout or "")
+        stdout_raw = proc.stdout or ""
+        session_id, reply_file, reply_body = _extract_sandbox_reply(stdout_raw)
+        stdout_header = stdout_raw.split("--- reply ---", 1)[0]
         stderr_text = (proc.stderr or "").strip()
         common = {
             "session_id": session_id,
@@ -2595,7 +2597,9 @@ class ReviewBridge:
             "returncode": proc.returncode,
         }
 
-        if _AUTH_ERROR_RE.search(stderr_text) or _AUTH_ERROR_RE.search(proc.stdout or ""):
+        if (proc.returncode != 0 or not reply_body) and (
+            _AUTH_ERROR_RE.search(stderr_text) or _AUTH_ERROR_RE.search(stdout_header)
+        ):
             final = _commit_terminal(
                 {
                     **common,

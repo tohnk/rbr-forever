@@ -894,19 +894,38 @@ def _migrate_legacy_auth() -> int:
             print(f"Error importing credentials into quarantined AUTH_HOME: {imp.stderr.strip()}", file=sys.stderr)
             return 1
         print(f"Migrated {len(rows)} credential(s) into quarantined AUTH_HOME ({AUTH_HOME}).")
-    # Scrub credential table from Seatbelt-readable DATA_HOME so zero secrets remain inside sandbox
+    # Scrub credential table from Seatbelt-readable DATA_HOME and overwrite/reclaim SQLite & WAL pages
     db = DATA_HOME / "opencode" / "opencode.db"
     if db.is_file():
-        con = sqlite3.connect(str(db), timeout=15.0)
-        try:
-            tbl = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='credential'").fetchone()
-            if tbl:
-                deleted = con.execute("DELETE FROM credential").rowcount
-                con.commit()
-                print(f"Removed {deleted} credential row(s) from Seatbelt-readable DATA_HOME.")
-        finally:
-            con.close()
+        deleted = _scrub_credentials_db(db)
+        print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
     return 0
+
+
+def _scrub_credentials_db(db: Path) -> int:
+    """Securely delete all rows from `credential` and overwrite/truncate freed SQLite & WAL pages."""
+    if not db.is_file():
+        return 0
+    deleted = 0
+    con = sqlite3.connect(str(db), timeout=15.0, isolation_level=None)
+    try:
+        con.execute("PRAGMA secure_delete = ON;")
+        tbl = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='credential'"
+        ).fetchone()
+        if tbl:
+            con.execute("BEGIN IMMEDIATE;")
+            try:
+                deleted = con.execute("DELETE FROM credential").rowcount
+                con.execute("COMMIT;")
+            except Exception:
+                con.execute("ROLLBACK;")
+                raise
+            con.execute("VACUUM;")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        con.close()
+    return deleted
 
 
 def cmd_auth(args: argparse.Namespace) -> int:
