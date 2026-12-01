@@ -8,6 +8,7 @@ Always opens the database strictly read-only (`?mode=ro` + `PRAGMA query_only = 
 
 Usage:
   python3 -B analysis/tools/map_query.py show <artifact>:<va>
+  python3 -B analysis/tools/map_query.py refs <artifact>:<va>
   python3 -B analysis/tools/map_query.py outline <artifact>:<va> [--depth 3]
   python3 -B analysis/tools/map_query.py class <pattern> [--methods]
   python3 -B analysis/tools/map_query.py hooks [--module PAT] [--target VA] [--unmapped]
@@ -276,6 +277,157 @@ def cmd_show(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         for g in gaps:
             print(f"  {g['id']} [{g['status']}/{g['impact']}]: {g['title']}")
 
+    return 0
+
+
+def cmd_refs(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    """List all incoming references to a virtual address (callers, vtable/ctors, hooks, string xrefs, claims, gaps)."""
+    art, va = parse_target(args.target, args.artifact)
+    art_filter = " AND artifact_id = ?" if art else ""
+    art_params: tuple[Any, ...] = (art,) if art else ()
+
+    print(f"=== References to {(art + ':' if art else '')}{_fmt_va(va)} ===")
+    total = 0
+
+    callers = conn.execute(
+        f"""
+        SELECT ce.artifact_id, ce.caller_va, ce.edge_kind,
+               COALESCE(ft.display_name, f.name, '') AS name,
+               COALESCE(f.coverage_level, 'L0') AS cov
+        FROM call_edges ce
+        LEFT JOIN functions f
+          ON f.artifact_id = ce.artifact_id AND f.address_space = 'ram' AND f.entry_va = ce.caller_va
+        LEFT JOIN function_triage ft
+          ON ft.artifact_id = ce.artifact_id AND ft.entry_va = ce.caller_va
+        WHERE ce.callee_space = 'ram' AND ce.callee_va = ?{art_filter.replace('artifact_id', 'ce.artifact_id')}
+        ORDER BY ce.artifact_id, ce.caller_va
+        LIMIT ?
+        """,
+        (va, *art_params, args.limit),
+    ).fetchall()
+    if callers:
+        total += len(callers)
+        print(f"\nCallers ({len(callers)} shown):")
+        for c in callers:
+            print(f"  {c['artifact_id']}:{_fmt_va(c['caller_va'])} [{c['edge_kind']}] {c['cov']} {c['name']}")
+
+    vslots = conn.execute(
+        f"""
+        SELECT artifact_id, class_name, vtable_va, slot_idx, func_va
+        FROM vtable_slots
+        WHERE (vtable_va = ? OR func_va = ?){art_filter}
+        ORDER BY artifact_id, vtable_va, slot_idx
+        LIMIT ?
+        """,
+        (va, va, *art_params, args.limit),
+    ).fetchall()
+    if vslots:
+        total += len(vslots)
+        print(f"\nVtable slots ({len(vslots)} shown):")
+        for v in vslots:
+            print(f"  {v['artifact_id']} {v['class_name']} vtable={_fmt_va(v['vtable_va'])}[{v['slot_idx']:02d}] -> {_fmt_va(v['func_va'])}")
+
+    ctors = conn.execute(
+        f"""
+        SELECT artifact_id, class_name, vtable_va, func_va
+        FROM class_ctors
+        WHERE (vtable_va = ? OR func_va = ?){art_filter}
+        ORDER BY artifact_id, vtable_va, func_va
+        LIMIT ?
+        """,
+        (va, va, *art_params, args.limit),
+    ).fetchall()
+    if ctors:
+        total += len(ctors)
+        print(f"\nClass ctors ({len(ctors)} shown):")
+        for c in ctors:
+            print(f"  {c['artifact_id']} {c['class_name']} vtable={_fmt_va(c['vtable_va'])} ctor={_fmt_va(c['func_va'])}")
+
+    str_refs = conn.execute(
+        f"""
+        SELECT fs.artifact_id, fs.func_va, fs.value,
+               COALESCE(ft.display_name, f.name, '') AS name,
+               COALESCE(f.coverage_level, 'L0') AS cov
+        FROM func_strings fs
+        LEFT JOIN functions f
+          ON f.artifact_id = fs.artifact_id AND f.address_space = 'ram' AND f.entry_va = fs.func_va
+        LEFT JOIN function_triage ft
+          ON ft.artifact_id = fs.artifact_id AND ft.entry_va = fs.func_va
+        WHERE fs.str_va = ?{art_filter.replace('artifact_id', 'fs.artifact_id')}
+        ORDER BY fs.artifact_id, fs.func_va
+        LIMIT ?
+        """,
+        (va, *art_params, args.limit),
+    ).fetchall()
+    if str_refs:
+        total += len(str_refs)
+        print(f"\nString xrefs ({len(str_refs)} shown):")
+        for s in str_refs:
+            print(f"  {s['artifact_id']}:{_fmt_va(s['func_va'])} [{s['cov']}] {s['name']} -> {s['value']!r}")
+
+    hook_cond = "(target_va = ? OR target_func_va = ? OR handler_va = ? OR source_func_va = ?)"
+    hook_params: list[Any] = [va, va, va, va]
+    if art:
+        hook_cond += " AND (source_artifact_id = ? OR target_artifact_id = ?)"
+        hook_params.extend([art, art])
+    hook_params.append(args.limit)
+    hooks = conn.execute(
+        f"""
+        SELECT id, source_artifact_id, source_func_va, target_artifact_id, target_va,
+               target_func_va, handler_va, hook_kind, status, source_module_label, summary
+        FROM binary_hooks
+        WHERE {hook_cond}
+        ORDER BY id
+        LIMIT ?
+        """,
+        hook_params,
+    ).fetchall()
+    if hooks:
+        total += len(hooks)
+        print(f"\nBinary hooks ({len(hooks)} shown):")
+        for h in hooks:
+            print(
+                f"  {h['id']} [{h['hook_kind']}/{h['status']}] "
+                f"{h['source_artifact_id']}:{_fmt_va(h['handler_va'] or h['source_func_va'])} -> "
+                f"{h['target_artifact_id']}:{_fmt_va(h['target_va'])} ({h['source_module_label'] or '-'}) {h['summary']}"
+            )
+
+    claims = conn.execute(
+        f"""
+        SELECT cs.artifact_id, c.id, c.status, c.subsystem_id, cs.role, c.statement
+        FROM claim_subjects cs
+        JOIN claims c ON c.id = cs.claim_id
+        WHERE cs.va = ?{art_filter.replace('artifact_id', 'cs.artifact_id')}
+        ORDER BY c.id
+        LIMIT ?
+        """,
+        (va, *art_params, args.limit),
+    ).fetchall()
+    if claims:
+        total += len(claims)
+        print(f"\nClaims ({len(claims)} shown):")
+        for c in claims:
+            print(f"  {c['artifact_id']} {c['id']} [{c['status']}/{c['subsystem_id']}/{c['role']}]: {c['statement'][:140]}")
+
+    gaps = conn.execute(
+        f"""
+        SELECT ga.artifact_id, g.id, g.status, g.impact, g.title
+        FROM gap_artifacts ga
+        JOIN gaps g ON g.id = ga.gap_id
+        WHERE ga.va = ?{art_filter.replace('artifact_id', 'ga.artifact_id')}
+        ORDER BY g.id
+        LIMIT ?
+        """,
+        (va, *art_params, args.limit),
+    ).fetchall()
+    if gaps:
+        total += len(gaps)
+        print(f"\nGaps ({len(gaps)} shown):")
+        for g in gaps:
+            print(f"  {g['artifact_id']} {g['id']} [{g['status']}/{g['impact']}]: {g['title']}")
+
+    if total == 0:
+        print("  (no references found)")
     return 0
 
 
@@ -668,6 +820,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--artifact", default=None)
     p_show.add_argument("--limit", type=int, default=30)
 
+    p_refs = sub.add_parser("refs", help="Show all incoming references to a VA (callers, vtables, ctors, string xrefs, hooks, claims, gaps)")
+    p_refs.add_argument("target", help="<artifact>:<va> or <va>")
+    p_refs.add_argument("--artifact", default=None)
+    p_refs.add_argument("--limit", type=int, default=40)
+
     p_out = sub.add_parser("outline", help="Print a bounded call tree with size, coverage, RTTI, and string hints")
     p_out.add_argument("target", help="<artifact>:<va> or <va>")
     p_out.add_argument("--artifact", default=None)
@@ -724,6 +881,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         dispatch = {
             "show": cmd_show,
+            "refs": cmd_refs,
             "outline": cmd_outline,
             "class": cmd_class,
             "hooks": cmd_hooks,

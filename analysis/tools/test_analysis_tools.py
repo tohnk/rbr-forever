@@ -375,6 +375,18 @@ class MapQueryTests(unittest.TestCase):
             self.assertIn("hk_susp", out)
             self.assertIn("CLM-SUSP-1", out)
 
+            rc, out, _ = self._run_cli(db_path, "refs", "ngp:0x10059fe0")
+            self.assertEqual(rc, 0)
+            self.assertIn("Vtable slots", out)
+            self.assertIn("Class ctors", out)
+            self.assertIn("hk_susp", out)
+            self.assertIn("CLM-SUSP-1", out)
+
+            # String VA xref lookup via `refs` (269000000 == 0x10089d40)
+            rc, out, _ = self._run_cli(db_path, "refs", "ngp:0x10089d40")
+            self.assertEqual(rc, 0)
+            self.assertIn("SpringStiffness_NGP", out)
+
             rc, out, _ = self._run_cli(db_path, "outline", "ngp:0x10059fe0", "--depth", "2")
             self.assertEqual(rc, 0)
             self.assertIn("ngp_eval_suspension", out)

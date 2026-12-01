@@ -1,0 +1,58 @@
+# Review & Analysis Tooling — Threat Model and Severity Rubric
+
+Plan: [plan.md](../plan.md) · Engineering Workflow: [workflow.md](../workflow.md) · Reviewer Workflow: [reviewer-workflow.md](../reviewer-workflow.md)
+
+This document rates defects in RBR's review and analysis tooling by the worst concrete harm they can reach, so tooling reviews stay grounded in real security/integrity outcomes rather than low-impact churn.
+
+---
+
+## 1. Scope
+
+Covers the transport, sandboxing, and recovery-map tooling:
+- `.agents/hooks.json`
+- `scripts/exchange.py`
+- `scripts/review_bridge.py`
+- `scripts/review_waiter.py`
+- `scripts/opencode-sandbox`
+- `analysis/tools/{build_map.py,graph_triage.py,build_codeql_map.py,map_query.py,ExportGraph.java,ModelSignatures.java}`
+- Their unit test suites (`scripts/test_*.py`, `analysis/tools/test_*.py`).
+
+---
+
+## 2. Assets & Invariants Protected
+
+1. **Held-out clean-room oracle (`out/ref/rerbr/`):** Zero read, write, list, grep, CodeQL, or REA access by Neon or the sandboxed reviewer while quarantine is active (enforced at both OpenCode policy and macOS Seatbelt kernel levels).
+2. **Host credentials & sibling workspaces:** `~/.ssh`, `~/.config/opencode/` (including main OpenCode DB/state/cache/service credentials), `~/.config/nba2k14-review/`, `~/.cargo/credentials*`, sibling repositories under the parent workspace directory, and host environment variables must not leak into the sandboxed reviewer.
+3. **Repository & bridge integrity:** Source crates (`crates/`), tracked docs/plans (`stage-b-backlog.md`, `plan.md`, `workflow.md`, `reviewer-workflow.md`), `.git/`, `.agents/`, `scripts/`, `analysis/`, `agent-exchange.md`, `out/review-bridge/`, and sandbox policy/prompt/reply records must remain read-only to the sandboxed reviewer.
+4. **Read-only shipped inputs & one-way recovery truth:** `rsf_installer_files/`, `out/rbr_game/`, `out/rbr_binaries/`, and `analysis/recovery/index.sqlite` remain read-only to review/query tools; binary truth flows strictly one-way (`binaries → index.sqlite`, never `ours.sqlite → index.sqlite`).
+5. **Strict one-way, user-prompted control boundary:** The reviewer finishes and stops; nothing in `review_bridge.py`, `review_waiter.py`, or `opencode-sandbox` ever wakes, prompts, or loops Neon autonomously, and `review_waiter.py` writes zero files, takes zero locks, and never reads `agent-exchange.md` or GPT replies.
+6. **No autonomous `lldb` / interactive debugger attachment:** Tooling never invokes `lldb` or macOS process-control attachers autonomously.
+
+---
+
+## 3. Threat Actors & Failure Modes
+
+- **A misbehaving or prompt-injected reviewer inside `opencode-sandbox`:** Can execute arbitrary shell, Python, Cargo, or REA commands within the Seatbelt sandbox. Seatbelt enforces default-deny writes (allowlisted solely to `out/opencode-sandbox/{data,state,cache,tmp,scratch,cargo-target,home,cargo-home}` and `/dev/`), default-deny reads of `$HOME`/sibling workspaces/`/private/tmp`/`/private/var/folders` (with explicit read allowlists for repo + Rust/Ghidra toolchains), final hard quarantine on `out/ref` & host OpenCode/Cargo secrets, blocked host escape binaries (`open`, `osascript`, `launchctl`, `security`, `pbcopy`, `pbpaste`, `ssh`, etc.), blocked Mach IPC (`launchservicesd`, `appleevents`, `pasteboard.1`, `SecurityServer`, `securityd.xpc`), and same-sandbox-only signals.
+- **Current explicit network/credential boundary (tracked for Step 4b):** In Step 2, primary OpenCode inside `opencode-sandbox` speaks direct HTTPS to OpenAI using credentials stored in its isolated `out/opencode-sandbox/data/`. Until Step 4b adds an out-of-sandbox credential proxy + `ReplyMask` + localhost-only Seatbelt network rules, a sandboxed shell process can read `out/opencode-sandbox/data/` and reach outbound HTTPS; that known boundary is explicitly tracked under Step 4b rather than treated as an undocumented guarantee.
+- **Bridge, hook, and concurrency faults:** Lost/clobbered `job.json` state, wedged `round-busy` locks after worker crashes, mis-admitted non-idle/replayed Antigravity `Stop` events, corrupted `agent-exchange.md`, or silent drops in `build_map.py` / `graph_triage.py`.
+
+Out of scope: another local OS user, kernel exploits, or pre-existing host malware on this single-user macOS workstation.
+
+---
+
+## 4. Severity Rubric
+
+Rate every tooling finding by the **worst concrete path** (source → sink, with reproduction or deterministic test):
+
+| Severity | Concrete Outcomes |
+| --- | --- |
+| **High (Blocking)** | Any read/write path to quarantined `out/ref/rerbr/`. Any leak of host credentials (`~/.ssh`, host OpenCode DB/auth, `~/.cargo/credentials*`, sibling-repo keys, host env secrets) into the sandbox. Any write escaping the sandbox allowlist into repo files (including root files like `stage-b-backlog.md`), `$HOME`, `agent-exchange.md`, `out/review-bridge/`, or sandbox policy/config. Any escape via blocked host binaries, Mach IPC, or cross-sandbox signals. Any autonomous wakeup/loop violating the one-way boundary, or `review_waiter.py` reading `agent-exchange.md`/replies or writing files. Any corruption/loss of `agent-exchange.md`, `job.json` state, or `index.sqlite` one-way integrity. |
+| **Medium (Blocking on active diff)** | Faults that waste a review round or require manual recovery: `Stop` silently skipping a valid handoff or admitting early on active background work, `review_waiter.py` returning the wrong exit code on pairing disable/dead worker, wedged `round-busy` state without `release`/`retry`, or broken `selftest`/`cargo`/`rea` controls inside Seatbelt. |
+| **Low (`Deferred`)** | Cosmetic formatting, wording nits, missing telemetry on rare failure paths, or defense-in-depth hardening with no concrete path to High/Medium outcomes. |
+
+---
+
+## 5. Verification Discipline
+
+- **Fix returned findings as a property, not a single path:** State the invariant, add a discriminating test (fault injection or negative `EPERM` probe) that **fails without the fix**, and verify it passes with the fix.
+- **Never widen Seatbelt allowlists silently:** Any new read/write/Mach allowance in `scripts/opencode-sandbox` must be justified by a concrete positive control in `selftest` and paired with negative probes proving quarantined paths remain `EPERM`.
