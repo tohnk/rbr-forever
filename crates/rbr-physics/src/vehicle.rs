@@ -171,8 +171,10 @@ pub struct WheelState {
     pub steer_angle: f32,
     /// Dynamic wheel camber angle relative to chassis (radians; negative = top tilted inward).
     pub camber_angle: f32,
-    /// Accumulated wheel spin angle (radians; positive = rolling forward).
+    /// Accumulated wheel spin angle wrapped modulo `TAU` (radians; positive = rolling forward).
     pub spin_angle: f32,
+    /// Exact cumulative unwrapped wheel rotation integrated at physics substep rate (radians).
+    pub unwrapped_spin_angle: f32,
     /// Wheel spin angular velocity (rad/s; positive = rolling forward).
     pub angular_velocity: f32,
     /// Vertical normal load on contact patch (N).
@@ -229,6 +231,7 @@ impl Default for WheelState {
             steer_angle: 0.0,
             camber_angle: 0.0,
             spin_angle: 0.0,
+            unwrapped_spin_angle: 0.0,
             angular_velocity: 0.0,
             normal_load: 0.0,
             spring_force_n: 0.0,
@@ -883,6 +886,11 @@ impl VehicleSim {
         } else {
             self.state.total_impact_impulse_ns
         };
+        let preserved_unwrapped_spin: [f32; 4] = if reset_sim_time {
+            [0.0; 4]
+        } else {
+            std::array::from_fn(|i| self.state.wheels[i].unwrapped_spin_angle)
+        };
         let target_damage = if reset_sim_time {
             self.stage_start_damage
         } else {
@@ -1016,6 +1024,7 @@ impl VehicleSim {
                     (w.droop_strut_len - (w.top_mount_vf.z - w.static_hub_z_vf)).clamp(0.0, w.max_travel);
                 WheelState {
                     compression: static_comp,
+                    unwrapped_spin_angle: preserved_unwrapped_spin[i],
                     damper_fade: target_damage.damper_fade[i],
                     brake_surf_temp_k: self.powertrain.brake_surf_temp_k[i],
                     brake_core_temp_k: self.powertrain.brake_core_temp_k[i],
@@ -1676,8 +1685,13 @@ impl VehicleSim {
                 grounded_tyre_opt
             {
                 wstate.angular_velocity = tf.next_wheel_omega;
-                wstate.spin_angle = (wstate.spin_angle + wstate.angular_velocity * dt)
-                    .rem_euclid(std::f32::consts::TAU);
+                let dspin = if wstate.angular_velocity.is_finite() {
+                    wstate.angular_velocity * dt
+                } else {
+                    0.0
+                };
+                wstate.unwrapped_spin_angle += dspin;
+                wstate.spin_angle = (wstate.spin_angle + dspin).rem_euclid(std::f32::consts::TAU);
 
                 // Wheel lateral axle impact damage (`RBR!0x0053e9e3..0x0053ea5e`, `NGP!0x1005e730`
                 // `_DAT_10187170/74/78`: `28,000 * scale .. 60,000 * scale`), sidewall rock/kerb
@@ -1771,8 +1785,13 @@ impl VehicleSim {
                     w_unbraked - w_unbraked.signum() * brake_delta
                 }
                 .clamp(-250.0, 280.0);
-                wstate.spin_angle = (wstate.spin_angle + wstate.angular_velocity * dt)
-                    .rem_euclid(std::f32::consts::TAU);
+                let dspin = if wstate.angular_velocity.is_finite() {
+                    wstate.angular_velocity * dt
+                } else {
+                    0.0
+                };
+                wstate.unwrapped_spin_angle += dspin;
+                wstate.spin_angle = (wstate.spin_angle + dspin).rem_euclid(std::f32::consts::TAU);
                 let active_sec =
                     ((wstate.spin_angle / std::f32::consts::TAU) * 8.0) as usize % 8;
                 self.tyre_states[i].current_sector = active_sec as u32;

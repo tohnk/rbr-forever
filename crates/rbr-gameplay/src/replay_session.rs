@@ -41,6 +41,8 @@ impl ReplayRecorder {
     }
 
     /// Samples a frame whenever `sample_interval_s` elapses (or immediately for frame 0).
+    /// Wheel spin is read directly from `WheelState::unwrapped_spin_angle` (integrated at 300 Hz
+    /// physics substep cadence), preserving exact rotation even under heavy braking or wheelspin.
     pub fn record_step(
         &mut self,
         race_time_s: f32,
@@ -58,6 +60,7 @@ impl ReplayRecorder {
             .iter()
             .find(|w| w.grounded)
             .map_or(0, |w| w.surface_id);
+        let wheel_grounded = std::array::from_fn(|i| vehicle.wheels[i].grounded);
         self.frames.push(ReplayFrame {
             time_s: race_time_s,
             car_origin_phys: vehicle.car_origin_phys.to_array(),
@@ -66,12 +69,13 @@ impl ReplayRecorder {
             engine_rpm: vehicle.engine_rpm,
             gear_idx: vehicle.gear_idx.min(255) as u8,
             surface_id,
+            flags: ReplayFrame::pack_flags(wheel_grounded, true),
             throttle: inputs.throttle,
             brake: inputs.brake,
             steer: inputs.steer,
             handbrake: inputs.handbrake,
             wheel_steer: std::array::from_fn(|i| vehicle.wheels[i].steer_angle),
-            wheel_spin: std::array::from_fn(|i| vehicle.wheels[i].spin_angle),
+            wheel_spin: std::array::from_fn(|i| vehicle.wheels[i].unwrapped_spin_angle),
             wheel_jounce: std::array::from_fn(|i| vehicle.wheels[i].visual_jounce_z),
         });
     }
@@ -98,9 +102,17 @@ impl ReplayRecorder {
 #[derive(Debug, Clone, Copy)]
 pub struct ReplayPose {
     pub frame: ReplayFrame,
+    /// Continuous cumulative unwrapped wheel spin trajectory matching `ReplayRecording::sample_at`
+    /// across all recorded intervals.
+    pub unwrapped_wheel_spin: [f32; 4],
+    /// Monotonic unsigned cumulative wheel angular travel (`∫ |dθ|`, radians) across all recorded
+    /// intervals so replay tyre audio preserves full tread travel even across skipped reversals.
+    pub cumulative_wheel_travel_rad: [f32; 4],
     pub body_render_mat: Mat4,
     pub render_cog_pos: Vec3,
     pub render_forward: Vec3,
+    /// True on the exact step where looping playback wrapped from end back to `0.0`.
+    pub wrapped: bool,
 }
 
 impl ReplayPose {
@@ -113,10 +125,15 @@ impl ReplayPose {
         let render_forward =
             rbr_physics::phys_to_render(rot_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Z);
         Self {
+            unwrapped_wheel_spin: frame
+                .wheel_spin
+                .map(|v| if v.is_finite() { v } else { 0.0 }),
+            cumulative_wheel_travel_rad: [0.0; 4],
             frame,
             body_render_mat,
             render_cog_pos,
             render_forward,
+            wrapped: false,
         }
     }
 }
@@ -125,6 +142,8 @@ impl ReplayPose {
 #[derive(Debug, Clone)]
 pub struct ReplayPlayer {
     pub recording: ReplayRecording,
+    cumulative_wheel_spins: Vec<[f32; 4]>,
+    cumulative_wheel_travel_rad: Vec<[f32; 4]>,
     pub time_s: f32,
     pub speed_scale: f32,
     pub paused: bool,
@@ -134,8 +153,12 @@ pub struct ReplayPlayer {
 impl ReplayPlayer {
     #[must_use]
     pub fn new(recording: ReplayRecording, looping: bool) -> Self {
+        let cumulative_wheel_spins = recording.cumulative_wheel_spins();
+        let cumulative_wheel_travel_rad = recording.cumulative_wheel_travel_rad();
         Self {
             recording,
+            cumulative_wheel_spins,
+            cumulative_wheel_travel_rad,
             time_s: 0.0,
             speed_scale: 1.0,
             paused: false,
@@ -149,23 +172,34 @@ impl ReplayPlayer {
     }
 
     pub fn advance(&mut self, dt: f32) -> Option<ReplayPose> {
+        let mut wrapped = false;
         if !self.paused {
             self.time_s += dt.max(0.0) * self.speed_scale;
             let dur = self.duration_s();
             if dur > 0.0 && self.time_s > dur {
                 if self.looping {
                     self.time_s = 0.0;
+                    wrapped = true;
                 } else {
                     self.time_s = dur;
                 }
             }
         }
-        self.sample_at(self.time_s)
+        let mut pose = self.sample_at(self.time_s)?;
+        pose.wrapped = wrapped;
+        Some(pose)
     }
 
     #[must_use]
     pub fn sample_at(&self, t_s: f32) -> Option<ReplayPose> {
         let frame = self.recording.sample_at(t_s)?;
-        Some(ReplayPose::from_frame(frame))
+        let mut pose = ReplayPose::from_frame(frame);
+        pose.unwrapped_wheel_spin = self
+            .recording
+            .sample_cumulative_wheel_spin(&self.cumulative_wheel_spins, t_s);
+        pose.cumulative_wheel_travel_rad = self
+            .recording
+            .sample_cumulative_wheel_spin(&self.cumulative_wheel_travel_rad, t_s);
+        Some(pose)
     }
 }

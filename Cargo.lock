@@ -1925,6 +1925,7 @@ dependencies = [
  "cpal",
  "glam",
  "lewton",
+ "proptest",
  "rbr-formats",
  "rbr-gameplay",
  "rbr-physics",

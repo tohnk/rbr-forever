@@ -16,6 +16,19 @@ const ENGI_MAGIC: &[u8; 4] = b"ENGI";
 const PART_MAGIC: &[u8; 4] = b"PART";
 const WAVE_MAGIC: &[u8; 4] = b"WAVE";
 
+/// One `WAVE` PCM waveform block + optional 16.16 fixed-point firing-cycle marker table.
+#[derive(Debug, Clone)]
+pub struct EngWaveTrack {
+    pub version: u32,
+    pub sample_rate: u32,
+    /// Mono 16-bit PCM waveform normalized to `[-1.0, 1.0]`.
+    pub samples: Vec<f32>,
+    /// Pitch-cycle granular marker whole sample offsets (`u32` part of 16.16 fixed-point cycles).
+    pub grain_offsets: Vec<u32>,
+    /// Exact 16.16 fixed-point firing-cycle start positions in samples (`whole + frac / 65536.0`).
+    pub grain_cycles: Vec<f64>,
+}
+
 /// One RPM × load PCM engine loop inside a `.eng` file.
 #[derive(Debug, Clone)]
 pub struct EngPart {
@@ -29,6 +42,11 @@ pub struct EngPart {
     pub grain_offsets: Vec<u32>,
     /// Exact 16.16 fixed-point firing-cycle start positions in samples (`whole + frac / 65536.0`).
     pub grain_cycles: Vec<f64>,
+    /// Optional secondary `WAVE` block preserved structurally on dual-WAVE legacy `.eng` assets
+    /// (`Saxo.eng`, `bubbla.eng`, `fiat.eng`, `vaux.eng`). Note: retail `CEnginePart::Load`
+    /// (`rbr_sse_non4gb:0x004bc0b0`) reads only the primary `CWave` (`0x004dd6b0`) and applies
+    /// `InsideCutFrequency = 750.0` from `cars.ini` for interior cabin muffling.
+    pub secondary_wave: Option<EngWaveTrack>,
 }
 
 /// Complete parsed `.eng` multi-RPM engine audio bank.
@@ -73,15 +91,8 @@ impl EngSound {
 
         let mut parts = Vec::with_capacity(total_parts);
         for _ in 0..total_parts {
-            // Advance cleanly to next `PART` header if an earlier part contained a secondary track.
             if r.remaining() < 36 {
                 break;
-            }
-            if data.get(r.pos()..r.pos() + 4) != Some(PART_MAGIC.as_slice()) {
-                let Some(rel) = find_subslice(&data[r.pos()..], PART_MAGIC) else {
-                    break;
-                };
-                r.seek(r.pos() + rel)?;
             }
 
             let pm = r.read_array::<4>()?;
@@ -96,53 +107,26 @@ impl EngSound {
             let load = r.read_u32()?;
             let _tag = r.read_u32()?;
 
-            let wm = r.read_array::<4>()?;
-            if &wm != WAVE_MAGIC {
-                return Err(FormatError::InvalidMagic {
-                    expected: "WAVE",
-                    actual: format!("{wm:02x?}"),
-                });
-            }
-            let _wave_ver = r.read_u32()?;
-            let sample_rate = r.read_u32()?;
-            let sample_count = r.read_u32()? as usize;
-            let pcm_len = sample_count
-                .checked_mul(2)
-                .ok_or_else(|| FormatError::InvalidData {
-                    context: "eng.wave",
-                    detail: format!("overflowing sample count {sample_count}"),
-                })?;
-            let pcm_bytes = r.read_bytes(pcm_len)?;
-            let mut samples = Vec::with_capacity(sample_count);
-            for chunk in pcm_bytes.as_chunks::<2>().0 {
-                let s = i16::from_le_bytes(*chunk);
-                samples.push(f32::from(s) / 32768.0);
-            }
+            let primary = parse_wave_block(&mut r)?;
 
-            let mut grain_offsets = Vec::new();
-            let mut grain_cycles = Vec::new();
-            if r.remaining() >= 4 {
-                let grain_count = r.read_u32()? as usize;
-                let grain_bytes = grain_count.saturating_mul(8);
-                if grain_count <= 4096 && grain_bytes <= r.remaining() {
-                    grain_offsets.reserve(grain_count);
-                    grain_cycles.reserve(grain_count);
-                    for _ in 0..grain_count {
-                        let whole = r.read_u32()?;
-                        let frac = r.read_u32()?;
-                        grain_offsets.push(whole);
-                        grain_cycles.push(f64::from(whole) + f64::from(frac) / 65536.0);
-                    }
-                }
-            }
+            // Structurally parse an optional secondary `WAVE` block directly following the primary
+            // grain table (`Saxo.eng`, `bubbla.eng`, `fiat.eng`, `vaux.eng`) without byte-scanning.
+            let secondary_wave =
+                if r.remaining() >= 20 && data.get(r.pos()..r.pos() + 4) == Some(WAVE_MAGIC.as_slice())
+                {
+                    Some(parse_wave_block(&mut r)?)
+                } else {
+                    None
+                };
 
             parts.push(EngPart {
                 rpm,
                 load,
-                sample_rate: sample_rate.clamp(8_000, 96_000),
-                samples,
-                grain_offsets,
-                grain_cycles,
+                sample_rate: primary.sample_rate,
+                samples: primary.samples,
+                grain_offsets: primary.grain_offsets,
+                grain_cycles: primary.grain_cycles,
+                secondary_wave,
             });
         }
 
@@ -157,8 +141,66 @@ impl EngSound {
     }
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+fn parse_wave_block(r: &mut Reader<'_>) -> Result<EngWaveTrack> {
+    let wm = r.read_array::<4>()?;
+    if &wm != WAVE_MAGIC {
+        return Err(FormatError::InvalidMagic {
+            expected: "WAVE",
+            actual: format!("{wm:02x?}"),
+        });
+    }
+    let version = r.read_u32()?;
+    let sample_rate = r.read_u32()?;
+    let sample_count = r.read_u32()? as usize;
+    let pcm_len = sample_count
+        .checked_mul(2)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "eng.wave",
+            detail: format!("overflowing sample count {sample_count}"),
+        })?;
+    let pcm_bytes = r.read_bytes(pcm_len)?;
+    let mut samples = Vec::with_capacity(sample_count);
+    for chunk in pcm_bytes.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(*chunk);
+        samples.push(f32::from(s) / 32768.0);
+    }
+
+    let mut grain_offsets = Vec::new();
+    let mut grain_cycles = Vec::new();
+    if r.remaining() >= 4 {
+        let grain_count = r.read_u32()? as usize;
+        let grain_bytes = grain_count
+            .checked_mul(8)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "eng.wave",
+                detail: format!("overflowing grain count {grain_count}"),
+            })?;
+        if grain_count > 65_536 || grain_bytes > r.remaining() {
+            return Err(FormatError::InvalidData {
+                context: "eng.wave",
+                detail: format!(
+                    "implausible grain count {grain_count} for {} remaining bytes",
+                    r.remaining()
+                ),
+            });
+        }
+        grain_offsets.reserve(grain_count);
+        grain_cycles.reserve(grain_count);
+        for _ in 0..grain_count {
+            let whole = r.read_u32()?;
+            let frac = r.read_u32()?;
+            grain_offsets.push(whole);
+            grain_cycles.push(f64::from(whole) + f64::from(frac) / 65536.0);
+        }
+    }
+
+    Ok(EngWaveTrack {
+        version,
+        sample_rate: sample_rate.clamp(8_000, 96_000),
+        samples,
+        grain_offsets,
+        grain_cycles,
+    })
 }
 
 #[cfg(test)]
@@ -198,5 +240,75 @@ mod tests {
         assert_eq!(eng.parts[0].rpm, 2000.0);
         assert_eq!(eng.parts[0].samples.len(), 4);
         assert_eq!(eng.parts[0].grain_offsets, vec![2]);
+        assert!(eng.parts[0].secondary_wave.is_none());
+    }
+
+    #[test]
+    fn parses_dual_wave_eng_structurally_even_with_part_magic_in_pcm() {
+        // Construct a 2-part `.eng` where part 0 has TWO `WAVE` tracks AND embeds `b"PART"` bytes
+        // inside PCM samples, proving structural advancement (no fragile `b"PART"` byte scan!).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"ENGI");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // version
+        buf.extend_from_slice(&2u32.to_le_bytes()); // part_count = 2
+
+        // Part 0 (dual-WAVE, primary PCM contains ASCII "PART" bytes!)
+        buf.extend_from_slice(b"PART");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&2500u32.to_le_bytes());
+        buf.extend_from_slice(&100u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Primary WAVE
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&44100u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(b"PART"); // 2 i16 samples whose bytes spell "PART"!
+        buf.extend_from_slice(&1000i16.to_le_bytes());
+        buf.extend_from_slice(&(-1000i16).to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // grain_count = 1
+        buf.extend_from_slice(&2u32.to_le_bytes()); // grain[0].whole
+        buf.extend_from_slice(&0u32.to_le_bytes()); // grain[0].frac
+        // Secondary WAVE (structural dual-track, distinct sample_rate & samples!)
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&22050u32.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for s in [5000i16, -5000, 2500] {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // gcnt = 0 (like shipped Saxo/fiat/vaux/bubbla)
+
+        // Part 1 (single-WAVE)
+        buf.extend_from_slice(b"PART");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&5000u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&44100u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&1234i16.to_le_bytes());
+        buf.extend_from_slice(&(-1234i16).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // gcnt = 0
+
+        let eng = EngSound::parse(&buf).expect("structural dual-WAVE .eng parses cleanly");
+        assert_eq!(eng.parts.len(), 2);
+        assert_eq!(eng.parts[0].rpm, 2500.0);
+        assert_eq!(eng.parts[0].samples.len(), 4);
+        let sec = eng.parts[0]
+            .secondary_wave
+            .as_ref()
+            .expect("secondary WAVE preserved");
+        assert_eq!(sec.sample_rate, 22050);
+        assert_eq!(sec.samples.len(), 3);
+        assert!((sec.samples[0] - 5000.0 / 32768.0).abs() < 1e-4);
+        assert!((sec.samples[1] + 5000.0 / 32768.0).abs() < 1e-4);
+        assert!((sec.samples[2] - 2500.0 / 32768.0).abs() < 1e-4);
+        assert!(sec.grain_offsets.is_empty());
+        assert_eq!(eng.parts[1].rpm, 5000.0);
+        assert!(eng.parts[1].secondary_wave.is_none());
     }
 }

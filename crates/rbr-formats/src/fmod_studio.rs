@@ -65,28 +65,149 @@ pub struct FmodCurve {
     pub points: Vec<FmodCurvePoint>,
 }
 
+#[inline]
+fn next_up_f32(x: f32) -> f32 {
+    if x.is_nan() || x == f32::INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return f32::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f32::from_bits(bits + 1)
+    } else {
+        f32::from_bits(bits - 1)
+    }
+}
+
+#[inline]
+fn next_down_f32(x: f32) -> f32 {
+    -next_up_f32(-x)
+}
+
 impl FmodCurve {
-    /// Evaluates the curve at parameter coordinate `x` (clamped at endpoints).
+    /// True iff all knots have finite, non-decreasing `x` coordinates (eligible for `O(log K)`
+    /// [`Self::eval_sorted`]).
     #[must_use]
-    pub fn eval(&self, x: f32) -> f32 {
+    pub fn is_sorted_x(&self) -> bool {
+        if self.points.is_empty() {
+            return true;
+        }
+        if !self.points[0].x.is_finite() {
+            return false;
+        }
+        self.points
+            .windows(2)
+            .all(|w| w[1].x.is_finite() && w[0].x <= w[1].x)
+    }
+
+    /// Evaluates a verified non-decreasing curve in `O(log K)` time with exact right-continuous
+    /// vertical-step semantics. Callers must ensure [`Self::is_sorted_x`] is true.
+    #[must_use]
+    pub fn eval_sorted(&self, x: f32) -> f32 {
         if self.points.is_empty() {
             return 0.0;
         }
-        if self.points.len() == 1 || x <= self.points[0].x {
+        if !x.is_finite() {
+            return self.points[0].y;
+        }
+        if self.points.len() == 1 || x < self.points[0].x {
             return self.points[0].y;
         }
         let last = self.points[self.points.len() - 1];
         if x >= last.x {
             return last.y;
         }
-        for w in self.points.windows(2) {
-            let p0 = w[0];
-            let p1 = w[1];
-            if x <= p1.x {
-                let dx = p1.x - p0.x;
-                if dx.abs() < 1e-6 {
-                    // Vertical step discontinuity at `p0.x == p1.x`.
+        let hi = self.points.partition_point(|p| p.x <= x);
+        if hi == 0 {
+            return self.points[0].y;
+        }
+        if hi >= self.points.len() {
+            return last.y;
+        }
+        let p0 = self.points[hi - 1];
+        let p1 = self.points[hi];
+        if x == p0.x {
+            return p0.y;
+        }
+        let dx = p1.x - p0.x;
+        if dx <= 0.0 {
+            return p0.y;
+        }
+        let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
+        let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
+        p0.y + (p1.y - p0.y) * u
+    }
+
+    /// Evaluates segment `i` (`points[i] -> points[i + 1]`) directly using the exact same
+    /// interpolation formula as [`Self::eval`].
+    #[inline]
+    #[must_use]
+    pub fn eval_segment(&self, i: usize, x: f32) -> f32 {
+        let p0 = self.points[i];
+        let p1 = self.points[i + 1];
+        let dx = p1.x - p0.x;
+        let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
+        let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
+        p0.y + (p1.y - p0.y) * u
+    }
+
+    /// Evaluates the curve at parameter coordinate `x` (clamped at endpoints).
+    ///
+    /// Exact right-continuous semantics at vertical steps (`p0.x == p1.x`, `dx <= 0.0`):
+    /// coordinates strictly below `step_x` evaluate the incoming segment all the way up to
+    /// `next_down_f32(step_x)`, while `x == step_x` lands on the right-most knot value at `step_x`.
+    /// Uses exact sequential segment scanning so unsorted knot tables preserve identical semantics
+    /// regardless of knot count, returning exact authored knot values at exact knot coordinates
+    /// so sequential `eval` and binary-search `eval_sorted` agree bit-for-bit on sorted curves.
+    #[must_use]
+    pub fn eval(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        if !x.is_finite() {
+            return self.points[0].y;
+        }
+        if self.points.len() == 1 || x < self.points[0].x {
+            return self.points[0].y;
+        }
+        let last = self.points[self.points.len() - 1];
+        if x > last.x {
+            return last.y;
+        }
+        for i in 0..self.points.len() - 1 {
+            let p0 = self.points[i];
+            let p1 = self.points[i + 1];
+            let dx = p1.x - p0.x;
+            if dx <= 0.0 {
+                // Vertical step discontinuity at `p0.x == p1.x` (or non-increasing knot).
+                if x <= p1.x {
+                    // Advance past consecutive steps at the same coordinate so `x == step_x`
+                    // lands on the right-most knot value.
+                    if let Some(p2) = self.points.get(i + 2)
+                        && p2.x <= p1.x
+                        && x >= p0.x
+                    {
+                        continue;
+                    }
                     return if x < p0.x { p0.y } else { p1.y };
+                }
+                continue;
+            }
+            if x <= p1.x {
+                // If `x` sits exactly on `p1.x`, resolve any following vertical step or return
+                // the exact authored knot `p1.y` (avoiding `p0.y + (p1.y - p0.y)` rounding drift).
+                if x == p1.x {
+                    if let Some(p2) = self.points.get(i + 2)
+                        && p2.x <= p1.x
+                    {
+                        continue;
+                    }
+                    return p1.y;
+                }
+                if x == p0.x {
+                    return p0.y;
                 }
                 let t = ((x - p0.x) / dx).clamp(0.0, 1.0);
                 let u = apply_fmod_curve_shape(t, p0.shape, p0.point_type);
@@ -94,6 +215,197 @@ impl FmodCurve {
             }
         }
         last.y
+    }
+
+    /// Bisects the boundary between `eval(x) < target_y` and `eval(x) >= target_y` on a knot-free
+    /// monotone interval `[x_lo, x_hi]`, using `eval_sorted` when `sorted` is true and seeding a
+    /// verified closed-form bracket on linear (`shape == 0`) sorted segments.
+    #[must_use]
+    pub fn bisect_lower_x_for_y_with_hint(
+        &self,
+        x_lo: f32,
+        x_hi: f32,
+        target_y: f32,
+        sorted: bool,
+    ) -> (f32, f32) {
+        if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
+            return (x_lo, x_hi);
+        }
+        let eval_at = |x: f32| if sorted { self.eval_sorted(x) } else { self.eval(x) };
+        let y_lo = eval_at(x_lo);
+        let y_hi = eval_at(x_hi);
+        let increasing = y_hi >= y_lo;
+        if increasing {
+            if y_lo >= target_y {
+                return (x_lo, x_lo);
+            }
+            if y_hi < target_y {
+                return (x_hi, x_hi);
+            }
+        } else {
+            if y_hi >= target_y {
+                return (x_hi, x_hi);
+            }
+            if y_lo < target_y {
+                return (x_lo, x_lo);
+            }
+        }
+        let mut a = x_lo;
+        let mut b = x_hi;
+        // Closed-form verified seed on linear sorted segments: narrows `[a, b]` to ~8 ULPs in O(1)!
+        if sorted && self.points.len() >= 2 {
+            let hi = self.points.partition_point(|p| p.x <= x_lo);
+            if hi > 0 && hi < self.points.len() {
+                let p0 = self.points[hi - 1];
+                let p1 = self.points[hi];
+                let dx = p1.x - p0.x;
+                let dy = p1.y - p0.y;
+                if p0.x <= x_lo
+                    && x_hi <= p1.x
+                    && p0.shape.abs() < 1e-4
+                    && dx > 0.0
+                    && dy.abs() > 0.0
+                {
+                    let est = (p0.x + ((target_y - p0.y) / dy) * dx).clamp(x_lo, x_hi);
+                    let mut ca = est;
+                    let mut cb = est;
+                    for _ in 0..4 {
+                        ca = next_down_f32(ca).max(x_lo);
+                        cb = next_up_f32(cb).min(x_hi);
+                    }
+                    let yca = eval_at(ca);
+                    let ycb = eval_at(cb);
+                    let ok = if increasing {
+                        yca < target_y && ycb >= target_y
+                    } else {
+                        yca >= target_y && ycb < target_y
+                    };
+                    if ok {
+                        a = ca;
+                        b = cb;
+                    }
+                }
+            }
+        }
+        for _ in 0..48 {
+            let mid = a + 0.5 * (b - a);
+            if mid <= a || mid >= b {
+                break;
+            }
+            let ym = eval_at(mid);
+            let go_right = if increasing { ym < target_y } else { ym >= target_y };
+            if go_right {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        (a, b)
+    }
+
+    /// Bisects the boundary between `eval(x) <= target_y` and `eval(x) > target_y` on a knot-free
+    /// monotone interval `[x_lo, x_hi]`, using `eval_sorted` when `sorted` is true and seeding a
+    /// verified closed-form bracket on linear (`shape == 0`) sorted segments.
+    #[must_use]
+    pub fn bisect_upper_x_for_y_with_hint(
+        &self,
+        x_lo: f32,
+        x_hi: f32,
+        target_y: f32,
+        sorted: bool,
+    ) -> (f32, f32) {
+        if !x_lo.is_finite() || !x_hi.is_finite() || !target_y.is_finite() || x_lo >= x_hi {
+            return (x_lo, x_hi);
+        }
+        let eval_at = |x: f32| if sorted { self.eval_sorted(x) } else { self.eval(x) };
+        let y_lo = eval_at(x_lo);
+        let y_hi = eval_at(x_hi);
+        let increasing = y_hi >= y_lo;
+        if increasing {
+            if y_hi <= target_y {
+                return (x_hi, x_hi);
+            }
+            if y_lo > target_y {
+                return (x_lo, x_lo);
+            }
+        } else {
+            if y_lo <= target_y {
+                return (x_lo, x_lo);
+            }
+            if y_hi > target_y {
+                return (x_hi, x_hi);
+            }
+        }
+        let mut a = x_lo;
+        let mut b = x_hi;
+        if sorted && self.points.len() >= 2 {
+            let hi = self.points.partition_point(|p| p.x <= x_lo);
+            if hi > 0 && hi < self.points.len() {
+                let p0 = self.points[hi - 1];
+                let p1 = self.points[hi];
+                let dx = p1.x - p0.x;
+                let dy = p1.y - p0.y;
+                if p0.x <= x_lo
+                    && x_hi <= p1.x
+                    && p0.shape.abs() < 1e-4
+                    && dx > 0.0
+                    && dy.abs() > 0.0
+                {
+                    let est = (p0.x + ((target_y - p0.y) / dy) * dx).clamp(x_lo, x_hi);
+                    let mut ca = est;
+                    let mut cb = est;
+                    for _ in 0..4 {
+                        ca = next_down_f32(ca).max(x_lo);
+                        cb = next_up_f32(cb).min(x_hi);
+                    }
+                    let yca = eval_at(ca);
+                    let ycb = eval_at(cb);
+                    let ok = if increasing {
+                        yca <= target_y && ycb > target_y
+                    } else {
+                        yca > target_y && ycb <= target_y
+                    };
+                    if ok {
+                        a = ca;
+                        b = cb;
+                    }
+                }
+            }
+        }
+        for _ in 0..48 {
+            let mid = a + 0.5 * (b - a);
+            if mid <= a || mid >= b {
+                break;
+            }
+            let ym = eval_at(mid);
+            let go_right = if increasing { ym <= target_y } else { ym > target_y };
+            if go_right {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        (a, b)
+    }
+
+    /// Bisects the boundary between `self.eval(x) < target_y` and `self.eval(x) >= target_y`
+    /// on a knot-free monotone interval `[x_lo, x_hi]` (`x_lo <= a <= b <= x_hi`).
+    #[must_use]
+    pub fn bisect_lower_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+        self.bisect_lower_x_for_y_with_hint(x_lo, x_hi, target_y, self.is_sorted_x())
+    }
+
+    /// Bisects the boundary between `self.eval(x) <= target_y` and `self.eval(x) > target_y`
+    /// on a knot-free monotone interval `[x_lo, x_hi]` (`x_lo <= a <= b <= x_hi`).
+    #[must_use]
+    pub fn bisect_upper_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+        self.bisect_upper_x_for_y_with_hint(x_lo, x_hi, target_y, self.is_sorted_x())
+    }
+
+    /// Alias for [`Self::bisect_lower_x_for_y`].
+    #[must_use]
+    pub fn bisect_x_for_y(&self, x_lo: f32, x_hi: f32, target_y: f32) -> (f32, f32) {
+        self.bisect_lower_x_for_y(x_lo, x_hi, target_y)
     }
 }
 
@@ -137,25 +449,112 @@ pub struct FmodMap {
 }
 
 impl FmodMap {
+    /// True iff all map points have finite, non-decreasing input coordinates (eligible for
+    /// `O(log M)` [`Self::eval_sorted`]).
     #[must_use]
-    pub fn eval(&self, x: f32) -> f32 {
+    pub fn is_sorted_x(&self) -> bool {
         if self.points.is_empty() {
-            return x;
+            return true;
         }
-        if self.points.len() == 1 || x <= self.points[0].0 {
+        if !self.points[0].0.is_finite() {
+            return false;
+        }
+        self.points
+            .windows(2)
+            .all(|w| w[1].0.is_finite() && w[0].0 <= w[1].0)
+    }
+
+    /// Evaluates a verified non-decreasing transfer map in `O(log M)` time.
+    /// Callers must ensure [`Self::is_sorted_x`] is true.
+    #[must_use]
+    pub fn eval_sorted(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return if x.is_finite() { x } else { 0.0 };
+        }
+        if !x.is_finite() {
+            return self.points[0].1;
+        }
+        if self.points.len() == 1 || x < self.points[0].0 {
             return self.points[0].1;
         }
         let last = self.points[self.points.len() - 1];
         if x >= last.0 {
             return last.1;
         }
-        for w in self.points.windows(2) {
-            let (x0, y0) = w[0];
-            let (x1, y1) = w[1];
+        let hi = self.points.partition_point(|&(px, _)| px <= x);
+        if hi == 0 {
+            return self.points[0].1;
+        }
+        if hi >= self.points.len() {
+            return last.1;
+        }
+        let (x0, y0) = self.points[hi - 1];
+        let (x1, y1) = self.points[hi];
+        if x == x0 {
+            return y0;
+        }
+        let dx = x1 - x0;
+        if dx <= 0.0 {
+            return y0;
+        }
+        let t = ((x - x0) / dx).clamp(0.0, 1.0);
+        y0 + (y1 - y0) * t
+    }
+
+    /// Evaluates segment `i` (`points[i] -> points[i + 1]`) directly using the exact same
+    /// linear interpolation formula as [`Self::eval`].
+    #[inline]
+    #[must_use]
+    pub fn eval_segment(&self, i: usize, x: f32) -> f32 {
+        let (x0, y0) = self.points[i];
+        let (x1, y1) = self.points[i + 1];
+        let dx = x1 - x0;
+        let t = ((x - x0) / dx).clamp(0.0, 1.0);
+        y0 + (y1 - y0) * t
+    }
+
+    #[must_use]
+    pub fn eval(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return if x.is_finite() { x } else { 0.0 };
+        }
+        if !x.is_finite() {
+            return self.points[0].1;
+        }
+        if self.points.len() == 1 || x < self.points[0].0 {
+            return self.points[0].1;
+        }
+        let last = self.points[self.points.len() - 1];
+        if x > last.0 {
+            return last.1;
+        }
+        for i in 0..self.points.len() - 1 {
+            let (x0, y0) = self.points[i];
+            let (x1, y1) = self.points[i + 1];
+            let dx = x1 - x0;
+            if dx <= 0.0 {
+                if x <= x1 {
+                    if let Some(&(x2, _)) = self.points.get(i + 2)
+                        && x2 <= x1
+                        && x >= x0
+                    {
+                        continue;
+                    }
+                    return if x < x0 { y0 } else { y1 };
+                }
+                continue;
+            }
             if x <= x1 {
-                let dx = x1 - x0;
-                if dx.abs() < 1e-6 {
+                if x == x1 {
+                    if let Some(&(x2, _)) = self.points.get(i + 2)
+                        && x2 <= x1
+                    {
+                        continue;
+                    }
                     return y1;
+                }
+                if x == x0 {
+                    return y0;
                 }
                 let t = ((x - x0) / dx).clamp(0.0, 1.0);
                 return y0 + (y1 - y0) * t;
@@ -183,6 +582,124 @@ impl FmodBoundCurve {
             None => raw,
         }
     }
+
+    /// Computes the exact `f32`-reachable maximum of `self.eval(x)` over `x in [lo, hi]` with zero
+    /// allocations.
+    ///
+    /// Partitioning `[lo, hi]` at every curve knot separates continuous monotone segments from
+    /// vertical steps so intermediate values across a vertical step are never fabricated, while
+    /// ULP-adjacent one-sided limits (`next_up_f32` / `next_down_f32`) and per-segment `FmodMap`
+    /// knot bisection capture arbitrarily narrow ramps and transfer-map peaks exactly.
+    #[must_use]
+    pub fn max_in_range(&self, lo: f32, hi: f32) -> f32 {
+        if !lo.is_finite() || !hi.is_finite() {
+            return 0.0;
+        }
+        let (x_min, x_max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let is_sorted = self.curve.is_sorted_x();
+        let map_sorted = self.map.as_ref().is_some_and(FmodMap::is_sorted_x);
+        let eval_curve = |x: f32| {
+            if is_sorted {
+                self.curve.eval_sorted(x)
+            } else {
+                self.curve.eval(x)
+            }
+        };
+        let eval_bound = |x: f32| {
+            let raw = eval_curve(x);
+            match &self.map {
+                Some(m) if map_sorted => m.eval_sorted(raw),
+                Some(m) => m.eval(raw),
+                None => raw,
+            }
+        };
+        let mut best = f32::NEG_INFINITY;
+        let mut observe = |x: f32| {
+            let v = eval_bound(x);
+            if v.is_finite() {
+                best = best.max(v);
+            }
+        };
+
+        observe(x_min);
+        if x_min == x_max {
+            return if best.is_finite() { best } else { 0.0 };
+        }
+
+        let mut sorted_cursor = if is_sorted {
+            self.curve.points.partition_point(|p| p.x <= x_min)
+        } else {
+            0
+        };
+
+        let mut cur_bp = x_min;
+        loop {
+            let next_bp = if is_sorted {
+                while sorted_cursor < self.curve.points.len()
+                    && self.curve.points[sorted_cursor].x <= cur_bp
+                {
+                    sorted_cursor += 1;
+                }
+                if sorted_cursor < self.curve.points.len()
+                    && self.curve.points[sorted_cursor].x < x_max
+                {
+                    self.curve.points[sorted_cursor].x
+                } else {
+                    x_max
+                }
+            } else {
+                let mut nb = x_max;
+                for pt in &self.curve.points {
+                    if pt.x.is_finite() && pt.x > cur_bp && pt.x < nb {
+                        nb = pt.x;
+                    }
+                }
+                nb
+            };
+            let x_lo = next_up_f32(cur_bp);
+            let x_hi = next_down_f32(next_bp);
+            if x_lo <= x_hi {
+                observe(x_lo);
+                observe(x_hi);
+                if let Some(m) = &self.map {
+                    let y_lo = eval_curve(x_lo);
+                    let y_hi = eval_curve(x_hi);
+                    if y_lo.is_finite() && y_hi.is_finite() {
+                        let (ymin, ymax) = (y_lo.min(y_hi), y_lo.max(y_hi));
+                        if ymin < ymax {
+                            // Include `mx == ymin` and `mx == ymax` because a shaped curve can round
+                            // to an endpoint raw value on an entire flat plateau before its knot
+                            // (Sol R7 #3), hiding a map step right at `ymin` or `ymax`!
+                            for &(mx, _) in &m.points {
+                                if mx.is_finite() && mx >= ymin && mx <= ymax {
+                                    let (al, bl) = self.curve.bisect_lower_x_for_y_with_hint(
+                                        x_lo, x_hi, mx, is_sorted,
+                                    );
+                                    observe(next_down_f32(al).max(x_lo));
+                                    observe(al);
+                                    observe(bl);
+                                    observe(next_up_f32(bl).min(x_hi));
+                                    let (au, bu) = self.curve.bisect_upper_x_for_y_with_hint(
+                                        x_lo, x_hi, mx, is_sorted,
+                                    );
+                                    observe(next_down_f32(au).max(x_lo));
+                                    observe(au);
+                                    observe(bu);
+                                    observe(next_up_f32(bu).min(x_hi));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            observe(next_bp);
+            if next_bp >= x_max {
+                break;
+            }
+            cur_bp = next_bp;
+        }
+        if best.is_finite() { best } else { 0.0 }
+    }
 }
 
 /// One concrete FSB5 sample reference inside a `WAIT` or `MUIT` playlist.
@@ -202,6 +719,37 @@ pub struct FmodSampleRef {
 pub struct FmodGainPath {
     pub base_volume_db: f32,
     pub volume_db_curves: Vec<FmodBoundCurve>,
+}
+
+/// Send connection from a `GBUS`/`RBUS` pre-fader or post-fader effect slot to a target `RBUS`.
+#[derive(Debug, Clone)]
+pub struct FmodSendRoute {
+    pub target_bus: FmodGuid,
+    pub level_db: f32,
+    pub volume_db_curves: Vec<FmodBoundCurve>,
+}
+
+/// Ordered operation in a bus pre-fader or post-fader chain (preserves exact authored send
+/// position relative to DSP stages).
+#[derive(Debug, Clone)]
+pub enum FmodBusOp {
+    Dsp(FmodBusEffect),
+    Send(FmodSendRoute),
+}
+
+/// Executable audio bus node (`GBUS` track or `RBUS` return) preserving exact ordered pre-fader
+/// DSP/sends, fader gain/automation, and ordered post-fader DSP/sends.
+#[derive(Debug, Clone)]
+pub struct FmodBusNode {
+    pub guid: FmodGuid,
+    pub pre_ops: Vec<FmodBusOp>,
+    pub pre_effects: Vec<FmodBusEffect>,
+    pub pre_sends: Vec<FmodSendRoute>,
+    pub volume_db: f32,
+    pub volume_db_curves: Vec<FmodBoundCurve>,
+    pub post_ops: Vec<FmodBusOp>,
+    pub post_effects: Vec<FmodBusEffect>,
+    pub post_sends: Vec<FmodSendRoute>,
 }
 
 /// Flattened, evaluation-ready instrument voice inside an FMOD Studio event.
@@ -232,8 +780,33 @@ pub struct FmodLayerInstrument {
     /// Parallel track routing paths (`GBUS` dry fader and/or `SEFF` -> `RBUS` send chains).
     /// Their linear gains sum cleanly (`<= -79.5 dB` per path = muted).
     pub gain_paths: Vec<FmodGainPath>,
+    /// Target `GBUS` GUID authored on this instrument (zero GUID means direct route to `MBUS`).
+    pub output_bus: FmodGuid,
+    /// True when this instrument has an explicit authored `GBUS` routing graph; when true and
+    /// `gain_paths` is empty (all dry/send paths muted), playback outputs silence rather than unity.
+    pub has_authored_routing: bool,
     /// Pitch automation curves (`PROP pid == 1`, mapped to semitones, summed).
     pub pitch_semitone_curves: Vec<FmodBoundCurve>,
+}
+
+/// FMOD `FMOD_DSP_THREE_EQ_CROSSOVERSLOPE_TYPE` (`PMEF` int param 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThreeEqSlope {
+    #[default]
+    Slope12Db = 0,
+    Slope24Db = 1,
+    Slope48Db = 2,
+}
+
+impl ThreeEqSlope {
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Slope24Db,
+            2 => Self::Slope48Db,
+            _ => Self::Slope12Db,
+        }
+    }
 }
 
 /// Decoded FMOD Core bus DSP effect parameters parsed from `LIST[BEFX]/LIST[BEFF]`
@@ -304,7 +877,7 @@ pub enum FmodDspEffectKind {
         high_gain_db: f32,
         low_crossover_hz: f32,
         high_crossover_hz: f32,
-        slope_24db: bool,
+        slope: ThreeEqSlope,
     },
     /// `FMOD_DSP_TYPE_CONVOLUTIONREVERB` (32): IR convolution reverb metadata.
     ConvolutionReverb {
@@ -335,6 +908,14 @@ pub struct FmodEventGraph {
     pub instruments: Vec<FmodLayerInstrument>,
     /// Active (non-bypassed) DSP bus effects along this event's `MBUS` and `IBUS` mixer chain.
     pub bus_effects: Vec<FmodBusEffect>,
+    /// Per-track `GBUS` routing nodes referenced by this event's instruments.
+    pub track_buses: Vec<FmodBusNode>,
+    /// Reachable `RBUS` return buses referenced by track/return sends (in topological send order).
+    pub return_buses: Vec<FmodBusNode>,
+    /// Event master (`MBUS`) pre-fader DSP effects.
+    pub master_pre_effects: Vec<FmodBusEffect>,
+    /// Event master (`MBUS`) post-fader + ancestor `IBUS` DSP effects.
+    pub master_post_effects: Vec<FmodBusEffect>,
 }
 
 /// Complete parsed FMOD Studio bank (FSB5 sound headers + `RIFF/FEV` Studio project graph + strings).
@@ -977,10 +1558,26 @@ pub struct ResolvedFmodBank {
     pub master_volume: f32,
 }
 
+/// Parses an optional RBR car slot index from strings like `"slot-6"` or `"Car06"`.
+fn parse_slot_hint(text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("slot-")
+        .or_else(|| lower.strip_prefix("slot_"))
+        .or_else(|| lower.strip_prefix("car"))
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return rest.parse::<usize>().ok();
+    }
+    None
+}
+
 /// Resolves the authentic RSF `AudioFMOD/*.bank` for `car_name` (and optional car directory name).
 ///
 /// Resolution priority:
-/// 1. Explicit `AudioFMOD/AudioFMOD.ini` override (`enableFMOD=true`, `[CarXX]` if present — future slot use)
+/// 1. Explicit `AudioFMOD/AudioFMOD.ini` override (`enableFMOD=true`, `[CarXX]` `bankName` & `masterVolume`)
 /// 2. Exact / best match against `AudioFMOD/readme.*.txt`'s `NGP car` / `NGP cars` declarations
 /// 3. Normalized token matching against `AudioFMOD/*.bank` filenames (preferring standard over `_broken_exhaust`)
 #[must_use]
@@ -989,12 +1586,33 @@ pub fn resolve_fmod_bank_for_car(
     car_name: &str,
     car_folder: Option<&str>,
 ) -> Option<ResolvedFmodBank> {
+    let inferred_slot = parse_slot_hint(car_name).or_else(|| car_folder.and_then(parse_slot_hint));
+    resolve_fmod_bank_for_car_slot(game_root, inferred_slot, car_name, car_folder)
+}
+
+/// Resolves the RSF `AudioFMOD/*.bank` honoring explicit `[CarXX]` overrides and `masterVolume`
+/// from `AudioFMOD/AudioFMOD.ini` (`ngpfmod_daemon_x64:0x1400085a0`, `0x14000b430`).
+///
+/// Provenance: ngpfmod_daemon_x64:0x1400085a0, ngpfmod_daemon_x64:0x14000b430
+#[must_use]
+pub fn resolve_fmod_bank_for_car_slot(
+    game_root: &Path,
+    car_slot: Option<usize>,
+    car_name: &str,
+    car_folder: Option<&str>,
+) -> Option<ResolvedFmodBank> {
     let fmod_dir = game_root.join("AudioFMOD");
     if !fmod_dir.is_dir() {
         return None;
     }
 
-    // Respect `AudioFMOD/AudioFMOD.ini` if explicitly disabled (`enableFMOD=false`).
+    let effective_slot = car_slot
+        .or_else(|| parse_slot_hint(car_name))
+        .or_else(|| car_folder.and_then(parse_slot_hint));
+
+    // Parse `AudioFMOD/AudioFMOD.ini` for `enableFMOD` and optional `[CarXX]` `bankName`/`masterVolume`.
+    let mut override_bank_name: Option<String> = None;
+    let mut master_volume = 1.0f32;
     let ini_path = fmod_dir.join("AudioFMOD.ini");
     if ini_path.is_file()
         && let Ok(bytes) = fs::read(&ini_path)
@@ -1004,6 +1622,22 @@ pub fn resolve_fmod_bank_for_car(
             && (val.eq_ignore_ascii_case("false") || val == "0")
         {
             return None;
+        }
+        if let Some(slot) = effective_slot {
+            let section = format!("Car{slot:02}");
+            if let Some(vol_str) = doc.get(&section, "masterVolume")
+                && let Ok(v) = vol_str.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                // `NgpFmodDaemon.exe` (`0x14000b430`): clamps `< 0.0` to `0.0`, preserving explicit `0.0` mute.
+                master_volume = v.max(0.0);
+            }
+            if let Some(bn) = doc.get(&section, "bankName") {
+                let clean = bn.trim().trim_matches('"');
+                if !clean.is_empty() {
+                    override_bank_name = Some(clean.to_string());
+                }
+            }
         }
     }
 
@@ -1020,6 +1654,52 @@ pub fn resolve_fmod_bank_for_car(
         bank_files.push((stem, p));
     }
     bank_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Priority 1: explicit `[CarXX] bankName=...` override ahead of name heuristics.
+    if let Some(raw_override) = override_bank_name {
+        let stripped = raw_override
+            .strip_suffix(".bank")
+            .or_else(|| raw_override.strip_suffix(".BANK"))
+            .unwrap_or(&raw_override);
+        if let Some((stem, bank_path)) = bank_files
+            .iter()
+            .find(|(stem, _)| stem.eq_ignore_ascii_case(stripped))
+        {
+            let bank_name = format!("{stem}.bank");
+            let strings_candidate = fmod_dir.join(format!("{stem}.strings.bank"));
+            let strings_path = strings_candidate.is_file().then_some(strings_candidate);
+            return Some(ResolvedFmodBank {
+                bank_name,
+                bank_path: bank_path.clone(),
+                strings_path,
+                master_volume,
+            });
+        }
+        // Also support direct relative path under `AudioFMOD/`.
+        let direct_path = fmod_dir.join(if raw_override.to_ascii_lowercase().ends_with(".bank") {
+            raw_override.clone()
+        } else {
+            format!("{raw_override}.bank")
+        });
+        if direct_path.is_file() {
+            let bank_name = direct_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("{stripped}.bank"));
+            let stem = bank_name
+                .strip_suffix(".bank")
+                .or_else(|| bank_name.strip_suffix(".BANK"))
+                .unwrap_or(stripped);
+            let strings_candidate = fmod_dir.join(format!("{stem}.strings.bank"));
+            let strings_path = strings_candidate.is_file().then_some(strings_candidate);
+            return Some(ResolvedFmodBank {
+                bank_name,
+                bank_path: direct_path,
+                strings_path,
+                master_volume,
+            });
+        }
+    }
 
     let query_tokens = extract_car_tokens(car_name, car_folder);
     if query_tokens.is_empty() {
@@ -1151,7 +1831,7 @@ pub fn resolve_fmod_bank_for_car(
         bank_name,
         bank_path,
         strings_path,
-        master_volume: 1.0,
+        master_volume,
     })
 }
 
@@ -1580,22 +2260,27 @@ fn resolve_event(
     let (pmlo_items, after_pmlos) = read_packed_fixed_array(evtb, 93)?;
 
     // Accumulate the FMOD Studio mixer routing chain (`IBUS` -> `bus:/internal/engine_int` -> `bus:/internal` -> `bus:/`)
-    // and collect active DSP bus effects (`MBUS` + mixer chain).
+    // and preserve separate `MBUS` pre-fader and post-fader + `IBUS` DSP chains.
     let mut mixer_bus_volume_db = 0.0f32;
     let mut event_bus_effects: Vec<FmodBusEffect> = Vec::new();
-    let mut push_bus_effects = |b: &RawBus| {
-        for eg in b.pre_effects.iter().chain(b.post_effects.iter()) {
+    let mut master_pre_effects: Vec<FmodBusEffect> = Vec::new();
+    let mut master_post_effects: Vec<FmodBusEffect> = Vec::new();
+    let collect_effects = |ids: &[FmodGuid], dst: &mut Vec<FmodBusEffect>| {
+        for eg in ids {
             if let Some(eff) = bus_effects_map.get(eg)
                 && !eff.bypassed
                 && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
-                && !event_bus_effects.iter().any(|existing| existing.guid == eff.guid)
+                && !dst.iter().any(|existing| existing.guid == eff.guid)
             {
-                event_bus_effects.push(eff.clone());
+                dst.push(eff.clone());
             }
         }
     };
     if let Some(mb) = buses.get(&mbus_g) {
-        push_bus_effects(mb);
+        collect_effects(&mb.pre_effects, &mut master_pre_effects);
+        collect_effects(&mb.post_effects, &mut master_post_effects);
+        collect_effects(&mb.pre_effects, &mut event_bus_effects);
+        collect_effects(&mb.post_effects, &mut event_bus_effects);
     }
     let mut cur_bus = ibus_g;
     for _ in 0..8 {
@@ -1606,7 +2291,10 @@ fn resolve_event(
             break;
         };
         mixer_bus_volume_db += b.volume_db;
-        push_bus_effects(b);
+        collect_effects(&b.pre_effects, &mut master_post_effects);
+        collect_effects(&b.post_effects, &mut master_post_effects);
+        collect_effects(&b.pre_effects, &mut event_bus_effects);
+        collect_effects(&b.post_effects, &mut event_bus_effects);
         cur_bus = b.parent_guid;
     }
 
@@ -1732,13 +2420,185 @@ fn resolve_event(
         }
     }
 
+    // Build executable per-track (`GBUS`) and reachable return (`RBUS`) routing graphs preserving
+    // exact authored pre/post-fader DSP & send ordering, with topological return scheduling.
+    let build_bus_node = |g: FmodGuid, raw: &RawBus| -> FmodBusNode {
+        let mut pre_ops = Vec::new();
+        let mut pre_effects = Vec::new();
+        let mut pre_sends = Vec::new();
+        for eg in &raw.pre_effects {
+            if let Some(eff) = bus_effects_map.get(eg)
+                && !eff.bypassed
+                && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
+            {
+                pre_ops.push(FmodBusOp::Dsp(eff.clone()));
+                pre_effects.push(eff.clone());
+            } else if let Some(seff) = seffs.get(eg) {
+                let route = FmodSendRoute {
+                    target_bus: seff.target_rbus,
+                    level_db: seff.level_db,
+                    volume_db_curves: seff.props.volume_db_curves.clone(),
+                };
+                pre_ops.push(FmodBusOp::Send(route.clone()));
+                pre_sends.push(route);
+            }
+        }
+        let mut post_ops = Vec::new();
+        let mut post_effects = Vec::new();
+        let mut post_sends = Vec::new();
+        for eg in &raw.post_effects {
+            if let Some(eff) = bus_effects_map.get(eg)
+                && !eff.bypassed
+                && !matches!(eff.kind, FmodDspEffectKind::Other { .. })
+            {
+                post_ops.push(FmodBusOp::Dsp(eff.clone()));
+                post_effects.push(eff.clone());
+            } else if let Some(seff) = seffs.get(eg) {
+                let route = FmodSendRoute {
+                    target_bus: seff.target_rbus,
+                    level_db: seff.level_db,
+                    volume_db_curves: seff.props.volume_db_curves.clone(),
+                };
+                post_ops.push(FmodBusOp::Send(route.clone()));
+                post_sends.push(route);
+            }
+        }
+        FmodBusNode {
+            guid: g,
+            pre_ops,
+            pre_effects,
+            pre_sends,
+            volume_db: raw.volume_db,
+            volume_db_curves: raw.props.volume_db_curves.clone(),
+            post_ops,
+            post_effects,
+            post_sends,
+        }
+    };
+
+    let mut track_buses: Vec<FmodBusNode> = Vec::new();
+    let mut track_seen: std::collections::HashSet<FmodGuid> = std::collections::HashSet::new();
+    for inst in &instruments {
+        let g = inst.output_bus;
+        if !g.is_zero()
+            && track_seen.insert(g)
+            && let Some(raw) = buses.get(&g)
+        {
+            track_buses.push(build_bus_node(g, raw));
+        }
+    }
+
+    // Discover all reachable `RBUS` return buses, then sort them in dependency (topological) order
+    // via Kahn's algorithm so upstream return `A` always precedes downstream target `B` (`A -> B`).
+    let mut raw_returns: Vec<FmodBusNode> = Vec::new();
+    let mut return_seen: std::collections::HashSet<FmodGuid> = std::collections::HashSet::new();
+    let mut frontier: std::collections::VecDeque<(FmodGuid, usize)> =
+        std::collections::VecDeque::new();
+    for tb in &track_buses {
+        for s in tb.pre_sends.iter().chain(tb.post_sends.iter()) {
+            if !s.target_bus.is_zero() && return_seen.insert(s.target_bus) {
+                frontier.push_back((s.target_bus, 0));
+            }
+        }
+    }
+    while let Some((rg, depth)) = frontier.pop_front() {
+        if depth >= 6 || raw_returns.len() >= 32 {
+            continue;
+        }
+        if let Some(raw) = buses.get(&rg) {
+            let node = build_bus_node(rg, raw);
+            for s in node.pre_sends.iter().chain(node.post_sends.iter()) {
+                if !s.target_bus.is_zero() && return_seen.insert(s.target_bus) {
+                    frontier.push_back((s.target_bus, depth + 1));
+                }
+            }
+            raw_returns.push(node);
+        }
+    }
+    let return_buses = topological_sort_returns(raw_returns);
+
     Some(FmodEventGraph {
         guid,
         path,
         fluctuation_length_s,
         instruments,
         bus_effects: event_bus_effects,
+        track_buses,
+        return_buses,
+        master_pre_effects,
+        master_post_effects,
     })
+}
+
+/// Topologically sorts reachable `RBUS` return nodes via Kahn's algorithm so any acyclic send
+/// `A -> B` schedules `A` strictly before `B`, deterministically preserving discovery order on ties
+/// and gracefully breaking cycles if a malformed bank contains one.
+pub fn topological_sort_returns(returns: Vec<FmodBusNode>) -> Vec<FmodBusNode> {
+    let n = returns.len();
+    if n <= 1 {
+        return returns;
+    }
+    let idx_of: HashMap<FmodGuid, usize> = returns
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.guid, i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg = vec![0usize; n];
+    for (u, node) in returns.iter().enumerate() {
+        let mut targets: Vec<usize> = Vec::new();
+        for op in node.pre_ops.iter().chain(node.post_ops.iter()) {
+            if let FmodBusOp::Send(s) = op
+                && let Some(&v) = idx_of.get(&s.target_bus)
+                && v != u
+                && !targets.contains(&v)
+            {
+                targets.push(v);
+            }
+        }
+        // Also inspect legacy `pre_sends`/`post_sends` for callers constructing nodes without `pre_ops`.
+        for s in node.pre_sends.iter().chain(node.post_sends.iter()) {
+            if let Some(&v) = idx_of.get(&s.target_bus)
+                && v != u
+                && !targets.contains(&v)
+            {
+                targets.push(v);
+            }
+        }
+        for v in targets {
+            adj[u].push(v);
+            in_deg[v] += 1;
+        }
+    }
+
+    let mut ready: std::collections::VecDeque<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut emitted = vec![false; n];
+    while let Some(u) = ready.pop_front() {
+        if emitted[u] {
+            continue;
+        }
+        emitted[u] = true;
+        order.push(u);
+        for &v in &adj[u] {
+            in_deg[v] = in_deg[v].saturating_sub(1);
+            if in_deg[v] == 0 && !emitted[v] {
+                ready.push_back(v);
+            }
+        }
+    }
+    // Append any remaining cyclic nodes in deterministic original order.
+    for (i, &done) in emitted.iter().enumerate() {
+        if !done {
+            order.push(i);
+        }
+    }
+
+    let mut slots: Vec<Option<FmodBusNode>> = returns.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|i| slots[i].take())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1909,7 +2769,7 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8]) -> Option<FmodBusEffect> {
             high_gain_db: f(2, 0.0).clamp(-80.0, 10.0),
             low_crossover_hz: f(3, 400.0).clamp(10.0, 22_000.0),
             high_crossover_hz: f(4, 4000.0).clamp(10.0, 22_000.0),
-            slope_24db: i(5, 0) != 0,
+            slope: ThreeEqSlope::from_raw(i(5, 0)),
         },
         32 => FmodDspEffectKind::ConvolutionReverb {
             ir_bytes_len: dlen(0),
@@ -2122,6 +2982,8 @@ fn build_layer_instrument(
         fade_curves,
         volume_db_curves,
         gain_paths,
+        output_bus: output_gbus,
+        has_authored_routing: !output_gbus.is_zero(),
         pitch_semitone_curves,
     }
 }
@@ -2199,5 +3061,238 @@ mod tests {
         let p_dup = make_path(0.0, 0, None);
         let deduped = deduplicate_gain_paths(vec![p_linear, p_shaped, p_scurve, p_mapped, p_dup]);
         assert_eq!(deduped.len(), 4, "distinct curve shapes/types/maps must be preserved while true duplicate collapses");
+    }
+
+    #[test]
+    fn interior_duplicate_knot_steps_and_three_eq_slope_roundtrip() {
+        let curve = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                FmodCurvePoint { x: 2.0, y: 1.0, shape: 0.0, point_type: 0 },
+            ],
+        };
+        assert!((curve.eval(0.5) - 0.0).abs() < 1e-5);
+        assert!((curve.eval(1.0 - 1e-4) - 0.0).abs() < 1e-3);
+        assert!((curve.eval(1.0) - 1.0).abs() < 1e-5, "interior step at x=1.0 must take upper value");
+        assert!((curve.eval(1.0 + 1e-4) - 1.0).abs() < 1e-3);
+        assert!((curve.eval(1.5) - 1.0).abs() < 1e-5);
+        assert!(curve.eval(f32::NAN).is_finite());
+
+        let map = FmodMap {
+            points: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0)],
+        };
+        assert!((map.eval(0.5) - 0.0).abs() < 1e-5);
+        assert!((map.eval(1.0 - 1e-4) - 0.0).abs() < 1e-3);
+        assert!((map.eval(1.0) - 1.0).abs() < 1e-5, "FmodMap interior step at x=1.0 must take upper value");
+        assert!((map.eval(1.0 + 1e-4) - 1.0).abs() < 1e-3);
+        assert!((map.eval(1.5) - 1.0).abs() < 1e-5);
+        assert!(map.eval(f32::NAN).is_finite());
+
+        assert_eq!(ThreeEqSlope::from_raw(0), ThreeEqSlope::Slope12Db);
+        assert_eq!(ThreeEqSlope::from_raw(1), ThreeEqSlope::Slope24Db);
+        assert_eq!(ThreeEqSlope::from_raw(2), ThreeEqSlope::Slope48Db);
+        assert_eq!(parse_slot_hint("slot-6"), Some(6));
+        assert_eq!(parse_slot_hint("Car03"), Some(3));
+        assert_eq!(parse_slot_hint("Subaru Impreza"), None);
+
+        // Sol R6 #4a: Vertical `0 -> 1` step NEVER reaches a transfer-map peak at `0.5`!
+        let stepped_mapped = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![(0.0, -80.0), (0.5, 0.0), (1.0, -80.0)],
+            }),
+        };
+        assert!(
+            (stepped_mapped.max_in_range(0.0, 1500.0) - (-80.0)).abs() < 1e-4,
+            "stepped 0->1 curve must NOT include unreachable map peak at 0.5, got {}",
+            stepped_mapped.max_in_range(0.0, 1500.0)
+        );
+
+        // Positive control: continuous `0 -> 1` ramp DOES reach the map peak at `0.5` (`0 dB`)!
+        let continuous_mapped = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![(0.0, -80.0), (0.5, 0.0), (1.0, -80.0)],
+            }),
+        };
+        assert!(
+            continuous_mapped.max_in_range(0.0, 1500.0).abs() < 1e-3,
+            "continuous 0->1 ramp must find map peak 0.0 dB at raw=0.5, got {}",
+            continuous_mapped.max_in_range(0.0, 1500.0)
+        );
+
+        // Sol R6 #5: Narrow ramp `(0.99995, -80) -> (1.0, 0)` before vertical step `(1.0, -80)`
+        // MUST report its reachable left-limit near `0 dB` (NOT `-80 dB`!).
+        let narrow_ramp = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 0.99995, y: -80.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: -80.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let nr_max = narrow_ramp.max_in_range(0.0, 1500.0);
+        assert!(
+            nr_max > -0.5,
+            "narrow ramp left-limit before vertical step must be near 0 dB, got {nr_max}"
+        );
+
+        // Continuous ramp + narrow ramp-to-step INSIDE FmodMap at `0.5`!
+        let mapped_narrow_step = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![
+                    (0.0, -80.0),
+                    (0.49995, -80.0),
+                    (0.5, 0.0),
+                    (0.5, -80.0),
+                    (1.0, -80.0),
+                ],
+            }),
+        };
+        assert!(
+            mapped_narrow_step.max_in_range(0.0, 1500.0) > -0.5,
+            "narrow ramp-to-step inside FmodMap must be detected, got {}",
+            mapped_narrow_step.max_in_range(0.0, 1500.0)
+        );
+
+        // Sol R7 #3: Shaped `0 -> 1` curve rounds to `1.0` on a plateau before its final knot,
+        // while `FmodMap` ramps up right below `1.0` and steps down at `1.0`!
+        let shaped_plateau_step = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: -1.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![
+                    (0.0, -80.0),
+                    (0.999_9, -80.0),
+                    (1.0, 0.0),
+                    (1.0, -80.0),
+                ],
+            }),
+        };
+        assert!(
+            shaped_plateau_step.max_in_range(0.0, 1500.0) > -0.1,
+            "R7 #3 shaped curve rounding to 1.0 early must detect map step at mx == ymax, got {}",
+            shaped_plateau_step.max_in_range(0.0, 1500.0)
+        );
+        // Even an ultra-narrow 17-ULP ramp `(0.999_999, -80) -> (1.0, 0)` hits exact `-80/17 = -4.706 dB`!
+        let shaped_ultra_narrow = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: shaped_plateau_step.curve.clone(),
+            map: Some(FmodMap {
+                points: vec![
+                    (0.0, -80.0),
+                    (0.999_999, -80.0),
+                    (1.0, 0.0),
+                    (1.0, -80.0),
+                ],
+            }),
+        };
+        assert!(
+            (shaped_ultra_narrow.max_in_range(0.0, 1500.0) - (-4.705_88)).abs() < 0.05,
+            "17-ULP map ramp before plateau must hit exact -4.706 dB maximum, got {}",
+            shaped_ultra_narrow.max_in_range(0.0, 1500.0)
+        );
+        // Symmetric `mx == ymin` plateau case (convex `shape = +1.0` rounding to `0.0` near x = 0):
+        let shaped_ymin_step = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 1.0, point_type: 0 },
+                    FmodCurvePoint { x: 500.0, y: 1.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![
+                    (0.0, -80.0),
+                    (0.0, 0.0),
+                    (1e-6, -80.0),
+                    (1.0, -80.0),
+                ],
+            }),
+        };
+        assert!(
+            shaped_ymin_step.max_in_range(0.0, 1500.0) > -1.0,
+            "symmetric mx == ymin plateau must detect map peak just above 0.0, got {}",
+            shaped_ymin_step.max_in_range(0.0, 1500.0)
+        );
+
+        // Sol R8 #4: Unsorted 9-knot curve and map MUST match the 8-knot sequential scan (`0.0` at `x=3.0`)!
+        let unsorted_pts = [
+            (0.0f32, 0.0f32),
+            (4.0, 0.0),
+            (2.0, 1.0),
+            (6.0, 1.0),
+            (7.0, 1.0),
+            (8.0, 1.0),
+            (9.0, 1.0),
+            (10.0, 1.0),
+            (11.0, 1.0),
+        ];
+        let unsorted_curve = FmodCurve {
+            points: unsorted_pts
+                .iter()
+                .map(|&(x, y)| FmodCurvePoint { x, y, shape: 0.0, point_type: 0 })
+                .collect(),
+        };
+        let unsorted_map = FmodMap {
+            points: unsorted_pts.to_vec(),
+        };
+        assert!(!unsorted_curve.is_sorted_x());
+        assert!(!unsorted_map.is_sorted_x());
+        assert_eq!(unsorted_curve.eval(3.0), 0.0);
+        assert_eq!(unsorted_map.eval(3.0), 0.0);
+
+        // Sol R9 `SORTED_KNOT`: sequential `eval` and binary-search `eval_sorted` MUST agree
+        // bit-for-bit with exact authored knot values (avoiding `p0.y + (p1.y - p0.y)` drift!).
+        let knot_curve = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: next_down_f32(0.25), shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 2.0, y: 0.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: Some(FmodMap {
+                points: vec![(0.0, -80.0), (0.25, -80.0), (0.25, 0.0), (1.0, 0.0)],
+            }),
+        };
+        assert_eq!(knot_curve.curve.eval(1.0), next_down_f32(0.25));
+        assert_eq!(knot_curve.curve.eval_sorted(1.0), next_down_f32(0.25));
+        assert_eq!(knot_curve.eval(1.0), -80.0);
+        assert_eq!(knot_curve.max_in_range(1.0, 1.0), -80.0);
     }
 }

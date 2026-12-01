@@ -135,7 +135,13 @@ pub fn simulate_rpl_deterministically(
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
 
     // Frame 0 initial pose
-    let mut last_sampled_fp = push_replay_sample(&mut frames, &mut hash, &sim, CarInputs::default(), 0.0);
+    let mut last_sampled_fp = push_replay_sample(
+        &mut frames,
+        &mut hash,
+        &sim,
+        CarInputs::default(),
+        0.0,
+    );
 
     let mut input_frames_simulated = 0usize;
     let mut physics_steps_simulated = 0usize;
@@ -191,7 +197,13 @@ pub fn simulate_rpl_deterministically(
                 max_speed_kmh = max_speed_kmh.max(sim.state.speed_kmh);
                 if physics_steps_simulated.is_multiple_of(sample_stride_steps) {
                     let t_s = physics_steps_simulated as f32 * FIXED_DT;
-                    last_sampled_fp = push_replay_sample(&mut frames, &mut hash, &sim, car_in, t_s);
+                    last_sampled_fp = push_replay_sample(
+                        &mut frames,
+                        &mut hash,
+                        &sim,
+                        car_in,
+                        t_s,
+                    );
                 }
             }
 
@@ -203,7 +215,13 @@ pub fn simulate_rpl_deterministically(
     let last_t = frames.last().map_or(0.0, |f| f.time_s);
     let final_fp = sim.state.fingerprint();
     if (duration_s - last_t).abs() > 1e-4 || final_fp != last_sampled_fp {
-        push_replay_sample(&mut frames, &mut hash, &sim, CarInputs::default(), duration_s);
+        push_replay_sample(
+            &mut frames,
+            &mut hash,
+            &sim,
+            CarInputs::default(),
+            duration_s,
+        );
     }
 
     let recording = ReplayRecording {
@@ -293,6 +311,7 @@ fn push_replay_sample(
         .iter()
         .find(|w| w.grounded)
         .map_or(0, |w| w.surface_id);
+    let wheel_grounded = std::array::from_fn(|i| st.wheels[i].grounded);
     let frame = ReplayFrame {
         time_s,
         car_origin_phys: st.car_origin_phys.to_array(),
@@ -301,12 +320,13 @@ fn push_replay_sample(
         engine_rpm: st.engine_rpm,
         gear_idx: st.gear_idx.min(255) as u8,
         surface_id,
+        flags: ReplayFrame::pack_flags(wheel_grounded, true),
         throttle: inputs.throttle,
         brake: inputs.brake,
         steer: inputs.steer,
         handbrake: inputs.handbrake,
         wheel_steer: std::array::from_fn(|i| st.wheels[i].steer_angle),
-        wheel_spin: std::array::from_fn(|i| st.wheels[i].spin_angle),
+        wheel_spin: std::array::from_fn(|i| st.wheels[i].unwrapped_spin_angle),
         wheel_jounce: std::array::from_fn(|i| st.wheels[i].visual_jounce_z),
     };
     let fp = st.fingerprint();

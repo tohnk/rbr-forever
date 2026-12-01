@@ -1667,22 +1667,26 @@ pub struct SoundMusicConfig {
     pub prize_ceremony_track: String,
     pub replay_random: bool,
     pub replay_tracks: Vec<String>,
+    /// Numbered `MusicN` replay tracks preserved with their exact numeric slot (`RBR!0x004b4760`).
+    pub replay_numbered_tracks: Vec<(u32, String)>,
 }
 
 impl Default for SoundMusicConfig {
     fn default() -> Self {
+        let numbered = vec![
+            (0, "Audio/Music/ba.ogg".to_string()),
+            (20, "Audio/Music/cy.ogg".to_string()),
+            (40, "Audio/Music/go.ogg".to_string()),
+            (60, "Audio/Music/creep.ogg".to_string()),
+            (80, "Audio/Music/gt.ogg".to_string()),
+        ];
         Self {
             frontend_track: "Audio/Music/ba.ogg".to_string(),
             service_park_track: "Audio/Music/sp.ogg".to_string(),
             prize_ceremony_track: "Audio/Music/ba.ogg".to_string(),
             replay_random: true,
-            replay_tracks: vec![
-                "Audio/Music/ba.ogg".to_string(),
-                "Audio/Music/cy.ogg".to_string(),
-                "Audio/Music/go.ogg".to_string(),
-                "Audio/Music/creep.ogg".to_string(),
-                "Audio/Music/gt.ogg".to_string(),
-            ],
+            replay_tracks: numbered.iter().map(|(_, p)| p.clone()).collect(),
+            replay_numbered_tracks: numbered,
         }
     }
 }
@@ -1716,19 +1720,91 @@ impl SoundMusicConfig {
                 out.replay_random = r.eq_ignore_ascii_case("true") || r.trim() == "1";
             }
             let mut tracks = Vec::new();
+            let mut numbered = Vec::new();
             for (k, v) in sec.iter() {
-                if k.to_ascii_lowercase().starts_with("music") {
+                let klow = k.to_ascii_lowercase();
+                if let Some(suffix) = klow.strip_prefix("music") {
                     let clean = norm(v.trim_matches('"'));
-                    if !clean.is_empty() && !tracks.contains(&clean) {
-                        tracks.push(clean);
+                    if !clean.is_empty() {
+                        if let Ok(slot) = suffix.parse::<u32>() {
+                            numbered.push((slot, clean.clone()));
+                        }
+                        if !tracks.contains(&clean) {
+                            tracks.push(clean);
+                        }
                     }
                 }
             }
             if !tracks.is_empty() {
                 out.replay_tracks = tracks;
             }
+            if !numbered.is_empty() {
+                numbered.sort_by_key(|(slot, _)| *slot);
+                numbered.dedup_by_key(|(slot, _)| *slot);
+                out.replay_numbered_tracks = numbered;
+            }
         }
         out
+    }
+
+    /// Selects a replay track using retail `RBR!0x004b4760` semantics:
+    /// - When `replay_random` is true, starts at `seed % 100`; otherwise uses `stage_slot % 100`.
+    /// - Scans forward mod 100 across numbered `MusicN` keys, skipping `prev_track` when another
+    ///   distinct track exists.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b4760
+    #[must_use]
+    pub fn select_replay_track(
+        &self,
+        stage_slot: u32,
+        random_seed: u32,
+        prev_track: Option<&str>,
+    ) -> Option<&str> {
+        if !self.replay_numbered_tracks.is_empty() {
+            let start = if self.replay_random {
+                random_seed % 100
+            } else {
+                stage_slot % 100
+            };
+            let mut fallback: Option<&str> = None;
+            for step in 0..100u32 {
+                let slot = (start + step) % 100;
+                if let Some((_, path)) = self
+                    .replay_numbered_tracks
+                    .iter()
+                    .find(|(idx, _)| *idx == slot)
+                {
+                    if fallback.is_none() {
+                        fallback = Some(path.as_str());
+                    }
+                    if prev_track.is_none_or(|p| !p.eq_ignore_ascii_case(path)) {
+                        return Some(path.as_str());
+                    }
+                }
+            }
+            if fallback.is_some() {
+                return fallback;
+            }
+            return self
+                .replay_numbered_tracks
+                .first()
+                .map(|(_, p)| p.as_str());
+        }
+        if self.replay_tracks.is_empty() {
+            return None;
+        }
+        let idx = if self.replay_random {
+            (random_seed as usize) % self.replay_tracks.len()
+        } else {
+            (stage_slot as usize) % self.replay_tracks.len()
+        };
+        for offset in 0..self.replay_tracks.len() {
+            let candidate = &self.replay_tracks[(idx + offset) % self.replay_tracks.len()];
+            if prev_track.is_none_or(|p| !p.eq_ignore_ascii_case(candidate)) {
+                return Some(candidate.as_str());
+            }
+        }
+        self.replay_tracks.get(idx).map(String::as_str)
     }
 
     /// Loads `Audio/Sound.ini` from `game_root`, falling back cleanly to retail defaults.
@@ -2045,5 +2121,46 @@ AmbientRed = 0.4
             assert!(snd.service_park_track.ends_with("sp.ogg"));
             assert!(snd.replay_tracks.len() >= 3);
         }
+    }
+
+    #[test]
+    fn sound_music_config_preserves_numbered_replay_tracks_and_deterministic_selection() {
+        let doc = IniDoc::parse_str(
+            r#"
+[MUSICPC::FRONTEND]
+Music = Audio\Music\ba.ogg
+[MUSICPC::SERVICEPARK]
+Music = Audio\Music\sp.ogg
+[MUSICPC::REPLAY]
+Random = 1
+Music0 = Audio\Music\ba.ogg
+Music1 = Audio\Music\rp1.ogg
+Music2 = Audio\Music\rp2.ogg
+"#,
+        );
+        let cfg = SoundMusicConfig::from_ini(&doc);
+        assert!(cfg.replay_random);
+        assert_eq!(cfg.replay_numbered_tracks.len(), 3);
+        assert_eq!(cfg.replay_numbered_tracks[0].0, 0);
+        assert_eq!(cfg.replay_numbered_tracks[1].0, 1);
+        assert_eq!(cfg.replay_numbered_tracks[2].0, 2);
+
+        // When avoiding the frontend track (`ba.ogg`), random selection picks a distinct replay track.
+        let picked = cfg
+            .select_replay_track(0, 0, Some(&cfg.frontend_track))
+            .expect("replay track");
+        assert_ne!(picked, cfg.frontend_track);
+        assert!(picked.ends_with("rp1.ogg") || picked.ends_with("rp2.ogg"));
+
+        // Different seeds cover distinct numbered replay tracks deterministically (`Music1` vs `Music2`).
+        let p1 = cfg
+            .select_replay_track(0, 1, Some(&cfg.frontend_track))
+            .unwrap();
+        let p2 = cfg
+            .select_replay_track(0, 2, Some(&cfg.frontend_track))
+            .unwrap();
+        assert!(p1.ends_with("rp1.ogg"));
+        assert!(p2.ends_with("rp2.ogg"));
+        assert_ne!(p1, p2);
     }
 }

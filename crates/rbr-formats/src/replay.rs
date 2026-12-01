@@ -11,6 +11,125 @@ use crate::{FormatError, Result};
 
 const REPLAY_MAGIC: &[u8; 8] = b"RBRRPL01";
 
+/// Bitmask bit in `ReplayFrame::flags`: bits `0..4` (`0x01=FL, 0x02=FR, 0x04=RL, 0x08=RR`)
+/// carry exact recorded per-wheel `grounded` contact flags.
+pub const REPLAY_FLAG_HAS_WHEEL_GROUNDED: u8 = 0x10;
+/// Bitmask bit in `ReplayFrame::flags`: `wheel_spin` stores exact unwrapped cumulative radians
+/// (no `TAU` wrap aliasing at any speed or slip ratio).
+pub const REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN: u8 = 0x20;
+
+/// Projects a physics-space displacement `disp_phys` onto the car's forward axis (`rot * (0, -1, 0)`
+/// in RBR RH Z-up physics space). Returns `Some(signed_longitudinal_m)` whenever the total chassis
+/// displacement is non-trivial (`|disp_phys| > 1e-3 m`), including `Some(~0.0)` during pure
+/// sideways slides so legacy wheel unwrapping never confuses lateral speed with wheel spin!
+#[must_use]
+pub fn signed_forward_displacement_phys(
+    orientation_xyzw: [f32; 4],
+    disp_phys: [f32; 3],
+) -> Option<f32> {
+    let disp_sq = disp_phys[0] * disp_phys[0]
+        + disp_phys[1] * disp_phys[1]
+        + disp_phys[2] * disp_phys[2];
+    if !disp_sq.is_finite() || disp_sq <= 1e-6 {
+        return None;
+    }
+    let [qx, qy, qz, qw] = orientation_xyzw;
+    let norm_sq = qx * qx + qy * qy + qz * qz + qw * qw;
+    if !norm_sq.is_finite() || norm_sq < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / norm_sq.sqrt();
+    let (qx, qy, qz, qw) = (qx * inv, qy * inv, qz * inv, qw * inv);
+    // `rot * (0, -1, 0)` = negative of column 1 of rotation matrix.
+    let fwd = [
+        2.0 * (qw * qz - qx * qy),
+        2.0 * (qx * qx + qz * qz) - 1.0,
+        -2.0 * (qy * qz + qw * qx),
+    ];
+    let dot = disp_phys[0] * fwd[0] + disp_phys[1] * fwd[1] + disp_phys[2] * fwd[2];
+    dot.is_finite().then_some(dot)
+}
+
+/// Unwraps the angular wheel displacement `cur_rad - prev_rad` across a replay interval `dt_s`.
+///
+/// - When `unwrapped_flag` is set (all recordings produced by `ReplayRecorder` / `VehicleSim`) or
+///   either angle lies outside `[0, TAU]`, returns the exact direct delta.
+/// - For legacy recordings storing wrapped `[0, TAU)` angles:
+///   - When `wheel_braked` is true (footbrake or rear handbrake applied) and the phase-invariant
+///     shortest circular arc `|shortest| < 1e-3`, returns `shortest` directly (handling both exact
+///     wheel lock and tiny braked creep identically across the `0 / TAU` seam without inventing a
+///     phantom revolution or introducing bracket-to-bracket render jumps).
+///   - Otherwise uses signed longitudinal travel `longitudinal_disp_m / 0.315` directly when pose
+///     displacement is available (handling sideways slides, neutral rollback, reverse, and exact
+///     1-revolution free-rolling continuously), falling back to shortest-arc within the unambiguous
+///     half-turn regime (`< 0.9 * PI`) or Neutral, and gear direction for high-speed intervals.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn unwrap_replay_wheel_delta(
+    prev_rad: f32,
+    cur_rad: f32,
+    speed_kmh: f32,
+    gear_idx: u8,
+    dt_s: f32,
+    unwrapped_flag: bool,
+    longitudinal_disp_m: Option<f32>,
+    wheel_braked: bool,
+) -> f32 {
+    if !prev_rad.is_finite() || !cur_rad.is_finite() {
+        return 0.0;
+    }
+    let raw = cur_rad - prev_rad;
+    if unwrapped_flag {
+        return raw;
+    }
+    let both_wrapped = (0.0..=std::f32::consts::TAU).contains(&prev_rad)
+        && (0.0..=std::f32::consts::TAU).contains(&cur_rad);
+    if !both_wrapped {
+        return raw;
+    }
+    let tau_f64 = f64::from(std::f32::consts::TAU);
+    let pi_f64 = 0.5 * tau_f64;
+    let raw_f64 = f64::from(cur_rad) - f64::from(prev_rad);
+    let shortest = ((raw_f64 + pi_f64).rem_euclid(tau_f64) - pi_f64) as f32;
+    if wheel_braked && shortest.abs() < 1e-3 {
+        return shortest;
+    }
+    let signed_expected = if let Some(disp_m) = longitudinal_disp_m
+        && disp_m.is_finite()
+    {
+        disp_m / 0.315
+    } else {
+        let speed = if speed_kmh.is_finite() {
+            speed_kmh.abs()
+        } else {
+            0.0
+        };
+        let dt = if dt_s.is_finite() && dt_s > 1e-5 {
+            dt_s
+        } else {
+            0.0
+        };
+        if speed < 0.5 || dt <= 0.0 {
+            return shortest;
+        }
+        let expected_mag = (speed / 3.6 / 0.315) * dt;
+        if expected_mag < std::f32::consts::PI * 0.90 {
+            // Unambiguous half-turn regime: shortest arc is exact for BOTH forward and backward
+            // motion (including neutral rollback, reverse, and 1st-gear hill rollback).
+            return shortest;
+        } else if gear_idx == 0 {
+            -expected_mag
+        } else if gear_idx >= 2 {
+            expected_mag
+        } else {
+            // Neutral at high speed with no pose displacement cue: direction is ambiguous -> shortest arc.
+            return shortest;
+        }
+    };
+    let k = ((signed_expected - raw) / std::f32::consts::TAU).round();
+    raw + k * std::f32::consts::TAU
+}
+
 /// Metadata header for a saved rally replay / ghost run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayHeader {
@@ -34,6 +153,9 @@ pub struct ReplayFrame {
     pub engine_rpm: f32,
     pub gear_idx: u8,
     pub surface_id: u8,
+    /// Packed backward-compatible telemetry flags stored in the first reserved byte of the
+    /// 108-byte `RBRRPL01` frame (`0` in legacy files; see `REPLAY_FLAG_*` constants).
+    pub flags: u8,
     pub throttle: f32,
     pub brake: f32,
     pub steer: f32,
@@ -41,6 +163,52 @@ pub struct ReplayFrame {
     pub wheel_steer: [f32; 4],
     pub wheel_spin: [f32; 4],
     pub wheel_jounce: [f32; 4],
+}
+
+impl ReplayFrame {
+    /// Packs per-wheel grounded flags + unwrapped wheel-spin flag into `ReplayFrame::flags`.
+    #[must_use]
+    pub const fn pack_flags(wheel_grounded: [bool; 4], unwrapped_wheel_spin: bool) -> u8 {
+        let mut f = REPLAY_FLAG_HAS_WHEEL_GROUNDED;
+        if wheel_grounded[0] {
+            f |= 0x01;
+        }
+        if wheel_grounded[1] {
+            f |= 0x02;
+        }
+        if wheel_grounded[2] {
+            f |= 0x04;
+        }
+        if wheel_grounded[3] {
+            f |= 0x08;
+        }
+        if unwrapped_wheel_spin {
+            f |= REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN;
+        }
+        f
+    }
+
+    /// Returns exact recorded per-wheel ground contact flags when present (`REPLAY_FLAG_HAS_WHEEL_GROUNDED`),
+    /// falling back to `wheel_jounce[i] > -0.175` for legacy files without the bitmask.
+    #[must_use]
+    pub fn wheel_grounded(&self) -> [bool; 4] {
+        if (self.flags & REPLAY_FLAG_HAS_WHEEL_GROUNDED) != 0 {
+            [
+                (self.flags & 0x01) != 0,
+                (self.flags & 0x02) != 0,
+                (self.flags & 0x04) != 0,
+                (self.flags & 0x08) != 0,
+            ]
+        } else {
+            std::array::from_fn(|i| self.wheel_jounce[i] > -0.175)
+        }
+    }
+
+    /// True when `wheel_spin` stores exact unwrapped cumulative radians.
+    #[must_use]
+    pub const fn has_unwrapped_wheel_spin(&self) -> bool {
+        (self.flags & REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN) != 0
+    }
 }
 
 /// Complete recorded rally run suitable for playback or ghost racing.
@@ -81,7 +249,8 @@ impl ReplayRecording {
             out.extend_from_slice(&f.engine_rpm.to_le_bytes());
             out.push(f.gear_idx);
             out.push(f.surface_id);
-            out.extend_from_slice(&[0u8; 2]);
+            out.push(f.flags);
+            out.push(0u8);
             out.extend_from_slice(&f.throttle.to_le_bytes());
             out.extend_from_slice(&f.brake.to_le_bytes());
             out.extend_from_slice(&f.steer.to_le_bytes());
@@ -166,7 +335,8 @@ impl ReplayRecording {
             let engine_rpm = r.read_f32()?;
             let gear_idx = r.read_u8()?;
             let surface_id = r.read_u8()?;
-            let _pad = r.read_u16()?;
+            let flags = r.read_u8()?;
+            let _pad = r.read_u8()?;
             let throttle = r.read_f32()?;
             let brake = r.read_f32()?;
             let steer = r.read_f32()?;
@@ -182,6 +352,7 @@ impl ReplayRecording {
                 engine_rpm,
                 gear_idx,
                 surface_id,
+                flags,
                 throttle,
                 brake,
                 steer,
@@ -247,18 +418,173 @@ impl ReplayRecording {
         })
     }
 
+    /// Canonical per-wheel angular displacement across an adjacent recorded interval `(a, b)`,
+    /// shared identically by both rendering (`sample_at`) and cumulative replay audio trajectories
+    /// (`cumulative_wheel_spins`) so skipped frames never invent or drop revolutions.
+    #[must_use]
+    pub fn canonical_interval_wheel_delta(
+        a: &ReplayFrame,
+        b: &ReplayFrame,
+        wheel_idx: usize,
+    ) -> f32 {
+        let span = (b.time_s - a.time_s).max(1e-5);
+        let dot = a.orientation_xyzw[0] * b.orientation_xyzw[0]
+            + a.orientation_xyzw[1] * b.orientation_xyzw[1]
+            + a.orientation_xyzw[2] * b.orientation_xyzw[2]
+            + a.orientation_xyzw[3] * b.orientation_xyzw[3];
+        let bq = if dot < 0.0 {
+            [
+                -b.orientation_xyzw[0],
+                -b.orientation_xyzw[1],
+                -b.orientation_xyzw[2],
+                -b.orientation_xyzw[3],
+            ]
+        } else {
+            b.orientation_xyzw
+        };
+        let mid_q = [
+            0.5 * (a.orientation_xyzw[0] + bq[0]),
+            0.5 * (a.orientation_xyzw[1] + bq[1]),
+            0.5 * (a.orientation_xyzw[2] + bq[2]),
+            0.5 * (a.orientation_xyzw[3] + bq[3]),
+        ];
+        let disp_phys = [
+            b.car_origin_phys[0] - a.car_origin_phys[0],
+            b.car_origin_phys[1] - a.car_origin_phys[1],
+            b.car_origin_phys[2] - a.car_origin_phys[2],
+        ];
+        let fwd_hint = signed_forward_displacement_phys(mid_q, disp_phys);
+        let avg_speed = 0.5 * (a.speed_kmh + b.speed_kmh);
+        let unwrapped_pair = a.has_unwrapped_wheel_spin() && b.has_unwrapped_wheel_spin();
+        let wheel_braked = (a.brake > 0.05 || b.brake > 0.05)
+            || (wheel_idx >= 2 && (a.handbrake > 0.05 || b.handbrake > 0.05));
+        unwrap_replay_wheel_delta(
+            a.wheel_spin[wheel_idx],
+            b.wheel_spin[wheel_idx],
+            avg_speed,
+            a.gear_idx,
+            span,
+            unwrapped_pair,
+            fwd_hint,
+            wheel_braked,
+        )
+    }
+
+    /// Precomputes the canonical continuous cumulative wheel-spin angle `[f32; 4]` at every
+    /// recorded frame by integrating [`Self::canonical_interval_wheel_delta`] across consecutive
+    /// frames. Non-finite frame samples are sanitized so an isolated bad sample never poisons
+    /// subsequent finite intervals.
+    #[must_use]
+    pub fn cumulative_wheel_spins(&self) -> Vec<[f32; 4]> {
+        if self.frames.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.frames.len());
+        let mut cur = self.frames[0]
+            .wheel_spin
+            .map(|v| if v.is_finite() { v } else { 0.0 });
+        out.push(cur);
+        for pair in self.frames.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            for (wi, c) in cur.iter_mut().enumerate() {
+                let d = Self::canonical_interval_wheel_delta(a, b, wi);
+                if d.is_finite() {
+                    let next_c = *c + d;
+                    if next_c.is_finite() {
+                        *c = next_c;
+                    }
+                }
+            }
+            out.push(cur);
+        }
+        out
+    }
+
+    /// Precomputes monotonic unsigned cumulative angular wheel travel (`∫ |dθ|`, in radians) at
+    /// every recorded frame from [`Self::canonical_interval_wheel_delta`]. Guarantees skipped-frame
+    /// playback preserves full tread travel even across direction reversals (e.g. `0.25 -> 1.25 -> 0.25`)
+    /// without re-unwrapping wrapped angles or cancelling opposing intervals.
+    #[must_use]
+    pub fn cumulative_wheel_travel_rad(&self) -> Vec<[f32; 4]> {
+        if self.frames.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.frames.len());
+        let mut travel = [0.0f32; 4];
+        out.push(travel);
+        for pair in self.frames.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            for (wi, tr) in travel.iter_mut().enumerate() {
+                let d = Self::canonical_interval_wheel_delta(a, b, wi);
+                if d.is_finite() {
+                    let next_tr = *tr + d.abs();
+                    if next_tr.is_finite() {
+                        *tr = next_tr;
+                    }
+                }
+            }
+            out.push(travel);
+        }
+        out
+    }
+
+    /// Interpolates a precomputed cumulative per-wheel trajectory (`cumulative_wheel_spins` or
+    /// `cumulative_wheel_travel_rad`) at playback timestamp `t_s` using the exact same bracket and
+    /// blend factor `t` as [`Self::sample_at`].
+    #[must_use]
+    pub fn sample_cumulative_wheel_spin(
+        &self,
+        cumulative_spins: &[[f32; 4]],
+        t_s: f32,
+    ) -> [f32; 4] {
+        if self.frames.is_empty() || cumulative_spins.len() != self.frames.len() {
+            return [0.0; 4];
+        }
+        if !t_s.is_finite() || self.frames.len() == 1 || t_s <= self.frames[0].time_s {
+            return cumulative_spins[0];
+        }
+        let last_idx = self.frames.len() - 1;
+        if t_s >= self.frames[last_idx].time_s {
+            return cumulative_spins[last_idx];
+        }
+        let idx = self
+            .frames
+            .partition_point(|f| f.time_s < t_s)
+            .saturating_sub(1);
+        let next = (idx + 1).min(last_idx);
+        let span = (self.frames[next].time_s - self.frames[idx].time_s).max(1e-5);
+        let t = ((t_s - self.frames[idx].time_s) / span).clamp(0.0, 1.0);
+        std::array::from_fn(|wi| {
+            let a = cumulative_spins[idx][wi];
+            let b = cumulative_spins[next][wi];
+            a + (b - a) * t
+        })
+    }
+
     /// Samples an interpolated [`ReplayFrame`] at playback timestamp `t_s` (smooth pose & wheels).
+    /// Non-finite `wheel_spin` entries are sanitized so rendered wheels and ghosts never receive
+    /// `NaN` or `±Inf` rotation transforms.
     #[must_use]
     pub fn sample_at(&self, t_s: f32) -> Option<ReplayFrame> {
         if self.frames.is_empty() {
             return None;
         }
-        if self.frames.len() == 1 || t_s <= self.frames[0].time_s {
-            return Some(self.frames[0]);
+        let sanitize_frame_wheels = |mut f: ReplayFrame| -> ReplayFrame {
+            for v in &mut f.wheel_spin {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            f
+        };
+        if !t_s.is_finite() || self.frames.len() == 1 || t_s <= self.frames[0].time_s {
+            return Some(sanitize_frame_wheels(self.frames[0]));
         }
         let last = *self.frames.last()?;
         if t_s >= last.time_s {
-            return Some(last);
+            return Some(sanitize_frame_wheels(last));
         }
         let idx = self
             .frames
@@ -300,6 +626,34 @@ impl ReplayRecording {
             .sqrt()
             .max(1e-6);
 
+        let unwrapped_pair = a.has_unwrapped_wheel_spin() && b.has_unwrapped_wheel_spin();
+        let lerp_angle_wrap = |wi: usize| -> f32 {
+            let a_rad = a.wheel_spin[wi];
+            let b_rad = b.wheel_spin[wi];
+            if !a_rad.is_finite() && !b_rad.is_finite() {
+                return 0.0;
+            }
+            if !a_rad.is_finite() {
+                return b_rad;
+            }
+            if !b_rad.is_finite() {
+                return a_rad;
+            }
+            let delta = Self::canonical_interval_wheel_delta(&a, &b, wi);
+            let both_wrapped = !unwrapped_pair
+                && (0.0..=std::f32::consts::TAU).contains(&a_rad)
+                && (0.0..=std::f32::consts::TAU).contains(&b_rad);
+            let val = a_rad + delta * t;
+            if !val.is_finite() {
+                return if t < 0.5 { a_rad } else { b_rad };
+            }
+            if both_wrapped {
+                val.rem_euclid(std::f32::consts::TAU)
+            } else {
+                val
+            }
+        };
+
         Some(ReplayFrame {
             time_s: t_s,
             car_origin_phys: lerp3(a.car_origin_phys, b.car_origin_phys),
@@ -308,12 +662,18 @@ impl ReplayRecording {
             engine_rpm: lerp(a.engine_rpm, b.engine_rpm),
             gear_idx: if t < 0.5 { a.gear_idx } else { b.gear_idx },
             surface_id: if t < 0.5 { a.surface_id } else { b.surface_id },
+            flags: if t < 0.5 { a.flags } else { b.flags },
             throttle: lerp(a.throttle, b.throttle),
             brake: lerp(a.brake, b.brake),
             steer: lerp(a.steer, b.steer),
             handbrake: lerp(a.handbrake, b.handbrake),
             wheel_steer: lerp4(a.wheel_steer, b.wheel_steer),
-            wheel_spin: lerp4(a.wheel_spin, b.wheel_spin),
+            wheel_spin: [
+                lerp_angle_wrap(0),
+                lerp_angle_wrap(1),
+                lerp_angle_wrap(2),
+                lerp_angle_wrap(3),
+            ],
             wheel_jounce: lerp4(a.wheel_jounce, b.wheel_jounce),
         })
     }
@@ -742,6 +1102,7 @@ impl GhoGhostFile {
                     ((speed_mps / 10.0) as u8 + 2).min(7)
                 },
                 surface_id: 0,
+                flags: REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN,
                 throttle: if speed_mps > 1.0 { 0.8 } else { 0.0 },
                 brake: 0.0,
                 steer: 0.0,
@@ -1637,6 +1998,7 @@ mod tests {
                     engine_rpm: 1200.0,
                     gear_idx: 2,
                     surface_id: 10,
+                    flags: 0,
                     throttle: 1.0,
                     brake: 0.0,
                     steer: 0.0,
@@ -1653,6 +2015,7 @@ mod tests {
                     engine_rpm: 6200.0,
                     gear_idx: 3,
                     surface_id: 10,
+                    flags: 0,
                     throttle: 1.0,
                     brake: 0.0,
                     steer: 0.2,
@@ -1762,5 +2125,437 @@ mod tests {
             stock_rain.metadata_words[4] = raw;
             assert_eq!(stock_rain.input_hz(), 100);
         }
+    }
+
+    #[test]
+    fn sample_at_unwraps_wrapped_wheel_spin_across_tau() {
+        let f0 = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0; 3],
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 10.2,
+            engine_rpm: 2000.0,
+            gear_idx: 2,
+            surface_id: 0,
+            flags: 0,
+            throttle: 0.0,
+            brake: 0.0,
+            steer: 0.0,
+            handbrake: 0.0,
+            wheel_steer: [0.0; 4],
+            wheel_spin: [6.2; 4],
+            wheel_jounce: [0.0; 4],
+        };
+        let f1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            wheel_spin: [0.216_814_52; 4], // +0.30 rad wrapped modulo TAU!
+            ..f0
+        };
+        let rec = ReplayRecording {
+            header: ReplayHeader {
+                stage_spec: "test".to_string(),
+                car_path: "test".to_string(),
+                physics_pack: "test".to_string(),
+                stage_time_s: 1.0 / 30.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+            },
+            frames: vec![f0, f1],
+        };
+
+        let mid = rec.sample_at(0.5 / 30.0).expect("midpoint sample");
+        // True wrapped midpoint is `(6.2 + 0.15) mod TAU = 0.0668147` (NOT naive linear `3.208`!).
+        let expected = (6.2f32 + 0.15).rem_euclid(std::f32::consts::TAU);
+        let diff = (mid.wheel_spin[0] - expected + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        assert!(
+            diff.abs() < 1e-3,
+            "wrapped wheel_spin midpoint must follow shortest arc ({expected:.4}), got {:.4}",
+            mid.wheel_spin[0]
+        );
+
+        // Sol R2 #3: 160 km/h @ 30 Hz (`0.250000 -> 4.953116`, `+4.703 rad > PI`) must unwrap
+        // forward to midpoint `2.601558` (NOT backward `5.743`!) AND airborne contact flags must
+        // round-trip faithfully even when full-droop jounce is shallower than `-0.175 m` (e.g. Xsara `-0.04 m`).
+        let f_fast0 = ReplayFrame {
+            time_s: 0.0,
+            speed_kmh: 160.0,
+            gear_idx: 5,
+            flags: ReplayFrame::pack_flags([false, false, false, false], false),
+            wheel_spin: [0.25; 4],
+            wheel_jounce: [-0.04; 4],
+            ..f0
+        };
+        let f_fast1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            wheel_spin: [4.953_116; 4],
+            ..f_fast0
+        };
+        let fast_rec = ReplayRecording {
+            header: rec.header,
+            frames: vec![f_fast0, f_fast1],
+        };
+        let fast_rt = ReplayRecording::parse(&fast_rec.encode()).expect("round-trip fast replay");
+        let mid_fast = fast_rt.sample_at(0.5 / 30.0).expect("fast midpoint");
+        assert!(
+            (mid_fast.wheel_spin[0] - 2.601_558).abs() < 1e-3,
+            "160 km/h forward wrapped midpoint must be ~2.6016 (not backward 5.743!), got {:.6}",
+            mid_fast.wheel_spin[0]
+        );
+        assert_eq!(
+            mid_fast.wheel_grounded(),
+            [false, false, false, false],
+            "airborne packed wheel_grounded flags must override shallow -0.04 m jounce"
+        );
+
+        // Sol R3 #2: Legacy 30 Hz neutral rollback (`1.0 -> 0.7` rad @ 10.206 km/h, gear=1)
+        // must interpolate through midpoint `0.85` (NOT forward wrap `3.9916` / `203.55 km/h`!).
+        let f_rb0 = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0, 0.0, 0.0],
+            speed_kmh: 10.206,
+            gear_idx: 1,
+            flags: 0,
+            wheel_spin: [1.0; 4],
+            ..f0
+        };
+        let f_rb1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            car_origin_phys: [0.0, 0.0945, 0.0], // +Y is backward since car_fwd = (0, -1, 0)
+            wheel_spin: [0.7; 4],
+            ..f_rb0
+        };
+        let rb_rec = ReplayRecording {
+            header: fast_rec.header.clone(),
+            frames: vec![f_rb0, f_rb1],
+        };
+        let mid_rb = rb_rec.sample_at(0.5 / 30.0).expect("neutral rollback midpoint");
+        assert!(
+            (mid_rb.wheel_spin[0] - 0.85).abs() < 1e-4,
+            "neutral rollback midpoint must be 0.85 (not 3.9916!), got {:.6}",
+            mid_rb.wheel_spin[0]
+        );
+
+        // Sol R4 #2a: Sideways slide @ 120 km/h chassis speed with 0.0945 m longitudinal travel
+        // (`1.0 -> 1.3` rad @ 30 Hz) must use longitudinal travel (+0.300 rad, midpoint 1.15),
+        // NOT total chassis speed (+6.583 rad, midpoint 4.2916)!
+        let f_sl0 = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0, 0.0, 0.0],
+            speed_kmh: 120.0,
+            gear_idx: 4,
+            flags: 0,
+            wheel_spin: [1.0; 4],
+            ..f0
+        };
+        let f_sl1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            car_origin_phys: [1.107_085_3, -0.094_5, 0.0], // -Y is forward (+0.0945 m longitudinal)
+            wheel_spin: [1.3; 4],
+            ..f_sl0
+        };
+        let sl_rec = ReplayRecording {
+            header: fast_rec.header.clone(),
+            frames: vec![f_sl0, f_sl1],
+        };
+        let mid_sl = sl_rec.sample_at(0.5 / 30.0).expect("sideways slide midpoint");
+        assert!(
+            (mid_sl.wheel_spin[0] - 1.15).abs() < 1e-4,
+            "sideways slide midpoint must be 1.15 (not 4.2916!), got {:.6}",
+            mid_sl.wheel_spin[0]
+        );
+
+        // Sol R4 #2b: Rolling exactly 1 full turn @ 213.754 km/h (`0.25 -> 0.25`) must NOT freeze
+        // at 0.0; both forward (+TAU) and backward (-TAU) interpolate through midpoint `3.391593`!
+        let one_turn_m = std::f32::consts::TAU * 0.315;
+        for (dir, gear) in [(1.0f32, 5u8), (-1.0f32, 0u8)] {
+            let f_rev0 = ReplayFrame {
+                time_s: 0.0,
+                car_origin_phys: [0.0, 0.0, 0.0],
+                speed_kmh: 213.753_97,
+                gear_idx: gear,
+                flags: 0,
+                wheel_spin: [0.25; 4],
+                ..f0
+            };
+            let f_rev1 = ReplayFrame {
+                time_s: 1.0 / 30.0,
+                car_origin_phys: [0.0, -dir * one_turn_m, 0.0],
+                wheel_spin: [0.25; 4],
+                ..f_rev0
+            };
+            let rev_rec = ReplayRecording {
+                header: fast_rec.header.clone(),
+                frames: vec![f_rev0, f_rev1],
+            };
+            let mid_rev = rev_rec.sample_at(0.5 / 30.0).expect("one-turn midpoint");
+            let exp_mid = 0.25 + std::f32::consts::PI;
+            assert!(
+                (mid_rev.wheel_spin[0] - exp_mid).abs() < 1e-3,
+                "exact 1-turn roll dir={dir} must interpolate through {exp_mid:.4} (not freeze at 0.25!), got {:.4}",
+                mid_rev.wheel_spin[0]
+            );
+            let d = unwrap_replay_wheel_delta(
+                0.25,
+                0.25,
+                213.753_97,
+                gear,
+                1.0 / 30.0,
+                false,
+                Some(dir * one_turn_m),
+                false,
+            );
+            assert!(
+                (d - dir * std::f32::consts::TAU).abs() < 1e-3,
+                "exact 1-turn roll dir={dir} must unwrap to ±TAU, got {d:.5}"
+            );
+        }
+
+        // Sol R5 #1: Legacy 30 Hz handbrake at 120 km/h with locked rear wheels (`0.25 -> 0.25`)
+        // and rolling front wheels (`0.25 -> 3.777`): rear midpoint stays `0.25` (0 km/h), front
+        // rolls at `120 km/h`!
+        let f_hb0 = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0, 0.0, 0.0],
+            speed_kmh: 120.0,
+            gear_idx: 4,
+            flags: 0,
+            handbrake: 1.0,
+            wheel_spin: [0.25, 0.25, 0.25, 0.25],
+            ..f0
+        };
+        let front_delta = (120.0 / 3.6 / 0.315) / 30.0;
+        let f_hb1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            car_origin_phys: [0.0, -(120.0 / 3.6 / 30.0), 0.0],
+            wheel_spin: [0.25 + front_delta, 0.25 + front_delta, 0.25, 0.25],
+            ..f_hb0
+        };
+        let hb_rec = ReplayRecording {
+            header: fast_rec.header.clone(),
+            frames: vec![f_hb0, f_hb1],
+        };
+        let mid_hb = hb_rec.sample_at(0.5 / 30.0).expect("handbrake midpoint");
+        assert!(
+            (mid_hb.wheel_spin[2] - 0.25).abs() < 1e-5 && (mid_hb.wheel_spin[3] - 0.25).abs() < 1e-5,
+            "handbrake-locked rear wheels must stay at 0.25 (not spin to 3.3916!), got {:?}",
+            mid_hb.wheel_spin
+        );
+        let hb_cum = hb_rec.cumulative_wheel_spins();
+        assert!((hb_cum[1][2] - hb_cum[0][2]).abs() < 1e-5);
+        assert!(((hb_cum[1][0] - hb_cum[0][0]) - front_delta).abs() < 1e-4);
+
+        // Sol R5 #2: 3 frames @ 75 km/h keeping every wheel at `0.25`: cumulative trajectory stays
+        // flat (`0.25 -> 0.25 -> 0.25`), so skipping frame 1 at 15 Hz produces 0.0 delta (NOT 106.9 km/h)!
+        let f_sk0 = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0, 0.0, 0.0],
+            speed_kmh: 75.0,
+            gear_idx: 3,
+            flags: 0,
+            wheel_spin: [0.25; 4],
+            ..f0
+        };
+        let step_75_m = 75.0 / 3.6 / 30.0;
+        let f_sk1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            car_origin_phys: [0.0, -step_75_m, 0.0],
+            ..f_sk0
+        };
+        let f_sk2 = ReplayFrame {
+            time_s: 2.0 / 30.0,
+            car_origin_phys: [0.0, -2.0 * step_75_m, 0.0],
+            ..f_sk0
+        };
+        let sk_rec = ReplayRecording {
+            header: fast_rec.header.clone(),
+            frames: vec![f_sk0, f_sk1, f_sk2],
+        };
+        let sk_cum = sk_rec.cumulative_wheel_spins();
+        let c0 = sk_rec.sample_cumulative_wheel_spin(&sk_cum, 0.0);
+        let c2 = sk_rec.sample_cumulative_wheel_spin(&sk_cum, 2.0 / 30.0);
+        assert_eq!(
+            c0, c2,
+            "skipping frame 1 on 75 km/h stationary-phase replay must keep cumulative wheel spin flat"
+        );
+        let sk_travel = sk_rec.cumulative_wheel_travel_rad();
+        assert_eq!(sk_travel[0], sk_travel[2]);
+
+        // Sol R6 #1 & R7 #1: Non-finite wheel_spin at frame 0 (`[NaN, 0.25, 1.25]` and
+        // `[inf, 0.25, 1.25]`) must NEVER poison audio trajectories OR pass non-finite wheel
+        // angles to the renderer at `0`, `DT/2`, `DT`, or `next_up(DT)`!
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for flags in [0u8, REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN] {
+                let fn0 = ReplayFrame {
+                    time_s: 0.0,
+                    speed_kmh: 34.02,
+                    gear_idx: 2,
+                    flags,
+                    wheel_spin: [bad, 0.25, 0.0, 0.0],
+                    ..f0
+                };
+                let fn1 = ReplayFrame {
+                    time_s: 1.0 / 30.0,
+                    wheel_spin: [0.25, 1.25, 0.0, 0.0],
+                    ..fn0
+                };
+                let fn2 = ReplayFrame {
+                    time_s: 2.0 / 30.0,
+                    wheel_spin: [1.25, 2.25, 0.0, 0.0],
+                    ..fn0
+                };
+                let nan_rec = ReplayRecording {
+                    header: fast_rec.header.clone(),
+                    frames: vec![fn0, fn1, fn2],
+                };
+                let nan_cum = nan_rec.cumulative_wheel_spins();
+                let nan_tr = nan_rec.cumulative_wheel_travel_rad();
+                assert!(
+                    nan_cum[2][0].is_finite() && (nan_cum[2][0] - nan_cum[1][0] - 1.0).abs() < 1e-4,
+                    "bad={bad} flags={flags}: non-finite frame 0 must not poison interval 1->2 cumulative spin: {:?}",
+                    nan_cum
+                );
+                assert!(
+                    nan_tr[2][0].is_finite() && (nan_tr[2][0] - nan_tr[1][0] - 1.0).abs() < 1e-4,
+                    "bad={bad} flags={flags}: non-finite frame 0 must not poison interval 1->2 wheel travel: {:?}",
+                    nan_tr
+                );
+                let dt = 1.0f32 / 30.0;
+                for ts in [0.0, dt * 0.5, dt, f32::from_bits(dt.to_bits() + 1), 2.0 * dt] {
+                    let sampled = nan_rec.sample_at(ts).expect("sample");
+                    assert!(
+                        sampled.wheel_spin[0].is_finite(),
+                        "bad={bad} flags={flags} t={ts}: sample_at must emit finite render wheel_spin, got {}",
+                        sampled.wheel_spin[0]
+                    );
+                }
+                assert!(
+                    (nan_rec.sample_at(dt).unwrap().wheel_spin[0] - 0.25).abs() < 1e-5,
+                    "bad={bad} flags={flags}: sample_at(DT) must land continuously on 0.25"
+                );
+            }
+        }
+
+        // Exact `0 -> TAU` and `TAU -> 0` braked seam lock must produce exact `0.0` (no f32 residue!).
+        assert_eq!(
+            unwrap_replay_wheel_delta(
+                0.0,
+                std::f32::consts::TAU,
+                120.0,
+                4,
+                1.0 / 30.0,
+                false,
+                Some(120.0 / 3.6 / 30.0),
+                true,
+            ),
+            0.0
+        );
+        assert_eq!(
+            unwrap_replay_wheel_delta(
+                std::f32::consts::TAU,
+                0.0,
+                120.0,
+                4,
+                1.0 / 30.0,
+                false,
+                Some(120.0 / 3.6 / 30.0),
+                true,
+            ),
+            0.0
+        );
+
+        // Sol R6 #2: Braked tiny creep (`+0.0002 rad`) at 120 km/h @ 30 Hz MUST be invariant under
+        // circular phase rotation across the `0 / TAU` seam AND agree continuously with rendering
+        // across consecutive brackets (no flat-audio / jump-render mismatch!).
+        let disp_120 = 120.0 / 3.6 / 30.0;
+        let d_interior = unwrap_replay_wheel_delta(
+            0.25,
+            0.2502,
+            120.0,
+            4,
+            1.0 / 30.0,
+            false,
+            Some(disp_120),
+            true,
+        );
+        let d_seam = unwrap_replay_wheel_delta(
+            std::f32::consts::TAU - 0.0001,
+            0.0001,
+            120.0,
+            4,
+            1.0 / 30.0,
+            false,
+            Some(disp_120),
+            true,
+        );
+        assert!(
+            (d_interior - 0.0002).abs() < 1e-5 && (d_seam - 0.0002).abs() < 1e-5,
+            "braked +0.0002 rad creep must be phase-shift invariant across 0/TAU seam: interior={d_interior:.6} seam={d_seam:.6}"
+        );
+        let fc0 = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0, 0.0, 0.0],
+            speed_kmh: 120.0,
+            gear_idx: 4,
+            flags: 0,
+            handbrake: 1.0,
+            wheel_spin: [0.25, 0.25, 0.25, std::f32::consts::TAU - 0.0001],
+            ..f0
+        };
+        let fc1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            car_origin_phys: [0.0, -disp_120, 0.0],
+            wheel_spin: [0.25, 0.25, 0.2508, 0.0001],
+            ..fc0
+        };
+        let fc2 = ReplayFrame {
+            time_s: 2.0 / 30.0,
+            car_origin_phys: [0.0, -2.0 * disp_120, 0.0],
+            wheel_spin: [0.25, 0.25, 0.2516, 0.0003],
+            ..fc0
+        };
+        let creep_rec = ReplayRecording {
+            header: fast_rec.header.clone(),
+            frames: vec![fc0, fc1, fc2],
+        };
+        let seam_mid = creep_rec.sample_at(0.5 / 30.0).expect("seam creep mid");
+        let seam_mid_dist = (seam_mid.wheel_spin[3] + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        assert!(
+            seam_mid_dist.abs() < 1e-4,
+            "seam creep midpoint must sit at 0 (not PI!), got {}",
+            seam_mid.wheel_spin[3]
+        );
+        let creep_cum = creep_rec.cumulative_wheel_spins();
+        assert!((creep_cum[1][2] - 0.2508).abs() < 1e-5 && (creep_cum[2][2] - 0.2516).abs() < 1e-5);
+
+        // Sol R6 #3: Direction reversal `0.25 -> 1.25 -> 0.25` preserves total unsigned tread travel
+        // (`[0.0, 1.0, 2.0]`) across a skipped intermediate frame!
+        let fr0 = ReplayFrame {
+            time_s: 0.0,
+            flags: REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN,
+            wheel_spin: [0.25; 4],
+            ..f0
+        };
+        let fr1 = ReplayFrame {
+            time_s: 1.0 / 30.0,
+            wheel_spin: [1.25; 4],
+            ..fr0
+        };
+        let fr2 = ReplayFrame {
+            time_s: 2.0 / 30.0,
+            wheel_spin: [0.25; 4],
+            ..fr0
+        };
+        let rev_travel_rec = ReplayRecording {
+            header: fast_rec.header,
+            frames: vec![fr0, fr1, fr2],
+        };
+        let tr = rev_travel_rec.cumulative_wheel_travel_rad();
+        assert!((tr[0][0] - 0.0).abs() < 1e-5);
+        assert!((tr[1][0] - 1.0).abs() < 1e-5);
+        assert!((tr[2][0] - 2.0).abs() < 1e-5);
     }
 }

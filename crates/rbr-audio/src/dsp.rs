@@ -1,30 +1,84 @@
-//! Real-time lock-free audio DSP primitives:
-//! - FMOD Studio `LIST[BEFX]` bus effect chain (`ThreeEq`, `ParamEq`, `Lowpass`/`Highpass`,
-//!   `Compressor`, `Limiter`, `Distortion`, `Echo`, `SfxReverb`, `Fader`)
-//! - Procedural rain patter synthesizer matching `RBR!0x004d17e0` + `RBR!0x004b7b90`
-//!   (stochastic raindrop impulse stream + 300 Hz interior roof/cabin muffling filter).
+//! Real-time audio DSP primitives for `rbr-audio`:
+//! - `f64`-precision RBJ Audio EQ biquad filters (lowpass, highpass, shelves, peaking EQ)
+//! - Per-bus FMOD Studio `LIST[BEFX]` effect chains (`Lowpass`, `Highpass`, `LowpassSimple`,
+//!   `HighpassSimple`, true 12/24/48 dB/oct `ThreeEq` crossover, `ParamEq`, `Fader`, `Distortion`,
+//!   `Compressor`, instantaneous peak-ceiling `Limiter`, rate-scaled `Echo`, `SfxReverb`,
+//!   `ConvolutionReverb`) with pre-prepared rate invariants and zero RT callback allocations
+//! - Authentic RBR procedural rain synthesizer (`RBR!0x004d17e0` 300 Hz cabin low-pass filter +
+//!   `RBR!0x004b7b90` stochastic raindrop impulses) with smooth release envelope.
 //!
 //! Provenance: ngpfmod_daemon_x64:0x1400085a0, rbr_sse_non4gb:0x004d17e0, rbr_sse_non4gb:0x004b7b90
 
-use std::f32::consts::PI;
+use std::f64::consts::TAU;
 
-use rbr_formats::fmod_studio::{FmodBusEffect, FmodDspEffectKind};
+use rbr_formats::fmod_studio::{FmodBusEffect, FmodDspEffectKind, ThreeEqSlope};
 
-/// Direct-Form II Transposed biquad filter (RBJ Audio EQ Cookbook).
+/// Normalizes any requested sample rate into a safe finite range (`[8000, 384000]` Hz).
+#[inline]
+pub(crate) fn normalize_sample_rate(sample_rate: f32) -> f32 {
+    if sample_rate.is_finite() {
+        sample_rate.clamp(8_000.0, 384_000.0)
+    } else {
+        48_000.0
+    }
+}
+
+#[inline]
+fn sanitize_f32(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
+}
+
+/// Converts decibels to linear amplitude (`<= -79.5 dB` -> `0.0`).
+#[inline]
+fn db_to_lin(db: f32) -> f32 {
+    let db = sanitize_f32(db, 0.0);
+    if db <= -79.5 {
+        0.0
+    } else {
+        10.0f32.powf(db.clamp(-80.0, 24.0) / 20.0)
+    }
+}
+
+/// Computes rate-independent exponential smoothing coefficient `1 - exp(-1 / (tau_s * sr))` in `f64`
+/// without cancellation or rate-dependent artificial floors.
+#[inline]
+fn exp_smooth_coef_f64(tau_s: f64, sr: f64) -> f64 {
+    let denom = (tau_s * sr).max(1e-9);
+    let a = -(-1.0 / denom).exp_m1();
+    if a.is_finite() {
+        a.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn exp_smooth_coef(tau_s: f64, sr: f64) -> f32 {
+    exp_smooth_coef_f64(tau_s, sr) as f32
+}
+
+/// Direct Form II Transposed second-order IIR biquad filter using `f64` coefficients and states
+/// (eliminating low-frequency `1 - cos(w0)` cancellation at 96/192 kHz).
 #[derive(Debug, Clone, Copy)]
 pub struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Default for Biquad {
+    fn default() -> Self {
+        Self::identity()
+    }
 }
 
 impl Biquad {
     #[must_use]
-    pub const fn bypass() -> Self {
+    pub const fn identity() -> Self {
         Self {
             b0: 1.0,
             b1: 0.0,
@@ -36,213 +90,532 @@ impl Biquad {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
     #[must_use]
     pub fn lowpass(sample_rate: f32, cutoff_hz: f32, q: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
-        let fc = cutoff_hz.clamp(20.0, sr * 0.45);
-        let w0 = 2.0 * PI * fc / sr;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.clamp(0.35, 10.0));
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let f0 = f64::from(sanitize_f32(cutoff_hz, 5000.0)).clamp(10.0, sr * 0.45);
+        let q = f64::from(sanitize_f32(q, std::f32::consts::FRAC_1_SQRT_2)).clamp(0.35, 10.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin();
+        let cos_w = w0.cos();
+        // `1 - cos(w0) = 2 * sin^2(w0 / 2)` avoids catastrophic cancellation at low `f0 / sr`.
+        let sin_half = (0.5 * w0).sin();
+        let one_minus_cos = 2.0 * sin_half * sin_half;
+        let alpha = sin_w / (2.0 * q);
         let a0 = 1.0 + alpha;
-        let b1 = 1.0 - cos_w0;
-        Self {
-            b0: (b1 * 0.5) / a0,
-            b1: b1 / a0,
-            b2: (b1 * 0.5) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
+        Self::from_norm(
+            0.5 * one_minus_cos,
+            one_minus_cos,
+            0.5 * one_minus_cos,
+            a0,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        )
     }
 
     #[must_use]
     pub fn highpass(sample_rate: f32, cutoff_hz: f32, q: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
-        let fc = cutoff_hz.clamp(20.0, sr * 0.45);
-        let w0 = 2.0 * PI * fc / sr;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.clamp(0.35, 10.0));
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let f0 = f64::from(sanitize_f32(cutoff_hz, 200.0)).clamp(10.0, sr * 0.45);
+        let q = f64::from(sanitize_f32(q, std::f32::consts::FRAC_1_SQRT_2)).clamp(0.35, 10.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin();
+        let cos_w = w0.cos();
+        let cos_half = (0.5 * w0).cos();
+        let one_plus_cos = 2.0 * cos_half * cos_half;
+        let alpha = sin_w / (2.0 * q);
         let a0 = 1.0 + alpha;
-        let b = (1.0 + cos_w0) * 0.5;
-        Self {
-            b0: b / a0,
-            b1: -(1.0 + cos_w0) / a0,
-            b2: b / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    #[must_use]
-    pub fn peaking_eq(sample_rate: f32, center_hz: f32, bandwidth_oct: f32, gain_db: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
-        let fc = center_hz.clamp(25.0, sr * 0.45);
-        let gain_db = gain_db.clamp(-24.0, 18.0);
-        if gain_db.abs() < 0.05 {
-            return Self::bypass();
-        }
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * fc / sr;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin().max(1e-5);
-        let bw = bandwidth_oct.clamp(0.2, 4.0);
-        let alpha = sin_w0 * ((2.0f32.ln() * 0.5) * bw * w0 / sin_w0).sinh();
-        let a0 = 1.0 + alpha / a;
-        Self {
-            b0: (1.0 + alpha * a) / a0,
-            b1: (-2.0 * cos_w0) / a0,
-            b2: (1.0 - alpha * a) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha / a) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
+        Self::from_norm(
+            0.5 * one_plus_cos,
+            -one_plus_cos,
+            0.5 * one_plus_cos,
+            a0,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        )
     }
 
     #[must_use]
     pub fn low_shelf(sample_rate: f32, freq_hz: f32, gain_db: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
-        let fc = freq_hz.clamp(30.0, sr * 0.42);
-        let gain_db = gain_db.clamp(-24.0, 15.0);
-        if gain_db.abs() < 0.05 {
-            return Self::bypass();
-        }
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * fc / sr;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() * 0.5 * 2.0f32.sqrt();
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        Self {
-            b0: (a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
-            b1: (2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
-            b2: (a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
-            a1: (-2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
-            a2: ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let f0 = f64::from(sanitize_f32(freq_hz, 400.0)).clamp(20.0, sr * 0.45);
+        let a = 10.0f64.powf(f64::from(sanitize_f32(gain_db, 0.0).clamp(-36.0, 24.0)) / 40.0);
+        let w0 = TAU * f0 / sr;
+        let cos_w = w0.cos();
+        let sin_w = w0.sin();
+        let beta = 2.0 * a.sqrt() * (sin_w / 2.0 * 2.0f64.sqrt());
+        let a_p1 = a + 1.0;
+        let a_m1 = a - 1.0;
+        Self::from_norm(
+            a * (a_p1 - a_m1 * cos_w + beta),
+            2.0 * a * (a_m1 - a_p1 * cos_w),
+            a * (a_p1 - a_m1 * cos_w - beta),
+            a_p1 + a_m1 * cos_w + beta,
+            -2.0 * (a_m1 + a_p1 * cos_w),
+            a_p1 + a_m1 * cos_w - beta,
+        )
     }
 
     #[must_use]
     pub fn high_shelf(sample_rate: f32, freq_hz: f32, gain_db: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
-        let fc = freq_hz.clamp(100.0, sr * 0.45);
-        let gain_db = gain_db.clamp(-24.0, 15.0);
-        if gain_db.abs() < 0.05 {
-            return Self::bypass();
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let f0 = f64::from(sanitize_f32(freq_hz, 4000.0)).clamp(20.0, sr * 0.45);
+        let a = 10.0f64.powf(f64::from(sanitize_f32(gain_db, 0.0).clamp(-36.0, 24.0)) / 40.0);
+        let w0 = TAU * f0 / sr;
+        let cos_w = w0.cos();
+        let sin_w = w0.sin();
+        let beta = 2.0 * a.sqrt() * (sin_w / 2.0 * 2.0f64.sqrt());
+        let a_p1 = a + 1.0;
+        let a_m1 = a - 1.0;
+        Self::from_norm(
+            a * (a_p1 + a_m1 * cos_w + beta),
+            -2.0 * a * (a_m1 + a_p1 * cos_w),
+            a * (a_p1 + a_m1 * cos_w - beta),
+            a_p1 - a_m1 * cos_w + beta,
+            2.0 * (a_m1 - a_p1 * cos_w),
+            a_p1 - a_m1 * cos_w - beta,
+        )
+    }
+
+    #[must_use]
+    pub fn peaking_eq(sample_rate: f32, center_hz: f32, bandwidth_oct: f32, gain_db: f32) -> Self {
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let f0 = f64::from(sanitize_f32(center_hz, 1000.0)).clamp(20.0, sr * 0.45);
+        let bw = f64::from(sanitize_f32(bandwidth_oct, 1.0)).clamp(0.2, 5.0);
+        let a = 10.0f64.powf(f64::from(sanitize_f32(gain_db, 0.0).clamp(-30.0, 30.0)) / 40.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin().max(1e-9);
+        let cos_w = w0.cos();
+        let alpha = sin_w * (2.0f64.ln() * 0.5 * bw * w0 / sin_w).sinh();
+        Self::from_norm(
+            1.0 + alpha * a,
+            -2.0 * cos_w,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w,
+            1.0 - alpha / a,
+        )
+    }
+
+    fn from_norm(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            return Self::identity();
         }
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * fc / sr;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() * 0.5 * 2.0f32.sqrt();
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        Self {
-            b0: (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
-            b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
-            b2: (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
-            a1: (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
-            a2: ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+        let inv = 1.0 / a0;
+        let out = Self {
+            b0: b0 * inv,
+            b1: b1 * inv,
+            b2: b2 * inv,
+            a1: a1 * inv,
+            a2: a2 * inv,
             z1: 0.0,
             z2: 0.0,
+        };
+        if out.b0.is_finite()
+            && out.b1.is_finite()
+            && out.b2.is_finite()
+            && out.a1.is_finite()
+            && out.a2.is_finite()
+        {
+            out
+        } else {
+            Self::identity()
         }
     }
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        let z1_next = self.b1 * x - self.a1 * y + self.z2;
-        let z2_next = self.b2 * x - self.a2 * y;
-        if y.is_finite() {
-            self.z1 = z1_next;
-            self.z2 = z2_next;
-            y
+        let xf = if x.is_finite() { f64::from(x) } else { 0.0 };
+        let y = self.b0 * xf + self.z1;
+        let z1_next = self.b1 * xf - self.a1 * y + self.z2;
+        let z2_next = self.b2 * xf - self.a2 * y;
+        if y.is_finite() && z1_next.is_finite() && z2_next.is_finite() {
+            // Flush subnormals to zero to keep RT DSP predictable.
+            self.z1 = if z1_next.abs() < 1e-30 { 0.0 } else { z1_next };
+            self.z2 = if z2_next.abs() < 1e-30 { 0.0 } else { z2_next };
+            y as f32
         } else {
             self.z1 = 0.0;
             self.z2 = 0.0;
-            x
+            0.0
         }
+    }
+
+    /// Conservative analytical impulse-response settling bound in samples (to `-120 dB`)
+    /// derived strictly from the biquad's pole radius (`z^2 + a1*z + a2 = 0`).
+    pub(crate) fn ringout_samples(&self, sr: f32) -> usize {
+        let disc = self.a1 * self.a1 - 4.0 * self.a2;
+        let r = if disc <= 0.0 {
+            self.a2.max(0.0).sqrt()
+        } else {
+            0.5 * (self.a1.abs() + disc.sqrt())
+        };
+        if !r.is_finite() || r <= 1e-6 {
+            return 0;
+        }
+        let cap = (f64::from(normalize_sample_rate(sr)) * 0.5).ceil() as usize;
+        if r >= 1.0 - 1e-7 {
+            return cap;
+        }
+        ((-15.0 / r.ln()).ceil() as usize).clamp(1, cap)
     }
 }
 
-/// Lightweight 4-comb damped Schroeder room reverb for `FMOD_DSP_TYPE_SFXREVERB`.
+/// True Linkwitz-Riley 3-band crossover supporting FMOD's 12 dB/oct (LR2), 24 dB/oct (LR4), and
+/// 48 dB/oct (LR8) slopes with exact authored band gains across `[-80, +10] dB`.
+#[derive(Debug, Clone)]
+struct ThreeEqCrossover {
+    slope: ThreeEqSlope,
+    low_lp: [Biquad; 4],
+    low_hp: [Biquad; 4],
+    /// Phase-matching all-pass copy of the upper crossover applied to the low band so
+    /// `low + mid + high` sums flat (`|H| == g`) across ALL frequencies even when `lo_hz` & `hi_hz`
+    /// are closely spaced (12, 24, and 48 dB/oct Linkwitz-Riley!).
+    low_align_lp: [Biquad; 4],
+    low_align_hp: [Biquad; 4],
+    high_lp: [Biquad; 4],
+    high_hp: [Biquad; 4],
+    low_gain: f32,
+    mid_gain: f32,
+    high_gain: f32,
+}
+
+impl ThreeEqCrossover {
+    fn new(
+        sr: f32,
+        low_gain_db: f32,
+        mid_gain_db: f32,
+        high_gain_db: f32,
+        low_crossover_hz: f32,
+        high_crossover_hz: f32,
+        slope: ThreeEqSlope,
+    ) -> Self {
+        let nyq = sr * 0.45;
+        let lo_hz = sanitize_f32(low_crossover_hz, 400.0).clamp(20.0, nyq.min(18_000.0));
+        let hi_hz = sanitize_f32(high_crossover_hz, 4000.0).clamp((lo_hz + 20.0).min(nyq), nyq);
+        // LR2 uses a single Q=0.5 biquad pair (inverted HP sum -> flat all-pass);
+        // LR4 cascades 2 Butterworth (Q=0.7071) stages (in-phase flat sum);
+        // LR8 cascades 4 stages (Q=0.5412, 1.3066, 0.5412, 1.3066) for -48 dB/oct in-phase sum.
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        let qs: [f32; 4] = match slope {
+            ThreeEqSlope::Slope12Db => [0.5, inv_sqrt2, inv_sqrt2, inv_sqrt2],
+            ThreeEqSlope::Slope24Db => [inv_sqrt2, inv_sqrt2, inv_sqrt2, inv_sqrt2],
+            ThreeEqSlope::Slope48Db => [0.5411961, 1.306563, 0.5411961, 1.306563],
+        };
+        let mut low_lp = [Biquad::identity(); 4];
+        let mut low_hp = [Biquad::identity(); 4];
+        let mut low_align_lp = [Biquad::identity(); 4];
+        let mut low_align_hp = [Biquad::identity(); 4];
+        let mut high_lp = [Biquad::identity(); 4];
+        let mut high_hp = [Biquad::identity(); 4];
+        let stages = match slope {
+            ThreeEqSlope::Slope12Db => 1,
+            ThreeEqSlope::Slope24Db => 2,
+            ThreeEqSlope::Slope48Db => 4,
+        };
+        for i in 0..stages {
+            low_lp[i] = Biquad::lowpass(sr, lo_hz, qs[i]);
+            low_hp[i] = Biquad::highpass(sr, lo_hz, qs[i]);
+            low_align_lp[i] = Biquad::lowpass(sr, hi_hz, qs[i]);
+            low_align_hp[i] = Biquad::highpass(sr, hi_hz, qs[i]);
+            high_lp[i] = Biquad::lowpass(sr, hi_hz, qs[i]);
+            high_hp[i] = Biquad::highpass(sr, hi_hz, qs[i]);
+        }
+        Self {
+            slope,
+            low_lp,
+            low_hp,
+            low_align_lp,
+            low_align_hp,
+            high_lp,
+            high_hp,
+            low_gain: db_to_lin(low_gain_db.clamp(-80.0, 10.0)),
+            mid_gain: db_to_lin(mid_gain_db.clamp(-80.0, 10.0)),
+            high_gain: db_to_lin(high_gain_db.clamp(-80.0, 10.0)),
+        }
+    }
+
+    fn reset(&mut self) {
+        for f in self
+            .low_lp
+            .iter_mut()
+            .chain(&mut self.low_hp)
+            .chain(&mut self.low_align_lp)
+            .chain(&mut self.low_align_hp)
+            .chain(&mut self.high_lp)
+            .chain(&mut self.high_hp)
+        {
+            f.reset();
+        }
+    }
+
+    fn ringout_samples(&self, sr: f32) -> usize {
+        let stages = match self.slope {
+            ThreeEqSlope::Slope12Db => 1,
+            ThreeEqSlope::Slope24Db => 2,
+            ThreeEqSlope::Slope48Db => 4,
+        };
+        let cap = (f64::from(normalize_sample_rate(sr)) * 0.5).ceil() as usize;
+        let mut sum = 0usize;
+        for i in 0..stages {
+            sum = sum
+                .saturating_add(self.low_lp[i].ringout_samples(sr))
+                .saturating_add(self.high_lp[i].ringout_samples(sr));
+        }
+        sum.min(cap)
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let stages = match self.slope {
+            ThreeEqSlope::Slope12Db => 1,
+            ThreeEqSlope::Slope24Db => 2,
+            ThreeEqSlope::Slope48Db => 4,
+        };
+        let mut lo_raw = x;
+        let mut mh = x;
+        for i in 0..stages {
+            lo_raw = self.low_lp[i].process(lo_raw);
+            mh = self.low_hp[i].process(mh);
+        }
+        // LR2 (2nd-order) high-pass has 180 deg phase shift relative to low-pass at crossover.
+        if matches!(self.slope, ThreeEqSlope::Slope12Db) {
+            mh = -mh;
+        }
+        // Pass low band through the exact all-pass phase response of the upper crossover so all
+        // three bands share identical total phase when summed (`A_hi * (H_LP_lo ± H_HP_lo)`).
+        let mut lo_a = lo_raw;
+        let mut lo_b = lo_raw;
+        let mut mid = mh;
+        let mut hi = mh;
+        for i in 0..stages {
+            lo_a = self.low_align_lp[i].process(lo_a);
+            lo_b = self.low_align_hp[i].process(lo_b);
+            mid = self.high_lp[i].process(mid);
+            hi = self.high_hp[i].process(hi);
+        }
+        if matches!(self.slope, ThreeEqSlope::Slope12Db) {
+            lo_b = -lo_b;
+            hi = -hi;
+        }
+        let lo = lo_a + lo_b;
+        lo * self.low_gain + mid * self.mid_gain + hi * self.high_gain
+    }
+}
+
+/// Compact 4-comb + pre-delay/early-late algorithmic reverb with rate-independent comb spacing
+/// and authored `early_delay_ms`, `late_delay_ms`, `decay_ms`, `hf_decay_pct`, `early_late_mix_pct`,
+/// `high_cut_hz`, `wet_db`, and `dry_db` controls.
 #[derive(Debug, Clone)]
 struct SimpleReverb {
+    pre_delay_buf: Vec<f32>,
+    pre_delay_pos: usize,
+    early_tap_offset: usize,
+    late_tap_offset: usize,
     combs: [Vec<f32>; 4],
     pos: [usize; 4],
+    fb: [f32; 4],
     lp: [f32; 4],
-    feedback: f32,
     damp: f32,
+    early_gain: f32,
+    late_gain: f32,
     wet: f32,
     dry: f32,
 }
 
 impl SimpleReverb {
-    fn new(sample_rate: f32, decay_ms: f32, high_cut_hz: f32, wet_db: f32, dry_db: f32) -> Self {
-        let sr = sample_rate.max(8_000.0);
-        // Prime-spaced delay lengths (~25..39 ms scaled by sample rate).
-        let base_ms = [25.3f32, 29.7, 34.1, 38.9];
-        let combs = base_ms.map(|ms| {
-            let n = ((ms * 0.001 * sr).round() as usize).clamp(32, 4096);
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        sample_rate: f32,
+        decay_ms: f32,
+        early_delay_ms: f32,
+        late_delay_ms: f32,
+        hf_decay_pct: f32,
+        high_cut_hz: f32,
+        early_late_mix_pct: f32,
+        wet_db: f32,
+        dry_db: f32,
+    ) -> Self {
+        let sr = normalize_sample_rate(sample_rate);
+        // Base Schroeder comb periods in seconds (mutually prime at 44.1 kHz: 25.3..35.3 ms)
+        // scaled proportionally to `sr` without colliding at 96/192 kHz.
+        const BASE_COMB_S: [f64; 4] = [
+            1116.0 / 44_100.0,
+            1277.0 / 44_100.0,
+            1422.0 / 44_100.0,
+            1557.0 / 44_100.0,
+        ];
+        let decay_s = f64::from(sanitize_f32(decay_ms, 1000.0).clamp(80.0, 20_000.0)) * 0.001;
+        let early_s = f64::from(sanitize_f32(early_delay_ms, 15.0).clamp(0.0, 300.0)) * 0.001;
+        let late_s = f64::from(sanitize_f32(late_delay_ms, 25.0).clamp(0.0, 100.0)) * 0.001;
+        let early_tap_offset = ((early_s * f64::from(sr)).round() as usize).clamp(0, 120_000);
+        let late_tap_offset =
+            (((early_s + late_s) * f64::from(sr)).round() as usize).clamp(early_tap_offset, 160_000);
+        let pre_len = (late_tap_offset + 1).max(1);
+
+        let mut combs: [Vec<f32>; 4] = std::array::from_fn(|i| {
+            let n = ((BASE_COMB_S[i] * f64::from(sr)).round() as usize).clamp(16, 32_768);
             vec![0.0f32; n]
         });
-        let avg_delay_s = 0.032;
-        let rt60 = (decay_ms * 0.001).clamp(0.12, 4.5);
-        let feedback = 10.0f32.powf(-3.0 * avg_delay_s / rt60).clamp(0.15, 0.88);
-        let damp = (1.0 - (-2.0 * PI * high_cut_hz.clamp(400.0, 18_000.0) / sr).exp())
-            .clamp(0.05, 0.95);
-        let wet = db_to_lin(wet_db).min(0.65);
-        let dry = db_to_lin(dry_db).min(1.2);
+        // Guarantee strictly distinct comb lengths even at extreme rates.
+        for i in 1..4 {
+            if combs[i].len() <= combs[i - 1].len() {
+                combs[i].resize(combs[i - 1].len() + 7, 0.0);
+            }
+        }
+        let fb: [f32; 4] = std::array::from_fn(|i| {
+            // Exact RT60 comb feedback: g = 10^(-3 * T_comb / T_60).
+            let t_comb = combs[i].len() as f64 / f64::from(sr);
+            (10.0f64.powf(-3.0 * t_comb / decay_s) as f32).clamp(0.05, 0.985)
+        });
+        let hf_ratio = sanitize_f32(hf_decay_pct, 50.0).clamp(10.0, 100.0) * 0.01;
+        let cut_hz = sanitize_f32(high_cut_hz, 8000.0).clamp(200.0, sr * 0.45);
+        // Combine high_cut_hz and hf_decay_pct into a rate-independent comb LP damping coefficient.
+        let eff_cut = (cut_hz * (0.25 + 0.75 * hf_ratio)).clamp(200.0, sr * 0.45);
+        let lp_alpha = (1.0 - (-TAU * f64::from(eff_cut) / f64::from(sr)).exp()) as f32;
+        let damp = (1.0 - lp_alpha).clamp(0.02, 0.96);
+
+        let late_mix = sanitize_f32(early_late_mix_pct, 50.0).clamp(0.0, 100.0) * 0.01;
+        let early_gain = (1.0 - late_mix) * 0.7;
+        let late_gain = late_mix;
+
+        let wet = db_to_lin(sanitize_f32(wet_db, -6.0).clamp(-80.0, 12.0));
+        let dry = db_to_lin(sanitize_f32(dry_db, 0.0).clamp(-80.0, 12.0));
+
         Self {
+            pre_delay_buf: vec![0.0; pre_len],
+            pre_delay_pos: 0,
+            early_tap_offset,
+            late_tap_offset,
             combs,
             pos: [0; 4],
+            fb,
             lp: [0.0; 4],
-            feedback,
             damp,
+            early_gain,
+            late_gain,
             wet,
             dry,
         }
     }
 
+    fn max_tail_window_samples(&self) -> usize {
+        let max_comb = self.combs.iter().map(Vec::len).max().unwrap_or(0);
+        self.pre_delay_buf.len().saturating_add(max_comb)
+    }
+
+    fn ringout_samples(&self, sr: f32) -> usize {
+        let w = f64::from(self.wet.max(0.0));
+        if w <= 1e-6 {
+            return 0;
+        }
+        let max_rev = (f64::from(normalize_sample_rate(sr)) * 30.0).ceil() as usize;
+        let mut span = if self.early_gain > 1e-6 {
+            self.early_tap_offset
+        } else {
+            0
+        };
+        let late_w = w * f64::from(self.late_gain.max(0.0));
+        if late_w > 1e-6 {
+            let ratio = 1e-6 / late_w;
+            for i in 0..4 {
+                let fb = f64::from(self.fb[i].clamp(0.0, 0.985));
+                let cycles = if fb <= 1e-6 || ratio >= 1.0 {
+                    1usize
+                } else {
+                    1usize
+                        .saturating_add((ratio.ln() / fb.ln()).ceil().max(0.0) as usize)
+                        .min(1000)
+                };
+                let comb_span = self
+                    .late_tap_offset
+                    .saturating_add(self.combs[i].len().saturating_mul(cycles));
+                span = span.max(comb_span);
+            }
+        }
+        span.min(max_rev)
+    }
+
+    fn reset(&mut self) {
+        self.pre_delay_buf.fill(0.0);
+        self.pre_delay_pos = 0;
+        for c in &mut self.combs {
+            c.fill(0.0);
+        }
+        self.pos = [0; 4];
+        self.lp = [0.0; 4];
+    }
+
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
-        let mut wet_sum = 0.0f32;
-        for c in 0..4 {
-            let buf = &mut self.combs[c];
-            let p = self.pos[c];
-            let y = buf[p];
-            self.lp[c] += (y - self.lp[c]) * self.damp;
-            buf[p] = x + self.lp[c] * self.feedback;
-            self.pos[c] = if p + 1 >= buf.len() { 0 } else { p + 1 };
-            wet_sum += y;
+        let x = if x.is_finite() { x } else { 0.0 };
+        let plen = self.pre_delay_buf.len();
+        let w = self.pre_delay_pos;
+        self.pre_delay_buf[w] = x;
+        let early_idx = (w + plen - self.early_tap_offset) % plen;
+        let late_idx = (w + plen - self.late_tap_offset) % plen;
+        let early_sig = self.pre_delay_buf[early_idx];
+        let late_in = self.pre_delay_buf[late_idx];
+        self.pre_delay_pos = if w + 1 >= plen { 0 } else { w + 1 };
+
+        let mut comb_sum = 0.0f32;
+        for i in 0..4 {
+            let p = self.pos[i];
+            let raw = self.combs[i][p];
+            let y = if raw.is_finite() { raw } else { 0.0 };
+            let lp_next = y * (1.0 - self.damp) + self.lp[i] * self.damp;
+            self.lp[i] = if lp_next.is_finite() && lp_next.abs() >= 1e-25 {
+                lp_next
+            } else {
+                0.0
+            };
+            let next_buf = late_in + self.lp[i] * self.fb[i];
+            self.combs[i][p] = if next_buf.is_finite() { next_buf } else { 0.0 };
+            self.pos[i] = if p + 1 >= self.combs[i].len() { 0 } else { p + 1 };
+            comb_sum += y;
         }
-        x * self.dry + wet_sum * 0.25 * self.wet
+        let wet_sig = early_sig * self.early_gain + comb_sum * 0.25 * self.late_gain;
+        let out = x * self.dry + wet_sig * self.wet;
+        if out.is_finite() { out } else { 0.0 }
     }
 }
 
 #[derive(Debug, Clone)]
 enum DspStage {
     Biquad(Biquad),
-    OnePoleLp { alpha: f32, state: f32 },
-    OnePoleHp { alpha: f32, prev_x: f32, state: f32 },
-    ThreeEq {
-        low: Biquad,
-        high: Biquad,
-        mid_gain: f32,
+    OnePoleLp {
+        alpha: f32,
+        state: f32,
     },
+    OnePoleHp {
+        alpha: f32,
+        prev_x: f32,
+        state: f32,
+    },
+    ThreeEq(Box<ThreeEqCrossover>),
     Gain(f32),
-    Distortion { drive: f32, mix: f32 },
+    Distortion {
+        drive: f32,
+        mix: f32,
+    },
     Compressor {
-        thresh: f32,
-        slope: f32,
-        att_a: f32,
-        rel_a: f32,
+        thresh: f64,
+        slope: f64,
+        att_a: f64,
+        rel_a: f64,
         makeup: f32,
-        env: f32,
+        env: f64,
+    },
+    Limiter {
+        ceiling: f64,
+        makeup: f32,
+        rel_a: f64,
+        gain: f64,
     },
     Echo {
         buf: Vec<f32>,
@@ -254,7 +627,108 @@ enum DspStage {
     Reverb(SimpleReverb),
 }
 
-/// Per-event real-time DSP effect chain compiled from parsed FMOD Studio `LIST[BEFX]` descriptors.
+impl DspStage {
+    /// True iff this DSP stage retains any internal state across samples (filters, delays, reverb,
+    /// OR dynamics release envelopes `Compressor`/`Limiter`) that must drain/release while idle.
+    #[inline]
+    fn has_state(&self) -> bool {
+        !matches!(self, Self::Gain(_) | Self::Distortion { .. })
+    }
+
+    /// True iff this DSP stage has filter/delay memory that can emit a nonzero ringout tail after
+    /// its input reaches `0.0`. Purely stateless/zero-input-zero-output stages (`Gain`,
+    /// `Distortion`, `Compressor`, `Limiter`) return `false`.
+    #[inline]
+    fn has_ringout_tail(&self) -> bool {
+        matches!(
+            self,
+            Self::Biquad(_)
+                | Self::OnePoleLp { .. }
+                | Self::OnePoleHp { .. }
+                | Self::ThreeEq(_)
+                | Self::Echo { .. }
+                | Self::Reverb(_)
+        )
+    }
+
+    /// Conservative analytical ringout duration in samples (to `-120 dB`) after input stops,
+    /// derived strictly from authored DSP parameters (zero dependence on runtime audio mix).
+    fn ringout_samples(&self, sr: f32) -> usize {
+        let sr = normalize_sample_rate(sr);
+        match self {
+            Self::Gain(_)
+            | Self::Distortion { .. }
+            | Self::Compressor { .. }
+            | Self::Limiter { .. } => 0,
+            Self::Biquad(bq) => bq.ringout_samples(sr),
+            Self::OnePoleLp { alpha, .. } => {
+                let r = (1.0 - f64::from(*alpha)).clamp(0.0, 1.0);
+                if r <= 1e-6 {
+                    0
+                } else {
+                    let cap = (f64::from(sr) * 0.25).ceil() as usize;
+                    let ln_r = r.ln();
+                    if ln_r < -1e-9 {
+                        ((-13.815_510_557_964_274 / ln_r).ceil() as usize).clamp(1, cap)
+                    } else {
+                        cap
+                    }
+                }
+            }
+            Self::OnePoleHp { alpha, .. } => {
+                let r = f64::from(*alpha).clamp(0.0, 1.0);
+                if r <= 1e-6 {
+                    0
+                } else {
+                    let cap = (f64::from(sr) * 0.25).ceil() as usize;
+                    let ln_r = r.ln();
+                    if ln_r < -1e-9 {
+                        ((-13.815_510_557_964_274 / ln_r).ceil() as usize).clamp(1, cap)
+                    } else {
+                        cap
+                    }
+                }
+            }
+            Self::ThreeEq(eq) => eq.ringout_samples(sr),
+            Self::Echo {
+                buf,
+                feedback,
+                wet,
+                ..
+            } => {
+                let w = f64::from((*wet).max(0.0));
+                if w <= 1e-6 || buf.is_empty() {
+                    0
+                } else {
+                    let fb = f64::from((*feedback).clamp(0.0, 0.92));
+                    if fb <= 1e-6 {
+                        buf.len()
+                    } else {
+                        let ratio = 1e-6 / w;
+                        let extra = if ratio < 1.0 {
+                            (ratio.ln() / fb.ln()).ceil().max(0.0) as usize
+                        } else {
+                            0
+                        };
+                        let taps = 1usize.saturating_add(extra).min(200);
+                        let max_echo = (f64::from(sr) * 30.0).ceil() as usize;
+                        buf.len().saturating_mul(taps).min(max_echo)
+                    }
+                }
+            }
+            Self::Reverb(rev) => rev.ringout_samples(sr),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ActivityMode {
+    AllOutput,
+    RingoutOnly,
+    StatefulDrain,
+}
+
+/// Per-event/per-bus real-time DSP effect chain compiled from parsed FMOD Studio `LIST[BEFX]` descriptors.
 ///
 /// Provenance: ngpfmod_daemon_x64:0x1400085a0
 #[derive(Debug, Clone, Default)]
@@ -267,15 +741,54 @@ pub struct BusDspChain {
 impl BusDspChain {
     #[must_use]
     pub fn from_effects(effects: &[FmodBusEffect]) -> Self {
+        Self::from_effects_for_sr(effects, 48_000.0)
+    }
+
+    #[must_use]
+    pub fn from_effects_for_sr(effects: &[FmodBusEffect], sample_rate: f32) -> Self {
         let mut chain = Self {
             defs: effects.to_vec(),
             built_sr: 0.0,
             stages: Vec::new(),
         };
         if !effects.is_empty() {
-            chain.rebuild_for_sr(48_000.0);
+            chain.prepare(sample_rate);
         }
         chain
+    }
+
+    /// Pre-allocates and builds all DSP delay lines and filter coefficients for `sample_rate`
+    /// off the real-time audio thread.
+    pub fn prepare(&mut self, sample_rate: f32) {
+        let sr = normalize_sample_rate(sample_rate);
+        if !self.defs.is_empty() && (self.built_sr - sr).abs() > 0.5 {
+            self.rebuild_for_sr(sr);
+        } else if self.defs.is_empty() {
+            self.built_sr = sr;
+        }
+    }
+
+    /// Clears all filter/envelope/delay states without reallocating memory (RT-safe).
+    pub fn reset(&mut self) {
+        for stage in &mut self.stages {
+            match stage {
+                DspStage::Biquad(bq) => bq.reset(),
+                DspStage::OnePoleLp { state, .. } => *state = 0.0,
+                DspStage::OnePoleHp { prev_x, state, .. } => {
+                    *prev_x = 0.0;
+                    *state = 0.0;
+                }
+                DspStage::ThreeEq(eq) => eq.reset(),
+                DspStage::Gain(_) | DspStage::Distortion { .. } => {}
+                DspStage::Compressor { env, .. } => *env = 0.0,
+                DspStage::Limiter { gain, .. } => *gain = 1.0,
+                DspStage::Echo { buf, pos, .. } => {
+                    buf.fill(0.0);
+                    *pos = 0;
+                }
+                DspStage::Reverb(rev) => rev.reset(),
+            }
+        }
     }
 
     #[must_use]
@@ -283,8 +796,58 @@ impl BusDspChain {
         self.stages.len()
     }
 
+    /// True iff at least one active DSP stage retains state across samples (filters, delays,
+    /// reverb, or dynamics `Compressor`/`Limiter`) and needs idle draining/release before sleep.
+    #[must_use]
+    pub fn has_stateful_stages(&self) -> bool {
+        self.stages.iter().any(DspStage::has_state)
+    }
+
+    /// True iff at least one active DSP stage can hold a ringout tail after input stops.
+    #[must_use]
+    pub fn has_tail_stages(&self) -> bool {
+        self.stages.iter().any(DspStage::has_ringout_tail)
+    }
+
+    /// Conservative series ringout duration in samples across all ringout stages in this chain
+    /// (zero for purely stateless or dynamics-only chains).
+    #[must_use]
+    pub fn ringout_samples(&self) -> usize {
+        if self.stages.is_empty() {
+            return 0;
+        }
+        let sr = normalize_sample_rate(self.built_sr);
+        let max_chain = (f64::from(sr) * 30.0).ceil() as usize;
+        self.stages
+            .iter()
+            .fold(0usize, |acc, stage| {
+                acc.saturating_add(stage.ringout_samples(sr))
+            })
+            .min(max_chain)
+    }
+
+    /// Maximum single-pass delay/comb span in samples across stateful delay/reverb stages
+    /// (used to detect silent DSP tail completion without arbitrary fixed-time truncation).
+    #[must_use]
+    pub fn max_delay_samples(&self) -> usize {
+        self.stages
+            .iter()
+            .map(|stage| match stage {
+                DspStage::Echo { buf, .. } => buf.len(),
+                DspStage::Reverb(rev) => rev.max_tail_window_samples(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+
     fn rebuild_for_sr(&mut self, sample_rate: f32) {
-        let sr = sample_rate.max(8_000.0);
+        let sr = normalize_sample_rate(sample_rate);
+        let sr64 = f64::from(sr);
         self.built_sr = sr;
         self.stages.clear();
 
@@ -297,11 +860,13 @@ impl BusDspChain {
                     cutoff_hz,
                     resonance,
                 } => {
-                    if cutoff_hz < 20_500.0 {
+                    let hz = sanitize_f32(cutoff_hz, 5000.0);
+                    if hz < (sr * 0.45).min(20_500.0) {
                         self.stages.push(DspStage::Biquad(Biquad::lowpass(
                             sr,
-                            cutoff_hz,
-                            (resonance * 0.707).clamp(0.5, 4.0),
+                            hz,
+                            (sanitize_f32(resonance, 1.0) * std::f32::consts::FRAC_1_SQRT_2)
+                                .clamp(0.5, 4.0),
                         )));
                     }
                 }
@@ -309,28 +874,36 @@ impl BusDspChain {
                     cutoff_hz,
                     resonance,
                 } => {
-                    if cutoff_hz > 25.0 {
+                    let hz = sanitize_f32(cutoff_hz, 20.0);
+                    if hz > 25.0 {
                         self.stages.push(DspStage::Biquad(Biquad::highpass(
                             sr,
-                            cutoff_hz,
-                            (resonance * 0.707).clamp(0.5, 4.0),
+                            hz,
+                            (sanitize_f32(resonance, 1.0) * std::f32::consts::FRAC_1_SQRT_2)
+                                .clamp(0.5, 4.0),
                         )));
                     }
                 }
                 FmodDspEffectKind::LowpassSimple { cutoff_hz } => {
-                    if cutoff_hz < 20_500.0 {
-                        let alpha = (1.0 - (-2.0 * PI * cutoff_hz.clamp(30.0, sr * 0.45) / sr).exp())
-                            .clamp(1e-4, 1.0);
-                        self.stages.push(DspStage::OnePoleLp { alpha, state: 0.0 });
+                    let hz = sanitize_f32(cutoff_hz, 5000.0);
+                    if hz < (sr * 0.45).min(20_500.0) {
+                        let c = f64::from(hz.clamp(20.0, sr * 0.45));
+                        let alpha = (-( -TAU * c / sr64).exp_m1()) as f32;
+                        self.stages.push(DspStage::OnePoleLp {
+                            alpha: alpha.clamp(1e-6, 1.0),
+                            state: 0.0,
+                        });
                     }
                 }
                 FmodDspEffectKind::HighpassSimple { cutoff_hz } => {
-                    if cutoff_hz > 25.0 {
-                        let rc = 1.0 / (2.0 * PI * cutoff_hz.clamp(20.0, sr * 0.45));
-                        let dt = 1.0 / sr;
-                        let alpha = (rc / (rc + dt)).clamp(0.05, 0.9999);
+                    let hz = sanitize_f32(cutoff_hz, 20.0);
+                    if hz > 25.0 {
+                        let c = f64::from(hz.clamp(20.0, sr * 0.45));
+                        let rc = 1.0 / (TAU * c);
+                        let dt = 1.0 / sr64;
+                        let alpha = (rc / (rc + dt)) as f32;
                         self.stages.push(DspStage::OnePoleHp {
-                            alpha,
+                            alpha: alpha.clamp(0.01, 0.99999),
                             prev_x: 0.0,
                             state: 0.0,
                         });
@@ -342,21 +915,23 @@ impl BusDspChain {
                     high_gain_db,
                     low_crossover_hz,
                     high_crossover_hz,
-                    ..
+                    slope,
                 } => {
-                    let mid = mid_gain_db.clamp(-12.0, 9.0);
-                    let low_rel = (low_gain_db - mid).clamp(-18.0, 12.0);
-                    let high_rel = (high_gain_db - mid).clamp(-18.0, 12.0);
-                    if low_rel.abs() > 0.1 || high_rel.abs() > 0.1 || mid.abs() > 0.1 {
-                        self.stages.push(DspStage::ThreeEq {
-                            low: Biquad::low_shelf(sr, low_crossover_hz.clamp(60.0, 2000.0), low_rel),
-                            high: Biquad::high_shelf(
+                    let lo = sanitize_f32(low_gain_db, 0.0).clamp(-80.0, 10.0);
+                    let mid = sanitize_f32(mid_gain_db, 0.0).clamp(-80.0, 10.0);
+                    let hi = sanitize_f32(high_gain_db, 0.0).clamp(-80.0, 10.0);
+                    if lo.abs() > 0.05 || mid.abs() > 0.05 || hi.abs() > 0.05 {
+                        self.stages.push(DspStage::ThreeEq(Box::new(
+                            ThreeEqCrossover::new(
                                 sr,
-                                high_crossover_hz.clamp(1200.0, 16_000.0),
-                                high_rel,
+                                lo,
+                                mid,
+                                hi,
+                                low_crossover_hz,
+                                high_crossover_hz,
+                                slope,
                             ),
-                            mid_gain: db_to_lin(mid),
-                        });
+                        )));
                     }
                 }
                 FmodDspEffectKind::ParamEq {
@@ -364,25 +939,30 @@ impl BusDspChain {
                     bandwidth_oct,
                     gain_db,
                 } => {
-                    if gain_db.abs() > 0.1 {
+                    let g = sanitize_f32(gain_db, 0.0);
+                    if g.abs() > 0.05 {
                         self.stages.push(DspStage::Biquad(Biquad::peaking_eq(
                             sr,
                             center_hz,
                             bandwidth_oct,
-                            gain_db,
+                            g,
                         )));
                     }
                 }
                 FmodDspEffectKind::Fader { gain_db } => {
-                    if gain_db.abs() > 0.1 && gain_db > -24.0 {
-                        self.stages.push(DspStage::Gain(db_to_lin(gain_db.clamp(-24.0, 9.0))));
+                    let g = sanitize_f32(gain_db, 0.0).clamp(-80.0, 12.0);
+                    if g <= -79.5 {
+                        self.stages.push(DspStage::Gain(0.0));
+                    } else if g.abs() > 0.05 {
+                        self.stages.push(DspStage::Gain(db_to_lin(g)));
                     }
                 }
                 FmodDspEffectKind::Distortion { level } => {
-                    if level > 0.01 {
+                    let lv = sanitize_f32(level, 0.0).clamp(0.0, 1.0);
+                    if lv > 0.01 {
                         self.stages.push(DspStage::Distortion {
-                            drive: 1.0 + level * 7.0,
-                            mix: level.clamp(0.0, 0.75),
+                            drive: 1.0 + lv * 7.0,
+                            mix: lv.clamp(0.0, 0.75),
                         });
                     }
                 }
@@ -393,13 +973,16 @@ impl BusDspChain {
                     release_ms,
                     gain_makeup_db,
                 } => {
-                    let thresh = db_to_lin(threshold_db.clamp(-40.0, 0.0)).max(0.01);
-                    let slope = (1.0 - 1.0 / ratio.max(1.0)).clamp(0.0, 0.96);
-                    let att_a = (1.0 - (-1.0 / ((attack_ms.max(0.5) * 0.001) * sr)).exp())
-                        .clamp(1e-4, 1.0);
-                    let rel_a = (1.0 - (-1.0 / ((release_ms.max(10.0) * 0.001) * sr)).exp())
-                        .clamp(1e-5, 1.0);
-                    let makeup = db_to_lin(gain_makeup_db.clamp(-12.0, 12.0));
+                    let thresh = f64::from(
+                        db_to_lin(sanitize_f32(threshold_db, 0.0).clamp(-60.0, 0.0)).max(1e-4),
+                    );
+                    let slope =
+                        f64::from((1.0 - 1.0 / sanitize_f32(ratio, 2.5).max(1.0)).clamp(0.0, 0.98));
+                    let att_s = f64::from(sanitize_f32(attack_ms, 20.0).clamp(0.1, 500.0)) * 0.001;
+                    let rel_s = f64::from(sanitize_f32(release_ms, 200.0).clamp(10.0, 5000.0)) * 0.001;
+                    let att_a = exp_smooth_coef_f64(att_s, sr64);
+                    let rel_a = exp_smooth_coef_f64(rel_s, sr64);
+                    let makeup = db_to_lin(sanitize_f32(gain_makeup_db, 0.0).clamp(-30.0, 30.0));
                     self.stages.push(DspStage::Compressor {
                         thresh,
                         slope,
@@ -414,16 +997,18 @@ impl BusDspChain {
                     ceiling_db,
                     max_gain_db,
                 } => {
-                    let thresh = db_to_lin(ceiling_db.clamp(-12.0, 0.0)).max(0.1);
-                    let rel_a = (1.0 - (-1.0 / ((release_ms.max(5.0) * 0.001) * sr)).exp())
-                        .clamp(1e-5, 1.0);
-                    self.stages.push(DspStage::Compressor {
-                        thresh,
-                        slope: 0.95,
-                        att_a: 0.5,
+                    let ceiling = f64::from(
+                        db_to_lin(sanitize_f32(ceiling_db, 0.0).clamp(-24.0, 0.0)).max(1e-4),
+                    );
+                    let makeup = db_to_lin(sanitize_f32(max_gain_db, 0.0).clamp(0.0, 12.0));
+                    let rel_s =
+                        f64::from(sanitize_f32(release_ms, 10.0).clamp(1.0, 1000.0)) * 0.001;
+                    let rel_a = exp_smooth_coef_f64(rel_s, sr64);
+                    self.stages.push(DspStage::Limiter {
+                        ceiling,
+                        makeup,
                         rel_a,
-                        makeup: db_to_lin(max_gain_db.clamp(0.0, 6.0)),
-                        env: 0.0,
+                        gain: 1.0,
                     });
                 }
                 FmodDspEffectKind::Echo {
@@ -432,16 +1017,17 @@ impl BusDspChain {
                     dry_db,
                     wet_db,
                 } => {
-                    let wet = db_to_lin(wet_db).min(0.6);
-                    let dry = db_to_lin(dry_db).min(1.0);
-                    if wet > 0.01 || dry < 0.99 {
+                    let wet = db_to_lin(sanitize_f32(wet_db, 0.0).clamp(-80.0, 10.0));
+                    let dry = db_to_lin(sanitize_f32(dry_db, 0.0).clamp(-80.0, 10.0));
+                    if wet > 1e-5 || (dry - 1.0).abs() > 1e-4 {
+                        // Preserve full authored delay up to 5000 ms across the full 8..384 kHz range.
+                        let d_ms = f64::from(sanitize_f32(delay_ms, 500.0).clamp(1.0, 5000.0));
                         let delay_samples =
-                            ((delay_ms.clamp(5.0, 600.0) * 0.001 * sr).round() as usize)
-                                .clamp(16, 32_768);
+                            ((d_ms * 0.001 * sr64).round() as usize).clamp(1, 1_920_000);
                         self.stages.push(DspStage::Echo {
                             buf: vec![0.0; delay_samples],
                             pos: 0,
-                            feedback: (feedback_pct * 0.01).clamp(0.0, 0.72),
+                            feedback: (sanitize_f32(feedback_pct, 50.0) * 0.01).clamp(0.0, 0.92),
                             dry,
                             wet,
                         });
@@ -449,31 +1035,55 @@ impl BusDspChain {
                 }
                 FmodDspEffectKind::SfxReverb {
                     decay_ms,
+                    early_delay_ms,
+                    late_delay_ms,
+                    hf_decay_pct,
                     high_cut_hz,
+                    early_late_mix_pct,
                     wet_db,
                     dry_db,
                     ..
                 } => {
-                    if wet_db > -60.0 {
+                    let wet_clamped = sanitize_f32(wet_db, -6.0).clamp(-80.0, 20.0);
+                    let dry_clamped = sanitize_f32(dry_db, 0.0).clamp(-80.0, 20.0);
+                    if wet_clamped > -79.5 {
                         self.stages.push(DspStage::Reverb(SimpleReverb::new(
                             sr,
                             decay_ms,
+                            early_delay_ms,
+                            late_delay_ms,
+                            hf_decay_pct,
                             high_cut_hz,
-                            wet_db,
-                            dry_db,
+                            early_late_mix_pct,
+                            wet_clamped,
+                            dry_clamped,
                         )));
+                    } else if dry_clamped <= -79.5 {
+                        self.stages.push(DspStage::Gain(0.0));
+                    } else if dry_clamped.abs() > 0.05 {
+                        // Dry-only reverb still honors its authored dry attenuation!
+                        self.stages.push(DspStage::Gain(db_to_lin(dry_clamped)));
                     }
                 }
                 FmodDspEffectKind::ConvolutionReverb { wet_db, dry_db, .. } => {
-                    // Approximate short cockpit/exterior convolution IR with a damped room tail.
-                    if wet_db > -60.0 {
+                    let wet_clamped = sanitize_f32(wet_db, 0.0).clamp(-80.0, 10.0);
+                    let dry_clamped = sanitize_f32(dry_db, 0.0).clamp(-80.0, 10.0);
+                    if wet_clamped > -79.5 {
                         self.stages.push(DspStage::Reverb(SimpleReverb::new(
                             sr,
                             650.0,
+                            12.0,
+                            22.0,
+                            50.0,
                             3800.0,
-                            (wet_db - 6.0).max(-60.0),
-                            dry_db,
+                            50.0,
+                            (wet_clamped - 6.0).max(-79.0),
+                            dry_clamped,
                         )));
+                    } else if dry_clamped <= -79.5 {
+                        self.stages.push(DspStage::Gain(0.0));
+                    } else if dry_clamped.abs() > 0.05 {
+                        self.stages.push(DspStage::Gain(db_to_lin(dry_clamped)));
                     }
                 }
                 FmodDspEffectKind::Other { .. } => {}
@@ -482,18 +1092,69 @@ impl BusDspChain {
     }
 
     #[inline]
-    pub fn process(&mut self, mut x: f32, sample_rate: f32) -> f32 {
+    pub fn process(&mut self, x_in: f32, sample_rate: f32) -> f32 {
+        self.process_with_activity(x_in, sample_rate).0
+    }
+
+    /// Processes one sample and also returns the maximum internal stage magnitude observed across
+    /// all DSP stages (so discrete tail retirement tracks real pre-fader delay/reverb energy even
+    /// if a downstream gain or bus fader is muted).
+    #[inline]
+    pub fn process_with_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
+        self.process_inner(x_in, sample_rate, ActivityMode::AllOutput)
+    }
+
+    /// Processes one sample and returns `(output, tail_peak)` where `tail_peak` strictly tracks
+    /// stages with filter/delay ringout memory (excluding stateless `Gain`/`Distortion`/dynamics
+    /// stages).
+    #[inline]
+    pub fn process_with_tail_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
+        self.process_inner(x_in, sample_rate, ActivityMode::RingoutOnly)
+    }
+
+    /// Processes one sample and returns `(output, state_activity)` where `state_activity` tracks
+    /// filter/delay ringout output AND dynamics envelope/gain release (`Compressor::env`,
+    /// `Limiter::1 - gain`), while ignoring stateless `Gain`/`Distortion`.
+    #[inline]
+    pub fn process_with_state_activity(&mut self, x_in: f32, sample_rate: f32) -> (f32, f32) {
+        self.process_inner(x_in, sample_rate, ActivityMode::StatefulDrain)
+    }
+
+    #[inline]
+    fn process_inner(&mut self, x_in: f32, sample_rate: f32, mode: ActivityMode) -> (f32, f32) {
+        let mut x = if x_in.is_finite() { x_in } else { 0.0 };
         if self.defs.is_empty() {
-            return x;
+            return (
+                x,
+                match mode {
+                    ActivityMode::AllOutput => x.abs(),
+                    ActivityMode::RingoutOnly | ActivityMode::StatefulDrain => 0.0,
+                },
+            );
         }
-        if (self.built_sr - sample_rate).abs() > 1.0 {
-            self.rebuild_for_sr(sample_rate);
+        // Single normalized rate invariant: avoids per-sample rebuilds below 8 kHz or on NaN SR.
+        let sr = normalize_sample_rate(sample_rate);
+        if (self.built_sr - sr).abs() > 0.5 {
+            self.rebuild_for_sr(sr);
         }
+        let mut peak = 0.0f32;
         for stage in &mut self.stages {
+            if !x.is_finite() {
+                x = 0.0;
+            }
+            let counts_for_output_peak = match mode {
+                ActivityMode::AllOutput => true,
+                ActivityMode::RingoutOnly | ActivityMode::StatefulDrain => stage.has_ringout_tail(),
+            };
             x = match stage {
                 DspStage::Biquad(bq) => bq.process(x),
                 DspStage::OnePoleLp { alpha, state } => {
-                    *state += (x - *state) * *alpha;
+                    let next = *state + (x - *state) * *alpha;
+                    *state = if next.is_finite() && next.abs() >= 1e-25 {
+                        next
+                    } else {
+                        0.0
+                    };
                     *state
                 }
                 DspStage::OnePoleHp {
@@ -503,14 +1164,14 @@ impl BusDspChain {
                 } => {
                     let y = *alpha * (*state + x - *prev_x);
                     *prev_x = x;
-                    *state = y;
-                    y
+                    *state = if y.is_finite() && y.abs() >= 1e-25 {
+                        y
+                    } else {
+                        0.0
+                    };
+                    *state
                 }
-                DspStage::ThreeEq {
-                    low,
-                    high,
-                    mid_gain,
-                } => high.process(low.process(x * *mid_gain)),
+                DspStage::ThreeEq(eq) => eq.process(x),
                 DspStage::Gain(g) => x * *g,
                 DspStage::Distortion { drive, mix } => {
                     let shaped = (x * *drive).tanh() / drive.tanh().max(0.1);
@@ -524,15 +1185,59 @@ impl BusDspChain {
                     makeup,
                     env,
                 } => {
-                    let level = x.abs();
+                    let level = f64::from(x.abs());
                     let coef = if level > *env { *att_a } else { *rel_a };
-                    *env += (level - *env) * coef;
+                    let next_env = *env + (level - *env) * coef;
+                    *env = if next_env.is_finite() && next_env >= 1e-25 {
+                        next_env
+                    } else {
+                        0.0
+                    };
                     let gain = if *env > *thresh {
-                        (*thresh / *env).powf(*slope)
+                        (*thresh / *env).powf(*slope) as f32
                     } else {
                         1.0
                     };
+                    if matches!(mode, ActivityMode::StatefulDrain) {
+                        // Track active gain reduction (`1 - gain > 1e-4` -> `> 1e-6` scaled) so
+                        // the compressor releases authentically back to unity gain without holding
+                        // `is_active()` for seconds of silent sub-threshold detector decay.
+                        peak = peak.max((1.0 - gain).abs() * 1e-2);
+                    }
                     x * gain * *makeup
+                }
+                DspStage::Limiter {
+                    ceiling,
+                    makeup,
+                    rel_a,
+                    gain,
+                } => {
+                    let pre = x * *makeup;
+                    let mag = f64::from(pre.abs());
+                    let needed = if mag > *ceiling {
+                        (*ceiling / mag).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if needed < *gain {
+                        // Instantaneous peak-ceiling attack guarantees |out| <= ceiling from sample 0.
+                        *gain = needed;
+                    } else {
+                        let next_g = *gain + (needed - *gain) * *rel_a;
+                        *gain = if !next_g.is_finite() {
+                            1.0
+                        } else if (needed - next_g).abs() < 1e-12 {
+                            needed
+                        } else {
+                            next_g.clamp(0.0, 1.0)
+                        };
+                    }
+                    if matches!(mode, ActivityMode::StatefulDrain) {
+                        // Hold idle release until limiter gain recovers within `1e-4` (<0.001 dB)
+                        // of unity, then allow the quiet window to complete and reset to `1.0`.
+                        peak = peak.max(((1.0 - *gain).abs() as f32) * 1e-2);
+                    }
+                    pre * (*gain as f32)
                 }
                 DspStage::Echo {
                     buf,
@@ -541,50 +1246,127 @@ impl BusDspChain {
                     dry,
                     wet,
                 } => {
-                    let delayed = buf[*pos];
-                    buf[*pos] = x + delayed * *feedback;
+                    let raw = buf[*pos];
+                    let delayed = if raw.is_finite() { raw } else { 0.0 };
+                    let next_buf = x + delayed * *feedback;
+                    buf[*pos] = if next_buf.is_finite() { next_buf } else { 0.0 };
                     *pos = if *pos + 1 >= buf.len() { 0 } else { *pos + 1 };
+                    peak = peak.max(delayed.abs());
                     x * *dry + delayed * *wet
                 }
                 DspStage::Reverb(rev) => rev.process(x),
             };
+            if counts_for_output_peak && x.is_finite() {
+                peak = peak.max(x.abs());
+            }
         }
-        if x.is_finite() { x } else { 0.0 }
+        (
+            if x.is_finite() { x } else { 0.0 },
+            if peak.is_finite() { peak } else { 0.0 },
+        )
     }
 }
 
-/// Real-time procedural rain patter & rainfall hiss synthesizer matching RBR's
-/// `FUN_004d17e0` (300 Hz interior muffling) and `FUN_004b7b90` (stochastic raindrop impulse stream).
+/// Stereo pair of independent `BusDspChain` instances preserving native stereo imaging.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StereoBusDspChain {
+    left: BusDspChain,
+    right: BusDspChain,
+}
+
+impl StereoBusDspChain {
+    pub fn from_effects_for_sr(effects: &[FmodBusEffect], sample_rate: f32) -> Self {
+        Self {
+            left: BusDspChain::from_effects_for_sr(effects, sample_rate),
+            right: BusDspChain::from_effects_for_sr(effects, sample_rate),
+        }
+    }
+
+    pub fn prepare(&mut self, sample_rate: f32) {
+        self.left.prepare(sample_rate);
+        self.right.prepare(sample_rate);
+    }
+
+    pub fn reset(&mut self) {
+        self.left.reset();
+        self.right.reset();
+    }
+
+    pub fn stage_count(&self) -> usize {
+        self.left.stage_count()
+    }
+
+    pub fn has_stateful_stages(&self) -> bool {
+        self.left.has_stateful_stages()
+    }
+
+    pub fn ringout_samples(&self) -> usize {
+        self.left.ringout_samples()
+    }
+
+    pub fn max_delay_samples(&self) -> usize {
+        self.left.max_delay_samples()
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, l: f32, r: f32, sample_rate: f32) -> (f32, f32) {
+        self.process_stereo_with_state_activity(l, r, sample_rate).0
+    }
+
+    #[inline]
+    pub fn process_stereo_with_state_activity(
+        &mut self,
+        l: f32,
+        r: f32,
+        sample_rate: f32,
+    ) -> ((f32, f32), f32) {
+        if self.left.is_empty() {
+            let sl = if l.is_finite() { l } else { 0.0 };
+            let sr = if r.is_finite() { r } else { 0.0 };
+            return ((sl, sr), 0.0);
+        }
+        let (ol, pl) = self.left.process_with_state_activity(l, sample_rate);
+        let (or, pr) = self.right.process_with_state_activity(r, sample_rate);
+        ((ol, or), pl.max(pr))
+    }
+}
+
+/// Authentic procedural rain synthesizer (`RBR!0x004d17e0` 300 Hz interior cabin filter +
+/// `RBR!0x004b7b90` stochastic raindrop impulse stream).
 ///
 /// Provenance: rbr_sse_non4gb:0x004d17e0, rbr_sse_non4gb:0x004b7b90
 #[derive(Debug, Clone)]
 pub struct ProceduralRainSynth {
     rng: u32,
-    samples_until_drop: i32,
+    pink_b0: f32,
+    pink_b1: f32,
+    pink_b2: f32,
+    exterior_hp: f32,
+    exterior_prev: f32,
+    cabin_lp: Biquad,
+    cabin_sr: f32,
     drop_env: f32,
+    drop_freq: f32,
     drop_phase: f32,
-    drop_freq_inc: f32,
-    drop_amp: f32,
-    hiss_lp: f32,
-    hiss_hp_prev: f32,
-    hiss_hp: f32,
-    cabin_lp: f32,
+    samples_until_drop: i32,
     smooth_gain: f32,
 }
 
 impl Default for ProceduralRainSynth {
     fn default() -> Self {
         Self {
-            rng: 0x5EED_CAFE,
-            samples_until_drop: 240,
+            rng: 0x6D2B_79F5,
+            pink_b0: 0.0,
+            pink_b1: 0.0,
+            pink_b2: 0.0,
+            exterior_hp: 0.0,
+            exterior_prev: 0.0,
+            cabin_lp: Biquad::lowpass(48_000.0, 300.0, 0.707),
+            cabin_sr: 48_000.0,
             drop_env: 0.0,
+            drop_freq: 1400.0,
             drop_phase: 0.0,
-            drop_freq_inc: 0.0,
-            drop_amp: 0.0,
-            hiss_lp: 0.0,
-            hiss_hp_prev: 0.0,
-            hiss_hp: 0.0,
-            cabin_lp: 0.0,
+            samples_until_drop: 600,
             smooth_gain: 0.0,
         }
     }
@@ -592,7 +1374,7 @@ impl Default for ProceduralRainSynth {
 
 impl ProceduralRainSynth {
     #[inline]
-    fn next_rand_u32(&mut self) -> u32 {
+    fn next_u32(&mut self) -> u32 {
         let mut x = self.rng;
         x ^= x << 13;
         x ^= x >> 17;
@@ -602,77 +1384,171 @@ impl ProceduralRainSynth {
     }
 
     #[inline]
-    fn next_rand_unit(&mut self) -> f32 {
-        (self.next_rand_u32() & 0xFFFF) as f32 * (1.0 / 65535.0)
+    fn next_white(&mut self) -> f32 {
+        (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0
     }
 
-    /// Generates one mono rain audio sample (`rain_intensity in 0..=1`).
-    pub fn next_sample(
-        &mut self,
-        rain_intensity: f32,
-        interior_view: bool,
-        sample_rate: f32,
-    ) -> f32 {
-        let sr = sample_rate.max(8_000.0);
-        let intensity = rain_intensity.clamp(0.0, 1.0);
-        let alpha_g = (1.0 / (0.08 * sr)).clamp(1e-5, 0.05);
-        self.smooth_gain += (intensity - self.smooth_gain) * alpha_g;
-        if self.smooth_gain < 1e-4 {
+    /// Pre-prepares the 300 Hz cabin low-pass filter for `sample_rate` off the RT thread.
+    pub fn prepare(&mut self, sample_rate: f32) {
+        let sr = normalize_sample_rate(sample_rate);
+        if (self.cabin_sr - sr).abs() > 0.5 {
+            self.cabin_lp = Biquad::lowpass(sr, 300.0, 0.707);
+            self.cabin_sr = sr;
+        }
+    }
+
+    /// Resets rain generator envelope and filter states (e.g. on stage restart).
+    pub fn reset(&mut self) {
+        self.rng = 0x6D2B_79F5;
+        self.pink_b0 = 0.0;
+        self.pink_b1 = 0.0;
+        self.pink_b2 = 0.0;
+        self.exterior_hp = 0.0;
+        self.exterior_prev = 0.0;
+        self.cabin_lp.reset();
+        self.drop_env = 0.0;
+        self.drop_freq = 1400.0;
+        self.drop_phase = 0.0;
+        self.samples_until_drop = 600;
+        self.smooth_gain = 0.0;
+    }
+
+    /// Returns true while either target rain or the release tail is still audible.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.smooth_gain > 1e-5 || self.drop_env > 1e-5
+    }
+
+    /// Synthesizes one mono sample of rain ambience + roof/windshield impacts.
+    #[inline]
+    pub fn next_sample(&mut self, rain_intensity: f32, interior_view: bool, sample_rate: f32) -> f32 {
+        let sr = normalize_sample_rate(sample_rate);
+        if (self.cabin_sr - sr).abs() > 0.5 {
+            self.cabin_lp = Biquad::lowpass(sr, 300.0, 0.707);
+            self.cabin_sr = sr;
+        }
+        let target = sanitize_f32(rain_intensity, 0.0).clamp(0.0, 1.0);
+        let alpha_g = exp_smooth_coef(0.08, f64::from(sr));
+        let next_g = self.smooth_gain + (target - self.smooth_gain) * alpha_g;
+        self.smooth_gain = if next_g.is_finite() {
+            next_g.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if self.smooth_gain < 1e-5 && target < 1e-5 && self.drop_env < 1e-5 {
+            self.smooth_gain = 0.0;
+            self.drop_env = 0.0;
             return 0.0;
         }
 
-        // 1. Steady band-passed rainfall sheet noise.
-        let white = self.next_rand_unit() * 2.0 - 1.0;
-        let lp_cut = if interior_view { 1400.0 } else { 4200.0 };
-        let lp_a = (1.0 - (-2.0 * PI * lp_cut / sr).exp()).clamp(1e-3, 0.9);
-        self.hiss_lp += (white - self.hiss_lp) * lp_a;
-        let hp_a = 0.96f32;
-        self.hiss_hp = hp_a * (self.hiss_hp + self.hiss_lp - self.hiss_hp_prev);
-        self.hiss_hp_prev = self.hiss_lp;
+        // 1. Continuous rain sheet (3-pole pinked broadband noise).
+        let white = self.next_white();
+        self.pink_b0 = 0.997 * self.pink_b0 + white * 0.029;
+        self.pink_b1 = 0.985 * self.pink_b1 + white * 0.032;
+        self.pink_b2 = 0.950 * self.pink_b2 + white * 0.048;
+        let sheet = (self.pink_b0 + self.pink_b1 + self.pink_b2 + white * 0.08) * 1.1;
+
+        // Light high-pass to remove sub-60 Hz rumble from raw sheet noise.
+        let hp_a = (1.0 / (1.0 + TAU * 60.0 / f64::from(sr))) as f32;
+        let hp = hp_a * (self.exterior_hp + sheet - self.exterior_prev);
+        self.exterior_prev = sheet;
+        self.exterior_hp = if hp.is_finite() { hp } else { 0.0 };
 
         // 2. Stochastic roof/windshield raindrop impulses (`RBR!0x004b7b90`).
         self.samples_until_drop -= 1;
         if self.samples_until_drop <= 0 {
-            let rate_hz = 18.0 + self.smooth_gain * 110.0;
-            let mean_gap = (sr / rate_hz).max(40.0);
-            let jitter = 0.35 + self.next_rand_unit() * 1.30;
-            self.samples_until_drop = (mean_gap * jitter) as i32;
-            self.drop_env = 1.0;
-            self.drop_phase = 0.0;
-            // Roof thump + windshield glass tick frequencies (`650..2400 Hz`).
-            let freq_hz = 650.0 + self.next_rand_unit() * 1750.0;
-            self.drop_freq_inc = 2.0 * PI * freq_hz / sr;
-            self.drop_amp = 0.18 + self.next_rand_unit() * 0.45;
+            if target > 1e-4 {
+                let u0 = self.next_u32() as f32 / u32::MAX as f32;
+                let u1 = self.next_u32() as f32 / u32::MAX as f32;
+                self.drop_env = (0.18 + u0 * 0.42) * (0.45 + 0.55 * self.smooth_gain);
+                self.drop_freq = if interior_view {
+                    420.0 + u1 * 680.0
+                } else {
+                    1100.0 + u1 * 1800.0
+                };
+                self.drop_phase = 0.0;
+                // Mean rate ~12 drops/s in light rain up to ~65 drops/s in heavy rain.
+                let drops_per_sec = 12.0 + 53.0 * self.smooth_gain;
+                let mean_gap = sr / drops_per_sec;
+                let jitter = 0.35 + (self.next_u32() as f32 / u32::MAX as f32) * 1.3;
+                self.samples_until_drop = (mean_gap * jitter).clamp(64.0, sr * 2.0) as i32;
+            } else {
+                self.samples_until_drop = 256;
+            }
         }
-
-        let mut drop_s = 0.0f32;
-        if self.drop_env > 1e-4 {
-            drop_s = self.drop_phase.sin() * self.drop_env * self.drop_amp;
-            self.drop_phase += self.drop_freq_inc;
-            // ~5 ms decay per raindrop tap
-            self.drop_env *= (-1.0 / (0.0055 * sr)).exp();
+        let drop_decay = (-1.0 / (0.0055 * f64::from(sr))).exp() as f32;
+        self.drop_env *= drop_decay;
+        if self.drop_env < 1e-6 {
+            self.drop_env = 0.0;
         }
+        self.drop_phase += (TAU * f64::from(self.drop_freq) / f64::from(sr)) as f32;
+        if self.drop_phase >= std::f32::consts::TAU {
+            self.drop_phase -= std::f32::consts::TAU;
+        }
+        let drop = self.drop_phase.sin() * self.drop_env;
 
-        let raw = self.hiss_hp * 0.14 + drop_s * 0.42;
-
+        let raw = self.exterior_hp * 0.45 + drop * 0.55;
         // 3. Authentic `RBR!0x004d17e0` 300 Hz interior cabin roof muffling blend.
+        let filtered = self.cabin_lp.process(raw);
         let out = if interior_view {
-            let a300 = (1.0 - (-2.0 * PI * 300.0 / sr).exp()).clamp(1e-4, 0.5);
-            self.cabin_lp += (raw - self.cabin_lp) * a300;
-            self.cabin_lp * 1.35 + drop_s * 0.18
+            (filtered * 1.15 + raw * 0.14) * self.smooth_gain * 0.48
         } else {
-            raw * 0.85
+            raw * self.smooth_gain * 0.44
         };
-
-        out * self.smooth_gain * 0.32
+        if out.is_finite() { out } else { 0.0 }
     }
 }
 
-#[inline]
-fn db_to_lin(db: f32) -> f32 {
-    if db <= -79.5 {
-        0.0
-    } else {
-        10.0f32.powf(db / 20.0)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn biquad_lowpass_dc_unity_and_nan_recovery() {
+        let mut lp = Biquad::lowpass(96_000.0, 20.0, std::f32::consts::FRAC_1_SQRT_2);
+        let mut y = 0.0f32;
+        for _ in 0..30_000 {
+            y = lp.process(1.0);
+        }
+        assert!((y - 1.0).abs() < 0.02, "expected ~unity DC at 96 kHz, got {y}");
+        assert!(lp.process(f32::NAN).is_finite());
+        for _ in 0..2000 {
+            assert!(lp.process(0.5).is_finite());
+        }
+    }
+
+    #[test]
+    fn fader_limiter_and_dry_only_reverb_contracts() {
+        let mut fader = BusDspChain::from_effects(&[FmodBusEffect {
+            guid: rbr_formats::fmod_studio::FmodGuid::default(),
+            dsp_type: 7,
+            bypassed: false,
+            kind: FmodDspEffectKind::Fader { gain_db: -24.0 },
+        }]);
+        assert!((fader.process(1.0, 48_000.0) - 0.063_095_73).abs() < 1e-4);
+
+        let mut mute = BusDspChain::from_effects(&[FmodBusEffect {
+            guid: rbr_formats::fmod_studio::FmodGuid::default(),
+            dsp_type: 7,
+            bypassed: false,
+            kind: FmodDspEffectKind::Fader { gain_db: -80.0 },
+        }]);
+        assert_eq!(mute.process(1.0, 48_000.0), 0.0);
+
+        let mut lim = BusDspChain::from_effects(&[FmodBusEffect {
+            guid: rbr_formats::fmod_studio::FmodGuid::default(),
+            dsp_type: 11,
+            bypassed: false,
+            kind: FmodDspEffectKind::Limiter {
+                release_ms: 20.0,
+                ceiling_db: -6.0,
+                max_gain_db: 6.0,
+            },
+        }]);
+        let ceiling = 10.0f32.powf(-6.0 / 20.0);
+        for _ in 0..64 {
+            let y = lim.process(1.0, 48_000.0);
+            assert!(y.is_finite() && y.abs() <= ceiling + 1e-4, "limiter exceeded ceiling: {y}");
+        }
     }
 }
