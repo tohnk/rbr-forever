@@ -27,6 +27,11 @@ OUT_CODEQL = ROOT / "out" / "codeql"
 RECOVERY_DB = ROOT / "analysis" / "recovery" / "index.sqlite"
 GAME_DIR = ROOT / "out" / "rbr_game"
 
+
+def default_recovery_db() -> Path:
+    env_db = os.environ.get("RBR_RECOVERY_DB", "").strip()
+    return Path(env_db) if env_db else RECOVERY_DB
+
 QUERIES = [
     ("functions", "export_functions.ql"),
     ("types", "export_types.ql"),
@@ -522,9 +527,9 @@ def collect_real_lsp_keys() -> dict[str, int]:
     return dict(key_counts)
 
 
-def open_recovery_ro(db_path: Path = RECOVERY_DB) -> sqlite3.Connection:
+def open_recovery_ro(db_path: Path | None = None) -> sqlite3.Connection:
     """Open the recovery map strictly read-only (`?mode=ro` + `PRAGMA query_only = ON`)."""
-    resolved = db_path.resolve()
+    resolved = (db_path if db_path is not None else default_recovery_db()).resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"SQLite recovery map not found: {resolved}")
     encoded = urllib.parse.quote(str(resolved), safe="/")
@@ -535,7 +540,7 @@ def open_recovery_ro(db_path: Path = RECOVERY_DB) -> sqlite3.Connection:
 
 def run_two_way_audit(ours_db: Path, report_json: Path | None) -> None:
     oc = sqlite3.connect(ours_db)
-    rc = open_recovery_ro(RECOVERY_DB)
+    rc = open_recovery_ro()
     try:
         _run_two_way_audit_impl(oc, rc, report_json)
     finally:

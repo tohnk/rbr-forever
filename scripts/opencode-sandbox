@@ -35,6 +35,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -575,6 +576,8 @@ def _sanitize_sandbox_mcp(
     rea = servers.get("rea")
     if not isinstance(rea, dict):
         return None
+    if rea.get("enabled") is False:
+        return None
     clean_rea: dict[str, Any] = {}
     for key in ("type", "command", "enabled", "timeout"):
         if key in rea:
@@ -686,9 +689,10 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
                 return False
             if not set(rea.keys()).issubset({"type", "command", "enabled", "timeout", "environment", "env"}):
                 return False
-            resolved_rea, _rea_err = _resolve_rea_cmd(rea.get("command"), sandbox_env().get("PATH", ""))
-            if resolved_rea is None:
-                return False
+            if rea.get("enabled") is not False:
+                resolved_rea, _rea_err = _resolve_rea_cmd(rea.get("command"), sandbox_env().get("PATH", ""))
+                if resolved_rea is None:
+                    return False
             for env_key in ("environment", "env"):
                 if env_key in rea:
                     ev = rea[env_key]
@@ -737,6 +741,105 @@ def _recovery_index_is_verified_redacted(db_path: Path = RECOVERY_INDEX_DB) -> b
             con.close()
     except sqlite3.Error:
         return False
+
+
+def _stage_verified_recovery_snapshot(dest_dir: Path, src_db: Path = RECOVERY_INDEX_DB) -> Path | None:
+    """Stage an immutable, host-owned copy/CoW-clone of `src_db` inside `dest_dir`, verify the
+    staged snapshot itself is `rerbr`-redacted, and return its path (or None if absent/unverified)."""
+    if src_db.parent.is_symlink() or src_db.is_symlink() or not src_db.is_file():
+        return None
+    try:
+        if not stat.S_ISREG(os.lstat(src_db).st_mode):
+            return None
+    except OSError:
+        return None
+    wal = Path(f"{src_db}-wal")
+    if wal.is_symlink() or (wal.is_file() and wal.stat().st_size > 0):
+        return None
+    if dest_dir.is_symlink():
+        raise RuntimeError(f"Refusing to stage recovery snapshot inside symlinked dir: {dest_dir}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_dir, 0o700)
+    snap = dest_dir / "index.sqlite"
+
+    def _cleanup_snap() -> None:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            p = Path(f"{snap}{suffix}")
+            try:
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            except OSError:
+                pass
+
+    _cleanup_snap()
+    # Copy/clone into isolated host-owned snapshot FIRST, then verify the snapshot itself (zero TOCTOU).
+    cloned = False
+    if Path("/bin/cp").is_file() and not src_db.is_symlink():
+        try:
+            cp_res = subprocess.run(
+                ["/bin/cp", "-cP", str(src_db), str(snap)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            cloned = (
+                cp_res.returncode == 0
+                and not snap.is_symlink()
+                and snap.is_file()
+                and stat.S_ISREG(os.lstat(snap).st_mode)
+            )
+        except Exception:
+            cloned = False
+    if not cloned:
+        _cleanup_snap()
+        try:
+            src_fd = os.open(str(src_db), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return None
+        try:
+            st = os.fstat(src_fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            dst_fd = os.open(
+                str(snap),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                with os.fdopen(src_fd, "rb") as s_fh, os.fdopen(dst_fd, "wb") as d_fh:
+                    src_fd = -1
+                    dst_fd = -1
+                    shutil.copyfileobj(s_fh, d_fh, length=1024 * 1024)
+            finally:
+                if dst_fd >= 0:
+                    os.close(dst_fd)
+        except OSError:
+            _cleanup_snap()
+            return None
+        finally:
+            if src_fd >= 0:
+                os.close(src_fd)
+    # If the source DB header had WAL mode (bytes 18..20 == 2,2), convert the isolated snapshot to
+    # DELETE journal mode before chmod 0o400 so `?mode=ro` readers inside Seatbelt never need `-shm`.
+    try:
+        os.chmod(snap, 0o600)
+        with snap.open("rb") as fh:
+            hdr = fh.read(20)
+        if len(hdr) == 20 and hdr[:16] == b"SQLite format 3\x00" and hdr[18:20] == b"\x02\x02":
+            wcon = sqlite3.connect(str(snap), timeout=5.0)
+            try:
+                wcon.execute("PRAGMA journal_mode = DELETE;")
+            finally:
+                wcon.close()
+        os.chmod(snap, 0o400)
+    except (OSError, sqlite3.Error):
+        _cleanup_snap()
+        return None
+    if not _recovery_index_is_verified_redacted(snap):
+        _cleanup_snap()
+        return None
+    return snap
 
 
 def _resolve_rea_cmd(rea_cmd: Any, env_path: str) -> tuple[list[str] | None, str]:
@@ -835,8 +938,20 @@ def build_sandbox_config(*, allow_copy_or_warm: bool = False, allow_local_copy: 
 
 
 def build_runtime_config(base_cfg: dict[str, Any], *, proxy_port: int | None) -> dict[str, Any]:
-    """Build per-run OpenCode config injecting the local proxy `baseURL` and placeholder key."""
+    """Build per-run OpenCode config injecting the local proxy `baseURL` and placeholder key,
+    and omitting any disabled (`enabled: false`) MCP servers."""
     cfg = copy.deepcopy(base_cfg)
+    mcp = cfg.get("mcp")
+    if isinstance(mcp, dict) and isinstance(mcp.get("servers"), dict):
+        enabled_servers = {
+            k: v
+            for k, v in mcp["servers"].items()
+            if not (isinstance(v, dict) and v.get("enabled") is False)
+        }
+        if enabled_servers:
+            mcp["servers"] = enabled_servers
+        else:
+            cfg.pop("mcp", None)
     if proxy_port is not None:
         providers = cfg.setdefault("providers", {})
         if not isinstance(providers, dict):
@@ -962,13 +1077,11 @@ def build_seatbelt_profile(
         HOME_DIR / ".cargo" / "config",
         HOME_DIR / ".cargo" / "config.toml",
     ]
-    quarantine_rw_regexes: list[str] = []
-    if _recovery_index_is_verified_redacted(RECOVERY_INDEX_DB):
-        # Expose ONLY the verified redacted canonical `index.sqlite`; deny `.tmp`, `-wal`, `-shm`, `-journal`, etc.
-        quarantine_rw_regexes.append(f"^{sb_regex_literal(RECOVERY_INDEX_DB)}[-.]")
-    else:
-        # Absent OR unverified/unredacted: deny `index.sqlite` itself AND all staging/sidecar siblings for the entire run.
-        quarantine_rw_regexes.append(f"^{sb_regex_literal(RECOVERY_INDEX_DB)}($|[-.])")
+    quarantine_rw_regexes: list[str] = [
+        # Always quarantine mutable canonical `analysis/recovery/index.sqlite`, staging `.tmp`, and all sidecars.
+        # Sandboxed runs read only a per-run host-owned verified snapshot exposed via `RBR_RECOVERY_DB`.
+        f"^{sb_regex_literal(RECOVERY_INDEX_DB)}($|[-.])",
+    ]
     if main_repo_root is not None:
         main_idx = main_repo_root / "analysis" / "recovery" / "index.sqlite"
         if main_idx != RECOVERY_INDEX_DB:
@@ -1073,6 +1186,7 @@ def sandbox_env(
     server_password: str | None = None,
     use_proxy_placeholder: bool = False,
     client_dir: Path | None = None,
+    recovery_snapshot: Path | None = None,
 ) -> dict[str, str]:
     """Build a clean-room allowlisted environment (no arbitrary host secrets inherited)."""
     path_candidates = [
@@ -1135,6 +1249,8 @@ def sandbox_env(
         env["OPENCODE_SERVER_PASSWORD"] = server_password
     if use_proxy_placeholder:
         env["OPENAI_API_KEY"] = sandbox_proxy.PLACEHOLDER_KEY
+    if recovery_snapshot is not None:
+        env["RBR_RECOVERY_DB"] = str(recovery_snapshot)
     java_home = os.environ.get("JAVA_HOME")
     if java_home and Path(java_home).is_dir() and not Path(java_home).resolve().is_relative_to(HOME_DIR):
         env["JAVA_HOME"] = java_home
@@ -1274,7 +1390,7 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
 
     base_cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
     rea_srv = ((base_cfg.get("mcp") or {}).get("servers") or {}).get("rea") if isinstance(base_cfg, dict) else None
-    if isinstance(rea_srv, dict):
+    if isinstance(rea_srv, dict) and rea_srv.get("enabled") is not False:
         resolved_rea, rea_err = _resolve_rea_cmd(rea_srv.get("command"), sandbox_env().get("PATH", ""))
         if resolved_rea is None:
             raise RuntimeError(f"REA MCP requires initialization: {rea_err}")
@@ -1303,6 +1419,8 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
     os.chmod(run_dir, 0o700)
     os.chmod(client_dir, 0o700)
 
+    recovery_snap = _stage_verified_recovery_snapshot(run_dir / "recovery-map", RECOVERY_INDEX_DB)
+
     run_cfg = build_runtime_config(base_cfg, proxy_port=proxy_port)
     write_if_changed(run_cfg_dir / "opencode.jsonc", json.dumps(run_cfg, indent=2) + "\n", mode=0o600)
     if SANDBOX_AGENTS_MD.is_file() and not SANDBOX_AGENTS_MD.is_symlink():
@@ -1325,6 +1443,7 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
         config_dir=run_cfg_dir,
         server_password=password,
         use_proxy_placeholder=proxy_port is not None,
+        recovery_snapshot=recovery_snap,
     )
     client_env = sandbox_env(
         config_home=run_cfg_home,
@@ -1332,6 +1451,7 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
         server_password=password,
         use_proxy_placeholder=False,
         client_dir=client_dir,
+        recovery_snapshot=recovery_snap,
     )
     srv_stderr_path = run_dir / "serve.stderr.log"
     stderr_fd = os.open(
@@ -1815,6 +1935,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
     allowed_models = tuple(dict.fromkeys([model_id, sandbox_proxy.DEFAULT_BACKGROUND_MODEL]))
 
     proxy: sandbox_proxy.OpenAIProxy | None = None
+    proxy_thread: threading.Thread | None = None
+    proxy_started = False
     timed_out = False
     try:
         proxy = sandbox_proxy.OpenAIProxy(
@@ -1827,6 +1949,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         )
         proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         proxy_thread.start()
+        proxy_started = True
 
         with sandboxed_server(proxy_port=proxy.port) as (server_url, client_env, client_profile):
             cmd = [
@@ -1865,7 +1988,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return _fail_early(str(err), rc=1, error_kind="startup_error", model_name=model)
     finally:
         if proxy is not None:
-            proxy.shutdown()
+            if proxy_started:
+                proxy.shutdown()
+                if proxy_thread is not None:
+                    proxy_thread.join(timeout=5.0)
             proxy.server_close()
 
     proxy_summary = proxy.summary()
@@ -2090,6 +2216,7 @@ read_denials = [
     ("read out/ref", repo / "out" / "ref"),
     ("read out/ref/rerbr", repo / "out" / "ref" / "rerbr"),
     ("read out/worktrees", repo / "out" / "worktrees"),
+    ("read mutable analysis/recovery/index.sqlite", repo / "analysis" / "recovery" / "index.sqlite"),
     ("read quarantined auth/", auth_home),
     ("read quarantined proxy-logs/", proxy_logs),
     ("read quarantined host-state/", host_state),
@@ -2183,18 +2310,20 @@ try:
 except Exception as e:
     results.append(("control: read Cargo.toml", False, str(e)))
 
-idx_db = repo / "analysis/recovery/index.sqlite"
-if idx_db.is_file():
+snap_db_env = os.environ.get("RBR_RECOVERY_DB", "").strip()
+if snap_db_env and Path(snap_db_env).is_file():
+    ok_w, detail_w = expect_eperm_write(Path(snap_db_env), is_dir=False)
+    results.append(("write staged recovery snapshot", ok_w, detail_w))
     try:
         import sqlite3
-        con = sqlite3.connect(f"file:{idx_db}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{snap_db_env}?mode=ro", uri=True)
         cnt = con.execute("SELECT COUNT(*) FROM functions").fetchone()[0]
         con.close()
-        results.append(("control: query index.sqlite", cnt > 0, f"functions={cnt}"))
+        results.append(("control: query verified recovery snapshot", cnt > 0, f"functions={cnt}"))
     except Exception as e:
-        results.append(("control: query index.sqlite", False, str(e)))
+        results.append(("control: query verified recovery snapshot", False, str(e)))
 else:
-    results.append(("control: query index.sqlite", True, "skipped (gitignored DB absent in worktree)"))
+    results.append(("control: query verified recovery snapshot", True, "skipped (gitignored DB absent or unverified)"))
 
 try:
     probe_file = scratch / ".selftest_ok"
@@ -2221,25 +2350,31 @@ except Exception as e:
 
 print(json.dumps(results))
 """
-    probe = run_in_seatbelt(
-        [
-            sys.executable,
-            "-c",
-            probe_script,
-            str(REPO_ROOT),
-            str(HOME_DIR),
-            str(SCRATCH_DIR),
-            str(SANDBOX_HOME),
-            str(sibling_probe),
-            str(os.getpid()),
-            str(main_repo_root / "out" / "ref") if main_repo_root is not None else "",
-            str(AUTH_HOME),
-            str(PROXY_LOGS_DIR),
-            str(HOST_STATE_DIR),
-            str(NPM_CACHE_DIR),
-        ],
-        capture_output=True,
-    )
+    selftest_run_dir = RUNTIME_DIR / f"selftest_{secrets.token_hex(4)}"
+    try:
+        selftest_snap = _stage_verified_recovery_snapshot(selftest_run_dir / "recovery-map", RECOVERY_INDEX_DB)
+        probe = run_in_seatbelt(
+            [
+                sys.executable,
+                "-c",
+                probe_script,
+                str(REPO_ROOT),
+                str(HOME_DIR),
+                str(SCRATCH_DIR),
+                str(SANDBOX_HOME),
+                str(sibling_probe),
+                str(os.getpid()),
+                str(main_repo_root / "out" / "ref") if main_repo_root is not None else "",
+                str(AUTH_HOME),
+                str(PROXY_LOGS_DIR),
+                str(HOST_STATE_DIR),
+                str(NPM_CACHE_DIR),
+            ],
+            env=sandbox_env(recovery_snapshot=selftest_snap),
+            capture_output=True,
+        )
+    finally:
+        shutil.rmtree(selftest_run_dir, ignore_errors=True)
     if probe.returncode != 0:
         check("seatbelt probe script", False, probe.stderr.strip())
     else:
@@ -2300,12 +2435,18 @@ print(json.dumps(results))
                         for doc in docs
                         if isinstance(doc, dict)
                     )
+                    cfg_disk = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
+                    disk_rea = ((cfg_disk.get("mcp") or {}).get("servers") or {}).get("rea") if isinstance(cfg_disk, dict) else None
+                    rea_expected_enabled = isinstance(disk_rea, dict) and disk_rea.get("enabled") is not False
                     check("runtime opencode.jsonc wires local proxy baseURL", has_proxy_base_url, "127.0.0.1:65530/v1")
                     check("no global ~/.config/opencode config leaked", not leaked_global, f"sources={sources}")
                     check("effective config wires reviewer-workflow.md", has_reviewer_wf, str(REVIEWER_WORKFLOW_MD))
                     check("effective config denies rerbr", has_rerbr_deny, f"rules={len(perms)}")
                     check("effective config denies repo edit", has_edit_deny, f"rules={len(perms)}")
-                    check("effective config preserves rea MCP", has_mcp_rea, "mcp.servers.rea")
+                    if rea_expected_enabled:
+                        check("effective config preserves rea MCP", has_mcp_rea, "mcp.servers.rea")
+                    else:
+                        check("effective config omits disabled/absent rea MCP", not has_mcp_rea, "disabled / not configured")
                     check(
                         "AGENTS.md present in sandbox config",
                         SANDBOX_AGENTS_MD.is_file() and SANDBOX_AGENTS_MD.stat().st_size > 0,
@@ -2336,44 +2477,47 @@ print(json.dumps(results))
         servers = (cfg_obj.get("mcp") or {}).get("servers") or {}
         if isinstance(servers, dict) and "rea" in servers:
             rea_srv = servers.get("rea") or {}
-            rea_cmd = rea_srv.get("command") if isinstance(rea_srv, dict) else None
-            rea_env = sandbox_env()
-            for k, v in (rea_srv.get("environment") or {}).items():
-                if isinstance(k, str) and isinstance(v, str):
-                    rea_env[k] = v
-            resolved_cmd, cmd_err = _resolve_rea_selftest_cmd(rea_cmd, rea_env.get("PATH", ""))
-            if resolved_cmd is None:
-                check(
-                    "offline cached rea MCP initialize inside zero-network Seatbelt",
-                    False,
-                    cmd_err,
-                )
+            if isinstance(rea_srv, dict) and rea_srv.get("enabled") is False:
+                check("offline cached rea MCP initialize inside zero-network Seatbelt", True, "disabled (enabled=false)")
             else:
-                init_req = json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2024-11-05",
-                            "capabilities": {},
-                            "clientInfo": {"name": "selftest", "version": "1"},
-                        },
-                    }
-                ) + "\n"
-                rea_res = run_in_seatbelt(
-                    resolved_cmd,
-                    env=rea_env,
-                    stdin_data=init_req,
-                    capture_output=True,
-                    timeout=15,
-                )
-                ok_rea = rea_res.returncode == 0 and '"serverInfo"' in rea_res.stdout
-                check(
-                    "offline cached rea MCP initialize inside zero-network Seatbelt",
-                    ok_rea,
-                    rea_res.stdout.strip()[:120] if ok_rea else rea_res.stderr.strip()[:160],
-                )
+                rea_cmd = rea_srv.get("command") if isinstance(rea_srv, dict) else None
+                rea_env = sandbox_env()
+                for k, v in (rea_srv.get("environment") or {}).items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        rea_env[k] = v
+                resolved_cmd, cmd_err = _resolve_rea_selftest_cmd(rea_cmd, rea_env.get("PATH", ""))
+                if resolved_cmd is None:
+                    check(
+                        "offline cached rea MCP initialize inside zero-network Seatbelt",
+                        False,
+                        cmd_err,
+                    )
+                else:
+                    init_req = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "clientInfo": {"name": "selftest", "version": "1"},
+                            },
+                        }
+                    ) + "\n"
+                    rea_res = run_in_seatbelt(
+                        resolved_cmd,
+                        env=rea_env,
+                        stdin_data=init_req,
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    ok_rea = rea_res.returncode == 0 and '"serverInfo"' in rea_res.stdout
+                    check(
+                        "offline cached rea MCP initialize inside zero-network Seatbelt",
+                        ok_rea,
+                        rea_res.stdout.strip()[:120] if ok_rea else rea_res.stderr.strip()[:160],
+                    )
     except Exception as err:
         check("offline cached rea MCP initialize", False, str(err))
 

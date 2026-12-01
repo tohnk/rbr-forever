@@ -2110,79 +2110,78 @@ class StopTranscriptReceiptBindingTests(unittest.TestCase):
                 sandbox_runner=structured_runner,
             )
             bridge.arm(conv_id)
-            p3 = exchange.post(
-                ex_file,
-                state_dir / "exchange-history.jsonl",
-                "gemini",
-                "yes",
-                1,
-                "mode: REGRESSION_REVIEW\naudit_round: 1\ninner_round: 1\nblocking_history: []\nopen_tickets: [T1-10]\n\nFix.",
-            )
-            t_now = _now_utc_z()
-            recs, _, _ = _make_handoff_records(
-                entry_id=p3["id"], revision=p3["revision"], seen_peer_id=p3["seen_peer_id"], user_input="go", t_now=t_now
-            )
-            tr = _write_transcript(Path(tmp) / "tr_t110.jsonl", recs)
-            self.assertEqual(
-                bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr, user_input="go", fully_idle=True)),
-                "queued",
-            )
-            jid = bridge.make_job_id(conv_id, p3["id"])
-            res = bridge.run_worker(jid)
-            self.assertEqual(res["state"], "reviewed")
-            self.assertEqual(res["session_id"], "ses_real_json")
-            self.assertEqual(res["blocking_count"], 0)
-            self.assertIn("Verified cleanly.", exchange.Exchange(ex_file).entries["gpt"]["body"])
-            self.assertNotIn("SPOOFED BODY", exchange.Exchange(ex_file).entries["gpt"]["body"])
-
-            # Scrubbed stderr_tail recorded on non-zero failure without leaking secret tokens
-            def fail_stderr_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-                return subprocess.CompletedProcess(
-                    cmd,
+            with mock.patch.object(exchange, "utc_stamp", return_value="2026-12-01T12:00Z"):
+                p3 = exchange.post(
+                    ex_file,
+                    state_dir / "exchange-history.jsonl",
+                    "gemini",
+                    "yes",
                     1,
-                    stdout="",
-                    stderr="fatal: upstream rejected Bearer sk-proj-SUPERSECRET1234567890abcd on /v1/responses",
+                    "mode: REGRESSION_REVIEW\naudit_round: 1\ninner_round: 1\nblocking_history: []\nopen_tickets: [T1-10]\n\nFix.",
                 )
+                t_now = "2026-12-01T12:00:10Z"
+                recs, _, _ = _make_handoff_records(
+                    entry_id=p3["id"], revision=p3["revision"], seen_peer_id=p3["seen_peer_id"], user_input="go", t_now=t_now
+                )
+                tr = _write_transcript(Path(tmp) / "tr_t110.jsonl", recs)
+                self.assertEqual(
+                    bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr, user_input="go", fully_idle=True)),
+                    "queued",
+                )
+                jid = bridge.make_job_id(conv_id, p3["id"])
+                res = bridge.run_worker(jid)
+                self.assertEqual(res["state"], "reviewed")
+                self.assertEqual(res["session_id"], "ses_real_json")
+                self.assertEqual(res["blocking_count"], 0)
+                self.assertIn("Verified cleanly.", exchange.Exchange(ex_file).entries["gpt"]["body"])
+                self.assertNotIn("SPOOFED BODY", exchange.Exchange(ex_file).entries["gpt"]["body"])
 
-            p5 = exchange.post(
-                ex_file,
-                state_dir / "exchange-history.jsonl",
-                "gemini",
-                "yes",
-                exchange.Exchange(ex_file).revision,
-                "mode: AUDIT_TRIAGE\naudit_round: 2\ninner_round: 0\nblocking_history: []\nopen_tickets: [T2-1]\n\nNext.",
-            )
-            t_now2 = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=2)).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-            recs2, _, _ = _make_handoff_records(
-                entry_id=p5["id"],
-                revision=p5["revision"],
-                seen_peer_id=p5["seen_peer_id"],
-                user_input="go2",
-                t_now=t_now2,
-                base_step=100,
-                final_text="Posted next handoff #5.",
-            )
-            tr2 = _write_transcript(Path(tmp) / "tr_t110_2.jsonl", recs2)
-            bridge_fail = review_bridge.ReviewBridge(
-                root=root,
-                state_dir=state_dir,
-                worker_launcher=lambda _j: os.getpid(),
-                sandbox_runner=fail_stderr_runner,
-            )
-            self.assertEqual(
-                bridge_fail.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr2, user_input="go2", fully_idle=True)),
-                "queued",
-            )
-            jid2 = bridge_fail.make_job_id(conv_id, p5["id"])
-            err_buf = io.StringIO()
-            with redirect_stderr(err_buf):
-                res2 = bridge_fail.run_worker(jid2)
-            self.assertEqual(res2["state"], "failed")
-            self.assertIn("[redacted]", res2.get("stderr_tail", ""))
-            self.assertNotIn("SUPERSECRET1234567890abcd", res2.get("stderr_tail", ""))
-            self.assertNotIn("SUPERSECRET1234567890abcd", err_buf.getvalue())
+                # Scrubbed stderr_tail recorded on non-zero failure without leaking secret tokens
+                def fail_stderr_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout="",
+                        stderr="fatal: upstream rejected Bearer sk-proj-SUPERSECRET1234567890abcd on /v1/responses",
+                    )
+
+                p5 = exchange.post(
+                    ex_file,
+                    state_dir / "exchange-history.jsonl",
+                    "gemini",
+                    "yes",
+                    exchange.Exchange(ex_file).revision,
+                    "mode: AUDIT_TRIAGE\naudit_round: 2\ninner_round: 0\nblocking_history: []\nopen_tickets: [T2-1]\n\nNext.",
+                )
+                t_now2 = "2026-12-01T12:00:20Z"
+                recs2, _, _ = _make_handoff_records(
+                    entry_id=p5["id"],
+                    revision=p5["revision"],
+                    seen_peer_id=p5["seen_peer_id"],
+                    user_input="go2",
+                    t_now=t_now2,
+                    base_step=100,
+                    final_text="Posted next handoff #5.",
+                )
+                tr2 = _write_transcript(Path(tmp) / "tr_t110_2.jsonl", recs2)
+                bridge_fail = review_bridge.ReviewBridge(
+                    root=root,
+                    state_dir=state_dir,
+                    worker_launcher=lambda _j: os.getpid(),
+                    sandbox_runner=fail_stderr_runner,
+                )
+                self.assertEqual(
+                    bridge_fail.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr2, user_input="go2", fully_idle=True)),
+                    "queued",
+                )
+                jid2 = bridge_fail.make_job_id(conv_id, p5["id"])
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    res2 = bridge_fail.run_worker(jid2)
+                self.assertEqual(res2["state"], "failed")
+                self.assertIn("[redacted]", res2.get("stderr_tail", ""))
+                self.assertNotIn("SUPERSECRET1234567890abcd", res2.get("stderr_tail", ""))
+                self.assertNotIn("SUPERSECRET1234567890abcd", err_buf.getvalue())
 
     def test_t1_11_1_2_3_fenced_header_truncated_timer_and_final_blocking_count(self) -> None:
         # T1-11.1: fenced ```text header accepted

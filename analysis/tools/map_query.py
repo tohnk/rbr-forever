@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 import sys
 import urllib.parse
@@ -29,6 +30,11 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "analysis" / "recovery" / "index.sqlite"
+
+
+def default_db_path() -> Path:
+    env_db = os.environ.get("RBR_RECOVERY_DB", "").strip()
+    return Path(env_db) if env_db else DEFAULT_DB
 
 ARTIFACT_ALIASES: dict[str, str] = {
     "rbr": "rbr_sse_non4gb",
@@ -871,7 +877,7 @@ def cmd_sql(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to recovery index.sqlite (opened read-only)")
+    p.add_argument("--db", type=Path, default=default_db_path(), help="Path to recovery index.sqlite (opened read-only; honors RBR_RECOVERY_DB)")
     sub = p.add_subparsers(dest="command", required=True)
 
     p_show = sub.add_parser("show", help="Show function details, neighbors, strings, imports, hooks, claims, gaps")

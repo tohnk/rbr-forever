@@ -479,7 +479,8 @@ class OpencodeSandboxTests(unittest.TestCase):
                 q_block = prof_dirty[prof_dirty.index("(deny file-read* file-read-data file-read-xattr file-write*") :]
                 self.assertIn(f'(regex #"^{esc}($|[-.])")', q_block)
 
-            # Now mark redacted AND clear rerbr_reference -> verified clean: canonical allowed, staging/sidecars denied
+            # Even when canonical DB is verified redacted, the mutable canonical pathname stays quarantined in Seatbelt;
+            # sandboxed runs receive a verified, host-owned per-run snapshot via RBR_RECOVERY_DB.
             con2 = sqlite3.connect(str(db))
             con2.execute("UPDATE subsystems SET rerbr_reference = ''")
             con2.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
@@ -489,8 +490,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.assertTrue(self.mod._recovery_index_is_verified_redacted(db))
                 prof_clean = self.mod.build_seatbelt_profile()
                 q_block2 = prof_clean[prof_clean.index("(deny file-read* file-read-data file-read-xattr file-write*") :]
-                self.assertNotIn(f'(regex #"^{esc}($|[-.])")', q_block2)
-                self.assertIn(f'(regex #"^{esc}[-.]")', q_block2)
+                self.assertIn(f'(regex #"^{esc}($|[-.])")', q_block2)
 
     def test_r2_finding4_and_finding8_legacy_state_refusal_and_structured_early_errors(self) -> None:
         import argparse
@@ -793,6 +793,227 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.assertEqual(d_bind["auth_expired"], False)
                 self.assertEqual(d_bind["error_kind"], "startup_error")
                 self.assertIn("EPERM", d_bind["errors"][0])
+
+    def test_r4_finding1_recovery_snapshot_isolated_from_atomic_replace_and_inplace_write(self) -> None:
+        import sqlite3
+        import tempfile
+
+        schema = (self.mod.REPO_ROOT / "analysis" / "recovery" / "schema.sql").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            canonical = t / "index.sqlite"
+            snap_dir = t / "run_1" / "recovery-map"
+
+            # 1) Unredacted source DB MUST NOT produce a staged snapshot (and must clean up any temp file)
+            con = sqlite3.connect(str(canonical))
+            con.executescript(schema)
+            con.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s', 'S', 1, 'SECRET_ORACLE', 'd')")
+            con.commit()
+            con.close()
+            self.assertIsNone(self.mod._stage_verified_recovery_snapshot(snap_dir, canonical))
+            self.assertFalse((snap_dir / "index.sqlite").exists())
+
+            # 2) Verified redacted source DB stages a host-owned snapshot that survives BOTH in-place write & os.replace!
+            con2 = sqlite3.connect(str(canonical))
+            con2.execute("UPDATE subsystems SET rerbr_reference = ''")
+            con2.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            con2.commit()
+            con2.close()
+            snap = self.mod._stage_verified_recovery_snapshot(snap_dir, canonical)
+            self.assertIsNotNone(snap)
+            assert snap is not None
+            self.assertTrue(snap.is_file())
+            self.assertEqual(snap.stat().st_mode & 0o777, 0o400)
+
+            # In-place mutation of canonical MUST NOT affect staged snapshot!
+            con_mut = sqlite3.connect(str(canonical))
+            con_mut.execute("UPDATE subsystems SET rerbr_reference = 'INPLACE_MUTATION_LEAK'")
+            con_mut.commit()
+            con_mut.close()
+            self.assertTrue(self.mod._recovery_index_is_verified_redacted(snap))
+            scon_mut = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
+            self.assertEqual(scon_mut.execute("SELECT rerbr_reference FROM subsystems WHERE id='s'").fetchone()[0], "")
+            scon_mut.close()
+
+            # Atomically replace canonical with an UNREDACTED DB (simulating build_map.py --unlock-rerbr mid-run)
+            replacement = t / "index.sqlite.tmp"
+            con3 = sqlite3.connect(str(replacement))
+            con3.executescript(schema)
+            con3.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('s', 'S', 1, 'POST_REPLACE_LEAK', 'd')")
+            con3.commit()
+            con3.close()
+            os.replace(replacement, canonical)
+
+            # Staged snapshot MUST remain verified redacted with ZERO leaked data!
+            self.assertTrue(self.mod._recovery_index_is_verified_redacted(snap))
+            scon = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
+            val = scon.execute("SELECT rerbr_reference FROM subsystems WHERE id='s'").fetchone()[0]
+            scon.close()
+            self.assertEqual(val, "")
+
+            # 3) WAL-header redacted DB (checkpointed empty -wal) converts snapshot to DELETE mode so
+            #    ?mode=ro works inside a read-only directory (no -shm creation needed under Seatbelt)
+            wal_src = t / "wal_index.sqlite"
+            wcon = sqlite3.connect(str(wal_src))
+            wcon.execute("PRAGMA journal_mode = WAL;")
+            wcon.executescript(schema)
+            wcon.execute("INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES ('w', 'W', 1, '', 'd')")
+            wcon.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            wcon.commit()
+            wcon.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            wcon.close()
+            wal_snap_dir = t / "run_wal" / "recovery-map"
+            wal_snap = self.mod._stage_verified_recovery_snapshot(wal_snap_dir, wal_src)
+            self.assertIsNotNone(wal_snap)
+            assert wal_snap is not None
+            os.chmod(wal_snap_dir, 0o500)
+            try:
+                ro_wal = sqlite3.connect(f"file:{wal_snap}?mode=ro", uri=True)
+                self.assertEqual(ro_wal.execute("SELECT id FROM subsystems").fetchone()[0], "w")
+                ro_wal.close()
+            finally:
+                os.chmod(wal_snap_dir, 0o700)
+
+            # 4) Symlinked source DB fails closed (returns None)
+            sym_src = t / "sym_index.sqlite"
+            sym_src.symlink_to(wal_src)
+            self.assertIsNone(self.mod._stage_verified_recovery_snapshot(t / "run_sym" / "recovery-map", sym_src))
+
+            # sandbox_env exposes the verified snapshot path via RBR_RECOVERY_DB
+            env = self.mod.sandbox_env(recovery_snapshot=snap)
+            self.assertEqual(env.get("RBR_RECOVERY_DB"), str(snap))
+
+    def test_r4_finding2_proxy_thread_start_failure_does_not_hang_cleanup(self) -> None:
+        import argparse
+        import json
+        import tempfile
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_state = t / "state"
+            fake_host = t / "host-state"
+            fake_data = t / "data"
+            fake_state.mkdir()
+            fake_host.mkdir()
+            fake_data.mkdir()
+            (fake_host / ".state_v2_ready").write_text("1\n", encoding="utf-8")
+            prompt = t / "prompt.md"
+            prompt.write_text("review\n", encoding="utf-8")
+            good_kf = t / "good.key"
+            good_kf.write_text("sk-test-valid-key-123456\n", encoding="utf-8")
+            os.chmod(good_kf, 0o600)
+            rj = t / "result.json"
+
+            # Fake proxy whose shutdown() WOULD hang if called when serve_forever never started!
+            shutdown_called = [0]
+            closed_called = [0]
+
+            class HangingIfShutdownProxy:
+                def __init__(self, **_kwargs):
+                    self.port = 45678
+
+                def serve_forever(self):
+                    pass
+
+                def shutdown(self):
+                    shutdown_called[0] += 1
+                    raise AssertionError("shutdown() MUST NOT be called when proxy_thread.start() failed")
+
+                def server_close(self):
+                    closed_called[0] += 1
+
+            ns = argparse.Namespace(
+                prompt_file=str(prompt),
+                session=None,
+                new=True,
+                model="openai/gpt-6.2-sol#max",
+                title=None,
+                thinking=False,
+                max_requests=10,
+                max_tokens=1000,
+                max_hours=1.0,
+                result_json=str(rj),
+            )
+            result_box: list[int] = []
+            done = threading.Event()
+
+            def run_ask():
+                try:
+                    with (
+                        mock.patch.object(self.mod, "STATE_HOME", fake_state),
+                        mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host),
+                        mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                        mock.patch.object(self.mod, "HOST_STATE_MIGRATED_MARKER", fake_host / ".state_v2_ready"),
+                        mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", fake_host / ".legacy_scrub_pending"),
+                        mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", fake_host / ".data_home_verified_clean"),
+                        mock.patch.object(self.mod, "PROXY_LOGS_DIR", t / "logs"),
+                        mock.patch.object(self.mod, "prepare_sandbox"),
+                        mock.patch.object(self.mod.sandbox_proxy, "OpenAIProxy", HangingIfShutdownProxy),
+                        mock.patch.object(self.mod.threading.Thread, "start", side_effect=RuntimeError("cannot start thread")),
+                        mock.patch.dict(os.environ, {"RBR_SANDBOX_OPENAI_KEY_FILE": str(good_kf)}),
+                    ):
+                        result_box.append(self.mod.cmd_ask(ns))
+                finally:
+                    done.set()
+
+            # Run on current thread (since Thread.start is mocked inside run_ask)
+            run_ask()
+            self.assertEqual(result_box, [1])
+            self.assertEqual(shutdown_called[0], 0)
+            self.assertEqual(closed_called[0], 1)
+            d = json.loads(rj.read_text(encoding="utf-8"))
+            self.assertEqual(d["auth_expired"], False)
+            self.assertEqual(d["error_kind"], "startup_error")
+            self.assertIn("cannot start thread", d["errors"][0])
+
+    def test_r4_finding3_disabled_rea_does_not_block_server_or_config_validation(self) -> None:
+        import json
+        import tempfile
+
+        # 1) _sanitize_sandbox_mcp omits disabled REA cleanly
+        disabled_mcp = {
+            "servers": {
+                "rea": {
+                    "type": "stdio",
+                    "enabled": False,
+                    "command": ["/nonexistent/path/rea-agents", "mcp"],
+                }
+            }
+        }
+        self.assertIsNone(self.mod._sanitize_sandbox_mcp(disabled_mcp, allow_copy_or_warm=False))
+
+        # 2) Persisted config with disabled REA + missing exe passes _sandbox_config_is_clean(),
+        #    is stripped by build_runtime_config(), and does NOT block sandboxed_server() before free_port()!
+        with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
+            base = self.mod.build_sandbox_config(allow_copy_or_warm=False)
+        cfg_disabled_rea = {**base, "mcp": disabled_mcp}
+        self.assertTrue(self.mod._sandbox_config_is_clean(cfg_disabled_rea))
+        rt = self.mod.build_runtime_config(cfg_disabled_rea, proxy_port=45678)
+        self.assertNotIn("mcp", rt)
+
+        # Enabled REA with missing exe MUST still fail validation and launch
+        cfg_enabled_rea = {
+            **base,
+            "mcp": {"servers": {"rea": {"type": "stdio", "enabled": True, "command": ["/nonexistent/path/rea-agents", "mcp"]}}},
+        }
+        self.assertFalse(self.mod._sandbox_config_is_clean(cfg_enabled_rea))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "opencode.jsonc"
+            cfg_file.write_text(json.dumps(cfg_disabled_rea), encoding="utf-8")
+
+            class ReachedFreePort(Exception):
+                pass
+
+            with (
+                mock.patch.object(self.mod, "SANDBOX_CONFIG_JSONC", cfg_file),
+                mock.patch.object(self.mod, "_ensure_no_data_home_credentials"),
+                mock.patch.object(self.mod, "free_port", side_effect=ReachedFreePort()),
+            ):
+                with self.assertRaises(ReachedFreePort):
+                    with self.mod.sandboxed_server():
+                        pass
 
 
 if __name__ == "__main__":

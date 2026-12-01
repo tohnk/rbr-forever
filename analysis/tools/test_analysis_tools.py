@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import struct
 import sys
@@ -17,6 +18,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 ROOT = TOOLS_DIR.parent.parent
@@ -536,6 +538,23 @@ class MapQueryTests(unittest.TestCase):
                     ro_conn.execute("DELETE FROM claims")
             finally:
                 ro_conn.close()
+
+            # 7) R4 Finding 1: map_query & build_codeql_map honor RBR_RECOVERY_DB when --db is omitted
+            out_env, err_env = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"RBR_RECOVERY_DB": str(db_path)}),
+                redirect_stdout(out_env),
+                redirect_stderr(err_env),
+            ):
+                rc_env = map_query.main(["sql", "SELECT id FROM claims"])
+                rc_conn = build_codeql_map.open_recovery_ro()
+                try:
+                    c_cnt = rc_conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
+                finally:
+                    rc_conn.close()
+            self.assertEqual(rc_env, 0, err_env.getvalue())
+            self.assertIn("CLM-SUSP-1", out_env.getvalue())
+            self.assertEqual(c_cnt, 1)
 
     def test_r2_finding3_map_query_rejects_unredacted_or_unversioned_db(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
