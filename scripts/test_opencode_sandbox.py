@@ -1213,6 +1213,24 @@ class OpencodeSandboxTests(unittest.TestCase):
             ]
             self.assertFalse(self.mod._sandbox_config_is_clean(stale), f"missing {action} deny must fail validation")
 
+        # 2b) Later overriding rules (ask / allow / wildcard allow / narrow override) MUST fail _sandbox_config_is_clean()
+        for bad_tail in (
+            {"action": "question", "resource": "*", "effect": "ask"},
+            {"action": "question", "resource": "*", "effect": "allow"},
+            {"action": "question", "resource": "confirm*", "effect": "allow"},
+            {"action": "websearch", "resource": "*", "effect": "ask"},
+            {"action": "webfetch", "resource": "https://*", "effect": "allow"},
+            {"action": "*", "resource": "*", "effect": "allow"},
+            {"action": "read", "resource": "out/ref/rerbr/foo.rs", "effect": "allow"},
+            {"action": "edit", "resource": "Cargo.toml", "effect": "allow"},
+        ):
+            tampered = copy.deepcopy(cfg)
+            tampered["permissions"].append(bad_tail)
+            self.assertFalse(
+                self.mod._sandbox_config_is_clean(tampered),
+                f"trailing override {bad_tail!r} must fail effective permission validation",
+            )
+
         # 3) All 3 Seatbelt profile kinds deny all 3 knowledge files in Rule 3 for BOTH worktree & main checkout
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(os.path.realpath(tmp))
@@ -1378,6 +1396,51 @@ class OpencodeSandboxTests(unittest.TestCase):
                 assert san is not None
                 self.assertEqual(san["servers"]["rea"]["environment"], {"JAVA_HOME": str(good_jdk)})
 
+                # Split-worktree sibling dir under REPO_ROOT.parent MUST be rejected even when neighbours_dir != REPO_ROOT.parent
+                fake_dev = t / "dev"
+                fake_main = fake_dev / "rbr"
+                fake_wt_parent = t / "worktrees" / "rbr"
+                fake_wt_active = fake_wt_parent / "wt_active"
+                sibling_wt_ghidra = fake_wt_parent / "wt_sibling" / "ghidra_12"
+                (sibling_wt_ghidra / "support").mkdir(parents=True)
+                (sibling_wt_ghidra / "support" / "analyzeHeadless").write_text("#!/bin/sh\n", encoding="utf-8")
+                fake_wt_sb = fake_wt_active / "out" / "opencode-sandbox"
+                fake_wt_sb.mkdir(parents=True)
+                fake_main.mkdir(parents=True)
+                with (
+                    mock.patch.object(self.mod, "REPO_ROOT", fake_wt_active),
+                    mock.patch.object(self.mod, "SANDBOX_ROOT", fake_wt_sb),
+                    mock.patch.object(self.mod, "_worktree_git_context", return_value=(fake_main / ".git", fake_main, fake_dev)),
+                ):
+                    self.assertIsNone(
+                        self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(sibling_wt_ghidra), require_exists=True),
+                        "sibling worktree under REPO_ROOT.parent must be rejected",
+                    )
+                    sib_cfg = {"mcp": {"servers": {"rea": {"enabled": True, "environment": {"GHIDRA_INSTALL_DIR": str(sibling_wt_ghidra)}}}}}
+                    self.assertEqual(self.mod._mcp_extra_read_paths(sib_cfg), [])
+                    self.assertNotIn(
+                        f"(subpath {self.mod.sb_escape(sibling_wt_ghidra)})",
+                        self.mod.build_seatbelt_profile(server_port=45001, cfg=sib_cfg),
+                    )
+                    # Alternate-case spelling of forbidden dir on case-insensitive APFS MUST also be rejected
+                    ssh_dir = fake_home / ".ssh" / "ghidra_12"
+                    (ssh_dir / "support").mkdir(parents=True)
+                    (ssh_dir / "support" / "analyzeHeadless").write_text("#!/bin/sh\n", encoding="utf-8")
+                    alt_case_ssh = str(fake_home / ".SSH" / "ghidra_12")
+                    self.assertIsNone(
+                        self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", alt_case_ssh, require_exists=True),
+                        "alternate-case alias of ~/.ssh must be rejected",
+                    )
+                    alt_case_sib = str(fake_wt_parent).replace("/worktrees/", "/WORKTREES/") + "/wt_sibling/ghidra_12"
+                    self.assertIsNone(
+                        self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", alt_case_sib, require_exists=True),
+                        "alternate-case alias of sibling worktree must be rejected",
+                    )
+                    self.assertIsNone(
+                        self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", "/Volumes/Extreme/opencode/ghidra_12", require_exists=False),
+                        "/Volumes/Extreme/opencode must be rejected",
+                    )
+
             # _sandbox_config_is_clean rejects persisted enabled REA with unsafe GHIDRA_INSTALL_DIR
             with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
                 base = self.mod.build_sandbox_config(allow_copy_or_warm=False)
@@ -1400,6 +1463,7 @@ class OpencodeSandboxTests(unittest.TestCase):
         import json
         import sqlite3
         import subprocess
+        import sys
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1482,9 +1546,13 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.assertEqual(self.mod._migrate_legacy_auth(), 1)
             wal_link.unlink()
 
-            # 3) Real DB runs preflight (zero-net) + port-pinned serve & export via sandbox-exec with isolated mig_env
-            recorded_runs: list[tuple[list[str], dict[str, str]]] = []
-            recorded_popens: list[tuple[list[str], dict[str, str]]] = []
+            # 3) Real DB runs preflight (zero-net), port-pinned serve & export, AND scrub+verify (zero-net)
+            #    ALL inside sandbox-exec with ZERO direct sqlite3.connect() calls in the launcher!
+            #    First prove concurrent credential commit between staging and scrub FAILS CLOSED without deleting!
+            real_subproc_run = subprocess.run
+            real_subproc_popen = subprocess.Popen
+            real_sqlite_connect = sqlite3.connect
+            concurrent_injected = [False]
             captured_profiles: dict[str, str] = {}
 
             class _FakeMigProc:
@@ -1501,31 +1569,63 @@ class OpencodeSandboxTests(unittest.TestCase):
                 def __exit__(self, *_a):
                     return False
 
-            def fake_popen(cmd: list[str], **kw):
-                env = dict(kw.get("env") or {})
-                recorded_popens.append((list(cmd), env))
-                captured_profiles["export"] = Path(cmd[2]).read_text(encoding="utf-8")
-                return _FakeMigProc()
+            def _make_harness(*, inject_concurrent_row: bool):
+                recorded_runs: list[tuple[list[str], dict[str, str]]] = []
+                recorded_popens: list[tuple[list[str], dict[str, str]]] = []
+                profiles: dict[str, str] = {}
 
-            def fake_run(cmd: list[str], **kw):
-                env = dict(kw.get("env") or {})
-                recorded_runs.append((list(cmd), env))
-                if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "sqlite3" in " ".join(cmd):
-                    captured_profiles["preflight"] = Path(cmd[2]).read_text(encoding="utf-8")
-                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"others": [], "openai_count": 1}), stderr="")
-                if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
-                    self.assertIn("--server", cmd)
-                    self.assertIn("http://127.0.0.1:45678", cmd)
-                    return subprocess.CompletedProcess(
-                        cmd,
-                        0,
-                        stdout=json.dumps([{"id": "c1", "integrationID": "openai", "active": True, "value": {"type": "oauth"}}]),
-                        stderr="",
-                    )
-                if "import" in cmd:
-                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-                raise AssertionError(f"unexpected subprocess call: {cmd}")
+                def fake_popen(cmd: list[str], **kw):
+                    if not (isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == self.mod.SANDBOX_EXEC_BIN and "serve" in cmd):
+                        return real_subproc_popen(cmd, **kw)
+                    env = dict(kw.get("env") or {})
+                    recorded_popens.append((list(cmd), env))
+                    profiles["export"] = Path(cmd[2]).read_text(encoding="utf-8")
+                    return _FakeMigProc()
 
+                def fake_run(cmd: list[str], **kw):
+                    env = dict(kw.get("env") or {})
+                    recorded_runs.append((list(cmd), env))
+                    if cmd[0] == self.mod.SANDBOX_EXEC_BIN and cmd[3] == sys.executable:
+                        prof_path = Path(cmd[2])
+                        prof_txt = prof_path.read_text(encoding="utf-8")
+                        if "preflight" in prof_path.name:
+                            profiles["preflight"] = prof_txt
+                        elif "scrub" in prof_path.name:
+                            profiles["scrub"] = prof_txt
+                        # Execute the REAL preflight_py / scrub_py script directly (stripping sandbox-exec for nested-Seatbelt compatibility)
+                        return real_subproc_run(
+                            cmd[3:],
+                            cwd=kw.get("cwd"),
+                            env=env,
+                            stdin=kw.get("stdin"),
+                            capture_output=kw.get("capture_output", False),
+                            text=kw.get("text", False),
+                            timeout=kw.get("timeout"),
+                        )
+                    if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
+                        self.assertIn("--server", cmd)
+                        self.assertIn("http://127.0.0.1:45678", cmd)
+                        if inject_concurrent_row and not concurrent_injected[0]:
+                            concurrent_injected[0] = True
+                            # Commit a second credential row to live DB AFTER staging and BEFORE scrub!
+                            c_race = real_sqlite_connect(str(real_db))
+                            c_race.execute("INSERT INTO credential VALUES ('c2', 'openai', '{\"type\":\"oauth\",\"new\":true}')")
+                            c_race.commit()
+                            c_race.close()
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout=json.dumps([{"id": "c1", "integrationID": "openai", "active": True, "value": {"type": "oauth"}}]),
+                            stderr="",
+                        )
+                    if "import" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+                return recorded_runs, recorded_popens, profiles, fake_popen, fake_run
+
+            # 3a) Concurrent commit after staging MUST fail closed and preserve BOTH rows untouched (ZERO rows deleted!)
+            rec_r_race, rec_p_race, prof_race, fp_race, fr_race = _make_harness(inject_concurrent_row=True)
             with (
                 _patches()[0],
                 _patches()[1],
@@ -1533,19 +1633,59 @@ class OpencodeSandboxTests(unittest.TestCase):
                 _patches()[3],
                 _patches()[4],
                 _patches()[5],
+                mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
                 mock.patch.object(self.mod, "free_port", return_value=45678),
-                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_race),
+                mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
+                mock.patch.object(self.mod, "_stop_process_group"),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_race),
+            ):
+                rc_race = self.mod._migrate_legacy_auth()
+            self.assertEqual(rc_race, 1, "concurrent credential commit must fail closed without deleting")
+            self.assertTrue((fake_host / ".legacy_scrub_pending").is_file())
+            self.assertFalse((fake_host / ".data_home_verified_clean").exists())
+            c_chk = sqlite3.connect(str(real_db))
+            surviving_ids = sorted(r[0] for r in c_chk.execute("SELECT id FROM credential").fetchall())
+            c_chk.close()
+            self.assertEqual(surviving_ids, ["c1", "c2"], "both rows must survive when live DB changed after staging!")
+
+            # 3b) Clean re-run (now exporting both c1 & c2 without concurrent change) succeeds with ZERO launcher sqlite3.connect!
+            def _fr_two_rows(cmd: list[str], **kw):
+                if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps([
+                            {"id": "c1", "integrationID": "openai", "active": True, "value": {"type": "oauth"}},
+                            {"id": "c2", "integrationID": "openai", "active": True, "value": {"type": "oauth"}},
+                        ]),
+                        stderr="",
+                    )
+                return fr_ok(cmd, **kw)
+
+            rec_r_ok, rec_p_ok, captured_profiles, fp_ok, fr_ok = _make_harness(inject_concurrent_row=False)
+            with (
+                _patches()[0],
+                _patches()[1],
+                _patches()[2],
+                _patches()[3],
+                _patches()[4],
+                _patches()[5],
+                mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
+                mock.patch.object(self.mod, "free_port", return_value=45678),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_ok),
                 mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                 mock.patch.object(self.mod, "_stop_process_group") as mock_stop,
-                mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=_fr_two_rows),
             ):
                 rc_mig = self.mod._migrate_legacy_auth()
             self.assertEqual(rc_mig, 0)
-            self.assertEqual(len(recorded_popens), 1)
-            self.assertEqual(len(recorded_runs), 3)
+            self.assertEqual(len(rec_p_ok), 1)
+            # 3 calls recorded in rec_r_ok (preflight, import, scrub) + 1 export handled in _fr_two_rows
+            self.assertEqual(len(rec_r_ok), 3)
             mock_stop.assert_called_once()
-            # Preflight, serve, and export MUST all be confined in sandbox-exec with mig_dir env under HOST_STATE_DIR
-            for cmd, env in [*recorded_popens, *recorded_runs[:2]]:
+            # Preflight, serve, and scrub MUST all be confined in sandbox-exec with mig_dir env under HOST_STATE_DIR
+            for cmd, env in [*rec_p_ok, rec_r_ok[0], rec_r_ok[2]]:
                 self.assertEqual(cmd[0], self.mod.SANDBOX_EXEC_BIN)
                 self.assertEqual(cmd[1], "-f")
                 self.assertTrue(Path(cmd[2]).is_relative_to(fake_host / "migrate-tmp"))
@@ -1554,14 +1694,24 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.assertTrue(Path(env["TMPDIR"]).is_relative_to(fake_host / "migrate-tmp"))
                 self.assertNotIn(str(self.mod.SANDBOX_HOME), env["HOME"])
                 self.assertNotIn(str(fake_data), env["XDG_DATA_HOME"])
-            # Preflight profile allows ZERO network; export profile pins ONLY localhost:45678
+            # Preflight & scrub profiles allow ZERO network; export profile pins ONLY localhost:45678
             self.assertIn("(deny network-outbound network-bind network-inbound)", captured_profiles["preflight"])
             self.assertNotIn("(allow network-", captured_profiles["preflight"])
+            self.assertIn("(deny network-outbound network-bind network-inbound)", captured_profiles["scrub"])
+            self.assertNotIn("(allow network-", captured_profiles["scrub"])
             self.assertIn('(allow network-bind network-inbound (local ip "localhost:45678"))', captured_profiles["export"])
             self.assertIn('(allow network-outbound (remote ip "localhost:45678"))', captured_profiles["export"])
-            # Migration temp dir MUST be cleaned up in finally
+            # Scrub profile still hard-quarantines AUTH_HOME while allowing only DATA_HOME/opencode
+            self.assertIn(f"(subpath {self.mod.sb_escape(self.mod._canonicalize_path(oc_dir))})", captured_profiles["scrub"])
+            self.assertIn(f"(subpath {self.mod.sb_escape(fake_auth)})", captured_profiles["scrub"])
+            # Live DB now has 0 credential rows, pending cleared, verified_clean set, migrate-tmp empty
+            c_post = sqlite3.connect(str(real_db))
+            self.assertEqual(c_post.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 0)
+            c_post.close()
+            self.assertFalse((fake_host / ".legacy_scrub_pending").exists())
+            self.assertEqual((fake_host / ".data_home_verified_clean").read_text(encoding="utf-8").strip(), "scrubbed")
             self.assertEqual(list((fake_host / "migrate-tmp").iterdir()), [])
-            # Migration Seatbelt profile denies HOME_DIR, REPO_ROOT, DATA_HOME, AUTH_HOME
+            # Default migration Seatbelt profile denies HOME_DIR, REPO_ROOT, DATA_HOME, AUTH_HOME
             mprof = self.mod.build_migration_seatbelt_profile(fake_host / "migrate-tmp" / "mig_sample")
             self.assertIn("(deny network-outbound network-bind network-inbound)", mprof)
             self.assertIn(f"(subpath {self.mod.sb_escape(self.mod.DATA_HOME)})", mprof)

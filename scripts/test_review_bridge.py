@@ -2528,6 +2528,10 @@ class StopTranscriptReceiptBindingTests(unittest.TestCase):
             self.assertIsNotNone(found_bad)
             assert found_bad is not None
             self.assertEqual(found_bad["job_id"], "bad_job")
+            # Unicode superscript/non-ASCII digits must return 0 instead of raising ValueError
+            self.assertEqual(review_waiter._safe_entry_id("²"), 0)
+            self.assertEqual(review_waiter._safe_entry_id("٢"), 0)
+            self.assertEqual(review_waiter._safe_entry_id("16"), 16)
 
 
 if __name__ == "__main__":

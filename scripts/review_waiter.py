@@ -69,8 +69,10 @@ def pid_alive(pid: int) -> bool:
 def _safe_entry_id(val: Any) -> int:
     if isinstance(val, int) and not isinstance(val, bool):
         return val
-    if isinstance(val, str) and val.strip().isdigit():
-        return int(val.strip())
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isascii() and s.isdigit():
+            return int(s)
     return 0
 
 

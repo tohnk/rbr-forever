@@ -28,6 +28,9 @@ import contextlib
 import copy
 import datetime as dt
 import errno
+import fcntl
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -41,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any, Iterator
@@ -553,6 +557,97 @@ _MCP_DENY_TMP_SUBTREES = (
 )
 
 
+def _canonicalize_path(raw: str | Path) -> Path:
+    """Resolve symlinks and, on macOS, canonicalize existing prefix casing via `F_GETPATH`."""
+    try:
+        p = Path(os.path.realpath(raw))
+    except OSError:
+        p = Path(raw)
+    if sys.platform != "darwin" or not p.is_absolute():
+        return p
+    cur = p
+    tail: list[str] = []
+    while True:
+        if cur.exists():
+            fd = -1
+            try:
+                open_flags = os.O_RDONLY
+                try:
+                    fd = os.open(str(cur), open_flags)
+                except OSError:
+                    o_evtonly = getattr(os, "O_EVTONLY", 0x8000)
+                    fd = os.open(str(cur), o_evtonly)
+                buf = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), b"\0" * 1024)
+                canon = buf.split(b"\0", 1)[0].decode("utf-8", errors="surrogateescape")
+                if canon:
+                    out = Path(canon)
+                    for part in reversed(tail):
+                        out = out / part
+                    return out
+            except OSError:
+                return p
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        parent = cur.parent
+        if parent == cur:
+            return p
+        tail.append(cur.name)
+        cur = parent
+
+
+def _norm_path_parts(p: Path) -> tuple[str, ...]:
+    if sys.platform == "darwin":
+        return tuple(unicodedata.normalize("NFC", part).casefold() for part in p.parts)
+    return tuple(unicodedata.normalize("NFC", part) for part in p.parts)
+
+
+def _path_is_same_or_under(child: Path, parent: Path) -> bool:
+    """Return True iff `child` is the same filesystem object as, or lies inside, `parent`.
+
+    Combines canonicalized lexical matching (NFC + case-folded on Darwin for case-insensitive
+    APFS/HFS+ and non-existent paths) with `os.path.samefile()` ancestor identity checks
+    (handling alternate case, Unicode normalization, symlinks, and APFS firmlinks).
+    """
+    c_can = _canonicalize_path(child)
+    p_can = _canonicalize_path(parent)
+    cp = _norm_path_parts(c_can)
+    pp = _norm_path_parts(p_can)
+    if pp and len(cp) >= len(pp) and cp[: len(pp)] == pp:
+        return True
+    try:
+        cr = _norm_path_parts(Path(os.path.realpath(child)))
+        pr = _norm_path_parts(Path(os.path.realpath(parent)))
+        if pr and len(cr) >= len(pr) and cr[: len(pr)] == pr:
+            return True
+    except OSError:
+        pass
+    if p_can.exists():
+        for cand in (c_can, *c_can.parents):
+            try:
+                if cand.exists() and os.path.samefile(cand, p_can):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _seatbelt_workspace_and_temp_deny_roots(*, include_tmp_aliases: bool = True) -> list[Path]:
+    """Shared Rule-2 non-`$HOME` denied read roots used by BOTH Seatbelt profile generation and MCP path validation."""
+    _git_common, _main_repo_root, neighbours_dir = _worktree_git_context()
+    repo_parent = REPO_ROOT.parent.resolve()
+    roots: list[Path] = []
+    for cand in (neighbours_dir, repo_parent):
+        if cand != Path("/") and not _path_is_same_or_under(HOME_DIR, cand):
+            roots.append(cand)
+    roots.append(Path("/Volumes/Extreme/opencode"))
+    if include_tmp_aliases:
+        roots.extend(_MCP_DENY_TMP_SUBTREES)
+    else:
+        roots.extend((Path("/private/tmp"), Path("/private/var/folders")))
+    return list(dict.fromkeys(roots))
+
+
 def _validate_mcp_tool_dir(
     key: str,
     raw_val: Any,
@@ -561,8 +656,9 @@ def _validate_mcp_tool_dir(
 ) -> Path | None:
     """Validate an MCP tool installation directory (`GHIDRA_INSTALL_DIR` / `JAVA_HOME`).
 
-    Rejects relative paths, broad roots/ancestors of `$HOME` or workspaces, shared temp dirs,
-    sensitive `$HOME` subtrees, regular files, and existing directories lacking the expected
+    Rejects relative paths, broad roots/ancestors of `$HOME` or workspaces, all Rule-2 denied
+    workspace/worktree-parent/temp subtrees, sensitive `$HOME` subtrees, case/Unicode/samefile
+    aliases of forbidden roots, regular files, and existing directories lacking the expected
     tool installation marker.
     """
     if key not in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
@@ -576,7 +672,7 @@ def _validate_mcp_tool_dir(
     if not raw_path.is_absolute():
         return None
     try:
-        p = Path(os.path.realpath(s))
+        p = _canonicalize_path(s)
     except OSError:
         return None
     if p == Path("/"):
@@ -584,19 +680,15 @@ def _validate_mcp_tool_dir(
 
     _git_common, main_repo_root, neighbours_dir = _worktree_git_context()
     repo_parent = REPO_ROOT.parent.resolve()
-    protected_roots = [HOME_DIR, neighbours_dir, repo_parent, REPO_ROOT]
+    protected_roots: list[Path] = [HOME_DIR, neighbours_dir, repo_parent, REPO_ROOT]
     if main_repo_root is not None:
         protected_roots.append(main_repo_root)
     for root_p in protected_roots:
-        try:
-            if root_p.is_relative_to(p):
-                return None
-        except OSError:
+        if _path_is_same_or_under(root_p, p):
             return None
 
     forbidden_subtrees: list[Path] = [
-        *_MCP_DENY_TMP_SUBTREES,
-        neighbours_dir,
+        *_seatbelt_workspace_and_temp_deny_roots(include_tmp_aliases=True),
         REPO_ROOT,
         SANDBOX_ROOT,
         AUTH_HOME,
@@ -607,11 +699,7 @@ def _validate_mcp_tool_dir(
     if main_repo_root is not None:
         forbidden_subtrees.append(main_repo_root)
     for forb in forbidden_subtrees:
-        try:
-            forb_res = Path(os.path.realpath(forb))
-            if p.is_relative_to(forb) or p.is_relative_to(forb_res):
-                return None
-        except OSError:
+        if _path_is_same_or_under(p, forb):
             return None
 
     exists = p.exists() or p.is_symlink()
@@ -756,12 +844,53 @@ def _path_is_sandbox_writable(raw_path: str) -> bool:
     )
     for cand in candidates:
         for root in writable_roots:
-            try:
-                if cand.is_relative_to(root) or cand.is_relative_to(Path(os.path.realpath(root))):
-                    return True
-            except OSError:
-                pass
+            if _path_is_same_or_under(cand, root):
+                return True
     return False
+
+
+def _effective_permission(perms: list[Any], action: str, resource: str) -> str | None:
+    """Evaluate OpenCode's last-matching-rule-wins permission decision for `(action, resource)`."""
+    decision: str | None = None
+    for rule in perms:
+        if not isinstance(rule, dict):
+            continue
+        r_act = rule.get("action")
+        r_res = rule.get("resource")
+        r_eff = rule.get("effect")
+        if not isinstance(r_act, str) or not isinstance(r_res, str) or not isinstance(r_eff, str):
+            continue
+        if fnmatch.fnmatchcase(action, r_act) and fnmatch.fnmatchcase(resource, r_res):
+            decision = r_eff
+    return decision
+
+
+def _action_strictly_denied(perms: list[Any], action: str) -> bool:
+    """Return True iff `perms` has a wildcard `(action, '*') -> deny` rule with NO subsequent non-deny override matching `action`."""
+    last_full_deny = -1
+    for i, rule in enumerate(perms):
+        if not isinstance(rule, dict):
+            continue
+        r_act = rule.get("action")
+        r_res = rule.get("resource")
+        r_eff = rule.get("effect")
+        if (
+            isinstance(r_act, str)
+            and r_res == "*"
+            and r_eff == "deny"
+            and fnmatch.fnmatchcase(action, r_act)
+        ):
+            last_full_deny = i
+    if last_full_deny < 0:
+        return False
+    for rule in perms[last_full_deny + 1 :]:
+        if not isinstance(rule, dict):
+            continue
+        r_act = rule.get("action")
+        r_eff = rule.get("effect")
+        if isinstance(r_act, str) and fnmatch.fnmatchcase(action, r_act) and r_eff != "deny":
+            return False
+    return True
 
 
 def _contains_sensitive_or_baseurl_key(obj: Any) -> bool:
@@ -786,10 +915,25 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
     perms = cfg.get("permissions")
     if not isinstance(perms, list):
         return False
+    # Every rule in persisted sandbox config must be well-formed and strictly allow|deny (zero interactive 'ask' rules).
+    for rule in perms:
+        if not isinstance(rule, dict):
+            return False
+        r_act = rule.get("action")
+        r_res = rule.get("resource")
+        r_eff = rule.get("effect")
+        if (
+            not isinstance(r_act, str)
+            or not r_act.strip()
+            or not isinstance(r_res, str)
+            or not r_res.strip()
+            or r_eff not in ("allow", "deny")
+        ):
+            return False
     deny_resources = {
         p.get("resource")
         for p in perms
-        if isinstance(p, dict) and p.get("effect") == "deny" and p.get("action") == "read"
+        if p.get("effect") == "deny" and p.get("action") == "read"
     }
     required_denies = {
         "out/ref",
@@ -800,18 +944,51 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
     }
     if not required_denies.issubset(deny_resources):
         return False
-    deny_actions = {
-        (p.get("action"), p.get("resource"))
-        for p in perms
-        if isinstance(p, dict) and p.get("effect") == "deny"
-    }
-    required_action_denies = {
-        ("websearch", "*"),
-        ("webfetch", "*"),
-        ("question", "*"),
-    }
-    if not required_action_denies.issubset(deny_actions):
+    # Verify effective last-matching-rule-wins decisions (rejecting later allow/ask overrides!).
+    for act in ("external_directory", "websearch", "webfetch", "question"):
+        if not _action_strictly_denied(perms, act):
+            return False
+    quarantine_read_samples = (
+        "out/ref",
+        "out/ref/rerbr/probe",
+        "out/worktrees/probe",
+        "out/opencode-sandbox/auth/probe",
+        "out/opencode-sandbox/proxy-logs/probe",
+        "out/opencode-sandbox/host-state/probe",
+        *(rel.as_posix() for rel in QUARANTINED_KNOWLEDGE_FILES),
+    )
+    for sample in quarantine_read_samples:
+        if _effective_permission(perms, "read", sample) != "deny":
+            return False
+    if _effective_permission(perms, "grep", "out/ref/rerbr/probe") != "deny":
         return False
+    if _effective_permission(perms, "glob", "out/ref/rerbr/probe") != "deny":
+        return False
+    if _effective_permission(perms, "shell", "cat out/ref/rerbr/probe") != "deny":
+        return False
+    if _effective_permission(perms, "edit", "Cargo.toml") != "deny":
+        return False
+    # Reject any non-deny rule matching read/grep/glob/shell appearing after the first quarantine deny,
+    # and reject any non-deny edit rule after `edit: * -> deny` except `out/opencode-sandbox/scratch/*`.
+    first_q_deny = next(
+        (i for i, r in enumerate(perms) if r["effect"] == "deny" and r["action"] in ("read", "grep", "glob", "shell")),
+        -1,
+    )
+    if first_q_deny >= 0:
+        for rule in perms[first_q_deny + 1 :]:
+            if rule["effect"] != "deny":
+                if any(fnmatch.fnmatchcase(a, rule["action"]) for a in ("read", "grep", "glob", "shell")):
+                    return False
+    last_edit_deny = -1
+    for i, rule in enumerate(perms):
+        if rule["action"] == "edit" and rule["resource"] == "*" and rule["effect"] == "deny":
+            last_edit_deny = i
+    if last_edit_deny < 0:
+        return False
+    for rule in perms[last_edit_deny + 1 :]:
+        if rule["effect"] != "deny" and fnmatch.fnmatchcase("edit", rule["action"]):
+            if not (rule["action"] == "edit" and rule["resource"] == "out/opencode-sandbox/scratch/*"):
+                return False
     if "mcp" in cfg:
         mcp = cfg["mcp"]
         if not isinstance(mcp, dict):
@@ -1233,11 +1410,10 @@ def build_seatbelt_profile(
 
     deny_read_subpaths = [
         HOME_DIR,
-        neighbours_dir,
-        Path("/Volumes/Extreme/opencode"),
-        Path("/private/tmp"),
-        Path("/private/var/folders"),
+        *_seatbelt_workspace_and_temp_deny_roots(include_tmp_aliases=False),
     ]
+    if neighbours_dir != Path("/") and neighbours_dir not in deny_read_subpaths:
+        deny_read_subpaths.append(neighbours_dir)
     repo_parent = REPO_ROOT.parent.resolve()
     if repo_parent != Path("/") and repo_parent not in deny_read_subpaths:
         deny_read_subpaths.append(repo_parent)
@@ -1369,21 +1545,29 @@ def build_seatbelt_profile(
     return "\n".join(lines)
 
 
-def build_migration_seatbelt_profile(mig_dir: Path, *, server_port: int | None = None) -> str:
-    """Dedicated Seatbelt profile for `auth migrate-legacy` preflight & export.
+def build_migration_seatbelt_profile(
+    mig_dir: Path,
+    *,
+    server_port: int | None = None,
+    writable_db_dir: Path | None = None,
+) -> str:
+    """Dedicated Seatbelt profile for `auth migrate-legacy` preflight, export, and scrub.
 
-    Confines legacy SQLite inspection and `opencode auth export` strictly to an isolated
-    host-owned `mig_dir` copy (zero writes outside `mig_dir` + `/dev`, zero reads of `$HOME`,
-    `REPO_ROOT`, `SANDBOX_ROOT`, `DATA_HOME`, `AUTH_HOME`, or host temp dirs). Network is
-    strictly denied (`server_port=None`) or pinned solely to `localhost:<server_port>`.
+    Confines legacy SQLite inspection, `opencode auth export`, and live-store scrub/verify
+    strictly to `mig_dir` (and, solely during Step 3 scrub, `writable_db_dir` = `DATA_HOME/opencode`).
+    Zero writes outside those dirs + `/dev`, zero reads of `$HOME`, `REPO_ROOT`, `SANDBOX_ROOT`,
+    `AUTH_HOME`, or host temp dirs. Network is strictly denied (`server_port=None`) or pinned
+    solely to `localhost:<server_port>`.
     """
     _git_common, main_repo_root, neighbours_dir = _worktree_git_context()
-    mig_res = Path(os.path.realpath(mig_dir))
+    mig_res = _canonicalize_path(mig_dir)
+    db_dir_res = _canonicalize_path(writable_db_dir) if writable_db_dir is not None else None
     deny_read_subpaths: list[Path] = [
         HOME_DIR,
         neighbours_dir,
         REPO_ROOT,
         SANDBOX_ROOT,
+        DATA_HOME,
         Path("/Volumes/Extreme/opencode"),
         Path("/private/tmp"),
         Path("/private/var/folders"),
@@ -1395,45 +1579,51 @@ def build_migration_seatbelt_profile(mig_dir: Path, *, server_port: int | None =
         deny_read_subpaths.append(main_repo_root)
     deny_read_subpaths = list(dict.fromkeys(deny_read_subpaths))
 
-    quarantine_rw_subpaths = list(
-        dict.fromkeys(
-            [
-                REPO_ROOT / "out" / "ref",
-                AUTH_HOME,
-                PROXY_LOGS_DIR,
-                DATA_HOME,
-                STATE_HOME,
-                CACHE_HOME,
-                TMP_DIR,
-                SANDBOX_HOME,
-                SANDBOX_CARGO_HOME,
-                HOME_DIR / ".local" / "share" / "opencode",
-                HOME_DIR / ".local" / "state" / "opencode",
-                HOME_DIR / ".cache" / "opencode",
-                GLOBAL_CONFIG_DIR,
-                HOME_DIR / ".config" / "rbr-review",
-            ]
-        )
-    )
+    quarantine_items: list[Path] = [
+        REPO_ROOT / "out" / "ref",
+        AUTH_HOME,
+        PROXY_LOGS_DIR,
+        STATE_HOME,
+        CACHE_HOME,
+        TMP_DIR,
+        SANDBOX_HOME,
+        SANDBOX_CARGO_HOME,
+        HOME_DIR / ".local" / "share" / "opencode",
+        HOME_DIR / ".local" / "state" / "opencode",
+        HOME_DIR / ".cache" / "opencode",
+        GLOBAL_CONFIG_DIR,
+        HOME_DIR / ".config" / "rbr-review",
+    ]
+    if db_dir_res is None:
+        quarantine_items.append(DATA_HOME)
+    quarantine_rw_subpaths = list(dict.fromkeys(quarantine_items))
     lines = [
         "(version 1)",
         "(allow default)",
         "",
-        ";; 1. Default-deny writes everywhere except isolated migration dir and /dev",
+        ";; 1. Default-deny writes everywhere except isolated migration dir (plus DATA_HOME/opencode in scrub) and /dev",
         "(deny file-write*)",
         "(allow file-write*",
         f"  (subpath {sb_escape(mig_res)})",
-        '  (regex #"^/dev/")',
-        ")",
-        "",
-        ";; 2. Deny reads of real $HOME, repo, sandbox dirs, and shared temp; allow only isolated migration dir",
-        "(deny file-read-data file-read-xattr",
     ]
+    if db_dir_res is not None:
+        lines.append(f"  (subpath {sb_escape(db_dir_res)})")
+    lines.extend(
+        [
+            '  (regex #"^/dev/")',
+            ")",
+            "",
+            ";; 2. Deny reads of real $HOME, repo, sandbox dirs, and shared temp; allow only isolated migration dir",
+            "(deny file-read-data file-read-xattr",
+        ]
+    )
     for p in deny_read_subpaths:
         lines.append(f"  (subpath {sb_escape(p)})")
     lines.append(")")
     lines.append("(allow file-read-data file-read-xattr")
     lines.append(f"  (subpath {sb_escape(mig_res)})")
+    if db_dir_res is not None:
+        lines.append(f"  (subpath {sb_escape(db_dir_res)})")
     lines.append(")")
     lines.append("")
     lines.append(";; 3. Hard quarantine on sandbox/host secrets and untrusted sandbox-writable dirs")
@@ -1882,12 +2072,52 @@ def _copy_regular_nofollow(src: Path, dst: Path, mode: int = 0o600) -> None:
             os.close(src_fd)
 
 
+_MIGRATION_CRED_DIGEST_HELPER = r"""
+def _compute_cred_state(con):
+    tbl = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='credential'").fetchone()
+    if not tbl:
+        return {"table_exists": False, "others": [], "openai_count": 0, "triggers": [], "digest": "ABSENT"}
+    triggers = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='credential'").fetchall()]
+    cols = [r[1] for r in con.execute("PRAGMA table_info(credential)").fetchall()]
+    qcols = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+    rows = con.execute(f"SELECT {qcols} FROM credential").fetchall() if cols else []
+    id_idx = cols.index("integration_id") if "integration_id" in cols else -1
+    others = sorted({
+        (str(r[id_idx]) if id_idx >= 0 and r[id_idx] is not None else "<null>")
+        for r in rows
+        if (id_idx < 0 or r[id_idx] != "openai")
+    })
+    openai_count = sum(1 for r in rows if (id_idx >= 0 and r[id_idx] == "openai"))
+    enc_rows = []
+    for r in rows:
+        items = []
+        for v in r:
+            if v is None:
+                items.append(["N", None])
+            elif isinstance(v, bytes):
+                items.append(["B", v.hex()])
+            elif isinstance(v, int):
+                items.append(["I", v])
+            elif isinstance(v, float):
+                items.append(["F", repr(v)])
+            else:
+                items.append(["S", str(v)])
+        enc_rows.append(json.dumps(items, separators=(",", ":")))
+    enc_rows.sort()
+    payload = json.dumps({"cols": cols, "rows": enc_rows}, separators=(",", ":")).encode("utf-8")
+    digest = "TABLE:" + hashlib.sha256(payload).hexdigest()
+    return {"table_exists": True, "others": others, "openai_count": openai_count, "triggers": triggers, "digest": digest}
+"""
+
+
 def _migrate_legacy_auth() -> int:
     """Move stored OpenAI credentials out of Seatbelt-readable DATA_HOME into quarantined AUTH_HOME.
 
     Validates all nested store paths for symlinks upfront, skips export on a verified-empty store,
-    and confines both SQLite preflight and `opencode auth export` inside a dedicated zero-network
-    Seatbelt migration profile operating solely on an isolated host-owned copy.
+    confines SQLite preflight, `opencode auth export`, live-store scrub, and post-scrub verification
+    inside dedicated Seatbelt profiles (zero unsandboxed SQLite opens in the launcher), and binds
+    the live-store scrub under `BEGIN IMMEDIATE` to the exact canonical credential-table digest that
+    was staged and imported (failing closed without deleting if any credential changed concurrently).
     """
     ensure_dirs()
     oc_dir = DATA_HOME / "opencode"
@@ -1896,39 +2126,26 @@ def _migrate_legacy_auth() -> int:
     shm = Path(f"{db}-shm")
     jrn = Path(f"{db}-journal")
 
-    if DATA_HOME.is_symlink() or oc_dir.is_symlink() or any(p.is_symlink() for p in (db, wal, shm, jrn)):
-        print(
-            "Error: refusing legacy auth migration because DATA_HOME/opencode or opencode.db/sidecar is a symlink.",
-            file=sys.stderr,
-        )
+    def _validate_live_store_paths(*, require_db: bool = False) -> str | None:
+        if DATA_HOME.is_symlink() or oc_dir.is_symlink() or any(p.is_symlink() for p in (db, wal, shm, jrn)):
+            return "refusing legacy auth migration because DATA_HOME/opencode or opencode.db/sidecar is a symlink."
+        if oc_dir.exists() and not oc_dir.is_dir():
+            return f"{oc_dir} is not a directory."
+        if require_db and not db.exists():
+            return f"{db} disappeared during migration."
+        for target in (db, wal, jrn):
+            if target.exists():
+                try:
+                    if not stat.S_ISREG(os.lstat(target).st_mode):
+                        return f"{target} is not a regular file."
+                except OSError as err:
+                    return f"inspecting {target}: {err}"
+        return None
+
+    path_err = _validate_live_store_paths()
+    if path_err is not None:
+        print(f"Error: {path_err}", file=sys.stderr)
         return 1
-    if oc_dir.exists() and not oc_dir.is_dir():
-        print(f"Error: {oc_dir} is not a directory.", file=sys.stderr)
-        return 1
-    if db.exists():
-        try:
-            if not stat.S_ISREG(os.lstat(db).st_mode):
-                print(f"Error: {db} is not a regular file.", file=sys.stderr)
-                return 1
-        except OSError as err:
-            print(f"Error inspecting {db}: {err}", file=sys.stderr)
-            return 1
-    if wal.exists():
-        try:
-            if not stat.S_ISREG(os.lstat(wal).st_mode):
-                print(f"Error: {wal} is not a regular file.", file=sys.stderr)
-                return 1
-        except OSError as err:
-            print(f"Error inspecting {wal}: {err}", file=sys.stderr)
-            return 1
-    if jrn.exists():
-        try:
-            if not stat.S_ISREG(os.lstat(jrn).st_mode):
-                print(f"Error: {jrn} is not a regular file.", file=sys.stderr)
-                return 1
-        except OSError as err:
-            print(f"Error inspecting {jrn}: {err}", file=sys.stderr)
-            return 1
 
     # Verified-empty store fast path: zero subprocesses launched against absent DB
     if not db.exists():
@@ -1983,18 +2200,13 @@ def _migrate_legacy_auth() -> int:
 
         # 1) Confined preflight inside strict zero-network Seatbelt (never opens untrusted DB unsandboxed)
         preflight_py = (
-            "import json, sqlite3, sys\n"
-            "con = sqlite3.connect(sys.argv[1], timeout=5.0)\n"
-            "try:\n"
-            "  tbl = con.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='credential'\").fetchone()\n"
-            "  if not tbl:\n"
-            "    print(json.dumps({'others': [], 'openai_count': 0}))\n"
-            "  else:\n"
-            "    others = [r[0] for r in con.execute(\"SELECT DISTINCT COALESCE(integration_id, '<null>') FROM credential WHERE integration_id IS NULL OR integration_id != 'openai'\").fetchall()]\n"
-            "    cnt = int(con.execute(\"SELECT COUNT(*) FROM credential WHERE integration_id = 'openai'\").fetchone()[0])\n"
-            "    print(json.dumps({'others': others, 'openai_count': cnt}))\n"
-            "finally:\n"
-            "  con.close()\n"
+            "import hashlib, json, sqlite3, sys\n"
+            + _MIGRATION_CRED_DIGEST_HELPER
+            + "con = sqlite3.connect(sys.argv[1], timeout=5.0)\n"
+            + "try:\n"
+            + "  print(json.dumps(_compute_cred_state(con)))\n"
+            + "finally:\n"
+            + "  con.close()\n"
         )
         pre = subprocess.run(
             [SANDBOX_EXEC_BIN, "-f", str(mig_preflight_profile), sys.executable, "-B", "-c", preflight_py, str(mig_db)],
@@ -2013,6 +2225,16 @@ def _migrate_legacy_auth() -> int:
         except ValueError:
             print("Error: migration preflight did not return valid JSON", file=sys.stderr)
             return 1
+        if not isinstance(pre_info, dict) or not isinstance(pre_info.get("digest"), str) or not pre_info["digest"]:
+            print("Error: migration preflight returned incomplete state digest", file=sys.stderr)
+            return 1
+        triggers = pre_info.get("triggers") or []
+        if triggers:
+            print(
+                f"Error: DATA_HOME credential table defines unexpected trigger(s) {triggers}; refusing migration.",
+                file=sys.stderr,
+            )
+            return 1
         others = pre_info.get("others") or []
         if others:
             print(
@@ -2021,6 +2243,7 @@ def _migrate_legacy_auth() -> int:
                 file=sys.stderr,
             )
             return 1
+        expected_digest = pre_info["digest"]
         openai_count = int(pre_info.get("openai_count") or 0)
 
         # 2) Confined `opencode auth export` via single-port-pinned Seatbelt `opencode serve` ONLY when openai rows exist
@@ -2122,44 +2345,140 @@ def _migrate_legacy_auth() -> int:
             ):
                 print("Error: legacy auth export returned unexpected credential payload", file=sys.stderr)
                 return 1
+            if len(parsed_rows) != openai_count:
+                print(
+                    f"Error: legacy auth export returned {len(parsed_rows)} row(s) but staged DB held {openai_count}; "
+                    "refusing partial migration.",
+                    file=sys.stderr,
+                )
+                return 1
             rows = parsed_rows
             exp_stdout = exp.stdout
-    finally:
-        shutil.rmtree(mig_dir, ignore_errors=True)
 
-    if not rows:
-        print("No legacy OpenAI credentials found in DATA_HOME.")
-    else:
-        imp = subprocess.run(
-            [OPENCODE_BIN, "auth", "import", "--standalone"],
-            env=sandbox_proxy.auth_home_env(AUTH_HOME),
-            input=exp_stdout,
+        if not rows:
+            print("No legacy OpenAI credentials found in DATA_HOME.")
+        else:
+            imp = subprocess.run(
+                [OPENCODE_BIN, "auth", "import", "--standalone"],
+                env=sandbox_proxy.auth_home_env(AUTH_HOME),
+                input=exp_stdout,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if imp.returncode != 0:
+                print(f"Error importing credentials into quarantined AUTH_HOME: {imp.stderr.strip()}", file=sys.stderr)
+                return 1
+            print(f"Migrated {len(rows)} credential(s) into quarantined AUTH_HOME ({AUTH_HOME}).")
+
+        # 3) Confined generation-bound scrub + post-scrub RO verification inside strict zero-network Seatbelt
+        #    (ZERO unsandboxed SQLite opens in the launcher; refuses deletion if credential table changed after staging!)
+        path_err2 = _validate_live_store_paths(require_db=True)
+        if path_err2 is not None:
+            print(f"Error: {path_err2}", file=sys.stderr)
+            return 1
+        DATA_HOME_VERIFIED_CLEAN_FILE.unlink(missing_ok=True)
+        safe_write_text(LEGACY_SCRUB_PENDING_FILE, "pending\n", mode=0o600)
+
+        mig_scrub_profile = mig_dir / "migrate_scrub.sb"
+        safe_write_text(
+            mig_scrub_profile,
+            build_migration_seatbelt_profile(mig_dir, writable_db_dir=oc_dir),
+            mode=0o600,
+        )
+        scrub_py = (
+            "import hashlib, json, os, sqlite3, sys, urllib.parse\n"
+            "from pathlib import Path\n"
+            + _MIGRATION_CRED_DIGEST_HELPER
+            + "db = Path(sys.argv[1])\n"
+            + "expected_digest = sys.argv[2]\n"
+            + "deleted = 0\n"
+            + "con = sqlite3.connect(str(db), timeout=15.0, isolation_level=None)\n"
+            + "try:\n"
+            + "  con.execute('PRAGMA secure_delete = ON;')\n"
+            + "  ckpt0 = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
+            + "  if ckpt0 is None or int(ckpt0[0]) != 0:\n"
+            + "    raise RuntimeError(f'WAL checkpoint busy before scrub (wal_checkpoint={ckpt0!r}); close open DB readers and retry')\n"
+            + "  con.execute('BEGIN IMMEDIATE;')\n"
+            + "  try:\n"
+            + "    live = _compute_cred_state(con)\n"
+            + "    if live['triggers']:\n"
+            + "      raise RuntimeError(f\"refusing scrub: unexpected credential trigger(s) {live['triggers']}\")\n"
+            + "    if live['others']:\n"
+            + "      raise RuntimeError(f\"refusing scrub: unexpected credential integration(s) {live['others']}\")\n"
+            + "    if live['digest'] != expected_digest:\n"
+            + "      raise RuntimeError('DATA_HOME credential table changed concurrently after staging; aborting scrub without deleting unimported credentials. Close active writers and re-run auth migrate-legacy.')\n"
+            + "    if live['table_exists']:\n"
+            + "      deleted = con.execute(\"DELETE FROM credential WHERE integration_id = 'openai'\").rowcount\n"
+            + "    con.execute('COMMIT;')\n"
+            + "  except Exception:\n"
+            + "    con.execute('ROLLBACK;')\n"
+            + "    raise\n"
+            + "  con.execute('VACUUM;')\n"
+            + "  ckpt = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
+            + "  if ckpt is None or int(ckpt[0]) != 0:\n"
+            + "    raise RuntimeError(f'WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry')\n"
+            + "finally:\n"
+            + "  con.close()\n"
+            + "wal = Path(f'{db}-wal')\n"
+            + "if wal.is_file() and wal.stat().st_size > 0:\n"
+            + "  raise RuntimeError(f'WAL file {wal} still has {wal.stat().st_size} bytes after TRUNCATE checkpoint')\n"
+            + "ro_uri = f\"file:{urllib.parse.quote(str(db.resolve()), safe='/')}?mode=ro\"\n"
+            + "vcon = sqlite3.connect(ro_uri, uri=True, timeout=5.0)\n"
+            + "try:\n"
+            + "  vcon.execute('PRAGMA query_only = ON;')\n"
+            + "  vtbl = vcon.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='credential'\").fetchone()\n"
+            + "  rem = int(vcon.execute('SELECT COUNT(*) FROM credential').fetchone()[0]) if vtbl else 0\n"
+            + "finally:\n"
+            + "  vcon.close()\n"
+            + "if rem != 0:\n"
+            + "  raise RuntimeError(f'credential table still contains {rem} row(s) after scrub')\n"
+            + "print(json.dumps({'deleted': deleted, 'remaining': rem}))\n"
+        )
+        scrub = subprocess.run(
+            [
+                SANDBOX_EXEC_BIN,
+                "-f",
+                str(mig_scrub_profile),
+                sys.executable,
+                "-B",
+                "-c",
+                scrub_py,
+                str(db),
+                expected_digest,
+            ],
+            cwd=str(mig_dir),
+            env=mig_env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        if imp.returncode != 0:
-            print(f"Error importing credentials into quarantined AUTH_HOME: {imp.stderr.strip()}", file=sys.stderr)
+        if scrub.returncode != 0:
+            print(f"Error scrubbing credentials from DATA_HOME: {scrub.stderr.strip()}", file=sys.stderr)
             return 1
-        print(f"Migrated {len(rows)} credential(s) into quarantined AUTH_HOME ({AUTH_HOME}).")
-
-    # 3) Scrub credential table from Seatbelt-readable DATA_HOME and verify zero residual WAL pages
-    try:
-        deleted = _scrub_credentials_db(
-            db,
-            integration_id="openai",
-            dirty_marker=LEGACY_SCRUB_PENDING_FILE,
-            verified_marker=DATA_HOME_VERIFIED_CLEAN_FILE,
-        )
-        remaining = _data_home_credential_count()
-    except (OSError, RuntimeError, sqlite3.Error) as err:
-        print(f"Error scrubbing credentials from DATA_HOME: {err}", file=sys.stderr)
-        return 1
-    if remaining != 0:
-        print(f"Error: {remaining} credential row(s) still remain in DATA_HOME after scrub.", file=sys.stderr)
-        return 1
-    print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
-    return 0
+        try:
+            scrub_info = json.loads(scrub.stdout)
+        except ValueError:
+            print("Error: confined migration scrub did not return valid JSON", file=sys.stderr)
+            return 1
+        if not isinstance(scrub_info, dict) or int(scrub_info.get("remaining", -1)) != 0:
+            print(f"Error: confined migration scrub reported residual rows: {scrub_info!r}", file=sys.stderr)
+            return 1
+        path_err3 = _validate_live_store_paths(require_db=True)
+        if path_err3 is not None:
+            print(f"Error: {path_err3}", file=sys.stderr)
+            return 1
+        if wal.exists() and os.lstat(wal).st_size > 0:
+            print(f"Error: WAL file {wal} is non-empty after confined scrub.", file=sys.stderr)
+            return 1
+        LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
+        safe_write_text(DATA_HOME_VERIFIED_CLEAN_FILE, "scrubbed\n", mode=0o600)
+        deleted = int(scrub_info.get("deleted", 0))
+        print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
+        return 0
+    finally:
+        shutil.rmtree(mig_dir, ignore_errors=True)
 
 
 def _scrub_credentials_db(
@@ -2973,29 +3292,20 @@ print(json.dumps(results))
                             if burl == "http://127.0.0.1:65530/v1":
                                 has_proxy_base_url = True
                     leaked_global = any(str(GLOBAL_CONFIG_DIR) in s for s in sources)
-                    has_rerbr_deny = any(
-                        p.get("effect") == "deny" and "rerbr" in str(p.get("resource", ""))
-                        for p in perms
+                    has_no_ask_rule = all(p.get("effect") != "ask" for p in perms)
+                    has_rerbr_deny = (
+                        _effective_permission(perms, "read", "out/ref/rerbr/probe") == "deny"
+                        and _effective_permission(perms, "read", "out/ref") == "deny"
                     )
-                    has_edit_deny = any(
-                        p.get("action") == "edit"
-                        and p.get("resource") == "*"
-                        and p.get("effect") == "deny"
-                        for p in perms
+                    has_edit_deny = _effective_permission(perms, "edit", "Cargo.toml") == "deny"
+                    has_headless_net_deny = has_no_ask_rule and all(
+                        _action_strictly_denied(perms, act)
+                        for act in ("websearch", "webfetch", "question", "external_directory")
                     )
-                    deny_pairs = {
-                        (p.get("action"), p.get("resource"))
-                        for p in perms
-                        if p.get("effect") == "deny"
-                    }
-                    has_headless_net_deny = {
-                        ("websearch", "*"),
-                        ("webfetch", "*"),
-                        ("question", "*"),
-                    }.issubset(deny_pairs)
-                    has_knowledge_deny = {
-                        ("read", rel.as_posix()) for rel in QUARANTINED_KNOWLEDGE_FILES
-                    }.issubset(deny_pairs)
+                    has_knowledge_deny = all(
+                        _effective_permission(perms, "read", rel.as_posix()) == "deny"
+                        for rel in QUARANTINED_KNOWLEDGE_FILES
+                    )
                     has_reviewer_wf = any(
                         str(REVIEWER_WORKFLOW_MD) in (
                             (doc.get("info") if isinstance(doc.get("info"), dict) else doc).get("instructions") or []
@@ -3011,7 +3321,7 @@ print(json.dumps(results))
                     check("effective config wires reviewer-workflow.md", has_reviewer_wf, str(REVIEWER_WORKFLOW_MD))
                     check("effective config denies rerbr", has_rerbr_deny, f"rules={len(perms)}")
                     check("effective config denies quarantined knowledge JSONL", has_knowledge_deny, "subsystems/claims/gaps")
-                    check("effective config denies websearch/webfetch/question", has_headless_net_deny, "headless zero-network")
+                    check("effective config denies websearch/webfetch/question", has_headless_net_deny, "headless zero-network (effective)")
                     check("effective config denies repo edit", has_edit_deny, f"rules={len(perms)}")
                     if rea_expected_enabled:
                         check("effective config preserves rea MCP", has_mcp_rea, "mcp.servers.rea")
@@ -3024,6 +3334,47 @@ print(json.dumps(results))
                     )
                 except json.JSONDecodeError as e:
                     check("effective config valid JSON", False, str(e))
+
+            agents_res = run_in_seatbelt(
+                [OPENCODE_BIN, "debug", "agents", "--server", server_url],
+                profile_path=client_profile,
+                env=client_env,
+                capture_output=True,
+                timeout=20,
+            )
+            check("port-pinned server debug agents exits 0", agents_res.returncode == 0, agents_res.stderr.strip())
+            if agents_res.returncode == 0:
+                try:
+                    agents_data = json.loads(agents_res.stdout)
+                    bad_agents: list[str] = []
+                    if not isinstance(agents_data, list) or not agents_data:
+                        bad_agents.append("empty-agents-list")
+                    else:
+                        for ag in agents_data:
+                            if not isinstance(ag, dict):
+                                bad_agents.append("non-dict-agent")
+                                continue
+                            aid = str(ag.get("id") or ag.get("name") or "?")
+                            aperms = ag.get("permissions")
+                            if not isinstance(aperms, list):
+                                bad_agents.append(f"{aid}:no-perms")
+                                continue
+                            for act in ("websearch", "webfetch", "question", "external_directory"):
+                                if not _action_strictly_denied(aperms, act):
+                                    bad_agents.append(f"{aid}:{act}!=deny")
+                            for res in ("out/ref/rerbr/probe", *(rel.as_posix() for rel in QUARANTINED_KNOWLEDGE_FILES)):
+                                if _effective_permission(aperms, "read", res) != "deny":
+                                    bad_agents.append(f"{aid}:read({res})!=deny")
+                            if _effective_permission(aperms, "edit", "Cargo.toml") != "deny":
+                                bad_agents.append(f"{aid}:edit(Cargo.toml)!=deny")
+                    check(
+                        "effective agents deny websearch/webfetch/question and quarantine",
+                        not bad_agents,
+                        f"agents={len(agents_data) if isinstance(agents_data, list) else 0}"
+                        + (f" bad={bad_agents}" if bad_agents else ""),
+                    )
+                except json.JSONDecodeError as e:
+                    check("effective agents valid JSON", False, str(e))
 
             sess_res = run_in_seatbelt(
                 [OPENCODE_BIN, "session", "list", "--server", server_url],
