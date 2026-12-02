@@ -289,7 +289,7 @@ def parse_model_spec(spec: str) -> tuple[str, str, str | None]:
 
 
 def _has_pending_migration_claims() -> bool:
-    """Return True if an exclusively claimed DATA_HOME store (or unexpected symlink/file) exists under HOST_STATE_DIR/migrate-claim."""
+    """Return True if a non-empty claimed store (or unexpected file/symlink) exists under HOST_STATE_DIR/migrate-claim."""
     if HOST_STATE_DIR.is_symlink() or not HOST_STATE_DIR.is_dir():
         return False
     claim_root = HOST_STATE_DIR / "migrate-claim"
@@ -300,7 +300,12 @@ def _has_pending_migration_claims() -> bool:
     if not claim_root.is_dir():
         return True
     try:
-        return any(True for _ in claim_root.iterdir())
+        for entry in claim_root.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                return True
+            if any(True for _ in entry.iterdir()):
+                return True
+        return False
     except OSError:
         return True
 
@@ -843,36 +848,73 @@ def _load_sandbox_cfg(cfg: dict[str, Any] | None) -> dict[str, Any] | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+_SECRET_KEY_RE = re.compile(r"(?:api[_-]?key|token|secret|pass(?:word)?|auth(?:orization)?|cred|headers?)", re.I)
+_REA_ALLOWED_ENV_KEYS = frozenset({"GHIDRA_INSTALL_DIR", "JAVA_HOME", "REA_GHIDRA_DECOMPILE_TIMEOUT_SECONDS"})
+
+
+def _resolve_rea_mcp_env(
+    cfg: dict[str, Any] | None = None,
+    *,
+    host_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Single source of truth for the validated runtime environment of enabled `rea` MCP.
+
+    Shared identically by `_effective_rea_java_home()`, `_mcp_extra_read_paths()`,
+    `sandbox_env()`, `build_runtime_config()`, `sandboxed_server()`, and `cmd_selftest()`.
+    Canonical `environment` takes strict precedence over legacy `env` (never falling back to
+    `env` when `environment` explicitly specifies a missing/invalid path); `GHIDRA_INSTALL_DIR`
+    and `JAVA_HOME` are validated with `require_exists=True`, and inherited host `JAVA_HOME`
+    is used only when neither `environment` nor `env` sets `JAVA_HOME`.
+    """
+    loaded = _load_sandbox_cfg(cfg)
+    if loaded is None:
+        return {}
+    servers = (loaded.get("mcp") or {}).get("servers") or {}
+    if not isinstance(servers, dict):
+        return {}
+    rea = servers.get("rea")
+    if not isinstance(rea, dict) or rea.get("enabled") is False:
+        return {}
+
+    merged: dict[str, str] = {}
+    for env_key in ("env", "environment"):
+        raw_env = rea.get(env_key)
+        if not isinstance(raw_env, dict):
+            continue
+        for k, v in raw_env.items():
+            if not (isinstance(k, str) and isinstance(v, str)):
+                continue
+            if not (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k))):
+                continue
+            merged[k] = v
+
+    resolved: dict[str, str] = {}
+    for k, v in merged.items():
+        if k in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+            validated = _validate_mcp_tool_dir(k, v, require_exists=True)
+            if validated is not None:
+                resolved[k] = str(validated)
+        else:
+            resolved[k] = v
+
+    if "JAVA_HOME" not in merged:
+        src_env = os.environ if host_env is None else host_env
+        inherited = src_env.get("JAVA_HOME")
+        if inherited:
+            validated_inh = _validate_mcp_tool_dir("JAVA_HOME", inherited, require_exists=True)
+            if validated_inh is not None:
+                resolved["JAVA_HOME"] = str(validated_inh)
+    return resolved
+
+
 def _effective_rea_java_home(
     cfg: dict[str, Any] | None = None,
     *,
     host_env: dict[str, str] | None = None,
 ) -> Path | None:
-    """Resolve the single validated `JAVA_HOME` for enabled `rea` MCP (MCP config env, else inherited host env).
-
-    Returns `None` when `rea` is absent/disabled or no valid JDK path is configured, ensuring
-    subprocess environments and Seatbelt profiles always agree on the exact same JDK selection.
-    """
-    loaded = _load_sandbox_cfg(cfg)
-    if loaded is None:
-        return None
-    servers = (loaded.get("mcp") or {}).get("servers") or {}
-    if not isinstance(servers, dict):
-        return None
-    rea = servers.get("rea")
-    if not isinstance(rea, dict) or rea.get("enabled") is False:
-        return None
-    for env_key in ("environment", "env"):
-        env = rea.get(env_key)
-        if not isinstance(env, dict):
-            continue
-        if "JAVA_HOME" in env:
-            return _validate_mcp_tool_dir("JAVA_HOME", env.get("JAVA_HOME"), require_exists=True)
-    src_env = os.environ if host_env is None else host_env
-    inherited = src_env.get("JAVA_HOME")
-    if inherited:
-        return _validate_mcp_tool_dir("JAVA_HOME", inherited, require_exists=True)
-    return None
+    """Resolve the single validated `JAVA_HOME` for enabled `rea` MCP via `_resolve_rea_mcp_env()`."""
+    resolved_java = _resolve_rea_mcp_env(cfg, host_env=host_env).get("JAVA_HOME")
+    return Path(resolved_java) if resolved_java else None
 
 
 def _mcp_extra_read_paths(
@@ -880,32 +922,20 @@ def _mcp_extra_read_paths(
     *,
     effective_java_home: Any = _UNSET,
 ) -> list[Path]:
-    """Extract validated read-only tool directories strictly from the enabled `rea` MCP server."""
+    """Extract validated read-only tool directories strictly from `_resolve_rea_mcp_env()`."""
+    resolved_env = _resolve_rea_mcp_env(cfg)
     extras: list[Path] = []
-    loaded = _load_sandbox_cfg(cfg)
-    if loaded is None:
-        return extras
-    servers = (loaded.get("mcp") or {}).get("servers") or {}
-    if not isinstance(servers, dict):
-        return extras
-    rea = servers.get("rea")
-    if not isinstance(rea, dict) or rea.get("enabled") is False:
-        return extras
-    for env_key in ("environment", "env"):
-        env = rea.get(env_key)
-        if not isinstance(env, dict):
-            continue
-        validated_ghidra = _validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", env.get("GHIDRA_INSTALL_DIR"), require_exists=True)
-        if validated_ghidra is not None and validated_ghidra not in extras:
-            extras.append(validated_ghidra)
-    java_path = _effective_rea_java_home(loaded) if effective_java_home is _UNSET else effective_java_home
+    ghidra_str = resolved_env.get("GHIDRA_INSTALL_DIR")
+    if ghidra_str:
+        extras.append(Path(ghidra_str))
+    java_path = (
+        (Path(resolved_env["JAVA_HOME"]) if "JAVA_HOME" in resolved_env else None)
+        if effective_java_home is _UNSET
+        else effective_java_home
+    )
     if isinstance(java_path, Path) and java_path not in extras:
         extras.append(java_path)
     return extras
-
-
-_SECRET_KEY_RE = re.compile(r"(?:api[_-]?key|token|secret|pass(?:word)?|auth(?:orization)?|cred|headers?)", re.I)
-_REA_ALLOWED_ENV_KEYS = frozenset({"GHIDRA_INSTALL_DIR", "JAVA_HOME", "REA_GHIDRA_DECOMPILE_TIMEOUT_SECONDS"})
 
 
 def _strip_sensitive_keys(obj: Any, *, drop_base_url: bool = False) -> Any:
@@ -931,7 +961,8 @@ def _sanitize_sandbox_mcp(
     allow_copy_or_warm: bool = False,
     allow_local_copy: bool = False,
 ) -> dict[str, Any] | None:
-    """Allowlist ONLY the `rea` MCP server and strip non-allowlisted/secret env vars & unsafe tool paths."""
+    """Allowlist ONLY the `rea` MCP server, fold legacy `env` into canonical `environment`,
+    and strip non-allowlisted/secret env vars & unsafe tool paths."""
     servers = mcp_cfg.get("servers")
     if not isinstance(servers, dict):
         return None
@@ -944,24 +975,26 @@ def _sanitize_sandbox_mcp(
     for key in ("type", "command", "enabled", "timeout"):
         if key in rea:
             clean_rea[key] = copy.deepcopy(rea[key])
-    for env_key in ("environment", "env"):
+    merged_raw_env: dict[str, str] = {}
+    for env_key in ("env", "environment"):
         raw_env = rea.get(env_key)
         if isinstance(raw_env, dict):
-            kept_env: dict[str, str] = {}
             for k, v in raw_env.items():
-                if not (isinstance(k, str) and isinstance(v, str)):
-                    continue
-                if not (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k))):
-                    continue
-                if k in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
-                    validated_dir = _validate_mcp_tool_dir(k, v, require_exists=False)
-                    if validated_dir is None:
-                        continue
-                    kept_env[k] = str(validated_dir)
-                    continue
-                kept_env[k] = v
-            if kept_env:
-                clean_rea[env_key] = kept_env
+                if isinstance(k, str) and isinstance(v, str):
+                    merged_raw_env[k] = v
+    kept_env: dict[str, str] = {}
+    for k, v in merged_raw_env.items():
+        if not (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k))):
+            continue
+        if k in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+            validated_dir = _validate_mcp_tool_dir(k, v, require_exists=False)
+            if validated_dir is None:
+                continue
+            kept_env[k] = str(validated_dir)
+            continue
+        kept_env[k] = v
+    if kept_env:
+        clean_rea["environment"] = kept_env
     rewritten = _rewrite_mcp_for_offline(
         {"servers": {"rea": clean_rea}},
         allow_copy_or_warm=allow_copy_or_warm,
@@ -1164,27 +1197,26 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
             rea = servers["rea"]
             if not isinstance(rea, dict):
                 return False
-            if not set(rea.keys()).issubset({"type", "command", "enabled", "timeout", "environment", "env"}):
+            if not set(rea.keys()).issubset({"type", "command", "enabled", "timeout", "environment"}):
                 return False
             rea_enabled = rea.get("enabled") is not False
             if rea_enabled:
                 resolved_rea, _rea_err = _resolve_rea_cmd(rea.get("command"), sandbox_env().get("PATH", ""))
                 if resolved_rea is None:
                     return False
-            for env_key in ("environment", "env"):
-                if env_key in rea:
-                    ev = rea[env_key]
-                    if not isinstance(ev, dict):
+            if "environment" in rea:
+                ev = rea["environment"]
+                if not isinstance(ev, dict):
+                    return False
+                for k, v in ev.items():
+                    if not isinstance(k, str) or not isinstance(v, str):
                         return False
-                    for k, v in ev.items():
-                        if not isinstance(k, str) or not isinstance(v, str):
+                    if not (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k))):
+                        return False
+                    if rea_enabled and k in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+                        validated_dir = _validate_mcp_tool_dir(k, v, require_exists=False)
+                        if validated_dir is None or v != str(validated_dir):
                             return False
-                        if not (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k))):
-                            return False
-                        if rea_enabled and k in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
-                            validated_dir = _validate_mcp_tool_dir(k, v, require_exists=False)
-                            if validated_dir is None or v != str(validated_dir):
-                                return False
     if "providers" in cfg:
         providers = cfg["providers"]
         if not isinstance(providers, dict) or not set(providers.keys()).issubset({"openai"}):
@@ -1466,42 +1498,18 @@ def build_runtime_config(
             mcp["servers"] = enabled_servers
             rea = enabled_servers.get("rea")
             if isinstance(rea, dict):
-                eff_java = (
-                    _effective_rea_java_home(cfg)
-                    if effective_java_home is _UNSET
-                    else effective_java_home
-                )
-                eff_ghidra: Path | None = None
-                for env_key in ("environment", "env"):
-                    raw_env = rea.get(env_key)
-                    if not isinstance(raw_env, dict):
-                        continue
-                    if "GHIDRA_INSTALL_DIR" in raw_env:
-                        vg = _validate_mcp_tool_dir(
-                            "GHIDRA_INSTALL_DIR",
-                            raw_env.get("GHIDRA_INSTALL_DIR"),
-                            require_exists=True,
-                        )
-                        if vg is not None:
-                            raw_env["GHIDRA_INSTALL_DIR"] = str(vg)
-                            if eff_ghidra is None:
-                                eff_ghidra = vg
-                        else:
-                            raw_env.pop("GHIDRA_INSTALL_DIR", None)
-                    if "JAVA_HOME" in raw_env:
-                        if isinstance(eff_java, Path):
-                            raw_env["JAVA_HOME"] = str(eff_java)
-                        else:
-                            raw_env.pop("JAVA_HOME", None)
-                if isinstance(eff_java, Path) or isinstance(eff_ghidra, Path):
-                    rea_env_map = rea.get("environment")
-                    if not isinstance(rea_env_map, dict):
-                        rea_env_map = {}
-                        rea["environment"] = rea_env_map
-                    if isinstance(eff_ghidra, Path) and "GHIDRA_INSTALL_DIR" not in rea_env_map:
-                        rea_env_map["GHIDRA_INSTALL_DIR"] = str(eff_ghidra)
-                    if isinstance(eff_java, Path):
-                        rea_env_map["JAVA_HOME"] = str(eff_java)
+                resolved_rea_env = _resolve_rea_mcp_env(cfg)
+                if effective_java_home is not _UNSET:
+                    if isinstance(effective_java_home, Path):
+                        resolved_rea_env["JAVA_HOME"] = str(effective_java_home)
+                    else:
+                        resolved_rea_env.pop("JAVA_HOME", None)
+                had_env_key = "environment" in rea
+                rea.pop("env", None)
+                if resolved_rea_env or had_env_key:
+                    rea["environment"] = resolved_rea_env
+                else:
+                    rea.pop("environment", None)
         else:
             cfg.pop("mcp", None)
     if proxy_port is not None:
@@ -2563,6 +2571,14 @@ def _migrate_legacy_auth() -> int:
                 file=sys.stderr,
             )
             return 1
+        # Reap any empty stale reservation directories (left by a pre-move crash) while holding LOCK_EX
+        if claim_root.is_dir() and not claim_root.is_symlink():
+            for stale in list(claim_root.iterdir()):
+                if not stale.is_symlink() and stale.is_dir():
+                    try:
+                        stale.rmdir()
+                    except OSError:
+                        pass
 
         oc_dir = DATA_HOME / "opencode"
         db = oc_dir / "opencode.db"
@@ -2609,16 +2625,10 @@ def _migrate_legacy_auth() -> int:
             print(f"Error: OpenCode binary not found: {OPENCODE_BIN}", file=sys.stderr)
             return 1
 
-        claim_root.mkdir(parents=True, exist_ok=True)
-        os.chmod(claim_root, 0o700)
-        mig_root.mkdir(parents=True, exist_ok=True)
-        os.chmod(mig_root, 0o700)
         tok = f"{os.getpid()}_{secrets.token_hex(6)}"
-        claim_dir = claim_root / f"claim_{tok}"
-        os.mkdir(claim_dir, 0o700)
-        mig_dir = mig_root / f"mig_{tok}"
-        os.mkdir(mig_dir, 0o700)
-        claimed_oc_dir = claim_dir / "opencode"
+        claim_dir: Path | None = None
+        mig_dir: Path | None = None
+        claimed_oc_dir: Path | None = None
 
         data_fd = -1
         claim_fd = -1
@@ -2630,21 +2640,34 @@ def _migrate_legacy_auth() -> int:
         exp_stdout = "[]"
         rows: list[Any] = []
         try:
-            for sub in ("home", "data/opencode", "state", "cache", "config/opencode", "tmp"):
-                (mig_dir / sub).mkdir(parents=True, exist_ok=True)
-            mig_db = mig_dir / "data" / "opencode" / "opencode.db"
-
-            # 0) Exclusively claim DATA_HOME/opencode into 0700 Rule-3-quarantined HOST_STATE_DIR/migrate-claim/
+            # 0) Allocate staging dir BEFORE creating any claim reservation, strictly inside try/finally
+            #    so any pre-move allocation failure (e.g., ENOSPC) leaves DATA_HOME, launch, and retry intact!
             try:
+                mig_root.mkdir(parents=True, exist_ok=True)
+                os.chmod(mig_root, 0o700)
+                mig_dir = mig_root / f"mig_{tok}"
+                os.mkdir(mig_dir, 0o700)
+                for sub in ("home", "data/opencode", "state", "cache", "config/opencode", "tmp"):
+                    (mig_dir / sub).mkdir(parents=True, exist_ok=True)
+                mig_db = mig_dir / "data" / "opencode" / "opencode.db"
+
+                # Exclusively claim DATA_HOME/opencode into 0700 Rule-3-quarantined HOST_STATE_DIR/migrate-claim/
                 data_fd = os.open(str(DATA_HOME), os.O_RDONLY | o_directory | o_nofollow)
                 data_st = os.fstat(data_fd)
                 data_id = (data_st.st_dev, data_st.st_ino)
-                claim_fd = os.open(str(claim_dir), os.O_RDONLY | o_directory | o_nofollow)
-                claim_st = os.fstat(claim_fd)
-                claim_dir_id = (claim_st.st_dev, claim_st.st_ino)
                 pre_oc_st = os.lstat("opencode", dir_fd=data_fd)
                 if not stat.S_ISDIR(pre_oc_st.st_mode):
                     raise RuntimeError(f"DATA_HOME/opencode is not a directory: {oc_dir}")
+
+                claim_root.mkdir(parents=True, exist_ok=True)
+                os.chmod(claim_root, 0o700)
+                claim_dir = claim_root / f"claim_{tok}"
+                os.mkdir(claim_dir, 0o700)
+                claimed_oc_dir = claim_dir / "opencode"
+                claim_fd = os.open(str(claim_dir), os.O_RDONLY | o_directory | o_nofollow)
+                claim_st = os.fstat(claim_fd)
+                claim_dir_id = (claim_st.st_dev, claim_st.st_ino)
+
                 _renameat_excl(data_fd, "opencode", claim_fd, "opencode")
                 claimed = True
                 post_claim_st = os.lstat("opencode", dir_fd=claim_fd)
@@ -2975,15 +2998,17 @@ def _migrate_legacy_auth() -> int:
                 + "        raise RuntimeError(f'sidecar {sc} is not a regular file')\n"
                 + "  _assert_pinned()\n"
                 + "  deleted = 0\n"
-                + "  size_pre_vac = 0\n"
-                + "  cc_pre_vac = b''\n"
-                + "  con = sqlite3.connect('opencode.db', timeout=15.0, isolation_level=None)\n"
+                + "  con = sqlite3.connect('opencode.db', timeout=2.0, isolation_level=None)\n"
                 + "  try:\n"
                 + "    _assert_pinned()\n"
                 + "    con.execute('PRAGMA secure_delete = ON;')\n"
-                + "    # 1) Pre-checkpoint writable BEGIN IMMEDIATE recovers any hot rollback -journal and verifies\n"
-                + "    #    exact digest before checkpointing or deleting any row (catching pre-claim open-fd commits).\n"
-                + "    con.execute('BEGIN IMMEDIATE;')\n"
+                + "    lm = con.execute('PRAGMA locking_mode = EXCLUSIVE;').fetchone()\n"
+                + "    if not lm or str(lm[0]).lower() != 'exclusive':\n"
+                + "      raise RuntimeError(f'failed to acquire EXCLUSIVE locking_mode on claimed store: {lm!r}')\n"
+                + "    # 1) Pre-checkpoint writable BEGIN EXCLUSIVE enforces quiescence (rejecting any pre-claim open\n"
+                + "    #    connection, including idle WAL connections) and recovers any hot rollback -journal before\n"
+                + "    #    verifying the exact staged digest.\n"
+                + "    con.execute('BEGIN EXCLUSIVE;')\n"
                 + "    try:\n"
                 + "      _assert_pinned()\n"
                 + "      pre_live = _compute_cred_state(con)\n"
@@ -2999,7 +3024,7 @@ def _migrate_legacy_auth() -> int:
                 + "    ckpt0 = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
                 + "    if ckpt0 is None or int(ckpt0[0]) != 0:\n"
                 + "      raise RuntimeError(f'WAL checkpoint busy before scrub (wal_checkpoint={ckpt0!r}); close open DB readers and retry')\n"
-                + "    con.execute('BEGIN IMMEDIATE;')\n"
+                + "    con.execute('BEGIN EXCLUSIVE;')\n"
                 + "    try:\n"
                 + "      _assert_pinned()\n"
                 + "      live = _compute_cred_state(con)\n"
@@ -3016,20 +3041,16 @@ def _migrate_legacy_auth() -> int:
                 + "      if con.in_transaction:\n"
                 + "        con.execute('ROLLBACK;')\n"
                 + "      raise\n"
-                + "    # Capture file change counter strictly AFTER ckpt0 + COMMIT and BEFORE VACUUM\n"
-                + "    size_pre_vac = os.fstat(db_fd).st_size\n"
-                + "    cc_pre_vac = os.pread(db_fd, 4, 24) if size_pre_vac >= 100 else b''\n"
                 + "    con.execute('VACUUM;')\n"
                 + "    ckpt = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
                 + "    if ckpt is None or int(ckpt[0]) != 0:\n"
                 + "      raise RuntimeError(f'WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry')\n"
+                + "    fl = con.execute('PRAGMA freelist_count;').fetchone()\n"
+                + "    if fl is None or int(fl[0]) != 0:\n"
+                + "      raise RuntimeError(f'claimed DB still has {fl!r} freelist page(s) after VACUUM')\n"
                 + "  finally:\n"
                 + "    con.close()\n"
                 + "  _assert_pinned()\n"
-                + "  size_post_vac = os.fstat(db_fd).st_size\n"
-                + "  cc_post_vac = os.pread(db_fd, 4, 24) if size_post_vac >= 100 else b''\n"
-                + "  if size_pre_vac >= 100 and cc_post_vac == cc_pre_vac:\n"
-                + "    raise RuntimeError('pinned opencode.db inode change counter did not advance after VACUUM')\n"
                 + "  for sc_name in ('opencode.db-wal', 'opencode.db-journal'):\n"
                 + "    try:\n"
                 + "      sc_st = os.lstat(sc_name, dir_fd=oc_fd)\n"
@@ -3037,7 +3058,7 @@ def _migrate_legacy_auth() -> int:
                 + "        raise RuntimeError(f'{sc_name} still has {sc_st.st_size} bytes or is non-regular after VACUUM/TRUNCATE')\n"
                 + "    except FileNotFoundError:\n"
                 + "      pass\n"
-                + "  # 2) Verify the exact pinned db_fd inode bytes (copied into isolated mig_dir) have 0 credential rows\n"
+                + "  # 2) Verify the exact pinned db_fd inode bytes (copied into isolated mig_dir) have 0 credential rows & 0 freelist pages\n"
                 + "  os.lseek(db_fd, 0, os.SEEK_SET)\n"
                 + "  vfd = os.open(str(post_verify_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)\n"
                 + "  try:\n"
@@ -3057,11 +3078,15 @@ def _migrate_legacy_auth() -> int:
                 + "    vcon.execute('PRAGMA query_only = ON;')\n"
                 + "    vtbl = vcon.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='credential'\").fetchone()\n"
                 + "    rem = int(vcon.execute('SELECT COUNT(*) FROM credential').fetchone()[0]) if vtbl else 0\n"
+                + "    vfl = vcon.execute('PRAGMA freelist_count;').fetchone()\n"
+                + "    vfl_cnt = int(vfl[0]) if vfl else -1\n"
                 + "  finally:\n"
                 + "    vcon.close()\n"
                 + "  _assert_pinned()\n"
                 + "  if rem != 0:\n"
                 + "    raise RuntimeError(f'credential table still contains {rem} row(s) after scrub')\n"
+                + "  if vfl_cnt != 0:\n"
+                + "    raise RuntimeError(f'verified post-scrub DB still contains {vfl_cnt} freelist page(s)')\n"
                 + "  print(json.dumps({'deleted': deleted, 'remaining': rem}))\n"
                 + "finally:\n"
                 + "  if db_fd >= 0:\n"
@@ -3195,10 +3220,11 @@ def _migrate_legacy_auth() -> int:
                     cur_data_st = os.lstat(str(DATA_HOME))
                     if data_fd >= 0 and claim_fd >= 0 and (cur_data_st.st_dev, cur_data_st.st_ino) == data_id:
                         _renameat_excl(claim_fd, "opencode", data_fd, "opencode")
-                        try:
-                            claim_dir.rmdir()
-                        except OSError:
-                            pass
+                        if claim_dir is not None:
+                            try:
+                                claim_dir.rmdir()
+                            except OSError:
+                                pass
                     else:
                         raise RuntimeError("DATA_HOME identity changed before rollback")
                 except (OSError, RuntimeError) as restore_err:
@@ -3209,7 +3235,7 @@ def _migrate_legacy_auth() -> int:
                         f"preserving claimed store under {claim_dir}.",
                         file=sys.stderr,
                     )
-            elif not claimed:
+            elif not claimed and claim_dir is not None:
                 try:
                     claim_dir.rmdir()
                 except OSError:
@@ -3218,7 +3244,8 @@ def _migrate_legacy_auth() -> int:
                 os.close(claim_fd)
             if data_fd >= 0:
                 os.close(data_fd)
-            shutil.rmtree(mig_dir, ignore_errors=True)
+            if mig_dir is not None:
+                shutil.rmtree(mig_dir, ignore_errors=True)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -4179,20 +4206,10 @@ print(json.dumps(results))
                 check("offline cached rea MCP initialize inside zero-network Seatbelt", True, "disabled (enabled=false)")
             else:
                 rea_cmd = rea_srv.get("command") if isinstance(rea_srv, dict) else None
-                eff_java = _effective_rea_java_home(cfg_obj)
+                resolved_rea_env = _resolve_rea_mcp_env(cfg_obj)
+                eff_java = Path(resolved_rea_env["JAVA_HOME"]) if "JAVA_HOME" in resolved_rea_env else None
                 rea_env = sandbox_env(cfg=cfg_obj, java_home=eff_java)
-                for env_key in ("env", "environment"):
-                    for k, v in (rea_srv.get(env_key) or {}).items():
-                        if not (isinstance(k, str) and isinstance(v, str)) or k == "JAVA_HOME":
-                            continue
-                        if k == "GHIDRA_INSTALL_DIR":
-                            vg = _validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", v, require_exists=True)
-                            if vg is not None:
-                                rea_env[k] = str(vg)
-                            else:
-                                rea_env.pop(k, None)
-                        else:
-                            rea_env[k] = v
+                rea_env.update(resolved_rea_env)
                 resolved_cmd, cmd_err = _resolve_rea_selftest_cmd(rea_cmd, rea_env.get("PATH", ""))
                 if resolved_cmd is None:
                     check(

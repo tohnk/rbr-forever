@@ -1507,6 +1507,53 @@ class OpencodeSandboxTests(unittest.TestCase):
                 rt_bad = self.mod.build_runtime_config(bad_explicit_base, proxy_port=45678)
                 self.assertNotIn("JAVA_HOME", rt_bad["mcp"]["servers"]["rea"]["environment"])
 
+                # Dual `env` + `environment` conflict (valid legacy `env.GHIDRA_INSTALL_DIR`, missing `environment.GHIDRA_INSTALL_DIR`):
+                # canonical `environment` wins with NO fallback to `env` across _resolve_rea_mcp_env(), build_runtime_config(),
+                # _mcp_extra_read_paths(), and cmd_selftest()!
+                missing_ghidra = t / "missing_ghidra_dir"
+                dual_conflict_cfg = {
+                    "mcp": {
+                        "servers": {
+                            "rea": {
+                                "type": "local",
+                                "command": ["/usr/bin/true"],
+                                "enabled": True,
+                                "env": {"GHIDRA_INSTALL_DIR": str(good_ghidra)},
+                                "environment": {"GHIDRA_INSTALL_DIR": str(missing_ghidra)},
+                            }
+                        }
+                    }
+                }
+                with mock.patch.dict(os.environ, {"JAVA_HOME": ""}, clear=False):
+                    self.assertNotIn("GHIDRA_INSTALL_DIR", self.mod._resolve_rea_mcp_env(dual_conflict_cfg))
+                    self.assertEqual(self.mod._mcp_extra_read_paths(dual_conflict_cfg), [])
+                    rt_dual = self.mod.build_runtime_config(dual_conflict_cfg, proxy_port=45678)
+                    self.assertNotIn("env", rt_dual["mcp"]["servers"]["rea"])
+                    self.assertNotIn("GHIDRA_INSTALL_DIR", rt_dual["mcp"]["servers"]["rea"]["environment"])
+
+                # Legacy-only `env.GHIDRA_INSTALL_DIR` (padded) is folded into canonical `environment` by sanitizer & runtime builder
+                legacy_only_mcp = {
+                    "servers": {
+                        "rea": {
+                            "type": "local",
+                            "command": ["/usr/bin/true"],
+                            "enabled": True,
+                            "env": {"GHIDRA_INSTALL_DIR": f"{good_ghidra} "},
+                        }
+                    }
+                }
+                san_leg = self.mod._sanitize_sandbox_mcp(legacy_only_mcp, allow_copy_or_warm=False)
+                assert san_leg is not None
+                self.assertNotIn("env", san_leg["servers"]["rea"])
+                self.assertEqual(san_leg["servers"]["rea"]["environment"], {"GHIDRA_INSTALL_DIR": str(good_ghidra)})
+                with mock.patch.dict(os.environ, {"JAVA_HOME": ""}, clear=False):
+                    leg_cfg = {"mcp": legacy_only_mcp}
+                    self.assertEqual(self.mod._resolve_rea_mcp_env(leg_cfg).get("GHIDRA_INSTALL_DIR"), str(good_ghidra))
+                    self.assertEqual(self.mod._mcp_extra_read_paths(leg_cfg), [good_ghidra])
+                    rt_leg = self.mod.build_runtime_config(leg_cfg, proxy_port=45678)
+                    self.assertNotIn("env", rt_leg["mcp"]["servers"]["rea"])
+                    self.assertEqual(rt_leg["mcp"]["servers"]["rea"]["environment"]["GHIDRA_INSTALL_DIR"], str(good_ghidra))
+
                 # Split-worktree sibling dir under REPO_ROOT.parent MUST be rejected even when neighbours_dir != REPO_ROOT.parent
                 fake_dev = t / "dev"
                 fake_main = fake_dev / "rbr"
@@ -1704,6 +1751,23 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.assertFalse(
                     self.mod._sandbox_config_is_clean(padded_persisted),
                     "persisted JAVA_HOME with trailing space must fail _sandbox_config_is_clean()",
+                )
+                legacy_env_persisted = {
+                    **base_in,
+                    "mcp": {
+                        "servers": {
+                            "rea": {
+                                "type": "local",
+                                "command": ["/usr/bin/true"],
+                                "enabled": True,
+                                "env": {"GHIDRA_INSTALL_DIR": str(good_ghidra)},
+                            }
+                        }
+                    },
+                }
+                self.assertFalse(
+                    self.mod._sandbox_config_is_clean(legacy_env_persisted),
+                    "persisted legacy `env` key on rea must be rejected at config boundary",
                 )
                 clean_persisted = {
                     **base_in,
@@ -2066,9 +2130,9 @@ class OpencodeSandboxTests(unittest.TestCase):
             oc_dir.rmdir()
             shutil.copytree(orig_store_backup, oc_dir)
 
-            # 3b-hot) Finding #2: Recoverable hot rollback journal (both 1-row and 0-row credential table) MUST recover
-            #         cleanly inside confined migration (preflight + scrub), scrub to 0 rows, unlink -journal, and
-            #         publish a generation-bound verified-clean marker!
+            # 3b-hot) Finding #3: Genuinely hot spilled rollback journal (journal_magic == d9d505f920a163d7,
+            #         failing SQLite mode=ro upfront!) MUST recover cleanly inside confined migration for BOTH
+            #         1-row and 0-row credential tables, scrub to 0 rows, unlink -journal, and write generation marker!
             for hot_label, has_committed_row in (("hot_with_row", True), ("hot_zero_rows", False)):
                 hot_data = t / f"data_{hot_label}"
                 hot_host = t / f"host_{hot_label}"
@@ -2079,22 +2143,43 @@ class OpencodeSandboxTests(unittest.TestCase):
                 hot_auth.mkdir()
                 hot_db = hot_oc / "opencode.db"
                 c_hot = sqlite3.connect(str(hot_db), isolation_level=None)
+                c_hot.execute("PRAGMA page_size = 1024;")
                 c_hot.execute("PRAGMA journal_mode = DELETE;")
                 c_hot.execute("CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT)")
+                c_hot.execute("CREATE TABLE pad(id INTEGER PRIMARY KEY, blob TEXT)")
                 if has_committed_row:
                     c_hot.execute("INSERT INTO credential VALUES ('c_hot', 'openai', '{\"type\":\"oauth\"}')")
+                c_hot.execute("BEGIN;")
+                for i in range(40):
+                    c_hot.execute("INSERT INTO pad VALUES (?, ?)", (i, "A" * 900))
+                c_hot.execute("COMMIT;")
+                # Tiny cache forces dirty pages to spill into -journal with real hot-journal magic header!
+                c_hot.execute("PRAGMA cache_size = 1;")
                 c_hot.execute("BEGIN EXCLUSIVE;")
                 c_hot.execute("INSERT INTO credential VALUES ('uncommitted_hot', 'openai', '{\"type\":\"oauth\"}')")
+                for i in range(40):
+                    c_hot.execute("UPDATE pad SET blob = ? WHERE id = ?", ("B" * 900, i))
                 jrn_path = Path(f"{hot_db}-journal")
                 self.assertTrue(jrn_path.is_file() and jrn_path.stat().st_size > 0, "hot journal must exist")
                 jrn_bytes = jrn_path.read_bytes()
                 db_bytes = hot_db.read_bytes()
                 c_hot.execute("ROLLBACK;")
                 c_hot.close()
-                # Re-plant the exact crashed main DB + hot rollback journal bytes
+                # Re-plant the exact crashed main DB + genuinely hot spilled rollback journal bytes
                 hot_db.write_bytes(db_bytes)
                 jrn_path.write_bytes(jrn_bytes)
-                self.assertTrue(jrn_path.is_file() and jrn_path.stat().st_size > 0)
+                self.assertEqual(
+                    jrn_bytes[:8],
+                    bytes.fromhex("d9d505f920a163d7"),
+                    f"fixture must produce real SQLite hot-journal magic ({hot_label})",
+                )
+                # Discriminating precondition: SQLite mode=ro MUST reject this genuinely hot journal!
+                ro_chk = sqlite3.connect(f"file:{hot_db}?mode=ro", uri=True)
+                try:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                        ro_chk.execute("SELECT COUNT(*) FROM credential").fetchall()
+                finally:
+                    ro_chk.close()
 
                 hot_payload = (
                     [{"id": "c_hot", "integrationID": "openai", "active": True, "value": {"type": "oauth"}}]
@@ -2128,6 +2213,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 )
                 c_hot_post = sqlite3.connect(str(hot_db))
                 self.assertEqual(c_hot_post.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 0)
+                self.assertEqual(c_hot_post.execute("PRAGMA freelist_count;").fetchone()[0], 0)
                 c_hot_post.close()
                 with (
                     mock.patch.object(self.mod, "DATA_HOME", hot_data),
@@ -2136,6 +2222,163 @@ class OpencodeSandboxTests(unittest.TestCase):
                     mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", hot_host / ".data_home_verified_clean"),
                 ):
                     self.mod._ensure_no_data_home_credentials()
+
+            # 3b-enospc) Finding #2: Pre-move staging/claim mkdir ENOSPC MUST leave DATA_HOME, verified marker,
+            #            sandbox launch gate, AND subsequent migration retry completely available!
+            import errno as _errno
+
+            for fail_prefix in ("mig_", "claim_"):
+                en_data = t / f"data_enospc_{fail_prefix}"
+                en_host = t / f"host_enospc_{fail_prefix}"
+                en_auth = t / f"auth_enospc_{fail_prefix}"
+                en_oc = en_data / "opencode"
+                en_oc.mkdir(parents=True)
+                en_host.mkdir()
+                en_auth.mkdir()
+                en_db = en_oc / "opencode.db"
+                c_en = sqlite3.connect(str(en_db))
+                c_en.execute("CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT)")
+                c_en.commit()
+                c_en.close()
+                en_oc_st, en_db_st = os.lstat(en_oc), os.lstat(en_db)
+                en_marker = f"scrubbed:{en_oc_st.st_dev}:{en_oc_st.st_ino}:{en_db_st.st_dev}:{en_db_st.st_ino}\n"
+                (en_host / ".data_home_verified_clean").write_text(en_marker, encoding="utf-8")
+
+                real_os_mkdir = os.mkdir
+
+                def _fail_mkdir_enospc(path, mode=0o777, *, _pfx=fail_prefix):
+                    if Path(path).name.startswith(_pfx):
+                        raise OSError(_errno.ENOSPC, "No space left on device", str(path))
+                    return real_os_mkdir(path, mode)
+
+                _re, _pe, _profe, fp_en, fr_en = _make_harness(export_payload=[])
+                with (
+                    mock.patch.object(self.mod, "DATA_HOME", en_data),
+                    mock.patch.object(self.mod, "HOST_STATE_DIR", en_host),
+                    mock.patch.object(self.mod, "AUTH_HOME", en_auth),
+                    mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", en_host / ".legacy_scrub_pending"),
+                    mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", en_host / ".data_home_verified_clean"),
+                    mock.patch.object(self.mod, "ensure_dirs"),
+                    mock.patch.object(self.mod.os, "mkdir", side_effect=_fail_mkdir_enospc),
+                ):
+                    rc_en = self.mod._migrate_legacy_auth()
+                self.assertEqual(rc_en, 1)
+                self.assertTrue(en_db.is_file(), "store must remain in place after pre-move ENOSPC")
+                self.assertEqual((en_host / ".data_home_verified_clean").read_text(encoding="utf-8"), en_marker)
+                with (
+                    mock.patch.object(self.mod, "DATA_HOME", en_data),
+                    mock.patch.object(self.mod, "HOST_STATE_DIR", en_host),
+                    mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", en_host / ".legacy_scrub_pending"),
+                    mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", en_host / ".data_home_verified_clean"),
+                ):
+                    self.assertFalse(self.mod._has_pending_migration_claims())
+                    self.mod._ensure_no_data_home_credentials()
+                # Once fault clears, retry MUST succeed cleanly!
+                with (
+                    mock.patch.object(self.mod, "DATA_HOME", en_data),
+                    mock.patch.object(self.mod, "HOST_STATE_DIR", en_host),
+                    mock.patch.object(self.mod, "AUTH_HOME", en_auth),
+                    mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", en_host / ".legacy_scrub_pending"),
+                    mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", en_host / ".data_home_verified_clean"),
+                    mock.patch.object(self.mod, "ensure_dirs"),
+                    mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
+                    mock.patch.object(self.mod, "free_port", return_value=45678),
+                    mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_en),
+                    mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
+                    mock.patch.object(self.mod, "_stop_process_group"),
+                    mock.patch.object(self.mod.subprocess, "run", side_effect=fr_en),
+                ):
+                    self.assertEqual(self.mod._migrate_legacy_auth(), 0)
+
+            # 3b-quiesce) Finding #1 (quiescence + large WAL byte erasure): a separate process holding even an IDLE
+            #             open pre-claim WAL connection MUST fail closed under PRAGMA locking_mode=EXCLUSIVE without
+            #             deleting rows; closing it lets migration scrub, VACUUM, wipe 12KB historical secret bytes,
+            #             and leave freelist_count == 0!
+            q_data = t / "data_quiesce"
+            q_host = t / "host_quiesce"
+            q_auth = t / "auth_quiesce"
+            q_oc = q_data / "opencode"
+            q_oc.mkdir(parents=True)
+            q_host.mkdir()
+            q_auth.mkdir()
+            q_db = q_oc / "opencode.db"
+            hist_marker = b"HIST_WAL_SECRET_PLACEHOLDER_"
+            big_val = (hist_marker * 450)[:12000].decode("ascii")
+            c_q = sqlite3.connect(str(q_db))
+            c_q.execute("PRAGMA journal_mode = WAL;")
+            c_q.execute("CREATE TABLE credential(id TEXT PRIMARY KEY, integration_id TEXT, value TEXT)")
+            c_q.execute("INSERT INTO credential VALUES ('c_big', 'openai', ?)", (big_val,))
+            c_q.commit()
+            c_q.close()
+            holder_py = (
+                "import sqlite3, sys\n"
+                "c = sqlite3.connect(sys.argv[1])\n"
+                "print(c.execute('SELECT COUNT(*) FROM credential').fetchone()[0], flush=True)\n"
+                "sys.stdin.readline()\n"
+                "c.close()\n"
+            )
+            holder = real_subproc_popen(
+                [sys.executable, "-B", "-c", holder_py, str(q_db)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            assert holder.stdout is not None and holder.stdin is not None
+            self.assertEqual(holder.stdout.readline().strip(), "1")
+            q_payload = [{"id": "c_big", "integrationID": "openai", "active": True, "value": {"type": "oauth"}}]
+            _rq1, _pq1, _profq1, fp_q1, fr_q1 = _make_harness(export_payload=q_payload)
+            try:
+                with (
+                    mock.patch.object(self.mod, "DATA_HOME", q_data),
+                    mock.patch.object(self.mod, "HOST_STATE_DIR", q_host),
+                    mock.patch.object(self.mod, "AUTH_HOME", q_auth),
+                    mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", q_host / ".legacy_scrub_pending"),
+                    mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", q_host / ".data_home_verified_clean"),
+                    mock.patch.object(self.mod, "ensure_dirs"),
+                    mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
+                    mock.patch.object(self.mod, "free_port", return_value=45678),
+                    mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_q1),
+                    mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
+                    mock.patch.object(self.mod, "_stop_process_group"),
+                    mock.patch.object(self.mod.subprocess, "run", side_effect=fr_q1),
+                ):
+                    rc_idle = self.mod._migrate_legacy_auth()
+            finally:
+                try:
+                    holder.stdin.write("\n")
+                    holder.stdin.flush()
+                except OSError:
+                    pass
+                holder.stdin.close()
+                holder.stdout.close()
+                holder.wait(timeout=5)
+            self.assertEqual(rc_idle, 1, "idle open pre-claim WAL connection must fail closed under EXCLUSIVE locking_mode")
+            self.assertTrue((q_host / ".legacy_scrub_pending").is_file())
+            c_q_chk = sqlite3.connect(str(q_db))
+            self.assertEqual(c_q_chk.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 1)
+            c_q_chk.close()
+            # Now quiescent: retry succeeds, wipes all 12KB historical bytes, leaves 0 freelist pages!
+            _rq2, _pq2, _profq2, fp_q2, fr_q2 = _make_harness(export_payload=q_payload)
+            with (
+                mock.patch.object(self.mod, "DATA_HOME", q_data),
+                mock.patch.object(self.mod, "HOST_STATE_DIR", q_host),
+                mock.patch.object(self.mod, "AUTH_HOME", q_auth),
+                mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", q_host / ".legacy_scrub_pending"),
+                mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", q_host / ".data_home_verified_clean"),
+                mock.patch.object(self.mod, "ensure_dirs"),
+                mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
+                mock.patch.object(self.mod, "free_port", return_value=45678),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_q2),
+                mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
+                mock.patch.object(self.mod, "_stop_process_group"),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_q2),
+            ):
+                self.assertEqual(self.mod._migrate_legacy_auth(), 0)
+            self.assertNotIn(hist_marker, q_db.read_bytes(), "VACUUM must wipe all historical 12KB secret bytes from WAL DB")
+            c_q_post = sqlite3.connect(str(q_db))
+            self.assertEqual(c_q_post.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 0)
+            self.assertEqual(c_q_post.execute("PRAGMA freelist_count;").fetchone()[0], 0)
+            c_q_post.close()
 
             # 3b) Clean re-run (AUTH_HOME verified matching both c1 & c2) succeeds with ZERO launcher sqlite3.connect!
             rec_r_ok, rec_p_ok, captured_profiles, fp_ok, fr_ok = _make_harness(export_payload=two_rows_payload)
