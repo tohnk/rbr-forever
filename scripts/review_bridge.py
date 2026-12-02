@@ -768,6 +768,21 @@ def _is_graceful_launcher_exit(returncode: int | None) -> bool:
     return (-returncode) in _HANDLED_LAUNCHER_SIGNALS
 
 
+def _sandbox_teardown_unverified(job: dict[str, Any]) -> bool:
+    """Return True when a running job may have started a sandbox whose graceful teardown was not confirmed.
+
+    Once a worker begins launching `opencode-sandbox` (or in legacy `running` job records lacking
+    `sandbox_launch_started`), an abrupt worker crash leaves no proof that the sandbox launcher exited
+    gracefully instead of crashing and stranding separately-grouped `serve`/`run` sessions holding
+    `HOST_STATE_DIR/.migrate.lock`.
+    """
+    if job.get("state") != "running":
+        return False
+    if job.get("sandbox_pid") is not None:
+        return True
+    return job.get("sandbox_launch_started") is not False
+
+
 class _WorkerSignalTermination(BaseException):
     """Raised on SIGTERM/SIGHUP/SIGQUIT so worker teardown stops `opencode-sandbox` and commits `job.json`."""
 
@@ -1950,8 +1965,8 @@ class ReviewBridge:
         return None
 
     def release(self, job_id: str | None = None, *, force: bool = False) -> dict[str, Any]:
-        """Release a wedged queued/running job whose worker & sandbox launcher exited, or clear an
-        incomplete-teardown latch with force=True."""
+        """Release a wedged queued/running job when no unverified sandbox teardown remains, or
+        force-release / clear an incomplete-teardown latch with force=True."""
         with FileLock(self.state / BRIDGE_LOCK):
             if job_id:
                 target = read_json(self.job_path(job_id))
@@ -1992,23 +2007,38 @@ class ReviewBridge:
                     return cur
                 worker_alive = bool(wpid) and self.alive_checker(wpid)
                 sandbox_alive = bool(spid) and self.alive_checker(spid)
-                if (worker_alive or sandbox_alive) and not force:
+                teardown_unverified = _sandbox_teardown_unverified(cur)
+                if (worker_alive or sandbox_alive or teardown_unverified) and not force:
                     if worker_alive:
                         raise BridgeError(
                             f"worker PID {wpid} for job {tid} is still alive; wait for it or pass --force"
                         )
+                    if sandbox_alive:
+                        raise BridgeError(
+                            f"sandbox launcher PID {spid} for job {tid} is still alive after worker exit; "
+                            "wait for it or pass --force"
+                        )
+                    launcher_desc = f"sandbox launcher PID {spid}" if spid else "a sandbox launch"
                     raise BridgeError(
-                        f"sandbox launcher PID {spid} for job {tid} is still alive after worker exit; "
-                        "wait for it or pass --force"
+                        f"worker PID {wpid} for job {tid} exited while {launcher_desc} was active; "
+                        "graceful teardown of child serve/run sessions could not be verified — "
+                        "verify processes exited and pass --force to release"
                     )
                 cur["state"] = "failed"
                 if worker_alive:
                     cur["error"] = f"released: forced while worker PID {wpid} was alive"
                 elif sandbox_alive:
                     cur["error"] = f"released: forced while sandbox launcher PID {spid} was alive"
+                elif teardown_unverified:
+                    launcher_desc = f"sandbox launcher PID {spid}" if spid else "sandbox launch"
+                    cur["error"] = (
+                        f"released: forced after unverified sandbox teardown "
+                        f"(worker PID {wpid} exited while {launcher_desc} was active)"
+                    )
                 else:
                     cur["error"] = f"released: worker PID {wpid} exited before marking job terminal"
                 cur["sandbox_pid"] = None
+                cur["sandbox_launch_started"] = False
                 cur.pop("teardown_incomplete", None)
                 now_iso = utc_now_iso()
                 cur["finished_at"] = now_iso
@@ -2021,6 +2051,7 @@ class ReviewBridge:
                 worker_pid=wpid,
                 sandbox_pid=spid,
                 forced=force,
+                teardown_unverified=teardown_unverified,
             )
             return cur
 
@@ -2033,6 +2064,7 @@ class ReviewBridge:
                 cur["state"] = "failed"
                 cur["worker_pid"] = None
                 cur["sandbox_pid"] = None
+                cur["sandbox_launch_started"] = False
                 cur["error"] = f"failed to spawn worker: {err}"
                 cur["finished_at"] = utc_now_iso()
                 atomic_json(self.job_path(job_id), cur)
@@ -2077,6 +2109,7 @@ class ReviewBridge:
                 cur["attempt"] = new_attempt
                 cur["worker_pid"] = None
                 cur["sandbox_pid"] = None
+                cur["sandbox_launch_started"] = False
                 cur["error"] = None
                 cur.pop("error_kind", None)
                 cur.pop("stderr_tail", None)
@@ -2161,17 +2194,20 @@ class ReviewBridge:
         active = self.active_job()
         active_alive: bool | None = None
         active_sandbox_alive: bool | None = None
+        active_teardown_unverified: bool | None = None
         if active is not None:
             wpid = active.get("worker_pid")
             spid = active.get("sandbox_pid")
             active_alive = self.alive_checker(wpid) if wpid else False
             active_sandbox_alive = self.alive_checker(spid) if spid else False
+            active_teardown_unverified = _sandbox_teardown_unverified(active)
         return {
             "config": cfg,
             "exchange": ex_status,
             "active_job": active,
             "active_worker_alive": active_alive,
             "active_sandbox_alive": active_sandbox_alive,
+            "active_teardown_unverified": active_teardown_unverified,
             "incomplete_teardown_job": self.incomplete_teardown_job(),
             "jobs": jobs[-10:],
             "recent_events": events_tail,
@@ -2215,6 +2251,11 @@ class ReviewBridge:
                     extra = " worker_alive=True"
                 elif sb_alive:
                     extra = f" worker_alive=False sandbox_alive=True (sandbox launcher PID {spid} still running)"
+                elif _sandbox_teardown_unverified(latest):
+                    extra = (
+                        " worker_alive=False sandbox_alive=False teardown_unverified=True "
+                        "(verify serve/run exited; run `release --force`)"
+                    )
                 else:
                     extra = " worker_alive=False (wedged: run `release`)"
             elif latest.get("teardown_incomplete") is True:
@@ -2924,6 +2965,7 @@ class ReviewBridge:
                 "state": "queued",
                 "worker_pid": None,
                 "sandbox_pid": None,
+                "sandbox_launch_started": False,
                 "gpt_entry_id": None,
                 "blocking_count": None,
                 "session_id": None,
@@ -2980,14 +3022,33 @@ class ReviewBridge:
                 and cur_job.get("worker_pid") == my_pid
             )
 
+        def _mark_sandbox_launch_started() -> tuple[dict[str, Any] | None, bool]:
+            with FileLock(self.job_lock_path(job_id)):
+                cur_job = read_json(jpath)
+                if not _owns_running_job(cur_job):
+                    return (cur_job if isinstance(cur_job, dict) else None), False
+                cur_job["sandbox_launch_started"] = True
+                atomic_json(jpath, cur_job)
+                return cur_job, True
+
         def _record_sandbox_pid(spid: int | None) -> tuple[dict[str, Any] | None, bool]:
             with FileLock(self.job_lock_path(job_id)):
                 cur_job = read_json(jpath)
                 if not _owns_running_job(cur_job):
                     return (cur_job if isinstance(cur_job, dict) else None), False
+                cur_job["sandbox_launch_started"] = True
                 cur_job["sandbox_pid"] = spid
                 atomic_json(jpath, cur_job)
                 return cur_job, True
+
+        def _clear_sandbox_launch_state() -> None:
+            with FileLock(self.job_lock_path(job_id)):
+                cur_job = read_json(jpath)
+                if not _owns_running_job(cur_job):
+                    return
+                cur_job["sandbox_pid"] = None
+                cur_job["sandbox_launch_started"] = False
+                atomic_json(jpath, cur_job)
 
         def _commit_terminal(updates: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             with FileLock(self.job_lock_path(job_id)):
@@ -2995,6 +3056,7 @@ class ReviewBridge:
                 if not _owns_running_job(cur_job):
                     return (cur_job if isinstance(cur_job, dict) else {**job, **updates}), False
                 cur_job.update(updates)
+                cur_job["sandbox_launch_started"] = False
                 if updates.get("teardown_incomplete") is not True:
                     cur_job.pop("teardown_incomplete", None)
                 atomic_json(jpath, cur_job)
@@ -3040,6 +3102,7 @@ class ReviewBridge:
                             loaded["state"] = "running"
                             loaded["worker_pid"] = my_pid
                             loaded["sandbox_pid"] = None
+                            loaded["sandbox_launch_started"] = False
                             loaded["started_at"] = utc_now_iso()
                             atomic_json(jpath, loaded)
                             job = loaded
@@ -3071,25 +3134,39 @@ class ReviewBridge:
 
                     try:
                         if self.sandbox_runner is not None:
+                            stale_job, still_owned = _mark_sandbox_launch_started()
+                            if not still_owned:
+                                self.note(
+                                    "worker-aborted-stale",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    attempt=attempt,
+                                    worker_pid=my_pid,
+                                )
+                                return stale_job if isinstance(stale_job, dict) else job
                             proc = self.sandbox_runner(cmd)
                             teardown_complete = _is_graceful_launcher_exit(proc.returncode)
+                            if teardown_complete:
+                                _clear_sandbox_launch_state()
                         else:
                             run_env = dict(os.environ)
                             run_env["PWD"] = str(self.root)
                             still_owned = True
                             stale_job: dict[str, Any] | None = None
                             with _defer_termination_signals():
-                                sandbox_proc = subprocess.Popen(
-                                    cmd,
-                                    cwd=str(self.root),
-                                    env=run_env,
-                                    stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
-                                    text=True,
-                                    start_new_session=True,
-                                )
-                                stale_job, still_owned = _record_sandbox_pid(sandbox_proc.pid)
+                                stale_job, still_owned = _mark_sandbox_launch_started()
+                                if still_owned:
+                                    sandbox_proc = subprocess.Popen(
+                                        cmd,
+                                        cwd=str(self.root),
+                                        env=run_env,
+                                        stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE,
+                                        text=True,
+                                        start_new_session=True,
+                                    )
+                                    stale_job, still_owned = _record_sandbox_pid(sandbox_proc.pid)
                             if not still_owned:
                                 _cleanup_sandbox_proc()
                                 self.note(
@@ -3115,6 +3192,8 @@ class ReviewBridge:
                                         except OSError:
                                             pass
                                 sandbox_proc = None
+                                if teardown_complete:
+                                    _clear_sandbox_launch_state()
                             proc = subprocess.CompletedProcess(
                                 cmd,
                                 sandbox_rc if sandbox_rc is not None else 1,
@@ -3124,16 +3203,29 @@ class ReviewBridge:
                     except Exception as err:
                         with _defer_termination_signals():
                             _cleanup_sandbox_proc()
-                            final, committed = _commit_terminal(
-                                {
-                                    "state": "failed",
-                                    "sandbox_pid": None,
-                                    "error": f"sandbox launch error: {err}",
-                                    "finished_at": utc_now_iso(),
-                                }
-                            )
+                            err_updates: dict[str, Any] = {
+                                "state": "failed",
+                                "sandbox_pid": None,
+                                "finished_at": utc_now_iso(),
+                            }
+                            if teardown_complete:
+                                err_updates["error"] = f"sandbox launch error: {err}"
+                            else:
+                                err_updates["error_kind"] = "teardown_incomplete"
+                                err_updates["teardown_incomplete"] = True
+                                err_updates["returncode"] = sandbox_rc
+                                err_updates["error"] = (
+                                    f"sandbox launch error ({err}); sandbox launcher did not complete "
+                                    "graceful teardown (child serve/run sessions may still be running)"
+                                )
+                            final, committed = _commit_terminal(err_updates)
                             if committed:
-                                self.note("worker-failed", job_id=job_id, entry_id=entry_id, error=final.get("error"))
+                                self.note(
+                                    "worker-teardown-incomplete" if not teardown_complete else "worker-failed",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    error=final.get("error"),
+                                )
                             else:
                                 self.note(
                                     "worker-aborted-stale",
@@ -3231,6 +3323,7 @@ class ReviewBridge:
                         "reply_file": reply_file,
                         "returncode": proc.returncode,
                         "sandbox_pid": None,
+                        "sandbox_launch_started": False,
                     }
                     if result_error_kind is not None:
                         common["error_kind"] = result_error_kind

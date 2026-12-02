@@ -2709,8 +2709,8 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
                     w1, rdir1, m1 = _launch_retry()
                     lock_path = root / "fixture-sandbox" / "host-state" / ".migrate.lock"
                     self.assertFalse(_can_lock_ex(lock_path))
-                    # Job must record sandbox_pid while running
-                    _until(lambda: review_bridge.read_json(jpath).get("sandbox_pid") == m1["ask"]["pid"], "sandbox_pid missing")
+                    # Record whether sandbox_pid is already persisted before signaling (checked in Part D too)
+                    pre_sig_job = review_bridge.read_json(jpath)
 
                     os.kill(w1.pid, sig)
                     w1_rc = w1.wait(timeout=15)
@@ -2720,6 +2720,7 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
                         self.assertFalse(_live(rdir1 / f"{role}.json"), f"{role} survived {sig.name}")
                     self.assertTrue(_can_lock_ex(lock_path), f"LOCK_SH remained held after {sig.name}")
                     self.assertEqual(list((root / "fixture-sandbox" / "runtime").iterdir()), [])
+                    self.assertEqual(pre_sig_job.get("sandbox_pid"), m1["ask"]["pid"])
                     j_after = review_bridge.read_json(jpath)
                     self.assertEqual(j_after["state"], "failed")
                     self.assertEqual(j_after["error_kind"], "worker_terminated")
@@ -2966,26 +2967,22 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
                         w.kill()
                         w.wait(timeout=5)
 
-        # Part D: Uncatchable SIGKILL on worker while sandbox_pid is alive -> unforced release MUST refuse
-        with tempfile.TemporaryDirectory() as tmp:
-            root, state_dir, _ = _make_workspace(tmp)
-            sb_pid_file = root / "sb_d.pid"
+        # Part D: Real `opencode-sandbox` controller-loss crash recovery — worker SIGKILL + launcher SIGKILL
+        # leaves separately-grouped serve/run sessions alive holding `.migrate.lock`; unforced release MUST
+        # fail closed (blocking retry and new Stop handoffs) until operator verifies cleanup and uses --force.
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root, state_dir, ex_file = _make_workspace(tmp)
             sb_bin = root / "scripts" / "opencode-sandbox"
-            sb_bin.write_text(
-                f"#!{sys.executable}\n"
-                "import os, time\n"
-                "from pathlib import Path\n"
-                f"Path({str(sb_pid_file)!r}).write_text(str(os.getpid()))\n"
-                "time.sleep(30)\n",
-                encoding="utf-8",
-            )
+            sb_bin.write_text(f"#!{sys.executable}\n" + harness_code, encoding="utf-8")
             sb_bin.chmod(0o700)
             prompt = root / "prompt.md"
-            prompt.write_text("hi\n", encoding="utf-8")
+            prompt.write_text("Controller loss check.\n", encoding="utf-8")
             bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
-            jid = "worker_sigkill"
+            bridge.arm("conv-d")
+            jid = "worker_launcher_sigkill"
+            jpath = bridge.job_path(jid)
             review_bridge.atomic_json(
-                bridge.job_path(jid),
+                jpath,
                 {
                     "job_id": jid,
                     "conversation_id": "conv-d",
@@ -2996,6 +2993,23 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
                     "state": "queued",
                 },
             )
+            rdir = root / "a1"
+            rdir.mkdir()
+            rpaths = [rdir / f"{r}.json" for r in ("ask", "serve", "run")]
+            pipe_fds: dict[Path, int] = {}
+            for rp in rpaths:
+                pp = rp.with_suffix(".pipe")
+                os.mkfifo(pp, 0o600)
+                fd = os.open(pp, os.O_RDONLY | os.O_NONBLOCK)
+                pipe_fds[rp] = fd
+                stack.callback(os.close, fd)
+
+            def _live_d(rec: Path) -> bool:
+                try:
+                    return os.read(pipe_fds[rec], 1) != b""
+                except BlockingIOError:
+                    return True
+
             w = subprocess.Popen(
                 [sys.executable, "-B", str(bridge_script), "--root", str(root), "--state-dir", str(state_dir), "worker", "--job", jid],
                 start_new_session=True,
@@ -3003,31 +3017,208 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
                 stderr=subprocess.DEVNULL,
                 preexec_fn=_make_worker_preexec(),
             )
-            sb_pid: int | None = None
+            members_d: dict[str, dict[str, int]] = {}
             try:
-                _until(lambda: sb_pid_file.is_file(), "stub_d did not write pid")
-                sb_pid = int(sb_pid_file.read_text().strip())
-                _until(lambda: review_bridge.read_json(bridge.job_path(jid)).get("sandbox_pid") == sb_pid, "sandbox_pid not recorded")
+                _until(lambda: w.poll() is not None or all(p.is_file() for p in rpaths), "controller-loss children did not start")
+                self.assertIsNone(w.poll())
+                members_d = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in rpaths}
+                lock_file = root / "fixture-sandbox" / "host-state" / ".migrate.lock"
+                self.assertTrue(lock_file.is_file())
+                self.assertFalse(_can_lock_ex(lock_file))
+                ask_pid = members_d["ask"]["pid"]
+                _until(
+                    lambda: review_bridge.read_json(jpath).get("sandbox_pid") == ask_pid,
+                    "sandbox_pid not recorded",
+                )
+                # 1) Uncatchable SIGKILL on worker while launcher is alive -> unforced release refuses
                 os.kill(w.pid, signal.SIGKILL)
                 self.assertEqual(w.wait(timeout=5), -int(signal.SIGKILL))
-                self.assertTrue(review_bridge.pid_alive(sb_pid))
-                rep = "\n".join(bridge.round_report("conv-d"))
-                self.assertIn("worker_alive=False", rep)
-                self.assertIn("sandbox_alive=True", rep)
+                self.assertTrue(_live_d(rdir / "ask.json"))
+                rep_alive = "\n".join(bridge.round_report("conv-d"))
+                self.assertIn("worker_alive=False", rep_alive)
+                self.assertIn("sandbox_alive=True", rep_alive)
                 with self.assertRaisesRegex(review_bridge.BridgeError, "sandbox launcher PID .* still alive"):
                     bridge.release(jid)
-                os.kill(sb_pid, signal.SIGTERM)
-                _until(lambda: not review_bridge.pid_alive(sb_pid), "stub_d did not exit on SIGTERM")
-                released = bridge.release(jid)
+
+                # 2) Uncatchable SIGKILL on launcher -> ask exits, serve+run stay alive holding .migrate.lock
+                os.kill(ask_pid, signal.SIGKILL)
+                _until(lambda: not _live_d(rdir / "ask.json") and not review_bridge.pid_alive(ask_pid), "ask did not exit")
+                self.assertTrue(_live_d(rdir / "serve.json"))
+                self.assertTrue(_live_d(rdir / "run.json"))
+                self.assertFalse(_can_lock_ex(lock_file))
+
+                # Unforced release MUST STILL refuse (teardown_unverified), blocking retry and new Stop handoffs
+                with self.assertRaisesRegex(review_bridge.BridgeError, "graceful teardown .* could not be verified"):
+                    bridge.release(jid)
+                with self.assertRaisesRegex(review_bridge.BridgeError, "still in progress"):
+                    bridge.retry(jid)
+                self.assertTrue(review_bridge.read_json(jpath).get("sandbox_launch_started"))
+                rep_loss = "\n".join(bridge.round_report("conv-d"))
+                self.assertIn("worker_alive=False", rep_loss)
+                self.assertIn("sandbox_alive=False", rep_loss)
+                self.assertIn("teardown_unverified=True", rep_loss)
+                self.assertTrue(bridge.status()["active_teardown_unverified"])
+
+                p4 = exchange.post(
+                    ex_file,
+                    state_dir / "exchange-history.jsonl",
+                    "gemini",
+                    "yes",
+                    1,
+                    "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T-1]\n\nCheck.",
+                )
+                recs, _, _ = _make_handoff_records(
+                    entry_id=p4["id"],
+                    revision=p4["revision"],
+                    seen_peer_id=p4["seen_peer_id"],
+                    user_input="go",
+                )
+                tr = _write_transcript(Path(tmp) / "tr_d.jsonl", recs)
+                self.assertEqual(
+                    bridge.hook(_stop_payload(conv_id="conv-d", root=root, transcript=tr, user_input="go")),
+                    "round-busy",
+                )
+
+                # 3) After operator stops orphaned serve/run and confirms .migrate.lock is free, release --force clears
+                for role in ("serve", "run"):
+                    (rdir / f"{role}.stop").write_text("stop\n", encoding="utf-8")
+                _until(
+                    lambda: (not _live_d(rdir / "serve.json")) and (not _live_d(rdir / "run.json")),
+                    "orphaned serve/run did not stop",
+                )
+                _until(lambda: _can_lock_ex(lock_file), ".migrate.lock remained held after serve/run exited")
+                released = bridge.release(jid, force=True)
                 self.assertEqual(released["state"], "failed")
                 self.assertIsNone(released.get("sandbox_pid"))
+                self.assertFalse(released.get("sandbox_launch_started"))
+                self.assertIn("unverified sandbox teardown", released["error"])
+                self.assertIsNone(bridge.active_job())
+                with mock.patch.object(bridge, "_spawn_worker", return_value=55555):
+                    retried = bridge.retry(jid)
+                self.assertEqual(retried["state"], "queued")
+                self.assertEqual(retried["attempt"], 2)
             finally:
                 if w.poll() is None:
                     w.kill()
                     w.wait(timeout=5)
-                if sb_pid is not None and review_bridge.pid_alive(sb_pid):
+                for role, info in members_d.items():
                     with contextlib.suppress(OSError):
-                        os.kill(sb_pid, signal.SIGKILL)
+                        os.killpg(info["pgid"], signal.SIGKILL)
+
+        # Part D2: Spawn-window, legacy running record, and pre-launch/post-teardown crash discrimination
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, _ = _make_workspace(tmp)
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir, alive_checker=lambda _pid: False)
+            # 1) Worker crashed right after setting sandbox_launch_started=True and before recording sandbox_pid
+            jid_win = "crash_spawn_window"
+            review_bridge.atomic_json(
+                bridge.job_path(jid_win),
+                {
+                    "job_id": jid_win,
+                    "conversation_id": "conv-d2",
+                    "entry_id": 10,
+                    "attempt": 1,
+                    "mode": "AUDIT_TRIAGE",
+                    "state": "running",
+                    "worker_pid": 999991,
+                    "sandbox_pid": None,
+                    "sandbox_launch_started": True,
+                },
+            )
+            with self.assertRaisesRegex(review_bridge.BridgeError, "graceful teardown .* could not be verified"):
+                bridge.release(jid_win)
+            rel_win = bridge.release(jid_win, force=True)
+            self.assertEqual(rel_win["state"], "failed")
+            self.assertFalse(rel_win["sandbox_launch_started"])
+
+            # 2) Legacy running record lacking `sandbox_launch_started` fails closed on unforced release
+            jid_leg = "crash_legacy_running"
+            review_bridge.atomic_json(
+                bridge.job_path(jid_leg),
+                {
+                    "job_id": jid_leg,
+                    "conversation_id": "conv-d2",
+                    "entry_id": 11,
+                    "attempt": 1,
+                    "mode": "AUDIT_TRIAGE",
+                    "state": "running",
+                    "worker_pid": 999992,
+                },
+            )
+            with self.assertRaisesRegex(review_bridge.BridgeError, "graceful teardown .* could not be verified"):
+                bridge.release(jid_leg)
+            bridge.release(jid_leg, force=True)
+
+            # 3) Worker crashed in running state with explicit sandbox_launch_started=False (before Popen or
+            #    after confirmed graceful teardown) -> unforced release succeeds cleanly
+            jid_safe = "crash_safe_window"
+            review_bridge.atomic_json(
+                bridge.job_path(jid_safe),
+                {
+                    "job_id": jid_safe,
+                    "conversation_id": "conv-d2",
+                    "entry_id": 12,
+                    "attempt": 1,
+                    "mode": "AUDIT_TRIAGE",
+                    "state": "running",
+                    "worker_pid": 999993,
+                    "sandbox_pid": None,
+                    "sandbox_launch_started": False,
+                },
+            )
+            rel_safe = bridge.release(jid_safe)
+            self.assertEqual(rel_safe["state"], "failed")
+            self.assertIn("exited before marking job terminal", rel_safe["error"])
+
+        # Part D3: Unexpected exception during communicate() with incomplete teardown MUST latch teardown_incomplete
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, _ = _make_workspace(tmp)
+            ready_exc = root / "hang_ready"
+            stub_hang = root / "scripts" / "opencode-sandbox"
+            stub_hang.write_text(
+                f"#!{sys.executable}\n"
+                "import signal, time\n"
+                "from pathlib import Path\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"Path({str(ready_exc)!r}).write_text('ready', encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            stub_hang.chmod(0o700)
+            prompt = root / "prompt.md"
+            prompt.write_text("hi\n", encoding="utf-8")
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            jid_exc = "comm_exc_inc"
+            review_bridge.atomic_json(
+                bridge.job_path(jid_exc),
+                {
+                    "job_id": jid_exc,
+                    "conversation_id": "conv-d3",
+                    "entry_id": 13,
+                    "attempt": 1,
+                    "mode": "AUDIT_TRIAGE",
+                    "prompt_file": str(prompt),
+                    "state": "queued",
+                },
+            )
+            orig_popen = review_bridge.subprocess.Popen
+
+            class _BoomCommunicatePopen(orig_popen):
+                def communicate(self, *args, **kwargs):
+                    _until(lambda: ready_exc.is_file(), "stub_hang did not install SIG_IGN")
+                    raise OSError("synthetic pipe failure")
+
+            with (
+                mock.patch.object(review_bridge.subprocess, "Popen", _BoomCommunicatePopen),
+                mock.patch.object(review_bridge, "_SANDBOX_STOP_GRACE_SECONDS", 0.15),
+                mock.patch.object(review_bridge, "_SANDBOX_KILL_WAIT_SECONDS", 2.0),
+            ):
+                res_exc = bridge.run_worker(jid_exc)
+            self.assertEqual(res_exc["state"], "failed")
+            self.assertEqual(res_exc.get("error_kind"), "teardown_incomplete")
+            self.assertTrue(res_exc.get("teardown_incomplete"))
+            self.assertIsNone(res_exc.get("sandbox_pid"))
+            self.assertFalse(res_exc.get("sandbox_launch_started"))
 
         # Part E: SIGTERM arriving right after exchange.post() MUST NOT clobber committed `reviewed` state
         with tempfile.TemporaryDirectory() as tmp:
@@ -3089,14 +3280,7 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
     def test_t3_2_malformed_sibling_entry_id_unorderable_in_round_and_freshness(self) -> None:
         """Discriminating tests for T3-2: invalid sibling entry_id values are treated as unorderable
         (never crashing round/Stop and never falling back to 0 to poison freshness checks)."""
-        # 1) Direct _parse_entry_id coverage
-        self.assertEqual(review_bridge._parse_entry_id(7), 7)
-        self.assertEqual(review_bridge._parse_entry_id("16"), 16)
-        self.assertEqual(review_bridge._parse_entry_id(" 9 "), 9)
-        for bad in (None, "", "corrupt", {"value": 3}, [3], True, False, 0, -4, "0", "²", "٢"):
-            self.assertIsNone(review_bridge._parse_entry_id(bad), f"expected None for {bad!r}")
-
-        # 2) Corrupt sibling (same conv & other conv, non-numeric str & dict) never breaks round or Stop
+        # 1) Corrupt sibling (same conv & other conv, non-numeric str & dict) never breaks round or Stop
         for label, bad_id, other_conv in (
             ("bad-text", "corrupt", False),
             ("bad-object", {"value": 3}, False),
@@ -3197,6 +3381,13 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
             # Stale step_index (20 <= 25) MUST still be rejected against valid earlier handoff #4
             with self.assertRaisesRegex(review_bridge.BridgeError, "did not advance past handoff #4's 25"):
                 bridge._check_transcript_freshness(conv_id, 6, {"step_index": 20})
+
+        # 4) Direct _parse_entry_id unit coverage (placed after behavioral round/Stop checks)
+        self.assertEqual(review_bridge._parse_entry_id(7), 7)
+        self.assertEqual(review_bridge._parse_entry_id("16"), 16)
+        self.assertEqual(review_bridge._parse_entry_id(" 9 "), 9)
+        for bad in (None, "", "corrupt", {"value": 3}, [3], True, False, 0, -4, "0", "²", "٢"):
+            self.assertIsNone(review_bridge._parse_entry_id(bad), f"expected None for {bad!r}")
 
 
 if __name__ == "__main__":
