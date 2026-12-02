@@ -415,6 +415,38 @@ class _LauncherSignalTermination(BaseException):
         self.signum = signum
 
 
+_TERM_SIG_STATE: dict[str, Any] = {
+    "defer_depth": 0,
+    "pending_sig": None,
+    "unwinding": False,
+}
+
+
+@contextlib.contextmanager
+def _defer_termination_signals() -> Iterator[None]:
+    """Defer raising `_LauncherSignalTermination` across critical spawn/teardown sections.
+
+    While `defer_depth > 0`, incoming SIGTERM/SIGHUP are recorded in `pending_sig` instead
+    of interrupting mid-`Popen` or mid-teardown. Once the outermost deferred section completes,
+    any recorded signal is raised immediately so enclosing `finally:` / lock blocks unwind cleanly.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    _TERM_SIG_STATE["defer_depth"] += 1
+    try:
+        yield
+    finally:
+        _TERM_SIG_STATE["defer_depth"] -= 1
+    if (
+        _TERM_SIG_STATE["defer_depth"] == 0
+        and not _TERM_SIG_STATE["unwinding"]
+        and _TERM_SIG_STATE["pending_sig"] is not None
+    ):
+        _TERM_SIG_STATE["unwinding"] = True
+        raise _LauncherSignalTermination(_TERM_SIG_STATE["pending_sig"])
+
+
 @contextlib.contextmanager
 def _handle_termination_signals() -> Iterator[None]:
     """Ensure SIGTERM/SIGHUP unwind child-teardown `finally:` blocks under `LOCK_SH`, then re-deliver the signal."""
@@ -422,12 +454,13 @@ def _handle_termination_signals() -> Iterator[None]:
         yield
         return
     prev_handlers: dict[int, Any] = {}
-    unwinding = [False]
 
     def _on_signal(signum: int, _frame: Any) -> None:
-        if unwinding[0]:
+        if _TERM_SIG_STATE["pending_sig"] is None:
+            _TERM_SIG_STATE["pending_sig"] = signum
+        if _TERM_SIG_STATE["defer_depth"] > 0 or _TERM_SIG_STATE["unwinding"]:
             return
-        unwinding[0] = True
+        _TERM_SIG_STATE["unwinding"] = True
         raise _LauncherSignalTermination(signum)
 
     setattr(_on_signal, "_rbr_launcher_sig_handler", True)
@@ -440,12 +473,20 @@ def _handle_termination_signals() -> Iterator[None]:
     if not prev_handlers:
         yield
         return
+    _TERM_SIG_STATE["defer_depth"] = 0
+    _TERM_SIG_STATE["pending_sig"] = None
+    _TERM_SIG_STATE["unwinding"] = False
     caught_sig: int | None = None
     try:
         yield
     except _LauncherSignalTermination as exc:
         caught_sig = exc.signum
     finally:
+        if caught_sig is None and _TERM_SIG_STATE["pending_sig"] is not None:
+            caught_sig = _TERM_SIG_STATE["pending_sig"]
+        _TERM_SIG_STATE["defer_depth"] = 0
+        _TERM_SIG_STATE["pending_sig"] = None
+        _TERM_SIG_STATE["unwinding"] = False
         for sig, prev in prev_handlers.items():
             signal.signal(sig, prev)
     if caught_sig is not None:
@@ -2289,25 +2330,56 @@ def run_in_seatbelt(
         raise RuntimeError(f"Required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}")
     if not Path(OPENCODE_BIN).is_file():
         raise RuntimeError(f"OpenCode binary not found: {OPENCODE_BIN}")
-    with _handle_termination_signals():
-        with _acquire_migration_shared_lock():
-            _ensure_no_data_home_credentials()
+    with _handle_termination_signals(), _acquire_migration_shared_lock():
+        _ensure_no_data_home_credentials()
 
-            full_cmd = [SANDBOX_EXEC_BIN, "-f", str(profile_path or SANDBOX_PROFILE), *cmd]
-            child_lock_fd = _open_child_migration_shared_lock_fd()
+        full_cmd = [SANDBOX_EXEC_BIN, "-f", str(profile_path or SANDBOX_PROFILE), *cmd]
+        proc: subprocess.Popen[str] | None = None
+        child_lock_fd = -1
+        try:
+            with _defer_termination_signals():
+                try:
+                    child_lock_fd = _open_child_migration_shared_lock_fd()
+                    proc = subprocess.Popen(
+                        full_cmd,
+                        cwd=str(REPO_ROOT),
+                        env=env if env is not None else sandbox_env(),
+                        stdin=subprocess.PIPE if stdin_data is not None else None,
+                        stdout=subprocess.PIPE if capture_output else None,
+                        stderr=subprocess.PIPE if capture_output else None,
+                        text=True,
+                        pass_fds=(child_lock_fd,),
+                        start_new_session=True,
+                    )
+                finally:
+                    if child_lock_fd >= 0:
+                        os.close(child_lock_fd)
+                        child_lock_fd = -1
             try:
-                return subprocess.run(
-                    full_cmd,
-                    cwd=str(REPO_ROOT),
-                    env=env if env is not None else sandbox_env(),
-                    input=stdin_data,
-                    text=True,
-                    capture_output=capture_output,
-                    timeout=timeout,
-                    pass_fds=(child_lock_fd,),
-                )
-            finally:
-                os.close(child_lock_fd)
+                stdout_val, stderr_val = proc.communicate(input=stdin_data, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                with _defer_termination_signals():
+                    _stop_process_group(proc)
+                    try:
+                        out_tail, err_tail = proc.communicate(timeout=2.0)
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        out_tail, err_tail = exc.output, exc.stderr
+                raise subprocess.TimeoutExpired(
+                    exc.cmd,
+                    exc.timeout,
+                    output=out_tail if out_tail is not None else exc.output,
+                    stderr=err_tail if err_tail is not None else exc.stderr,
+                ) from exc
+            return subprocess.CompletedProcess(
+                full_cmd,
+                proc.returncode if proc.returncode is not None else 1,
+                stdout=stdout_val,
+                stderr=stderr_val,
+            )
+        finally:
+            with _defer_termination_signals():
+                if proc is not None:
+                    _stop_process_group(proc)
 
 
 def _sqlite_ro_uri(db: Path) -> str:
@@ -2547,32 +2619,33 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
                 0o600,
             )
             child_lock_fd = -1
-            try:
-                child_lock_fd = _open_child_migration_shared_lock_fd()
-                proc = subprocess.Popen(
-                    [
-                        SANDBOX_EXEC_BIN,
-                        "-f",
-                        str(run_profile),
-                        OPENCODE_BIN,
-                        "serve",
-                        "--hostname",
-                        "127.0.0.1",
-                        "--port",
-                        str(server_port),
-                    ],
-                    cwd=str(REPO_ROOT),
-                    env=srv_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr_fd,
-                    pass_fds=(child_lock_fd,),
-                    start_new_session=True,
-                )
-            finally:
-                if child_lock_fd >= 0:
-                    os.close(child_lock_fd)
-                os.close(stderr_fd)
+            with _defer_termination_signals():
+                try:
+                    child_lock_fd = _open_child_migration_shared_lock_fd()
+                    proc = subprocess.Popen(
+                        [
+                            SANDBOX_EXEC_BIN,
+                            "-f",
+                            str(run_profile),
+                            OPENCODE_BIN,
+                            "serve",
+                            "--hostname",
+                            "127.0.0.1",
+                            "--port",
+                            str(server_port),
+                        ],
+                        cwd=str(REPO_ROOT),
+                        env=srv_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=stderr_fd,
+                        pass_fds=(child_lock_fd,),
+                        start_new_session=True,
+                    )
+                finally:
+                    if child_lock_fd >= 0:
+                        os.close(child_lock_fd)
+                    os.close(stderr_fd)
             ready = False
             deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:
@@ -2592,9 +2665,10 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
                 raise RuntimeError(f"sandboxed opencode serve did not become ready on 127.0.0.1:{server_port}")
             yield f"http://127.0.0.1:{server_port}", client_env, client_profile
         finally:
-            if proc is not None:
-                _stop_process_group(proc)
-            shutil.rmtree(run_dir, ignore_errors=True)
+            with _defer_termination_signals():
+                if proc is not None:
+                    _stop_process_group(proc)
+                shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def cmd_init(_args: argparse.Namespace) -> int:

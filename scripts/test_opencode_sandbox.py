@@ -2901,17 +2901,30 @@ class OpencodeSandboxTests(unittest.TestCase):
                     "LOCK_SH must be released immediately after sandboxed_server() exits!",
                 )
 
-                # Also verify run_in_seatbelt() holds LOCK_SH across subprocess.run(...)
+                # Also verify run_in_seatbelt() holds LOCK_SH across child execution and passes child_lock_fd
                 run_saw_locked = [False]
+                run_saw_pass_fds = [False]
 
-                def _fake_seatbelt_run(cmd, **_kw):
-                    run_saw_locked[0] = (_try_ex_lock_subprocess(sl_lock_file) == 42)
-                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                class _FakeRunProc:
+                    pid = 424243
+                    returncode = 0
 
-                sl_stack.enter_context(mock.patch.object(self.mod.subprocess, "run", side_effect=_fake_seatbelt_run))
+                    def poll(self):
+                        return self.returncode
+
+                    def communicate(self, input=None, timeout=None):
+                        run_saw_locked[0] = (_try_ex_lock_subprocess(sl_lock_file) == 42)
+                        return ("", "")
+
+                def _fake_seatbelt_popen(_cmd, **kw):
+                    run_saw_pass_fds[0] = bool(kw.get("pass_fds"))
+                    return _FakeRunProc()
+
+                sl_stack.enter_context(mock.patch.object(self.mod.subprocess, "Popen", side_effect=_fake_seatbelt_popen))
                 res_sl = self.mod.run_in_seatbelt(["/usr/bin/true"])
                 self.assertEqual(res_sl.returncode, 0)
-                self.assertTrue(run_saw_locked[0], "run_in_seatbelt() must hold LOCK_SH across subprocess.run()")
+                self.assertTrue(run_saw_locked[0], "run_in_seatbelt() must hold LOCK_SH across child execution")
+                self.assertTrue(run_saw_pass_fds[0], "run_in_seatbelt() must pass child_lock_fd via pass_fds")
                 self.assertEqual(_try_ex_lock_subprocess(sl_lock_file), 0)
 
                 # Reverse direction: while another process holds LOCK_EX, BOTH sandboxed_server() and run_in_seatbelt() fail closed!
@@ -3087,6 +3100,106 @@ class OpencodeSandboxTests(unittest.TestCase):
                         wrapper.wait(timeout=5)
                     wrapper.stdout.close()
                     wrapper.stderr.close()
+
+            # 3b-cancel-spawn-teardown) SIGTERM arriving mid-Popen-spawn or mid-finally-teardown in BOTH
+            #                           sandboxed_server() and run_in_seatbelt() MUST be deferred across the
+            #                           critical section so the child is still bound/reaped, run_dir is removed,
+            #                           LOCK_SH is released cleanly, and the launcher exits with -SIGTERM!
+            race_cancel_py = (
+                "import contextlib, importlib.util, json, os, signal, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from unittest import mock\n"
+                "sb_script, sb_root, case = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
+                "spec = importlib.util.spec_from_loader('opencode_sandbox_race_cancel', loader=None)\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "mod.__file__ = str(sb_script)\n"
+                "exec(compile(sb_script.read_text(encoding='utf-8'), mod.__file__, 'exec'), mod.__dict__)\n"
+                "real_popen = subprocess.Popen\n"
+                "class _StandInPopen(real_popen):\n"
+                "    def __init__(self, _args, **kw):\n"
+                "        super().__init__(['/bin/sleep', '15'], **kw)\n"
+                "        print(f'PID:{self.pid}', flush=True)\n"
+                "def _trace(frame, event, _arg):\n"
+                "    if case.endswith('_spawn') and event == 'return' and frame.f_code is real_popen.__init__.__code__:\n"
+                "        p = frame.f_locals['self']\n"
+                "        if p._child_created and p.pid:\n"
+                "            print(f'PID:{p.pid}', flush=True)\n"
+                "            sys.settrace(None)\n"
+                "            os.kill(os.getpid(), signal.SIGTERM)\n"
+                "    elif case == 'serve_teardown' and event == 'call' and frame.f_code is mod._stop_process_group.__code__:\n"
+                "        sys.settrace(None)\n"
+                "        os.killpg(os.getpgrp(), signal.SIGTERM)\n"
+                "    elif case == 'direct_active' and event == 'call' and frame.f_code is real_popen.communicate.__code__:\n"
+                "        sys.settrace(None)\n"
+                "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                "    return _trace\n"
+                "patches = [\n"
+                "    mock.patch.object(mod, a, sb_root / v.relative_to(mod.SANDBOX_ROOT))\n"
+                "    for a, v in vars(mod).items()\n"
+                "    if isinstance(v, Path) and v.is_relative_to(mod.SANDBOX_ROOT)\n"
+                "]\n"
+                "with contextlib.ExitStack() as st:\n"
+                "    for p in patches: st.enter_context(p)\n"
+                "    st.enter_context(mock.patch.object(mod, 'RECOVERY_INDEX_DB', sb_root / 'absent.sqlite'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'SANDBOX_EXEC_BIN', '/usr/bin/true'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'OPENCODE_BIN', '/usr/bin/true'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'free_port', return_value=45679))\n"
+                "    st.enter_context(mock.patch.object(mod.socket, 'create_connection', side_effect=lambda *_a, **_kw: contextlib.nullcontext()))\n"
+                "    st.enter_context(mock.patch.object(mod.subprocess, 'Popen', _StandInPopen))\n"
+                "    sys.settrace(_trace)\n"
+                "    try:\n"
+                "        if case.startswith('direct_'):\n"
+                "            mod.run_in_seatbelt(['/usr/bin/true'], capture_output=True)\n"
+                "        else:\n"
+                "            with mod.sandboxed_server():\n"
+                "                pass\n"
+                "    finally:\n"
+                "        sys.settrace(None)\n"
+            )
+            for race_case in ("serve_spawn", "serve_teardown", "direct_active", "direct_spawn"):
+                rc_root = t / f"race_cancel_{race_case}"
+                rc_host = rc_root / "host-state"
+                rc_data = rc_root / "data"
+                rc_runtime = rc_root / "runtime"
+                rc_host.mkdir(parents=True)
+                rc_data.mkdir(parents=True)
+                rc_runtime.mkdir(parents=True)
+                (rc_host / ".data_home_verified_clean").write_text("fresh\n", encoding="utf-8")
+                rc_cfg = rc_root / "config" / "opencode" / "opencode.jsonc"
+                rc_cfg.parent.mkdir(parents=True, exist_ok=True)
+                rc_cfg.write_text(json.dumps(sl_cfg), encoding="utf-8")
+                rc_proc = real_subproc_popen(
+                    [sys.executable, "-B", "-c", race_cancel_py, str(SANDBOX_SCRIPT), str(rc_root), race_case],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                rc_child_pid: int | None = None
+                try:
+                    rc_out, rc_err = rc_proc.communicate(timeout=10)
+                    self.assertEqual(rc_err, "", f"{race_case} unexpected stderr: {rc_err!r}")
+                    self.assertEqual(rc_proc.returncode, -_signal.SIGTERM, f"{race_case} expected -SIGTERM, got {rc_proc.returncode}")
+                    pid_vals = sorted({ln.split(":", 1)[1] for ln in rc_out.splitlines() if ln.startswith("PID:")})
+                    self.assertEqual(len(pid_vals), 1, f"{race_case} expected single child pid, got {pid_vals!r}")
+                    rc_child_pid = int(pid_vals[0])
+                    with self.assertRaises(ProcessLookupError, msg=f"{race_case} left child pid={rc_child_pid} alive!"):
+                        os.kill(rc_child_pid, 0)
+                    rc_child_pid = None
+                    self.assertEqual(_try_ex_lock_subprocess(rc_host / ".migrate.lock"), 0, f"{race_case} left LOCK_SH held!")
+                    self.assertEqual(list(rc_runtime.iterdir()), [], f"{race_case} leaked runtime dir!")
+                finally:
+                    if rc_child_pid is not None:
+                        try:
+                            os.kill(rc_child_pid, _signal.SIGKILL)
+                        except OSError:
+                            pass
+                    if rc_proc.poll() is None:
+                        try:
+                            os.killpg(rc_proc.pid, _signal.SIGKILL)
+                        except OSError:
+                            pass
+                        rc_proc.wait(timeout=5)
 
             # 3b-lock-race) Finding #5: Discriminating fresh-marker race test — interleave `_renameat_excl` right
             #               BETWEEN `_has_pending_migration_claims()` returning False and `oc_db.exists()` inside
