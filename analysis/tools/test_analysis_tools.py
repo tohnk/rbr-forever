@@ -588,6 +588,19 @@ class MapQueryTests(unittest.TestCase):
             self.assertEqual(rc_u, 2)
             self.assertIn("rerbr-redacted", err_u)
 
+    def test_t2_4_1_and_t2_4_7_unquote_rust_string_and_ngp_scan_terminal_bound(self) -> None:
+        # T2-4.1: single-pass unescape must NOT turn escaped backslash + n (`\\n`) into newline
+        self.assertEqual(build_codeql_map.unquote_rust_string(r'"foo\\nbar"'), r"foo\nbar")
+        self.assertEqual(build_codeql_map.unquote_rust_string(r'"a\\t\"b\"\n"'), 'a\\t"b"\n')
+        self.assertEqual(build_codeql_map.unquote_rust_string(r'"end\\"'), "end\\")
+        self.assertEqual(build_codeql_map.unquote_rust_string('r"raw\\n"'), "raw\\n")
+        self.assertEqual(build_codeql_map.unquote_rust_string('r#"raw\\n"#'), "raw\\n")
+
+        # T2-4.7: build_map NGP E8 scan range covers terminal 5-byte call at offset ngp_text_sz - 5
+        src = (TOOLS_DIR / "build_map.py").read_text(encoding="utf-8")
+        self.assertIn("range(max(0, ngp_text_sz - 4))", src)
+        self.assertNotIn("range(ngp_text_sz - 5)", src)
+
 
 if __name__ == "__main__":
     unittest.main()

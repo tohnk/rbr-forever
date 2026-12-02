@@ -2464,6 +2464,71 @@ class StopTranscriptReceiptBindingTests(unittest.TestCase):
             self.assertNotIn("error_kind", st_job)
             self.assertNotIn("stderr_tail", st_job)
 
+    def test_t2_4_2_waiter_respects_timeout_below_grace_and_malformed_entry_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp)
+            (sdir / "config.json").write_text(
+                json.dumps({"enabled": True, "conversation_id": "conv-t242"}), encoding="utf-8"
+            )
+            # 1) timeout=5s < wait_job_grace=60s MUST stop at 5s and exit 5 (not sleep 60s)
+            now = [datetime.datetime(2026, 12, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)]
+            slept = [0.0]
+
+            def fake_sleep(sec: float) -> None:
+                slept[0] += sec
+                now[0] += datetime.timedelta(seconds=sec)
+
+            code, msg = review_waiter.wait_for_review(
+                entry=99,
+                state_dir=sdir,
+                poll=2.0,
+                timeout=5.0,
+                wait_job_grace=60.0,
+                clock=lambda: now[0],
+                sleep=fake_sleep,
+            )
+            self.assertEqual(code, 5)
+            self.assertLessEqual(slept[0], 5.0 + 1e-6)
+            self.assertIn("timed out", msg)
+
+            # 2) Malformed non-int entry_id in job.json MUST NOT crash find_job()
+            j1 = sdir / "jobs" / "bad_job"
+            j1.mkdir(parents=True)
+            (j1 / "job.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": "bad_job",
+                        "conversation_id": "conv-t242",
+                        "entry_id": "not-an-int",
+                        "state": "reviewed",
+                        "created_at": "2026-12-01T12:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            j2 = sdir / "jobs" / "good_job"
+            j2.mkdir(parents=True)
+            (j2 / "job.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": "good_job",
+                        "conversation_id": "conv-t242",
+                        "entry_id": 7,
+                        "state": "reviewed",
+                        "created_at": "2026-12-01T12:01:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            found_any = review_waiter.find_job(sdir, "conv-t242")
+            self.assertIsNotNone(found_any)
+            assert found_any is not None
+            self.assertEqual(found_any["job_id"], "good_job")
+            found_bad = review_waiter.find_job(sdir, "conv-t242", job_id="bad_job")
+            self.assertIsNotNone(found_bad)
+            assert found_bad is not None
+            self.assertEqual(found_bad["job_id"], "bad_job")
+
 
 if __name__ == "__main__":
     unittest.main()

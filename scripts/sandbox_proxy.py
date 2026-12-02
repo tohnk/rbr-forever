@@ -862,6 +862,13 @@ class OpenAISignIn:
             self._reload_active_if_clean_locked()
             if past(deadline):
                 raise DeadlinePassed()
+            if (
+                failed_token is not None
+                and self.token is not None
+                and self.token != failed_token
+                and self.expires - self.clock() >= SIGN_IN_MARGIN
+            ):
+                return self.token
             return self._refresh_locked(deadline=deadline)
 
     def stale(self) -> None:
@@ -926,10 +933,11 @@ class OpenAIProxy(ThreadingHTTPServer):
         for ep in endpoints:
             if not ep.startswith(prefix + "/"):
                 raise ProxyError(f"endpoint {ep!r} is not below base path {prefix!r}")
-        super().__init__(("127.0.0.1", port), OpenAIProxyHandler)
-        self.allowed_models = frozenset(m for m in allowed_models if isinstance(m, str) and m)
-        if not self.allowed_models:
+        validated_models = frozenset(m for m in allowed_models if isinstance(m, str) and m)
+        if not validated_models:
             raise ProxyError("allowed_models must be non-empty")
+        super().__init__(("127.0.0.1", port), OpenAIProxyHandler)
+        self.allowed_models = validated_models
         self.credential = credential
         self.log_path = Path(log_path)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)

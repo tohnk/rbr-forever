@@ -4,9 +4,13 @@
 //@category Analysis
 
 import java.io.BufferedWriter;
-import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -14,6 +18,7 @@ import java.util.Set;
 
 import ghidra.app.script.GhidraScript;
 import ghidra.framework.Application;
+import ghidra.util.exception.CancelledException;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressIterator;
 import ghidra.program.model.address.AddressSetView;
@@ -98,9 +103,19 @@ public class ExportGraph extends GhidraScript {
                 }
             }
         }
+        if (monitor.isCancelled()) {
+            throw new CancelledException("ExportGraph cancelled before write");
+        }
 
-        try (BufferedWriter w = new BufferedWriter(
-                new OutputStreamWriter(new FileOutputStream(outPath), StandardCharsets.UTF_8), 1 << 20)) {
+        Path outFile = Paths.get(outPath).toAbsolutePath().normalize();
+        Path parentDir = outFile.getParent();
+        if (parentDir != null) {
+            Files.createDirectories(parentDir);
+        }
+        Path tmpFile = Files.createTempFile(parentDir != null ? parentDir : Paths.get(".").toAbsolutePath(), ".export_graph_", ".tmp");
+        try {
+            try (BufferedWriter w = new BufferedWriter(
+                    new OutputStreamWriter(Files.newOutputStream(tmpFile), StandardCharsets.UTF_8), 1 << 20)) {
 
             w.write("{\n");
             w.write("  \"program\": {\n");
@@ -449,6 +464,22 @@ public class ExportGraph extends GhidraScript {
             }
             w.write("\n  ]\n");
             w.write("}\n");
+            }
+            if (monitor.isCancelled()) {
+                throw new CancelledException("ExportGraph cancelled before completion");
+            }
+            try {
+                Files.move(tmpFile, outFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmpFile, outFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Throwable t) {
+            try {
+                Files.deleteIfExists(tmpFile);
+            } catch (Throwable cleanupErr) {
+                t.addSuppressed(cleanupErr);
+            }
+            throw t;
         }
 
         println("ExportGraph: wrote " + outPath);

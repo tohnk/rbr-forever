@@ -1055,6 +1055,62 @@ class ProxySafetyTests(unittest.TestCase):
                 sign_in.bearer(deadline=dl)
             self.assertEqual(refresh_calls[0], 0, "bearer started refresh after reload crossed deadline!")
 
+    def test_t2_4_3_empty_allowed_models_no_socket_bind_and_force_refresh_disk_dedup(self) -> None:
+        # 1) Empty allowed_models raises ProxyError BEFORE super().__init__ / server_bind opens a socket
+        with mock.patch.object(sp.OpenAIProxy, "server_bind", side_effect=AssertionError("must not bind socket")):
+            with self.assertRaises(sp.ProxyError):
+                sp.OpenAIProxy(
+                    allowed_models=(),
+                    credential=sp.StaticKey(SECRET_KEY),
+                    log_path=Path(self.tmp.name) / "empty_models.jsonl",
+                )
+
+        # 2) force_refresh(failed_token=OLD) skips refresh_fn if disk reload already yields a fresh different token,
+        #    but still refreshes if disk reload yields an expiring token.
+        now_sec = 1_800_000_000.0
+        export_calls = [0]
+        refresh_calls = [0]
+
+        def rotating_export() -> list[dict]:
+            export_calls[0] += 1
+            if export_calls[0] == 1:
+                tok, exp = OAUTH_ACCESS_1, int((now_sec + 7200) * 1000)
+            elif export_calls[0] == 2:
+                tok, exp = OAUTH_ACCESS_2, int((now_sec + 7200) * 1000)
+            else:
+                tok, exp = OAUTH_ACCESS_1, int((now_sec + 10) * 1000)
+            return [
+                {
+                    "id": "cred_disk",
+                    "integrationID": "openai",
+                    "active": True,
+                    "value": {
+                        "type": "oauth",
+                        "refresh": OAUTH_REFRESH_1,
+                        "access": tok,
+                        "expires": exp,
+                    },
+                }
+            ]
+
+        sign_in = sp.OpenAISignIn(
+            Path(self.tmp.name) / "auth_t243",
+            export_fn=rotating_export,
+            refresh_fn=lambda _v: (
+                refresh_calls.__setitem__(0, refresh_calls[0] + 1)
+                or {"access_token": "refreshed_after_expiring_disk_tok", "expires_in": 3600}
+            ),
+            persist_fn=lambda _c, _v: None,
+            clock=lambda: now_sec,
+        )
+        self.assertEqual(sign_in.bearer(), OAUTH_ACCESS_1)
+        got = sign_in.force_refresh(failed_token=OAUTH_ACCESS_1)
+        self.assertEqual(got, OAUTH_ACCESS_2)
+        self.assertEqual(refresh_calls[0], 0, "force_refresh called refresh_fn despite fresh rotated disk token!")
+        got_expiring = sign_in.force_refresh(failed_token=OAUTH_ACCESS_2)
+        self.assertEqual(got_expiring, "refreshed_after_expiring_disk_tok")
+        self.assertEqual(refresh_calls[0], 1, "force_refresh must still refresh if rotated disk token is near expiry")
+
 
 if __name__ == "__main__":
     unittest.main()

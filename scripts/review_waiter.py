@@ -66,6 +66,14 @@ def pid_alive(pid: int) -> bool:
         return err.errno == errno.EPERM
 
 
+def _safe_entry_id(val: Any) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return 0
+
+
 def find_job(
     state_dir: Path,
     conversation_id: str,
@@ -94,7 +102,7 @@ def find_job(
         active = [j for j in matches if j.get("state") in ("queued", "running")]
         if active:
             matches = active
-    return max(matches, key=lambda j: (int(j.get("entry_id") or 0), str(j.get("created_at") or "")))
+    return max(matches, key=lambda j: (_safe_entry_id(j.get("entry_id")), str(j.get("created_at") or "")))
 
 
 def _classify_terminal(job: dict[str, Any] | None, bound_entry: int, short_id: str) -> tuple[int, str] | None:
@@ -145,8 +153,13 @@ def wait_for_review(
         )
 
     initial_job = find_job(sdir, conv_id, entry=entry, job_id=job_id)
-    while initial_job is None and (clock() - started).total_seconds() < wait_job_grace:
-        sleep(min(poll, 2.0))
+    initial_limit = min(wait_job_grace, timeout)
+    while initial_job is None:
+        elapsed = (clock() - started).total_seconds()
+        if elapsed >= initial_limit:
+            break
+        remaining = initial_limit - elapsed
+        sleep(min(poll, 2.0, remaining))
         cfg = read_json(sdir / "config.json")
         if not isinstance(cfg, dict) or cfg.get("enabled") is not True or cfg.get("conversation_id") != conv_id:
             return 4, (
@@ -157,10 +170,15 @@ def wait_for_review(
 
     if initial_job is None:
         target = f"handoff #{entry}" if entry is not None else "any active handoff"
+        if timeout < wait_job_grace and (clock() - started).total_seconds() >= timeout:
+            return 5, (
+                f"NOTIFY: waiter timed out after {int(timeout)}s waiting for {target}; "
+                "notify the user and end the turn."
+            )
         return 4, f"NOTIFY: no review job found for {target}; notify the user and end the turn."
 
     bound_id = str(initial_job.get("job_id") or "")
-    bound_entry = int(initial_job.get("entry_id") or 0)
+    bound_entry = _safe_entry_id(initial_job.get("entry_id"))
     short_id = bound_id[:12]
     first_dead_at: datetime.datetime | None = None
     first_no_pid_at: datetime.datetime | None = None

@@ -1168,7 +1168,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                     self.assertTrue(observed[0]["seatbelt_eperm"])
                     self.assertTrue(observed[1]["seatbelt_eperm"])
 
-                # Also confirm sandboxed_server() cleans up run_dir if subprocess.Popen fails
+                # Also confirm sandboxed_server() cleans up run_dir if subprocess.Popen fails (T2-4.6: pin free_port)
                 with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
                     clean_cfg = self.mod.build_sandbox_config(allow_copy_or_warm=False)
                 cfg_file = t / "opencode.jsonc"
@@ -1178,12 +1178,491 @@ class OpencodeSandboxTests(unittest.TestCase):
                     mock.patch.object(self.mod, "SANDBOX_CONFIG_JSONC", cfg_file),
                     mock.patch.object(self.mod, "RECOVERY_INDEX_DB", t / "absent.sqlite"),
                     mock.patch.object(self.mod, "_ensure_no_data_home_credentials"),
-                    mock.patch.object(self.mod.subprocess, "Popen", side_effect=OSError("spawn fail")),
+                    mock.patch.object(self.mod, "free_port", return_value=45678),
+                    mock.patch.object(self.mod.subprocess, "Popen", side_effect=OSError("spawn fail")) as mock_popen,
                 ):
                     with self.assertRaises(OSError):
                         with self.mod.sandboxed_server():
                             pass
+                    mock_popen.assert_called_once()
                 self.assertEqual(set(fake_runtime.iterdir()), before_runs)
+
+    def test_t2_1_t2_5_quarantined_knowledge_and_headless_tool_denies(self) -> None:
+        import copy
+        import subprocess
+        import sys
+        import tempfile
+
+        with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
+            cfg = self.mod.build_sandbox_config(allow_copy_or_warm=False)
+        self.assertTrue(self.mod._sandbox_config_is_clean(cfg))
+
+        # 1) Removing any quarantined knowledge JSONL read deny fails _sandbox_config_is_clean()
+        for rel in self.mod.QUARANTINED_KNOWLEDGE_FILES:
+            stale = copy.deepcopy(cfg)
+            stale["permissions"] = [
+                p for p in stale["permissions"] if not (p.get("action") == "read" and p.get("resource") == rel.as_posix())
+            ]
+            self.assertFalse(self.mod._sandbox_config_is_clean(stale), f"missing read deny for {rel} must fail validation")
+
+        # 2) Removing any headless tool deny (websearch/webfetch/question) fails _sandbox_config_is_clean()
+        for action in ("websearch", "webfetch", "question"):
+            stale = copy.deepcopy(cfg)
+            stale["permissions"] = [
+                p for p in stale["permissions"] if not (p.get("action") == action and p.get("effect") == "deny")
+            ]
+            self.assertFalse(self.mod._sandbox_config_is_clean(stale), f"missing {action} deny must fail validation")
+
+        # 3) All 3 Seatbelt profile kinds deny all 3 knowledge files in Rule 3 for BOTH worktree & main checkout
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(os.path.realpath(tmp))
+            fake_main = t / "main_repo"
+            client_dir = t / "client"
+            client_dir.mkdir()
+            with mock.patch.object(
+                self.mod,
+                "_worktree_git_context",
+                return_value=(fake_main / ".git", fake_main, t),
+            ):
+                profiles = {
+                    "default": self.mod.build_seatbelt_profile(),
+                    "server": self.mod.build_seatbelt_profile(server_port=45001, proxy_port=45002, cfg=cfg),
+                    "client": self.mod.build_seatbelt_profile(server_port=45001, client_write_dir=client_dir, cfg={}),
+                }
+            for kind, ptext in profiles.items():
+                rule3 = ptext.split(";; 3. Final hard quarantine", 1)[1].split(";; 4.", 1)[0]
+                for rel in self.mod.QUARANTINED_KNOWLEDGE_FILES:
+                    self.assertIn(f"(literal {self.mod.sb_escape(self.mod.REPO_ROOT / rel)})", rule3, f"{kind}: {rel}")
+                    self.assertIn(f"(literal {self.mod.sb_escape(fake_main / rel)})", rule3, f"{kind} main: {rel}")
+
+            # Live Seatbelt enforcement on unsandboxed host
+            if Path(self.mod.SANDBOX_EXEC_BIN).is_file():
+                probe_nest = subprocess.run(
+                    [self.mod.SANDBOX_EXEC_BIN, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                    capture_output=True,
+                )
+                if probe_nest.returncode == 0:
+                    sb = t / "t2_1.sb"
+                    sb.write_text(self.mod.build_seatbelt_profile(), encoding="utf-8")
+                    for rel in self.mod.QUARANTINED_KNOWLEDGE_FILES:
+                        target = self.mod.REPO_ROOT / rel
+                        if not target.is_file():
+                            continue
+                        chk = subprocess.run(
+                            [
+                                self.mod.SANDBOX_EXEC_BIN,
+                                "-f",
+                                str(sb),
+                                sys.executable,
+                                "-c",
+                                "import errno, sys\ntry:\n open(sys.argv[1], 'rb').read(16)\n sys.exit(9)\nexcept PermissionError as e:\n sys.exit(0 if e.errno == errno.EPERM else 8)\n",
+                                str(target),
+                            ],
+                            capture_output=True,
+                        )
+                        self.assertEqual(chk.returncode, 0, f"Seatbelt allowed reading {rel}! rc={chk.returncode}")
+
+    def test_t2_2_mcp_extra_read_paths_validates_enabled_rea_only(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(os.path.realpath(tmp))
+            # Build a fake Ghidra & fake JDK dir and patch _MCP_DENY_TMP_SUBTREES so positive control works anywhere
+            good_ghidra = t / "ghidra_12"
+            (good_ghidra / "support").mkdir(parents=True)
+            (good_ghidra / "support" / "analyzeHeadless").write_text("#!/bin/sh\n", encoding="utf-8")
+            good_jdk = t / "jdk21"
+            (good_jdk / "bin").mkdir(parents=True)
+            (good_jdk / "bin" / "java").write_text("#!/bin/sh\n", encoding="utf-8")
+            plain_dir = t / "not_a_tool_dir"
+            plain_dir.mkdir()
+            reg_file = t / "regular.txt"
+            reg_file.write_text("hi\n", encoding="utf-8")
+
+            # 1) Unpatched: broad roots, sensitive $HOME subdirs, /private/tmp, /private/var/folders, regular files all rejected
+            for bad in (
+                "/",
+                str(self.mod.HOME_DIR),
+                str(self.mod.HOME_DIR / ".ssh"),
+                str(self.mod.HOME_DIR / ".config"),
+                str(self.mod.REPO_ROOT),
+                str(self.mod.REPO_ROOT.parent),
+                "/private/tmp",
+                str(reg_file),
+                "relative/path",
+            ):
+                self.assertIsNone(self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", bad, require_exists=False), bad)
+                self.assertIsNone(self.mod._validate_mcp_tool_dir("JAVA_HOME", bad, require_exists=False), bad)
+
+            # 2) Existing dir without tool marker rejected; valid Ghidra/JDK dirs accepted (with isolated fake workspace/temp roots)
+            fake_home = t / "home"
+            fake_ws = t / "ws"
+            fake_repo = fake_ws / "repo"
+            fake_sb = fake_repo / "out" / "opencode-sandbox"
+            fake_home.mkdir()
+            fake_sb.mkdir(parents=True)
+            with (
+                mock.patch.object(self.mod, "_MCP_DENY_TMP_SUBTREES", ()),
+                mock.patch.object(self.mod, "HOME_DIR", fake_home),
+                mock.patch.object(self.mod, "REPO_ROOT", fake_repo),
+                mock.patch.object(self.mod, "SANDBOX_ROOT", fake_sb),
+                mock.patch.object(self.mod, "AUTH_HOME", fake_sb / "auth"),
+                mock.patch.object(self.mod, "HOST_STATE_DIR", fake_sb / "host-state"),
+                mock.patch.object(self.mod, "PROXY_LOGS_DIR", fake_sb / "proxy-logs"),
+                mock.patch.object(self.mod, "_worktree_git_context", return_value=(fake_repo / ".git", None, fake_ws)),
+            ):
+                self.assertIsNone(self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(plain_dir), require_exists=True))
+                self.assertIsNone(self.mod._validate_mcp_tool_dir("JAVA_HOME", str(plain_dir), require_exists=True))
+                self.assertIsNone(self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(reg_file), require_exists=False))
+                self.assertEqual(
+                    self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(good_ghidra), require_exists=True),
+                    good_ghidra,
+                )
+                self.assertEqual(
+                    self.mod._validate_mcp_tool_dir("JAVA_HOME", str(good_jdk), require_exists=True),
+                    good_jdk,
+                )
+
+                # Disabled REA server and non-rea servers MUST NOT emit extra read paths
+                disabled_cfg = {
+                    "mcp": {
+                        "servers": {
+                            "rea": {"enabled": False, "environment": {"GHIDRA_INSTALL_DIR": str(good_ghidra)}},
+                            "other": {"enabled": True, "environment": {"JAVA_HOME": str(good_jdk)}},
+                        }
+                    }
+                }
+                self.assertEqual(self.mod._mcp_extra_read_paths(disabled_cfg), [])
+
+                # Enabled REA emits ONLY validated paths
+                enabled_cfg = {
+                    "mcp": {
+                        "servers": {
+                            "rea": {
+                                "enabled": True,
+                                "environment": {
+                                    "GHIDRA_INSTALL_DIR": str(good_ghidra),
+                                    "JAVA_HOME": str(good_jdk),
+                                },
+                            }
+                        }
+                    }
+                }
+                self.assertEqual(self.mod._mcp_extra_read_paths(enabled_cfg), [good_ghidra, good_jdk])
+
+                # Client profile (client_write_dir set) omits MCP extra read paths; server profile includes them
+                client_dir = t / "client"
+                client_dir.mkdir()
+                srv_prof = self.mod.build_seatbelt_profile(server_port=45001, cfg=enabled_cfg)
+                cli_prof = self.mod.build_seatbelt_profile(server_port=45001, client_write_dir=client_dir, cfg=enabled_cfg)
+                self.assertIn(f"(subpath {self.mod.sb_escape(good_ghidra)})", srv_prof)
+                self.assertNotIn(f"(subpath {self.mod.sb_escape(good_ghidra)})", cli_prof)
+
+                # _sanitize_sandbox_mcp strips unsafe paths while keeping valid ones
+                san = self.mod._sanitize_sandbox_mcp(
+                    {
+                        "servers": {
+                            "rea": {
+                                "type": "local",
+                                "command": ["/usr/bin/true"],
+                                "environment": {
+                                    "GHIDRA_INSTALL_DIR": str(fake_home),
+                                    "JAVA_HOME": str(good_jdk),
+                                },
+                            }
+                        }
+                    },
+                    allow_copy_or_warm=False,
+                )
+                assert san is not None
+                self.assertEqual(san["servers"]["rea"]["environment"], {"JAVA_HOME": str(good_jdk)})
+
+            # _sandbox_config_is_clean rejects persisted enabled REA with unsafe GHIDRA_INSTALL_DIR
+            with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
+                base = self.mod.build_sandbox_config(allow_copy_or_warm=False)
+            bad_persisted = {
+                **base,
+                "mcp": {
+                    "servers": {
+                        "rea": {
+                            "type": "local",
+                            "command": ["/usr/bin/true"],
+                            "enabled": True,
+                            "environment": {"GHIDRA_INSTALL_DIR": str(self.mod.HOME_DIR)},
+                        }
+                    }
+                },
+            }
+            self.assertFalse(self.mod._sandbox_config_is_clean(bad_persisted))
+
+    def test_t2_3_migrate_legacy_auth_symlink_empty_fastpath_and_confined_export(self) -> None:
+        import json
+        import sqlite3
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(os.path.realpath(tmp))
+            fake_data = t / "data"
+            fake_host = t / "host-state"
+            fake_auth = t / "auth"
+            fake_data.mkdir()
+            fake_host.mkdir()
+            fake_auth.mkdir()
+
+            def _patches():
+                return (
+                    mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                    mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host),
+                    mock.patch.object(self.mod, "AUTH_HOME", fake_auth),
+                    mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", fake_host / ".legacy_scrub_pending"),
+                    mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", fake_host / ".data_home_verified_clean"),
+                    mock.patch.object(self.mod, "ensure_dirs"),
+                )
+
+            # 1) Empty store fast path: ZERO subprocesses launched, verified-clean marker written
+            calls: list[list[str]] = []
+            with (
+                _patches()[0],
+                _patches()[1],
+                _patches()[2],
+                _patches()[3],
+                _patches()[4],
+                _patches()[5],
+                mock.patch.object(self.mod.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
+            ):
+                rc_empty = self.mod._migrate_legacy_auth()
+            self.assertEqual(rc_empty, 0)
+            self.assertEqual(calls, [])
+            self.assertEqual((fake_host / ".data_home_verified_clean").read_text(encoding="utf-8").strip(), "empty")
+
+            # 2) Symlinked opencode/ dir, opencode.db, and opencode.db-wal MUST fail closed BEFORE any SQLite open or subprocess
+            outside = t / "outside.db"
+            c_out = sqlite3.connect(str(outside))
+            c_out.execute("CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT)")
+            c_out.execute("INSERT INTO credential VALUES ('1', 'openai', '{}')")
+            c_out.commit()
+            c_out.close()
+
+            oc_dir = fake_data / "opencode"
+            oc_dir.mkdir()
+            db_link = oc_dir / "opencode.db"
+            db_link.symlink_to(outside)
+            with (
+                _patches()[0],
+                _patches()[1],
+                _patches()[2],
+                _patches()[3],
+                _patches()[4],
+                _patches()[5],
+                mock.patch.object(self.mod.subprocess, "run", side_effect=AssertionError("must not invoke subprocess on symlink")),
+            ):
+                self.assertEqual(self.mod._migrate_legacy_auth(), 1)
+            db_link.unlink()
+
+            # Real DB + symlinked -wal also refused
+            real_db = oc_dir / "opencode.db"
+            c_real = sqlite3.connect(str(real_db))
+            c_real.execute("CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT)")
+            c_real.execute("INSERT INTO credential VALUES ('c1', 'openai', '{\"type\":\"oauth\"}')")
+            c_real.commit()
+            c_real.close()
+            wal_link = Path(f"{real_db}-wal")
+            wal_link.symlink_to(outside)
+            with (
+                _patches()[0],
+                _patches()[1],
+                _patches()[2],
+                _patches()[3],
+                _patches()[4],
+                _patches()[5],
+                mock.patch.object(self.mod.subprocess, "run", side_effect=AssertionError("must not invoke subprocess on symlink WAL")),
+            ):
+                self.assertEqual(self.mod._migrate_legacy_auth(), 1)
+            wal_link.unlink()
+
+            # 3) Real DB runs preflight (zero-net) + port-pinned serve & export via sandbox-exec with isolated mig_env
+            recorded_runs: list[tuple[list[str], dict[str, str]]] = []
+            recorded_popens: list[tuple[list[str], dict[str, str]]] = []
+            captured_profiles: dict[str, str] = {}
+
+            class _FakeMigProc:
+                pid = 424242
+                returncode = None
+
+                def poll(self):
+                    return None
+
+            class _FakeConn:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            def fake_popen(cmd: list[str], **kw):
+                env = dict(kw.get("env") or {})
+                recorded_popens.append((list(cmd), env))
+                captured_profiles["export"] = Path(cmd[2]).read_text(encoding="utf-8")
+                return _FakeMigProc()
+
+            def fake_run(cmd: list[str], **kw):
+                env = dict(kw.get("env") or {})
+                recorded_runs.append((list(cmd), env))
+                if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "sqlite3" in " ".join(cmd):
+                    captured_profiles["preflight"] = Path(cmd[2]).read_text(encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"others": [], "openai_count": 1}), stderr="")
+                if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
+                    self.assertIn("--server", cmd)
+                    self.assertIn("http://127.0.0.1:45678", cmd)
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps([{"id": "c1", "integrationID": "openai", "active": True, "value": {"type": "oauth"}}]),
+                        stderr="",
+                    )
+                if "import" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+            with (
+                _patches()[0],
+                _patches()[1],
+                _patches()[2],
+                _patches()[3],
+                _patches()[4],
+                _patches()[5],
+                mock.patch.object(self.mod, "free_port", return_value=45678),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
+                mock.patch.object(self.mod, "_stop_process_group") as mock_stop,
+                mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run),
+            ):
+                rc_mig = self.mod._migrate_legacy_auth()
+            self.assertEqual(rc_mig, 0)
+            self.assertEqual(len(recorded_popens), 1)
+            self.assertEqual(len(recorded_runs), 3)
+            mock_stop.assert_called_once()
+            # Preflight, serve, and export MUST all be confined in sandbox-exec with mig_dir env under HOST_STATE_DIR
+            for cmd, env in [*recorded_popens, *recorded_runs[:2]]:
+                self.assertEqual(cmd[0], self.mod.SANDBOX_EXEC_BIN)
+                self.assertEqual(cmd[1], "-f")
+                self.assertTrue(Path(cmd[2]).is_relative_to(fake_host / "migrate-tmp"))
+                self.assertTrue(Path(env["HOME"]).is_relative_to(fake_host / "migrate-tmp"))
+                self.assertTrue(Path(env["XDG_DATA_HOME"]).is_relative_to(fake_host / "migrate-tmp"))
+                self.assertTrue(Path(env["TMPDIR"]).is_relative_to(fake_host / "migrate-tmp"))
+                self.assertNotIn(str(self.mod.SANDBOX_HOME), env["HOME"])
+                self.assertNotIn(str(fake_data), env["XDG_DATA_HOME"])
+            # Preflight profile allows ZERO network; export profile pins ONLY localhost:45678
+            self.assertIn("(deny network-outbound network-bind network-inbound)", captured_profiles["preflight"])
+            self.assertNotIn("(allow network-", captured_profiles["preflight"])
+            self.assertIn('(allow network-bind network-inbound (local ip "localhost:45678"))', captured_profiles["export"])
+            self.assertIn('(allow network-outbound (remote ip "localhost:45678"))', captured_profiles["export"])
+            # Migration temp dir MUST be cleaned up in finally
+            self.assertEqual(list((fake_host / "migrate-tmp").iterdir()), [])
+            # Migration Seatbelt profile denies HOME_DIR, REPO_ROOT, DATA_HOME, AUTH_HOME
+            mprof = self.mod.build_migration_seatbelt_profile(fake_host / "migrate-tmp" / "mig_sample")
+            self.assertIn("(deny network-outbound network-bind network-inbound)", mprof)
+            self.assertIn(f"(subpath {self.mod.sb_escape(self.mod.DATA_HOME)})", mprof)
+            self.assertIn(f"(subpath {self.mod.sb_escape(self.mod.AUTH_HOME)})", mprof)
+
+    def test_t2_4_4_cmd_ask_bounds_and_validates_session_id(self) -> None:
+        import argparse
+        import contextlib
+        import json
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(os.path.realpath(tmp))
+            fake_state = t / "state"
+            fake_host = t / "host-state"
+            fake_data = t / "data"
+            fake_replies = t / "replies"
+            fake_logs = t / "proxy-logs"
+            for d in (fake_state, fake_host, fake_data, fake_replies, fake_logs):
+                d.mkdir()
+            (fake_host / ".state_v2_ready").write_text("1\n", encoding="utf-8")
+            prompt = t / "prompt.md"
+            prompt.write_text("review\n", encoding="utf-8")
+            good_kf = t / "good.key"
+            good_kf.write_text("sk-test-valid-key-123456\n", encoding="utf-8")
+            os.chmod(good_kf, 0o600)
+
+            class DummyProxy:
+                def __init__(self, **_kw):
+                    self.port = 45678
+
+                def serve_forever(self):
+                    pass
+
+                def shutdown(self):
+                    pass
+
+                def server_close(self):
+                    pass
+
+                def summary(self):
+                    return {
+                        "forwarded": 1,
+                        "refused": 0,
+                        "failed": 0,
+                        "masked": 0,
+                        "tokens": {},
+                        "auth_expired": False,
+                    }
+
+            @contextlib.contextmanager
+            def dummy_server(**_kw):
+                yield "http://127.0.0.1:45679", {}, t / "client.sb"
+
+            # 1) Leading '-' and 255-byte sessionID from stdout MUST be rejected (not written to ACTIVE_SESSION_FILE)
+            #    and reply files + result_json MUST succeed without ENAMETOOLONG!
+            for bad_sid in ("--evil-flag", "s" * 255):
+                rj = t / f"result_{len(bad_sid)}.json"
+                stdout_json = (
+                    json.dumps({"sessionID": bad_sid, "type": "text", "part": {"text": "ok reply"}}) + "\n"
+                )
+                ns = argparse.Namespace(
+                    prompt_file=str(prompt),
+                    session=None,
+                    new=True,
+                    model="openai/gpt-6.2-sol#max",
+                    title=None,
+                    thinking=False,
+                    max_requests=10,
+                    max_tokens=1000,
+                    max_hours=1.0,
+                    result_json=str(rj),
+                )
+                with (
+                    mock.patch.object(self.mod, "REPO_ROOT", t),
+                    mock.patch.object(self.mod, "STATE_HOME", fake_state),
+                    mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host),
+                    mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                    mock.patch.object(self.mod, "REPLIES_DIR", fake_replies),
+                    mock.patch.object(self.mod, "PROXY_LOGS_DIR", fake_logs),
+                    mock.patch.object(self.mod, "ACTIVE_SESSION_FILE", fake_host / "active_session"),
+                    mock.patch.object(self.mod, "HOST_STATE_MIGRATED_MARKER", fake_host / ".state_v2_ready"),
+                    mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", fake_host / ".legacy_scrub_pending"),
+                    mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", fake_host / ".data_home_verified_clean"),
+                    mock.patch.object(self.mod, "prepare_sandbox"),
+                    mock.patch.object(self.mod.sandbox_proxy, "OpenAIProxy", DummyProxy),
+                    mock.patch.object(self.mod, "sandboxed_server", dummy_server),
+                    mock.patch.object(
+                        self.mod,
+                        "run_in_seatbelt",
+                        return_value=subprocess.CompletedProcess(["opencode"], 0, stdout=stdout_json, stderr=""),
+                    ),
+                    mock.patch.dict(os.environ, {"RBR_SANDBOX_OPENAI_KEY_FILE": str(good_kf)}),
+                ):
+                    rc = self.mod.cmd_ask(ns)
+                self.assertEqual(rc, 0)
+                self.assertFalse((fake_host / "active_session").exists(), f"bad_sid {bad_sid!r} must not persist")
+                res = json.loads(rj.read_text(encoding="utf-8"))
+                self.assertEqual(res["session_id"], "unknown")
+                self.assertTrue((t / res["reply_file"]).is_file())
 
 
 if __name__ == "__main__":

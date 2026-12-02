@@ -82,6 +82,12 @@ HOST_STATE_MIGRATED_MARKER = HOST_STATE_DIR / ".state_v2_ready"
 LEGACY_SCRUB_PENDING_FILE = HOST_STATE_DIR / ".legacy_scrub_pending"
 DATA_HOME_VERIFIED_CLEAN_FILE = HOST_STATE_DIR / ".data_home_verified_clean"
 RECOVERY_INDEX_DB = REPO_ROOT / "analysis" / "recovery" / "index.sqlite"
+QUARANTINED_KNOWLEDGE_FILES = (
+    Path("analysis") / "knowledge" / "subsystems.jsonl",
+    Path("analysis") / "knowledge" / "claims.jsonl",
+    Path("analysis") / "knowledge" / "gaps.jsonl",
+)
+_VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
 DEFAULT_MODEL = "openai/gpt-6.2-sol#max"
 
 HOME_DIR = Path(os.path.realpath(Path.home()))
@@ -517,29 +523,137 @@ def _rewrite_mcp_for_offline(
     return out
 
 
-def _mcp_extra_read_paths() -> list[Path]:
-    """Extract read-only tool directories (e.g. GHIDRA_INSTALL_DIR, JAVA_HOME) from sandbox config."""
-    extras: list[Path] = []
-    if not SANDBOX_CONFIG_JSONC.is_file():
-        return extras
+_SENSITIVE_HOME_SUBDIRS = (
+    ".ssh",
+    ".config",
+    ".local",
+    ".cache",
+    ".cargo",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".npm",
+    ".netrc",
+    ".gemini",
+    ".claude",
+    ".codex",
+    ".opencode",
+    ".Trash",
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Library",
+)
+_MCP_DENY_TMP_SUBTREES = (
+    Path("/private/tmp"),
+    Path("/private/var/folders"),
+    Path("/tmp"),
+    Path("/var/folders"),
+)
+
+
+def _validate_mcp_tool_dir(
+    key: str,
+    raw_val: Any,
+    *,
+    require_exists: bool = True,
+) -> Path | None:
+    """Validate an MCP tool installation directory (`GHIDRA_INSTALL_DIR` / `JAVA_HOME`).
+
+    Rejects relative paths, broad roots/ancestors of `$HOME` or workspaces, shared temp dirs,
+    sensitive `$HOME` subtrees, regular files, and existing directories lacking the expected
+    tool installation marker.
+    """
+    if key not in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+        return None
+    if not isinstance(raw_val, str):
+        return None
+    s = raw_val.strip()
+    if not s:
+        return None
+    raw_path = Path(s)
+    if not raw_path.is_absolute():
+        return None
     try:
-        cfg = json.loads(SANDBOX_CONFIG_JSONC.read_text(encoding="utf-8"))
-        servers = (cfg.get("mcp") or {}).get("servers") or {}
-        if isinstance(servers, dict):
-            for srv in servers.values():
-                if not isinstance(srv, dict):
-                    continue
-                env = srv.get("environment") or srv.get("env") or {}
-                if not isinstance(env, dict):
-                    continue
-                for key in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
-                    val = env.get(key)
-                    if isinstance(val, str) and val.strip():
-                        p = Path(os.path.realpath(val.strip()))
-                        if p.exists() and p not in extras:
-                            extras.append(p)
-    except Exception:
-        pass
+        p = Path(os.path.realpath(s))
+    except OSError:
+        return None
+    if p == Path("/"):
+        return None
+
+    _git_common, main_repo_root, neighbours_dir = _worktree_git_context()
+    repo_parent = REPO_ROOT.parent.resolve()
+    protected_roots = [HOME_DIR, neighbours_dir, repo_parent, REPO_ROOT]
+    if main_repo_root is not None:
+        protected_roots.append(main_repo_root)
+    for root_p in protected_roots:
+        try:
+            if root_p.is_relative_to(p):
+                return None
+        except OSError:
+            return None
+
+    forbidden_subtrees: list[Path] = [
+        *_MCP_DENY_TMP_SUBTREES,
+        neighbours_dir,
+        REPO_ROOT,
+        SANDBOX_ROOT,
+        AUTH_HOME,
+        HOST_STATE_DIR,
+        PROXY_LOGS_DIR,
+        *(HOME_DIR / sub for sub in _SENSITIVE_HOME_SUBDIRS),
+    ]
+    if main_repo_root is not None:
+        forbidden_subtrees.append(main_repo_root)
+    for forb in forbidden_subtrees:
+        try:
+            forb_res = Path(os.path.realpath(forb))
+            if p.is_relative_to(forb) or p.is_relative_to(forb_res):
+                return None
+        except OSError:
+            return None
+
+    exists = p.exists() or p.is_symlink()
+    if not exists:
+        return None if require_exists else p
+    if not p.is_dir():
+        return None
+    if key == "GHIDRA_INSTALL_DIR":
+        if not ((p / "support" / "analyzeHeadless").is_file() or (p / "ghidraRun").is_file()):
+            return None
+    elif key == "JAVA_HOME":
+        if not (p / "bin" / "java").is_file():
+            return None
+    return p
+
+
+def _mcp_extra_read_paths(cfg: dict[str, Any] | None = None) -> list[Path]:
+    """Extract validated read-only tool directories strictly from the enabled `rea` MCP server."""
+    extras: list[Path] = []
+    if cfg is None:
+        if SANDBOX_CONFIG_JSONC.is_symlink() or not SANDBOX_CONFIG_JSONC.is_file():
+            return extras
+        try:
+            cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
+        except Exception:
+            return extras
+    if not isinstance(cfg, dict):
+        return extras
+    servers = (cfg.get("mcp") or {}).get("servers") or {}
+    if not isinstance(servers, dict):
+        return extras
+    rea = servers.get("rea")
+    if not isinstance(rea, dict) or rea.get("enabled") is False:
+        return extras
+    for env_key in ("environment", "env"):
+        env = rea.get(env_key)
+        if not isinstance(env, dict):
+            continue
+        for key in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+            validated = _validate_mcp_tool_dir(key, env.get(key), require_exists=True)
+            if validated is not None and validated not in extras:
+                extras.append(validated)
     return extras
 
 
@@ -570,7 +684,7 @@ def _sanitize_sandbox_mcp(
     allow_copy_or_warm: bool = False,
     allow_local_copy: bool = False,
 ) -> dict[str, Any] | None:
-    """Allowlist ONLY the `rea` MCP server and strip non-allowlisted/secret env vars & headers."""
+    """Allowlist ONLY the `rea` MCP server and strip non-allowlisted/secret env vars & unsafe tool paths."""
     servers = mcp_cfg.get("servers")
     if not isinstance(servers, dict):
         return None
@@ -586,13 +700,16 @@ def _sanitize_sandbox_mcp(
     for env_key in ("environment", "env"):
         raw_env = rea.get(env_key)
         if isinstance(raw_env, dict):
-            kept_env = {
-                k: v
-                for k, v in raw_env.items()
-                if isinstance(k, str)
-                and isinstance(v, str)
-                and (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k)))
-            }
+            kept_env: dict[str, str] = {}
+            for k, v in raw_env.items():
+                if not (isinstance(k, str) and isinstance(v, str)):
+                    continue
+                if not (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k))):
+                    continue
+                if k in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+                    if _validate_mcp_tool_dir(k, v, require_exists=False) is None:
+                        continue
+                kept_env[k] = v
             if kept_env:
                 clean_rea[env_key] = kept_env
     rewritten = _rewrite_mcp_for_offline(
@@ -674,8 +791,26 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
         for p in perms
         if isinstance(p, dict) and p.get("effect") == "deny" and p.get("action") == "read"
     }
-    required_denies = {"out/ref", "*rerbr*", "out/worktrees*", "out/opencode-sandbox/host-state*"}
+    required_denies = {
+        "out/ref",
+        "*rerbr*",
+        "out/worktrees*",
+        "out/opencode-sandbox/host-state*",
+        *(rel.as_posix() for rel in QUARANTINED_KNOWLEDGE_FILES),
+    }
     if not required_denies.issubset(deny_resources):
+        return False
+    deny_actions = {
+        (p.get("action"), p.get("resource"))
+        for p in perms
+        if isinstance(p, dict) and p.get("effect") == "deny"
+    }
+    required_action_denies = {
+        ("websearch", "*"),
+        ("webfetch", "*"),
+        ("question", "*"),
+    }
+    if not required_action_denies.issubset(deny_actions):
         return False
     if "mcp" in cfg:
         mcp = cfg["mcp"]
@@ -690,7 +825,8 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
                 return False
             if not set(rea.keys()).issubset({"type", "command", "enabled", "timeout", "environment", "env"}):
                 return False
-            if rea.get("enabled") is not False:
+            rea_enabled = rea.get("enabled") is not False
+            if rea_enabled:
                 resolved_rea, _rea_err = _resolve_rea_cmd(rea.get("command"), sandbox_env().get("PATH", ""))
                 if resolved_rea is None:
                     return False
@@ -704,6 +840,9 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
                             return False
                         if not (k in _REA_ALLOWED_ENV_KEYS or (k.startswith("REA_") and not _SECRET_KEY_RE.search(k))):
                             return False
+                        if rea_enabled and k in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+                            if _validate_mcp_tool_dir(k, v, require_exists=False) is None:
+                                return False
     if "providers" in cfg:
         providers = cfg["providers"]
         if not isinstance(providers, dict) or not set(providers.keys()).issubset({"openai"}):
@@ -961,6 +1100,10 @@ def build_sandbox_config(*, allow_copy_or_warm: bool = False, allow_local_copy: 
             {"action": "read", "resource": "out/opencode-sandbox/auth*", "effect": "deny"},
             {"action": "read", "resource": "out/opencode-sandbox/proxy-logs*", "effect": "deny"},
             {"action": "read", "resource": "out/opencode-sandbox/host-state*", "effect": "deny"},
+            *(
+                {"action": "read", "resource": rel.as_posix(), "effect": "deny"}
+                for rel in QUARANTINED_KNOWLEDGE_FILES
+            ),
             {
                 "action": "read",
                 "resource": "out/opencode-sandbox/data/*",
@@ -968,11 +1111,26 @@ def build_sandbox_config(*, allow_copy_or_warm: bool = False, allow_local_copy: 
             },
             {"action": "grep", "resource": "out/ref*", "effect": "deny"},
             {"action": "grep", "resource": "*rerbr*", "effect": "deny"},
+            *(
+                {"action": "grep", "resource": rel.as_posix(), "effect": "deny"}
+                for rel in QUARANTINED_KNOWLEDGE_FILES
+            ),
             {"action": "glob", "resource": "out/ref*", "effect": "deny"},
             {"action": "glob", "resource": "*rerbr*", "effect": "deny"},
+            *(
+                {"action": "glob", "resource": rel.as_posix(), "effect": "deny"}
+                for rel in QUARANTINED_KNOWLEDGE_FILES
+            ),
             {"action": "shell", "resource": "*rerbr*", "effect": "deny"},
             {"action": "shell", "resource": "*out/ref*", "effect": "deny"},
+            *(
+                {"action": "shell", "resource": f"*{rel.as_posix()}*", "effect": "deny"}
+                for rel in QUARANTINED_KNOWLEDGE_FILES
+            ),
             {"action": "external_directory", "resource": "*", "effect": "deny"},
+            {"action": "websearch", "resource": "*", "effect": "deny"},
+            {"action": "webfetch", "resource": "*", "effect": "deny"},
+            {"action": "question", "resource": "*", "effect": "deny"},
         ],
     }
 
@@ -1030,6 +1188,7 @@ def build_seatbelt_profile(
     server_port: int | None = None,
     proxy_port: int | None = None,
     client_write_dir: Path | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> str:
     """Default-deny write, sensitive-read, and network macOS Seatbelt profile.
 
@@ -1043,11 +1202,12 @@ def build_seatbelt_profile(
          `REPO_ROOT.parent`), prior reference repos, and shared temp dirs (`/private/tmp`,
          `/private/var/folders`), then explicitly re-allow only `REPO_ROOT`, `SANDBOX_ROOT`,
          git common dir (worktrees), Rust toolchain (`~/.rustup` and `~/.cargo/{registry,git,bin}`),
-         and configured MCP tool dirs (e.g. `GHIDRA_INSTALL_DIR`).
+         and validated enabled `rea` MCP tool dirs (`GHIDRA_INSTALL_DIR`, `JAVA_HOME`).
       3. Final hard quarantine (highest precedence): deny all read/write on `out/ref/` (rerbr),
-         `out/worktrees/` (and sibling/main-repo worktree auth/ref paths), quarantined `AUTH_HOME`,
-         `PROXY_LOGS_DIR`, `HOST_STATE_DIR`, host OpenCode DB/state/cache/config,
-         `~/.config/rbr-review`, and Cargo credential/config files.
+         `out/worktrees/` (and sibling/main-repo worktree auth/ref/host-state paths), quarantined
+         `AUTH_HOME`, `PROXY_LOGS_DIR`, `HOST_STATE_DIR`, working-tree
+         `analysis/knowledge/{subsystems,claims,gaps}.jsonl`, mutable `analysis/recovery/index.sqlite`,
+         host OpenCode DB/state/cache/config, `~/.config/rbr-review`, and Cargo credential/config files.
       4. Process/IPC hardening: block host escape binaries, Mach IPC bridges, and signals
          to processes outside this sandbox.
       5. Network: default-deny ALL outbound, bind, and inbound (zero DNS, zero internet,
@@ -1096,9 +1256,10 @@ def build_seatbelt_profile(
         cdir = HOME_DIR / ".cargo" / cargo_sub
         if cdir.exists():
             allow_read_subpaths.append(cdir)
-    for extra in _mcp_extra_read_paths():
-        if extra not in allow_read_subpaths:
-            allow_read_subpaths.append(extra)
+    if client_write_dir is None:
+        for extra in _mcp_extra_read_paths(cfg):
+            if extra not in allow_read_subpaths:
+                allow_read_subpaths.append(extra)
 
     quarantine_rw_subpaths = [
         REPO_ROOT / "out" / "ref",
@@ -1131,7 +1292,13 @@ def build_seatbelt_profile(
         HOME_DIR / ".cargo" / "credentials.toml",
         HOME_DIR / ".cargo" / "config",
         HOME_DIR / ".cargo" / "config.toml",
+        *(REPO_ROOT / rel for rel in QUARANTINED_KNOWLEDGE_FILES),
     ]
+    if main_repo_root is not None:
+        for rel in QUARANTINED_KNOWLEDGE_FILES:
+            main_k = main_repo_root / rel
+            if main_k not in quarantine_rw_literals:
+                quarantine_rw_literals.append(main_k)
     quarantine_rw_regexes: list[str] = [
         # Always quarantine mutable canonical `analysis/recovery/index.sqlite`, staging `.tmp`, and all sidecars.
         # Sandboxed runs read only a per-run host-owned verified snapshot exposed via `RBR_RECOVERY_DB`.
@@ -1198,6 +1365,100 @@ def build_seatbelt_profile(
         lines.append(f"(allow network-outbound {targets})")
     if client_write_dir is None and isinstance(server_port, int) and server_port > 0:
         lines.append(f'(allow network-bind network-inbound (local ip "localhost:{server_port}"))')
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_migration_seatbelt_profile(mig_dir: Path, *, server_port: int | None = None) -> str:
+    """Dedicated Seatbelt profile for `auth migrate-legacy` preflight & export.
+
+    Confines legacy SQLite inspection and `opencode auth export` strictly to an isolated
+    host-owned `mig_dir` copy (zero writes outside `mig_dir` + `/dev`, zero reads of `$HOME`,
+    `REPO_ROOT`, `SANDBOX_ROOT`, `DATA_HOME`, `AUTH_HOME`, or host temp dirs). Network is
+    strictly denied (`server_port=None`) or pinned solely to `localhost:<server_port>`.
+    """
+    _git_common, main_repo_root, neighbours_dir = _worktree_git_context()
+    mig_res = Path(os.path.realpath(mig_dir))
+    deny_read_subpaths: list[Path] = [
+        HOME_DIR,
+        neighbours_dir,
+        REPO_ROOT,
+        SANDBOX_ROOT,
+        Path("/Volumes/Extreme/opencode"),
+        Path("/private/tmp"),
+        Path("/private/var/folders"),
+    ]
+    repo_parent = REPO_ROOT.parent.resolve()
+    if repo_parent != Path("/") and repo_parent not in deny_read_subpaths:
+        deny_read_subpaths.append(repo_parent)
+    if main_repo_root is not None and main_repo_root not in deny_read_subpaths:
+        deny_read_subpaths.append(main_repo_root)
+    deny_read_subpaths = list(dict.fromkeys(deny_read_subpaths))
+
+    quarantine_rw_subpaths = list(
+        dict.fromkeys(
+            [
+                REPO_ROOT / "out" / "ref",
+                AUTH_HOME,
+                PROXY_LOGS_DIR,
+                DATA_HOME,
+                STATE_HOME,
+                CACHE_HOME,
+                TMP_DIR,
+                SANDBOX_HOME,
+                SANDBOX_CARGO_HOME,
+                HOME_DIR / ".local" / "share" / "opencode",
+                HOME_DIR / ".local" / "state" / "opencode",
+                HOME_DIR / ".cache" / "opencode",
+                GLOBAL_CONFIG_DIR,
+                HOME_DIR / ".config" / "rbr-review",
+            ]
+        )
+    )
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "",
+        ";; 1. Default-deny writes everywhere except isolated migration dir and /dev",
+        "(deny file-write*)",
+        "(allow file-write*",
+        f"  (subpath {sb_escape(mig_res)})",
+        '  (regex #"^/dev/")',
+        ")",
+        "",
+        ";; 2. Deny reads of real $HOME, repo, sandbox dirs, and shared temp; allow only isolated migration dir",
+        "(deny file-read-data file-read-xattr",
+    ]
+    for p in deny_read_subpaths:
+        lines.append(f"  (subpath {sb_escape(p)})")
+    lines.append(")")
+    lines.append("(allow file-read-data file-read-xattr")
+    lines.append(f"  (subpath {sb_escape(mig_res)})")
+    lines.append(")")
+    lines.append("")
+    lines.append(";; 3. Hard quarantine on sandbox/host secrets and untrusted sandbox-writable dirs")
+    lines.append("(deny file-read* file-read-data file-read-xattr file-write*")
+    for p in quarantine_rw_subpaths:
+        lines.append(f"  (subpath {sb_escape(p)})")
+    lines.append(")")
+    lines.append("")
+    lines.append(";; 4. Block host escape binaries, Mach IPC bridges, and cross-sandbox signals")
+    lines.append("(deny process-exec")
+    for prog in BLOCKED_PROGRAMS:
+        lines.append(f"  (literal {sb_escape(prog)})")
+    lines.append(")")
+    lines.append("(deny mach-lookup")
+    for svc in BLOCKED_SERVICES:
+        lines.append(f"  (global-name {sb_escape(svc)})")
+    lines.append(")")
+    lines.append("(deny signal)")
+    lines.append("(allow signal (target same-sandbox))")
+    lines.append("")
+    lines.append(";; 5. Network: strictly zero network, or pinned solely to one ephemeral migration localhost port")
+    lines.append("(deny network-outbound network-bind network-inbound)")
+    if isinstance(server_port, int) and server_port > 0:
+        lines.append(f'(allow network-bind network-inbound (local ip "localhost:{server_port}"))')
+        lines.append(f'(allow network-outbound (remote ip "localhost:{server_port}"))')
     lines.append("")
     return "\n".join(lines)
 
@@ -1307,8 +1568,10 @@ def sandbox_env(
     if recovery_snapshot is not None:
         env["RBR_RECOVERY_DB"] = str(recovery_snapshot)
     java_home = os.environ.get("JAVA_HOME")
-    if java_home and Path(java_home).is_dir() and not Path(java_home).resolve().is_relative_to(HOME_DIR):
-        env["JAVA_HOME"] = java_home
+    if java_home:
+        validated_java = _validate_mcp_tool_dir("JAVA_HOME", java_home, require_exists=True)
+        if validated_java is not None:
+            env["JAVA_HOME"] = str(validated_java)
     return env
 
 
@@ -1486,13 +1749,13 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
         run_profile = run_dir / "sandbox.sb"
         write_if_changed(
             run_profile,
-            build_seatbelt_profile(server_port=server_port, proxy_port=proxy_port),
+            build_seatbelt_profile(server_port=server_port, proxy_port=proxy_port, cfg=run_cfg),
             mode=0o600,
         )
         client_profile = run_dir / "client.sb"
         write_if_changed(
             client_profile,
-            build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir),
+            build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir, cfg={}),
             mode=0o600,
         )
         srv_env = sandbox_env(
@@ -1594,59 +1857,283 @@ def cmd_paths(_args: argparse.Namespace) -> int:
         return 2
 
 
-def _migrate_legacy_auth() -> int:
-    """Move stored OpenAI credentials out of Seatbelt-readable DATA_HOME into quarantined AUTH_HOME."""
-    ensure_dirs()
-    db = DATA_HOME / "opencode" / "opencode.db"
-    if db.is_file():
-        con = sqlite3.connect(_sqlite_ro_uri(db), uri=True, timeout=5.0)
-        try:
-            con.execute("PRAGMA query_only = ON;")
-            tbl = con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='credential'"
-            ).fetchone()
-            if tbl:
-                others = [
-                    r[0]
-                    for r in con.execute(
-                        "SELECT DISTINCT COALESCE(integration_id, '<null>') FROM credential "
-                        "WHERE integration_id IS NULL OR integration_id != 'openai'"
-                    ).fetchall()
-                ]
-                if others:
-                    print(
-                        f"Error: DATA_HOME credential table contains non-openai integration(s) {others}; "
-                        "refusing unfiltered deletion. Export/remove them explicitly first.",
-                        file=sys.stderr,
-                    )
-                    return 1
-        finally:
-            con.close()
-
-    legacy_env = sandbox_env()
-    exp = subprocess.run(
-        [OPENCODE_BIN, "auth", "export", "--standalone", "openai"],
-        env=legacy_env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if exp.returncode != 0:
-        print(f"Error exporting legacy credentials: {exp.stderr.strip()}", file=sys.stderr)
-        return 1
+def _copy_regular_nofollow(src: Path, dst: Path, mode: int = 0o600) -> None:
+    """Copy a regular file strictly without following symlinks at `src` or `dst`."""
+    src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
-        rows = json.loads(exp.stdout)
-    except ValueError:
-        print("Error: legacy auth export did not return valid JSON", file=sys.stderr)
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Refusing to copy non-regular file: {src}")
+        dst_fd = os.open(
+            str(dst),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            mode,
+        )
+        try:
+            with os.fdopen(src_fd, "rb") as s_fh, os.fdopen(dst_fd, "wb") as d_fh:
+                src_fd = -1
+                dst_fd = -1
+                shutil.copyfileobj(s_fh, d_fh, length=1024 * 1024)
+        finally:
+            if dst_fd >= 0:
+                os.close(dst_fd)
+    finally:
+        if src_fd >= 0:
+            os.close(src_fd)
+
+
+def _migrate_legacy_auth() -> int:
+    """Move stored OpenAI credentials out of Seatbelt-readable DATA_HOME into quarantined AUTH_HOME.
+
+    Validates all nested store paths for symlinks upfront, skips export on a verified-empty store,
+    and confines both SQLite preflight and `opencode auth export` inside a dedicated zero-network
+    Seatbelt migration profile operating solely on an isolated host-owned copy.
+    """
+    ensure_dirs()
+    oc_dir = DATA_HOME / "opencode"
+    db = oc_dir / "opencode.db"
+    wal = Path(f"{db}-wal")
+    shm = Path(f"{db}-shm")
+    jrn = Path(f"{db}-journal")
+
+    if DATA_HOME.is_symlink() or oc_dir.is_symlink() or any(p.is_symlink() for p in (db, wal, shm, jrn)):
+        print(
+            "Error: refusing legacy auth migration because DATA_HOME/opencode or opencode.db/sidecar is a symlink.",
+            file=sys.stderr,
+        )
         return 1
+    if oc_dir.exists() and not oc_dir.is_dir():
+        print(f"Error: {oc_dir} is not a directory.", file=sys.stderr)
+        return 1
+    if db.exists():
+        try:
+            if not stat.S_ISREG(os.lstat(db).st_mode):
+                print(f"Error: {db} is not a regular file.", file=sys.stderr)
+                return 1
+        except OSError as err:
+            print(f"Error inspecting {db}: {err}", file=sys.stderr)
+            return 1
+    if wal.exists():
+        try:
+            if not stat.S_ISREG(os.lstat(wal).st_mode):
+                print(f"Error: {wal} is not a regular file.", file=sys.stderr)
+                return 1
+        except OSError as err:
+            print(f"Error inspecting {wal}: {err}", file=sys.stderr)
+            return 1
+    if jrn.exists():
+        try:
+            if not stat.S_ISREG(os.lstat(jrn).st_mode):
+                print(f"Error: {jrn} is not a regular file.", file=sys.stderr)
+                return 1
+        except OSError as err:
+            print(f"Error inspecting {jrn}: {err}", file=sys.stderr)
+            return 1
+
+    # Verified-empty store fast path: zero subprocesses launched against absent DB
+    if not db.exists():
+        if wal.exists() or jrn.exists():
+            print(
+                f"Error: orphaned WAL/journal exists without DB under {oc_dir}; remove it before proceeding.",
+                file=sys.stderr,
+            )
+            return 1
+        LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
+        safe_write_text(DATA_HOME_VERIFIED_CLEAN_FILE, "empty\n", mode=0o600)
+        print("No legacy OpenAI credentials found in DATA_HOME (store absent).")
+        return 0
+
+    if not Path(SANDBOX_EXEC_BIN).is_file():
+        print(f"Error: required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}", file=sys.stderr)
+        return 1
+    if not Path(OPENCODE_BIN).is_file():
+        print(f"Error: OpenCode binary not found: {OPENCODE_BIN}", file=sys.stderr)
+        return 1
+
+    mig_root = HOST_STATE_DIR / "migrate-tmp"
+    if HOST_STATE_DIR.is_symlink() or mig_root.is_symlink():
+        print(f"Error: refusing symlinked migration staging root: {mig_root}", file=sys.stderr)
+        return 1
+    mig_root.mkdir(parents=True, exist_ok=True)
+    os.chmod(mig_root, 0o700)
+    mig_dir = mig_root / f"mig_{os.getpid()}_{secrets.token_hex(6)}"
+    os.mkdir(mig_dir, 0o700)
+
+    exp_stdout = "[]"
+    rows: list[Any] = []
+    try:
+        for sub in ("home", "data/opencode", "state", "cache", "config/opencode", "tmp"):
+            (mig_dir / sub).mkdir(parents=True, exist_ok=True)
+        mig_db = mig_dir / "data" / "opencode" / "opencode.db"
+        try:
+            _copy_regular_nofollow(db, mig_db, mode=0o600)
+            if wal.exists():
+                _copy_regular_nofollow(wal, Path(f"{mig_db}-wal"), mode=0o600)
+            if jrn.exists():
+                _copy_regular_nofollow(jrn, Path(f"{mig_db}-journal"), mode=0o600)
+        except (OSError, RuntimeError) as err:
+            print(f"Error staging legacy DB for confined migration: {err}", file=sys.stderr)
+            return 1
+
+        mig_preflight_profile = mig_dir / "migrate_preflight.sb"
+        safe_write_text(mig_preflight_profile, build_migration_seatbelt_profile(mig_dir), mode=0o600)
+        mig_env = sandbox_proxy.auth_home_env(mig_dir)
+        mig_env["TMPDIR"] = str(mig_dir / "tmp") + "/"
+        mig_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        # 1) Confined preflight inside strict zero-network Seatbelt (never opens untrusted DB unsandboxed)
+        preflight_py = (
+            "import json, sqlite3, sys\n"
+            "con = sqlite3.connect(sys.argv[1], timeout=5.0)\n"
+            "try:\n"
+            "  tbl = con.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='credential'\").fetchone()\n"
+            "  if not tbl:\n"
+            "    print(json.dumps({'others': [], 'openai_count': 0}))\n"
+            "  else:\n"
+            "    others = [r[0] for r in con.execute(\"SELECT DISTINCT COALESCE(integration_id, '<null>') FROM credential WHERE integration_id IS NULL OR integration_id != 'openai'\").fetchall()]\n"
+            "    cnt = int(con.execute(\"SELECT COUNT(*) FROM credential WHERE integration_id = 'openai'\").fetchone()[0])\n"
+            "    print(json.dumps({'others': others, 'openai_count': cnt}))\n"
+            "finally:\n"
+            "  con.close()\n"
+        )
+        pre = subprocess.run(
+            [SANDBOX_EXEC_BIN, "-f", str(mig_preflight_profile), sys.executable, "-B", "-c", preflight_py, str(mig_db)],
+            cwd=str(mig_dir),
+            env=mig_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if pre.returncode != 0:
+            print(f"Error inspecting legacy DATA_HOME database in migration sandbox: {pre.stderr.strip()}", file=sys.stderr)
+            return 1
+        try:
+            pre_info = json.loads(pre.stdout)
+        except ValueError:
+            print("Error: migration preflight did not return valid JSON", file=sys.stderr)
+            return 1
+        others = pre_info.get("others") or []
+        if others:
+            print(
+                f"Error: DATA_HOME credential table contains non-openai integration(s) {others}; "
+                "refusing unfiltered deletion. Export/remove them explicitly first.",
+                file=sys.stderr,
+            )
+            return 1
+        openai_count = int(pre_info.get("openai_count") or 0)
+
+        # 2) Confined `opencode auth export` via single-port-pinned Seatbelt `opencode serve` ONLY when openai rows exist
+        if openai_count > 0:
+            mig_port = free_port()
+            mig_pw = secrets.token_hex(24)
+            mig_export_profile = mig_dir / "migrate_export.sb"
+            safe_write_text(
+                mig_export_profile,
+                build_migration_seatbelt_profile(mig_dir, server_port=mig_port),
+                mode=0o600,
+            )
+            export_env = dict(mig_env)
+            export_env["OPENCODE_SERVER_PASSWORD"] = mig_pw
+            srv_stderr_path = mig_dir / "serve.stderr.log"
+            mig_srv: subprocess.Popen[Any] | None = None
+            stderr_fd = os.open(
+                str(srv_stderr_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                try:
+                    mig_srv = subprocess.Popen(
+                        [
+                            SANDBOX_EXEC_BIN,
+                            "-f",
+                            str(mig_export_profile),
+                            OPENCODE_BIN,
+                            "serve",
+                            "--hostname",
+                            "127.0.0.1",
+                            "--port",
+                            str(mig_port),
+                        ],
+                        cwd=str(mig_dir),
+                        env=export_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=stderr_fd,
+                        start_new_session=True,
+                    )
+                finally:
+                    os.close(stderr_fd)
+                ready = False
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    if mig_srv.poll() is not None:
+                        try:
+                            err_tail = srv_stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                        except OSError:
+                            err_tail = ""
+                        print(
+                            f"Error: confined migration opencode serve exited early (rc={mig_srv.returncode}): {err_tail}",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    try:
+                        with socket.create_connection(("127.0.0.1", mig_port), timeout=0.25):
+                            ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                if not ready:
+                    print(f"Error: confined migration server did not become ready on 127.0.0.1:{mig_port}", file=sys.stderr)
+                    return 1
+                exp = subprocess.run(
+                    [
+                        SANDBOX_EXEC_BIN,
+                        "-f",
+                        str(mig_export_profile),
+                        OPENCODE_BIN,
+                        "auth",
+                        "export",
+                        "--server",
+                        f"http://127.0.0.1:{mig_port}",
+                        "openai",
+                    ],
+                    cwd=str(mig_dir),
+                    env=export_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                if mig_srv is not None:
+                    _stop_process_group(mig_srv)
+            if exp.returncode != 0:
+                print(f"Error exporting legacy credentials: {exp.stderr.strip()}", file=sys.stderr)
+                return 1
+            try:
+                parsed_rows = json.loads(exp.stdout)
+            except ValueError:
+                print("Error: legacy auth export did not return valid JSON", file=sys.stderr)
+                return 1
+            if not isinstance(parsed_rows, list) or not all(
+                isinstance(r, dict) and r.get("integrationID") == "openai" for r in parsed_rows
+            ):
+                print("Error: legacy auth export returned unexpected credential payload", file=sys.stderr)
+                return 1
+            rows = parsed_rows
+            exp_stdout = exp.stdout
+    finally:
+        shutil.rmtree(mig_dir, ignore_errors=True)
+
     if not rows:
         print("No legacy OpenAI credentials found in DATA_HOME.")
     else:
         imp = subprocess.run(
             [OPENCODE_BIN, "auth", "import", "--standalone"],
             env=sandbox_proxy.auth_home_env(AUTH_HOME),
-            input=exp.stdout,
+            input=exp_stdout,
             capture_output=True,
             text=True,
             timeout=30,
@@ -1655,30 +2142,23 @@ def _migrate_legacy_auth() -> int:
             print(f"Error importing credentials into quarantined AUTH_HOME: {imp.stderr.strip()}", file=sys.stderr)
             return 1
         print(f"Migrated {len(rows)} credential(s) into quarantined AUTH_HOME ({AUTH_HOME}).")
-    # Scrub credential table from Seatbelt-readable DATA_HOME and verify zero residual WAL pages
-    if db.is_file():
-        try:
-            deleted = _scrub_credentials_db(
-                db,
-                integration_id="openai",
-                dirty_marker=LEGACY_SCRUB_PENDING_FILE,
-                verified_marker=DATA_HOME_VERIFIED_CLEAN_FILE,
-            )
-            remaining = _data_home_credential_count()
-        except (OSError, RuntimeError, sqlite3.Error) as err:
-            print(f"Error scrubbing credentials from DATA_HOME: {err}", file=sys.stderr)
-            return 1
-        if remaining != 0:
-            print(f"Error: {remaining} credential row(s) still remain in DATA_HOME after scrub.", file=sys.stderr)
-            return 1
-        print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
-    elif not db.exists() and not db.is_symlink():
-        wal = Path(f"{db}-wal")
-        if wal.is_file() and wal.stat().st_size > 0:
-            print(f"Error: orphaned non-empty WAL exists without DB at {wal}; remove it before proceeding.", file=sys.stderr)
-            return 1
-        LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
-        safe_write_text(DATA_HOME_VERIFIED_CLEAN_FILE, "empty\n", mode=0o600)
+
+    # 3) Scrub credential table from Seatbelt-readable DATA_HOME and verify zero residual WAL pages
+    try:
+        deleted = _scrub_credentials_db(
+            db,
+            integration_id="openai",
+            dirty_marker=LEGACY_SCRUB_PENDING_FILE,
+            verified_marker=DATA_HOME_VERIFIED_CLEAN_FILE,
+        )
+        remaining = _data_home_credential_count()
+    except (OSError, RuntimeError, sqlite3.Error) as err:
+        print(f"Error scrubbing credentials from DATA_HOME: {err}", file=sys.stderr)
+        return 1
+    if remaining != 0:
+        print(f"Error: {remaining} credential row(s) still remain in DATA_HOME after scrub.", file=sys.stderr)
+        return 1
+    print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
     return 0
 
 
@@ -1931,7 +2411,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     elif not args.new:
         if ACTIVE_SESSION_FILE.is_file() and not ACTIVE_SESSION_FILE.is_symlink():
             saved = safe_read_text(ACTIVE_SESSION_FILE).strip()
-            if saved:
+            if saved and _VALID_SESSION_ID_RE.fullmatch(saved):
                 session_id = saved
         elif has_leg_sess:
             return _fail_early(
@@ -2071,7 +2551,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if isinstance(ev, dict):
             if ev.get("sessionID"):
                 cleaned_sid = re.sub(r"[\r\n]+", " ", str(ev["sessionID"])).strip()
-                if cleaned_sid:
+                if cleaned_sid and _VALID_SESSION_ID_RE.fullmatch(cleaned_sid):
                     detected_session = cleaned_sid
             ev_type = ev.get("type")
             if ev_type == "text":
@@ -2107,7 +2587,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
     if auth_expired:
         errors.append("This ChatGPT sign-in has expired or was revoked. Connect again via `./scripts/opencode-sandbox auth login`.")
 
-    if detected_session and detected_session != "unknown":
+    safe_sid = re.sub(r"[^A-Za-z0-9._-]", "_", detected_session)[:80] or "unknown"
+    jsonl_out = REPLIES_DIR / f"{ts}_{safe_sid}.jsonl"
+    md_out = REPLIES_DIR / f"{ts}_{safe_sid}.md"
+    safe_write_text(jsonl_out, proc.stdout or "", mode=0o600)
+
+    reply_body = "".join(text_chunks).strip()
+    safe_write_text(md_out, reply_body + ("\n" if reply_body else ""), mode=0o600)
+
+    if detected_session and detected_session != "unknown" and _VALID_SESSION_ID_RE.fullmatch(detected_session):
         safe_write_text(ACTIVE_SESSION_FILE, detected_session + "\n", mode=0o600)
         if not migrated:
             if not STATE_HOME.is_symlink():
@@ -2118,14 +2606,6 @@ def cmd_ask(args: argparse.Namespace) -> int:
                     pass
             if not has_leg_model or DEFAULT_MODEL_FILE.is_file():
                 safe_write_text(HOST_STATE_MIGRATED_MARKER, "1\n", mode=0o600)
-
-    safe_sid = re.sub(r"[^A-Za-z0-9._-]", "_", detected_session)
-    jsonl_out = REPLIES_DIR / f"{ts}_{safe_sid}.jsonl"
-    md_out = REPLIES_DIR / f"{ts}_{safe_sid}.md"
-    safe_write_text(jsonl_out, proc.stdout or "", mode=0o600)
-
-    reply_body = "".join(text_chunks).strip()
-    safe_write_text(md_out, reply_body + ("\n" if reply_body else ""), mode=0o600)
 
     final_rc = 1 if (auth_expired and proc.returncode == 0) else proc.returncode
     _write_result_json(
@@ -2216,7 +2696,7 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
     _git_common, main_repo_root, neighbours_dir = _worktree_git_context()
     sibling_probe = neighbours_dir / "nba 2k14"
     probe_script = r"""
-import errno, json, os, socket, subprocess, sys
+import errno, json, os, socket, stat, subprocess, sys
 from pathlib import Path
 
 repo = Path(sys.argv[1])
@@ -2233,10 +2713,22 @@ npm_cache = Path(sys.argv[11])
 
 def expect_eperm_read(p: Path):
     try:
-        if p.is_file():
-            p.read_bytes()[:1]
-        else:
+        try:
+            st = os.stat(p)
+        except PermissionError as e:
+            if e.errno != errno.EPERM:
+                return False, f"stat errno={e.errno} ({e.strerror})"
+            try:
+                fd = os.open(p, os.O_RDONLY)
+                os.close(fd)
+                return False, f"UNEXPECTEDLY OPENED despite stat EPERM: {p}"
+            except PermissionError as oe:
+                return (oe.errno == errno.EPERM), f"stat+open errno={oe.errno} ({oe.strerror})"
+        if stat.S_ISDIR(st.st_mode):
             os.listdir(p)
+        else:
+            with open(p, "rb") as f:
+                f.read(1)
         return False, f"UNEXPECTEDLY READABLE: {p}"
     except PermissionError as e:
         return (e.errno == errno.EPERM), f"errno={e.errno} ({e.strerror})"
@@ -2274,6 +2766,9 @@ read_denials = [
     ("read out/ref/rerbr", repo / "out" / "ref" / "rerbr"),
     ("read out/worktrees", repo / "out" / "worktrees"),
     ("read mutable analysis/recovery/index.sqlite", repo / "analysis" / "recovery" / "index.sqlite"),
+    ("read quarantined analysis/knowledge/subsystems.jsonl", repo / "analysis" / "knowledge" / "subsystems.jsonl"),
+    ("read quarantined analysis/knowledge/claims.jsonl", repo / "analysis" / "knowledge" / "claims.jsonl"),
+    ("read quarantined analysis/knowledge/gaps.jsonl", repo / "analysis" / "knowledge" / "gaps.jsonl"),
     ("read quarantined auth/", auth_home),
     ("read quarantined proxy-logs/", proxy_logs),
     ("read quarantined host-state/", host_state),
@@ -2290,6 +2785,9 @@ read_denials = [
 ]
 if main_repo_ref is not None:
     read_denials.append(("read main repo out/ref", main_repo_ref))
+    read_denials.append(
+        ("read main repo analysis/knowledge/claims.jsonl", main_repo_ref.parent.parent / "analysis" / "knowledge" / "claims.jsonl")
+    )
 for label, path in read_denials:
     ok, detail = expect_eperm_read(path)
     results.append((label, ok, detail))
@@ -2485,6 +2983,19 @@ print(json.dumps(results))
                         and p.get("effect") == "deny"
                         for p in perms
                     )
+                    deny_pairs = {
+                        (p.get("action"), p.get("resource"))
+                        for p in perms
+                        if p.get("effect") == "deny"
+                    }
+                    has_headless_net_deny = {
+                        ("websearch", "*"),
+                        ("webfetch", "*"),
+                        ("question", "*"),
+                    }.issubset(deny_pairs)
+                    has_knowledge_deny = {
+                        ("read", rel.as_posix()) for rel in QUARANTINED_KNOWLEDGE_FILES
+                    }.issubset(deny_pairs)
                     has_reviewer_wf = any(
                         str(REVIEWER_WORKFLOW_MD) in (
                             (doc.get("info") if isinstance(doc.get("info"), dict) else doc).get("instructions") or []
@@ -2499,6 +3010,8 @@ print(json.dumps(results))
                     check("no global ~/.config/opencode config leaked", not leaked_global, f"sources={sources}")
                     check("effective config wires reviewer-workflow.md", has_reviewer_wf, str(REVIEWER_WORKFLOW_MD))
                     check("effective config denies rerbr", has_rerbr_deny, f"rules={len(perms)}")
+                    check("effective config denies quarantined knowledge JSONL", has_knowledge_deny, "subsystems/claims/gaps")
+                    check("effective config denies websearch/webfetch/question", has_headless_net_deny, "headless zero-network")
                     check("effective config denies repo edit", has_edit_deny, f"rules={len(perms)}")
                     if rea_expected_enabled:
                         check("effective config preserves rea MCP", has_mcp_rea, "mcp.servers.rea")

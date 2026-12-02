@@ -600,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
     ngp_text_end = text_bounds.get("ngp_dll", (ngp_text_va, ngp_text_va + ngp_text_sz))[1]
 
     hook_rows = []
-    for i in range(ngp_text_sz - 5):
+    for i in range(max(0, ngp_text_sz - 4)):
         if ngp_bytes[ngp_text_raw + i] != 0xE8:
             continue
         call_va = ngp_text_va + i

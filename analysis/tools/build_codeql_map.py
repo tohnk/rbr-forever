@@ -79,6 +79,18 @@ def infer_crate(rel_path: str) -> str:
     return parts[0] if parts else ""
 
 
+_RUST_ESC_MAP = {
+    '"': '"',
+    "'": "'",
+    "\\": "\\",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "0": "\0",
+}
+_RUST_ESC_RE = re.compile(r'\\(["\'\\nrt0])')
+
+
 def unquote_rust_string(raw: str) -> str:
     s = raw.strip()
     if s.startswith('r#"') and s.endswith('"#') and len(s) >= 5:
@@ -87,12 +99,7 @@ def unquote_rust_string(raw: str) -> str:
         return s[2:-1]
     if s.startswith('"') and s.endswith('"') and len(s) >= 2:
         inner = s[1:-1]
-        return (
-            inner.replace('\\"', '"')
-            .replace("\\\\", "\\")
-            .replace("\\n", "\n")
-            .replace("\\t", "\t")
-        )
+        return _RUST_ESC_RE.sub(lambda m: _RUST_ESC_MAP[m.group(1)], inner)
     return s
 
 
