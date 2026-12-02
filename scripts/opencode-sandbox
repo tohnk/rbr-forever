@@ -546,7 +546,6 @@ _SENSITIVE_HOME_SUBDIRS = (
     "Desktop",
     "Documents",
     "Downloads",
-    "Library",
 )
 _MCP_DENY_TMP_SUBTREES = (
     Path("/private/tmp"),
@@ -632,71 +631,74 @@ def _path_is_same_or_under(child: Path, parent: Path) -> bool:
 
 
 def _path_or_any_prefix_under(raw_path: Path, roots: list[Path] | tuple[Path, ...]) -> bool:
-    """Return True if ANY non-symlink-following prefix, intermediate symlink hop, OR resolved target of `raw_path`
-    is same-or-under any root.
+    """Return True iff ANY visited prefix, intermediate symlink location, or final resolved target
+    during exact POSIX left-to-right path resolution of `raw_path` is same-or-under any root.
 
-    Walking prefixes along every symlink hop (up to 40 hops) without resolving the leaf symlink
-    catches direct and multi-hop symlinks *located* inside a writable/forbidden directory
-    (e.g. `scratch/fake_rea -> /usr/bin/true`, `SCRATCH/dir_link/true`, or `ro/a -> scratch/b -> /usr/bin/true`),
-    while also checking the resolved target catches read-only symlinks pointing into a writable/forbidden dir.
+    Crucially, this never calls `os.path.normpath()` before symlink resolution: `<symlink>/..`
+    expands `<symlink>` FIRST (detecting e.g. `safe/current/../bin/rea` when `safe/current ->
+    scratch/current -> safe/install/current`), and fails closed on symlink loops (>40 hops) or
+    unreadable symlinks.
     """
+    raw_str = str(raw_path)
+    if not raw_str.startswith(os.sep):
+        return True
     canon_roots = [_canonicalize_path(r) for r in roots]
     norm_root_parts = [_norm_path_parts(rc) for rc in canon_roots]
 
-    def _check_prefixes(path_obj: Path) -> Path | None:
-        """Check every prefix of `path_obj`; return next single-hop target if a symlink prefix exists."""
-        norm = Path(os.path.normpath(str(path_obj)))
-        parts = norm.parts
-        if not parts:
-            return None
-        next_hop: Path | None = None
-        acc = Path(parts[0])
-        for idx in range(len(parts)):
-            if idx > 0:
-                acc = acc / parts[idx]
-            try:
-                is_link = acc.is_symlink()
-                check_p = (_canonicalize_path(acc.parent) / acc.name) if is_link else _canonicalize_path(acc)
-            except OSError:
-                is_link = False
-                check_p = acc
-            cp = _norm_path_parts(check_p)
-            for rc, rp in zip(canon_roots, norm_root_parts):
-                if rp and len(cp) >= len(rp) and cp[: len(rp)] == rp:
-                    raise _MatchedRoot()
-                if not is_link and check_p.exists() and rc.exists():
-                    try:
-                        if os.path.samefile(check_p, rc):
-                            raise _MatchedRoot()
-                    except OSError:
-                        pass
-            if is_link and next_hop is None:
+    def _matches_any_root(candidate: Path, *, is_symlink: bool) -> bool:
+        try:
+            check_p = (_canonicalize_path(candidate.parent) / candidate.name) if is_symlink else _canonicalize_path(candidate)
+        except OSError:
+            check_p = candidate
+        cp = _norm_path_parts(check_p)
+        for rc, rp in zip(canon_roots, norm_root_parts):
+            if rp and len(cp) >= len(rp) and cp[: len(rp)] == rp:
+                return True
+            if not is_symlink and check_p.exists() and rc.exists():
                 try:
-                    raw_target = os.readlink(acc)
-                    t_path = Path(raw_target)
-                    if not t_path.is_absolute():
-                        t_path = acc.parent / t_path
-                    for rem in parts[idx + 1 :]:
-                        t_path = t_path / rem
-                    next_hop = Path(os.path.normpath(str(t_path)))
+                    if os.path.samefile(check_p, rc):
+                        return True
                 except OSError:
                     pass
-        return next_hop
+        return False
 
-    class _MatchedRoot(Exception):
-        pass
-
-    cur = Path(os.path.normpath(str(raw_path)))
-    try:
-        for _ in range(40):
-            nxt = _check_prefixes(cur)
-            if nxt is None or nxt == cur:
-                break
-            cur = nxt
-    except _MatchedRoot:
+    pending = [seg for seg in raw_str.split(os.sep) if seg and seg != "."]
+    cur = Path(os.sep)
+    if _matches_any_root(cur, is_symlink=False):
         return True
+    hops = 0
+    while pending:
+        seg = pending.pop(0)
+        if seg == "..":
+            cur = cur.parent
+            if _matches_any_root(cur, is_symlink=False):
+                return True
+            continue
+        nxt = cur / seg
+        try:
+            is_link = nxt.is_symlink()
+        except OSError:
+            is_link = False
+        if _matches_any_root(nxt, is_symlink=is_link):
+            return True
+        if is_link:
+            hops += 1
+            if hops > 40:
+                return True
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return True
+            target_segs = [s for s in target.split(os.sep) if s and s != "."]
+            if target.startswith(os.sep):
+                cur = Path(os.sep)
+                if _matches_any_root(cur, is_symlink=False):
+                    return True
+            pending = target_segs + pending
+        else:
+            cur = nxt
     for rc in canon_roots:
-        if _path_is_same_or_under(raw_path, rc):
+        if _path_is_same_or_under(cur, rc):
             return True
     return False
 
@@ -927,22 +929,35 @@ def _path_is_sandbox_writable(raw_path: str) -> bool:
     return _path_or_any_prefix_under(p, writable_roots)
 
 
-def _opencode_wildcard_match(text: str, pattern: str) -> bool:
-    """Match OpenCode's exact wildcard semantics: ONLY `*` and `?` are wildcards; `[...]` is literal."""
+_OPENCODE_CASE_INSENSITIVE_RESOURCE_ACTIONS = frozenset({"external_directory", "read", "edit"})
+
+
+def _opencode_wildcard_match(text: str, pattern: str, *, ignore_case: bool = False) -> bool:
+    """Match OpenCode v2.4.2's exact wildcard semantics:
+    - ONLY `*` and `?` are wildcards (`[...]` and other regex metacharacters are literal);
+    - trailing ` *` is optional (`(?: .*)?`, so `"example *"` matches bare `"example"`);
+    - path-based actions (`external_directory`, `read`, `edit`) match resources case-insensitively.
+    """
+    optional_tail = pattern.endswith(" *")
+    body = pattern[:-2] if optional_tail else pattern
     parts: list[str] = []
-    for ch in pattern:
+    for ch in body:
         if ch == "*":
             parts.append(".*")
         elif ch == "?":
             parts.append(".")
         else:
             parts.append(re.escape(ch))
-    return re.fullmatch("".join(parts), text, flags=re.DOTALL) is not None
+    if optional_tail:
+        parts.append("(?: .*)?")
+    flags = re.DOTALL | (re.IGNORECASE if ignore_case else 0)
+    return re.fullmatch("".join(parts), text, flags=flags) is not None
 
 
 def _effective_permission(perms: list[Any], action: str, resource: str) -> str | None:
     """Evaluate OpenCode's last-matching-rule-wins permission decision for `(action, resource)`."""
     decision: str | None = None
+    ignore_case_res = action in _OPENCODE_CASE_INSENSITIVE_RESOURCE_ACTIONS
     for rule in perms:
         if not isinstance(rule, dict):
             continue
@@ -951,7 +966,9 @@ def _effective_permission(perms: list[Any], action: str, resource: str) -> str |
         r_eff = rule.get("effect")
         if not isinstance(r_act, str) or not isinstance(r_res, str) or not isinstance(r_eff, str):
             continue
-        if _opencode_wildcard_match(action, r_act) and _opencode_wildcard_match(resource, r_res):
+        if _opencode_wildcard_match(action, r_act) and _opencode_wildcard_match(
+            resource, r_res, ignore_case=ignore_case_res
+        ):
             decision = r_eff
     return decision
 
@@ -1596,6 +1613,8 @@ def _open_validated_data_home_subdir(
     """
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
+    if subdir.name in ("", ".", "..") or os.sep in subdir.name:
+        raise RuntimeError(f"Invalid migration store directory name: {subdir}")
     if DATA_HOME.is_symlink() or subdir.is_symlink():
         raise RuntimeError(f"Refusing symlinked DATA_HOME or store directory: {subdir}")
     try:

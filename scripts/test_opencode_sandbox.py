@@ -1262,6 +1262,24 @@ class OpencodeSandboxTests(unittest.TestCase):
             self.mod._effective_permission(no_ref_sub["permissions"], "read", "out/ref/other/probe"),
             "deny",
         )
+        # OpenCode path-action resource matching is case-insensitive and trailing ` *` is optional
+        case_override = cfg["permissions"] + [
+            {"action": "read", "resource": "OUT/REF/OTHER/PROBE", "effect": "allow"},
+        ]
+        self.assertEqual(
+            self.mod._effective_permission(case_override, "read", "out/ref/other/probe"),
+            "allow",
+            "case-insensitive read override must match OpenCode's live evaluator",
+        )
+        self.assertEqual(
+            self.mod._effective_permission(
+                [{"action": "shell", "resource": "example *", "effect": "deny"}],
+                "shell",
+                "example",
+            ),
+            "deny",
+            "trailing ` *` must match bare command as in OpenCode's Wildcard.match",
+        )
 
         # 3) All 3 Seatbelt profile kinds deny all 3 knowledge files in Rule 3 for BOTH worktree & main checkout
         with tempfile.TemporaryDirectory() as tmp:
@@ -1473,16 +1491,36 @@ class OpencodeSandboxTests(unittest.TestCase):
                         "/Volumes/Extreme/opencode must be rejected",
                     )
 
-                # Default-deny `$HOME`: strict child of ~/Applications allowed for GHIDRA, arbitrary ~/other_dir rejected
+                # Default-deny `$HOME`: strict child of ~/Applications allowed for GHIDRA, ~/Library/Java/JavaVirtualMachines
+                # allowed for JAVA_HOME (not shadowed by Library!), arbitrary ~/other_dir and ~/Library/Keychains rejected
                 home_apps_ghidra = fake_home / "Applications" / "ghidra_12"
                 (home_apps_ghidra / "support").mkdir(parents=True)
                 (home_apps_ghidra / "support" / "analyzeHeadless").write_text("#!/bin/sh\n", encoding="utf-8")
+                home_lib_jdk = fake_home / "Library" / "Java" / "JavaVirtualMachines" / "jdk-21.jdk" / "Contents" / "Home"
+                (home_lib_jdk / "bin").mkdir(parents=True)
+                (home_lib_jdk / "bin" / "java").write_text("#!/bin/sh\n", encoding="utf-8")
+                home_lib_other = fake_home / "Library" / "Keychains" / "fake_jdk"
+                (home_lib_other / "bin").mkdir(parents=True)
+                (home_lib_other / "bin" / "java").write_text("#!/bin/sh\n", encoding="utf-8")
                 home_other_ghidra = fake_home / "other_projects" / "ghidra_12"
                 (home_other_ghidra / "support").mkdir(parents=True)
                 (home_other_ghidra / "support" / "analyzeHeadless").write_text("#!/bin/sh\n", encoding="utf-8")
                 self.assertEqual(
                     self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(home_apps_ghidra), require_exists=True),
                     self.mod._canonicalize_path(home_apps_ghidra),
+                )
+                self.assertEqual(
+                    self.mod._validate_mcp_tool_dir("JAVA_HOME", str(home_lib_jdk), require_exists=True),
+                    self.mod._canonicalize_path(home_lib_jdk),
+                    "~/Library/Java/JavaVirtualMachines/<jdk> must not be shadowed by Library denylist",
+                )
+                self.assertIsNone(
+                    self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(home_lib_jdk), require_exists=True),
+                    "GHIDRA_INSTALL_DIR must not accept ~/Library/Java/JavaVirtualMachines",
+                )
+                self.assertIsNone(
+                    self.mod._validate_mcp_tool_dir("JAVA_HOME", str(home_lib_other), require_exists=True),
+                    "other ~/Library/* subdirs must remain denied",
                 )
                 self.assertIsNone(
                     self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(home_other_ghidra), require_exists=True),
@@ -1506,9 +1544,13 @@ class OpencodeSandboxTests(unittest.TestCase):
                         self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(home_apps_ghidra), require_exists=True),
                         "when $HOME is workspace root, even $HOME/Applications must be rejected",
                     )
+                    self.assertIsNone(
+                        self.mod._validate_mcp_tool_dir("JAVA_HOME", str(home_lib_jdk), require_exists=True),
+                        "when $HOME is workspace root, even ~/Library/Java/JavaVirtualMachines must be rejected",
+                    )
 
-                # Symlink located inside Seatbelt-writable scratch/ pointing to read-only /usr/bin/true (direct & 2-hop)
-                # MUST be rejected by _path_is_sandbox_writable and _resolve_rea_cmd!
+                # Symlink located inside Seatbelt-writable scratch/ pointing to read-only binary (direct, 2-hop, AND
+                # intermediate symlink before `..` traversing scratch/) MUST be rejected!
                 fake_scratch = fake_sb / "scratch"
                 fake_scratch.mkdir(parents=True, exist_ok=True)
                 scratch_link = fake_scratch / "fake_rea"
@@ -1517,6 +1559,18 @@ class OpencodeSandboxTests(unittest.TestCase):
                 ro_hop_dir.mkdir(exist_ok=True)
                 hop1 = ro_hop_dir / "hop1"
                 hop1.symlink_to(scratch_link)
+                # POSIX `<symlink>/..` traversal: safe_hop -> scratch/current -> good_ghidra/current, then `/../bin/rea`
+                (good_ghidra / "current").mkdir(exist_ok=True)
+                (good_ghidra / "bin").mkdir(exist_ok=True)
+                good_rea_bin = good_ghidra / "bin" / "rea"
+                good_rea_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                good_rea_bin.chmod(0o755)
+                scratch_cur = fake_scratch / "current"
+                scratch_cur.symlink_to(good_ghidra / "current")
+                safe_hop = ro_hop_dir / "current"
+                safe_hop.symlink_to(scratch_cur)
+                parent_component_exe = safe_hop / ".." / "bin" / "rea"
+                parent_component_dir = safe_hop / ".."
                 with mock.patch.object(self.mod, "SCRATCH_DIR", fake_scratch):
                     self.assertTrue(
                         self.mod._path_is_sandbox_writable(str(scratch_link)),
@@ -1526,9 +1580,19 @@ class OpencodeSandboxTests(unittest.TestCase):
                         self.mod._path_is_sandbox_writable(str(hop1)),
                         "2-hop symlink passing through scratch/ must be treated as sandbox-writable",
                     )
+                    self.assertTrue(
+                        self.mod._path_is_sandbox_writable(str(parent_component_exe)),
+                        "intermediate symlink before `..` traversing scratch/ must be treated as sandbox-writable",
+                    )
                     res_cmd, res_err = self.mod._resolve_rea_cmd([str(scratch_link), "mcp"], "/usr/bin:/bin")
                     self.assertIsNone(res_cmd)
                     self.assertIn("Seatbelt-writable", res_err)
+                    res_cmd2, _ = self.mod._resolve_rea_cmd([str(parent_component_exe), "mcp"], "/usr/bin:/bin")
+                    self.assertIsNone(res_cmd2)
+                    self.assertIsNone(
+                        self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(parent_component_dir), require_exists=True),
+                        "tool root reached via `<symlink>/..` traversing sandbox/scratch must be rejected",
+                    )
 
             # _sandbox_config_is_clean rejects persisted enabled REA with unsafe GHIDRA_INSTALL_DIR
             with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
