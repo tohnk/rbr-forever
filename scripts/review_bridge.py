@@ -27,6 +27,7 @@ Enforces the strict one-way, user-prompted 2-mode workflow in `plan.md` & `revie
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import errno
 import fcntl
@@ -37,11 +38,13 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -737,6 +740,229 @@ def pid_alive(pid: Any) -> bool:
         return True
     except OSError as err:
         return err.errno == errno.EPERM
+
+
+def _parse_entry_id(val: Any) -> int | None:
+    """Parse a positive integer exchange entry ID; invalid/corrupt values return None (unorderable)."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isascii() and s.isdigit():
+            n = int(s)
+            return n if n > 0 else None
+    return None
+
+
+_SANDBOX_STOP_GRACE_SECONDS = 25.0
+_SANDBOX_KILL_WAIT_SECONDS = 5.0
+_HANDLED_LAUNCHER_SIGNALS = frozenset({signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT})
+
+
+def _is_graceful_launcher_exit(returncode: int | None) -> bool:
+    """Return True iff the sandbox launcher exited normally or via a signal handled by its teardown."""
+    if returncode is None:
+        return False
+    if returncode >= 0:
+        return True
+    return (-returncode) in _HANDLED_LAUNCHER_SIGNALS
+
+
+class _WorkerSignalTermination(BaseException):
+    """Raised on SIGTERM/SIGHUP/SIGQUIT so worker teardown stops `opencode-sandbox` and commits `job.json`."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"worker terminated by signal {signum}")
+        self.signum = signum
+
+
+_TERM_SIG_STATE: dict[str, Any] = {
+    "defer_depth": 0,
+    "pending_sig": None,
+    "pending_int": False,
+    "unwinding": False,
+}
+
+
+@contextlib.contextmanager
+def _defer_termination_signals() -> Iterator[None]:
+    """Defer termination/interrupt signals across critical spawn, teardown, and job-commit sections."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    _TERM_SIG_STATE["defer_depth"] += 1
+    try:
+        yield
+    finally:
+        _TERM_SIG_STATE["defer_depth"] -= 1
+    if _TERM_SIG_STATE["defer_depth"] == 0 and not _TERM_SIG_STATE["unwinding"]:
+        if _TERM_SIG_STATE["pending_sig"] is not None:
+            _TERM_SIG_STATE["unwinding"] = True
+            raise _WorkerSignalTermination(_TERM_SIG_STATE["pending_sig"])
+        if _TERM_SIG_STATE["pending_int"]:
+            _TERM_SIG_STATE["pending_int"] = False
+            _TERM_SIG_STATE["unwinding"] = True
+            raise KeyboardInterrupt
+
+
+@contextlib.contextmanager
+def _handle_termination_signals() -> Iterator[None]:
+    """Ensure SIGTERM/SIGHUP/SIGINT/SIGQUIT unwind worker child-teardown and terminal job commit."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_handlers: dict[int, Any] = {}
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        if signum == signal.SIGINT:
+            if _TERM_SIG_STATE["defer_depth"] > 0 or _TERM_SIG_STATE["unwinding"]:
+                _TERM_SIG_STATE["pending_int"] = True
+                return
+            _TERM_SIG_STATE["unwinding"] = True
+            prev_int = prev_handlers.get(signal.SIGINT, signal.default_int_handler)
+            if callable(prev_int):
+                prev_int(signum, _frame)
+            raise KeyboardInterrupt
+        if _TERM_SIG_STATE["pending_sig"] is None:
+            _TERM_SIG_STATE["pending_sig"] = signum
+        if _TERM_SIG_STATE["defer_depth"] > 0 or _TERM_SIG_STATE["unwinding"]:
+            return
+        _TERM_SIG_STATE["unwinding"] = True
+        raise _WorkerSignalTermination(signum)
+
+    setattr(_on_signal, "_rbr_worker_sig_handler", True)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+        prev = signal.getsignal(sig)
+        if prev == signal.SIG_IGN or getattr(prev, "_rbr_worker_sig_handler", False):
+            continue
+        prev_handlers[sig] = prev
+        signal.signal(sig, _on_signal)
+    if not prev_handlers:
+        yield
+        return
+    _TERM_SIG_STATE["defer_depth"] = 0
+    _TERM_SIG_STATE["pending_sig"] = None
+    _TERM_SIG_STATE["pending_int"] = False
+    _TERM_SIG_STATE["unwinding"] = False
+    caught_sig: int | None = None
+    pending_int_at_exit = False
+    try:
+        yield
+    except _WorkerSignalTermination as exc:
+        caught_sig = exc.signum
+    finally:
+        if caught_sig is None and _TERM_SIG_STATE["pending_sig"] is not None:
+            caught_sig = _TERM_SIG_STATE["pending_sig"]
+        if caught_sig is None and _TERM_SIG_STATE["pending_int"]:
+            pending_int_at_exit = True
+        _TERM_SIG_STATE["defer_depth"] = 0
+        _TERM_SIG_STATE["pending_sig"] = None
+        _TERM_SIG_STATE["pending_int"] = False
+        _TERM_SIG_STATE["unwinding"] = False
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
+    if caught_sig is not None:
+        prev_disp = prev_handlers.get(caught_sig, signal.SIG_DFL)
+        if prev_disp in (signal.SIG_DFL, None):
+            signal.signal(caught_sig, signal.SIG_DFL)
+            os.kill(os.getpid(), caught_sig)
+        elif callable(prev_disp):
+            prev_disp(caught_sig, None)
+        raise SystemExit(128 + caught_sig)
+    if pending_int_at_exit:
+        raise KeyboardInterrupt
+
+
+def _pgid_alive(pgid: int) -> bool:
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0 or pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _stop_sandbox_process_group(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_seconds: float | None = None,
+    kill_wait_seconds: float | None = None,
+) -> bool:
+    """Stop `opencode-sandbox ask` gracefully via SIGTERM+SIGCONT first so it tears down its
+    separately-grouped `opencode serve` and `opencode run` children and releases LOCK_SH.
+
+    Returns True ONLY if the launcher and its process group exited without needing a SIGKILL
+    fallback (and without exiting via SIGKILL). Returns False if SIGKILL escalation was needed
+    or processes remained, because separately-grouped child sessions may still be running.
+    """
+    grace = _SANDBOX_STOP_GRACE_SECONDS if grace_seconds is None else max(0.0, float(grace_seconds))
+    kill_wait = _SANDBOX_KILL_WAIT_SECONDS if kill_wait_seconds is None else max(0.0, float(kill_wait_seconds))
+    pgid = getattr(proc, "pid", 0) or 0
+    can_killpg = isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0 and pgid != os.getpgrp()
+
+    if proc.poll() is not None and not (can_killpg and _pgid_alive(pgid)):
+        return _is_graceful_launcher_exit(proc.returncode)
+
+    if can_killpg:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            try:
+                os.killpg(pgid, signal.SIGCONT)
+            except OSError:
+                pass
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+    elif proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + grace
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    while proc.poll() is not None and can_killpg and _pgid_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    if proc.poll() is not None and not (can_killpg and _pgid_alive(pgid)):
+        return _is_graceful_launcher_exit(proc.returncode)
+
+    if can_killpg:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    elif proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    kill_deadline = time.monotonic() + kill_wait
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=max(0.0, kill_deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    while can_killpg and _pgid_alive(pgid) and time.monotonic() < kill_deadline:
+        time.sleep(0.02)
+    return False
 
 
 def _unwrap_tool_arg_str(val: Any) -> str | None:
@@ -1717,15 +1943,22 @@ class ReviewBridge:
                 return job
         return None
 
+    def incomplete_teardown_job(self) -> dict[str, Any] | None:
+        for job in self.all_jobs():
+            if job.get("teardown_incomplete") is True:
+                return job
+        return None
+
     def release(self, job_id: str | None = None, *, force: bool = False) -> dict[str, Any]:
-        """Release a wedged queued/running job whose worker PID has exited (or with force=True)."""
+        """Release a wedged queued/running job whose worker & sandbox launcher exited, or clear an
+        incomplete-teardown latch with force=True."""
         with FileLock(self.state / BRIDGE_LOCK):
             if job_id:
                 target = read_json(self.job_path(job_id))
                 if not isinstance(target, dict):
                     raise BridgeError(f"job not found: {job_id}")
             else:
-                target = self.active_job()
+                target = self.active_job() or self.incomplete_teardown_job()
                 if target is None:
                     raise BridgeError("no active queued/running job to release")
             tid = str(target.get("job_id") or "")
@@ -1735,25 +1968,60 @@ class ReviewBridge:
                 cur = read_json(self.job_path(tid))
                 if not isinstance(cur, dict):
                     raise BridgeError(f"job disappeared: {tid}")
-                if cur.get("state") not in ("queued", "running"):
-                    return cur
                 wpid = cur.get("worker_pid")
-                alive = bool(wpid) and self.alive_checker(wpid)
-                if alive and not force:
+                spid = cur.get("sandbox_pid")
+                if cur.get("state") not in ("queued", "running"):
+                    if cur.get("teardown_incomplete") is True:
+                        if not force:
+                            raise BridgeError(
+                                f"job {tid} ended with incomplete sandbox teardown (child serve/run sessions "
+                                "may still be running); verify processes exited and pass --force to clear"
+                            )
+                        cur["teardown_incomplete"] = False
+                        cur["released_at"] = utc_now_iso()
+                        atomic_json(self.job_path(tid), cur)
+                        self.note(
+                            "released",
+                            job_id=tid,
+                            entry_id=cur.get("entry_id"),
+                            worker_pid=wpid,
+                            sandbox_pid=spid,
+                            forced=force,
+                            cleared_teardown_incomplete=True,
+                        )
+                    return cur
+                worker_alive = bool(wpid) and self.alive_checker(wpid)
+                sandbox_alive = bool(spid) and self.alive_checker(spid)
+                if (worker_alive or sandbox_alive) and not force:
+                    if worker_alive:
+                        raise BridgeError(
+                            f"worker PID {wpid} for job {tid} is still alive; wait for it or pass --force"
+                        )
                     raise BridgeError(
-                        f"worker PID {wpid} for job {tid} is still alive; wait for it or pass --force"
+                        f"sandbox launcher PID {spid} for job {tid} is still alive after worker exit; "
+                        "wait for it or pass --force"
                     )
                 cur["state"] = "failed"
-                cur["error"] = (
-                    f"released: forced while worker PID {wpid} was alive"
-                    if alive
-                    else f"released: worker PID {wpid} exited before marking job terminal"
-                )
+                if worker_alive:
+                    cur["error"] = f"released: forced while worker PID {wpid} was alive"
+                elif sandbox_alive:
+                    cur["error"] = f"released: forced while sandbox launcher PID {spid} was alive"
+                else:
+                    cur["error"] = f"released: worker PID {wpid} exited before marking job terminal"
+                cur["sandbox_pid"] = None
+                cur.pop("teardown_incomplete", None)
                 now_iso = utc_now_iso()
                 cur["finished_at"] = now_iso
                 cur["released_at"] = now_iso
                 atomic_json(self.job_path(tid), cur)
-            self.note("released", job_id=tid, entry_id=cur.get("entry_id"), worker_pid=wpid, forced=force)
+            self.note(
+                "released",
+                job_id=tid,
+                entry_id=cur.get("entry_id"),
+                worker_pid=wpid,
+                sandbox_pid=spid,
+                forced=force,
+            )
             return cur
 
     def _mark_spawn_failed(self, job_id: str, expected_attempt: int, err: Exception) -> None:
@@ -1764,11 +2032,12 @@ class ReviewBridge:
             if cur.get("state") == "queued" and int(cur.get("attempt") or 1) == expected_attempt:
                 cur["state"] = "failed"
                 cur["worker_pid"] = None
+                cur["sandbox_pid"] = None
                 cur["error"] = f"failed to spawn worker: {err}"
                 cur["finished_at"] = utc_now_iso()
                 atomic_json(self.job_path(job_id), cur)
 
-    def retry(self, job_id: str) -> dict[str, Any]:
+    def retry(self, job_id: str, *, force: bool = False) -> dict[str, Any]:
         """Re-dispatch a failed or auth_expired job without requiring a new exchange handoff."""
         with FileLock(self.state / BRIDGE_LOCK):
             running = self.active_job()
@@ -1777,6 +2046,17 @@ class ReviewBridge:
                     f"active job {running.get('job_id')} is still in progress (state={running.get('state')}); "
                     "wait for it or run `release` if its worker exited"
                 )
+            other_incomplete = [
+                j
+                for j in self.all_jobs()
+                if j.get("teardown_incomplete") is True and j.get("job_id") != job_id
+            ]
+            if other_incomplete:
+                inc_id = other_incomplete[0].get("job_id")
+                raise BridgeError(
+                    f"job {inc_id} ended with incomplete sandbox teardown (child serve/run sessions "
+                    "may still be running); verify processes exited and run `release --force` before retrying"
+                )
             with FileLock(self.job_lock_path(job_id)):
                 cur = read_json(self.job_path(job_id))
                 if not isinstance(cur, dict):
@@ -1784,6 +2064,11 @@ class ReviewBridge:
                 state = cur.get("state")
                 if state not in ("failed", "auth_expired"):
                     raise BridgeError(f"job {job_id} is in state={state!r}; only failed/auth_expired jobs can be retried")
+                if cur.get("teardown_incomplete") is True and not force:
+                    raise BridgeError(
+                        f"job {job_id} ended with incomplete sandbox teardown (child serve/run sessions "
+                        "may still be running); verify processes exited and pass --force to retry"
+                    )
                 prompt_file = Path(str(cur.get("prompt_file") or ""))
                 if not prompt_file.is_file():
                     raise BridgeError(f"prompt file missing for job {job_id}: {prompt_file}")
@@ -1791,9 +2076,11 @@ class ReviewBridge:
                 cur["state"] = "queued"
                 cur["attempt"] = new_attempt
                 cur["worker_pid"] = None
+                cur["sandbox_pid"] = None
                 cur["error"] = None
                 cur.pop("error_kind", None)
                 cur.pop("stderr_tail", None)
+                cur.pop("teardown_incomplete", None)
                 cur["returncode"] = None
                 cur["started_at"] = None
                 cur["finished_at"] = None
@@ -1818,6 +2105,7 @@ class ReviewBridge:
                 entry_id=latest.get("entry_id"),
                 attempt=new_attempt,
                 worker_pid=latest.get("worker_pid"),
+                forced=force,
             )
             return latest
 
@@ -1872,14 +2160,19 @@ class ReviewBridge:
                 ex_status = f"error: {err}"
         active = self.active_job()
         active_alive: bool | None = None
+        active_sandbox_alive: bool | None = None
         if active is not None:
             wpid = active.get("worker_pid")
+            spid = active.get("sandbox_pid")
             active_alive = self.alive_checker(wpid) if wpid else False
+            active_sandbox_alive = self.alive_checker(spid) if spid else False
         return {
             "config": cfg,
             "exchange": ex_status,
             "active_job": active,
             "active_worker_alive": active_alive,
+            "active_sandbox_alive": active_sandbox_alive,
+            "incomplete_teardown_job": self.incomplete_teardown_job(),
             "jobs": jobs[-10:],
             "recent_events": events_tail,
         }
@@ -1905,13 +2198,27 @@ class ReviewBridge:
         else:
             lines.append("exchange: missing agent-exchange.md")
         jobs = self.all_jobs()
-        if jobs:
-            latest = max(jobs, key=lambda j: (int(j.get("entry_id") or 0), str(j.get("created_at") or "")))
+        ordered_jobs = [(eid, j) for j in jobs if (eid := _parse_entry_id(j.get("entry_id"))) is not None]
+        latest: dict[str, Any] | None = None
+        if ordered_jobs:
+            _, latest = max(ordered_jobs, key=lambda pair: (pair[0], str(pair[1].get("created_at") or "")))
+        else:
+            latest = self.active_job()
+        if latest is not None:
             extra = ""
             if latest.get("state") in ("queued", "running"):
                 wpid = latest.get("worker_pid")
+                spid = latest.get("sandbox_pid")
                 alive = bool(wpid) and self.alive_checker(wpid)
-                extra = f" worker_alive={alive}" + ("" if alive else " (wedged: run `release`)")
+                sb_alive = bool(spid) and self.alive_checker(spid)
+                if alive:
+                    extra = " worker_alive=True"
+                elif sb_alive:
+                    extra = f" worker_alive=False sandbox_alive=True (sandbox launcher PID {spid} still running)"
+                else:
+                    extra = " worker_alive=False (wedged: run `release`)"
+            elif latest.get("teardown_incomplete") is True:
+                extra = " teardown_incomplete=True (verify processes exited; run `release --force` or `retry --force`)"
             lines.append(
                 f"latest_job: id={latest.get('job_id')} entry={latest.get('entry_id')} "
                 f"mode={latest.get('mode')} state={latest.get('state')} "
@@ -1919,6 +2226,12 @@ class ReviewBridge:
             )
         else:
             lines.append("latest_job: none")
+        inc_job = self.incomplete_teardown_job()
+        if inc_job is not None and (latest is None or inc_job.get("job_id") != latest.get("job_id")):
+            lines.append(
+                f"incomplete_teardown_job: id={inc_job.get('job_id')} entry={inc_job.get('entry_id')} "
+                "(verify processes exited; run `release --force`)"
+            )
         return lines
 
     def pre_tool(self, payload: dict[str, Any]) -> str:
@@ -2322,7 +2635,8 @@ class ReviewBridge:
         for prior in self.all_jobs():
             if prior.get("conversation_id") != conversation_id:
                 continue
-            if int(prior.get("entry_id") or 0) >= entry_id:
+            prior_entry_id = _parse_entry_id(prior.get("entry_id"))
+            if prior_entry_id is None or prior_entry_id >= entry_id:
                 continue
             pmeta = prior.get("antigravity_transcript")
             if not isinstance(pmeta, dict):
@@ -2332,7 +2646,7 @@ class ReviewBridge:
             p_created = pmeta.get("created_at")
             if type(step_idx) is int and type(p_step) is int and step_idx <= p_step:
                 raise BridgeError(
-                    f"Antigravity transcript step_index {step_idx} did not advance past handoff #{prior['entry_id']}'s {p_step}"
+                    f"Antigravity transcript step_index {step_idx} did not advance past handoff #{prior_entry_id}'s {p_step}"
                 )
             if (
                 not (type(step_idx) is int and type(p_step) is int)
@@ -2342,7 +2656,7 @@ class ReviewBridge:
                 and (not created_at or not p_created or created_at <= p_created)
             ):
                 raise BridgeError(
-                    f"Antigravity transcript did not advance past handoff #{prior['entry_id']} (stale transcript replay refused)"
+                    f"Antigravity transcript did not advance past handoff #{prior_entry_id} (stale transcript replay refused)"
                 )
             if (
                 created_at
@@ -2352,7 +2666,7 @@ class ReviewBridge:
                 and pmeta.get("response_sha256") == resp_sha
             ):
                 raise BridgeError(
-                    f"Antigravity transcript repeats handoff #{prior['entry_id']}'s response timestamp and digest"
+                    f"Antigravity transcript repeats handoff #{prior_entry_id}'s response timestamp and digest"
                 )
 
     def _spawn_worker(self, job_id: str, *, attempt: int | None = None) -> int | None:
@@ -2542,6 +2856,15 @@ class ReviewBridge:
             if running is not None:
                 self.note("deferred", reason="active-round-in-progress", active_job=running.get("job_id"), entry_id=entry_id)
                 return "round-busy"
+            incomplete = self.incomplete_teardown_job()
+            if incomplete is not None:
+                self.note(
+                    "deferred",
+                    reason="incomplete-sandbox-teardown",
+                    active_job=incomplete.get("job_id"),
+                    entry_id=entry_id,
+                )
+                return "round-busy"
 
             transcript_record = {
                 k: v
@@ -2600,6 +2923,7 @@ class ReviewBridge:
                 "antigravity_transcript": transcript_record,
                 "state": "queued",
                 "worker_pid": None,
+                "sandbox_pid": None,
                 "gpt_entry_id": None,
                 "blocking_count": None,
                 "session_id": None,
@@ -2639,21 +2963,14 @@ class ReviewBridge:
         """Run Seatbelt-isolated GPT review and publish reply to `agent-exchange.md` outside Seatbelt."""
         jpath = self.job_path(job_id)
         my_pid = os.getpid()
-        with FileLock(self.job_lock_path(job_id)):
-            job = read_json(jpath)
-            if not isinstance(job, dict):
-                raise BridgeError(f"job not found: {job_id}")
-            if job.get("state") != "queued":
-                raise BridgeError(f"job {job_id} is not queued (state={job.get('state')!r})")
-            attempt = int(job.get("attempt") or 1)
-            if expected_attempt is not None and attempt != expected_attempt:
-                raise BridgeError(
-                    f"job {job_id} attempt mismatch (expected {expected_attempt}, found {attempt})"
-                )
-            job["state"] = "running"
-            job["worker_pid"] = my_pid
-            job["started_at"] = utc_now_iso()
-            atomic_json(jpath, job)
+        job: dict[str, Any] = {}
+        attempt = 1
+        entry_id = 0
+        claimed_running = False
+        sandbox_proc: subprocess.Popen[str] | None = None
+        teardown_complete = True
+        sandbox_rc: int | None = None
+        cleanup_done = False
 
         def _owns_running_job(cur_job: Any) -> bool:
             return (
@@ -2663,278 +2980,476 @@ class ReviewBridge:
                 and cur_job.get("worker_pid") == my_pid
             )
 
+        def _record_sandbox_pid(spid: int | None) -> tuple[dict[str, Any] | None, bool]:
+            with FileLock(self.job_lock_path(job_id)):
+                cur_job = read_json(jpath)
+                if not _owns_running_job(cur_job):
+                    return (cur_job if isinstance(cur_job, dict) else None), False
+                cur_job["sandbox_pid"] = spid
+                atomic_json(jpath, cur_job)
+                return cur_job, True
+
         def _commit_terminal(updates: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             with FileLock(self.job_lock_path(job_id)):
                 cur_job = read_json(jpath)
                 if not _owns_running_job(cur_job):
                     return (cur_job if isinstance(cur_job, dict) else {**job, **updates}), False
                 cur_job.update(updates)
+                if updates.get("teardown_incomplete") is not True:
+                    cur_job.pop("teardown_incomplete", None)
                 atomic_json(jpath, cur_job)
                 return cur_job, True
 
-        entry_id = int(job["entry_id"])
-        expected_entry_sha = job.get("entry_sha256") if isinstance(job.get("entry_sha256"), str) else None
-        mode = str(job["mode"])
-        model = str(job.get("model") or DEFAULT_MODEL)
-        prompt_file = str(job["prompt_file"])
-        title = f"RBR Review #{entry_id} ({mode})"
-        result_json_path = self.job_dir(job_id) / f"sandbox-result-a{attempt}.json"
-        try:
-            if result_json_path.exists() or result_json_path.is_symlink():
-                result_json_path.unlink()
-        except OSError:
-            pass
-        cmd = [
-            str(self.sandbox_bin),
-            "ask",
-            "--new",
-            "--title",
-            title,
-            "-m",
-            model,
-            "--result-json",
-            str(result_json_path),
-            prompt_file,
-        ]
-
-        try:
-            if self.sandbox_runner is not None:
-                proc = self.sandbox_runner(cmd)
-            else:
-                run_env = dict(os.environ)
-                run_env["PWD"] = str(self.root)
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(self.root),
-                    env=run_env,
-                    capture_output=True,
-                    text=True,
-                )
-        except Exception as err:
-            final, committed = _commit_terminal(
-                {
-                    "state": "failed",
-                    "error": f"sandbox launch error: {err}",
-                    "finished_at": utc_now_iso(),
-                }
-            )
-            if committed:
-                self.note("worker-failed", job_id=job_id, entry_id=entry_id, error=final.get("error"))
-            else:
-                self.note("worker-aborted-stale", job_id=job_id, entry_id=entry_id, attempt=attempt, worker_pid=my_pid)
-            return final
-
-        stdout_raw = proc.stdout or ""
-        stderr_text = (proc.stderr or "").strip()
-        stderr_tail = _scrub_diagnostic(stderr_text) if stderr_text else None
-
-        result_json: dict[str, Any] | None = None
-        if result_json_path.is_file() and not result_json_path.is_symlink():
-            parsed_rj = read_json(result_json_path)
-            if isinstance(parsed_rj, dict):
-                result_json = parsed_rj
-
-        result_error_kind: str | None = None
-        result_error_detail: str | None = None
-        if result_json is not None:
-            session_id = result_json.get("session_id") if isinstance(result_json.get("session_id"), str) else None
-            reply_file = result_json.get("reply_file") if isinstance(result_json.get("reply_file"), str) else None
-            if isinstance(result_json.get("error_kind"), str) and result_json["error_kind"].strip():
-                result_error_kind = result_json["error_kind"].strip()
-            raw_errs = result_json.get("errors")
-            if isinstance(raw_errs, list):
-                first_err = next((str(e).strip() for e in raw_errs if isinstance(e, str) and e.strip()), None)
-                if first_err:
-                    result_error_detail = _scrub_diagnostic(first_err)
-            reply_body = ""
-            if reply_file:
-                replies_root = (self.root / "out" / "opencode-sandbox" / "replies").resolve()
-                cand = Path(reply_file) if Path(reply_file).is_absolute() else (self.root / reply_file)
-                if cand.exists() and not cand.is_symlink():
+        def _cleanup_sandbox_proc() -> None:
+            nonlocal sandbox_proc, teardown_complete, sandbox_rc, cleanup_done
+            with _defer_termination_signals():
+                sp = sandbox_proc
+                if sp is not None:
                     try:
-                        resolved_cand = cand.resolve()
-                        if resolved_cand.is_relative_to(replies_root) and resolved_cand.is_file():
-                            reply_body = resolved_cand.read_text(encoding="utf-8", errors="replace").strip()
-                    except OSError:
-                        reply_body = ""
-            # Structured boolean `auth_expired` from `--result-json` is authoritative (never overridden by stderr prose).
-            raw_auth_flag = result_json.get("auth_expired")
-            if isinstance(raw_auth_flag, bool):
-                is_auth_expired = raw_auth_flag
-            else:
-                is_auth_expired = (proc.returncode != 0 or not reply_body) and bool(_AUTH_ERROR_RE.search(stderr_text))
-        else:
-            session_id, reply_file, reply_body = _extract_sandbox_reply(stdout_raw)
-            stdout_header = stdout_raw.split("--- reply ---", 1)[0]
-            header_non_tool = "\n".join(
-                ln for ln in stdout_header.splitlines() if not ln.startswith("tool_summary:")
-            )
-            is_auth_expired = (proc.returncode != 0 or not reply_body) and bool(
-                _AUTH_ERROR_RE.search(stderr_text) or _AUTH_ERROR_RE.search(header_non_tool)
-            )
+                        teardown_complete = _stop_sandbox_process_group(sp)
+                        sandbox_rc = sp.returncode
+                    finally:
+                        for stream in (sp.stdin, sp.stdout, sp.stderr):
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except OSError:
+                                    pass
+                        sandbox_proc = None
+                cleanup_done = True
 
-        common: dict[str, Any] = {
-            "session_id": session_id,
-            "reply_file": reply_file,
-            "returncode": proc.returncode,
-        }
-        if result_error_kind is not None:
-            common["error_kind"] = result_error_kind
-
-        if is_auth_expired:
-            if stderr_tail:
-                print(f"review-bridge worker auth_expired (rc={proc.returncode}): {stderr_tail}", file=sys.stderr)
-            updates: dict[str, Any] = {
-                **common,
-                "state": "auth_expired",
-                "error": "ChatGPT/OpenAI sign-in expired or revoked; run `./scripts/opencode-sandbox auth login`.",
-                "finished_at": utc_now_iso(),
-            }
-            if stderr_tail:
-                updates["stderr_tail"] = stderr_tail
-            final, committed = _commit_terminal(updates)
-            if committed:
-                self.note(
-                    "auth-expired",
-                    job_id=job_id,
-                    entry_id=entry_id,
-                    session_id=session_id,
-                    stderr_tail=stderr_tail,
-                )
-            else:
-                self.note("worker-aborted-stale", job_id=job_id, entry_id=entry_id, attempt=attempt, worker_pid=my_pid)
-            return final
-
-        if proc.returncode != 0 or not reply_body:
-            if stderr_tail:
-                print(f"review-bridge worker failed (rc={proc.returncode}): {stderr_tail}", file=sys.stderr)
-            if result_error_detail:
-                fail_err = (
-                    f"{result_error_kind}: {result_error_detail}"
-                    if result_error_kind
-                    else result_error_detail
-                )
-            else:
-                fail_err = f"sandbox exited with code {proc.returncode}" + ("" if reply_body else " (empty reply)")
-            updates = {
-                **common,
-                "state": "failed",
-                "error": fail_err,
-                "finished_at": utc_now_iso(),
-            }
-            if stderr_tail:
-                updates["stderr_tail"] = stderr_tail
-            final, committed = _commit_terminal(updates)
-            if committed:
-                self.note(
-                    "worker-failed",
-                    job_id=job_id,
-                    entry_id=entry_id,
-                    returncode=proc.returncode,
-                    error_kind=result_error_kind,
-                    stderr_tail=stderr_tail,
-                )
-            else:
-                self.note("worker-aborted-stale", job_id=job_id, entry_id=entry_id, attempt=attempt, worker_pid=my_pid)
-            return final
-
-        # Post GPT's reply outside Seatbelt under job.lock -> exchange.lock after re-verifying ownership
-        # and that this job's gemini entry_id has not been superseded by a newer handoff.
-        safe_body = _sanitize_reply_for_exchange(reply_body, reply_file)
-        blocking_count = _extract_blocking_count(reply_body, mode)
-        with FileLock(self.job_lock_path(job_id)):
-            cur_job = read_json(jpath)
-            if not _owns_running_job(cur_job):
-                self.note(
-                    "worker-aborted-stale",
-                    job_id=job_id,
-                    entry_id=entry_id,
-                    attempt=attempt,
-                    worker_pid=my_pid,
-                    observed_state=cur_job.get("state") if isinstance(cur_job, dict) else None,
-                )
-                return cur_job if isinstance(cur_job, dict) else job
-
-            posted: dict[str, int] | None = None
-            last_err: str | None = None
-            superseded_msg: str | None = None
-            for _attempt in range(2):
+        with _handle_termination_signals():
+            try:
                 try:
-                    cur_ex = exchange.Exchange(self.exchange_file)
-                    cur_impl = cur_ex.entries[exchange.IMPLEMENTER]
-                    cur_impl_id = int(cur_impl["id"])
-                    cur_impl_sha = hashlib.sha256(cur_impl["body"].encode("utf-8")).hexdigest()
-                    if cur_impl_id != entry_id or (expected_entry_sha and cur_impl_sha != expected_entry_sha):
-                        superseded_msg = (
-                            f"handoff #{entry_id} superseded before publish "
-                            f"(current gemini entry is #{cur_impl_id})"
+                    with _defer_termination_signals():
+                        with FileLock(self.job_lock_path(job_id)):
+                            loaded = read_json(jpath)
+                            if not isinstance(loaded, dict):
+                                raise BridgeError(f"job not found: {job_id}")
+                            if loaded.get("state") != "queued":
+                                raise BridgeError(f"job {job_id} is not queued (state={loaded.get('state')!r})")
+                            attempt = int(loaded.get("attempt") or 1)
+                            if expected_attempt is not None and attempt != expected_attempt:
+                                raise BridgeError(
+                                    f"job {job_id} attempt mismatch (expected {expected_attempt}, found {attempt})"
+                                )
+                            parsed_eid = _parse_entry_id(loaded.get("entry_id"))
+                            if parsed_eid is None:
+                                raise BridgeError(f"job {job_id} has invalid entry_id: {loaded.get('entry_id')!r}")
+                            entry_id = parsed_eid
+                            loaded["state"] = "running"
+                            loaded["worker_pid"] = my_pid
+                            loaded["sandbox_pid"] = None
+                            loaded["started_at"] = utc_now_iso()
+                            atomic_json(jpath, loaded)
+                            job = loaded
+                            claimed_running = True
+
+                    expected_entry_sha = job.get("entry_sha256") if isinstance(job.get("entry_sha256"), str) else None
+                    mode = str(job["mode"])
+                    model = str(job.get("model") or DEFAULT_MODEL)
+                    prompt_file = str(job["prompt_file"])
+                    title = f"RBR Review #{entry_id} ({mode})"
+                    result_json_path = self.job_dir(job_id) / f"sandbox-result-a{attempt}.json"
+                    try:
+                        if result_json_path.exists() or result_json_path.is_symlink():
+                            result_json_path.unlink()
+                    except OSError:
+                        pass
+                    cmd = [
+                        str(self.sandbox_bin),
+                        "ask",
+                        "--new",
+                        "--title",
+                        title,
+                        "-m",
+                        model,
+                        "--result-json",
+                        str(result_json_path),
+                        prompt_file,
+                    ]
+
+                    try:
+                        if self.sandbox_runner is not None:
+                            proc = self.sandbox_runner(cmd)
+                            teardown_complete = _is_graceful_launcher_exit(proc.returncode)
+                        else:
+                            run_env = dict(os.environ)
+                            run_env["PWD"] = str(self.root)
+                            still_owned = True
+                            stale_job: dict[str, Any] | None = None
+                            with _defer_termination_signals():
+                                sandbox_proc = subprocess.Popen(
+                                    cmd,
+                                    cwd=str(self.root),
+                                    env=run_env,
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    text=True,
+                                    start_new_session=True,
+                                )
+                                stale_job, still_owned = _record_sandbox_pid(sandbox_proc.pid)
+                            if not still_owned:
+                                _cleanup_sandbox_proc()
+                                self.note(
+                                    "worker-aborted-stale",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    attempt=attempt,
+                                    worker_pid=my_pid,
+                                )
+                                return stale_job if isinstance(stale_job, dict) else job
+                            stdout_val, stderr_val = sandbox_proc.communicate()
+                            with _defer_termination_signals():
+                                sp = sandbox_proc
+                                sandbox_rc = sp.returncode
+                                if _pgid_alive(getattr(sp, "pid", 0) or 0):
+                                    teardown_complete = _stop_sandbox_process_group(sp)
+                                else:
+                                    teardown_complete = _is_graceful_launcher_exit(sandbox_rc)
+                                for stream in (sp.stdin, sp.stdout, sp.stderr):
+                                    if stream is not None:
+                                        try:
+                                            stream.close()
+                                        except OSError:
+                                            pass
+                                sandbox_proc = None
+                            proc = subprocess.CompletedProcess(
+                                cmd,
+                                sandbox_rc if sandbox_rc is not None else 1,
+                                stdout=stdout_val,
+                                stderr=stderr_val,
+                            )
+                    except Exception as err:
+                        with _defer_termination_signals():
+                            _cleanup_sandbox_proc()
+                            final, committed = _commit_terminal(
+                                {
+                                    "state": "failed",
+                                    "sandbox_pid": None,
+                                    "error": f"sandbox launch error: {err}",
+                                    "finished_at": utc_now_iso(),
+                                }
+                            )
+                            if committed:
+                                self.note("worker-failed", job_id=job_id, entry_id=entry_id, error=final.get("error"))
+                            else:
+                                self.note(
+                                    "worker-aborted-stale",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    attempt=attempt,
+                                    worker_pid=my_pid,
+                                )
+                        return final
+
+                    if not teardown_complete:
+                        with _defer_termination_signals():
+                            final, committed = _commit_terminal(
+                                {
+                                    "state": "failed",
+                                    "sandbox_pid": None,
+                                    "returncode": proc.returncode,
+                                    "error_kind": "teardown_incomplete",
+                                    "teardown_incomplete": True,
+                                    "error": (
+                                        "sandbox launcher terminated without graceful teardown "
+                                        "(child serve/run sessions may still be running)"
+                                    ),
+                                    "finished_at": utc_now_iso(),
+                                }
+                            )
+                            if committed:
+                                self.note(
+                                    "worker-teardown-incomplete",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    returncode=proc.returncode,
+                                )
+                            else:
+                                self.note(
+                                    "worker-aborted-stale",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    attempt=attempt,
+                                    worker_pid=my_pid,
+                                )
+                        return final
+
+                    stdout_raw = proc.stdout or ""
+                    stderr_text = (proc.stderr or "").strip()
+                    stderr_tail = _scrub_diagnostic(stderr_text) if stderr_text else None
+
+                    result_json: dict[str, Any] | None = None
+                    if result_json_path.is_file() and not result_json_path.is_symlink():
+                        parsed_rj = read_json(result_json_path)
+                        if isinstance(parsed_rj, dict):
+                            result_json = parsed_rj
+
+                    result_error_kind: str | None = None
+                    result_error_detail: str | None = None
+                    if result_json is not None:
+                        session_id = result_json.get("session_id") if isinstance(result_json.get("session_id"), str) else None
+                        reply_file = result_json.get("reply_file") if isinstance(result_json.get("reply_file"), str) else None
+                        if isinstance(result_json.get("error_kind"), str) and result_json["error_kind"].strip():
+                            result_error_kind = result_json["error_kind"].strip()
+                        raw_errs = result_json.get("errors")
+                        if isinstance(raw_errs, list):
+                            first_err = next((str(e).strip() for e in raw_errs if isinstance(e, str) and e.strip()), None)
+                            if first_err:
+                                result_error_detail = _scrub_diagnostic(first_err)
+                        reply_body = ""
+                        if reply_file:
+                            replies_root = (self.root / "out" / "opencode-sandbox" / "replies").resolve()
+                            cand = Path(reply_file) if Path(reply_file).is_absolute() else (self.root / reply_file)
+                            if cand.exists() and not cand.is_symlink():
+                                try:
+                                    resolved_cand = cand.resolve()
+                                    if resolved_cand.is_relative_to(replies_root) and resolved_cand.is_file():
+                                        reply_body = resolved_cand.read_text(encoding="utf-8", errors="replace").strip()
+                                except OSError:
+                                    reply_body = ""
+                        # Structured boolean `auth_expired` from `--result-json` is authoritative (never overridden by stderr prose).
+                        raw_auth_flag = result_json.get("auth_expired")
+                        if isinstance(raw_auth_flag, bool):
+                            is_auth_expired = raw_auth_flag
+                        else:
+                            is_auth_expired = (proc.returncode != 0 or not reply_body) and bool(_AUTH_ERROR_RE.search(stderr_text))
+                    else:
+                        session_id, reply_file, reply_body = _extract_sandbox_reply(stdout_raw)
+                        stdout_header = stdout_raw.split("--- reply ---", 1)[0]
+                        header_non_tool = "\n".join(
+                            ln for ln in stdout_header.splitlines() if not ln.startswith("tool_summary:")
                         )
-                        break
-                    posted = exchange.post(
-                        self.exchange_file,
-                        self.history_file,
-                        exchange.REVIEWER,
-                        "no",
-                        cur_ex.revision,
-                        safe_body,
-                    )
-                    break
-                except exchange.Changed as err:
-                    last_err = str(err)
-                    continue
-                except exchange.Rejected as err:
-                    last_err = str(err)
-                    break
+                        is_auth_expired = (proc.returncode != 0 or not reply_body) and bool(
+                            _AUTH_ERROR_RE.search(stderr_text) or _AUTH_ERROR_RE.search(header_non_tool)
+                        )
 
-            if superseded_msg is not None:
-                cur_job.update(
-                    {
-                        **common,
-                        "state": "failed",
-                        "error": superseded_msg,
-                        "finished_at": utc_now_iso(),
+                    common: dict[str, Any] = {
+                        "session_id": session_id,
+                        "reply_file": reply_file,
+                        "returncode": proc.returncode,
+                        "sandbox_pid": None,
                     }
-                )
-                atomic_json(jpath, cur_job)
-                self.note("worker-superseded", job_id=job_id, entry_id=entry_id, error=superseded_msg)
-                return cur_job
+                    if result_error_kind is not None:
+                        common["error_kind"] = result_error_kind
 
-            if posted is None:
-                cur_job.update(
-                    {
-                        **common,
-                        "state": "failed",
-                        "error": f"could not post reply to agent-exchange.md: {last_err}",
-                        "finished_at": utc_now_iso(),
-                    }
-                )
-                atomic_json(jpath, cur_job)
-                self.note("worker-post-failed", job_id=job_id, entry_id=entry_id, error=cur_job.get("error"))
-                return cur_job
+                    if is_auth_expired:
+                        if stderr_tail:
+                            print(f"review-bridge worker auth_expired (rc={proc.returncode}): {stderr_tail}", file=sys.stderr)
+                        updates: dict[str, Any] = {
+                            **common,
+                            "state": "auth_expired",
+                            "error": "ChatGPT/OpenAI sign-in expired or revoked; run `./scripts/opencode-sandbox auth login`.",
+                            "finished_at": utc_now_iso(),
+                        }
+                        if stderr_tail:
+                            updates["stderr_tail"] = stderr_tail
+                        with _defer_termination_signals():
+                            final, committed = _commit_terminal(updates)
+                            if committed:
+                                self.note(
+                                    "auth-expired",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    session_id=session_id,
+                                    stderr_tail=stderr_tail,
+                                )
+                            else:
+                                self.note("worker-aborted-stale", job_id=job_id, entry_id=entry_id, attempt=attempt, worker_pid=my_pid)
+                        return final
 
-            cur_job.update(
-                {
-                    **common,
-                    "state": "reviewed",
-                    "error": None,
-                    "gpt_entry_id": posted["id"],
-                    "blocking_count": blocking_count,
-                    "finished_at": utc_now_iso(),
-                }
-            )
-            cur_job.pop("error_kind", None)
-            cur_job.pop("stderr_tail", None)
-            atomic_json(jpath, cur_job)
+                    if proc.returncode != 0 or not reply_body:
+                        if stderr_tail:
+                            print(f"review-bridge worker failed (rc={proc.returncode}): {stderr_tail}", file=sys.stderr)
+                        if result_error_detail:
+                            fail_err = (
+                                f"{result_error_kind}: {result_error_detail}"
+                                if result_error_kind
+                                else result_error_detail
+                            )
+                        else:
+                            fail_err = f"sandbox exited with code {proc.returncode}" + ("" if reply_body else " (empty reply)")
+                        updates = {
+                            **common,
+                            "state": "failed",
+                            "error": fail_err,
+                            "finished_at": utc_now_iso(),
+                        }
+                        if stderr_tail:
+                            updates["stderr_tail"] = stderr_tail
+                        with _defer_termination_signals():
+                            final, committed = _commit_terminal(updates)
+                            if committed:
+                                self.note(
+                                    "worker-failed",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    returncode=proc.returncode,
+                                    error_kind=result_error_kind,
+                                    stderr_tail=stderr_tail,
+                                )
+                            else:
+                                self.note("worker-aborted-stale", job_id=job_id, entry_id=entry_id, attempt=attempt, worker_pid=my_pid)
+                        return final
 
-        self.note(
-            "reviewed",
-            job_id=job_id,
-            entry_id=entry_id,
-            mode=mode,
-            gpt_entry_id=posted["id"],
-            blocking_count=blocking_count,
-        )
-        return cur_job
+                    # Post GPT's reply outside Seatbelt under job.lock -> exchange.lock after re-verifying ownership
+                    # and that this job's gemini entry_id has not been superseded by a newer handoff.
+                    safe_body = _sanitize_reply_for_exchange(reply_body, reply_file)
+                    blocking_count = _extract_blocking_count(reply_body, mode)
+                    with _defer_termination_signals():
+                        with FileLock(self.job_lock_path(job_id)):
+                            cur_job = read_json(jpath)
+                            if not _owns_running_job(cur_job):
+                                self.note(
+                                    "worker-aborted-stale",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    attempt=attempt,
+                                    worker_pid=my_pid,
+                                    observed_state=cur_job.get("state") if isinstance(cur_job, dict) else None,
+                                )
+                                return cur_job if isinstance(cur_job, dict) else job
+
+                            posted: dict[str, int] | None = None
+                            last_err: str | None = None
+                            superseded_msg: str | None = None
+                            for _attempt in range(2):
+                                try:
+                                    cur_ex = exchange.Exchange(self.exchange_file)
+                                    cur_impl = cur_ex.entries[exchange.IMPLEMENTER]
+                                    cur_impl_id = int(cur_impl["id"])
+                                    cur_impl_sha = hashlib.sha256(cur_impl["body"].encode("utf-8")).hexdigest()
+                                    if cur_impl_id != entry_id or (expected_entry_sha and cur_impl_sha != expected_entry_sha):
+                                        superseded_msg = (
+                                            f"handoff #{entry_id} superseded before publish "
+                                            f"(current gemini entry is #{cur_impl_id})"
+                                        )
+                                        break
+                                    posted = exchange.post(
+                                        self.exchange_file,
+                                        self.history_file,
+                                        exchange.REVIEWER,
+                                        "no",
+                                        cur_ex.revision,
+                                        safe_body,
+                                    )
+                                    break
+                                except exchange.Changed as err:
+                                    last_err = str(err)
+                                    continue
+                                except exchange.Rejected as err:
+                                    last_err = str(err)
+                                    break
+
+                            if superseded_msg is not None:
+                                cur_job.update(
+                                    {
+                                        **common,
+                                        "state": "failed",
+                                        "error": superseded_msg,
+                                        "finished_at": utc_now_iso(),
+                                    }
+                                )
+                                cur_job.pop("teardown_incomplete", None)
+                                atomic_json(jpath, cur_job)
+                                self.note("worker-superseded", job_id=job_id, entry_id=entry_id, error=superseded_msg)
+                                return cur_job
+
+                            if posted is None:
+                                cur_job.update(
+                                    {
+                                        **common,
+                                        "state": "failed",
+                                        "error": f"could not post reply to agent-exchange.md: {last_err}",
+                                        "finished_at": utc_now_iso(),
+                                    }
+                                )
+                                cur_job.pop("teardown_incomplete", None)
+                                atomic_json(jpath, cur_job)
+                                self.note("worker-post-failed", job_id=job_id, entry_id=entry_id, error=cur_job.get("error"))
+                                return cur_job
+
+                            cur_job.update(
+                                {
+                                    **common,
+                                    "state": "reviewed",
+                                    "error": None,
+                                    "gpt_entry_id": posted["id"],
+                                    "blocking_count": blocking_count,
+                                    "finished_at": utc_now_iso(),
+                                }
+                            )
+                            cur_job.pop("error_kind", None)
+                            cur_job.pop("stderr_tail", None)
+                            cur_job.pop("teardown_incomplete", None)
+                            atomic_json(jpath, cur_job)
+
+                        self.note(
+                            "reviewed",
+                            job_id=job_id,
+                            entry_id=entry_id,
+                            mode=mode,
+                            gpt_entry_id=posted["id"],
+                            blocking_count=blocking_count,
+                        )
+                    return cur_job
+                except (_WorkerSignalTermination, KeyboardInterrupt) as sig_exc:
+                    with _defer_termination_signals():
+                        _cleanup_sandbox_proc()
+                        if claimed_running:
+                            signum = sig_exc.signum if isinstance(sig_exc, _WorkerSignalTermination) else signal.SIGINT
+                            try:
+                                sig_name = signal.Signals(signum).name
+                            except ValueError:
+                                sig_name = f"signal {signum}"
+                            if teardown_complete:
+                                term_updates: dict[str, Any] = {
+                                    "state": "failed",
+                                    "error_kind": "worker_terminated",
+                                    "sandbox_pid": None,
+                                    "returncode": sandbox_rc,
+                                    "error": f"worker terminated by {sig_name}",
+                                    "finished_at": utc_now_iso(),
+                                }
+                            else:
+                                term_updates = {
+                                    "state": "failed",
+                                    "error_kind": "teardown_incomplete",
+                                    "teardown_incomplete": True,
+                                    "sandbox_pid": None,
+                                    "returncode": sandbox_rc,
+                                    "error": (
+                                        f"worker terminated by {sig_name}; sandbox launcher did not complete "
+                                        "graceful teardown (child serve/run sessions may still be running)"
+                                    ),
+                                    "finished_at": utc_now_iso(),
+                                }
+                            _final, committed = _commit_terminal(term_updates)
+                            if committed:
+                                self.note(
+                                    "worker-terminated",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    signal=sig_name,
+                                    teardown_complete=teardown_complete,
+                                    returncode=sandbox_rc,
+                                )
+                            else:
+                                self.note(
+                                    "worker-aborted-stale",
+                                    job_id=job_id,
+                                    entry_id=entry_id,
+                                    attempt=attempt,
+                                    worker_pid=my_pid,
+                                )
+                    raise
+                finally:
+                    _cleanup_sandbox_proc()
+            finally:
+                if not cleanup_done:
+                    _cleanup_sandbox_proc()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2966,6 +3481,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_retry = sub.add_parser("retry")
     p_retry.add_argument("--job", required=True)
+    p_retry.add_argument("--force", action="store_true")
 
     args = parser.parse_args(argv)
     bridge = ReviewBridge(
@@ -3002,7 +3518,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(bridge.release(args.job, force=args.force), indent=2))
             return 0
         if args.command == "retry":
-            print(json.dumps(bridge.retry(args.job), indent=2))
+            print(json.dumps(bridge.retry(args.job, force=args.force), indent=2))
             return 0
         if args.command == "worker":
             res = bridge.run_worker(args.job, expected_attempt=args.attempt)

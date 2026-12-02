@@ -7,15 +7,20 @@ tracked repository or `out/review-bridge/`.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import fcntl
 import io
 import json
 import os
+import resource
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -2532,6 +2537,666 @@ class StopTranscriptReceiptBindingTests(unittest.TestCase):
             self.assertEqual(review_waiter._safe_entry_id("²"), 0)
             self.assertEqual(review_waiter._safe_entry_id("٢"), 0)
             self.assertEqual(review_waiter._safe_entry_id("16"), 16)
+
+    def test_t3_1_worker_signal_teardown_and_incomplete_teardown_guards(self) -> None:
+        """Discriminating tests for T3-1 across all 4 signals, re-entrant signals, SIGKILL fallback,
+        external launcher SIGKILL, worker SIGKILL with live sandbox_pid, and deferred reviewed commit."""
+        scripts_dir = SCRIPTS_DIR.resolve()
+        bridge_script = scripts_dir / "review_bridge.py"
+
+        def _until(pred, msg: str, timeout: float = 10.0) -> None:
+            deadline = time.monotonic() + timeout
+            while not pred():
+                if time.monotonic() >= deadline:
+                    raise AssertionError(msg)
+                time.sleep(0.02)
+
+        def _can_lock_ex(lock_path: Path) -> bool:
+            with lock_path.open("rb") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                return True
+
+        def _make_worker_preexec():
+            def _pre() -> None:
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+                    signal.signal(s, signal.SIG_DFL)
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+
+            return _pre
+
+        # Part A: Real production `review_bridge.py worker` + real `opencode-sandbox` (`cmd_ask`,
+        # `sandboxed_server`, `run_in_seatbelt`, real HOST_STATE_DIR/.migrate.lock) under all 4 signals.
+        harness_code = f"""
+import contextlib, json, os, signal, subprocess, sys, time
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, {str(scripts_dir)!r})
+from test_opencode_sandbox import _load_sandbox_module
+
+@contextlib.contextmanager
+def _reg(path: Path):
+    fd = os.open(path.with_suffix(".pipe"), os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        info = {{"pid": os.getpid(), "ppid": os.getppid(), "pgid": os.getpgrp(), "sid": os.getsid(0)}}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(info), encoding="utf-8")
+        tmp.replace(path)
+        yield
+    finally:
+        os.close(fd)
+
+if sys.argv[1:2] == ["member"]:
+    signal.alarm(30)
+    target = Path(sys.argv[2])
+    with _reg(target):
+        while not target.with_suffix(".stop").exists():
+            time.sleep(0.02)
+    raise SystemExit(0)
+
+root = Path.cwd()
+sb = _load_sandbox_module()
+fixture = root / "fixture-sandbox"
+prod_root = sb.SANDBOX_ROOT
+for k, v in vars(sb).copy().items():
+    if isinstance(v, Path) and v.is_relative_to(prod_root):
+        setattr(sb, k, fixture / v.relative_to(prod_root))
+sb.REPO_ROOT = root
+sb.HOME_DIR = root / "home"
+sb.RECOVERY_INDEX_DB = fixture / "unused.sqlite"
+sb.SANDBOX_EXEC_BIN = sb.OPENCODE_BIN = "/usr/bin/true"
+sb.prepare_sandbox = lambda **_: None
+sb._ensure_no_data_home_credentials = lambda: None
+sb._sandbox_config_is_clean = lambda _: True
+sb._stage_verified_recovery_snapshot = lambda *_: None
+sb._effective_rea_java_home = lambda *_: None
+sb.build_runtime_config = lambda cfg, **_: cfg
+sb.build_seatbelt_profile = lambda **_: "fixture"
+sb.free_port = lambda: 45678
+sb.socket.create_connection = lambda *_a, **_kw: contextlib.nullcontext()
+
+class _FakeProxy:
+    port = 45679
+    def __init__(self, **_): pass
+    def serve_forever(self): pass
+    def shutdown(self): pass
+    def server_close(self): pass
+
+sb.sandbox_proxy.load_openai_credential = lambda **_: None
+sb.sandbox_proxy.OpenAIProxy = _FakeProxy
+sb.SANDBOX_CONFIG_JSONC.parent.mkdir(parents=True, exist_ok=True)
+sb.SANDBOX_CONFIG_JSONC.write_text("{{}}\\n", encoding="utf-8")
+ns = sb.build_parser().parse_args(sys.argv[1:])
+attempt = Path(ns.result_json).stem.removeprefix("sandbox-result-")
+rec_dir = root / attempt
+real_popen = subprocess.Popen
+
+def _spawn(argv, **kw):
+    assert argv[4] in ("serve", "run"), argv
+    return real_popen([sys.executable, "-B", __file__, "member", str(rec_dir / (argv[4] + ".json"))], **kw)
+
+with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_effect=_spawn):
+    raise SystemExit(ns.func(ns))
+"""
+
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+                root, state_dir, _ = _make_workspace(tmp)
+                sb_bin = root / "scripts" / "opencode-sandbox"
+                sb_bin.write_text(f"#!{sys.executable}\n" + harness_code, encoding="utf-8")
+                sb_bin.chmod(0o700)
+                prompt = root / "prompt.md"
+                prompt.write_text("Cancel me.\n", encoding="utf-8")
+                bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+                jid = f"sig_{sig.name.lower()}"
+                jpath = bridge.job_path(jid)
+                review_bridge.atomic_json(
+                    jpath,
+                    {
+                        "job_id": jid,
+                        "conversation_id": "conv-t31",
+                        "entry_id": 3,
+                        "attempt": 1,
+                        "mode": "AUDIT_TRIAGE",
+                        "model": "openai/gpt-6.2-sol#max",
+                        "prompt_file": str(prompt),
+                        "state": "failed",
+                    },
+                )
+                workers: list[subprocess.Popen[bytes]] = []
+                pipe_fds: dict[Path, int] = {}
+                real_popen = subprocess.Popen
+
+                def _live(rec: Path) -> bool:
+                    try:
+                        return os.read(pipe_fds[rec], 1) != b""
+                    except BlockingIOError:
+                        return True
+
+                def _capture_popen(cmd, **kw):
+                    kw["preexec_fn"] = _make_worker_preexec()
+                    p = real_popen(cmd, **kw)
+                    workers.append(p)
+                    return p
+
+                def _launch_retry():
+                    att = review_bridge.read_json(jpath)["attempt"] + 1
+                    rdir = root / f"a{att}"
+                    rdir.mkdir()
+                    rpaths = [rdir / f"{r}.json" for r in ("ask", "serve", "run")]
+                    for rp in rpaths:
+                        pp = rp.with_suffix(".pipe")
+                        os.mkfifo(pp, 0o600)
+                        fd = os.open(pp, os.O_RDONLY | os.O_NONBLOCK)
+                        pipe_fds[rp] = fd
+                        stack.callback(os.close, fd)
+                    with mock.patch.object(review_bridge.subprocess, "Popen", side_effect=_capture_popen):
+                        bridge.retry(jid)
+                    w = workers[-1]
+                    _until(
+                        lambda: w.poll() is not None or all(p.is_file() for p in rpaths),
+                        f"children did not start for {sig.name}",
+                    )
+                    self.assertIsNone(w.poll())
+                    return w, rdir, {r: json.loads(p.read_text()) for r, p in zip(("ask", "serve", "run"), rpaths)}
+
+                try:
+                    w1, rdir1, m1 = _launch_retry()
+                    lock_path = root / "fixture-sandbox" / "host-state" / ".migrate.lock"
+                    self.assertFalse(_can_lock_ex(lock_path))
+                    # Job must record sandbox_pid while running
+                    _until(lambda: review_bridge.read_json(jpath).get("sandbox_pid") == m1["ask"]["pid"], "sandbox_pid missing")
+
+                    os.kill(w1.pid, sig)
+                    w1_rc = w1.wait(timeout=15)
+                    self.assertEqual(w1_rc, -int(sig))
+                    # ALL THREE processes (ask, serve, run) MUST be gone, LOCK_SH freed, runtime cleaned, job terminal!
+                    for role in ("ask", "serve", "run"):
+                        self.assertFalse(_live(rdir1 / f"{role}.json"), f"{role} survived {sig.name}")
+                    self.assertTrue(_can_lock_ex(lock_path), f"LOCK_SH remained held after {sig.name}")
+                    self.assertEqual(list((root / "fixture-sandbox" / "runtime").iterdir()), [])
+                    j_after = review_bridge.read_json(jpath)
+                    self.assertEqual(j_after["state"], "failed")
+                    self.assertEqual(j_after["error_kind"], "worker_terminated")
+                    self.assertIsNone(j_after.get("sandbox_pid"))
+                    self.assertNotIn("teardown_incomplete", j_after)
+
+                    # Clean retry succeeds immediately without --force and with zero overlap
+                    w2, rdir2, _m2 = _launch_retry()
+                    os.kill(w2.pid, signal.SIGTERM)
+                    self.assertEqual(w2.wait(timeout=15), -int(signal.SIGTERM))
+                    for role in ("ask", "serve", "run"):
+                        self.assertFalse(_live(rdir2 / f"{role}.json"))
+                    self.assertTrue(_can_lock_ex(lock_path))
+                finally:
+                    for p in root.glob("a*/*.stop"):
+                        pass
+                    for role in ("serve", "run"):
+                        for p in root.glob(f"a*/{role}.json"):
+                            p.with_suffix(".stop").touch()
+                    for w in workers:
+                        if w.poll() is None:
+                            w.kill()
+                            w.wait(timeout=5)
+
+        # Part B: Re-entrant second signal mid-teardown must NOT abort launcher cleanup or job.json commit
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, _ = _make_workspace(tmp)
+            cleaned_flag = root / "graceful_done"
+            ready_flag = root / "stub_ready"
+            sb_bin = root / "scripts" / "opencode-sandbox"
+            sb_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import signal, sys, time\n"
+                "from pathlib import Path\n"
+                "def _on_term(s, _f):\n"
+                "    time.sleep(0.25)\n"
+                f"    Path({str(cleaned_flag)!r}).write_text('ok')\n"
+                "    signal.signal(s, signal.SIG_DFL)\n"
+                "    import os; os.kill(os.getpid(), s)\n"
+                "signal.signal(signal.SIGTERM, _on_term)\n"
+                f"Path({str(ready_flag)!r}).write_text('ready')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            sb_bin.chmod(0o700)
+            prompt = root / "prompt.md"
+            prompt.write_text("hi\n", encoding="utf-8")
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            jid = "reentrant_sig"
+            review_bridge.atomic_json(
+                bridge.job_path(jid),
+                {
+                    "job_id": jid,
+                    "conversation_id": "conv-reent",
+                    "entry_id": 3,
+                    "attempt": 1,
+                    "mode": "AUDIT_TRIAGE",
+                    "prompt_file": str(prompt),
+                    "state": "queued",
+                },
+            )
+            w = subprocess.Popen(
+                [sys.executable, "-B", str(bridge_script), "--root", str(root), "--state-dir", str(state_dir), "worker", "--job", jid],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                preexec_fn=_make_worker_preexec(),
+            )
+            try:
+                _until(lambda: ready_flag.is_file(), "reentrant stub did not start")
+                os.kill(w.pid, signal.SIGTERM)
+                time.sleep(0.05)
+                os.kill(w.pid, signal.SIGINT)
+                time.sleep(0.05)
+                os.kill(w.pid, signal.SIGQUIT)
+                rc = w.wait(timeout=10)
+                self.assertEqual(rc, -int(signal.SIGTERM))
+                self.assertTrue(cleaned_flag.is_file())
+                j_after = review_bridge.read_json(bridge.job_path(jid))
+                self.assertEqual(j_after["state"], "failed")
+                self.assertEqual(j_after["error_kind"], "worker_terminated")
+                self.assertNotIn("teardown_incomplete", j_after)
+            finally:
+                if w.poll() is None:
+                    w.kill()
+                    w.wait(timeout=5)
+
+        # Part C1: Grace timeout -> SIGKILL fallback MUST mark teardown_incomplete=True and block unforced retry/release/hook
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            ready_flag = root / "stub_ready"
+            sb_bin = root / "scripts" / "opencode-sandbox"
+            sb_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import signal, time\n"
+                "from pathlib import Path\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"Path({str(ready_flag)!r}).write_text('ready')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            sb_bin.chmod(0o700)
+            prompt = root / "prompt.md"
+            prompt.write_text("hi\n", encoding="utf-8")
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            bridge.arm("conv-inc")
+            jid = "inc_fallback"
+            review_bridge.atomic_json(
+                bridge.job_path(jid),
+                {
+                    "job_id": jid,
+                    "conversation_id": "conv-inc",
+                    "entry_id": 3,
+                    "attempt": 1,
+                    "mode": "AUDIT_TRIAGE",
+                    "prompt_file": str(prompt),
+                    "state": "queued",
+                },
+            )
+            # Run worker with shortened 0.25s grace window so SIGKILL fallback triggers deterministically
+            worker_runner = (
+                f"import sys; sys.path.insert(0, {str(scripts_dir)!r}); "
+                "import review_bridge; review_bridge._SANDBOX_STOP_GRACE_SECONDS = 0.25; "
+                f"raise SystemExit(review_bridge.main(['--root', {str(root)!r}, '--state-dir', {str(state_dir)!r}, 'worker', '--job', {jid!r}]))"
+            )
+            w = subprocess.Popen(
+                [sys.executable, "-B", "-c", worker_runner],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                preexec_fn=_make_worker_preexec(),
+            )
+            try:
+                _until(lambda: ready_flag.is_file(), "SIG_IGN stub did not start")
+                os.kill(w.pid, signal.SIGTERM)
+                rc = w.wait(timeout=10)
+                self.assertEqual(rc, -int(signal.SIGTERM))
+                j_after = review_bridge.read_json(bridge.job_path(jid))
+                self.assertEqual(j_after["state"], "failed")
+                self.assertEqual(j_after["error_kind"], "teardown_incomplete")
+                self.assertTrue(j_after["teardown_incomplete"])
+                self.assertIsNone(j_after.get("sandbox_pid"))
+
+                # Waiter immediately exits 2 (attention needed, not stuck!)
+                wrc, wmsg = review_waiter.wait_for_review(state_dir=state_dir, entry=3, poll=1.0, timeout=10.0)
+                self.assertEqual(wrc, 2)
+                self.assertIn("state=failed", wmsg)
+
+                # round_report surfaces teardown_incomplete
+                self.assertIn("teardown_incomplete=True", "\n".join(bridge.round_report("conv-inc")))
+
+                # Unforced retry and unforced release MUST both fail closed
+                with self.assertRaisesRegex(review_bridge.BridgeError, "incomplete sandbox teardown"):
+                    bridge.retry(jid)
+                with self.assertRaisesRegex(review_bridge.BridgeError, "incomplete sandbox teardown"):
+                    bridge.release(jid)
+
+                # New handoff Stop MUST defer as round-busy while teardown_incomplete is set
+                p4 = exchange.post(
+                    ex_file,
+                    state_dir / "exchange-history.jsonl",
+                    "gemini",
+                    "yes",
+                    1,
+                    "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T3-1]\n\nCheck.",
+                )
+                recs, _, _ = _make_handoff_records(
+                    entry_id=p4["id"], revision=p4["revision"], seen_peer_id=p4["seen_peer_id"], user_input="go"
+                )
+                tr = _write_transcript(Path(tmp) / "tr_inc.jsonl", recs)
+                self.assertEqual(
+                    bridge.hook(_stop_payload(conv_id="conv-inc", root=root, transcript=tr, user_input="go")),
+                    "round-busy",
+                )
+
+                # release --force clears teardown_incomplete so retry succeeds
+                cleared = bridge.release(jid, force=True)
+                self.assertFalse(cleared.get("teardown_incomplete"))
+                with mock.patch.object(bridge, "_spawn_worker", return_value=44444):
+                    retried = bridge.retry(jid)
+                self.assertEqual(retried["state"], "queued")
+                self.assertNotIn("teardown_incomplete", retried)
+            finally:
+                if w.poll() is None:
+                    w.kill()
+                    w.wait(timeout=5)
+
+        # Part C2: External SIGKILL or unhandled crash signal (SIGABRT) on launcher MUST mark teardown_incomplete=True
+        for ext_sig in (signal.SIGKILL, signal.SIGABRT):
+            with self.subTest(ext_launcher_sig=ext_sig.name), tempfile.TemporaryDirectory() as tmp:
+                root, state_dir, _ = _make_workspace(tmp)
+                sb_pid_file = root / "sb.pid"
+                sb_bin = root / "scripts" / "opencode-sandbox"
+                sb_bin.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, time\n"
+                    "from pathlib import Path\n"
+                    f"Path({str(sb_pid_file)!r}).write_text(str(os.getpid()))\n"
+                    "time.sleep(30)\n",
+                    encoding="utf-8",
+                )
+                sb_bin.chmod(0o700)
+                prompt = root / "prompt.md"
+                prompt.write_text("hi\n", encoding="utf-8")
+                bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+                jid = f"ext_{ext_sig.name.lower()}"
+                review_bridge.atomic_json(
+                    bridge.job_path(jid),
+                    {
+                        "job_id": jid,
+                        "conversation_id": "conv-c2",
+                        "entry_id": 3,
+                        "attempt": 1,
+                        "mode": "AUDIT_TRIAGE",
+                        "prompt_file": str(prompt),
+                        "state": "queued",
+                    },
+                )
+                w = subprocess.Popen(
+                    [sys.executable, "-B", str(bridge_script), "--root", str(root), "--state-dir", str(state_dir), "worker", "--job", jid],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    preexec_fn=_make_worker_preexec(),
+                )
+                try:
+                    _until(lambda: sb_pid_file.is_file(), "stub did not write pid")
+                    sb_pid = int(sb_pid_file.read_text().strip())
+                    os.kill(sb_pid, ext_sig)
+                    self.assertEqual(w.wait(timeout=10), 1)
+                    j_after = review_bridge.read_json(bridge.job_path(jid))
+                    self.assertEqual(j_after["state"], "failed")
+                    self.assertEqual(j_after["error_kind"], "teardown_incomplete")
+                    self.assertTrue(j_after["teardown_incomplete"])
+                    with self.assertRaisesRegex(review_bridge.BridgeError, "incomplete sandbox teardown"):
+                        bridge.retry(jid)
+                    # Direct retry(force=True) clears teardown_incomplete and re-queues
+                    with mock.patch.object(bridge, "_spawn_worker", return_value=55555):
+                        retried = bridge.retry(jid, force=True)
+                    self.assertEqual(retried["state"], "queued")
+                    self.assertNotIn("teardown_incomplete", retried)
+                finally:
+                    if w.poll() is None:
+                        w.kill()
+                        w.wait(timeout=5)
+
+        # Part D: Uncatchable SIGKILL on worker while sandbox_pid is alive -> unforced release MUST refuse
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, _ = _make_workspace(tmp)
+            sb_pid_file = root / "sb_d.pid"
+            sb_bin = root / "scripts" / "opencode-sandbox"
+            sb_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import os, time\n"
+                "from pathlib import Path\n"
+                f"Path({str(sb_pid_file)!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            sb_bin.chmod(0o700)
+            prompt = root / "prompt.md"
+            prompt.write_text("hi\n", encoding="utf-8")
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            jid = "worker_sigkill"
+            review_bridge.atomic_json(
+                bridge.job_path(jid),
+                {
+                    "job_id": jid,
+                    "conversation_id": "conv-d",
+                    "entry_id": 3,
+                    "attempt": 1,
+                    "mode": "AUDIT_TRIAGE",
+                    "prompt_file": str(prompt),
+                    "state": "queued",
+                },
+            )
+            w = subprocess.Popen(
+                [sys.executable, "-B", str(bridge_script), "--root", str(root), "--state-dir", str(state_dir), "worker", "--job", jid],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                preexec_fn=_make_worker_preexec(),
+            )
+            sb_pid: int | None = None
+            try:
+                _until(lambda: sb_pid_file.is_file(), "stub_d did not write pid")
+                sb_pid = int(sb_pid_file.read_text().strip())
+                _until(lambda: review_bridge.read_json(bridge.job_path(jid)).get("sandbox_pid") == sb_pid, "sandbox_pid not recorded")
+                os.kill(w.pid, signal.SIGKILL)
+                self.assertEqual(w.wait(timeout=5), -int(signal.SIGKILL))
+                self.assertTrue(review_bridge.pid_alive(sb_pid))
+                rep = "\n".join(bridge.round_report("conv-d"))
+                self.assertIn("worker_alive=False", rep)
+                self.assertIn("sandbox_alive=True", rep)
+                with self.assertRaisesRegex(review_bridge.BridgeError, "sandbox launcher PID .* still alive"):
+                    bridge.release(jid)
+                os.kill(sb_pid, signal.SIGTERM)
+                _until(lambda: not review_bridge.pid_alive(sb_pid), "stub_d did not exit on SIGTERM")
+                released = bridge.release(jid)
+                self.assertEqual(released["state"], "failed")
+                self.assertIsNone(released.get("sandbox_pid"))
+            finally:
+                if w.poll() is None:
+                    w.kill()
+                    w.wait(timeout=5)
+                if sb_pid is not None and review_bridge.pid_alive(sb_pid):
+                    with contextlib.suppress(OSError):
+                        os.kill(sb_pid, signal.SIGKILL)
+
+        # Part E: SIGTERM arriving right after exchange.post() MUST NOT clobber committed `reviewed` state
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, ex_file = _make_workspace(tmp)
+            p3 = exchange.post(
+                ex_file,
+                state_dir / "exchange-history.jsonl",
+                "gemini",
+                "yes",
+                1,
+                "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T3-1]\n\nCheck.",
+            )
+            prompt = root / "prompt.md"
+            prompt.write_text("hi\n", encoding="utf-8")
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            jid = "post_commit_sig"
+            review_bridge.atomic_json(
+                bridge.job_path(jid),
+                {
+                    "job_id": jid,
+                    "conversation_id": "conv-e",
+                    "entry_id": p3["id"],
+                    "attempt": 1,
+                    "mode": "AUDIT_TRIAGE",
+                    "prompt_file": str(prompt),
+                    "state": "queued",
+                },
+            )
+            commit_probe = (
+                f"import os, signal, subprocess, sys; from pathlib import Path; sys.path.insert(0, {str(scripts_dir)!r}); "
+                "import exchange, review_bridge; "
+                "real_post = exchange.post\n"
+                "def _sig_post(*a, **kw):\n"
+                "    res = real_post(*a, **kw)\n"
+                "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                "    return res\n"
+                "exchange.post = _sig_post\n"
+                f"br = review_bridge.ReviewBridge(root=Path({str(root)!r}), state_dir=Path({str(state_dir)!r}), "
+                "sandbox_runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "
+                "stdout='session_id: s1\\nreply_file: out/opencode-sandbox/replies/r.md\\n--- reply ---\\nConfirmed.\\n', stderr=''))\n"
+                f"br.run_worker({jid!r})\n"
+            )
+            w = subprocess.Popen(
+                [sys.executable, "-B", "-c", commit_probe],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=_make_worker_preexec(),
+            )
+            _out, err_txt = w.communicate(timeout=10)
+            rc = w.returncode
+            self.assertEqual(rc, -int(signal.SIGTERM), err_txt)
+            j_final = review_bridge.read_json(bridge.job_path(jid))
+            self.assertEqual(j_final["state"], "reviewed")
+            self.assertEqual(j_final["gpt_entry_id"], 4)
+            self.assertEqual(exchange.Exchange(ex_file).entries["gpt"]["id"], 4)
+
+    def test_t3_2_malformed_sibling_entry_id_unorderable_in_round_and_freshness(self) -> None:
+        """Discriminating tests for T3-2: invalid sibling entry_id values are treated as unorderable
+        (never crashing round/Stop and never falling back to 0 to poison freshness checks)."""
+        # 1) Direct _parse_entry_id coverage
+        self.assertEqual(review_bridge._parse_entry_id(7), 7)
+        self.assertEqual(review_bridge._parse_entry_id("16"), 16)
+        self.assertEqual(review_bridge._parse_entry_id(" 9 "), 9)
+        for bad in (None, "", "corrupt", {"value": 3}, [3], True, False, 0, -4, "0", "²", "٢"):
+            self.assertIsNone(review_bridge._parse_entry_id(bad), f"expected None for {bad!r}")
+
+        # 2) Corrupt sibling (same conv & other conv, non-numeric str & dict) never breaks round or Stop
+        for label, bad_id, other_conv in (
+            ("bad-text", "corrupt", False),
+            ("bad-object", {"value": 3}, False),
+            ("bad-bool", True, False),
+            ("other-conv", "corrupt", True),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root, state_dir, ex_file = _make_workspace(tmp)
+                conv_id = "conv-t32"
+                bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+                bridge.arm(conv_id)
+
+                p3 = exchange.post(
+                    ex_file,
+                    state_dir / "exchange-history.jsonl",
+                    "gemini",
+                    "yes",
+                    1,
+                    "mode: AUDIT_TRIAGE\naudit_round: 1\ninner_round: 0\nblocking_history: []\nopen_tickets: [T3-2]\n\nFirst.",
+                )
+                r1, _, _ = _make_handoff_records(
+                    entry_id=p3["id"], revision=p3["revision"], seen_peer_id=p3["seen_peer_id"], base_step=10, user_input="t1"
+                )
+                tr1 = _write_transcript(Path(tmp) / "tr1.jsonl", r1)
+                with mock.patch.object(bridge, "_spawn_worker", return_value=11111):
+                    self.assertEqual(bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr1, user_input="t1")), "queued")
+
+                # Mutate terminal sibling job's entry_id to a corrupt value AND give it newer step_index=999
+                prior_id = bridge.make_job_id(conv_id, p3["id"])
+                prior = review_bridge.read_json(bridge.job_path(prior_id))
+                prior["state"] = "reviewed"
+                prior["entry_id"] = bad_id
+                prior["antigravity_transcript"] = {
+                    "step_index": 999,
+                    "transcript_len": 999,
+                    "created_at": "2099-01-01T00:00:00Z",
+                }
+                if other_conv:
+                    prior["conversation_id"] = "other-conv"
+                review_bridge.atomic_json(bridge.job_path(prior_id), prior)
+
+                # CLI `round` MUST exit 0 (not crash) and print latest_job: none (unorderable terminal job skipped)
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc = review_bridge.main(["--root", str(root), "--state-dir", str(state_dir), "round"])
+                self.assertEqual(rc, 0, err_buf.getvalue())
+                self.assertIn("latest_job: none", out_buf.getvalue())
+                self.assertEqual(err_buf.getvalue(), "")
+
+                # Next valid handoff Stop MUST dispatch cleanly (not hook-error AND not poisoned by step_index=999!)
+                p4 = exchange.post(
+                    ex_file,
+                    state_dir / "exchange-history.jsonl",
+                    "gemini",
+                    "yes",
+                    p3["revision"],
+                    "mode: AUDIT_TRIAGE\naudit_round: 2\ninner_round: 0\nblocking_history: []\nopen_tickets: [T3-2]\n\nSecond.",
+                )
+                r2, _, _ = _make_handoff_records(
+                    entry_id=p4["id"], revision=p4["revision"], seen_peer_id=p4["seen_peer_id"], base_step=20, user_input="t2"
+                )
+                tr2 = _write_transcript(Path(tmp) / "tr2.jsonl", r2)
+                with mock.patch.object(bridge, "_spawn_worker", return_value=22222):
+                    self.assertEqual(bridge.hook(_stop_payload(conv_id=conv_id, root=root, transcript=tr2, user_input="t2")), "queued")
+                self.assertTrue(bridge.job_path(bridge.make_job_id(conv_id, p4["id"])).is_file())
+
+                # `round` now selects the valid job #4 (ignoring corrupt sibling)
+                rep = "\n".join(bridge.round_report(conv_id))
+                self.assertIn(f"entry={p4['id']} ", rep)
+
+        # 3) Valid earlier job freshness enforcement MUST remain intact alongside corrupt siblings
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state_dir, _ = _make_workspace(tmp)
+            bridge = review_bridge.ReviewBridge(root=root, state_dir=state_dir)
+            conv_id = "conv-fresh"
+            review_bridge.atomic_json(
+                bridge.job_path("bad_newer"),
+                {
+                    "job_id": "bad_newer",
+                    "conversation_id": conv_id,
+                    "entry_id": "corrupt",
+                    "state": "reviewed",
+                    "antigravity_transcript": {"step_index": 999},
+                },
+            )
+            review_bridge.atomic_json(
+                bridge.job_path("good_older"),
+                {
+                    "job_id": "good_older",
+                    "conversation_id": conv_id,
+                    "entry_id": 4,
+                    "state": "reviewed",
+                    "antigravity_transcript": {"step_index": 25},
+                },
+            )
+            # Newer step_index (30 > 25) passes despite corrupt sibling having step_index=999
+            bridge._check_transcript_freshness(conv_id, 6, {"step_index": 30})
+            # Stale step_index (20 <= 25) MUST still be rejected against valid earlier handoff #4
+            with self.assertRaisesRegex(review_bridge.BridgeError, "did not advance past handoff #4's 25"):
+                bridge._check_transcript_freshness(conv_id, 6, {"step_index": 20})
 
 
 if __name__ == "__main__":
