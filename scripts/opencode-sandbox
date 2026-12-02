@@ -408,7 +408,7 @@ def _open_child_migration_shared_lock_fd() -> int:
 
 
 class _LauncherSignalTermination(BaseException):
-    """Raised on SIGTERM/SIGHUP so `finally:` stops detached child process groups before releasing `LOCK_SH`."""
+    """Raised on SIGTERM/SIGHUP/SIGQUIT so `finally:` stops child process groups before releasing `LOCK_SH`."""
 
     def __init__(self, signum: int) -> None:
         super().__init__(f"terminated by signal {signum}")
@@ -427,7 +427,7 @@ _TERM_SIG_STATE: dict[str, Any] = {
 def _defer_termination_signals() -> Iterator[None]:
     """Defer raising termination/interrupt exceptions across critical spawn/teardown sections.
 
-    While `defer_depth > 0`, incoming SIGTERM/SIGHUP/SIGINT are recorded instead of interrupting
+    While `defer_depth > 0`, incoming SIGTERM/SIGHUP/SIGINT/SIGQUIT are recorded instead of interrupting
     mid-`Popen` or mid-teardown. Once the outermost deferred section completes, any recorded
     signal is raised immediately so enclosing `finally:` / lock blocks unwind cleanly.
     """
@@ -451,7 +451,7 @@ def _defer_termination_signals() -> Iterator[None]:
 
 @contextlib.contextmanager
 def _handle_termination_signals() -> Iterator[None]:
-    """Ensure SIGTERM/SIGHUP/SIGINT unwind child-teardown `finally:` blocks under `LOCK_SH`."""
+    """Ensure SIGTERM/SIGHUP/SIGINT/SIGQUIT unwind child-teardown `finally:` blocks under `LOCK_SH`."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -475,7 +475,7 @@ def _handle_termination_signals() -> Iterator[None]:
         raise _LauncherSignalTermination(signum)
 
     setattr(_on_signal, "_rbr_launcher_sig_handler", True)
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
         prev = signal.getsignal(sig)
         if prev == signal.SIG_IGN or getattr(prev, "_rbr_launcher_sig_handler", False):
             continue

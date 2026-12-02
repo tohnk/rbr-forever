@@ -3347,9 +3347,10 @@ class OpencodeSandboxTests(unittest.TestCase):
             #                         and `TimeoutExpired` stop descendants (e.g. Cargo build scripts) and free
             #                         `LOCK_SH` — even when a captured launch is invoked from an interactive PTY!
             pg_worker_py = (
-                "import contextlib, importlib.util, os, subprocess, sys\n"
+                "import contextlib, importlib.util, os, resource, subprocess, sys\n"
                 "from pathlib import Path\n"
                 "from unittest import mock\n"
+                "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
                 "sb_script, sb_root, mode = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
                 "spec = importlib.util.spec_from_loader('pg_cleanup_probe', loader=None)\n"
                 "mod = importlib.util.module_from_spec(spec); mod.__file__ = str(sb_script)\n"
@@ -3362,13 +3363,21 @@ class OpencodeSandboxTests(unittest.TestCase):
                 "    'subprocess.Popen([sys.executable, \"-B\", \"-c\", sys.argv[2], sys.argv[3]], close_fds=False)\\n'\n"
                 "    'time.sleep(30)\\n'\n"
                 ")\n"
+                "def _pg_stand_in(argv, **kw):\n"
+                "    if 'serve' in argv:\n"
+                "        p = real_popen(['/bin/sleep', '30'], **kw)\n"
+                "        (sb_root / 'server.pid').write_text(str(p.pid), encoding='utf-8')\n"
+                "        return p\n"
+                "    return real_popen(argv[3:], **kw)\n"
                 "patches = [mock.patch.object(mod, a, sb_root / v.relative_to(mod.SANDBOX_ROOT)) for a, v in vars(mod).items() if isinstance(v, Path) and v.is_relative_to(mod.SANDBOX_ROOT)]\n"
                 "with contextlib.ExitStack() as st:\n"
                 "    for p in patches: st.enter_context(p)\n"
                 "    st.enter_context(mock.patch.object(mod, 'RECOVERY_INDEX_DB', sb_root / 'absent.sqlite'))\n"
                 "    st.enter_context(mock.patch.object(mod, 'SANDBOX_EXEC_BIN', '/usr/bin/true'))\n"
                 "    st.enter_context(mock.patch.object(mod, 'OPENCODE_BIN', '/usr/bin/true'))\n"
-                "    st.enter_context(mock.patch.object(mod.subprocess, 'Popen', side_effect=lambda argv, **kw: real_popen(argv[3:], **kw)))\n"
+                "    st.enter_context(mock.patch.object(mod, 'free_port', return_value=45679))\n"
+                "    st.enter_context(mock.patch.object(mod.socket, 'create_connection', side_effect=lambda *_a, **_kw: contextlib.nullcontext()))\n"
+                "    st.enter_context(mock.patch.object(mod.subprocess, 'Popen', side_effect=_pg_stand_in))\n"
                 "    cmd = [sys.executable, '-B', '-c', parent_py, str(sb_root / 'parent.pid'), gc_py, str(sb_root / 'gc.pid')]\n"
                 "    print(f'TTY={mod._has_interactive_tty()}', flush=True)\n"
                 "    if mode == 'captured_timeout':\n"
@@ -3380,6 +3389,9 @@ class OpencodeSandboxTests(unittest.TestCase):
                 "        mod.run_in_seatbelt(cmd, capture_output=False)\n"
                 "    elif mode == 'piped_stdin_in_pty':\n"
                 "        mod.run_in_seatbelt(cmd, stdin_data='hi\\n', capture_output=False)\n"
+                "    elif mode == 'nested_captured_in_pty_vquit':\n"
+                "        with mod.sandboxed_server():\n"
+                "            mod.run_in_seatbelt(cmd, capture_output=True)\n"
                 "    else:\n"
                 "        mod.run_in_seatbelt(cmd, capture_output=True)\n"
             )
@@ -3455,13 +3467,22 @@ class OpencodeSandboxTests(unittest.TestCase):
                         pg_proc.stderr.close()
 
             # Captured and piped-stdin launches invoked FROM A REAL PTY (`TTY=True`) MUST still use a dedicated
-            # process group and stop grandchildren on single-PID SIGTERM!
-            for pty_pg_mode in ("captured_in_pty", "piped_stdin_in_pty"):
+            # process group and stop grandchildren (and any enclosing server) on single-PID SIGTERM AND terminal
+            # Ctrl-`\` (`VQUIT` / `SIGQUIT`, Entry #38)!
+            for pty_pg_mode, pty_sig, via_vquit in (
+                ("captured_in_pty", _signal.SIGTERM, False),
+                ("piped_stdin_in_pty", _signal.SIGTERM, False),
+                ("captured_in_pty_vquit", _signal.SIGQUIT, True),
+                ("nested_captured_in_pty_vquit", _signal.SIGQUIT, True),
+            ):
                 pp_root = t / f"pg_{pty_pg_mode}"
                 (pp_root / "host-state").mkdir(parents=True)
                 (pp_root / "data").mkdir(parents=True)
                 (pp_root / "runtime").mkdir(parents=True)
                 (pp_root / "host-state" / ".data_home_verified_clean").write_text("fresh\n", encoding="utf-8")
+                pp_cfg = pp_root / "config" / "opencode" / "opencode.jsonc"
+                pp_cfg.parent.mkdir(parents=True, exist_ok=True)
+                pp_cfg.write_text(json.dumps(sl_cfg), encoding="utf-8")
                 pp_pid, pp_mfd = _pty.fork()
                 if pp_pid == 0:
                     os.execv(
@@ -3469,6 +3490,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                         [sys.executable, "-B", "-c", pg_worker_py, str(SANDBOX_SCRIPT), str(pp_root), pty_pg_mode],
                     )
                 pp_reaped = False
+                pp_srv_pid: int | None = None
                 pp_child_pid: int | None = None
                 pp_gc_pid: int | None = None
                 try:
@@ -3490,15 +3512,41 @@ class OpencodeSandboxTests(unittest.TestCase):
                                 break
                             pp_buf.extend(ch)
                     self.assertIn(b"TTY=True", pp_buf, f"{pty_pg_mode}: expected interactive PTY (got {bytes(pp_buf)!r})")
+                    if (pp_root / "server.pid").is_file():
+                        pp_srv_pid = int((pp_root / "server.pid").read_text(encoding="utf-8").strip())
+                        os.kill(pp_srv_pid, 0)
                     pp_child_pid = int((pp_root / "parent.pid").read_text(encoding="utf-8").strip())
                     pp_gc_pid = int((pp_root / "gc.pid").read_text(encoding="utf-8").strip())
                     os.kill(pp_gc_pid, 0)
                     self.assertEqual(_try_ex_lock_subprocess(pp_root / "host-state" / ".migrate.lock"), 42)
-                    os.kill(pp_pid, _signal.SIGTERM)
-                    wpid, wst = os.waitpid(pp_pid, 0)
-                    self.assertEqual(wpid, pp_pid)
-                    pp_reaped = True
-                    self.assertEqual(os.waitstatus_to_exitcode(wst), -_signal.SIGTERM)
+                    if via_vquit:
+                        tty_attrs = _termios.tcgetattr(pp_mfd)
+                        self.assertTrue(tty_attrs[3] & _termios.ISIG)
+                        os.write(pp_mfd, tty_attrs[6][_termios.VQUIT])
+                    else:
+                        os.kill(pp_pid, pty_sig)
+                    os.set_blocking(pp_mfd, False)
+                    wst: int | None = None
+                    w_dl = _time.monotonic() + 8.0
+                    while _time.monotonic() < w_dl:
+                        wpid, st_now = os.waitpid(pp_pid, os.WNOHANG)
+                        if wpid == pp_pid:
+                            wst = st_now
+                            pp_reaped = True
+                            break
+                        try:
+                            os.read(pp_mfd, 4096)
+                        except OSError as err:
+                            if err.errno not in (_errno.EIO, _errno.EAGAIN):
+                                raise
+                        _time.sleep(0.01)
+                    self.assertIsNotNone(wst, f"{pty_pg_mode}: launcher did not exit after signal {pty_sig}")
+                    assert wst is not None
+                    self.assertEqual(os.waitstatus_to_exitcode(wst), -pty_sig)
+                    if pp_srv_pid is not None:
+                        with self.assertRaises(ProcessLookupError, msg=f"{pty_pg_mode} left server {pp_srv_pid} alive!"):
+                            os.kill(pp_srv_pid, 0)
+                        pp_srv_pid = None
                     with self.assertRaises(ProcessLookupError, msg=f"{pty_pg_mode} left child {pp_child_pid} alive!"):
                         os.kill(pp_child_pid, 0)
                     pp_child_pid = None
@@ -3510,8 +3558,9 @@ class OpencodeSandboxTests(unittest.TestCase):
                         0,
                         f"{pty_pg_mode} left LOCK_SH held!",
                     )
+                    self.assertEqual(list((pp_root / "runtime").iterdir()), [], f"{pty_pg_mode} leaked runtime dir!")
                 finally:
-                    for stray in (pp_gc_pid, pp_child_pid):
+                    for stray in (pp_gc_pid, pp_child_pid, pp_srv_pid):
                         if stray is not None:
                             try:
                                 os.kill(stray, _signal.SIGKILL)
@@ -3528,15 +3577,17 @@ class OpencodeSandboxTests(unittest.TestCase):
                             pass
                     os.close(pp_mfd)
 
-            # 3b-cancel-reentry) Entry #36 Finding #2: Double-signal reentry at teardown entry (`int-int`,
-            #                    `int-term`, `term-int`, `term-term`) AND deferred `SIGINT` during spawn followed
-            #                    by `SIGINT`/`SIGTERM` at teardown entry MUST latch `unwinding = True` on the
-            #                    first cancellation for BOTH `sandboxed_server()` and `run_in_seatbelt()`,
-            #                    completing child/runtime/lock cleanup and preserving `-SIGINT`/`-SIGTERM` exit!
+            # 3b-cancel-reentry) Entry #36 Finding #2 & Entry #38: Double-signal reentry at teardown entry
+            #                    (`int-int`, `int-term`, `int-quit`, `term-int`, `term-term`, `quit-quit`) AND
+            #                    deferred `SIGINT` during spawn followed by `SIGINT`/`SIGTERM` at teardown entry
+            #                    MUST latch `unwinding = True` on the first cancellation for BOTH
+            #                    `sandboxed_server()` and `run_in_seatbelt()`, completing child/runtime/lock
+            #                    cleanup and preserving `-SIGINT`/`-SIGTERM`/`-SIGQUIT` exit!
             reentry_py = (
-                "import contextlib, importlib.util, json, os, signal, subprocess, sys\n"
+                "import contextlib, importlib.util, json, os, resource, signal, subprocess, sys\n"
                 "from pathlib import Path\n"
                 "from unittest import mock\n"
+                "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
                 "sb_script, sb_root, target, seq = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]\n"
                 "spec = importlib.util.spec_from_loader('cancel_reentry_probe', loader=None)\n"
                 "mod = importlib.util.module_from_spec(spec); mod.__file__ = str(sb_script)\n"
@@ -3595,12 +3646,15 @@ class OpencodeSandboxTests(unittest.TestCase):
             reentry_cases = (
                 ("serve", "int-int", _signal.SIGINT),
                 ("serve", "int-term", _signal.SIGINT),
+                ("serve", "int-quit", _signal.SIGINT),
                 ("serve", "term-term", _signal.SIGTERM),
                 ("serve", "term-int", _signal.SIGTERM),
+                ("serve", "quit-quit", _signal.SIGQUIT),
                 ("serve", "deferred_int-int", _signal.SIGINT),
                 ("serve", "deferred_int-term", _signal.SIGINT),
                 ("direct", "int-int", _signal.SIGINT),
                 ("direct", "int-term", _signal.SIGINT),
+                ("direct", "quit-quit", _signal.SIGQUIT),
                 ("direct", "deferred_int-int", _signal.SIGINT),
                 ("direct", "deferred_int-term", _signal.SIGINT),
             )
