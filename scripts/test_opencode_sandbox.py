@@ -1803,6 +1803,7 @@ class OpencodeSandboxTests(unittest.TestCase):
             self.assertFalse(self.mod._sandbox_config_is_clean(bad_persisted))
 
     def test_t2_3_migrate_legacy_auth_symlink_empty_fastpath_and_confined_export(self) -> None:
+        import contextlib
         import json
         import sqlite3
         import subprocess
@@ -1955,6 +1956,8 @@ class OpencodeSandboxTests(unittest.TestCase):
                         prof_txt = prof_path.read_text(encoding="utf-8")
                         if "preflight" in prof_path.name:
                             profiles["preflight"] = prof_txt
+                        elif "admit" in prof_path.name:
+                            profiles["admit"] = prof_txt
                         elif "scrub" in prof_path.name:
                             profiles["scrub"] = prof_txt
                             if on_before_scrub is not None:
@@ -1992,55 +1995,49 @@ class OpencodeSandboxTests(unittest.TestCase):
 
                 return recorded_runs, recorded_popens, profiles, fake_popen, fake_run
 
-            # 3a) Pre-claim open WAL connection committing c2 while DATA_HOME/opencode is exclusively claimed
+            # 3a) Concurrent credential commit to the claimed store AFTER admission/staging and BEFORE scrub
             #     MUST prove DATA_HOME/opencode is absent during migration, fail closed WITHOUT deleting any row,
             #     and atomically restore DATA_HOME/opencode with BOTH c1 and c2 intact!
-            c_pre_open = real_sqlite_connect(str(real_db))
-            self.assertEqual(c_pre_open.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 1)
             claim_seen_during_export = [False]
 
-            def _on_export_open_fd_commit(_cmd, _env):
+            def _on_export_concurrent_commit(_cmd, _env):
                 self.assertFalse(oc_dir.exists(), "DATA_HOME/opencode must be absent while exclusively claimed!")
                 claims_now = list((fake_host / "migrate-claim").iterdir())
                 self.assertEqual(len(claims_now), 1)
-                self.assertTrue((claims_now[0] / "opencode" / "opencode.db").is_file())
+                claimed_db = claims_now[0] / "opencode" / "opencode.db"
+                self.assertTrue(claimed_db.is_file())
                 claim_seen_during_export[0] = True
-                # Pre-existing open WAL connection commits c2 after claim/staging and before scrub
-                c_pre_open.execute("INSERT INTO credential VALUES ('c2', 'openai', '{\"type\":\"oauth\",\"new\":true}')")
-                c_pre_open.commit()
-                c_pre_open.close()
+                # Commit c2 to claimed store after admission/staging and before Step 3 scrub
+                c_race = real_sqlite_connect(str(claimed_db))
+                c_race.execute("INSERT INTO credential VALUES ('c2', 'openai', '{\"type\":\"oauth\",\"new\":true}')")
+                c_race.commit()
+                c_race.close()
 
-            rec_r_race, rec_p_race, prof_race, fp_race, fr_race = _make_harness(on_export=_on_export_open_fd_commit)
-            try:
-                with (
-                    _patches()[0],
-                    _patches()[1],
-                    _patches()[2],
-                    _patches()[3],
-                    _patches()[4],
-                    _patches()[5],
-                    mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
-                    mock.patch.object(self.mod, "free_port", return_value=45678),
-                    mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_race),
-                    mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
-                    mock.patch.object(self.mod, "_stop_process_group"),
-                    mock.patch.object(self.mod.subprocess, "run", side_effect=fr_race),
-                ):
-                    rc_race = self.mod._migrate_legacy_auth()
-            finally:
-                try:
-                    c_pre_open.close()
-                except Exception:
-                    pass
+            rec_r_race, rec_p_race, prof_race, fp_race, fr_race = _make_harness(on_export=_on_export_concurrent_commit)
+            with (
+                _patches()[0],
+                _patches()[1],
+                _patches()[2],
+                _patches()[3],
+                _patches()[4],
+                _patches()[5],
+                mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
+                mock.patch.object(self.mod, "free_port", return_value=45678),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_race),
+                mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
+                mock.patch.object(self.mod, "_stop_process_group"),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_race),
+            ):
+                rc_race = self.mod._migrate_legacy_auth()
             self.assertTrue(claim_seen_during_export[0])
-            self.assertEqual(rc_race, 1, "concurrent open-fd commit must fail closed without deleting")
+            self.assertEqual(rc_race, 1, "concurrent credential commit after staging must fail closed without deleting")
             self.assertTrue((fake_host / ".legacy_scrub_pending").is_file())
             self.assertFalse((fake_host / ".data_home_verified_clean").exists())
             self.assertEqual(list((fake_host / "migrate-claim").iterdir()), [], "claimed store must be restored on clean rollback")
             c_chk = sqlite3.connect(str(real_db))
             surviving_ids = sorted(r[0] for r in c_chk.execute("SELECT id FROM credential").fetchall())
             c_chk.close()
-            self.assertEqual(surviving_ids, ["c1", "c2"], "both rows must survive when pre-claim writer committed after staging!")
+            self.assertEqual(surviving_ids, ["c1", "c2"], "both rows must survive when claimed DB changed after staging!")
 
             # 3a-bis) Retry after same-ID credential rotation where OpenCode `auth import` skips existing ID (exiting 0)
             #         MUST fail closed on AUTH_HOME destination payload mismatch BEFORE scrub and restore claimed store untouched!
@@ -2290,10 +2287,10 @@ class OpencodeSandboxTests(unittest.TestCase):
                 ):
                     self.assertEqual(self.mod._migrate_legacy_auth(), 0)
 
-            # 3b-quiesce) Finding #1 (quiescence + large WAL byte erasure): a separate process holding even an IDLE
-            #             open pre-claim WAL connection MUST fail closed under PRAGMA locking_mode=EXCLUSIVE without
-            #             deleting rows; closing it lets migration scrub, VACUUM, wipe 12KB historical secret bytes,
-            #             and leave freelist_count == 0!
+            # 3b-quiesce) Admission quiescence + busy_after_import rotation + large WAL byte erasure:
+            #             a separate process holding even an IDLE open pre-claim WAL connection MUST be rejected
+            #             at admission (BEFORE export / AUTH_HOME import!) so a subsequent credential rotation and
+            #             retry succeeds cleanly, wipes all 12KB historical bytes, and leaves freelist_count == 0!
             q_data = t / "data_quiesce"
             q_host = t / "host_quiesce"
             q_auth = t / "auth_quiesce"
@@ -2312,9 +2309,11 @@ class OpencodeSandboxTests(unittest.TestCase):
             c_q.close()
             holder_py = (
                 "import sqlite3, sys\n"
-                "c = sqlite3.connect(sys.argv[1])\n"
+                "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
                 "print(c.execute('SELECT COUNT(*) FROM credential').fetchone()[0], flush=True)\n"
-                "sys.stdin.readline()\n"
+                "line = sys.stdin.readline().strip()\n"
+                "if line:\n"
+                "  c.execute('UPDATE credential SET value = ? WHERE id = ?', (line, 'c_big'))\n"
                 "c.close()\n"
             )
             holder = real_subproc_popen(
@@ -2325,8 +2324,41 @@ class OpencodeSandboxTests(unittest.TestCase):
             )
             assert holder.stdout is not None and holder.stdin is not None
             self.assertEqual(holder.stdout.readline().strip(), "1")
-            q_payload = [{"id": "c_big", "integrationID": "openai", "active": True, "value": {"type": "oauth"}}]
-            _rq1, _pq1, _profq1, fp_q1, fr_q1 = _make_harness(export_payload=q_payload)
+            q_payload_v1 = [{"id": "c_big", "integrationID": "openai", "active": True, "value": {"type": "oauth", "ver": 1}}]
+            q_payload_v2 = [{"id": "c_big", "integrationID": "openai", "active": True, "value": {"type": "oauth", "ver": 2}}]
+            shared_auth_store: dict[str, dict] = {}
+            rq_calls: list[tuple[list[str], dict[str, str]]] = []
+            pq_calls: list[tuple[list[str], dict[str, str]]] = []
+            active_q_payload = [q_payload_v1]
+
+            def _fp_q(cmd: list[str], **kw):
+                if not (isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == self.mod.SANDBOX_EXEC_BIN and "serve" in cmd):
+                    return real_subproc_popen(cmd, **kw)
+                pq_calls.append((list(cmd), dict(kw.get("env") or {})))
+                return _FakeMigProc()
+
+            def _fr_q(cmd: list[str], **kw):
+                rq_calls.append((list(cmd), dict(kw.get("env") or {})))
+                if cmd[0] == self.mod.SANDBOX_EXEC_BIN and cmd[3] == sys.executable:
+                    return real_subproc_run(
+                        cmd[3:],
+                        cwd=kw.get("cwd"),
+                        env=dict(kw.get("env") or {}),
+                        stdin=kw.get("stdin"),
+                        capture_output=kw.get("capture_output", False),
+                        text=kw.get("text", False),
+                        timeout=kw.get("timeout"),
+                    )
+                if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(active_q_payload[0]), stderr="")
+                if cmd[0] == self.mod.OPENCODE_BIN and "import" in cmd:
+                    for item in json.loads(kw.get("input") or "[]"):
+                        shared_auth_store.setdefault(item["id"], item)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[0] == self.mod.OPENCODE_BIN and "export" in cmd and "--standalone" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(list(shared_auth_store.values())), stderr="")
+                raise AssertionError(f"unexpected subprocess call: {cmd}")
+
             try:
                 with (
                     mock.patch.object(self.mod, "DATA_HOME", q_data),
@@ -2337,28 +2369,30 @@ class OpencodeSandboxTests(unittest.TestCase):
                     mock.patch.object(self.mod, "ensure_dirs"),
                     mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
                     mock.patch.object(self.mod, "free_port", return_value=45678),
-                    mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_q1),
+                    mock.patch.object(self.mod.subprocess, "Popen", side_effect=_fp_q),
                     mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                     mock.patch.object(self.mod, "_stop_process_group"),
-                    mock.patch.object(self.mod.subprocess, "run", side_effect=fr_q1),
+                    mock.patch.object(self.mod.subprocess, "run", side_effect=_fr_q),
                 ):
                     rc_idle = self.mod._migrate_legacy_auth()
+                self.assertEqual(rc_idle, 1, "idle open pre-claim WAL connection must fail closed at admission")
+                # CRITICAL: Must have rejected at admission BEFORE starting export server or importing into AUTH_HOME!
+                self.assertEqual(len(pq_calls), 0, "must not start export server for non-quiescent store")
+                self.assertEqual(shared_auth_store, {}, "must not import stale credential into AUTH_HOME on busy admission")
+                self.assertFalse((q_host / ".legacy_scrub_pending").exists())
+                # Holder now rotates credential value and exits cleanly
+                holder.stdin.write(big_val + "_v2\n")
+                holder.stdin.flush()
             finally:
-                try:
-                    holder.stdin.write("\n")
-                    holder.stdin.flush()
-                except OSError:
-                    pass
                 holder.stdin.close()
                 holder.stdout.close()
                 holder.wait(timeout=5)
-            self.assertEqual(rc_idle, 1, "idle open pre-claim WAL connection must fail closed under EXCLUSIVE locking_mode")
-            self.assertTrue((q_host / ".legacy_scrub_pending").is_file())
+            self.assertEqual(holder.returncode, 0)
             c_q_chk = sqlite3.connect(str(q_db))
             self.assertEqual(c_q_chk.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 1)
             c_q_chk.close()
-            # Now quiescent: retry succeeds, wipes all 12KB historical bytes, leaves 0 freelist pages!
-            _rq2, _pq2, _profq2, fp_q2, fr_q2 = _make_harness(export_payload=q_payload)
+            # Now quiescent with rotated v2 credential: retry MUST succeed cleanly with v2 in AUTH_HOME!
+            active_q_payload[0] = q_payload_v2
             with (
                 mock.patch.object(self.mod, "DATA_HOME", q_data),
                 mock.patch.object(self.mod, "HOST_STATE_DIR", q_host),
@@ -2368,17 +2402,116 @@ class OpencodeSandboxTests(unittest.TestCase):
                 mock.patch.object(self.mod, "ensure_dirs"),
                 mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
                 mock.patch.object(self.mod, "free_port", return_value=45678),
-                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_q2),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=_fp_q),
                 mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                 mock.patch.object(self.mod, "_stop_process_group"),
-                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_q2),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=_fr_q),
             ):
                 self.assertEqual(self.mod._migrate_legacy_auth(), 0)
+            self.assertEqual(shared_auth_store["c_big"]["value"], {"type": "oauth", "ver": 2})
             self.assertNotIn(hist_marker, q_db.read_bytes(), "VACUUM must wipe all historical 12KB secret bytes from WAL DB")
             c_q_post = sqlite3.connect(str(q_db))
             self.assertEqual(c_q_post.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 0)
             self.assertEqual(c_q_post.execute("PRAGMA freelist_count;").fetchone()[0], 0)
             c_q_post.close()
+
+            # 3b-zero-row-residual) Unconditional VACUUM on a 0-row WAL DB with pre-deleted residual bytes (deleted == 0,
+            #                       freelist_count == 0) MUST still wipe the historical residual bytes from disk!
+            z_data = t / "data_zero_res"
+            z_host = t / "host_zero_res"
+            z_auth = t / "auth_zero_res"
+            z_oc = z_data / "opencode"
+            z_oc.mkdir(parents=True)
+            z_host.mkdir()
+            z_auth.mkdir()
+            z_db = z_oc / "opencode.db"
+            z_marker = b"PRE_DELETED_WAL_RESIDUAL_TEXT_MARKER"
+            c_z = sqlite3.connect(str(z_db))
+            c_z.execute("PRAGMA journal_mode = WAL;")
+            c_z.execute("PRAGMA secure_delete = OFF;")
+            c_z.execute("CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT)")
+            c_z.execute("INSERT INTO credential VALUES ('c1', 'openai', ?)", (z_marker.decode("ascii"),))
+            c_z.commit()
+            c_z.execute("DELETE FROM credential")
+            c_z.commit()
+            self.assertEqual(c_z.execute("PRAGMA freelist_count;").fetchone()[0], 0)
+            c_z.close()
+            self.assertIn(z_marker, z_db.read_bytes(), "fixture must carry residual pre-deleted bytes on 0-row WAL DB")
+            _rz, _pz, _profz, fp_z, fr_z = _make_harness(export_payload=[])
+            with (
+                mock.patch.object(self.mod, "DATA_HOME", z_data),
+                mock.patch.object(self.mod, "HOST_STATE_DIR", z_host),
+                mock.patch.object(self.mod, "AUTH_HOME", z_auth),
+                mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", z_host / ".legacy_scrub_pending"),
+                mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", z_host / ".data_home_verified_clean"),
+                mock.patch.object(self.mod, "ensure_dirs"),
+                mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
+                mock.patch.object(self.mod, "free_port", return_value=45678),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_z),
+                mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
+                mock.patch.object(self.mod, "_stop_process_group"),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_z),
+            ):
+                self.assertEqual(self.mod._migrate_legacy_auth(), 0)
+            self.assertNotIn(z_marker, z_db.read_bytes(), "unconditional VACUUM must wipe 0-row WAL residual bytes")
+
+            # 3b-lock-race) Concurrent startup ensure_dirs() / _ensure_no_data_home_credentials() interleaved across
+            #               _renameat_excl while migration holds .migrate.lock MUST NOT write "fresh" or admit an
+            #               unverified store if staging copy subsequently fails and rolls back!
+            lr_root = t / "lock_race_sb"
+            lr_data = lr_root / "data"
+            lr_host = lr_root / "host-state"
+            lr_auth = lr_root / "auth"
+            lr_oc = lr_data / "opencode"
+            lr_oc.mkdir(parents=True)
+            lr_host.mkdir(parents=True)
+            lr_auth.mkdir(parents=True)
+            lr_db = lr_oc / "opencode.db"
+            c_lr = sqlite3.connect(str(lr_db))
+            c_lr.execute("CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT)")
+            c_lr.commit()
+            c_lr.close()
+            real_rename_excl = self.mod._renameat_excl
+            rename_called = [False]
+            launch_during_lock_blocked = [False]
+
+            def _interleaved_rename(*args):
+                if rename_called[0]:
+                    return real_rename_excl(*args)
+                rename_called[0] = True
+                real_rename_excl(*args)
+                self.assertFalse(lr_db.exists())
+                # Startup ensure_dirs() runs while migration holds .migrate.lock and DATA_HOME/opencode is absent
+                self.mod.ensure_dirs()
+                # Launch gate MUST ALSO fail closed while .migrate.lock is held LOCK_EX!
+                try:
+                    self.mod._ensure_no_data_home_credentials()
+                except RuntimeError as lock_err:
+                    self.assertIn(".migrate.lock", str(lock_err))
+                    launch_during_lock_blocked[0] = True
+
+            lr_attr_patches = [
+                mock.patch.object(self.mod, attr, lr_root / val.relative_to(self.mod.SANDBOX_ROOT))
+                for attr, val in vars(self.mod).items()
+                if isinstance(val, Path) and val.is_relative_to(self.mod.SANDBOX_ROOT)
+            ]
+            with contextlib.ExitStack() as lr_stack:
+                for p in lr_attr_patches:
+                    lr_stack.enter_context(p)
+                lr_stack.enter_context(mock.patch.object(self.mod, "_renameat_excl", side_effect=_interleaved_rename))
+                lr_stack.enter_context(
+                    mock.patch.object(self.mod, "_copy_regular_nofollow", side_effect=OSError(_errno.ENOSPC, "stage copy ENOSPC"))
+                )
+                rc_lr = self.mod._migrate_legacy_auth()
+                self.assertEqual(rc_lr, 1)
+                self.assertTrue(launch_during_lock_blocked[0], "launch gate must fail closed while .migrate.lock is held")
+                self.assertFalse(
+                    (lr_host / ".data_home_verified_clean").exists(),
+                    "ensure_dirs() must NEVER write fresh marker while migration holds .migrate.lock",
+                )
+                self.assertTrue(lr_db.is_file(), "unverified store must be restored after stage copy failure")
+                with self.assertRaisesRegex(RuntimeError, "not been verified scrubbed"):
+                    self.mod._ensure_no_data_home_credentials()
 
             # 3b) Clean re-run (AUTH_HOME verified matching both c1 & c2) succeeds with ZERO launcher sqlite3.connect!
             rec_r_ok, rec_p_ok, captured_profiles, fp_ok, fr_ok = _make_harness(export_payload=two_rows_payload)
@@ -2399,11 +2532,11 @@ class OpencodeSandboxTests(unittest.TestCase):
                 rc_mig = self.mod._migrate_legacy_auth()
             self.assertEqual(rc_mig, 0)
             self.assertEqual(len(rec_p_ok), 1)
-            # 5 calls recorded in rec_r_ok: preflight, export, auth import, auth export verify, scrub
-            self.assertEqual(len(rec_r_ok), 5)
+            # 6 calls recorded in rec_r_ok: preflight, admit, export, auth import, auth export verify, scrub
+            self.assertEqual(len(rec_r_ok), 6)
             mock_stop.assert_called_once()
-            # Preflight, serve, export, and scrub MUST all be confined in sandbox-exec with mig_dir env under HOST_STATE_DIR
-            for cmd, env in [*rec_p_ok, rec_r_ok[0], rec_r_ok[1], rec_r_ok[4]]:
+            # Preflight, admit, serve, export, and scrub MUST all be confined in sandbox-exec with mig_dir env under HOST_STATE_DIR
+            for cmd, env in [*rec_p_ok, rec_r_ok[0], rec_r_ok[1], rec_r_ok[2], rec_r_ok[5]]:
                 self.assertEqual(cmd[0], self.mod.SANDBOX_EXEC_BIN)
                 self.assertEqual(cmd[1], "-f")
                 self.assertTrue(Path(cmd[2]).is_relative_to(fake_host / "migrate-tmp"))
@@ -2412,18 +2545,21 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.assertTrue(Path(env["TMPDIR"]).is_relative_to(fake_host / "migrate-tmp"))
                 self.assertNotIn(str(self.mod.SANDBOX_HOME), env["HOME"])
                 self.assertNotIn(str(fake_data), env["XDG_DATA_HOME"])
-            # Preflight & scrub profiles allow ZERO network; export profile pins ONLY localhost:45678
+            # Preflight, admit & scrub profiles allow ZERO network; export profile pins ONLY localhost:45678
             self.assertIn("(deny network-outbound network-bind network-inbound)", captured_profiles["preflight"])
             self.assertNotIn("(allow network-", captured_profiles["preflight"])
+            self.assertIn("(deny network-outbound network-bind network-inbound)", captured_profiles["admit"])
+            self.assertNotIn("(allow network-", captured_profiles["admit"])
             self.assertIn("(deny network-outbound network-bind network-inbound)", captured_profiles["scrub"])
             self.assertNotIn("(allow network-", captured_profiles["scrub"])
             self.assertIn('(allow network-bind network-inbound (local ip "localhost:45678"))', captured_profiles["export"])
             self.assertIn('(allow network-outbound (remote ip "localhost:45678"))', captured_profiles["export"])
-            # Scrub profile keeps DATA_HOME AND AUTH_HOME hard-quarantined in Rule 3, granting ONLY the claimed store!
-            scrub_rule3 = captured_profiles["scrub"].split(";; 3. Hard quarantine", 1)[1].split(";; 4.", 1)[0]
-            self.assertIn(f"(subpath {self.mod.sb_escape(fake_data)})", scrub_rule3)
-            self.assertIn(f"(subpath {self.mod.sb_escape(fake_auth)})", scrub_rule3)
-            self.assertIn("migrate-claim/claim_", captured_profiles["scrub"])
+            # Admit & scrub profiles keep DATA_HOME AND AUTH_HOME hard-quarantined in Rule 3, granting ONLY the claimed store!
+            for prof_name in ("admit", "scrub"):
+                prof_rule3 = captured_profiles[prof_name].split(";; 3. Hard quarantine", 1)[1].split(";; 4.", 1)[0]
+                self.assertIn(f"(subpath {self.mod.sb_escape(fake_data)})", prof_rule3)
+                self.assertIn(f"(subpath {self.mod.sb_escape(fake_auth)})", prof_rule3)
+                self.assertIn("migrate-claim/claim_", captured_profiles[prof_name])
             # Preflight & export profiles hard-quarantine migrate-claim too!
             self.assertIn(f"(subpath {self.mod.sb_escape(fake_host / 'migrate-claim')})", captured_profiles["preflight"])
             self.assertIn(f"(subpath {self.mod.sb_escape(fake_host / 'migrate-claim')})", captured_profiles["export"])
