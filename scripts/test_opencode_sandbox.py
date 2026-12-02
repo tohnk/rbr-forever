@@ -427,6 +427,7 @@ class OpencodeSandboxTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host_state),
                 mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", pending),
                 mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", verified),
             ):
@@ -641,6 +642,7 @@ class OpencodeSandboxTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.mod, "DATA_HOME", fake_data),
+                mock.patch.object(self.mod, "HOST_STATE_DIR", fake_host),
                 mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", pending),
                 mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", verified),
             ):
@@ -1610,6 +1612,67 @@ class OpencodeSandboxTests(unittest.TestCase):
                     },
                 }
                 self.assertFalse(self.mod._sandbox_config_is_clean(ws_persisted))
+
+                # Upgrade path (entry #31 Finding #1): pre-upgrade derived config (from 569ae90, omitting
+                # invalid explicit JAVA_HOME yet passing _sandbox_config_is_clean()) MUST be regenerated on
+                # normal startup `prepare_sandbox(rebuild_config=False)` so explicit invalid JAVA_HOME suppresses
+                # host JDK inheritance while genuinely omitted JAVA_HOME preserves host JDK inheritance!
+                pre_upgrade_cfg = {
+                    **base_supp,
+                    "mcp": {
+                        "servers": {
+                            "rea": {
+                                "type": "local",
+                                "command": ["/usr/bin/true"],
+                                "enabled": True,
+                            }
+                        }
+                    },
+                }
+                self.assertTrue(self.mod._sandbox_config_is_clean(pre_upgrade_cfg))
+                for upg_label, global_env, expect_host_jdk in (
+                    ("explicit_invalid_java_home", {"JAVA_HOME": str(plain_dir)}, False),
+                    ("genuinely_omitted_java_home", {}, True),
+                ):
+                    upg_dir = t / f"upg_{upg_label}"
+                    upg_cfg_dir = upg_dir / "config" / "opencode"
+                    upg_cfg_dir.mkdir(parents=True)
+                    upg_cfg_file = upg_cfg_dir / "opencode.jsonc"
+                    upg_cfg_file.write_text(json.dumps(pre_upgrade_cfg, indent=2) + "\n", encoding="utf-8")
+                    upg_prof_file = upg_dir / "sandbox.sb"
+                    upg_global = upg_dir / "global_opencode.jsonc"
+                    upg_rea: dict = {"type": "local", "command": ["/usr/bin/true"], "enabled": True}
+                    if global_env:
+                        upg_rea["environment"] = global_env
+                    upg_global.write_text(json.dumps({"mcp": {"servers": {"rea": upg_rea}}}), encoding="utf-8")
+                    with (
+                        mock.patch.object(self.mod, "CONFIG_DIR", upg_cfg_dir),
+                        mock.patch.object(self.mod, "SANDBOX_CONFIG_JSONC", upg_cfg_file),
+                        mock.patch.object(self.mod, "SANDBOX_PROFILE", upg_prof_file),
+                        mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", (upg_global,)),
+                        mock.patch.object(self.mod, "ensure_dirs"),
+                        mock.patch.object(self.mod, "prepare_cargo_home"),
+                        mock.patch.object(self.mod, "sync_agents_md"),
+                        mock.patch.dict(os.environ, {"JAVA_HOME": str(good_jdk)}, clear=False),
+                    ):
+                        self.mod.prepare_sandbox(rebuild_config=False)
+                        reloaded_cfg = json.loads(upg_cfg_file.read_text(encoding="utf-8"))
+                        eff_j = self.mod._effective_rea_java_home(reloaded_cfg)
+                        srv_e = self.mod.sandbox_env(cfg=reloaded_cfg)
+                        rt_u = self.mod.build_runtime_config(reloaded_cfg, proxy_port=45678, effective_java_home=eff_j)
+                        prof_u = upg_prof_file.read_text(encoding="utf-8")
+                    if expect_host_jdk:
+                        self.assertNotIn("JAVA_HOME", reloaded_cfg["mcp"]["servers"]["rea"].get("environment", {}), upg_label)
+                        self.assertEqual(eff_j, good_jdk, upg_label)
+                        self.assertEqual(srv_e.get("JAVA_HOME"), str(good_jdk), upg_label)
+                        self.assertEqual(rt_u["mcp"]["servers"]["rea"]["environment"].get("JAVA_HOME"), str(good_jdk), upg_label)
+                        self.assertIn(f"(subpath {self.mod.sb_escape(good_jdk)})", prof_u, upg_label)
+                    else:
+                        self.assertEqual(reloaded_cfg["mcp"]["servers"]["rea"].get("environment"), {"JAVA_HOME": ""}, upg_label)
+                        self.assertIsNone(eff_j, upg_label)
+                        self.assertNotIn("JAVA_HOME", srv_e, upg_label)
+                        self.assertNotIn("JAVA_HOME", rt_u["mcp"]["servers"]["rea"]["environment"], upg_label)
+                        self.assertNotIn(f"(subpath {self.mod.sb_escape(good_jdk)})", prof_u, upg_label)
 
                 # Dual `env` + `environment` conflict (valid legacy `env.GHIDRA_INSTALL_DIR`, missing `environment.GHIDRA_INSTALL_DIR`):
                 # canonical `environment` wins with NO fallback to `env` across _resolve_rea_mcp_env(), build_runtime_config(),
@@ -2880,6 +2943,150 @@ class OpencodeSandboxTests(unittest.TestCase):
                     ex_holder.stdin.close()
                     ex_holder.stdout.close()
                     ex_holder.wait(timeout=5)
+
+            # 3b-cancel-lock-lifetime) Entry #31 Finding #2:
+            #   (a) Process-group SIGTERM on the launcher MUST tear down detached `start_new_session=True`
+            #       store-using child BEFORE releasing `LOCK_SH` (leaving no active child after `LOCK_EX` succeeds!).
+            #   (b) Even uncatchable SIGKILL on the launcher MUST keep `LOCK_SH` held via the child-inherited
+            #       read-only `child_lock_fd` until the detached child exits, blocking concurrent migration!
+            import signal as _signal
+
+            cancel_wrapper_py = (
+                "import contextlib, importlib.util, json, os, socket, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "from unittest import mock\n"
+                "sb_script = Path(sys.argv[1])\n"
+                "sb_root = Path(sys.argv[2])\n"
+                "pid_file = Path(sys.argv[3])\n"
+                "spec = importlib.util.spec_from_loader('opencode_sandbox_cancel', loader=None)\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "mod.__file__ = str(sb_script)\n"
+                "exec(compile(sb_script.read_text(encoding='utf-8'), mod.__file__, 'exec'), mod.__dict__)\n"
+                "real_popen = subprocess.Popen\n"
+                "standin_py = (\n"
+                "    'import os, pathlib, sys, time\\n'\n"
+                "    'pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding=\"utf-8\")\\n'\n"
+                "    'time.sleep(60)\\n'\n"
+                ")\n"
+                "class _FakeConn:\n"
+                "    def __enter__(self): return self\n"
+                "    def __exit__(self, *_a): return False\n"
+                "def _fake_serve_popen(cmd, **kw):\n"
+                "    return real_popen(\n"
+                "        [sys.executable, '-B', '-c', standin_py, str(pid_file)],\n"
+                "        stdin=subprocess.DEVNULL,\n"
+                "        stdout=subprocess.DEVNULL,\n"
+                "        stderr=kw.get('stderr'),\n"
+                "        pass_fds=kw.get('pass_fds', ()),\n"
+                "        start_new_session=kw.get('start_new_session', False),\n"
+                "    )\n"
+                "patches = [\n"
+                "    mock.patch.object(mod, attr, sb_root / val.relative_to(mod.SANDBOX_ROOT))\n"
+                "    for attr, val in vars(mod).items()\n"
+                "    if isinstance(val, Path) and val.is_relative_to(mod.SANDBOX_ROOT)\n"
+                "]\n"
+                "with contextlib.ExitStack() as st:\n"
+                "    for p in patches: st.enter_context(p)\n"
+                "    st.enter_context(mock.patch.object(mod, 'RECOVERY_INDEX_DB', sb_root / 'absent.sqlite'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'free_port', return_value=45679))\n"
+                "    st.enter_context(mock.patch.object(mod.subprocess, 'Popen', side_effect=_fake_serve_popen))\n"
+                "    st.enter_context(mock.patch.object(mod.socket, 'create_connection', return_value=_FakeConn()))\n"
+                "    with mod.sandboxed_server():\n"
+                "        deadline = time.monotonic() + 5.0\n"
+                "        while not pid_file.is_file() or not pid_file.read_text().strip():\n"
+                "            assert time.monotonic() < deadline\n"
+                "            time.sleep(0.02)\n"
+                "        print('READY:' + pid_file.read_text().strip(), flush=True)\n"
+                "        time.sleep(60)\n"
+            )
+            for cancel_mode, sig_to_send in (("sigterm_pg", _signal.SIGTERM), ("sigkill_launcher", _signal.SIGKILL)):
+                cn_root = t / f"cancel_sb_{cancel_mode}"
+                cn_host = cn_root / "host-state"
+                cn_data = cn_root / "data"
+                cn_runtime = cn_root / "runtime"
+                cn_host.mkdir(parents=True)
+                cn_data.mkdir(parents=True)
+                cn_runtime.mkdir(parents=True)
+                (cn_host / ".data_home_verified_clean").write_text("fresh\n", encoding="utf-8")
+                cn_cfg_file = cn_root / "config" / "opencode" / "opencode.jsonc"
+                cn_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+                cn_cfg_file.write_text(json.dumps(sl_cfg), encoding="utf-8")
+                cn_lock = cn_host / ".migrate.lock"
+                cn_pid_file = t / f"standin_pid_{cancel_mode}.txt"
+
+                wrapper = real_subproc_popen(
+                    [sys.executable, "-B", "-c", cancel_wrapper_py, str(SANDBOX_SCRIPT), str(cn_root), str(cn_pid_file)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                assert wrapper.stdout is not None and wrapper.stderr is not None
+                child_pid: int | None = None
+                try:
+                    ready_line = wrapper.stdout.readline().strip()
+                    if not ready_line.startswith("READY:"):
+                        self.fail(f"{cancel_mode} wrapper failed to start: {ready_line!r} stderr={wrapper.stderr.read()!r}")
+                    child_pid = int(ready_line.split(":", 1)[1])
+                    self.assertEqual(_try_ex_lock_subprocess(cn_lock), 42, f"{cancel_mode}: LOCK_SH must be held while running")
+                    if sig_to_send == _signal.SIGTERM:
+                        os.killpg(wrapper.pid, _signal.SIGTERM)
+                        w_rc = wrapper.wait(timeout=10)
+                        self.assertEqual(w_rc, -_signal.SIGTERM, f"SIGTERM wrapper must exit with -SIGTERM (got {w_rc})")
+                        # Detached child MUST already be dead before LOCK_SH was released!
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(child_pid, 0)
+                        child_pid = None
+                        self.assertEqual(_try_ex_lock_subprocess(cn_lock), 0, "LOCK_EX must succeed once SIGTERM teardown finished")
+                    else:
+                        os.kill(wrapper.pid, _signal.SIGKILL)
+                        w_rc = wrapper.wait(timeout=10)
+                        self.assertEqual(w_rc, -_signal.SIGKILL)
+                        # Detached stand-in is STILL alive -> its inherited child_lock_fd MUST keep LOCK_SH held!
+                        os.kill(child_pid, 0)
+                        self.assertEqual(
+                            _try_ex_lock_subprocess(cn_lock),
+                            42,
+                            "even after launcher SIGKILL, child-inherited LOCK_SH fd MUST block LOCK_EX while child lives!",
+                        )
+                        with (
+                            mock.patch.object(self.mod, "DATA_HOME", cn_data),
+                            mock.patch.object(self.mod, "HOST_STATE_DIR", cn_host),
+                            mock.patch.object(self.mod, "AUTH_HOME", cn_root / "auth"),
+                            mock.patch.object(self.mod, "LEGACY_SCRUB_PENDING_FILE", cn_host / ".legacy_scrub_pending"),
+                            mock.patch.object(self.mod, "DATA_HOME_VERIFIED_CLEAN_FILE", cn_host / ".data_home_verified_clean"),
+                            mock.patch.object(self.mod, "ensure_dirs"),
+                        ):
+                            self.assertEqual(
+                                self.mod._migrate_legacy_auth(),
+                                1,
+                                "migration MUST fail closed after launcher SIGKILL while detached store-user still runs!",
+                            )
+                        os.kill(child_pid, _signal.SIGKILL)
+                        # Wait briefly for kernel to reap child and release its inherited fd
+                        import time as _time
+
+                        dl = _time.monotonic() + 5.0
+                        while _time.monotonic() < dl:
+                            if _try_ex_lock_subprocess(cn_lock) == 0:
+                                break
+                            _time.sleep(0.05)
+                        child_pid = None
+                        self.assertEqual(_try_ex_lock_subprocess(cn_lock), 0, "LOCK_EX must succeed once detached child exits")
+                finally:
+                    if child_pid is not None:
+                        try:
+                            os.kill(child_pid, _signal.SIGKILL)
+                        except OSError:
+                            pass
+                    if wrapper.poll() is None:
+                        try:
+                            os.killpg(wrapper.pid, _signal.SIGKILL)
+                        except OSError:
+                            pass
+                        wrapper.wait(timeout=5)
+                    wrapper.stdout.close()
+                    wrapper.stderr.close()
 
             # 3b-lock-race) Finding #5: Discriminating fresh-marker race test — interleave `_renameat_excl` right
             #               BETWEEN `_has_pending_migration_claims()` returning False and `oc_db.exists()` inside

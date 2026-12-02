@@ -366,9 +366,13 @@ def _try_migration_shared_lock(*, create: bool = True) -> Iterator[bool]:
 @contextlib.contextmanager
 def _acquire_migration_shared_lock() -> Iterator[None]:
     """Hold a shared `flock` (`LOCK_SH`) on `HOST_STATE_DIR/.migrate.lock` across a store-using child's full lifetime."""
-    if HOST_STATE_DIR.is_symlink():
-        raise RuntimeError(f"Refusing symlinked HOST_STATE_DIR: {HOST_STATE_DIR}")
-    if not HOST_STATE_DIR.exists():
+    try:
+        st = os.lstat(HOST_STATE_DIR)
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"Refusing symlinked HOST_STATE_DIR: {HOST_STATE_DIR}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"HOST_STATE_DIR is not a directory: {HOST_STATE_DIR}")
+    except FileNotFoundError:
         HOST_STATE_DIR.mkdir(parents=True, exist_ok=True)
         os.chmod(HOST_STATE_DIR, 0o700)
     with _try_migration_shared_lock(create=True) as locked:
@@ -378,6 +382,80 @@ def _acquire_migration_shared_lock() -> Iterator[None]:
                 "(or the lock path is unreadable/symlinked); wait for migration to complete before launching the sandbox."
             )
         yield
+
+
+def _open_child_migration_shared_lock_fd() -> int:
+    """Open an independent read-only `LOCK_SH` fd on `HOST_STATE_DIR/.migrate.lock` for inheritance by a child process.
+
+    Because the child receives its own open file description (separate from the parent's `LOCK_SH` fd),
+    neither a child's `flock(LOCK_UN)` can drop the parent's lock nor a `SIGKILL` of the launcher can
+    release `LOCK_SH` while the child (or any descendant) remains alive.
+    """
+    lock_path = HOST_STATE_DIR / ".migrate.lock"
+    if HOST_STATE_DIR.is_symlink() or lock_path.is_symlink():
+        raise RuntimeError(f"Refusing symlinked migration lock path: {lock_path}")
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), os.O_RDONLY | o_nofollow)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Migration lock path is not a regular file: {lock_path}")
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class _LauncherSignalTermination(BaseException):
+    """Raised on SIGTERM/SIGHUP so `finally:` stops detached child process groups before releasing `LOCK_SH`."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def _handle_termination_signals() -> Iterator[None]:
+    """Ensure SIGTERM/SIGHUP unwind child-teardown `finally:` blocks under `LOCK_SH`, then re-deliver the signal."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_handlers: dict[int, Any] = {}
+    unwinding = [False]
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        if unwinding[0]:
+            return
+        unwinding[0] = True
+        raise _LauncherSignalTermination(signum)
+
+    setattr(_on_signal, "_rbr_launcher_sig_handler", True)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        prev = signal.getsignal(sig)
+        if prev == signal.SIG_IGN or getattr(prev, "_rbr_launcher_sig_handler", False):
+            continue
+        prev_handlers[sig] = prev
+        signal.signal(sig, _on_signal)
+    if not prev_handlers:
+        yield
+        return
+    caught_sig: int | None = None
+    try:
+        yield
+    except _LauncherSignalTermination as exc:
+        caught_sig = exc.signum
+    finally:
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
+    if caught_sig is not None:
+        prev_disp = prev_handlers.get(caught_sig, signal.SIG_DFL)
+        if prev_disp in (signal.SIG_DFL, None):
+            signal.signal(caught_sig, signal.SIG_DFL)
+            os.kill(os.getpid(), caught_sig)
+        elif callable(prev_disp):
+            prev_disp(caught_sig, None)
+        raise SystemExit(128 + caught_sig)
 
 
 def ensure_dirs() -> None:
@@ -2108,19 +2186,12 @@ def prepare_sandbox(rebuild_config: bool = False, *, allow_copy_or_warm: bool = 
     obsolete_auditor = CONFIG_DIR / "AUDITOR.md"
     if obsolete_auditor.is_file():
         obsolete_auditor.unlink()
-    needs_rebuild = rebuild_config or SANDBOX_CONFIG_JSONC.is_symlink() or not SANDBOX_CONFIG_JSONC.is_file()
-    if not needs_rebuild:
-        try:
-            existing_cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
-            if not _sandbox_config_is_clean(existing_cfg):
-                needs_rebuild = True
-        except Exception:
-            needs_rebuild = True
-    if needs_rebuild:
-        cfg = build_sandbox_config(allow_copy_or_warm=allow_copy_or_warm, allow_local_copy=True)
-        write_if_changed(
-            SANDBOX_CONFIG_JSONC, json.dumps(cfg, indent=2) + "\n", mode=0o600
-        )
+    cfg = build_sandbox_config(allow_copy_or_warm=allow_copy_or_warm, allow_local_copy=True)
+    rendered_cfg = json.dumps(cfg, indent=2) + "\n"
+    if rebuild_config:
+        safe_write_text(SANDBOX_CONFIG_JSONC, rendered_cfg, mode=0o600)
+    else:
+        write_if_changed(SANDBOX_CONFIG_JSONC, rendered_cfg, mode=0o600)
     write_if_changed(SANDBOX_PROFILE, build_seatbelt_profile(), mode=0o600)
 
 
@@ -2218,19 +2289,25 @@ def run_in_seatbelt(
         raise RuntimeError(f"Required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}")
     if not Path(OPENCODE_BIN).is_file():
         raise RuntimeError(f"OpenCode binary not found: {OPENCODE_BIN}")
-    with _acquire_migration_shared_lock():
-        _ensure_no_data_home_credentials()
+    with _handle_termination_signals():
+        with _acquire_migration_shared_lock():
+            _ensure_no_data_home_credentials()
 
-        full_cmd = [SANDBOX_EXEC_BIN, "-f", str(profile_path or SANDBOX_PROFILE), *cmd]
-        return subprocess.run(
-            full_cmd,
-            cwd=str(REPO_ROOT),
-            env=env if env is not None else sandbox_env(),
-            input=stdin_data,
-            text=True,
-            capture_output=capture_output,
-            timeout=timeout,
-        )
+            full_cmd = [SANDBOX_EXEC_BIN, "-f", str(profile_path or SANDBOX_PROFILE), *cmd]
+            child_lock_fd = _open_child_migration_shared_lock_fd()
+            try:
+                return subprocess.run(
+                    full_cmd,
+                    cwd=str(REPO_ROOT),
+                    env=env if env is not None else sandbox_env(),
+                    input=stdin_data,
+                    text=True,
+                    capture_output=capture_output,
+                    timeout=timeout,
+                    pass_fds=(child_lock_fd,),
+                )
+            finally:
+                os.close(child_lock_fd)
 
 
 def _sqlite_ro_uri(db: Path) -> str:
@@ -2384,7 +2461,7 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
         raise RuntimeError(f"Required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}")
     if not Path(OPENCODE_BIN).is_file():
         raise RuntimeError(f"OpenCode binary not found: {OPENCODE_BIN}")
-    with _acquire_migration_shared_lock():
+    with _handle_termination_signals(), _acquire_migration_shared_lock():
         _ensure_no_data_home_credentials()
 
         base_cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
@@ -2469,7 +2546,9 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                 0o600,
             )
+            child_lock_fd = -1
             try:
+                child_lock_fd = _open_child_migration_shared_lock_fd()
                 proc = subprocess.Popen(
                     [
                         SANDBOX_EXEC_BIN,
@@ -2487,9 +2566,12 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=stderr_fd,
+                    pass_fds=(child_lock_fd,),
                     start_new_session=True,
                 )
             finally:
+                if child_lock_fd >= 0:
+                    os.close(child_lock_fd)
                 os.close(stderr_fd)
             ready = False
             deadline = time.monotonic() + 20.0
