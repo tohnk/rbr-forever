@@ -445,6 +445,7 @@ def _defer_termination_signals() -> Iterator[None]:
             raise _LauncherSignalTermination(_TERM_SIG_STATE["pending_sig"])
         if _TERM_SIG_STATE["pending_int"]:
             _TERM_SIG_STATE["pending_int"] = False
+            _TERM_SIG_STATE["unwinding"] = True
             raise KeyboardInterrupt
 
 
@@ -461,6 +462,7 @@ def _handle_termination_signals() -> Iterator[None]:
             if _TERM_SIG_STATE["defer_depth"] > 0 or _TERM_SIG_STATE["unwinding"]:
                 _TERM_SIG_STATE["pending_int"] = True
                 return
+            _TERM_SIG_STATE["unwinding"] = True
             prev_int = prev_handlers.get(signal.SIGINT, signal.default_int_handler)
             if callable(prev_int):
                 prev_int(signum, _frame)
@@ -2333,6 +2335,19 @@ def sandbox_env(
     return env
 
 
+def _has_interactive_tty() -> bool:
+    """Return True when both stdin and stdout are attached to a live TTY."""
+    for stream in (sys.stdin, sys.stdout):
+        if stream is None:
+            return False
+        try:
+            if not stream.isatty():
+                return False
+        except (AttributeError, OSError, ValueError):
+            return False
+    return True
+
+
 def _stop_direct_child(proc: subprocess.Popen[Any]) -> None:
     """Stop and reap a direct child sharing the launcher's process group (never signaling the launcher's pgid)."""
     if proc.poll() is not None:
@@ -2373,15 +2388,26 @@ def run_in_seatbelt(
         _ensure_no_data_home_credentials()
 
         full_cmd = [SANDBOX_EXEC_BIN, "-f", str(profile_path or SANDBOX_PROFILE), *cmd]
+        # Use a dedicated process group for captured, piped-stdin, or non-TTY launches so
+        # cancellation and timeouts stop descendants (e.g. Cargo build scripts). Preserve the
+        # foreground process group for interactive TTY launches so `/dev/tty`, `SIGWINCH`,
+        # and foreground Ctrl-C continue to reach the child.
+        own_process_group = capture_output or (stdin_data is not None) or (not _has_interactive_tty())
         proc: subprocess.Popen[str] | None = None
         child_lock_fd = -1
         cleanup_done = False
+
+        def _stop_child(p: subprocess.Popen[Any]) -> None:
+            if own_process_group:
+                _stop_process_group(p)
+            else:
+                _stop_direct_child(p)
 
         def _cleanup_direct() -> None:
             nonlocal proc, cleanup_done
             with _defer_termination_signals():
                 if proc is not None:
-                    _stop_direct_child(proc)
+                    _stop_child(proc)
                     proc = None
                 cleanup_done = True
 
@@ -2390,8 +2416,6 @@ def run_in_seatbelt(
                 with _defer_termination_signals():
                     try:
                         child_lock_fd = _open_child_migration_shared_lock_fd()
-                        # Preserve foreground process group (no start_new_session) so direct commands
-                        # retain `/dev/tty`, kernel SIGWINCH resize events, and foreground Ctrl-C.
                         proc = subprocess.Popen(
                             full_cmd,
                             cwd=str(REPO_ROOT),
@@ -2401,6 +2425,7 @@ def run_in_seatbelt(
                             stderr=subprocess.PIPE if capture_output else None,
                             text=True,
                             pass_fds=(child_lock_fd,),
+                            start_new_session=own_process_group,
                         )
                     finally:
                         if child_lock_fd >= 0:
@@ -2410,7 +2435,7 @@ def run_in_seatbelt(
                     stdout_val, stderr_val = proc.communicate(input=stdin_data, timeout=timeout)
                 except subprocess.TimeoutExpired as exc:
                     with _defer_termination_signals():
-                        _stop_direct_child(proc)
+                        _stop_child(proc)
                         try:
                             out_tail, err_tail = proc.communicate(timeout=2.0)
                         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -2545,32 +2570,71 @@ def _ensure_no_data_home_credentials() -> None:
             )
 
 
-def _stop_process_group(proc: subprocess.Popen[Any]) -> None:
-    if proc.poll() is not None:
-        return
+def _pgid_alive(pgid: int) -> bool:
+    if pgid <= 0 or pgid == os.getpgrp():
+        return False
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
     except OSError:
+        return False
+
+
+def _stop_process_group(proc: subprocess.Popen[Any]) -> None:
+    pgid = getattr(proc, "pid", 0) or 0
+    can_killpg = isinstance(pgid, int) and pgid > 0 and pgid != os.getpgrp()
+    if proc.poll() is not None and not (can_killpg and _pgid_alive(pgid)):
+        return
+    if can_killpg:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+    elif proc.poll() is None:
         try:
             proc.terminate()
         except OSError:
             pass
-    try:
-        proc.wait(timeout=5.0)
+    deadline = time.monotonic() + 5.0
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    while proc.poll() is not None and can_killpg and _pgid_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if proc.poll() is not None and not (can_killpg and _pgid_alive(pgid)):
         return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
+    if can_killpg:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    elif proc.poll() is None:
         try:
             proc.kill()
         except OSError:
             pass
-    try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        pass
+    kill_deadline = time.monotonic() + 5.0
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=max(0.0, kill_deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    while can_killpg and _pgid_alive(pgid) and time.monotonic() < kill_deadline:
+        time.sleep(0.02)
 
 
 @contextlib.contextmanager
