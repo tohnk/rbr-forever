@@ -1213,7 +1213,8 @@ class OpencodeSandboxTests(unittest.TestCase):
             ]
             self.assertFalse(self.mod._sandbox_config_is_clean(stale), f"missing {action} deny must fail validation")
 
-        # 2b) Later overriding rules (ask / allow / wildcard allow / narrow override) MUST fail _sandbox_config_is_clean()
+        # 2b) Later overriding rules, agent-level permission overrides, [q]uestion literal brackets,
+        #     and removed `out/ref/*` subtree deny MUST fail validation and OpenCode wildcard checks
         for bad_tail in (
             {"action": "question", "resource": "*", "effect": "ask"},
             {"action": "question", "resource": "*", "effect": "allow"},
@@ -1230,6 +1231,37 @@ class OpencodeSandboxTests(unittest.TestCase):
                 self.mod._sandbox_config_is_clean(tampered),
                 f"trailing override {bad_tail!r} must fail effective permission validation",
             )
+        # Agent-level override (`agents.build.permissions`) MUST be rejected by _sandbox_config_is_clean()
+        tampered_agents = copy.deepcopy(cfg)
+        tampered_agents["agents"] = {"build": {"permissions": [{"action": "question", "resource": "*", "effect": "ask"}]}}
+        self.assertFalse(self.mod._sandbox_config_is_clean(tampered_agents))
+        # OpenCode wildcard semantics treat `[...]` literally (not character classes like fnmatch!)
+        self.assertFalse(self.mod._opencode_wildcard_match("question", "[q]uestion"))
+        self.assertFalse(
+            self.mod._action_strictly_denied(
+                [
+                    {"action": "*", "resource": "*", "effect": "allow"},
+                    {"action": "[q]uestion", "resource": "*", "effect": "deny"},
+                ],
+                "question",
+            )
+        )
+        tampered_bracket = copy.deepcopy(cfg)
+        tampered_bracket["permissions"] = [
+            {**p, "action": "[q]uestion"} if p.get("action") == "question" else p
+            for p in tampered_bracket["permissions"]
+        ]
+        self.assertFalse(self.mod._sandbox_config_is_clean(tampered_bracket))
+        # Removing `out/ref/*` subtree deny must fail BOTH _sandbox_config_is_clean AND non-rerbr subtree probe
+        no_ref_sub = copy.deepcopy(cfg)
+        no_ref_sub["permissions"] = [
+            p for p in no_ref_sub["permissions"] if not (p.get("action") == "read" and p.get("resource") == "out/ref/*")
+        ]
+        self.assertFalse(self.mod._sandbox_config_is_clean(no_ref_sub))
+        self.assertNotEqual(
+            self.mod._effective_permission(no_ref_sub["permissions"], "read", "out/ref/other/probe"),
+            "deny",
+        )
 
         # 3) All 3 Seatbelt profile kinds deny all 3 knowledge files in Rule 3 for BOTH worktree & main checkout
         with tempfile.TemporaryDirectory() as tmp:
@@ -1441,6 +1473,63 @@ class OpencodeSandboxTests(unittest.TestCase):
                         "/Volumes/Extreme/opencode must be rejected",
                     )
 
+                # Default-deny `$HOME`: strict child of ~/Applications allowed for GHIDRA, arbitrary ~/other_dir rejected
+                home_apps_ghidra = fake_home / "Applications" / "ghidra_12"
+                (home_apps_ghidra / "support").mkdir(parents=True)
+                (home_apps_ghidra / "support" / "analyzeHeadless").write_text("#!/bin/sh\n", encoding="utf-8")
+                home_other_ghidra = fake_home / "other_projects" / "ghidra_12"
+                (home_other_ghidra / "support").mkdir(parents=True)
+                (home_other_ghidra / "support" / "analyzeHeadless").write_text("#!/bin/sh\n", encoding="utf-8")
+                self.assertEqual(
+                    self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(home_apps_ghidra), require_exists=True),
+                    self.mod._canonicalize_path(home_apps_ghidra),
+                )
+                self.assertIsNone(
+                    self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(home_other_ghidra), require_exists=True),
+                    "non-allowlisted $HOME subdir must be rejected",
+                )
+
+                # Checkout directly under $HOME ($HOME/rbr): neighbours_dir == $HOME MUST reject ALL siblings under $HOME!
+                home_repo = fake_home / "rbr"
+                home_repo_sb = home_repo / "out" / "opencode-sandbox"
+                home_repo_sb.mkdir(parents=True)
+                with (
+                    mock.patch.object(self.mod, "REPO_ROOT", home_repo),
+                    mock.patch.object(self.mod, "SANDBOX_ROOT", home_repo_sb),
+                    mock.patch.object(self.mod, "_worktree_git_context", return_value=(home_repo / ".git", None, fake_home)),
+                ):
+                    self.assertIsNone(
+                        self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(home_other_ghidra), require_exists=True),
+                        "sibling checkout under $HOME/rbr must be rejected",
+                    )
+                    self.assertIsNone(
+                        self.mod._validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", str(home_apps_ghidra), require_exists=True),
+                        "when $HOME is workspace root, even $HOME/Applications must be rejected",
+                    )
+
+                # Symlink located inside Seatbelt-writable scratch/ pointing to read-only /usr/bin/true (direct & 2-hop)
+                # MUST be rejected by _path_is_sandbox_writable and _resolve_rea_cmd!
+                fake_scratch = fake_sb / "scratch"
+                fake_scratch.mkdir(parents=True, exist_ok=True)
+                scratch_link = fake_scratch / "fake_rea"
+                scratch_link.symlink_to("/usr/bin/true")
+                ro_hop_dir = t / "ro_hops"
+                ro_hop_dir.mkdir(exist_ok=True)
+                hop1 = ro_hop_dir / "hop1"
+                hop1.symlink_to(scratch_link)
+                with mock.patch.object(self.mod, "SCRATCH_DIR", fake_scratch):
+                    self.assertTrue(
+                        self.mod._path_is_sandbox_writable(str(scratch_link)),
+                        "symlink located in scratch/ pointing to /usr/bin/true must be treated as sandbox-writable",
+                    )
+                    self.assertTrue(
+                        self.mod._path_is_sandbox_writable(str(hop1)),
+                        "2-hop symlink passing through scratch/ must be treated as sandbox-writable",
+                    )
+                    res_cmd, res_err = self.mod._resolve_rea_cmd([str(scratch_link), "mcp"], "/usr/bin:/bin")
+                    self.assertIsNone(res_cmd)
+                    self.assertIn("Seatbelt-writable", res_err)
+
             # _sandbox_config_is_clean rejects persisted enabled REA with unsafe GHIDRA_INSTALL_DIR
             with mock.patch.object(self.mod, "GLOBAL_CONFIG_CANDIDATES", ()):
                 base = self.mod.build_sandbox_config(allow_copy_or_warm=False)
@@ -1569,10 +1658,14 @@ class OpencodeSandboxTests(unittest.TestCase):
                 def __exit__(self, *_a):
                     return False
 
-            def _make_harness(*, inject_concurrent_row: bool):
+            def _make_harness(*, inject_concurrent_row: bool, auth_dest_rows: list[dict] | None = None):
                 recorded_runs: list[tuple[list[str], dict[str, str]]] = []
                 recorded_popens: list[tuple[list[str], dict[str, str]]] = []
                 profiles: dict[str, str] = {}
+                auth_store: dict[str, dict] = {}
+                if auth_dest_rows is not None:
+                    for item in auth_dest_rows:
+                        auth_store[item["id"]] = item
 
                 def fake_popen(cmd: list[str], **kw):
                     if not (isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == self.mod.SANDBOX_EXEC_BIN and "serve" in cmd):
@@ -1618,8 +1711,14 @@ class OpencodeSandboxTests(unittest.TestCase):
                             stdout=json.dumps([{"id": "c1", "integrationID": "openai", "active": True, "value": {"type": "oauth"}}]),
                             stderr="",
                         )
-                    if "import" in cmd:
+                    if cmd[0] == self.mod.OPENCODE_BIN and "import" in cmd:
+                        # Simulate real OpenCode v2.4.2 behavior: skip pre-existing IDs and exit 0!
+                        incoming = json.loads(kw.get("input") or "[]")
+                        for item in incoming:
+                            auth_store.setdefault(item["id"], item)
                         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if cmd[0] == self.mod.OPENCODE_BIN and "export" in cmd and "--standalone" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(list(auth_store.values())), stderr="")
                     raise AssertionError(f"unexpected subprocess call: {cmd}")
 
                 return recorded_runs, recorded_popens, profiles, fake_popen, fake_run
@@ -1649,7 +1748,54 @@ class OpencodeSandboxTests(unittest.TestCase):
             c_chk.close()
             self.assertEqual(surviving_ids, ["c1", "c2"], "both rows must survive when live DB changed after staging!")
 
-            # 3b) Clean re-run (now exporting both c1 & c2 without concurrent change) succeeds with ZERO launcher sqlite3.connect!
+            # 3a-bis) Retry after same-ID credential rotation where OpenCode `auth import` skips existing ID (exiting 0)
+            #         MUST fail closed on AUTH_HOME destination payload mismatch WITHOUT deleting live DATA_HOME!
+            rec_r_skip, rec_p_skip, _prof_skip, fp_skip, fr_skip = _make_harness(
+                inject_concurrent_row=False,
+                auth_dest_rows=[
+                    {"id": "c1", "integrationID": "openai", "active": True, "value": {"type": "oauth", "token": "OLD"}},
+                ],
+            )
+
+            def _fr_rotated_same_id(cmd: list[str], **kw):
+                if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps([
+                            {"id": "c1", "integrationID": "openai", "active": True, "value": {"type": "oauth", "token": "NEW"}},
+                            {"id": "c2", "integrationID": "openai", "active": True, "value": {"type": "oauth", "new": True}},
+                        ]),
+                        stderr="",
+                    )
+                return fr_skip(cmd, **kw)
+
+            with (
+                _patches()[0],
+                _patches()[1],
+                _patches()[2],
+                _patches()[3],
+                _patches()[4],
+                _patches()[5],
+                mock.patch.object(self.mod.sqlite3, "connect", side_effect=AssertionError("launcher must NEVER open untrusted DB outside Seatbelt")),
+                mock.patch.object(self.mod, "free_port", return_value=45678),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_skip),
+                mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
+                mock.patch.object(self.mod, "_stop_process_group"),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=_fr_rotated_same_id),
+            ):
+                rc_skip = self.mod._migrate_legacy_auth()
+            self.assertEqual(rc_skip, 1, "same-ID payload mismatch in AUTH_HOME must fail closed before scrub!")
+            self.assertFalse((fake_host / ".data_home_verified_clean").exists())
+            c_chk2 = sqlite3.connect(str(real_db))
+            self.assertEqual(
+                sorted(r[0] for r in c_chk2.execute("SELECT id FROM credential").fetchall()),
+                ["c1", "c2"],
+                "live DATA_HOME rows must survive when AUTH_HOME payload verification fails!",
+            )
+            c_chk2.close()
+
+            # 3b) Clean re-run (AUTH_HOME verified matching both c1 & c2) succeeds with ZERO launcher sqlite3.connect!
             def _fr_two_rows(cmd: list[str], **kw):
                 if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
                     return subprocess.CompletedProcess(
@@ -1657,7 +1803,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                         0,
                         stdout=json.dumps([
                             {"id": "c1", "integrationID": "openai", "active": True, "value": {"type": "oauth"}},
-                            {"id": "c2", "integrationID": "openai", "active": True, "value": {"type": "oauth"}},
+                            {"id": "c2", "integrationID": "openai", "active": True, "value": {"type": "oauth", "new": True}},
                         ]),
                         stderr="",
                     )
@@ -1681,11 +1827,11 @@ class OpencodeSandboxTests(unittest.TestCase):
                 rc_mig = self.mod._migrate_legacy_auth()
             self.assertEqual(rc_mig, 0)
             self.assertEqual(len(rec_p_ok), 1)
-            # 3 calls recorded in rec_r_ok (preflight, import, scrub) + 1 export handled in _fr_two_rows
-            self.assertEqual(len(rec_r_ok), 3)
+            # 4 calls recorded in rec_r_ok (preflight, auth import, auth export verify, scrub) + 1 confined export in _fr_two_rows
+            self.assertEqual(len(rec_r_ok), 4)
             mock_stop.assert_called_once()
             # Preflight, serve, and scrub MUST all be confined in sandbox-exec with mig_dir env under HOST_STATE_DIR
-            for cmd, env in [*rec_p_ok, rec_r_ok[0], rec_r_ok[2]]:
+            for cmd, env in [*rec_p_ok, rec_r_ok[0], rec_r_ok[3]]:
                 self.assertEqual(cmd[0], self.mod.SANDBOX_EXEC_BIN)
                 self.assertEqual(cmd[1], "-f")
                 self.assertTrue(Path(cmd[2]).is_relative_to(fake_host / "migrate-tmp"))
@@ -1711,6 +1857,34 @@ class OpencodeSandboxTests(unittest.TestCase):
             self.assertFalse((fake_host / ".legacy_scrub_pending").exists())
             self.assertEqual((fake_host / ".data_home_verified_clean").read_text(encoding="utf-8").strip(), "scrubbed")
             self.assertEqual(list((fake_host / "migrate-tmp").iterdir()), [])
+            # 3c) Replacing DATA_HOME/opencode with a symlink or a different dir inode MUST make
+            #     build_migration_seatbelt_profile() raise RuntimeError (never widen Seatbelt grants!)
+            outside_target = t / "outside_dir"
+            outside_target.mkdir()
+            orig_oc_st = os.lstat(oc_dir)
+            orig_oc_id = (orig_oc_st.st_dev, orig_oc_st.st_ino)
+            renamed_oc = fake_data / "opencode_orig"
+            oc_dir.rename(renamed_oc)
+            oc_dir.symlink_to(outside_target)
+            with _patches()[0], _patches()[1], _patches()[2]:
+                with self.assertRaises(RuntimeError):
+                    self.mod.build_migration_seatbelt_profile(
+                        fake_host / "migrate-tmp" / "mig_sample",
+                        writable_db_dir=oc_dir,
+                        expected_db_dir_id=orig_oc_id,
+                    )
+            oc_dir.unlink()
+            # Brand-new real directory with a different inode also rejected when expected_db_dir_id is bound
+            oc_dir.mkdir()
+            with _patches()[0], _patches()[1], _patches()[2]:
+                with self.assertRaises(RuntimeError):
+                    self.mod.build_migration_seatbelt_profile(
+                        fake_host / "migrate-tmp" / "mig_sample",
+                        writable_db_dir=oc_dir,
+                        expected_db_dir_id=orig_oc_id,
+                    )
+            oc_dir.rmdir()
+            renamed_oc.rename(oc_dir)
             # Default migration Seatbelt profile denies HOME_DIR, REPO_ROOT, DATA_HOME, AUTH_HOME
             mprof = self.mod.build_migration_seatbelt_profile(fake_host / "migrate-tmp" / "mig_sample")
             self.assertIn("(deny network-outbound network-bind network-inbound)", mprof)

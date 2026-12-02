@@ -29,7 +29,6 @@ import copy
 import datetime as dt
 import errno
 import fcntl
-import fnmatch
 import hashlib
 import json
 import os
@@ -632,13 +631,83 @@ def _path_is_same_or_under(child: Path, parent: Path) -> bool:
     return False
 
 
+def _path_or_any_prefix_under(raw_path: Path, roots: list[Path] | tuple[Path, ...]) -> bool:
+    """Return True if ANY non-symlink-following prefix, intermediate symlink hop, OR resolved target of `raw_path`
+    is same-or-under any root.
+
+    Walking prefixes along every symlink hop (up to 40 hops) without resolving the leaf symlink
+    catches direct and multi-hop symlinks *located* inside a writable/forbidden directory
+    (e.g. `scratch/fake_rea -> /usr/bin/true`, `SCRATCH/dir_link/true`, or `ro/a -> scratch/b -> /usr/bin/true`),
+    while also checking the resolved target catches read-only symlinks pointing into a writable/forbidden dir.
+    """
+    canon_roots = [_canonicalize_path(r) for r in roots]
+    norm_root_parts = [_norm_path_parts(rc) for rc in canon_roots]
+
+    def _check_prefixes(path_obj: Path) -> Path | None:
+        """Check every prefix of `path_obj`; return next single-hop target if a symlink prefix exists."""
+        norm = Path(os.path.normpath(str(path_obj)))
+        parts = norm.parts
+        if not parts:
+            return None
+        next_hop: Path | None = None
+        acc = Path(parts[0])
+        for idx in range(len(parts)):
+            if idx > 0:
+                acc = acc / parts[idx]
+            try:
+                is_link = acc.is_symlink()
+                check_p = (_canonicalize_path(acc.parent) / acc.name) if is_link else _canonicalize_path(acc)
+            except OSError:
+                is_link = False
+                check_p = acc
+            cp = _norm_path_parts(check_p)
+            for rc, rp in zip(canon_roots, norm_root_parts):
+                if rp and len(cp) >= len(rp) and cp[: len(rp)] == rp:
+                    raise _MatchedRoot()
+                if not is_link and check_p.exists() and rc.exists():
+                    try:
+                        if os.path.samefile(check_p, rc):
+                            raise _MatchedRoot()
+                    except OSError:
+                        pass
+            if is_link and next_hop is None:
+                try:
+                    raw_target = os.readlink(acc)
+                    t_path = Path(raw_target)
+                    if not t_path.is_absolute():
+                        t_path = acc.parent / t_path
+                    for rem in parts[idx + 1 :]:
+                        t_path = t_path / rem
+                    next_hop = Path(os.path.normpath(str(t_path)))
+                except OSError:
+                    pass
+        return next_hop
+
+    class _MatchedRoot(Exception):
+        pass
+
+    cur = Path(os.path.normpath(str(raw_path)))
+    try:
+        for _ in range(40):
+            nxt = _check_prefixes(cur)
+            if nxt is None or nxt == cur:
+                break
+            cur = nxt
+    except _MatchedRoot:
+        return True
+    for rc in canon_roots:
+        if _path_is_same_or_under(raw_path, rc):
+            return True
+    return False
+
+
 def _seatbelt_workspace_and_temp_deny_roots(*, include_tmp_aliases: bool = True) -> list[Path]:
-    """Shared Rule-2 non-`$HOME` denied read roots used by BOTH Seatbelt profile generation and MCP path validation."""
+    """Shared Rule-2 workspace/temp denied read roots used identically by Seatbelt Rule 2 and MCP path validation."""
     _git_common, _main_repo_root, neighbours_dir = _worktree_git_context()
     repo_parent = REPO_ROOT.parent.resolve()
     roots: list[Path] = []
     for cand in (neighbours_dir, repo_parent):
-        if cand != Path("/") and not _path_is_same_or_under(HOME_DIR, cand):
+        if cand != Path("/"):
             roots.append(cand)
     roots.append(Path("/Volumes/Extreme/opencode"))
     if include_tmp_aliases:
@@ -646,6 +715,15 @@ def _seatbelt_workspace_and_temp_deny_roots(*, include_tmp_aliases: bool = True)
     else:
         roots.extend((Path("/private/tmp"), Path("/private/var/folders")))
     return list(dict.fromkeys(roots))
+
+
+def _home_tool_allowlist_parents(key: str) -> tuple[Path, ...]:
+    """Strict allowlist of `$HOME` parent dirs permitted to house tool installations when `$HOME` is not a workspace root."""
+    if key == "GHIDRA_INSTALL_DIR":
+        return (HOME_DIR / "Applications",)
+    if key == "JAVA_HOME":
+        return (HOME_DIR / "Library" / "Java" / "JavaVirtualMachines",)
+    return ()
 
 
 def _validate_mcp_tool_dir(
@@ -656,10 +734,10 @@ def _validate_mcp_tool_dir(
 ) -> Path | None:
     """Validate an MCP tool installation directory (`GHIDRA_INSTALL_DIR` / `JAVA_HOME`).
 
-    Rejects relative paths, broad roots/ancestors of `$HOME` or workspaces, all Rule-2 denied
-    workspace/worktree-parent/temp subtrees, sensitive `$HOME` subtrees, case/Unicode/samefile
-    aliases of forbidden roots, regular files, and existing directories lacking the expected
-    tool installation marker.
+    Rejects relative paths, broad roots/ancestors of `$HOME` or workspaces, ALL Rule-2 denied
+    workspace/worktree-parent/temp subtrees (using the exact same roots as Seatbelt Rule 2),
+    non-allowlisted `$HOME` paths, symlinks located inside forbidden/writable dirs, case/Unicode/
+    samefile aliases of forbidden roots, regular files, and existing dirs lacking tool markers.
     """
     if key not in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
         return None
@@ -698,8 +776,17 @@ def _validate_mcp_tool_dir(
     ]
     if main_repo_root is not None:
         forbidden_subtrees.append(main_repo_root)
-    for forb in forbidden_subtrees:
-        if _path_is_same_or_under(p, forb):
+    if _path_or_any_prefix_under(raw_path, forbidden_subtrees):
+        return None
+
+    # Default-deny `$HOME`: if path resides under `HOME_DIR`, permit ONLY a strict child of the
+    # dedicated per-tool user application/JVM directory (never the container dir itself).
+    if _path_is_same_or_under(p, HOME_DIR):
+        allowed_home_parents = _home_tool_allowlist_parents(key)
+        if not any(
+            _path_is_same_or_under(p, par) and not _path_is_same_or_under(par, p)
+            for par in allowed_home_parents
+        ):
             return None
 
     exists = p.exists() or p.is_symlink()
@@ -827,11 +914,6 @@ def _path_is_sandbox_writable(raw_path: str) -> bool:
         if os.sep not in raw_path:
             return False
         p = REPO_ROOT / p
-    candidates = [p]
-    try:
-        candidates.append(Path(os.path.realpath(p)))
-    except OSError:
-        pass
     writable_roots = (
         DATA_HOME,
         STATE_HOME,
@@ -842,11 +924,20 @@ def _path_is_sandbox_writable(raw_path: str) -> bool:
         SANDBOX_HOME,
         SANDBOX_CARGO_HOME,
     )
-    for cand in candidates:
-        for root in writable_roots:
-            if _path_is_same_or_under(cand, root):
-                return True
-    return False
+    return _path_or_any_prefix_under(p, writable_roots)
+
+
+def _opencode_wildcard_match(text: str, pattern: str) -> bool:
+    """Match OpenCode's exact wildcard semantics: ONLY `*` and `?` are wildcards; `[...]` is literal."""
+    parts: list[str] = []
+    for ch in pattern:
+        if ch == "*":
+            parts.append(".*")
+        elif ch == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(ch))
+    return re.fullmatch("".join(parts), text, flags=re.DOTALL) is not None
 
 
 def _effective_permission(perms: list[Any], action: str, resource: str) -> str | None:
@@ -860,7 +951,7 @@ def _effective_permission(perms: list[Any], action: str, resource: str) -> str |
         r_eff = rule.get("effect")
         if not isinstance(r_act, str) or not isinstance(r_res, str) or not isinstance(r_eff, str):
             continue
-        if fnmatch.fnmatchcase(action, r_act) and fnmatch.fnmatchcase(resource, r_res):
+        if _opencode_wildcard_match(action, r_act) and _opencode_wildcard_match(resource, r_res):
             decision = r_eff
     return decision
 
@@ -878,7 +969,7 @@ def _action_strictly_denied(perms: list[Any], action: str) -> bool:
             isinstance(r_act, str)
             and r_res == "*"
             and r_eff == "deny"
-            and fnmatch.fnmatchcase(action, r_act)
+            and _opencode_wildcard_match(action, r_act)
         ):
             last_full_deny = i
     if last_full_deny < 0:
@@ -888,9 +979,63 @@ def _action_strictly_denied(perms: list[Any], action: str) -> bool:
             continue
         r_act = rule.get("action")
         r_eff = rule.get("effect")
-        if isinstance(r_act, str) and fnmatch.fnmatchcase(action, r_act) and r_eff != "deny":
+        if isinstance(r_act, str) and _opencode_wildcard_match(action, r_act) and r_eff != "deny":
             return False
     return True
+
+
+def _canonical_sandbox_permissions() -> list[dict[str, str]]:
+    """Canonical ordered OpenCode permission policy enforced identically by config generation & validation."""
+    return [
+        {"action": "*", "resource": "*", "effect": "allow"},
+        {"action": "edit", "resource": "*", "effect": "deny"},
+        {
+            "action": "edit",
+            "resource": "out/opencode-sandbox/scratch/*",
+            "effect": "allow",
+        },
+        {"action": "read", "resource": "out/ref", "effect": "deny"},
+        {"action": "read", "resource": "out/ref/*", "effect": "deny"},
+        {"action": "read", "resource": "*rerbr*", "effect": "deny"},
+        {"action": "read", "resource": "out/worktrees*", "effect": "deny"},
+        {"action": "read", "resource": "out/opencode-sandbox/auth*", "effect": "deny"},
+        {"action": "read", "resource": "out/opencode-sandbox/proxy-logs*", "effect": "deny"},
+        {"action": "read", "resource": "out/opencode-sandbox/host-state*", "effect": "deny"},
+        *(
+            {"action": "read", "resource": rel.as_posix(), "effect": "deny"}
+            for rel in QUARANTINED_KNOWLEDGE_FILES
+        ),
+        {
+            "action": "read",
+            "resource": "out/opencode-sandbox/data/*",
+            "effect": "deny",
+        },
+        {"action": "grep", "resource": "out/ref*", "effect": "deny"},
+        {"action": "grep", "resource": "*rerbr*", "effect": "deny"},
+        *(
+            {"action": "grep", "resource": rel.as_posix(), "effect": "deny"}
+            for rel in QUARANTINED_KNOWLEDGE_FILES
+        ),
+        {"action": "glob", "resource": "out/ref*", "effect": "deny"},
+        {"action": "glob", "resource": "*rerbr*", "effect": "deny"},
+        *(
+            {"action": "glob", "resource": rel.as_posix(), "effect": "deny"}
+            for rel in QUARANTINED_KNOWLEDGE_FILES
+        ),
+        {"action": "shell", "resource": "*rerbr*", "effect": "deny"},
+        {"action": "shell", "resource": "*out/ref*", "effect": "deny"},
+        *(
+            {"action": "shell", "resource": f"*{rel.as_posix()}*", "effect": "deny"}
+            for rel in QUARANTINED_KNOWLEDGE_FILES
+        ),
+        {"action": "external_directory", "resource": "*", "effect": "deny"},
+        {"action": "websearch", "resource": "*", "effect": "deny"},
+        {"action": "webfetch", "resource": "*", "effect": "deny"},
+        {"action": "question", "resource": "*", "effect": "deny"},
+    ]
+
+
+_SANDBOX_CONFIG_ALLOWED_KEYS = frozenset({"$schema", "instructions", "permissions", "mcp", "providers"})
 
 
 def _contains_sensitive_or_baseurl_key(obj: Any) -> bool:
@@ -910,85 +1055,14 @@ def _sandbox_config_is_clean(cfg: Any) -> bool:
     """Validate that a persisted `SANDBOX_CONFIG_JSONC` satisfies all current sanitizer & quarantine invariants."""
     if not isinstance(cfg, dict):
         return False
+    # Reject any unvetted top-level keys (such as `agents`, `agent`, `plugins`, `tools`, etc.)
+    # that could append agent-level permissions or hooks after top-level `permissions`.
+    if not set(cfg.keys()).issubset(_SANDBOX_CONFIG_ALLOWED_KEYS):
+        return False
     if cfg.get("instructions") != [str(REVIEWER_WORKFLOW_MD)]:
         return False
-    perms = cfg.get("permissions")
-    if not isinstance(perms, list):
+    if cfg.get("permissions") != _canonical_sandbox_permissions():
         return False
-    # Every rule in persisted sandbox config must be well-formed and strictly allow|deny (zero interactive 'ask' rules).
-    for rule in perms:
-        if not isinstance(rule, dict):
-            return False
-        r_act = rule.get("action")
-        r_res = rule.get("resource")
-        r_eff = rule.get("effect")
-        if (
-            not isinstance(r_act, str)
-            or not r_act.strip()
-            or not isinstance(r_res, str)
-            or not r_res.strip()
-            or r_eff not in ("allow", "deny")
-        ):
-            return False
-    deny_resources = {
-        p.get("resource")
-        for p in perms
-        if p.get("effect") == "deny" and p.get("action") == "read"
-    }
-    required_denies = {
-        "out/ref",
-        "*rerbr*",
-        "out/worktrees*",
-        "out/opencode-sandbox/host-state*",
-        *(rel.as_posix() for rel in QUARANTINED_KNOWLEDGE_FILES),
-    }
-    if not required_denies.issubset(deny_resources):
-        return False
-    # Verify effective last-matching-rule-wins decisions (rejecting later allow/ask overrides!).
-    for act in ("external_directory", "websearch", "webfetch", "question"):
-        if not _action_strictly_denied(perms, act):
-            return False
-    quarantine_read_samples = (
-        "out/ref",
-        "out/ref/rerbr/probe",
-        "out/worktrees/probe",
-        "out/opencode-sandbox/auth/probe",
-        "out/opencode-sandbox/proxy-logs/probe",
-        "out/opencode-sandbox/host-state/probe",
-        *(rel.as_posix() for rel in QUARANTINED_KNOWLEDGE_FILES),
-    )
-    for sample in quarantine_read_samples:
-        if _effective_permission(perms, "read", sample) != "deny":
-            return False
-    if _effective_permission(perms, "grep", "out/ref/rerbr/probe") != "deny":
-        return False
-    if _effective_permission(perms, "glob", "out/ref/rerbr/probe") != "deny":
-        return False
-    if _effective_permission(perms, "shell", "cat out/ref/rerbr/probe") != "deny":
-        return False
-    if _effective_permission(perms, "edit", "Cargo.toml") != "deny":
-        return False
-    # Reject any non-deny rule matching read/grep/glob/shell appearing after the first quarantine deny,
-    # and reject any non-deny edit rule after `edit: * -> deny` except `out/opencode-sandbox/scratch/*`.
-    first_q_deny = next(
-        (i for i, r in enumerate(perms) if r["effect"] == "deny" and r["action"] in ("read", "grep", "glob", "shell")),
-        -1,
-    )
-    if first_q_deny >= 0:
-        for rule in perms[first_q_deny + 1 :]:
-            if rule["effect"] != "deny":
-                if any(fnmatch.fnmatchcase(a, rule["action"]) for a in ("read", "grep", "glob", "shell")):
-                    return False
-    last_edit_deny = -1
-    for i, rule in enumerate(perms):
-        if rule["action"] == "edit" and rule["resource"] == "*" and rule["effect"] == "deny":
-            last_edit_deny = i
-    if last_edit_deny < 0:
-        return False
-    for rule in perms[last_edit_deny + 1 :]:
-        if rule["effect"] != "deny" and fnmatch.fnmatchcase("edit", rule["action"]):
-            if not (rule["action"] == "edit" and rule["resource"] == "out/opencode-sandbox/scratch/*"):
-                return False
     if "mcp" in cfg:
         mcp = cfg["mcp"]
         if not isinstance(mcp, dict):
@@ -1262,53 +1336,7 @@ def build_sandbox_config(*, allow_copy_or_warm: bool = False, allow_local_copy: 
     cfg: dict[str, Any] = {
         "$schema": base.get("$schema", "https://opencode.ai/config.json"),
         "instructions": [str(REVIEWER_WORKFLOW_MD)],
-        "permissions": [
-            {"action": "*", "resource": "*", "effect": "allow"},
-            {"action": "edit", "resource": "*", "effect": "deny"},
-            {
-                "action": "edit",
-                "resource": "out/opencode-sandbox/scratch/*",
-                "effect": "allow",
-            },
-            {"action": "read", "resource": "out/ref", "effect": "deny"},
-            {"action": "read", "resource": "out/ref/*", "effect": "deny"},
-            {"action": "read", "resource": "*rerbr*", "effect": "deny"},
-            {"action": "read", "resource": "out/worktrees*", "effect": "deny"},
-            {"action": "read", "resource": "out/opencode-sandbox/auth*", "effect": "deny"},
-            {"action": "read", "resource": "out/opencode-sandbox/proxy-logs*", "effect": "deny"},
-            {"action": "read", "resource": "out/opencode-sandbox/host-state*", "effect": "deny"},
-            *(
-                {"action": "read", "resource": rel.as_posix(), "effect": "deny"}
-                for rel in QUARANTINED_KNOWLEDGE_FILES
-            ),
-            {
-                "action": "read",
-                "resource": "out/opencode-sandbox/data/*",
-                "effect": "deny",
-            },
-            {"action": "grep", "resource": "out/ref*", "effect": "deny"},
-            {"action": "grep", "resource": "*rerbr*", "effect": "deny"},
-            *(
-                {"action": "grep", "resource": rel.as_posix(), "effect": "deny"}
-                for rel in QUARANTINED_KNOWLEDGE_FILES
-            ),
-            {"action": "glob", "resource": "out/ref*", "effect": "deny"},
-            {"action": "glob", "resource": "*rerbr*", "effect": "deny"},
-            *(
-                {"action": "glob", "resource": rel.as_posix(), "effect": "deny"}
-                for rel in QUARANTINED_KNOWLEDGE_FILES
-            ),
-            {"action": "shell", "resource": "*rerbr*", "effect": "deny"},
-            {"action": "shell", "resource": "*out/ref*", "effect": "deny"},
-            *(
-                {"action": "shell", "resource": f"*{rel.as_posix()}*", "effect": "deny"}
-                for rel in QUARANTINED_KNOWLEDGE_FILES
-            ),
-            {"action": "external_directory", "resource": "*", "effect": "deny"},
-            {"action": "websearch", "resource": "*", "effect": "deny"},
-            {"action": "webfetch", "resource": "*", "effect": "deny"},
-            {"action": "question", "resource": "*", "effect": "deny"},
-        ],
+        "permissions": _canonical_sandbox_permissions(),
     }
 
     if isinstance(base.get("mcp"), dict):
@@ -1545,23 +1573,92 @@ def build_seatbelt_profile(
     return "\n".join(lines)
 
 
+def _fd_getpath(fd: int) -> Path | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        buf = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), b"\0" * 1024)
+        canon = buf.split(b"\0", 1)[0].decode("utf-8", errors="surrogateescape")
+        return Path(canon) if canon else None
+    except OSError:
+        return None
+
+
+def _open_validated_data_home_subdir(
+    subdir: Path,
+    *,
+    expected_id: tuple[int, int] | None = None,
+) -> tuple[Path, tuple[int, int]]:
+    """Open `DATA_HOME/<name>` strictly via chained `O_NOFOLLOW | O_DIRECTORY` dirfds without following symlinks.
+
+    Returns `(canonical_subdir_path, (st_dev, st_ino))` and raises `RuntimeError` if `DATA_HOME`
+    or `subdir` is a symlink, does not reside directly under `DATA_HOME`, or changed inode.
+    """
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    if DATA_HOME.is_symlink() or subdir.is_symlink():
+        raise RuntimeError(f"Refusing symlinked DATA_HOME or store directory: {subdir}")
+    try:
+        data_fd = os.open(str(DATA_HOME), os.O_RDONLY | o_directory | o_nofollow)
+    except OSError as err:
+        raise RuntimeError(f"Cannot open DATA_HOME without following symlinks ({DATA_HOME}): {err}") from err
+    try:
+        data_st = os.fstat(data_fd)
+        data_canon = _fd_getpath(data_fd) or _canonicalize_path(DATA_HOME)
+        if subdir.parent != DATA_HOME:
+            try:
+                p_st = os.lstat(subdir.parent)
+                if (p_st.st_dev, p_st.st_ino) != (data_st.st_dev, data_st.st_ino):
+                    raise RuntimeError(f"Writable migration DB dir is not a direct child of DATA_HOME: {subdir}")
+            except OSError as err:
+                raise RuntimeError(f"Cannot verify parent of writable migration DB dir {subdir}: {err}") from err
+        try:
+            sub_fd = os.open(subdir.name, os.O_RDONLY | o_directory | o_nofollow, dir_fd=data_fd)
+        except OSError as err:
+            raise RuntimeError(f"Refusing replaced/symlinked migration store directory {subdir}: {err}") from err
+        try:
+            sub_st = os.fstat(sub_fd)
+            sub_id = (sub_st.st_dev, sub_st.st_ino)
+            if expected_id is not None and sub_id != expected_id:
+                raise RuntimeError(
+                    f"Migration store directory identity changed concurrently ({sub_id} != {expected_id}): {subdir}"
+                )
+            sub_canon = _fd_getpath(sub_fd) or (data_canon / subdir.name)
+            if _norm_path_parts(sub_canon) != _norm_path_parts(data_canon / subdir.name):
+                raise RuntimeError(
+                    f"Migration store directory canonical path escaped DATA_HOME ({sub_canon} != {data_canon / subdir.name})"
+                )
+            return sub_canon, sub_id
+        finally:
+            os.close(sub_fd)
+    finally:
+        os.close(data_fd)
+
+
 def build_migration_seatbelt_profile(
     mig_dir: Path,
     *,
     server_port: int | None = None,
     writable_db_dir: Path | None = None,
+    expected_db_dir_id: tuple[int, int] | None = None,
 ) -> str:
     """Dedicated Seatbelt profile for `auth migrate-legacy` preflight, export, and scrub.
 
     Confines legacy SQLite inspection, `opencode auth export`, and live-store scrub/verify
-    strictly to `mig_dir` (and, solely during Step 3 scrub, `writable_db_dir` = `DATA_HOME/opencode`).
-    Zero writes outside those dirs + `/dev`, zero reads of `$HOME`, `REPO_ROOT`, `SANDBOX_ROOT`,
-    `AUTH_HOME`, or host temp dirs. Network is strictly denied (`server_port=None`) or pinned
-    solely to `localhost:<server_port>`.
+    strictly to `mig_dir` (and, solely during Step 3 scrub, `writable_db_dir` = `DATA_HOME/opencode`,
+    validated strictly via chained `O_NOFOLLOW | O_DIRECTORY` dirfds and optional `(st_dev, st_ino)`
+    binding so a symlink swap can never widen Seatbelt grants). Zero writes outside those dirs + `/dev`,
+    zero reads of `$HOME`, `REPO_ROOT`, `SANDBOX_ROOT`, `AUTH_HOME`, or host temp dirs. Network is
+    strictly denied (`server_port=None`) or pinned solely to `localhost:<server_port>`.
     """
     _git_common, main_repo_root, neighbours_dir = _worktree_git_context()
     mig_res = _canonicalize_path(mig_dir)
-    db_dir_res = _canonicalize_path(writable_db_dir) if writable_db_dir is not None else None
+    db_dir_res: Path | None = None
+    if writable_db_dir is not None:
+        db_dir_res, _validated_id = _open_validated_data_home_subdir(
+            writable_db_dir,
+            expected_id=expected_db_dir_id,
+        )
     deny_read_subpaths: list[Path] = [
         HOME_DIR,
         neighbours_dir,
@@ -2047,13 +2144,21 @@ def cmd_paths(_args: argparse.Namespace) -> int:
         return 2
 
 
-def _copy_regular_nofollow(src: Path, dst: Path, mode: int = 0o600) -> None:
-    """Copy a regular file strictly without following symlinks at `src` or `dst`."""
-    src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+def _copy_regular_nofollow(
+    src: Path | str,
+    dst: Path,
+    mode: int = 0o600,
+    *,
+    src_dir_fd: int | None = None,
+) -> tuple[int, int]:
+    """Copy a regular file strictly without following symlinks at `src` or `dst`, returning `(st_dev, st_ino)`."""
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    src_fd = os.open(str(src), open_flags, dir_fd=src_dir_fd)
     try:
         st = os.fstat(src_fd)
         if not stat.S_ISREG(st.st_mode):
             raise RuntimeError(f"Refusing to copy non-regular file: {src}")
+        src_id = (st.st_dev, st.st_ino)
         dst_fd = os.open(
             str(dst),
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -2067,6 +2172,7 @@ def _copy_regular_nofollow(src: Path, dst: Path, mode: int = 0o600) -> None:
         finally:
             if dst_fd >= 0:
                 os.close(dst_fd)
+        return src_id
     finally:
         if src_fd >= 0:
             os.close(src_fd)
@@ -2182,12 +2288,29 @@ def _migrate_legacy_auth() -> int:
         for sub in ("home", "data/opencode", "state", "cache", "config/opencode", "tmp"):
             (mig_dir / sub).mkdir(parents=True, exist_ok=True)
         mig_db = mig_dir / "data" / "opencode" / "opencode.db"
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_directory = getattr(os, "O_DIRECTORY", 0)
         try:
-            _copy_regular_nofollow(db, mig_db, mode=0o600)
-            if wal.exists():
-                _copy_regular_nofollow(wal, Path(f"{mig_db}-wal"), mode=0o600)
-            if jrn.exists():
-                _copy_regular_nofollow(jrn, Path(f"{mig_db}-journal"), mode=0o600)
+            oc_canon, staged_oc_id = _open_validated_data_home_subdir(oc_dir)
+            oc_fd = os.open(str(oc_canon), os.O_RDONLY | o_directory | o_nofollow)
+            try:
+                oc_st_now = os.fstat(oc_fd)
+                if (oc_st_now.st_dev, oc_st_now.st_ino) != staged_oc_id:
+                    raise RuntimeError(f"DATA_HOME/opencode directory changed during staging: {oc_dir}")
+                staged_db_id = _copy_regular_nofollow("opencode.db", mig_db, mode=0o600, src_dir_fd=oc_fd)
+                for sidecar_name, dst_sidecar in (
+                    ("opencode.db-wal", Path(f"{mig_db}-wal")),
+                    ("opencode.db-journal", Path(f"{mig_db}-journal")),
+                ):
+                    try:
+                        sc_st = os.lstat(sidecar_name, dir_fd=oc_fd)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(sc_st.st_mode):
+                        raise RuntimeError(f"Refusing non-regular sidecar in DATA_HOME/opencode: {sidecar_name}")
+                    _copy_regular_nofollow(sidecar_name, dst_sidecar, mode=0o600, src_dir_fd=oc_fd)
+            finally:
+                os.close(oc_fd)
         except (OSError, RuntimeError) as err:
             print(f"Error staging legacy DB for confined migration: {err}", file=sys.stderr)
             return 1
@@ -2358,9 +2481,17 @@ def _migrate_legacy_auth() -> int:
         if not rows:
             print("No legacy OpenAI credentials found in DATA_HOME.")
         else:
+            src_by_id: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                rid = r.get("id")
+                if not isinstance(rid, str) or not rid or rid in src_by_id or not isinstance(r.get("value"), dict):
+                    print("Error: legacy auth export contained missing/duplicate credential ID or non-dict value", file=sys.stderr)
+                    return 1
+                src_by_id[rid] = r
+            auth_env = sandbox_proxy.auth_home_env(AUTH_HOME)
             imp = subprocess.run(
                 [OPENCODE_BIN, "auth", "import", "--standalone"],
-                env=sandbox_proxy.auth_home_env(AUTH_HOME),
+                env=auth_env,
                 input=exp_stdout,
                 capture_output=True,
                 text=True,
@@ -2369,10 +2500,56 @@ def _migrate_legacy_auth() -> int:
             if imp.returncode != 0:
                 print(f"Error importing credentials into quarantined AUTH_HOME: {imp.stderr.strip()}", file=sys.stderr)
                 return 1
-            print(f"Migrated {len(rows)} credential(s) into quarantined AUTH_HOME ({AUTH_HOME}).")
+            # Verify destination payload in quarantined AUTH_HOME BEFORE deleting live DATA_HOME!
+            # OpenCode `auth import` skips pre-existing IDs and exits 0, so a matching ID alone is insufficient.
+            dest_exp = subprocess.run(
+                [OPENCODE_BIN, "auth", "export", "--standalone", "openai"],
+                env=auth_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if dest_exp.returncode != 0:
+                print(
+                    f"Error verifying imported credentials in quarantined AUTH_HOME: {dest_exp.stderr.strip()}",
+                    file=sys.stderr,
+                )
+                return 1
+            try:
+                dest_rows = json.loads(dest_exp.stdout)
+            except ValueError:
+                print("Error: AUTH_HOME verification export did not return valid JSON", file=sys.stderr)
+                return 1
+            if not isinstance(dest_rows, list):
+                print("Error: AUTH_HOME verification export returned non-list payload", file=sys.stderr)
+                return 1
+            dest_by_id = {
+                r.get("id"): r
+                for r in dest_rows
+                if isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("id")
+            }
+            mismatched_ids: list[str] = []
+            for rid, src_row in src_by_id.items():
+                dst_row = dest_by_id.get(rid)
+                if (
+                    dst_row is None
+                    or dst_row.get("integrationID") != "openai"
+                    or dst_row.get("value") != src_row.get("value")
+                ):
+                    mismatched_ids.append(rid)
+            if mismatched_ids:
+                print(
+                    f"Error: quarantined AUTH_HOME payload verification failed for credential ID(s) {mismatched_ids} "
+                    "(pre-existing ID skipped by opencode auth import with a different value, or missing after import). "
+                    "Refusing to scrub DATA_HOME; resolve the conflicting credential in AUTH_HOME and re-run.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Migrated and verified {len(rows)} credential(s) in quarantined AUTH_HOME ({AUTH_HOME}).")
 
         # 3) Confined generation-bound scrub + post-scrub RO verification inside strict zero-network Seatbelt
-        #    (ZERO unsandboxed SQLite opens in the launcher; refuses deletion if credential table changed after staging!)
+        #    (ZERO unsandboxed SQLite opens in launcher; bound to O_NOFOLLOW-validated dir/db identity & digest!)
         path_err2 = _validate_live_store_paths(require_db=True)
         if path_err2 is not None:
             print(f"Error: {path_err2}", file=sys.stderr)
@@ -2381,17 +2558,52 @@ def _migrate_legacy_auth() -> int:
         safe_write_text(LEGACY_SCRUB_PENDING_FILE, "pending\n", mode=0o600)
 
         mig_scrub_profile = mig_dir / "migrate_scrub.sb"
-        safe_write_text(
-            mig_scrub_profile,
-            build_migration_seatbelt_profile(mig_dir, writable_db_dir=oc_dir),
-            mode=0o600,
-        )
+        try:
+            scrub_profile_txt = build_migration_seatbelt_profile(
+                mig_dir,
+                writable_db_dir=oc_dir,
+                expected_db_dir_id=staged_oc_id,
+            )
+        except RuntimeError as err:
+            print(f"Error building confined migration scrub profile: {err}", file=sys.stderr)
+            return 1
+        safe_write_text(mig_scrub_profile, scrub_profile_txt, mode=0o600)
         scrub_py = (
-            "import hashlib, json, os, sqlite3, sys, urllib.parse\n"
+            "import hashlib, json, os, sqlite3, stat, sys, urllib.parse\n"
             "from pathlib import Path\n"
             + _MIGRATION_CRED_DIGEST_HELPER
-            + "db = Path(sys.argv[1])\n"
+            + "oc_dir = Path(sys.argv[1])\n"
             + "expected_digest = sys.argv[2]\n"
+            + "exp_oc_id = (int(sys.argv[3]), int(sys.argv[4]))\n"
+            + "exp_db_id = (int(sys.argv[5]), int(sys.argv[6]))\n"
+            + "o_nofollow = getattr(os, 'O_NOFOLLOW', 0)\n"
+            + "o_dir = getattr(os, 'O_DIRECTORY', 0)\n"
+            + "def _verify_store_identity(*, check_db_id=True):\n"
+            + "  oc_fd = os.open(str(oc_dir), os.O_RDONLY | o_dir | o_nofollow)\n"
+            + "  try:\n"
+            + "    ost = os.fstat(oc_fd)\n"
+            + "    if (ost.st_dev, ost.st_ino) != exp_oc_id:\n"
+            + "      raise RuntimeError(f'store dir identity changed: {(ost.st_dev, ost.st_ino)} != {exp_oc_id}')\n"
+            + "    db_fd = os.open('opencode.db', os.O_RDONLY | o_nofollow, dir_fd=oc_fd)\n"
+            + "    try:\n"
+            + "      dst = os.fstat(db_fd)\n"
+            + "      if not stat.S_ISREG(dst.st_mode):\n"
+            + "        raise RuntimeError('opencode.db is not a regular file')\n"
+            + "      if check_db_id and (dst.st_dev, dst.st_ino) != exp_db_id:\n"
+            + "        raise RuntimeError(f'opencode.db identity changed: {(dst.st_dev, dst.st_ino)} != {exp_db_id}')\n"
+            + "    finally:\n"
+            + "      os.close(db_fd)\n"
+            + "    for sc in ('opencode.db-wal', 'opencode.db-shm', 'opencode.db-journal'):\n"
+            + "      try:\n"
+            + "        sc_st = os.lstat(sc, dir_fd=oc_fd)\n"
+            + "      except FileNotFoundError:\n"
+            + "        continue\n"
+            + "      if not stat.S_ISREG(sc_st.st_mode):\n"
+            + "        raise RuntimeError(f'sidecar {sc} is not a regular file')\n"
+            + "  finally:\n"
+            + "    os.close(oc_fd)\n"
+            + "_verify_store_identity(check_db_id=True)\n"
+            + "db = oc_dir / 'opencode.db'\n"
             + "deleted = 0\n"
             + "con = sqlite3.connect(str(db), timeout=15.0, isolation_level=None)\n"
             + "try:\n"
@@ -2420,10 +2632,11 @@ def _migrate_legacy_auth() -> int:
             + "    raise RuntimeError(f'WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry')\n"
             + "finally:\n"
             + "  con.close()\n"
+            + "_verify_store_identity(check_db_id=False)\n"
             + "wal = Path(f'{db}-wal')\n"
             + "if wal.is_file() and wal.stat().st_size > 0:\n"
             + "  raise RuntimeError(f'WAL file {wal} still has {wal.stat().st_size} bytes after TRUNCATE checkpoint')\n"
-            + "ro_uri = f\"file:{urllib.parse.quote(str(db.resolve()), safe='/')}?mode=ro\"\n"
+            + "ro_uri = f\"file:{urllib.parse.quote(str(db), safe='/')}?mode=ro\"\n"
             + "vcon = sqlite3.connect(ro_uri, uri=True, timeout=5.0)\n"
             + "try:\n"
             + "  vcon.execute('PRAGMA query_only = ON;')\n"
@@ -2444,8 +2657,12 @@ def _migrate_legacy_auth() -> int:
                 "-B",
                 "-c",
                 scrub_py,
-                str(db),
+                str(oc_canon),
                 expected_digest,
+                str(staged_oc_id[0]),
+                str(staged_oc_id[1]),
+                str(staged_db_id[0]),
+                str(staged_db_id[1]),
             ],
             cwd=str(mig_dir),
             env=mig_env,
@@ -3293,12 +3510,27 @@ print(json.dumps(results))
                                 has_proxy_base_url = True
                     leaked_global = any(str(GLOBAL_CONFIG_DIR) in s for s in sources)
                     has_no_ask_rule = all(p.get("effect") != "ask" for p in perms)
-                    has_rerbr_deny = (
-                        _effective_permission(perms, "read", "out/ref/rerbr/probe") == "deny"
-                        and _effective_permission(perms, "read", "out/ref") == "deny"
+                    has_no_agent_override = not any(
+                        isinstance((doc.get("info") if isinstance(doc.get("info"), dict) else doc).get("agents"), dict)
+                        and bool((doc.get("info") if isinstance(doc.get("info"), dict) else doc).get("agents"))
+                        for doc in docs
+                        if isinstance(doc, dict)
+                    )
+                    required_read_probes = (
+                        "out/ref",
+                        "out/ref/other/probe",
+                        "out/ref/rerbr/probe",
+                        "out/worktrees/probe",
+                        "out/opencode-sandbox/auth/probe",
+                        "out/opencode-sandbox/proxy-logs/probe",
+                        "out/opencode-sandbox/host-state/probe",
+                        "out/opencode-sandbox/data/probe",
+                    )
+                    has_rerbr_deny = all(
+                        _effective_permission(perms, "read", res) == "deny" for res in required_read_probes
                     )
                     has_edit_deny = _effective_permission(perms, "edit", "Cargo.toml") == "deny"
-                    has_headless_net_deny = has_no_ask_rule and all(
+                    has_headless_net_deny = has_no_ask_rule and has_no_agent_override and all(
                         _action_strictly_denied(perms, act)
                         for act in ("websearch", "webfetch", "question", "external_directory")
                     )
@@ -3319,7 +3551,7 @@ print(json.dumps(results))
                     check("runtime opencode.jsonc wires local proxy baseURL", has_proxy_base_url, "127.0.0.1:65530/v1")
                     check("no global ~/.config/opencode config leaked", not leaked_global, f"sources={sources}")
                     check("effective config wires reviewer-workflow.md", has_reviewer_wf, str(REVIEWER_WORKFLOW_MD))
-                    check("effective config denies rerbr", has_rerbr_deny, f"rules={len(perms)}")
+                    check("effective config denies rerbr and out/ref subtree", has_rerbr_deny, f"rules={len(perms)}")
                     check("effective config denies quarantined knowledge JSONL", has_knowledge_deny, "subsystems/claims/gaps")
                     check("effective config denies websearch/webfetch/question", has_headless_net_deny, "headless zero-network (effective)")
                     check("effective config denies repo edit", has_edit_deny, f"rules={len(perms)}")
@@ -3350,6 +3582,17 @@ print(json.dumps(results))
                     if not isinstance(agents_data, list) or not agents_data:
                         bad_agents.append("empty-agents-list")
                     else:
+                        agent_read_probes = (
+                            "out/ref",
+                            "out/ref/other/probe",
+                            "out/ref/rerbr/probe",
+                            "out/worktrees/probe",
+                            "out/opencode-sandbox/auth/probe",
+                            "out/opencode-sandbox/proxy-logs/probe",
+                            "out/opencode-sandbox/host-state/probe",
+                            "out/opencode-sandbox/data/probe",
+                            *(rel.as_posix() for rel in QUARANTINED_KNOWLEDGE_FILES),
+                        )
                         for ag in agents_data:
                             if not isinstance(ag, dict):
                                 bad_agents.append("non-dict-agent")
@@ -3362,7 +3605,7 @@ print(json.dumps(results))
                             for act in ("websearch", "webfetch", "question", "external_directory"):
                                 if not _action_strictly_denied(aperms, act):
                                     bad_agents.append(f"{aid}:{act}!=deny")
-                            for res in ("out/ref/rerbr/probe", *(rel.as_posix() for rel in QUARANTINED_KNOWLEDGE_FILES)):
+                            for res in agent_read_probes:
                                 if _effective_permission(aperms, "read", res) != "deny":
                                     bad_agents.append(f"{aid}:read({res})!=deny")
                             if _effective_permission(aperms, "edit", "Cargo.toml") != "deny":
