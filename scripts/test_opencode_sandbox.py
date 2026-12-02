@@ -3101,23 +3101,39 @@ class OpencodeSandboxTests(unittest.TestCase):
                     wrapper.stdout.close()
                     wrapper.stderr.close()
 
-            # 3b-cancel-spawn-teardown) SIGTERM arriving mid-Popen-spawn or mid-finally-teardown in BOTH
-            #                           sandboxed_server() and run_in_seatbelt() MUST be deferred across the
-            #                           critical section so the child is still bound/reaped, run_dir is removed,
-            #                           LOCK_SH is released cleanly, and the launcher exits with -SIGTERM!
+            # 3b-cancel-spawn-teardown) SIGTERM/SIGINT arriving mid-Popen-spawn, at teardown entry (before
+            #                           `_defer_termination_signals()` executes), or mid-finally-teardown in BOTH
+            #                           `sandboxed_server()` and `run_in_seatbelt()` MUST still bind/reap the child,
+            #                           remove `run_dir`, release `LOCK_SH`, and preserve `-SIGTERM`/`-SIGINT` exit!
             race_cancel_py = (
-                "import contextlib, importlib.util, json, os, signal, subprocess, sys\n"
+                "import ast, contextlib, importlib.util, inspect, json, os, signal, subprocess, sys\n"
                 "from pathlib import Path\n"
                 "from unittest import mock\n"
                 "sb_script, sb_root, case = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
+                "src_txt = sb_script.read_text(encoding='utf-8')\n"
                 "spec = importlib.util.spec_from_loader('opencode_sandbox_race_cancel', loader=None)\n"
                 "mod = importlib.util.module_from_spec(spec)\n"
                 "mod.__file__ = str(sb_script)\n"
-                "exec(compile(sb_script.read_text(encoding='utf-8'), mod.__file__, 'exec'), mod.__dict__)\n"
+                "exec(compile(src_txt, mod.__file__, 'exec'), mod.__dict__)\n"
                 "real_popen = subprocess.Popen\n"
+                "teardown_entry_line = None\n"
+                "if case == 'serve_teardown_entry':\n"
+                "    srv_ast = next(n for n in ast.parse(src_txt).body if getattr(n, 'name', None) == 'sandboxed_server')\n"
+                "    # First line of the inner `finally:` block right after `yield`\n"
+                "    for n in ast.walk(srv_ast):\n"
+                "        if isinstance(n, ast.Try) and n.finalbody and any(isinstance(c, ast.Yield) for c in ast.walk(n)):\n"
+                "            if not any(isinstance(c, ast.Try) and c is not n and any(isinstance(y, ast.Yield) for y in ast.walk(c)) for c in ast.walk(n)):\n"
+                "                teardown_entry_line = n.finalbody[0].lineno\n"
+                "                break\n"
+                "    assert teardown_entry_line is not None\n"
                 "class _StandInPopen(real_popen):\n"
                 "    def __init__(self, _args, **kw):\n"
-                "        super().__init__(['/bin/sleep', '15'], **kw)\n"
+                "        if case == 'direct_int_spawn':\n"
+                "            # Child ignores SIGINT so ONLY launcher-side spawn deferral + teardown can stop it!\n"
+                "            cmd = [sys.executable, '-B', '-c', 'import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(15)']\n"
+                "        else:\n"
+                "            cmd = ['/bin/sleep', '15']\n"
+                "        super().__init__(cmd, **kw)\n"
                 "        print(f'PID:{self.pid}', flush=True)\n"
                 "def _trace(frame, event, _arg):\n"
                 "    if case.endswith('_spawn') and event == 'return' and frame.f_code is real_popen.__init__.__code__:\n"
@@ -3125,7 +3141,13 @@ class OpencodeSandboxTests(unittest.TestCase):
                 "        if p._child_created and p.pid:\n"
                 "            print(f'PID:{p.pid}', flush=True)\n"
                 "            sys.settrace(None)\n"
-                "            os.kill(os.getpid(), signal.SIGTERM)\n"
+                "            os.kill(os.getpid(), signal.SIGINT if case == 'direct_int_spawn' else signal.SIGTERM)\n"
+                "    elif case == 'serve_teardown_entry' and event == 'line' and frame.f_code is inspect.unwrap(mod.sandboxed_server).__code__ and frame.f_lineno == teardown_entry_line:\n"
+                "        sys.settrace(None)\n"
+                "        os.killpg(os.getpgrp(), signal.SIGTERM)\n"
+                "    elif case == 'serve_teardown_cleanup_call' and event == 'call' and frame.f_code.co_name == '_cleanup_server':\n"
+                "        sys.settrace(None)\n"
+                "        os.killpg(os.getpgrp(), signal.SIGTERM)\n"
                 "    elif case == 'serve_teardown' and event == 'call' and frame.f_code is mod._stop_process_group.__code__:\n"
                 "        sys.settrace(None)\n"
                 "        os.killpg(os.getpgrp(), signal.SIGTERM)\n"
@@ -3156,7 +3178,15 @@ class OpencodeSandboxTests(unittest.TestCase):
                 "    finally:\n"
                 "        sys.settrace(None)\n"
             )
-            for race_case in ("serve_spawn", "serve_teardown", "direct_active", "direct_spawn"):
+            for race_case, exp_sig in (
+                ("serve_spawn", _signal.SIGTERM),
+                ("serve_teardown_entry", _signal.SIGTERM),
+                ("serve_teardown_cleanup_call", _signal.SIGTERM),
+                ("serve_teardown", _signal.SIGTERM),
+                ("direct_active", _signal.SIGTERM),
+                ("direct_spawn", _signal.SIGTERM),
+                ("direct_int_spawn", _signal.SIGINT),
+            ):
                 rc_root = t / f"race_cancel_{race_case}"
                 rc_host = rc_root / "host-state"
                 rc_data = rc_root / "data"
@@ -3178,8 +3208,11 @@ class OpencodeSandboxTests(unittest.TestCase):
                 rc_child_pid: int | None = None
                 try:
                     rc_out, rc_err = rc_proc.communicate(timeout=10)
-                    self.assertEqual(rc_err, "", f"{race_case} unexpected stderr: {rc_err!r}")
-                    self.assertEqual(rc_proc.returncode, -_signal.SIGTERM, f"{race_case} expected -SIGTERM, got {rc_proc.returncode}")
+                    if exp_sig == _signal.SIGINT:
+                        self.assertIn("KeyboardInterrupt", rc_err, f"{race_case} expected KeyboardInterrupt: {rc_err!r}")
+                    else:
+                        self.assertEqual(rc_err, "", f"{race_case} unexpected stderr: {rc_err!r}")
+                    self.assertEqual(rc_proc.returncode, -exp_sig, f"{race_case} expected {-exp_sig}, got {rc_proc.returncode}")
                     pid_vals = sorted({ln.split(":", 1)[1] for ln in rc_out.splitlines() if ln.startswith("PID:")})
                     self.assertEqual(len(pid_vals), 1, f"{race_case} expected single child pid, got {pid_vals!r}")
                     rc_child_pid = int(pid_vals[0])
@@ -3200,6 +3233,113 @@ class OpencodeSandboxTests(unittest.TestCase):
                         except OSError:
                             pass
                         rc_proc.wait(timeout=5)
+
+            # 3b-direct-pty-resize) Entry #34 Finding #2: Direct `cmd_exec` child launched via `run_in_seatbelt()`
+            #                       MUST preserve the foreground PTY process group so the child retains `/dev/tty`,
+            #                       `isatty(0) == True`, and kernel `SIGWINCH` terminal resize events!
+            import pty as _pty
+            import select as _select
+            import termios as _termios
+            import time as _time
+
+            pty_root = t / "direct_pty_sb"
+            pty_host = pty_root / "host-state"
+            pty_data = pty_root / "data"
+            pty_runtime = pty_root / "runtime"
+            pty_host.mkdir(parents=True)
+            pty_data.mkdir(parents=True)
+            pty_runtime.mkdir(parents=True)
+            (pty_host / ".data_home_verified_clean").write_text("fresh\n", encoding="utf-8")
+            pty_cfg = pty_root / "config" / "opencode" / "opencode.jsonc"
+            pty_cfg.parent.mkdir(parents=True, exist_ok=True)
+            pty_cfg.write_text(json.dumps(sl_cfg), encoding="utf-8")
+            pty_worker_py = (
+                "import contextlib, importlib.util, os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from unittest import mock\n"
+                "sb_script, sb_root = Path(sys.argv[1]), Path(sys.argv[2])\n"
+                "spec = importlib.util.spec_from_loader('pty_probe', loader=None)\n"
+                "mod = importlib.util.module_from_spec(spec); mod.__file__ = str(sb_script)\n"
+                "exec(compile(sb_script.read_text(encoding='utf-8'), mod.__file__, 'exec'), mod.__dict__)\n"
+                "real_popen = subprocess.Popen\n"
+                "leaf_py = (\n"
+                "    'import os, signal, sys\\n'\n"
+                "    'signal.signal(signal.SIGWINCH, lambda *_: print(\"RESIZE\", flush=True))\\n'\n"
+                "    'try:\\n'\n"
+                "    '  fd = os.open(\"/dev/tty\", os.O_RDONLY); os.close(fd); tty_st = \"ok\"\\n'\n"
+                "    'except OSError as e:\\n'\n"
+                "    '  tty_st = str(e.errno)\\n'\n"
+                "    'print(f\"READY isatty={os.isatty(0)} dev_tty={tty_st}\", flush=True)\\n'\n"
+                "    'sys.stdin.readline()\\n'\n"
+                ")\n"
+                "def _stand_in(argv, **kw):\n"
+                "    if 'serve' in argv:\n"
+                "        return real_popen(['/bin/sleep', '20'], **kw)\n"
+                "    return real_popen([sys.executable, '-B', '-c', leaf_py], **kw)\n"
+                "patches = [mock.patch.object(mod, a, sb_root / v.relative_to(mod.SANDBOX_ROOT)) for a, v in vars(mod).items() if isinstance(v, Path) and v.is_relative_to(mod.SANDBOX_ROOT)]\n"
+                "with contextlib.ExitStack() as st:\n"
+                "    for p in patches: st.enter_context(p)\n"
+                "    st.enter_context(mock.patch.object(mod, 'RECOVERY_INDEX_DB', sb_root / 'absent.sqlite'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'SANDBOX_EXEC_BIN', '/usr/bin/true'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'OPENCODE_BIN', '/usr/bin/true'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'free_port', return_value=45679))\n"
+                "    st.enter_context(mock.patch.object(mod, 'prepare_sandbox', side_effect=lambda **_kw: None))\n"
+                "    st.enter_context(mock.patch.object(mod.socket, 'create_connection', side_effect=lambda *_a, **_kw: contextlib.nullcontext()))\n"
+                "    st.enter_context(mock.patch.object(mod.subprocess, 'Popen', side_effect=_stand_in))\n"
+                "    ns = mod.build_parser().parse_args(['exec', 'mini'])\n"
+                "    raise SystemExit(ns.func(ns))\n"
+            )
+            pty_pid, pty_master = _pty.fork()
+            if pty_pid == 0:
+                os.execv(sys.executable, [sys.executable, "-B", "-c", pty_worker_py, str(SANDBOX_SCRIPT), str(pty_root)])
+
+            def _pty_read_until(marker: bytes, sec: float) -> bytes:
+                buf = bytearray()
+                dl = _time.monotonic() + sec
+                while marker not in buf and _time.monotonic() < dl:
+                    if not _select.select([pty_master], [], [], max(0.0, dl - _time.monotonic()))[0]:
+                        break
+                    try:
+                        chunk = os.read(pty_master, 4096)
+                    except OSError as err:
+                        if err.errno != _errno.EIO:
+                            raise
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            pty_reaped = False
+            try:
+                pty_ready = _pty_read_until(b"\n", 8.0).strip()
+                self.assertEqual(
+                    pty_ready,
+                    b"READY isatty=True dev_tty=ok",
+                    f"direct cmd_exec child must retain foreground PTY and /dev/tty (got {pty_ready!r})",
+                )
+                _termios.tcsetwinsize(pty_master, (17, 53))
+                pty_resize = _pty_read_until(b"RESIZE", 2.0)
+                self.assertIn(b"RESIZE", pty_resize, "direct cmd_exec child must receive kernel SIGWINCH resize events")
+                os.write(pty_master, b"\n")
+                _pty_read_until(b"__EOF__", 4.0)
+                wpid, wst = os.waitpid(pty_pid, 0)
+                self.assertEqual(wpid, pty_pid)
+                pty_reaped = True
+                self.assertEqual(os.waitstatus_to_exitcode(wst), 0)
+                self.assertEqual(_try_ex_lock_subprocess(pty_host / ".migrate.lock"), 0)
+                self.assertEqual(list(pty_runtime.iterdir()), [])
+            finally:
+                if not pty_reaped:
+                    try:
+                        os.kill(pty_pid, _signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        os.waitpid(pty_pid, 0)
+                    except OSError:
+                        pass
+                os.close(pty_master)
 
             # 3b-lock-race) Finding #5: Discriminating fresh-marker race test — interleave `_renameat_excl` right
             #               BETWEEN `_has_pending_migration_claims()` returning False and `oc_db.exists()` inside

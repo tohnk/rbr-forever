@@ -418,17 +418,18 @@ class _LauncherSignalTermination(BaseException):
 _TERM_SIG_STATE: dict[str, Any] = {
     "defer_depth": 0,
     "pending_sig": None,
+    "pending_int": False,
     "unwinding": False,
 }
 
 
 @contextlib.contextmanager
 def _defer_termination_signals() -> Iterator[None]:
-    """Defer raising `_LauncherSignalTermination` across critical spawn/teardown sections.
+    """Defer raising termination/interrupt exceptions across critical spawn/teardown sections.
 
-    While `defer_depth > 0`, incoming SIGTERM/SIGHUP are recorded in `pending_sig` instead
-    of interrupting mid-`Popen` or mid-teardown. Once the outermost deferred section completes,
-    any recorded signal is raised immediately so enclosing `finally:` / lock blocks unwind cleanly.
+    While `defer_depth > 0`, incoming SIGTERM/SIGHUP/SIGINT are recorded instead of interrupting
+    mid-`Popen` or mid-teardown. Once the outermost deferred section completes, any recorded
+    signal is raised immediately so enclosing `finally:` / lock blocks unwind cleanly.
     """
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -438,24 +439,32 @@ def _defer_termination_signals() -> Iterator[None]:
         yield
     finally:
         _TERM_SIG_STATE["defer_depth"] -= 1
-    if (
-        _TERM_SIG_STATE["defer_depth"] == 0
-        and not _TERM_SIG_STATE["unwinding"]
-        and _TERM_SIG_STATE["pending_sig"] is not None
-    ):
-        _TERM_SIG_STATE["unwinding"] = True
-        raise _LauncherSignalTermination(_TERM_SIG_STATE["pending_sig"])
+    if _TERM_SIG_STATE["defer_depth"] == 0 and not _TERM_SIG_STATE["unwinding"]:
+        if _TERM_SIG_STATE["pending_sig"] is not None:
+            _TERM_SIG_STATE["unwinding"] = True
+            raise _LauncherSignalTermination(_TERM_SIG_STATE["pending_sig"])
+        if _TERM_SIG_STATE["pending_int"]:
+            _TERM_SIG_STATE["pending_int"] = False
+            raise KeyboardInterrupt
 
 
 @contextlib.contextmanager
 def _handle_termination_signals() -> Iterator[None]:
-    """Ensure SIGTERM/SIGHUP unwind child-teardown `finally:` blocks under `LOCK_SH`, then re-deliver the signal."""
+    """Ensure SIGTERM/SIGHUP/SIGINT unwind child-teardown `finally:` blocks under `LOCK_SH`."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
     prev_handlers: dict[int, Any] = {}
 
     def _on_signal(signum: int, _frame: Any) -> None:
+        if signum == signal.SIGINT:
+            if _TERM_SIG_STATE["defer_depth"] > 0 or _TERM_SIG_STATE["unwinding"]:
+                _TERM_SIG_STATE["pending_int"] = True
+                return
+            prev_int = prev_handlers.get(signal.SIGINT, signal.default_int_handler)
+            if callable(prev_int):
+                prev_int(signum, _frame)
+            raise KeyboardInterrupt
         if _TERM_SIG_STATE["pending_sig"] is None:
             _TERM_SIG_STATE["pending_sig"] = signum
         if _TERM_SIG_STATE["defer_depth"] > 0 or _TERM_SIG_STATE["unwinding"]:
@@ -464,7 +473,7 @@ def _handle_termination_signals() -> Iterator[None]:
         raise _LauncherSignalTermination(signum)
 
     setattr(_on_signal, "_rbr_launcher_sig_handler", True)
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         prev = signal.getsignal(sig)
         if prev == signal.SIG_IGN or getattr(prev, "_rbr_launcher_sig_handler", False):
             continue
@@ -475,8 +484,10 @@ def _handle_termination_signals() -> Iterator[None]:
         return
     _TERM_SIG_STATE["defer_depth"] = 0
     _TERM_SIG_STATE["pending_sig"] = None
+    _TERM_SIG_STATE["pending_int"] = False
     _TERM_SIG_STATE["unwinding"] = False
     caught_sig: int | None = None
+    pending_int_at_exit = False
     try:
         yield
     except _LauncherSignalTermination as exc:
@@ -484,8 +495,11 @@ def _handle_termination_signals() -> Iterator[None]:
     finally:
         if caught_sig is None and _TERM_SIG_STATE["pending_sig"] is not None:
             caught_sig = _TERM_SIG_STATE["pending_sig"]
+        if caught_sig is None and _TERM_SIG_STATE["pending_int"]:
+            pending_int_at_exit = True
         _TERM_SIG_STATE["defer_depth"] = 0
         _TERM_SIG_STATE["pending_sig"] = None
+        _TERM_SIG_STATE["pending_int"] = False
         _TERM_SIG_STATE["unwinding"] = False
         for sig, prev in prev_handlers.items():
             signal.signal(sig, prev)
@@ -497,6 +511,8 @@ def _handle_termination_signals() -> Iterator[None]:
         elif callable(prev_disp):
             prev_disp(caught_sig, None)
         raise SystemExit(128 + caught_sig)
+    if pending_int_at_exit:
+        raise KeyboardInterrupt
 
 
 def ensure_dirs() -> None:
@@ -2317,6 +2333,29 @@ def sandbox_env(
     return env
 
 
+def _stop_direct_child(proc: subprocess.Popen[Any]) -> None:
+    """Stop and reap a direct child sharing the launcher's process group (never signaling the launcher's pgid)."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def run_in_seatbelt(
     cmd: list[str],
     *,
@@ -2336,50 +2375,64 @@ def run_in_seatbelt(
         full_cmd = [SANDBOX_EXEC_BIN, "-f", str(profile_path or SANDBOX_PROFILE), *cmd]
         proc: subprocess.Popen[str] | None = None
         child_lock_fd = -1
-        try:
-            with _defer_termination_signals():
-                try:
-                    child_lock_fd = _open_child_migration_shared_lock_fd()
-                    proc = subprocess.Popen(
-                        full_cmd,
-                        cwd=str(REPO_ROOT),
-                        env=env if env is not None else sandbox_env(),
-                        stdin=subprocess.PIPE if stdin_data is not None else None,
-                        stdout=subprocess.PIPE if capture_output else None,
-                        stderr=subprocess.PIPE if capture_output else None,
-                        text=True,
-                        pass_fds=(child_lock_fd,),
-                        start_new_session=True,
-                    )
-                finally:
-                    if child_lock_fd >= 0:
-                        os.close(child_lock_fd)
-                        child_lock_fd = -1
-            try:
-                stdout_val, stderr_val = proc.communicate(input=stdin_data, timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                with _defer_termination_signals():
-                    _stop_process_group(proc)
-                    try:
-                        out_tail, err_tail = proc.communicate(timeout=2.0)
-                    except (OSError, ValueError, subprocess.TimeoutExpired):
-                        out_tail, err_tail = exc.output, exc.stderr
-                raise subprocess.TimeoutExpired(
-                    exc.cmd,
-                    exc.timeout,
-                    output=out_tail if out_tail is not None else exc.output,
-                    stderr=err_tail if err_tail is not None else exc.stderr,
-                ) from exc
-            return subprocess.CompletedProcess(
-                full_cmd,
-                proc.returncode if proc.returncode is not None else 1,
-                stdout=stdout_val,
-                stderr=stderr_val,
-            )
-        finally:
+        cleanup_done = False
+
+        def _cleanup_direct() -> None:
+            nonlocal proc, cleanup_done
             with _defer_termination_signals():
                 if proc is not None:
-                    _stop_process_group(proc)
+                    _stop_direct_child(proc)
+                    proc = None
+                cleanup_done = True
+
+        try:
+            try:
+                with _defer_termination_signals():
+                    try:
+                        child_lock_fd = _open_child_migration_shared_lock_fd()
+                        # Preserve foreground process group (no start_new_session) so direct commands
+                        # retain `/dev/tty`, kernel SIGWINCH resize events, and foreground Ctrl-C.
+                        proc = subprocess.Popen(
+                            full_cmd,
+                            cwd=str(REPO_ROOT),
+                            env=env if env is not None else sandbox_env(),
+                            stdin=subprocess.PIPE if stdin_data is not None else None,
+                            stdout=subprocess.PIPE if capture_output else None,
+                            stderr=subprocess.PIPE if capture_output else None,
+                            text=True,
+                            pass_fds=(child_lock_fd,),
+                        )
+                    finally:
+                        if child_lock_fd >= 0:
+                            os.close(child_lock_fd)
+                            child_lock_fd = -1
+                try:
+                    stdout_val, stderr_val = proc.communicate(input=stdin_data, timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    with _defer_termination_signals():
+                        _stop_direct_child(proc)
+                        try:
+                            out_tail, err_tail = proc.communicate(timeout=2.0)
+                        except (OSError, ValueError, subprocess.TimeoutExpired):
+                            out_tail, err_tail = exc.output, exc.stderr
+                        proc = None
+                    raise subprocess.TimeoutExpired(
+                        exc.cmd,
+                        exc.timeout,
+                        output=out_tail if out_tail is not None else exc.output,
+                        stderr=err_tail if err_tail is not None else exc.stderr,
+                    ) from exc
+                return subprocess.CompletedProcess(
+                    full_cmd,
+                    proc.returncode if proc.returncode is not None else 1,
+                    stdout=stdout_val,
+                    stderr=stderr_val,
+                )
+            finally:
+                _cleanup_direct()
+        finally:
+            if not cleanup_done:
+                _cleanup_direct()
 
 
 def _sqlite_ro_uri(db: Path) -> str:
@@ -2555,120 +2608,132 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
         run_cfg_dir = run_cfg_home / "opencode"
         client_dir = run_dir / "client"
         proc: subprocess.Popen[Any] | None = None
-        try:
-            for d in (
-                run_cfg_dir,
-                client_dir / "home",
-                client_dir / "data",
-                client_dir / "state",
-                client_dir / "cache",
-                client_dir / "cache" / "npm",
-                client_dir / "tmp",
-            ):
-                d.mkdir(parents=True, exist_ok=True)
-            os.chmod(run_dir, 0o700)
-            os.chmod(client_dir, 0o700)
+        cleanup_done = False
 
-            recovery_snap = _stage_verified_recovery_snapshot(run_dir / "recovery-map", RECOVERY_INDEX_DB)
-
-            eff_java = _effective_rea_java_home(base_cfg)
-            run_cfg = build_runtime_config(base_cfg, proxy_port=proxy_port, effective_java_home=eff_java)
-            write_if_changed(run_cfg_dir / "opencode.jsonc", json.dumps(run_cfg, indent=2) + "\n", mode=0o600)
-            if SANDBOX_AGENTS_MD.is_file() and not SANDBOX_AGENTS_MD.is_symlink():
-                safe_write_bytes(run_cfg_dir / "AGENTS.md", SANDBOX_AGENTS_MD.read_bytes(), mode=0o600)
-
-            run_profile = run_dir / "sandbox.sb"
-            write_if_changed(
-                run_profile,
-                build_seatbelt_profile(
-                    server_port=server_port,
-                    proxy_port=proxy_port,
-                    cfg=run_cfg,
-                    effective_java_home=eff_java,
-                ),
-                mode=0o600,
-            )
-            client_profile = run_dir / "client.sb"
-            write_if_changed(
-                client_profile,
-                build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir, cfg={}, effective_java_home=None),
-                mode=0o600,
-            )
-            srv_env = sandbox_env(
-                config_home=run_cfg_home,
-                config_dir=run_cfg_dir,
-                server_password=password,
-                use_proxy_placeholder=proxy_port is not None,
-                recovery_snapshot=recovery_snap,
-                cfg=run_cfg,
-                java_home=eff_java,
-            )
-            client_env = sandbox_env(
-                config_home=run_cfg_home,
-                config_dir=run_cfg_dir,
-                server_password=password,
-                use_proxy_placeholder=False,
-                client_dir=client_dir,
-                recovery_snapshot=recovery_snap,
-                java_home=None,
-            )
-            srv_stderr_path = run_dir / "serve.stderr.log"
-            stderr_fd = os.open(
-                str(srv_stderr_path),
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            child_lock_fd = -1
-            with _defer_termination_signals():
-                try:
-                    child_lock_fd = _open_child_migration_shared_lock_fd()
-                    proc = subprocess.Popen(
-                        [
-                            SANDBOX_EXEC_BIN,
-                            "-f",
-                            str(run_profile),
-                            OPENCODE_BIN,
-                            "serve",
-                            "--hostname",
-                            "127.0.0.1",
-                            "--port",
-                            str(server_port),
-                        ],
-                        cwd=str(REPO_ROOT),
-                        env=srv_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=stderr_fd,
-                        pass_fds=(child_lock_fd,),
-                        start_new_session=True,
-                    )
-                finally:
-                    if child_lock_fd >= 0:
-                        os.close(child_lock_fd)
-                    os.close(stderr_fd)
-            ready = False
-            deadline = time.monotonic() + 20.0
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    try:
-                        err_tail = srv_stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
-                    except OSError:
-                        err_tail = ""
-                    raise RuntimeError(f"sandboxed opencode serve exited early (rc={proc.returncode}): {err_tail}")
-                try:
-                    with socket.create_connection(("127.0.0.1", server_port), timeout=0.25):
-                        ready = True
-                        break
-                except OSError:
-                    time.sleep(0.1)
-            if not ready:
-                raise RuntimeError(f"sandboxed opencode serve did not become ready on 127.0.0.1:{server_port}")
-            yield f"http://127.0.0.1:{server_port}", client_env, client_profile
-        finally:
+        def _cleanup_server() -> None:
+            nonlocal proc, cleanup_done
             with _defer_termination_signals():
                 if proc is not None:
                     _stop_process_group(proc)
+                    proc = None
                 shutil.rmtree(run_dir, ignore_errors=True)
+                cleanup_done = True
+
+        try:
+            try:
+                for d in (
+                    run_cfg_dir,
+                    client_dir / "home",
+                    client_dir / "data",
+                    client_dir / "state",
+                    client_dir / "cache",
+                    client_dir / "cache" / "npm",
+                    client_dir / "tmp",
+                ):
+                    d.mkdir(parents=True, exist_ok=True)
+                os.chmod(run_dir, 0o700)
+                os.chmod(client_dir, 0o700)
+
+                recovery_snap = _stage_verified_recovery_snapshot(run_dir / "recovery-map", RECOVERY_INDEX_DB)
+
+                eff_java = _effective_rea_java_home(base_cfg)
+                run_cfg = build_runtime_config(base_cfg, proxy_port=proxy_port, effective_java_home=eff_java)
+                write_if_changed(run_cfg_dir / "opencode.jsonc", json.dumps(run_cfg, indent=2) + "\n", mode=0o600)
+                if SANDBOX_AGENTS_MD.is_file() and not SANDBOX_AGENTS_MD.is_symlink():
+                    safe_write_bytes(run_cfg_dir / "AGENTS.md", SANDBOX_AGENTS_MD.read_bytes(), mode=0o600)
+
+                run_profile = run_dir / "sandbox.sb"
+                write_if_changed(
+                    run_profile,
+                    build_seatbelt_profile(
+                        server_port=server_port,
+                        proxy_port=proxy_port,
+                        cfg=run_cfg,
+                        effective_java_home=eff_java,
+                    ),
+                    mode=0o600,
+                )
+                client_profile = run_dir / "client.sb"
+                write_if_changed(
+                    client_profile,
+                    build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir, cfg={}, effective_java_home=None),
+                    mode=0o600,
+                )
+                srv_env = sandbox_env(
+                    config_home=run_cfg_home,
+                    config_dir=run_cfg_dir,
+                    server_password=password,
+                    use_proxy_placeholder=proxy_port is not None,
+                    recovery_snapshot=recovery_snap,
+                    cfg=run_cfg,
+                    java_home=eff_java,
+                )
+                client_env = sandbox_env(
+                    config_home=run_cfg_home,
+                    config_dir=run_cfg_dir,
+                    server_password=password,
+                    use_proxy_placeholder=False,
+                    client_dir=client_dir,
+                    recovery_snapshot=recovery_snap,
+                    java_home=None,
+                )
+                srv_stderr_path = run_dir / "serve.stderr.log"
+                stderr_fd = os.open(
+                    str(srv_stderr_path),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                child_lock_fd = -1
+                with _defer_termination_signals():
+                    try:
+                        child_lock_fd = _open_child_migration_shared_lock_fd()
+                        proc = subprocess.Popen(
+                            [
+                                SANDBOX_EXEC_BIN,
+                                "-f",
+                                str(run_profile),
+                                OPENCODE_BIN,
+                                "serve",
+                                "--hostname",
+                                "127.0.0.1",
+                                "--port",
+                                str(server_port),
+                            ],
+                            cwd=str(REPO_ROOT),
+                            env=srv_env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=stderr_fd,
+                            pass_fds=(child_lock_fd,),
+                            start_new_session=True,
+                        )
+                    finally:
+                        if child_lock_fd >= 0:
+                            os.close(child_lock_fd)
+                        os.close(stderr_fd)
+                ready = False
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        try:
+                            err_tail = srv_stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                        except OSError:
+                            err_tail = ""
+                        raise RuntimeError(f"sandboxed opencode serve exited early (rc={proc.returncode}): {err_tail}")
+                    try:
+                        with socket.create_connection(("127.0.0.1", server_port), timeout=0.25):
+                            ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                if not ready:
+                    raise RuntimeError(f"sandboxed opencode serve did not become ready on 127.0.0.1:{server_port}")
+                yield f"http://127.0.0.1:{server_port}", client_env, client_profile
+            finally:
+                _cleanup_server()
+        finally:
+            if not cleanup_done:
+                _cleanup_server()
 
 
 def cmd_init(_args: argparse.Namespace) -> int:
