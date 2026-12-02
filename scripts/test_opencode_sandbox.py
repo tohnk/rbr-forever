@@ -2005,7 +2005,8 @@ class OpencodeSandboxTests(unittest.TestCase):
                 _patches()[3],
                 _patches()[4],
                 _patches()[5],
-                mock.patch.object(self.mod.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=lambda cmd, **kw: calls.append(cmd)),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=lambda cmd, **kw: calls.append(cmd)),
             ):
                 rc_empty = self.mod._migrate_legacy_auth()
             self.assertEqual(rc_empty, 0)
@@ -2031,7 +2032,8 @@ class OpencodeSandboxTests(unittest.TestCase):
                 _patches()[3],
                 _patches()[4],
                 _patches()[5],
-                mock.patch.object(self.mod.subprocess, "run", side_effect=AssertionError("must not invoke subprocess on symlink")),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=AssertionError("must not invoke subprocess on symlink")),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=AssertionError("must not invoke subprocess on symlink")),
             ):
                 self.assertEqual(self.mod._migrate_legacy_auth(), 1)
             db_link.unlink()
@@ -2052,7 +2054,8 @@ class OpencodeSandboxTests(unittest.TestCase):
                 _patches()[3],
                 _patches()[4],
                 _patches()[5],
-                mock.patch.object(self.mod.subprocess, "run", side_effect=AssertionError("must not invoke subprocess on symlink WAL")),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=AssertionError("must not invoke subprocess on symlink WAL")),
+                mock.patch.object(self.mod.subprocess, "Popen", side_effect=AssertionError("must not invoke subprocess on symlink WAL")),
             ):
                 self.assertEqual(self.mod._migrate_legacy_auth(), 1)
             wal_link.unlink()
@@ -2145,9 +2148,9 @@ class OpencodeSandboxTests(unittest.TestCase):
                             cmd[3:],
                             cwd=kw.get("cwd"),
                             env=env,
-                            stdin=kw.get("stdin"),
-                            capture_output=kw.get("capture_output", False),
-                            text=kw.get("text", False),
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
                             timeout=kw.get("timeout"),
                         )
                     if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
@@ -2204,7 +2207,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_race),
                 mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                 mock.patch.object(self.mod, "_stop_process_group"),
-                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_race),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_race),
             ):
                 rc_race = self.mod._migrate_legacy_auth()
             self.assertTrue(claim_seen_before_admit[0])
@@ -2241,7 +2244,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_skip),
                 mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                 mock.patch.object(self.mod, "_stop_process_group"),
-                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_skip),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_skip),
             ):
                 rc_skip = self.mod._migrate_legacy_auth()
             self.assertEqual(rc_skip, 1, "same-ID payload mismatch in AUTH_HOME must fail closed before scrub!")
@@ -2286,7 +2289,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_emp),
                 mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                 mock.patch.object(self.mod, "_stop_process_group"),
-                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_emp),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_emp),
             ):
                 rc_pub_conflict = self.mod._migrate_legacy_auth()
             self.assertEqual(rc_pub_conflict, 1, "RENAME_EXCL publish must fail closed even over a concurrently created EMPTY dir!")
@@ -2375,7 +2378,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                     mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_hot),
                     mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                     mock.patch.object(self.mod, "_stop_process_group"),
-                    mock.patch.object(self.mod.subprocess, "run", side_effect=fr_hot),
+                    mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_hot),
                 ):
                     rc_hot = self.mod._migrate_legacy_auth()
                 self.assertEqual(rc_hot, 0, f"recoverable hot rollback journal ({hot_label}) must migrate cleanly!")
@@ -2462,7 +2465,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                     mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_en),
                     mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                     mock.patch.object(self.mod, "_stop_process_group"),
-                    mock.patch.object(self.mod.subprocess, "run", side_effect=fr_en),
+                    mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_en),
                 ):
                     self.assertEqual(self.mod._migrate_legacy_auth(), 0)
 
@@ -2533,9 +2536,9 @@ class OpencodeSandboxTests(unittest.TestCase):
                         cmd[3:],
                         cwd=kw.get("cwd"),
                         env=dict(kw.get("env") or {}),
-                        stdin=kw.get("stdin"),
-                        capture_output=kw.get("capture_output", False),
-                        text=kw.get("text", False),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
                         timeout=kw.get("timeout"),
                     )
                 if cmd[0] == self.mod.SANDBOX_EXEC_BIN and "export" in cmd:
@@ -2561,7 +2564,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                     mock.patch.object(self.mod.subprocess, "Popen", side_effect=_fp_q),
                     mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                     mock.patch.object(self.mod, "_stop_process_group"),
-                    mock.patch.object(self.mod.subprocess, "run", side_effect=_fr_q),
+                    mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=_fr_q),
                 ):
                     rc_idle = self.mod._migrate_legacy_auth()
                 self.assertEqual(rc_idle, 1, "idle open pre-claim WAL connection must fail closed at admission")
@@ -2594,7 +2597,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=_fp_q),
                 mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                 mock.patch.object(self.mod, "_stop_process_group"),
-                mock.patch.object(self.mod.subprocess, "run", side_effect=_fr_q),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=_fr_q),
             ):
                 self.assertEqual(self.mod._migrate_legacy_auth(), 0)
             self.assertEqual(shared_auth_store["c_big"]["value"], {"type": "oauth", "ver": 2})
@@ -2639,7 +2642,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_z),
                 mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                 mock.patch.object(self.mod, "_stop_process_group"),
-                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_z),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_z),
             ):
                 self.assertEqual(self.mod._migrate_legacy_auth(), 0)
             self.assertNotIn(z_marker, z_db.read_bytes(), "unconditional VACUUM must wipe 0-row WAL residual bytes")
@@ -2701,7 +2704,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                     mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_bz),
                     mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                     mock.patch.object(self.mod, "_stop_process_group"),
-                    mock.patch.object(self.mod.subprocess, "run", side_effect=fr_bz),
+                    mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_bz),
                 ):
                     rc_bz = self.mod._migrate_legacy_auth()
                 self.assertEqual(rc_bz, 1, "busy 0-row WAL store must fail closed at Phase 1 admission")
@@ -2801,7 +2804,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                     mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_rb),
                     mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                     mock.patch.object(self.mod, "_stop_process_group"),
-                    mock.patch.object(self.mod.subprocess, "run", side_effect=fr_rb),
+                    mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_rb),
                 ):
                     rc_rb = self.mod._migrate_legacy_auth()
             finally:
@@ -3730,7 +3733,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 "    return [mock.patch.object(mod, a, sb_root / v.relative_to(mod.SANDBOX_ROOT)) for a, v in vars(mod).items() if isinstance(v, Path) and v.is_relative_to(mod.SANDBOX_ROOT)]\n"
                 "def _mig_run(cmd, **kw):\n"
                 "    if cmd[0] == mod.SANDBOX_EXEC_BIN and len(cmd) >= 4 and cmd[3] == sys.executable:\n"
-                "        return real_run(cmd[3:], cwd=kw.get('cwd'), env=kw.get('env'), stdin=kw.get('stdin'), capture_output=kw.get('capture_output', False), text=kw.get('text', False), timeout=kw.get('timeout'))\n"
+                "        return real_run(cmd[3:], cwd=kw.get('cwd'), env=kw.get('env'), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=kw.get('timeout'))\n"
                 "    if cmd[0] == mod.SANDBOX_EXEC_BIN and 'export' in cmd:\n"
                 "        if mode == 'mig_cleanup_reentry_int_quit':\n"
                 "            return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='injected export failure')\n"
@@ -3741,6 +3744,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 "        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{'id': 'c1', 'integrationID': 'openai', 'active': True, 'value': {'type': 'oauth'}}]), stderr='')\n"
                 "    raise AssertionError(f'unexpected run: {cmd}')\n"
                 "popen_role = [None]\n"
+                "preflight_pid = [None]\n"
                 "class _TracedPopen(real_popen):\n"
                 "    def __init__(self, argv, **kw):\n"
                 "        if argv[0] == mod.SANDBOX_EXEC_BIN and len(argv) >= 5 and argv[4] == 'serve':\n"
@@ -3749,19 +3753,31 @@ class OpencodeSandboxTests(unittest.TestCase):
                 "            (sb_root / 'serve.pid').write_text(str(self.pid), encoding='utf-8')\n"
                 "            return\n"
                 "        if argv[0] == mod.SANDBOX_EXEC_BIN and len(argv) >= 4 and argv[3] == sys.executable:\n"
-                "            popen_role[0] = 'scrub'\n"
+                "            role = 'preflight' if Path(argv[2]).name == 'migrate_preflight.sb' else 'scrub'\n"
+                "            popen_role[0] = role\n"
                 "            super().__init__(argv[3:], **kw)\n"
-                "            (sb_root / 'scrub.pid').write_text(str(self.pid), encoding='utf-8')\n"
+                "            (sb_root / f'{role}.pid').write_text(str(self.pid), encoding='utf-8')\n"
                 "            return\n"
                 "        super().__init__(argv, **kw)\n"
                 "def _trace(frame, event, _arg):\n"
                 "    if event == 'return' and frame.f_code is real_popen.__init__.__code__:\n"
-                "        if (mode == 'scrub_spawn_return_sigquit' and popen_role[0] == 'scrub') or (mode == 'mig_srv_spawn_return_sigquit' and popen_role[0] == 'serve'):\n"
-                "            p = frame.f_locals['self']\n"
-                "            if p._child_created and p.pid:\n"
+                "        p = frame.f_locals['self']\n"
+                "        if p._child_created and p.pid:\n"
+                "            if mode in ('preflight_spawn_return_sigterm', 'preflight_communicate_sigterm') and popen_role[0] == 'preflight':\n"
+                "                preflight_pid[0] = p.pid\n"
+                "                os.kill(p.pid, signal.SIGSTOP)\n"
+                "                (sb_root / 'preflight.pid').write_text(str(p.pid), encoding='utf-8')\n"
+                "                if mode == 'preflight_spawn_return_sigterm':\n"
+                "                    sys.settrace(None)\n"
+                "                    os.kill(os.getpid(), signal.SIGTERM)\n"
+                "            elif (mode == 'scrub_spawn_return_sigquit' and popen_role[0] == 'scrub') or (mode == 'mig_srv_spawn_return_sigquit' and popen_role[0] == 'serve'):\n"
                 "                (sb_root / f'{popen_role[0]}.pid').write_text(str(p.pid), encoding='utf-8')\n"
                 "                sys.settrace(None)\n"
                 "                os.kill(os.getpid(), signal.SIGQUIT)\n"
+                "    elif mode == 'preflight_communicate_sigterm' and event == 'call' and frame.f_code is real_popen.communicate.__code__:\n"
+                "        if preflight_pid[0] is not None and frame.f_locals['self'].pid == preflight_pid[0]:\n"
+                "            sys.settrace(None)\n"
+                "            os.kill(os.getpid(), signal.SIGTERM)\n"
                 "    return _trace\n"
                 "rename_count = [0]\n"
                 "def _hooked_rename(*args):\n"
@@ -3800,14 +3816,15 @@ class OpencodeSandboxTests(unittest.TestCase):
                 "    st.enter_context(mock.patch.object(mod, 'OPENCODE_BIN', '/usr/bin/true'))\n"
                 "    st.enter_context(mock.patch.object(mod, 'free_port', return_value=45123))\n"
                 "    st.enter_context(mock.patch.object(mod.subprocess, 'Popen', _TracedPopen))\n"
-                "    st.enter_context(mock.patch.object(mod.subprocess, 'run', side_effect=_mig_run))\n"
+                "    if mode not in ('preflight_spawn_return_sigterm', 'preflight_communicate_sigterm'):\n"
+                "        st.enter_context(mock.patch.object(mod, '_run_mig_subprocess', side_effect=_mig_run))\n"
                 "    st.enter_context(mock.patch.object(mod.socket, 'create_connection', side_effect=_connect))\n"
                 "    if mode in ('claim_rename_return_sigquit', 'publish_rename_return_sigquit'):\n"
                 "        st.enter_context(mock.patch.object(mod, '_renameat_excl', side_effect=_hooked_rename))\n"
                 "    if mode == 'mig_cleanup_reentry_int_quit':\n"
                 "        st.enter_context(mock.patch.object(mod, '_defer_termination_signals', _reentry_defer))\n"
                 "    sys.argv = [str(sb_script), 'auth', 'migrate-legacy']\n"
-                "    if mode in ('scrub_spawn_return_sigquit', 'mig_srv_spawn_return_sigquit'):\n"
+                "    if mode in ('preflight_spawn_return_sigterm', 'preflight_communicate_sigterm', 'scrub_spawn_return_sigquit', 'mig_srv_spawn_return_sigquit'):\n"
                 "        sys.settrace(_trace)\n"
                 "    try:\n"
                 "        raise SystemExit(mod.main())\n"
@@ -3913,10 +3930,12 @@ class OpencodeSandboxTests(unittest.TestCase):
                             pass
                     os.close(mc_mfd)
 
-            # Part B: Deferred boundary races (claim rename return, scrub/serve spawn return, publish rename return,
-            #         and double-signal rollback reentry) inside `_migrate_legacy_auth()`
+            # Part B: Deferred boundary races (claim rename return, preflight/scrub/serve spawn & communicate,
+            #         publish rename return, and double-signal rollback reentry) inside `_migrate_legacy_auth()`
             for mr_mode, mr_sig, exp_rows in (
                 ("claim_rename_return_sigquit", _signal.SIGQUIT, 1),
+                ("preflight_spawn_return_sigterm", _signal.SIGTERM, 1),
+                ("preflight_communicate_sigterm", _signal.SIGTERM, 1),
                 ("scrub_spawn_return_sigquit", _signal.SIGQUIT, 1),
                 ("mig_srv_spawn_return_sigquit", _signal.SIGQUIT, 1),
                 ("publish_rename_return_sigquit", _signal.SIGQUIT, 0),
@@ -3946,7 +3965,9 @@ class OpencodeSandboxTests(unittest.TestCase):
                     if mr_sig == _signal.SIGINT:
                         self.assertIn("KeyboardInterrupt", mr_err, f"{mr_mode} expected KeyboardInterrupt: {mr_err!r}")
                     self.assertNotIn("could not restore claimed store", mr_err, f"{mr_mode} unexpected restore warning: {mr_err!r}")
-                    for pf in (mr_root / "serve.pid", mr_root / "scrub.pid"):
+                    if mr_mode.startswith("preflight_"):
+                        self.assertTrue((mr_root / "preflight.pid").is_file(), f"{mr_mode} did not record preflight.pid")
+                    for pf in (mr_root / "preflight.pid", mr_root / "serve.pid", mr_root / "scrub.pid"):
                         if pf.is_file() and pf.read_text(encoding="utf-8").strip():
                             spid = int(pf.read_text(encoding="utf-8").strip())
                             mr_pids.append(spid)
@@ -4072,7 +4093,7 @@ class OpencodeSandboxTests(unittest.TestCase):
                 mock.patch.object(self.mod.subprocess, "Popen", side_effect=fp_ok),
                 mock.patch.object(self.mod.socket, "create_connection", return_value=_FakeConn()),
                 mock.patch.object(self.mod, "_stop_process_group") as mock_stop,
-                mock.patch.object(self.mod.subprocess, "run", side_effect=fr_ok),
+                mock.patch.object(self.mod, "_run_mig_subprocess", side_effect=fr_ok),
             ):
                 rc_mig = self.mod._migrate_legacy_auth()
             self.assertEqual(rc_mig, 0)

@@ -2592,6 +2592,10 @@ def _stop_process_group(proc: subprocess.Popen[Any]) -> None:
     if can_killpg:
         try:
             os.killpg(pgid, signal.SIGTERM)
+            try:
+                os.killpg(pgid, signal.SIGCONT)
+            except OSError:
+                pass
         except OSError:
             if proc.poll() is None:
                 try:
@@ -2932,6 +2936,69 @@ def _compute_cred_state(con):
 """
 
 
+def _run_mig_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path | str | None = None,
+    env: dict[str, str] | None = None,
+    input: str | None = None,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run a captured migration helper subprocess in its own process group with deferred spawn/teardown."""
+    proc: subprocess.Popen[str] | None = None
+    cleanup_done = False
+
+    def _cleanup_step_proc() -> None:
+        nonlocal proc, cleanup_done
+        with _defer_termination_signals():
+            if proc is not None:
+                if proc.poll() is None or _pgid_alive(getattr(proc, "pid", 0) or 0):
+                    _stop_process_group(proc)
+                proc = None
+            cleanup_done = True
+
+    try:
+        try:
+            with _defer_termination_signals():
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd) if cwd is not None else None,
+                    env=env,
+                    stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+            try:
+                stdout_val, stderr_val = proc.communicate(input=input, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                with _defer_termination_signals():
+                    _stop_process_group(proc)
+                    try:
+                        out_tail, err_tail = proc.communicate(timeout=2.0)
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        out_tail, err_tail = exc.output, exc.stderr
+                    proc = None
+                raise subprocess.TimeoutExpired(
+                    exc.cmd,
+                    exc.timeout,
+                    output=out_tail if out_tail is not None else exc.output,
+                    stderr=err_tail if err_tail is not None else exc.stderr,
+                ) from exc
+            return subprocess.CompletedProcess(
+                cmd,
+                proc.returncode if proc.returncode is not None else 1,
+                stdout=stdout_val,
+                stderr=stderr_val,
+            )
+        finally:
+            _cleanup_step_proc()
+    finally:
+        if not cleanup_done:
+            _cleanup_step_proc()
+
+
 def _migrate_legacy_auth() -> int:
     """Move stored OpenAI credentials out of Seatbelt-readable DATA_HOME into quarantined AUTH_HOME.
 
@@ -3231,13 +3298,10 @@ def _migrate_legacy_auth() -> int:
                             + "finally:\n"
                             + "  con.close()\n"
                         )
-                        pre = subprocess.run(
+                        pre = _run_mig_subprocess(
                             [SANDBOX_EXEC_BIN, "-f", str(mig_preflight_profile), sys.executable, "-B", "-c", preflight_py, str(mig_db)],
-                            cwd=str(mig_dir),
+                            cwd=mig_dir,
                             env=mig_env,
-                            stdin=subprocess.DEVNULL,
-                            capture_output=True,
-                            text=True,
                             timeout=15,
                         )
                         if pre.returncode != 0:
@@ -3605,7 +3669,7 @@ def _migrate_legacy_auth() -> int:
                                     if not ready:
                                         print(f"Error: confined migration server did not become ready on 127.0.0.1:{mig_port}", file=sys.stderr)
                                         return 1
-                                    exp = subprocess.run(
+                                    exp = _run_mig_subprocess(
                                         [
                                             SANDBOX_EXEC_BIN,
                                             "-f",
@@ -3617,11 +3681,8 @@ def _migrate_legacy_auth() -> int:
                                             f"http://127.0.0.1:{mig_port}",
                                             "openai",
                                         ],
-                                        cwd=str(mig_dir),
+                                        cwd=mig_dir,
                                         env=export_env,
-                                        stdin=subprocess.DEVNULL,
-                                        capture_output=True,
-                                        text=True,
                                         timeout=30,
                                     )
                                 finally:
@@ -3663,12 +3724,10 @@ def _migrate_legacy_auth() -> int:
                                     return 1
                                 src_by_id[rid] = r
                             auth_env = sandbox_proxy.auth_home_env(AUTH_HOME)
-                            imp = subprocess.run(
+                            imp = _run_mig_subprocess(
                                 [OPENCODE_BIN, "auth", "import", "--standalone"],
                                 env=auth_env,
                                 input=exp_stdout,
-                                capture_output=True,
-                                text=True,
                                 timeout=30,
                             )
                             if imp.returncode != 0:
@@ -3676,12 +3735,9 @@ def _migrate_legacy_auth() -> int:
                                 return 1
                             # Verify destination payload in quarantined AUTH_HOME BEFORE authorizing Phase 2 scrub!
                             # OpenCode `auth import` skips pre-existing IDs and exits 0, so a matching ID alone is insufficient.
-                            dest_exp = subprocess.run(
+                            dest_exp = _run_mig_subprocess(
                                 [OPENCODE_BIN, "auth", "export", "--standalone", "openai"],
                                 env=auth_env,
-                                stdin=subprocess.DEVNULL,
-                                capture_output=True,
-                                text=True,
                                 timeout=30,
                             )
                             if dest_exp.returncode != 0:
