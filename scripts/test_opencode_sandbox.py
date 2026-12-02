@@ -3707,6 +3707,276 @@ class OpencodeSandboxTests(unittest.TestCase):
                             pass
                         re_proc.wait(timeout=5)
 
+            # 3b-migrate-cancel) Entry #40: `auth migrate-legacy` (`_migrate_legacy_auth()`) MUST run under
+            #                    `_handle_termination_signals()` with deferral across lock acquisition, claim/publish
+            #                    bookkeeping, child spawns (`scrub_proc` & `mig_srv`), and double-`finally` rollback
+            #                    under `LOCK_EX`, so `SIGQUIT` (Ctrl-`\`), `SIGINT`, `SIGTERM`, and `SIGHUP` stop
+            #                    detached children, restore `DATA_HOME/opencode`, clear staging/claims, and release
+            #                    `LOCK_EX` while preserving exact signal exit codes!
+            mig_cancel_worker_py = (
+                "import contextlib, errno, importlib.util, json, os, resource, signal, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from unittest import mock\n"
+                "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+                "sb_script, sb_root, mode = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
+                "spec = importlib.util.spec_from_loader('mig_cancel_probe', loader=None)\n"
+                "mod = importlib.util.module_from_spec(spec); mod.__file__ = str(sb_script)\n"
+                "exec(compile(sb_script.read_text(encoding='utf-8'), mod.__file__, 'exec'), mod.__dict__)\n"
+                "real_popen = subprocess.Popen\n"
+                "real_run = subprocess.run\n"
+                "real_rename = mod._renameat_excl\n"
+                "orig_defer = mod._defer_termination_signals\n"
+                "def _patch_paths():\n"
+                "    return [mock.patch.object(mod, a, sb_root / v.relative_to(mod.SANDBOX_ROOT)) for a, v in vars(mod).items() if isinstance(v, Path) and v.is_relative_to(mod.SANDBOX_ROOT)]\n"
+                "def _mig_run(cmd, **kw):\n"
+                "    if cmd[0] == mod.SANDBOX_EXEC_BIN and len(cmd) >= 4 and cmd[3] == sys.executable:\n"
+                "        return real_run(cmd[3:], cwd=kw.get('cwd'), env=kw.get('env'), stdin=kw.get('stdin'), capture_output=kw.get('capture_output', False), text=kw.get('text', False), timeout=kw.get('timeout'))\n"
+                "    if cmd[0] == mod.SANDBOX_EXEC_BIN and 'export' in cmd:\n"
+                "        if mode == 'mig_cleanup_reentry_int_quit':\n"
+                "            return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='injected export failure')\n"
+                "        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{'id': 'c1', 'integrationID': 'openai', 'active': True, 'value': {'type': 'oauth'}}]), stderr='')\n"
+                "    if cmd[0] == mod.OPENCODE_BIN and 'import' in cmd:\n"
+                "        return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')\n"
+                "    if cmd[0] == mod.OPENCODE_BIN and 'export' in cmd and '--standalone' in cmd:\n"
+                "        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{'id': 'c1', 'integrationID': 'openai', 'active': True, 'value': {'type': 'oauth'}}]), stderr='')\n"
+                "    raise AssertionError(f'unexpected run: {cmd}')\n"
+                "popen_role = [None]\n"
+                "class _TracedPopen(real_popen):\n"
+                "    def __init__(self, argv, **kw):\n"
+                "        if argv[0] == mod.SANDBOX_EXEC_BIN and len(argv) >= 5 and argv[4] == 'serve':\n"
+                "            popen_role[0] = 'serve'\n"
+                "            super().__init__(['/bin/sleep', '20'], **kw)\n"
+                "            (sb_root / 'serve.pid').write_text(str(self.pid), encoding='utf-8')\n"
+                "            return\n"
+                "        if argv[0] == mod.SANDBOX_EXEC_BIN and len(argv) >= 4 and argv[3] == sys.executable:\n"
+                "            popen_role[0] = 'scrub'\n"
+                "            super().__init__(argv[3:], **kw)\n"
+                "            (sb_root / 'scrub.pid').write_text(str(self.pid), encoding='utf-8')\n"
+                "            return\n"
+                "        super().__init__(argv, **kw)\n"
+                "def _trace(frame, event, _arg):\n"
+                "    if event == 'return' and frame.f_code is real_popen.__init__.__code__:\n"
+                "        if (mode == 'scrub_spawn_return_sigquit' and popen_role[0] == 'scrub') or (mode == 'mig_srv_spawn_return_sigquit' and popen_role[0] == 'serve'):\n"
+                "            p = frame.f_locals['self']\n"
+                "            if p._child_created and p.pid:\n"
+                "                (sb_root / f'{popen_role[0]}.pid').write_text(str(p.pid), encoding='utf-8')\n"
+                "                sys.settrace(None)\n"
+                "                os.kill(os.getpid(), signal.SIGQUIT)\n"
+                "    return _trace\n"
+                "rename_count = [0]\n"
+                "def _hooked_rename(*args):\n"
+                "    res = real_rename(*args)\n"
+                "    rename_count[0] += 1\n"
+                "    if mode == 'claim_rename_return_sigquit' and rename_count[0] == 1:\n"
+                "        os.kill(os.getpid(), signal.SIGQUIT)\n"
+                "    elif mode == 'publish_rename_return_sigquit' and rename_count[0] == 2:\n"
+                "        os.kill(os.getpid(), signal.SIGQUIT)\n"
+                "    return res\n"
+                "reentry_armed = [False]\n"
+                "reentry_sigs = [signal.SIGINT, signal.SIGQUIT]\n"
+                "reentry_sent = [0]\n"
+                "@contextlib.contextmanager\n"
+                "def _reentry_defer():\n"
+                "    if mode == 'mig_cleanup_reentry_int_quit' and reentry_armed[0] and reentry_sent[0] < len(reentry_sigs):\n"
+                "        # Trigger right before _cleanup_migration_claim enters deferral (inner finally + outer retry)\n"
+                "        caller = sys._getframe(2).f_code.co_name\n"
+                "        if caller == '_cleanup_migration_claim':\n"
+                "            s = reentry_sigs[reentry_sent[0]]\n"
+                "            reentry_sent[0] += 1\n"
+                "            os.kill(os.getpid(), s)\n"
+                "    with orig_defer():\n"
+                "        yield\n"
+                "def _connect(*_a, **_kw):\n"
+                "    if mode.startswith('pty_') or mode == 'sigterm_mig_srv':\n"
+                "        (sb_root / 'waiting-for-server').touch()\n"
+                "        raise ConnectionRefusedError(errno.ECONNREFUSED, 'stand-in server starting')\n"
+                "    if mode == 'mig_cleanup_reentry_int_quit':\n"
+                "        reentry_armed[0] = True\n"
+                "    return contextlib.nullcontext()\n"
+                "with contextlib.ExitStack() as st:\n"
+                "    for p in _patch_paths(): st.enter_context(p)\n"
+                "    st.enter_context(mock.patch.object(mod, 'RECOVERY_INDEX_DB', sb_root / 'absent.sqlite'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'SANDBOX_EXEC_BIN', '/usr/bin/true'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'OPENCODE_BIN', '/usr/bin/true'))\n"
+                "    st.enter_context(mock.patch.object(mod, 'free_port', return_value=45123))\n"
+                "    st.enter_context(mock.patch.object(mod.subprocess, 'Popen', _TracedPopen))\n"
+                "    st.enter_context(mock.patch.object(mod.subprocess, 'run', side_effect=_mig_run))\n"
+                "    st.enter_context(mock.patch.object(mod.socket, 'create_connection', side_effect=_connect))\n"
+                "    if mode in ('claim_rename_return_sigquit', 'publish_rename_return_sigquit'):\n"
+                "        st.enter_context(mock.patch.object(mod, '_renameat_excl', side_effect=_hooked_rename))\n"
+                "    if mode == 'mig_cleanup_reentry_int_quit':\n"
+                "        st.enter_context(mock.patch.object(mod, '_defer_termination_signals', _reentry_defer))\n"
+                "    sys.argv = [str(sb_script), 'auth', 'migrate-legacy']\n"
+                "    if mode in ('scrub_spawn_return_sigquit', 'mig_srv_spawn_return_sigquit'):\n"
+                "        sys.settrace(_trace)\n"
+                "    try:\n"
+                "        raise SystemExit(mod.main())\n"
+                "    finally:\n"
+                "        sys.settrace(None)\n"
+            )
+
+            # Part A: Live PTY VQUIT (Ctrl-`\`), VINTR (Ctrl-C), and SIGTERM while waiting on mig_srv
+            for mc_mode, mc_sig, mc_pty_key in (
+                ("pty_vquit_mig_srv", _signal.SIGQUIT, _termios.VQUIT),
+                ("pty_vintr_mig_srv", _signal.SIGINT, _termios.VINTR),
+                ("sigterm_mig_srv", _signal.SIGTERM, None),
+            ):
+                mc_root = t / f"mig_cancel_{mc_mode}"
+                mc_db = mc_root / "data" / "opencode" / "opencode.db"
+                mc_db.parent.mkdir(parents=True)
+                c_mc = sqlite3.connect(str(mc_db))
+                c_mc.execute("CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT)")
+                c_mc.execute("INSERT INTO credential VALUES ('c1', 'openai', '{\"type\":\"oauth\"}')")
+                c_mc.commit()
+                c_mc.close()
+                mc_inode = mc_db.stat().st_ino
+                mc_lock = mc_root / "host-state" / ".migrate.lock"
+
+                mc_pid, mc_mfd = _pty.fork()
+                if mc_pid == 0:
+                    os.execv(
+                        sys.executable,
+                        [sys.executable, "-B", "-c", mig_cancel_worker_py, str(SANDBOX_SCRIPT), str(mc_root), mc_mode],
+                    )
+                mc_reaped = False
+                mc_srv_pid: int | None = None
+                mc_scrub_pid: int | None = None
+                try:
+                    os.set_blocking(mc_mfd, False)
+                    dl = _time.monotonic() + 8.0
+                    while not (mc_root / "waiting-for-server").is_file() and _time.monotonic() < dl:
+                        try:
+                            os.read(mc_mfd, 4096)
+                        except OSError as err:
+                            if err.errno not in (_errno.EAGAIN, _errno.EIO):
+                                raise
+                        _time.sleep(0.01)
+                    self.assertTrue((mc_root / "waiting-for-server").is_file(), f"{mc_mode}: did not reach server wait")
+                    mc_srv_pid = int((mc_root / "serve.pid").read_text(encoding="utf-8").strip())
+                    mc_scrub_pid = int((mc_root / "scrub.pid").read_text(encoding="utf-8").strip())
+                    os.kill(mc_srv_pid, 0)
+                    os.kill(mc_scrub_pid, 0)
+                    self.assertFalse(mc_db.exists(), f"{mc_mode}: DB should be claimed during Step 2")
+                    self.assertEqual(_try_ex_lock_subprocess(mc_lock), 42, f"{mc_mode}: LOCK_EX should be held")
+                    if mc_pty_key is not None:
+                        mc_attrs = _termios.tcgetattr(mc_mfd)
+                        self.assertTrue(mc_attrs[3] & _termios.ISIG)
+                        os.write(mc_mfd, mc_attrs[6][mc_pty_key])
+                    else:
+                        os.kill(mc_pid, mc_sig)
+                    mc_wst: int | None = None
+                    w_dl = _time.monotonic() + 8.0
+                    while _time.monotonic() < w_dl:
+                        wp, st_now = os.waitpid(mc_pid, os.WNOHANG)
+                        if wp == mc_pid:
+                            mc_wst = st_now
+                            mc_reaped = True
+                            break
+                        try:
+                            os.read(mc_mfd, 4096)
+                        except OSError as err:
+                            if err.errno not in (_errno.EAGAIN, _errno.EIO):
+                                raise
+                        _time.sleep(0.01)
+                    self.assertIsNotNone(mc_wst, f"{mc_mode}: migration launcher did not exit")
+                    assert mc_wst is not None
+                    self.assertEqual(os.waitstatus_to_exitcode(mc_wst), -mc_sig)
+                    with self.assertRaises(ProcessLookupError, msg=f"{mc_mode} left mig_srv {mc_srv_pid} alive!"):
+                        os.kill(mc_srv_pid, 0)
+                    mc_srv_pid = None
+                    with self.assertRaises(ProcessLookupError, msg=f"{mc_mode} left scrub_proc {mc_scrub_pid} alive!"):
+                        os.kill(mc_scrub_pid, 0)
+                    mc_scrub_pid = None
+                    self.assertTrue(mc_db.is_file(), f"{mc_mode} stranded DB instead of restoring it!")
+                    self.assertEqual(mc_db.stat().st_ino, mc_inode)
+                    self.assertEqual(list((mc_root / "host-state" / "migrate-claim").iterdir()), [], f"{mc_mode} left claim dir!")
+                    self.assertEqual(list((mc_root / "host-state" / "migrate-tmp").iterdir()), [], f"{mc_mode} left staging dir!")
+                    self.assertEqual(_try_ex_lock_subprocess(mc_lock), 0, f"{mc_mode} left LOCK_EX held!")
+                    c_chk = sqlite3.connect(str(mc_db))
+                    self.assertEqual(c_chk.execute("SELECT COUNT(*) FROM credential").fetchone()[0], 1)
+                    c_chk.close()
+                finally:
+                    for stray in (mc_srv_pid, mc_scrub_pid):
+                        if stray is not None:
+                            try:
+                                os.kill(stray, _signal.SIGKILL)
+                            except OSError:
+                                pass
+                    if not mc_reaped:
+                        try:
+                            os.kill(mc_pid, _signal.SIGKILL)
+                        except OSError:
+                            pass
+                        try:
+                            os.waitpid(mc_pid, 0)
+                        except OSError:
+                            pass
+                    os.close(mc_mfd)
+
+            # Part B: Deferred boundary races (claim rename return, scrub/serve spawn return, publish rename return,
+            #         and double-signal rollback reentry) inside `_migrate_legacy_auth()`
+            for mr_mode, mr_sig, exp_rows in (
+                ("claim_rename_return_sigquit", _signal.SIGQUIT, 1),
+                ("scrub_spawn_return_sigquit", _signal.SIGQUIT, 1),
+                ("mig_srv_spawn_return_sigquit", _signal.SIGQUIT, 1),
+                ("publish_rename_return_sigquit", _signal.SIGQUIT, 0),
+                ("mig_cleanup_reentry_int_quit", _signal.SIGINT, 1),
+            ):
+                mr_root = t / f"mig_race_{mr_mode}"
+                mr_db = mr_root / "data" / "opencode" / "opencode.db"
+                mr_db.parent.mkdir(parents=True)
+                c_mr = sqlite3.connect(str(mr_db))
+                c_mr.execute("CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT)")
+                c_mr.execute("INSERT INTO credential VALUES ('c1', 'openai', '{\"type\":\"oauth\"}')")
+                c_mr.commit()
+                c_mr.close()
+                mr_inode = mr_db.stat().st_ino
+                mr_lock = mr_root / "host-state" / ".migrate.lock"
+                mr_proc = real_subproc_popen(
+                    [sys.executable, "-B", "-c", mig_cancel_worker_py, str(SANDBOX_SCRIPT), str(mr_root), mr_mode],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                mr_pids: list[int] = []
+                try:
+                    _mr_out, mr_err = mr_proc.communicate(timeout=15)
+                    self.assertEqual(mr_proc.returncode, -mr_sig, f"{mr_mode} expected {-mr_sig}, got {mr_proc.returncode}; err={mr_err!r}")
+                    if mr_sig == _signal.SIGINT:
+                        self.assertIn("KeyboardInterrupt", mr_err, f"{mr_mode} expected KeyboardInterrupt: {mr_err!r}")
+                    self.assertNotIn("could not restore claimed store", mr_err, f"{mr_mode} unexpected restore warning: {mr_err!r}")
+                    for pf in (mr_root / "serve.pid", mr_root / "scrub.pid"):
+                        if pf.is_file() and pf.read_text(encoding="utf-8").strip():
+                            spid = int(pf.read_text(encoding="utf-8").strip())
+                            mr_pids.append(spid)
+                            with self.assertRaises(ProcessLookupError, msg=f"{mr_mode} left {pf.name}={spid} alive!"):
+                                os.kill(spid, 0)
+                    mr_pids.clear()
+                    self.assertTrue(mr_db.is_file(), f"{mr_mode} stranded DB instead of restoring/publishing it!")
+                    self.assertEqual(mr_db.stat().st_ino, mr_inode)
+                    self.assertEqual(list((mr_root / "host-state" / "migrate-claim").iterdir()), [], f"{mr_mode} left claim dir!")
+                    self.assertEqual(list((mr_root / "host-state" / "migrate-tmp").iterdir()), [], f"{mr_mode} left staging dir!")
+                    self.assertEqual(_try_ex_lock_subprocess(mr_lock), 0, f"{mr_mode} left LOCK_EX held!")
+                    c_mr_chk = sqlite3.connect(str(mr_db))
+                    self.assertEqual(c_mr_chk.execute("SELECT COUNT(*) FROM credential").fetchone()[0], exp_rows)
+                    c_mr_chk.close()
+                    if mr_mode == "publish_rename_return_sigquit":
+                        self.assertTrue((mr_root / "host-state" / ".legacy_scrub_pending").is_file())
+                        self.assertFalse((mr_root / "host-state" / ".data_home_verified_clean").exists())
+                finally:
+                    for stray in mr_pids:
+                        try:
+                            os.kill(stray, _signal.SIGKILL)
+                        except OSError:
+                            pass
+                    if mr_proc.poll() is None:
+                        try:
+                            os.killpg(mr_proc.pid, _signal.SIGKILL)
+                        except OSError:
+                            pass
+                        mr_proc.wait(timeout=5)
+
             # 3b-lock-race) Finding #5: Discriminating fresh-marker race test — interleave `_renameat_excl` right
             #               BETWEEN `_has_pending_migration_claims()` returning False and `oc_db.exists()` inside
             #               `ensure_dirs()`! Without `ensure_dirs()` holding `LOCK_SH`, this exact interleaving

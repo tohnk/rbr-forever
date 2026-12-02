@@ -2957,854 +2957,920 @@ def _migrate_legacy_auth() -> int:
     if lock_path.is_symlink():
         print(f"Error: refusing symlinked migration lock file: {lock_path}", file=sys.stderr)
         return 1
-    try:
-        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
-    except OSError as err:
-        print(f"Error opening migration lock file {lock_path}: {err}", file=sys.stderr)
-        return 1
-    try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(
-                "Error: another `auth migrate-legacy` process or active sandbox session is already running "
-                "(HOST_STATE_DIR/.migrate.lock is held).",
-                file=sys.stderr,
-            )
-            return 1
+    with _handle_termination_signals():
+        lock_fd = -1
+        lock_acquired = False
+        lock_released = False
 
-        if _has_pending_migration_claims():
-            print(
-                f"Error: a previously claimed DATA_HOME store remains under {claim_root}; "
-                "inspect and resolve it before re-running `auth migrate-legacy`.",
-                file=sys.stderr,
-            )
-            return 1
-        # Reap any empty stale reservation directories (left by a pre-move crash) while holding LOCK_EX
-        if claim_root.is_dir() and not claim_root.is_symlink():
-            for stale in list(claim_root.iterdir()):
-                if not stale.is_symlink() and stale.is_dir():
-                    try:
-                        stale.rmdir()
-                    except OSError:
-                        pass
-
-        oc_dir = DATA_HOME / "opencode"
-        db = oc_dir / "opencode.db"
-        wal = Path(f"{db}-wal")
-        shm = Path(f"{db}-shm")
-        jrn = Path(f"{db}-journal")
-
-        def _validate_live_store_paths() -> str | None:
-            if DATA_HOME.is_symlink() or oc_dir.is_symlink() or any(p.is_symlink() for p in (db, wal, shm, jrn)):
-                return "refusing legacy auth migration because DATA_HOME/opencode or opencode.db/sidecar is a symlink."
-            if oc_dir.exists() and not oc_dir.is_dir():
-                return f"{oc_dir} is not a directory."
-            for target in (db, wal, shm, jrn):
-                if target.exists():
-                    try:
-                        if not stat.S_ISREG(os.lstat(target).st_mode):
-                            return f"{target} is not a regular file."
-                    except OSError as err:
-                        return f"inspecting {target}: {err}"
-            return None
-
-        path_err = _validate_live_store_paths()
-        if path_err is not None:
-            print(f"Error: {path_err}", file=sys.stderr)
-            return 1
-
-        # Verified-empty store fast path: zero subprocesses launched against absent DB
-        if not db.exists():
-            if wal.exists() or jrn.exists():
-                print(
-                    f"Error: orphaned WAL/journal exists without DB under {oc_dir}; remove it before proceeding.",
-                    file=sys.stderr,
-                )
-                return 1
-            LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
-            safe_write_text(DATA_HOME_VERIFIED_CLEAN_FILE, "empty\n", mode=0o600)
-            print("No legacy OpenAI credentials found in DATA_HOME (store absent).")
-            return 0
-
-        if not Path(SANDBOX_EXEC_BIN).is_file():
-            print(f"Error: required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}", file=sys.stderr)
-            return 1
-        if not Path(OPENCODE_BIN).is_file():
-            print(f"Error: OpenCode binary not found: {OPENCODE_BIN}", file=sys.stderr)
-            return 1
-
-        tok = f"{os.getpid()}_{secrets.token_hex(6)}"
-        claim_dir: Path | None = None
-        mig_dir: Path | None = None
-        claimed_oc_dir: Path | None = None
-
-        data_fd = -1
-        claim_fd = -1
-        data_id: tuple[int, int] | None = None
-        claim_dir_id: tuple[int, int] | None = None
-        claimed = False
-        published = False
-        publish_conflict = False
-        exp_stdout = "[]"
-        rows: list[Any] = []
-        scrub_proc: subprocess.Popen[Any] | None = None
-
-        def _cleanup_scrub_proc() -> None:
-            nonlocal scrub_proc
-            sp = scrub_proc
-            if sp is None:
-                return
-            scrub_proc = None
-            if sp.stdin is not None:
-                try:
-                    sp.stdin.write(b"abort\n")
-                    sp.stdin.flush()
-                except (OSError, ValueError):
-                    pass
-                try:
-                    sp.stdin.close()
-                except OSError:
-                    pass
-            if sp.poll() is None:
-                try:
-                    sp.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    _stop_process_group(sp)
-            if sp.stdout is not None:
-                try:
-                    sp.stdout.close()
-                except OSError:
-                    pass
-        try:
-            # 0) Allocate staging dir BEFORE creating any claim reservation, strictly inside try/finally
-            #    so any pre-move allocation failure (e.g., ENOSPC) leaves DATA_HOME, launch, and retry intact!
-            try:
-                mig_root.mkdir(parents=True, exist_ok=True)
-                os.chmod(mig_root, 0o700)
-                mig_dir = mig_root / f"mig_{tok}"
-                os.mkdir(mig_dir, 0o700)
-                for sub in ("home", "data/opencode", "state", "cache", "config/opencode", "tmp"):
-                    (mig_dir / sub).mkdir(parents=True, exist_ok=True)
-                mig_db = mig_dir / "data" / "opencode" / "opencode.db"
-
-                # Exclusively claim DATA_HOME/opencode into 0700 Rule-3-quarantined HOST_STATE_DIR/migrate-claim/
-                data_fd = os.open(str(DATA_HOME), os.O_RDONLY | o_directory | o_nofollow)
-                data_st = os.fstat(data_fd)
-                data_id = (data_st.st_dev, data_st.st_ino)
-                pre_oc_st = os.lstat("opencode", dir_fd=data_fd)
-                if not stat.S_ISDIR(pre_oc_st.st_mode):
-                    raise RuntimeError(f"DATA_HOME/opencode is not a directory: {oc_dir}")
-
-                claim_root.mkdir(parents=True, exist_ok=True)
-                os.chmod(claim_root, 0o700)
-                claim_dir = claim_root / f"claim_{tok}"
-                os.mkdir(claim_dir, 0o700)
-                claimed_oc_dir = claim_dir / "opencode"
-                claim_fd = os.open(str(claim_dir), os.O_RDONLY | o_directory | o_nofollow)
-                claim_st = os.fstat(claim_fd)
-                claim_dir_id = (claim_st.st_dev, claim_st.st_ino)
-
-                _renameat_excl(data_fd, "opencode", claim_fd, "opencode")
-                claimed = True
-                post_claim_st = os.lstat("opencode", dir_fd=claim_fd)
-                if not stat.S_ISDIR(post_claim_st.st_mode):
-                    raise RuntimeError("DATA_HOME/opencode became a symlink/non-directory during claim")
-                claimed_oc_fd = os.open("opencode", os.O_RDONLY | o_directory | o_nofollow, dir_fd=claim_fd)
-                try:
-                    claimed_oc_st = os.fstat(claimed_oc_fd)
-                    claimed_oc_id = (claimed_oc_st.st_dev, claimed_oc_st.st_ino)
-                    claimed_oc_canon, _ = _open_validated_claimed_store_dir(
-                        claimed_oc_dir,
-                        expected_id=claimed_oc_id,
-                    )
-                    claimed_db_id = _copy_regular_nofollow("opencode.db", mig_db, mode=0o600, src_dir_fd=claimed_oc_fd)
-                    for sidecar_name, dst_sidecar in (
-                        ("opencode.db-wal", Path(f"{mig_db}-wal")),
-                        ("opencode.db-journal", Path(f"{mig_db}-journal")),
-                    ):
+        def _release_mig_lock() -> None:
+            nonlocal lock_fd, lock_acquired, lock_released
+            with _defer_termination_signals():
+                if lock_fd >= 0:
+                    if lock_acquired:
                         try:
-                            sc_st = os.lstat(sidecar_name, dir_fd=claimed_oc_fd)
-                        except FileNotFoundError:
-                            continue
-                        if not stat.S_ISREG(sc_st.st_mode):
-                            raise RuntimeError(f"Refusing non-regular sidecar in claimed store: {sidecar_name}")
-                        _copy_regular_nofollow(sidecar_name, dst_sidecar, mode=0o600, src_dir_fd=claimed_oc_fd)
-                    try:
-                        shm_st = os.lstat("opencode.db-shm", dir_fd=claimed_oc_fd)
-                        if not stat.S_ISREG(shm_st.st_mode):
-                            raise RuntimeError("Refusing non-regular opencode.db-shm sidecar in claimed store")
-                    except FileNotFoundError:
-                        pass
-                finally:
-                    os.close(claimed_oc_fd)
-            except (OSError, RuntimeError) as err:
-                print(f"Error claiming/staging legacy DB for confined migration: {err}", file=sys.stderr)
-                return 1
-
-            mig_preflight_profile = mig_dir / "migrate_preflight.sb"
-            safe_write_text(mig_preflight_profile, build_migration_seatbelt_profile(mig_dir), mode=0o600)
-            mig_env = sandbox_proxy.auth_home_env(mig_dir)
-            mig_env["TMPDIR"] = str(mig_dir / "tmp") + "/"
-            mig_env["PYTHONDONTWRITEBYTECODE"] = "1"
-
-            # 1) Confined preflight inside strict zero-network Seatbelt (isolated copy; claimed store stays untouched)
-            preflight_py = (
-                "import hashlib, json, sqlite3, sys\n"
-                + _MIGRATION_CRED_DIGEST_HELPER
-                + "con = sqlite3.connect(sys.argv[1], timeout=5.0)\n"
-                + "try:\n"
-                + "  print(json.dumps(_compute_cred_state(con)))\n"
-                + "finally:\n"
-                + "  con.close()\n"
-            )
-            pre = subprocess.run(
-                [SANDBOX_EXEC_BIN, "-f", str(mig_preflight_profile), sys.executable, "-B", "-c", preflight_py, str(mig_db)],
-                cwd=str(mig_dir),
-                env=mig_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if pre.returncode != 0:
-                print(f"Error inspecting legacy DATA_HOME database in migration sandbox: {pre.stderr.strip()}", file=sys.stderr)
-                return 1
-            try:
-                pre_info = json.loads(pre.stdout)
-            except ValueError:
-                print("Error: migration preflight did not return valid JSON", file=sys.stderr)
-                return 1
-            if not isinstance(pre_info, dict) or not isinstance(pre_info.get("digest"), str) or not pre_info["digest"]:
-                print("Error: migration preflight returned incomplete state digest", file=sys.stderr)
-                return 1
-            triggers = pre_info.get("triggers") or []
-            if triggers:
-                print(
-                    f"Error: DATA_HOME credential table defines unexpected trigger(s) {triggers}; refusing migration.",
-                    file=sys.stderr,
-                )
-                return 1
-            others = pre_info.get("others") or []
-            if others:
-                print(
-                    f"Error: DATA_HOME credential table contains non-openai integration(s) {others}; "
-                    "refusing unfiltered deletion. Export/remove them explicitly first.",
-                    file=sys.stderr,
-                )
-                return 1
-            expected_digest = pre_info["digest"]
-            openai_count = int(pre_info.get("openai_count") or 0)
-
-            # 1b) Launch ONE unified two-phase confined admission + scrub child (`migrate_scrub.sb`)
-            #     UNCONDITIONALLY (for BOTH 0-row and N-row stores) BEFORE Step 2 and BEFORE mutating
-            #     `.data_home_verified_clean` or `.legacy_scrub_pending`.
-            #     Phase 1 acquires `PRAGMA locking_mode = EXCLUSIVE;` + `BEGIN EXCLUSIVE;`, recovers any
-            #     hot rollback journal, verifies `expected_digest`, checkpoints WAL (`TRUNCATE`), and
-            #     HOLDS `BEGIN EXCLUSIVE;` continuously across Step 2 so no idle pre-claim WAL or
-            #     rollback-journal connection can read/write before Phase 2 scrub.
-            mig_scrub_profile = mig_dir / "migrate_scrub.sb"
-            try:
-                scrub_profile_txt = build_migration_seatbelt_profile(
-                    mig_dir,
-                    writable_db_dir=claimed_oc_dir,
-                    expected_db_dir_id=claimed_oc_id,
-                )
-            except RuntimeError as err:
-                print(f"Error building confined migration scrub profile: {err}", file=sys.stderr)
-                return 1
-            safe_write_text(mig_scrub_profile, scrub_profile_txt, mode=0o600)
-            scrub_py = (
-                "import hashlib, json, os, sqlite3, stat, sys, urllib.parse\n"
-                "from pathlib import Path\n"
-                + _MIGRATION_CRED_DIGEST_HELPER
-                + "oc_dir = Path(sys.argv[1])\n"
-                + "expected_digest = sys.argv[2]\n"
-                + "exp_oc_id = (int(sys.argv[3]), int(sys.argv[4]))\n"
-                + "exp_db_id = (int(sys.argv[5]), int(sys.argv[6]))\n"
-                + "post_verify_path = Path(sys.argv[7])\n"
-                + "o_nofollow = getattr(os, 'O_NOFOLLOW', 0)\n"
-                + "o_dir = getattr(os, 'O_DIRECTORY', 0)\n"
-                + "oc_fd = os.open(str(oc_dir), os.O_RDONLY | o_dir | o_nofollow)\n"
-                + "db_fd = -1\n"
-                + "try:\n"
-                + "  ost = os.fstat(oc_fd)\n"
-                + "  if (ost.st_dev, ost.st_ino) != exp_oc_id:\n"
-                + "    raise RuntimeError(f'claimed store dir identity changed: {(ost.st_dev, ost.st_ino)} != {exp_oc_id}')\n"
-                + "  os.fchdir(oc_fd)\n"
-                + "  db_fd = os.open('opencode.db', os.O_RDONLY | o_nofollow, dir_fd=oc_fd)\n"
-                + "  dst0 = os.fstat(db_fd)\n"
-                + "  if not stat.S_ISREG(dst0.st_mode):\n"
-                + "    raise RuntimeError('opencode.db is not a regular file')\n"
-                + "  if (dst0.st_dev, dst0.st_ino) != exp_db_id:\n"
-                + "    raise RuntimeError(f'opencode.db identity changed: {(dst0.st_dev, dst0.st_ino)} != {exp_db_id}')\n"
-                + "  def _assert_pinned():\n"
-                + "    lst_oc = os.lstat(str(oc_dir))\n"
-                + "    if (lst_oc.st_dev, lst_oc.st_ino) != exp_oc_id:\n"
-                + "      raise RuntimeError(f'claimed store dir path replaced: {(lst_oc.st_dev, lst_oc.st_ino)} != {exp_oc_id}')\n"
-                + "    fst_db = os.fstat(db_fd)\n"
-                + "    if fst_db.st_nlink < 1:\n"
-                + "      raise RuntimeError('pinned opencode.db inode was unlinked during scrub')\n"
-                + "    lst_db = os.lstat('opencode.db', dir_fd=oc_fd)\n"
-                + "    if not stat.S_ISREG(lst_db.st_mode) or (lst_db.st_dev, lst_db.st_ino) != exp_db_id:\n"
-                + "      raise RuntimeError(f'opencode.db replaced during scrub: {(lst_db.st_dev, lst_db.st_ino)} != {exp_db_id}')\n"
-                + "    for sc in ('opencode.db-wal', 'opencode.db-shm', 'opencode.db-journal'):\n"
-                + "      try:\n"
-                + "        sc_st = os.lstat(sc, dir_fd=oc_fd)\n"
-                + "      except FileNotFoundError:\n"
-                + "        continue\n"
-                + "      if not stat.S_ISREG(sc_st.st_mode):\n"
-                + "        raise RuntimeError(f'sidecar {sc} is not a regular file')\n"
-                + "  _assert_pinned()\n"
-                + "  deleted = 0\n"
-                + "  aborted = False\n"
-                + "  con = sqlite3.connect('opencode.db', timeout=1.0, isolation_level=None)\n"
-                + "  try:\n"
-                + "    _assert_pinned()\n"
-                + "    con.execute('PRAGMA secure_delete = ON;')\n"
-                + "    lm = con.execute('PRAGMA locking_mode = EXCLUSIVE;').fetchone()\n"
-                + "    if not lm or str(lm[0]).lower() != 'exclusive':\n"
-                + "      raise RuntimeError(f'failed to acquire EXCLUSIVE locking_mode on claimed store: {lm!r}')\n"
-                + "    # Phase 1a: Pre-checkpoint writable BEGIN EXCLUSIVE enforces quiescence against open\n"
-                + "    #           WAL and rollback-journal holders, recovers any hot rollback -journal,\n"
-                + "    #           and verifies the exact staged credential state digest.\n"
-                + "    con.execute('BEGIN EXCLUSIVE;')\n"
-                + "    try:\n"
-                + "      _assert_pinned()\n"
-                + "      pre_live = _compute_cred_state(con)\n"
-                + "      if pre_live['triggers']:\n"
-                + "        raise RuntimeError(f\"refusing migration: unexpected credential trigger(s) {pre_live['triggers']}\")\n"
-                + "      if pre_live['others']:\n"
-                + "        raise RuntimeError(f\"refusing migration: unexpected credential integration(s) {pre_live['others']}\")\n"
-                + "      if pre_live['digest'] != expected_digest:\n"
-                + "        raise RuntimeError('DATA_HOME credential table changed concurrently after staging; aborting before export/scrub.')\n"
-                + "    finally:\n"
-                + "      if con.in_transaction:\n"
-                + "        con.execute('ROLLBACK;')\n"
-                + "    # Phase 1b: Truncate WAL while quiescent (fails closed if any pre-claim WAL reader exists).\n"
-                + "    ckpt0 = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
-                + "    if ckpt0 is None or int(ckpt0[0]) != 0:\n"
-                + "      raise RuntimeError(f'WAL checkpoint busy during admission (wal_checkpoint={ckpt0!r}); close open DB readers and retry')\n"
-                + "    # Phase 1c: Re-acquire and HOLD BEGIN EXCLUSIVE continuously across parent Step 2\n"
-                + "    #           (export/AUTH_HOME import) so no idle pre-claim connection can intervene.\n"
-                + "    con.execute('BEGIN EXCLUSIVE;')\n"
-                + "    try:\n"
-                + "      _assert_pinned()\n"
-                + "      admit_live = _compute_cred_state(con)\n"
-                + "      if admit_live['triggers']:\n"
-                + "        raise RuntimeError(f\"refusing migration: unexpected credential trigger(s) {admit_live['triggers']}\")\n"
-                + "      if admit_live['others']:\n"
-                + "        raise RuntimeError(f\"refusing migration: unexpected credential integration(s) {admit_live['others']}\")\n"
-                + "      if admit_live['digest'] != expected_digest:\n"
-                + "        raise RuntimeError('DATA_HOME credential table changed concurrently after checkpoint; aborting before export.')\n"
-                + "      print(json.dumps({'phase': 'admitted'}), flush=True)\n"
-                + "      cmd_line = sys.stdin.readline().strip()\n"
-                + "      if cmd_line != 'scrub':\n"
-                + "        aborted = True\n"
-                + "        con.execute('ROLLBACK;')\n"
-                + "      else:\n"
-                + "        # Phase 2: Scrub strictly inside the continuously held BEGIN EXCLUSIVE transaction.\n"
-                + "        _assert_pinned()\n"
-                + "        live = _compute_cred_state(con)\n"
-                + "        if live['triggers']:\n"
-                + "          raise RuntimeError(f\"refusing scrub: unexpected credential trigger(s) {live['triggers']}\")\n"
-                + "        if live['others']:\n"
-                + "          raise RuntimeError(f\"refusing scrub: unexpected credential integration(s) {live['others']}\")\n"
-                + "        if live['digest'] != expected_digest:\n"
-                + "          raise RuntimeError('DATA_HOME credential table changed concurrently before scrub; aborting without deleting.')\n"
-                + "        if live['table_exists']:\n"
-                + "          deleted = con.execute(\"DELETE FROM credential WHERE integration_id = 'openai'\").rowcount\n"
-                + "        con.execute('COMMIT;')\n"
-                + "    except Exception:\n"
-                + "      if con.in_transaction:\n"
-                + "        con.execute('ROLLBACK;')\n"
-                + "      raise\n"
-                + "    if not aborted:\n"
-                + "      con.execute('VACUUM;')\n"
-                + "      ckpt = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
-                + "      if ckpt is None or int(ckpt[0]) != 0:\n"
-                + "        raise RuntimeError(f'WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry')\n"
-                + "      fl = con.execute('PRAGMA freelist_count;').fetchone()\n"
-                + "      if fl is None or int(fl[0]) != 0:\n"
-                + "        raise RuntimeError(f'claimed DB still has {fl!r} freelist page(s) after VACUUM')\n"
-                + "  finally:\n"
-                + "    con.close()\n"
-                + "  if aborted:\n"
-                + "    sys.exit(0)\n"
-                + "  _assert_pinned()\n"
-                + "  for sc_name in ('opencode.db-wal', 'opencode.db-journal'):\n"
-                + "    try:\n"
-                + "      sc_st = os.lstat(sc_name, dir_fd=oc_fd)\n"
-                + "      if not stat.S_ISREG(sc_st.st_mode) or sc_st.st_size > 0:\n"
-                + "        raise RuntimeError(f'{sc_name} still has {sc_st.st_size} bytes or is non-regular after VACUUM/TRUNCATE')\n"
-                + "    except FileNotFoundError:\n"
-                + "      pass\n"
-                + "  # Verify the exact pinned db_fd inode bytes (copied into isolated mig_dir) have 0 credential rows & 0 freelist pages\n"
-                + "  os.lseek(db_fd, 0, os.SEEK_SET)\n"
-                + "  vfd = os.open(str(post_verify_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)\n"
-                + "  try:\n"
-                + "    with os.fdopen(vfd, 'wb') as vfh:\n"
-                + "      vfd = -1\n"
-                + "      while True:\n"
-                + "        chunk = os.read(db_fd, 1024 * 1024)\n"
-                + "        if not chunk:\n"
-                + "          break\n"
-                + "        vfh.write(chunk)\n"
-                + "  finally:\n"
-                + "    if vfd >= 0:\n"
-                + "      os.close(vfd)\n"
-                + "  ro_uri = f\"file:{urllib.parse.quote(str(post_verify_path), safe='/')}?mode=ro\"\n"
-                + "  vcon = sqlite3.connect(ro_uri, uri=True, timeout=5.0)\n"
-                + "  try:\n"
-                + "    vcon.execute('PRAGMA query_only = ON;')\n"
-                + "    vtbl = vcon.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='credential'\").fetchone()\n"
-                + "    rem = int(vcon.execute('SELECT COUNT(*) FROM credential').fetchone()[0]) if vtbl else 0\n"
-                + "    vfl = vcon.execute('PRAGMA freelist_count;').fetchone()\n"
-                + "    vfl_cnt = int(vfl[0]) if vfl else -1\n"
-                + "  finally:\n"
-                + "    vcon.close()\n"
-                + "  _assert_pinned()\n"
-                + "  if rem != 0:\n"
-                + "    raise RuntimeError(f'credential table still contains {rem} row(s) after scrub')\n"
-                + "  if vfl_cnt != 0:\n"
-                + "    raise RuntimeError(f'verified post-scrub DB still contains {vfl_cnt} freelist page(s)')\n"
-                + "  print(json.dumps({'phase': 'scrubbed', 'deleted': deleted, 'remaining': rem}), flush=True)\n"
-                + "finally:\n"
-                + "  if db_fd >= 0:\n"
-                + "    os.close(db_fd)\n"
-                + "  os.close(oc_fd)\n"
-            )
-            post_verify_db = mig_dir / "post_verify.db"
-            scrub_stderr_path = mig_dir / "scrub.stderr.log"
-
-            def _read_scrub_stderr() -> str:
-                try:
-                    return scrub_stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-800:]
-                except OSError:
-                    return ""
-
-            scrub_stderr_fd = os.open(
-                str(scrub_stderr_path),
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
-                0o600,
-            )
-            try:
-                scrub_proc = subprocess.Popen(
-                    [
-                        SANDBOX_EXEC_BIN,
-                        "-f",
-                        str(mig_scrub_profile),
-                        sys.executable,
-                        "-B",
-                        "-c",
-                        scrub_py,
-                        str(claimed_oc_canon),
-                        expected_digest,
-                        str(claimed_oc_id[0]),
-                        str(claimed_oc_id[1]),
-                        str(claimed_db_id[0]),
-                        str(claimed_db_id[1]),
-                        str(post_verify_db),
-                    ],
-                    cwd=str(mig_dir),
-                    env=mig_env,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=scrub_stderr_fd,
-                    start_new_session=True,
-                )
-            finally:
-                os.close(scrub_stderr_fd)
-
-            assert scrub_proc.stdout is not None and scrub_proc.stdin is not None
-            scrub_buf = bytearray()
-            phase1_raw = _read_pipe_line_bounded(scrub_proc.stdout.fileno(), scrub_buf, 15.0)
-            if phase1_raw is None:
-                print(
-                    f"Error: timed out waiting for confined migration admission lock ({_read_scrub_stderr()})",
-                    file=sys.stderr,
-                )
-                return 1
-            if not phase1_raw:
-                try:
-                    scrub_proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    pass
-                print(
-                    f"Error verifying quiescence of claimed DATA_HOME store before export/scrub: {_read_scrub_stderr()}",
-                    file=sys.stderr,
-                )
-                return 1
-            try:
-                phase1_info = json.loads(phase1_raw.decode("utf-8", errors="replace"))
-            except ValueError:
-                print(
-                    f"Error: confined migration admission did not return valid JSON ({_read_scrub_stderr()})",
-                    file=sys.stderr,
-                )
-                return 1
-            if not isinstance(phase1_info, dict) or phase1_info.get("phase") != "admitted":
-                print(
-                    f"Error: confined migration admission returned unexpected phase: {phase1_info!r}",
-                    file=sys.stderr,
-                )
-                return 1
-
-            # 2) Confined `opencode auth export` + `AUTH_HOME` import/verify while `scrub_proc`
-            #    continuously holds `BEGIN EXCLUSIVE` on the exclusively claimed store.
-            if openai_count > 0:
-                mig_port = free_port()
-                mig_pw = secrets.token_hex(24)
-                mig_export_profile = mig_dir / "migrate_export.sb"
-                safe_write_text(
-                    mig_export_profile,
-                    build_migration_seatbelt_profile(mig_dir, server_port=mig_port),
-                    mode=0o600,
-                )
-                export_env = dict(mig_env)
-                export_env["OPENCODE_SERVER_PASSWORD"] = mig_pw
-                srv_stderr_path = mig_dir / "serve.stderr.log"
-                mig_srv: subprocess.Popen[Any] | None = None
-                stderr_fd = os.open(
-                    str(srv_stderr_path),
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
-                    0o600,
-                )
-                try:
-                    try:
-                        mig_srv = subprocess.Popen(
-                            [
-                                SANDBOX_EXEC_BIN,
-                                "-f",
-                                str(mig_export_profile),
-                                OPENCODE_BIN,
-                                "serve",
-                                "--hostname",
-                                "127.0.0.1",
-                                "--port",
-                                str(mig_port),
-                            ],
-                            cwd=str(mig_dir),
-                            env=export_env,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=stderr_fd,
-                            start_new_session=True,
-                        )
-                    finally:
-                        os.close(stderr_fd)
-                    ready = False
-                    deadline = time.monotonic() + 20.0
-                    while time.monotonic() < deadline:
-                        if mig_srv.poll() is not None:
-                            try:
-                                err_tail = srv_stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
-                            except OSError:
-                                err_tail = ""
-                            print(
-                                f"Error: confined migration opencode serve exited early (rc={mig_srv.returncode}): {err_tail}",
-                                file=sys.stderr,
-                            )
-                            return 1
-                        try:
-                            with socket.create_connection(("127.0.0.1", mig_port), timeout=0.25):
-                                ready = True
-                                break
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
                         except OSError:
-                            time.sleep(0.1)
-                    if not ready:
-                        print(f"Error: confined migration server did not become ready on 127.0.0.1:{mig_port}", file=sys.stderr)
-                        return 1
-                    exp = subprocess.run(
-                        [
-                            SANDBOX_EXEC_BIN,
-                            "-f",
-                            str(mig_export_profile),
-                            OPENCODE_BIN,
-                            "auth",
-                            "export",
-                            "--server",
-                            f"http://127.0.0.1:{mig_port}",
-                            "openai",
-                        ],
-                        cwd=str(mig_dir),
-                        env=export_env,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                finally:
-                    if mig_srv is not None:
-                        _stop_process_group(mig_srv)
-                if exp.returncode != 0:
-                    print(f"Error exporting legacy credentials: {exp.stderr.strip()}", file=sys.stderr)
-                    return 1
-                try:
-                    parsed_rows = json.loads(exp.stdout)
-                except ValueError:
-                    print("Error: legacy auth export did not return valid JSON", file=sys.stderr)
-                    return 1
-                if not isinstance(parsed_rows, list) or not all(
-                    isinstance(r, dict) and r.get("integrationID") == "openai" for r in parsed_rows
-                ):
-                    print("Error: legacy auth export returned unexpected credential payload", file=sys.stderr)
-                    return 1
-                if len(parsed_rows) != openai_count:
-                    print(
-                        f"Error: legacy auth export returned {len(parsed_rows)} row(s) but staged DB held {openai_count}; "
-                        "refusing partial migration.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                rows = parsed_rows
-                exp_stdout = exp.stdout
-
-            if not rows:
-                print("No legacy OpenAI credentials found in DATA_HOME.")
-            else:
-                src_by_id: dict[str, dict[str, Any]] = {}
-                for r in rows:
-                    rid = r.get("id")
-                    if not isinstance(rid, str) or not rid or rid in src_by_id or not isinstance(r.get("value"), dict):
-                        print("Error: legacy auth export contained missing/duplicate credential ID or non-dict value", file=sys.stderr)
-                        return 1
-                    src_by_id[rid] = r
-                auth_env = sandbox_proxy.auth_home_env(AUTH_HOME)
-                imp = subprocess.run(
-                    [OPENCODE_BIN, "auth", "import", "--standalone"],
-                    env=auth_env,
-                    input=exp_stdout,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if imp.returncode != 0:
-                    print(f"Error importing credentials into quarantined AUTH_HOME: {imp.stderr.strip()}", file=sys.stderr)
-                    return 1
-                # Verify destination payload in quarantined AUTH_HOME BEFORE authorizing Phase 2 scrub!
-                # OpenCode `auth import` skips pre-existing IDs and exits 0, so a matching ID alone is insufficient.
-                dest_exp = subprocess.run(
-                    [OPENCODE_BIN, "auth", "export", "--standalone", "openai"],
-                    env=auth_env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if dest_exp.returncode != 0:
-                    print(
-                        f"Error verifying imported credentials in quarantined AUTH_HOME: {dest_exp.stderr.strip()}",
-                        file=sys.stderr,
-                    )
-                    return 1
-                try:
-                    dest_rows = json.loads(dest_exp.stdout)
-                except ValueError:
-                    print("Error: AUTH_HOME verification export did not return valid JSON", file=sys.stderr)
-                    return 1
-                if not isinstance(dest_rows, list):
-                    print("Error: AUTH_HOME verification export returned non-list payload", file=sys.stderr)
-                    return 1
-                dest_by_id = {
-                    r.get("id"): r
-                    for r in dest_rows
-                    if isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("id")
-                }
-                mismatched_ids: list[str] = []
-                for rid, src_row in src_by_id.items():
-                    dst_row = dest_by_id.get(rid)
-                    if (
-                        dst_row is None
-                        or dst_row.get("integrationID") != "openai"
-                        or dst_row.get("value") != src_row.get("value")
-                    ):
-                        mismatched_ids.append(rid)
-                if mismatched_ids:
-                    print(
-                        f"Error: quarantined AUTH_HOME payload verification failed for credential ID(s) {mismatched_ids} "
-                        "(pre-existing ID skipped by opencode auth import with a different value, or missing after import). "
-                        "Refusing to scrub DATA_HOME; resolve the conflicting credential in AUTH_HOME and re-run.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                print(f"Migrated and verified {len(rows)} credential(s) in quarantined AUTH_HOME ({AUTH_HOME}).")
-
-            # 3) Authorize Phase 2 scrub ONLY AFTER Phase 1 holds BEGIN EXCLUSIVE and Step 2 (if any) succeeded!
-            DATA_HOME_VERIFIED_CLEAN_FILE.unlink(missing_ok=True)
-            safe_write_text(LEGACY_SCRUB_PENDING_FILE, "pending\n", mode=0o600)
-            try:
-                scrub_proc.stdin.write(b"scrub\n")
-                scrub_proc.stdin.flush()
-                scrub_proc.stdin.close()
-            except OSError as err:
-                print(
-                    f"Error authorizing confined migration scrub: {err} ({_read_scrub_stderr()})",
-                    file=sys.stderr,
-                )
-                return 1
-            phase2_raw = _read_pipe_line_bounded(scrub_proc.stdout.fileno(), scrub_buf, 30.0)
-            if phase2_raw is None:
-                print(
-                    f"Error: timed out waiting for confined migration scrub completion ({_read_scrub_stderr()})",
-                    file=sys.stderr,
-                )
-                return 1
-            try:
-                scrub_proc.wait(timeout=15.0)
-            except subprocess.TimeoutExpired:
-                print(
-                    f"Error: confined migration scrub child did not exit cleanly ({_read_scrub_stderr()})",
-                    file=sys.stderr,
-                )
-                return 1
-            try:
-                scrub_proc.stdout.close()
-            except OSError:
-                pass
-            scrub_rc = scrub_proc.returncode
-            scrub_proc = None
-            if scrub_rc != 0:
-                print(f"Error scrubbing credentials from DATA_HOME: {_read_scrub_stderr()}", file=sys.stderr)
-                return 1
-            try:
-                scrub_info = json.loads(phase2_raw.decode("utf-8", errors="replace"))
-            except ValueError:
-                print("Error: confined migration scrub did not return valid JSON", file=sys.stderr)
-                return 1
-            if (
-                not isinstance(scrub_info, dict)
-                or scrub_info.get("phase") != "scrubbed"
-                or int(scrub_info.get("remaining", -1)) != 0
-            ):
-                print(f"Error: confined migration scrub reported residual rows: {scrub_info!r}", file=sys.stderr)
-                return 1
-
-            # 4) Verify exclusively held generation inside claim_dir, then atomically publish back via RENAME_EXCL
-            try:
-                _open_validated_claimed_store_dir(claimed_oc_dir, expected_id=claimed_oc_id)
-                oc_fd_chk = os.open("opencode", os.O_RDONLY | o_directory | o_nofollow, dir_fd=claim_fd)
-                try:
-                    if (os.fstat(oc_fd_chk).st_dev, os.fstat(oc_fd_chk).st_ino) != claimed_oc_id:
-                        raise RuntimeError("claimed store dir identity changed before publish")
-                    db_fd_chk = os.open("opencode.db", os.O_RDONLY | o_nofollow, dir_fd=oc_fd_chk)
-                    try:
-                        db_st_chk = os.fstat(db_fd_chk)
-                        if not stat.S_ISREG(db_st_chk.st_mode) or (db_st_chk.st_dev, db_st_chk.st_ino) != claimed_db_id:
-                            raise RuntimeError("claimed opencode.db generation changed before publish")
-                    finally:
-                        os.close(db_fd_chk)
-                    for sc_name in ("opencode.db-wal", "opencode.db-journal"):
-                        try:
-                            sc_st = os.lstat(sc_name, dir_fd=oc_fd_chk)
-                            if not stat.S_ISREG(sc_st.st_mode) or sc_st.st_size > 0:
-                                raise RuntimeError(f"claimed {sc_name} is symlink or non-empty before publish")
-                        except FileNotFoundError:
                             pass
-                finally:
-                    os.close(oc_fd_chk)
-                cur_data_st = os.lstat(str(DATA_HOME))
-                if (cur_data_st.st_dev, cur_data_st.st_ino) != data_id:
-                    raise RuntimeError("DATA_HOME directory identity changed during migration")
-                cur_claim_st = os.lstat(str(claim_dir))
-                if (cur_claim_st.st_dev, cur_claim_st.st_ino) != claim_dir_id:
-                    raise RuntimeError("claim directory identity changed during migration")
-                _renameat_excl(claim_fd, "opencode", data_fd, "opencode")
-                published = True
-            except FileExistsError:
-                publish_conflict = True
-                print(
-                    f"Error: DATA_HOME/opencode was recreated concurrently while migration held the exclusively claimed "
-                    f"store at {claimed_oc_dir}; refusing to clobber or mark clean. Inspect and resolve before retrying.",
-                    file=sys.stderr,
-                )
-                return 1
-            except (OSError, RuntimeError) as err:
-                publish_conflict = True
-                print(f"Error publishing scrubbed store generation back to DATA_HOME: {err}", file=sys.stderr)
-                return 1
+                        lock_acquired = False
+                    os.close(lock_fd)
+                    lock_fd = -1
+                lock_released = True
 
+        try:
             try:
-                claim_dir.rmdir()
-            except OSError:
-                pass
-
-            try:
-                oc_canon_post, _post_oc_id = _open_validated_data_home_subdir(oc_dir, expected_id=claimed_oc_id)
-                oc_fd_post = os.open(str(oc_canon_post), os.O_RDONLY | o_directory | o_nofollow)
-                try:
-                    if (os.fstat(oc_fd_post).st_dev, os.fstat(oc_fd_post).st_ino) != claimed_oc_id:
-                        raise RuntimeError("DATA_HOME/opencode directory changed after publish")
-                    db_fd_post = os.open("opencode.db", os.O_RDONLY | o_nofollow, dir_fd=oc_fd_post)
+                with _defer_termination_signals():
                     try:
-                        db_st_post = os.fstat(db_fd_post)
-                        if not stat.S_ISREG(db_st_post.st_mode) or (db_st_post.st_dev, db_st_post.st_ino) != claimed_db_id:
-                            raise RuntimeError("DATA_HOME/opencode/opencode.db generation changed after publish")
-                    finally:
-                        os.close(db_fd_post)
-                    for sc_name in ("opencode.db-wal", "opencode.db-journal"):
-                        try:
-                            sc_st_post = os.lstat(sc_name, dir_fd=oc_fd_post)
-                            if not stat.S_ISREG(sc_st_post.st_mode) or sc_st_post.st_size > 0:
-                                raise RuntimeError(f"DATA_HOME {sc_name} is symlink or non-empty after publish")
-                        except FileNotFoundError:
-                            pass
-                finally:
-                    os.close(oc_fd_post)
-            except (OSError, RuntimeError) as err:
-                print(f"Error verifying published store generation in DATA_HOME: {err}", file=sys.stderr)
-                return 1
+                        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
+                    except OSError as err:
+                        print(f"Error opening migration lock file {lock_path}: {err}", file=sys.stderr)
+                        return 1
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lock_acquired = True
+                    except BlockingIOError:
+                        print(
+                            "Error: another `auth migrate-legacy` process or active sandbox session is already running "
+                            "(HOST_STATE_DIR/.migrate.lock is held).",
+                            file=sys.stderr,
+                        )
+                        return 1
 
-            LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
-            safe_write_text(
-                DATA_HOME_VERIFIED_CLEAN_FILE,
-                f"scrubbed:{claimed_oc_id[0]}:{claimed_oc_id[1]}:{claimed_db_id[0]}:{claimed_db_id[1]}\n",
-                mode=0o600,
-            )
-            deleted = int(scrub_info.get("deleted", 0))
-            print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
-            return 0
-        finally:
-            # Always stop/reap the confined scrub child BEFORE restoring `claimed_oc_dir` or removing `mig_dir`
-            # so no open DB handle survives rollback.
-            _cleanup_scrub_proc()
-            if claimed and not published and not publish_conflict:
-                try:
-                    cur_data_st = os.lstat(str(DATA_HOME))
-                    if data_fd >= 0 and claim_fd >= 0 and (cur_data_st.st_dev, cur_data_st.st_ino) == data_id:
-                        _renameat_excl(claim_fd, "opencode", data_fd, "opencode")
-                        if claim_dir is not None:
+                if _has_pending_migration_claims():
+                    print(
+                        f"Error: a previously claimed DATA_HOME store remains under {claim_root}; "
+                        "inspect and resolve it before re-running `auth migrate-legacy`.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                # Reap any empty stale reservation directories (left by a pre-move crash) while holding LOCK_EX
+                if claim_root.is_dir() and not claim_root.is_symlink():
+                    for stale in list(claim_root.iterdir()):
+                        if not stale.is_symlink() and stale.is_dir():
+                            try:
+                                stale.rmdir()
+                            except OSError:
+                                pass
+
+                oc_dir = DATA_HOME / "opencode"
+                db = oc_dir / "opencode.db"
+                wal = Path(f"{db}-wal")
+                shm = Path(f"{db}-shm")
+                jrn = Path(f"{db}-journal")
+
+                def _validate_live_store_paths() -> str | None:
+                    if DATA_HOME.is_symlink() or oc_dir.is_symlink() or any(p.is_symlink() for p in (db, wal, shm, jrn)):
+                        return "refusing legacy auth migration because DATA_HOME/opencode or opencode.db/sidecar is a symlink."
+                    if oc_dir.exists() and not oc_dir.is_dir():
+                        return f"{oc_dir} is not a directory."
+                    for target in (db, wal, shm, jrn):
+                        if target.exists():
+                            try:
+                                if not stat.S_ISREG(os.lstat(target).st_mode):
+                                    return f"{target} is not a regular file."
+                            except OSError as err:
+                                return f"inspecting {target}: {err}"
+                    return None
+
+                path_err = _validate_live_store_paths()
+                if path_err is not None:
+                    print(f"Error: {path_err}", file=sys.stderr)
+                    return 1
+
+                # Verified-empty store fast path: zero subprocesses launched against absent DB
+                if not db.exists():
+                    if wal.exists() or jrn.exists():
+                        print(
+                            f"Error: orphaned WAL/journal exists without DB under {oc_dir}; remove it before proceeding.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    with _defer_termination_signals():
+                        LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
+                        safe_write_text(DATA_HOME_VERIFIED_CLEAN_FILE, "empty\n", mode=0o600)
+                    print("No legacy OpenAI credentials found in DATA_HOME (store absent).")
+                    return 0
+
+                if not Path(SANDBOX_EXEC_BIN).is_file():
+                    print(f"Error: required macOS Seatbelt binary missing: {SANDBOX_EXEC_BIN}", file=sys.stderr)
+                    return 1
+                if not Path(OPENCODE_BIN).is_file():
+                    print(f"Error: OpenCode binary not found: {OPENCODE_BIN}", file=sys.stderr)
+                    return 1
+
+                tok = f"{os.getpid()}_{secrets.token_hex(6)}"
+                claim_dir: Path | None = None
+                mig_dir: Path | None = None
+                claimed_oc_dir: Path | None = None
+
+                data_fd = -1
+                claim_fd = -1
+                data_id: tuple[int, int] | None = None
+                claim_dir_id: tuple[int, int] | None = None
+                claimed = False
+                published = False
+                publish_conflict = False
+                exp_stdout = "[]"
+                rows: list[Any] = []
+                scrub_proc: subprocess.Popen[Any] | None = None
+                mig_cleanup_done = False
+
+                def _cleanup_scrub_proc() -> None:
+                    nonlocal scrub_proc
+                    with _defer_termination_signals():
+                        sp = scrub_proc
+                        if sp is None:
+                            return
+                        if sp.stdin is not None:
+                            try:
+                                sp.stdin.write(b"abort\n")
+                                sp.stdin.flush()
+                            except (OSError, ValueError):
+                                pass
+                            try:
+                                sp.stdin.close()
+                            except OSError:
+                                pass
+                        if sp.poll() is None:
+                            try:
+                                sp.wait(timeout=5.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        if sp.poll() is None or _pgid_alive(getattr(sp, "pid", 0) or 0):
+                            _stop_process_group(sp)
+                        if sp.stdout is not None:
+                            try:
+                                sp.stdout.close()
+                            except OSError:
+                                pass
+                        scrub_proc = None
+
+                def _cleanup_migration_claim() -> None:
+                    nonlocal claim_fd, data_fd, claimed, mig_dir, mig_cleanup_done
+                    with _defer_termination_signals():
+                        # Always stop/reap the confined scrub child BEFORE restoring `claimed_oc_dir` or removing
+                        # `mig_dir` so no open DB handle survives rollback.
+                        _cleanup_scrub_proc()
+                        if claimed and not published and not publish_conflict:
+                            try:
+                                cur_data_st = os.lstat(str(DATA_HOME))
+                                if data_fd >= 0 and claim_fd >= 0 and (cur_data_st.st_dev, cur_data_st.st_ino) == data_id:
+                                    _renameat_excl(claim_fd, "opencode", data_fd, "opencode")
+                                    claimed = False
+                                    if claim_dir is not None:
+                                        try:
+                                            claim_dir.rmdir()
+                                        except OSError:
+                                            pass
+                                else:
+                                    raise RuntimeError("DATA_HOME identity changed before rollback")
+                            except (OSError, RuntimeError) as restore_err:
+                                DATA_HOME_VERIFIED_CLEAN_FILE.unlink(missing_ok=True)
+                                safe_write_text(LEGACY_SCRUB_PENDING_FILE, "pending\n", mode=0o600)
+                                print(
+                                    f"Warning: could not restore claimed store from {claimed_oc_dir} to {oc_dir} ({restore_err}); "
+                                    f"preserving claimed store under {claim_dir}.",
+                                    file=sys.stderr,
+                                )
+                        elif not claimed and claim_dir is not None:
                             try:
                                 claim_dir.rmdir()
                             except OSError:
                                 pass
-                    else:
-                        raise RuntimeError("DATA_HOME identity changed before rollback")
-                except (OSError, RuntimeError) as restore_err:
-                    DATA_HOME_VERIFIED_CLEAN_FILE.unlink(missing_ok=True)
-                    safe_write_text(LEGACY_SCRUB_PENDING_FILE, "pending\n", mode=0o600)
-                    print(
-                        f"Warning: could not restore claimed store from {claimed_oc_dir} to {oc_dir} ({restore_err}); "
-                        f"preserving claimed store under {claim_dir}.",
-                        file=sys.stderr,
-                    )
-            elif not claimed and claim_dir is not None:
+                        if claim_fd >= 0:
+                            os.close(claim_fd)
+                            claim_fd = -1
+                        if data_fd >= 0:
+                            os.close(data_fd)
+                            data_fd = -1
+                        if mig_dir is not None:
+                            shutil.rmtree(mig_dir, ignore_errors=True)
+                            mig_dir = None
+                        mig_cleanup_done = True
+
                 try:
-                    claim_dir.rmdir()
-                except OSError:
-                    pass
-            if claim_fd >= 0:
-                os.close(claim_fd)
-            if data_fd >= 0:
-                os.close(data_fd)
-            if mig_dir is not None:
-                shutil.rmtree(mig_dir, ignore_errors=True)
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(lock_fd)
+                    try:
+                        # 0) Allocate staging dir BEFORE creating any claim reservation, strictly inside try/finally
+                        #    so any pre-move allocation failure (e.g., ENOSPC) leaves DATA_HOME, launch, and retry intact!
+                        try:
+                            with _defer_termination_signals():
+                                mig_root.mkdir(parents=True, exist_ok=True)
+                                os.chmod(mig_root, 0o700)
+                                mig_dir = mig_root / f"mig_{tok}"
+                                os.mkdir(mig_dir, 0o700)
+                                for sub in ("home", "data/opencode", "state", "cache", "config/opencode", "tmp"):
+                                    (mig_dir / sub).mkdir(parents=True, exist_ok=True)
+                                mig_db = mig_dir / "data" / "opencode" / "opencode.db"
+
+                                # Exclusively claim DATA_HOME/opencode into 0700 Rule-3-quarantined HOST_STATE_DIR/migrate-claim/
+                                data_fd = os.open(str(DATA_HOME), os.O_RDONLY | o_directory | o_nofollow)
+                                data_st = os.fstat(data_fd)
+                                data_id = (data_st.st_dev, data_st.st_ino)
+                                pre_oc_st = os.lstat("opencode", dir_fd=data_fd)
+                                if not stat.S_ISDIR(pre_oc_st.st_mode):
+                                    raise RuntimeError(f"DATA_HOME/opencode is not a directory: {oc_dir}")
+
+                                claim_root.mkdir(parents=True, exist_ok=True)
+                                os.chmod(claim_root, 0o700)
+                                claim_dir = claim_root / f"claim_{tok}"
+                                os.mkdir(claim_dir, 0o700)
+                                claimed_oc_dir = claim_dir / "opencode"
+                                claim_fd = os.open(str(claim_dir), os.O_RDONLY | o_directory | o_nofollow)
+                                claim_st = os.fstat(claim_fd)
+                                claim_dir_id = (claim_st.st_dev, claim_st.st_ino)
+
+                                _renameat_excl(data_fd, "opencode", claim_fd, "opencode")
+                                claimed = True
+                            post_claim_st = os.lstat("opencode", dir_fd=claim_fd)
+                            if not stat.S_ISDIR(post_claim_st.st_mode):
+                                raise RuntimeError("DATA_HOME/opencode became a symlink/non-directory during claim")
+                            claimed_oc_fd = os.open("opencode", os.O_RDONLY | o_directory | o_nofollow, dir_fd=claim_fd)
+                            try:
+                                claimed_oc_st = os.fstat(claimed_oc_fd)
+                                claimed_oc_id = (claimed_oc_st.st_dev, claimed_oc_st.st_ino)
+                                claimed_oc_canon, _ = _open_validated_claimed_store_dir(
+                                    claimed_oc_dir,
+                                    expected_id=claimed_oc_id,
+                                )
+                                claimed_db_id = _copy_regular_nofollow("opencode.db", mig_db, mode=0o600, src_dir_fd=claimed_oc_fd)
+                                for sidecar_name, dst_sidecar in (
+                                    ("opencode.db-wal", Path(f"{mig_db}-wal")),
+                                    ("opencode.db-journal", Path(f"{mig_db}-journal")),
+                                ):
+                                    try:
+                                        sc_st = os.lstat(sidecar_name, dir_fd=claimed_oc_fd)
+                                    except FileNotFoundError:
+                                        continue
+                                    if not stat.S_ISREG(sc_st.st_mode):
+                                        raise RuntimeError(f"Refusing non-regular sidecar in claimed store: {sidecar_name}")
+                                    _copy_regular_nofollow(sidecar_name, dst_sidecar, mode=0o600, src_dir_fd=claimed_oc_fd)
+                                try:
+                                    shm_st = os.lstat("opencode.db-shm", dir_fd=claimed_oc_fd)
+                                    if not stat.S_ISREG(shm_st.st_mode):
+                                        raise RuntimeError("Refusing non-regular opencode.db-shm sidecar in claimed store")
+                                except FileNotFoundError:
+                                    pass
+                            finally:
+                                os.close(claimed_oc_fd)
+                        except (OSError, RuntimeError) as err:
+                            print(f"Error claiming/staging legacy DB for confined migration: {err}", file=sys.stderr)
+                            return 1
+
+                        mig_preflight_profile = mig_dir / "migrate_preflight.sb"
+                        safe_write_text(mig_preflight_profile, build_migration_seatbelt_profile(mig_dir), mode=0o600)
+                        mig_env = sandbox_proxy.auth_home_env(mig_dir)
+                        mig_env["TMPDIR"] = str(mig_dir / "tmp") + "/"
+                        mig_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+                        # 1) Confined preflight inside strict zero-network Seatbelt (isolated copy; claimed store stays untouched)
+                        preflight_py = (
+                            "import hashlib, json, sqlite3, sys\n"
+                            + _MIGRATION_CRED_DIGEST_HELPER
+                            + "con = sqlite3.connect(sys.argv[1], timeout=5.0)\n"
+                            + "try:\n"
+                            + "  print(json.dumps(_compute_cred_state(con)))\n"
+                            + "finally:\n"
+                            + "  con.close()\n"
+                        )
+                        pre = subprocess.run(
+                            [SANDBOX_EXEC_BIN, "-f", str(mig_preflight_profile), sys.executable, "-B", "-c", preflight_py, str(mig_db)],
+                            cwd=str(mig_dir),
+                            env=mig_env,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        if pre.returncode != 0:
+                            print(f"Error inspecting legacy DATA_HOME database in migration sandbox: {pre.stderr.strip()}", file=sys.stderr)
+                            return 1
+                        try:
+                            pre_info = json.loads(pre.stdout)
+                        except ValueError:
+                            print("Error: migration preflight did not return valid JSON", file=sys.stderr)
+                            return 1
+                        if not isinstance(pre_info, dict) or not isinstance(pre_info.get("digest"), str) or not pre_info["digest"]:
+                            print("Error: migration preflight returned incomplete state digest", file=sys.stderr)
+                            return 1
+                        triggers = pre_info.get("triggers") or []
+                        if triggers:
+                            print(
+                                f"Error: DATA_HOME credential table defines unexpected trigger(s) {triggers}; refusing migration.",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        others = pre_info.get("others") or []
+                        if others:
+                            print(
+                                f"Error: DATA_HOME credential table contains non-openai integration(s) {others}; "
+                                "refusing unfiltered deletion. Export/remove them explicitly first.",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        expected_digest = pre_info["digest"]
+                        openai_count = int(pre_info.get("openai_count") or 0)
+
+                        # 1b) Launch ONE unified two-phase confined admission + scrub child (`migrate_scrub.sb`)
+                        #     UNCONDITIONALLY (for BOTH 0-row and N-row stores) BEFORE Step 2 and BEFORE mutating
+                        #     `.data_home_verified_clean` or `.legacy_scrub_pending`.
+                        #     Phase 1 acquires `PRAGMA locking_mode = EXCLUSIVE;` + `BEGIN EXCLUSIVE;`, recovers any
+                        #     hot rollback journal, verifies `expected_digest`, checkpoints WAL (`TRUNCATE`), and
+                        #     HOLDS `BEGIN EXCLUSIVE;` continuously across Step 2 so no idle pre-claim WAL or
+                        #     rollback-journal connection can read/write before Phase 2 scrub.
+                        mig_scrub_profile = mig_dir / "migrate_scrub.sb"
+                        try:
+                            scrub_profile_txt = build_migration_seatbelt_profile(
+                                mig_dir,
+                                writable_db_dir=claimed_oc_dir,
+                                expected_db_dir_id=claimed_oc_id,
+                            )
+                        except RuntimeError as err:
+                            print(f"Error building confined migration scrub profile: {err}", file=sys.stderr)
+                            return 1
+                        safe_write_text(mig_scrub_profile, scrub_profile_txt, mode=0o600)
+                        scrub_py = (
+                            "import hashlib, json, os, sqlite3, stat, sys, urllib.parse\n"
+                            "from pathlib import Path\n"
+                            + _MIGRATION_CRED_DIGEST_HELPER
+                            + "oc_dir = Path(sys.argv[1])\n"
+                            + "expected_digest = sys.argv[2]\n"
+                            + "exp_oc_id = (int(sys.argv[3]), int(sys.argv[4]))\n"
+                            + "exp_db_id = (int(sys.argv[5]), int(sys.argv[6]))\n"
+                            + "post_verify_path = Path(sys.argv[7])\n"
+                            + "o_nofollow = getattr(os, 'O_NOFOLLOW', 0)\n"
+                            + "o_dir = getattr(os, 'O_DIRECTORY', 0)\n"
+                            + "oc_fd = os.open(str(oc_dir), os.O_RDONLY | o_dir | o_nofollow)\n"
+                            + "db_fd = -1\n"
+                            + "try:\n"
+                            + "  ost = os.fstat(oc_fd)\n"
+                            + "  if (ost.st_dev, ost.st_ino) != exp_oc_id:\n"
+                            + "    raise RuntimeError(f'claimed store dir identity changed: {(ost.st_dev, ost.st_ino)} != {exp_oc_id}')\n"
+                            + "  os.fchdir(oc_fd)\n"
+                            + "  db_fd = os.open('opencode.db', os.O_RDONLY | o_nofollow, dir_fd=oc_fd)\n"
+                            + "  dst0 = os.fstat(db_fd)\n"
+                            + "  if not stat.S_ISREG(dst0.st_mode):\n"
+                            + "    raise RuntimeError('opencode.db is not a regular file')\n"
+                            + "  if (dst0.st_dev, dst0.st_ino) != exp_db_id:\n"
+                            + "    raise RuntimeError(f'opencode.db identity changed: {(dst0.st_dev, dst0.st_ino)} != {exp_db_id}')\n"
+                            + "  def _assert_pinned():\n"
+                            + "    lst_oc = os.lstat(str(oc_dir))\n"
+                            + "    if (lst_oc.st_dev, lst_oc.st_ino) != exp_oc_id:\n"
+                            + "      raise RuntimeError(f'claimed store dir path replaced: {(lst_oc.st_dev, lst_oc.st_ino)} != {exp_oc_id}')\n"
+                            + "    fst_db = os.fstat(db_fd)\n"
+                            + "    if fst_db.st_nlink < 1:\n"
+                            + "      raise RuntimeError('pinned opencode.db inode was unlinked during scrub')\n"
+                            + "    lst_db = os.lstat('opencode.db', dir_fd=oc_fd)\n"
+                            + "    if not stat.S_ISREG(lst_db.st_mode) or (lst_db.st_dev, lst_db.st_ino) != exp_db_id:\n"
+                            + "      raise RuntimeError(f'opencode.db replaced during scrub: {(lst_db.st_dev, lst_db.st_ino)} != {exp_db_id}')\n"
+                            + "    for sc in ('opencode.db-wal', 'opencode.db-shm', 'opencode.db-journal'):\n"
+                            + "      try:\n"
+                            + "        sc_st = os.lstat(sc, dir_fd=oc_fd)\n"
+                            + "      except FileNotFoundError:\n"
+                            + "        continue\n"
+                            + "      if not stat.S_ISREG(sc_st.st_mode):\n"
+                            + "        raise RuntimeError(f'sidecar {sc} is not a regular file')\n"
+                            + "  _assert_pinned()\n"
+                            + "  deleted = 0\n"
+                            + "  aborted = False\n"
+                            + "  con = sqlite3.connect('opencode.db', timeout=1.0, isolation_level=None)\n"
+                            + "  try:\n"
+                            + "    _assert_pinned()\n"
+                            + "    con.execute('PRAGMA secure_delete = ON;')\n"
+                            + "    lm = con.execute('PRAGMA locking_mode = EXCLUSIVE;').fetchone()\n"
+                            + "    if not lm or str(lm[0]).lower() != 'exclusive':\n"
+                            + "      raise RuntimeError(f'failed to acquire EXCLUSIVE locking_mode on claimed store: {lm!r}')\n"
+                            + "    # Phase 1a: Pre-checkpoint writable BEGIN EXCLUSIVE enforces quiescence against open\n"
+                            + "    #           WAL and rollback-journal holders, recovers any hot rollback -journal,\n"
+                            + "    #           and verifies the exact staged credential state digest.\n"
+                            + "    con.execute('BEGIN EXCLUSIVE;')\n"
+                            + "    try:\n"
+                            + "      _assert_pinned()\n"
+                            + "      pre_live = _compute_cred_state(con)\n"
+                            + "      if pre_live['triggers']:\n"
+                            + "        raise RuntimeError(f\"refusing migration: unexpected credential trigger(s) {pre_live['triggers']}\")\n"
+                            + "      if pre_live['others']:\n"
+                            + "        raise RuntimeError(f\"refusing migration: unexpected credential integration(s) {pre_live['others']}\")\n"
+                            + "      if pre_live['digest'] != expected_digest:\n"
+                            + "        raise RuntimeError('DATA_HOME credential table changed concurrently after staging; aborting before export/scrub.')\n"
+                            + "    finally:\n"
+                            + "      if con.in_transaction:\n"
+                            + "        con.execute('ROLLBACK;')\n"
+                            + "    # Phase 1b: Truncate WAL while quiescent (fails closed if any pre-claim WAL reader exists).\n"
+                            + "    ckpt0 = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
+                            + "    if ckpt0 is None or int(ckpt0[0]) != 0:\n"
+                            + "      raise RuntimeError(f'WAL checkpoint busy during admission (wal_checkpoint={ckpt0!r}); close open DB readers and retry')\n"
+                            + "    # Phase 1c: Re-acquire and HOLD BEGIN EXCLUSIVE continuously across parent Step 2\n"
+                            + "    #           (export/AUTH_HOME import) so no idle pre-claim connection can intervene.\n"
+                            + "    con.execute('BEGIN EXCLUSIVE;')\n"
+                            + "    try:\n"
+                            + "      _assert_pinned()\n"
+                            + "      admit_live = _compute_cred_state(con)\n"
+                            + "      if admit_live['triggers']:\n"
+                            + "        raise RuntimeError(f\"refusing migration: unexpected credential trigger(s) {admit_live['triggers']}\")\n"
+                            + "      if admit_live['others']:\n"
+                            + "        raise RuntimeError(f\"refusing migration: unexpected credential integration(s) {admit_live['others']}\")\n"
+                            + "      if admit_live['digest'] != expected_digest:\n"
+                            + "        raise RuntimeError('DATA_HOME credential table changed concurrently after checkpoint; aborting before export.')\n"
+                            + "      print(json.dumps({'phase': 'admitted'}), flush=True)\n"
+                            + "      cmd_line = sys.stdin.readline().strip()\n"
+                            + "      if cmd_line != 'scrub':\n"
+                            + "        aborted = True\n"
+                            + "        con.execute('ROLLBACK;')\n"
+                            + "      else:\n"
+                            + "        # Phase 2: Scrub strictly inside the continuously held BEGIN EXCLUSIVE transaction.\n"
+                            + "        _assert_pinned()\n"
+                            + "        live = _compute_cred_state(con)\n"
+                            + "        if live['triggers']:\n"
+                            + "          raise RuntimeError(f\"refusing scrub: unexpected credential trigger(s) {live['triggers']}\")\n"
+                            + "        if live['others']:\n"
+                            + "          raise RuntimeError(f\"refusing scrub: unexpected credential integration(s) {live['others']}\")\n"
+                            + "        if live['digest'] != expected_digest:\n"
+                            + "          raise RuntimeError('DATA_HOME credential table changed concurrently before scrub; aborting without deleting.')\n"
+                            + "        if live['table_exists']:\n"
+                            + "          deleted = con.execute(\"DELETE FROM credential WHERE integration_id = 'openai'\").rowcount\n"
+                            + "        con.execute('COMMIT;')\n"
+                            + "    except Exception:\n"
+                            + "      if con.in_transaction:\n"
+                            + "        con.execute('ROLLBACK;')\n"
+                            + "      raise\n"
+                            + "    if not aborted:\n"
+                            + "      con.execute('VACUUM;')\n"
+                            + "      ckpt = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
+                            + "      if ckpt is None or int(ckpt[0]) != 0:\n"
+                            + "        raise RuntimeError(f'WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry')\n"
+                            + "      fl = con.execute('PRAGMA freelist_count;').fetchone()\n"
+                            + "      if fl is None or int(fl[0]) != 0:\n"
+                            + "        raise RuntimeError(f'claimed DB still has {fl!r} freelist page(s) after VACUUM')\n"
+                            + "  finally:\n"
+                            + "    con.close()\n"
+                            + "  if aborted:\n"
+                            + "    sys.exit(0)\n"
+                            + "  _assert_pinned()\n"
+                            + "  for sc_name in ('opencode.db-wal', 'opencode.db-journal'):\n"
+                            + "    try:\n"
+                            + "      sc_st = os.lstat(sc_name, dir_fd=oc_fd)\n"
+                            + "      if not stat.S_ISREG(sc_st.st_mode) or sc_st.st_size > 0:\n"
+                            + "        raise RuntimeError(f'{sc_name} still has {sc_st.st_size} bytes or is non-regular after VACUUM/TRUNCATE')\n"
+                            + "    except FileNotFoundError:\n"
+                            + "      pass\n"
+                            + "  # Verify the exact pinned db_fd inode bytes (copied into isolated mig_dir) have 0 credential rows & 0 freelist pages\n"
+                            + "  os.lseek(db_fd, 0, os.SEEK_SET)\n"
+                            + "  vfd = os.open(str(post_verify_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)\n"
+                            + "  try:\n"
+                            + "    with os.fdopen(vfd, 'wb') as vfh:\n"
+                            + "      vfd = -1\n"
+                            + "      while True:\n"
+                            + "        chunk = os.read(db_fd, 1024 * 1024)\n"
+                            + "        if not chunk:\n"
+                            + "          break\n"
+                            + "        vfh.write(chunk)\n"
+                            + "  finally:\n"
+                            + "    if vfd >= 0:\n"
+                            + "      os.close(vfd)\n"
+                            + "  ro_uri = f\"file:{urllib.parse.quote(str(post_verify_path), safe='/')}?mode=ro\"\n"
+                            + "  vcon = sqlite3.connect(ro_uri, uri=True, timeout=5.0)\n"
+                            + "  try:\n"
+                            + "    vcon.execute('PRAGMA query_only = ON;')\n"
+                            + "    vtbl = vcon.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='credential'\").fetchone()\n"
+                            + "    rem = int(vcon.execute('SELECT COUNT(*) FROM credential').fetchone()[0]) if vtbl else 0\n"
+                            + "    vfl = vcon.execute('PRAGMA freelist_count;').fetchone()\n"
+                            + "    vfl_cnt = int(vfl[0]) if vfl else -1\n"
+                            + "  finally:\n"
+                            + "    vcon.close()\n"
+                            + "  _assert_pinned()\n"
+                            + "  if rem != 0:\n"
+                            + "    raise RuntimeError(f'credential table still contains {rem} row(s) after scrub')\n"
+                            + "  if vfl_cnt != 0:\n"
+                            + "    raise RuntimeError(f'verified post-scrub DB still contains {vfl_cnt} freelist page(s)')\n"
+                            + "  print(json.dumps({'phase': 'scrubbed', 'deleted': deleted, 'remaining': rem}), flush=True)\n"
+                            + "finally:\n"
+                            + "  if db_fd >= 0:\n"
+                            + "    os.close(db_fd)\n"
+                            + "  os.close(oc_fd)\n"
+                        )
+                        post_verify_db = mig_dir / "post_verify.db"
+                        scrub_stderr_path = mig_dir / "scrub.stderr.log"
+
+                        def _read_scrub_stderr() -> str:
+                            try:
+                                return scrub_stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-800:]
+                            except OSError:
+                                return ""
+
+                        scrub_stderr_fd = -1
+                        with _defer_termination_signals():
+                            try:
+                                scrub_stderr_fd = os.open(
+                                    str(scrub_stderr_path),
+                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+                                    0o600,
+                                )
+                                scrub_proc = subprocess.Popen(
+                                    [
+                                        SANDBOX_EXEC_BIN,
+                                        "-f",
+                                        str(mig_scrub_profile),
+                                        sys.executable,
+                                        "-B",
+                                        "-c",
+                                        scrub_py,
+                                        str(claimed_oc_canon),
+                                        expected_digest,
+                                        str(claimed_oc_id[0]),
+                                        str(claimed_oc_id[1]),
+                                        str(claimed_db_id[0]),
+                                        str(claimed_db_id[1]),
+                                        str(post_verify_db),
+                                    ],
+                                    cwd=str(mig_dir),
+                                    env=mig_env,
+                                    stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE,
+                                    stderr=scrub_stderr_fd,
+                                    start_new_session=True,
+                                )
+                            finally:
+                                if scrub_stderr_fd >= 0:
+                                    os.close(scrub_stderr_fd)
+
+                        assert scrub_proc.stdout is not None and scrub_proc.stdin is not None
+                        scrub_buf = bytearray()
+                        phase1_raw = _read_pipe_line_bounded(scrub_proc.stdout.fileno(), scrub_buf, 15.0)
+                        if phase1_raw is None:
+                            print(
+                                f"Error: timed out waiting for confined migration admission lock ({_read_scrub_stderr()})",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        if not phase1_raw:
+                            try:
+                                scrub_proc.wait(timeout=5.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+                            print(
+                                f"Error verifying quiescence of claimed DATA_HOME store before export/scrub: {_read_scrub_stderr()}",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        try:
+                            phase1_info = json.loads(phase1_raw.decode("utf-8", errors="replace"))
+                        except ValueError:
+                            print(
+                                f"Error: confined migration admission did not return valid JSON ({_read_scrub_stderr()})",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        if not isinstance(phase1_info, dict) or phase1_info.get("phase") != "admitted":
+                            print(
+                                f"Error: confined migration admission returned unexpected phase: {phase1_info!r}",
+                                file=sys.stderr,
+                            )
+                            return 1
+
+                        # 2) Confined `opencode auth export` + `AUTH_HOME` import/verify while `scrub_proc`
+                        #    continuously holds `BEGIN EXCLUSIVE` on the exclusively claimed store.
+                        if openai_count > 0:
+                            mig_port = free_port()
+                            mig_pw = secrets.token_hex(24)
+                            mig_export_profile = mig_dir / "migrate_export.sb"
+                            safe_write_text(
+                                mig_export_profile,
+                                build_migration_seatbelt_profile(mig_dir, server_port=mig_port),
+                                mode=0o600,
+                            )
+                            export_env = dict(mig_env)
+                            export_env["OPENCODE_SERVER_PASSWORD"] = mig_pw
+                            srv_stderr_path = mig_dir / "serve.stderr.log"
+                            mig_srv: subprocess.Popen[Any] | None = None
+                            mig_srv_cleanup_done = False
+
+                            def _cleanup_mig_srv() -> None:
+                                nonlocal mig_srv, mig_srv_cleanup_done
+                                with _defer_termination_signals():
+                                    if mig_srv is not None:
+                                        _stop_process_group(mig_srv)
+                                        mig_srv = None
+                                    mig_srv_cleanup_done = True
+
+                            try:
+                                try:
+                                    stderr_fd = -1
+                                    with _defer_termination_signals():
+                                        try:
+                                            stderr_fd = os.open(
+                                                str(srv_stderr_path),
+                                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+                                                0o600,
+                                            )
+                                            mig_srv = subprocess.Popen(
+                                                [
+                                                    SANDBOX_EXEC_BIN,
+                                                    "-f",
+                                                    str(mig_export_profile),
+                                                    OPENCODE_BIN,
+                                                    "serve",
+                                                    "--hostname",
+                                                    "127.0.0.1",
+                                                    "--port",
+                                                    str(mig_port),
+                                                ],
+                                                cwd=str(mig_dir),
+                                                env=export_env,
+                                                stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.DEVNULL,
+                                                stderr=stderr_fd,
+                                                start_new_session=True,
+                                            )
+                                        finally:
+                                            if stderr_fd >= 0:
+                                                os.close(stderr_fd)
+                                    ready = False
+                                    deadline = time.monotonic() + 20.0
+                                    while time.monotonic() < deadline:
+                                        if mig_srv.poll() is not None:
+                                            try:
+                                                err_tail = srv_stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                                            except OSError:
+                                                err_tail = ""
+                                            print(
+                                                f"Error: confined migration opencode serve exited early (rc={mig_srv.returncode}): {err_tail}",
+                                                file=sys.stderr,
+                                            )
+                                            return 1
+                                        try:
+                                            with socket.create_connection(("127.0.0.1", mig_port), timeout=0.25):
+                                                ready = True
+                                                break
+                                        except OSError:
+                                            time.sleep(0.1)
+                                    if not ready:
+                                        print(f"Error: confined migration server did not become ready on 127.0.0.1:{mig_port}", file=sys.stderr)
+                                        return 1
+                                    exp = subprocess.run(
+                                        [
+                                            SANDBOX_EXEC_BIN,
+                                            "-f",
+                                            str(mig_export_profile),
+                                            OPENCODE_BIN,
+                                            "auth",
+                                            "export",
+                                            "--server",
+                                            f"http://127.0.0.1:{mig_port}",
+                                            "openai",
+                                        ],
+                                        cwd=str(mig_dir),
+                                        env=export_env,
+                                        stdin=subprocess.DEVNULL,
+                                        capture_output=True,
+                                        text=True,
+                                        timeout=30,
+                                    )
+                                finally:
+                                    _cleanup_mig_srv()
+                            finally:
+                                if not mig_srv_cleanup_done:
+                                    _cleanup_mig_srv()
+                            if exp.returncode != 0:
+                                print(f"Error exporting legacy credentials: {exp.stderr.strip()}", file=sys.stderr)
+                                return 1
+                            try:
+                                parsed_rows = json.loads(exp.stdout)
+                            except ValueError:
+                                print("Error: legacy auth export did not return valid JSON", file=sys.stderr)
+                                return 1
+                            if not isinstance(parsed_rows, list) or not all(
+                                isinstance(r, dict) and r.get("integrationID") == "openai" for r in parsed_rows
+                            ):
+                                print("Error: legacy auth export returned unexpected credential payload", file=sys.stderr)
+                                return 1
+                            if len(parsed_rows) != openai_count:
+                                print(
+                                    f"Error: legacy auth export returned {len(parsed_rows)} row(s) but staged DB held {openai_count}; "
+                                    "refusing partial migration.",
+                                    file=sys.stderr,
+                                )
+                                return 1
+                            rows = parsed_rows
+                            exp_stdout = exp.stdout
+
+                        if not rows:
+                            print("No legacy OpenAI credentials found in DATA_HOME.")
+                        else:
+                            src_by_id: dict[str, dict[str, Any]] = {}
+                            for r in rows:
+                                rid = r.get("id")
+                                if not isinstance(rid, str) or not rid or rid in src_by_id or not isinstance(r.get("value"), dict):
+                                    print("Error: legacy auth export contained missing/duplicate credential ID or non-dict value", file=sys.stderr)
+                                    return 1
+                                src_by_id[rid] = r
+                            auth_env = sandbox_proxy.auth_home_env(AUTH_HOME)
+                            imp = subprocess.run(
+                                [OPENCODE_BIN, "auth", "import", "--standalone"],
+                                env=auth_env,
+                                input=exp_stdout,
+                                capture_output=True,
+                                text=True,
+                                timeout=30,
+                            )
+                            if imp.returncode != 0:
+                                print(f"Error importing credentials into quarantined AUTH_HOME: {imp.stderr.strip()}", file=sys.stderr)
+                                return 1
+                            # Verify destination payload in quarantined AUTH_HOME BEFORE authorizing Phase 2 scrub!
+                            # OpenCode `auth import` skips pre-existing IDs and exits 0, so a matching ID alone is insufficient.
+                            dest_exp = subprocess.run(
+                                [OPENCODE_BIN, "auth", "export", "--standalone", "openai"],
+                                env=auth_env,
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                timeout=30,
+                            )
+                            if dest_exp.returncode != 0:
+                                print(
+                                    f"Error verifying imported credentials in quarantined AUTH_HOME: {dest_exp.stderr.strip()}",
+                                    file=sys.stderr,
+                                )
+                                return 1
+                            try:
+                                dest_rows = json.loads(dest_exp.stdout)
+                            except ValueError:
+                                print("Error: AUTH_HOME verification export did not return valid JSON", file=sys.stderr)
+                                return 1
+                            if not isinstance(dest_rows, list):
+                                print("Error: AUTH_HOME verification export returned non-list payload", file=sys.stderr)
+                                return 1
+                            dest_by_id = {
+                                r.get("id"): r
+                                for r in dest_rows
+                                if isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("id")
+                            }
+                            mismatched_ids: list[str] = []
+                            for rid, src_row in src_by_id.items():
+                                dst_row = dest_by_id.get(rid)
+                                if (
+                                    dst_row is None
+                                    or dst_row.get("integrationID") != "openai"
+                                    or dst_row.get("value") != src_row.get("value")
+                                ):
+                                    mismatched_ids.append(rid)
+                            if mismatched_ids:
+                                print(
+                                    f"Error: quarantined AUTH_HOME payload verification failed for credential ID(s) {mismatched_ids} "
+                                    "(pre-existing ID skipped by opencode auth import with a different value, or missing after import). "
+                                    "Refusing to scrub DATA_HOME; resolve the conflicting credential in AUTH_HOME and re-run.",
+                                    file=sys.stderr,
+                                )
+                                return 1
+                            print(f"Migrated and verified {len(rows)} credential(s) in quarantined AUTH_HOME ({AUTH_HOME}).")
+
+                        # 3) Authorize Phase 2 scrub ONLY AFTER Phase 1 holds BEGIN EXCLUSIVE and Step 2 (if any) succeeded!
+                        with _defer_termination_signals():
+                            DATA_HOME_VERIFIED_CLEAN_FILE.unlink(missing_ok=True)
+                            safe_write_text(LEGACY_SCRUB_PENDING_FILE, "pending\n", mode=0o600)
+                        try:
+                            scrub_proc.stdin.write(b"scrub\n")
+                            scrub_proc.stdin.flush()
+                            scrub_proc.stdin.close()
+                        except OSError as err:
+                            print(
+                                f"Error authorizing confined migration scrub: {err} ({_read_scrub_stderr()})",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        phase2_raw = _read_pipe_line_bounded(scrub_proc.stdout.fileno(), scrub_buf, 30.0)
+                        if phase2_raw is None:
+                            print(
+                                f"Error: timed out waiting for confined migration scrub completion ({_read_scrub_stderr()})",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        try:
+                            scrub_proc.wait(timeout=15.0)
+                        except subprocess.TimeoutExpired:
+                            print(
+                                f"Error: confined migration scrub child did not exit cleanly ({_read_scrub_stderr()})",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        with _defer_termination_signals():
+                            try:
+                                scrub_proc.stdout.close()
+                            except OSError:
+                                pass
+                            scrub_rc = scrub_proc.returncode
+                            if _pgid_alive(getattr(scrub_proc, "pid", 0) or 0):
+                                _stop_process_group(scrub_proc)
+                            scrub_proc = None
+                        if scrub_rc != 0:
+                            print(f"Error scrubbing credentials from DATA_HOME: {_read_scrub_stderr()}", file=sys.stderr)
+                            return 1
+                        try:
+                            scrub_info = json.loads(phase2_raw.decode("utf-8", errors="replace"))
+                        except ValueError:
+                            print("Error: confined migration scrub did not return valid JSON", file=sys.stderr)
+                            return 1
+                        if (
+                            not isinstance(scrub_info, dict)
+                            or scrub_info.get("phase") != "scrubbed"
+                            or int(scrub_info.get("remaining", -1)) != 0
+                        ):
+                            print(f"Error: confined migration scrub reported residual rows: {scrub_info!r}", file=sys.stderr)
+                            return 1
+
+                        # 4) Verify exclusively held generation inside claim_dir, then atomically publish back via RENAME_EXCL
+                        try:
+                            _open_validated_claimed_store_dir(claimed_oc_dir, expected_id=claimed_oc_id)
+                            oc_fd_chk = os.open("opencode", os.O_RDONLY | o_directory | o_nofollow, dir_fd=claim_fd)
+                            try:
+                                if (os.fstat(oc_fd_chk).st_dev, os.fstat(oc_fd_chk).st_ino) != claimed_oc_id:
+                                    raise RuntimeError("claimed store dir identity changed before publish")
+                                db_fd_chk = os.open("opencode.db", os.O_RDONLY | o_nofollow, dir_fd=oc_fd_chk)
+                                try:
+                                    db_st_chk = os.fstat(db_fd_chk)
+                                    if not stat.S_ISREG(db_st_chk.st_mode) or (db_st_chk.st_dev, db_st_chk.st_ino) != claimed_db_id:
+                                        raise RuntimeError("claimed opencode.db generation changed before publish")
+                                finally:
+                                    os.close(db_fd_chk)
+                                for sc_name in ("opencode.db-wal", "opencode.db-journal"):
+                                    try:
+                                        sc_st = os.lstat(sc_name, dir_fd=oc_fd_chk)
+                                        if not stat.S_ISREG(sc_st.st_mode) or sc_st.st_size > 0:
+                                            raise RuntimeError(f"claimed {sc_name} is symlink or non-empty before publish")
+                                    except FileNotFoundError:
+                                        pass
+                            finally:
+                                os.close(oc_fd_chk)
+                            cur_data_st = os.lstat(str(DATA_HOME))
+                            if (cur_data_st.st_dev, cur_data_st.st_ino) != data_id:
+                                raise RuntimeError("DATA_HOME directory identity changed during migration")
+                            cur_claim_st = os.lstat(str(claim_dir))
+                            if (cur_claim_st.st_dev, cur_claim_st.st_ino) != claim_dir_id:
+                                raise RuntimeError("claim directory identity changed during migration")
+                            with _defer_termination_signals():
+                                _renameat_excl(claim_fd, "opencode", data_fd, "opencode")
+                                published = True
+                                try:
+                                    claim_dir.rmdir()
+                                except OSError:
+                                    pass
+                        except FileExistsError:
+                            publish_conflict = True
+                            print(
+                                f"Error: DATA_HOME/opencode was recreated concurrently while migration held the exclusively claimed "
+                                f"store at {claimed_oc_dir}; refusing to clobber or mark clean. Inspect and resolve before retrying.",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        except (OSError, RuntimeError) as err:
+                            publish_conflict = True
+                            print(f"Error publishing scrubbed store generation back to DATA_HOME: {err}", file=sys.stderr)
+                            return 1
+
+                        try:
+                            oc_canon_post, _post_oc_id = _open_validated_data_home_subdir(oc_dir, expected_id=claimed_oc_id)
+                            oc_fd_post = os.open(str(oc_canon_post), os.O_RDONLY | o_directory | o_nofollow)
+                            try:
+                                if (os.fstat(oc_fd_post).st_dev, os.fstat(oc_fd_post).st_ino) != claimed_oc_id:
+                                    raise RuntimeError("DATA_HOME/opencode directory changed after publish")
+                                db_fd_post = os.open("opencode.db", os.O_RDONLY | o_nofollow, dir_fd=oc_fd_post)
+                                try:
+                                    db_st_post = os.fstat(db_fd_post)
+                                    if not stat.S_ISREG(db_st_post.st_mode) or (db_st_post.st_dev, db_st_post.st_ino) != claimed_db_id:
+                                        raise RuntimeError("DATA_HOME/opencode/opencode.db generation changed after publish")
+                                finally:
+                                    os.close(db_fd_post)
+                                for sc_name in ("opencode.db-wal", "opencode.db-journal"):
+                                    try:
+                                        sc_st_post = os.lstat(sc_name, dir_fd=oc_fd_post)
+                                        if not stat.S_ISREG(sc_st_post.st_mode) or sc_st_post.st_size > 0:
+                                            raise RuntimeError(f"DATA_HOME {sc_name} is symlink or non-empty after publish")
+                                    except FileNotFoundError:
+                                        pass
+                            finally:
+                                os.close(oc_fd_post)
+                        except (OSError, RuntimeError) as err:
+                            print(f"Error verifying published store generation in DATA_HOME: {err}", file=sys.stderr)
+                            return 1
+
+                        with _defer_termination_signals():
+                            LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
+                            safe_write_text(
+                                DATA_HOME_VERIFIED_CLEAN_FILE,
+                                f"scrubbed:{claimed_oc_id[0]}:{claimed_oc_id[1]}:{claimed_db_id[0]}:{claimed_db_id[1]}\n",
+                                mode=0o600,
+                            )
+                        deleted = int(scrub_info.get("deleted", 0))
+                        print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
+                        return 0
+                    finally:
+                        _cleanup_migration_claim()
+                finally:
+                    if not mig_cleanup_done:
+                        _cleanup_migration_claim()
+            finally:
+                _release_mig_lock()
+        finally:
+            if not lock_released:
+                _release_mig_lock()
 
 
 def _scrub_credentials_db(
