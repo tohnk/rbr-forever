@@ -805,19 +805,64 @@ def _validate_mcp_tool_dir(
     return p
 
 
-def _mcp_extra_read_paths(cfg: dict[str, Any] | None = None) -> list[Path]:
+_UNSET: Any = object()
+
+
+def _load_sandbox_cfg(cfg: dict[str, Any] | None) -> dict[str, Any] | None:
+    if cfg is not None:
+        return cfg if isinstance(cfg, dict) else None
+    if SANDBOX_CONFIG_JSONC.is_symlink() or not SANDBOX_CONFIG_JSONC.is_file():
+        return None
+    try:
+        loaded = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
+    except Exception:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _effective_rea_java_home(
+    cfg: dict[str, Any] | None = None,
+    *,
+    host_env: dict[str, str] | None = None,
+) -> Path | None:
+    """Resolve the single validated `JAVA_HOME` for enabled `rea` MCP (MCP config env, else inherited host env).
+
+    Returns `None` when `rea` is absent/disabled or no valid JDK path is configured, ensuring
+    subprocess environments and Seatbelt profiles always agree on the exact same JDK selection.
+    """
+    loaded = _load_sandbox_cfg(cfg)
+    if loaded is None:
+        return None
+    servers = (loaded.get("mcp") or {}).get("servers") or {}
+    if not isinstance(servers, dict):
+        return None
+    rea = servers.get("rea")
+    if not isinstance(rea, dict) or rea.get("enabled") is False:
+        return None
+    for env_key in ("environment", "env"):
+        env = rea.get(env_key)
+        if not isinstance(env, dict):
+            continue
+        if "JAVA_HOME" in env:
+            return _validate_mcp_tool_dir("JAVA_HOME", env.get("JAVA_HOME"), require_exists=True)
+    src_env = os.environ if host_env is None else host_env
+    inherited = src_env.get("JAVA_HOME")
+    if inherited:
+        return _validate_mcp_tool_dir("JAVA_HOME", inherited, require_exists=True)
+    return None
+
+
+def _mcp_extra_read_paths(
+    cfg: dict[str, Any] | None = None,
+    *,
+    effective_java_home: Any = _UNSET,
+) -> list[Path]:
     """Extract validated read-only tool directories strictly from the enabled `rea` MCP server."""
     extras: list[Path] = []
-    if cfg is None:
-        if SANDBOX_CONFIG_JSONC.is_symlink() or not SANDBOX_CONFIG_JSONC.is_file():
-            return extras
-        try:
-            cfg = json.loads(safe_read_text(SANDBOX_CONFIG_JSONC))
-        except Exception:
-            return extras
-    if not isinstance(cfg, dict):
+    loaded = _load_sandbox_cfg(cfg)
+    if loaded is None:
         return extras
-    servers = (cfg.get("mcp") or {}).get("servers") or {}
+    servers = (loaded.get("mcp") or {}).get("servers") or {}
     if not isinstance(servers, dict):
         return extras
     rea = servers.get("rea")
@@ -827,10 +872,12 @@ def _mcp_extra_read_paths(cfg: dict[str, Any] | None = None) -> list[Path]:
         env = rea.get(env_key)
         if not isinstance(env, dict):
             continue
-        for key in ("GHIDRA_INSTALL_DIR", "JAVA_HOME"):
-            validated = _validate_mcp_tool_dir(key, env.get(key), require_exists=True)
-            if validated is not None and validated not in extras:
-                extras.append(validated)
+        validated_ghidra = _validate_mcp_tool_dir("GHIDRA_INSTALL_DIR", env.get("GHIDRA_INSTALL_DIR"), require_exists=True)
+        if validated_ghidra is not None and validated_ghidra not in extras:
+            extras.append(validated_ghidra)
+    java_path = _effective_rea_java_home(loaded) if effective_java_home is _UNSET else effective_java_home
+    if isinstance(java_path, Path) and java_path not in extras:
+        extras.append(java_path)
     return extras
 
 
@@ -1411,6 +1458,7 @@ def build_seatbelt_profile(
     proxy_port: int | None = None,
     client_write_dir: Path | None = None,
     cfg: dict[str, Any] | None = None,
+    effective_java_home: Any = _UNSET,
 ) -> str:
     """Default-deny write, sensitive-read, and network macOS Seatbelt profile.
 
@@ -1478,7 +1526,7 @@ def build_seatbelt_profile(
         if cdir.exists():
             allow_read_subpaths.append(cdir)
     if client_write_dir is None:
-        for extra in _mcp_extra_read_paths(cfg):
+        for extra in _mcp_extra_read_paths(cfg, effective_java_home=effective_java_home):
             if extra not in allow_read_subpaths:
                 allow_read_subpaths.append(extra)
 
@@ -1809,6 +1857,8 @@ def sandbox_env(
     use_proxy_placeholder: bool = False,
     client_dir: Path | None = None,
     recovery_snapshot: Path | None = None,
+    cfg: dict[str, Any] | None = None,
+    java_home: Any = _UNSET,
 ) -> dict[str, str]:
     """Build a clean-room allowlisted environment (no arbitrary host secrets inherited)."""
     path_candidates = [
@@ -1873,11 +1923,10 @@ def sandbox_env(
         env["OPENAI_API_KEY"] = sandbox_proxy.PLACEHOLDER_KEY
     if recovery_snapshot is not None:
         env["RBR_RECOVERY_DB"] = str(recovery_snapshot)
-    java_home = os.environ.get("JAVA_HOME")
-    if java_home:
-        validated_java = _validate_mcp_tool_dir("JAVA_HOME", java_home, require_exists=True)
-        if validated_java is not None:
-            env["JAVA_HOME"] = str(validated_java)
+    if client_dir is None:
+        resolved_java = _effective_rea_java_home(cfg) if java_home is _UNSET else java_home
+        if isinstance(resolved_java, Path):
+            env["JAVA_HOME"] = str(resolved_java)
     return env
 
 
@@ -1961,6 +2010,34 @@ def _ensure_no_data_home_credentials() -> None:
                 "(may retain legacy credential pages in .db or -wal). "
                 "Close any open DB readers and run `./scripts/opencode-sandbox auth migrate-legacy`."
             )
+        marker_txt = safe_read_text(DATA_HOME_VERIFIED_CLEAN_FILE).strip()
+        if marker_txt.startswith("scrubbed:"):
+            parts = marker_txt.split(":")
+            if len(parts) != 5 or not all(p.isascii() and p.isdigit() for p in parts[1:]):
+                raise RuntimeError(
+                    "DATA_HOME verified-clean generation marker is malformed; "
+                    "run `./scripts/opencode-sandbox auth migrate-legacy`."
+                )
+            exp_oc_id = (int(parts[1]), int(parts[2]))
+            exp_db_id = (int(parts[3]), int(parts[4]))
+            try:
+                cur_oc_st = os.lstat(oc_dir)
+                cur_oc_id = (cur_oc_st.st_dev, cur_oc_st.st_ino)
+                if cur_oc_id != exp_oc_id:
+                    raise RuntimeError(
+                        "DATA_HOME/opencode directory generation changed since last verified scrub; "
+                        "run `./scripts/opencode-sandbox auth migrate-legacy`."
+                    )
+                if oc_db.exists():
+                    cur_db_st = os.lstat(oc_db)
+                    cur_db_id = (cur_db_st.st_dev, cur_db_st.st_ino)
+                    if cur_db_id != exp_db_id:
+                        raise RuntimeError(
+                            "DATA_HOME/opencode/opencode.db generation changed since last verified scrub; "
+                            "run `./scripts/opencode-sandbox auth migrate-legacy`."
+                        )
+            except OSError as err:
+                raise RuntimeError(f"cannot verify DATA_HOME store generation: {err}") from err
     leaked_creds = _data_home_credential_count()
     if leaked_creds > 0:
         raise RuntimeError(
@@ -2052,16 +2129,22 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
         if SANDBOX_AGENTS_MD.is_file() and not SANDBOX_AGENTS_MD.is_symlink():
             safe_write_bytes(run_cfg_dir / "AGENTS.md", SANDBOX_AGENTS_MD.read_bytes(), mode=0o600)
 
+        eff_java = _effective_rea_java_home(run_cfg)
         run_profile = run_dir / "sandbox.sb"
         write_if_changed(
             run_profile,
-            build_seatbelt_profile(server_port=server_port, proxy_port=proxy_port, cfg=run_cfg),
+            build_seatbelt_profile(
+                server_port=server_port,
+                proxy_port=proxy_port,
+                cfg=run_cfg,
+                effective_java_home=eff_java,
+            ),
             mode=0o600,
         )
         client_profile = run_dir / "client.sb"
         write_if_changed(
             client_profile,
-            build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir, cfg={}),
+            build_seatbelt_profile(server_port=server_port, client_write_dir=client_dir, cfg={}, effective_java_home=None),
             mode=0o600,
         )
         srv_env = sandbox_env(
@@ -2070,6 +2153,8 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
             server_password=password,
             use_proxy_placeholder=proxy_port is not None,
             recovery_snapshot=recovery_snap,
+            cfg=run_cfg,
+            java_home=eff_java,
         )
         client_env = sandbox_env(
             config_home=run_cfg_home,
@@ -2078,6 +2163,7 @@ def sandboxed_server(*, proxy_port: int | None = None) -> Iterator[tuple[str, di
             use_proxy_placeholder=False,
             client_dir=client_dir,
             recovery_snapshot=recovery_snap,
+            java_home=None,
         )
         srv_stderr_path = run_dir / "serve.stderr.log"
         stderr_fd = os.open(
@@ -2588,30 +2674,39 @@ def _migrate_legacy_auth() -> int:
             return 1
         safe_write_text(mig_scrub_profile, scrub_profile_txt, mode=0o600)
         scrub_py = (
-            "import hashlib, json, os, sqlite3, stat, sys, urllib.parse\n"
+            "import hashlib, json, os, shutil, sqlite3, stat, sys, urllib.parse\n"
             "from pathlib import Path\n"
             + _MIGRATION_CRED_DIGEST_HELPER
             + "oc_dir = Path(sys.argv[1])\n"
             + "expected_digest = sys.argv[2]\n"
             + "exp_oc_id = (int(sys.argv[3]), int(sys.argv[4]))\n"
             + "exp_db_id = (int(sys.argv[5]), int(sys.argv[6]))\n"
+            + "post_verify_path = Path(sys.argv[7])\n"
             + "o_nofollow = getattr(os, 'O_NOFOLLOW', 0)\n"
             + "o_dir = getattr(os, 'O_DIRECTORY', 0)\n"
-            + "def _verify_store_identity(*, check_db_id=True):\n"
-            + "  oc_fd = os.open(str(oc_dir), os.O_RDONLY | o_dir | o_nofollow)\n"
-            + "  try:\n"
-            + "    ost = os.fstat(oc_fd)\n"
-            + "    if (ost.st_dev, ost.st_ino) != exp_oc_id:\n"
-            + "      raise RuntimeError(f'store dir identity changed: {(ost.st_dev, ost.st_ino)} != {exp_oc_id}')\n"
-            + "    db_fd = os.open('opencode.db', os.O_RDONLY | o_nofollow, dir_fd=oc_fd)\n"
-            + "    try:\n"
-            + "      dst = os.fstat(db_fd)\n"
-            + "      if not stat.S_ISREG(dst.st_mode):\n"
-            + "        raise RuntimeError('opencode.db is not a regular file')\n"
-            + "      if check_db_id and (dst.st_dev, dst.st_ino) != exp_db_id:\n"
-            + "        raise RuntimeError(f'opencode.db identity changed: {(dst.st_dev, dst.st_ino)} != {exp_db_id}')\n"
-            + "    finally:\n"
-            + "      os.close(db_fd)\n"
+            + "oc_fd = os.open(str(oc_dir), os.O_RDONLY | o_dir | o_nofollow)\n"
+            + "db_fd = -1\n"
+            + "try:\n"
+            + "  ost = os.fstat(oc_fd)\n"
+            + "  if (ost.st_dev, ost.st_ino) != exp_oc_id:\n"
+            + "    raise RuntimeError(f'store dir identity changed: {(ost.st_dev, ost.st_ino)} != {exp_oc_id}')\n"
+            + "  os.fchdir(oc_fd)\n"
+            + "  db_fd = os.open('opencode.db', os.O_RDONLY | o_nofollow, dir_fd=oc_fd)\n"
+            + "  dst0 = os.fstat(db_fd)\n"
+            + "  if not stat.S_ISREG(dst0.st_mode):\n"
+            + "    raise RuntimeError('opencode.db is not a regular file')\n"
+            + "  if (dst0.st_dev, dst0.st_ino) != exp_db_id:\n"
+            + "    raise RuntimeError(f'opencode.db identity changed: {(dst0.st_dev, dst0.st_ino)} != {exp_db_id}')\n"
+            + "  def _assert_pinned():\n"
+            + "    lst_oc = os.lstat(str(oc_dir))\n"
+            + "    if (lst_oc.st_dev, lst_oc.st_ino) != exp_oc_id:\n"
+            + "      raise RuntimeError(f'store dir path replaced: {(lst_oc.st_dev, lst_oc.st_ino)} != {exp_oc_id}')\n"
+            + "    fst_db = os.fstat(db_fd)\n"
+            + "    if fst_db.st_nlink < 1:\n"
+            + "      raise RuntimeError('pinned opencode.db inode was unlinked during scrub')\n"
+            + "    lst_db = os.lstat('opencode.db', dir_fd=oc_fd)\n"
+            + "    if not stat.S_ISREG(lst_db.st_mode) or (lst_db.st_dev, lst_db.st_ino) != exp_db_id:\n"
+            + "      raise RuntimeError(f'opencode.db replaced during scrub: {(lst_db.st_dev, lst_db.st_ino)} != {exp_db_id}')\n"
             + "    for sc in ('opencode.db-wal', 'opencode.db-shm', 'opencode.db-journal'):\n"
             + "      try:\n"
             + "        sc_st = os.lstat(sc, dir_fd=oc_fd)\n"
@@ -2619,54 +2714,97 @@ def _migrate_legacy_auth() -> int:
             + "        continue\n"
             + "      if not stat.S_ISREG(sc_st.st_mode):\n"
             + "        raise RuntimeError(f'sidecar {sc} is not a regular file')\n"
-            + "  finally:\n"
-            + "    os.close(oc_fd)\n"
-            + "_verify_store_identity(check_db_id=True)\n"
-            + "db = oc_dir / 'opencode.db'\n"
-            + "deleted = 0\n"
-            + "con = sqlite3.connect(str(db), timeout=15.0, isolation_level=None)\n"
-            + "try:\n"
-            + "  con.execute('PRAGMA secure_delete = ON;')\n"
-            + "  ckpt0 = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
-            + "  if ckpt0 is None or int(ckpt0[0]) != 0:\n"
-            + "    raise RuntimeError(f'WAL checkpoint busy before scrub (wal_checkpoint={ckpt0!r}); close open DB readers and retry')\n"
-            + "  con.execute('BEGIN IMMEDIATE;')\n"
+            + "  _assert_pinned()\n"
+            + "  # 1) Pre-checkpoint RO digest verification so wal_checkpoint never mutates a replaced/changed DB\n"
+            + "  rcon = sqlite3.connect('file:opencode.db?mode=ro', uri=True, timeout=5.0)\n"
             + "  try:\n"
-            + "    live = _compute_cred_state(con)\n"
-            + "    if live['triggers']:\n"
-            + "      raise RuntimeError(f\"refusing scrub: unexpected credential trigger(s) {live['triggers']}\")\n"
-            + "    if live['others']:\n"
-            + "      raise RuntimeError(f\"refusing scrub: unexpected credential integration(s) {live['others']}\")\n"
-            + "    if live['digest'] != expected_digest:\n"
-            + "      raise RuntimeError('DATA_HOME credential table changed concurrently after staging; aborting scrub without deleting unimported credentials. Close active writers and re-run auth migrate-legacy.')\n"
-            + "    if live['table_exists']:\n"
-            + "      deleted = con.execute(\"DELETE FROM credential WHERE integration_id = 'openai'\").rowcount\n"
-            + "    con.execute('COMMIT;')\n"
-            + "  except Exception:\n"
-            + "    con.execute('ROLLBACK;')\n"
-            + "    raise\n"
-            + "  con.execute('VACUUM;')\n"
-            + "  ckpt = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
-            + "  if ckpt is None or int(ckpt[0]) != 0:\n"
-            + "    raise RuntimeError(f'WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry')\n"
+            + "    _assert_pinned()\n"
+            + "    rcon.execute('PRAGMA query_only = ON;')\n"
+            + "    pre_live = _compute_cred_state(rcon)\n"
+            + "    if pre_live['triggers']:\n"
+            + "      raise RuntimeError(f\"refusing scrub: unexpected credential trigger(s) {pre_live['triggers']}\")\n"
+            + "    if pre_live['others']:\n"
+            + "      raise RuntimeError(f\"refusing scrub: unexpected credential integration(s) {pre_live['others']}\")\n"
+            + "    if pre_live['digest'] != expected_digest:\n"
+            + "      raise RuntimeError('DATA_HOME credential table changed concurrently after staging; aborting before checkpoint without deleting unimported credentials.')\n"
+            + "  finally:\n"
+            + "    rcon.close()\n"
+            + "  _assert_pinned()\n"
+            + "  size_before = os.fstat(db_fd).st_size\n"
+            + "  cc_before = os.pread(db_fd, 4, 24) if size_before >= 100 else b''\n"
+            + "  deleted = 0\n"
+            + "  con = sqlite3.connect('opencode.db', timeout=15.0, isolation_level=None)\n"
+            + "  try:\n"
+            + "    _assert_pinned()\n"
+            + "    con.execute('PRAGMA secure_delete = ON;')\n"
+            + "    ckpt0 = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
+            + "    if ckpt0 is None or int(ckpt0[0]) != 0:\n"
+            + "      raise RuntimeError(f'WAL checkpoint busy before scrub (wal_checkpoint={ckpt0!r}); close open DB readers and retry')\n"
+            + "    con.execute('BEGIN IMMEDIATE;')\n"
+            + "    try:\n"
+            + "      _assert_pinned()\n"
+            + "      live = _compute_cred_state(con)\n"
+            + "      if live['triggers']:\n"
+            + "        raise RuntimeError(f\"refusing scrub: unexpected credential trigger(s) {live['triggers']}\")\n"
+            + "      if live['others']:\n"
+            + "        raise RuntimeError(f\"refusing scrub: unexpected credential integration(s) {live['others']}\")\n"
+            + "      if live['digest'] != expected_digest:\n"
+            + "        raise RuntimeError('DATA_HOME credential table changed concurrently after staging; aborting scrub without deleting unimported credentials. Close active writers and re-run auth migrate-legacy.')\n"
+            + "      if live['table_exists']:\n"
+            + "        deleted = con.execute(\"DELETE FROM credential WHERE integration_id = 'openai'\").rowcount\n"
+            + "      con.execute('COMMIT;')\n"
+            + "    except Exception:\n"
+            + "      con.execute('ROLLBACK;')\n"
+            + "      raise\n"
+            + "    con.execute('VACUUM;')\n"
+            + "    ckpt = con.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n"
+            + "    if ckpt is None or int(ckpt[0]) != 0:\n"
+            + "      raise RuntimeError(f'WAL checkpoint busy/incomplete (wal_checkpoint={ckpt!r}); close open DB readers and retry')\n"
+            + "  finally:\n"
+            + "    con.close()\n"
+            + "  _assert_pinned()\n"
+            + "  size_after = os.fstat(db_fd).st_size\n"
+            + "  cc_after = os.pread(db_fd, 4, 24) if size_after >= 100 else b''\n"
+            + "  if size_before >= 100 and cc_after == cc_before:\n"
+            + "    raise RuntimeError('pinned opencode.db inode change counter did not advance after VACUUM (concurrent replacement detected)')\n"
+            + "  try:\n"
+            + "    wal_st = os.lstat('opencode.db-wal', dir_fd=oc_fd)\n"
+            + "    if wal_st.st_size > 0:\n"
+            + "      raise RuntimeError(f'WAL file still has {wal_st.st_size} bytes after TRUNCATE checkpoint')\n"
+            + "  except FileNotFoundError:\n"
+            + "    pass\n"
+            + "  # 2) Verify the exact pinned db_fd inode bytes (copied into isolated mig_dir) have 0 credential rows\n"
+            + "  os.lseek(db_fd, 0, os.SEEK_SET)\n"
+            + "  vfd = os.open(str(post_verify_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)\n"
+            + "  try:\n"
+            + "    with os.fdopen(vfd, 'wb') as vfh:\n"
+            + "      vfd = -1\n"
+            + "      while True:\n"
+            + "        chunk = os.read(db_fd, 1024 * 1024)\n"
+            + "        if not chunk:\n"
+            + "          break\n"
+            + "        vfh.write(chunk)\n"
+            + "  finally:\n"
+            + "    if vfd >= 0:\n"
+            + "      os.close(vfd)\n"
+            + "  ro_uri = f\"file:{urllib.parse.quote(str(post_verify_path), safe='/')}?mode=ro\"\n"
+            + "  vcon = sqlite3.connect(ro_uri, uri=True, timeout=5.0)\n"
+            + "  try:\n"
+            + "    vcon.execute('PRAGMA query_only = ON;')\n"
+            + "    vtbl = vcon.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='credential'\").fetchone()\n"
+            + "    rem = int(vcon.execute('SELECT COUNT(*) FROM credential').fetchone()[0]) if vtbl else 0\n"
+            + "  finally:\n"
+            + "    vcon.close()\n"
+            + "  _assert_pinned()\n"
+            + "  if rem != 0:\n"
+            + "    raise RuntimeError(f'credential table still contains {rem} row(s) after scrub')\n"
+            + "  print(json.dumps({'deleted': deleted, 'remaining': rem}))\n"
             + "finally:\n"
-            + "  con.close()\n"
-            + "_verify_store_identity(check_db_id=False)\n"
-            + "wal = Path(f'{db}-wal')\n"
-            + "if wal.is_file() and wal.stat().st_size > 0:\n"
-            + "  raise RuntimeError(f'WAL file {wal} still has {wal.stat().st_size} bytes after TRUNCATE checkpoint')\n"
-            + "ro_uri = f\"file:{urllib.parse.quote(str(db), safe='/')}?mode=ro\"\n"
-            + "vcon = sqlite3.connect(ro_uri, uri=True, timeout=5.0)\n"
-            + "try:\n"
-            + "  vcon.execute('PRAGMA query_only = ON;')\n"
-            + "  vtbl = vcon.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='credential'\").fetchone()\n"
-            + "  rem = int(vcon.execute('SELECT COUNT(*) FROM credential').fetchone()[0]) if vtbl else 0\n"
-            + "finally:\n"
-            + "  vcon.close()\n"
-            + "if rem != 0:\n"
-            + "  raise RuntimeError(f'credential table still contains {rem} row(s) after scrub')\n"
-            + "print(json.dumps({'deleted': deleted, 'remaining': rem}))\n"
+            + "  if db_fd >= 0:\n"
+            + "    os.close(db_fd)\n"
+            + "  os.close(oc_fd)\n"
         )
+        post_verify_db = mig_dir / "post_verify.db"
         scrub = subprocess.run(
             [
                 SANDBOX_EXEC_BIN,
@@ -2682,6 +2820,7 @@ def _migrate_legacy_auth() -> int:
                 str(staged_oc_id[1]),
                 str(staged_db_id[0]),
                 str(staged_db_id[1]),
+                str(post_verify_db),
             ],
             cwd=str(mig_dir),
             env=mig_env,
@@ -2701,15 +2840,36 @@ def _migrate_legacy_auth() -> int:
         if not isinstance(scrub_info, dict) or int(scrub_info.get("remaining", -1)) != 0:
             print(f"Error: confined migration scrub reported residual rows: {scrub_info!r}", file=sys.stderr)
             return 1
-        path_err3 = _validate_live_store_paths(require_db=True)
-        if path_err3 is not None:
-            print(f"Error: {path_err3}", file=sys.stderr)
-            return 1
-        if wal.exists() and os.lstat(wal).st_size > 0:
-            print(f"Error: WAL file {wal} is non-empty after confined scrub.", file=sys.stderr)
+        try:
+            oc_canon_post, post_oc_id = _open_validated_data_home_subdir(oc_dir, expected_id=staged_oc_id)
+            oc_fd_post = os.open(str(oc_canon_post), os.O_RDONLY | o_directory | o_nofollow)
+            try:
+                if (os.fstat(oc_fd_post).st_dev, os.fstat(oc_fd_post).st_ino) != staged_oc_id:
+                    raise RuntimeError("DATA_HOME/opencode directory changed after confined scrub")
+                db_fd_post = os.open("opencode.db", os.O_RDONLY | o_nofollow, dir_fd=oc_fd_post)
+                try:
+                    db_st_post = os.fstat(db_fd_post)
+                    if not stat.S_ISREG(db_st_post.st_mode) or (db_st_post.st_dev, db_st_post.st_ino) != staged_db_id:
+                        raise RuntimeError("DATA_HOME/opencode/opencode.db generation changed after confined scrub")
+                finally:
+                    os.close(db_fd_post)
+                try:
+                    wal_st_post = os.lstat("opencode.db-wal", dir_fd=oc_fd_post)
+                    if not stat.S_ISREG(wal_st_post.st_mode) or wal_st_post.st_size > 0:
+                        raise RuntimeError("DATA_HOME WAL is symlink or non-empty after confined scrub")
+                except FileNotFoundError:
+                    pass
+            finally:
+                os.close(oc_fd_post)
+        except (OSError, RuntimeError) as err:
+            print(f"Error verifying store generation after confined scrub: {err}", file=sys.stderr)
             return 1
         LEGACY_SCRUB_PENDING_FILE.unlink(missing_ok=True)
-        safe_write_text(DATA_HOME_VERIFIED_CLEAN_FILE, "scrubbed\n", mode=0o600)
+        safe_write_text(
+            DATA_HOME_VERIFIED_CLEAN_FILE,
+            f"scrubbed:{staged_oc_id[0]}:{staged_oc_id[1]}:{staged_db_id[0]}:{staged_db_id[1]}\n",
+            mode=0o600,
+        )
         deleted = int(scrub_info.get("deleted", 0))
         print(f"Securely removed {deleted} credential row(s) and vacuumed Seatbelt-readable DATA_HOME.")
         return 0
@@ -2818,7 +2978,13 @@ def _scrub_credentials_db(
     if dirty_marker is not None:
         dirty_marker.unlink(missing_ok=True)
     if verified_marker is not None:
-        safe_write_text(verified_marker, "scrubbed\n", mode=0o600)
+        try:
+            oc_st = os.lstat(db.parent)
+            db_st = os.lstat(db)
+            marker_val = f"scrubbed:{oc_st.st_dev}:{oc_st.st_ino}:{db_st.st_dev}:{db_st.st_ino}\n"
+        except OSError:
+            marker_val = "scrubbed\n"
+        safe_write_text(verified_marker, marker_val, mode=0o600)
     return deleted
 
 
@@ -3664,9 +3830,10 @@ print(json.dumps(results))
                 check("offline cached rea MCP initialize inside zero-network Seatbelt", True, "disabled (enabled=false)")
             else:
                 rea_cmd = rea_srv.get("command") if isinstance(rea_srv, dict) else None
-                rea_env = sandbox_env()
+                eff_java = _effective_rea_java_home(cfg_obj)
+                rea_env = sandbox_env(cfg=cfg_obj, java_home=eff_java)
                 for k, v in (rea_srv.get("environment") or {}).items():
-                    if isinstance(k, str) and isinstance(v, str):
+                    if isinstance(k, str) and isinstance(v, str) and k != "JAVA_HOME":
                         rea_env[k] = v
                 resolved_cmd, cmd_err = _resolve_rea_selftest_cmd(rea_cmd, rea_env.get("PATH", ""))
                 if resolved_cmd is None:
@@ -3688,13 +3855,25 @@ print(json.dumps(results))
                             },
                         }
                     ) + "\n"
-                    rea_res = run_in_seatbelt(
-                        resolved_cmd,
-                        env=rea_env,
-                        stdin_data=init_req,
-                        capture_output=True,
-                        timeout=15,
-                    )
+                    selftest_rea_dir = RUNTIME_DIR / f"selftest_rea_{secrets.token_hex(4)}"
+                    try:
+                        selftest_rea_dir.mkdir(parents=True, exist_ok=True)
+                        rea_profile = selftest_rea_dir / "rea.sb"
+                        safe_write_text(
+                            rea_profile,
+                            build_seatbelt_profile(cfg=cfg_obj, effective_java_home=eff_java),
+                            mode=0o600,
+                        )
+                        rea_res = run_in_seatbelt(
+                            resolved_cmd,
+                            profile_path=rea_profile,
+                            env=rea_env,
+                            stdin_data=init_req,
+                            capture_output=True,
+                            timeout=15,
+                        )
+                    finally:
+                        shutil.rmtree(selftest_rea_dir, ignore_errors=True)
                     ok_rea = rea_res.returncode == 0 and '"serverInfo"' in rea_res.stdout
                     check(
                         "offline cached rea MCP initialize inside zero-network Seatbelt",
