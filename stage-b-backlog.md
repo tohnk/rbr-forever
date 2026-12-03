@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Stage B Retail-Bug Backlog
 
-Updated: 2026-12-01  
-Active plan: [plan.md](plan.md) · Auditor workflow: [reviewer-workflow.md](reviewer-workflow.md) · Audit archive: [audit-archive.md](audit-archive.md)
+Updated: 2026-12-03  
+Active plan: [plan.md](plan.md) · Swarm workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-audit queue: [deferred-to-audit.md](deferred-to-audit.md) · Audit archive: [audit-archive.md](audit-archive.md)
 
 ---
 
@@ -27,4 +27,4 @@ Tracks **original-game bugs and non-gameplay glitches** observed in the shipped 
 
 | ID | Binary `(artifact_id, va)` | Observed Retail Gameplay Bug | Kept Faithful in Stage A? | Proposed `FidelityMode` Option |
 | --- | --- | --- | --- | --- |
-| *(none recorded yet)* | — | — | — | — |
+| `STAGE-B-S4-1` | `rbr_sse_non4gb:0x00576710` | `addss`/`subss` `f32` rounding (`f32(1.0 + dt) - dt = 0.99999994 < 1.0`) can trigger consecutive-frame double outside-assistance penalty on NGP 11/12/12/13-step frame batches. | Yes (`crates/rbr-gameplay/src/stage_loop.rs` mirrors retail `f32` `outside_assistance_age_s` arithmetic). | Optional non-authentic fix gating strict monotonic debounce behind non-default `FidelityMode`. |

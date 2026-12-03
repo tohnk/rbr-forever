@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Engineering & Reverse-Engineering Workflow
 
-Updated: 2026-11-30  
-Goals & Roadmap: [plan.md](plan.md) · Auditor Workflow: [reviewer-workflow.md](reviewer-workflow.md) · Implementation Archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
+Updated: 2026-12-03  
+Goals & Roadmap: [plan.md](plan.md) · Swarm Workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-Audit Queue: [deferred-to-audit.md](deferred-to-audit.md) · Implementation Archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
 
 This document defines the repeatable procedures, provenance conventions, SQLite map workflows, and verification gates followed across every phase and pillar of the reconstruction.
 
@@ -114,4 +114,4 @@ A pillar or Phase 5 audit section is complete only when all of the following pas
 3. **Release Build:** `cargo build --release -p rbr-viewer` compiles cleanly.
 4. **SQLite Recovery Map:** When binary knowledge changes, update `symbols.jsonl`, `claims.jsonl`, and `gaps.jsonl` and verify `python3 analysis/tools/build_map.py` succeeds with `0` unresolved `claim_support` links.
 5. **Mandatory Rust Clippy:** `cargo clippy --workspace --all-targets -- -D warnings` passes with **zero warnings** across all workspace crates.
-6. **Clean Archive Separation:** Record completed implementation milestones in [plan-archive.md](plan-archive.md) and completed Phase 5 audit passes strictly in [audit-archive.md](audit-archive.md) (never mix audit logs into `plan-archive.md`). For the user-stepped Phase 5 review workflow, see [plan.md](plan.md) and [reviewer-workflow.md](reviewer-workflow.md).
+6. **Clean Archive Separation:** Record completed implementation milestones in [plan-archive.md](plan-archive.md), completed Phase 5 audit passes in [audit-archive.md](audit-archive.md) (never mix audit logs into `plan-archive.md`), and fast-iteration deferrals in [deferred-to-audit.md](deferred-to-audit.md). For the `/swarm` development workflow, see [swarm-workflow.md](swarm-workflow.md).

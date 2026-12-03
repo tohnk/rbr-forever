@@ -1,0 +1,83 @@
+# Fast `/swarm` Development Workflow (`rbr fast`)
+
+Updated: 2026-12-03  
+Active plan: [plan.md](plan.md) · Engineering & RE workflow: [workflow.md](workflow.md) · Deferred-to-audit queue: [deferred-to-audit.md](deferred-to-audit.md) · Audit archive: [audit-archive.md](audit-archive.md)
+
+---
+
+## Goal & Operating Philosophy
+
+Move fast and build/polish the Rust RBR port using Antigravity's native `/swarm` multi-agent board without heavy cross-model GPT review loops. Prioritize forward progress and wall-clock throughput; keep one lightweight local safety gate before merging each slice (`cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`), and jot any known shortcuts or rough edges into [deferred-to-audit.md](deferred-to-audit.md) for dedicated audit passes later.
+
+- **One active feature branch at a time** off `main`, merged cleanly (`--no-ff`) and deleted once done.
+- **Keep `/swarm` board traffic high-signal:** briefs and posts are public to every worker, and `@mention` wakes a `waiting` worker. Use the board for concrete evidence (`file:line`, binary VAs from `analysis/recovery/index.sqlite` / `rea`, proposed signatures) and fast contradiction resolution — not open-ended negotiation over shared files.
+
+---
+
+## Codebase Contention Map (Verified 2026-12-03)
+
+Use this layout when deciding whether workers can safely edit in parallel (`workspace: "share"`) or should stay read-only (`workspace: "inherit"`):
+
+| Crate | Src files | LOC | Edit Contention | Notes |
+| --- | ---: | ---: | --- | --- |
+| `rbr-formats` | 30 | 25,789 | Low | Modular per format |
+| `rbr-physics` | 8 | 21,183 | Medium | Hot files: `collision.rs` (5.6k), `car_config.rs` (4.1k), `body_collision.rs` (4.1k) |
+| **`rbr-viewer`** | **3** | **16,669** | **Extreme** | **`main.rs` = 11,211 LOC, `menu.rs` = 4,830 LOC** — never let two `share` workers edit `main.rs` concurrently |
+| `rbr-render` | 17 | 13,621 | Low–Medium | Modular across loaders/effects/HUD/shaders (`renderer.rs` = 2.6k) |
+| `rbr-audio` | 6 | 12,385 | Medium | Lock-free RT audio + FMOD synth |
+| `rbr-gameplay` | 10 | 6,501 | Low | Clean module split |
+| `rbr-inspect` | 1 | 222 | Low | CLI utility |
+
+---
+
+## Pattern B — Scaled Read-Only Investigators → Single Main Implementer *(Trial 1)*
+
+**Best for:** RE-heavy work, cross-cutting bug hunts, or tightly coupled edits centered on hot files like `crates/rbr-viewer/src/main.rs` (11.2k LOC) or `crates/rbr-render/src/renderer.rs`.
+
+1. **Parallel Read-Only Discovery (`workspace: "inherit"`, 3–6+ workers):**
+   - Fan out investigators across slices of the target subsystem/feature with **light deliberate overlap at the seams** (or full overlap specifically on tricky binary-RE questions where two independent reads of `RichardBurnsRally_SSE.exe` / `HedgeHog3D.dll` / `NGP.dll` reduce misreads).
+   - Because all workers use `workspace: "inherit"`, there is zero git worktree overhead and zero duplicate Cargo target builds.
+2. **Board Synthesis & Contradiction Reconciliation:**
+   - Investigators post compact evidence-backed findings (`file:line`, binary VA, invariants, exact proposed changes) to the board.
+   - Where two investigators disagree, they `@mention` each other on the board to resolve the contradiction with concrete source/binary evidence before implementation begins.
+3. **Single-Pass Implementation by Coordinator:**
+   - The main coordinator implements all approved changes coherently in one working copy (zero merge conflicts), runs `cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`, logs any skipped edge cases in [deferred-to-audit.md](deferred-to-audit.md), and merges the branch.
+
+**What to watch in Trial 1:** Measure how much wall-clock time drops as investigator count increases (e.g., 3 vs 5–6), where diminishing returns kick in, and whether the coordinator's single-threaded implementation/context window becomes the bottleneck.
+
+---
+
+## Pattern C — Hybrid Parallel Discovery → Frozen Contracts → Disjoint Implementation *(Trial 2)*
+
+**Best for:** Larger multi-module features, broad sweeps across modular crates (`rbr-render`, `rbr-formats`, `rbr-gameplay`, `rbr-inspect`), or `rbr-viewer` once `main.rs` is split into submodules.
+
+### Phase 1 — Parallel Read-Only Discovery (`workspace: "inherit"`, 3–4 workers)
+- Spawn read-only investigators across slices with **overlap only at cross-module seams or tricky binary RE**.
+- Each worker posts:
+  1. Exact scope findings (`file:line` + binary VAs if applicable),
+  2. Proposed public types/signatures/contracts touching neighboring slices,
+  3. Risks or shortcuts to park in [deferred-to-audit.md](deferred-to-audit.md).
+- Any seam contradictions are resolved directly on the board via `@mention` before anyone edits code.
+
+### Phase 2 — Coordinator Freezes Contracts & File Ownership (short sync)
+- Coordinator reconciles any remaining disagreements, locks the shared interfaces/types, and partitions implementation into **strictly file-disjoint ownership** (no two `share` workers may edit the same file or `Cargo.lock`).
+- Anything touching a shared integration hotspot (`rbr-viewer/src/main.rs`, `menu.rs`, `rbr-render/src/renderer.rs`, shared `lib.rs` exports) is assigned to **either** the coordinator itself **or** a single designated integration worker — never split across multiple concurrent authors.
+
+### Phase 3 — Disjoint Parallel Implementation (`workspace: "share"`, 2–3 workers) + Coordinator Glue
+- Each implementer runs in its own `workspace: "share"` working copy, builds its owned files + focused unit tests, and posts a short completion summary (changed files, new symbols, tests run, anything deferred).
+- Meanwhile, the coordinator prepares the thin shared glue/wiring (or waits for the leaf branches if the glue depends on their types).
+- Coordinator merges each `share` worker's branch into the active feature branch sequentially (conflict-free by construction), finishes any shared wiring, kills finished workers only *after* landing their branches, runs one final verification pass (`cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`), and merges to `main`.
+
+### Force Multiplier for Pattern C in `rbr-viewer`
+- Before running heavy Pattern C work in `rbr-viewer`, consider a single quick structural refactor splitting `crates/rbr-viewer/src/main.rs` (11,211 LOC) into focused submodules (e.g., drive loop, menu/launcher wiring, replay/ghost, school, garage, camera/HUD). Once split, `rbr-viewer` supports conflict-free parallel `share` workers just like `rbr-render`.
+
+---
+
+## Trial Comparison Log (Pattern B vs Pattern C)
+
+Record trials here as we compare scaled Pattern B against Pattern C:
+
+| Trial | Pattern | Task / Scope | Investigators (`inherit`) | Implementers (`share` + coord) | Wall-Clock Time | Merge Conflicts / Friction | Outcome & Takeaway |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| *(pending)* | Pattern B | — | — | 0 + 1 | — | — | Baseline scaling test for read-only investigators |
+| *(pending)* | Pattern C | — | — | — | — | — | Compare end-to-end throughput vs Pattern B |
