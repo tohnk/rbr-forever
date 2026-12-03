@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import urllib.parse
 import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -25,6 +26,11 @@ CODEQL_DIR = ROOT / "analysis" / "codeql"
 OUT_CODEQL = ROOT / "out" / "codeql"
 RECOVERY_DB = ROOT / "analysis" / "recovery" / "index.sqlite"
 GAME_DIR = ROOT / "out" / "rbr_game"
+
+
+def default_recovery_db() -> Path:
+    env_db = os.environ.get("RBR_RECOVERY_DB", "").strip()
+    return Path(env_db) if env_db else RECOVERY_DB
 
 QUERIES = [
     ("functions", "export_functions.ql"),
@@ -73,6 +79,18 @@ def infer_crate(rel_path: str) -> str:
     return parts[0] if parts else ""
 
 
+_RUST_ESC_MAP = {
+    '"': '"',
+    "'": "'",
+    "\\": "\\",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "0": "\0",
+}
+_RUST_ESC_RE = re.compile(r'\\(["\'\\nrt0])')
+
+
 def unquote_rust_string(raw: str) -> str:
     s = raw.strip()
     if s.startswith('r#"') and s.endswith('"#') and len(s) >= 5:
@@ -81,12 +99,7 @@ def unquote_rust_string(raw: str) -> str:
         return s[2:-1]
     if s.startswith('"') and s.endswith('"') and len(s) >= 2:
         inner = s[1:-1]
-        return (
-            inner.replace('\\"', '"')
-            .replace("\\\\", "\\")
-            .replace("\\n", "\n")
-            .replace("\\t", "\t")
-        )
+        return _RUST_ESC_RE.sub(lambda m: _RUST_ESC_MAP[m.group(1)], inner)
     return s
 
 
@@ -521,9 +534,28 @@ def collect_real_lsp_keys() -> dict[str, int]:
     return dict(key_counts)
 
 
+def open_recovery_ro(db_path: Path | None = None) -> sqlite3.Connection:
+    """Open the recovery map strictly read-only (`?mode=ro` + `PRAGMA query_only = ON`)."""
+    resolved = (db_path if db_path is not None else default_recovery_db()).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SQLite recovery map not found: {resolved}")
+    encoded = urllib.parse.quote(str(resolved), safe="/")
+    conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
+    conn.execute("PRAGMA query_only = ON;")
+    return conn
+
+
 def run_two_way_audit(ours_db: Path, report_json: Path | None) -> None:
     oc = sqlite3.connect(ours_db)
-    rc = sqlite3.connect(RECOVERY_DB)
+    rc = open_recovery_ro()
+    try:
+        _run_two_way_audit_impl(oc, rc, report_json)
+    finally:
+        oc.close()
+        rc.close()
+
+
+def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, report_json: Path | None) -> None:
 
     print("\n=== OURS.SQLITE SUMMARY ===")
     for tbl in ("crates", "functions", "types", "call_edges", "string_keys", "numeric_constants", "va_anchors"):
@@ -799,9 +831,6 @@ def run_two_way_audit(ours_db: Path, report_json: Path | None) -> None:
         }
         report_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"\nWrote JSON audit report to {report_json}", flush=True)
-
-    oc.close()
-    rc.close()
 
 
 def main() -> int:

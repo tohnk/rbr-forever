@@ -14,6 +14,7 @@ Strictly one-way: NEVER reads out/codeql/ours.sqlite or out/ref/rerbr/.
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import hashlib
 import json
@@ -22,6 +23,7 @@ import re
 import sqlite3
 import struct
 import sys
+import urllib.parse
 import zipfile
 from collections import Counter
 from datetime import datetime, timezone
@@ -196,7 +198,69 @@ def containing_func(sorted_starts: list[int], text_end: int, va: int) -> int | N
     return sorted_starts[idx] if idx >= 0 else None
 
 
-def main() -> int:
+RERBR_COLUMNS_BY_TABLE: dict[str, str] = {
+    "subsystems": "rerbr_reference",
+    "asset_formats": "rerbr_status",
+    "claims": "rerbr_comparison",
+    "gaps": "rerbr_notes",
+}
+
+
+def sanitize_rerbr_field(value: str, *, unlock_rerbr: bool = False) -> str:
+    """Redact rerbr_* fields when the holdout oracle quarantine is active (default)."""
+    return value if unlock_rerbr else ""
+
+
+def populate_knowledge_fts(cur: sqlite3.Cursor, *, unlock_rerbr: bool = False) -> int:
+    """Populate knowledge_fts; excludes rerbr_* columns while quarantine is active."""
+    fts_rows: list[tuple[str, str, str, str]] = []
+    if unlock_rerbr:
+        sub_sql = "SELECT id, title, description || ' ' || rerbr_reference FROM subsystems"
+        claim_sql = (
+            "SELECT id, subsystem_id || ' ' || status, "
+            "statement || ' ' || prediction || ' ' || rerbr_comparison FROM claims"
+        )
+        gap_sql = "SELECT id, title, description || ' ' || next_check || ' ' || rerbr_notes FROM gaps"
+        fmt_sql = "SELECT id, family || ' ' || extension, rerbr_status || ' ' || notes FROM asset_formats"
+    else:
+        sub_sql = "SELECT id, title, description FROM subsystems"
+        claim_sql = "SELECT id, subsystem_id || ' ' || status, statement || ' ' || prediction FROM claims"
+        gap_sql = "SELECT id, title, description || ' ' || next_check FROM gaps"
+        fmt_sql = "SELECT id, family || ' ' || extension, notes FROM asset_formats"
+    for r in cur.execute(sub_sql).fetchall():
+        fts_rows.append(("subsystem", r[0], r[1], r[2]))
+    for r in cur.execute(claim_sql).fetchall():
+        fts_rows.append(("claim", r[0], r[1], r[2]))
+    for r in cur.execute(gap_sql).fetchall():
+        fts_rows.append(("gap", r[0], r[1], r[2]))
+    for r in cur.execute(fmt_sql).fetchall():
+        fts_rows.append(("asset_format", r[0], r[1], r[2]))
+    for r in cur.execute(
+        """SELECT artifact_id || ':' || entry_hex, name, COALESCE(subsystem_id, '') || ' ' || notes
+           FROM functions
+           WHERE address_space = 'ram' AND name NOT LIKE 'FUN_%' AND notes <> ''"""
+    ).fetchall():
+        fts_rows.append(("symbol", r[0], r[1], r[2]))
+    cur.executemany(
+        "INSERT INTO knowledge_fts(entity_type, entity_id, title, body) VALUES (?, ?, ?, ?)",
+        fts_rows,
+    )
+    fts_actual = cur.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0]
+    if fts_actual != len(fts_rows):
+        raise RuntimeError(f"knowledge_fts row count mismatch: expected {len(fts_rows)}, got {fts_actual}")
+    return fts_actual
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--unlock-rerbr",
+        action="store_true",
+        help="Populate rerbr_* columns and include them in knowledge_fts (only when holdout quarantine is lifted).",
+    )
+    args = parser.parse_args(argv)
+    unlock_rerbr = bool(args.unlock_rerbr)
+
     if TMP_DB_PATH.exists():
         TMP_DB_PATH.unlink()
 
@@ -208,6 +272,10 @@ def main() -> int:
     cur = conn.cursor()
     cur.execute("INSERT INTO metadata(key, value) VALUES (?, ?)", ("built_at", datetime.now(timezone.utc).isoformat()))
     cur.execute("INSERT INTO metadata(key, value) VALUES (?, ?)", ("builder_version", BUILDER_VERSION))
+    cur.execute(
+        "INSERT INTO metadata(key, value) VALUES (?, ?)",
+        ("rerbr_quarantined", "false" if unlock_rerbr else "true"),
+    )
 
     # 1. Artifacts
     sha_to_art: dict[str, str] = {}
@@ -231,7 +299,13 @@ def main() -> int:
     for s in subsystems:
         cur.execute(
             "INSERT INTO subsystems(id, title, slice_order, rerbr_reference, description) VALUES (?, ?, ?, ?, ?)",
-            (s["id"], s["title"], s["slice_order"], s.get("rerbr_reference", ""), s["description"]),
+            (
+                s["id"],
+                s["title"],
+                s["slice_order"],
+                sanitize_rerbr_field(s.get("rerbr_reference", ""), unlock_rerbr=unlock_rerbr),
+                s["description"],
+            ),
         )
 
     # 3. Load REA Evidence bundles
@@ -526,7 +600,7 @@ def main() -> int:
     ngp_text_end = text_bounds.get("ngp_dll", (ngp_text_va, ngp_text_va + ngp_text_sz))[1]
 
     hook_rows = []
-    for i in range(ngp_text_sz - 5):
+    for i in range(max(0, ngp_text_sz - 4)):
         if ngp_bytes[ngp_text_raw + i] != 0xE8:
             continue
         call_va = ngp_text_va + i
@@ -864,7 +938,17 @@ def main() -> int:
             cur.execute(
                 """INSERT INTO asset_formats(id, extension, container, family, file_count, total_bytes, parse_status, subsystem_id, rerbr_status)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (fid, ext, container, fam, cnt, bmap[ext], pstatus, sub, rerbr_st),
+                (
+                    fid,
+                    ext,
+                    container,
+                    fam,
+                    cnt,
+                    bmap[ext],
+                    pstatus,
+                    sub,
+                    sanitize_rerbr_field(rerbr_st, unlock_rerbr=unlock_rerbr),
+                ),
             )
             srel, ssz = smap[ext]
             cur.execute(
@@ -978,7 +1062,15 @@ def main() -> int:
         cur.execute(
             """INSERT INTO claims(id, subsystem_id, status, statement, prediction, rerbr_comparison, limitations)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (c["id"], c["subsystem_id"], c["status"], c["statement"], c.get("prediction", ""), c.get("rerbr_comparison", ""), c.get("limitations", "")),
+            (
+                c["id"],
+                c["subsystem_id"],
+                c["status"],
+                c["statement"],
+                c.get("prediction", ""),
+                sanitize_rerbr_field(c.get("rerbr_comparison", ""), unlock_rerbr=unlock_rerbr),
+                c.get("limitations", ""),
+            ),
         )
         for subj in c.get("subjects") or []:
             cur.execute(
@@ -1012,7 +1104,15 @@ def main() -> int:
     for g in gaps:
         cur.execute(
             "INSERT INTO gaps(id, status, impact, title, description, next_check, rerbr_notes) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (g["id"], g["status"], g["impact"], g["title"], g["description"], g["next_check"], g.get("rerbr_notes", "")),
+            (
+                g["id"],
+                g["status"],
+                g["impact"],
+                g["title"],
+                g["description"],
+                g["next_check"],
+                sanitize_rerbr_field(g.get("rerbr_notes", ""), unlock_rerbr=unlock_rerbr),
+            ),
         )
         for sub in g.get("subsystems") or []:
             cur.execute("INSERT INTO gap_subsystems(gap_id, subsystem_id) VALUES (?, ?)", (g["id"], sub))
@@ -1064,28 +1164,7 @@ def main() -> int:
         raise RuntimeError(f"Undocumented tables/views missing from ontology.jsonl: {missing_ont}")
 
     # 10. Populate FTS5 search index (F5)
-    fts_rows: list[tuple[str, str, str, str]] = []
-    for r in cur.execute("SELECT id, title, description || ' ' || rerbr_reference FROM subsystems").fetchall():
-        fts_rows.append(("subsystem", r[0], r[1], r[2]))
-    for r in cur.execute("SELECT id, subsystem_id || ' ' || status, statement || ' ' || prediction || ' ' || rerbr_comparison FROM claims").fetchall():
-        fts_rows.append(("claim", r[0], r[1], r[2]))
-    for r in cur.execute("SELECT id, title, description || ' ' || next_check || ' ' || rerbr_notes FROM gaps").fetchall():
-        fts_rows.append(("gap", r[0], r[1], r[2]))
-    for r in cur.execute("SELECT id, family || ' ' || extension, rerbr_status || ' ' || notes FROM asset_formats").fetchall():
-        fts_rows.append(("asset_format", r[0], r[1], r[2]))
-    for r in cur.execute(
-        """SELECT artifact_id || ':' || entry_hex, name, COALESCE(subsystem_id, '') || ' ' || notes
-           FROM functions
-           WHERE address_space = 'ram' AND name NOT LIKE 'FUN_%' AND notes <> ''"""
-    ).fetchall():
-        fts_rows.append(("symbol", r[0], r[1], r[2]))
-    cur.executemany(
-        "INSERT INTO knowledge_fts(entity_type, entity_id, title, body) VALUES (?, ?, ?, ?)",
-        fts_rows,
-    )
-    fts_actual = cur.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0]
-    if fts_actual != len(fts_rows):
-        raise RuntimeError(f"knowledge_fts row count mismatch: expected {len(fts_rows)}, got {fts_actual}")
+    populate_knowledge_fts(cur, unlock_rerbr=unlock_rerbr)
 
     # 11. Integrity checks + ANALYZE (F1)
     fk_errors = cur.execute("PRAGMA foreign_key_check;").fetchall()
@@ -1103,7 +1182,9 @@ def main() -> int:
     os.replace(TMP_DB_PATH, DB_PATH)
 
     # Print verification report
-    vconn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    encoded_db = urllib.parse.quote(str(DB_PATH.resolve()), safe="/")
+    vconn = sqlite3.connect(f"file:{encoded_db}?mode=ro", uri=True)
+    vconn.execute("PRAGMA query_only = ON;")
     print(f"Built {DB_PATH} ({DB_PATH.stat().st_size / 1e6:.2f} MB)")
     for tbl in [
         "artifacts", "analysis_revisions", "evidence", "segments", "functions", "pe_imports",

@@ -99,11 +99,15 @@ Follow the active mode strictly — do not expand a scoped triage, regression ch
 4. **`mode: TARGETED_TREE_AUDIT` (Optional User-Authorized Narrow Pass):**
    - Run only when explicitly requested by the user (e.g., seeded with `Deferred` items or focused Unicorn/fuzz leaf checks after a forest pass closes).
 
-### Original-Game Domain Relevance Filter
+### Original-Game Domain Relevance Filter & Low-Finding Handling
 
-Apply this filter in every mode so verification stays focused on faithful RBR/NGP/BTB/FMOD behavior rather than unbounded synthetic hardening:
-- **Blocking (Must-Fix):** Wrong physics/format/audio/gameplay fidelity against shipped binaries/assets, real panics/`unwrap`/OOM/UB, reachable `NaN`/`Inf`, caller regressions, broken invariants on valid/reachable inputs, or stage-restart state leaks.
-- **Non-blocking (`Deferred` or minimal boundary guard):** Pure style nits, speculative abstractions, unprofiled micro-optimizations, and **synthetic/pathological inputs outside the shipped game domain** (e.g., `PATH_MAX` symlink chains, sub-ULP geometry beyond retail `f32` SSE physics, or non-finite values absent from shipped game assets). Recommend a simple boundary guard or `Deferred` entry rather than a deep exact solver.
+Apply this filter in every mode so verification stays focused on faithful RBR/NGP/BTB/FMOD behavior and real tooling security/integrity without unbounded churn:
+- **Blocking (Must-Fix):** Wrong physics/format/audio/gameplay fidelity against shipped binaries/assets, real panics/`unwrap`/OOM/UB, reachable `NaN`/`Inf`, caller regressions, broken invariants on valid/reachable inputs, stage-restart state leaks, or High/Medium tooling defects ([docs/review-threat-model.md](docs/review-threat-model.md) §4).
+- **Low — Objective (Auto-Fix, Bundled Per Round):** Small, localized, objectively correct fixes (formatting inconsistencies, missing failure-path diagnostics/telemetry, simple bounded defense-in-depth guards, minor parser/CLI bugs) are automatically bundled into the active outer round's `AUDIT_TRIAGE` and `REGRESSION_REVIEW` alongside High/Medium tickets so they are checked in the same diff without manual user sorting. **Convergence guardrail:** a real regression caused by a bundled Low fix is Blocking, but newly noticed unrelated Low suggestions stay non-blocking (never increment `blocking_count`) and roll to the next outer round; eject any messy/churn-prone Low fix to `Deferred`.
+- **Subjective / Out-of-Domain / Policy:**
+  - **Subjective wording/style nits** and speculative abstractions: drop silently.
+  - **Heavy synthetic/pathological inputs outside the shipped game/tooling domain** (e.g., `PATH_MAX` symlink chains, sub-ULP geometry beyond retail `f32` SSE physics, non-finite values absent from shipped assets): park in `Deferred` (or a minimal boundary guard) and record durably under named `DEF-*` IDs in [audit-archive.md](audit-archive.md) at pass closeout.
+  - **Ambiguous or policy trade-offs** (retail quirks, breaking CLI changes, allowlist trade-offs): escalate to the user (or log retail quirks in [stage-b-backlog.md](stage-b-backlog.md) per §5).
 
 ### Inner-Loop Convergence & Non-Convergence Rule (Gated 3-Round Net-Progress → Qualitative Check + 5-Round Backstop)
 
