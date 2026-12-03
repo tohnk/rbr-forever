@@ -9,8 +9,8 @@
 use glam::Vec3;
 use rbr_formats::replay::{
     REPLAY_FLAG_RESET_ON_TRACK, REPLAY_FLAG_RESET_TO_START, RPL_FLAG_CALL_FOR_HELP,
-    RPL_FLAG_DIRECT_GEAR, RPL_FLAG_RESPAWN, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayFrame,
-    ReplayHeader, ReplayRecording, RplReplayFile,
+    RPL_FLAG_RESPAWN, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayFrame, ReplayHeader,
+    ReplayRecording, RplReplayFile,
 };
 use rbr_formats::setup::CarSetupDoc;
 use rbr_physics::{
@@ -188,19 +188,27 @@ pub fn simulate_rpl_deterministically(
     let mut respawn_latched = false;
     let mut pending_reset_flags: u8 = 0;
 
+    let max_gear = sim.config.drive.gear_ratios.len().saturating_sub(1);
+
     'packets: for pkt in &rpl.packets {
         let ctrl = pkt.decode_controls();
+        let direct_gear_req = ctrl
+            .direct_gear_select()
+            .map(|g| usize::from(g).min(max_gear));
         for _rep in 0..pkt.repeat_count {
             if input_frames_simulated >= max_input_frames {
                 break 'packets;
             }
-            // Dispatch shift / direct-gear flags on EVERY expanded input tick rather than gating
+            // Dispatch sequential shift flags on EVERY expanded input tick rather than gating
             // on `rep == 0`, matching retail `CReplayManager` (`RBR!0x0049af10` -> `0x0048d130` ->
             // `0x004e91f0` -> `0x00537f20` -> `0x00537a80`) and guaranteeing strict RLE split
-            // invariance (`[2]` == `[1, 1]`). Count `shift_events` only when `target_gear`
-            // actually changes so redundant holds and vetoed shifts (e.g. Reverse lockout) stay
-            // distinct from accepted gear transitions.
-            if ctrl.flags != 0 {
+            // invariance (`[2]` == `[1, 1]`). Route `RPL_FLAG_DIRECT_GEAR` through
+            // `CarInputs::direct_gear` below so `step_powertrain` preserves the live held-gate
+            // Reverse lockout debounce (`last_rejected_gear`) across unbroken holds instead of
+            // re-charging gearbox wear every tick. Count `shift_events` only when a requested
+            // target gear is actually admitted (`target_gear == req_gear`), so vetoed Reverse
+            // requests (which drop target to Neutral) and redundant holds never inflate counts.
+            if (ctrl.flags & (RPL_FLAG_SHIFT_UP | RPL_FLAG_SHIFT_DOWN)) != 0 {
                 if (ctrl.flags & RPL_FLAG_SHIFT_UP) != 0 {
                     let prev_target = sim.state.target_gear;
                     sim.shift_up();
@@ -210,15 +218,9 @@ pub fn simulate_rpl_deterministically(
                 }
                 if (ctrl.flags & RPL_FLAG_SHIFT_DOWN) != 0 {
                     let prev_target = sim.state.target_gear;
+                    let req_gear = prev_target.saturating_sub(1);
                     sim.shift_down();
-                    if sim.state.target_gear != prev_target {
-                        shift_events += 1;
-                    }
-                }
-                if (ctrl.flags & RPL_FLAG_DIRECT_GEAR) != 0 {
-                    let prev_target = sim.state.target_gear;
-                    sim.select_gear(usize::from(ctrl.direct_gear));
-                    if sim.state.target_gear != prev_target {
+                    if prev_target > 0 && sim.state.target_gear == req_gear {
                         shift_events += 1;
                     }
                 }
@@ -290,6 +292,7 @@ pub fn simulate_rpl_deterministically(
                 handbrake: ctrl.handbrake,
                 clutch: ctrl.clutch,
                 auto_shift: false,
+                direct_gear: direct_gear_req,
                 ..CarInputs::default()
             };
             last_car_in = car_in;
@@ -297,7 +300,14 @@ pub fn simulate_rpl_deterministically(
             tick_acc = tick_acc.saturating_add(300);
             while tick_acc >= hz_u64 {
                 tick_acc -= hz_u64;
+                let pre_target = sim.state.target_gear;
                 sim.step_fixed_once(stage, car_in);
+                if let Some(req_gear) = direct_gear_req
+                    && pre_target != req_gear
+                    && sim.state.target_gear == req_gear
+                {
+                    shift_events += 1;
+                }
                 physics_steps_simulated += 1;
                 let pos = sim.state.cog_pos_phys;
                 let step_move = pos.distance(prev_pos);

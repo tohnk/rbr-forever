@@ -27,6 +27,11 @@ pub const OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S: f32 = 35.0;
 /// Default Call-for-Help / non-retirement spectator recovery penalty (`10.0 s`, Damage Off/Safe
 /// or Championship Novice, `RBR!0x00576710`).
 pub const CALL_FOR_HELP_PENALTY_S: f32 = OUTSIDE_ASSISTANCE_PENALTY_SAFE_S;
+/// Retail `CHUD` outside-assistance charge delay (`1.0 s`, `RBR!0x00573900` -> `0x00576710`,
+/// constant at `0x00795e14`): `CSigOutsideAssistance` arms `CHUD+0x270 = 0.0` and only adds the
+/// tier penalty to `CHUD+0x140` (and stage penalty record `0x004939f0`) when `age` crosses `1.0 s`
+/// while the stage clock is running.
+pub const OUTSIDE_ASSISTANCE_CHARGE_DELAY_S: f32 = 1.0;
 /// Retail Call-for-Help 3D linear-speed rejection threshold (`1.5 m/s` = `5.4 km/h`,
 /// `RBR!0x004e7730` / `0x0072dcdc`).
 pub const CALL_FOR_HELP_MAX_SPEED_MPS: f32 = 1.5;
@@ -200,6 +205,9 @@ pub struct StageSession {
     bov_cooldown_s: f32,
     backfire_cooldown_s: f32,
     impact_cooldown_s: f32,
+    /// Pending `CHUD+0x270` outside-assistance timer (`Some(age_s)` while `< 1.0 s`, `None` when
+    /// idle or already charged; `RBR!0x00573900` -> `0x00576710`).
+    pending_assistance_age_s: Option<f32>,
     skip_countdown: bool,
 }
 
@@ -368,6 +376,7 @@ impl StageSession {
             bov_cooldown_s: 0.0,
             backfire_cooldown_s: 0.0,
             impact_cooldown_s: 0.0,
+            pending_assistance_age_s: None,
             skip_countdown,
         }
     }
@@ -396,6 +405,7 @@ impl StageSession {
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
+        self.pending_assistance_age_s = None;
 
         if self.skip_countdown {
             self.phase = StagePhase::Running;
@@ -476,6 +486,13 @@ impl StageSession {
         self.assistance_rule.penalty_s()
     }
 
+    /// Elapsed seconds since the most recent uncharged outside-assistance recovery signal
+    /// (`CHUD+0x270`, `RBR!0x00573900` -> `0x00576710`), or `None` when no charge is pending.
+    #[must_use]
+    pub const fn pending_outside_assistance_age_s(&self) -> Option<f32> {
+        self.pending_assistance_age_s
+    }
+
     /// Computes a Call-for-Help recovery respawn pose `(pos_phys, fwd_phys)` on the nearest
     /// driveline centerline point using the session's last observed 3D linear velocity
     /// (`self.prev_vel_phys`), applying the retail `RBR!0x004e7730` `<= 1.5 m/s` speed gate and
@@ -506,7 +523,10 @@ impl StageSession {
             return None;
         }
         let penalty_s = self.assistance_rule.penalty_s();
-        self.penalties_s += penalty_s;
+        // Retail `CHUD::OnOutsideAssistance` (`RBR!0x00573900` -> `0x00576710`): reset `CHUD+0x270`
+        // to `0.0` so the penalty posts to `CHUD+0x140` (and UDP wire offset 12) when age crosses
+        // `1.0 s` while running, superseding any earlier uncharged signal.
+        self.pending_assistance_age_s = Some(0.0);
         self.resets_count += 1;
 
         let (pos, fwd) = self
@@ -530,17 +550,17 @@ impl StageSession {
     }
 
     /// Automatic spectator-zone safety recovery (`RBR!0x004e8fa0` -> `0x004e8df0`): returns the
-    /// car to the nearest driveline centerline point and applies the active retail
-    /// `RBR!0x00576710` outside-assistance penalty (`10`/`20`/`35 s`). Returns `None` outside
-    /// [`StagePhase::Running`].
+    /// car to the nearest driveline centerline point and arms the active retail `RBR!0x00573900`
+    /// -> `0x00576710` outside-assistance penalty (`10`/`20`/`35 s`, posted when age crosses
+    /// `1.0 s` while running). Returns `None` outside [`StagePhase::Running`].
     ///
-    /// Provenance: rbr_sse_4gb:0x004e8fa0, rbr_sse_4gb:0x004e8df0, rbr_sse_4gb:0x00576710
+    /// Provenance: rbr_sse_4gb:0x004e8fa0, rbr_sse_4gb:0x004e8df0, rbr_sse_4gb:0x00573900, rbr_sse_4gb:0x00576710
     pub fn trigger_spectator_recovery(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
         if !matches!(self.phase, StagePhase::Running) {
             return None;
         }
         let penalty_s = self.assistance_rule.penalty_s();
-        self.penalties_s += penalty_s;
+        self.pending_assistance_age_s = Some(0.0);
         self.resets_count += 1;
 
         let (pos, fwd) = self
@@ -771,6 +791,18 @@ impl StageSession {
         if matches!(self.phase, StagePhase::Running) && (was_running || jump_started_this_tick) {
             if was_running {
                 self.race_time_s += dt;
+                // Retail `RBR!0x00576710`: advance `CHUD+0x270` while the stage clock is running
+                // (`CHUD+0x144 == 0`) and post the active outside-assistance penalty to
+                // `CHUD+0x140` / `0x004939f0` on the exact `1.0 s` crossing (`0x00795e14`).
+                if let Some(prev_age) = self.pending_assistance_age_s {
+                    let new_age = prev_age + dt;
+                    if new_age >= OUTSIDE_ASSISTANCE_CHARGE_DELAY_S {
+                        self.pending_assistance_age_s = None;
+                        self.penalties_s += self.assistance_rule.penalty_s();
+                    } else {
+                        self.pending_assistance_age_s = Some(new_age);
+                    }
+                }
             }
             self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
             let dist = self.projection.distance_m;
@@ -840,6 +872,8 @@ impl StageSession {
         if !matches!(self.phase, StagePhase::Running) {
             return None;
         }
+        // Retail `RBR!0x00576791` skips charging once `CHUD+0x144` (clock stopped) is set.
+        self.pending_assistance_age_s = None;
         let result = StageResult {
             raw_time_s: self.race_time_s,
             penalties_s: self.penalties_s,
@@ -984,17 +1018,39 @@ mod tests {
             "reversing well behind a pacenote must rewind and re-emit on re-approach"
         );
 
-        // Spectator-zone recovery applies `+5s` penalty while running and displays SPECTATOR ZONE banner.
+        // Spectator-zone recovery arms the retail 1.0 s outside-assistance delay (`RBR!0x00576710`)
+        // and displays SPECTATOR ZONE banner, posting `+10s` only once 1.0 s elapses while running.
         let prev_pen = sess.penalties_s;
         let (respawn_pos, _respawn_fwd, ev) = sess
             .trigger_spectator_recovery()
             .expect("spectator recovery must succeed while Running");
-        assert!((sess.penalties_s - (prev_pen + CALL_FOR_HELP_PENALTY_S)).abs() < 1e-4);
+        assert!(
+            (sess.penalties_s - prev_pen).abs() < 1e-4,
+            "outside-assistance penalty must stay pending before 1.0 s elapses"
+        );
         assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if penalty_s > 0.0));
         assert!(respawn_pos.is_finite());
         assert_eq!(
             sess.banner.as_ref().map(|b| b.title.as_str()),
             Some("SPECTATOR ZONE")
+        );
+        // Step 0.875 s (14 * 0.0625 s) -> still uncharged; 1.000 s (16 * 0.0625 s) -> charged +10 s.
+        st.cog_pos_phys = respawn_pos;
+        st.forward_speed_mps = 0.0;
+        st.speed_kmh = 0.0;
+        for _ in 0..14 {
+            sess.update(&st, &CarInputs::default(), 0.0625);
+        }
+        assert!(
+            (sess.penalties_s - prev_pen).abs() < 1e-4,
+            "spectator recovery must remain uncharged at 0.875 s"
+        );
+        for _ in 0..2 {
+            sess.update(&st, &CarInputs::default(), 0.0625);
+        }
+        assert!(
+            (sess.penalties_s - (prev_pen + CALL_FOR_HELP_PENALTY_S)).abs() < 1e-4,
+            "spectator recovery must charge +10 s at exact 1.000 s crossing"
         );
     }
 }

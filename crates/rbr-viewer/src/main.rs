@@ -2949,9 +2949,17 @@ impl ViewerApp {
     }
 
     fn execute_menu_command(&mut self, cmd: MenuCommand, event_loop: &ActiveEventLoop) {
+        if self.execute_menu_command_headless(cmd) {
+            event_loop.exit();
+        }
+    }
+
+    /// Executes a [`MenuCommand`] on the live [`ViewerApp`] state without requiring an active
+    /// `winit` event loop (returns `true` only for [`MenuCommand::Quit`]).
+    fn execute_menu_command_headless(&mut self, cmd: MenuCommand) -> bool {
         match cmd {
             MenuCommand::None | MenuCommand::CloseResume => {}
-            MenuCommand::Quit => event_loop.exit(),
+            MenuCommand::Quit => return true,
             MenuCommand::ApplyLiveSetup { setup } => {
                 if let Some(rig) = self.rig.as_mut() {
                     let matches_rig = self.menu.selected_setup_identity().is_some_and(
@@ -3151,7 +3159,7 @@ impl ViewerApp {
                                 setup_override,
                             );
                             self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
-                            self.execute_menu_command(drive_cmd, event_loop);
+                            self.execute_menu_command_headless(drive_cmd);
                         } else {
                             self.menu_audio = None;
                             self.pause_menu_open = false;
@@ -3187,6 +3195,7 @@ impl ViewerApp {
                 }
             }
         }
+        false
     }
 
     fn trigger_call_for_help(&mut self) {
@@ -10688,9 +10697,23 @@ mod tests {
             );
         }
 
-        // 2. G2-2 viewer live CFH speed gate (reject > 1.5 m/s with zero side effects; accept <= 1.5 m/s
-        //    with exact retail +10 s penalty, and +20/+35 s in Championship Season Tier 2/3).
+        // 2. G2-1 / G2-2 viewer live CFH speed gate, retail 1.0 s pending wire clock (for both
+        //    manual CFH and real physics SpectatorZone recovery), and REAL `MenuCommand::LaunchDrive`
+        //    Championship Season Tier 2 (+20 s) / Tier 3 (+35 s) wiring.
         {
+            let wire_race_time = |r: &super::DrivingRig| -> f32 {
+                let wire = rbr_gameplay::NgpTelemetryPacket::from_live(
+                    &r.session,
+                    &r.sim.state,
+                    &rbr_physics::CarInputs::default(),
+                    None,
+                    None,
+                    0.05,
+                )
+                .encode_le();
+                f32::from_le_bytes(wire[12..16].try_into().unwrap())
+            };
+
             let mut cli = test_cli_args(root.clone());
             cli.stage = Some("Maps/track-88_M".to_string());
             cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
@@ -10720,52 +10743,144 @@ mod tests {
             app.trigger_call_for_help();
             assert_eq!(app.rig.as_ref().unwrap().session.resets_count, 0);
 
-            // Stop car (<= 1.5 m/s) -> must execute CFH with exact +10 s retail penalty.
+            // (a) Manual CFH at rest -> pending through 0.00..0.95 s, charges +10 s at 1.00 s.
             app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
             app.trigger_call_for_help();
             {
                 let r = app.rig.as_ref().unwrap();
                 assert_eq!(r.session.resets_count, 1);
+                assert!((r.session.penalties_s - 0.0).abs() < 1e-6);
+                assert!((wire_race_time(r) - r.session.race_time_s).abs() < 1e-5);
+            }
+            // First post-CFH frame (0.05 s) and through 0.95 s (19 * 0.05 s): wire[12] stays raw.
+            for frame in 1..=19 {
+                app.update_frame(0.05);
+                let r = app.rig.as_ref().unwrap();
                 assert!(
-                    (r.session.penalties_s - 10.0).abs() < 1e-4,
-                    "default Safe/Off CFH must charge +10 s, got {}",
-                    r.session.penalties_s
+                    (r.session.penalties_s - 0.0).abs() < 1e-6,
+                    "manual CFH must stay uncharged on post-recovery frame {frame}"
+                );
+                assert!(
+                    (wire_race_time(r) - r.session.race_time_s).abs() < 1e-4,
+                    "wire[12] must not include CFH penalty before 1.0 s (frame {frame})"
                 );
             }
+            // Frame 20 crosses 1.00 s -> charges exact +10 s on both session and wire[12]!
+            app.update_frame(0.05);
+            {
+                let r = app.rig.as_ref().unwrap();
+                assert!(
+                    (r.session.penalties_s - 10.0).abs() < 1e-4,
+                    "default Safe/Off CFH must charge +10 s at 1.0 s crossing, got {}",
+                    r.session.penalties_s
+                );
+                assert!((wire_race_time(r) - (r.session.race_time_s + 10.0)).abs() < 1e-4);
+            }
 
-            // Championship Season Tier 2 (+20 s) and Tier 3 (+35 s) wiring via
-            // `outside_assistance_rule_for_menu` + live `trigger_call_for_help`.
-            app.menu.active_run_mode = super::ActiveRunMode::RallyCampaign;
-            app.menu.season_tier = 2;
-            let rule_t2 = super::outside_assistance_rule_for_menu(&app.menu);
-            assert_eq!(rule_t2, rbr_gameplay::OutsideAssistanceRule::SeasonTier(2));
-            app.rig
-                .as_mut()
-                .unwrap()
-                .session
-                .set_outside_assistance_rule(rule_t2);
-            app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
-            app.trigger_call_for_help();
-            assert!(
-                (app.rig.as_ref().unwrap().session.penalties_s - 30.0).abs() < 1e-4,
-                "Tier 2 CFH must add +20 s (10 + 20 = 30), got {}",
-                app.rig.as_ref().unwrap().session.penalties_s
-            );
-            app.menu.season_tier = 3;
-            let rule_t3 = super::outside_assistance_rule_for_menu(&app.menu);
-            assert_eq!(rule_t3, rbr_gameplay::OutsideAssistanceRule::SeasonTier(3));
-            app.rig
-                .as_mut()
-                .unwrap()
-                .session
-                .set_outside_assistance_rule(rule_t3);
-            app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
-            app.trigger_call_for_help();
-            assert!(
-                (app.rig.as_ref().unwrap().session.penalties_s - 65.0).abs() < 1e-4,
-                "Tier 3 CFH must add +35 s (30 + 35 = 65), got {}",
-                app.rig.as_ref().unwrap().session.penalties_s
-            );
+            // (b) Real physics SpectatorZone recovery inside `ViewerApp::update_frame`:
+            //     pending on trigger frame & through 0.95 s, charges +10 s at 1.00 s crossing!
+            {
+                let r = app.rig.as_mut().unwrap();
+                let cog = r.sim.state.cog_pos_phys;
+                r.stage_collision.add_synthetic_prop_box(
+                    cog - glam::Vec3::splat(2.0),
+                    cog + glam::Vec3::splat(2.0),
+                    201,
+                    rbr_physics::CollisionObjectKind::SpectatorZone { prop_id: 998 },
+                );
+                r.spectator_reset_cooldown_s = 0.0;
+            }
+            app.update_frame(0.05);
+            {
+                let r = app.rig.as_ref().unwrap();
+                assert!(
+                    r.spectator_reset_cooldown_s > 0.0,
+                    "ViewerApp::update_frame must trigger real SpectatorZone recovery"
+                );
+                assert!(
+                    (r.session.penalties_s - 10.0).abs() < 1e-4,
+                    "spectator recovery must NOT charge immediately on trigger frame"
+                );
+                assert!((wire_race_time(r) - (r.session.race_time_s + 10.0)).abs() < 1e-4);
+            }
+            for frame in 1..=19 {
+                app.update_frame(0.05);
+                let r = app.rig.as_ref().unwrap();
+                assert!(
+                    (r.session.penalties_s - 10.0).abs() < 1e-4,
+                    "spectator recovery must stay uncharged on frame {frame} (< 1.0 s)"
+                );
+                assert!((wire_race_time(r) - (r.session.race_time_s + 10.0)).abs() < 1e-4);
+            }
+            app.update_frame(0.05);
+            {
+                let r = app.rig.as_ref().unwrap();
+                assert!(
+                    (r.session.penalties_s - 20.0).abs() < 1e-4,
+                    "spectator recovery must charge +10 s at 1.0 s crossing (10 + 10 = 20), got {}",
+                    r.session.penalties_s
+                );
+                assert!((wire_race_time(r) - (r.session.race_time_s + 20.0)).abs() < 1e-4);
+            }
+
+            // (c) Real `MenuCommand::LaunchDrive` Championship Season Tier 2 (+20 s) and Tier 3
+            //     (+35 s) wiring via `ViewerApp::execute_menu_command_headless` (never calling
+            //     `set_outside_assistance_rule` directly in the test!).
+            for (tier, expected_pen) in [(2u8, 20.0_f32), (3u8, 35.0_f32)] {
+                app.menu.active_tab = super::MenuTab::Rally;
+                app.menu.selected_rally_idx = 0;
+                app.menu.season_tier = tier;
+                app.menu.active_campaign = None;
+                app.menu.countdown_enabled = false;
+                let cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+                assert!(
+                    matches!(cmd, super::MenuCommand::LaunchDrive { .. }),
+                    "Rally Enter for tier {tier} must emit LaunchDrive"
+                );
+                assert!(!app.execute_menu_command_headless(cmd));
+                assert_eq!(
+                    app.rig.as_ref().unwrap().session.assistance_rule,
+                    rbr_gameplay::OutsideAssistanceRule::SeasonTier(tier),
+                    "MenuCommand::LaunchDrive must assign SeasonTier({tier}) onto rig.session"
+                );
+                app.update_frame(0.05);
+                app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
+                app.trigger_call_for_help();
+                // 1st post-CFH frame (0.05 s) and through 0.95 s: wire[12] stays at raw elapsed!
+                app.update_frame(0.05);
+                {
+                    let r = app.rig.as_ref().unwrap();
+                    assert!(
+                        (r.session.penalties_s - 0.0).abs() < 1e-6,
+                        "tier {tier} CFH must not charge at 50 ms post-recovery"
+                    );
+                    assert!(
+                        (wire_race_time(r) - r.session.race_time_s).abs() < 1e-4,
+                        "tier {tier} wire[12] must equal raw clock ({}) at 50 ms, got {}",
+                        r.session.race_time_s,
+                        wire_race_time(r)
+                    );
+                }
+                for _ in 2..=19 {
+                    app.update_frame(0.05);
+                }
+                assert!(
+                    (app.rig.as_ref().unwrap().session.penalties_s - 0.0).abs() < 1e-6,
+                    "tier {tier} CFH must still be pending at 0.95 s"
+                );
+                app.update_frame(0.05);
+                {
+                    let r = app.rig.as_ref().unwrap();
+                    assert!(
+                        (r.session.penalties_s - expected_pen).abs() < 1e-4,
+                        "tier {tier} launched via LaunchDrive must charge +{expected_pen} s at 1.0 s, got {}",
+                        r.session.penalties_s
+                    );
+                    assert!(
+                        (wire_race_time(r) - (r.session.race_time_s + expected_pen)).abs() < 1e-4
+                    );
+                }
+            }
         }
 
         // 3. G2-4 real launcher Enter -> commit -> finish Championship points carryover across
@@ -10895,6 +11010,75 @@ mod tests {
             assert_eq!(fresh_s0.rally_index, 0);
             assert_eq!(fresh_s0.championship_points.get(&player_name).copied().unwrap_or(0), 0);
             assert_eq!(fresh_s0.standings.iter().find(|s| s.is_player).unwrap().championship_points, 0);
+
+            // Profile-switch isolation: finishing Canberra as Alice, switching active profile to
+            // Bob through Controls, and finishing England SS1 as Bob must NOT leak Alice's or
+            // Alice's AI points into Bob's campaign or `campaign.ini`!
+            menu.profiles = vec![
+                rbr_formats::profile::DriverProfile::new("Entry34 Alice"),
+                rbr_formats::profile::DriverProfile::new("Entry34 Bob"),
+            ];
+            menu.selected_profile = 0;
+            menu.active_tab = super::MenuTab::Rally;
+            menu.selected_rally_idx = 0;
+            menu.season_tier = 1;
+            menu.active_campaign = None;
+
+            complete_stage(&mut menu, 60.0);
+            let alice_r0_len = menu.active_campaign.as_ref().unwrap().itinerary.len();
+            for _ in 1..alice_r0_len {
+                complete_stage(&mut menu, 60.0);
+            }
+            let alice_done = menu.active_campaign.as_ref().unwrap();
+            assert!(alice_done.rally_finished);
+            assert_eq!(alice_done.player_name, "Entry34 Alice");
+            assert_eq!(alice_done.championship_points.get("Entry34 Alice"), Some(&10));
+            let alice_p2_ai = alice_done
+                .standings
+                .iter()
+                .find(|s| !s.is_player && !s.retired && s.championship_points == 8)
+                .expect("expected P2 AI with 8 points in Alice's Canberra")
+                .driver_name
+                .clone();
+
+            // Switch active profile to Bob via the real Controls tab profile selector (row 13).
+            menu.active_tab = super::MenuTab::Controls;
+            menu.selected_control_row = 13;
+            let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+            assert_eq!(menu.active_profile_name(), "Entry34 Bob");
+
+            // Return to Rally tab and advance to England SS1 as Bob -> zero carryover from Alice!
+            menu.active_tab = super::MenuTab::Rally;
+            complete_stage(&mut menu, 60.0);
+            let bob_r1 = menu.active_campaign.as_ref().unwrap();
+            assert_eq!(bob_r1.rally_index, 1);
+            assert_eq!(bob_r1.player_name, "Entry34 Bob");
+            assert!(
+                !bob_r1.championship_points.contains_key("Entry34 Alice"),
+                "Bob's campaign must not contain Alice's points map entry"
+            );
+            assert_eq!(
+                bob_r1.championship_points.get("Entry34 Bob").copied().unwrap_or(0),
+                0
+            );
+            assert_eq!(
+                bob_r1.championship_points.get(&alice_p2_ai).copied().unwrap_or(0),
+                0,
+                "Bob's campaign must not inherit AI points from Alice's rally"
+            );
+            assert!(
+                bob_r1.standings.iter().all(|s| s.championship_points == 0),
+                "Bob's Rally 1 standings must start at 0 points for all drivers"
+            );
+            let saved_bob =
+                rbr_gameplay::RallyCampaign::load_saved_points(&tmp_saves.join("campaign.ini"));
+            assert!(!saved_bob.contains_key("Entry34 Alice"));
+            assert_eq!(saved_bob.get("Entry34 Bob").copied().unwrap_or(0), 0);
+            assert_eq!(
+                saved_bob.get(&alice_p2_ai).copied().unwrap_or(0),
+                0,
+                "Bob's campaign.ini must not contain Alice's AI points"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

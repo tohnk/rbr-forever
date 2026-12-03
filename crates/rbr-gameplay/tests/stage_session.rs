@@ -153,6 +153,10 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
             assert!((respawn_pos.x).abs() < 1e-3);
             assert!(respawn_fwd.y < -0.9);
             assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if (penalty_s - 10.0).abs() < 1e-4));
+            assert!(
+                (session.penalties_s - 10.0).abs() < 1e-4,
+                "CFH penalty must stay pending until 1.0 s elapses (only +10 s false start so far)"
+            );
             called_help = true;
         }
     }

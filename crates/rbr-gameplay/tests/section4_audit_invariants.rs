@@ -2124,7 +2124,19 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
         )
     };
 
-    // 1. Verify exact retail `RBR!0x00576710` penalty table across all damage indices & season tiers.
+    // 1. Verify exact retail `RBR!0x00573900` -> `0x00576710` penalty table AND exact 1.0 s
+    //    delayed posting to both `penalties_s` and NGP UDP wire offset 12 (`stage_.raceTime_`)
+    //    across all damage indices & season tiers, for both manual CFH and spectator recovery.
+    let wire_race_time = |s: &StageSession, st: &VehicleState| -> f32 {
+        let wire = NgpTelemetryPacket::from_live(s, st, &CarInputs::default(), None, None, 0.0625)
+            .encode_le();
+        f32::from_le_bytes(wire[12..16].try_into().unwrap())
+    };
+    let idle_veh = VehicleState {
+        cog_pos_phys: Vec3::new(0.0, -50.0, 0.0),
+        linear_vel_phys: Vec3::ZERO,
+        ..VehicleState::default()
+    };
     for (lvl, expected) in [
         (0u8, OUTSIDE_ASSISTANCE_PENALTY_SAFE_S),
         (1, OUTSIDE_ASSISTANCE_PENALTY_SAFE_S),
@@ -2136,21 +2148,96 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
     for (tier, expected) in [(1u8, 10.0_f32), (2, 20.0), (3, 35.0)] {
         let mut s = make_sess();
         s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(tier));
-        // Preserve across `reset()`.
+        // Preserve `assistance_rule` across `reset()` while clearing any pending timer.
+        let _ = s.trigger_call_for_help_at_velocity(Vec3::ZERO);
+        assert_eq!(s.pending_outside_assistance_age_s(), Some(0.0));
         s.reset();
         assert_eq!(s.outside_assistance_penalty_s(), expected);
+        assert_eq!(s.pending_outside_assistance_age_s(), None);
+
+        // (a) Manual CFH: pending through 0.000, 0.125, 0.500, 0.875 s -> posts at exact 1.000 s.
         let (_, _, ev_cfh) = s
             .trigger_call_for_help_at_velocity(Vec3::ZERO)
             .expect("stationary CFH must succeed");
         assert_eq!(ev_cfh, StageEvent::CallForHelpReset { penalty_s: expected });
+        assert_eq!(s.penalties_s, 0.0);
+        assert!((wire_race_time(&s, &idle_veh) - s.race_time_s).abs() < 1e-5);
+        for step in 1..=14 {
+            // 14 * 0.0625 s = 0.875 s exact in binary f32
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+            assert_eq!(
+                s.penalties_s, 0.0,
+                "tier {tier} CFH must stay uncharged at age={} s",
+                step as f32 * 0.0625
+            );
+            assert!(
+                (wire_race_time(&s, &idle_veh) - s.race_time_s).abs() < 1e-5,
+                "tier {tier} wire[12] must not include CFH penalty before 1.0 s"
+            );
+        }
+        // Step 15 (0.9375 s) still uncharged; Step 16 (1.000 s) crosses 1.0 s -> charges +expected!
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        assert_eq!(s.penalties_s, 0.0);
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        assert!((s.penalties_s - expected).abs() < 1e-4);
+        assert!((wire_race_time(&s, &idle_veh) - (s.race_time_s + expected)).abs() < 1e-4);
+        assert_eq!(s.pending_outside_assistance_age_s(), None);
+
+        // (b) Non-retirement spectator recovery: identical 0.000..0.875 pending -> 1.000 crossing!
         let (_, _, ev_spec) = s
             .trigger_spectator_recovery()
             .expect("spectator recovery must succeed");
         assert_eq!(ev_spec, StageEvent::CallForHelpReset { penalty_s: expected });
+        assert!((s.penalties_s - expected).abs() < 1e-4);
+        for _ in 0..14 {
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+            assert!((s.penalties_s - expected).abs() < 1e-4);
+            assert!((wire_race_time(&s, &idle_veh) - (s.race_time_s + expected)).abs() < 1e-4);
+        }
+        for _ in 0..2 {
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        }
         assert!((s.penalties_s - expected * 2.0).abs() < 1e-4);
+        assert!((wire_race_time(&s, &idle_veh) - (s.race_time_s + expected * 2.0)).abs() < 1e-4);
+
+        // (c) Two signals 0.5 s apart reset CHUD+0x270 to 0.0: at 0.5 s since second (1.0 s since
+        //     first) STILL no charge; at 1.0 s since second, ONLY ONE +expected charge posts!
+        let pen_base = s.penalties_s;
+        assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+        for _ in 0..8 {
+            // 0.500 s elapsed since first signal
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        }
+        assert!((s.penalties_s - pen_base).abs() < 1e-4);
+        assert!(s.trigger_spectator_recovery().is_some());
+        for _ in 0..8 {
+            // 0.500 s elapsed since second signal (1.000 s since first) -> STILL uncharged!
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+            assert!((s.penalties_s - pen_base).abs() < 1e-4);
+            assert!((wire_race_time(&s, &idle_veh) - (s.race_time_s + pen_base)).abs() < 1e-4);
+        }
+        for _ in 0..8 {
+            // 1.000 s elapsed since second signal -> exactly ONE +expected charge!
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        }
+        assert!((s.penalties_s - (pen_base + expected)).abs() < 1e-4);
+        assert!((wire_race_time(&s, &idle_veh) - (s.race_time_s + pen_base + expected)).abs() < 1e-4);
+
+        // (d) Finishing before 1.0 s elapses clears pending charge (`RBR!0x00576791` CHUD+0x144 != 0).
+        let pen_pre_fin = s.penalties_s;
+        assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+        for _ in 0..8 {
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        }
+        assert!(s.finish_now().is_some());
+        for _ in 0..16 {
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        }
+        assert!((s.penalties_s - pen_pre_fin).abs() < 1e-4);
     }
     assert_eq!(CALL_FOR_HELP_PENALTY_S, 10.0);
     assert_eq!(CALL_FOR_HELP_MAX_SPEED_MPS, 1.5);
+    assert_eq!(rbr_gameplay::OUTSIDE_ASSISTANCE_CHARGE_DELAY_S, 1.0);
 
     // 2. Retail `RBR!0x004e7730` 3D speed gate: reject > 1.5 m/s (horizontal, vertical-only,
     //    or NaN) with ZERO state mutation; accept at exact 1.5 m/s (vertical or 3D norm).
@@ -2388,6 +2475,186 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     assert_eq!(res_veto_coal.summary.final_fingerprint.gear_idx, 1);
     assert_eq!(res_veto_coal.summary.final_fingerprint, res_veto_split.summary.final_fingerprint);
     assert_eq!(res_veto_coal.summary.trajectory_hash_u64, res_veto_split.summary.trajectory_hash_u64);
+
+    // 5. Held `RPL_FLAG_DIRECT_GEAR` Reverse (gear 0) while moving forward > 3 m/s (12 ticks):
+    //    must preserve live held-gate Reverse lockout debounce (`gearbox_health` stays ~0.92,
+    //    NOT crushed down to 0.15 across 12 ticks), report `shift_events == 0` while vetoed
+    //    (dropping 2->1 to Neutral on veto is NOT an admitted shift!), match live `VehicleSim`
+    //    held H-shifter `CarInputs::direct_gear` AND 1-tick Reverse pulse speed after re-engaging
+    //    1st (`gear 2`, `shift_events == 1`), remain bit-exact under RLE splitting `[12]` vs
+    //    `[1; 12]`, and disarm the lockout once released so a fresh second slam pays wear again.
+    let rpl_rev_hold12_only = make_rpl(vec![
+        pkt(360, throttle_ctrl(0, 0)),
+        pkt(12, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+    ]);
+    let mut split_rev_only = vec![pkt(360, throttle_ctrl(0, 0))];
+    split_rev_only.extend((0..12).map(|_| pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0))));
+    let rpl_rev_hold12_only_split = make_rpl(split_rev_only);
+
+    let res_rev_hold_only = simulate_rpl_deterministically(
+        &rpl_rev_hold12_only,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_rev_hold_only_split = simulate_rpl_deterministically(
+        &rpl_rev_hold12_only_split,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(
+        res_rev_hold_only.summary.shift_events, 0,
+        "vetoed direct Reverse (dropping 2->1 to Neutral) must NOT be counted as an admitted shift"
+    );
+    assert_eq!(res_rev_hold_only_split.summary.shift_events, 0);
+    assert_eq!(res_rev_hold_only.summary.final_fingerprint.gear_idx, 1);
+    assert_eq!(
+        res_rev_hold_only.summary.final_fingerprint,
+        res_rev_hold_only_split.summary.final_fingerprint
+    );
+    assert_eq!(
+        res_rev_hold_only.summary.trajectory_hash_u64,
+        res_rev_hold_only_split.summary.trajectory_hash_u64
+    );
+
+    // Compare 1-tick Reverse pulse vs 12-tick coalesced hold vs 12-tick split hold vs live
+    // held H-shifter (`VehicleSim::step_fixed_once` with `CarInputs::direct_gear = Some(0)`),
+    // then re-engage 1st gear for 180 ticks.
+    let rpl_rev_pulse_reengage = make_rpl(vec![
+        pkt(360, throttle_ctrl(0, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+        pkt(11, throttle_ctrl(0, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
+        pkt(180, throttle_ctrl(0, 0)),
+    ]);
+    let rpl_rev_hold_reengage = make_rpl(vec![
+        pkt(360, throttle_ctrl(0, 0)),
+        pkt(12, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
+        pkt(180, throttle_ctrl(0, 0)),
+    ]);
+    let mut split_rev_reengage = vec![pkt(360, throttle_ctrl(0, 0))];
+    split_rev_reengage.extend((0..12).map(|_| pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0))));
+    split_rev_reengage.push(pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)));
+    split_rev_reengage.push(pkt(180, throttle_ctrl(0, 0)));
+    let rpl_rev_hold_reengage_split = make_rpl(split_rev_reengage);
+
+    let res_pulse = simulate_rpl_deterministically(
+        &rpl_rev_pulse_reengage,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_hold = simulate_rpl_deterministically(
+        &rpl_rev_hold_reengage,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_hold_split = simulate_rpl_deterministically(
+        &rpl_rev_hold_reengage_split,
+        &stage,
+        &cfg,
+        tyre.clone(),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(res_pulse.summary.shift_events, 1, "only admitted 1st re-engage counts");
+    assert_eq!(res_hold.summary.shift_events, 1, "only admitted 1st re-engage counts");
+    assert_eq!(res_hold_split.summary.shift_events, 1);
+    assert_eq!(
+        res_hold.summary.final_fingerprint, res_hold_split.summary.final_fingerprint,
+        "held Reverse coalesced [12] vs split [1; 12] must be bit-exact"
+    );
+    assert_eq!(
+        res_hold.summary.trajectory_hash_u64, res_hold_split.summary.trajectory_hash_u64
+    );
+    assert_eq!(
+        res_hold.summary.trajectory_hash_u64, res_pulse.summary.trajectory_hash_u64,
+        "12-tick unbroken Reverse hold must not overcharge gearbox wear vs 1-tick Reverse pulse"
+    );
+
+    // Verify exact parity with live `VehicleSim` held H-shifter (`gearbox_health == 0.92`, NOT 0.15).
+    let mut live_sim = rbr_physics::VehicleSim::new(
+        cfg.clone(),
+        tyre,
+        &stage,
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+    );
+    let base_in = CarInputs {
+        throttle: 1.0,
+        auto_shift: false,
+        ..CarInputs::default()
+    };
+    for _ in 0..360 {
+        live_sim.step_fixed_once(&stage, base_in);
+    }
+    assert!(
+        live_sim.state.forward_speed_mps > 3.0,
+        "expected > 3 m/s before Reverse lockout test, got {}",
+        live_sim.state.forward_speed_mps
+    );
+    let rev_in = CarInputs {
+        direct_gear: Some(0),
+        ..base_in
+    };
+    for _ in 0..12 {
+        live_sim.step_fixed_once(&stage, rev_in);
+    }
+    assert!(
+        (live_sim.state.gearbox_health - 0.92).abs() < 1e-4,
+        "live held H-shifter Reverse debounce must charge -0.08 once (0.92), got {}",
+        live_sim.state.gearbox_health
+    );
+    live_sim.step_fixed_once(&stage, CarInputs { direct_gear: Some(2), ..base_in });
+    for _ in 0..180 {
+        live_sim.step_fixed_once(&stage, base_in);
+    }
+    assert_eq!(
+        res_hold.summary.final_fingerprint,
+        live_sim.state.fingerprint(),
+        "deterministic replay held Reverse + re-engage 1st must match live H-shifter bit-for-bit"
+    );
+
+    // Releasing Reverse for 1 tick disarms held-gate lockout so a fresh second Reverse slam pays
+    // another -0.08 crunch (0.92 -> 0.84) and diverges from an unbroken 12-tick hold, matching live!
+    let rpl_rev_reslam = make_rpl(vec![
+        pkt(360, throttle_ctrl(0, 0)),
+        pkt(5, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+        pkt(1, throttle_ctrl(0, 0)),
+        pkt(6, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
+        pkt(180, throttle_ctrl(0, 0)),
+    ]);
+    let res_reslam = simulate_rpl_deterministically(
+        &rpl_rev_reslam,
+        &stage,
+        &cfg,
+        surfaces.tyre_for_surface(StageSurface::Tarmac),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(res_reslam.summary.shift_events, 1);
+    assert_ne!(
+        res_reslam.summary.trajectory_hash_u64, res_hold.summary.trajectory_hash_u64,
+        "releasing Reverse gate must disarm lockout so a fresh slam charges wear again"
+    );
 }
 
 #[test]

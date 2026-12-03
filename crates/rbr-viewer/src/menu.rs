@@ -1561,23 +1561,27 @@ impl LauncherMenu {
                 self.status_message = Some("SELECT A CHAMPIONSHIP RALLY TO BEGIN".to_string());
             }
             KeyCode::Enter | KeyCode::Space => {
+                let player_name = self.active_profile_name().to_string();
                 let mut carried_points = None;
                 if let Some(prev) = self.active_campaign.as_ref()
                     && prev.rally_finished
                 {
                     // Advance to next rally in the 6-rally Championship season, carrying over
-                    // accumulated points across same-season rallies; wrapping back to rally 0
-                    // begins a new season at 0 points.
+                    // accumulated points only across same-season rallies owned by the same
+                    // driver profile; switching profiles or wrapping back to rally 0 begins a
+                    // fresh season at 0 points.
                     let total_rallies = self.season.rallies.len().max(1);
                     let next_idx = (prev.rally_index + 1) % total_rallies;
-                    if next_idx > 0 && prev.season_tier == self.season_tier {
+                    if next_idx > 0
+                        && prev.season_tier == self.season_tier
+                        && prev.player_name == player_name
+                    {
                         carried_points = Some(prev.championship_points.clone());
                     }
                     self.selected_rally_idx = next_idx;
                     self.active_campaign = None;
                 }
                 if self.active_campaign.is_none() {
-                    let player_name = self.active_profile_name().to_string();
                     self.active_campaign = RallyCampaign::from_season_index(
                         &self.season,
                         self.selected_rally_idx,

@@ -34,9 +34,10 @@ pub use replay_session::{ReplayPlayer, ReplayPose, ReplayRecorder};
 pub use school::{RallySchoolCurriculum, RallySchoolLesson, SchoolMedal, SchoolTriggerSession};
 pub use stage_loop::{
     BannerKind, CALL_FOR_HELP_MAX_SPEED_MPS, CALL_FOR_HELP_PENALTY_S,
-    OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S, OUTSIDE_ASSISTANCE_PENALTY_REDUCED_S,
-    OUTSIDE_ASSISTANCE_PENALTY_SAFE_S, OutsideAssistanceRule, SPARE_TYRE_CHANGE_PENALTY_S,
-    StageBanner, StageEvent, StagePhase, StageResult, StageSession, format_stage_time,
+    OUTSIDE_ASSISTANCE_CHARGE_DELAY_S, OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S,
+    OUTSIDE_ASSISTANCE_PENALTY_REDUCED_S, OUTSIDE_ASSISTANCE_PENALTY_SAFE_S,
+    OutsideAssistanceRule, SPARE_TYRE_CHANGE_PENALTY_S, StageBanner, StageEvent, StagePhase,
+    StageResult, StageSession, format_stage_time,
 };
 pub use telemetry::{
     NGP_DEFAULT_UDP_ADDR, NGP_TELEMETRY_PACKET_SIZE, NgpTelemetryPacket, UdpTelemetryBroadcaster,
