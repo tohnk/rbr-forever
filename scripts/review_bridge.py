@@ -748,7 +748,7 @@ def _parse_entry_id(val: Any) -> int | None:
         return val if val > 0 else None
     if isinstance(val, str):
         s = val.strip()
-        if s.isascii() and s.isdigit():
+        if s.isascii() and s.isdigit() and len(s) <= 18:
             n = int(s)
             return n if n > 0 else None
     return None

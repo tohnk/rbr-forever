@@ -3280,9 +3280,10 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
     def test_t3_2_malformed_sibling_entry_id_unorderable_in_round_and_freshness(self) -> None:
         """Discriminating tests for T3-2: invalid sibling entry_id values are treated as unorderable
         (never crashing round/Stop and never falling back to 0 to poison freshness checks)."""
-        # 1) Corrupt sibling (same conv & other conv, non-numeric str & dict) never breaks round or Stop
+        # 1) Corrupt sibling (same conv & other conv, non-numeric str, oversized digits & dict) never breaks round or Stop
         for label, bad_id, other_conv in (
             ("bad-text", "corrupt", False),
+            ("bad-oversized-digits", "9" * 4301, False),
             ("bad-object", {"value": 3}, False),
             ("bad-bool", True, False),
             ("other-conv", "corrupt", True),
@@ -3382,12 +3383,13 @@ with _reg(rec_dir / "ask.json"), mock.patch.object(sb.subprocess, "Popen", side_
             with self.assertRaisesRegex(review_bridge.BridgeError, "did not advance past handoff #4's 25"):
                 bridge._check_transcript_freshness(conv_id, 6, {"step_index": 20})
 
-        # 4) Direct _parse_entry_id unit coverage (placed after behavioral round/Stop checks)
+        # 4) Direct _parse_entry_id & waiter _safe_entry_id unit coverage (placed after behavioral round/Stop checks)
         self.assertEqual(review_bridge._parse_entry_id(7), 7)
         self.assertEqual(review_bridge._parse_entry_id("16"), 16)
         self.assertEqual(review_bridge._parse_entry_id(" 9 "), 9)
-        for bad in (None, "", "corrupt", {"value": 3}, [3], True, False, 0, -4, "0", "²", "٢"):
+        for bad in (None, "", "corrupt", "9" * 4301, {"value": 3}, [3], True, False, 0, -4, "0", "²", "٢"):
             self.assertIsNone(review_bridge._parse_entry_id(bad), f"expected None for {bad!r}")
+        self.assertEqual(review_waiter._safe_entry_id("9" * 4301), 0)
 
 
 if __name__ == "__main__":

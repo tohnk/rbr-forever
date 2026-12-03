@@ -71,7 +71,7 @@ def _safe_entry_id(val: Any) -> int:
         return val
     if isinstance(val, str):
         s = val.strip()
-        if s.isascii() and s.isdigit():
+        if s.isascii() and s.isdigit() and len(s) <= 18:
             return int(s)
     return 0
 
