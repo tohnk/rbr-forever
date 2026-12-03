@@ -1464,32 +1464,39 @@ impl LauncherMenu {
             }
             KeyCode::Digit1 => {
                 self.active_tab = MenuTab::SingleStage;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit2 => {
                 self.active_tab = MenuTab::Rally;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit3 => {
                 self.active_tab = MenuTab::School;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit4 => {
                 self.reload_setup_for_selected_car();
                 self.active_tab = MenuTab::Garage;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit5 => {
                 self.active_tab = MenuTab::Controls;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit6 => {
                 self.refresh_replay_browser();
                 self.active_tab = MenuTab::Replays;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::BracketLeft => {
                 self.active_tab = self.active_tab.prev();
+                self.hovered_row = None;
                 if self.active_tab == MenuTab::Garage {
                     self.reload_setup_for_selected_car();
                 } else if self.active_tab == MenuTab::Replays {
@@ -1499,6 +1506,7 @@ impl LauncherMenu {
             }
             KeyCode::BracketRight => {
                 self.active_tab = self.active_tab.next();
+                self.hovered_row = None;
                 if self.active_tab == MenuTab::Garage {
                     self.reload_setup_for_selected_car();
                 } else if self.active_tab == MenuTab::Replays {
@@ -1523,10 +1531,12 @@ impl LauncherMenu {
         match code {
             KeyCode::ArrowLeft | KeyCode::KeyA => {
                 self.focus = MenuFocusPane::Stages;
+                self.hovered_row = None;
                 MenuCommand::None
             }
             KeyCode::ArrowRight | KeyCode::KeyD => {
                 self.focus = MenuFocusPane::Cars;
+                self.hovered_row = None;
                 MenuCommand::None
             }
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -2827,6 +2837,7 @@ impl LauncherMenu {
         match hit {
             MenuHit::Tab(tab) => {
                 self.active_tab = tab;
+                self.hovered_row = None;
                 if tab == MenuTab::Garage {
                     self.reload_setup_for_selected_car();
                 } else if tab == MenuTab::Replays {

@@ -361,6 +361,9 @@ pub(crate) fn resolve_handbrake_axis(raw_rx: Option<f32>, invert_handbrake: bool
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RawPadPedalsAndAux {
+    /// True when the HID device maps separate throttle/brake triggers/pedals (`RightTrigger2`,
+    /// `LeftTrigger2`, `RightZ`, or `LeftZ`), even before any trigger event has populated live data.
+    pub has_separate_pedals: bool,
     pub rt_btn: Option<f32>,
     pub rt_axis: Option<f32>,
     pub lt_btn: Option<f32>,
@@ -378,7 +381,8 @@ pub(crate) fn resolve_pad_pedals_and_aux(
     raw: &RawPadPedalsAndAux,
     settings: &InputSettings,
 ) -> (f32, f32, f32, f32) {
-    let has_separate_pedals = raw.rt_btn.is_some()
+    let has_separate_pedals = raw.has_separate_pedals
+        || raw.rt_btn.is_some()
         || raw.rt_axis.is_some()
         || raw.lt_btn.is_some()
         || raw.lt_axis.is_some();
@@ -969,8 +973,15 @@ impl InputManager {
                 }
 
                 // Pedals, combined wheel axis, analog handbrake, and analog clutch honoring all
-                // `input.ini` `[Settings]` inversion flags.
+                // `input.ini` `[Settings]` inversion flags. Check hardware mapping codes as well as
+                // live state so dual-trigger gamepads never leak `LeftStickY` into combined pedals
+                // before the first trigger press populates `gilrs` `GamepadState`.
+                let has_separate_pedals = gp.button_code(Button::RightTrigger2).is_some()
+                    || gp.button_code(Button::LeftTrigger2).is_some()
+                    || gp.axis_code(Axis::RightZ).is_some()
+                    || gp.axis_code(Axis::LeftZ).is_some();
                 let raw_aux = RawPadPedalsAndAux {
+                    has_separate_pedals,
                     rt_btn: gp.button_data(Button::RightTrigger2).map(|d| d.value()),
                     rt_axis: gp.axis_data(Axis::RightZ).map(|d| d.value()),
                     lt_btn: gp.button_data(Button::LeftTrigger2).map(|d| d.value()),
@@ -1510,7 +1521,22 @@ mod tests {
         assert!((hb_i2 - 0.7).abs() < 1e-5, "invert_handbrake must activate on -X");
         assert!((cl_i2 - 0.6).abs() < 1e-5, "invert_clutch must activate on +Y");
 
-        // When separate triggers exist, LeftStickY must NOT leak into throttle/brake.
+        // When separate triggers exist on hardware (even before first trigger event populates
+        // `rt_btn`/`lt_btn`), LeftStickY must NOT leak into throttle/brake.
+        let gamepad_before_first_trigger_press = RawPadPedalsAndAux {
+            has_separate_pedals: true,
+            combined_axis: Some(0.9),
+            ..RawPadPedalsAndAux::default()
+        };
+        assert_eq!(
+            resolve_pad_pedals_and_aux(&gamepad_before_first_trigger_press, &normal),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            resolve_pad_pedals_and_aux(&gamepad_before_first_trigger_press, &inverted),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+
         let gamepad_with_triggers = RawPadPedalsAndAux {
             rt_btn: Some(0.0),
             lt_btn: Some(0.0),

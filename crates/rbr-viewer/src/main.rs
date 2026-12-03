@@ -1798,7 +1798,7 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         stage_name: format!("REPLAY: {}", rig.stage_name),
         surface_name,
         race_time_text: format_stage_time(rig.player.time_s),
-        penalty_text: Some(format!("{:.1}X", rig.player.speed_scale)),
+        penalty_text: Some(format!("{}X", format_replay_speed_scale(rig.player.speed_scale))),
         progress_01: progress,
         distance_remaining_m,
         distance_driven_m,
@@ -1907,6 +1907,19 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
     }
 }
 
+fn format_replay_speed_scale(speed_scale: f32) -> String {
+    let clean = if speed_scale.is_finite() {
+        speed_scale
+    } else {
+        1.0
+    };
+    if ((clean * 10.0) - (clean * 10.0).round()).abs() > 1e-3 {
+        format!("{clean:.2}")
+    } else {
+        format!("{clean:.1}")
+    }
+}
+
 fn format_replay_window_title(rrig: &ReplayRig, pose: Option<&ReplayPose>) -> String {
     if let Some(pose) = pose {
         let f = &pose.frame;
@@ -1917,11 +1930,11 @@ fn format_replay_window_title(rrig: &ReplayRig, pose: Option<&ReplayPose>) -> St
         };
         let state_tag = if rrig.player.paused { "PAUSED" } else { "PLAY" };
         format!(
-            "RBR Native | REPLAY: {} | {}/{} ({:.1}x {}) | {:3.0} km/h | G{} | {:4.0} RPM | [{}]",
+            "RBR Native | REPLAY: {} | {}/{} ({}x {}) | {:3.0} km/h | G{} | {:4.0} RPM | [{}]",
             rrig.stage_name,
             format_stage_time(rrig.player.time_s),
             format_stage_time(rrig.player.duration_s()),
-            rrig.player.speed_scale,
+            format_replay_speed_scale(rrig.player.speed_scale),
             state_tag,
             f.speed_kmh,
             gear_label,
@@ -3693,6 +3706,7 @@ impl ViewerApp {
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
                 self.menu.active_tab = MenuTab::Controls;
+                self.menu.hovered_row = None;
                 self.menu.open = true;
                 self.keys_down.clear();
             }
@@ -3703,6 +3717,7 @@ impl ViewerApp {
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
                 self.menu.active_tab = MenuTab::SingleStage;
+                self.menu.hovered_row = None;
                 self.menu.open = true;
                 self.keys_down.clear();
             }
@@ -14684,6 +14699,37 @@ mod tests {
         assert!(!app.handle_mouse_wheel_headless(MouseScrollDelta::LineDelta(0.0, 2.0), 1.0));
         app.menu.awaiting_rebind = None;
 
+        // Tab switch & SingleStage keyboard pane switch must clear stale `hovered_row` so
+        // `MouseWheel` does not snap `Cars` focus back to `Stages`.
+        app.menu.hovered_row = Some((rbr_render::MenuFocusPane::Stages, 2));
+        let _ = app.menu.handle_key(KeyCode::Digit1, false);
+        assert_eq!(app.menu.active_tab, rbr_render::MenuTab::SingleStage);
+        assert!(
+            app.menu.hovered_row.is_none(),
+            "switching tabs must clear stale hovered_row"
+        );
+        app.menu.hovered_row = Some((rbr_render::MenuFocusPane::Stages, 0));
+        let _ = app.menu.handle_key(KeyCode::ArrowRight, false);
+        assert_eq!(app.menu.focus, rbr_render::MenuFocusPane::Cars);
+        assert!(
+            app.menu.hovered_row.is_none(),
+            "SingleStage keyboard pane switch must clear stale hovered_row"
+        );
+        let stage_before_wheel = app.menu.selected_stage;
+        let car_before_wheel = app.menu.selected_car;
+        if app.menu.catalog.cars.len() > 1 {
+            app.menu.selected_car = 0;
+            assert!(app.handle_mouse_wheel_headless(MouseScrollDelta::LineDelta(0.0, -1.0), 1.0));
+            assert_eq!(
+                app.menu.focus,
+                rbr_render::MenuFocusPane::Cars,
+                "MouseWheel must keep Cars focus after keyboard pane switch"
+            );
+            assert_eq!(app.menu.selected_car, 1);
+            assert_eq!(app.menu.selected_stage, stage_before_wheel);
+            app.menu.selected_car = car_before_wheel;
+        }
+
         // 3. Item 10: FreeFly mouse-drag yaw/pitch scaled by 1.0 / scale_factor matches 1x vs 2x.
         app.camera.yaw = 0.0;
         app.camera.pitch = 0.0;
@@ -15119,6 +15165,23 @@ mod tests {
             "LaunchReplayRecording must immediately replace prior driven stage title, got '{}'",
             rapp.last_window_title
         );
+        // Quarter-step replay speed (0.25x) must format as "0.25X" / "0.25x" (never "0.2X" / "0.2x").
+        {
+            let rrig = rapp.replay_rig.as_mut().unwrap();
+            rrig.player.speed_scale = 0.25;
+            let pose = rrig.player.sample_at(0.0).expect("pose");
+            let hud_q = super::build_replay_hud_state(rrig, &pose);
+            assert_eq!(hud_q.penalty_text.as_deref(), Some("0.25X"));
+            let title_q = super::format_replay_window_title(rrig, Some(&pose));
+            assert!(
+                title_q.contains("(0.25x PLAY)"),
+                "0.25x replay title must display 0.25x, got '{title_q}'"
+            );
+            rrig.player.speed_scale = 0.5;
+            let hud_h = super::build_replay_hud_state(rrig, &pose);
+            assert_eq!(hud_h.penalty_text.as_deref(), Some("0.5X"));
+            assert!(super::format_replay_window_title(rrig, Some(&pose)).contains("(0.5x PLAY)"));
+        }
 
         // 8. Item 22(a): resimulate_rpl_to_recording normalizes bare folder `--car XSARA`.
         let mut rpl_rec = rbr_formats::replay::RplInputRecorder::new();
