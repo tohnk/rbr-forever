@@ -386,14 +386,39 @@ fn s5b_h6_physical_mirror_local_anchor_uv_remap_unshaded_at_night_and_i_mirror_i
         );
     }
 
-    // 2. `Peugeot106_rally` (`i_mirror_int`) must no longer be unreachable dead code.
+    // 2. `Peugeot106_rally`: `e_mirror_int` must own the single live RTT draw (no occluding duplicate
+    // `i_mirror_int`), producing live RTT pixels when mirror is ON vs dark glass when OFF.
     if root.join("Cars/Peugeot106_rally/Peugeot106_rally.sgc").is_file() {
         let mut scene = SceneData::new();
-        let opts = CarLoadOptions::new("Cars/Peugeot106_rally/Peugeot106_rally.sgc");
+        let mut opts = CarLoadOptions::new("Cars/Peugeot106_rally/Peugeot106_rally.sgc");
+        opts.dynamic_car = true;
         load_car_into_scene(&root, &opts, &mut scene).expect("load Peugeot106_rally");
+        let mirror_draws = scene.draws.iter().filter(|d| d.is_rearview_mirror).count();
+        assert_eq!(
+            mirror_draws, 1,
+            "Peugeot106_rally must emit a single unoccluded interior mirror RTT draw"
+        );
+        let mp = scene
+            .car_crew_anchors
+            .interior_mirror_pos
+            .expect("Peugeot106_rally mirror anchor");
+        let mut r = Renderer::new_headless(&scene).expect("peugeot renderer");
+        r.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+        let cam = Camera::look_at(mp + Vec3::new(0.0, -0.02, 0.35), mp, 40.0);
+        r.set_rearview_mirror(true, false);
+        let on_px = r.render_to_rgba8(128, 128, &cam).expect("peugeot mirror on");
+        r.set_rearview_mirror(false, false);
+        let off_px = r.render_to_rgba8(128, 128, &cam).expect("peugeot mirror off");
+        let diff_px = on_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(off_px.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 10 || a[1].abs_diff(b[1]) > 10 || a[2].abs_diff(b[2]) > 10)
+            .count();
         assert!(
-            scene.draws.iter().any(|d| d.is_rearview_mirror),
-            "Peugeot106_rally i_mirror_int must emit an is_rearview_mirror draw"
+            diff_px >= 40,
+            "Peugeot106_rally interior mirror must visibly display live RTT pixels when ON (diff_px={diff_px})"
         );
     }
 
@@ -445,6 +470,19 @@ fn s5b_h6_physical_mirror_local_anchor_uv_remap_unshaded_at_night_and_i_mirror_i
     assert!(
         luma > 160,
         "physical 3D rearview mirror must not double-darken at night (center luma={luma})"
+    );
+
+    // 4. When mirror RTT is disabled at night (`mirror_enabled = false`), the 3D mirror must stay
+    // dark neutral glass instead of glowing unshaded daylight texture.
+    renderer.set_rearview_mirror(false, false);
+    let rgba_off = renderer
+        .render_to_rgba8(128, 128, &cam)
+        .expect("render night mirror off");
+    let luma_off =
+        (u32::from(rgba_off[c]) + u32::from(rgba_off[c + 1]) + u32::from(rgba_off[c + 2])) / 3;
+    assert!(
+        luma_off < 25,
+        "disabled 3D rearview mirror at night must stay dark neutral glass (center luma={luma_off})"
     );
 }
 
@@ -876,6 +914,7 @@ fn s5b_m10_m13_sgs_posed_unit_scale_and_wildlife_deer_priority() {
         ("SGS/kangaroo_01.sgs", 0.8, 2.0),
         ("SGS/sheep_01_02.sgs", 0.5, 1.3),
         ("SGS/deer_01.sgs", 0.8, 2.2),
+        ("SGS/rabbit_01.sgs", 0.15, 0.45),
         ("SGS/ar_marshal_00.sgs", 1.4, 2.1),
         ("SGS/bird_03.sgs", 0.10, 0.85),
     ];

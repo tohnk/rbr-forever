@@ -453,12 +453,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): the offscreen mirror RTT is already
-    // shaded, shadowed, night-adapted, fogged, and tonemapped, so output it directly with subtle
-    // cool anti-glare tint (matching `mirror.rs` virtual overlay) instead of double-shading it.
+    // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): when the live mirror RTT pass is
+    // active (`frame.headlight_params.w > 0.5`), output the already-shaded/tonemapped RTT directly
+    // with subtle cool anti-glare tint. When mirror RTT is disabled, output a night-adapted dark
+    // neutral glass surface rather than exposing an unshaded daylight interior-atlas texture.
     if (draw.extra.x > 1.5) {
-        let tinted = s0.rgb * vec3<f32>(0.94, 0.97, 1.0);
-        return vec4<f32>(tinted, 1.0);
+        if (frame.headlight_params.w > 0.5) {
+            let tinted = s0.rgb * vec3<f32>(0.94, 0.97, 1.0);
+            return vec4<f32>(tinted, 1.0);
+        }
+        let night_m = clamp(frame.headlight_params.y, 0.0, 1.0);
+        let day_scale_m = pow(clamp(1.0 - 0.84 * night_m, 0.12, 1.0), 2.2);
+        return vec4<f32>(vec3<f32>(0.05, 0.06, 0.08) * day_scale_m, 1.0);
     }
 
     let btb_mode = u32(draw.extra.w + 0.5);

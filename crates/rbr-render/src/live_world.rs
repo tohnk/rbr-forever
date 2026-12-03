@@ -416,7 +416,7 @@ fn infer_sgs_unit_scale(character: &SgsCharacter, sgs_rel_path: &str) -> f32 {
             0.65 / span.max(0.2)
         }
     } else if low.contains("rabbit") {
-        (0.35 / height).clamp(0.0005, 1.0)
+        (0.55 / span).clamp(0.00005, 1.0)
     } else if height > 500.0 {
         // Millimeter-authored humans, marshals, crew, and `kangaroo_01` (`skin_init_matrix` 10×).
         0.001

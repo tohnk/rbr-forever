@@ -1868,6 +1868,9 @@ impl Renderer {
             );
         }
 
+        let render_mirror_rtt = self.mirror_enabled
+            && (self.virtual_mirror_visible || self.has_3d_mirror_mesh)
+            && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         let hl = self.compute_headlight_uniforms();
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
@@ -1929,7 +1932,12 @@ impl Renderer {
             headlight_pos_r: hl.pos_r,
             headlight_dir_r: hl.dir_r,
             headlight_color: hl.color,
-            headlight_params: hl.params,
+            headlight_params: [
+                hl.params[0],
+                hl.params[1],
+                hl.params[2],
+                if render_mirror_rtt { 1.0 } else { 0.0 },
+            ],
             models: self.models.map(|m| m.to_cols_array_2d()),
         };
         self.queue
@@ -2067,9 +2075,6 @@ impl Renderer {
 
         // 0b. Offscreen Rearview Mirror RTT pass (`384 × 112`) feeding both 3D interior mirror
         // glass (`i_mirror_intglass`) and the top-center virtual interior mirror overlay.
-        let render_mirror_rtt = self.mirror_enabled
-            && (self.virtual_mirror_visible || self.has_3d_mirror_mesh)
-            && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         if render_mirror_rtt {
             let mirror_cam = compute_rearview_camera(flare_body, self.car_interior_mirror_pos);
             let mirror_aspect = MIRROR_RTT_WIDTH as f32 / MIRROR_RTT_HEIGHT as f32;

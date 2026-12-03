@@ -105,6 +105,7 @@ pub fn load_car_into_scene(
             low.starts_with("e_")
                 && (low.contains("mirror_intglass")
                     || low.contains("mirrorglass_int")
+                    || low == "e_mirror_int"
                     || low == "e_room_mirror"
                     || low == "e_roommirror")
         }),
@@ -428,6 +429,7 @@ pub fn load_car_into_scene(
             && !is_wing_mirror
             && (mesh_low.contains("mirror_intglass")
                 || mesh_low.contains("mirrorglass_int")
+                || mesh_low == "e_mirror_int"
                 || mesh_low == "i_mirror_int");
         let is_window_mesh = !is_rearview_mirror
             && (mesh_low.contains("window")
