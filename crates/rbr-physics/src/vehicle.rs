@@ -1121,7 +1121,9 @@ impl VehicleSim {
     /// `shift_down`) run, so a gate released on the current sample does not suppress a fresh
     /// same-sample sequential Reverse lockout charge.
     ///
-    /// Provenance: rbr_sse_non4gb:0x00537a80
+    /// Dispatch note: `RBR!0x00537a80` verifies flag dispatch order (sequential downshift is
+    /// checked before the direct-gear branch); this pre-dispatch release latch is Rust replay
+    /// bookkeeping rather than a separate retail routine.
     pub fn observe_direct_gear_release(&mut self, direct_gear: Option<usize>) {
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         let cur_held = direct_gear.map(|g| g.min(max_gear));
