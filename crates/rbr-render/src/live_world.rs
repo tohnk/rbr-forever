@@ -880,6 +880,45 @@ pub(crate) struct LiveWorldRenderer {
     active_flare_indices: u32,
 }
 
+/// Computes the `[0.0, 1.0]` intensity attenuation factor for a car light flare given
+/// `[left_headlight_damage, right_headlight_damage]` (each `0.0` intact .. `1.0` smashed).
+///
+/// Non-headlight flares (`Brake`, `Reverse`, `Taillight`) are unaffected (`1.0`). Headlight side
+/// follows `.sgc` car-local conventions (`_lf` / `+X` = left, `_rf` / `-X` = right; centered
+/// generic lamps average both sides).
+#[must_use]
+pub(crate) fn headlight_flare_damage_scale(
+    flare: &CarLightFlareDef,
+    headlight_damage: [f32; 2],
+) -> f32 {
+    if flare.kind != CarLightKind::Headlight {
+        return 1.0;
+    }
+    let dmg_l = if headlight_damage[0].is_finite() {
+        headlight_damage[0].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dmg_r = if headlight_damage[1].is_finite() {
+        headlight_damage[1].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let part = flare.car_part.to_ascii_lowercase();
+    let dmg = if part.contains("_lf") {
+        dmg_l
+    } else if part.contains("_rf") {
+        dmg_r
+    } else if flare.pos[0] > 0.05 {
+        dmg_l
+    } else if flare.pos[0] < -0.05 {
+        dmg_r
+    } else {
+        0.5 * (dmg_l + dmg_r)
+    };
+    (1.0 - dmg).clamp(0.0, 1.0)
+}
+
 impl LiveWorldRenderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -1245,14 +1284,14 @@ impl LiveWorldRenderer {
         flares: &[CarLightFlareDef],
         lights: VehicleLightState,
         panel_detached: [bool; 7],
+        headlight_damage: [f32; 2],
         wetness: f32,
         start_clock_matrix: Option<Mat4>,
         start_clock_state: StartClockDisplayState,
     ) {
         self.flare_verts_cpu.clear();
-        let cam_fwd = camera.forward();
-        let cam_right = Vec3::Y.cross(cam_fwd).normalize_or(Vec3::X);
-        let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+        let cam_right = camera.right();
+        let cam_up = camera.up_vector();
         let car_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
 
@@ -1268,15 +1307,24 @@ impl LiveWorldRenderer {
             {
                 continue;
             }
+            let dmg_scale = headlight_flare_damage_scale(flare, headlight_damage);
+            if dmg_scale <= 0.01 {
+                continue;
+            }
             let world_pos = car_body_mat.transform_point3(Vec3::from(flare.pos));
             let to_cam = (camera.eye - world_pos).normalize_or(Vec3::Y);
             let center = world_pos + to_cam * 0.06;
-            let half = flare.size.clamp(0.08, 0.55);
+            let size_scale = if flare.kind == CarLightKind::Headlight {
+                0.45 + 0.55 * dmg_scale
+            } else {
+                1.0
+            };
+            let half = flare.size.clamp(0.08, 0.55) * size_scale;
             let r_vec = cam_right * half;
             let u_vec = cam_up * half;
             let alpha = match flare.kind {
                 CarLightKind::Brake => 1.35,
-                CarLightKind::Headlight => 1.45,
+                CarLightKind::Headlight => 1.45 * dmg_scale,
                 CarLightKind::Reverse => 1.15,
                 CarLightKind::Taillight => 0.85,
                 CarLightKind::LightGlass => continue,
@@ -1382,6 +1430,10 @@ impl LiveWorldRenderer {
                 bytemuck::cast_slice(&self.flare_verts_cpu),
             );
         }
+    }
+
+    pub(crate) const fn active_flare_quads(&self) -> u32 {
+        self.active_flare_indices / 6
     }
 
     pub(crate) fn draw_dynamic_props<'a>(
@@ -1578,5 +1630,47 @@ fn append_oriented_box(
             });
         }
         indices.extend_from_slice(&[fbase, fbase + 1, fbase + 2, fbase, fbase + 2, fbase + 3]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
+
+    use super::headlight_flare_damage_scale;
+
+    fn make_flare(kind: CarLightKind, car_part: &str, pos: [f32; 3]) -> CarLightFlareDef {
+        CarLightFlareDef {
+            id: 0,
+            kind,
+            pos,
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 0.96, 0.86],
+            size: 0.28,
+            car_part: car_part.to_string(),
+        }
+    }
+
+    #[test]
+    fn fast_s5r1_headlight_flare_damage_scale_attenuates_per_side() {
+        let lf = make_flare(CarLightKind::Headlight, "light_lf", [0.55, 0.62, -1.95]);
+        let rf = make_flare(CarLightKind::Headlight, "light_rf", [-0.55, 0.62, -1.95]);
+        let pos_left = make_flare(CarLightKind::Headlight, "light", [0.50, 0.62, -1.95]);
+        let pos_right = make_flare(CarLightKind::Headlight, "light", [-0.50, 0.62, -1.95]);
+        let center = make_flare(CarLightKind::Headlight, "light", [0.0, 0.62, -1.95]);
+        let brake = make_flare(CarLightKind::Brake, "brake_lb", [0.55, 0.65, 1.95]);
+
+        // Left smashed, right intact: left drops to 0.0, right stays 1.0.
+        assert!((headlight_flare_damage_scale(&lf, [1.0, 0.0]) - 0.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&rf, [1.0, 0.0]) - 1.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&pos_left, [1.0, 0.0]) - 0.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&pos_right, [1.0, 0.0]) - 1.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&center, [1.0, 0.0]) - 0.5).abs() < 1e-6);
+
+        // Partial damage scales smoothly; non-headlight flares stay 1.0; NaN stays safe 1.0.
+        assert!((headlight_flare_damage_scale(&lf, [0.4, 0.8]) - 0.6).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&rf, [0.4, 0.8]) - 0.2).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&brake, [1.0, 1.0]) - 1.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&lf, [f32::NAN, 1.0]) - 1.0).abs() < 1e-6);
     }
 }

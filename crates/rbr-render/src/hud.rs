@@ -14,7 +14,8 @@ const ATLAS_W: u32 = 128;
 const ATLAS_H: u32 = 40;
 const CELL_W: u32 = 8;
 const CELL_H: u32 = 8;
-const MAX_HUD_QUADS: usize = 4096;
+const INITIAL_HUD_QUAD_CAPACITY: usize = 4096;
+const MAX_HUD_QUAD_CAPACITY: usize = 65_536;
 
 /// Visual severity color class for the co-driver pacenote badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,12 +480,14 @@ struct HudVertex {
     color: [f32; 4],
 }
 
-/// GPU pipeline & dynamic vertex/index buffers for the 2D rally HUD overlay.
+/// GPU pipeline & dynamically-grown vertex/index buffers for the 2D rally HUD overlay.
 pub(crate) struct HudRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    quad_capacity: usize,
+    last_quad_count: usize,
     vertices: Vec<HudVertex>,
     indices: Vec<u32>,
 }
@@ -635,31 +638,53 @@ impl HudRenderer {
             cache: None,
         });
 
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hud_vb"),
-            size: (MAX_HUD_QUADS * 4 * std::mem::size_of::<HudVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hud_ib"),
-            size: (MAX_HUD_QUADS * 6 * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let quad_capacity = INITIAL_HUD_QUAD_CAPACITY;
+        let (vertex_buffer, index_buffer) = Self::create_quad_buffers(device, quad_capacity);
 
         Self {
             pipeline,
             bind_group,
             vertex_buffer,
             index_buffer,
+            quad_capacity,
+            last_quad_count: 0,
             vertices: Vec::with_capacity(1024),
             indices: Vec::with_capacity(1536),
         }
     }
 
+    fn create_quad_buffers(device: &wgpu::Device, quad_capacity: usize) -> (wgpu::Buffer, wgpu::Buffer) {
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud_vb"),
+            size: (quad_capacity * 4 * std::mem::size_of::<HudVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud_ib"),
+            size: (quad_capacity * 6 * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        (vertex_buffer, index_buffer)
+    }
+
+    pub(crate) const fn quad_capacity(&self) -> usize {
+        self.quad_capacity
+    }
+
+    pub(crate) const fn last_quad_count(&self) -> usize {
+        self.last_quad_count
+    }
+
+    pub(crate) fn clear_last_quad_count(&mut self) {
+        self.last_quad_count = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render(
         &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
@@ -682,7 +707,11 @@ impl HudRenderer {
             inds: &mut self.indices,
         };
 
-        if let Some(hud) = hud {
+        // When the full-screen launcher menu is active, suppress underlying stage HUD quads so
+        // stale driving overlays never bleed behind the menu or waste quad budget.
+        if let Some(menu) = menu {
+            draw_launcher_menu(&mut b, menu, sw, sh, s);
+        } else if let Some(hud) = hud {
             if hud.dash_mode != HudDashMode::Off {
                 draw_stage_timer_panel(&mut b, hud, s);
             }
@@ -715,12 +744,21 @@ impl HudRenderer {
                 draw_pause_menu_overlay(&mut b, pause, sw, sh, s);
             }
         }
-        if let Some(menu) = menu {
-            draw_launcher_menu(&mut b, menu, sw, sh, s);
-        }
 
+        let quad_count = self.vertices.len() / 4;
+        self.last_quad_count = quad_count;
         if self.indices.is_empty() {
             return;
+        }
+
+        if quad_count > self.quad_capacity {
+            let new_cap = quad_count
+                .next_power_of_two()
+                .clamp(INITIAL_HUD_QUAD_CAPACITY, MAX_HUD_QUAD_CAPACITY);
+            let (vb, ib) = Self::create_quad_buffers(device, new_cap);
+            self.vertex_buffer = vb;
+            self.index_buffer = ib;
+            self.quad_capacity = new_cap;
         }
 
         queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
@@ -767,7 +805,7 @@ impl HudBatch<'_> {
 
     fn push_quad(&mut self, rect: [f32; 4], uv0: [f32; 2], uv1: [f32; 2], color: [f32; 4]) {
         let [x, y, w, h] = rect;
-        if self.verts.len() / 4 >= MAX_HUD_QUADS || w <= 0.0 || h <= 0.0 {
+        if self.verts.len() / 4 >= MAX_HUD_QUAD_CAPACITY || w <= 0.0 || h <= 0.0 {
             return;
         }
         let base = self.verts.len() as u32;
@@ -1192,26 +1230,125 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
     draw_pedal_and_steer_footer(b, hud, ox + 10.0 * s, oy + dash_h + 2.0 * s, panel_w - 20.0 * s, s);
 }
 
-/// Renders RBR's compact Minidash (`Misc/minidash_*.ini`, `RBR!0x00575ea0`).
+/// Renders RBR's compact Minidash driven directly by `Misc/minidash_*.ini` (`RBR!0x00575ea0`).
+///
+/// Provenance: rbr_sse_non4gb:0x00575ea0, rbr_sse_non4gb:0x00577840
 fn draw_minidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32, s: f32) {
-    let w = 228.0 * s;
-    let h = 112.0 * s;
-    let x = sw - w - 18.0 * s;
-    let y = sh - h - 18.0 * s;
+    let default_layout;
+    let layout: &MinidashLayout = match hud.minidash_layout.as_deref() {
+        Some(l) => l,
+        None => {
+            default_layout = MinidashLayout::default_1280();
+            &default_layout
+        }
+    };
 
-    b.rect(x, y, w, h, srgb(10, 14, 22, 0.84));
-    b.rect_outline(x, y, w, h, 1.2 * s, srgb(255, 255, 255, 0.16));
+    // Derive the virtual coordinate canvas from `hud_size` and all valid on-screen element anchors
+    // so every resolution bucket (`640..1600`) and custom `minidash_*.ini` scales cleanly.
+    let base_w = if layout.hud_size[0] > 0 {
+        layout.hud_size[0] as f32
+    } else {
+        205.0
+    };
+    let base_h = if layout.hud_size[1] > 0 {
+        layout.hud_size[1] as f32
+    } else {
+        147.0
+    };
+    let mut ref_max_x = (base_w * 1.45).max(160.0);
+    let mut ref_max_y = (base_h * 1.65).max(125.0);
+    let mut include_pt = |pt: [i32; 2], pad_x: f32, pad_y: f32| {
+        if (0..600).contains(&pt[0]) && (0..600).contains(&pt[1]) {
+            ref_max_x = ref_max_x.max(pt[0] as f32 + pad_x);
+            ref_max_y = ref_max_y.max(pt[1] as f32 + pad_y);
+        }
+    };
+    for &pt in &layout.shift_led_pos {
+        include_pt(pt, 28.0, 20.0);
+    }
+    for &pt in &layout.warning_pos {
+        include_pt(pt, 24.0, 20.0);
+    }
+    include_pt(layout.speed_pos, 48.0, 32.0);
+    include_pt(layout.speed_label_pos, 42.0, 22.0);
+    include_pt(layout.rpm_label_pos, 40.0, 22.0);
+    include_pt(layout.x1000_label_pos, 48.0, 22.0);
+    include_pt([layout.gear_x[8], layout.gear_y[8]], 36.0, 40.0);
 
-    // Compact slim 16-segment RPM strip + dual shift LEDs
+    let aspect = (base_w / base_h.max(1.0)).clamp(1.15, 2.0);
+    let panel_w = 244.0 * s;
+    let dash_h = (panel_w / aspect).clamp(132.0 * s, 188.0 * s);
+    let foot_h = 28.0 * s;
+    let total_h = dash_h + foot_h;
+    let ox = sw - panel_w - 18.0 * s;
+    let oy = sh - total_h - 18.0 * s;
+    let sx_scale = (panel_w - 12.0 * s) / ref_max_x;
+    let sy_scale = (dash_h - 8.0 * s) / ref_max_y;
+    let map_x = |vx: i32| ox + 6.0 * s + vx as f32 * sx_scale;
+    let map_y = |vy: i32| oy + 4.0 * s + vy as f32 * sy_scale;
+
+    b.rect(ox, oy, panel_w, total_h, srgb(10, 14, 22, 0.86));
+    b.rect_outline(ox, oy, panel_w, total_h, 1.2 * s, srgb(255, 255, 255, 0.16));
+    b.rect(
+        ox + 4.0 * s,
+        oy + 4.0 * s,
+        panel_w - 8.0 * s,
+        dash_h - 6.0 * s,
+        srgb(14, 21, 30, 0.68),
+    );
+
     let rpm_ratio = (hud.engine_rpm / hud.redline_rpm.max(1000.0)).clamp(0.0, 1.05);
-    let segs = 16usize;
-    let bar_x = x + 10.0 * s;
-    let bar_y = y + 9.0 * s;
-    let bar_w = w - 20.0 * s;
-    let gap = 2.0 * s;
-    let seg_w = (bar_w - gap * (segs as f32 - 1.0)) / segs as f32;
-    for i in 0..segs {
-        let frac = (i as f32 + 0.5) / segs as f32;
+
+    // 1. Dual shift-change LEDs (`shift_led_pos[0..2]`)
+    let shift_warn = rpm_ratio >= 0.88;
+    let shift_crit = rpm_ratio >= 0.94;
+    for (idx, &[lx, ly]) in layout.shift_led_pos.iter().enumerate() {
+        if !(0..600).contains(&lx) || !(0..600).contains(&ly) {
+            continue;
+        }
+        let lit = if idx == 0 { shift_warn } else { shift_crit };
+        let col = if !lit {
+            srgb(55, 28, 28, 0.55)
+        } else if idx == 0 {
+            srgb(255, 192, 24, 1.0)
+        } else {
+            srgb(255, 42, 32, 1.0)
+        };
+        let px = map_x(lx).clamp(ox + 14.0 * s, ox + panel_w - 18.0 * s);
+        let py = map_y(ly).clamp(oy + 8.0 * s, oy + dash_h - 14.0 * s);
+        b.rect(px - 10.0 * s, py - 2.5 * s, 22.0 * s, 6.0 * s, col);
+        if lit {
+            b.rect_outline(
+                px - 11.0 * s,
+                py - 3.5 * s,
+                24.0 * s,
+                8.0 * s,
+                1.0 * s,
+                srgb(255, 255, 255, 0.65),
+            );
+        }
+    }
+
+    // 2. Compact 16-segment L-arc RPM strip anchored from `rpm_label_pos` up to `x1000_label_pos`
+    let rpm_leg_x = (map_x(layout.rpm_label_pos[0]) - 22.0 * s)
+        .clamp(ox + 10.0 * s, ox + panel_w * 0.30);
+    let rpm_bot_y = (map_y(layout.rpm_label_pos[1]) - 14.0 * s)
+        .clamp(oy + dash_h * 0.55, oy + dash_h - 18.0 * s);
+    let shift_top_y = layout
+        .shift_led_pos
+        .iter()
+        .filter(|&&[lx, ly]| (0..600).contains(&lx) && (0..600).contains(&ly))
+        .map(|&[_, ly]| map_y(ly))
+        .fold(oy + 10.0 * s, f32::max);
+    let rpm_top_y = (shift_top_y + 10.0 * s).clamp(oy + 18.0 * s, oy + dash_h * 0.32);
+    let rpm_right_x = (map_x(layout.x1000_label_pos[0]) - 8.0 * s)
+        .clamp(rpm_leg_x + 70.0 * s, ox + panel_w - 38.0 * s);
+
+    let vert_segs = 6usize;
+    let horiz_segs = 10usize;
+    let total_segs = vert_segs + horiz_segs;
+    for i in 0..total_segs {
+        let frac = (i as f32 + 0.5) / total_segs as f32;
         let col = if rpm_ratio < frac {
             srgb(38, 44, 54, 0.62)
         } else if frac < 0.65 {
@@ -1221,24 +1358,125 @@ fn draw_minidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         } else {
             srgb(242, 42, 34, 1.0)
         };
-        b.rect(bar_x + i as f32 * (seg_w + gap), bar_y, seg_w, 9.0 * s, col);
+        if i < vert_segs {
+            let t = i as f32 / vert_segs as f32;
+            let seg_h = ((rpm_bot_y - rpm_top_y) / vert_segs as f32 - 2.0 * s).max(4.0 * s);
+            let sy = rpm_bot_y - (t * (rpm_bot_y - rpm_top_y)) - seg_h;
+            b.rect(rpm_leg_x, sy, 12.0 * s, seg_h, col);
+        } else {
+            let hi = i - vert_segs;
+            let span_x = (rpm_right_x - (rpm_leg_x + 16.0 * s)).max(40.0 * s);
+            let gap = 2.0 * s;
+            let seg_w = ((span_x - gap * (horiz_segs as f32 - 1.0)) / horiz_segs as f32).max(4.0 * s);
+            let sx = rpm_leg_x + 16.0 * s + hi as f32 * (seg_w + gap);
+            b.rect(sx, rpm_top_y, seg_w, 10.0 * s, col);
+        }
     }
 
-    // Gear badge + Speed readout
-    let gx = x + 10.0 * s;
-    let gy = y + 25.0 * s;
-    let gw = 48.0 * s;
-    let gh = 56.0 * s;
+    if (0..600).contains(&layout.rpm_label_pos[0]) && (0..600).contains(&layout.rpm_label_pos[1]) {
+        let rx = (map_x(layout.rpm_label_pos[0]) - 22.0 * s)
+            .clamp(ox + 8.0 * s, ox + panel_w - 30.0 * s);
+        let ry = (map_y(layout.rpm_label_pos[1]) - 6.0 * s)
+            .clamp(oy + 8.0 * s, oy + dash_h - 12.0 * s);
+        b.text(rx, ry, "RPM", 0.95 * s, srgb(156, 174, 196, 0.9));
+    }
+    if (0..600).contains(&layout.x1000_label_pos[0])
+        && (0..600).contains(&layout.x1000_label_pos[1])
+    {
+        let x1k_w = b.text_width("X1000", 0.88 * s);
+        let xx = map_x(layout.x1000_label_pos[0])
+            .clamp(ox + 8.0 * s, ox + panel_w - x1k_w - 6.0 * s);
+        let xy = map_y(layout.x1000_label_pos[1]).clamp(oy + 8.0 * s, oy + dash_h - 14.0 * s);
+        b.text(xx, xy, "X1000", 0.88 * s, srgb(148, 166, 188, 0.88));
+    }
+
+    // 3. Gear LCD box anchored to `layout.gear_x` / `layout.gear_y`
+    let gear_slot = match hud.gear_label.trim() {
+        "R" => 0,
+        "N" => 1,
+        "1" => 2,
+        "2" => 3,
+        "3" => 4,
+        "4" => 5,
+        "5" => 6,
+        "6" => 7,
+        _ => 8,
+    };
+    let gw = 44.0 * s;
+    let gh = 52.0 * s;
+    let base_gx = if (0..600).contains(&layout.gear_x[8]) {
+        layout.gear_x[8]
+    } else {
+        layout.gear_x[gear_slot]
+    };
+    let base_gy = if (0..600).contains(&layout.gear_y[8]) {
+        layout.gear_y[8]
+    } else {
+        layout.gear_y[gear_slot]
+    };
+    let gx = (map_x(base_gx) - gw * 0.72).clamp(ox + 10.0 * s, ox + panel_w - gw - 8.0 * s);
+    let gy = (map_y(base_gy) - gh * 0.25).clamp(oy + 24.0 * s, oy + dash_h - gh - 6.0 * s);
     b.rect(gx, gy, gw, gh, srgb(18, 26, 38, 0.95));
     b.rect_outline(gx, gy, gw, gh, 1.3 * s, srgb(245, 166, 35, 0.88));
-    let gl_w = b.text_width(&hud.gear_label, 4.0 * s);
-    b.text_shadow(gx + (gw - gl_w) * 0.5, gy + 10.0 * s, &hud.gear_label, 4.0 * s, srgb(255, 222, 92, 1.0));
+    let slot_dx = if (0..600).contains(&layout.gear_x[gear_slot]) {
+        ((layout.gear_x[gear_slot] - base_gx) as f32 * sx_scale * 0.15).clamp(-4.0 * s, 4.0 * s)
+    } else {
+        0.0
+    };
+    let slot_dy = if (0..600).contains(&layout.gear_y[gear_slot]) {
+        ((layout.gear_y[gear_slot] - base_gy) as f32 * sy_scale * 0.25).clamp(-3.0 * s, 3.0 * s)
+    } else {
+        0.0
+    };
+    let gl_w = b.text_width(&hud.gear_label, 3.6 * s);
+    b.text_shadow(
+        gx + (gw - gl_w) * 0.5 + slot_dx,
+        gy + 10.0 * s + slot_dy,
+        &hud.gear_label,
+        3.6 * s,
+        srgb(255, 222, 92, 1.0),
+    );
 
+    // 4. Speedometer + label positioned from `speed_pos` / `speed_label_pos`
     let spd_txt = format!("{:3.0}", hud.speed_kmh.max(0.0));
-    b.text_shadow(gx + gw + 12.0 * s, gy + 6.0 * s, &spd_txt, 4.0 * s, srgb(248, 250, 255, 1.0));
-    b.text(gx + gw + 14.0 * s, gy + 42.0 * s, "KM/H", 1.2 * s, srgb(165, 180, 200, 0.9));
+    let spd_w = b.text_width(&spd_txt, 3.0 * s);
+    let spd_x = (map_x(layout.speed_pos[0]) - spd_w * 0.55)
+        .clamp(ox + 8.0 * s, ox + panel_w - spd_w - 8.0 * s);
+    let spd_y = (map_y(layout.speed_pos[1]) - 8.0 * s)
+        .clamp(oy + 24.0 * s, oy + dash_h - 32.0 * s);
+    b.text_shadow(spd_x, spd_y, &spd_txt, 3.0 * s, srgb(248, 250, 255, 1.0));
+    let lbl_w = b.text_width("KM/H", 1.0 * s);
+    let lbl_x = (map_x(layout.speed_label_pos[0]) - lbl_w * 0.5)
+        .clamp(ox + 8.0 * s, ox + panel_w - lbl_w - 8.0 * s);
+    let lbl_y = (map_y(layout.speed_label_pos[1]) - 11.0 * s)
+        .clamp(oy + 18.0 * s, oy + dash_h - 14.0 * s);
+    b.text(lbl_x, lbl_y, "KM/H", 1.0 * s, srgb(165, 180, 200, 0.9));
 
-    draw_pedal_and_steer_footer(b, hud, x + 10.0 * s, y + h - 25.0 * s, w - 20.0 * s, s);
+    // 5. Six warning indicator lamps (`warning_pos[0..6]`)
+    let warn_specs = [
+        ("T", hud.warnings.coolant_hot, srgb(255, 62, 44, 1.0)),
+        ("R", hud.warnings.radiator, srgb(255, 130, 32, 1.0)),
+        ("L", hud.warnings.headlights, srgb(82, 210, 255, 1.0)),
+        ("G", hud.warnings.gearbox, srgb(255, 188, 32, 1.0)),
+        ("B", hud.warnings.turbo, srgb(255, 112, 36, 1.0)),
+        ("P", hud.warnings.handbrake, srgb(255, 48, 48, 1.0)),
+    ];
+    for (wi, &[wx, wy]) in layout.warning_pos.iter().enumerate() {
+        if !(0..600).contains(&wx) || !(0..600).contains(&wy) {
+            continue;
+        }
+        let (lbl, active, lit_col) = warn_specs[wi];
+        let lw = 14.0 * s;
+        let lh = 12.0 * s;
+        let px = (map_x(wx) - lw * 0.5).clamp(ox + 6.0 * s, ox + panel_w - lw - 6.0 * s);
+        let py = (map_y(wy) - lh * 0.5).clamp(oy + 6.0 * s, oy + dash_h - lh - 4.0 * s);
+        let bg = if active { lit_col } else { srgb(32, 38, 48, 0.65) };
+        let fg = if active { srgb(12, 14, 18, 1.0) } else { srgb(112, 124, 140, 0.72) };
+        b.rect(px, py, lw, lh, bg);
+        b.text(px + 4.0 * s, py + 2.0 * s, lbl, 0.95 * s, fg);
+    }
+
+    draw_pedal_and_steer_footer(b, hud, ox + 10.0 * s, oy + dash_h + 2.0 * s, panel_w - 20.0 * s, s);
 }
 
 fn draw_pedal_and_steer_footer(
@@ -2484,6 +2722,93 @@ mod tests {
         assert!(
             measure_hud_text_width(&trunc, 1.35 * s) <= max_footer_w + 1e-3,
             "truncated status must fit within footer width {max_footer_w}"
+        );
+    }
+
+    #[test]
+    fn fast_s5r1_draw_minidash_cluster_honors_minidash_layout() {
+        use std::sync::Arc;
+        use rbr_formats::digidash::MinidashLayout;
+        use super::{HudBatch, HudDashMode, HudState, HudVertex, HudWarnings, draw_minidash_cluster};
+
+        let make_hud = |layout: Option<Arc<MinidashLayout>>| HudState {
+            stage_name: "TEST".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "00:12.34".to_string(),
+            penalty_text: None,
+            progress_01: 0.25,
+            distance_remaining_m: 1500.0,
+            distance_driven_m: 500.0,
+            speed_kmh: 128.0,
+            engine_rpm: 7100.0,
+            redline_rpm: 7500.0,
+            turbo_boost_01: 0.5,
+            engine_temp_c: 92.0,
+            gear_label: "3".to_string(),
+            auto_shift: false,
+            throttle: 0.8,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: 0.1,
+            ffb_output: 0.2,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "COCKPIT".to_string(),
+            input_label: "KB".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: HudDashMode::Minidash,
+            warnings: HudWarnings {
+                coolant_hot: true,
+                headlights: true,
+                ..HudWarnings::default()
+            },
+            virtual_mirror_active: false,
+            digidash_layout: None,
+            minidash_layout: layout,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+        };
+
+        let render_verts = |hud: &HudState| -> Vec<HudVertex> {
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let mut batch = HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut verts,
+                inds: &mut inds,
+            };
+            draw_minidash_cluster(&mut batch, hud, 1280.0, 720.0, 1.0);
+            verts
+        };
+
+        let default_layout = MinidashLayout::default_1280();
+        let mut shifted_layout = default_layout.clone();
+        shifted_layout.hud_size = [240, 125];
+        shifted_layout.shift_led_pos = [[60, 14], [195, 14]];
+        shifted_layout.gear_x = [95; 9];
+        shifted_layout.gear_y = [90; 9];
+        shifted_layout.speed_pos = [225, 110];
+        shifted_layout.warning_pos[0] = [180, 165];
+
+        let v_default = render_verts(&make_hud(Some(Arc::new(default_layout))));
+        let v_shifted = render_verts(&make_hud(Some(Arc::new(shifted_layout))));
+        assert!(v_default.len() > 100 && v_shifted.len() > 100);
+        assert!(v_default.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+        assert!(v_shifted.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+
+        let moved_verts = v_default
+            .iter()
+            .zip(&v_shifted)
+            .filter(|(a, b)| (a.pos[0] - b.pos[0]).abs() > 1e-3 || (a.pos[1] - b.pos[1]).abs() > 1e-3)
+            .count();
+        assert!(
+            moved_verts >= 40,
+            "draw_minidash_cluster must change geometry when hud.minidash_layout changes (moved_verts={moved_verts})"
         );
     }
 }

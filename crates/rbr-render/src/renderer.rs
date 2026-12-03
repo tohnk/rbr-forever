@@ -1249,7 +1249,35 @@ impl Renderer {
 
     /// Sets left and right headlamp damage attenuation (`0.0` intact .. `1.0` smashed).
     pub fn set_headlight_damage(&mut self, left_dmg: f32, right_dmg: f32) {
-        self.headlight_damage = [left_dmg.clamp(0.0, 1.0), right_dmg.clamp(0.0, 1.0)];
+        let l = if left_dmg.is_finite() {
+            left_dmg.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let r = if right_dmg.is_finite() {
+            right_dmg.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.headlight_damage = [l, r];
+    }
+
+    /// Current GPU quad buffer capacity of the 2D HUD / menu overlay renderer.
+    #[must_use]
+    pub const fn hud_quad_capacity(&self) -> usize {
+        self.hud_renderer.quad_capacity()
+    }
+
+    /// Number of 2D HUD / menu quads emitted on the most recent rendered frame.
+    #[must_use]
+    pub const fn last_hud_quad_count(&self) -> usize {
+        self.hud_renderer.last_quad_count()
+    }
+
+    /// Number of additive car/start-clock light flare quads emitted on the most recent frame.
+    #[must_use]
+    pub const fn last_flare_quad_count(&self) -> u32 {
+        self.live_world_renderer.active_flare_quads()
     }
 
     /// Computes world-space left & right dynamic car headlight spotlight uniforms
@@ -1851,6 +1879,7 @@ impl Renderer {
             &self.car_light_flares,
             self.car_lights,
             detached_flags,
+            self.headlight_damage,
             atmo.wetness,
             self.start_clock_matrix,
             self.start_clock_state,
@@ -2218,6 +2247,7 @@ impl Renderer {
 
         if self.hud_state.is_some() || self.menu_state.is_some() {
             self.hud_renderer.render(
+                &self.device,
                 &self.queue,
                 &mut encoder,
                 target_view,
@@ -2225,6 +2255,8 @@ impl Renderer {
                 self.hud_state.as_ref(),
                 self.menu_state.as_ref(),
             );
+        } else {
+            self.hud_renderer.clear_last_quad_count();
         }
 
         self.last_frame_stats = stats;

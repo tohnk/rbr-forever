@@ -97,8 +97,9 @@ pub fn compute_rearview_camera(body_mat: Mat4, mirror_local_pos: Option<Vec3>) -
         .transform_vector3(Vec3::Y)
         .normalize_or(Vec3::Y);
     let target = eye + car_back * 45.0 - car_up * 1.4;
-    // Wide panoramic horizontal FOV (~92° at 384×112 -> ~33° vertical FOV) matching a rally mirror.
-    Camera::look_at(eye, target, 92.0)
+    // Wide panoramic horizontal FOV (~92° at 384×112 -> ~33° vertical FOV) matching a rally mirror,
+    // aligned with the car's own roll axis (`car_up`).
+    Camera::look_at_with_up(eye, target, car_up, 92.0)
 }
 
 /// GPU resources for the offscreen rearview mirror RTT target and top-center virtual mirror overlay.

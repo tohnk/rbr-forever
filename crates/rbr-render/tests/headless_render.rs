@@ -2076,3 +2076,238 @@ fn batch2_rh5_clear_effects_resets_triggered_characters_and_break_skid_anchors_s
         "normal skidmarks must resume after re-anchoring (before={skids_at_landing}, after={skids_after_roll})"
     );
 }
+
+#[test]
+fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_dynamic_quads() {
+    use std::sync::Arc;
+
+    use rbr_formats::digidash::MinidashLayout;
+    use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
+    use rbr_render::{
+        HudDashMode, HudState, HudWarnings, MenuDetailLine, MenuFocusPane, MenuOverlayState,
+        MenuPanelRow, MenuPanelView, MenuTab, MenuTone, VehicleLightState, compute_rearview_camera,
+    };
+
+    // 1. Rearview mirror camera preserves chassis roll (`car_up`).
+    let rolled_body = glam::Mat4::from_rotation_z(35.0f32.to_radians());
+    let mirror_cam = compute_rearview_camera(rolled_body, None);
+    let expected_up = rolled_body.transform_vector3(Vec3::Y).normalize();
+    assert!(
+        mirror_cam.up_vector().dot(expected_up) > 0.99,
+        "compute_rearview_camera must align up_vector with rolled car body: got {:?}, expected {:?}",
+        mirror_cam.up_vector(),
+        expected_up
+    );
+
+    // 2. Headlight flares attenuate and extinguish cleanly per side under `set_headlight_damage`.
+    let mut scene = SceneData::new();
+    scene.car_light_flares = vec![
+        CarLightFlareDef {
+            id: 0,
+            kind: CarLightKind::Headlight,
+            pos: [0.65, 0.65, -2.0],
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 0.96, 0.86],
+            size: 0.35,
+            car_part: "light_lf".to_string(),
+        },
+        CarLightFlareDef {
+            id: 1,
+            kind: CarLightKind::Headlight,
+            pos: [-0.65, 0.65, -2.0],
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 0.96, 0.86],
+            size: 0.35,
+            car_part: "light_rf".to_string(),
+        },
+    ];
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    renderer.set_night_dusk(1.0);
+    renderer.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    let front_cam = Camera::look_at(Vec3::new(0.0, 0.75, -5.5), Vec3::new(0.0, 0.65, -2.0), 50.0);
+
+    renderer.set_headlight_damage(0.0, 0.0);
+    let intact_rgba = renderer.render_to_rgba8(320, 180, &front_cam).expect("intact flares");
+    let intact_flares = renderer.last_flare_quad_count();
+    assert_eq!(intact_flares, 2, "both intact headlight flares must emit");
+
+    renderer.set_headlight_damage(1.0, 0.0);
+    let left_smashed_rgba = renderer
+        .render_to_rgba8(320, 180, &front_cam)
+        .expect("left smashed flare");
+    let left_smashed_flares = renderer.last_flare_quad_count();
+    assert_eq!(
+        left_smashed_flares, 1,
+        "smashing left headlamp must drop active flare count from 2 to 1"
+    );
+    assert!(
+        count_diff_pixels(&intact_rgba, &left_smashed_rgba, 15) > 20,
+        "smashing left headlamp must visibly remove the left headlight flare corona"
+    );
+
+    renderer.set_headlight_damage(1.0, 1.0);
+    let _both_smashed = renderer
+        .render_to_rgba8(320, 180, &front_cam)
+        .expect("both smashed flares");
+    assert_eq!(
+        renderer.last_flare_quad_count(),
+        0,
+        "smashing both headlamps must extinguish all headlight flares"
+    );
+    renderer.set_headlight_damage(0.0, 0.0);
+
+    // 3. `HudRenderer` suppresses `hud` automatically when `menu.is_some()`, even without `set_hud(None)`.
+    let minidash_hud = HudState {
+        stage_name: "HARWOOD FOREST".to_string(),
+        surface_name: "GRAVEL".to_string(),
+        race_time_text: "01:12.34".to_string(),
+        penalty_text: Some("+10S".to_string()),
+        progress_01: 0.45,
+        distance_remaining_m: 3200.0,
+        distance_driven_m: 2800.0,
+        speed_kmh: 118.0,
+        engine_rpm: 6800.0,
+        redline_rpm: 7500.0,
+        turbo_boost_01: 0.65,
+        engine_temp_c: 94.0,
+        gear_label: "4".to_string(),
+        auto_shift: false,
+        throttle: 0.85,
+        brake: 0.0,
+        handbrake: 0.0,
+        steer: -0.15,
+        ffb_output: 0.35,
+        off_track: true,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
+        camera_label: "COCKPIT".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "FMOD".to_string(),
+        dash_mode: HudDashMode::Minidash,
+        warnings: HudWarnings {
+            headlights: true,
+            ..HudWarnings::default()
+        },
+        virtual_mirror_active: false,
+        digidash_layout: None,
+        minidash_layout: Some(Arc::new(MinidashLayout::default_1280())),
+        mechanical_alert: Some("RADIATOR LEAK".to_string()),
+        pacenote: None,
+        banner: None,
+        pause_menu: None,
+        stage_results: None,
+    };
+
+    let simple_menu = MenuOverlayState {
+        active_tab: MenuTab::Rally,
+        stages: Vec::new(),
+        cars: Vec::new(),
+        selected_stage: 0,
+        selected_car: 0,
+        focus: MenuFocusPane::Stages,
+        condition_label: "DRY".to_string(),
+        countdown_enabled: true,
+        ghost_enabled: false,
+        has_pb_replay: false,
+        status_message: Some("READY TO LAUNCH".to_string()),
+        hovered_tab: None,
+        hovered_row: None,
+        panel: None,
+    };
+
+    renderer.set_hud(None);
+    renderer.set_menu(Some(simple_menu.clone()));
+    let menu_only = renderer.render_to_rgba8(640, 360, &front_cam).expect("menu only");
+    let menu_only_quads = renderer.last_hud_quad_count();
+
+    renderer.set_hud(Some(minidash_hud));
+    renderer.set_menu(Some(simple_menu));
+    let menu_with_stale_hud = renderer
+        .render_to_rgba8(640, 360, &front_cam)
+        .expect("menu with stale hud");
+    assert_eq!(
+        renderer.last_hud_quad_count(),
+        menu_only_quads,
+        "menu.is_some() must suppress HUD quad emission completely"
+    );
+    assert_eq!(
+        count_diff_pixels(&menu_only, &menu_with_stale_hud, 0),
+        0,
+        "menu with stale HudState must match clean menu pixel-for-pixel"
+    );
+
+    // 4. `HudRenderer` grows vertex/index buffers dynamically above 4096 quads without clipping the footer.
+    let dense_rows: Vec<MenuPanelRow> = (0..40)
+        .map(|i| MenuPanelRow {
+            label: format!("STAGE {:02} VERY DENSE TEXT ROW FOR QUAD OVERFLOW TEST", i + 1),
+            value_text: format!("GRAVEL DRY 6.5KM PB 03:{:02}.99", i % 60),
+            badge: Some("RSF".to_string()),
+            badge_tone: MenuTone::Accent,
+            bar_01: Some(0.6),
+            checked: Some(true),
+        })
+        .collect();
+    let dense_details: Vec<MenuDetailLine> = (0..50)
+        .map(|i| MenuDetailLine {
+            left: format!("TELEMETRY METRIC CHANNEL {:02} DESCRIPTION DETAIL LABEL INFO", i + 1),
+            right: format!("VALUE {:02}.50 NM / 100.0% ACTIVE STATUS METRIC DATA", i + 1),
+            tone: MenuTone::Normal,
+        })
+        .collect();
+    let dense_menu = MenuOverlayState {
+        active_tab: MenuTab::Garage,
+        stages: Vec::new(),
+        cars: Vec::new(),
+        selected_stage: 0,
+        selected_car: 0,
+        focus: MenuFocusPane::Stages,
+        condition_label: "DRY".to_string(),
+        countdown_enabled: true,
+        ghost_enabled: false,
+        has_pb_replay: false,
+        status_message: Some("STATUS FOOTER MUST STILL RENDER ABOVE 4096 QUADS".to_string()),
+        hovered_tab: None,
+        hovered_row: None,
+        panel: Some(MenuPanelView {
+            header_right: "PROFILE: MULLIGATAWNY // DYNAMIC QUAD GROWTH TEST".to_string(),
+            left_title: "DENSE LIST (EXCEEDS 4096 QUADS)".to_string(),
+            left_rows: dense_rows,
+            selected_row: 0,
+            right_title: "DENSE DETAILS (EXCEEDS 4096 QUADS)".to_string(),
+            right_lines: dense_details,
+            right_gauge: Some(("BUFFER GROWTH GAUGE".to_string(), 0.9, MenuTone::Good)),
+            footer_summary: "FOOTER SUMMARY VISIBLE PAST QUAD 4096".to_string(),
+            footer_actions: "[ENTER] CONFIRM   [ESC] BACK".to_string(),
+        }),
+    };
+
+    renderer.set_hud(None);
+    renderer.set_menu(Some(dense_menu));
+    // 4K / Retina resolution (`3840x2160`, scale clamped to 2.25) exposes more rows/characters
+    // simultaneously, exceeding the initial 4096-quad GPU buffer and exercising dynamic growth.
+    let dense_rgba = renderer
+        .render_to_rgba8(3840, 2160, &front_cam)
+        .expect("render >4096 quad dense menu");
+    let emitted = renderer.last_hud_quad_count();
+    let cap = renderer.hud_quad_capacity();
+    assert!(
+        emitted > 4096 && cap >= emitted,
+        "HudRenderer must emit and grow GPU capacity past 4096 quads (emitted={emitted}, cap={cap})"
+    );
+    // Verify the bottom footer strip (emitted last, well after quad #4096) rendered bright glyphs.
+    let footer_bright_px = (1960..2160)
+        .flat_map(|y| (0..3840).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let idx = (y * 3840 + x) * 4;
+            dense_rgba[idx] > 150 || dense_rgba[idx + 1] > 150 || dense_rgba[idx + 2] > 150
+        })
+        .count();
+    assert!(
+        footer_bright_px > 800,
+        "footer glyphs emitted past quad #4096 must render cleanly (bright_px={footer_bright_px})"
+    );
+}

@@ -702,9 +702,8 @@ impl EffectsRenderer {
         self.particle_verts_scratch.clear();
         self.particle_inds_scratch.clear();
         if !self.particles.is_empty() {
-            let cam_fwd = camera.forward();
             let cam_right = camera.right();
-            let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+            let cam_up = camera.up_vector();
 
             // Back-to-front ordering along view axis keeps translucent dust plumes artifact-free.
             let mut order: Vec<(usize, f32)> = self
@@ -782,7 +781,7 @@ impl EffectsRenderer {
                 .clamp(0.0, MAX_PRECIP_PARTICLES as f32) as usize;
             let cam_fwd = camera.forward();
             let cam_right = camera.right();
-            let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+            let cam_up = camera.up_vector();
             let span_xz = if self.precip_is_snow { 22.0 } else { 20.0 };
             let span_y = 14.0;
             let box_center = camera.eye + cam_fwd * 5.5;
