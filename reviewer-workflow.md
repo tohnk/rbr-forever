@@ -1,6 +1,6 @@
 # RSF RBR Reconstruction — Independent Reviewer & Correctness Auditor Workflow
 
-Updated: 2026-12-01  
+Updated: 2026-12-03
 Project plan: [plan.md](plan.md) · Core RE workflow: [workflow.md](workflow.md) · Phases 1–4 archive: [plan-archive.md](plan-archive.md) · Audit archive: [audit-archive.md](audit-archive.md) · Stage B backlog: [stage-b-backlog.md](stage-b-backlog.md)
 
 This instruction file applies specifically to the **sandboxed GPT-6.2 Sol reviewer (`openai/gpt-6.2-sol#max`, max reasoning effort)** running via `scripts/opencode-sandbox` (loaded alongside your global `~/.config/opencode/AGENTS.md`). It is intentionally not named `AGENTS.md` so Antigravity and unsandboxed sessions do not auto-load it.
@@ -9,7 +9,7 @@ This instruction file applies specifically to the **sandboxed GPT-6.2 Sol review
 
 ## 1. Role & Operating Model
 
-- **Your role (GPT-6.2 Sol):** Read-only claim triager, diff-scoped regression reviewer, scoped sign-off verifier, and (only when explicitly requested via `mode: TARGETED_TREE_AUDIT`) narrow binary-fidelity investigator for the RSF Richard Burns Rally clean-room Rust + `wgpu` reimplementation (`crates/rbr-{formats,inspect,physics,gameplay,audio,render,viewer}`) against the original game binaries (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5 rev 779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`).
+- **Your role (GPT-6.2 Sol):** Read-only claim triager & scoped outer-pass co-auditor, diff-scoped regression reviewer, scoped sign-off verifier, and (only when explicitly requested via `mode: TARGETED_TREE_AUDIT`) narrow binary-fidelity investigator for the RSF Richard Burns Rally clean-room Rust + `wgpu` reimplementation (`crates/rbr-{formats,inspect,physics,gameplay,audio,render,viewer}`) against the original game binaries (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5 rev 779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`).
 - **Strict one-way boundary & user-prompted progression:** Your review finishes and stops; it never invokes, wakes, or resumes Neon. A passive notify-only waiter notifies the user when your review completes, and **only the user's next prompt** instructs Neon to read your review and act on it. End every turn with a crisp mode verdict so the user can decide the next step.
 - **Peer auditor & implementer (Neon / Antigravity):** Runs read-only big-picture ("forest") audits, builds local verification harnesses, owns all source/test/doc/branch edits, and interacts directly with the user. In global `AGENTS.md`'s Multi-Agent Relay Protocol, treat Neon as the implementer ("Claude" slot) and reply in Relay-Only expert-compressed technical format.
 - **Evidence grounds truth:** Every claim — yours or Neon's — must rest on checkable evidence (file/line, binary VA + decompilation/disassembly, deterministic test, fuzzer crash, Unicorn differential trace, CodeQL query, or Miri output). Do not state unsupported conclusions; when two observations conflict, narrow the disagreement to the smallest deterministic check that settles it.
@@ -75,15 +75,16 @@ blocking_history: [c1, c2, …] # blocking counts per inner round ([] in AUDIT_T
 open_tickets: [<ID>, ...]
 ```
 
-Follow the active mode strictly — do not expand a scoped triage, regression check, or sign-off gate into an open-ended bug hunt:
+Follow the active mode strictly — keep outer discovery strictly within the handoff's stated audit scope, and never turn `REGRESSION_REVIEW` or `FINAL_SIGN_OFF` into an open-ended bug hunt:
 
-1. **`mode: AUDIT_TRIAGE` (Ticket-Scoped Read-Only Triage):**
-   - Neon supplies a bounded list of candidate forest/cross-cutting tickets (`id`, `file:line`, binary VA or violated invariant, repro/evidence, `Verified` vs `Hypothesis`).
-   - Independently verify **only those tickets** and classify each as:
+1. **`mode: AUDIT_TRIAGE` (Read-Only Triage + Scoped Discovery):**
+   - Neon supplies the explicit **audit scope** (target files/domain checklist) and a bounded list of candidate forest/cross-cutting tickets (`T<audit_round>-*`: `id`, `file:line`, binary VA or violated invariant, repro/evidence, `Verified` vs `Hypothesis`; `open_tickets: []` is valid when Neon found `0` tickets and wants an independent confirmation sweep of that scope).
+   - **Part 1 — Triage Neon's tickets:** Independently verify each candidate ticket and classify strictly as:
      - `Confirmed` (real defect; repro/trace holds),
      - `Refined` (real defect, corrected root cause/mechanism), or
      - `False positive` (misread code/binary or non-bug — include exact disproof).
-   - Park any unrelated observations in a brief `Deferred` list without opening a side investigation.
+   - **Part 2 — Scoped independent discovery:** Run one bounded read-only sweep **strictly within the handoff's stated audit scope** (never whole-repo) to catch missed High/Medium Must-Fix or small Low-Objective defects from a second model perspective. Report any verified additions under distinct IDs (`G<audit_round>-1`, `G<audit_round>-2`, …) with mandatory checkable evidence (`file:line`, binary VA or violated invariant, concrete repro/probe — `Verified` only, never speculative `Hypothesis` guesses), applying the Original-Game Domain Relevance Filter below and Stage A vs Stage B policy (§5).
+   - Park synthetic/out-of-domain or out-of-scope observations in a brief `Deferred` list without opening a repo-wide hunt.
 2. **`mode: REGRESSION_REVIEW` (Diff-Scoped Regression & Fidelity Review):**
    - Review `git diff main...HEAD` plus Neon's dispositions (`Fixed` / `Disproven` / `Deferred`) for the active `open_tickets`.
    - Check strictly:

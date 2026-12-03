@@ -1692,11 +1692,18 @@ def _mode_instructions(meta: dict[str, Any]) -> str:
     mode = meta["mode"]
     if mode == "AUDIT_TRIAGE":
         return (
-            "USER-AUTHORIZED MODE: `AUDIT_TRIAGE` (Ticket-Scoped Read-Only Triage)\n"
-            "- Independently verify ONLY the candidate tickets in Neon's handoff below.\n"
-            "- Classify each ticket strictly as `Confirmed`, `Refined` (real defect, corrected root cause), "
+            "USER-AUTHORIZED MODE: `AUDIT_TRIAGE` (Read-Only Triage + Scoped Discovery)\n"
+            f"- Audit round: {meta['audit_round']} (open_tickets: {meta['open_tickets']}).\n"
+            "- Part 1 (Triage): Independently verify each candidate ticket in Neon's handoff below and "
+            "classify it strictly as `Confirmed`, `Refined` (real defect, corrected root cause), "
             "or `False positive` (include concrete disproof).\n"
-            "- Park any unrelated observations in a short `Deferred` list without opening a side hunt."
+            "- Part 2 (Scoped Discovery): Run a single bounded read-only sweep STRICTLY within the "
+            "handoff's stated audit scope (files/domain checklist — never whole-repo) for missed "
+            "High/Medium or small Low-Objective defects. Report any verified additions under distinct "
+            "IDs (`G<round>-1`, `G<round>-2`, ...) with exact `file:line`, binary VA or violated "
+            "invariant, and concrete repro/probe (no speculative hypotheses).\n"
+            "- Apply the Original-Game Domain Relevance Filter and Stage A/B policy (`reviewer-workflow.md` §4-5): "
+            "park synthetic/out-of-domain or out-of-scope notes in a brief `Deferred` list."
         )
     if mode == "REGRESSION_REVIEW":
         hist = meta["blocking_history"]

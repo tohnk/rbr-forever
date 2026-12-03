@@ -337,6 +337,18 @@ class ModeHeaderAndCommandParsingTests(unittest.TestCase):
         with self.assertRaises(review_bridge.BridgeError):
             review_bridge.parse_mode_header("mode: REGRESSION_REVIEW\naudit_round: 1\ninner_round: 0\n")
 
+        # AUDIT_TRIAGE allows open_tickets: [] (zero-ticket confirmation sweep) and emits Triage + Scoped Discovery prompt
+        empty_triage = review_bridge.parse_mode_header(
+            "mode: AUDIT_TRIAGE\naudit_round: 3\ninner_round: 0\nblocking_history: []\nopen_tickets: []\n"
+        )
+        self.assertEqual(empty_triage["open_tickets"], [])
+        triage_prompt = review_bridge._mode_instructions(empty_triage)
+        self.assertIn("Triage + Scoped Discovery", triage_prompt)
+        self.assertIn("Part 1 (Triage)", triage_prompt)
+        self.assertIn("Part 2 (Scoped Discovery)", triage_prompt)
+        self.assertIn("G<round>-1", triage_prompt)
+        self.assertNotIn("verify ONLY the candidate tickets", triage_prompt)
+
     def test_parse_notify_waiter_command_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root, _, _ = _make_workspace(tmp)
