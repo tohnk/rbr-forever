@@ -7,9 +7,10 @@ Active plan: [plan.md](plan.md) · Engineering & RE workflow: [workflow.md](work
 
 ## Goal & Operating Philosophy
 
-Move fast and build/polish the Rust RBR port using Antigravity's native `/swarm` multi-agent board without heavy cross-model GPT review loops. Prioritize forward progress and wall-clock throughput; keep one lightweight local safety gate before merging each slice (`cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`), and jot any known shortcuts or rough edges into [deferred-to-audit.md](deferred-to-audit.md) for dedicated audit passes later.
+Move fast and build/polish the Rust RBR port using Antigravity's native `/swarm` multi-agent board without heavy cross-model GPT review loops. Prioritize forward progress and wall-clock throughput; keep one lightweight local safety gate before merging each slice (`cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`), and **fix all in-scope bugs surfaced during a round (High, Medium, and Low) at the end of that round before merging** instead of queueing them into a backlog.
 
 - **One active feature branch at a time** off `main`, merged cleanly (`--no-ff`) and deleted once done.
+- **Fix-in-round bug policy (no in-scope queueing):** Every real bug discovered in the current round's scope — whether spotted by investigators, implementers, or the verifier — gets resolved in that same round (including an end-of-round cleanup pass if minor bugs surface during implementation/verification) before merging to `main`. Reserve [deferred-to-audit.md](deferred-to-audit.md) strictly for cross-branch handoffs belonging to a different upcoming crate/branch (e.g., `FAST-S5R-1` for `s5/rbr-render`) or explicitly user-deferred items, and keep retail Stage B quirks in [stage-b-backlog.md](stage-b-backlog.md).
 - **Keep `/swarm` board traffic high-signal:** briefs and posts are public to every worker, and `@mention` wakes a `waiting` worker. Use the board for concrete evidence (`file:line`, binary VAs from `analysis/recovery/index.sqlite` / `rea`, proposed signatures) and fast contradiction resolution — not open-ended negotiation over shared files.
 
 ---
@@ -40,8 +41,8 @@ Use this layout when deciding whether workers can safely edit in parallel (`work
 2. **Board Synthesis & Contradiction Reconciliation:**
    - Investigators post compact evidence-backed findings (`file:line`, binary VA, invariants, exact proposed changes) to the board.
    - Where two investigators disagree, they `@mention` each other on the board to resolve the contradiction with concrete source/binary evidence before implementation begins.
-3. **Single-Pass Implementation by Coordinator:**
-   - The main coordinator implements all approved changes coherently in one working copy (zero merge conflicts), runs `cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`, logs any skipped edge cases in [deferred-to-audit.md](deferred-to-audit.md), and merges the branch.
+3. **Single-Pass Implementation + End-of-Round Bug Sweep:**
+   - The main coordinator (or sole `inherit` implementer) implements all approved findings (including Low-severity bugs in scope) coherently in one working copy (zero merge conflicts), closes any additional in-scope bugs surfaced during implementation or verification at the end of the round, runs `cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`, and merges the branch. Only out-of-scope cross-branch handoffs go to [deferred-to-audit.md](deferred-to-audit.md).
 
 **What to watch in Trial 1:** Measure how much wall-clock time drops as investigator count increases (e.g., 3 vs 5–6), where diminishing returns kick in, and whether the coordinator's single-threaded implementation/context window becomes the bottleneck.
 
@@ -54,9 +55,9 @@ Use this layout when deciding whether workers can safely edit in parallel (`work
 ### Phase 1 — Parallel Read-Only Discovery (`workspace: "inherit"`, 3–4 workers)
 - Spawn read-only investigators across slices with **overlap only at cross-module seams or tricky binary RE**.
 - Each worker posts:
-  1. Exact scope findings (`file:line` + binary VAs if applicable),
+  1. Exact scope findings (`file:line` + binary VAs if applicable) covering High, Medium, and Low in-scope bugs to fix this round,
   2. Proposed public types/signatures/contracts touching neighboring slices,
-  3. Risks or shortcuts to park in [deferred-to-audit.md](deferred-to-audit.md).
+  3. Any out-of-scope findings belonging to a different upcoming branch (for [deferred-to-audit.md](deferred-to-audit.md)) or Stage B retail quirks (for [stage-b-backlog.md](stage-b-backlog.md)).
 - Any seam contradictions are resolved directly on the board via `@mention` before anyone edits code.
 
 ### Phase 2 — Coordinator Freezes Contracts & File Ownership (short sync)
@@ -64,9 +65,9 @@ Use this layout when deciding whether workers can safely edit in parallel (`work
 - Anything touching a shared integration hotspot (`rbr-viewer/src/main.rs`, `menu.rs`, `rbr-render/src/renderer.rs`, shared `lib.rs` exports) is assigned to **either** the coordinator itself **or** a single designated integration worker — never split across multiple concurrent authors.
 
 ### Phase 3 — Disjoint Parallel Implementation (`workspace: "share"`, 2–3 workers) + Coordinator Glue
-- Each implementer runs in its own `workspace: "share"` working copy, builds its owned files + focused unit tests, and posts a short completion summary (changed files, new symbols, tests run, anything deferred).
+- Each implementer runs in its own `workspace: "share"` working copy, builds its owned files + focused unit tests, and posts a short completion summary (changed files, new symbols, tests run, and any newly spotted bugs).
 - Meanwhile, the coordinator prepares the thin shared glue/wiring (or waits for the leaf branches if the glue depends on their types).
-- Coordinator merges each `share` worker's branch into the active feature branch sequentially (conflict-free by construction), finishes any shared wiring, kills finished workers only *after* landing their branches, runs one final verification pass (`cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`), and merges to `main`.
+- Coordinator merges each `share` worker's branch into the active feature branch sequentially (conflict-free by construction), finishes any shared wiring, runs an end-of-round fix sweep for any in-scope bugs surfaced during implementation or verification (no queueing in-scope bugs), kills finished workers only *after* landing their branches, runs one final verification pass (`cargo test --workspace --release` + `cargo clippy --workspace --all-targets -- -D warnings`), and merges to `main`.
 
 ### Force Multiplier for Pattern C in `rbr-viewer`
 - Before running heavy Pattern C work in `rbr-viewer`, consider a single quick structural refactor splitting `crates/rbr-viewer/src/main.rs` (11,211 LOC) into focused submodules (e.g., drive loop, menu/launcher wiring, replay/ghost, school, garage, camera/HUD). Once split, `rbr-viewer` supports conflict-free parallel `share` workers just like `rbr-render`.

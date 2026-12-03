@@ -21,7 +21,7 @@ This copy prioritizes **high-velocity development with Antigravity `/swarm`** ov
 
 - **Single active branch at a time:** Branch off `main` for the current slice, merge back with `--no-ff` once green, and delete the branch.
 - **`/swarm` execution patterns:** See [swarm-workflow.md](swarm-workflow.md) for **Pattern B** (scaled read-only `inherit` investigators → single implementer) and **Pattern C** (hybrid parallel discovery → frozen contracts → disjoint `share` implementation + coordinator glue), plus the trial comparison log.
-- **Fast parking lot for rough edges:** Log intentionally skipped edge cases, shortcuts, or non-blocking issues in [deferred-to-audit.md](deferred-to-audit.md) instead of blocking forward progress.
+- **Fix all in-scope bugs at end of round (no queueing):** Every real bug surfaced in the active slice during discovery, implementation, or verification (High, Medium, and Low) is fixed before merging the round to `main`. Reserve [deferred-to-audit.md](deferred-to-audit.md) strictly for cross-branch handoffs belonging to another upcoming crate/branch or explicitly user-deferred items.
 - **Lightweight Merge Gate (before merging each branch into `main`):**
   - `cargo test --workspace --release` (`0` failures)
   - `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings)
@@ -55,7 +55,7 @@ Keep **Stage A (1:1 faithful baseline)** cleanly separated from **Stage B (post-
 
 | Category | Scope | Stage A (1:1 Faithful Baseline) | Stage B (Post-Baseline) |
 | --- | --- | --- | --- |
-| **Cat. 1 — Our Implementation Bugs & Fidelity Gaps** | Bugs, state leaks, crashes, or behavioral/numerical mismatches introduced by our Rust code relative to the shipped binaries/assets. | **Fix (or log in `deferred-to-audit.md` if deferring during fast work).** | — |
+| **Cat. 1 — Our Implementation Bugs & Fidelity Gaps** | Bugs, state leaks, crashes, or behavioral/numerical mismatches introduced by our Rust code relative to the shipped binaries/assets. | **Fix in the same round (end-of-round sweep before merge; do not queue in-scope bugs).** | — |
 | **Cat. 2 — Original-Game Gameplay/Physics Bugs & Quirks (Tier 2/3)** | Retail RBR/NGP 7.5 physics approximations, constants, format quirks, or unintended retail bugs that affect driving, setups, timing, or rules. | **Keep faithful 1:1** (log notable quirks in [stage-b-backlog.md](stage-b-backlog.md)). | Optional fixes gated behind an explicit `FidelityMode` flag (`AuthenticNgp75` stays default). |
 | **Cat. 3a — Original-Game Crashes / UB / OOM / `NaN` (Tier 1 Boundary Safety)** | Inputs where the original C++ binary segfaults, hits UB, OOMs, or divides by zero into `NaN`/`Inf`. | **Guard safely at the boundary** while keeping 1:1 parity on valid inputs. | Revisit if richer UX/recovery is desired. |
 | **Cat. 3b — Original-Game Non-Gameplay Glitches** | Non-crashing retail menu, UI, string, or cosmetic glitches without changing driving/physics/stage rules. | **Defer — keep faithful (or untouched) and log in [stage-b-backlog.md](stage-b-backlog.md)** with `(artifact_id, va)` and impact. | Fix freely on top of Stage A. |
