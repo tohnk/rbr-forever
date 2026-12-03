@@ -196,8 +196,13 @@ fn load_character_cached(
         .unwrap_or_else(|| infer_sgs_unit_scale(&character, sgs_rel_path));
     let initial_pose =
         character.evaluate_pose(animation.as_ref(), opts.time_offset_s, true, unit_scale);
-    let normal_mat = Mat3::from_mat4(opts.world_matrix).inverse().transpose();
-    let flip_winding = opts.world_matrix.determinant() < 0.0;
+    let world_det = opts.world_matrix.determinant();
+    let normal_mat = if world_det.is_finite() && world_det.abs() > 1e-8 {
+        Mat3::from_mat4(opts.world_matrix).inverse().transpose()
+    } else {
+        Mat3::IDENTITY
+    };
+    let flip_winding = world_det.is_finite() && world_det < 0.0;
     let bounds_center = opts.world_matrix.w_axis.truncate();
     let tint = opts.ambient_tint;
 
@@ -236,7 +241,7 @@ fn load_character_cached(
             base_verts.push(v);
             scene.vertices.push(v);
         }
-        mesh_slices.push((vbase, base_verts));
+        mesh_slices.push((mesh_idx, vbase, base_verts));
 
         let (draw_bounds_min, draw_bounds_max, draw_center) = if opts.transform_slot == 0 {
             if mesh_min.is_finite() && mesh_max.is_finite() {
@@ -557,7 +562,7 @@ where
         let opts = CharacterSpawnOptions {
             sga_rel_path: Some(sga),
             world_matrix: world_mat,
-            time_offset_s: phase,
+            time_offset_s: if spawned == 0 { 0.0 } else { phase },
             behavior: if spawned == 0 {
                 CharacterBehaviorKind::StartMarshal
             } else {
@@ -681,13 +686,15 @@ where
                 pos.y = gy;
             }
         }
-        let pitch = pl.euler_deg[0].to_radians();
-        let yaw = pl.euler_deg[1].to_radians();
-        let roll = pl.euler_deg[2].to_radians();
+        let san_angle = |deg: f32| if deg.is_finite() { deg.to_radians() } else { 0.0 };
+        let san_scale = |s: f32| if s.is_finite() { s.clamp(0.5, 2.0) } else { 1.0 };
+        let pitch = san_angle(pl.euler_deg[0]);
+        let yaw = san_angle(pl.euler_deg[1]);
+        let roll = san_angle(pl.euler_deg[2]);
         let scl = Vec3::new(
-            pl.scale[0].clamp(0.5, 2.0),
-            pl.scale[1].clamp(0.5, 2.0),
-            pl.scale[2].clamp(0.5, 2.0),
+            san_scale(pl.scale[0]),
+            san_scale(pl.scale[1]),
+            san_scale(pl.scale[2]),
         );
         let world_mat =
             Mat4::from_scale_rotation_translation(scl, glam::Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll), pos);
@@ -728,7 +735,11 @@ where
             crew_role: None,
             behavior,
             trigger_radius_m: trigger_radius,
-            time_offset_s: (order as f32 * 0.73) % 4.0,
+            time_offset_s: if is_start {
+                0.0
+            } else {
+                (order as f32 * 0.73) % 4.0
+            },
             ambient_tint: pl.ambient_rgba_f32(),
             unit_scale_override: None,
         };
@@ -1351,6 +1362,47 @@ impl LiveWorldRenderer {
         let car_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
 
+        // Emit start-clock red/green launch traffic light additive flare FIRST (`HedgeHog3D.dll!0x10070b20`)
+        // so high-flare custom cars can never starve the start-line traffic light at `MAX_LIGHT_FLARES`.
+        if let Some(cmat) = start_clock_matrix
+            && start_clock_state.active
+            && count < MAX_LIGHT_FLARES
+        {
+            let local_lamp = if start_clock_state.green_light {
+                Vec3::new(-0.27, 0.0749, -0.172)
+            } else {
+                Vec3::new(0.27, 0.0749, -0.172)
+            };
+            let world_lamp = cmat.transform_point3(local_lamp);
+            let front_dir = Mat3::from_mat4(cmat).mul_vec3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+            let to_cam = (camera.eye - world_lamp).normalize_or(Vec3::Y);
+            let facing = front_dir.dot(to_cam);
+            if facing > 0.05 {
+                let center = world_lamp + to_cam * 0.08;
+                let half = 0.28 * (0.45 + 0.55 * facing);
+                let r_vec = cam_right * half;
+                let u_vec = cam_up * half;
+                let col = if start_clock_state.green_light {
+                    [0.14, 1.0, 0.22, 1.65 * facing]
+                } else {
+                    [1.0, 0.14, 0.08, 1.65 * facing]
+                };
+                for (p, uv) in [
+                    (center - r_vec - u_vec, [0.0, 1.0]),
+                    (center + r_vec - u_vec, [1.0, 1.0]),
+                    (center + r_vec + u_vec, [1.0, 0.0]),
+                    (center - r_vec + u_vec, [0.0, 0.0]),
+                ] {
+                    self.flare_verts_cpu.push(FlareVertex {
+                        position: p.to_array(),
+                        uv,
+                        color: col,
+                    });
+                }
+                count += 1;
+            }
+        }
+
         let body_rot = Mat3::from_mat4(car_body_mat);
         for flare in flares {
             if count >= MAX_LIGHT_FLARES {
@@ -1426,14 +1478,15 @@ impl LiveWorldRenderer {
                 let cam_dist = (camera.eye - world_pos).length();
                 let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
                 // Keep width horizontal (`Vec3::Y × to_cam`) so the reflection never collapses
-                // under 90° camera roll, and anchor bottom strictly above `car_ground_y` so the
-                // opaque road mesh never depth-clips the lower half of the reflection streak.
+                // under 90° camera roll, and offset horizontally toward camera so `base_pt.y`
+                // stays strictly above `car_ground_y` even for low-slung bumper cameras.
                 let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
+                let horiz_to_cam = Vec3::new(to_cam.x, 0.0, to_cam.z).normalize_or_zero();
                 let rx = horiz_right * (half * 0.85);
                 let bottom_y = car_ground_y + 0.03;
                 let top_y = bottom_y + stretch * 0.65;
-                let base_pt = Vec3::new(world_pos.x, bottom_y, world_pos.z) + to_cam * 0.10;
-                let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + to_cam * 0.10;
+                let base_pt = Vec3::new(world_pos.x, bottom_y, world_pos.z) + horiz_to_cam * 0.10;
+                let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + horiz_to_cam * 0.10;
                 let refl_alpha = alpha * wetness * 0.36;
                 let rcol = [
                     flare.color_rgb[0],
@@ -1452,46 +1505,6 @@ impl LiveWorldRenderer {
                         position: p.to_array(),
                         uv,
                         color: rcol,
-                    });
-                }
-                count += 1;
-            }
-        }
-
-        // Start-clock red/green launch traffic light additive flare (`HedgeHog3D.dll!0x10070b20` lines 460-544)
-        if let Some(cmat) = start_clock_matrix
-            && start_clock_state.active
-            && count < MAX_LIGHT_FLARES
-        {
-            let local_lamp = if start_clock_state.green_light {
-                Vec3::new(-0.27, 0.0749, -0.172)
-            } else {
-                Vec3::new(0.27, 0.0749, -0.172)
-            };
-            let world_lamp = cmat.transform_point3(local_lamp);
-            let front_dir = Mat3::from_mat4(cmat).mul_vec3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
-            let to_cam = (camera.eye - world_lamp).normalize_or(Vec3::Y);
-            let facing = front_dir.dot(to_cam);
-            if facing > 0.05 {
-                let center = world_lamp + to_cam * 0.08;
-                let half = 0.28 * (0.45 + 0.55 * facing);
-                let r_vec = cam_right * half;
-                let u_vec = cam_up * half;
-                let col = if start_clock_state.green_light {
-                    [0.14, 1.0, 0.22, 1.65 * facing]
-                } else {
-                    [1.0, 0.14, 0.08, 1.65 * facing]
-                };
-                for (p, uv) in [
-                    (center - r_vec - u_vec, [0.0, 1.0]),
-                    (center + r_vec - u_vec, [1.0, 1.0]),
-                    (center + r_vec + u_vec, [1.0, 0.0]),
-                    (center - r_vec + u_vec, [0.0, 0.0]),
-                ] {
-                    self.flare_verts_cpu.push(FlareVertex {
-                        position: p.to_array(),
-                        uv,
-                        color: col,
                     });
                 }
                 count += 1;

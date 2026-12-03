@@ -1381,3 +1381,317 @@ fn s5b_m19_btb_mirrored_normals_and_is_terrain_batch_separation() {
         "mirrored BTB normal must match flipped outward face normal (wn={wn:?}, geom_n={geom_n:?})"
     );
 }
+
+fn count_diff_pixels(a: &[u8], b: &[u8], tol: u8) -> usize {
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(pa, pb)| {
+            pa[0].abs_diff(pb[0]) > tol
+                || pa[1].abs_diff(pb[1]) > tol
+                || pa[2].abs_diff(pb[2]) > tol
+        })
+        .count()
+}
+
+#[test]
+fn s5b_l11_l12_l14_l15_stage_wet_condition_ghost_zero_tex_and_nan_guards() {
+    // 1. L14: StartClockDisplayState & Atmosphere NaN/Inf guards.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -50.0, 999_999.0] {
+        let st = StartClockDisplayState::from_seconds(bad, true);
+        assert!(st.minutes <= 99 && st.seconds <= 59 && st.centiseconds <= 99);
+    }
+    let bad_preset = TrackWeatherPreset {
+        kind: WeatherPresetKind::HeavyRain,
+        fog_rgb: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        fog_start: f32::NAN,
+        fog_end: f32::NEG_INFINITY,
+        ambient_rgb: [f32::NAN; 3],
+        diffuse_rgb: [f32::INFINITY; 3],
+        sun_dir: [f32::NAN; 3],
+        sun_intensity: f32::INFINITY,
+        wetness: f32::NAN,
+        precipitation_intensity: f32::NAN,
+        ..TrackWeatherPreset::default_for(WeatherPresetKind::HeavyRain, 0.9)
+    };
+    let atm = Atmosphere::from_weather_preset(&bad_preset);
+    assert!(
+        atm.fog_start.is_finite()
+            && atm.fog_end.is_finite()
+            && atm.fog_end > atm.fog_start
+            && atm.wetness.is_finite()
+            && atm.precipitation_intensity.is_finite()
+            && atm.sun_intensity.is_finite()
+            && atm.fog_color.iter().all(|c| c.is_finite())
+            && atm.sky_zenith.iter().all(|c| c.is_finite())
+            && atm.sky_horizon.iter().all(|c| c.is_finite())
+            && atm.ambient_color.iter().all(|c| c.is_finite())
+    );
+
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // 2. L15c: StageLoadOptions::condition ("wet" / "damp" / "dry") reflects in atmosphere wetness.
+    let dry_stage =
+        load_stage(&root, &StageLoadOptions::new("Maps/track-41_M")).expect("load track-41_M dry");
+    let mut damp_opts = StageLoadOptions::new("Maps/track-41_M");
+    damp_opts.condition = "damp".to_string();
+    let damp_stage = load_stage(&root, &damp_opts).expect("load track-41_M damp");
+    let mut wet_opts = StageLoadOptions::new("Maps/track-41_M");
+    wet_opts.condition = "wet".to_string();
+    let wet_stage = load_stage(&root, &wet_opts).expect("load track-41_M wet");
+    assert!(
+        dry_stage.atmosphere.wetness < damp_stage.atmosphere.wetness
+            && damp_stage.atmosphere.wetness < wet_stage.atmosphere.wetness
+            && wet_stage.atmosphere.wetness >= 0.80,
+        "stage condition wet/damp/dry must step atmosphere.wetness ({}, {}, {})",
+        dry_stage.atmosphere.wetness,
+        damp_stage.atmosphere.wetness,
+        wet_stage.atmosphere.wetness
+    );
+
+    // 3. L12: Ghost car skips texture loading & stat inflation, and emits Transparent draws;
+    //    L11-ren: hidden ghost (`set_ghost_pose(false, ...)`) renders 0 pixels!
+    let mut ghost_scene = SceneData::new();
+    let tex_before = ghost_scene.textures.len();
+    let mut ghost_opts = CarLoadOptions::new("Cars/XSARA/XSARA.sgc");
+    ghost_opts.as_ghost = true;
+    load_car_into_scene(&root, &ghost_opts, &mut ghost_scene).expect("load ghost XSARA");
+    assert!(
+        ghost_scene.textures.len() == tex_before && ghost_scene.car_textures_total == 0,
+        "as_ghost car must skip texture indexing/upload (textures={} vs before={tex_before}, stat={})",
+        ghost_scene.textures.len(),
+        ghost_scene.car_textures_total
+    );
+    assert!(
+        !ghost_scene.draws.is_empty()
+            && ghost_scene
+                .draws
+                .iter()
+                .all(|d| d.layer == RenderLayer::Transparent),
+        "all ghost draws must use RenderLayer::Transparent"
+    );
+
+    // Render with ghost disabled vs empty scene -> must match pixel-for-pixel (hidden slots skipped).
+    let cam = Camera::look_at(Vec3::new(0.0, 1.5, -5.0), Vec3::new(0.0, 0.8, 0.0), 50.0);
+    let mut r_empty = Renderer::new_headless(&SceneData::new()).expect("empty renderer");
+    let img_empty = r_empty.render_to_rgba8(160, 120, &cam).expect("empty frame");
+
+    let mut r_ghost = Renderer::new_headless(&ghost_scene).expect("ghost renderer");
+    r_ghost.set_ghost_pose(false, Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
+    let img_hidden = r_ghost
+        .render_to_rgba8(160, 120, &cam)
+        .expect("hidden ghost frame");
+    assert_eq!(
+        count_diff_pixels(&img_empty, &img_hidden, 0),
+        0,
+        "disabled ghost slots (6..=10) must be skipped with zero rendered pixels"
+    );
+    r_ghost.set_ghost_pose(true, Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    let img_visible = r_ghost
+        .render_to_rgba8(160, 120, &cam)
+        .expect("visible ghost frame");
+    assert!(
+        count_diff_pixels(&img_empty, &img_visible, 8) > 100,
+        "enabled ghost must render visible translucent silhouette"
+    );
+}
+
+#[test]
+fn s5b_l13_l14_l15_l16_l17_l18_transparent_sort_skid_wrap_flares_and_start_marshal_sync() {
+    // 1. L15-ren: RenderLayer::Transparent back-to-front draw sorting!
+    //    Insert FRONT red translucent quad (z = -2) BEFORE BACK blue translucent quad (z = -4).
+    //    Camera at z = +2 looking toward -Z. Proper back-to-front sort draws blue first, then red
+    //    over blue -> center pixel must be red-dominant (R > B)!
+    let mut sort_scene = SceneData::new();
+    sort_scene.atmosphere = Atmosphere::default();
+    let cam = Camera::look_at(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, -3.0), 50.0);
+    let front_corners = [
+        Vec3::new(-1.5, -1.5, -2.0),
+        Vec3::new(-1.5, 1.5, -2.0),
+        Vec3::new(1.5, 1.5, -2.0),
+        Vec3::new(1.5, -1.5, -2.0),
+    ];
+    let back_corners = [
+        Vec3::new(-1.5, -1.5, -4.0),
+        Vec3::new(-1.5, 1.5, -4.0),
+        Vec3::new(1.5, 1.5, -4.0),
+        Vec3::new(1.5, -1.5, -4.0),
+    ];
+    let (fv, fi) = push_quad(&mut sort_scene, front_corners, Vec3::Z, [1.0, 0.0, 0.0, 0.72]);
+    let mut d_front = make_draw(fv, fi, RenderLayer::Transparent, LodClass::Near);
+    d_front.bounds_center = Vec3::new(0.0, 0.0, -2.0);
+    d_front.bounds_min = Vec3::new(-1.5, -1.5, -2.05);
+    d_front.bounds_max = Vec3::new(1.5, 1.5, -1.95);
+    d_front.emissive_boost = 1.0;
+
+    let (bv, bi) = push_quad(&mut sort_scene, back_corners, Vec3::Z, [0.0, 0.0, 1.0, 0.72]);
+    let mut d_back = make_draw(bv, bi, RenderLayer::Transparent, LodClass::Near);
+    d_back.bounds_center = Vec3::new(0.0, 0.0, -4.0);
+    d_back.bounds_min = Vec3::new(-1.5, -1.5, -4.05);
+    d_back.bounds_max = Vec3::new(1.5, 1.5, -3.95);
+    d_back.emissive_boost = 1.0;
+
+    // Push FRONT before BACK intentionally!
+    sort_scene.draws.push(d_front);
+    sort_scene.draws.push(d_back);
+
+    let mut renderer = Renderer::new_headless(&sort_scene).expect("sort renderer");
+    let img = renderer.render_to_rgba8(64, 64, &cam).expect("render sort");
+    let mid = (32 * 64 + 32) * 4;
+    assert!(
+        img[mid] > img[mid + 2] + 40,
+        "front red quad must blend OVER back blue quad regardless of SceneData draw order (rgba={:?})",
+        &img[mid..mid + 4]
+    );
+
+    // 2. L13-fx & L18b: Skid ring wrap (>2048 segments) + 180-deg reversal renders cleanly with
+    //    zero NaN or visual corruption.
+    for step in 0..2100usize {
+        let dir = if step < 1050 { 1.0f32 } else { -1.0f32 };
+        let z = if step < 1050 {
+            -(step as f32) * 0.25
+        } else {
+            -(1050.0 * 0.25) + ((step - 1050) as f32) * 0.25
+        };
+        let w = WheelEffectInput {
+            grounded: true,
+            contact_pos: Vec3::new(0.0, 0.0, z),
+            contact_normal: Vec3::Y,
+            spray_origin: Vec3::new(0.0, 0.15, z),
+            velocity: Vec3::new(0.0, 0.0, -dir * 12.0),
+            slip_ratio: 0.75,
+            slip_angle: 0.1,
+            normal_load: 4000.0,
+            tyre_width: 0.22,
+            surface: EffectSurfaceKind::Tarmac,
+            water_depth_m: 0.0,
+        };
+        renderer.update_effects(&[w, w, w, w], 0.02);
+    }
+    let (skid_count, _) = renderer.effect_counts();
+    assert_eq!(skid_count, 1600, "skid ring must wrap cleanly at MAX_SKID_SEGMENTS (1600)");
+
+    // 3. L18a + V-Low3: Start-clock launch flare emitted BEFORE car flares even with >64 car flares,
+    //    and wet reflection stays strictly above ground for a low-slung bumper camera.
+    let mut flare_scene = SceneData::new();
+    flare_scene.start_clock_matrix = Some(Mat4::from_translation(Vec3::new(0.0, 1.5, -6.0)));
+    for i in 0..80u32 {
+        flare_scene.car_light_flares.push(CarLightFlareDef {
+            id: i,
+            kind: CarLightKind::Headlight,
+            car_part: format!("hl_{i}"),
+            pos: [0.5, 0.6, -2.0],
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 1.0, 1.0],
+            size: 0.25,
+        });
+    }
+    let mut r_flare = Renderer::new_headless(&flare_scene).expect("flare renderer");
+    r_flare.set_start_clock_state(StartClockDisplayState::from_seconds(0.0, true));
+    r_flare.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    r_flare.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    let low_cam = Camera::look_at(Vec3::new(0.0, 0.25, -10.0), Vec3::new(0.0, 1.5, -6.0), 60.0);
+    let img_green = r_flare.render_to_rgba8(128, 96, &low_cam).expect("render green clock flare");
+    assert_eq!(
+        r_flare.last_flare_quad_count(),
+        72,
+        "start-clock flare + car flares must fill cleanly up to MAX_LIGHT_FLARES (72)"
+    );
+    r_flare.set_start_clock_state(StartClockDisplayState::from_seconds(3.0, false));
+    let img_red = r_flare.render_to_rgba8(128, 96, &low_cam).expect("render red clock flare");
+    assert!(
+        count_diff_pixels(&img_green, &img_red, 20) > 10,
+        "start-clock launch flare must still render visibly (green vs red) even when 80 car flares saturate MAX_LIGHT_FLARES"
+    );
+
+    // 4. L16-ren: Menu active without 3D mirror mesh skips mirror RTT cleanly with no panic.
+    r_flare.set_rearview_mirror(true, true);
+    r_flare.set_menu(Some(MenuOverlayState {
+        active_tab: MenuTab::SingleStage,
+        focus: MenuFocusPane::Stages,
+        stages: Vec::new(),
+        selected_stage: 0,
+        cars: Vec::new(),
+        selected_car: 0,
+        condition_label: "DRY".to_string(),
+        ghost_enabled: false,
+        countdown_enabled: true,
+        has_pb_replay: false,
+        status_message: None,
+        hovered_tab: None,
+        hovered_row: None,
+        panel: None,
+    }));
+    let _ = r_flare
+        .render_to_rgba8(160, 120, &low_cam)
+        .expect("render menu skipping mirror RTT");
+
+    // 5. L14-ws & L17-lw: StartMarshal gets `time_offset_s == 0.0` from `spawn_stage_start_marshals`
+    //    and syncs pose cleanly to start-clock countdown vs green light (holding final pose)!
+    let Some(root) = game_root() else {
+        return;
+    };
+    let mut fallback_scene = SceneData::new();
+    fallback_scene.start_pose = StageStartPose {
+        position: Vec3::ZERO,
+        forward: Vec3::NEG_Z,
+    };
+    let spawned = spawn_stage_start_marshals(&root, &mut fallback_scene, |_, _, y| y);
+    if spawned > 0 {
+        let sm = fallback_scene
+            .animated_characters
+            .iter()
+            .find(|c| c.behavior == rbr_render::scene::CharacterBehaviorKind::StartMarshal)
+            .expect("spawn_stage_start_marshals must spawn a StartMarshal");
+        assert!(
+            sm.time_offset_s.abs() < 1e-6,
+            "StartMarshal must start with zero phase offset (got {})",
+            sm.time_offset_s
+        );
+
+        let mut marshal_only = SceneData::new();
+        load_animated_character_into_scene(
+            &root,
+            "SGS/ar_marshal_00.sgs",
+            Some("SGA/anim_countdown.sga"),
+            Mat4::IDENTITY,
+            0.0,
+            &mut marshal_only,
+        )
+        .expect("load StartMarshal alone");
+        marshal_only.animated_characters[0].behavior =
+            rbr_render::scene::CharacterBehaviorKind::StartMarshal;
+
+        let mut r_m = Renderer::new_headless(&marshal_only).expect("marshal renderer");
+        let m_cam = Camera::look_at(Vec3::new(0.0, 1.4, 4.0), Vec3::new(0.0, 0.9, 0.0), 50.0);
+        r_m.set_start_clock_state(StartClockDisplayState::from_seconds(4.8, false));
+        r_m.update_animated_characters(0.0);
+        let f_start = r_m.render_to_rgba8(160, 120, &m_cam).expect("marshal 4.8s");
+
+        r_m.set_start_clock_state(StartClockDisplayState::from_seconds(0.0, true));
+        r_m.update_animated_characters(0.0);
+        let f_green = r_m.render_to_rgba8(160, 120, &m_cam).expect("marshal green");
+
+        // Changing elapsed_s while green_light stays true must hold the exact same final pose!
+        r_m.update_animated_characters(25.0);
+        let f_green_held = r_m
+            .render_to_rgba8(160, 120, &m_cam)
+            .expect("marshal green held");
+        assert!(
+            count_diff_pixels(&f_start, &f_green, 6) > 5,
+            "StartMarshal must advance pose from countdown (4.8s) to green light"
+        );
+        assert_eq!(
+            count_diff_pixels(&f_green, &f_green_held, 0),
+            0,
+            "StartMarshal must hold final launch pose after green_light (not loop away)"
+        );
+    }
+}

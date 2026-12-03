@@ -467,6 +467,8 @@ struct ReplayRig {
     replay_just_seeked: bool,
     show_hud: bool,
     virtual_mirror_enabled: bool,
+    digidash_layout: Arc<DigidashLayout>,
+    minidash_layout: Arc<MinidashLayout>,
     audio_muted: bool,
     cam_mode: DriveCameraMode,
     smooth_cam_eye: Vec3,
@@ -1552,6 +1554,9 @@ fn build_replay_scene_from_recording(
     let target = scene.start_pose.position + scene.start_pose.forward * 6.0 + Vec3::Y * 0.9;
     let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
 
+    let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
+    let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
+
     Ok((
         scene,
         ReplayRig {
@@ -1574,6 +1579,8 @@ fn build_replay_scene_from_recording(
             replay_just_seeked: true,
             show_hud: !cli.no_hud,
             virtual_mirror_enabled: true,
+            digidash_layout,
+            minidash_layout,
             audio_muted: cli.no_audio,
             cam_mode: if cli.tv_cam {
                 DriveCameraMode::TracksideTv
@@ -1835,8 +1842,8 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
             rig.virtual_mirror_enabled,
         )
         .1,
-        digidash_layout: None,
-        minidash_layout: None,
+        digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
+        minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: None,
         pacenote: None,
         banner,
@@ -1893,8 +1900,8 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
             rig.virtual_mirror_enabled,
         )
         .1,
-        digidash_layout: None,
-        minidash_layout: None,
+        digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
+        minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string()),
         pacenote: None,
         banner: Some(HudBannerDisplay {
@@ -2147,6 +2154,16 @@ fn sync_renderer_to_replay_pose(
         reverse: pose.frame.gear_idx == 0,
         headlights: rrig.headlights_on,
     });
+    let wipers_active =
+        rrig.weather_preset.kind.is_rain() || rrig.weather_preset.kind.is_snow();
+    let wiper_angle_rad = if wipers_active {
+        let phase = (rrig.player.time_s.max(0.0) * 0.95 * std::f32::consts::TAU)
+            .rem_euclid(std::f32::consts::TAU);
+        0.5 * (1.0 - phase.cos()) * 1.10
+    } else {
+        0.0
+    };
+    renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
     renderer.update_precipitation(dt_precip, car_vel_render);
     renderer.update_windscreen(
@@ -2157,9 +2174,8 @@ fn sync_renderer_to_replay_pose(
             is_snow: rrig.weather_preset.kind.is_snow(),
             speed_mps: car_vel_render.length(),
             water_depth_m: 0.0,
-            wiper_angle_rad: 0.0,
-            wipers_active: rrig.weather_preset.kind.is_rain()
-                || rrig.weather_preset.kind.is_snow(),
+            wiper_angle_rad,
+            wipers_active,
             crack_damage: 0.0,
         },
     );
@@ -2173,11 +2189,9 @@ fn sync_renderer_to_replay_pose(
     ));
     renderer.update_animated_characters(rrig.player.time_s);
     renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
-    if rrig.show_hud {
-        renderer.set_hud(Some(build_replay_hud_state(rrig, pose)));
-    } else {
-        renderer.set_hud(None);
-    }
+    // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
+    // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
+    renderer.set_hud(Some(build_replay_hud_state(rrig, pose)));
 }
 
 /// Builds a world-space car-mounted `Camera` from a `<car>.ini` `[Cam_*]` definition, honoring
@@ -4588,6 +4602,9 @@ impl ViewerApp {
                     audio.set_music_mode(MusicMode::Replay);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
+                    let (mirror_rtt, mirror_virtual) =
+                        resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled);
+                    renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
                     renderer.set_hud(Some(build_empty_replay_hud_state(rrig)));
                 }
                 if self.menu.status_message.is_none() {
@@ -10942,6 +10959,8 @@ mod tests {
                 replay_just_seeked: true,
                 show_hud: false,
                 virtual_mirror_enabled: false,
+                digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
+                minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
                 audio_muted: true,
                 cam_mode: super::DriveCameraMode::TracksideTv,
                 smooth_cam_eye: glam::Vec3::ZERO,
@@ -15307,6 +15326,82 @@ mod tests {
             "explicit valid Y-up CarCameraDef::up tilt must be honored: got {:?}, expected {:?}",
             cam_tilted.up_vector(),
             tilt_up
+        );
+    }
+
+    #[test]
+    fn s5b_l9_replay_digidash_layout_paused_banner_when_hud_hidden_and_rain_wipers() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.col").is_file() {
+            return;
+        }
+        let frame = sample_replay_frame();
+        let rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-41_O".to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                physics_pack: "default".to_string(),
+                stage_time_s: 5.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+            },
+            frames: vec![frame, {
+                let mut f2 = frame;
+                f2.time_s = 5.0;
+                f2
+            }],
+        };
+
+        let mut cli = test_cli_args(root.clone());
+        cli.weather = Some(rbr_formats::ini::WeatherPresetKind::HeavyRain);
+        cli.no_audio = true;
+        let (scene, mut rrig) =
+            super::build_replay_scene_from_recording(&cli, rec, "s5b_l9_test", "wet")
+                .expect("build rain replay scene");
+
+        // 1. ReplayRig loads canonical 1280 digidash & minidash layouts and passes them into HudState.
+        let vis_rev_max_x = rrig
+            .digidash_layout
+            .rev_led_pos
+            .iter()
+            .filter(|p| p[0] < 450 && p[1] < 450)
+            .map(|p| p[0])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            vis_rev_max_x >= 300,
+            "replay must load canonical 1280 digidash layout"
+        );
+
+        rrig.show_hud = false;
+        rrig.player.paused = true;
+        rrig.cam_mode = super::DriveCameraMode::Cockpit;
+        let pose = rrig.player.sample_at(0.4).expect("sample replay pose");
+        let hud = super::build_replay_hud_state(&rrig, &pose);
+        assert!(hud.digidash_layout.is_some() && hud.minidash_layout.is_some());
+        assert_eq!(hud.dash_mode, super::HudDashMode::Off);
+        assert_eq!(
+            hud.banner.as_ref().map(|b| b.title.as_str()),
+            Some("REPLAY PAUSED")
+        );
+
+        // 2. sync_renderer_to_replay_pose submits HudDashMode::Off (keeping REPLAY PAUSED visible)
+        //    and animates replay wipers in HeavyRain.
+        let mut renderer = super::Renderer::new_headless(&scene).expect("headless replay renderer");
+        rrig.player.time_s = 0.5;
+        super::sync_renderer_to_replay_pose(&mut renderer, &rrig, &pose, glam::Vec3::ZERO, 0.05);
+        let cam = super::Camera::look_at(
+            scene.start_pose.position - scene.start_pose.forward * 5.0 + glam::Vec3::Y * 1.8,
+            scene.start_pose.position + glam::Vec3::Y * 0.8,
+            55.0,
+        );
+        let _ = renderer
+            .render_to_rgba8(640, 360, &cam)
+            .expect("render paused hidden-HUD replay frame");
+        assert!(
+            renderer.last_hud_quad_count() > 20,
+            "REPLAY PAUSED banner must still emit HUD quads when show_hud=false (quads={})",
+            renderer.last_hud_quad_count()
         );
     }
 }

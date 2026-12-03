@@ -68,8 +68,11 @@ fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
     }
 
     // Bright glass water meniscus / running raindrop streak (`WS_Rain_Add.dds`, `WS_Rain_Adddropline.dds`).
-    let luma = max(texel.r, max(texel.g, texel.b));
-    let additive_mask = smoothstep(0.015, 0.28, luma);
+    // Evaluate luma threshold in perceptual sRGB space so low-peak DXT5 streaks (`WS_Rain_Adddropline.dds`
+    // peak sRGB 98/255 = 0.384, linear 0.122) stay clearly visible after hardware sRGB decode.
+    let luma_lin = max(texel.r, max(texel.g, texel.b));
+    let luma_srgb = pow(max(luma_lin, 0.0), 1.0 / 2.2);
+    let additive_mask = smoothstep(0.08, 0.34, luma_srgb);
     let alpha = texel.a * additive_mask * in.color.a * quad_feather * glass_mask;
     if (alpha < 0.008) {
         discard;

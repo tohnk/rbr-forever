@@ -1663,8 +1663,9 @@ fn physical_cockpit_mirror_stays_live_when_virtual_overlay_disabled() {
 
     let virtual_overlay_diff = count_diff_pixels(&both_on, &physical_only, 12);
     let physical_mirror_diff = count_diff_pixels(&physical_only, &both_off, 12);
+    // At 640x360 (`hud_ui_scale = 0.50`), the top-center virtual mirror bezel is ~145x46 (~6,670 px).
     assert!(
-        virtual_overlay_diff > 10_000,
+        virtual_overlay_diff > 4_000,
         "disabling virtual overlay must hide top-center HUD mirror (diff={virtual_overlay_diff}px)"
     );
     assert!(
@@ -1971,9 +1972,14 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
     // Simulate stale HUD left behind menu, then clearing HUD via `set_hud(None)`.
     renderer.set_hud(Some(heavy_results_hud));
     renderer.set_menu(Some(menu.clone()));
-    let _frame_stale_hud = renderer
+    let frame_stale_hud = renderer
         .render_to_rgba8(1920, 1080, &cam)
         .expect("render menu with stale hud");
+    assert_eq!(
+        count_diff_pixels(&frame_clean_menu, &frame_stale_hud, 0),
+        0,
+        "active Launcher Menu must suppress stale HUD & stage_results pixel-for-pixel even before set_hud(None)"
+    );
 
     renderer.set_hud(None);
     renderer.set_menu(Some(menu));
@@ -2327,5 +2333,113 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
     assert!(
         footer_bright_px > 800,
         "footer glyphs emitted past quad #4096 must render cleanly (bright_px={footer_bright_px})"
+    );
+
+    // L12: After dynamic growth > 4096, shrinking back to a light HUD must render cleanly without
+    // stale buffer residue, and an active launcher menu must simultaneously suppress `pause_menu`,
+    // `stage_results`, and `virtual_mirror`.
+    use rbr_render::{MenuCarItem, MenuStageItem, PauseMenuOverlay, PostStageResultsOverlay};
+    let clean_menu = MenuOverlayState {
+        active_tab: MenuTab::SingleStage,
+        focus: MenuFocusPane::Stages,
+        stages: vec![MenuStageItem {
+            name: "HARWOOD FOREST".to_string(),
+            surface: "GRAVEL".to_string(),
+            length_text: "6.0 KM".to_string(),
+            is_btb: false,
+            pb_text: None,
+        }],
+        selected_stage: 0,
+        cars: vec![MenuCarItem {
+            name: "XSARA WRC".to_string(),
+            tag: "WRC".to_string(),
+        }],
+        selected_car: 0,
+        condition_label: "DRY".to_string(),
+        ghost_enabled: false,
+        countdown_enabled: true,
+        has_pb_replay: false,
+        status_message: None,
+        hovered_tab: None,
+        hovered_row: None,
+        panel: None,
+    };
+    renderer.set_hud(None);
+    renderer.set_rearview_mirror(false, false);
+    renderer.set_menu(Some(clean_menu.clone()));
+    let frame_menu_only = renderer
+        .render_to_rgba8(1280, 720, &front_cam)
+        .expect("render clean menu after quad growth");
+    assert!(
+        renderer.last_hud_quad_count() < 1500 && renderer.hud_quad_capacity() >= cap,
+        "shrunk menu must emit fewer quads while reusing grown buffer cleanly"
+    );
+
+    let noisy_hud = HudState {
+        stage_name: "HARWOOD".to_string(),
+        surface_name: "GRAVEL".to_string(),
+        race_time_text: "01:02.34".to_string(),
+        penalty_text: None,
+        progress_01: 0.5,
+        distance_remaining_m: 1200.0,
+        distance_driven_m: 1200.0,
+        speed_kmh: 100.0,
+        engine_rpm: 6000.0,
+        redline_rpm: 7500.0,
+        turbo_boost_01: 0.5,
+        engine_temp_c: 90.0,
+        gear_label: "3".to_string(),
+        auto_shift: false,
+        throttle: 0.5,
+        brake: 0.0,
+        handbrake: 0.0,
+        steer: 0.0,
+        ffb_output: 0.0,
+        off_track: true,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
+        camera_label: "COCKPIT".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "FMOD".to_string(),
+        dash_mode: HudDashMode::Digidash,
+        warnings: HudWarnings::default(),
+        virtual_mirror_active: true,
+        digidash_layout: None,
+        minidash_layout: None,
+        mechanical_alert: Some("PUNCTURE".to_string()),
+        pacenote: None,
+        banner: None,
+        pause_menu: Some(PauseMenuOverlay {
+            stage_name: "HARWOOD".to_string(),
+            subtitle: "PAUSED".to_string(),
+            items: vec!["RESUME".to_string(), "QUIT".to_string()],
+            selected: 0,
+            hovered: None,
+        }),
+        stage_results: Some(PostStageResultsOverlay {
+            title: "FINISHED".to_string(),
+            stage_name: "HARWOOD".to_string(),
+            raw_time: "01:02.34".to_string(),
+            penalties: "0.0S".to_string(),
+            total_time: "01:02.34".to_string(),
+            split1: "00:30.00".to_string(),
+            split2: "00:45.00".to_string(),
+            max_speed: "140 KM/H".to_string(),
+            standings_title: "STANDINGS".to_string(),
+            standings_rows: vec![("1. DRIVER".to_string(), "01:02.34".to_string(), MenuTone::Good)],
+            bulletins: Vec::new(),
+            footer_hint: "[ENTER]".to_string(),
+        }),
+    };
+    renderer.set_hud(Some(noisy_hud));
+    renderer.set_rearview_mirror(true, true);
+    renderer.set_menu(Some(clean_menu));
+    let frame_menu_suppressed = renderer
+        .render_to_rgba8(1280, 720, &front_cam)
+        .expect("render menu with pause/results/mirror suppressed");
+    assert_eq!(
+        count_diff_pixels(&frame_menu_only, &frame_menu_suppressed, 0),
+        0,
+        "menu.is_some() must suppress pause_menu, stage_results, and virtual_mirror pixel-for-pixel"
     );
 }

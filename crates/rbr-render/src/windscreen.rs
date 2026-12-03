@@ -23,9 +23,13 @@ const LEFT_WIPER_PIVOT: [f32; 2] = [0.27, 1.06];
 const RIGHT_WIPER_PIVOT: [f32; 2] = [0.76, 1.06];
 const WIPER_R_MIN: f32 = 0.26;
 const WIPER_R_MAX: f32 = 0.74;
-/// Aspect-balanced horizontal span factor shared identically by wiper droplet clearing and
-/// rendered wiper-trail arcs so the swept clear zone aligns 1:1 with the visible smear trail.
-const WIPER_X_SCALE: f32 = 0.72;
+
+/// Aspect-compensated horizontal span factor shared identically by wiper droplet clearing and
+/// rendered wiper-trail arcs so wiper sweeps stay circular across 4:3, 16:9, and 21:9 viewports.
+fn effective_wiper_x_scale(aspect: f32) -> f32 {
+    let a = if aspect.is_finite() { aspect.max(0.5) } else { 16.0 / 9.0 };
+    (0.96 / a).clamp(0.35, 1.0)
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -99,6 +103,7 @@ pub(crate) struct WindscreenRenderer {
     rng_state: u32,
     prev_wiper_angle_rad: f32,
     last_trail_blade_ang: f32,
+    last_viewport_aspect: f32,
     last_input: WindscreenOverlayInput,
     wiped_count_total: u64,
 }
@@ -263,6 +268,7 @@ impl WindscreenRenderer {
             rng_state: 0x2004_05f5,
             prev_wiper_angle_rad: 0.0,
             last_trail_blade_ang: blade_polar_angle(0.0),
+            last_viewport_aspect: 16.0 / 9.0,
             last_input: WindscreenOverlayInput::default(),
             wiped_count_total: 0,
         }
@@ -292,6 +298,15 @@ impl WindscreenRenderer {
     ///
     /// Provenance: rbr_sse_non4gb:0x005f23f0, rbr_sse_non4gb:0x005f3960, rbr_sse_non4gb:0x005f55d0, rbr_sse_non4gb:0x005f5960, rbr_sse_non4gb:0x005f5ff0, rbr_sse_non4gb:0x005f6820
     pub(crate) fn step(&mut self, dt: f32, raw_input: WindscreenOverlayInput) {
+        if !self.spawn_accum.is_finite() {
+            self.spawn_accum = 0.0;
+        }
+        if !self.prev_wiper_angle_rad.is_finite() {
+            self.prev_wiper_angle_rad = 0.0;
+        }
+        if !self.last_trail_blade_ang.is_finite() {
+            self.last_trail_blade_ang = blade_polar_angle(self.prev_wiper_angle_rad);
+        }
         let san = |v: f32, lo: f32, hi: f32, default: f32| -> f32 {
             if v.is_finite() { v.clamp(lo, hi) } else { default }
         };
@@ -307,15 +322,7 @@ impl WindscreenRenderer {
         };
         self.last_input = input;
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.10) } else { 0.0 };
-        if !self.spawn_accum.is_finite() {
-            self.spawn_accum = 0.0;
-        }
-        if !self.prev_wiper_angle_rad.is_finite() {
-            self.prev_wiper_angle_rad = 0.0;
-        }
-        if !self.last_trail_blade_ang.is_finite() {
-            self.last_trail_blade_ang = blade_polar_angle(self.prev_wiper_angle_rad);
-        }
+        let x_scale = effective_wiper_x_scale(self.last_viewport_aspect);
 
         // Map `wiper_angle_rad` (`0.0` parked right .. `1.10` full sweep left) into 2D screen polar
         // blade angle relative to bottom-hinged pivots (`0.22 rad` near right edge -> `2.42 rad` left).
@@ -366,8 +373,8 @@ impl WindscreenRenderer {
             let u = 0.03 + self.next_rand() * 0.94;
             let v = 0.03 + self.next_rand() * 0.69;
             let radius = (0.0085 + self.next_rand() * 0.014) * if input.is_snow { 1.35 } else { 1.0 };
-            let side_left = point_blade_side([u, v], LEFT_WIPER_PIVOT, cur_blade_ang);
-            let side_right = point_blade_side([u, v], RIGHT_WIPER_PIVOT, cur_blade_ang);
+            let side_left = point_blade_side([u, v], LEFT_WIPER_PIVOT, cur_blade_ang, x_scale);
+            let side_right = point_blade_side([u, v], RIGHT_WIPER_PIVOT, cur_blade_ang, x_scale);
             let life_s = 5.5 + self.next_rand() * 5.0;
             self.drops.push(WindscreenDrop {
                 u,
@@ -414,14 +421,14 @@ impl WindscreenRenderer {
             }
 
             // Check both twin wiper arcs (`RBR!0x005f5960` / `0x005f3960`).
-            let new_l = point_blade_side([d.u, d.v], LEFT_WIPER_PIVOT, cur_blade_ang);
-            let new_r = point_blade_side([d.u, d.v], RIGHT_WIPER_PIVOT, cur_blade_ang);
+            let new_l = point_blade_side([d.u, d.v], LEFT_WIPER_PIVOT, cur_blade_ang, x_scale);
+            let new_r = point_blade_side([d.u, d.v], RIGHT_WIPER_PIVOT, cur_blade_ang, x_scale);
             if blade_moved || input.wipers_active {
-                if new_l != d.side_left && point_in_wiper_band([d.u, d.v], LEFT_WIPER_PIVOT) {
+                if new_l != d.side_left && point_in_wiper_band([d.u, d.v], LEFT_WIPER_PIVOT, x_scale) {
                     wiped_this_step += 1;
                     return false;
                 }
-                if new_r != d.side_right && point_in_wiper_band([d.u, d.v], RIGHT_WIPER_PIVOT) {
+                if new_r != d.side_right && point_in_wiper_band([d.u, d.v], RIGHT_WIPER_PIVOT, x_scale) {
                     wiped_this_step += 1;
                     return false;
                 }
@@ -441,6 +448,8 @@ impl WindscreenRenderer {
             return;
         }
         let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        self.last_viewport_aspect = aspect;
+        let x_scale = effective_wiper_x_scale(aspect);
         let mut quads = 0usize;
 
         // 1. Fading wiper blade arc smear trails (`Effect Wiper Trail`, `RBR!0x005f5ff0`).
@@ -453,10 +462,10 @@ impl WindscreenRenderer {
             if alpha < 0.008 {
                 continue;
             }
-            let p0 = polar_point(tr.pivot, tr.angle_a, WIPER_R_MIN);
-            let p1 = polar_point(tr.pivot, tr.angle_a, WIPER_R_MAX);
-            let p2 = polar_point(tr.pivot, tr.angle_b, WIPER_R_MAX);
-            let p3 = polar_point(tr.pivot, tr.angle_b, WIPER_R_MIN);
+            let p0 = polar_point(tr.pivot, tr.angle_a, WIPER_R_MIN, x_scale);
+            let p1 = polar_point(tr.pivot, tr.angle_a, WIPER_R_MAX, x_scale);
+            let p2 = polar_point(tr.pivot, tr.angle_b, WIPER_R_MAX, x_scale);
+            let p3 = polar_point(tr.pivot, tr.angle_b, WIPER_R_MIN, x_scale);
             push_uv_quad(
                 &mut self.verts_cpu,
                 [p0, p1, p2, p3],
@@ -600,8 +609,8 @@ fn blade_polar_angle(wiper_angle_rad: f32) -> f32 {
 
 /// Returns signed half-plane side of `pt` relative to the wiper blade ray from `pivot` at `angle`
 /// (`RBR!0x005f5960` cross-product sign check `FUN_005f16e0 > 0.0`).
-fn point_blade_side(pt: [f32; 2], pivot: [f32; 2], angle: f32) -> bool {
-    let dx = (pt[0] - pivot[0]) / WIPER_X_SCALE;
+fn point_blade_side(pt: [f32; 2], pivot: [f32; 2], angle: f32, x_scale: f32) -> bool {
+    let dx = (pt[0] - pivot[0]) / x_scale;
     let dy = pivot[1] - pt[1]; // +Y upward from bottom pivot
     let bx = angle.cos();
     let by = angle.sin();
@@ -609,8 +618,8 @@ fn point_blade_side(pt: [f32; 2], pivot: [f32; 2], angle: f32) -> bool {
     (bx * dy - by * dx) > 0.0
 }
 
-fn point_in_wiper_band(pt: [f32; 2], pivot: [f32; 2]) -> bool {
-    let dx = (pt[0] - pivot[0]) / WIPER_X_SCALE;
+fn point_in_wiper_band(pt: [f32; 2], pivot: [f32; 2], x_scale: f32) -> bool {
+    let dx = (pt[0] - pivot[0]) / x_scale;
     let dy = pivot[1] - pt[1];
     if dy < 0.0 {
         return false;
@@ -619,9 +628,9 @@ fn point_in_wiper_band(pt: [f32; 2], pivot: [f32; 2]) -> bool {
     r2 > WIPER_R_MIN * WIPER_R_MIN && r2 < WIPER_R_MAX * WIPER_R_MAX
 }
 
-fn polar_point(pivot: [f32; 2], angle: f32, r: f32) -> [f32; 2] {
+fn polar_point(pivot: [f32; 2], angle: f32, r: f32, x_scale: f32) -> [f32; 2] {
     [
-        pivot[0] + angle.cos() * r * WIPER_X_SCALE,
+        pivot[0] + angle.cos() * r * x_scale,
         pivot[1] - angle.sin() * r,
     ]
 }
@@ -651,5 +660,33 @@ fn push_uv_quad(
             color,
             params: [layer, blend_mode],
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s5b_l15_aspect_aware_wiper_band_matches_polar_point_across_aspects() {
+        for aspect in [4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0] {
+            let x_scale = effective_wiper_x_scale(aspect);
+            let mid_r = 0.5 * (WIPER_R_MIN + WIPER_R_MAX);
+            let ang = 0.9f32;
+            let pt = polar_point(LEFT_WIPER_PIVOT, ang, mid_r, x_scale);
+            assert!(
+                point_in_wiper_band(pt, LEFT_WIPER_PIVOT, x_scale),
+                "polar_point on wiper arm must lie inside wiper band at aspect={aspect:.2} (x_scale={x_scale:.3})"
+            );
+            // Slightly ahead vs behind blade angle must report opposite blade sides.
+            let p_before = polar_point(LEFT_WIPER_PIVOT, ang - 0.15, mid_r, x_scale);
+            let p_after = polar_point(LEFT_WIPER_PIVOT, ang + 0.15, mid_r, x_scale);
+            assert_ne!(
+                point_blade_side(p_before, LEFT_WIPER_PIVOT, ang, x_scale),
+                point_blade_side(p_after, LEFT_WIPER_PIVOT, ang, x_scale)
+            );
+        }
+        // Ultrawide 21:9 produces a strictly narrower horizontal sweep scale than 4:3.
+        assert!(effective_wiper_x_scale(21.0 / 9.0) < effective_wiper_x_scale(4.0 / 3.0));
     }
 }

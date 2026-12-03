@@ -332,8 +332,10 @@ impl RearviewMirrorRenderer {
         let sw = viewport_w.max(1) as f32;
         let sh = viewport_h.max(1) as f32;
         let s = crate::hud::hud_ui_scale(sw, sh);
-        let mw = (324.0 * s).min(sw * 0.44);
-        let mh = 92.0 * s;
+        // Preserve exact `384×112` (`3.43:1`) inner mirror glass aspect across all viewport widths,
+        // accounting for the shader bezel margins (`bx = 0.016`, `by = 0.055`).
+        let mw = (290.0 * s).min(sw * 0.44);
+        let mh = mw * (0.968 / 0.890) * (MIRROR_RTT_HEIGHT as f32 / MIRROR_RTT_WIDTH as f32);
         let mx = (sw - mw) * 0.5;
         let my = 14.0 * s;
 

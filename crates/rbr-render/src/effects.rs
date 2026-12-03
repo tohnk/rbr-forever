@@ -94,6 +94,7 @@ struct SkidAnchor {
     right: Vec3,
     color: [f32; 3],
     alpha: f32,
+    v_acc: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -482,7 +483,14 @@ impl EffectsRenderer {
                     let dist = delta.length();
                     if (0.22..=4.0).contains(&dist) {
                         let fwd = delta / dist;
-                        let right = n.cross(fwd).normalize_or(prev.right);
+                        let mut right = n.cross(fwd).normalize_or(prev.right);
+                        // Avoid self-intersecting bowtie twists on 180° hairpin/reverse turns by
+                        // keeping ribbon orientation continuous across sharp direction reversals.
+                        if right.dot(prev.right) < 0.0 {
+                            right = -right;
+                        }
+                        let v0 = prev.v_acc;
+                        let v1 = v0 + dist * 0.5;
                         let p0 = prev.pos - prev.right * half_w;
                         let p1 = prev.pos + prev.right * half_w;
                         let p2 = lifted + right * half_w;
@@ -494,25 +502,25 @@ impl EffectsRenderer {
                             v: [
                                 EffectVertex {
                                     position: p0.to_array(),
-                                    uv: [0.0, 0.0],
+                                    uv: [0.0, v0],
                                     color: c_prev,
                                     params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p1.to_array(),
-                                    uv: [1.0, 0.0],
+                                    uv: [1.0, v0],
                                     color: c_prev,
                                     params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p2.to_array(),
-                                    uv: [1.0, 1.0],
+                                    uv: [1.0, v1],
                                     color: c_cur,
                                     params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p3.to_array(),
-                                    uv: [0.0, 1.0],
+                                    uv: [0.0, v1],
                                     color: c_cur,
                                     params: [0.0, strip],
                                 },
@@ -524,6 +532,7 @@ impl EffectsRenderer {
                             right,
                             color: skid_color,
                             alpha: skid_alpha,
+                            v_acc: v1 % 64.0,
                         });
                     } else if dist > 4.0 {
                         // Discontinuity (reset / stage teleport): start fresh anchor.
@@ -537,6 +546,7 @@ impl EffectsRenderer {
                         right,
                         color: skid_color,
                         alpha: skid_alpha,
+                        v_acc: 0.0,
                     });
                 }
             } else {
@@ -741,7 +751,14 @@ impl EffectsRenderer {
     pub(crate) fn upload(&mut self, queue: &wgpu::Queue, camera: &Camera) {
         self.skid_verts_scratch.clear();
         self.skid_inds_scratch.clear();
-        for q in &self.skid_ring {
+        // Iterate oldest -> newest across ring wrap so newer skidmarks always blend over older ones.
+        let (tail, head) = if self.skid_ring.len() == MAX_SKID_SEGMENTS && self.skid_cursor > 0 {
+            let split = self.skid_cursor.min(self.skid_ring.len());
+            (&self.skid_ring[split..], &self.skid_ring[..split])
+        } else {
+            (self.skid_ring.as_slice(), &[][..])
+        };
+        for q in tail.iter().chain(head.iter()) {
             let base = self.skid_verts_scratch.len() as u32;
             self.skid_verts_scratch.extend_from_slice(&q.v);
             self.skid_inds_scratch

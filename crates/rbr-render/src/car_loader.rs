@@ -111,27 +111,25 @@ pub fn load_car_into_scene(
         }),
     };
 
-    // Index car textures (`[TSDefault]` livery aliases, `Cars/<car>/Textures/`, `Cars/Textures/`, `Textures/`).
-    let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_ref());
-
-    // Build merged material specs: seed from `.sgc` embedded materials, then overlay authoritative
-    // `<car>_shaders.ini` material definitions (required by 36+ RSF custom cars such as C2 S1600
-    // whose `.sgc` omits embedded `.dds` material chunks).
-    let mut mat_specs: BTreeMap<String, CarMaterialSpec> = BTreeMap::new();
-    for mat in &car_scene.materials {
-        let key = mat.name.to_ascii_lowercase();
-        mat_specs.insert(key, CarMaterialSpec::from_sgc(mat));
-    }
-    if let Some(sh) = shaders_ini.as_ref() {
-        merge_shaders_ini_materials(sh, &mut mat_specs);
-    }
-
-    // Resolve every merged material into GPU texture indices (sharing uploaded DDS via cache).
+    // Build merged material specs and resolve GPU textures only for non-ghost cars (ghost cars
+    // hardcode `tex0: 0` with translucent cyan shading, so decoding/uploading car DDS textures
+    // would waste VRAM and inflate `car_textures_total`/`resolved`).
     let mut mat_map: BTreeMap<String, ResolvedCarMaterial> = BTreeMap::new();
-    let mut loaded_tex_cache: BTreeMap<String, usize> = BTreeMap::new();
-    for (key, spec) in &mat_specs {
-        let resolved = resolve_material_spec(spec, &tex_index, &mut loaded_tex_cache, scene);
-        mat_map.insert(key.clone(), resolved);
+    if !opts.as_ghost {
+        let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_ref());
+        let mut mat_specs: BTreeMap<String, CarMaterialSpec> = BTreeMap::new();
+        for mat in &car_scene.materials {
+            let key = mat.name.to_ascii_lowercase();
+            mat_specs.insert(key, CarMaterialSpec::from_sgc(mat));
+        }
+        if let Some(sh) = shaders_ini.as_ref() {
+            merge_shaders_ini_materials(sh, &mut mat_specs);
+        }
+        let mut loaded_tex_cache: BTreeMap<String, usize> = BTreeMap::new();
+        for (key, spec) in &mat_specs {
+            let resolved = resolve_material_spec(spec, &tex_index, &mut loaded_tex_cache, scene);
+            mat_map.insert(key.clone(), resolved);
+        }
     }
 
     // Compute minimum Y of the active tarmac/gravel/snow wheels (or all exterior meshes)
@@ -476,7 +474,7 @@ pub fn load_car_into_scene(
                 (vbase, ib, (mesh.indices.len() / 3 * 3) as u32)
             };
             scene.draws.push(DrawSurface {
-                layer: if is_window_mesh {
+                layer: if opts.as_ghost || is_window_mesh {
                     RenderLayer::Transparent
                 } else {
                     RenderLayer::Opaque
@@ -502,7 +500,9 @@ pub fn load_car_into_scene(
                 lit: !is_rearview_mirror,
                 is_sky: false,
                 emissive_boost,
-                base_color: if is_rearview_mirror {
+                base_color: if opts.as_ghost {
+                    [0.36, 0.86, 1.0, 0.34]
+                } else if is_rearview_mirror {
                     [1.0, 1.0, 1.0, 1.0]
                 } else {
                     [0.7, 0.7, 0.72, if is_window_mesh { 0.4 } else { 1.0 }]
@@ -552,9 +552,6 @@ pub fn load_car_into_scene(
                 .unwrap_or_else(|| fb.material_name.to_ascii_lowercase());
             let resolved = ini_mat_name
                 .and_then(|n| mat_map.get(&n.to_ascii_lowercase()))
-                .filter(|m| m.tex0 != 0)
-                .or_else(|| mat_map.get(&fb.material_name.to_ascii_lowercase()).filter(|m| m.tex0 != 0))
-                .or_else(|| ini_mat_name.and_then(|n| mat_map.get(&n.to_ascii_lowercase())))
                 .or_else(|| mat_map.get(&fb.material_name.to_ascii_lowercase()))
                 .copied()
                 .unwrap_or(ResolvedCarMaterial {
@@ -1130,35 +1127,32 @@ fn merge_shaders_ini_materials(
 
     for mat_key in material_keys {
         let sec = shaders_ini.section(&mat_key);
-        let diffuse_channel = sec.and_then(|s| s.get_bool("DiffuseChannel"));
         let opacity_channel = sec.and_then(|s| s.get_bool("OpacityChannel")).unwrap_or(false);
-        let transparency = sec
+        let transparency_opt = sec
             .and_then(|s| s.get_f32("Transparency"))
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
-        let diffuse = sec
+            .map(|v| v.clamp(0.0, 1.0));
+        let diffuse_opt = sec
             .and_then(|s| s.get_unquoted("Diffuse"))
-            .and_then(parse_rgb_triplet)
-            .unwrap_or([0.75, 0.75, 0.78]);
-        let raw_shine = sec.and_then(|s| s.get_f32("Shininess")).unwrap_or(0.15);
-        let shininess = if raw_shine > 1.0 {
-            raw_shine.clamp(8.0, 64.0)
-        } else if raw_shine > 0.01 {
-            (raw_shine * 128.0).clamp(8.0, 64.0)
-        } else {
-            24.0
-        };
+            .and_then(parse_rgb_triplet);
+        let shininess_opt = sec.and_then(|s| s.get_f32("Shininess")).map(|raw_shine| {
+            if raw_shine > 1.0 {
+                raw_shine.clamp(8.0, 64.0)
+            } else if raw_shine > 0.01 {
+                (raw_shine * 128.0).clamp(8.0, 64.0)
+            } else {
+                24.0
+            }
+        });
 
-        let shader_tex = if diffuse_channel == Some(false) {
-            None
-        } else {
-            diffuse_bitmaps
-                .get(&mat_key)
-                .or_else(|| opacity_bitmaps.get(&mat_key))
-                .cloned()
-        };
+        // `HedgeHog3D.dll!0x1003e1c3` & `0x1007b413` unconditionally bind `<mat>_diffuse_bitmap`
+        // whenever present without checking `DiffuseChannel = false`.
+        let shader_tex = diffuse_bitmaps
+            .get(&mat_key)
+            .or_else(|| opacity_bitmaps.get(&mat_key))
+            .cloned();
 
         let has_opacity_map = opacity_bitmaps.contains_key(&mat_key);
+        let transparency = transparency_opt.unwrap_or(0.0);
         let transparent = opacity_channel
             || has_opacity_map
             || transparency > 0.01
@@ -1166,29 +1160,37 @@ fn merge_shaders_ini_materials(
             || mat_key.contains("window")
             || mat_key.contains("windscreen")
             || mat_key.contains("glass");
-        let opacity = if transparency > 0.01 {
-            (1.0 - transparency).clamp(0.05, 1.0)
-        } else {
-            1.0
-        };
+        let opacity_opt = transparency_opt.map(|t| {
+            if t > 0.01 {
+                (1.0 - t).clamp(0.05, 1.0)
+            } else {
+                1.0
+            }
+        });
 
         if let Some(existing) = specs.get_mut(&mat_key) {
             if let Some(tex) = shader_tex {
                 existing.diffuse_tex = Some(tex);
             }
-            existing.diffuse = diffuse;
-            existing.opacity = opacity;
+            if let Some(d) = diffuse_opt {
+                existing.diffuse = d;
+            }
+            if let Some(o) = opacity_opt {
+                existing.opacity = o;
+            }
             existing.transparent |= transparent;
-            existing.shininess = shininess;
+            if let Some(sh) = shininess_opt {
+                existing.shininess = sh;
+            }
         } else {
             specs.insert(
                 mat_key,
                 CarMaterialSpec {
                     diffuse_tex: shader_tex,
-                    diffuse,
-                    opacity,
+                    diffuse: diffuse_opt.unwrap_or([0.75, 0.75, 0.78]),
+                    opacity: opacity_opt.unwrap_or(1.0),
                     transparent,
-                    shininess,
+                    shininess: shininess_opt.unwrap_or(24.0),
                 },
             );
         }
@@ -1336,17 +1338,43 @@ impl CarTextureIndex {
     }
 
     fn index_dir(&mut self, dir: &Path) {
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
+        let mut queue = std::collections::VecDeque::from([dir.to_path_buf()]);
+        while let Some(cur) = queue.pop_front() {
             let Ok(rd) = fs::read_dir(&cur) else {
                 continue;
             };
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+            let mut files: Vec<PathBuf> = Vec::new();
             for entry in rd.flatten() {
                 let p = entry.path();
                 if p.is_dir() {
-                    stack.push(p);
-                } else if p
-                    .extension()
+                    subdirs.push(p);
+                } else {
+                    files.push(p);
+                }
+            }
+            // Deterministic traversal prioritizing `Textures/` ahead of `Options/` / `Wheels_textures/`.
+            subdirs.sort_by(|a, b| {
+                let rank = |p: &Path| -> (u8, String) {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let prio = if name == "textures" {
+                        0
+                    } else if name.contains("option") {
+                        2
+                    } else {
+                        1
+                    };
+                    (prio, name)
+                };
+                rank(a).cmp(&rank(b))
+            });
+            files.sort();
+            for p in files {
+                if p.extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("dds"))
                     && let Some(fname) = p.file_name().and_then(|n| n.to_str())
@@ -1357,6 +1385,9 @@ impl CarTextureIndex {
                         self.by_stem.entry(stem.to_string()).or_insert_with(|| p.clone());
                     }
                 }
+            }
+            for sd in subdirs {
+                queue.push_back(sd);
             }
         }
     }
@@ -1402,5 +1433,61 @@ impl CarTextureIndex {
             name: raw_name.to_string(),
             image,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s5b_l13_l15_shaders_ini_diffuse_channel_false_preserves_sgc_and_deterministic_index() {
+        // 1. L13: DiffuseChannel=false still binds *_diffuse_bitmap and preserves SGC fields when omitted.
+        let ini_text = concat!(
+            "[body_diffuse_bitmap]\n",
+            "FileName = body_albedo.dds\n",
+            "[body]\n",
+            "DiffuseChannel = false\n",
+        );
+        let doc = IniDoc::parse_bytes(ini_text.as_bytes());
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            "body".to_string(),
+            CarMaterialSpec {
+                diffuse_tex: None,
+                diffuse: [0.25, 0.50, 0.75],
+                opacity: 0.42,
+                shininess: 38.0,
+                transparent: false,
+            },
+        );
+        merge_shaders_ini_materials(&doc, &mut specs);
+        let m = specs.get("body").expect("body spec");
+        assert_eq!(m.diffuse_tex.as_deref(), Some("body_albedo.dds"));
+        assert!((m.diffuse[0] - 0.25).abs() < 1e-6 && (m.diffuse[2] - 0.75).abs() < 1e-6);
+        assert!((m.opacity - 0.42).abs() < 1e-6);
+        assert!((m.shininess - 38.0).abs() < 1e-6);
+
+        // 2. L15a: CarTextureIndex walks breadth-first with Textures/ prioritized ahead of Options/.
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_s5b_l15_car_tex_idx_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let car_dir = tmp.join("Cars/TestCar");
+        fs::create_dir_all(car_dir.join("Options/AltLivery")).unwrap();
+        fs::create_dir_all(car_dir.join("Textures")).unwrap();
+        let opt_dds = car_dir.join("Options/AltLivery/shared.dds");
+        let tex_dds = car_dir.join("Textures/shared.dds");
+        fs::write(&opt_dds, b"opt").unwrap();
+        fs::write(&tex_dds, b"tex").unwrap();
+
+        let idx = CarTextureIndex::build(&tmp, &car_dir, None);
+        let chosen = idx.by_basename.get("shared.dds").expect("shared.dds indexed");
+        assert_eq!(
+            chosen, &tex_dds,
+            "Textures/ must win deterministically over Options/ even though 'Options' < 'Textures' alphabetically"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -65,7 +65,7 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
 
     let mut scene = SceneData::new();
     scene.game_root = Some(game_root.to_path_buf());
-    scene.atmosphere = load_stage_atmosphere(game_root, &stem_path);
+    scene.atmosphere = load_stage_atmosphere(game_root, &stem_path, &opts.condition);
     scene.start_pose = compute_start_pose(&stem_path, &stage);
     scene.stage_animated_placements = stage.header.animated_placements.clone();
     scene.stage_region = stage
@@ -94,13 +94,14 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
         .to_string();
 
     // Build texture lookup index from stage `_textures.rbz`, sibling `*_textures.rbz`,
-    // `TextureFilenameMap*.ini`, and loose textures.
+    // `TextureFilenameMap*.ini`, and loose textures, plus sibling `<stem>.ini` `OpacityMap` metadata.
     let tex_index = StageTextureIndex::build(game_root, &stem_path, &opts.condition);
+    let stage_opacity_map = load_stage_opacity_map(&stem_path);
     let mut lbs_tex_map: Vec<(usize, bool)> = Vec::with_capacity(stage.header.textures.len());
     scene.stage_textures_total = stage.header.textures.len();
 
     for tex_ref in &stage.header.textures {
-        let is_trans = is_texture_transparent(tex_ref);
+        let is_trans = is_texture_transparent(tex_ref, &stage_opacity_map);
         if let Some(asset) = tex_index.load_texture(&tex_ref.filename) {
             let idx = scene.push_texture(asset);
             scene.stage_textures_resolved += 1;
@@ -511,18 +512,54 @@ fn resolve_tex_slot(map: &[(usize, bool)], idx: Option<i32>) -> (usize, bool) {
     map.get(i as usize).copied().unwrap_or((0, false))
 }
 
-fn is_texture_transparent(tex: &LbsTextureRef) -> bool {
+fn load_stage_opacity_map(stem_path: &Path) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let Ok(bytes) = fs::read(stem_path.with_extension("ini")) else {
+        return out;
+    };
+    let doc = rbr_formats::ini::IniDoc::parse_bytes(&bytes);
+    for sec in doc.sections() {
+        let Some(op) = sec.get_bool("OpacityMap") else {
+            continue;
+        };
+        let key = sec.name.trim().replace('\\', "/").to_ascii_lowercase();
+        if key.is_empty() || key == "textureinfo" {
+            continue;
+        }
+        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
+        out.insert(base.clone(), op);
+        if let Some((stem, _)) = base.rsplit_once('.') {
+            out.entry(stem.to_string()).or_insert(op);
+        }
+    }
+    out
+}
+
+fn is_texture_transparent(tex: &LbsTextureRef, opacity_map: &BTreeMap<String, bool>) -> bool {
     if tex.is_transparent() {
         return true;
     }
-    let lower = tex.filename.to_ascii_lowercase();
-    lower.contains("transparent")
-        || lower.contains("foliage")
-        || lower.contains("fence")
-        || lower.contains("tree")
-        || lower.contains("bush")
-        || lower.contains("leaf")
-        || lower.contains("branch")
+    let norm = tex.filename.trim().replace('\\', "/").to_ascii_lowercase();
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    if let Some(&op) = opacity_map
+        .get(base)
+        .or_else(|| {
+            base.strip_suffix(".tga")
+                .and_then(|s| opacity_map.get(&format!("{s}.dds")))
+        })
+        .or_else(|| base.rsplit_once('.').and_then(|(s, _)| opacity_map.get(s)))
+    {
+        return op;
+    }
+    // Narrowed substring fallback for stages lacking sibling `<stem>.ini` (excluding opaque wood
+    // tree trunks and `"street"`).
+    base.contains("transparent")
+        || base.contains("foliage")
+        || base.contains("fence")
+        || base.contains("bush")
+        || base.contains("leaf")
+        || base.contains("branch")
+        || (base.contains("tree") && !base.contains("trunk") && !base.contains("street"))
 }
 
 fn resolve_stage_stem(game_root: &Path, stage_stem: &str) -> Result<PathBuf> {
@@ -593,23 +630,28 @@ fn compute_start_pose(stem_path: &Path, stage: &LbsStageGeometry) -> StageStartP
         target_dist = Some(markers.start_m);
     }
 
-    let chosen = if let Some(d) = target_dist {
+    let chosen_idx = if let Some(d) = target_dist {
         pts.iter()
-            .min_by(|a, b| (a.2 - d).abs().total_cmp(&(b.2 - d).abs()))
-            .copied()
-            .unwrap_or(pts[0])
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (a.2 - d).abs().total_cmp(&(b.2 - d).abs()))
+            .map_or(0, |(i, _)| i)
     } else {
         // Pick ~25m into the driveline so the car sits cleanly on the road past any dead end.
-        let idx = pts.iter().position(|p| p.2 >= 25.0).unwrap_or(0);
-        pts[idx]
+        pts.iter().position(|p| p.2 >= 25.0).unwrap_or(0)
     };
+    let chosen = pts[chosen_idx];
 
     // .lbs/.trk driveline points are stored in physics Z-up coordinates (x, y_horiz, z_up);
     // convert to HedgeHog3D Y-up render space: (x, z, y).
     let pos = Vec3::new(chosen.0[0], chosen.0[2], chosen.0[1]);
     let mut fwd = Vec3::new(chosen.1[0], 0.0, chosen.1[1]);
     if fwd.length_squared() < 1e-6 && pts.len() >= 2 {
-        fwd = Vec3::new(pts[1].0[0] - pts[0].0[0], 0.0, pts[1].0[1] - pts[0].0[1]);
+        let (a, b) = if chosen_idx + 1 < pts.len() {
+            (pts[chosen_idx].0, pts[chosen_idx + 1].0)
+        } else {
+            (pts[chosen_idx - 1].0, pts[chosen_idx].0)
+        };
+        fwd = Vec3::new(b[0] - a[0], 0.0, b[1] - a[1]);
     }
     let forward = fwd.normalize_or(Vec3::Z);
 
@@ -619,17 +661,22 @@ fn compute_start_pose(stem_path: &Path, stage: &LbsStageGeometry) -> StageStartP
     }
 }
 
-fn load_stage_atmosphere(game_root: &Path, stem_path: &Path) -> Atmosphere {
+fn load_stage_atmosphere(game_root: &Path, stem_path: &Path, condition: &str) -> Atmosphere {
     let rel_stem = stem_path
         .strip_prefix(game_root)
         .unwrap_or(stem_path)
         .to_string_lossy()
         .replace('\\', "/");
+    let (weather_kind, condition_wetness) = match condition.trim().to_ascii_lowercase().as_str() {
+        "wet" => (rbr_formats::ini::WeatherPresetKind::LightRain, 0.85),
+        "damp" => (rbr_formats::ini::WeatherPresetKind::Overcast, 0.45),
+        _ => (rbr_formats::ini::WeatherPresetKind::Clear, 0.0),
+    };
     let preset = rbr_formats::ini::load_track_weather_preset(
         game_root,
         &rel_stem,
-        rbr_formats::ini::WeatherPresetKind::Clear,
-        0.0,
+        weather_kind,
+        condition_wetness,
     );
     Atmosphere::from_weather_preset(&preset)
 }
@@ -972,5 +1019,42 @@ impl StageTextureIndex {
             name: raw_name.to_string(),
             image,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s5b_l11_stage_opacity_map_ini_authoritative_and_narrowed_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_s5b_l11_opacity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let stem = tmp.join("test_stage");
+        fs::write(
+            stem.with_extension("ini"),
+            "[FENCE01.tga]\r\nOpacityMap=false\r\n[ObjectTexturePlateOpaque.dds]\r\nOpacityMap=true\r\n",
+        )
+        .unwrap();
+
+        let map = load_stage_opacity_map(&stem);
+        let make_ref = |name: &str| LbsTextureRef {
+            filename: name.to_string(),
+            flags: [0; 4],
+        };
+        // INI OpacityMap=false overrides "fence" substring fallback; OpacityMap=true enables cutout.
+        assert!(!is_texture_transparent(&make_ref("FENCE01.tga"), &map));
+        assert!(is_texture_transparent(&make_ref("ObjectTexturePlateOpaque.dds"), &map));
+
+        // Fallback (when absent from INI) excludes wood tree trunks and "street" while keeping foliage.
+        let empty = BTreeMap::new();
+        assert!(!is_texture_transparent(&make_ref("br_trees_n_02_trunk_opt.dds"), &empty));
+        assert!(!is_texture_transparent(&make_ref("street_curb_01.dds"), &empty));
+        assert!(is_texture_transparent(&make_ref("pine_tree_canopy.dds"), &empty));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

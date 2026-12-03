@@ -41,7 +41,7 @@ struct DrawUniform {
     base_color: vec4<f32>,
     // x: second_tex_mode (0=none, 1=RLDoubleTexture, 2=BTB_VertLerp), y: alpha_cutout, z: alpha_ref, w: lit
     flags: vec4<f32>,
-    // x: is_sky (0/1), y: shininess / SpecularPower, z: transform_slot (0..19), w: btb_shader_mode (0..4)
+    // x: is_sky (0=normal, 1=sky, 2=rearview mirror), y: shininess / SpecularPower, z: transform_slot (0..21), w: btb_shader_mode (0..4)
     extra: vec4<f32>,
     // rgb: SpecularColor (BTB materials.ini), w: emissive_boost (>= 0.0 for active `_lit` car light meshes)
     spec_color: vec4<f32>,
@@ -212,9 +212,16 @@ fn sample_cascade_pcf(
     cascade_idx: i32,
     bias_scale: f32,
 ) -> vec2<f32> {
-    let ndl = max(dot(world_n, sun_dir), 0.0);
+    // Match `renderer.rs` lifted `shadow_sun_dir` so CSM normal/sun bias aligns with the actual
+    // shadow-caster direction on low-elevation Arctic winter stages (`sun_dir.y < 0.25`).
+    let shadow_dir = select(
+        sun_dir,
+        normalize(vec3<f32>(sun_dir.x, 0.45, sun_dir.z)),
+        sun_dir.y < 0.25,
+    );
+    let ndl = max(dot(world_n, shadow_dir), 0.0);
     let bias = frame.shadow_params.w * bias_scale * (1.0 - 0.5 * ndl);
-    let biased_p = world_pos + world_n * bias + sun_dir * (0.025 * bias_scale);
+    let biased_p = world_pos + world_n * bias + shadow_dir * (0.025 * bias_scale);
     let light_clip = frame.cascade_view_proj[cascade_idx] * vec4<f32>(biased_p, 1.0);
     let ndc = light_clip.xyz / max(light_clip.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);

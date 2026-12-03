@@ -1347,6 +1347,7 @@ impl Renderer {
         let mut left_local = glam::Vec3::new(0.55, 0.62, -1.95);
         let mut right_local = glam::Vec3::new(-0.55, 0.62, -1.95);
         let mut beam_rgb = [1.0f32, 0.96, 0.86];
+        let mut found_rgb = false;
         let mut found_l = false;
         let mut found_r = false;
         for f in &self.car_light_flares {
@@ -1354,12 +1355,13 @@ impl Renderer {
                 continue;
             }
             let max_rgb = f.color_rgb[0].max(f.color_rgb[1]).max(f.color_rgb[2]);
-            if max_rgb >= 0.05 {
+            if !found_rgb && max_rgb >= 0.05 {
                 beam_rgb = [
                     f.color_rgb[0].clamp(0.5, 1.0),
                     f.color_rgb[1].clamp(0.5, 1.0),
                     f.color_rgb[2].clamp(0.5, 1.0),
                 ];
+                found_rgb = true;
             }
             let part = f.car_part.to_ascii_lowercase();
             let p = glam::Vec3::from(f.pos);
@@ -1657,7 +1659,23 @@ impl Renderer {
                         (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
                     }
                 }
-                CharacterBehaviorKind::StartMarshal | CharacterBehaviorKind::StaticLoop => {
+                CharacterBehaviorKind::StartMarshal => {
+                    if self.start_clock_state.active {
+                        let dur = ch.animation.as_ref().map_or(0.0, |a| a.duration().max(0.0));
+                        if self.start_clock_state.green_light {
+                            (ch.animation.as_ref(), dur, false)
+                        } else {
+                            let rem_s = self.start_clock_state.minutes as f32 * 60.0
+                                + self.start_clock_state.seconds as f32
+                                + self.start_clock_state.centiseconds as f32 * 0.01;
+                            let frac = (1.0 - rem_s.clamp(0.0, 5.0) / 5.0).clamp(0.0, 1.0);
+                            (ch.animation.as_ref(), frac * dur, false)
+                        }
+                    } else {
+                        (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                    }
+                }
+                CharacterBehaviorKind::StaticLoop => {
                     (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
                 }
             };
@@ -1665,12 +1683,20 @@ impl Renderer {
             let posed_meshes =
                 ch.character
                     .evaluate_pose(active_anim, sample_time, looping, ch.unit_scale);
-            let normal_mat = glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose();
-            let flip_winding = ch.world_matrix.determinant() < 0.0;
+            let world_det = ch.world_matrix.determinant();
+            let normal_mat = if world_det.is_finite() && world_det.abs() > 1e-8 {
+                glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose()
+            } else {
+                glam::Mat3::IDENTITY
+            };
+            let flip_winding = world_det.is_finite() && world_det < 0.0;
             let mut char_min = glam::Vec3::splat(f32::INFINITY);
             let mut char_max = glam::Vec3::splat(f32::NEG_INFINITY);
 
-            for (posed, (vstart, base_verts)) in posed_meshes.iter().zip(ch.mesh_slices.iter()) {
+            for (mesh_idx, vstart, base_verts) in &ch.mesh_slices {
+                let Some(posed) = posed_meshes.get(*mesh_idx) else {
+                    continue;
+                };
                 let n = posed.positions.len().min(base_verts.len());
                 if n == 0 {
                     continue;
@@ -1868,8 +1894,9 @@ impl Renderer {
             );
         }
 
+        let virtual_mirror_drawn = self.virtual_mirror_visible && self.menu_state.is_none();
         let render_mirror_rtt = self.mirror_enabled
-            && (self.virtual_mirror_visible || self.has_3d_mirror_mesh)
+            && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
             && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         let hl = self.compute_headlight_uniforms();
         let frame_u = FrameUniform {
@@ -2229,32 +2256,9 @@ impl Renderer {
 
             let mut cur_layer: Option<RenderLayer> = None;
             let mut cur_tex_set: Option<usize> = None;
-            let mut flushed_opaque_dynamic = false;
+            let mut transparent_draws: Vec<(usize, f32)> = Vec::new();
 
-            for d in &self.draws {
-                if !flushed_opaque_dynamic && d.layer == RenderLayer::Transparent {
-                    // 2a-2c. Flush opaque/cutout START_CLOCK, dynamic tumbling props, and road
-                    // skidmarks BEFORE RenderLayer::Transparent so foreground car glass & ghost car
-                    // blend over them instead of being overwritten.
-                    self.live_world_renderer.draw_start_clock(
-                        &mut pass,
-                        &self.cutout_pipeline,
-                        &self.frame_bind_group,
-                    );
-                    self.live_world_renderer.draw_dynamic_props(
-                        &mut pass,
-                        &self.opaque_pipeline,
-                        &self.frame_bind_group,
-                        &self.tex_set_bind_groups[self.white_tex_set_idx],
-                    );
-                    self.effects_renderer
-                        .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
-                    pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                    pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    cur_layer = None;
-                    cur_tex_set = None;
-                    flushed_opaque_dynamic = true;
-                }
+            for (draw_idx, d) in self.draws.iter().enumerate() {
                 if d.index_count == 0 {
                     continue;
                 }
@@ -2275,7 +2279,7 @@ impl Renderer {
                 if !self.is_light_switch_visible(d) {
                     continue;
                 }
-                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
+                if d.transform_slot != 0
                     && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
                 {
                     continue;
@@ -2309,11 +2313,23 @@ impl Renderer {
                         }
                     }
                 }
+                // Defer `RenderLayer::Transparent` draws until after opaque dynamic props / start
+                // clock / skidmarks, then submit them strictly back-to-front by camera distance.
+                if d.layer == RenderLayer::Transparent {
+                    let world_c = if d.transform_slot == 0 {
+                        d.bounds_center
+                    } else {
+                        self.models[d.transform_slot as usize].transform_point3(d.bounds_center)
+                    };
+                    let d2 = (world_c - camera.eye).length_squared();
+                    transparent_draws.push((draw_idx, if d2.is_finite() { d2 } else { 0.0 }));
+                    continue;
+                }
                 if cur_layer != Some(d.layer) {
                     let pipe = match d.layer {
                         RenderLayer::Sky | RenderLayer::Opaque => &self.opaque_pipeline,
                         RenderLayer::Cutout => &self.cutout_pipeline,
-                        RenderLayer::Transparent => &self.transparent_pipeline,
+                        RenderLayer::Transparent => unreachable!(),
                     };
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.frame_bind_group, &[]);
@@ -2336,20 +2352,48 @@ impl Renderer {
                 stats.main_tris_submitted += u64::from(d.index_count / 3);
             }
 
-            if !flushed_opaque_dynamic {
-                self.live_world_renderer.draw_start_clock(
-                    &mut pass,
-                    &self.cutout_pipeline,
-                    &self.frame_bind_group,
-                );
-                self.live_world_renderer.draw_dynamic_props(
-                    &mut pass,
-                    &self.opaque_pipeline,
-                    &self.frame_bind_group,
-                    &self.tex_set_bind_groups[self.white_tex_set_idx],
-                );
-                self.effects_renderer
-                    .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
+            // 2a-2c. Flush opaque/cutout START_CLOCK, dynamic tumbling props, and road skidmarks
+            // BEFORE RenderLayer::Transparent so foreground car glass & ghost car blend over them.
+            self.live_world_renderer.draw_start_clock(
+                &mut pass,
+                &self.cutout_pipeline,
+                &self.frame_bind_group,
+            );
+            self.live_world_renderer.draw_dynamic_props(
+                &mut pass,
+                &self.opaque_pipeline,
+                &self.frame_bind_group,
+                &self.tex_set_bind_groups[self.white_tex_set_idx],
+            );
+            self.effects_renderer
+                .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
+
+            // 2d. Back-to-front sorted `RenderLayer::Transparent` draws (car windows, ghost, decals).
+            if !transparent_draws.is_empty() {
+                transparent_draws.sort_by(|a, b| b.1.total_cmp(&a.1));
+                pass.set_pipeline(&self.transparent_pipeline);
+                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                let mut t_tex_set: Option<usize> = None;
+                for (draw_idx, _) in transparent_draws {
+                    let d = &self.draws[draw_idx];
+                    if d.is_rearview_mirror && render_mirror_rtt {
+                        pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
+                        t_tex_set = None;
+                    } else if t_tex_set != Some(d.tex_set_idx) {
+                        pass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
+                        t_tex_set = Some(d.tex_set_idx);
+                    }
+                    pass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
+                    pass.draw_indexed(
+                        d.first_index..d.first_index + d.index_count,
+                        d.vertex_offset,
+                        0..1,
+                    );
+                    stats.main_draws_submitted += 1;
+                    stats.main_tris_submitted += u64::from(d.index_count / 3);
+                }
             }
 
             // 3. Translucent wheel-spray particles, 3D precipitation, and additive car light flares.
@@ -2677,6 +2721,33 @@ fn upload_dds(
     upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255])
 }
 
+fn downsample_rgba8_box(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for y in 0..nh as usize {
+        let sy0 = (y * 2).min(h as usize - 1);
+        let sy1 = (sy0 + 1).min(h as usize - 1);
+        for x in 0..nw as usize {
+            let sx0 = (x * 2).min(w as usize - 1);
+            let sx1 = (sx0 + 1).min(w as usize - 1);
+            let i00 = (sy0 * w as usize + sx0) * 4;
+            let i10 = (sy0 * w as usize + sx1) * 4;
+            let i01 = (sy1 * w as usize + sx0) * 4;
+            let i11 = (sy1 * w as usize + sx1) * 4;
+            let o = (y * nw as usize + x) * 4;
+            for c in 0..4 {
+                let sum = u32::from(src[i00 + c])
+                    + u32::from(src[i10 + c])
+                    + u32::from(src[i01 + c])
+                    + u32::from(src[i11 + c]);
+                dst[o + c] = (sum / 4) as u8;
+            }
+        }
+    }
+    (nw, nh, dst)
+}
+
 fn upload_rgba8(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2697,34 +2768,12 @@ fn upload_rgba8(
     let mut owned: Option<Vec<u8>> = None;
     while w > max_dim || h > max_dim {
         let src: &[u8] = owned.as_deref().unwrap_or(rgba);
-        let nw = (w / 2).max(1);
-        let nh = (h / 2).max(1);
-        let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
-        for y in 0..nh as usize {
-            let sy0 = (y * 2).min(h as usize - 1);
-            let sy1 = (sy0 + 1).min(h as usize - 1);
-            for x in 0..nw as usize {
-                let sx0 = (x * 2).min(w as usize - 1);
-                let sx1 = (sx0 + 1).min(w as usize - 1);
-                let i00 = (sy0 * w as usize + sx0) * 4;
-                let i10 = (sy0 * w as usize + sx1) * 4;
-                let i01 = (sy1 * w as usize + sx0) * 4;
-                let i11 = (sy1 * w as usize + sx1) * 4;
-                let o = (y * nw as usize + x) * 4;
-                for c in 0..4 {
-                    let sum = u32::from(src[i00 + c])
-                        + u32::from(src[i10 + c])
-                        + u32::from(src[i01 + c])
-                        + u32::from(src[i11 + c]);
-                    dst[o + c] = (sum / 4) as u8;
-                }
-            }
-        }
+        let (nw, nh, dst) = downsample_rgba8_box(src, w, h);
         w = nw;
         h = nh;
         owned = Some(dst);
     }
-    let upload_bytes: &[u8] = owned.as_deref().unwrap_or(rgba);
+    let mip_level_count = w.max(h).ilog2() + 1;
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(name),
         size: wgpu::Extent3d {
@@ -2732,32 +2781,45 @@ fn upload_rgba8(
             height: h,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        upload_bytes,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(w * 4),
-            rows_per_image: Some(h),
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
+
+    let mut cur_w = w;
+    let mut cur_h = h;
+    let mut mip_owned: Option<Vec<u8>> = owned;
+    for level in 0..mip_level_count {
+        let bytes: &[u8] = mip_owned.as_deref().unwrap_or(rgba);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cur_w * 4),
+                rows_per_image: Some(cur_h),
+            },
+            wgpu::Extent3d {
+                width: cur_w,
+                height: cur_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if level + 1 < mip_level_count {
+            let (nw, nh, next_bytes) = downsample_rgba8_box(bytes, cur_w, cur_h);
+            cur_w = nw;
+            cur_h = nh;
+            mip_owned = Some(next_bytes);
+        }
+    }
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
@@ -2788,5 +2850,32 @@ mod tests {
         let dy = (tex_b_y - tex_a_y) - (tex_b_y - tex_a_y).round();
         assert!(dx.abs() < 1e-3, "non-integer texel drift dx={dx}");
         assert!(dy.abs() < 1e-3, "non-integer texel drift dy={dy}");
+    }
+
+    #[test]
+    fn s5b_l13_downsample_rgba8_box_averages_2x2_and_handles_odd_dimensions() {
+        // 4x4 checkerboard of white (255) and black (0) -> 2x2 uniform mid-gray (128).
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let c = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                let idx = (y * 4 + x) * 4;
+                src[idx..idx + 4].copy_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let (w1, h1, m1) = downsample_rgba8_box(&src, 4, 4);
+        assert_eq!((w1, h1), (2, 2));
+        for px in m1.as_chunks::<4>().0 {
+            assert!((127..=128).contains(&px[0]) && px[3] == 255);
+        }
+        let (w2, h2, m2) = downsample_rgba8_box(&m1, w1, h1);
+        assert_eq!((w2, h2), (1, 1));
+        assert!((127..=128).contains(&m2[0]));
+
+        // Non-power-of-two 3x1 -> 1x1 without panic.
+        let odd = vec![200u8, 100, 50, 255, 100, 200, 150, 255, 0, 0, 0, 255];
+        let (wo, ho, mo) = downsample_rgba8_box(&odd, 3, 1);
+        assert_eq!((wo, ho), (1, 1));
+        assert_eq!(mo.len(), 4);
     }
 }
