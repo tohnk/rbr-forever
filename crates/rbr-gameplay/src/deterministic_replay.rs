@@ -40,6 +40,11 @@ pub struct DeterministicReplayConfig {
     /// nearest continuous spline pose (`RBR!0x004e7730` / `0x004e6dd0` / `0x004e5530`), distinct
     /// from `RPL_FLAG_RESPAWN` (`0x40`).
     pub driveline: Option<DrivelineTrack>,
+    /// Road surface wetness in `0.0..=1.0` fed into `VehicleSim::set_weather_conditions`
+    /// (`RBR!0x00531c70`, `NGP.dll!0x10089ee0`; default `0.0`).
+    pub road_wetness: f32,
+    /// Ambient temperature offset in Kelvin relative to ISA sea-level (`288.15 K`, default `0.0`).
+    pub ambient_temp_offset_k: f32,
 }
 
 impl DeterministicReplayConfig {
@@ -57,6 +62,8 @@ impl DeterministicReplayConfig {
             apply_embedded_setup: true,
             max_input_frames: None,
             driveline: None,
+            road_wetness: 0.0,
+            ambient_temp_offset_k: 0.0,
         }
     }
 }
@@ -120,6 +127,7 @@ pub fn simulate_rpl_deterministically(
         start_pos_phys,
         start_fwd_phys,
     );
+    sim.set_weather_conditions(opts.road_wetness, opts.ambient_temp_offset_k);
 
     let mut applied_embedded_setup = false;
     if opts.apply_embedded_setup
@@ -838,5 +846,94 @@ mod tests {
             with_respawn.summary.trajectory_hash_u64
         );
         assert_ne!(no_respawn.recording.encode(), with_respawn.recording.encode());
+    }
+
+    #[test]
+    fn simulate_rpl_applies_road_wetness_and_ambient_temp_offset() {
+        let cfg_doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "WetParity".into(),
+            StageSurface::Tarmac,
+            &cfg_doc,
+            &cfg_doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let stage = flat_test_stage_with_surfaces(0, SurfaceDatabase::default());
+        let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+
+        let mut rec = RplInputRecorder::new();
+        for i in 0..300 {
+            let steer = if i >= 120 { 0.45 } else { 0.0 };
+            rec.push_frame(
+                RplControlFrame {
+                    throttle: 1.0,
+                    steer,
+                    ..RplControlFrame::default()
+                },
+                [0.0; 3],
+            );
+        }
+        let rpl = RplReplayFile::parse(&rec.finish("WetParity", 1, 0, 0, 0, 300, None).encode_v8())
+            .expect("parse v8 rpl");
+
+        let dry_opts = DeterministicReplayConfig::new("flat", "car", "pack");
+        let mut wet_opts = DeterministicReplayConfig::new("flat", "car", "pack");
+        wet_opts.road_wetness = 0.95;
+        wet_opts.ambient_temp_offset_k = -5.0;
+
+        let dry_res = simulate_rpl_deterministically(
+            &rpl,
+            &stage,
+            &cfg,
+            tyre.clone(),
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+            &dry_opts,
+        );
+        let wet_res = simulate_rpl_deterministically(
+            &rpl,
+            &stage,
+            &cfg,
+            tyre.clone(),
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+            &wet_opts,
+        );
+        assert_ne!(
+            dry_res.summary.trajectory_hash_u64, wet_res.summary.trajectory_hash_u64,
+            "wet road_wetness=0.95 must diverge from dry road_wetness=0.0"
+        );
+        assert_ne!(
+            dry_res.summary.final_fingerprint, wet_res.summary.final_fingerprint,
+            "wet simulation final vehicle state must reflect wet grip/cooling"
+        );
+
+        // Verify bit-exact parity against a direct VehicleSim configured with set_weather_conditions.
+        let mut direct_sim = VehicleSim::new(cfg, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+        direct_sim.set_weather_conditions(0.95, -5.0);
+        for pkt in &rpl.packets {
+            let ctrl = pkt.decode_controls();
+            for _ in 0..pkt.repeat_count {
+                let inp = CarInputs {
+                    throttle: ctrl.throttle,
+                    brake: ctrl.brake,
+                    steer: ctrl.steer,
+                    handbrake: ctrl.handbrake,
+                    clutch: ctrl.clutch,
+                    auto_shift: false,
+                    manual_clutch: false,
+                    direct_gear: None,
+                    ignition_starter: false,
+                };
+                direct_sim.step_fixed_once(&stage, inp);
+            }
+        }
+        assert_eq!(
+            direct_sim.state.fingerprint(),
+            wet_res.summary.final_fingerprint,
+            "deterministic .rpl resimulation with weather conditions must match direct VehicleSim bit-for-bit"
+        );
     }
 }

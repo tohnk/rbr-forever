@@ -445,6 +445,10 @@ pub struct HudState {
     /// Normalized NGP 7.5 steering force-feedback output in `-1.0..=1.0`.
     pub ffb_output: f32,
     pub off_track: bool,
+    /// Active Call-for-Help time penalty in seconds (`+10s`/`+20s`/`+35s`, `RBR!0x00576710`).
+    pub call_for_help_penalty_s: f32,
+    /// Short display label for the currently bound Call-for-Help key (e.g. `"F"`).
+    pub call_for_help_key_label: String,
     pub camera_label: String,
     pub input_label: String,
     pub audio_label: String,
@@ -1296,16 +1300,33 @@ fn draw_pedal_and_steer_footer(
     }
 }
 
+/// Formats the off-track Call-for-Help HUD banner using the active key label and retail
+/// `OutsideAssistanceRule` time penalty (`+10S`/`+20S`/`+35S`, `RBR!0x00576710`).
+#[must_use]
+pub fn format_off_track_cfh_prompt(key_label: &str, penalty_s: f32) -> String {
+    let pen = if penalty_s.is_finite() && penalty_s > 0.0 {
+        penalty_s
+    } else {
+        10.0
+    };
+    let key = key_label.trim();
+    let key = if key.is_empty() { "F" } else { key };
+    format!("OFF TRACK - PRESS [{key}] CALL FOR HELP (+{pen:.0}S)")
+}
+
 fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sh: f32, s: f32) {
     let x = 18.0 * s;
     let y = sh - 36.0 * s;
     let mut alert_y = y - 30.0 * s;
 
     if hud.off_track {
-        let warn = "OFF TRACK - PRESS [F] CALL FOR HELP (+5S)";
-        let ww = b.text_width(warn, 1.5 * s) + 20.0 * s;
+        let warn = format_off_track_cfh_prompt(
+            &hud.call_for_help_key_label,
+            hud.call_for_help_penalty_s,
+        );
+        let ww = b.text_width(&warn, 1.5 * s) + 20.0 * s;
         b.rect(x, alert_y, ww, 24.0 * s, srgb(210, 48, 32, 0.92));
-        b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, warn, 1.5 * s, srgb(255, 255, 255, 1.0));
+        b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, &warn, 1.5 * s, srgb(255, 255, 255, 1.0));
         alert_y -= 28.0 * s;
     }
 
@@ -2207,5 +2228,35 @@ const fn glyph_5x7(ch: u8) -> [u8; 7] {
         b'^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
         b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_off_track_cfh_prompt;
+
+    #[test]
+    fn format_off_track_cfh_prompt_uses_dynamic_penalty_and_bound_key() {
+        assert_eq!(
+            format_off_track_cfh_prompt("F", 10.0),
+            "OFF TRACK - PRESS [F] CALL FOR HELP (+10S)"
+        );
+        assert_eq!(
+            format_off_track_cfh_prompt("G", 20.0),
+            "OFF TRACK - PRESS [G] CALL FOR HELP (+20S)"
+        );
+        assert_eq!(
+            format_off_track_cfh_prompt("NUM+", 35.0),
+            "OFF TRACK - PRESS [NUM+] CALL FOR HELP (+35S)"
+        );
+        // Non-finite/non-positive penalty and empty key fall back safely to retail default +10S / [F].
+        assert_eq!(
+            format_off_track_cfh_prompt("", f32::NAN),
+            "OFF TRACK - PRESS [F] CALL FOR HELP (+10S)"
+        );
+        assert_eq!(
+            format_off_track_cfh_prompt("  ", 0.0),
+            "OFF TRACK - PRESS [F] CALL FOR HELP (+10S)"
+        );
     }
 }

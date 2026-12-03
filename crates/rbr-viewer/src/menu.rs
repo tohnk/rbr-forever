@@ -32,7 +32,7 @@ use rbr_render::{
 };
 use winit::keyboard::KeyCode;
 
-use crate::input::key_code_name;
+use crate::input::{is_reserved_rebind_key, key_code_name, parse_key_code};
 
 /// Distinguishes a Garage setup override (bound to an exact 4-file [`CarPhysicsIdentity`] and
 /// [`StageSurface`]) from an authored mode setup (e.g. Rally School `Physics/school/*.lsp`).
@@ -116,6 +116,14 @@ pub enum ActiveRunMode {
     RallyCampaign,
     RallySchool { lesson_idx: usize },
     Hotseat,
+}
+
+/// Outcome recorded for the most recent Rally School attempt so `PostStageResultsOverlay` displays
+/// the current attempt's failure/medal rather than a stale historical medal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchoolAttemptOutcome {
+    Failed(String),
+    Medal(SchoolMedal),
 }
 
 /// Stateful 6-tab native launcher, campaign, school, garage, controls & replay controller.
@@ -220,6 +228,11 @@ pub struct LauncherMenu {
     next_run_attempt_token: u64,
     /// Unconsumed token for the currently loaded Campaign stage slot or Hotseat driver turn.
     active_run_attempt_token: Option<u64>,
+    /// Most recent `submit_finish` mode note (failure reason, Service Park, RBC, duplicate notice)
+    /// surfaced inside `PostStageResultsOverlay` (where center banners are hidden).
+    pub last_finish_note: Option<String>,
+    /// Most recent Rally School attempt outcome (cleared on launch/restart).
+    pub last_school_outcome: Option<SchoolAttemptOutcome>,
 }
 
 impl LauncherMenu {
@@ -407,6 +420,8 @@ impl LauncherMenu {
             pending_launch_campaign: None,
             next_run_attempt_token: 1,
             active_run_attempt_token: None,
+            last_finish_note: None,
+            last_school_outcome: None,
         };
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
@@ -1057,6 +1072,7 @@ impl LauncherMenu {
     /// updating `active_run_mode`, committing any staged Championship campaign transition, and
     /// returning a fresh one-shot attempt token for Campaign/Hotseat.
     pub fn commit_launched_drive(&mut self) -> Option<u64> {
+        self.clear_finish_outcome();
         let mode = self
             .pending_launch_mode
             .take()
@@ -1081,6 +1097,12 @@ impl LauncherMenu {
         }
     }
 
+    /// Clears transient finish banners/outcomes recorded for the previous attempt.
+    pub fn clear_finish_outcome(&mut self) {
+        self.last_finish_note = None;
+        self.last_school_outcome = None;
+    }
+
     /// Discards a staged `MenuCommand::LaunchDrive` when scene/rig loading fails, preserving the
     /// retained rig's `active_run_mode`, `active_campaign`, `selected_rally_idx`, and unconsumed
     /// `active_run_attempt_token` intact.
@@ -1101,12 +1123,48 @@ impl LauncherMenu {
         self.active_run_attempt_token = None;
     }
 
+    /// Returns whether a finish with `total_time_s`, `school_trigger_result`, and `attempt_token`
+    /// is a valid non-failed attempt that beats the current personal best for `stage_spec`.
+    #[must_use]
+    pub fn would_record_pb(
+        &self,
+        stage_spec: &str,
+        total_time_s: f32,
+        school_trigger_result: &Option<Result<SchoolMedal, String>>,
+        attempt_token: Option<u64>,
+    ) -> bool {
+        if !total_time_s.is_finite() || total_time_s <= 0.0 {
+            return false;
+        }
+        let valid = match self.active_run_mode {
+            ActiveRunMode::SingleStage => true,
+            ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => {
+                attempt_token.is_some() && self.active_run_attempt_token == attempt_token
+            }
+            ActiveRunMode::RallySchool { lesson_idx } => match school_trigger_result {
+                Some(Err(_)) => false,
+                Some(Ok(m)) => *m != SchoolMedal::None,
+                None => self
+                    .school
+                    .lessons
+                    .get(lesson_idx)
+                    .is_some_and(|l| total_time_s <= l.bronze_time_s),
+            },
+        };
+        valid
+            && self
+                .records
+                .get(stage_spec)
+                .is_none_or(|old| total_time_s < old.best_time_s)
+    }
+
     /// Submits a completed stage time and feeds PB book + active Rally Campaign / School / Hotseat.
     ///
     /// For Campaign and Hotseat modes, consumes the active one-shot `attempt_token` from
     /// `DrivingRig` so re-finishing the same stage rig (e.g. pressing `R` on the results screen)
     /// can never be credited to the next stage slot, Service Park, final points, or the next
-    /// Hotseat driver before launch.
+    /// Hotseat driver before launch. Failed Rally School runs and rejected duplicate attempts do
+    /// not update personal best records or `stages_completed`.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_finish(
         &mut self,
@@ -1122,23 +1180,10 @@ impl LauncherMenu {
         attempt_token: Option<u64>,
     ) -> (bool, Option<String>) {
         let total_time_s = raw_time_s + penalties_s;
-        let is_pb = self.records.submit(StageRecord {
-            stage_spec: stage_spec.to_string(),
-            best_time_s: total_time_s,
-            split1_s,
-            split2_s,
-            car_name: car_name.to_string(),
-            replay_path,
-        });
-        if is_pb {
-            let _ = self.records.save(&self.records_path());
-        }
-        if let Some(p) = self.profiles.get_mut(self.selected_profile) {
-            p.stages_completed = p.stages_completed.saturating_add(1);
-        }
-        self.save_active_profile();
-
         let mut banner_note = None;
+        let mut counts_for_pb_and_stats = total_time_s.is_finite() && total_time_s > 0.0;
+        self.last_school_outcome = None;
+
         match self.active_run_mode {
             ActiveRunMode::RallyCampaign => {
                 let valid_attempt = attempt_token.is_some()
@@ -1175,6 +1220,7 @@ impl LauncherMenu {
                         }
                     }
                 } else {
+                    counts_for_pb_and_stats = false;
                     banner_note = Some(
                         "STAGE ALREADY RECORDED - PRESS [ENTER] FOR RALLY MENU".to_string(),
                     );
@@ -1191,6 +1237,7 @@ impl LauncherMenu {
                         self.active_tab = MenuTab::Rally;
                     }
                 } else {
+                    counts_for_pb_and_stats = false;
                     banner_note = Some(
                         "TURN ALREADY RECORDED - PRESS [ENTER] FOR NEXT DRIVER".to_string(),
                     );
@@ -1202,11 +1249,21 @@ impl LauncherMenu {
                     let bronze = lesson.bronze_time_s;
                     match school_trigger_result {
                         Some(Err(reason)) => {
+                            counts_for_pb_and_stats = false;
+                            self.last_school_outcome =
+                                Some(SchoolAttemptOutcome::Failed(reason.clone()));
                             banner_note = Some(format!("SCHOOL {code} FAILED: {reason}"));
                         }
                         Some(Ok(judged_medal)) => {
                             let medal = lesson.record_graded_attempt(total_time_s, judged_medal);
-                            let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
+                            if medal != SchoolMedal::None {
+                                let _ = self
+                                    .school
+                                    .save_progress(&self.saves_dir.join("school.ini"));
+                            } else {
+                                counts_for_pb_and_stats = false;
+                            }
+                            self.last_school_outcome = Some(SchoolAttemptOutcome::Medal(medal));
                             banner_note = Some(match medal {
                                 SchoolMedal::None => format!(
                                     "SCHOOL {code}: TRY AGAIN (TARGET {})",
@@ -1217,7 +1274,14 @@ impl LauncherMenu {
                         }
                         None => {
                             let medal = lesson.record_attempt(total_time_s);
-                            let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
+                            if medal != SchoolMedal::None {
+                                let _ = self
+                                    .school
+                                    .save_progress(&self.saves_dir.join("school.ini"));
+                            } else {
+                                counts_for_pb_and_stats = false;
+                            }
+                            self.last_school_outcome = Some(SchoolAttemptOutcome::Medal(medal));
                             banner_note = Some(match medal {
                                 SchoolMedal::None => format!(
                                     "SCHOOL {code}: TRY AGAIN (TARGET {})",
@@ -1230,6 +1294,27 @@ impl LauncherMenu {
                 }
             }
             ActiveRunMode::SingleStage => {}
+        }
+
+        self.last_finish_note = banner_note.clone();
+
+        let mut is_pb = false;
+        if counts_for_pb_and_stats {
+            is_pb = self.records.submit(StageRecord {
+                stage_spec: stage_spec.to_string(),
+                best_time_s: total_time_s,
+                split1_s,
+                split2_s,
+                car_name: car_name.to_string(),
+                replay_path,
+            });
+            if is_pb {
+                let _ = self.records.save(&self.records_path());
+            }
+            if let Some(p) = self.profiles.get_mut(self.selected_profile) {
+                p.stages_completed = p.stages_completed.saturating_add(1);
+            }
+            self.save_active_profile();
         }
 
         self.refresh_replay_browser();
@@ -1269,6 +1354,13 @@ impl LauncherMenu {
                 return MenuCommand::None;
             }
             let key_name = key_code_name(code);
+            if is_reserved_rebind_key(code) || parse_key_code(&key_name).is_none() {
+                self.status_message = Some(format!(
+                    "CANNOT BIND '{}' - PRESS ANOTHER KEY (ESC TO CANCEL)",
+                    key_name.to_ascii_uppercase()
+                ));
+                return MenuCommand::None;
+            }
             self.bindings.set(action, &key_name);
             let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
             self.awaiting_rebind = None;
@@ -1342,8 +1434,8 @@ impl LauncherMenu {
             MenuTab::SingleStage => self.handle_single_stage_key(code),
             MenuTab::Rally => self.handle_rally_key(code),
             MenuTab::School => self.handle_school_key(code),
-            MenuTab::Garage => self.handle_garage_key(code),
-            MenuTab::Controls => self.handle_controls_key(code),
+            MenuTab::Garage => self.handle_garage_key(code, can_resume),
+            MenuTab::Controls => self.handle_controls_key(code, can_resume),
             MenuTab::Replays => self.handle_replays_key(code),
         }
     }
@@ -1728,7 +1820,7 @@ impl LauncherMenu {
         MenuCommand::None
     }
 
-    fn handle_garage_key(&mut self, code: KeyCode) -> MenuCommand {
+    fn handle_garage_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
         const GARAGE_ROWS: usize = 16;
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -1913,13 +2005,13 @@ impl LauncherMenu {
                     Some("RESET FAILED: COULD NOT LOAD CAR DEFAULT SETUP".to_string());
             }
             KeyCode::Enter => {
-                self.open = false;
-                if self.setup_identity.is_some() {
-                    return MenuCommand::ApplyLiveSetup {
-                        setup: Box::new(self.setup_doc.clone()),
-                    };
+                if can_resume {
+                    self.open = false;
+                    return MenuCommand::CloseResume;
                 }
-                return MenuCommand::CloseResume;
+                self.status_message =
+                    Some("NO ACTIVE STAGE - SELECT A STAGE ON [1] STAGE TO DRIVE".to_string());
+                return MenuCommand::None;
             }
             _ => {}
         }
@@ -2074,7 +2166,7 @@ impl LauncherMenu {
         true
     }
 
-    fn handle_controls_key(&mut self, code: KeyCode) -> MenuCommand {
+    fn handle_controls_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
         let control_rows = 14 + BindAction::ALL.len();
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -2242,8 +2334,20 @@ impl LauncherMenu {
                         ));
                         return MenuCommand::None;
                     }
+                } else if self.selected_control_row == 9 {
+                    self.ffb_settings.invert = !self.ffb_settings.invert;
+                    self.status_message = Some(format!(
+                        "INVERT FFB POLARITY: {}",
+                        if self.ffb_settings.invert { "YES" } else { "NO" }
+                    ));
+                    return self.apply_controls_cmd();
                 } else {
-                    self.open = false;
+                    if can_resume {
+                        self.open = false;
+                    } else {
+                        self.status_message =
+                            Some("SETTINGS APPLIED (SELECT A STAGE ON [1] STAGE)".to_string());
+                    }
                     return self.apply_controls_cmd();
                 }
             }
@@ -2293,19 +2397,44 @@ impl LauncherMenu {
                             }
                         }
                         if as_ghost {
-                            if let (Some(st), Some(car)) =
-                                (self.current_stage().cloned(), self.current_car().cloned())
+                            let rec = match ReplayRecording::load_any_from_file(&p) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    self.status_message = Some(format!("GHOST LOAD FAILED: {e}"));
+                                    return MenuCommand::None;
+                                }
+                            };
+                            let stage_spec = if let Some(id_str) =
+                                rec.header.stage_spec.strip_prefix("stage-")
+                                && let Ok(stage_id) = id_str.parse::<u32>()
                             {
-                                let condition = CONDITIONS[self.condition_idx].to_string();
+                                if stage_id == 0 {
+                                    self.status_message =
+                                        Some("GHOST LOAD FAILED: INVALID STAGE ID 0".to_string());
+                                    return MenuCommand::None;
+                                }
+                                self.stage_spec_for_id(stage_id)
+                            } else if !rec.header.stage_spec.trim().is_empty() {
+                                rec.header.stage_spec.clone()
+                            } else if let Some(st) = self.current_stage() {
+                                st.spec.clone()
+                            } else {
+                                self.status_message =
+                                    Some("GHOST LOAD FAILED: UNKNOWN STAGE".to_string());
+                                return MenuCommand::None;
+                            };
+                            if let Some(car) = self.current_car().cloned() {
+                                let condition = CONDITIONS[self.condition_idx % CONDITIONS.len()]
+                                    .to_string();
                                 let setup_override = self.garage_setup_override_for(
                                     &car.sgc_rel_path,
-                                    &st.spec,
+                                    &stage_spec,
                                     &condition,
                                 );
                                 self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                 self.open = false;
                                 return MenuCommand::LaunchDrive {
-                                    stage_spec: st.spec,
+                                    stage_spec,
                                     car_sgc: car.sgc_rel_path,
                                     condition,
                                     wet_water_override: None,
@@ -2577,7 +2706,7 @@ impl LauncherMenu {
                     MenuTab::Garage => {
                         self.selected_setup_row = idx.min(15);
                         if self.selected_setup_row == 15 {
-                            self.handle_garage_key(KeyCode::ArrowRight)
+                            self.handle_garage_key(KeyCode::ArrowRight, can_resume)
                         } else {
                             MenuCommand::None
                         }
@@ -2587,9 +2716,9 @@ impl LauncherMenu {
                         let already = self.selected_control_row == idx;
                         self.selected_control_row = idx.min(max_row);
                         if self.selected_control_row >= 14 {
-                            self.handle_controls_key(KeyCode::Enter)
+                            self.handle_controls_key(KeyCode::Enter, can_resume)
                         } else if already || matches!(self.selected_control_row, 9..=13) {
-                            self.handle_controls_key(KeyCode::ArrowRight)
+                            self.handle_controls_key(KeyCode::ArrowRight, can_resume)
                         } else {
                             MenuCommand::None
                         }
@@ -2678,7 +2807,12 @@ impl LauncherMenu {
                 }
             }
             ActiveRunMode::RallySchool { lesson_idx } => {
-                title = "RALLY SCHOOL EVALUATION".to_string();
+                title = match &self.last_school_outcome {
+                    Some(SchoolAttemptOutcome::Failed(_)) => {
+                        "RALLY SCHOOL EVALUATION // FAILED".to_string()
+                    }
+                    _ => "RALLY SCHOOL EVALUATION".to_string(),
+                };
                 standings_title = "LESSON TARGETS & MEDALS".to_string();
                 if let Some(l) = self.school.lessons.get(lesson_idx) {
                     standings_rows.push((
@@ -2696,11 +2830,36 @@ impl LauncherMenu {
                         format_stage_time(l.bronze_time_s),
                         MenuTone::Warning,
                     ));
-                    standings_rows.push((
-                        "YOUR AWARDED MEDAL".to_string(),
-                        l.medal.label().to_string(),
-                        MenuTone::Good,
-                    ));
+                    match &self.last_school_outcome {
+                        Some(SchoolAttemptOutcome::Failed(_)) => {
+                            standings_rows.push((
+                                "ATTEMPT RESULT".to_string(),
+                                "FAILED".to_string(),
+                                MenuTone::Danger,
+                            ));
+                        }
+                        Some(SchoolAttemptOutcome::Medal(SchoolMedal::None)) => {
+                            standings_rows.push((
+                                "ATTEMPT RESULT".to_string(),
+                                "NO MEDAL".to_string(),
+                                MenuTone::Warning,
+                            ));
+                        }
+                        Some(SchoolAttemptOutcome::Medal(m)) => {
+                            standings_rows.push((
+                                "YOUR AWARDED MEDAL".to_string(),
+                                m.label().to_string(),
+                                MenuTone::Good,
+                            ));
+                        }
+                        None => {
+                            standings_rows.push((
+                                "YOUR AWARDED MEDAL".to_string(),
+                                l.medal.label().to_string(),
+                                MenuTone::Good,
+                            ));
+                        }
+                    }
                 }
             }
             ActiveRunMode::SingleStage => {
@@ -2738,6 +2897,10 @@ impl LauncherMenu {
                     ));
                 }
             }
+        }
+
+        if let Some(note) = &self.last_finish_note {
+            bulletins.insert(0, note.clone());
         }
 
         if bulletins.is_empty() {
@@ -3857,7 +4020,12 @@ impl LauncherMenu {
                 value_text: if is_waiting {
                     "PRESS KEY...".to_string()
                 } else {
-                    self.bindings.get(act).to_string()
+                    let bound = self.bindings.get(act);
+                    if bound.is_empty() {
+                        "(UNBOUND)".to_string()
+                    } else {
+                        bound.to_string()
+                    }
                 },
                 badge: Some(if is_waiting { "CAPTURE" } else { "REBIND" }.to_string()),
                 badge_tone: if is_waiting {

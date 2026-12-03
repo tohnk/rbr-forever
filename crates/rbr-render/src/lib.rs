@@ -26,7 +26,8 @@ pub use hud::{
     HudBannerDisplay, HudBannerKind, HudDashMode, HudNoteDirection, HudNoteSeverity,
     HudPacenoteDisplay, HudState, HudWarnings, MenuCarItem, MenuDetailLine, MenuFocusPane,
     MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
-    PauseMenuOverlay, PostStageResultsOverlay, menu_hit_test, pause_menu_hit_test,
+    PauseMenuOverlay, PostStageResultsOverlay, format_off_track_cfh_prompt, menu_hit_test,
+    pause_menu_hit_test,
 };
 pub use live_world::{
     CharacterSpawnOptions, load_animated_character_into_scene, load_interior_crew_into_scene,

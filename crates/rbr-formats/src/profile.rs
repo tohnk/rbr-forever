@@ -435,8 +435,7 @@ impl ControlBindings {
         }
     }
 
-    pub fn set(&mut self, action: BindAction, key_name: impl Into<String>) {
-        let v = key_name.into();
+    fn set_raw(&mut self, action: BindAction, v: String) {
         match action {
             BindAction::Throttle => self.throttle = v,
             BindAction::Brake => self.brake = v,
@@ -455,6 +454,27 @@ impl ControlBindings {
         }
     }
 
+    /// Assigns `key_name` to `action`, clearing any other action currently bound to the same key
+    /// so no two actions collide on one physical key.
+    pub fn set(&mut self, action: BindAction, key_name: impl Into<String>) {
+        let v = key_name.into().trim().to_string();
+        if !v.is_empty() {
+            for other in BindAction::ALL {
+                if other != action && self.get(other) == v {
+                    self.set_raw(other, String::new());
+                }
+            }
+        }
+        self.set_raw(action, v);
+    }
+
+    /// Returns `true` when any action is currently bound to `key_name`.
+    #[must_use]
+    pub fn is_key_bound(&self, key_name: &str) -> bool {
+        let needle = key_name.trim();
+        !needle.is_empty() && BindAction::ALL.iter().any(|&a| self.get(a) == needle)
+    }
+
     /// Saves bindings to an INI file (`RBR!0x0055d220`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0055d220
@@ -464,7 +484,9 @@ impl ControlBindings {
         }
         let mut out = String::from("[KEYBINDINGS]\n");
         for act in BindAction::ALL {
-            out.push_str(&format!("{} = {}\n", act.ini_key(), self.get(act)));
+            let val = self.get(act);
+            let stored = if val.is_empty() { "UNBOUND" } else { val };
+            out.push_str(&format!("{} = {}\n", act.ini_key(), stored));
         }
         fs::write(path, out)
     }
@@ -481,10 +503,13 @@ impl ControlBindings {
             return out;
         };
         for act in BindAction::ALL {
-            if let Some(v) = sec.get_unquoted(act.ini_key())
-                && !v.trim().is_empty()
-            {
-                out.set(act, v.trim());
+            if let Some(v) = sec.get_unquoted(act.ini_key()) {
+                let trimmed = v.trim();
+                if trimmed.eq_ignore_ascii_case("UNBOUND") {
+                    out.set_raw(act, String::new());
+                } else if !trimmed.is_empty() {
+                    out.set(act, trimmed);
+                }
             }
         }
         out
@@ -539,5 +564,34 @@ mod tests {
                 "expected shipped SavedGames/pfMULLIGATAWNY.rbr to be discovered: {profs:?}"
             );
         }
+    }
+
+    #[test]
+    fn control_bindings_set_clears_conflicts_and_persists_unbound() {
+        let mut b = ControlBindings::default();
+        assert_eq!(b.get(BindAction::Headlights), "KeyL");
+        assert!(b.is_key_bound("KeyL"));
+        assert!(b.is_key_bound("KeyD"));
+
+        // Rebinding SteerRight to KeyL must clear Headlights instead of keeping a duplicate.
+        b.set(BindAction::SteerRight, "KeyL");
+        assert_eq!(b.get(BindAction::SteerRight), "KeyL");
+        assert_eq!(b.get(BindAction::Headlights), "");
+        assert!(!b.is_key_bound("KeyD"));
+        assert!(b.is_key_bound("KeyL"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_test_keybindings_unbound_{}.ini",
+            std::process::id()
+        ));
+        b.save_ini(&tmp).unwrap();
+        let loaded = ControlBindings::load_ini(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(loaded.get(BindAction::SteerRight), "KeyL");
+        assert_eq!(
+            loaded.get(BindAction::Headlights),
+            "",
+            "cleared conflict must persist as UNBOUND rather than reverting to default KeyL"
+        );
     }
 }
