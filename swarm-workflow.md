@@ -79,5 +79,5 @@ Record trials here as we compare scaled Pattern B against Pattern C:
 
 | Trial | Pattern | Task / Scope | Investigators (`inherit`) | Implementers (`share` + coord) | Wall-Clock Time | Merge Conflicts / Friction | Outcome & Takeaway |
 | --- | --- | --- | ---: | ---: | --- | --- | --- |
-| *(pending)* | Pattern B | — | — | 0 + 1 | — | — | Baseline scaling test for read-only investigators |
+| Trial 1 | Pattern B | Section 5a (`s5/rbr-viewer`, 16.7k LOC + seams) | 4 | 0 + 1 *(single `inherit` implementer in 2 batches + 1 fast `verifier`)* | ~80m total (13m 54s discovery + 58m 55s impl [28m 27s B1 + 30m 28s B2] + 4m 26s verify) | 0 conflicts; 1 monitor nudge at end of B2 | 32 verified bugs fixed across 11 files (+5,353/-967, +32 tests: 307→339, 0 Clippy warnings); parallel discovery was very fast (~14m) with high-value seam catches, while single-threaded impl took ~74% of wall-clock time. |
 | *(pending)* | Pattern C | — | — | — | — | — | Compare end-to-end throughput vs Pattern B |
