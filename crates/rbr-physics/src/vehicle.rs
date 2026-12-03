@@ -1116,10 +1116,27 @@ impl VehicleSim {
         }
     }
 
+    /// Observes the current input sample's H-shifter gate release or move off Reverse
+    /// (`direct_gear != Some(0)`) BEFORE same-sample sequential shift requests (`shift_up` /
+    /// `shift_down`) run, so a gate released on the current sample does not suppress a fresh
+    /// same-sample sequential Reverse lockout charge.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00537a80
+    pub fn observe_direct_gear_release(&mut self, direct_gear: Option<usize>) {
+        let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
+        let cur_held = direct_gear.map(|g| g.min(max_gear));
+        if cur_held != Some(0) {
+            self.powertrain.last_rejected_gear = None;
+            if cur_held.is_none() || self.powertrain.held_direct_gear == Some(0) {
+                self.powertrain.held_direct_gear = None;
+            }
+        }
+    }
+
     /// Applies one input-cadence held H-shifter gate sample (`Some(gear_idx)` when
     /// `RPL_FLAG_DIRECT_GEAR` is active, `None` when released) using the exact same
-    /// [`PowertrainState::admit_gear_request`] (`held_gate = true`) and `last_rejected_gear`
-    /// release-clearing rules as [`step_powertrain`].
+    /// [`PowertrainState::admit_gear_request`] (`held_gate = true`) and `last_rejected_gear` /
+    /// `queued_reverse_rejected_pending_tick` boundary-clearing rules as [`step_powertrain`].
     ///
     /// Returns `true` strictly when `Some(gear_idx)` was admitted and changed `target_gear` to the
     /// requested (clamped) gear — returning `false` for redundant holds, gate releases, and vetoed
@@ -1132,6 +1149,7 @@ impl VehicleSim {
         let Some(target) = cur_held else {
             self.powertrain.held_direct_gear = None;
             self.powertrain.last_rejected_gear = None;
+            self.powertrain.queued_reverse_rejected_pending_tick = false;
             return false;
         };
         self.auto_shift_redline_floor = None;

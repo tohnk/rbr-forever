@@ -2811,6 +2811,105 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         res_600_rel.summary.trajectory_hash_u64, res_600_hold.summary.trajectory_hash_u64,
         "600 Hz zero-substep gate release must disarm Reverse lockout so a second slam pays wear"
     );
+
+    // 7. High-rate 600 Hz and 720 Hz queued/held Reverse arbitration at input-sample boundaries:
+    //    - Queued + held Reverse on the SAME zero-substep sample deduplicates to 1 charge (0.92),
+    //      matching a single queued Reverse bit-for-bit.
+    //    - Separate queued Reverse on a zero-substep sample followed by a fresh held Reverse
+    //      (immediately at 600 Hz, or after an intervening zero-substep idle sample at 720 Hz)
+    //      must charge BOTH (0.84), matching two separate queued Reverse samples bit-for-bit.
+    //    - Releasing a held Reverse ON the sample carrying a new queued Reverse must charge BOTH
+    //      (0.84), matching releasing one zero-substep sample earlier bit-for-bit.
+    for (hz, warmup, gap_idle) in [(600u32, 720u16, 0u16), (720u32, 864u16, 1u16)] {
+        let accel_after = (hz / 2) as u16; // 0.5 s in 1st gear so 0.92 vs 0.84 wear diverges
+        let prep_neutral = vec![
+            pkt(warmup - 2, throttle_ctrl(0, 0)),
+            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)), // select Neutral
+            pkt(1, throttle_ctrl(0, 0)),                    // release gate before zero-substep test tick
+        ];
+        let run_seq = |mid: Vec<RplInputPacket>| {
+            let mut pkts = prep_neutral.clone();
+            pkts.extend(mid);
+            pkts.push(pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)));
+            pkts.push(pkt(accel_after, throttle_ctrl(0, 0)));
+            let rpl = make_rpl_hz(hz, pkts);
+            simulate_rpl_deterministically(
+                &rpl,
+                &stage,
+                &cfg,
+                surfaces.tyre_for_surface(StageSurface::Tarmac),
+                Vec3::new(0.0, 0.0, 0.2),
+                Vec3::NEG_Y,
+                &opts,
+            )
+        };
+        let pad_gap = |v: &mut Vec<RplInputPacket>| {
+            if gap_idle > 0 {
+                v.push(pkt(gap_idle, throttle_ctrl(0, 0)));
+            }
+        };
+
+        // (a) Single queued Reverse on zero-substep tick (1 charge -> 0.92).
+        let mut s_q1 = vec![pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0))];
+        pad_gap(&mut s_q1);
+        s_q1.push(pkt(1, throttle_ctrl(0, 0)));
+        let res_q1 = run_seq(s_q1);
+
+        // (b) Queued + held Reverse on SAME zero-substep tick (deduplicated -> 1 charge -> 0.92).
+        let mut s_same = vec![pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN | RPL_FLAG_DIRECT_GEAR, 0))];
+        pad_gap(&mut s_same);
+        s_same.push(pkt(1, throttle_ctrl(0, 0)));
+        let res_same = run_seq(s_same);
+
+        // (c) Two separate queued Reverse samples (2 charges -> 0.84).
+        let mut s_q2 = vec![pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0))];
+        pad_gap(&mut s_q2);
+        s_q2.push(pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)));
+        let res_q2 = run_seq(s_q2);
+
+        // (d) Separate queued Reverse on zero-substep tick, then fresh held Reverse (2 charges -> 0.84).
+        let mut s_q_then_h = vec![pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0))];
+        pad_gap(&mut s_q_then_h);
+        s_q_then_h.push(pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)));
+        let res_q_then_h = run_seq(s_q_then_h);
+
+        // (e) Held Reverse -> release on prior zero-substep tick -> queued Reverse (2 charges -> 0.84).
+        let s_h_rel_before = vec![
+            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+            pkt(1, throttle_ctrl(0, 0)),
+            pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
+        ];
+        let res_h_rel_before = run_seq(s_h_rel_before);
+
+        // (f) Held Reverse -> release ON SAME sample as queued Reverse (2 charges -> 0.84).
+        let mut s_h_rel_on = vec![
+            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+            pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
+        ];
+        s_h_rel_on.push(pkt(1, throttle_ctrl(0, 0)));
+        let res_h_rel_on = run_seq(s_h_rel_on);
+
+        assert_eq!(
+            res_same.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
+            "{hz} Hz same-sample queued+held Reverse must deduplicate to 1 charge (0.92)"
+        );
+        assert_ne!(
+            res_q2.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
+            "{hz} Hz two separate queued Reverse samples must diverge from single charge (0.84 vs 0.92)"
+        );
+        assert_eq!(
+            res_q_then_h.summary.trajectory_hash_u64, res_q2.summary.trajectory_hash_u64,
+            "{hz} Hz separate queued then fresh held Reverse must charge 2x (0.84), not merge across zero-substep ticks"
+        );
+        assert_eq!(
+            res_h_rel_on.summary.trajectory_hash_u64, res_h_rel_before.summary.trajectory_hash_u64,
+            "{hz} Hz releasing held Reverse on the queued-Reverse sample must match releasing one zero-substep tick earlier (0.84)"
+        );
+        assert_ne!(
+            res_h_rel_on.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
+            "{hz} Hz held Reverse released on queued-Reverse sample must pay both wear charges (0.84)"
+        );
+    }
 }
 
 #[test]

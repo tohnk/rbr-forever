@@ -199,6 +199,11 @@ pub fn simulate_rpl_deterministically(
             if input_frames_simulated >= max_input_frames {
                 break 'packets;
             }
+            // Observe any H-shifter release / move off Reverse on this input sample BEFORE
+            // sequential shift requests run so releasing a held Reverse gate on the same sample as
+            // a fresh `SHIFT_DOWN` Reverse request charges its own lockout wear instead of being
+            // suppressed by the previous sample's held-Reverse latch.
+            sim.observe_direct_gear_release(direct_gear_req);
             // Dispatch sequential shift flags on EVERY expanded input tick rather than gating
             // on `rep == 0`, matching retail `CReplayManager` (`RBR!0x0049af10` -> `0x0048d130` ->
             // `0x004e91f0` -> `0x00537f20` -> `0x00537a80`) and guaranteeing strict RLE split
