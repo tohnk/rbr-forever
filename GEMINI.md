@@ -19,8 +19,8 @@ Docs: [plan.md](plan.md) · [swarm-workflow.md](swarm-workflow.md) · [workflow.
 ## Execution & `/swarm` Sizing
 
 - **Sequential tasks run in the main session:** Do not suggest or spawn `/swarm` for tasks that are naturally sequential.
-- **Recommend `/swarm` only for parallelizable work:** Before starting a task with independent subsystems or file-disjoint work, recommend the exact worker count, roles (`inherit` vs. `share`), and rationale based on subsystem boundaries and file contention (see [swarm-workflow.md](swarm-workflow.md)).
-- **Default multi-agent workflow (Pattern B):** Parallel read-only `inherit` investigators → sequential synthesis/reconciliation, implementation, and end-of-round bug fixes in the main session (with an optional fresh-context read-only verifier before the bug-fix sweep). Use disjoint `share` implementers (Pattern C) only when modular files justify parallel edits.
+- **Recommend `/swarm` only for parallelizable work:** Before starting a task with independent subsystems or modules, recommend the exact number of read-only `inherit` investigators and their split based on subsystem boundaries (see [swarm-workflow.md](swarm-workflow.md)).
+- **Standard multi-agent workflow:** Parallel read-only `inherit` investigators → sequential synthesis/reconciliation, implementation, and end-of-round bug fixes in the main session (with an optional fresh-context read-only verifier before the bug-fix sweep).
 
 ## Merge Gate
 
