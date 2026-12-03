@@ -34,6 +34,7 @@ use winit::keyboard::KeyCode;
 
 use crate::input::{
     is_reserved_rebind_key, key_code_name, load_rbr_input_filter_baseline, parse_key_code,
+    short_key_label,
 };
 
 /// Default NGP 7.5 `ffbDeadZoneThreshold` (`NGP.dll!0x100646b0`, 8% of max DI torque) enabled
@@ -338,7 +339,7 @@ impl LauncherMenu {
         let mut stages_expecting_classic_snapshots = Vec::new();
         let mut stages_expecting_btb_snapshots = Vec::new();
         for st in &catalog.stages {
-            let stage_base = resolve_menu_stage_base(game_root, &st.spec);
+            let stage_base = resolve_stage_base(game_root, &st.spec);
             if stage_base_has_explicit_sidecar(&stage_base) {
                 let lookup = stage_expectation_keys(&stage_base);
                 for key in lookup.logical_keys {
@@ -627,7 +628,7 @@ impl LauncherMenu {
     }
 
     fn record_stage_sidecar_expectation(&self, stage_spec: &str) {
-        let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
+        let stage_base = resolve_stage_base(&self.game_root, stage_spec);
         if stage_base_has_explicit_sidecar(&stage_base) {
             let lookup = stage_expectation_keys(&stage_base);
             self.record_stage_expectation_entries(&lookup);
@@ -640,7 +641,7 @@ impl LauncherMenu {
         condition: &str,
         vfs_opt: Option<&RbrVfs>,
     ) -> StageSurfaceResolution {
-        let stage_base = resolve_menu_stage_base(&self.game_root, stage_spec);
+        let stage_base = resolve_stage_base(&self.game_root, stage_spec);
         let lookup = stage_expectation_keys(&stage_base);
         if stage_base_has_explicit_sidecar(&stage_base) {
             self.record_stage_expectation_entries(&lookup);
@@ -692,11 +693,16 @@ impl LauncherMenu {
             .unwrap_or("gravel")
     }
 
+    #[must_use]
+    pub fn current_condition(&self) -> &'static str {
+        CONDITIONS[self.condition_idx % CONDITIONS.len()]
+    }
+
     fn resolve_stage_surface_strict(&self, vfs_opt: Option<&RbrVfs>) -> StageSurfaceResolution {
         let Some(stage) = self.current_stage() else {
             return StageSurfaceResolution::NoStageDefault;
         };
-        let cond = CONDITIONS[self.condition_idx % CONDITIONS.len()];
+        let cond = self.current_condition();
         self.resolve_stage_surface_for_spec(&stage.spec, cond, vfs_opt)
     }
 
@@ -984,8 +990,15 @@ impl LauncherMenu {
         let slug: String = stage_spec
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(64)
             .collect();
-        self.saves_dir.join("replays").join(format!("{slug}.rbrrpl"))
+        // Append a deterministic 64-bit fingerprint of the exact stage spec so specs differing only
+        // by punctuation, case (on case-insensitive filesystems), or suffix beyond 64 chars never
+        // collide on the same PB replay file.
+        let fp = ContentFingerprint::of_bytes(stage_spec.as_bytes());
+        self.saves_dir
+            .join("replays")
+            .join(format!("{slug}_{:016x}.rbrrpl", fp.hash_a))
     }
 
     #[must_use]
@@ -1407,22 +1420,7 @@ impl LauncherMenu {
     /// Tab 1's unrelated `current_stage()`.
     #[must_use]
     pub fn stage_spec_for_id(&self, stage_id: u32) -> String {
-        let id_str = stage_id.to_string();
-        let prefix = format!("track-{stage_id}_");
-        let exact = format!("track-{stage_id}");
-        if let Some(st) = self.catalog.stages.iter().find(|s| {
-            let norm = s.spec.replace('\\', "/");
-            let leaf = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
-            let stem = leaf.split('.').next().unwrap_or(&leaf);
-            stem.starts_with(&prefix) || stem == exact || stem == id_str
-        }) {
-            return st.spec.clone();
-        }
-        if (71..=89).contains(&stage_id) {
-            format!("Maps/track-{stage_id}_M")
-        } else {
-            format!("Maps/track-{stage_id}_O")
-        }
+        resolve_stage_spec_for_id(&self.catalog, stage_id)
     }
 
     /// Processes a discrete keypress while the multi-tab overlay is open.
@@ -1466,32 +1464,39 @@ impl LauncherMenu {
             }
             KeyCode::Digit1 => {
                 self.active_tab = MenuTab::SingleStage;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit2 => {
                 self.active_tab = MenuTab::Rally;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit3 => {
                 self.active_tab = MenuTab::School;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit4 => {
                 self.reload_setup_for_selected_car();
                 self.active_tab = MenuTab::Garage;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit5 => {
                 self.active_tab = MenuTab::Controls;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::Digit6 => {
                 self.refresh_replay_browser();
                 self.active_tab = MenuTab::Replays;
+                self.hovered_row = None;
                 return MenuCommand::None;
             }
             KeyCode::BracketLeft => {
                 self.active_tab = self.active_tab.prev();
+                self.hovered_row = None;
                 if self.active_tab == MenuTab::Garage {
                     self.reload_setup_for_selected_car();
                 } else if self.active_tab == MenuTab::Replays {
@@ -1501,6 +1506,7 @@ impl LauncherMenu {
             }
             KeyCode::BracketRight => {
                 self.active_tab = self.active_tab.next();
+                self.hovered_row = None;
                 if self.active_tab == MenuTab::Garage {
                     self.reload_setup_for_selected_car();
                 } else if self.active_tab == MenuTab::Replays {
@@ -1525,10 +1531,12 @@ impl LauncherMenu {
         match code {
             KeyCode::ArrowLeft | KeyCode::KeyA => {
                 self.focus = MenuFocusPane::Stages;
+                self.hovered_row = None;
                 MenuCommand::None
             }
             KeyCode::ArrowRight | KeyCode::KeyD => {
                 self.focus = MenuFocusPane::Cars;
+                self.hovered_row = None;
                 MenuCommand::None
             }
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -1582,7 +1590,7 @@ impl LauncherMenu {
                     } else {
                         None
                     };
-                    let condition = CONDITIONS[self.condition_idx].to_string();
+                    let condition = self.current_condition().to_string();
                     let countdown = self.countdown_enabled;
                     let setup_override =
                         self.garage_setup_override_for(&car_sgc, &stage_spec, &condition);
@@ -1647,6 +1655,7 @@ impl LauncherMenu {
                             initial_damage: None,
                         };
                     }
+                    self.status_message = Some("NO CARS AVAILABLE".to_string());
                 }
                 _ => {}
             }
@@ -1724,7 +1733,7 @@ impl LauncherMenu {
                     self.active_hotseat = Some(HotseatSession::new_hotseat(
                         st.spec,
                         st.display_name,
-                        CONDITIONS[self.condition_idx].to_string(),
+                        self.current_condition().to_string(),
                         vec![p1, p2],
                     ));
                     self.status_message =
@@ -1744,7 +1753,7 @@ impl LauncherMenu {
                     self.active_hotseat = Some(HotseatSession::new_rbc(
                         st.spec,
                         st.display_name,
-                        CONDITIONS[self.condition_idx].to_string(),
+                        self.current_condition().to_string(),
                         p1,
                         rbc_target,
                     ));
@@ -1778,6 +1787,10 @@ impl LauncherMenu {
                     ));
                     return MenuCommand::None;
                 }
+                let Some(car) = self.current_car().cloned() else {
+                    self.status_message = Some("NO CARS AVAILABLE".to_string());
+                    return MenuCommand::None;
+                };
                 let mut staged: Option<(usize, RallyCampaign)> = None;
                 let continue_existing = self
                     .active_campaign
@@ -1829,11 +1842,11 @@ impl LauncherMenu {
                             .then_some(self.active_campaign.as_ref())
                             .flatten()
                     });
-                if let (Some(camp), Some(car)) = (launch_camp, self.current_car())
+                if let Some(camp) = launch_camp
                     && let Some(st) = camp.current_stage().cloned()
                 {
                     let damage = camp.persistent_damage;
-                    let car_sgc = car.sgc_rel_path.clone();
+                    let car_sgc = car.sgc_rel_path;
                     let setup_override = self.garage_setup_override_for(
                         &car_sgc,
                         &st.stage_spec,
@@ -1880,6 +1893,7 @@ impl LauncherMenu {
                     return MenuCommand::None;
                 };
                 let Some(car) = self.current_car().cloned() else {
+                    self.status_message = Some("NO CARS AVAILABLE".to_string());
                     return MenuCommand::None;
                 };
                 let stage_spec = self.stage_spec_for_id(lesson.stage_id);
@@ -2383,20 +2397,16 @@ impl LauncherMenu {
                                 (self.selected_profile + n - 1) % n
                             };
                             if let Some(p) = self.profiles.get(self.selected_profile).cloned() {
-                                if let Some(vi) = self
+                                self.selected_voice_pack = self
                                     .voice_packs
                                     .iter()
                                     .position(|v| v.id.eq_ignore_ascii_case(&p.voice_pack))
-                                {
-                                    self.selected_voice_pack = vi;
-                                }
-                                if let Some(si) = self
+                                    .unwrap_or(0);
+                                self.selected_style = self
                                     .pacenote_styles
                                     .iter()
                                     .position(|s| s.eq_ignore_ascii_case(&p.pacenote_style))
-                                {
-                                    self.selected_style = si;
-                                }
+                                    .unwrap_or(0);
                                 self.pacenote_lead_s = p.pacenote_lead_s;
                                 self.status_message = Some(format!(
                                     "ACTIVE PROFILE: {}{}",
@@ -2545,8 +2555,7 @@ impl LauncherMenu {
                                 return MenuCommand::None;
                             };
                             if let Some(car) = self.current_car().cloned() {
-                                let condition = CONDITIONS[self.condition_idx % CONDITIONS.len()]
-                                    .to_string();
+                                let condition = self.current_condition().to_string();
                                 let setup_override = self.garage_setup_override_for(
                                     &car.sgc_rel_path,
                                     &stage_spec,
@@ -2566,6 +2575,7 @@ impl LauncherMenu {
                                     initial_damage: None,
                                 };
                             }
+                            self.status_message = Some("NO CARS AVAILABLE".to_string());
                         } else {
                             self.open = false;
                             return MenuCommand::LaunchReplay { replay_path: p };
@@ -2711,7 +2721,7 @@ impl LauncherMenu {
             selected_stage: self.selected_stage,
             selected_car: self.selected_car,
             focus: self.focus,
-            condition_label: CONDITIONS[self.condition_idx].to_ascii_uppercase(),
+            condition_label: self.current_condition().to_ascii_uppercase(),
             countdown_enabled: self.countdown_enabled,
             ghost_enabled: self.ghost_enabled,
             has_pb_replay: self.pb_replay_for_selected_stage().is_some(),
@@ -2740,6 +2750,71 @@ impl LauncherMenu {
         changed
     }
 
+    /// Scrolls the active list on the current launcher tab by `delta_rows` (`< 0` = up, `> 0` = down).
+    /// Returns `true` when the active selection changed.
+    pub fn handle_mouse_wheel(&mut self, delta_rows: isize) -> bool {
+        if delta_rows == 0 || self.awaiting_rebind.is_some() {
+            return false;
+        }
+        let clamp_step = |cur: usize, len: usize| -> usize {
+            if len == 0 {
+                0
+            } else {
+                (cur as isize + delta_rows).clamp(0, (len - 1) as isize) as usize
+            }
+        };
+        match self.active_tab {
+            MenuTab::SingleStage => {
+                if let Some((pane, _)) = self.hovered_row {
+                    self.focus = pane;
+                }
+                let prev = (self.selected_stage, self.selected_car);
+                self.move_single_stage_selection(delta_rows);
+                (self.selected_stage, self.selected_car) != prev
+            }
+            MenuTab::Rally => {
+                let active_name = self.active_profile_name().to_string();
+                if let Some(camp) = self.active_campaign.as_ref()
+                    && camp.player_name == active_name
+                    && let Some(sp) = camp.active_service_park.as_ref()
+                {
+                    let prev = self.selected_service_item;
+                    self.selected_service_item = clamp_step(prev, sp.items.len());
+                    self.selected_service_item != prev
+                } else if self.active_hotseat.is_none()
+                    && !self.campaign_visible_for_active_profile()
+                {
+                    let prev = self.selected_rally_idx;
+                    self.selected_rally_idx = clamp_step(prev, self.season.rallies.len());
+                    self.selected_rally_idx != prev
+                } else {
+                    false
+                }
+            }
+            MenuTab::School => {
+                let prev = self.selected_lesson;
+                self.selected_lesson = clamp_step(prev, self.school.lessons.len());
+                self.selected_lesson != prev
+            }
+            MenuTab::Garage => {
+                let prev = self.selected_setup_row;
+                self.selected_setup_row = clamp_step(prev, 16);
+                self.selected_setup_row != prev
+            }
+            MenuTab::Controls => {
+                let row_count = 14 + BindAction::ALL.len();
+                let prev = self.selected_control_row;
+                self.selected_control_row = clamp_step(prev, row_count);
+                self.selected_control_row != prev
+            }
+            MenuTab::Replays => {
+                let prev = self.selected_replay_row;
+                self.selected_replay_row = clamp_step(prev, self.replay_items.len());
+                self.selected_replay_row != prev
+            }
+        }
+    }
+
     /// Handles a left mouse click inside the 6-tab launcher menu.
     /// Returns `(MenuCommand, interacted)` where `interacted` is true when a UI element was hit.
     pub fn handle_mouse_click(
@@ -2762,6 +2837,7 @@ impl LauncherMenu {
         match hit {
             MenuHit::Tab(tab) => {
                 self.active_tab = tab;
+                self.hovered_row = None;
                 if tab == MenuTab::Garage {
                     self.reload_setup_for_selected_car();
                 } else if tab == MenuTab::Replays {
@@ -4320,8 +4396,16 @@ impl LauncherMenu {
                 tone: MenuTone::Good,
             });
         }
+        let replay_cam_key = {
+            let raw = self.bindings.get(BindAction::CycleCamera).trim();
+            if raw.is_empty() {
+                "C".to_string()
+            } else {
+                short_key_label(raw)
+            }
+        };
         right_lines.push(MenuDetailLine {
-            left: "PRESS [C] DURING PLAYBACK TO CYCLE".to_string(),
+            left: format!("PRESS [{replay_cam_key}] DURING PLAYBACK TO CYCLE"),
             right: String::new(),
             tone: MenuTone::Muted,
         });
@@ -5126,7 +5210,29 @@ fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
     fs::symlink_metadata(stage_base.with_extension("mat")).is_ok()
 }
 
-fn resolve_menu_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
+/// Resolves a classic stage ID (`10..=89`) to a stage spec in `catalog`, falling back to
+/// `Maps/track-{id}_M` (`71..=89`) or `Maps/track-{id}_O` when uncataloged.
+#[must_use]
+pub(crate) fn resolve_stage_spec_for_id(catalog: &GameCatalog, stage_id: u32) -> String {
+    let id_str = stage_id.to_string();
+    let prefix = format!("track-{stage_id}_");
+    let exact = format!("track-{stage_id}");
+    if let Some(st) = catalog.stages.iter().find(|s| {
+        let norm = s.spec.replace('\\', "/");
+        let leaf = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+        let stem = leaf.split('.').next().unwrap_or(&leaf);
+        stem.starts_with(&prefix) || stem == exact || stem == id_str
+    }) {
+        return st.spec.clone();
+    }
+    if (71..=89).contains(&stage_id) {
+        format!("Maps/track-{stage_id}_M")
+    } else {
+        format!("Maps/track-{stage_id}_O")
+    }
+}
+
+pub(crate) fn resolve_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
     if let Some(btb) = rbr_formats::btb::resolve_btb_stage_dir(game_root, stage_stem) {
         return btb;
     }

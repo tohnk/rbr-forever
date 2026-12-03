@@ -311,6 +311,99 @@ pub(crate) fn resolve_pedal_input(btn: Option<f32>, axis: Option<f32>, invert: b
     }
 }
 
+/// Resolves a combined throttle/brake wheel axis (`-1.0..=+1.0`, `input.ini` `InvertCombinedAxis`)
+/// into `(throttle, brake)` when no separate trigger/pedal axes are reported.
+#[must_use]
+pub(crate) fn resolve_combined_pedals(raw_combined: Option<f32>, invert_combined: bool) -> (f32, f32) {
+    let Some(raw) = raw_combined.filter(|v| v.is_finite()) else {
+        return (0.0, 0.0);
+    };
+    let dz = apply_deadzone(raw, 0.05);
+    let signed = if invert_combined { -dz } else { dz };
+    if signed > 0.0 {
+        (signed.clamp(0.0, 1.0), 0.0)
+    } else if signed < 0.0 {
+        (0.0, (-signed).clamp(0.0, 1.0))
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Resolves analog clutch pull on a centered stick axis (`Axis::RightStickY`, `-1.0..=+1.0`),
+/// honoring `input.ini` `InvertClutchAxis` while keeping resting `0.0` neutral in both polarities.
+#[must_use]
+pub(crate) fn resolve_clutch_axis(raw_ry: Option<f32>, invert_clutch: bool) -> f32 {
+    let Some(ry) = raw_ry.filter(|v| v.is_finite()) else {
+        return 0.0;
+    };
+    let signed = if invert_clutch { ry } else { -ry };
+    if signed > 0.15 {
+        signed.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Resolves an analog handbrake pull on a centered axis (`Axis::RightStickX`, `-1.0..=+1.0`),
+/// honoring `input.ini` `InvertHandbrakeAxis` while keeping resting `0.0` neutral in both polarities.
+#[must_use]
+pub(crate) fn resolve_handbrake_axis(raw_rx: Option<f32>, invert_handbrake: bool) -> f32 {
+    let Some(rx) = raw_rx.filter(|v| v.is_finite()) else {
+        return 0.0;
+    };
+    let signed = if invert_handbrake { -rx } else { rx };
+    if signed > 0.15 {
+        signed.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawPadPedalsAndAux {
+    /// True when the HID device maps separate throttle/brake triggers/pedals (`RightTrigger2`,
+    /// `LeftTrigger2`, `RightZ`, or `LeftZ`), even before any trigger event has populated live data.
+    pub has_separate_pedals: bool,
+    pub rt_btn: Option<f32>,
+    pub rt_axis: Option<f32>,
+    pub lt_btn: Option<f32>,
+    pub lt_axis: Option<f32>,
+    pub combined_axis: Option<f32>,
+    pub handbrake_btn: bool,
+    pub handbrake_axis: Option<f32>,
+    pub clutch_axis: Option<f32>,
+}
+
+/// Resolves `(throttle, brake, handbrake, clutch)` from raw controller channels applying all
+/// `input.ini` `[Settings]` pedal/auxiliary axis inversion flags.
+#[must_use]
+pub(crate) fn resolve_pad_pedals_and_aux(
+    raw: &RawPadPedalsAndAux,
+    settings: &InputSettings,
+) -> (f32, f32, f32, f32) {
+    let has_separate_pedals = raw.has_separate_pedals
+        || raw.rt_btn.is_some()
+        || raw.rt_axis.is_some()
+        || raw.lt_btn.is_some()
+        || raw.lt_axis.is_some();
+    let (throttle, brake) = if has_separate_pedals {
+        (
+            resolve_pedal_input(raw.rt_btn, raw.rt_axis, settings.invert_throttle),
+            resolve_pedal_input(raw.lt_btn, raw.lt_axis, settings.invert_brake),
+        )
+    } else {
+        resolve_combined_pedals(raw.combined_axis, settings.invert_combined)
+    };
+    let hb_axis = resolve_handbrake_axis(raw.handbrake_axis, settings.invert_handbrake);
+    let handbrake = if raw.handbrake_btn {
+        1.0
+    } else {
+        hb_axis
+    };
+    let clutch = resolve_clutch_axis(raw.clutch_axis, settings.invert_clutch);
+    (throttle, brake, handbrake, clutch)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FfbTargets {
     strong_gain: f32,
@@ -591,6 +684,31 @@ impl InputManager {
         self.bindings = bindings;
     }
 
+    /// Returns the active keyboard control bindings.
+    #[must_use]
+    pub const fn bindings(&self) -> &ControlBindings {
+        &self.bindings
+    }
+
+    /// Clears filtered digital keyboard and analog gamepad steering states so residual deflection
+    /// never carries across an instant stage restart.
+    pub fn reset_steering_state(&mut self) {
+        self.kb_steer_state = 0.0;
+        self.pad_steer_state = 0.0;
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn steer_states(&self) -> (f32, f32) {
+        (self.kb_steer_state, self.pad_steer_state)
+    }
+
+    #[cfg(test)]
+    pub fn set_steer_states(&mut self, kb_steer: f32, pad_steer: f32) {
+        self.kb_steer_state = kb_steer;
+        self.pad_steer_state = pad_steer;
+    }
+
     /// Returns the currently persisted key name for `action` (empty string if unbound).
     #[must_use]
     pub fn binding_name(&self, action: BindAction) -> &str {
@@ -854,27 +972,36 @@ impl InputManager {
                     pad_used = true;
                 }
 
-                // Throttle: RightTrigger2 analog button (0..1) or RightZ axis (-1..+1).
-                let rt_btn = gp.button_data(Button::RightTrigger2).map(|d| d.value());
-                let rt_axis = gp.axis_data(Axis::RightZ).map(|d| d.value());
-                let rt = resolve_pedal_input(rt_btn, rt_axis, self.settings.invert_throttle);
+                // Pedals, combined wheel axis, analog handbrake, and analog clutch honoring all
+                // `input.ini` `[Settings]` inversion flags. Check hardware mapping codes as well as
+                // live state so dual-trigger gamepads never leak `LeftStickY` into combined pedals
+                // before the first trigger press populates `gilrs` `GamepadState`.
+                let has_separate_pedals = gp.button_code(Button::RightTrigger2).is_some()
+                    || gp.button_code(Button::LeftTrigger2).is_some()
+                    || gp.axis_code(Axis::RightZ).is_some()
+                    || gp.axis_code(Axis::LeftZ).is_some();
+                let raw_aux = RawPadPedalsAndAux {
+                    has_separate_pedals,
+                    rt_btn: gp.button_data(Button::RightTrigger2).map(|d| d.value()),
+                    rt_axis: gp.axis_data(Axis::RightZ).map(|d| d.value()),
+                    lt_btn: gp.button_data(Button::LeftTrigger2).map(|d| d.value()),
+                    lt_axis: gp.axis_data(Axis::LeftZ).map(|d| d.value()),
+                    combined_axis: gp.axis_data(Axis::LeftStickY).map(|d| d.value()),
+                    handbrake_btn: gp.is_pressed(Button::East) || gp.is_pressed(Button::South),
+                    handbrake_axis: gp.axis_data(Axis::RightStickX).map(|d| d.value()),
+                    clutch_axis: gp.axis_data(Axis::RightStickY).map(|d| d.value()),
+                };
+                let (rt, lt, hb, cl) = resolve_pad_pedals_and_aux(&raw_aux, &self.settings);
                 if rt > 0.0 {
                     pad_throttle = rt;
                     pad_used = true;
                 }
-
-                // Brake: LeftTrigger2 analog button (0..1) or LeftZ axis (-1..+1).
-                let lt_btn = gp.button_data(Button::LeftTrigger2).map(|d| d.value());
-                let lt_axis = gp.axis_data(Axis::LeftZ).map(|d| d.value());
-                let lt = resolve_pedal_input(lt_btn, lt_axis, self.settings.invert_brake);
                 if lt > 0.0 {
                     pad_brake = lt;
                     pad_used = true;
                 }
-
-                // Handbrake: East (B / Circle) or South (A / Cross).
-                if gp.is_pressed(Button::East) || gp.is_pressed(Button::South) {
-                    pad_handbrake = 1.0;
+                if hb > 0.0 {
+                    pad_handbrake = hb;
                     pad_used = true;
                 }
 
@@ -884,10 +1011,8 @@ impl InputManager {
                     pad_used = true;
                 }
 
-                // Optional clutch on right stick Y pull.
-                let ry = gp.value(Axis::RightStickY);
-                if ry < -0.15 {
-                    pad_clutch = (-ry).clamp(0.0, 1.0);
+                if cl > 0.0 {
+                    pad_clutch = cl;
                     pad_used = true;
                 }
             } else {
@@ -1346,5 +1471,97 @@ mod tests {
         assert!(!actions.restart && !actions.call_for_help && !actions.cycle_cam);
         mgr.set_window_focused(true);
         assert!(mgr.window_focused());
+    }
+
+    #[test]
+    fn input_ini_combined_handbrake_and_clutch_invert_flags_work_and_keep_rest_neutral() {
+        let normal = InputSettings::default();
+        let inverted = InputSettings {
+            invert_combined: true,
+            invert_handbrake: true,
+            invert_clutch: true,
+            ..InputSettings::default()
+        };
+
+        // At rest (all axes 0.0), both normal and inverted settings must output 0.0 everywhere.
+        let rest = RawPadPedalsAndAux {
+            combined_axis: Some(0.0),
+            handbrake_axis: Some(0.0),
+            clutch_axis: Some(0.0),
+            ..RawPadPedalsAndAux::default()
+        };
+        assert_eq!(resolve_pad_pedals_and_aux(&rest, &normal), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(resolve_pad_pedals_and_aux(&rest, &inverted), (0.0, 0.0, 0.0, 0.0));
+
+        // Combined pedal wheel (no separate RT/LT axes): +Y = throttle, -Y = brake; invert flips.
+        let wheel_pos = RawPadPedalsAndAux {
+            combined_axis: Some(0.8),
+            handbrake_axis: Some(0.7),
+            clutch_axis: Some(-0.6),
+            ..RawPadPedalsAndAux::default()
+        };
+        let (t_n, b_n, hb_n, cl_n) = resolve_pad_pedals_and_aux(&wheel_pos, &normal);
+        assert!(t_n > 0.7 && b_n == 0.0);
+        assert!((hb_n - 0.7).abs() < 1e-5);
+        assert!((cl_n - 0.6).abs() < 1e-5);
+
+        let (t_i, b_i, hb_i, cl_i) = resolve_pad_pedals_and_aux(&wheel_pos, &inverted);
+        assert!(t_i == 0.0 && b_i > 0.7, "invert_combined must flip +Y to brake");
+        assert_eq!(hb_i, 0.0, "invert_handbrake must ignore +X");
+        assert_eq!(cl_i, 0.0, "invert_clutch must ignore -Y");
+
+        let wheel_neg = RawPadPedalsAndAux {
+            combined_axis: Some(-0.8),
+            handbrake_axis: Some(-0.7),
+            clutch_axis: Some(0.6),
+            ..RawPadPedalsAndAux::default()
+        };
+        let (t_i2, b_i2, hb_i2, cl_i2) = resolve_pad_pedals_and_aux(&wheel_neg, &inverted);
+        assert!(t_i2 > 0.7 && b_i2 == 0.0, "invert_combined must flip -Y to throttle");
+        assert!((hb_i2 - 0.7).abs() < 1e-5, "invert_handbrake must activate on -X");
+        assert!((cl_i2 - 0.6).abs() < 1e-5, "invert_clutch must activate on +Y");
+
+        // When separate triggers exist on hardware (even before first trigger event populates
+        // `rt_btn`/`lt_btn`), LeftStickY must NOT leak into throttle/brake.
+        let gamepad_before_first_trigger_press = RawPadPedalsAndAux {
+            has_separate_pedals: true,
+            combined_axis: Some(0.9),
+            ..RawPadPedalsAndAux::default()
+        };
+        assert_eq!(
+            resolve_pad_pedals_and_aux(&gamepad_before_first_trigger_press, &normal),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            resolve_pad_pedals_and_aux(&gamepad_before_first_trigger_press, &inverted),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+
+        let gamepad_with_triggers = RawPadPedalsAndAux {
+            rt_btn: Some(0.0),
+            lt_btn: Some(0.0),
+            combined_axis: Some(0.9),
+            ..RawPadPedalsAndAux::default()
+        };
+        assert_eq!(
+            resolve_pad_pedals_and_aux(&gamepad_with_triggers, &normal),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+
+        // Non-finite axes must never produce NaN.
+        let nan_axes = RawPadPedalsAndAux {
+            combined_axis: Some(f32::NAN),
+            handbrake_axis: Some(f32::INFINITY),
+            clutch_axis: Some(f32::NEG_INFINITY),
+            ..RawPadPedalsAndAux::default()
+        };
+        assert_eq!(resolve_pad_pedals_and_aux(&nan_axes, &inverted), (0.0, 0.0, 0.0, 0.0));
+
+        // reset_steering_state clears both kb_steer_state and pad_steer_state.
+        let mut mgr = InputManager::new(false);
+        mgr.set_steer_states(0.85, -0.45);
+        assert_eq!(mgr.steer_states(), (0.85, -0.45));
+        mgr.reset_steering_state();
+        assert_eq!(mgr.steer_states(), (0.0, 0.0));
     }
 }

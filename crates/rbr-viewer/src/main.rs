@@ -37,7 +37,7 @@ use rbr_formats::ini::{
 };
 use rbr_formats::lbs::LbsFile;
 use rbr_formats::pacenote::{NoteDirection, NoteSeverity, PaceNoteCatalog};
-use rbr_formats::profile::BindAction;
+use rbr_formats::profile::{BindAction, ControlBindings};
 use rbr_formats::replay::{
     GhoGhostFile, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayRecording, RplControlFrame,
     RplInputRecorder, RplReplayFile,
@@ -45,11 +45,11 @@ use rbr_formats::replay::{
 use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
-    BannerKind, DeterministicReplayConfig, DrivelineProjection, DrivelineTrack,
-    OutsideAssistanceRule, ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder,
-    SchoolTriggerSession, StageEvent, StagePhase, StageSession, TracksideTvCameraController,
-    UdpTelemetryBroadcaster, format_stage_time, simulate_rpl_deterministically,
-    verify_rpl_bitwise_determinism,
+    BannerKind, CALL_FOR_HELP_MAX_SPEED_MPS, DeterministicReplayConfig, DrivelineProjection,
+    DrivelineTrack, OutsideAssistanceRule, ReplayDrivelineCursor, ReplayPlayer, ReplayPose,
+    ReplayRecorder, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
+    TracksideTvCameraController, UdpTelemetryBroadcaster, format_stage_time,
+    simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -68,13 +68,16 @@ use rbr_render::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::input::{InputManager, short_key_label};
-use crate::menu::{ActiveRunMode, LaunchSetupOverride, LauncherMenu, MenuCommand};
+use crate::menu::{
+    ActiveRunMode, LaunchSetupOverride, LauncherMenu, MenuCommand, resolve_stage_base,
+    resolve_stage_spec_for_id,
+};
 
 const PAUSE_MENU_ITEMS: [&str; 6] = [
     "RESUME STAGE",
@@ -121,7 +124,15 @@ struct CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(iter: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = iter.into_iter().map(Into::into);
     let Some(first) = args.next() else {
         return Err(usage());
     };
@@ -162,6 +173,12 @@ fn parse_args() -> Result<CliArgs, String> {
             height: 720,
             screenshot: None,
         });
+    }
+    if first.starts_with('-') {
+        return Err(format!(
+            "missing required <game_root> before flag '{first}'\n\n{}",
+            usage()
+        ));
     }
 
     let game_root = PathBuf::from(first);
@@ -279,6 +296,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 let secs: f32 = v
                     .parse()
                     .map_err(|_| format!("invalid --drive-test '{v}'"))?;
+                if !secs.is_finite() || secs <= 0.0 {
+                    return Err(format!(
+                        "invalid --drive-test '{v}' (expected finite seconds > 0)"
+                    ));
+                }
                 drive_test_secs = Some(secs.clamp(0.1, 60.0));
                 drive = true;
                 no_countdown = true;
@@ -424,6 +446,8 @@ struct DrivingRig {
     headlights_auto_weather: bool,
     prev_detached_panels: [bool; 7],
     spectator_reset_cooldown_s: f32,
+    active_pacenote_voice: Option<(String, String)>,
+    pacenote_catalog_reloads: usize,
 }
 
 struct ReplayRig {
@@ -891,6 +915,9 @@ fn build_driving_rig(
             headlights_auto_weather: false,
             prev_detached_panels,
             spectator_reset_cooldown_s: 0.0,
+            active_pacenote_voice: pacenote_opts
+                .map(|(voice, style, _)| (voice.to_string(), style.to_string())),
+            pacenote_catalog_reloads: 0,
         },
         tyre_kind,
         ghost_car_spec,
@@ -1162,11 +1189,7 @@ fn resimulate_rpl_to_recording(
     let stage_spec = if let Some(st) = &cli.stage {
         st.clone()
     } else if rpl.stage_id > 0 {
-        let needle = format!("track-{}_", rpl.stage_id);
-        cat.stages
-            .iter()
-            .find(|s| s.spec.to_ascii_lowercase().contains(&needle))
-            .map_or_else(|| format!("Maps/track-{}_O", rpl.stage_id), |s| s.spec.clone())
+        resolve_stage_spec_for_id(&cat, rpl.stage_id)
     } else {
         cat.stages
             .first()
@@ -1174,7 +1197,8 @@ fn resimulate_rpl_to_recording(
     };
     let car_sgc = cli
         .car
-        .clone()
+        .as_deref()
+        .map(|c| normalize_car_spec(&cli.game_root, c))
         .unwrap_or_else(|| resolve_car_sgc_for_slot(&cli.game_root, &cat, rpl.car_slot));
 
     let vfs = RbrVfs::open_game_root(&cli.game_root)?;
@@ -1414,16 +1438,7 @@ fn build_replay_scene_from_recording(
         && let Ok(stage_id) = id_str.parse::<u32>()
     {
         let cat = GameCatalog::scan(&cli.game_root);
-        let needle = format!("track-{stage_id}_");
-        if let Some(st) = cat
-            .stages
-            .iter()
-            .find(|s| s.spec.to_ascii_lowercase().contains(&needle))
-        {
-            rec.header.stage_spec = st.spec.clone();
-        } else {
-            rec.header.stage_spec = format!("Maps/track-{stage_id}_O");
-        }
+        rec.header.stage_spec = resolve_stage_spec_for_id(&cat, stage_id);
     }
     if let Some(cli_stage) = &cli.stage {
         rec.header.stage_spec = cli_stage.clone();
@@ -1497,20 +1512,20 @@ fn build_replay_scene_from_recording(
     let tv_cam = load_stage_tv_cameras(&stage_base, &sess_for_dl.driveline);
     let driveline = sess_for_dl.driveline;
 
-    let headless_audio = cli.no_audio || cli.screenshot.is_some();
     let replay_stage_slot = parse_stage_slot_from_spec(&rec.header.stage_spec);
     let replay_music_seed = replay_stage_slot
         .wrapping_mul(31)
         .wrapping_add(rec.frames.len() as u32)
         .wrapping_add(7);
-    let mut audio = if cli.no_audio {
+    // Skip creating an unused headless `AudioEngine` on static `--replay --screenshot` renders.
+    let mut audio = if cli.no_audio || cli.screenshot.is_some() {
         None
     } else {
         Some(AudioEngine::new_with_stage_options(
             &cli.game_root,
             replay_car_slot,
             &replay_audio_car_name,
-            headless_audio,
+            false,
             replay_stage_slot,
             replay_music_seed,
         ))
@@ -1576,10 +1591,13 @@ fn build_hud_state(
     pause_menu: Option<PauseMenuOverlay>,
     stage_results: Option<PostStageResultsOverlay>,
     school_prompt: Option<String>,
-    cfh_key_label: &str,
+    bindings: &ControlBindings,
 ) -> HudState {
     let st = &rig.sim.state;
     let sess = &rig.session;
+    let cfh_key_label = short_key_label(bindings.get(BindAction::CallForHelp));
+    let spare_tyre_key_label = short_key_label(bindings.get(BindAction::SpareTyre));
+    let ignition_key_label = short_key_label(bindings.get(BindAction::IgnitionStarter));
 
     let pacenote = sess.display_pacenote().map(|pn| HudPacenoteDisplay {
         short_code: pn.short_code,
@@ -1661,7 +1679,7 @@ fn build_hud_state(
         let tags = flat_tags.join("/");
         if st.spare_wheels_remaining > 0 {
             Some(format!(
-                "PUNCTURE [{tags}] - STOP (<4 KM/H) & PRESS [P] CHANGE TYRE (+90S) | SPARES:{}",
+                "PUNCTURE [{tags}] - STOP (<4 KM/H) & PRESS [{spare_tyre_key_label}] CHANGE TYRE (+90S) | SPARES:{}",
                 st.spare_wheels_remaining
             ))
         } else {
@@ -1670,7 +1688,9 @@ fn build_hud_state(
     } else if !st.damage.is_engine_alive() {
         Some("ENGINE DESTROYED - CANNOT RESTART".to_string())
     } else if st.stalled {
-        Some("ENGINE STALLED - HOLD [X] IGNITION STARTER".to_string())
+        Some(format!(
+            "ENGINE STALLED - HOLD [{ignition_key_label}] IGNITION STARTER"
+        ))
     } else if st.clutch_thermal_fade > 0.15 {
         Some(format!(
             "CLUTCH OVERHEATING ({:.0}C) - RELEASE CLUTCH!",
@@ -1706,7 +1726,7 @@ fn build_hud_state(
         ffb_output: st.ffb_output,
         off_track: sess.is_off_track(),
         call_for_help_penalty_s: sess.outside_assistance_penalty_s(),
-        call_for_help_key_label: cfh_key_label.to_string(),
+        call_for_help_key_label: cfh_key_label,
         camera_label: rig.cam_mode.label().to_string(),
         input_label: rig.input_label.clone(),
         audio_label,
@@ -1778,7 +1798,7 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         stage_name: format!("REPLAY: {}", rig.stage_name),
         surface_name,
         race_time_text: format_stage_time(rig.player.time_s),
-        penalty_text: Some(format!("{:.1}X", rig.player.speed_scale)),
+        penalty_text: Some(format!("{}X", format_replay_speed_scale(rig.player.speed_scale))),
         progress_01: progress,
         distance_remaining_m,
         distance_driven_m,
@@ -1825,6 +1845,111 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
     }
 }
 
+fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
+    let audio_label = if rig.audio_muted {
+        "MUTE".to_string()
+    } else if rig.audio.as_ref().is_some_and(|a| a.output_active) {
+        "LIVE".to_string()
+    } else {
+        "OFF".to_string()
+    };
+    HudState {
+        stage_name: format!("REPLAY: {}", rig.stage_name),
+        surface_name: "REPLAY".to_string(),
+        race_time_text: format_stage_time(0.0),
+        penalty_text: None,
+        progress_01: 0.0,
+        distance_remaining_m: rig.driveline.total_length_m(),
+        distance_driven_m: 0.0,
+        speed_kmh: 0.0,
+        engine_rpm: 0.0,
+        redline_rpm: 7800.0,
+        turbo_boost_01: 0.0,
+        engine_temp_c: 90.0,
+        gear_label: "N".to_string(),
+        auto_shift: true,
+        throttle: 0.0,
+        brake: 0.0,
+        handbrake: 0.0,
+        steer: 0.0,
+        ffb_output: 0.0,
+        off_track: false,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
+        camera_label: rig.cam_mode.label().to_string(),
+        input_label: "RPL".to_string(),
+        audio_label,
+        dash_mode: if rig.show_hud {
+            HudDashMode::Digidash
+        } else {
+            HudDashMode::Off
+        },
+        warnings: HudWarnings {
+            headlights: rig.headlights_on,
+            ..HudWarnings::default()
+        },
+        virtual_mirror_active: resolve_rearview_mirror_flags(
+            rig.cam_mode,
+            rig.virtual_mirror_enabled,
+        )
+        .1,
+        digidash_layout: None,
+        minidash_layout: None,
+        mechanical_alert: Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string()),
+        pacenote: None,
+        banner: Some(HudBannerDisplay {
+            title: "EMPTY REPLAY".to_string(),
+            subtitle: "RECORDING HAS NO FRAMES - PRESS [ESC] OR [TAB] FOR MENU".to_string(),
+            kind: HudBannerKind::Warning,
+        }),
+        pause_menu: None,
+        stage_results: None,
+    }
+}
+
+fn format_replay_speed_scale(speed_scale: f32) -> String {
+    let clean = if speed_scale.is_finite() {
+        speed_scale
+    } else {
+        1.0
+    };
+    if ((clean * 10.0) - (clean * 10.0).round()).abs() > 1e-3 {
+        format!("{clean:.2}")
+    } else {
+        format!("{clean:.1}")
+    }
+}
+
+fn format_replay_window_title(rrig: &ReplayRig, pose: Option<&ReplayPose>) -> String {
+    if let Some(pose) = pose {
+        let f = &pose.frame;
+        let gear_label = match f.gear_idx {
+            0 => "R".to_string(),
+            1 => "N".to_string(),
+            g => (g - 1).to_string(),
+        };
+        let state_tag = if rrig.player.paused { "PAUSED" } else { "PLAY" };
+        format!(
+            "RBR Native | REPLAY: {} | {}/{} ({}x {}) | {:3.0} km/h | G{} | {:4.0} RPM | [{}]",
+            rrig.stage_name,
+            format_stage_time(rrig.player.time_s),
+            format_stage_time(rrig.player.duration_s()),
+            format_replay_speed_scale(rrig.player.speed_scale),
+            state_tag,
+            f.speed_kmh,
+            gear_label,
+            f.engine_rpm,
+            rrig.cam_mode.label(),
+        )
+    } else {
+        format!(
+            "RBR Native | REPLAY: {} | EMPTY REPLAY (0 FRAMES) | [{}]",
+            rrig.stage_name,
+            rrig.cam_mode.label(),
+        )
+    }
+}
+
 fn friendly_surface_label(raw: &str) -> String {
     let low = raw.to_ascii_lowercase();
     if low == "air" {
@@ -1846,21 +1971,6 @@ fn friendly_surface_label(raw: &str) -> String {
     } else {
         raw.split(['_', ' ']).next().unwrap_or(raw).to_ascii_uppercase()
     }
-}
-
-fn resolve_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf {
-    if let Some(btb) = rbr_formats::btb::resolve_btb_stage_dir(game_root, stage_stem) {
-        return btb;
-    }
-    let p = PathBuf::from(stage_stem);
-    if p.is_absolute() {
-        return p.with_extension("");
-    }
-    let direct = game_root.join(stage_stem).with_extension("");
-    if direct.with_extension("col").is_file() {
-        return direct;
-    }
-    game_root.join("Maps").join(stage_stem).with_extension("")
 }
 
 fn surface_to_effect_kind(st: SurfaceType, surface_name: &str) -> EffectSurfaceKind {
@@ -1921,7 +2031,7 @@ fn sync_renderer_to_sim(
     pause_menu: Option<PauseMenuOverlay>,
     stage_results: Option<PostStageResultsOverlay>,
     school_prompt: Option<String>,
-    cfh_key_label: &str,
+    bindings: &ControlBindings,
 ) {
     let st = &rig.sim.state;
     let body = st.render_body_matrix();
@@ -2008,7 +2118,7 @@ fn sync_renderer_to_sim(
         pause_menu,
         stage_results,
         school_prompt,
-        cfh_key_label,
+        bindings,
     )));
 }
 
@@ -2506,16 +2616,21 @@ fn build_scene_and_rig(
         }
     }
 
-    // Spawn authentic `.sgs`/`.sga` start-line countdown marshal & trackside spectators snapped to terrain.
-    let marshals = spawn_stage_start_marshals(&cli.game_root, &mut scene, |x, z, fallback_y| {
-        if let Some(ref r) = rig
-            && let Some(hit) = r.stage_collision.ground_below(x, z, fallback_y + 4.0)
-        {
-            hit.position.z
-        } else {
-            fallback_y
-        }
-    });
+    // Spawn authentic `.sgs`/`.sga` start-line countdown marshal & trackside spectators snapped to terrain
+    // (skipped in car-only preview where no stage is loaded).
+    let marshals = if cli.stage.is_some() {
+        spawn_stage_start_marshals(&cli.game_root, &mut scene, |x, z, fallback_y| {
+            if let Some(ref r) = rig
+                && let Some(hit) = r.stage_collision.ground_below(x, z, fallback_y + 4.0)
+            {
+                hit.position.z
+            } else {
+                fallback_y
+            }
+        })
+    } else {
+        0
+    };
 
     eprintln!(
         "Loaded scene in {:.2}s: {} verts, {} tris, {} draws, {} GPU textures (stage {}/{}, car {}/{}, deform_meshes {}, animated_chars {})",
@@ -2532,6 +2647,19 @@ fn build_scene_and_rig(
         marshals,
     );
     Ok((scene, rig))
+}
+
+/// Returns the elapsed simulation interval `dt` for `--drive-test` 60 Hz session/recorder/audio
+/// ticks at the end of each 5-step (300 Hz -> 60 Hz) block (plus any trailing partial block on the
+/// final step), eliminating the step-0 13.3 ms phase lead.
+fn drive_test_session_step_dt(step: usize, total_steps: usize) -> Option<f32> {
+    if step % 5 == 4 {
+        Some(FIXED_DT * 5.0)
+    } else if step + 1 == total_steps {
+        Some(FIXED_DT * ((step % 5) + 1) as f32)
+    } else {
+        None
+    }
 }
 
 fn finalize_drive_test_rpl(
@@ -2617,53 +2745,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dur = rrig.player.duration_s().max(0.0);
             let mid_t = (dur * 0.25).clamp(1.0_f32.min(dur), dur);
             rrig.player.time_s = mid_t;
-            let pose = rrig
-                .player
-                .sample_at(mid_t)
-                .ok_or("empty replay recording")?;
-            let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
-            let mut cursor = ReplayDrivelineCursor::default();
-            let (proj, _) = rrig.driveline.advance_replay_cursor(
-                &rrig.player.recording.frames,
-                mid_t,
-                car_pos_phys,
-                pose.frame.flags,
-                &mut cursor,
-                true,
-            );
-            rrig.tv_driveline_proj = Some(proj);
-            let car_vel_r =
-                pose.render_forward.normalize_or(Vec3::Z) * (pose.frame.speed_kmh / 3.6);
-            sync_renderer_to_replay_pose(&mut renderer, &rrig, &pose, car_vel_r, 0.25);
-            let mut eye = Vec3::NAN;
-            let mut target = Vec3::NAN;
-            let aspect = cli.width as f32 / cli.height.max(1) as f32;
-            let cam = if cli.tv_cam {
-                let dist_m = proj.distance_m;
-                let tv = rrig.tv_cam.evaluate(dist_m, car_pos_phys, Vec3::ZERO, 1.0);
-                eprintln!(
-                    "TV camera active: cam_id={} zone={}/{} fov={:.1} deg (authored_dls={})",
-                    tv.active_cam_id,
-                    tv.zone_index + 1,
-                    tv.total_zones,
-                    tv.fov_deg,
-                    tv.authored_dls
+            let cam = if let Some(pose) = rrig.player.sample_at(mid_t) {
+                let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
+                let mut cursor = ReplayDrivelineCursor::default();
+                let (proj, _) = rrig.driveline.advance_replay_cursor(
+                    &rrig.player.recording.frames,
+                    mid_t,
+                    car_pos_phys,
+                    pose.frame.flags,
+                    &mut cursor,
+                    true,
                 );
-                Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
+                rrig.tv_driveline_proj = Some(proj);
+                let car_vel_r =
+                    pose.render_forward.normalize_or(Vec3::Z) * (pose.frame.speed_kmh / 3.6);
+                sync_renderer_to_replay_pose(&mut renderer, &rrig, &pose, car_vel_r, 0.25);
+                let mut eye = Vec3::NAN;
+                let mut target = Vec3::NAN;
+                let aspect = cli.width as f32 / cli.height.max(1) as f32;
+                if cli.tv_cam {
+                    let dist_m = proj.distance_m;
+                    let tv = rrig.tv_cam.evaluate(dist_m, car_pos_phys, Vec3::ZERO, 1.0);
+                    eprintln!(
+                        "TV camera active: cam_id={} zone={}/{} fov={:.1} deg (authored_dls={})",
+                        tv.active_cam_id,
+                        tv.zone_index + 1,
+                        tv.total_zones,
+                        tv.fov_deg,
+                        tv.authored_dls
+                    );
+                    Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
+                } else {
+                    compute_chase_camera_from_pose(
+                        pose.body_render_mat,
+                        pose.render_cog_pos,
+                        pose.render_forward,
+                        scene.car_ini.as_ref(),
+                        scene.car_ground_offset_y,
+                        aspect,
+                        DriveCameraMode::Chase,
+                        &mut eye,
+                        &mut target,
+                        10.0,
+                    )
+                }
+            } else if cli.open_menu {
+                Camera::from_preset(cli.camera, scene.start_pose)
             } else {
-                compute_chase_camera_from_pose(
-                    pose.body_render_mat,
-                    pose.render_cog_pos,
-                    pose.render_forward,
-                    scene.car_ini.as_ref(),
-                    scene.car_ground_offset_y,
-                    aspect,
-                    DriveCameraMode::Chase,
-                    &mut eye,
-                    &mut target,
-                    10.0,
-                )
+                return Err("empty replay recording".into());
             };
+            if cli.open_menu {
+                let mut menu = LauncherMenu::new(
+                    &cli.game_root,
+                    cli.saves_dir.clone(),
+                    Some(&rrig.player.recording.header.stage_spec),
+                    Some(&rrig.player.recording.header.car_path),
+                    &cli.condition,
+                    !cli.no_countdown,
+                    true,
+                );
+                if let Some(tab) = cli.menu_tab {
+                    menu.active_tab = tab;
+                }
+                if rrig.player.recording.frames.is_empty() {
+                    menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
+                }
+                renderer.set_hud(None);
+                renderer.set_menu(Some(menu.to_overlay_state()));
+            }
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
             log_render_stats(&renderer);
             save_png(out_path, cli.width, cli.height, &rgba)?;
@@ -2682,6 +2831,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         if let Some(tab) = cli.menu_tab {
             menu.active_tab = tab;
+        }
+        if rrig.player.recording.frames.is_empty() {
+            menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
         }
         let initial_cam = Camera::from_preset(cli.camera, scene.start_pose);
         return run_window_app(cli, scene, None, Some(rrig), menu, initial_cam);
@@ -2798,8 +2950,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rig.sim.step_fixed(&rig.stage_collision, inp, FIXED_DT);
             }
 
-            if step % 5 == 0 {
-                let dt_60 = FIXED_DT * 5.0;
+            if let Some(dt_session) = drive_test_session_step_dt(step, total_steps) {
                 if capture_effects && total_steps.saturating_sub(step) <= 1200 {
                     drive_test_effect_frames.push((
                         build_wheel_effect_inputs(
@@ -2808,13 +2959,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             scene.car_ground_offset_y,
                         ),
                         phys_to_render(rig.sim.state.linear_vel_phys),
-                        dt_60,
+                        dt_session,
                     ));
                 }
-                let events = rig.session.update(&rig.sim.state, &inp, dt_60);
+                let events = rig.session.update(&rig.sim.state, &inp, dt_session);
                 if matches!(rig.session.phase, StagePhase::Running) {
-                    rig.recorder
-                        .record_step(rig.session.race_time_s, &rig.sim.state, &inp, dt_60);
+                    rig.recorder.record_step(
+                        rig.session.race_time_s,
+                        &rig.sim.state,
+                        &inp,
+                        dt_session,
+                    );
                 } else if !drive_test_recorded_finish
                     && let StagePhase::Finished(res) = &rig.session.phase
                 {
@@ -2841,7 +2996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     audio.handle_stage_events(&events);
                 }
                 if let Some(telem) = rig.telemetry.as_mut() {
-                    telem.send_live(&rig.session, &rig.sim.state, &inp, dt_60);
+                    telem.send_live(&rig.session, &rig.sim.state, &inp, dt_session);
                 }
             }
 
@@ -2953,8 +3108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 );
             }
-            let cfh_key = short_key_label(menu.bindings.get(BindAction::CallForHelp));
-            sync_renderer_to_sim(&mut renderer, rig, None, None, None, &cfh_key);
+            sync_renderer_to_sim(&mut renderer, rig, None, None, None, &menu.bindings);
             let mut eye = Vec3::NAN;
             let mut target = Vec3::NAN;
             let aspect = cli.width as f32 / cli.height.max(1) as f32;
@@ -3006,8 +3160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let t0 = Instant::now();
         let mut renderer = Renderer::new_headless(&scene)?;
         if let Some(r) = &rig {
-            let cfh_key = short_key_label(menu.bindings.get(BindAction::CallForHelp));
-            sync_renderer_to_sim(&mut renderer, r, None, None, None, &cfh_key);
+            sync_renderer_to_sim(&mut renderer, r, None, None, None, &menu.bindings);
         }
         if menu.open {
             renderer.set_hud(None);
@@ -3086,6 +3239,7 @@ fn run_window_app(
         mouse_dragging: false,
         last_cursor: None,
         mouse_pos: (0.0, 0.0),
+        menu_wheel_accum: 0.0,
         window_focused: true,
         pause_menu_open: false,
         pause_menu_selected: 0,
@@ -3095,6 +3249,7 @@ fn run_window_app(
         prev_cam_eye: None,
         last_frame: Instant::now(),
         last_title_update: Instant::now(),
+        last_window_title: String::new(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -3207,6 +3362,7 @@ struct ViewerApp {
     mouse_dragging: bool,
     last_cursor: Option<(f64, f64)>,
     mouse_pos: (f32, f32),
+    menu_wheel_accum: f32,
     window_focused: bool,
     pause_menu_open: bool,
     pause_menu_selected: usize,
@@ -3216,6 +3372,7 @@ struct ViewerApp {
     prev_cam_eye: Option<Vec3>,
     last_frame: Instant,
     last_title_update: Instant,
+    last_window_title: String,
 }
 
 /// Applies the transactional outcome of a `MenuCommand::LaunchDrive` build, committing the staged
@@ -3312,6 +3469,46 @@ fn evaluate_viewer_school_grade(
     }
 }
 
+/// Collects every car-panel index that transitioned `false -> true` on this frame and updates
+/// `prev`, so simultaneous multi-panel breakoffs emit detach SFX for each newly detached panel.
+fn take_newly_detached_panels(now: &[bool; 7], prev: &mut [bool; 7]) -> ([usize; 7], usize) {
+    let mut out = [0usize; 7];
+    let mut count = 0usize;
+    for (pi, (&now_det, prev_det)) in now.iter().zip(prev.iter_mut()).enumerate() {
+        if now_det && !*prev_det {
+            out[count] = pi;
+            count += 1;
+        }
+        *prev_det = now_det;
+    }
+    (out, count)
+}
+
+/// Maps a menu keypress to its UI SFX kind, suppressing all navigation/confirm sounds while
+/// `awaiting_rebind` is capturing an arbitrary keybinding.
+fn menu_key_ui_sfx(code: KeyCode, awaiting_rebind: bool) -> Option<UiSfxKind> {
+    if awaiting_rebind {
+        return None;
+    }
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW | KeyCode::PageUp => Some(UiSfxKind::CursorUp),
+        KeyCode::ArrowDown | KeyCode::KeyS | KeyCode::PageDown => Some(UiSfxKind::CursorDown),
+        KeyCode::Enter | KeyCode::Space => Some(UiSfxKind::Confirm),
+        KeyCode::Escape | KeyCode::Backspace | KeyCode::Tab => Some(UiSfxKind::Back),
+        KeyCode::ArrowLeft
+        | KeyCode::ArrowRight
+        | KeyCode::Digit1
+        | KeyCode::Digit2
+        | KeyCode::Digit3
+        | KeyCode::Digit4
+        | KeyCode::Digit5
+        | KeyCode::Digit6
+        | KeyCode::BracketLeft
+        | KeyCode::BracketRight => Some(UiSfxKind::CursorUp),
+        _ => None,
+    }
+}
+
 impl ViewerApp {
     fn is_driving_controls_active(&self) -> bool {
         self.window_focused
@@ -3374,8 +3571,86 @@ impl ViewerApp {
         })
     }
 
-    fn active_cfh_key_label(&self) -> String {
-        short_key_label(self.input_mgr.binding_name(BindAction::CallForHelp))
+    fn reset_mouse_drag(&mut self) {
+        self.mouse_dragging = false;
+        self.last_cursor = None;
+    }
+
+    fn set_window_title(&mut self, title: String) {
+        if let Some(w) = &self.window {
+            w.set_title(&title);
+        }
+        self.last_window_title = title;
+        self.last_title_update = Instant::now();
+    }
+
+    /// Applies a FreeFly mouse-drag physical pixel delta scaled by `1.0 / scale_factor` so drag
+    /// sensitivity matches across 1x and 2x HiDPI/Retina displays.
+    fn apply_free_cam_drag_delta(&mut self, dx_phys: f64, dy_phys: f64, scale_factor: f64) {
+        let inv_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            (1.0 / scale_factor) as f32
+        } else {
+            1.0
+        };
+        let dx = dx_phys as f32 * inv_scale;
+        let dy = dy_phys as f32 * inv_scale;
+        self.camera.yaw += dx * 0.004;
+        self.camera.pitch = (self.camera.pitch - dy * 0.004).clamp(-1.45, 1.45);
+    }
+
+    /// Handles a mouse-wheel scroll delta while the launcher menu is open; returns `true` if the
+    /// active menu list selection changed.
+    fn handle_mouse_wheel_headless(&mut self, delta: MouseScrollDelta, scale_factor: f64) -> bool {
+        if !self.menu.open {
+            self.menu_wheel_accum = 0.0;
+            return false;
+        }
+        let rows: isize = match delta {
+            MouseScrollDelta::LineDelta(_x, y) => {
+                self.menu_wheel_accum = 0.0;
+                if !y.is_finite() || y.abs() < 1e-4 {
+                    0
+                } else {
+                    // Positive `y` scrolls up (toward index 0); negative `y` scrolls down.
+                    let mag = y.abs().round().clamp(1.0, 5.0) as isize;
+                    if y > 0.0 { -mag } else { mag }
+                }
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                let py = pos.y as f32;
+                if !py.is_finite() || py.abs() < 1e-4 {
+                    0
+                } else {
+                    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+                        scale_factor as f32
+                    } else {
+                        1.0
+                    };
+                    let step_px = 24.0 * sf;
+                    if (self.menu_wheel_accum > 0.0 && py < 0.0)
+                        || (self.menu_wheel_accum < 0.0 && py > 0.0)
+                    {
+                        self.menu_wheel_accum = 0.0;
+                    }
+                    self.menu_wheel_accum += py;
+                    let ticks = (self.menu_wheel_accum / step_px).trunc() as isize;
+                    self.menu_wheel_accum -= ticks as f32 * step_px;
+                    (-ticks).clamp(-5, 5)
+                }
+            }
+        };
+        if rows == 0 {
+            return false;
+        }
+        let changed = self.menu.handle_mouse_wheel(rows);
+        if changed {
+            self.play_ui_sfx(if rows < 0 {
+                UiSfxKind::CursorUp
+            } else {
+                UiSfxKind::CursorDown
+            });
+        }
+        changed
     }
 
     fn build_stage_results_overlay(&self) -> Option<PostStageResultsOverlay> {
@@ -3429,7 +3704,9 @@ impl ViewerApp {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.input_mgr.stop_ffb();
+                self.reset_mouse_drag();
                 self.menu.active_tab = MenuTab::Controls;
+                self.menu.hovered_row = None;
                 self.menu.open = true;
                 self.keys_down.clear();
             }
@@ -3438,7 +3715,9 @@ impl ViewerApp {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.input_mgr.stop_ffb();
+                self.reset_mouse_drag();
                 self.menu.active_tab = MenuTab::SingleStage;
+                self.menu.hovered_row = None;
                 self.menu.open = true;
                 self.keys_down.clear();
             }
@@ -3514,9 +3793,15 @@ impl ViewerApp {
                         .school_tracker
                         .as_ref()
                         .map(SchoolTriggerSession::hud_objective_prompt);
-                    let cfh_key = self.active_cfh_key_label();
                     if let Some(rig) = &self.rig {
-                        sync_renderer_to_sim(&mut new_r, rig, pause, results, prompt, &cfh_key);
+                        sync_renderer_to_sim(
+                            &mut new_r,
+                            rig,
+                            pause,
+                            results,
+                            prompt,
+                            self.input_mgr.bindings(),
+                        );
                     }
                     self.renderer = Some(new_r);
                 }
@@ -3563,6 +3848,8 @@ impl ViewerApp {
                         },
                     );
                     if matches_rig {
+                        let preserved_name = setup.name.clone();
+                        let preserved_tyre_idx = setup.tyre_compound_idx;
                         rig.sim.apply_setup(&setup, None);
                         self.menu.setup_ranges = rig.sim.config.setup_ranges.clone();
                         self.menu.setup_bumpstop_supported =
@@ -3573,7 +3860,10 @@ impl ViewerApp {
                             rig.sim.config.wheels[0].bumpstop_damping
                                 * rig.sim.config.wheels[0].bumpstop_rebound_scale,
                         );
-                        self.menu.setup_doc = rig.sim.config.extract_setup();
+                        let mut extracted = rig.sim.config.extract_setup();
+                        extracted.name = preserved_name;
+                        extracted.tyre_compound_idx = preserved_tyre_idx;
+                        self.menu.setup_doc = extracted;
                     }
                 }
             }
@@ -3589,12 +3879,20 @@ impl ViewerApp {
                 self.input_mgr.set_bindings(*bindings);
                 if let Some(rig) = self.rig.as_mut() {
                     rig.sim.ffb_settings = ffb;
-                    let cat = PaceNoteCatalog::load_with_options(
-                        &self.cli.game_root,
-                        Some(&voice_pack),
-                        Some(&pacenote_style),
-                    );
-                    rig.session.pacenotes.set_catalog(cat);
+                    let voice_changed = rig.active_pacenote_voice.as_ref().is_none_or(|(v, s)| {
+                        !v.eq_ignore_ascii_case(&voice_pack)
+                            || !s.eq_ignore_ascii_case(&pacenote_style)
+                    });
+                    if voice_changed {
+                        let cat = PaceNoteCatalog::load_with_options(
+                            &self.cli.game_root,
+                            Some(&voice_pack),
+                            Some(&pacenote_style),
+                        );
+                        rig.session.pacenotes.set_catalog(cat);
+                        rig.active_pacenote_voice = Some((voice_pack, pacenote_style));
+                        rig.pacenote_catalog_reloads += 1;
+                    }
                     rig.session.pacenotes.set_callout_lead_s(pacenote_lead_s);
                 }
                 if !self.menu.open {
@@ -3691,6 +3989,7 @@ impl ViewerApp {
                     self.reset_school_tracker_if_active();
                     self.reload_gpu_scene(new_scene);
                     self.keys_down.clear();
+                    self.input_mgr.reset_steering_state();
                 } else {
                     self.restore_menu_audio_if_idle();
                 }
@@ -3704,6 +4003,10 @@ impl ViewerApp {
                 rcli.tv_cam = true;
                 match build_replay_scene_and_rig(&rcli, &replay_path) {
                     Ok((new_scene, new_rrig)) => {
+                        let initial_title = format_replay_window_title(
+                            &new_rrig,
+                            new_rrig.player.sample_at(0.0).as_ref(),
+                        );
                         self.school_tracker = None;
                         self.menu.active_run_mode = ActiveRunMode::SingleStage;
                         self.menu.clear_active_run_attempt();
@@ -3711,11 +4014,13 @@ impl ViewerApp {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
                         self.replay_rig = Some(new_rrig);
+                        self.set_window_title(initial_title);
                         self.reload_gpu_scene(new_scene);
                         self.keys_down.clear();
                     }
                     Err(err) => {
                         self.menu.open = true;
+                        self.reset_mouse_drag();
                         self.menu.status_message = Some(format!("REPLAY FAILED: {err}"));
                         self.restore_menu_audio_if_idle();
                     }
@@ -3730,6 +4035,10 @@ impl ViewerApp {
                 rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
                 match build_replay_scene_from_recording(&rcli, *recording, &label, "dry") {
                     Ok((new_scene, new_rrig)) => {
+                        let initial_title = format_replay_window_title(
+                            &new_rrig,
+                            new_rrig.player.sample_at(0.0).as_ref(),
+                        );
                         self.school_tracker = None;
                         self.menu.active_run_mode = ActiveRunMode::SingleStage;
                         self.menu.clear_active_run_attempt();
@@ -3737,11 +4046,13 @@ impl ViewerApp {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
                         self.replay_rig = Some(new_rrig);
+                        self.set_window_title(initial_title);
                         self.reload_gpu_scene(new_scene);
                         self.keys_down.clear();
                     }
                     Err(err) => {
                         self.menu.open = true;
+                        self.reset_mouse_drag();
                         self.menu.status_message = Some(format!("REPLAY FAILED: {err}"));
                         self.restore_menu_audio_if_idle();
                     }
@@ -3789,6 +4100,10 @@ impl ViewerApp {
                                 &resolved_cond,
                             ) {
                                 Ok((new_scene, new_rrig)) => {
+                                    let initial_title = format_replay_window_title(
+                                        &new_rrig,
+                                        new_rrig.player.sample_at(0.0).as_ref(),
+                                    );
                                     self.school_tracker = None;
                                     self.menu.active_run_mode = ActiveRunMode::SingleStage;
                                     self.menu.clear_active_run_attempt();
@@ -3797,11 +4112,13 @@ impl ViewerApp {
                                         Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                                     self.rig = None;
                                     self.replay_rig = Some(new_rrig);
+                                    self.set_window_title(initial_title);
                                     self.reload_gpu_scene(new_scene);
                                     self.keys_down.clear();
                                 }
                                 Err(err) => {
                                     self.menu.open = true;
+                                    self.reset_mouse_drag();
                                     self.menu.status_message =
                                         Some(format!("RPL PLAYBACK FAILED: {err}"));
                                     self.restore_menu_audio_if_idle();
@@ -3811,6 +4128,7 @@ impl ViewerApp {
                     }
                     Err(err) => {
                         self.menu.open = true;
+                        self.reset_mouse_drag();
                         self.menu.status_message = Some(format!("RPL RESIM FAILED: {err}"));
                         self.restore_menu_audio_if_idle();
                     }
@@ -3821,10 +4139,12 @@ impl ViewerApp {
     }
 
     fn trigger_call_for_help(&mut self) {
-        if let Some(rig) = self.rig.as_mut()
-            && let Some((pos, fwd, ev)) = rig
-                .session
-                .trigger_call_for_help_at_velocity(rig.sim.state.linear_vel_phys)
+        let Some(rig) = self.rig.as_mut() else {
+            return;
+        };
+        if let Some((pos, fwd, ev)) = rig
+            .session
+            .trigger_call_for_help_at_velocity(rig.sim.state.linear_vel_phys)
         {
             rig.sim
                 .reset_to_pose(&rig.stage_collision, pos, fwd, false);
@@ -3847,6 +4167,15 @@ impl ViewerApp {
             {
                 audio.handle_stage_events(&[ev]);
             }
+        } else if matches!(rig.session.phase, StagePhase::Running) {
+            let speed_mps = rig.sim.state.linear_vel_phys.length();
+            if !speed_mps.is_finite() || speed_mps > CALL_FOR_HELP_MAX_SPEED_MPS {
+                rig.session.show_notice(
+                    "CALL FOR HELP",
+                    "STOP VEHICLE (<5 KM/H) TO RECOVER",
+                    BannerKind::Warning,
+                );
+            }
         }
     }
 
@@ -3854,6 +4183,7 @@ impl ViewerApp {
         self.stage_results_dismissed = false;
         self.prev_cam_eye = None;
         self.input_mgr.stop_ffb();
+        self.input_mgr.reset_steering_state();
         self.menu.clear_finish_outcome();
         self.reset_school_tracker_if_active();
         self.last_frame = Instant::now();
@@ -3907,6 +4237,7 @@ impl ViewerApp {
 
     fn update_frame(&mut self, dt: f32) {
         if self.menu.open {
+            self.reset_mouse_drag();
             self.input_mgr.drain_events();
             self.input_mgr.stop_ffb();
             let music_mode = if self.menu.in_service_park() {
@@ -3944,6 +4275,7 @@ impl ViewerApp {
 
         // In-Stage Pause Menu modal: freeze physics/stage clock, play subtle frontend music & keep UI SFX live.
         if self.pause_menu_open {
+            self.reset_mouse_drag();
             self.input_mgr.drain_events();
             self.input_mgr.stop_ffb();
             let pause_overlay = self.build_pause_overlay();
@@ -3951,7 +4283,7 @@ impl ViewerApp {
                 .school_tracker
                 .as_ref()
                 .map(SchoolTriggerSession::hud_objective_prompt);
-            let cfh_key = self.active_cfh_key_label();
+            let bindings = self.input_mgr.bindings().clone();
             if let Some(rig) = self.rig.as_mut() {
                 if let Some(audio) = rig.audio.as_mut() {
                     audio.set_muted(rig.audio_muted);
@@ -3959,7 +4291,14 @@ impl ViewerApp {
                     audio.set_music_mode(MusicMode::Frontend);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
-                    sync_renderer_to_sim(renderer, rig, pause_overlay, None, school_prompt, &cfh_key);
+                    sync_renderer_to_sim(
+                        renderer,
+                        rig,
+                        pause_overlay,
+                        None,
+                        school_prompt,
+                        &bindings,
+                    );
                 }
             }
             return;
@@ -4196,6 +4535,38 @@ impl ViewerApp {
                     };
                     sync_renderer_to_replay_pose(renderer, rrig, &pose, car_vel_r, dt_precip);
                 }
+                let needs_title = self.last_window_title.is_empty()
+                    || self.last_title_update.elapsed().as_millis() >= 100;
+                if needs_title {
+                    let title = format_replay_window_title(rrig, Some(&pose));
+                    if let Some(w) = &self.window {
+                        w.set_title(&title);
+                    }
+                    self.last_window_title = title;
+                    self.last_title_update = Instant::now();
+                }
+            } else {
+                // Empty interactive replay (0 frames): pause audio, present a clear warning banner
+                // & status message instead of silently freezing on the start pose.
+                if let Some(audio) = rrig.audio.as_mut() {
+                    audio.set_muted(rrig.audio_muted);
+                    audio.set_vehicle_paused(true);
+                    audio.set_music_mode(MusicMode::Replay);
+                }
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_hud(Some(build_empty_replay_hud_state(rrig)));
+                }
+                if self.menu.status_message.is_none() {
+                    self.menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
+                }
+                let title = format_replay_window_title(rrig, None);
+                if self.last_window_title != title {
+                    if let Some(w) = &self.window {
+                        w.set_title(&title);
+                    }
+                    self.last_window_title = title;
+                    self.last_title_update = Instant::now();
+                }
             }
             return;
         }
@@ -4242,7 +4613,7 @@ impl ViewerApp {
             };
         }
 
-        let cfh_key = self.active_cfh_key_label();
+        let bindings = self.input_mgr.bindings().clone();
         if let Some(rig) = self.rig.as_mut() {
             if pad_actions.cycle_cam {
                 rig.cam_mode = rig.cam_mode.next();
@@ -4449,7 +4820,7 @@ impl ViewerApp {
                 .as_ref()
                 .map(SchoolTriggerSession::hud_objective_prompt);
             if let Some(renderer) = self.renderer.as_mut() {
-                sync_renderer_to_sim(renderer, rig, None, stage_results, school_prompt, &cfh_key);
+                sync_renderer_to_sim(renderer, rig, None, stage_results, school_prompt, &bindings);
                 renderer.update_effects(&wheel_fx, drive_dt);
                 renderer.update_precipitation(
                     drive_dt,
@@ -4502,21 +4873,10 @@ impl ViewerApp {
                 rig.sim.state.last_impact_impulse_ns,
             );
             let wiper_stroke = rig.sim.take_wiper_stroke();
-            let mut newly_detached_panel: Option<usize> = None;
-            for (pi, (&now_det, prev_det)) in rig
-                .sim
-                .state
-                .damage
-                .panel_detached
-                .iter()
-                .zip(rig.prev_detached_panels.iter_mut())
-                .enumerate()
-            {
-                if now_det && !*prev_det {
-                    newly_detached_panel = Some(pi);
-                }
-                *prev_det = now_det;
-            }
+            let (newly_detached_panels, newly_detached_count) = take_newly_detached_panels(
+                &rig.sim.state.damage.panel_detached,
+                &mut rig.prev_detached_panels,
+            );
             let cam_vel_render = if let Some(prev) = self.prev_cam_eye
                 && drive_dt > 1e-4
                 && (self.camera.eye - prev).length_squared() < 400.0
@@ -4641,7 +5001,7 @@ impl ViewerApp {
                 if let Some(moving_up) = wiper_stroke {
                     audio.trigger_wiper_stroke_for_view(moving_up, interior);
                 }
-                if let Some(pi) = newly_detached_panel {
+                for &pi in &newly_detached_panels[..newly_detached_count] {
                     let pan = if pi.is_multiple_of(2) { -0.45 } else { 0.45 };
                     audio.trigger_impact(0.92, ImpactAudioKind::PanelDetach, pan);
                 }
@@ -4651,8 +5011,8 @@ impl ViewerApp {
                 telem.send_live(&rig.session, &rig.sim.state, &inputs, drive_dt);
             }
 
-            if self.last_title_update.elapsed().as_millis() >= 100
-                && let Some(w) = &self.window
+            if self.last_window_title.is_empty()
+                || self.last_title_update.elapsed().as_millis() >= 100
             {
                 let st = &rig.sim.state;
                 let wiper_tag = if st.wiper_active { " | WIPERS" } else { "" };
@@ -4663,7 +5023,7 @@ impl ViewerApp {
                 } else {
                     ""
                 };
-                w.set_title(&format!(
+                let title = format!(
                     "RBR Native | {} | {} | {:3.0} km/h | G{} | {:4.0} RPM | [{}] | {}{}{} (B=Weather T=Time V=Wipers L=Lights)",
                     rig.sim.config.name,
                     format_stage_time(rig.session.total_time_s()),
@@ -4674,7 +5034,11 @@ impl ViewerApp {
                     rig.weather_preset.kind.label(),
                     tod_tag,
                     wiper_tag,
-                ));
+                );
+                if let Some(w) = &self.window {
+                    w.set_title(&title);
+                }
+                self.last_window_title = title;
                 self.last_title_update = Instant::now();
             }
             if needs_free_cam {
@@ -4739,30 +5103,7 @@ impl ViewerApp {
                         return false;
                     }
                     let can_resume = self.rig.is_some() || self.replay_rig.is_some();
-                    let sfx = match code {
-                        KeyCode::ArrowUp | KeyCode::KeyW | KeyCode::PageUp => {
-                            Some(UiSfxKind::CursorUp)
-                        }
-                        KeyCode::ArrowDown | KeyCode::KeyS | KeyCode::PageDown => {
-                            Some(UiSfxKind::CursorDown)
-                        }
-                        KeyCode::Enter | KeyCode::Space => Some(UiSfxKind::Confirm),
-                        KeyCode::Escape | KeyCode::Backspace | KeyCode::Tab => {
-                            Some(UiSfxKind::Back)
-                        }
-                        KeyCode::ArrowLeft
-                        | KeyCode::ArrowRight
-                        | KeyCode::Digit1
-                        | KeyCode::Digit2
-                        | KeyCode::Digit3
-                        | KeyCode::Digit4
-                        | KeyCode::Digit5
-                        | KeyCode::Digit6
-                        | KeyCode::BracketLeft
-                        | KeyCode::BracketRight => Some(UiSfxKind::CursorUp),
-                        _ => None,
-                    };
-                    if let Some(kind) = sfx {
+                    if let Some(kind) = menu_key_ui_sfx(code, self.menu.awaiting_rebind.is_some()) {
                         self.play_ui_sfx(kind);
                     }
                     let cmd = self.menu.handle_key(code, can_resume);
@@ -4823,6 +5164,7 @@ impl ViewerApp {
                             self.play_ui_sfx(UiSfxKind::Confirm);
                             self.stage_results_dismissed = true;
                             self.input_mgr.stop_ffb();
+                            self.reset_mouse_drag();
                             self.menu.open = true;
                             self.keys_down.clear();
                             return false;
@@ -4840,6 +5182,7 @@ impl ViewerApp {
                     if self.rig.is_some() {
                         self.play_ui_sfx(UiSfxKind::Back);
                         self.input_mgr.stop_ffb();
+                        self.reset_mouse_drag();
                         self.pause_menu_open = true;
                         self.pause_menu_selected = 0;
                         self.pause_menu_hovered = None;
@@ -4849,6 +5192,7 @@ impl ViewerApp {
                     if self.replay_rig.is_some() {
                         self.play_ui_sfx(UiSfxKind::Back);
                         self.input_mgr.stop_ffb();
+                        self.reset_mouse_drag();
                         self.menu.open = true;
                         self.keys_down.clear();
                         return false;
@@ -4858,122 +5202,133 @@ impl ViewerApp {
                 if !repeat && code == KeyCode::Tab {
                     self.play_ui_sfx(UiSfxKind::Confirm);
                     self.input_mgr.stop_ffb();
+                    self.reset_mouse_drag();
                     self.menu.open = true;
                     self.keys_down.clear();
                     return false;
                 }
 
                 // Replay playback keyboard controls
-                if !repeat
-                    && let Some(rrig) = self.replay_rig.as_mut()
-                {
-                    match code {
-                        KeyCode::Space => {
-                            rrig.player.paused = !rrig.player.paused;
-                            return false;
-                        }
-                        KeyCode::Equal | KeyCode::NumpadAdd => {
-                            rrig.player.speed_scale =
-                                step_replay_speed(rrig.player.speed_scale, true);
-                            return false;
-                        }
-                        KeyCode::Minus | KeyCode::NumpadSubtract => {
-                            rrig.player.speed_scale =
-                                step_replay_speed(rrig.player.speed_scale, false);
-                            return false;
-                        }
-                        KeyCode::ArrowRight => {
-                            rrig.player.time_s =
-                                (rrig.player.time_s + 5.0).min(rrig.player.duration_s());
-                            rrig.prev_replay_time_s = rrig.player.time_s;
-                            rrig.prev_replay_pos_r = None;
-                            rrig.gear_shift_timer_s = 0.0;
-                            rrig.smooth_cam_eye = Vec3::NAN;
-                            rrig.smooth_cam_target = Vec3::NAN;
-                            rrig.replay_just_seeked = true;
-                            self.prev_cam_eye = None;
-                            let dest_gear = rrig
-                                .player
-                                .recording
-                                .sample_at(rrig.player.time_s)
-                                .map_or(2, |f| f.gear_idx);
-                            if let Some(audio) = rrig.audio.as_mut() {
-                                audio.reset_stage_audio_with_gear(i32::from(dest_gear));
-                            }
-                            if let Some(renderer) = self.renderer.as_mut() {
-                                renderer.reset_triggered_characters();
-                            }
-                            return false;
-                        }
-                        KeyCode::ArrowLeft => {
-                            rrig.player.time_s = (rrig.player.time_s - 5.0).max(0.0);
-                            rrig.prev_replay_time_s = rrig.player.time_s;
-                            rrig.prev_replay_pos_r = None;
-                            rrig.gear_shift_timer_s = 0.0;
-                            rrig.smooth_cam_eye = Vec3::NAN;
-                            rrig.smooth_cam_target = Vec3::NAN;
-                            rrig.replay_just_seeked = true;
-                            self.prev_cam_eye = None;
-                            let dest_gear = rrig
-                                .player
-                                .recording
-                                .sample_at(rrig.player.time_s)
-                                .map_or(2, |f| f.gear_idx);
-                            if let Some(audio) = rrig.audio.as_mut() {
-                                audio.reset_stage_audio_with_gear(i32::from(dest_gear));
-                            }
-                            if let Some(renderer) = self.renderer.as_mut() {
-                                renderer.reset_triggered_characters();
-                            }
-                            return false;
-                        }
-                        KeyCode::KeyC => {
+                if !repeat && self.replay_rig.is_some() {
+                    let cycle_cam_bound = !self
+                        .input_mgr
+                        .binding_name(BindAction::CycleCamera)
+                        .trim()
+                        .is_empty();
+                    let is_replay_cycle_cam = if cycle_cam_bound {
+                        self.input_mgr.matches_action(BindAction::CycleCamera, code)
+                    } else {
+                        code == KeyCode::KeyC
+                    };
+                    if let Some(rrig) = self.replay_rig.as_mut() {
+                        if is_replay_cycle_cam {
                             rrig.cam_mode = rrig.cam_mode.next();
                             rrig.smooth_cam_eye = Vec3::NAN;
                             rrig.smooth_cam_target = Vec3::NAN;
                             self.prev_cam_eye = None;
                             return false;
                         }
-                        KeyCode::KeyR => {
-                            rrig.player.time_s = 0.0;
-                            rrig.player.paused = false;
-                            rrig.prev_replay_time_s = 0.0;
-                            rrig.prev_replay_pos_r = None;
-                            rrig.gear_shift_timer_s = 0.0;
-                            rrig.smooth_cam_eye = Vec3::NAN;
-                            rrig.smooth_cam_target = Vec3::NAN;
-                            rrig.replay_just_seeked = true;
-                            self.prev_cam_eye = None;
-                            let init_gear = rrig
-                                .player
-                                .recording
-                                .frames
-                                .first()
-                                .map_or(2, |f| f.gear_idx);
-                            if let Some(audio) = rrig.audio.as_mut() {
-                                audio.reset_stage_audio_with_gear(i32::from(init_gear));
+                        match code {
+                            KeyCode::Space => {
+                                rrig.player.paused = !rrig.player.paused;
+                                return false;
                             }
-                            if let Some(renderer) = self.renderer.as_mut() {
-                                renderer.reset_triggered_characters();
+                            KeyCode::Equal | KeyCode::NumpadAdd => {
+                                rrig.player.speed_scale =
+                                    step_replay_speed(rrig.player.speed_scale, true);
+                                return false;
                             }
-                            return false;
-                        }
-                        KeyCode::KeyH => {
-                            rrig.show_hud = !rrig.show_hud;
-                            return false;
-                        }
-                        KeyCode::KeyI => {
-                            rrig.virtual_mirror_enabled = !rrig.virtual_mirror_enabled;
-                            return false;
-                        }
-                        KeyCode::KeyN => {
-                            rrig.audio_muted = !rrig.audio_muted;
-                            if let Some(audio) = rrig.audio.as_mut() {
-                                audio.set_muted(rrig.audio_muted);
+                            KeyCode::Minus | KeyCode::NumpadSubtract => {
+                                rrig.player.speed_scale =
+                                    step_replay_speed(rrig.player.speed_scale, false);
+                                return false;
                             }
-                            return false;
+                            KeyCode::ArrowRight => {
+                                rrig.player.time_s =
+                                    (rrig.player.time_s + 5.0).min(rrig.player.duration_s());
+                                rrig.prev_replay_time_s = rrig.player.time_s;
+                                rrig.prev_replay_pos_r = None;
+                                rrig.gear_shift_timer_s = 0.0;
+                                rrig.smooth_cam_eye = Vec3::NAN;
+                                rrig.smooth_cam_target = Vec3::NAN;
+                                rrig.replay_just_seeked = true;
+                                self.prev_cam_eye = None;
+                                let dest_gear = rrig
+                                    .player
+                                    .recording
+                                    .sample_at(rrig.player.time_s)
+                                    .map_or(2, |f| f.gear_idx);
+                                if let Some(audio) = rrig.audio.as_mut() {
+                                    audio.reset_stage_audio_with_gear(i32::from(dest_gear));
+                                }
+                                if let Some(renderer) = self.renderer.as_mut() {
+                                    renderer.reset_triggered_characters();
+                                }
+                                return false;
+                            }
+                            KeyCode::ArrowLeft => {
+                                rrig.player.time_s = (rrig.player.time_s - 5.0).max(0.0);
+                                rrig.prev_replay_time_s = rrig.player.time_s;
+                                rrig.prev_replay_pos_r = None;
+                                rrig.gear_shift_timer_s = 0.0;
+                                rrig.smooth_cam_eye = Vec3::NAN;
+                                rrig.smooth_cam_target = Vec3::NAN;
+                                rrig.replay_just_seeked = true;
+                                self.prev_cam_eye = None;
+                                let dest_gear = rrig
+                                    .player
+                                    .recording
+                                    .sample_at(rrig.player.time_s)
+                                    .map_or(2, |f| f.gear_idx);
+                                if let Some(audio) = rrig.audio.as_mut() {
+                                    audio.reset_stage_audio_with_gear(i32::from(dest_gear));
+                                }
+                                if let Some(renderer) = self.renderer.as_mut() {
+                                    renderer.reset_triggered_characters();
+                                }
+                                return false;
+                            }
+                            KeyCode::KeyR => {
+                                rrig.player.time_s = 0.0;
+                                rrig.player.paused = false;
+                                rrig.prev_replay_time_s = 0.0;
+                                rrig.prev_replay_pos_r = None;
+                                rrig.gear_shift_timer_s = 0.0;
+                                rrig.smooth_cam_eye = Vec3::NAN;
+                                rrig.smooth_cam_target = Vec3::NAN;
+                                rrig.replay_just_seeked = true;
+                                self.prev_cam_eye = None;
+                                let init_gear = rrig
+                                    .player
+                                    .recording
+                                    .frames
+                                    .first()
+                                    .map_or(2, |f| f.gear_idx);
+                                if let Some(audio) = rrig.audio.as_mut() {
+                                    audio.reset_stage_audio_with_gear(i32::from(init_gear));
+                                }
+                                if let Some(renderer) = self.renderer.as_mut() {
+                                    renderer.reset_triggered_characters();
+                                }
+                                return false;
+                            }
+                            KeyCode::KeyH => {
+                                rrig.show_hud = !rrig.show_hud;
+                                return false;
+                            }
+                            KeyCode::KeyI => {
+                                rrig.virtual_mirror_enabled = !rrig.virtual_mirror_enabled;
+                                return false;
+                            }
+                            KeyCode::KeyN => {
+                                rrig.audio_muted = !rrig.audio_muted;
+                                if let Some(audio) = rrig.audio.as_mut() {
+                                    audio.set_muted(rrig.audio_muted);
+                                }
+                                return false;
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
 
@@ -5017,7 +5372,9 @@ impl ViewerApp {
                             return false;
                         }
                         if self.input_mgr.matches_action(BindAction::SpareTyre, code) {
-                            if let Some(rig) = self.rig.as_mut() {
+                            if let Some(rig) = self.rig.as_mut()
+                                && matches!(rig.session.phase, StagePhase::Running)
+                            {
                                 match rig.sim.change_punctured_wheels() {
                                     Ok(changed) => {
                                         let ev = rig.session.apply_spare_tyre_change(changed);
@@ -5160,6 +5517,12 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::KeyK => {
+                                let clutch_key = short_key_label(
+                                    self.input_mgr.binding_name(BindAction::Clutch),
+                                );
+                                let ign_key = short_key_label(
+                                    self.input_mgr.binding_name(BindAction::IgnitionStarter),
+                                );
                                 if let Some(rig) = self.rig.as_mut() {
                                     rig.manual_clutch = !rig.manual_clutch;
                                     let title = if rig.manual_clutch {
@@ -5167,11 +5530,15 @@ impl ViewerApp {
                                     } else {
                                         "AUTO CLUTCH ON"
                                     };
-                                    rig.session.show_notice(
-                                        title,
-                                        "[SHIFT] CLUTCH  [X] IGNITION  [1-6/0/`] H-SHIFTER",
-                                        BannerKind::Split,
-                                    );
+                                    if matches!(rig.session.phase, StagePhase::Running) {
+                                        rig.session.show_notice(
+                                            title,
+                                            format!(
+                                                "[{clutch_key}] CLUTCH  [{ign_key}] IGNITION  [1-6/0/`] H-SHIFTER"
+                                            ),
+                                            BannerKind::Split,
+                                        );
+                                    }
                                 }
                                 return false;
                             }
@@ -5332,9 +5699,15 @@ impl ApplicationHandler for ViewerApp {
         )
         .expect("init renderer");
 
-        let cfh_key = self.active_cfh_key_label();
         if let Some(rig) = &self.rig {
-            sync_renderer_to_sim(&mut renderer, rig, None, None, None, &cfh_key);
+            sync_renderer_to_sim(
+                &mut renderer,
+                rig,
+                None,
+                None,
+                None,
+                self.input_mgr.bindings(),
+            );
         }
         if self.menu.open {
             renderer.set_hud(None);
@@ -5450,6 +5823,12 @@ impl ApplicationHandler for ViewerApp {
                     self.last_cursor = None;
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.menu.open {
+                    let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                    self.handle_mouse_wheel_headless(delta, scale_factor);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let mx = position.x as f32;
                 let my = position.y as f32;
@@ -5471,10 +5850,12 @@ impl ApplicationHandler for ViewerApp {
                 }
                 if self.mouse_dragging && !self.is_driving_controls_active() {
                     if let Some((lx, ly)) = self.last_cursor {
-                        let dx = (position.x - lx) as f32;
-                        let dy = (position.y - ly) as f32;
-                        self.camera.yaw += dx * 0.004;
-                        self.camera.pitch = (self.camera.pitch - dy * 0.004).clamp(-1.45, 1.45);
+                        let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                        self.apply_free_cam_drag_delta(
+                            position.x - lx,
+                            position.y - ly,
+                            scale_factor,
+                        );
                     }
                     self.last_cursor = Some((position.x, position.y));
                 }
@@ -10242,6 +10623,7 @@ mod tests {
             mouse_dragging: false,
             last_cursor: None,
             mouse_pos: (0.0, 0.0),
+            menu_wheel_accum: 0.0,
             window_focused: true,
             pause_menu_open: false,
             pause_menu_selected: 0,
@@ -10251,6 +10633,7 @@ mod tests {
             prev_cam_eye: None,
             last_frame: now,
             last_title_update: now,
+            last_window_title: String::new(),
         }
     }
 
@@ -12861,8 +13244,13 @@ mod tests {
             assert_eq!(pause.items[2], format!("CALL FOR HELP ({expected_pen})"));
             assert!(!pause.items[2].contains("+5S"));
 
-            let cfh_key = app.active_cfh_key_label();
-            let hud = super::build_hud_state(app.rig.as_ref().unwrap(), None, None, None, &cfh_key);
+            let hud = super::build_hud_state(
+                app.rig.as_ref().unwrap(),
+                None,
+                None,
+                None,
+                app.input_mgr.bindings(),
+            );
             let prompt = rbr_render::format_off_track_cfh_prompt(
                 &hud.call_for_help_key_label,
                 hud.call_for_help_penalty_s,
@@ -13797,7 +14185,13 @@ mod tests {
         rig.sim.state.damage.engine_health = 0.05;
         rig.sim.state.stalled = true;
         rig.sim.state.hydrolocked = false;
-        let hud = super::build_hud_state(&rig, None, None, None, "F");
+        let hud = super::build_hud_state(
+            &rig,
+            None,
+            None,
+            None,
+            &rbr_formats::profile::ControlBindings::default(),
+        );
         assert_eq!(
             hud.mechanical_alert.as_deref(),
             Some("ENGINE DESTROYED - CANNOT RESTART")
@@ -14044,6 +14438,773 @@ mod tests {
                 "CFH reset must NOT emit phantom GearChanged event: {next_events:?}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cleanup_fast_s5v1_menu_garage_profile_conditions_paths_and_pacenote_reload() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_cleanup_s5v1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Item 6: replay_path_for_stage is collision-safe across punctuation/case differences.
+        let mut menu_only = super::LauncherMenu::new(
+            &tmp_dir,
+            tmp_dir.join("saves"),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        let p_dash = menu_only.replay_path_for_stage("Maps/track-1");
+        let p_under = menu_only.replay_path_for_stage("Maps/track_1");
+        let p_dot = menu_only.replay_path_for_stage("BTB/stage.a");
+        let p_hyp = menu_only.replay_path_for_stage("BTB/stage-a");
+        assert_ne!(p_dash, p_under, "punctuation-differing stage specs must not collide");
+        assert_ne!(p_dot, p_hyp, "dot vs hyphen stage specs must not collide");
+
+        // 2. Item 8: resolve_stage_base normalizes backslashes and guards Maps/ prefix.
+        let win_base = super::resolve_stage_base(&tmp_dir, r"Maps\missing_stage");
+        assert_eq!(
+            win_base,
+            tmp_dir.join("Maps/missing_stage"),
+            "Maps\\ prefix must normalize without doubling Maps/Maps/"
+        );
+        let mat_only = tmp_dir.join("custom_mat_stage.mat");
+        std::fs::write(&mat_only, b"").unwrap();
+        assert_eq!(
+            super::resolve_stage_base(&tmp_dir, "custom_mat_stage"),
+            tmp_dir.join("custom_mat_stage"),
+            ".mat-only stage must resolve directly"
+        );
+
+        // 3. Item 4: out-of-bounds condition_idx never panics across helper, overlay, or keys.
+        menu_only.condition_idx = 999;
+        assert_eq!(menu_only.current_condition(), "dry");
+        let ov = menu_only.to_overlay_state();
+        assert_eq!(ov.condition_label, "DRY");
+
+        // 4. Item 3: profile switch with uninstalled voice_pack / pacenote_style falls back to 0.
+        menu_only.voice_packs = vec![
+            rbr_formats::pacenote::VoicePackInfo {
+                id: "english/male/steve".to_string(),
+                label: "Steve (EN)".to_string(),
+                dir: tmp_dir.join("steve"),
+                clip_count: 100,
+            },
+            rbr_formats::pacenote::VoicePackInfo {
+                id: "french/male/jean".to_string(),
+                label: "Jean (FR)".to_string(),
+                dir: tmp_dir.join("jean"),
+                clip_count: 100,
+            },
+        ];
+        menu_only.pacenote_styles = vec!["Numeric".to_string(), "Descriptive".to_string()];
+        let prof_a = rbr_formats::profile::DriverProfile {
+            name: "Alpha".to_string(),
+            voice_pack: "french/male/jean".to_string(),
+            pacenote_style: "Descriptive".to_string(),
+            ..Default::default()
+        };
+        let prof_b = rbr_formats::profile::DriverProfile {
+            name: "Beta".to_string(),
+            voice_pack: "nonexistent/voice/pack".to_string(),
+            pacenote_style: "NonexistentStyle".to_string(),
+            ..Default::default()
+        };
+        menu_only.profiles = vec![prof_a, prof_b];
+        menu_only.selected_profile = 0;
+        menu_only.selected_voice_pack = 1;
+        menu_only.selected_style = 1;
+        menu_only.active_tab = rbr_render::MenuTab::Controls;
+        menu_only.selected_control_row = 13; // CAREER PROFILE
+        let _ = menu_only.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        assert_eq!(menu_only.selected_profile, 1);
+        assert_eq!(
+            menu_only.selected_voice_pack, 0,
+            "uninstalled profile voice_pack must fall back to index 0"
+        );
+        assert_eq!(
+            menu_only.selected_style, 0,
+            "uninstalled profile pacenote_style must fall back to index 0"
+        );
+
+        // 5. Item 5: empty car catalog reports "NO CARS AVAILABLE" on Rally, Hotseat, and School Enter.
+        menu_only.catalog.cars.clear();
+        menu_only.active_tab = rbr_render::MenuTab::Rally;
+        let _ = menu_only.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert_eq!(menu_only.status_message.as_deref(), Some("NO CARS AVAILABLE"));
+
+        menu_only.active_hotseat = Some(rbr_gameplay::HotseatSession::new_hotseat(
+            "Maps/track-41_O".to_string(),
+            "Loch Ard".to_string(),
+            "dry".to_string(),
+            vec!["P1".to_string(), "P2".to_string()],
+        ));
+        let _ = menu_only.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert_eq!(menu_only.status_message.as_deref(), Some("NO CARS AVAILABLE"));
+        menu_only.active_hotseat = None;
+
+        menu_only.active_tab = rbr_render::MenuTab::School;
+        let _ = menu_only.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert_eq!(menu_only.status_message.as_deref(), Some("NO CARS AVAILABLE"));
+
+        if root.is_dir() {
+            // 6. Item 1 & Item 7: ApplyLiveSetup preserves name & tyre_compound_idx;
+            //    ApplyLiveControls skips PaceNoteCatalog disk reload when voice/style unchanged.
+            let saves = tmp_dir.join("game_saves");
+            let mut cli = test_cli_args(root.clone());
+            cli.stage = Some("Maps/track-41_O".to_string());
+            cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+            cli.drive = true;
+            cli.no_countdown = true;
+            let (_scene, rig) = super::build_scene_and_rig(
+                &cli,
+                Some(("english/male/steve", "Numeric", 2.5)),
+            )
+            .expect("build rig with pacenote opts");
+            let mut app = make_headless_viewer_app(&root, saves, cli, rig, None);
+            // Select matching stage/car in menu so selected_setup_identity() matches active rig.
+            app.menu.selected_stage = app
+                .menu
+                .catalog
+                .stages
+                .iter()
+                .position(|s| s.spec.eq_ignore_ascii_case("Maps/track-41_O"))
+                .unwrap_or(0);
+            app.menu.selected_car = app
+                .menu
+                .catalog
+                .cars
+                .iter()
+                .position(|c| c.sgc_rel_path.eq_ignore_ascii_case("Cars/XSARA/XSARA.sgc"))
+                .unwrap_or(0);
+            assert!(app.menu.reload_setup_for_selected_car());
+
+            // Item 1: ApplyLiveSetup with custom name + tyre_compound_idx preserves both.
+            let mut custom_setup = app.menu.setup_doc.clone();
+            custom_setup.name = "MyCustomGravelSetup".to_string();
+            custom_setup.tyre_compound_idx = 2;
+            app.execute_menu_command_headless(super::MenuCommand::ApplyLiveSetup {
+                setup: Box::new(custom_setup),
+            });
+            assert_eq!(app.menu.setup_doc.name, "MyCustomGravelSetup");
+            assert_eq!(app.menu.setup_doc.tyre_compound_idx, 2);
+
+            // Item 7: FFB slider nudge with same voice_pack & style does NOT reload catalog.
+            assert_eq!(app.rig.as_ref().unwrap().pacenote_catalog_reloads, 0);
+            app.execute_menu_command_headless(super::MenuCommand::ApplyLiveControls {
+                filter: app.menu.input_filter,
+                ffb: rbr_physics::FfbSettings {
+                    gain: 1.15,
+                    ..app.menu.ffb_settings
+                },
+                bindings: Box::new(app.menu.bindings.clone()),
+                voice_pack: "english/male/steve".to_string(),
+                pacenote_style: "Numeric".to_string(),
+                pacenote_lead_s: 3.0,
+            });
+            assert_eq!(
+                app.rig.as_ref().unwrap().pacenote_catalog_reloads,
+                0,
+                "FFB/filter/lead nudge without voice/style change must skip disk catalog reload"
+            );
+            assert!((app.rig.as_ref().unwrap().sim.ffb_settings.gain - 1.15).abs() < 1e-5);
+
+            // Changing pacenote_style DOES reload PaceNoteCatalog once.
+            app.execute_menu_command_headless(super::MenuCommand::ApplyLiveControls {
+                filter: app.menu.input_filter,
+                ffb: app.menu.ffb_settings,
+                bindings: Box::new(app.menu.bindings.clone()),
+                voice_pack: "english/male/steve".to_string(),
+                pacenote_style: "Descriptive".to_string(),
+                pacenote_lead_s: 3.0,
+            });
+            assert_eq!(
+                app.rig.as_ref().unwrap().pacenote_catalog_reloads,
+                1,
+                "changing pacenote_style must trigger PaceNoteCatalog reload"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cleanup_fast_s5v2_mouse_wheel_retina_drag_steer_reset_bindings_and_ux() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{ElementState, MouseScrollDelta};
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_cleanup_s5v2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Item 14(a): menu_key_ui_sfx suppresses cursor/confirm/back SFX during awaiting_rebind.
+        for key in [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::KeyW,
+            KeyCode::Space,
+            KeyCode::Enter,
+            KeyCode::Escape,
+            KeyCode::Digit1,
+        ] {
+            assert!(
+                super::menu_key_ui_sfx(key, true).is_none(),
+                "awaiting_rebind must suppress UI SFX for {key:?}"
+            );
+            assert!(
+                super::menu_key_ui_sfx(key, false).is_some(),
+                "normal menu navigation must keep UI SFX for {key:?}"
+            );
+        }
+
+        let base_root = if root.is_dir() { root.clone() } else { tmp_dir.clone() };
+        let cli = test_cli_args(base_root.clone());
+        let mut app = make_headless_viewer_app(&base_root, tmp_dir.join("saves"), cli, None, None);
+
+        // 2. Item 9: MouseWheel scrolls Controls tab (28 rows) cleanly via LineDelta and PixelDelta.
+        app.menu.open = true;
+        app.menu.active_tab = rbr_render::MenuTab::Controls;
+        app.menu.selected_control_row = 0;
+        assert!(app.handle_mouse_wheel_headless(MouseScrollDelta::LineDelta(0.0, -3.0), 1.0));
+        assert_eq!(app.menu.selected_control_row, 3);
+        // PixelDelta scaled by 2x Retina: 48 px at 2x = 1 row down (negative y scrolls down).
+        assert!(app.handle_mouse_wheel_headless(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)),
+            2.0
+        ));
+        assert_eq!(app.menu.selected_control_row, 4);
+        // Scroll all the way down to row 27 (28-row Controls tab) and clamp cleanly.
+        for _ in 0..10 {
+            app.handle_mouse_wheel_headless(MouseScrollDelta::LineDelta(0.0, -5.0), 1.0);
+        }
+        assert_eq!(
+            app.menu.selected_control_row,
+            14 + rbr_formats::profile::BindAction::ALL.len() - 1
+        );
+        // Scroll up while awaiting_rebind is suppressed.
+        app.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Throttle);
+        assert!(!app.handle_mouse_wheel_headless(MouseScrollDelta::LineDelta(0.0, 2.0), 1.0));
+        app.menu.awaiting_rebind = None;
+
+        // Tab switch & SingleStage keyboard pane switch must clear stale `hovered_row` so
+        // `MouseWheel` does not snap `Cars` focus back to `Stages`.
+        app.menu.hovered_row = Some((rbr_render::MenuFocusPane::Stages, 2));
+        let _ = app.menu.handle_key(KeyCode::Digit1, false);
+        assert_eq!(app.menu.active_tab, rbr_render::MenuTab::SingleStage);
+        assert!(
+            app.menu.hovered_row.is_none(),
+            "switching tabs must clear stale hovered_row"
+        );
+        app.menu.hovered_row = Some((rbr_render::MenuFocusPane::Stages, 0));
+        let _ = app.menu.handle_key(KeyCode::ArrowRight, false);
+        assert_eq!(app.menu.focus, rbr_render::MenuFocusPane::Cars);
+        assert!(
+            app.menu.hovered_row.is_none(),
+            "SingleStage keyboard pane switch must clear stale hovered_row"
+        );
+        let stage_before_wheel = app.menu.selected_stage;
+        let car_before_wheel = app.menu.selected_car;
+        if app.menu.catalog.cars.len() > 1 {
+            app.menu.selected_car = 0;
+            assert!(app.handle_mouse_wheel_headless(MouseScrollDelta::LineDelta(0.0, -1.0), 1.0));
+            assert_eq!(
+                app.menu.focus,
+                rbr_render::MenuFocusPane::Cars,
+                "MouseWheel must keep Cars focus after keyboard pane switch"
+            );
+            assert_eq!(app.menu.selected_car, 1);
+            assert_eq!(app.menu.selected_stage, stage_before_wheel);
+            app.menu.selected_car = car_before_wheel;
+        }
+
+        // 3. Item 10: FreeFly mouse-drag yaw/pitch scaled by 1.0 / scale_factor matches 1x vs 2x.
+        app.camera.yaw = 0.0;
+        app.camera.pitch = 0.0;
+        app.apply_free_cam_drag_delta(100.0, 50.0, 1.0);
+        let (yaw_1x, pitch_1x) = (app.camera.yaw, app.camera.pitch);
+        app.camera.yaw = 0.0;
+        app.camera.pitch = 0.0;
+        app.apply_free_cam_drag_delta(200.0, 100.0, 2.0);
+        assert!((app.camera.yaw - yaw_1x).abs() < 1e-6);
+        assert!((app.camera.pitch - pitch_1x).abs() < 1e-6);
+
+        // 4. Item 14(b): opening menu via Tab resets mouse_dragging and last_cursor.
+        app.menu.open = false;
+        app.mouse_dragging = true;
+        app.last_cursor = Some((320.0, 240.0));
+        app.handle_key_input_headless(KeyCode::Tab, ElementState::Pressed, false);
+        assert!(app.menu.open);
+        assert!(!app.mouse_dragging);
+        assert!(app.last_cursor.is_none());
+
+        if root.is_dir() {
+            let mut drive_cli = test_cli_args(root.clone());
+            drive_cli.stage = Some("Maps/track-41_O".to_string());
+            drive_cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+            drive_cli.drive = true;
+            drive_cli.no_countdown = true;
+            let (_scene, rig) = super::build_scene_and_rig(&drive_cli, None).expect("build rig");
+            let mut drive_app =
+                make_headless_viewer_app(&root, tmp_dir.join("saves_drive"), drive_cli, rig, None);
+
+            // Item 12: trigger_full_restart zeroes both kb_steer_state and pad_steer_state.
+            drive_app.input_mgr.set_steer_states(0.9, -0.6);
+            drive_app.trigger_full_restart();
+            assert_eq!(drive_app.input_mgr.steer_states(), (0.0, 0.0));
+
+            // Item 14(b): opening pause menu via Esc resets mouse_dragging / last_cursor.
+            drive_app.mouse_dragging = true;
+            drive_app.last_cursor = Some((100.0, 100.0));
+            drive_app.handle_key_input_headless(KeyCode::Escape, ElementState::Pressed, false);
+            assert!(drive_app.pause_menu_open);
+            assert!(!drive_app.mouse_dragging);
+            assert!(drive_app.last_cursor.is_none());
+            drive_app.pause_menu_open = false;
+
+            // Item 14(c): CFH above 1.5 m/s shows a HUD warning notice instead of failing silently.
+            {
+                let r = drive_app.rig.as_mut().unwrap();
+                r.session.banner = None;
+                r.sim.state.linear_vel_phys = glam::Vec3::new(0.0, -12.0, 0.0);
+            }
+            drive_app.trigger_call_for_help();
+            let cfh_banner = drive_app
+                .rig
+                .as_ref()
+                .unwrap()
+                .session
+                .banner
+                .as_ref()
+                .expect("rejected high-speed CFH must show warning banner");
+            assert_eq!(cfh_banner.title, "CALL FOR HELP");
+            assert!(cfh_banner.subtitle.contains("STOP"));
+
+            // Item 13: HUD mechanical alerts ([P]/[X]/[SHIFT]) reflect active ControlBindings.
+            let mut custom_binds = rbr_formats::profile::ControlBindings::default();
+            custom_binds.set(rbr_formats::profile::BindAction::SpareTyre, "KeyY");
+            custom_binds.set(rbr_formats::profile::BindAction::IgnitionStarter, "KeyU");
+            custom_binds.set(rbr_formats::profile::BindAction::Clutch, "KeyJ");
+            drive_app.input_mgr.set_bindings(custom_binds.clone());
+            {
+                let r = drive_app.rig.as_mut().unwrap();
+                r.sim.state.any_puncture = true;
+                r.sim.state.wheels[0].puncture_state = rbr_physics::TyrePunctureState::Flat;
+                r.sim.state.spare_wheels_remaining = 1;
+            }
+            let hud_punc = super::build_hud_state(
+                drive_app.rig.as_ref().unwrap(),
+                None,
+                None,
+                None,
+                &custom_binds,
+            );
+            assert!(
+                hud_punc
+                    .mechanical_alert
+                    .as_deref()
+                    .is_some_and(|m| m.contains("[Y]") && !m.contains("[P]")),
+                "puncture alert must use bound SpareTyre key [Y], got {:?}",
+                hud_punc.mechanical_alert
+            );
+            {
+                let r = drive_app.rig.as_mut().unwrap();
+                r.sim.state.any_puncture = false;
+                r.sim.state.wheels[0].puncture_state = rbr_physics::TyrePunctureState::Intact;
+                r.sim.state.stalled = true;
+            }
+            let hud_stall = super::build_hud_state(
+                drive_app.rig.as_ref().unwrap(),
+                None,
+                None,
+                None,
+                &custom_binds,
+            );
+            assert!(
+                hud_stall
+                    .mechanical_alert
+                    .as_deref()
+                    .is_some_and(|m| m.contains("[U]") && !m.contains("[X]")),
+                "stalled alert must use bound IgnitionStarter key [U], got {:?}",
+                hud_stall.mechanical_alert
+            );
+            drive_app.handle_key_input_headless(KeyCode::KeyK, ElementState::Pressed, false);
+            let clutch_notice = drive_app
+                .rig
+                .as_ref()
+                .unwrap()
+                .session
+                .banner
+                .as_ref()
+                .expect("KeyK must show clutch notice");
+            assert!(
+                clutch_notice.subtitle.contains("[J]") && clutch_notice.subtitle.contains("[U]"),
+                "manual clutch notice must use active Clutch/Ignition bindings, got '{}'",
+                clutch_notice.subtitle
+            );
+
+            // Item 13: Replay camera toggle honors BindAction::CycleCamera with KeyC fallback when unbound.
+            let rec = rbr_formats::replay::ReplayRecording {
+                header: rbr_formats::replay::ReplayHeader {
+                    stage_spec: "Maps/track-41_O".to_string(),
+                    car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                    physics_pack: "XSARA".to_string(),
+                    stage_time_s: 1.0,
+                    penalties_s: 0.0,
+                    sample_hz: 30.0,
+                },
+                frames: vec![rbr_formats::replay::ReplayFrame {
+                    time_s: 0.0,
+                    car_origin_phys: [0.0; 3],
+                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    speed_kmh: 50.0,
+                    engine_rpm: 4000.0,
+                    gear_idx: 3,
+                    surface_id: 0,
+                    flags: 0,
+                    throttle: 0.5,
+                    brake: 0.0,
+                    steer: 0.0,
+                    handbrake: 0.0,
+                    wheel_steer: [0.0; 4],
+                    wheel_spin: [0.0; 4],
+                    wheel_jounce: [0.0; 4],
+                }],
+            };
+            let mut rcli = test_cli_args(root.clone());
+            rcli.no_audio = true;
+            let (_rscene, rrig) =
+                super::build_replay_scene_from_recording(&rcli, rec, "cam_test", "dry")
+                    .expect("build replay");
+            let mut rapp =
+                make_headless_viewer_app(&root, tmp_dir.join("saves_rpl"), rcli, None, Some(rrig));
+            let mut rebind_cam = rbr_formats::profile::ControlBindings::default();
+            rebind_cam.set(rbr_formats::profile::BindAction::CycleCamera, "KeyV");
+            rapp.input_mgr.set_bindings(rebind_cam);
+            let cam0 = rapp.replay_rig.as_ref().unwrap().cam_mode;
+            rapp.handle_key_input_headless(KeyCode::KeyC, ElementState::Pressed, false);
+            assert_eq!(
+                rapp.replay_rig.as_ref().unwrap().cam_mode,
+                cam0,
+                "KeyC must not cycle replay camera while CycleCamera is rebound to KeyV"
+            );
+            rapp.handle_key_input_headless(KeyCode::KeyV, ElementState::Pressed, false);
+            let cam1 = rapp.replay_rig.as_ref().unwrap().cam_mode;
+            assert_ne!(cam1, cam0, "rebound CycleCamera (KeyV) must cycle replay camera");
+            // Unbound CycleCamera falls back to KeyC.
+            let mut unbound_cam = rbr_formats::profile::ControlBindings::default();
+            unbound_cam.set(rbr_formats::profile::BindAction::CycleCamera, "");
+            rapp.input_mgr.set_bindings(unbound_cam);
+            rapp.handle_key_input_headless(KeyCode::KeyC, ElementState::Pressed, false);
+            assert_ne!(
+                rapp.replay_rig.as_ref().unwrap().cam_mode,
+                cam1,
+                "unbound CycleCamera must fall back to KeyC in replay mode"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cleanup_fast_s5v3_cli_replay_marshals_banners_cadence_panels_and_rpl_fallbacks() {
+        use winit::event::ElementState;
+        use winit::keyboard::KeyCode;
+
+        // 1. Item 15: CLI rejects non-finite / <= 0 --drive-test and leading flags without <game_root>.
+        for bad in ["NaN", "inf", "-inf", "0", "-0.0", "-3.5"] {
+            assert!(
+                super::parse_args_from(["game_root", "--drive-test", bad]).is_err(),
+                "--drive-test {bad} must be rejected"
+            );
+        }
+        assert!(
+            super::parse_args_from(["--menu"]).is_err(),
+            "leading --menu without <game_root> must return usage error"
+        );
+        assert!(
+            super::parse_args_from(["--stage", "Maps/track-10_O"]).is_err(),
+            "leading --stage without <game_root> must return usage error"
+        );
+        assert!(super::parse_args_from(["--list-inputs"]).is_ok());
+        let ok_cli = super::parse_args_from(["game_root", "--drive-test", "2.5"]).unwrap();
+        assert_eq!(ok_cli.drive_test_secs, Some(2.5));
+
+        // 2. Item 19: --drive-test session cadence eliminates step-0 13.3 ms offset and sums exactly.
+        assert_eq!(super::drive_test_session_step_dt(0, 300), None);
+        assert_eq!(super::drive_test_session_step_dt(3, 300), None);
+        assert!((super::drive_test_session_step_dt(4, 300).unwrap() - rbr_physics::FIXED_DT * 5.0).abs() < 1e-7);
+        for total_steps in [1usize, 3, 5, 33, 300] {
+            let sum: f32 = (0..total_steps)
+                .filter_map(|s| super::drive_test_session_step_dt(s, total_steps))
+                .sum();
+            let expected = total_steps as f32 * rbr_physics::FIXED_DT;
+            assert!(
+                (sum - expected).abs() < 1e-5,
+                "total_steps={total_steps}: cadence dt sum {sum} != expected {expected}"
+            );
+        }
+
+        // 3. Item 20: multi-panel same-frame detach returns ALL newly detached panels.
+        let mut prev = [false; 7];
+        let now = [true, false, true, false, false, true, false];
+        let (list, cnt) = super::take_newly_detached_panels(&now, &mut prev);
+        assert_eq!(&list[..cnt], &[0, 2, 5]);
+        assert_eq!(prev, now);
+        let (_list2, cnt2) = super::take_newly_detached_panels(&now, &mut prev);
+        assert_eq!(cnt2, 0, "already detached panels must not re-fire SFX");
+
+        // 4. Item 22(b): uncataloged stage-<id> fallback formats _M for 71..=89 and _O otherwise.
+        let empty_cat = rbr_formats::catalog::GameCatalog::default();
+        assert_eq!(super::resolve_stage_spec_for_id(&empty_cat, 71), "Maps/track-71_M");
+        assert_eq!(super::resolve_stage_spec_for_id(&empty_cat, 88), "Maps/track-88_M");
+        assert_eq!(super::resolve_stage_spec_for_id(&empty_cat, 89), "Maps/track-89_M");
+        assert_eq!(super::resolve_stage_spec_for_id(&empty_cat, 41), "Maps/track-41_O");
+        assert_eq!(super::resolve_stage_spec_for_id(&empty_cat, 10), "Maps/track-10_O");
+
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_cleanup_s5v3_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 5. Item 17: car-only preview (`cli.stage.is_none()`) skips spawn_stage_start_marshals.
+        let mut car_only_cli = test_cli_args(root.clone());
+        car_only_cli.stage = None;
+        car_only_cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        let (car_scene, car_rig) =
+            super::build_scene_and_rig(&car_only_cli, None).expect("build car-only scene");
+        assert!(car_rig.is_none());
+        assert!(
+            car_scene.animated_characters.iter().all(|c| matches!(
+                c.behavior,
+                rbr_render::scene::CharacterBehaviorKind::InteriorDriver
+                    | rbr_render::scene::CharacterBehaviorKind::InteriorCoDriver
+            )),
+            "car-only preview must not spawn trackside start marshals/spectators, got {:?}",
+            car_scene
+                .animated_characters
+                .iter()
+                .map(|c| (&c.name, c.behavior))
+                .collect::<Vec<_>>()
+        );
+
+        // 6. Item 18: pressing SpareTyre (P) during Countdown or Finished must NOT overwrite banner.
+        let mut cd_cli = test_cli_args(root.clone());
+        cd_cli.stage = Some("Maps/track-41_O".to_string());
+        cd_cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cd_cli.drive = true;
+        cd_cli.no_countdown = false;
+        let (_s, cd_rig) = super::build_scene_and_rig(&cd_cli, None).expect("build countdown rig");
+        let mut cd_app =
+            make_headless_viewer_app(&root, tmp_dir.join("saves_cd"), cd_cli, cd_rig, None);
+        assert!(matches!(
+            cd_app.rig.as_ref().unwrap().session.phase,
+            rbr_gameplay::StagePhase::Countdown { .. }
+        ));
+        let orig_cd_title = cd_app
+            .rig
+            .as_ref()
+            .unwrap()
+            .session
+            .banner
+            .as_ref()
+            .map(|b| b.title.clone());
+        cd_app.handle_key_input_headless(KeyCode::KeyP, ElementState::Pressed, false);
+        assert_eq!(
+            cd_app
+                .rig
+                .as_ref()
+                .unwrap()
+                .session
+                .banner
+                .as_ref()
+                .map(|b| b.title.clone()),
+            orig_cd_title,
+            "SpareTyre during Countdown must not overwrite Countdown banner"
+        );
+        // Transition to Finished and press P -> Finish banner must stay intact.
+        {
+            let r = cd_app.rig.as_mut().unwrap();
+            r.session.phase = rbr_gameplay::StagePhase::Running;
+            let _ = r.session.finish_now();
+        }
+        let orig_fin_title = cd_app
+            .rig
+            .as_ref()
+            .unwrap()
+            .session
+            .banner
+            .as_ref()
+            .map(|b| b.title.clone());
+        cd_app.handle_key_input_headless(KeyCode::KeyP, ElementState::Pressed, false);
+        assert_eq!(
+            cd_app
+                .rig
+                .as_ref()
+                .unwrap()
+                .session
+                .banner
+                .as_ref()
+                .map(|b| b.title.clone()),
+            orig_fin_title,
+            "SpareTyre during Finished must not overwrite Finish banner"
+        );
+
+        // 7. Items 16 & 21: --replay --screenshot skips unused headless AudioEngine;
+        //    empty interactive replay shows clear EMPTY REPLAY banner & title;
+        //    non-empty replay updates window title instead of staying frozen on previous driven stage.
+        let empty_rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-41_O".to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                physics_pack: "XSARA".to_string(),
+                stage_time_s: 0.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+            },
+            frames: Vec::new(),
+        };
+        let mut shot_cli = test_cli_args(root.clone());
+        shot_cli.no_audio = false;
+        shot_cli.screenshot = Some(tmp_dir.join("shot.png"));
+        let (_es, empty_rrig) = super::build_replay_scene_from_recording(
+            &shot_cli,
+            empty_rec,
+            "empty_test",
+            "dry",
+        )
+        .expect("build empty replay");
+        assert!(
+            empty_rrig.audio.is_none(),
+            "--replay --screenshot must skip creating unused headless AudioEngine"
+        );
+        let empty_hud = super::build_empty_replay_hud_state(&empty_rrig);
+        assert_eq!(
+            empty_hud.banner.as_ref().map(|b| b.title.as_str()),
+            Some("EMPTY REPLAY")
+        );
+        let mut eapp = make_headless_viewer_app(
+            &root,
+            tmp_dir.join("saves_empty"),
+            shot_cli,
+            None,
+            Some(empty_rrig),
+        );
+        eapp.last_window_title = "RBR Native | OldDrivenCar | 01:23.45".to_string();
+        eapp.update_frame(1.0 / 60.0);
+        assert!(
+            eapp.last_window_title.contains("EMPTY REPLAY"),
+            "empty interactive replay must update title, got '{}'",
+            eapp.last_window_title
+        );
+        assert_eq!(
+            eapp.menu.status_message.as_deref(),
+            Some("EMPTY REPLAY RECORDING (0 FRAMES)")
+        );
+
+        // Non-empty replay updates window title away from prior driven stage telemetry.
+        let non_empty_rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-41_O".to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                physics_pack: "XSARA".to_string(),
+                stage_time_s: 5.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+            },
+            frames: vec![rbr_formats::replay::ReplayFrame {
+                time_s: 0.0,
+                car_origin_phys: [0.0; 3],
+                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                speed_kmh: 95.0,
+                engine_rpm: 6100.0,
+                gear_idx: 4,
+                surface_id: 0,
+                flags: 0,
+                throttle: 0.8,
+                brake: 0.0,
+                steer: 0.0,
+                handbrake: 0.0,
+                wheel_steer: [0.0; 4],
+                wheel_spin: [0.0; 4],
+                wheel_jounce: [0.0; 4],
+            }],
+        };
+        let mut live_rcli = test_cli_args(root.clone());
+        live_rcli.no_audio = true;
+        let mut rapp =
+            make_headless_viewer_app(&root, tmp_dir.join("saves_title"), live_rcli, None, None);
+        rapp.last_window_title = "RBR Native | OldDrivenCar | 02:11.00 | 140 km/h".to_string();
+        rapp.execute_menu_command_headless(super::MenuCommand::LaunchReplayRecording {
+            recording: Box::new(non_empty_rec),
+            label: "title_test".to_string(),
+        });
+        assert!(
+            rapp.last_window_title.contains("REPLAY:")
+                && rapp.last_window_title.contains("95 km/h")
+                && rapp.last_window_title.contains("G3")
+                && !rapp.last_window_title.contains("OldDrivenCar"),
+            "LaunchReplayRecording must immediately replace prior driven stage title, got '{}'",
+            rapp.last_window_title
+        );
+        // Quarter-step replay speed (0.25x) must format as "0.25X" / "0.25x" (never "0.2X" / "0.2x").
+        {
+            let rrig = rapp.replay_rig.as_mut().unwrap();
+            rrig.player.speed_scale = 0.25;
+            let pose = rrig.player.sample_at(0.0).expect("pose");
+            let hud_q = super::build_replay_hud_state(rrig, &pose);
+            assert_eq!(hud_q.penalty_text.as_deref(), Some("0.25X"));
+            let title_q = super::format_replay_window_title(rrig, Some(&pose));
+            assert!(
+                title_q.contains("(0.25x PLAY)"),
+                "0.25x replay title must display 0.25x, got '{title_q}'"
+            );
+            rrig.player.speed_scale = 0.5;
+            let hud_h = super::build_replay_hud_state(rrig, &pose);
+            assert_eq!(hud_h.penalty_text.as_deref(), Some("0.5X"));
+            assert!(super::format_replay_window_title(rrig, Some(&pose)).contains("(0.5x PLAY)"));
+        }
+
+        // 8. Item 22(a): resimulate_rpl_to_recording normalizes bare folder `--car XSARA`.
+        let mut rpl_rec = rbr_formats::replay::RplInputRecorder::new();
+        for _ in 0..15 {
+            rpl_rec.push_frame(
+                rbr_formats::replay::RplControlFrame {
+                    throttle: 0.6,
+                    ..rbr_formats::replay::RplControlFrame::default()
+                },
+                [0.0, 0.0, 0.0],
+            );
+        }
+        let rpl = rpl_rec.finish("Loch Ard", 41, 0, 0, 0, 300, None);
+        let mut bare_car_cli = test_cli_args(root.clone());
+        bare_car_cli.stage = Some("Maps/track-41_O".to_string());
+        bare_car_cli.car = Some("XSARA".to_string());
+        let resim = super::resimulate_rpl_to_recording(&bare_car_cli, &rpl, "bare_car")
+            .expect("bare folder --car XSARA must normalize and resimulate cleanly");
+        assert!(
+            resim.header.car_path.to_ascii_lowercase().ends_with("xsara.sgc"),
+            "resimulate_rpl_to_recording must store normalized .sgc path, got '{}'",
+            resim.header.car_path
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
