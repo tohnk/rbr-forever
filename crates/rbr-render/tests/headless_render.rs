@@ -1483,6 +1483,8 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         steer: 0.28,
         ffb_output: 0.42,
         off_track: false,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
         camera_label: "COCKPIT".to_string(),
         input_label: "KB".to_string(),
         audio_label: "FMOD".to_string(),
@@ -1734,6 +1736,8 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         steer: 0.0,
         ffb_output: 0.0,
         off_track: false,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
         camera_label: "CHASE".to_string(),
         input_label: "KB".to_string(),
         audio_label: "LIVE".to_string(),
@@ -1759,7 +1763,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         items: vec![
             "RESUME STAGE".to_string(),
             "RESTART STAGE".to_string(),
-            "CALL FOR HELP (+5S)".to_string(),
+            "CALL FOR HELP (+10S)".to_string(),
             "CONTROLS & KEYBINDINGS".to_string(),
             "STAGE & CAR LAUNCHER".to_string(),
             "RETIRE / EXIT".to_string(),
@@ -1808,5 +1812,267 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
     assert!(
         pause_vs_results > 5_000,
         "PauseMenuOverlay and PostStageResultsOverlay must be visually distinct (diff={pause_vs_results}px)"
+    );
+}
+
+#[test]
+fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
+    use rbr_render::{
+        HudBannerDisplay, HudBannerKind, HudDashMode, HudNoteDirection, HudNoteSeverity,
+        HudPacenoteDisplay, HudState, HudWarnings, MenuDetailLine, MenuFocusPane, MenuOverlayState,
+        MenuPanelRow, MenuPanelView, MenuTab, MenuTone, PostStageResultsOverlay,
+    };
+
+    let scene = SceneData::new();
+    let mut renderer = Renderer::new_headless(&scene).expect("init headless renderer");
+    let cam = Camera::look_at(Vec3::new(0.0, 2.0, -5.0), Vec3::ZERO, 60.0);
+
+    let left_rows: Vec<MenuPanelRow> = (0..15)
+        .map(|i| MenuPanelRow {
+            label: format!("SS{:02} HARWOOD FOREST LONG STAGE DESCRIPTION LINE", i + 1),
+            value_text: format!("GRAVEL | 6.1 KM | PB 03:{:02}.45", 10 + i),
+            badge: Some("DRY".to_string()),
+            badge_tone: MenuTone::Accent,
+            bar_01: Some(0.5),
+            checked: Some(i % 2 == 0),
+        })
+        .collect();
+    let right_lines: Vec<MenuDetailLine> = (0..12)
+        .map(|i| MenuDetailLine {
+            left: format!("SPEC ROW {:02}", i + 1),
+            right: format!("DETAILED METADATA VALUE {:02}", i + 1),
+            tone: MenuTone::Normal,
+        })
+        .collect();
+    let menu = MenuOverlayState {
+        active_tab: MenuTab::Rally,
+        stages: Vec::new(),
+        cars: Vec::new(),
+        selected_stage: 0,
+        selected_car: 0,
+        focus: MenuFocusPane::Stages,
+        condition_label: "DRY".to_string(),
+        countdown_enabled: true,
+        ghost_enabled: false,
+        has_pb_replay: false,
+        status_message: Some("LOAD FAILED: TEST STATUS FOOTER VISIBILITY".to_string()),
+        hovered_tab: None,
+        hovered_row: None,
+        panel: Some(MenuPanelView {
+            header_right: "PROFILE: MULLIGATAWNY | CHAMPIONSHIP".to_string(),
+            left_title: "SELECT RALLY STAGE (15 VISIBLE)".to_string(),
+            left_rows,
+            selected_row: 3,
+            right_title: "STAGE & VEHICLE SUMMARY".to_string(),
+            right_lines,
+            right_gauge: Some(("SERVICE CLOCK".to_string(), 0.75, MenuTone::Good)),
+            footer_summary: "RALLY 1 // 6 STAGES // CHAMPIONSHIP STANDINGS ACTIVE".to_string(),
+            footer_actions: "[ENTER] LAUNCH STAGE   [TAB] RESUME   [ESC] CLOSE".to_string(),
+        }),
+    };
+
+    let heavy_results_hud = HudState {
+        stage_name: "HARWOOD FOREST".to_string(),
+        surface_name: "GRAVEL".to_string(),
+        race_time_text: "02:44.18".to_string(),
+        penalty_text: Some("+10S PEN".to_string()),
+        progress_01: 1.0,
+        distance_remaining_m: 0.0,
+        distance_driven_m: 6100.0,
+        speed_kmh: 0.0,
+        engine_rpm: 1200.0,
+        redline_rpm: 7500.0,
+        turbo_boost_01: 0.0,
+        engine_temp_c: 94.0,
+        gear_label: "N".to_string(),
+        auto_shift: true,
+        throttle: 0.0,
+        brake: 0.0,
+        handbrake: 1.0,
+        steer: 0.0,
+        ffb_output: 0.0,
+        off_track: true,
+        call_for_help_penalty_s: 20.0,
+        call_for_help_key_label: "F".to_string(),
+        camera_label: "CHASE".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "FMOD".to_string(),
+        dash_mode: HudDashMode::Digidash,
+        warnings: HudWarnings::default(),
+        virtual_mirror_active: false,
+        digidash_layout: None,
+        minidash_layout: None,
+        mechanical_alert: Some("PUNCTURE [LF] - STOP & CHANGE TYRE".to_string()),
+        pacenote: Some(HudPacenoteDisplay {
+            short_code: "3L".to_string(),
+            label: "THREE LEFT TIGHTENS DON'T CUT".to_string(),
+            distance_ahead_m: 80.0,
+            next_gap_m: Some(50),
+            severity: HudNoteSeverity::Medium,
+            direction: HudNoteDirection::Left,
+        }),
+        banner: Some(HudBannerDisplay {
+            title: "STAGE FINISH".to_string(),
+            subtitle: "NEW PERSONAL BEST RECORDED".to_string(),
+            kind: HudBannerKind::Finish,
+        }),
+        pause_menu: None,
+        stage_results: Some(PostStageResultsOverlay {
+            title: "STAGE COMPLETE // CHAMPIONSHIP".to_string(),
+            stage_name: "HARWOOD FOREST".to_string(),
+            raw_time: "02:34.18".to_string(),
+            penalties: "+10.0S".to_string(),
+            total_time: "02:44.18".to_string(),
+            split1: "00:51.02".to_string(),
+            split2: "01:44.90".to_string(),
+            max_speed: "154 KM/H".to_string(),
+            standings_title: "OVERALL RALLY STANDINGS".to_string(),
+            standings_rows: (0..8)
+                .map(|i| {
+                    (
+                        format!("{:2}. DRIVER NAME {:02}", i + 1, i + 1),
+                        format!("02:{:02}.18", 44 + i),
+                        MenuTone::Normal,
+                    )
+                })
+                .collect(),
+            bulletins: vec![
+                "BULL_ACCIDENT: RIVAL RETIRED IN SECTOR TWO".to_string(),
+                "SERVICE PARK AVAILABLE NEXT LEG".to_string(),
+            ],
+            footer_hint: "[ENTER] CONTINUE TO MENU   [R] RESTART STAGE".to_string(),
+        }),
+    };
+
+    renderer.set_hud(None);
+    renderer.set_menu(Some(menu.clone()));
+    let frame_clean_menu = renderer
+        .render_to_rgba8(1920, 1080, &cam)
+        .expect("render clean 1080p menu");
+
+    // Simulate stale HUD left behind menu, then clearing HUD via `set_hud(None)`.
+    renderer.set_hud(Some(heavy_results_hud));
+    renderer.set_menu(Some(menu.clone()));
+    let _frame_stale_hud = renderer
+        .render_to_rgba8(1920, 1080, &cam)
+        .expect("render menu with stale hud");
+
+    renderer.set_hud(None);
+    renderer.set_menu(Some(menu));
+    let frame_after_clear = renderer
+        .render_to_rgba8(1920, 1080, &cam)
+        .expect("render 1080p menu after set_hud(None)");
+
+    assert_eq!(
+        count_diff_pixels(&frame_clean_menu, &frame_after_clear, 0),
+        0,
+        "clearing HUD behind Launcher Menu must match clean menu render pixel-for-pixel at 1080p"
+    );
+    // Confirm the bottom footer/status strip actually rendered bright text glyphs.
+    let footer_bright_px = (960..1080)
+        .flat_map(|y| (0..1920).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let idx = (y * 1920 + x) * 4;
+            let r = frame_after_clear[idx];
+            let g = frame_after_clear[idx + 1];
+            let b = frame_after_clear[idx + 2];
+            r > 150 || g > 150 || b > 150
+        })
+        .count();
+    assert!(
+        footer_bright_px > 400,
+        "menu footer/status glyphs must render cleanly at 1080p without overflowing MAX_HUD_QUADS (bright_px={footer_bright_px})"
+    );
+}
+
+#[test]
+fn batch2_rh5_clear_effects_resets_triggered_characters_and_break_skid_anchors_stops_jump_bridge() {
+    use rbr_render::{EffectSurfaceKind, WheelEffectInput, spawn_stage_start_marshals};
+
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Maps/track-10_O.lbs").is_file() {
+        return;
+    }
+
+    let mut scene =
+        load_stage(&root, &StageLoadOptions::new("Maps/track-10_O")).expect("load track-10_O");
+    let mut car_opts = CarLoadOptions::new("Cars/XSARA/XSARA.sgc");
+    car_opts.dynamic_car = true;
+    load_car_into_scene(&root, &car_opts, &mut scene).expect("load XSARA");
+    let start_y = scene.start_pose.position.y;
+    let spawned = spawn_stage_start_marshals(&root, &mut scene, |_x, _z, y| {
+        if y.is_finite() { y } else { start_y }
+    });
+    assert!(spawned >= 1);
+
+    let mut renderer = Renderer::new_headless(&scene).expect("init renderer");
+    renderer.set_vehicle_pose(scene.car_initial_body_matrix, [0.0; 4], [0.0; 4], [0.0; 4]);
+    renderer.update_animated_characters(5.0);
+    assert!(
+        renderer.triggered_character_count() >= 1,
+        "nearby trackside character should trigger at t=5.0"
+    );
+
+    renderer.clear_effects();
+    assert_eq!(
+        renderer.triggered_character_count(),
+        0,
+        "clear_effects() must reset triggered_elapsed_s on all animated characters"
+    );
+    // After restart (`t = 0.1 < 5.0`), character must re-trigger cleanly instead of stalling.
+    renderer.update_animated_characters(0.1);
+    assert!(
+        renderer.triggered_character_count() >= 1,
+        "character must re-trigger at t=0.1 after clear_effects()"
+    );
+    renderer.reset_triggered_characters();
+    assert_eq!(renderer.triggered_character_count(), 0);
+
+    // Skidmark anchor break across a 2.5 m grounded teleport (CFH/spectator recovery).
+    let make_wheels = |z: f32| -> [WheelEffectInput; 4] {
+        std::array::from_fn(|i| {
+            let x = if i % 2 == 0 { -0.8 } else { 0.8 };
+            WheelEffectInput {
+                grounded: true,
+                contact_pos: Vec3::new(x, 0.0, z),
+                contact_normal: Vec3::Y,
+                spray_origin: Vec3::new(x, 0.2, z),
+                velocity: Vec3::new(0.0, 0.0, 22.0),
+                slip_ratio: 0.75,
+                slip_angle: 0.25,
+                normal_load: 4200.0,
+                tyre_width: 0.22,
+                surface: EffectSurfaceKind::Tarmac,
+                water_depth_m: 0.0,
+            }
+        })
+    };
+
+    renderer.update_effects(&make_wheels(0.0), 1.0 / 60.0);
+    renderer.update_effects(&make_wheels(1.0), 1.0 / 60.0);
+    renderer.update_effects(&make_wheels(2.0), 1.0 / 60.0);
+    let (skids_before_jump, _) = renderer.effect_counts();
+    assert!(
+        skids_before_jump >= 4,
+        "expected skidmark quads before jump, got {skids_before_jump}"
+    );
+
+    renderer.break_skid_anchors();
+    // Teleport 2.5 m (<= 4.0 m max ribbon threshold): must re-anchor without bridging across air.
+    renderer.update_effects(&make_wheels(4.5), 1.0 / 60.0);
+    let (skids_at_landing, _) = renderer.effect_counts();
+    assert_eq!(
+        skids_at_landing, skids_before_jump,
+        "break_skid_anchors() must prevent bridging a 2.5 m grounded jump"
+    );
+
+    // Subsequent continuous roll from the new anchor resumes normal skid emission.
+    renderer.update_effects(&make_wheels(5.5), 1.0 / 60.0);
+    let (skids_after_roll, _) = renderer.effect_counts();
+    assert!(
+        skids_after_roll > skids_at_landing,
+        "normal skidmarks must resume after re-anchoring (before={skids_at_landing}, after={skids_after_roll})"
     );
 }

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
-use gilrs::{Axis, Button, EventType, Gilrs};
+use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use rbr_formats::ini::{
     IniDoc, InputFilterConfig, InputSettings, parse_input_filter_ini, parse_input_ini,
 };
@@ -16,10 +16,83 @@ use rbr_formats::profile::{BindAction, ControlBindings};
 use rbr_physics::CarInputs;
 use winit::keyboard::KeyCode;
 
+/// Held driving actions tracked in `ViewerApp::keys_down` and polled continuously each frame.
+const HELD_BIND_ACTIONS: [BindAction; 7] = [
+    BindAction::Throttle,
+    BindAction::Brake,
+    BindAction::SteerLeft,
+    BindAction::SteerRight,
+    BindAction::Handbrake,
+    BindAction::Clutch,
+    BindAction::IgnitionStarter,
+];
+
 /// Formats a [`KeyCode`] to its canonical persisted binding name (`"KeyW"`, `"Space"`, etc.).
 #[must_use]
 pub fn key_code_name(code: KeyCode) -> String {
     format!("{code:?}")
+}
+
+/// Returns `true` for UI/OS keys that must never be bound to driving actions in Controls rebind.
+#[must_use]
+pub const fn is_reserved_rebind_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Escape
+            | KeyCode::Tab
+            | KeyCode::Enter
+            | KeyCode::SuperLeft
+            | KeyCode::SuperRight
+            | KeyCode::ContextMenu
+    )
+}
+
+/// Formats a persisted binding name (e.g. `"KeyF"`, `"Backslash"`, `"NumpadAdd"`) into a concise
+/// uppercase HUD keycap label (`"F"`, `"\\"`, `"NUM+"`).
+#[must_use]
+pub fn short_key_label(binding_name: &str) -> String {
+    let trimmed = binding_name.trim();
+    if trimmed.is_empty() {
+        return "UNBOUND".to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("Key")
+        && rest.len() == 1
+    {
+        return rest.to_ascii_uppercase();
+    }
+    if let Some(rest) = trimmed.strip_prefix("Digit")
+        && rest.len() == 1
+    {
+        return rest.to_string();
+    }
+    match trimmed {
+        "Space" => "SPACE".to_string(),
+        "ShiftLeft" => "LSHIFT".to_string(),
+        "ShiftRight" => "RSHIFT".to_string(),
+        "ControlLeft" => "LCTRL".to_string(),
+        "ControlRight" => "RCTRL".to_string(),
+        "AltLeft" => "LALT".to_string(),
+        "AltRight" => "RALT".to_string(),
+        "Backslash" | "IntlBackslash" => "\\".to_string(),
+        "Backspace" => "BKSP".to_string(),
+        "Backquote" => "`".to_string(),
+        "Minus" => "-".to_string(),
+        "Equal" => "=".to_string(),
+        "BracketLeft" => "[".to_string(),
+        "BracketRight" => "]".to_string(),
+        "Comma" => ",".to_string(),
+        "Period" => ".".to_string(),
+        "Slash" => "/".to_string(),
+        "Semicolon" => ";".to_string(),
+        "Quote" => "'".to_string(),
+        "NumpadAdd" => "NUM+".to_string(),
+        "NumpadSubtract" => "NUM-".to_string(),
+        "NumpadMultiply" => "NUM*".to_string(),
+        "NumpadDivide" => "NUM/".to_string(),
+        "NumpadDecimal" => "NUM.".to_string(),
+        "NumpadEnter" => "NUMENT".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
 }
 
 /// Parses a persisted key binding name back into a [`KeyCode`].
@@ -72,6 +145,14 @@ pub fn parse_key_code(name: &str) -> Option<KeyCode> {
         "Numpad7" => KeyCode::Numpad7,
         "Numpad8" => KeyCode::Numpad8,
         "Numpad9" => KeyCode::Numpad9,
+        "NumpadAdd" => KeyCode::NumpadAdd,
+        "NumpadSubtract" => KeyCode::NumpadSubtract,
+        "NumpadMultiply" => KeyCode::NumpadMultiply,
+        "NumpadDivide" => KeyCode::NumpadDivide,
+        "NumpadDecimal" => KeyCode::NumpadDecimal,
+        "NumpadComma" => KeyCode::NumpadComma,
+        "NumpadEqual" => KeyCode::NumpadEqual,
+        "NumpadEnter" => KeyCode::NumpadEnter,
         "ArrowUp" => KeyCode::ArrowUp,
         "ArrowDown" => KeyCode::ArrowDown,
         "ArrowLeft" => KeyCode::ArrowLeft,
@@ -88,11 +169,17 @@ pub fn parse_key_code(name: &str) -> Option<KeyCode> {
         "Equal" => KeyCode::Equal,
         "BracketLeft" => KeyCode::BracketLeft,
         "BracketRight" => KeyCode::BracketRight,
+        "Backslash" => KeyCode::Backslash,
+        "IntlBackslash" => KeyCode::IntlBackslash,
+        "Backspace" => KeyCode::Backspace,
         "Comma" => KeyCode::Comma,
         "Period" => KeyCode::Period,
         "Slash" => KeyCode::Slash,
         "Semicolon" => KeyCode::Semicolon,
         "Quote" => KeyCode::Quote,
+        "CapsLock" => KeyCode::CapsLock,
+        "ScrollLock" => KeyCode::ScrollLock,
+        "Pause" => KeyCode::Pause,
         "PageUp" => KeyCode::PageUp,
         "PageDown" => KeyCode::PageDown,
         "Home" => KeyCode::Home,
@@ -154,11 +241,234 @@ impl HShifterGateTracker {
         }
     }
 
-    /// Resets the tracker (e.g. when switching back to sequential/automatic mode).
+    /// Resets the tracker (e.g. when switching back to sequential/automatic mode or on shifter disconnect).
     pub fn reset(&mut self) {
         self.engaged = false;
         self.active_gate = None;
     }
+}
+
+/// Returns `true` when an HID device name identifies a standalone dedicated USB H-shifter
+/// (e.g. Thrustmaster TH8A/TH8S, SHH/SSH, Fanatec ClubSport Shifter, Logitech Driving Force
+/// Shifter adapter) rather than an integrated steering wheel (`G27`/`G29`/`G920`).
+#[must_use]
+pub(crate) fn is_dedicated_shifter_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("shifter")
+        || low.contains("th8")
+        || low.contains("shh")
+        || low.contains("ssh")
+        || low.contains("h-pattern")
+        || low.contains("gearbox")
+}
+
+/// Selects the primary driving controller (steering wheel / gamepad), skipping standalone
+/// dedicated USB H-shifters so an H-shifter enumerating first never steals steering/pedals.
+#[must_use]
+pub(crate) fn select_primary_device<Id: Copy, S: AsRef<str>>(
+    devices: impl IntoIterator<Item = (Id, S)>,
+) -> Option<(Id, S)> {
+    devices
+        .into_iter()
+        .find(|(_, name)| !is_dedicated_shifter_name(name.as_ref()))
+}
+
+/// Returns `true` if `ButtonPressed` events from `device_name` should trigger [`PadActions`]
+/// (skipping dedicated H-shifters whose gate switches collide with `North`/`West`/`Triggers`).
+#[must_use]
+pub(crate) fn routes_pad_actions(device_name: &str) -> bool {
+    !is_dedicated_shifter_name(device_name)
+}
+
+/// Resolves an analog pedal/trigger channel from optional button value (`0.0..=1.0`) and
+/// optional axis value (`-1.0..=+1.0`), avoiding any 50% dead hole at `axis == 0.0` and
+/// preserving full-press (`1.0`) under `invert == true`.
+#[must_use]
+pub(crate) fn resolve_pedal_input(btn: Option<f32>, axis: Option<f32>, invert: bool) -> f32 {
+    let mut out = 0.0f32;
+    if let Some(raw_btn) = btn
+        && raw_btn.is_finite()
+    {
+        let mut v = raw_btn.clamp(0.0, 1.0);
+        if invert {
+            v = 1.0 - v;
+        }
+        out = out.max(v);
+    }
+    if let Some(raw_axis) = axis
+        && raw_axis.is_finite()
+    {
+        let mut v = ((raw_axis + 1.0) * 0.5).clamp(0.0, 1.0);
+        if invert {
+            v = 1.0 - v;
+        }
+        out = out.max(v);
+    }
+    if out > 0.03 {
+        out.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FfbTargets {
+    strong_gain: f32,
+    weak_gain: f32,
+    active: bool,
+}
+
+fn compute_ffb_targets(ffb_output: f32, impact_impulse_ns: f32) -> FfbTargets {
+    let ffb_clean = if ffb_output.is_finite() { ffb_output } else { 0.0 };
+    let impact_clean = if impact_impulse_ns.is_finite() {
+        impact_impulse_ns.max(0.0)
+    } else {
+        0.0
+    };
+    let rack_mag = (ffb_clean.abs() * 0.85).clamp(0.0, 1.0);
+    let impact_mag = (impact_clean / 8_000.0).clamp(0.0, 1.0);
+    if rack_mag < 0.06 && impact_mag < 0.12 {
+        FfbTargets {
+            strong_gain: 0.0,
+            weak_gain: 0.0,
+            active: false,
+        }
+    } else {
+        FfbTargets {
+            strong_gain: impact_mag.max(rack_mag * 0.65).clamp(0.0, 1.0),
+            weak_gain: rack_mag.clamp(0.0, 1.0),
+            active: true,
+        }
+    }
+}
+
+trait FfbHandle {
+    fn set_gain(&self, gain: f32);
+    fn play(&self);
+    fn stop(&self);
+}
+
+impl FfbHandle for Effect {
+    fn set_gain(&self, gain: f32) {
+        let _ = Effect::set_gain(self, gain);
+    }
+
+    fn play(&self) {
+        let _ = Effect::play(self);
+    }
+
+    fn stop(&self) {
+        let _ = Effect::stop(self);
+    }
+}
+
+struct PersistentFfbEffects<Id, H> {
+    device_id: Id,
+    strong: H,
+    weak: H,
+    playing: bool,
+}
+
+impl<Id, H: FfbHandle> PersistentFfbEffects<Id, H> {
+    fn stop_motors(&mut self) {
+        if self.playing {
+            self.strong.set_gain(0.0);
+            self.weak.set_gain(0.0);
+            self.strong.stop();
+            self.weak.stop();
+            self.playing = false;
+        }
+    }
+}
+
+fn apply_ffb_step<Id, H, F>(
+    state: &mut Option<PersistentFfbEffects<Id, H>>,
+    active_device: Option<Id>,
+    ffb_output: f32,
+    impact_impulse_ns: f32,
+    mut create_pair: F,
+) where
+    Id: Copy + PartialEq,
+    H: FfbHandle,
+    F: FnMut(Id) -> Option<(H, H)>,
+{
+    let Some(id) = active_device else {
+        if let Some(mut old) = state.take() {
+            old.stop_motors();
+        }
+        return;
+    };
+
+    let targets = compute_ffb_targets(ffb_output, impact_impulse_ns);
+    if !targets.active {
+        if let Some(st) = state.as_mut() {
+            if st.device_id != id {
+                st.stop_motors();
+                *state = None;
+            } else {
+                st.stop_motors();
+            }
+        }
+        return;
+    }
+
+    let needs_create = state.as_ref().is_none_or(|st| st.device_id != id);
+    if needs_create {
+        if let Some(mut old) = state.take() {
+            old.stop_motors();
+        }
+        if let Some((strong, weak)) = create_pair(id) {
+            *state = Some(PersistentFfbEffects {
+                device_id: id,
+                strong,
+                weak,
+                playing: false,
+            });
+        }
+    }
+
+    if let Some(st) = state.as_mut() {
+        st.strong.set_gain(targets.strong_gain);
+        st.weak.set_gain(targets.weak_gain);
+        if !st.playing {
+            st.strong.play();
+            st.weak.play();
+            st.playing = true;
+        }
+    }
+}
+
+fn create_gilrs_ffb_pair(gilrs: &mut Gilrs, id: GamepadId) -> Option<(Effect, Effect)> {
+    let replay = Replay {
+        after: Ticks::from_ms(0),
+        play_for: Ticks::from_ms(1000),
+        with_delay: Ticks::from_ms(0),
+    };
+    let strong = EffectBuilder::new()
+        .add_effect(BaseEffect {
+            kind: BaseEffectType::Strong {
+                magnitude: u16::MAX,
+            },
+            scheduling: replay,
+            ..BaseEffect::default()
+        })
+        .repeat(Repeat::Infinitely)
+        .gamepads(&[id])
+        .finish(gilrs)
+        .ok()?;
+    let weak = EffectBuilder::new()
+        .add_effect(BaseEffect {
+            kind: BaseEffectType::Weak {
+                magnitude: u16::MAX,
+            },
+            scheduling: replay,
+            ..BaseEffect::default()
+        })
+        .repeat(Repeat::Infinitely)
+        .gamepads(&[id])
+        .finish(gilrs)
+        .ok()?;
+    Some((strong, weak))
 }
 
 /// Manages optional `gilrs` HID state and produces merged [`CarInputs`] each frame using RBR's
@@ -167,6 +477,7 @@ impl HShifterGateTracker {
 pub struct InputManager {
     gilrs: Option<Gilrs>,
     pub active_pad_name: Option<String>,
+    primary_pad_id: Option<GamepadId>,
     /// Loaded `PC_InputFilter.ini` steering filter channels (`STEER::BUTTON_DIGITAL`, `STEER::STICK`, `STEER::AXIS`).
     filter: InputFilterConfig,
     /// Loaded `input.ini` `[Settings]` axis inversion flags.
@@ -179,8 +490,12 @@ pub struct InputManager {
     pad_steer_state: f32,
     /// Continuous USB H-shifter gate state tracker (auto-returns to Neutral on release).
     hshifter: HShifterGateTracker,
-    /// Active force-feedback effect handle and update rate-limiter.
-    ff_effect: Option<Effect>,
+    /// Tracks whether the OS window currently has focus; when `false`, `gilrs` events are drained
+    /// without feeding live steering/pedals/buttons into the vehicle.
+    window_focused: bool,
+    /// Persistent Strong + Weak `Repeat::Infinitely` force-feedback effects per connected FF device
+    /// (updated via `set_gain`/`play`/`stop` without leaking `gilrs` `VecMap` effect IDs).
+    ff_state: Option<PersistentFfbEffects<GamepadId, Effect>>,
     last_ff_update: Instant,
 }
 
@@ -202,35 +517,41 @@ impl InputManager {
             return Self {
                 gilrs: None,
                 active_pad_name: None,
+                primary_pad_id: None,
                 filter,
                 settings,
                 bindings: ControlBindings::default(),
                 kb_steer_state: 0.0,
                 pad_steer_state: 0.0,
                 hshifter: HShifterGateTracker::default(),
-                ff_effect: None,
+                window_focused: true,
+                ff_state: None,
                 last_ff_update: now,
             };
         }
         match Gilrs::new() {
             Ok(gilrs) => {
-                let first_name = gilrs
-                    .gamepads()
-                    .find(|(_, gp)| gp.is_connected())
-                    .map(|(_, gp)| gp.name().to_string());
-                if let Some(name) = &first_name {
+                let first_primary = select_primary_device(
+                    gilrs
+                        .gamepads()
+                        .filter(|(_, gp)| gp.is_connected())
+                        .map(|(id, gp)| (id, gp.name().to_string())),
+                );
+                if let Some((_, name)) = &first_primary {
                     eprintln!("Input controller detected: {name}");
                 }
                 Self {
                     gilrs: Some(gilrs),
-                    active_pad_name: first_name,
+                    primary_pad_id: first_primary.as_ref().map(|(id, _)| *id),
+                    active_pad_name: first_primary.map(|(_, name)| name),
                     filter,
                     settings,
                     bindings: ControlBindings::default(),
                     kb_steer_state: 0.0,
                     pad_steer_state: 0.0,
                     hshifter: HShifterGateTracker::default(),
-                    ff_effect: None,
+                    window_focused: true,
+                    ff_state: None,
                     last_ff_update: now,
                 }
             }
@@ -239,13 +560,15 @@ impl InputManager {
                 Self {
                     gilrs: None,
                     active_pad_name: None,
+                    primary_pad_id: None,
                     filter,
                     settings,
                     bindings: ControlBindings::default(),
                     kb_steer_state: 0.0,
                     pad_steer_state: 0.0,
                     hshifter: HShifterGateTracker::default(),
-                    ff_effect: None,
+                    window_focused: true,
+                    ff_state: None,
                     last_ff_update: now,
                 }
             }
@@ -268,15 +591,47 @@ impl InputManager {
         self.bindings = bindings;
     }
 
+    /// Returns the currently persisted key name for `action` (empty string if unbound).
+    #[must_use]
+    pub fn binding_name(&self, action: BindAction) -> &str {
+        self.bindings.get(action)
+    }
+
     /// Returns whether `code` is currently bound to `action`.
     #[must_use]
     pub fn matches_action(&self, action: BindAction, code: KeyCode) -> bool {
-        parse_key_code(self.bindings.get(action)) == Some(code)
+        let name = self.bindings.get(action).trim();
+        !name.is_empty() && parse_key_code(name) == Some(code)
+    }
+
+    /// Returns whether `code` is bound to any continuous held driving action (`Throttle`, `Brake`,
+    /// `SteerLeft`, `SteerRight`, `Handbrake`, `Clutch`, or `IgnitionStarter`).
+    #[must_use]
+    pub fn is_bound_held_action(&self, code: KeyCode) -> bool {
+        HELD_BIND_ACTIONS
+            .iter()
+            .any(|&act| self.matches_action(act, code))
+    }
+
+    /// Returns whether `code` is explicitly bound to any [`BindAction`] (held or discrete).
+    #[must_use]
+    pub fn is_any_bound_action(&self, code: KeyCode) -> bool {
+        BindAction::ALL
+            .iter()
+            .any(|&act| self.matches_action(act, code))
+    }
+
+    /// Immediately silences active force-feedback motors without destroying persistent effect handles
+    /// (called on pause, menu open, replay switch, focus loss, minimized resize, and full restart).
+    pub fn stop_ffb(&mut self) {
+        if let Some(st) = self.ff_state.as_mut() {
+            st.stop_motors();
+        }
     }
 
     /// Drives connected force-feedback / rumble HID hardware from NGP 7.5 shaped steering FFB
-    /// output (`-1.0..=1.0`) and rigid-body impact impulses (N·s). Safely no-ops when no FF-capable
-    /// controller is connected.
+    /// output (`-1.0..=1.0`) and rigid-body impact impulses (N·s) using persistent Strong+Weak
+    /// `Repeat::Infinitely` effects updated via `set_gain`/`play`/`stop`.
     pub fn update_ffb(&mut self, ffb_output: f32, impact_impulse_ns: f32) {
         if self.last_ff_update.elapsed().as_millis() < 35 {
             return;
@@ -286,50 +641,83 @@ impl InputManager {
         let Some(gilrs) = self.gilrs.as_mut() else {
             return;
         };
-        let Some((id, _)) = gilrs
+        let active_ff_id = gilrs
             .gamepads()
-            .find(|(_, gp)| gp.is_connected() && gp.is_ff_supported())
-        else {
-            self.ff_effect = None;
+            .find(|(_, gp)| {
+                gp.is_connected()
+                    && gp.is_ff_supported()
+                    && !is_dedicated_shifter_name(gp.name())
+            })
+            .map(|(id, _)| id);
+
+        apply_ffb_step(
+            &mut self.ff_state,
+            active_ff_id,
+            ffb_output,
+            impact_impulse_ns,
+            |id| create_gilrs_ffb_pair(gilrs, id),
+        );
+    }
+
+    /// Tracks OS window focus so unfocused windows ignore global HID gamepad/wheel input.
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if !focused {
+            self.pad_steer_state = 0.0;
+            self.drain_events();
+        }
+    }
+
+    #[must_use]
+    pub const fn window_focused(&self) -> bool {
+        self.window_focused
+    }
+
+    /// Drains queued `gilrs` events while preserving hotplug connect/disconnect tracking and
+    /// discarding buffered `ButtonPressed` actions (called during pause, menu open, replay
+    /// playback, and while unfocused so stale presses never fire on resume).
+    pub fn drain_events(&mut self) {
+        let Some(gilrs) = self.gilrs.as_mut() else {
             return;
         };
-
-        let rack_mag = (ffb_output.abs() * 0.85).clamp(0.0, 1.0);
-        let impact_mag = (impact_impulse_ns / 8_000.0).clamp(0.0, 1.0);
-        if rack_mag < 0.06 && impact_mag < 0.12 {
-            if let Some(eff) = self.ff_effect.take() {
-                let _ = eff.stop();
+        while let Some(ev) = gilrs.next_event() {
+            match ev.event {
+                EventType::Connected => {
+                    let name = gilrs.gamepad(ev.id).name().to_string();
+                    eprintln!("Controller connected: {name}");
+                    if !is_dedicated_shifter_name(&name) && self.primary_pad_id.is_none() {
+                        self.primary_pad_id = Some(ev.id);
+                        self.active_pad_name = Some(name);
+                    }
+                }
+                EventType::Disconnected => {
+                    let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
+                    if is_dedicated_shifter_name(&disconnected_name) {
+                        self.hshifter.reset();
+                    }
+                    if self.primary_pad_id == Some(ev.id) {
+                        self.pad_steer_state = 0.0;
+                        self.primary_pad_id = None;
+                    }
+                    if self.ff_state.as_ref().is_some_and(|st| st.device_id == ev.id)
+                        && let Some(mut old) = self.ff_state.take()
+                    {
+                        old.stop_motors();
+                    }
+                    let next_primary = select_primary_device(
+                        gilrs
+                            .gamepads()
+                            .filter(|(_, gp)| gp.is_connected())
+                            .map(|(id, gp)| (id, gp.name().to_string())),
+                    );
+                    self.primary_pad_id = next_primary.as_ref().map(|(id, _)| *id);
+                    self.active_pad_name = next_primary.map(|(_, name)| name);
+                    if self.primary_pad_id.is_none() {
+                        self.pad_steer_state = 0.0;
+                    }
+                }
+                _ => {}
             }
-            return;
-        }
-
-        let strong = ((impact_mag.max(rack_mag * 0.65)) * f32::from(u16::MAX)) as u16;
-        let weak = (rack_mag * f32::from(u16::MAX)) as u16;
-        let duration = Ticks::from_ms(80);
-        let replay = Replay {
-            play_for: duration,
-            ..Replay::default()
-        };
-        if let Some(old) = self.ff_effect.take() {
-            let _ = old.stop();
-        }
-        if let Ok(eff) = EffectBuilder::new()
-            .add_effect(BaseEffect {
-                kind: BaseEffectType::Strong { magnitude: strong },
-                scheduling: replay,
-                ..BaseEffect::default()
-            })
-            .add_effect(BaseEffect {
-                kind: BaseEffectType::Weak { magnitude: weak },
-                scheduling: replay,
-                ..BaseEffect::default()
-            })
-            .repeat(Repeat::For(duration))
-            .gamepads(&[id])
-            .finish(gilrs)
-        {
-            let _ = eff.play();
-            self.ff_effect = Some(eff);
         }
     }
 
@@ -370,38 +758,82 @@ impl InputManager {
         let mut pad_clutch = 0.0f32;
         let mut pad_ignition = false;
         let mut pad_hshifter_gate: Option<usize> = None;
+        let mut any_shifter_connected = false;
         let mut pad_used = false;
 
         let dt_clamped = dt.clamp(0.0, 0.05);
 
-        if let Some(gilrs) = self.gilrs.as_mut() {
+        if !self.window_focused {
+            self.drain_events();
+            self.pad_steer_state = 0.0;
+        } else if let Some(gilrs) = self.gilrs.as_mut() {
             while let Some(ev) = gilrs.next_event() {
                 match ev.event {
                     EventType::Connected => {
                         let name = gilrs.gamepad(ev.id).name().to_string();
                         eprintln!("Controller connected: {name}");
-                        self.active_pad_name = Some(name);
+                        if !is_dedicated_shifter_name(&name) && self.primary_pad_id.is_none() {
+                            self.primary_pad_id = Some(ev.id);
+                            self.active_pad_name = Some(name);
+                        }
                     }
                     EventType::Disconnected => {
-                        self.active_pad_name = gilrs
-                            .gamepads()
-                            .find(|(_, gp)| gp.is_connected())
-                            .map(|(_, gp)| gp.name().to_string());
+                        let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
+                        if is_dedicated_shifter_name(&disconnected_name) {
+                            self.hshifter.reset();
+                        }
+                        if self.primary_pad_id == Some(ev.id) {
+                            self.pad_steer_state = 0.0;
+                            self.primary_pad_id = None;
+                        }
+                        if self.ff_state.as_ref().is_some_and(|st| st.device_id == ev.id)
+                            && let Some(mut old) = self.ff_state.take()
+                        {
+                            old.stop_motors();
+                        }
+                        let next_primary = select_primary_device(
+                            gilrs
+                                .gamepads()
+                                .filter(|(_, gp)| gp.is_connected())
+                                .map(|(id, gp)| (id, gp.name().to_string())),
+                        );
+                        self.primary_pad_id = next_primary.as_ref().map(|(id, _)| *id);
+                        self.active_pad_name = next_primary.map(|(_, name)| name);
+                        if self.primary_pad_id.is_none() {
+                            self.pad_steer_state = 0.0;
+                        }
                     }
-                    EventType::ButtonPressed(btn, _) => match btn {
-                        Button::RightTrigger => actions.shift_up = true,
-                        Button::LeftTrigger => actions.shift_down = true,
-                        Button::North => actions.cycle_cam = true,
-                        Button::Select => actions.call_for_help = true,
-                        Button::Start => actions.restart = true,
-                        Button::West => actions.toggle_auto_shift = true,
-                        _ => {}
-                    },
+                    EventType::ButtonPressed(btn, _) => {
+                        let gp = gilrs.gamepad(ev.id);
+                        if routes_pad_actions(gp.name()) {
+                            match btn {
+                                Button::RightTrigger => actions.shift_up = true,
+                                Button::LeftTrigger => actions.shift_down = true,
+                                Button::North => actions.cycle_cam = true,
+                                Button::Select => actions.call_for_help = true,
+                                Button::Start => actions.restart = true,
+                                Button::West => actions.toggle_auto_shift = true,
+                                _ => {}
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
 
-            if let Some((_, gp)) = gilrs.gamepads().find(|(_, g)| g.is_connected()) {
+            let primary_id = select_primary_device(
+                gilrs
+                    .gamepads()
+                    .filter(|(_, g)| g.is_connected())
+                    .map(|(id, g)| (id, g.name().to_string())),
+            )
+            .map(|(id, _)| id);
+            if let Some(id) = primary_id {
+                let gp = gilrs.gamepad(id);
+                self.primary_pad_id = Some(id);
+                if self.active_pad_name.as_deref() != Some(gp.name()) {
+                    self.active_pad_name = Some(gp.name().to_string());
+                }
                 // Steering: LeftStickX (-1 = left, +1 = right in gilrs -> negate for CarInputs +1 = left).
                 // Apply deadzone + `PC_InputFilter.ini` `[STEER::STICK]` (`RBR!0x0048af90`).
                 let raw_x = gp.value(Axis::LeftStickX);
@@ -422,27 +854,21 @@ impl InputManager {
                     pad_used = true;
                 }
 
-                // Throttle: RightTrigger2 analog button (0..1) or RightZ axis.
-                let rt_btn = gp.button_data(Button::RightTrigger2).map_or(0.0, |d| d.value());
-                let rt_axis = ((gp.value(Axis::RightZ) + 1.0) * 0.5).clamp(0.0, 1.0);
-                let mut rt = rt_btn.max(if gp.value(Axis::RightZ).abs() > 0.01 { rt_axis } else { 0.0 });
-                if self.settings.invert_throttle && rt > 0.0 {
-                    rt = 1.0 - rt;
-                }
-                if rt > 0.03 {
-                    pad_throttle = rt.clamp(0.0, 1.0);
+                // Throttle: RightTrigger2 analog button (0..1) or RightZ axis (-1..+1).
+                let rt_btn = gp.button_data(Button::RightTrigger2).map(|d| d.value());
+                let rt_axis = gp.axis_data(Axis::RightZ).map(|d| d.value());
+                let rt = resolve_pedal_input(rt_btn, rt_axis, self.settings.invert_throttle);
+                if rt > 0.0 {
+                    pad_throttle = rt;
                     pad_used = true;
                 }
 
-                // Brake: LeftTrigger2 analog button (0..1) or LeftZ axis.
-                let lt_btn = gp.button_data(Button::LeftTrigger2).map_or(0.0, |d| d.value());
-                let lt_axis = ((gp.value(Axis::LeftZ) + 1.0) * 0.5).clamp(0.0, 1.0);
-                let mut lt = lt_btn.max(if gp.value(Axis::LeftZ).abs() > 0.01 { lt_axis } else { 0.0 });
-                if self.settings.invert_brake && lt > 0.0 {
-                    lt = 1.0 - lt;
-                }
-                if lt > 0.03 {
-                    pad_brake = lt.clamp(0.0, 1.0);
+                // Brake: LeftTrigger2 analog button (0..1) or LeftZ axis (-1..+1).
+                let lt_btn = gp.button_data(Button::LeftTrigger2).map(|d| d.value());
+                let lt_axis = gp.axis_data(Axis::LeftZ).map(|d| d.value());
+                let lt = resolve_pedal_input(lt_btn, lt_axis, self.settings.invert_brake);
+                if lt > 0.0 {
+                    pad_brake = lt;
                     pad_used = true;
                 }
 
@@ -464,55 +890,69 @@ impl InputManager {
                     pad_clutch = (-ry).clamp(0.0, 1.0);
                     pad_used = true;
                 }
+            } else {
+                self.primary_pad_id = None;
+                self.active_pad_name = None;
+                self.pad_steer_state = 0.0;
             }
 
-            // Secondary USB H-shifter HID device detection (Logitech/Thrustmaster/Fanatec shifters
-            // enumerate as a second gamepad whose held buttons correspond to gates 1..6 + Reverse).
-            if !auto_shift {
-                for (_, gp) in gilrs.gamepads() {
-                    if !gp.is_connected() {
-                        continue;
-                    }
-                    let name_low = gp.name().to_ascii_lowercase();
-                    if name_low.contains("shifter") || name_low.contains("th8") || name_low.contains("g27") || name_low.contains("g29") || name_low.contains("g920") {
-                        let gate_buttons = [
-                            (Button::C, 0usize),           // Reverse
-                            (Button::South, 2usize),       // 1st
-                            (Button::East, 3usize),        // 2nd
-                            (Button::North, 4usize),       // 3rd
-                            (Button::West, 5usize),        // 4th
-                            (Button::LeftTrigger, 6usize), // 5th
-                            (Button::RightTrigger, 7usize),// 6th
-                        ];
-                        for (btn, gate) in gate_buttons {
-                            if gp.is_pressed(btn) {
-                                pad_hshifter_gate = Some(gate);
-                                pad_used = true;
-                                break;
-                            }
+            // Standalone dedicated USB H-shifter HID devices (Thrustmaster TH8A/TH8S, SHH,
+            // Fanatec ClubSport Shifter, etc.) — never match integrated wheels (`G27`/`G29`/`G920`)
+            // so wheel paddles never latch the H-shifter Neutral tracker.
+            for (id, gp) in gilrs.gamepads() {
+                if !gp.is_connected()
+                    || !is_dedicated_shifter_name(gp.name())
+                    || Some(id) == self.primary_pad_id
+                {
+                    continue;
+                }
+                any_shifter_connected = true;
+                if !auto_shift {
+                    let gate_buttons = [
+                        (Button::C, 0usize),            // Reverse
+                        (Button::South, 2usize),        // 1st
+                        (Button::East, 3usize),         // 2nd
+                        (Button::North, 4usize),        // 3rd
+                        (Button::West, 5usize),         // 4th
+                        (Button::LeftTrigger, 6usize),  // 5th
+                        (Button::RightTrigger, 7usize), // 6th
+                    ];
+                    for (btn, gate) in gate_buttons {
+                        if gp.is_pressed(btn) {
+                            pad_hshifter_gate = Some(gate);
+                            pad_used = true;
+                            break;
                         }
                     }
                 }
             }
         }
-        if auto_shift {
+        if auto_shift || !any_shifter_connected {
             self.hshifter.reset();
         }
-        let direct_gear = if auto_shift {
+        let direct_gear = if auto_shift || !any_shifter_connected {
             None
         } else {
             self.hshifter.update(pad_hshifter_gate)
         };
 
         // Keyboard controls using live rebindable `ControlBindings` (`RBR!0x0055d220`),
-        // retaining arrow keys as secondary defaults when bound to WASD.
+        // retaining arrow keys as secondary defaults only when bound to WASD and the arrow key
+        // is not explicitly bound to another action.
         let held = |act: BindAction, fallback: KeyCode| -> bool {
-            let primary = parse_key_code(self.bindings.get(act)).unwrap_or(fallback);
+            let name = self.bindings.get(act).trim();
+            if name.is_empty() {
+                return false;
+            }
+            let primary = parse_key_code(name).unwrap_or(fallback);
             keys_down.contains(&primary)
         };
+        let arrow_free = |arrow_name: &str| !self.bindings.is_key_bound(arrow_name);
         let kb_throttle = if driving_keys_active
             && (held(BindAction::Throttle, KeyCode::KeyW)
-                || (self.bindings.throttle == "KeyW" && keys_down.contains(&KeyCode::ArrowUp)))
+                || (self.bindings.throttle == "KeyW"
+                    && arrow_free("ArrowUp")
+                    && keys_down.contains(&KeyCode::ArrowUp)))
         {
             1.0
         } else {
@@ -520,7 +960,9 @@ impl InputManager {
         };
         let kb_brake = if driving_keys_active
             && (held(BindAction::Brake, KeyCode::KeyS)
-                || (self.bindings.brake == "KeyS" && keys_down.contains(&KeyCode::ArrowDown)))
+                || (self.bindings.brake == "KeyS"
+                    && arrow_free("ArrowDown")
+                    && keys_down.contains(&KeyCode::ArrowDown)))
         {
             1.0
         } else {
@@ -528,10 +970,14 @@ impl InputManager {
         };
         let kb_left = driving_keys_active
             && (held(BindAction::SteerLeft, KeyCode::KeyA)
-                || (self.bindings.steer_left == "KeyA" && keys_down.contains(&KeyCode::ArrowLeft)));
+                || (self.bindings.steer_left == "KeyA"
+                    && arrow_free("ArrowLeft")
+                    && keys_down.contains(&KeyCode::ArrowLeft)));
         let kb_right = driving_keys_active
             && (held(BindAction::SteerRight, KeyCode::KeyD)
-                || (self.bindings.steer_right == "KeyD" && keys_down.contains(&KeyCode::ArrowRight)));
+                || (self.bindings.steer_right == "KeyD"
+                    && arrow_free("ArrowRight")
+                    && keys_down.contains(&KeyCode::ArrowRight)));
         let kb_raw: f32 = match (kb_left, kb_right) {
             (true, false) => 1.0,
             (false, true) => -1.0,
@@ -545,10 +991,7 @@ impl InputManager {
             speed_mps,
             dt_clamped,
         );
-        if pad_used && pad_steer.abs() > 0.01 {
-            self.kb_steer_state = 0.0;
-        }
-        let kb_steer = self.kb_steer_state;
+        let steer = merge_steering_inputs(kb_raw, &mut self.kb_steer_state, pad_steer);
         let kb_handbrake = if driving_keys_active && held(BindAction::Handbrake, KeyCode::Space) {
             1.0
         } else {
@@ -565,11 +1008,7 @@ impl InputManager {
         let inputs = CarInputs {
             throttle: pad_throttle.max(kb_throttle),
             brake: pad_brake.max(kb_brake),
-            steer: if kb_raw.abs() > 0.01 || (!pad_used && kb_steer.abs() > 0.001) {
-                kb_steer
-            } else {
-                pad_steer
-            },
+            steer,
             handbrake: pad_handbrake.max(kb_handbrake),
             clutch: pad_clutch.max(kb_clutch),
             auto_shift,
@@ -582,18 +1021,49 @@ impl InputManager {
     }
 }
 
+/// Merges digital keyboard steering with analog gamepad steering without cancelling simultaneous
+/// inputs to `0.0` or snapping KB unwind to `0.0` when pad pedals/buttons are pressed with centered
+/// stick (`#7.11`).
+#[must_use]
+pub(crate) fn merge_steering_inputs(
+    kb_raw: f32,
+    kb_steer_state: &mut f32,
+    pad_steer: f32,
+) -> f32 {
+    let pad_steer_active = pad_steer.abs() > 0.01;
+    let kb_active = kb_raw.abs() > 0.01;
+    if pad_steer_active && !kb_active {
+        *kb_steer_state = 0.0;
+    }
+    let kb_steer = *kb_steer_state;
+    if kb_active || (!pad_steer_active && kb_steer.abs() > 0.001) {
+        kb_steer
+    } else {
+        pad_steer
+    }
+}
+
+/// Loads `PC_InputFilter.ini` (fallback `PC_InputFilter.ini.bak`) from `game_root`.
+#[must_use]
+pub fn load_rbr_input_filter_baseline(game_root: &Path) -> InputFilterConfig {
+    [
+        game_root.join("PC_InputFilter.ini"),
+        game_root.join("PC_InputFilter.ini.bak"),
+    ]
+    .into_iter()
+    .find_map(|p| {
+        std::fs::read(&p)
+            .ok()
+            .map(|b| parse_input_filter_ini(&IniDoc::parse_bytes(&b)))
+    })
+    .unwrap_or_default()
+}
+
 fn load_rbr_input_configs(game_root: Option<&Path>) -> (InputFilterConfig, InputSettings) {
     let Some(root) = game_root else {
         return (InputFilterConfig::default(), InputSettings::default());
     };
-    let filter = [root.join("PC_InputFilter.ini"), root.join("PC_InputFilter.ini.bak")]
-        .into_iter()
-        .find_map(|p| {
-            std::fs::read(&p)
-                .ok()
-                .map(|b| parse_input_filter_ini(&IniDoc::parse_bytes(&b)))
-        })
-        .unwrap_or_default();
+    let filter = load_rbr_input_filter_baseline(root);
     let settings = std::fs::read(root.join("input.ini"))
         .ok()
         .map(|b| parse_input_ini(&IniDoc::parse_bytes(&b)))
@@ -612,6 +1082,9 @@ fn apply_deadzone(raw: f32, deadzone: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::*;
 
     #[test]
@@ -624,5 +1097,254 @@ mod tests {
         assert_eq!(tr.update(None), Some(1)); // Released back to Neutral
         tr.reset();
         assert_eq!(tr.update(None), None);
+    }
+
+    #[derive(Default)]
+    struct MockMotorLog {
+        gains: Vec<f32>,
+        plays: usize,
+        stops: usize,
+    }
+
+    #[derive(Clone)]
+    struct MockHandle(Rc<RefCell<MockMotorLog>>);
+
+    impl FfbHandle for MockHandle {
+        fn set_gain(&self, gain: f32) {
+            self.0.borrow_mut().gains.push(gain);
+        }
+
+        fn play(&self) {
+            self.0.borrow_mut().plays += 1;
+        }
+
+        fn stop(&self) {
+            self.0.borrow_mut().stops += 1;
+        }
+    }
+
+    #[test]
+    fn ffb_persistent_effects_avoid_reallocation_guard_nan_and_stop_cleanly() {
+        type SharedMotorLog = Rc<RefCell<MockMotorLog>>;
+
+        let mut state: Option<PersistentFfbEffects<u32, MockHandle>> = None;
+        let create_count = Rc::new(RefCell::new(0usize));
+        let logs: Rc<RefCell<Vec<(SharedMotorLog, SharedMotorLog)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let cc_ref = Rc::clone(&create_count);
+        let logs_ref = Rc::clone(&logs);
+        let mut make_pair = move |_id: u32| {
+            *cc_ref.borrow_mut() += 1;
+            let s = Rc::new(RefCell::new(MockMotorLog::default()));
+            let w = Rc::new(RefCell::new(MockMotorLog::default()));
+            logs_ref.borrow_mut().push((Rc::clone(&s), Rc::clone(&w)));
+            Some((MockHandle(s), MockHandle(w)))
+        };
+
+        // 100 consecutive active updates on device 1 must allocate exactly once and never re-play.
+        for i in 0..100 {
+            let ffb = 0.25 + 0.5 * ((i as f32) / 100.0);
+            let impact = if i % 10 == 0 { 4_000.0 } else { 0.0 };
+            apply_ffb_step(&mut state, Some(1), ffb, impact, &mut make_pair);
+        }
+        assert_eq!(*create_count.borrow(), 1, "must reuse persistent Strong+Weak effects");
+        assert_eq!(logs.borrow()[0].0.borrow().plays, 1);
+        assert_eq!(logs.borrow()[0].1.borrow().plays, 1);
+        assert_eq!(logs.borrow()[0].0.borrow().gains.len(), 100);
+        assert!(
+            logs.borrow()[0]
+                .0
+                .borrow()
+                .gains
+                .iter()
+                .all(|g| g.is_finite() && *g >= 0.0 && *g <= 1.0)
+        );
+
+        // Non-finite inputs must stop motors safely without NaN gains or new allocations.
+        apply_ffb_step(&mut state, Some(1), f32::NAN, f32::INFINITY, &mut make_pair);
+        assert_eq!(*create_count.borrow(), 1);
+        assert_eq!(logs.borrow()[0].0.borrow().stops, 1);
+        assert_eq!(*logs.borrow()[0].0.borrow().gains.last().unwrap(), 0.0);
+        assert!(!state.as_ref().unwrap().playing);
+
+        // Resuming activity on same device reuses the existing handles without recreating.
+        apply_ffb_step(&mut state, Some(1), 0.7, 0.0, &mut make_pair);
+        assert_eq!(*create_count.borrow(), 1);
+        assert_eq!(logs.borrow()[0].0.borrow().plays, 2);
+        assert!(state.as_ref().unwrap().playing);
+
+        // Switching FF device stops device 1 and allocates once for device 2.
+        apply_ffb_step(&mut state, Some(2), 0.6, 0.0, &mut make_pair);
+        assert_eq!(*create_count.borrow(), 2);
+        assert_eq!(logs.borrow()[0].0.borrow().stops, 2);
+        assert_eq!(logs.borrow()[1].0.borrow().plays, 1);
+
+        // Stop on pause/menu/focus loss silences motors while keeping device handles intact.
+        state.as_mut().unwrap().stop_motors();
+        assert_eq!(logs.borrow()[1].0.borrow().stops, 1);
+        assert!(!state.as_ref().unwrap().playing);
+
+        // Disconnect clears state cleanly.
+        apply_ffb_step(&mut state, None, 0.9, 0.0, &mut make_pair);
+        assert!(state.is_none());
+    }
+
+    #[test]
+    fn pedal_input_has_no_midpoint_dead_hole_and_inverts_monotonically() {
+        let axes = [-1.0f32, -0.5, 0.0, 0.5, 1.0];
+        let expected_normal = [0.0f32, 0.25, 0.5, 0.75, 1.0];
+        let expected_inverted = [1.0f32, 0.75, 0.5, 0.25, 0.0];
+
+        for (&ax, &exp) in axes.iter().zip(expected_normal.iter()) {
+            let got = resolve_pedal_input(None, Some(ax), false);
+            assert!(
+                (got - exp).abs() < 1e-5,
+                "normal axis={ax} expected {exp}, got {got}"
+            );
+        }
+        for (&ax, &exp) in axes.iter().zip(expected_inverted.iter()) {
+            let got = resolve_pedal_input(None, Some(ax), true);
+            assert!(
+                (got - exp).abs() < 1e-5,
+                "inverted axis={ax} expected {exp}, got {got}"
+            );
+        }
+        assert_eq!(resolve_pedal_input(None, None, false), 0.0);
+        assert_eq!(resolve_pedal_input(None, None, true), 0.0);
+        assert_eq!(resolve_pedal_input(None, Some(f32::NAN), true), 0.0);
+        // Analog button source still works cleanly under both polarities.
+        assert!((resolve_pedal_input(Some(0.6), None, false) - 0.6).abs() < 1e-5);
+        assert!((resolve_pedal_input(Some(0.0), None, true) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dedicated_shifter_routing_excludes_g29_and_suppresses_th8a_pad_actions() {
+        let devices = [
+            (0u32, "Thrustmaster TH8A Shifter"),
+            (1u32, "Logitech G29 Driving Force Racing Wheel"),
+        ];
+        let (primary_id, _) = select_primary_device(devices).expect("wheel must be primary");
+        assert_eq!(primary_id, 1, "TH8A at slot 0 must not steal primary wheel slot");
+
+        assert!(is_dedicated_shifter_name("Thrustmaster TH8A Shifter"));
+        assert!(is_dedicated_shifter_name("Thrustmaster TH8S"));
+        assert!(is_dedicated_shifter_name("SHH Shifter Newt2"));
+        assert!(!routes_pad_actions("Thrustmaster TH8A Shifter"));
+
+        // Integrated wheels must NEVER be classified as dedicated H-shifters so wheel paddles
+        // (`LeftTrigger`/`RightTrigger`) do not latch `HShifterGateTracker` into Neutral.
+        for wheel in [
+            "Logitech G27 Racing Wheel",
+            "Logitech G29 Driving Force Racing Wheel",
+            "Logitech G920 Driving Force Racing Wheel",
+        ] {
+            assert!(!is_dedicated_shifter_name(wheel), "{wheel} is a wheel, not a standalone shifter");
+            assert!(routes_pad_actions(wheel), "{wheel} must route PadActions");
+        }
+    }
+
+    #[test]
+    fn parse_key_code_covers_extended_keys_and_reserved_rejection() {
+        for code in [
+            KeyCode::Backslash,
+            KeyCode::IntlBackslash,
+            KeyCode::Backspace,
+            KeyCode::NumpadAdd,
+            KeyCode::NumpadSubtract,
+            KeyCode::NumpadMultiply,
+            KeyCode::NumpadDivide,
+            KeyCode::NumpadDecimal,
+            KeyCode::NumpadEnter,
+            KeyCode::CapsLock,
+        ] {
+            let name = key_code_name(code);
+            assert_eq!(parse_key_code(&name), Some(code), "failed round-trip for {name}");
+            assert!(!is_reserved_rebind_key(code), "{name} should be bindable");
+        }
+        for reserved in [
+            KeyCode::Escape,
+            KeyCode::Tab,
+            KeyCode::Enter,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+        ] {
+            assert!(
+                is_reserved_rebind_key(reserved),
+                "{reserved:?} must be rejected as reserved"
+            );
+        }
+    }
+
+    #[test]
+    fn rebound_arrow_key_suppresses_alias_and_unbound_action_does_not_fallback() {
+        let mut mgr = InputManager::new(false);
+        let mut bindings = ControlBindings::default();
+        // Bind Clutch to ArrowUp -> must suppress secondary ArrowUp throttle alias!
+        bindings.set(BindAction::Clutch, "ArrowUp");
+        // Bind Brake to KeyW -> clears Throttle to "" (unbound), which must NOT fall back to KeyW!
+        bindings.set(BindAction::Brake, "KeyW");
+        mgr.set_bindings(bindings);
+
+        let mut down = HashSet::new();
+        down.insert(KeyCode::ArrowUp);
+        let (inp1, _, _) = mgr.poll(&down, true, true, true, 0.0, 1.0 / 60.0);
+        assert_eq!(inp1.clutch, 1.0);
+        assert_eq!(
+            inp1.throttle, 0.0,
+            "ArrowUp explicitly bound to Clutch must not fire secondary Throttle alias"
+        );
+
+        down.clear();
+        down.insert(KeyCode::KeyW);
+        let (inp2, _, _) = mgr.poll(&down, true, true, false, 0.0, 1.0 / 60.0);
+        assert_eq!(inp2.brake, 1.0);
+        assert_eq!(
+            inp2.throttle, 0.0,
+            "Throttle cleared by conflict must not silently fall back to KeyW"
+        );
+    }
+
+    #[test]
+    fn steering_merge_preserves_simultaneous_kb_and_pad_and_smooth_kb_unwind() {
+        // 1. Simultaneous kb_raw = 1.0 + pad_steer = -0.5 must NOT cancel to 0.0.
+        let mut kb_state = 0.72f32;
+        let out_simul = merge_steering_inputs(1.0, &mut kb_state, -0.5);
+        assert!(
+            (out_simul - 0.72).abs() < 1e-5,
+            "simultaneous KB + pad steering must produce deterministic non-zero output, got {out_simul}"
+        );
+        assert!((kb_state - 0.72).abs() < 1e-5);
+
+        // 2. KB unwind (`kb_raw = 0.0`, `kb_state = 0.6`) with centered pad (`pad_steer = 0.0`)
+        //    must continue decaying smoothly even if pad throttle/buttons are active.
+        let mut kb_decay = 0.60f32;
+        let out_decay = merge_steering_inputs(0.0, &mut kb_decay, 0.0);
+        assert!(
+            (out_decay - 0.60).abs() < 1e-5,
+            "KB unwind must not snap to 0.0 when pad_steer == 0.0, got {out_decay}"
+        );
+
+        // 3. Active pad steering with released KB zeroes kb_steer_state and outputs pad_steer.
+        let mut kb_old = 0.60f32;
+        let out_pad = merge_steering_inputs(0.0, &mut kb_old, -0.45);
+        assert!((out_pad - (-0.45)).abs() < 1e-5);
+        assert_eq!(kb_old, 0.0);
+    }
+
+    #[test]
+    fn unfocused_input_manager_drains_and_suppresses_pad_steering_state() {
+        let mut mgr = InputManager::new(false);
+        mgr.pad_steer_state = 0.75;
+        assert!(mgr.window_focused());
+        mgr.set_window_focused(false);
+        assert!(!mgr.window_focused());
+        assert_eq!(mgr.pad_steer_state, 0.0);
+        let (inp, actions, pad_used) =
+            mgr.poll(&HashSet::new(), true, true, false, 10.0, 1.0 / 60.0);
+        assert!(!pad_used);
+        assert_eq!(inp.steer, 0.0);
+        assert!(!actions.restart && !actions.call_for_help && !actions.cycle_cam);
+        mgr.set_window_focused(true);
+        assert!(mgr.window_focused());
     }
 }

@@ -630,6 +630,12 @@ impl StageSession {
         });
     }
 
+    /// Updates the session's tracked gear baseline (e.g. after a Call-for-Help or spectator
+    /// recovery pose reset) so the next `update()` does not emit a phantom `GearChanged` event.
+    pub fn sync_gear_baseline(&mut self, gear_idx: usize) {
+        self.prev_gear_idx = gear_idx;
+    }
+
     /// Advances the stage loop by `dt` seconds given the latest vehicle state and driver inputs.
     pub fn update(
         &mut self,

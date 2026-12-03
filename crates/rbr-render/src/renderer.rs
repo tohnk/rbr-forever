@@ -1090,11 +1090,27 @@ impl Renderer {
         }
     }
 
-    /// Clears all persistent skidmarks, particle trails, knocked-prop hide flags, and 2D windscreen droplets (e.g. on stage restart).
+    /// Clears all persistent skidmarks, particle trails, knocked-prop hide flags, triggered
+    /// trackside character timers, and 2D windscreen droplets (e.g. on stage restart).
     pub fn clear_effects(&mut self) {
         self.effects_renderer.clear();
         self.windscreen_renderer.clear();
         self.knocked_props.clear();
+        self.reset_triggered_characters();
+    }
+
+    /// Breaks continuous skidmark ribbon anchors across vehicle teleports (Call-for-Help /
+    /// spectator recovery) so grounded wheels never bridge a stretched skidmark across the jump.
+    pub fn break_skid_anchors(&mut self) {
+        self.effects_renderer.break_skid_anchors();
+    }
+
+    /// Resets proximity-triggered trackside character/wildlife timestamps (e.g. on stage restart
+    /// or replay discontinuity/rewind) so characters re-trigger cleanly at earlier timestamps.
+    pub fn reset_triggered_characters(&mut self) {
+        for ch in &mut self.animated_characters {
+            ch.triggered_elapsed_s = None;
+        }
     }
 
     /// Advances 2D interior windscreen raindrop accumulation, airflow streaking, wiper clearing,
