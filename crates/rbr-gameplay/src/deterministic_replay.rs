@@ -8,14 +8,21 @@
 
 use glam::Vec3;
 use rbr_formats::replay::{
-    RPL_FLAG_CALL_FOR_HELP, RPL_FLAG_DIRECT_GEAR, RPL_FLAG_RESPAWN, RPL_FLAG_SHIFT_DOWN,
-    RPL_FLAG_SHIFT_UP, ReplayFrame, ReplayHeader, ReplayRecording, RplReplayFile,
+    REPLAY_FLAG_RESET_ON_TRACK, REPLAY_FLAG_RESET_TO_START, RPL_FLAG_CALL_FOR_HELP,
+    RPL_FLAG_RESPAWN, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayFrame, ReplayHeader,
+    ReplayRecording, RplReplayFile,
 };
 use rbr_formats::setup::CarSetupDoc;
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, FIXED_DT, StageCollision, TyreCompound, VehicleSim,
     VehicleStateFingerprint,
 };
+
+use crate::driveline::{DrivelineProjection, DrivelineTrack};
+
+/// Retail maximum linear speed (m/s) permitting Call-for-Help recovery (`RBR!0x004e7767`,
+/// `0x0072dcdc = 1.5f`). Above this speed, `0x004e7730` returns `0` with error code `4`.
+const RETAIL_CFH_MAX_SPEED_MPS: f32 = 1.5;
 
 /// Configuration controlling deterministic `.rpl` re-simulation.
 #[derive(Debug, Clone)]
@@ -29,6 +36,10 @@ pub struct DeterministicReplayConfig {
     pub apply_embedded_setup: bool,
     /// Optional cap on simulated input frames (`None` simulates the entire `.rpl`).
     pub max_input_frames: Option<usize>,
+    /// Optional stage driveline used by `RPL_FLAG_CALL_FOR_HELP` (`0x20`) to recover onto the
+    /// nearest continuous spline pose (`RBR!0x004e7730` / `0x004e6dd0` / `0x004e5530`), distinct
+    /// from `RPL_FLAG_RESPAWN` (`0x40`).
+    pub driveline: Option<DrivelineTrack>,
 }
 
 impl DeterministicReplayConfig {
@@ -45,6 +56,7 @@ impl DeterministicReplayConfig {
             sample_hz: 30.0,
             apply_embedded_setup: true,
             max_input_frames: None,
+            driveline: None,
         }
     }
 }
@@ -59,6 +71,8 @@ pub struct DeterministicRunSummary {
     pub duration_s: f32,
     pub distance_traveled_m: f32,
     pub max_speed_kmh: f32,
+    /// Number of accepted gear-target transitions produced by dispatched `.rpl` shift / direct-gear
+    /// requests across all expanded input ticks (`RBR!0x0049af10` -> `0x00537a80`).
     pub shift_events: usize,
     pub applied_embedded_setup: bool,
     pub final_fingerprint: VehicleStateFingerprint,
@@ -141,6 +155,7 @@ pub fn simulate_rpl_deterministically(
         &sim,
         CarInputs::default(),
         0.0,
+        0,
     );
 
     let mut input_frames_simulated = 0usize;
@@ -151,29 +166,136 @@ pub fn simulate_rpl_deterministically(
     let mut prev_pos = sim.state.cog_pos_phys;
     let mut tick_acc: u64 = 0;
     let hz_u64 = u64::from(input_hz);
+    let mut last_car_in = CarInputs::default();
+    let project_start = |dl: &DrivelineTrack| {
+        let init_dist = dl.samples().first().map_or(0.0, |s| s.distance_m);
+        dl.project_first_pass(start_pos_phys, init_dist)
+    };
+    let mut dl_proj: Option<DrivelineProjection> = opts
+        .driveline
+        .as_ref()
+        .filter(|dl| !dl.is_empty())
+        .map(project_start);
+
+    // Stream-level latches for `RPL_FLAG_CALL_FOR_HELP` (`0x20`) and `RPL_FLAG_RESPAWN` (`0x40`)
+    // tracked across the unpacked input stream rather than per RLE packet so splitting an RLE
+    // run (e.g. `[4]` vs `[2, 2]` vs `[1, 1, 1, 1]`) produces bit-for-bit identical trajectories.
+    // Retail decodes every expanded tick (`RBR!0x0049af10` / `0x0049a130` -> `0x0048d130`) and
+    // gates CFH on linear speed <= `1.5 m/s` (`0x004e7730`); note that in retail playback mode 2,
+    // `0x004e928c..0x004e9293` branches around those live-mode triggers, so native replay-mode
+    // recovery timing beyond `0x004e7730` is separate from this RLE-invariant resimulator.
+    let mut cfh_latched = false;
+    let mut respawn_latched = false;
+    let mut pending_reset_flags: u8 = 0;
+
+    let max_gear = sim.config.drive.gear_ratios.len().saturating_sub(1);
 
     'packets: for pkt in &rpl.packets {
         let ctrl = pkt.decode_controls();
-        for rep in 0..pkt.repeat_count {
+        let direct_gear_req = ctrl
+            .direct_gear_select()
+            .map(|g| usize::from(g).min(max_gear));
+        for _rep in 0..pkt.repeat_count {
             if input_frames_simulated >= max_input_frames {
                 break 'packets;
             }
-            if rep == 0 && ctrl.flags != 0 {
+            // Observe any H-shifter release / move off Reverse on this input sample BEFORE
+            // sequential shift requests run so releasing a held Reverse gate on the same sample as
+            // a fresh `SHIFT_DOWN` Reverse request charges its own lockout wear instead of being
+            // suppressed by the previous sample's held-Reverse latch.
+            sim.observe_direct_gear_release(direct_gear_req);
+            // Dispatch sequential shift flags on EVERY expanded input tick rather than gating
+            // on `rep == 0`, matching retail `CReplayManager` (`RBR!0x0049af10` -> `0x0048d130` ->
+            // `0x004e91f0` -> `0x00537f20` -> `0x00537a80`) and guaranteeing strict RLE split
+            // invariance (`[2]` == `[1, 1]`). Route `RPL_FLAG_DIRECT_GEAR` through
+            // `CarInputs::direct_gear` below so `step_powertrain` preserves the live held-gate
+            // Reverse lockout debounce (`last_rejected_gear`) across unbroken holds instead of
+            // re-charging gearbox wear every tick. Count `shift_events` only when a requested
+            // target gear is actually admitted (`target_gear == req_gear`), so vetoed Reverse
+            // requests (which drop target to Neutral) and redundant holds never inflate counts.
+            if (ctrl.flags & (RPL_FLAG_SHIFT_UP | RPL_FLAG_SHIFT_DOWN)) != 0 {
                 if (ctrl.flags & RPL_FLAG_SHIFT_UP) != 0 {
+                    let prev_target = sim.state.target_gear;
                     sim.shift_up();
-                    shift_events += 1;
+                    if sim.state.target_gear != prev_target {
+                        shift_events += 1;
+                    }
                 }
                 if (ctrl.flags & RPL_FLAG_SHIFT_DOWN) != 0 {
+                    let prev_target = sim.state.target_gear;
+                    let req_gear = prev_target.saturating_sub(1);
                     sim.shift_down();
-                    shift_events += 1;
+                    if prev_target > 0 && sim.state.target_gear == req_gear {
+                        shift_events += 1;
+                    }
                 }
-                if (ctrl.flags & RPL_FLAG_DIRECT_GEAR) != 0 {
-                    sim.select_gear(usize::from(ctrl.direct_gear));
-                    shift_events += 1;
+            }
+
+            // `RPL_FLAG_RESPAWN` (`0x40` -> car flag `0x20`): direct car reset virtual
+            // (`RBR!0x0048d214..0x0048d218`), distinct from guarded CFH recovery.
+            let respawn_flag = (ctrl.flags & RPL_FLAG_RESPAWN) != 0;
+            if !respawn_flag {
+                respawn_latched = false;
+            } else if !respawn_latched {
+                respawn_latched = true;
+                cfh_latched = false;
+                pending_reset_flags = (pending_reset_flags & !REPLAY_FLAG_RESET_ON_TRACK)
+                    | REPLAY_FLAG_RESET_TO_START;
+                sim.reset_to_pose(stage, start_pos_phys, start_fwd_phys, false);
+                prev_pos = sim.state.cog_pos_phys;
+                dl_proj = opts
+                    .driveline
+                    .as_ref()
+                    .filter(|dl| !dl.is_empty())
+                    .map(project_start);
+            }
+
+            // `RPL_FLAG_CALL_FOR_HELP` (`0x20` -> car flag `0x10`): guarded spline recovery
+            // (`RBR!0x004e7730` / `0x004e6dd0` / `0x004e5530`). Retail rejects recovery whenever
+            // linear speed exceeds `1.5 m/s` (`0x004e7767`, `0x0072dcdc`). Tracking `cfh_latched`
+            // across the unpacked flag stream (independent of RLE packet boundaries) preserves
+            // delayed recovery once speed drops <= `1.5 m/s` and fires at most once per held run.
+            let cfh_flag = (ctrl.flags & RPL_FLAG_CALL_FOR_HELP) != 0;
+            if !cfh_flag {
+                cfh_latched = false;
+            } else if !respawn_flag
+                && !cfh_latched
+                && sim.state.linear_vel_phys.length() <= RETAIL_CFH_MAX_SPEED_MPS
+            {
+                cfh_latched = true;
+                pending_reset_flags |= REPLAY_FLAG_RESET_ON_TRACK;
+                if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
+                    let proj = match dl_proj {
+                        Some(prev) => dl.project_continuous(sim.state.cog_pos_phys, prev, 20.0, 30.0),
+                        None => dl.project(sim.state.cog_pos_phys, None),
+                    };
+                    dl_proj = Some(proj);
+                    let (rec_pos, rec_fwd) = dl
+                        .sample_at_distance(proj.distance_m)
+                        .unwrap_or((proj.nearest_point, proj.forward_tangent));
+                    sim.reset_to_pose(stage, rec_pos, rec_fwd, false);
+                    prev_pos = sim.state.cog_pos_phys;
+                } else {
+                    let cur_pos = Vec3::new(
+                        sim.state.cog_pos_phys.x,
+                        sim.state.cog_pos_phys.y,
+                        start_pos_phys.z,
+                    );
+                    let cur_fwd = (sim.state.orientation_phys * Vec3::NEG_Y)
+                        .truncate()
+                        .extend(0.0)
+                        .normalize_or(start_fwd_phys);
+                    sim.reset_to_pose(stage, cur_pos, cur_fwd, false);
+                    prev_pos = sim.state.cog_pos_phys;
                 }
-                if (ctrl.flags & (RPL_FLAG_RESPAWN | RPL_FLAG_CALL_FOR_HELP)) != 0 {
-                    sim.reset_to_pose(stage, start_pos_phys, start_fwd_phys, false);
-                }
+            }
+
+            // Dispatch held `RPL_FLAG_DIRECT_GEAR` requests AND releases at the input cadence via
+            // `apply_direct_gear_gate` (`held_gate = true`) before stepping physics so high-rate
+            // replays (e.g. 600 Hz zero-substep ticks) never drop a direct-gear pulse or gate
+            // release while preserving live held-Reverse lockout debounce across unbroken holds.
+            if sim.apply_direct_gear_gate(direct_gear_req) {
+                shift_events += 1;
             }
 
             let car_in = CarInputs {
@@ -183,26 +305,44 @@ pub fn simulate_rpl_deterministically(
                 handbrake: ctrl.handbrake,
                 clutch: ctrl.clutch,
                 auto_shift: false,
+                direct_gear: direct_gear_req,
                 ..CarInputs::default()
             };
+            last_car_in = car_in;
 
             tick_acc = tick_acc.saturating_add(300);
             while tick_acc >= hz_u64 {
                 tick_acc -= hz_u64;
+                let pre_target = sim.state.target_gear;
                 sim.step_fixed_once(stage, car_in);
+                if let Some(req_gear) = direct_gear_req
+                    && pre_target != req_gear
+                    && sim.state.target_gear == req_gear
+                {
+                    shift_events += 1;
+                }
                 physics_steps_simulated += 1;
                 let pos = sim.state.cog_pos_phys;
-                distance_traveled_m += pos.distance(prev_pos);
+                let step_move = pos.distance(prev_pos);
+                distance_traveled_m += step_move;
                 prev_pos = pos;
                 max_speed_kmh = max_speed_kmh.max(sim.state.speed_kmh);
                 if physics_steps_simulated.is_multiple_of(sample_stride_steps) {
+                    if let Some(dl) = opts.driveline.as_ref().filter(|dl| !dl.is_empty()) {
+                        dl_proj = Some(match dl_proj {
+                            Some(prev) => dl.project_continuous(pos, prev, 15.0, 25.0),
+                            None => dl.project(pos, None),
+                        });
+                    }
                     let t_s = physics_steps_simulated as f32 * FIXED_DT;
+                    let reset_flags = std::mem::take(&mut pending_reset_flags);
                     last_sampled_fp = push_replay_sample(
                         &mut frames,
                         &mut hash,
                         &sim,
                         car_in,
                         t_s,
+                        reset_flags,
                     );
                 }
             }
@@ -214,13 +354,18 @@ pub fn simulate_rpl_deterministically(
     let duration_s = physics_steps_simulated as f32 * FIXED_DT;
     let last_t = frames.last().map_or(0.0, |f| f.time_s);
     let final_fp = sim.state.fingerprint();
-    if (duration_s - last_t).abs() > 1e-4 || final_fp != last_sampled_fp {
+    if (duration_s - last_t).abs() > 1e-4
+        || final_fp != last_sampled_fp
+        || pending_reset_flags != 0
+    {
+        let reset_flags = std::mem::take(&mut pending_reset_flags);
         push_replay_sample(
             &mut frames,
             &mut hash,
             &sim,
-            CarInputs::default(),
+            last_car_in,
             duration_s,
+            reset_flags,
         );
     }
 
@@ -304,6 +449,7 @@ fn push_replay_sample(
     sim: &VehicleSim,
     inputs: CarInputs,
     time_s: f32,
+    extra_flags: u8,
 ) -> VehicleStateFingerprint {
     let st = &sim.state;
     let surface_id = st
@@ -320,7 +466,7 @@ fn push_replay_sample(
         engine_rpm: st.engine_rpm,
         gear_idx: st.gear_idx.min(255) as u8,
         surface_id,
-        flags: ReplayFrame::pack_flags(wheel_grounded, true),
+        flags: ReplayFrame::pack_flags(wheel_grounded, true) | extra_flags,
         throttle: inputs.throttle,
         brake: inputs.brake,
         steer: inputs.steer,

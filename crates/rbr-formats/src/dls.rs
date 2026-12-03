@@ -91,9 +91,50 @@ pub struct DlsTvCameraZone {
     pub euler_rad: [f32; 3],
     pub fov_deg: f32,
     pub zoom_or_lead: f32,
+    /// True when `target_id` is a dynamic player-tracking sentinel (`0xffff_fff0..=0xffff_fff2` or
+    /// `0xffff_ffff`, `RBR!0x00479020`).
     pub track_player_car: bool,
+    /// Resolved authored target node position in RBR Physics RH Z-up space when `!track_player_car`
+    /// and `target_id != 0` matches a `DlsCameraNode` (`RBR!0x00475d40`). When `None` and
+    /// `!track_player_car`, the camera uses its fixed authored `euler_rad` orientation.
+    pub target_pos_phys: Option<[f32; 3]>,
     /// Optional crane/dolly spline waypoints in RBR Physics RH Z-up space.
     pub path_points_phys: Vec<[f32; 3]>,
+}
+
+/// One authored Rally School gate record parsed from an animation set's exercise block (`hdr[16]`,
+/// `RBR!0x00498840`, 40 bytes on disk).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsSchoolGate {
+    /// Gate kind (`4` / `5` = stop-box `<= 1 km/h` gate in `0x00498e10`; `1/6` = brake,
+    /// `2/7` = throttle, `3/8` = handbrake `> 0.04` in `0x00498bb0`).
+    pub gate_type: u32,
+    pub grade_tiers: u32,
+    pub distance_m: f32,
+    /// Graded radial tolerances `[gold_m, silver_m, bronze_m]` evaluated by `RBR!0x004986a0`.
+    pub thresholds_m: [f32; 3],
+    /// Gate flag word (`word 6`, stored at `gate+0xc` in `RBR!0x00498840`; bit `0x4` marks a
+    /// prohibition gate evaluated inverted in `RBR!0x00498310`).
+    pub flags: u32,
+}
+
+/// One authored Rally School speed zone parsed from an animation set's exercise block (`hdr[16]`,
+/// `RBR!0x00498840`, 24 bytes on disk).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsSchoolSpeedZone {
+    pub target_speed_kmh: f32,
+    pub start_m: f32,
+    pub end_m: f32,
+    pub min_speed_kmh: f32,
+    pub max_speed_kmh: f32,
+}
+
+/// Authored Rally School exercise block parsed from `.dls` `hdr[16]` (`RBR!0x00498840`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DlsSchoolExercise {
+    pub gates: Vec<DlsSchoolGate>,
+    pub speed_zones: Vec<DlsSchoolSpeedZone>,
+    pub time_thresholds_s: [f32; 3],
 }
 
 /// One sorted pacenote or stage timing trigger (`local_140[13]`, 12 bytes on disk).
@@ -229,6 +270,9 @@ pub struct DlsFile {
     pub respawn_spheres: Vec<DlsSphere>,
     pub helicopter_sphere: Option<DlsSphere>,
     pub named_nodes: Vec<DlsNamedNodeRef>,
+    /// Optional Rally School exercise gate/speed-zone definition parsed from `hdr[16]`
+    /// (`RBR!0x00498840`).
+    pub school_exercise: Option<DlsSchoolExercise>,
 }
 
 impl DlsFile {
@@ -311,6 +355,7 @@ impl DlsFile {
 
         // Section 0 (`local_50[0]`): animation / driveline sets.
         let mut animation_sets = Vec::new();
+        let mut school_exercise: Option<DlsSchoolExercise> = None;
         if section_offsets[0] >= 0 {
             let sec0_off = checked_section_offset(data.len(), section_offsets[0], "dls.sets")?;
             let mut r0 = Reader::new(data);
@@ -466,6 +511,106 @@ impl DlsFile {
                             field3,
                             flags,
                         });
+                    }
+                }
+
+                // `hdr[16]`: optional Rally School exercise block (`RBR!0x00498840`, magic = 6).
+                if hdr[16] > 0 && (hdr[16] as usize).saturating_add(28) <= data.len() {
+                    let mut exr = Reader::new(data);
+                    if exr.seek(hdr[16] as usize).is_ok()
+                        && let Ok(magic_ver) = exr.read_u32()
+                        && magic_ver == 6
+                        && let (Ok(n_gates), Ok(n_zones), Ok(_n_objs), Ok(t0), Ok(t1), Ok(t2)) = (
+                            exr.read_u32(),
+                            exr.read_u32(),
+                            exr.read_u32(),
+                            exr.read_f32(),
+                            exr.read_f32(),
+                            exr.read_f32(),
+                        )
+                    {
+                        let ng = n_gates as usize;
+                        let nz = n_zones as usize;
+                        let bytes_needed = ng
+                            .checked_mul(40)
+                            .and_then(|g| nz.checked_mul(24).and_then(|z| g.checked_add(z)));
+                        if ng <= 256
+                            && nz <= 256
+                            && bytes_needed.is_some_and(|need| need <= exr.remaining())
+                        {
+                            let mut gates = Vec::with_capacity(ng);
+                            let mut ok = true;
+                            for _ in 0..ng {
+                                let (
+                                    Ok(gate_type),
+                                    Ok(grade_tiers),
+                                    Ok(distance_m),
+                                    Ok(thr0),
+                                    Ok(thr1),
+                                    Ok(thr2),
+                                    Ok(flags),
+                                    Ok(_),
+                                ) = (
+                                    exr.read_u32(),
+                                    exr.read_u32(),
+                                    exr.read_f32(),
+                                    exr.read_f32(),
+                                    exr.read_f32(),
+                                    exr.read_f32(),
+                                    exr.read_u32(),
+                                    exr.skip(12),
+                                )
+                                else {
+                                    ok = false;
+                                    break;
+                                };
+                                gates.push(DlsSchoolGate {
+                                    gate_type,
+                                    grade_tiers,
+                                    distance_m,
+                                    thresholds_m: [thr0, thr1, thr2],
+                                    flags,
+                                });
+                            }
+                            let mut speed_zones = Vec::with_capacity(nz);
+                            if ok {
+                                for _ in 0..nz {
+                                    let (
+                                        Ok(target_speed_kmh),
+                                        Ok(start_m),
+                                        Ok(end_m),
+                                        Ok(_extra),
+                                        Ok(min_speed_kmh),
+                                        Ok(max_speed_kmh),
+                                    ) = (
+                                        exr.read_f32(),
+                                        exr.read_f32(),
+                                        exr.read_f32(),
+                                        exr.read_f32(),
+                                        exr.read_f32(),
+                                        exr.read_f32(),
+                                    )
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    speed_zones.push(DlsSchoolSpeedZone {
+                                        target_speed_kmh,
+                                        start_m,
+                                        end_m,
+                                        min_speed_kmh,
+                                        max_speed_kmh,
+                                    });
+                                }
+                            }
+                            if ok && (school_exercise.is_none() || name.eq_ignore_ascii_case("Driveline")) {
+                                school_exercise = Some(DlsSchoolExercise {
+                                    gates,
+                                    speed_zones,
+                                    time_thresholds_s: [t0, t1, t2],
+                                });
+                            }
+                        }
                     }
                 }
 
@@ -717,7 +862,14 @@ impl DlsFile {
             respawn_spheres,
             helicopter_sphere,
             named_nodes,
+            school_exercise,
         })
+    }
+
+    /// Returns the parsed Rally School exercise block (`hdr[16]`, `RBR!0x00498840`) if present.
+    #[must_use]
+    pub fn school_exercise(&self) -> Option<&DlsSchoolExercise> {
+        self.school_exercise.as_ref()
     }
 
     /// Resolves a `.dls` section-9 named node (`start_animation1`, `end_animation0`, etc.) to its
@@ -811,6 +963,15 @@ impl DlsFile {
             } else {
                 Vec::new()
             };
+            // `RBR!0x00479020` lines 705-711: dynamic player-tracking sentinels are
+            // `0xffff_fff0..=0xffff_fff2` and `0xffff_ffff`; other non-zero target IDs resolve a
+            // static target node via `0x00475d40`; `target_id == 0` yields a fixed-angle camera.
+            let track_player_car = matches!(desc.target_id, 0xffff_fff0..=0xffff_fff2 | u32::MAX);
+            let target_pos_phys = if !track_player_car && desc.target_id != 0 {
+                node_by_id.get(&desc.target_id).map(|n| n.pos_phys)
+            } else {
+                None
+            };
             zones.push(DlsTvCameraZone {
                 cam_id,
                 enter_m,
@@ -824,7 +985,8 @@ impl DlsFile {
                     60.0
                 },
                 zoom_or_lead: desc.zoom_or_lead,
-                track_player_car: desc.target_id == u32::MAX,
+                track_player_car,
+                target_pos_phys,
                 path_points_phys,
             });
         }

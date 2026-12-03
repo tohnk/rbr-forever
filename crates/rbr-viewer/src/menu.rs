@@ -209,6 +209,17 @@ pub struct LauncherMenu {
     pub selected_replay_row: usize,
 
     pub active_run_mode: ActiveRunMode,
+    /// Staged target run mode queued by `MenuCommand::LaunchDrive` until `build_scene_and_rig`
+    /// succeeds, so a failed relaunch never revokes the retained rig's mode or attempt token.
+    pending_launch_mode: Option<ActiveRunMode>,
+    /// Staged `(rally_idx, RallyCampaign)` candidate queued by `MenuCommand::LaunchDrive` until
+    /// `build_scene_and_rig` succeeds, so a failed launch never overwrites `active_campaign` or
+    /// pins a subsequent profile's retry to the previous profile's campaign.
+    pending_launch_campaign: Option<(usize, RallyCampaign)>,
+    /// Monotonic counter issuing one-shot run attempt tokens for launched Campaign / Hotseat slots.
+    next_run_attempt_token: u64,
+    /// Unconsumed token for the currently loaded Campaign stage slot or Hotseat driver turn.
+    active_run_attempt_token: Option<u64>,
 }
 
 impl LauncherMenu {
@@ -392,6 +403,10 @@ impl LauncherMenu {
             replay_items: Vec::new(),
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
+            pending_launch_mode: None,
+            pending_launch_campaign: None,
+            next_run_attempt_token: 1,
+            active_run_attempt_token: None,
         };
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
@@ -1022,7 +1037,76 @@ impl LauncherMenu {
         RepairPartTree::parse_bytes(&bytes).ok()
     }
 
-    /// Submits a completed stage time and feeds PB book + active Rally Campaign / School / Hotseat!
+    fn allocate_run_attempt_token(&mut self) -> u64 {
+        let tok = self.next_run_attempt_token;
+        self.next_run_attempt_token = self.next_run_attempt_token.wrapping_add(1).max(1);
+        self.active_run_attempt_token = Some(tok);
+        tok
+    }
+
+    /// Stages the intended run mode for an upcoming `MenuCommand::LaunchDrive` without mutating
+    /// the currently loaded rig's mode or attempt token until the replacement rig finishes loading.
+    pub fn prepare_launch_mode(&mut self, mode: ActiveRunMode) {
+        if mode != ActiveRunMode::RallyCampaign {
+            self.pending_launch_campaign = None;
+        }
+        self.pending_launch_mode = Some(mode);
+    }
+
+    /// Commits a staged `MenuCommand::LaunchDrive` after the new `DrivingRig` has loaded cleanly,
+    /// updating `active_run_mode`, committing any staged Championship campaign transition, and
+    /// returning a fresh one-shot attempt token for Campaign/Hotseat.
+    pub fn commit_launched_drive(&mut self) -> Option<u64> {
+        let mode = self
+            .pending_launch_mode
+            .take()
+            .unwrap_or(ActiveRunMode::SingleStage);
+        self.active_run_mode = mode;
+        if self.active_run_mode == ActiveRunMode::RallyCampaign {
+            if let Some((rally_idx, camp)) = self.pending_launch_campaign.take() {
+                self.selected_rally_idx = rally_idx;
+                self.active_campaign = Some(camp);
+            }
+        } else {
+            self.pending_launch_campaign = None;
+        }
+        match self.active_run_mode {
+            ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => {
+                Some(self.allocate_run_attempt_token())
+            }
+            ActiveRunMode::SingleStage | ActiveRunMode::RallySchool { .. } => {
+                self.active_run_attempt_token = None;
+                None
+            }
+        }
+    }
+
+    /// Discards a staged `MenuCommand::LaunchDrive` when scene/rig loading fails, preserving the
+    /// retained rig's `active_run_mode`, `active_campaign`, `selected_rally_idx`, and unconsumed
+    /// `active_run_attempt_token` intact.
+    pub fn cancel_pending_launch(&mut self) {
+        self.pending_launch_mode = None;
+        self.pending_launch_campaign = None;
+    }
+
+    /// Returns the unconsumed attempt token for the currently loaded Campaign / Hotseat rig.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn active_run_attempt_token(&self) -> Option<u64> {
+        self.active_run_attempt_token
+    }
+
+    /// Invalidates any unconsumed Campaign / Hotseat run attempt token when exiting the mode.
+    pub fn clear_active_run_attempt(&mut self) {
+        self.active_run_attempt_token = None;
+    }
+
+    /// Submits a completed stage time and feeds PB book + active Rally Campaign / School / Hotseat.
+    ///
+    /// For Campaign and Hotseat modes, consumes the active one-shot `attempt_token` from
+    /// `DrivingRig` so re-finishing the same stage rig (e.g. pressing `R` on the results screen)
+    /// can never be credited to the next stage slot, Service Park, final points, or the next
+    /// Hotseat driver before launch.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_finish(
         &mut self,
@@ -1034,7 +1118,8 @@ impl LauncherMenu {
         car_name: &str,
         replay_path: Option<String>,
         damage_after_stage: VehicleDamageState,
-        school_trigger_result: Option<Result<(), String>>,
+        school_trigger_result: Option<Result<SchoolMedal, String>>,
+        attempt_token: Option<u64>,
     ) -> (bool, Option<String>) {
         let total_time_s = raw_time_s + penalties_s;
         let is_pb = self.records.submit(StageRecord {
@@ -1056,58 +1141,91 @@ impl LauncherMenu {
         let mut banner_note = None;
         match self.active_run_mode {
             ActiveRunMode::RallyCampaign => {
-                let repair_tree = self.load_repair_tree_for_selected_car();
-                if let Some(camp) = self.active_campaign.as_mut() {
-                    camp.record_player_stage_finish(
-                        raw_time_s,
-                        penalties_s,
-                        damage_after_stage,
-                        repair_tree.as_ref(),
-                    );
-                    let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
-                    if camp.active_service_park.is_some() {
-                        banner_note = Some(
-                            "SERVICE PARK OPEN! PRESS [ENTER] OR [TAB] TO REPAIR CAR".to_string(),
+                let valid_attempt = attempt_token.is_some()
+                    && self.active_run_attempt_token == attempt_token;
+                if valid_attempt {
+                    self.active_run_attempt_token = None;
+                    let repair_tree = self.load_repair_tree_for_selected_car();
+                    if let Some(camp) = self.active_campaign.as_mut() {
+                        camp.record_player_stage_finish(
+                            raw_time_s,
+                            penalties_s,
+                            damage_after_stage,
+                            repair_tree.as_ref(),
                         );
-                        self.active_tab = MenuTab::Rally;
-                        self.selected_service_item = 0;
-                    } else if camp.rally_finished {
-                        banner_note = Some(format!(
-                            "RALLY COMPLETE! P{} OVERALL - PRESS [ENTER]",
-                            camp.player_position()
-                        ));
-                        self.active_tab = MenuTab::Rally;
-                    } else {
-                        banner_note = Some(format!(
-                            "STAGE DONE (P{}) - PRESS [ENTER] FOR NEXT STAGE",
-                            camp.player_position()
-                        ));
+                        let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                        if camp.active_service_park.is_some() {
+                            banner_note = Some(
+                                "SERVICE PARK OPEN! PRESS [ENTER] OR [TAB] TO REPAIR CAR"
+                                    .to_string(),
+                            );
+                            self.active_tab = MenuTab::Rally;
+                            self.selected_service_item = 0;
+                        } else if camp.rally_finished {
+                            banner_note = Some(format!(
+                                "RALLY COMPLETE! P{} OVERALL - PRESS [ENTER]",
+                                camp.player_position()
+                            ));
+                            self.active_tab = MenuTab::Rally;
+                        } else {
+                            banner_note = Some(format!(
+                                "STAGE DONE (P{}) - PRESS [ENTER] FOR NEXT STAGE",
+                                camp.player_position()
+                            ));
+                        }
                     }
+                } else {
+                    banner_note = Some(
+                        "STAGE ALREADY RECORDED - PRESS [ENTER] FOR RALLY MENU".to_string(),
+                    );
                 }
             }
             ActiveRunMode::Hotseat => {
-                if let Some(hs) = self.active_hotseat.as_mut() {
-                    let msg = hs.record_active_driver_run(raw_time_s, penalties_s);
-                    banner_note = Some(msg);
-                    self.active_tab = MenuTab::Rally;
+                let valid_attempt = attempt_token.is_some()
+                    && self.active_run_attempt_token == attempt_token;
+                if valid_attempt {
+                    self.active_run_attempt_token = None;
+                    if let Some(hs) = self.active_hotseat.as_mut() {
+                        let msg = hs.record_active_driver_run(raw_time_s, penalties_s);
+                        banner_note = Some(msg);
+                        self.active_tab = MenuTab::Rally;
+                    }
+                } else {
+                    banner_note = Some(
+                        "TURN ALREADY RECORDED - PRESS [ENTER] FOR NEXT DRIVER".to_string(),
+                    );
                 }
             }
             ActiveRunMode::RallySchool { lesson_idx } => {
                 if let Some(lesson) = self.school.lessons.get_mut(lesson_idx) {
                     let code = lesson.code.clone();
                     let bronze = lesson.bronze_time_s;
-                    if let Some(Err(reason)) = school_trigger_result {
-                        banner_note = Some(format!("SCHOOL {code} FAILED: {reason}"));
-                    } else {
-                        let medal = lesson.record_attempt(total_time_s);
-                        let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
-                        banner_note = Some(match medal {
-                            SchoolMedal::None => format!(
-                                "SCHOOL {code}: TRY AGAIN (TARGET {})",
-                                format_stage_time(bronze)
-                            ),
-                            m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
-                        });
+                    match school_trigger_result {
+                        Some(Err(reason)) => {
+                            banner_note = Some(format!("SCHOOL {code} FAILED: {reason}"));
+                        }
+                        Some(Ok(judged_medal)) => {
+                            let medal = lesson.record_graded_attempt(total_time_s, judged_medal);
+                            let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
+                            banner_note = Some(match medal {
+                                SchoolMedal::None => format!(
+                                    "SCHOOL {code}: TRY AGAIN (TARGET {})",
+                                    format_stage_time(bronze)
+                                ),
+                                m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
+                            });
+                        }
+                        None => {
+                            let medal = lesson.record_attempt(total_time_s);
+                            let _ = self.school.save_progress(&self.saves_dir.join("school.ini"));
+                            banner_note = Some(match medal {
+                                SchoolMedal::None => format!(
+                                    "SCHOOL {code}: TRY AGAIN (TARGET {})",
+                                    format_stage_time(bronze)
+                                ),
+                                m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
+                            });
+                        }
                     }
                 }
             }
@@ -1283,7 +1401,7 @@ impl LauncherMenu {
                     (self.current_stage().cloned(), self.current_car().cloned())
                 {
                     self.reload_setup_for_selected_car();
-                    self.active_run_mode = ActiveRunMode::SingleStage;
+                    self.prepare_launch_mode(ActiveRunMode::SingleStage);
                     let stage_spec = st.spec;
                     let car_sgc = car.sgc_rel_path;
                     let ghost_replay = if self.ghost_enabled {
@@ -1322,11 +1440,13 @@ impl LauncherMenu {
             match code {
                 KeyCode::KeyN | KeyCode::Backspace => {
                     self.active_hotseat = None;
+                    self.clear_active_run_attempt();
                     self.status_message = Some("EXITED HOTSEAT / RBC MODE".to_string());
                 }
                 KeyCode::Enter | KeyCode::Space => {
                     if hs.round_complete {
                         self.active_hotseat = None;
+                        self.clear_active_run_attempt();
                         self.status_message = Some("HOTSEAT / RBC SESSION COMPLETE".to_string());
                         return MenuCommand::None;
                     }
@@ -1338,7 +1458,7 @@ impl LauncherMenu {
                             &stage_spec,
                             &condition,
                         );
-                        self.active_run_mode = ActiveRunMode::Hotseat;
+                        self.prepare_launch_mode(ActiveRunMode::Hotseat);
                         self.open = false;
                         return MenuCommand::LaunchDrive {
                             stage_spec,
@@ -1456,33 +1576,60 @@ impl LauncherMenu {
             }
             KeyCode::KeyN | KeyCode::Backspace => {
                 self.active_campaign = None;
+                self.pending_launch_campaign = None;
+                self.clear_active_run_attempt();
                 self.status_message = Some("SELECT A CHAMPIONSHIP RALLY TO BEGIN".to_string());
             }
             KeyCode::Enter | KeyCode::Space => {
-                if self.active_campaign.as_ref().is_some_and(|c| c.rally_finished) {
-                    // Advance to next rally in the 6-rally Championship season!
-                    let next_idx = (self.selected_rally_idx + 1) % self.season.rallies.len().max(1);
-                    self.selected_rally_idx = next_idx;
-                    self.active_campaign = None;
-                }
-                if self.active_campaign.is_none() {
-                    let player_name = self.active_profile_name().to_string();
-                    self.active_campaign = RallyCampaign::from_season_index(
+                let player_name = self.active_profile_name().to_string();
+                let mut staged: Option<(usize, RallyCampaign)> = None;
+                let continue_existing = self
+                    .active_campaign
+                    .as_ref()
+                    .is_some_and(|c| !c.rally_finished && c.player_name == player_name);
+                if !continue_existing {
+                    let (target_idx, carried_points) = if let Some(prev) =
+                        self.active_campaign.as_ref()
+                        && prev.rally_finished
+                    {
+                        // Advance to next rally in the 6-rally Championship season, carrying over
+                        // accumulated points only across same-season rallies owned by the same
+                        // driver profile; switching profiles or wrapping back to rally 0 begins a
+                        // fresh season at 0 points.
+                        let total_rallies = self.season.rallies.len().max(1);
+                        let next_idx = (prev.rally_index + 1) % total_rallies;
+                        let pts = (next_idx > 0
+                            && prev.season_tier == self.season_tier
+                            && prev.player_name == player_name)
+                            .then(|| prev.championship_points.clone());
+                        (next_idx, pts)
+                    } else {
+                        (self.selected_rally_idx, None)
+                    };
+                    if let Some(camp) = RallyCampaign::from_season_index(
                         &self.season,
-                        self.selected_rally_idx,
+                        target_idx,
                         self.season_tier,
                         &self.catalog,
                         &self.par_times,
                         self.ai_roster.clone(),
                         &player_name,
-                    );
-                    if let Some(camp) = self.active_campaign.as_ref() {
+                    ) {
+                        let camp = match carried_points.as_ref() {
+                            Some(pts) => camp.with_prior_championship_points(pts),
+                            None => camp,
+                        };
                         for st in &camp.itinerary {
                             self.record_stage_sidecar_expectation(&st.stage_spec);
                         }
+                        staged = Some((target_idx, camp));
                     }
                 }
-                if let (Some(camp), Some(car)) = (self.active_campaign.as_ref(), self.current_car())
+                let launch_camp = staged
+                    .as_ref()
+                    .map(|(_, c)| c)
+                    .or(self.active_campaign.as_ref());
+                if let (Some(camp), Some(car)) = (launch_camp, self.current_car())
                     && let Some(st) = camp.current_stage().cloned()
                 {
                     let damage = camp.persistent_damage;
@@ -1492,7 +1639,8 @@ impl LauncherMenu {
                         &st.stage_spec,
                         &st.condition,
                     );
-                    self.active_run_mode = ActiveRunMode::RallyCampaign;
+                    self.prepare_launch_mode(ActiveRunMode::RallyCampaign);
+                    self.pending_launch_campaign = staged;
                     self.open = false;
                     return MenuCommand::LaunchDrive {
                         stage_spec: st.stage_spec,
@@ -1559,9 +1707,9 @@ impl LauncherMenu {
                     None
                 };
 
-                self.active_run_mode = ActiveRunMode::RallySchool {
+                self.prepare_launch_mode(ActiveRunMode::RallySchool {
                     lesson_idx: self.selected_lesson,
-                };
+                });
                 self.open = false;
                 return MenuCommand::LaunchDrive {
                     stage_spec,
@@ -2154,6 +2302,7 @@ impl LauncherMenu {
                                     &st.spec,
                                     &condition,
                                 );
+                                self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                 self.open = false;
                                 return MenuCommand::LaunchDrive {
                                     stage_spec: st.spec,
@@ -2191,6 +2340,7 @@ impl LauncherMenu {
                                         &stage_spec,
                                         "dry",
                                     );
+                                    self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                     return MenuCommand::LaunchDrive {
                                         stage_spec,
                                         car_sgc,

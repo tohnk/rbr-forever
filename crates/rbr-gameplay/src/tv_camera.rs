@@ -63,7 +63,20 @@ impl TracksideTvCameraController {
         self.authored_dls
     }
 
+    /// Resets smoothed aim state across stage restarts, recoveries, or replay seeks/wraps so the
+    /// next `evaluate` snaps cleanly even if the car remains inside the same camera zone.
+    pub fn reset(&mut self) {
+        self.smoothed_target_phys = None;
+        self.last_zone_idx = None;
+    }
+
     /// Evaluates the active trackside TV camera for the car at `(driveline_dist_m, car_pos_phys)`.
+    ///
+    /// Respects all three `.dls` camera target modes (`RBR!0x00479020`, `0x00475d40`):
+    /// 1. `track_player_car` (`0xffff_fff0..=0xffff_fff2` / `0xffff_ffff`): broadcast pan + zoom.
+    /// 2. `target_pos_phys = Some(pos)`: aims statically at the resolved authored target node.
+    /// 3. Fixed-angle (`target_id == 0` / unresolved non-player target): aims statically along the
+    ///    camera node's authored `euler_rad` orientation without car-tracking drift.
     ///
     /// Provenance: rbr_sse_non4gb:0x00479020, rbr_sse_non4gb:0x00475d40
     #[must_use]
@@ -86,6 +99,12 @@ impl TracksideTvCameraController {
                 authored_dls: false,
             };
         }
+
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
 
         // Select the authored zone containing `driveline_dist_m`; if outside intervals, pick nearest.
         let zone_idx = self
@@ -117,23 +136,39 @@ impl TracksideTvCameraController {
             Vec3::from(z.pos_phys)
         };
 
-        // Subtle look-ahead + smooth broadcast pan damping (snap instantaneously on camera cut!).
-        let desired_target_phys = car_pos_phys
-            + Vec3::new(0.0, 0.0, 0.85)
-            + car_vel_phys * 0.06;
-        let target_phys = match self.smoothed_target_phys {
-            Some(prev) if !cut_switched => {
-                let alpha = 1.0 - (-dt.clamp(0.0, 0.1) * 14.0).exp();
-                prev.lerp(desired_target_phys, alpha)
-            }
-            _ => desired_target_phys,
-        };
-        self.smoothed_target_phys = Some(target_phys);
+        let (target_phys, fov_deg) = if z.track_player_car {
+            // Subtle look-ahead + smooth broadcast pan damping; snap immediately on camera cut
+            // or large position jump (> 25 m, e.g. same-zone restart/seek/teleport).
+            let desired_target_phys =
+                car_pos_phys + Vec3::new(0.0, 0.0, 0.85) + car_vel_phys * 0.06;
+            let target_phys = match self.smoothed_target_phys {
+                Some(prev)
+                    if !cut_switched
+                        && prev.is_finite()
+                        && prev.distance_squared(desired_target_phys) <= 25.0 * 25.0 =>
+                {
+                    let alpha = 1.0 - (-dt * 14.0).exp();
+                    prev.lerp(desired_target_phys, alpha)
+                }
+                _ => desired_target_phys,
+            };
+            self.smoothed_target_phys = Some(target_phys);
 
-        // Dynamic broadcast telephoto zoom: tighter FOV when car is far from camera, wider as it passes!
-        let dist_to_car = (target_phys - eye_phys).length();
-        let zoom_factor = (z.zoom_or_lead.clamp(0.0, 0.65)) * ((dist_to_car - 18.0) / 90.0).clamp(0.0, 1.0);
-        let fov_deg = (z.fov_deg * (1.0 - zoom_factor * 0.55)).clamp(20.0, 88.0);
+            // Dynamic broadcast telephoto zoom: tighter FOV when car is far, wider as it passes.
+            let dist_to_car = (target_phys - eye_phys).length();
+            let zoom_factor =
+                (z.zoom_or_lead.clamp(0.0, 0.65)) * ((dist_to_car - 18.0) / 90.0).clamp(0.0, 1.0);
+            let fov_deg = (z.fov_deg * (1.0 - zoom_factor * 0.55)).clamp(20.0, 88.0);
+            (target_phys, fov_deg)
+        } else if let Some(target_node_pos) = z.target_pos_phys {
+            self.smoothed_target_phys = None;
+            (Vec3::from(target_node_pos), z.fov_deg.clamp(20.0, 88.0))
+        } else {
+            // Fixed-angle `.dls` camera (`target_id == 0`): aim strictly along authored orientation.
+            self.smoothed_target_phys = None;
+            let fwd_phys = fixed_forward_from_euler(z.euler_rad);
+            (eye_phys + fwd_phys * 40.0, z.fov_deg.clamp(20.0, 88.0))
+        };
 
         TvCameraFrame {
             eye_render: phys_to_render(eye_phys),
@@ -145,6 +180,30 @@ impl TracksideTvCameraController {
             authored_dls: self.authored_dls,
         }
     }
+}
+
+/// Converts a `.dls` `DlsCameraNode::euler_rad` orientation to a unit look direction in RBR
+/// Physics RH Z-up coordinates (`Rz(-z) * Rx(-x) * Ry(-y) * +Y`, verified across shipped `.dls`).
+fn fixed_forward_from_euler(euler_rad: [f32; 3]) -> Vec3 {
+    let ex = if euler_rad[0].is_finite() {
+        euler_rad[0]
+    } else {
+        0.0
+    };
+    let ey = if euler_rad[1].is_finite() {
+        euler_rad[1]
+    } else {
+        0.0
+    };
+    let ez = if euler_rad[2].is_finite() {
+        euler_rad[2]
+    } else {
+        0.0
+    };
+    let rot = glam::Quat::from_rotation_z(-ez)
+        * glam::Quat::from_rotation_x(-ex)
+        * glam::Quat::from_rotation_y(-ey);
+    (rot * Vec3::Y).normalize_or(Vec3::Y)
 }
 
 fn sample_polyline(pts: &[[f32; 3]], u01: f32) -> Vec3 {
@@ -187,6 +246,7 @@ fn synthesize_driveline_tv_cameras(driveline: &DrivelineTrack) -> Vec<DlsTvCamer
             fov_deg: 56.0,
             zoom_or_lead: 0.30,
             track_player_car: true,
+            target_pos_phys: None,
             path_points_phys: Vec::new(),
         });
     }

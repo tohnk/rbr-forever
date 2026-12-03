@@ -70,33 +70,53 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
 
     let inputs = CarInputs::default();
 
-    // 1. Countdown: creep early -> false start (+10s), then tick through 3..2..1..GO!
+    // 1a. Clean countdown without movement ticks through 3..2..1..GO! -> Running.
     let mut saw_beeps = Vec::new();
-    let mut saw_false_start = false;
-    for step in 0..40 {
-        let pos = if (5..10).contains(&step) {
-            Vec3::new(0.0, -1.5, 0.0)
-        } else {
-            Vec3::ZERO
-        };
-        let v = make_vehicle_at(pos, 0.0, 2, 1200.0);
+    for _step in 0..40 {
+        let v = make_vehicle_at(Vec3::ZERO, 0.0, 2, 1200.0);
         for ev in session.update(&v, &inputs, 0.1) {
-            match ev {
-                StageEvent::CountdownBeep(d) => saw_beeps.push(d),
-                StageEvent::FalseStart { penalty_s } => {
-                    assert!((penalty_s - 10.0).abs() < 1e-4);
-                    saw_false_start = true;
-                }
-                _ => {}
+            if let StageEvent::CountdownBeep(d) = ev {
+                saw_beeps.push(d);
             }
         }
         if matches!(session.phase, StagePhase::Running) {
             break;
         }
     }
-    assert!(saw_false_start, "expected false start penalty");
+    assert!(!session.false_start, "stationary car must not false-start");
     assert_eq!(saw_beeps, vec![3, 2, 1, 0]);
     assert!(matches!(session.phase, StagePhase::Running));
+
+    // 1b. Reset and creep early -> false start (+10s) immediately enters Running (`RBR!0x00579430`).
+    session.reset();
+    let mut saw_false_start = false;
+    for step in 0..40 {
+        let pos = if step == 5 {
+            Vec3::new(0.0, -1.5, 0.0)
+        } else {
+            Vec3::ZERO
+        };
+        let v = make_vehicle_at(pos, 0.0, 2, 1200.0);
+        for ev in session.update(&v, &inputs, 0.1) {
+            if let StageEvent::FalseStart { penalty_s } = ev {
+                assert!((penalty_s - 10.0).abs() < 1e-4);
+                saw_false_start = true;
+            }
+        }
+        if matches!(session.phase, StagePhase::Running) {
+            assert_eq!(
+                step, 5,
+                "jump-start must transition immediately to Running on the triggering step"
+            );
+            break;
+        }
+    }
+    assert!(saw_false_start, "expected false start penalty");
+    assert!(matches!(session.phase, StagePhase::Running));
+    assert!(
+        session.race_time_s > 2.0,
+        "remaining countdown must be folded into race_time_s per RBR!0x00579430"
+    );
 
     // 2. Drive through pacenotes, splits, Call-for-Help, and finish.
     let mut fired_notes = Vec::new();
@@ -118,10 +138,25 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
         }
         if i == 40 && !called_help {
             assert!(session.is_off_track());
-            let (respawn_pos, respawn_fwd, ev) = session.trigger_call_for_help();
+            // Retail `RBR!0x004e7730` rejects manual CFH above 1.5 m/s (here 25 m/s).
+            assert!(
+                session.trigger_call_for_help().is_none(),
+                "CFH must be rejected at 25 m/s (> 1.5 m/s retail gate)"
+            );
+            // Bring car to exact 1.5 m/s boundary while off-track -> CFH succeeds with +10 s
+            // (`RBR!0x00576710` Damage Off/Safe tier).
+            let stopped = make_vehicle_at(Vec3::new(lat, -dist, 0.0), 1.5, 2, 1200.0);
+            let _ = session.update(&stopped, &inputs, 0.05);
+            let (respawn_pos, respawn_fwd, ev) = session
+                .trigger_call_for_help()
+                .expect("CFH must succeed while Running at <= 1.5 m/s");
             assert!((respawn_pos.x).abs() < 1e-3);
             assert!(respawn_fwd.y < -0.9);
-            assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if (penalty_s - 5.0).abs() < 1e-4));
+            assert!(matches!(ev, StageEvent::CallForHelpReset { penalty_s } if (penalty_s - 10.0).abs() < 1e-4));
+            assert!(
+                (session.penalties_s - 10.0).abs() < 1e-4,
+                "CFH penalty must stay pending until 1.0 s elapses (only +10 s false start so far)"
+            );
             called_help = true;
         }
     }
@@ -136,7 +171,7 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
     let StagePhase::Finished(res) = &session.phase else {
         panic!("expected StagePhase::Finished");
     };
-    assert!((res.penalties_s - 15.0).abs() < 1e-4); // 10s false start + 5s call for help
+    assert!((res.penalties_s - 20.0).abs() < 1e-4); // 10s false start + 10s call for help
     assert_eq!(res.resets_count, 1);
     assert_eq!(format_stage_time(65.43), "01:05.43");
 

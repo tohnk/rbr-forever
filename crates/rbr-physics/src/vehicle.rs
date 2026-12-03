@@ -1116,6 +1116,82 @@ impl VehicleSim {
         }
     }
 
+    /// Observes the current input sample's H-shifter gate release or move off Reverse
+    /// (`direct_gear != Some(0)`) BEFORE same-sample sequential shift requests (`shift_up` /
+    /// `shift_down`) run, so a gate released on the current sample does not suppress a fresh
+    /// same-sample sequential Reverse lockout charge.
+    ///
+    /// Dispatch note: `RBR!0x00537a80` verifies flag dispatch order (sequential downshift is
+    /// checked before the direct-gear branch); this pre-dispatch release latch is Rust replay
+    /// bookkeeping rather than a separate retail routine.
+    pub fn observe_direct_gear_release(&mut self, direct_gear: Option<usize>) {
+        let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
+        let cur_held = direct_gear.map(|g| g.min(max_gear));
+        if cur_held != Some(0) {
+            self.powertrain.last_rejected_gear = None;
+            if cur_held.is_none() || self.powertrain.held_direct_gear == Some(0) {
+                self.powertrain.held_direct_gear = None;
+            }
+        }
+    }
+
+    /// Applies one input-cadence held H-shifter gate sample (`Some(gear_idx)` when
+    /// `RPL_FLAG_DIRECT_GEAR` is active, `None` when released) using the exact same
+    /// [`PowertrainState::admit_gear_request`] (`held_gate = true`) and `last_rejected_gear` /
+    /// `queued_reverse_rejected_pending_tick` boundary-clearing rules as [`step_powertrain`].
+    ///
+    /// Returns `true` strictly when `Some(gear_idx)` was admitted and changed `target_gear` to the
+    /// requested (clamped) gear — returning `false` for redundant holds, gate releases, and vetoed
+    /// Reverse shifts (which drop `target_gear` to Neutral).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00537a80
+    pub fn apply_direct_gear_gate(&mut self, direct_gear: Option<usize>) -> bool {
+        let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
+        let cur_held = direct_gear.map(|g| g.min(max_gear));
+        let Some(target) = cur_held else {
+            self.powertrain.held_direct_gear = None;
+            self.powertrain.last_rejected_gear = None;
+            self.powertrain.queued_reverse_rejected_pending_tick = false;
+            return false;
+        };
+        self.auto_shift_redline_floor = None;
+        let omega_front = 0.5
+            * (self.state.wheels[0].angular_velocity + self.state.wheels[1].angular_velocity);
+        let omega_rear = 0.5
+            * (self.state.wheels[2].angular_velocity + self.state.wheels[3].angular_velocity);
+        let omega_driven = match self.config.drive.drivetrain {
+            crate::car_config::DrivetrainType::Fwd => omega_front,
+            crate::car_config::DrivetrainType::Rwd => omega_rear,
+            crate::car_config::DrivetrainType::Awd => {
+                let r = self.config.drive.center_torque_split_rear;
+                (1.0 - r) * omega_front + r * omega_rear
+            }
+        };
+        let prev_target = self.powertrain.target_gear;
+        let admitted = self.powertrain.admit_gear_request(
+            &self.config,
+            &mut self.state.damage,
+            target,
+            self.state.forward_speed_mps,
+            omega_driven,
+            0.0,
+            true,
+            true,
+        );
+        self.state.gear_idx = self.powertrain.current_gear;
+        self.state.target_gear = self.powertrain.target_gear;
+        self.state.gear_engaged = self.powertrain.gear_engaged;
+        self.state.gearbox_health = self.state.damage.gearbox_health;
+        self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        if admitted && self.powertrain.target_gear != prev_target {
+            self.state.shift_cooldown_s =
+                (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
+                    .max(self.config.drive.shift_latency_s);
+            return true;
+        }
+        false
+    }
+
     /// Executes exactly ONE fixed 300 Hz physics substep (`FIXED_DT = 1/300 s`), bypassing
     /// variable frame-time accumulation for bit-exact deterministic `.rpl` replay simulation.
     pub fn step_fixed_once(&mut self, stage: &StageCollision, inputs: CarInputs) {
