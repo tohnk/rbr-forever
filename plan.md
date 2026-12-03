@@ -37,7 +37,19 @@ Verify and polish the remaining crates against the original game binaries (`Rich
 | **3. `rbr-audio`** | `decoder.rs`, `dsp.rs`, `engine_synth.rs`, `fmod_synth.rs`, `mixer.rs`, `lib.rs` (+ `rbr-formats`/`rbr-gameplay`/`rbr-viewer` audio wiring) | 57-bank / 342-discrete-graph census, `NgpFmodDaemon.exe` `0x14000a4f0` camera-pause parity, `rt_zero_alloc` (`7/7`), Kani (`6/6`), Miri (`6/6`), `section3_audit_invariants` (`32/32`) (`7aabc70`, merged `bfde04f`, `291/291` workspace tests, `0` Clippy warnings) | done |
 | **4. `rbr-gameplay`** | `stage_loop.rs`, `rally.rs`, `school.rs`, `pacenotes.rs`, `deterministic_replay.rs`, `replay_session.rs`, `telemetry.rs`, `driveline.rs`, `tv_camera.rs` (+ `rbr-formats`/`rbr-physics`/`rbr-viewer` wiring) | Outer Rounds 1 & 2 (`G1-1`–`G1-8`, `G2-1`–`G2-4`) + Outer Round 3 0-ticket sweep (`2d27326`, merged `b55cc3f`, `307/307` workspace release tests across 26 suites, `0` Clippy warnings, `build_map.py` `426` symbols / `0` unresolved) | done |
 | **5. `rbr-render` & `rbr-viewer`** | **5a (`rbr-viewer`):** `input.rs`, `menu.rs`, `main.rs` (+ seams in `rbr-formats`/`rbr-gameplay`/`rbr-render`). **5b (`rbr-render`):** `renderer.rs`, `scene.rs`, `car_loader.rs`, `stage_loader.rs`, `btb_loader.rs`, `effects.rs`, `particle_atlas.rs`, `windscreen.rs`, `mirror.rs`, `live_world.rs`, `hud.rs`, `camera.rs`, `.wgsl` shaders | **5a done** (merged `006b1fd` + cleanup `0a421ef`, `FAST-S5-1`/`FAST-S5V-1..3` closed, `344/344`); **5b done** (`s5/rbr-render`: `FAST-S5R-1` [`8d0aa46`], High `H1`–`H12` [`d526cfa`], Medium `M1`–`M20` [`e845ec1`], 3 verifier Mediums [`629881d`], Batch 3 Low sweep [`0da666c`]; `382/382` workspace release tests across 25 suites, `0` Clippy warnings, `rbr-viewer` release build) | done |
-| **6. Cross-Cutting Integration Pass** | Workspace-wide contracts & cleanup (including `rbr-inspect` CLI coverage) | Cross-crate units/handedness/telemetry/audio contract checks, multi-stage restart soak tests, Miri on `unsafe`/low-level byte paths, deferred item closure | pending |
+| **6. Cross-Cutting Integration Pass** | Workspace-wide contracts & cleanup (including `rbr-inspect` CLI coverage) | Cross-crate units/handedness/telemetry/audio contract checks, multi-stage restart soak tests, Miri on `unsafe`/low-level byte paths, deferred item closure (`FAST-S6-1`) | in progress |
+
+---
+
+## Phase 6 Roadmap — Post–Stage A Feature & Polish Development
+
+Once Phase 5 Section 6 merges and the Stage A baseline is tagged, development shifts directly to **feature-driven implementation** (no standalone audit phases or parallel review loops — fix bugs as they surface during implementation, and keep the merge gate green on every branch):
+
+| Track | Scope & Priorities | Notes |
+| --- | --- | --- |
+| **Track 1 — Playtest & Visual / HUD / UX Leap** | Playtest-driven fixes across gravel/tarmac/snow + BTB + dusk/night/rain; crisp TTF/SDF HUD font replacing the 5×7 bitmap atlas; graphical pacenote corner icons; MSAA/FXAA, ACES/filmic tone mapping & headlight/brake bloom; async stage/car loading with progress screen; live 3D car turntable & stage minimap/elevation preview in launcher/garage. | Default first track after Stage A tag |
+| **Track 2 — Offline Retail Completeness** | Full retail v8 `.rpl` `HGMD`/`GMDC` damage-tree serialization (`GAP-RPL-V8-DAMAGE-TREE`, `0x00567930`/`0x00567b90`); in-game pacenote editor & custom `.dls` call overrides (`PaceNote.dll` parity); Replay Theater on-screen scrub bar, camera bar, and localized `bstrings.*` UI wiring. | Pull in incrementally alongside Track 1 |
+| **Track 3 — Performance, Packaging & Stage B QoL** | Heavy-BTB frame-time optimization (draw instancing/batching, pipeline/texture cache); macOS `.app` / Linux / Windows packaging with GUI game-folder picker; post-Stage A extras (live telemetry graphs, instant sector practice / quick rewind, customizable HUD widgets, optional `FidelityMode` toggles in [stage-b-backlog.md](stage-b-backlog.md)). | Stage B optional toggles keep `AuthenticNgp75` default |
 
 ---
 
