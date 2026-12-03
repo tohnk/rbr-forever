@@ -1,4 +1,4 @@
-# RSF RBR Reconstruction — Deferred-to-Audit Queue (`rbr fast`)
+# RSF RBR Reconstruction — Deferred-to-Audit Queue
 
 Updated: 2026-12-03  
 Active plan: [plan.md](plan.md) · Swarm workflow: [swarm-workflow.md](swarm-workflow.md) · Audit archive: [audit-archive.md](audit-archive.md) · Stage B backlog: [stage-b-backlog.md](stage-b-backlog.md)
@@ -7,12 +7,11 @@ Active plan: [plan.md](plan.md) · Swarm workflow: [swarm-workflow.md](swarm-wor
 
 ## Purpose
 
-Strictly scoped handoff ledger for **cross-branch items belonging to a different upcoming crate/branch** (or explicitly user-deferred items).
+Handoff ledger strictly for **cross-branch items belonging to another upcoming crate/branch** or **explicitly user-deferred items**.
 
-- **Do NOT queue in-scope bugs here:** All real bugs surfaced during regular work in the active crate/slice (High, Medium, and Low — whether spotted during discovery, implementation, or verification) are **fixed at the end of that same round before merging to `main`**.
-- **This file (`deferred-to-audit.md`):** Cross-branch handoffs targeting another upcoming branch (plus legacy Trial 1 items `FAST-S5V-1..3` queued prior to the fix-in-round policy).
-- **[audit-archive.md](audit-archive.md):** Completed audit passes and durable synthetic/out-of-domain `DEF-*` items.
-- **[stage-b-backlog.md](stage-b-backlog.md):** Original-game retail quirks/glitches intentionally preserved in Stage A (1:1 baseline) and deferred to Stage B.
+- **In-scope bugs:** Fix in the active round before merging to `main` (see [swarm-workflow.md](swarm-workflow.md)); do not queue here.
+- **[audit-archive.md](audit-archive.md):** Completed passes and durable synthetic/out-of-domain `DEF-*` items.
+- **[stage-b-backlog.md](stage-b-backlog.md):** Retail quirks kept faithful in Stage A and deferred to Stage B.
 
 ---
 

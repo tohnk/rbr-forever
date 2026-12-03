@@ -1,33 +1,25 @@
-# RSF RBR Reconstruction — Plan & Roadmap (`rbr fast`)
+# RSF RBR Reconstruction — Plan & Roadmap
 
 Updated: 2026-12-03  
-Engineering & RE Workflow: [workflow.md](workflow.md) · Fast `/swarm` Workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-Audit Queue: [deferred-to-audit.md](deferred-to-audit.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md) · Stage B Retail-Bug Backlog: [stage-b-backlog.md](stage-b-backlog.md)
+Engineering & RE Workflow: [workflow.md](workflow.md) · Swarm Workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-Audit Queue: [deferred-to-audit.md](deferred-to-audit.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md) · Stage B Retail-Bug Backlog: [stage-b-backlog.md](stage-b-backlog.md)
 
 ---
 
-## Long-Term Goal
+## Goal & Boundaries
 
 Build a native, from-scratch Rust + `wgpu` reimplementation of **RallySimFans Richard Burns Rally** (RBR 1.02 SSE + **NGP 7.5 rev 779** + RSF offline content and BTB/RX stages) targeting macOS (Apple Silicon / Metal), Linux (Vulkan), and Windows, driven directly by user-supplied game files under `out/rbr_game/`.
 
-**Out of scope:** RSF online servers/anti-cheat and RSF-encrypted stages.
-
-**Held-out oracle policy:** `out/ref/rerbr/` remains strictly quarantined with **no fixed unlock point** unless explicitly unlocked by the user. Do not read, list, grep, inspect, or run CodeQL against `out/ref/rerbr/`.
+- **Out of scope:** RSF online servers/anti-cheat and RSF-encrypted stages.
+- **Held-out oracle:** `out/ref/rerbr/` remains strictly quarantined (no fixed unlock point) unless explicitly unlocked by the user.
 
 ---
 
-## Operating Model (`rbr fast`)
+## Operating Model
 
-This copy prioritizes **high-velocity development with Antigravity `/swarm`** over multi-round cross-model GPT review loops (separate audit passes can be run later):
-
-- **Single active branch at a time:** Branch off `main` for the current slice, merge back with `--no-ff` once green, and delete the branch.
-- **`/swarm` execution patterns:** See [swarm-workflow.md](swarm-workflow.md) for **Pattern B** (scaled read-only `inherit` investigators → single implementer) and **Pattern C** (hybrid parallel discovery → frozen contracts → disjoint `share` implementation + coordinator glue), plus the trial comparison log.
-- **Fix all in-scope bugs at end of round (no queueing):** Every real bug surfaced in the active slice during discovery, implementation, or verification (High, Medium, and Low) is fixed before merging the round to `main`. Reserve [deferred-to-audit.md](deferred-to-audit.md) strictly for cross-branch handoffs belonging to another upcoming crate/branch or explicitly user-deferred items.
-- **Lightweight Merge Gate (before merging each branch into `main`):**
-  - `cargo test --workspace --release` (`0` failures)
-  - `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings)
-  - `cargo build --release -p rbr-viewer`
-  - `python3 -B analysis/tools/build_map.py` (whenever `analysis/knowledge/` changes)
-- **Full verification toolset (available on demand / for later audit passes):** `clippy`, `rust-analyzer`, `Miri`, `Kani`, `proptest`, `cargo-fuzz` (`out/fuzz_*`), `CodeQL` (`analysis/tools/build_codeql_map.py`), `Unicorn` (`out/unicorn_*`), `REA / Ghidra` (`rea` MCP + `analysis/recovery/index.sqlite`), `clangd`, `ASan/UBSan`, and `lldb` (user-requested only).
+- **Branching:** One active branch off `main` at a time; merge `--no-ff` once the merge gate in [GEMINI.md](GEMINI.md) passes and delete the branch.
+- **Execution:** Run naturally sequential work in the main session; use `/swarm` only for parallelizable work, with **Pattern B** as default (parallel read-only `inherit` investigators → main-session synthesis, implementation, and end-of-round bug fixes; opt-in Pattern C for cleanly file-disjoint modular edits). See [swarm-workflow.md](swarm-workflow.md).
+- **In-scope bug policy:** Fix foundational/overlapping pre-existing bugs before or during implementation, and batch unrelated pre-existing + newly surfaced in-scope bugs into an end-of-round sweep before merging. Reserve [deferred-to-audit.md](deferred-to-audit.md) strictly for cross-branch handoffs or explicitly user-deferred items.
+- **Verification toolset:** `clippy`, `rust-analyzer`, `Miri`, `Kani`, `proptest`, `cargo-fuzz` (`out/fuzz_*`), `CodeQL` (`analysis/tools/build_codeql_map.py`), `Unicorn` (`out/unicorn_*`), `REA / Ghidra` (`rea` MCP + `analysis/recovery/index.sqlite`), `clangd`, `ASan/UBSan`, and `lldb` (user-requested only).
 
 ---
 
@@ -55,12 +47,9 @@ Keep **Stage A (1:1 faithful baseline)** cleanly separated from **Stage B (post-
 
 | Category | Scope | Stage A (1:1 Faithful Baseline) | Stage B (Post-Baseline) |
 | --- | --- | --- | --- |
-| **Cat. 1 — Our Implementation Bugs & Fidelity Gaps** | Bugs, state leaks, crashes, or behavioral/numerical mismatches introduced by our Rust code relative to the shipped binaries/assets. | **Fix in the same round (end-of-round sweep before merge; do not queue in-scope bugs).** | — |
+| **Cat. 1 — Our Implementation Bugs & Fidelity Gaps** | Bugs, state leaks, crashes, or behavioral/numerical mismatches introduced by our Rust code relative to the shipped binaries/assets. | **Fix in the same round before merge (foundational before/during impl; rest in end-of-round sweep).** | — |
 | **Cat. 2 — Original-Game Gameplay/Physics Bugs & Quirks (Tier 2/3)** | Retail RBR/NGP 7.5 physics approximations, constants, format quirks, or unintended retail bugs that affect driving, setups, timing, or rules. | **Keep faithful 1:1** (log notable quirks in [stage-b-backlog.md](stage-b-backlog.md)). | Optional fixes gated behind an explicit `FidelityMode` flag (`AuthenticNgp75` stays default). |
 | **Cat. 3a — Original-Game Crashes / UB / OOM / `NaN` (Tier 1 Boundary Safety)** | Inputs where the original C++ binary segfaults, hits UB, OOMs, or divides by zero into `NaN`/`Inf`. | **Guard safely at the boundary** while keeping 1:1 parity on valid inputs. | Revisit if richer UX/recovery is desired. |
 | **Cat. 3b — Original-Game Non-Gameplay Glitches** | Non-crashing retail menu, UI, string, or cosmetic glitches without changing driving/physics/stage rules. | **Defer — keep faithful (or untouched) and log in [stage-b-backlog.md](stage-b-backlog.md)** with `(artifact_id, va)` and impact. | Fix freely on top of Stage A. |
 
 - **Zero undocumented divergences:** Any intentional Stage A deviation from valid retail behavior should be tracked in `analysis/knowledge/divergences.jsonl` (none exist yet).
-
-### Deferred Checkpoint — Held-Out `rerbr` Oracle & 3-Way CodeQL Audit
-**Postponed (no fixed unlock point).** Keep `out/ref/rerbr/` quarantined unless explicitly unlocked by the user at a future milestone.

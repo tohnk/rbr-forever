@@ -1,26 +1,31 @@
-# RSF RBR Fast (`rbr fast`) — Project Guidelines
+# RSF RBR — Project Rules
 
-## Operating Philosophy
+Docs: [plan.md](plan.md) · [swarm-workflow.md](swarm-workflow.md) · [workflow.md](workflow.md) · [deferred-to-audit.md](deferred-to-audit.md) · [stage-b-backlog.md](stage-b-backlog.md)
 
-- **Move fast with `/swarm`:** Use Antigravity's native `/swarm` board for parallel discovery, implementation, and verification — see [swarm-workflow.md](swarm-workflow.md) and [plan.md](plan.md).
-- **One branch open at a time:** Branch off `main` for the active slice/feature, merge with `--no-ff` once green, and delete the branch immediately.
-- **Fix all in-scope bugs at the end of each round (do not queue):** Every real bug surfaced in the active crate/slice during discovery, implementation, or verification (High, Medium, and Low) must be fixed before merging to `main`. Reserve [deferred-to-audit.md](deferred-to-audit.md) strictly for cross-branch handoffs belonging to another upcoming crate/branch (or explicitly user-deferred items), and keep retail Stage B quirks in [stage-b-backlog.md](stage-b-backlog.md).
-- **Strict holdout quarantine:** NEVER read, list, grep, inspect, or run CodeQL against `out/ref/rerbr/` unless explicitly unlocked by the user.
+## Hard Boundaries
 
-## Recommending Swarm Size Before Every Round
+- **Holdout quarantine:** Never read, list, grep, inspect, or run CodeQL against `out/ref/rerbr/` unless explicitly unlocked by the user.
+- **Read-only inputs:** Never modify `rsf_installer_files/`, `out/rbr_game/`, `out/rbr_binaries/`, or `out/ref/rerbr/`.
+- **Scope:** Offline RBR 1.02 SSE + NGP 7.5 rev 779 + RSF/BTB content only (no RSF online/anti-cheat or encrypted stages).
 
-Before starting any new `/swarm` round (or when proposing the next slice/feature), **explicitly recommend how many subagents/workers to run** — and briefly explain why — based on:
+## Branching & Bug Policy
 
-1. **Number of distinct subsystems / disjoint file groups:** Size read-only `inherit` investigators to match the natural subsystem boundaries (typically 2–6, with light overlap only at cross-module seams or tricky binary RE — avoid redundant workers on tiny slices).
-2. **File contention / hotspot layout:** Check the crate contention map in [swarm-workflow.md](swarm-workflow.md):
-   - **High contention (1–2 giant hot files, e.g., `rbr-viewer/src/main.rs`):** Recommend **Pattern B** — N parallel read-only `inherit` investigators → **1** `inherit` implementer + **1** fast read-only `verifier` (0 merge conflicts).
-   - **Low/medium contention (modular files/crates, e.g., `rbr-render`'s 17 files or `rbr-formats`'s 30 files):** Recommend **Pattern C** — N parallel read-only `inherit` investigators → freeze contracts → **2–4** file-disjoint `workspace: "share"` implementers + coordinator glue + **1** fast read-only `verifier`.
-   - **Already-scoped cleanup / narrow hot-file fix:** Skip discovery workers and recommend **1** implementer + **1** fast verifier.
-3. **Always state the concrete split** (exact worker roles, `inherit` vs `share`, and why that count maximizes wall-clock speed without merge/build contention) so the user can adjust the count before or as the round runs.
+- **One branch at a time:** Branch off `main` for the active slice, merge with `--no-ff` once green, and delete the branch.
+- **Fix all in-scope bugs before merging:** Every real bug (High, Medium, Low) in the active slice is resolved in the same round.
+  - Fix pre-existing bugs in foundational or overlapping code **before or during** implementation.
+  - Batch unrelated pre-existing in-scope bugs and newly surfaced bugs into an **end-of-round fix sweep** before merging.
+- **Backlog separation:** Use [deferred-to-audit.md](deferred-to-audit.md) only for cross-branch handoffs or explicitly user-deferred items, and [stage-b-backlog.md](stage-b-backlog.md) for retail Stage B quirks kept faithful in Stage A.
 
-## Merge Gate (Before Merging Any Branch to `main`)
+## Execution & `/swarm` Sizing
 
+- **Sequential tasks run in the main session:** Do not suggest or spawn `/swarm` for tasks that are naturally sequential.
+- **Recommend `/swarm` only for parallelizable work:** Before starting a task with independent subsystems or file-disjoint work, recommend the exact worker count, roles (`inherit` vs. `share`), and rationale based on subsystem boundaries and file contention (see [swarm-workflow.md](swarm-workflow.md)).
+- **Default multi-agent workflow (Pattern B):** Parallel read-only `inherit` investigators → sequential synthesis/reconciliation, implementation, and end-of-round bug fixes in the main session (with an optional fresh-context read-only verifier before the bug-fix sweep). Use disjoint `share` implementers (Pattern C) only when modular files justify parallel edits.
+
+## Merge Gate
+
+Before merging any branch to `main`:
 1. `cargo test --workspace --release` (`0` failures)
 2. `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings)
 3. `cargo build --release -p rbr-viewer`
-4. `python3 -B analysis/tools/build_map.py` (whenever `analysis/knowledge/` changes)
+4. `python3 -B analysis/tools/build_map.py` (when `analysis/knowledge/` changes)
