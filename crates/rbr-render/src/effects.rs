@@ -359,6 +359,12 @@ impl EffectsRenderer {
         self.particles.clear();
     }
 
+    /// Breaks continuous skidmark ribbon anchors across a vehicle teleport (Call-for-Help /
+    /// spectator recovery) without erasing previously laid skidmarks.
+    pub(crate) fn break_skid_anchors(&mut self) {
+        self.wheel_anchors = [None; 4];
+    }
+
     #[must_use]
     pub(crate) fn counts(&self) -> (usize, usize) {
         (self.skid_ring.len(), self.particles.len())

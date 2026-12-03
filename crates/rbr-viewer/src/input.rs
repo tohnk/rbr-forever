@@ -490,6 +490,9 @@ pub struct InputManager {
     pad_steer_state: f32,
     /// Continuous USB H-shifter gate state tracker (auto-returns to Neutral on release).
     hshifter: HShifterGateTracker,
+    /// Tracks whether the OS window currently has focus; when `false`, `gilrs` events are drained
+    /// without feeding live steering/pedals/buttons into the vehicle.
+    window_focused: bool,
     /// Persistent Strong + Weak `Repeat::Infinitely` force-feedback effects per connected FF device
     /// (updated via `set_gain`/`play`/`stop` without leaking `gilrs` `VecMap` effect IDs).
     ff_state: Option<PersistentFfbEffects<GamepadId, Effect>>,
@@ -521,6 +524,7 @@ impl InputManager {
                 kb_steer_state: 0.0,
                 pad_steer_state: 0.0,
                 hshifter: HShifterGateTracker::default(),
+                window_focused: true,
                 ff_state: None,
                 last_ff_update: now,
             };
@@ -546,6 +550,7 @@ impl InputManager {
                     kb_steer_state: 0.0,
                     pad_steer_state: 0.0,
                     hshifter: HShifterGateTracker::default(),
+                    window_focused: true,
                     ff_state: None,
                     last_ff_update: now,
                 }
@@ -562,6 +567,7 @@ impl InputManager {
                     kb_steer_state: 0.0,
                     pad_steer_state: 0.0,
                     hshifter: HShifterGateTracker::default(),
+                    window_focused: true,
                     ff_state: None,
                     last_ff_update: now,
                 }
@@ -653,6 +659,68 @@ impl InputManager {
         );
     }
 
+    /// Tracks OS window focus so unfocused windows ignore global HID gamepad/wheel input.
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if !focused {
+            self.pad_steer_state = 0.0;
+            self.drain_events();
+        }
+    }
+
+    #[must_use]
+    pub const fn window_focused(&self) -> bool {
+        self.window_focused
+    }
+
+    /// Drains queued `gilrs` events while preserving hotplug connect/disconnect tracking and
+    /// discarding buffered `ButtonPressed` actions (called during pause, menu open, replay
+    /// playback, and while unfocused so stale presses never fire on resume).
+    pub fn drain_events(&mut self) {
+        let Some(gilrs) = self.gilrs.as_mut() else {
+            return;
+        };
+        while let Some(ev) = gilrs.next_event() {
+            match ev.event {
+                EventType::Connected => {
+                    let name = gilrs.gamepad(ev.id).name().to_string();
+                    eprintln!("Controller connected: {name}");
+                    if !is_dedicated_shifter_name(&name) && self.primary_pad_id.is_none() {
+                        self.primary_pad_id = Some(ev.id);
+                        self.active_pad_name = Some(name);
+                    }
+                }
+                EventType::Disconnected => {
+                    let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
+                    if is_dedicated_shifter_name(&disconnected_name) {
+                        self.hshifter.reset();
+                    }
+                    if self.primary_pad_id == Some(ev.id) {
+                        self.pad_steer_state = 0.0;
+                        self.primary_pad_id = None;
+                    }
+                    if self.ff_state.as_ref().is_some_and(|st| st.device_id == ev.id)
+                        && let Some(mut old) = self.ff_state.take()
+                    {
+                        old.stop_motors();
+                    }
+                    let next_primary = select_primary_device(
+                        gilrs
+                            .gamepads()
+                            .filter(|(_, gp)| gp.is_connected())
+                            .map(|(id, gp)| (id, gp.name().to_string())),
+                    );
+                    self.primary_pad_id = next_primary.as_ref().map(|(id, _)| *id);
+                    self.active_pad_name = next_primary.map(|(_, name)| name);
+                    if self.primary_pad_id.is_none() {
+                        self.pad_steer_state = 0.0;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Prints all connected HID gamepads / racing wheels (used by `--list-inputs`).
     pub fn print_connected_devices(&self) {
         let Some(gilrs) = &self.gilrs else {
@@ -695,7 +763,10 @@ impl InputManager {
 
         let dt_clamped = dt.clamp(0.0, 0.05);
 
-        if let Some(gilrs) = self.gilrs.as_mut() {
+        if !self.window_focused {
+            self.drain_events();
+            self.pad_steer_state = 0.0;
+        } else if let Some(gilrs) = self.gilrs.as_mut() {
             while let Some(ev) = gilrs.next_event() {
                 match ev.event {
                     EventType::Connected => {
@@ -920,10 +991,7 @@ impl InputManager {
             speed_mps,
             dt_clamped,
         );
-        if pad_used && pad_steer.abs() > 0.01 {
-            self.kb_steer_state = 0.0;
-        }
-        let kb_steer = self.kb_steer_state;
+        let steer = merge_steering_inputs(kb_raw, &mut self.kb_steer_state, pad_steer);
         let kb_handbrake = if driving_keys_active && held(BindAction::Handbrake, KeyCode::Space) {
             1.0
         } else {
@@ -940,11 +1008,7 @@ impl InputManager {
         let inputs = CarInputs {
             throttle: pad_throttle.max(kb_throttle),
             brake: pad_brake.max(kb_brake),
-            steer: if kb_raw.abs() > 0.01 || (!pad_used && kb_steer.abs() > 0.001) {
-                kb_steer
-            } else {
-                pad_steer
-            },
+            steer,
             handbrake: pad_handbrake.max(kb_handbrake),
             clutch: pad_clutch.max(kb_clutch),
             auto_shift,
@@ -957,18 +1021,49 @@ impl InputManager {
     }
 }
 
+/// Merges digital keyboard steering with analog gamepad steering without cancelling simultaneous
+/// inputs to `0.0` or snapping KB unwind to `0.0` when pad pedals/buttons are pressed with centered
+/// stick (`#7.11`).
+#[must_use]
+pub(crate) fn merge_steering_inputs(
+    kb_raw: f32,
+    kb_steer_state: &mut f32,
+    pad_steer: f32,
+) -> f32 {
+    let pad_steer_active = pad_steer.abs() > 0.01;
+    let kb_active = kb_raw.abs() > 0.01;
+    if pad_steer_active && !kb_active {
+        *kb_steer_state = 0.0;
+    }
+    let kb_steer = *kb_steer_state;
+    if kb_active || (!pad_steer_active && kb_steer.abs() > 0.001) {
+        kb_steer
+    } else {
+        pad_steer
+    }
+}
+
+/// Loads `PC_InputFilter.ini` (fallback `PC_InputFilter.ini.bak`) from `game_root`.
+#[must_use]
+pub fn load_rbr_input_filter_baseline(game_root: &Path) -> InputFilterConfig {
+    [
+        game_root.join("PC_InputFilter.ini"),
+        game_root.join("PC_InputFilter.ini.bak"),
+    ]
+    .into_iter()
+    .find_map(|p| {
+        std::fs::read(&p)
+            .ok()
+            .map(|b| parse_input_filter_ini(&IniDoc::parse_bytes(&b)))
+    })
+    .unwrap_or_default()
+}
+
 fn load_rbr_input_configs(game_root: Option<&Path>) -> (InputFilterConfig, InputSettings) {
     let Some(root) = game_root else {
         return (InputFilterConfig::default(), InputSettings::default());
     };
-    let filter = [root.join("PC_InputFilter.ini"), root.join("PC_InputFilter.ini.bak")]
-        .into_iter()
-        .find_map(|p| {
-            std::fs::read(&p)
-                .ok()
-                .map(|b| parse_input_filter_ini(&IniDoc::parse_bytes(&b)))
-        })
-        .unwrap_or_default();
+    let filter = load_rbr_input_filter_baseline(root);
     let settings = std::fs::read(root.join("input.ini"))
         .ok()
         .map(|b| parse_input_ini(&IniDoc::parse_bytes(&b)))
@@ -1207,5 +1302,49 @@ mod tests {
             inp2.throttle, 0.0,
             "Throttle cleared by conflict must not silently fall back to KeyW"
         );
+    }
+
+    #[test]
+    fn steering_merge_preserves_simultaneous_kb_and_pad_and_smooth_kb_unwind() {
+        // 1. Simultaneous kb_raw = 1.0 + pad_steer = -0.5 must NOT cancel to 0.0.
+        let mut kb_state = 0.72f32;
+        let out_simul = merge_steering_inputs(1.0, &mut kb_state, -0.5);
+        assert!(
+            (out_simul - 0.72).abs() < 1e-5,
+            "simultaneous KB + pad steering must produce deterministic non-zero output, got {out_simul}"
+        );
+        assert!((kb_state - 0.72).abs() < 1e-5);
+
+        // 2. KB unwind (`kb_raw = 0.0`, `kb_state = 0.6`) with centered pad (`pad_steer = 0.0`)
+        //    must continue decaying smoothly even if pad throttle/buttons are active.
+        let mut kb_decay = 0.60f32;
+        let out_decay = merge_steering_inputs(0.0, &mut kb_decay, 0.0);
+        assert!(
+            (out_decay - 0.60).abs() < 1e-5,
+            "KB unwind must not snap to 0.0 when pad_steer == 0.0, got {out_decay}"
+        );
+
+        // 3. Active pad steering with released KB zeroes kb_steer_state and outputs pad_steer.
+        let mut kb_old = 0.60f32;
+        let out_pad = merge_steering_inputs(0.0, &mut kb_old, -0.45);
+        assert!((out_pad - (-0.45)).abs() < 1e-5);
+        assert_eq!(kb_old, 0.0);
+    }
+
+    #[test]
+    fn unfocused_input_manager_drains_and_suppresses_pad_steering_state() {
+        let mut mgr = InputManager::new(false);
+        mgr.pad_steer_state = 0.75;
+        assert!(mgr.window_focused());
+        mgr.set_window_focused(false);
+        assert!(!mgr.window_focused());
+        assert_eq!(mgr.pad_steer_state, 0.0);
+        let (inp, actions, pad_used) =
+            mgr.poll(&HashSet::new(), true, true, false, 10.0, 1.0 / 60.0);
+        assert!(!pad_used);
+        assert_eq!(inp.steer, 0.0);
+        assert!(!actions.restart && !actions.call_for_help && !actions.cycle_cam);
+        mgr.set_window_focused(true);
+        assert!(mgr.window_focused());
     }
 }
