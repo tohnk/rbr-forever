@@ -16,9 +16,9 @@ Build a native, from-scratch Rust + `wgpu` reimplementation of **RallySimFans Ri
 
 ## Operating Model
 
-- **Branching:** One active branch off `main` at a time; merge `--no-ff` once the merge gate in [GEMINI.md](GEMINI.md) passes and delete the branch.
-- **Execution:** Run naturally sequential work in the main session; use `/swarm` only for parallelizable discovery (read-only `inherit` investigators → main-session synthesis, implementation, and end-of-round bug fixes). See [swarm-workflow.md](swarm-workflow.md).
-- **In-scope bug policy:** Fix foundational/overlapping pre-existing bugs before or during implementation, and batch unrelated pre-existing + newly surfaced in-scope bugs into an end-of-round sweep before merging. Reserve [deferred-to-audit.md](deferred-to-audit.md) strictly for cross-branch handoffs or explicitly user-deferred items.
+- **Branching & commits:** One active branch off `main` at a time; group commits by type (`docs`, `feat`, `fix`), pass the merge gate in [GEMINI.md](GEMINI.md), merge `--no-ff`, and delete the branch.
+- **Execution:** Run naturally sequential work in the main session; use `/swarm` only for parallelizable discovery (read-only `inherit` investigators → main-session synthesis, implementation, and bug fixes). See [swarm-workflow.md](swarm-workflow.md).
+- **In-scope bug policy:** Fix High & Medium bugs ASAP in the main session (clearing incoming High/Medium handoffs at branch start before `/swarm` discovery, and never editing while `inherit` investigators are active); batch Low-severity findings into an end-of-round sweep before merging. Reserve [deferred-to-audit.md](deferred-to-audit.md) strictly for cross-branch handoffs or explicitly user-deferred items.
 - **Verification toolset:** `clippy`, `rust-analyzer`, `Miri`, `Kani`, `proptest`, `cargo-fuzz` (`out/fuzz_*`), `CodeQL` (`analysis/tools/build_codeql_map.py`), `Unicorn` (`out/unicorn_*`), `REA / Ghidra` (`rea` MCP + `analysis/recovery/index.sqlite`), `clangd`, `ASan/UBSan`, and `lldb` (user-requested only).
 
 ---
@@ -47,7 +47,7 @@ Keep **Stage A (1:1 faithful baseline)** cleanly separated from **Stage B (post-
 
 | Category | Scope | Stage A (1:1 Faithful Baseline) | Stage B (Post-Baseline) |
 | --- | --- | --- | --- |
-| **Cat. 1 — Our Implementation Bugs & Fidelity Gaps** | Bugs, state leaks, crashes, or behavioral/numerical mismatches introduced by our Rust code relative to the shipped binaries/assets. | **Fix in the same round before merge (foundational before/during impl; rest in end-of-round sweep).** | — |
+| **Cat. 1 — Our Implementation Bugs & Fidelity Gaps** | Bugs, state leaks, crashes, or behavioral/numerical mismatches introduced by our Rust code relative to the shipped binaries/assets. | **Fix in the same round before merge (High/Medium ASAP; Low batched at end).** | — |
 | **Cat. 2 — Original-Game Gameplay/Physics Bugs & Quirks (Tier 2/3)** | Retail RBR/NGP 7.5 physics approximations, constants, format quirks, or unintended retail bugs that affect driving, setups, timing, or rules. | **Keep faithful 1:1** (log notable quirks in [stage-b-backlog.md](stage-b-backlog.md)). | Optional fixes gated behind an explicit `FidelityMode` flag (`AuthenticNgp75` stays default). |
 | **Cat. 3a — Original-Game Crashes / UB / OOM / `NaN` (Tier 1 Boundary Safety)** | Inputs where the original C++ binary segfaults, hits UB, OOMs, or divides by zero into `NaN`/`Inf`. | **Guard safely at the boundary** while keeping 1:1 parity on valid inputs. | Revisit if richer UX/recovery is desired. |
 | **Cat. 3b — Original-Game Non-Gameplay Glitches** | Non-crashing retail menu, UI, string, or cosmetic glitches without changing driving/physics/stage rules. | **Defer — keep faithful (or untouched) and log in [stage-b-backlog.md](stage-b-backlog.md)** with `(artifact_id, va)` and impact. | Fix freely on top of Stage A. |

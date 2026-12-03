@@ -8,12 +8,13 @@ Docs: [plan.md](plan.md) · [swarm-workflow.md](swarm-workflow.md) · [workflow.
 - **Read-only inputs:** Never modify `rsf_installer_files/`, `out/rbr_game/`, `out/rbr_binaries/`, or `out/ref/rerbr/`.
 - **Scope:** Offline RBR 1.02 SSE + NGP 7.5 rev 779 + RSF/BTB content only (no RSF online/anti-cheat or encrypted stages).
 
-## Branching & Bug Policy
+## Branching, Commits & Bug Policy
 
 - **One branch at a time:** Branch off `main` for the active slice, merge with `--no-ff` once green, and delete the branch.
-- **Fix all in-scope bugs before merging:** Every real bug (High, Medium, Low) in the active slice is resolved in the same round.
-  - Fix pre-existing bugs in foundational or overlapping code **before or during** implementation.
-  - Batch unrelated pre-existing in-scope bugs and newly surfaced bugs into an **end-of-round fix sweep** before merging.
+- **Group commits by type:** Keep separate commits for documentation changes (`docs`), new implementation (`feat`), and bug-fix passes (`fix`, whether a batch or a standalone High/Medium fix) — never mix types in one commit.
+- **Fix all in-scope bugs before merging (main session only; `/swarm` workers are read-only):**
+  - **High & Medium bugs — ASAP:** Fix incoming deferred High/Medium handoffs at the start of the target branch (before `/swarm` discovery), and fix newly discovered High/Medium bugs as soon as active read-only investigators finish (foundational/contract bugs first). Never edit files while `inherit` investigators are actively reading.
+  - **Low bugs — batch at end:** Group Low-severity findings (deferred, discovered, and verifier polish) into an end-of-round fix sweep before merging.
 - **Backlog separation:** Use [deferred-to-audit.md](deferred-to-audit.md) only for cross-branch handoffs or explicitly user-deferred items, and [stage-b-backlog.md](stage-b-backlog.md) for retail Stage B quirks kept faithful in Stage A.
 
 ## Execution & `/swarm` Sizing
