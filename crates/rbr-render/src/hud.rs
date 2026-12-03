@@ -796,19 +796,11 @@ impl HudBatch<'_> {
     }
 
     fn effective_text_scale(px_scale: f32) -> f32 {
-        // Clamp below 1.0 to exact 1:1 atlas texels so 5×7 bitmap strokes never drop out
-        // under nearest-neighbor sampling on lower-resolution windows (e.g. 960×540).
-        if px_scale < 1.25 {
-            1.0
-        } else {
-            px_scale
-        }
+        hud_effective_text_scale(px_scale)
     }
 
     fn text_width(&self, text: &str, px_scale: f32) -> f32 {
-        let sc = Self::effective_text_scale(px_scale);
-        let adv = 6.0 * sc;
-        text.chars().count() as f32 * adv
+        measure_hud_text_width(text, px_scale)
     }
 
     fn text(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
@@ -1824,19 +1816,22 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         menu.condition_label,
         if menu.ghost_enabled { "ON" } else { "OFF" },
     );
+    let max_footer_w = (pw - 60.0 * s).max(0.0);
+    let summary_trunc = truncate_hud_text_to_width(&summary, 1.45 * s, max_footer_w);
     b.text_shadow(
         px + 30.0 * s,
         fy + 10.0 * s,
-        &summary,
+        &summary_trunc,
         1.45 * s,
         srgb(255, 224, 108, 1.0),
     );
 
     if let Some(msg) = &menu.status_message {
+        let msg_trunc = truncate_hud_text_to_width(msg, 1.35 * s, max_footer_w);
         b.text(
             px + 30.0 * s,
             fy + 34.0 * s,
-            msg,
+            &msg_trunc,
             1.35 * s,
             srgb(120, 224, 150, 1.0),
         );
@@ -1850,23 +1845,149 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             "[ENTER] DRIVE{replay_hint}   [V] COND   [G] GHOST   [T] COUNTDOWN:{}   [1-6] SWITCH TAB",
             if menu.countdown_enabled { "ON" } else { "OFF" }
         );
+        let action_trunc = truncate_hud_text_to_width(&action_line, 1.35 * s, max_footer_w);
         b.text(
             px + 30.0 * s,
             fy + 34.0 * s,
-            &action_line,
+            &action_trunc,
             1.35 * s,
             srgb(130, 212, 255, 0.98),
         );
     }
 
     let nav_line = "[UP/DN] SELECT  [LEFT/RIGHT] PANE  [1-6] OR [/] TABS  [TAB] RESUME  [ESC] QUIT";
+    let nav_trunc = truncate_hud_text_to_width(nav_line, 1.25 * s, max_footer_w);
     b.text(
         px + 30.0 * s,
         fy + 58.0 * s,
-        nav_line,
+        &nav_trunc,
         1.25 * s,
         srgb(175, 190, 210, 0.92),
     );
+}
+
+fn hud_effective_text_scale(px_scale: f32) -> f32 {
+    // Clamp below 1.0 to exact 1:1 atlas texels so 5×7 bitmap strokes never drop out
+    // under nearest-neighbor sampling on lower-resolution windows (e.g. 960×540).
+    if px_scale < 1.25 { 1.0 } else { px_scale }
+}
+
+fn measure_hud_text_width(text: &str, px_scale: f32) -> f32 {
+    let sc = hud_effective_text_scale(px_scale);
+    let adv = 6.0 * sc;
+    text.chars().count() as f32 * adv
+}
+
+fn truncate_hud_text_to_width(text: &str, px_scale: f32, max_w: f32) -> String {
+    let adv = 6.0 * hud_effective_text_scale(px_scale);
+    if adv <= 0.0 || max_w <= 0.0 {
+        return String::new();
+    }
+    let max_chars = (max_w / adv).floor() as usize;
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    if max_chars >= 4 {
+        let mut out: String = text.chars().take(max_chars - 3).collect();
+        out.push_str("...");
+        out
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PanelRowLayout {
+    label: String,
+    bar: Option<(f32, f32)>,
+    badge: Option<(f32, f32, String)>,
+    value: Option<(f32, String)>,
+}
+
+/// Computes non-overlapping horizontal slots for a left-column [`MenuPanelRow`] (label, optional
+/// progress bar, optional badge, and right-aligned value text) inside `[left_x, left_x + col_w]`.
+fn compute_panel_row_layout(
+    row: &MenuPanelRow,
+    left_x: f32,
+    col_w: f32,
+    text_x: f32,
+    s: f32,
+) -> PanelRowLayout {
+    let right_edge = left_x + col_w - 14.0 * s;
+    let gap = 8.0 * s;
+    let label_scale = 1.45 * s;
+    let val_scale = 1.3 * s;
+    let badge_scale = 1.1 * s;
+
+    let raw_label: String = row.label.chars().take(26).collect();
+    let raw_label_w = measure_hud_text_width(&raw_label, label_scale);
+
+    let mut bar: Option<(f32, f32)> = None;
+    let mut badge: Option<(f32, f32, String)> = None;
+    let mut value: Option<(f32, String)> = None;
+    let mut left_limit = right_edge;
+
+    if row.bar_01.is_some() {
+        let bw = 88.0 * s;
+        let min_bar_x = text_x + raw_label_w.min(180.0 * s) + gap;
+        if !row.value_text.is_empty() {
+            let max_val_w = (right_edge - (min_bar_x + bw + gap)).max(0.0);
+            let val_str = truncate_hud_text_to_width(&row.value_text, val_scale, max_val_w);
+            let vw = measure_hud_text_width(&val_str, val_scale);
+            let vx = right_edge - vw;
+            let bx = (left_x + col_w - 196.0 * s)
+                .min(vx - gap - bw)
+                .max(min_bar_x);
+            bar = Some((bx, bw));
+            value = Some((vx, val_str));
+            left_limit = bx;
+        } else {
+            let bx = (left_x + col_w - 196.0 * s).max(min_bar_x);
+            bar = Some((bx, bw));
+            left_limit = bx;
+        }
+    } else if let Some(raw_badge) = &row.badge {
+        let badge_str: String = raw_badge.chars().take(8).collect();
+        let bw = (measure_hud_text_width(&badge_str, badge_scale) + 10.0 * s).min(80.0 * s);
+        let default_bx = left_x + col_w - 202.0 * s;
+        let min_bx = text_x + raw_label_w.min(185.0 * s) + gap;
+        if !row.value_text.is_empty() {
+            let full_vw = measure_hud_text_width(&row.value_text, val_scale);
+            let ideal_bx = (right_edge - full_vw - gap - bw)
+                .min(default_bx)
+                .max(min_bx);
+            let avail_val_w = (right_edge - (ideal_bx + bw + gap)).max(0.0);
+            let val_str = truncate_hud_text_to_width(&row.value_text, val_scale, avail_val_w);
+            let vw = measure_hud_text_width(&val_str, val_scale);
+            let vx = right_edge - vw;
+            badge = Some((ideal_bx, bw, badge_str));
+            value = Some((vx, val_str));
+            left_limit = ideal_bx;
+        } else {
+            let bx = default_bx.max(min_bx);
+            badge = Some((bx, bw, badge_str));
+            left_limit = bx;
+        }
+    } else if !row.value_text.is_empty() {
+        let min_val_x = text_x + raw_label_w.min(200.0 * s) + gap;
+        let max_val_w = (right_edge - min_val_x).max(0.0);
+        let val_str = truncate_hud_text_to_width(&row.value_text, val_scale, max_val_w);
+        let vw = measure_hud_text_width(&val_str, val_scale);
+        let vx = right_edge - vw;
+        value = Some((vx, val_str));
+        left_limit = vx;
+    }
+
+    let max_label_w = (left_limit - gap - text_x).max(0.0);
+    let label = truncate_hud_text_to_width(&raw_label, label_scale, max_label_w);
+
+    PanelRowLayout {
+        label,
+        bar,
+        badge,
+        value,
+    }
 }
 
 fn tone_color(tone: MenuTone) -> [f32; 4] {
@@ -1951,12 +2072,16 @@ fn draw_generic_menu_panel(
             text_x += 34.0 * s;
         }
 
-        let label: String = row.label.chars().take(26).collect();
-        b.text_shadow(text_x, ry + 8.0 * s, &label, 1.45 * s, srgb(248, 250, 255, 1.0));
+        let layout = compute_panel_row_layout(row, left_x, col_w, text_x, s);
+        b.text_shadow(
+            text_x,
+            ry + 8.0 * s,
+            &layout.label,
+            1.45 * s,
+            srgb(248, 250, 255, 1.0),
+        );
 
-        if let Some(fill) = row.bar_01 {
-            let bw = 88.0 * s;
-            let bx = left_x + col_w - 196.0 * s;
+        if let (Some(fill), Some((bx, bw))) = (row.bar_01, layout.bar) {
             let by = ry + 9.0 * s;
             b.rect(bx, by, bw, 10.0 * s, srgb(10, 14, 22, 0.88));
             b.rect(
@@ -1969,26 +2094,23 @@ fn draw_generic_menu_panel(
             b.rect_outline(bx, by, bw, 10.0 * s, 1.0 * s, srgb(255, 255, 255, 0.20));
         }
 
-        if let Some(badge) = &row.badge {
+        if let Some((bx, bw, badge_str)) = &layout.badge {
             let bg = tone_color(row.badge_tone);
-            let bw = (b.text_width(badge, 1.1 * s) + 10.0 * s).min(80.0 * s);
-            let bx = left_x + col_w - 202.0 * s;
-            b.rect(bx, ry + 5.0 * s, bw, 18.0 * s, bg);
+            b.rect(*bx, ry + 5.0 * s, *bw, 18.0 * s, bg);
             b.text(
-                bx + 5.0 * s,
+                *bx + 5.0 * s,
                 ry + 9.0 * s,
-                &badge.chars().take(8).collect::<String>(),
+                badge_str,
                 1.1 * s,
                 srgb(10, 14, 20, 1.0),
             );
         }
 
-        if !row.value_text.is_empty() {
-            let vw = b.text_width(&row.value_text, 1.3 * s);
+        if let Some((vx, val_str)) = &layout.value {
             b.text(
-                left_x + col_w - 14.0 * s - vw,
+                *vx,
                 ry + 8.0 * s,
-                &row.value_text,
+                val_str,
                 1.3 * s,
                 if selected {
                     srgb(255, 244, 196, 1.0)
@@ -2025,6 +2147,7 @@ fn draw_generic_menu_panel(
     }
 
     let max_y = col_y + col_h - 18.0 * s;
+    let right_inner_w = (col_w - 28.0 * s).max(0.0);
     for line in &panel.right_lines {
         if dy + 18.0 * s > max_y {
             break;
@@ -2035,10 +2158,20 @@ fn draw_generic_menu_panel(
         } else {
             1.28 * s
         };
-        let left_trunc: String = line.left.chars().take(54).collect();
+        let rw = if line.right.is_empty() {
+            0.0
+        } else {
+            b.text_width(&line.right, scale)
+        };
+        let max_left_w = if line.right.is_empty() {
+            right_inner_w
+        } else {
+            (right_inner_w - rw - 8.0 * s).max(0.0)
+        };
+        let left_raw: String = line.left.chars().take(54).collect();
+        let left_trunc = truncate_hud_text_to_width(&left_raw, scale, max_left_w);
         b.text_shadow(right_x + 14.0 * s, dy, &left_trunc, scale, col);
         if !line.right.is_empty() {
-            let rw = b.text_width(&line.right, scale);
             b.text(right_x + col_w - 14.0 * s - rw, dy, &line.right, scale, col);
         }
         dy += if line.tone == MenuTone::Heading {
@@ -2050,6 +2183,7 @@ fn draw_generic_menu_panel(
 
     // Bottom footer box
     let fy = py + ph - footer_h;
+    let max_footer_w = (pw - 60.0 * s).max(0.0);
     b.rect(px + 18.0 * s, fy, pw - 36.0 * s, footer_h - 12.0 * s, srgb(18, 25, 38, 0.96));
     b.rect_outline(
         px + 18.0 * s,
@@ -2059,34 +2193,42 @@ fn draw_generic_menu_panel(
         1.2 * s,
         srgb(255, 255, 255, 0.14),
     );
+    let summary_trunc = truncate_hud_text_to_width(&panel.footer_summary, 1.42 * s, max_footer_w);
     b.text_shadow(
         px + 30.0 * s,
         fy + 10.0 * s,
-        &panel.footer_summary,
+        &summary_trunc,
         1.42 * s,
         srgb(255, 224, 108, 1.0),
     );
     if let Some(msg) = status_message {
+        let msg_trunc = truncate_hud_text_to_width(msg, 1.35 * s, max_footer_w);
         b.text(
             px + 30.0 * s,
             fy + 34.0 * s,
-            msg,
+            &msg_trunc,
             1.35 * s,
             srgb(120, 224, 150, 1.0),
         );
     } else {
+        let actions_trunc = truncate_hud_text_to_width(&panel.footer_actions, 1.32 * s, max_footer_w);
         b.text(
             px + 30.0 * s,
             fy + 34.0 * s,
-            &panel.footer_actions,
+            &actions_trunc,
             1.32 * s,
             srgb(130, 212, 255, 0.98),
         );
     }
+    let nav_trunc = truncate_hud_text_to_width(
+        "[1-6] OR [/] TABS   [UP/DN] SELECT   [LEFT/RIGHT] ADJUST   [TAB] RESUME   [ESC] QUIT",
+        1.22 * s,
+        max_footer_w,
+    );
     b.text(
         px + 30.0 * s,
         fy + 58.0 * s,
-        "[1-6] OR [/] TABS   [UP/DN] SELECT   [LEFT/RIGHT] ADJUST   [TAB] RESUME   [ESC] QUIT",
+        &nav_trunc,
         1.22 * s,
         srgb(175, 190, 210, 0.92),
     );
@@ -2233,7 +2375,10 @@ const fn glyph_5x7(ch: u8) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
-    use super::format_off_track_cfh_prompt;
+    use super::{
+        MenuPanelRow, MenuTone, compute_panel_row_layout, format_off_track_cfh_prompt,
+        measure_hud_text_width, truncate_hud_text_to_width,
+    };
 
     #[test]
     fn format_off_track_cfh_prompt_uses_dynamic_penalty_and_bound_key() {
@@ -2257,6 +2402,88 @@ mod tests {
         assert_eq!(
             format_off_track_cfh_prompt("  ", 0.0),
             "OFF TRACK - PRESS [F] CALL FOR HELP (+10S)"
+        );
+    }
+
+    #[test]
+    fn panel_row_layout_prevents_garage_row13_bar_and_voice_pack_badge_overlap_and_truncates_status()
+    {
+        // Exact 1280x720 geometry (`s = 1.0`, `pw = 1228`, `col_w = 587`, `left_x = 44`, `text_x = 58`).
+        let s = 1.0_f32;
+        let pw = 1228.0_f32;
+        let left_x = 44.0_f32;
+        let col_w = 587.0_f32;
+        let text_x = left_x + 14.0 * s;
+
+        // 1. Garage row 13 ("FRONT BUMPSTOP (NGP)", "250000 N/M (DEF)", bar_01 = Some(0.5))
+        let row13 = MenuPanelRow {
+            label: "FRONT BUMPSTOP (NGP)".to_string(),
+            value_text: "250000 N/M (DEF)".to_string(),
+            badge: None,
+            badge_tone: MenuTone::Warning,
+            bar_01: Some(0.5),
+            checked: None,
+        };
+        let lay13 = compute_panel_row_layout(&row13, left_x, col_w, text_x, s);
+        let (bx, bw) = lay13.bar.expect("row13 bar present");
+        let (vx, ref val_str) = lay13.value.expect("row13 value present");
+        let label_end = text_x + measure_hud_text_width(&lay13.label, 1.45 * s);
+        assert_eq!(val_str, "250000 N/M (DEF)");
+        assert!(
+            label_end < bx,
+            "row13 label ({label_end}) must not overlap bar ({bx})"
+        );
+        assert!(
+            bx + bw <= vx - 7.5,
+            "row13 bar right ({}) must clear value start ({vx})",
+            bx + bw
+        );
+
+        // 2. Controls voice-pack row with a very long voice-pack label + "RSF" badge.
+        let long_voice = MenuPanelRow {
+            label: "CO-DRIVER VOICE PACK".to_string(),
+            value_text: "POLISH / FEMALE / VERY LONG CUSTOM CO-DRIVER VOICE PACK NAME 2026"
+                .to_string(),
+            badge: Some("RSF".to_string()),
+            badge_tone: MenuTone::Accent,
+            bar_01: None,
+            checked: None,
+        };
+        let lay_v = compute_panel_row_layout(&long_voice, left_x, col_w, text_x, s);
+        let (badge_x, badge_w, ref badge_str) = lay_v.badge.expect("RSF badge present");
+        let (val_x, ref val_v) = lay_v.value.expect("voice value present");
+        let v_label_end = text_x + measure_hud_text_width(&lay_v.label, 1.45 * s);
+        let v_val_end = val_x + measure_hud_text_width(val_v, 1.3 * s);
+        assert_eq!(badge_str, "RSF");
+        assert!(
+            v_label_end < badge_x,
+            "voice label ({v_label_end}) must not overlap RSF badge ({badge_x})"
+        );
+        assert!(
+            badge_x + badge_w <= val_x - 7.5,
+            "RSF badge right ({}) must not overlap voice value ({val_x})",
+            badge_x + badge_w
+        );
+        assert!(
+            v_val_end <= left_x + col_w - 13.5,
+            "voice value right ({v_val_end}) must stay inside column"
+        );
+        assert!(
+            val_v.ends_with("..."),
+            "overlong voice label must truncate cleanly with ellipsis, got '{val_v}'"
+        );
+
+        // 3. Long status_message paths truncate cleanly to panel footer width.
+        let max_footer_w = pw - 60.0 * s;
+        let long_status = format!(
+            "LOADED SETUP: {}",
+            "/Volumes/Extreme/very_deep_rally_install/saves/setups/".repeat(6)
+        );
+        let trunc = truncate_hud_text_to_width(&long_status, 1.35 * s, max_footer_w);
+        assert!(trunc.ends_with("..."));
+        assert!(
+            measure_hud_text_width(&trunc, 1.35 * s) <= max_footer_w + 1e-3,
+            "truncated status must fit within footer width {max_footer_w}"
         );
     }
 }
