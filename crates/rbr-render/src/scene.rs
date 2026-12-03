@@ -107,10 +107,14 @@ impl Default for StartClockDisplayState {
 
 impl StartClockDisplayState {
     /// Formats a pre-start countdown (`remaining_s >= 0.0`, red light) or live stage clock
-    /// (`elapsed_s >= 0.0`, green light).
+    /// (`elapsed_s >= 0.0`, green light), clamping non-finite or overflow values to `00:00:00..=99:59:99`.
     #[must_use]
     pub fn from_seconds(seconds_total: f32, green_light: bool) -> Self {
-        let clamped = seconds_total.max(0.0);
+        let clamped = if seconds_total.is_finite() {
+            seconds_total.clamp(0.0, 5999.99)
+        } else {
+            0.0
+        };
         let total_cs = (clamped * 100.0).round() as u32;
         let centiseconds = total_cs % 100;
         let total_s = total_cs / 100;
@@ -202,8 +206,8 @@ pub struct AnimatedCharacterInstance {
     pub trigger_radius_m: f32,
     /// Elapsed seconds since this character was triggered (`None` if still in idle state).
     pub triggered_elapsed_s: Option<f32>,
-    /// Per-mesh `(vertex_start, base_vertices)` slices in `SceneData::vertices`.
-    pub mesh_slices: Vec<(u32, Vec<GpuVertex>)>,
+    /// Per-mesh `(mesh_index, vertex_start, base_vertices)` slices in `SceneData::vertices`.
+    pub mesh_slices: Vec<(usize, u32, Vec<GpuVertex>)>,
 }
 
 /// One live 6-DOF tumbling non-car breakable prop submitted to `Renderer::update_dynamic_props`.
@@ -369,6 +373,15 @@ pub struct DrawSurface {
     pub crew_role: Option<CrewRole>,
     /// When `true`, binds the live offscreen rearview-mirror RTT texture instead of `tex0`.
     pub is_rearview_mirror: bool,
+    /// When `true`, this draw belongs to the player's own vehicle (static or dynamic) and is
+    /// excluded from the offscreen rearview-mirror RTT pass.
+    pub is_player_car: bool,
+    /// Optional `START_CLOCK` static launch lamp state (`Some(false)` = red lamp, `Some(true)` =
+    /// green lamp), gated dynamically by `StartClockDisplayState`.
+    pub start_clock_lamp: Option<bool>,
+    /// Optional index into `SceneData::animated_characters` so `update_animated_characters` can
+    /// dynamically keep this draw's world-space culling AABB synchronized with root motion.
+    pub animated_char_idx: Option<usize>,
     /// Optional breakable stage prop ID matching `StageCollision` (`rbr-physics`); hidden once
     /// the prop is knocked loose and handed off to `update_dynamic_props`.
     pub source_prop_id: Option<u32>,
@@ -483,15 +496,24 @@ impl Atmosphere {
     /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930
     #[must_use]
     pub fn from_weather_preset(preset: &TrackWeatherPreset) -> Self {
+        let fclamp = |v: f32, lo: f32, hi: f32, def: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { def }
+        };
+        let fmax = |v: f32, lo: f32, def: f32| -> f32 {
+            if v.is_finite() { v.max(lo) } else { def.max(lo) }
+        };
+
         let mut atmo = Self {
             weather_kind: preset.kind,
             ..Self::default()
         };
 
         let raw_sun = Vec3::from(preset.sun_dir);
-        let toward_sun = if raw_sun.y < 0.0 { -raw_sun } else { raw_sun };
-        if toward_sun.length_squared() > 1e-4 {
-            atmo.sun_to_dir = toward_sun.normalize();
+        if raw_sun.is_finite() {
+            let toward_sun = if raw_sun.y < 0.0 { -raw_sun } else { raw_sun };
+            if toward_sun.length_squared() > 1e-4 {
+                atmo.sun_to_dir = toward_sun.normalize();
+            }
         }
 
         let overcast = match preset.kind {
@@ -506,30 +528,30 @@ impl Atmosphere {
             WeatherPresetKind::HeavySnow => 0.94,
         };
         atmo.overcast_factor = overcast;
-        atmo.skybox_saturation = preset.skybox_saturation.clamp(0.0, 1.0);
-        atmo.sun_intensity = (preset.sun_intensity / 100.0).clamp(0.35, 1.35);
+        atmo.skybox_saturation = fclamp(preset.skybox_saturation, 0.0, 1.0, 0.75);
+        atmo.sun_intensity = fclamp(preset.sun_intensity / 100.0, 0.35, 1.35, 0.85);
 
         atmo.ambient_color = [
-            preset.ambient_rgb[0].clamp(0.16, 1.5),
-            preset.ambient_rgb[1].clamp(0.16, 1.5),
-            preset.ambient_rgb[2].clamp(0.16, 1.5),
+            fclamp(preset.ambient_rgb[0], 0.16, 1.5, 0.55),
+            fclamp(preset.ambient_rgb[1], 0.16, 1.5, 0.58),
+            fclamp(preset.ambient_rgb[2], 0.16, 1.5, 0.62),
         ];
         // Scale diffuse light smoothly under overcast/storm skies while keeping clear days vibrant.
         let diff_scale = (0.65 + 0.35 * atmo.sun_intensity) * (1.0 - overcast * 0.28);
         atmo.diffuse_color = [
-            (preset.diffuse_rgb[0] * 1.45 * diff_scale).clamp(0.25, 1.6),
-            (preset.diffuse_rgb[1] * 1.45 * diff_scale).clamp(0.25, 1.6),
-            (preset.diffuse_rgb[2] * 1.45 * diff_scale).clamp(0.25, 1.6),
+            fclamp(preset.diffuse_rgb[0] * 1.45 * diff_scale, 0.25, 1.6, 0.92),
+            fclamp(preset.diffuse_rgb[1] * 1.45 * diff_scale, 0.25, 1.6, 0.90),
+            fclamp(preset.diffuse_rgb[2] * 1.45 * diff_scale, 0.25, 1.6, 0.85),
         ];
-        atmo.car_ambient_scale = preset.car_ambient_lighting.clamp(0.4, 2.2);
-        atmo.car_diffuse_scale = preset.car_diffuse_lighting.clamp(0.4, 2.2);
-        atmo.car_shadow_alpha =
-            (preset.car_shadow_alpha.clamp(0.20, 0.85) * (1.0 - overcast * 0.55)).clamp(0.12, 0.65);
+        atmo.car_ambient_scale = fclamp(preset.car_ambient_lighting, 0.4, 2.2, 1.0);
+        atmo.car_diffuse_scale = fclamp(preset.car_diffuse_lighting, 0.4, 2.2, 1.0);
+        let raw_shadow_a = fclamp(preset.car_shadow_alpha, 0.20, 0.85, 0.55);
+        atmo.car_shadow_alpha = (raw_shadow_a * (1.0 - overcast * 0.55)).clamp(0.12, 0.65);
 
         let fog = [
-            preset.fog_rgb[0].clamp(0.12, 0.96),
-            preset.fog_rgb[1].clamp(0.12, 0.96),
-            preset.fog_rgb[2].clamp(0.12, 0.96),
+            fclamp(preset.fog_rgb[0], 0.12, 0.96, 0.72),
+            fclamp(preset.fog_rgb[1], 0.12, 0.96, 0.78),
+            fclamp(preset.fog_rgb[2], 0.12, 0.96, 0.85),
         ];
         // Neutralize overly saturated blue fog tints on clear skies into realistic pale aerial haze.
         let fog_luma = fog[0] * 0.299 + fog[1] * 0.587 + fog[2] * 0.114;
@@ -596,21 +618,21 @@ impl Atmosphere {
                 WeatherPresetKind::LightRain | WeatherPresetKind::LightSnow => (32.0, 260.0, 0.58),
                 _ => (60.0, 420.0, 0.46), // Overcast
             };
-            atmo.fog_start = preset.fog_start.max(min_start);
-            atmo.fog_end = preset.fog_end.max(atmo.fog_start + min_span);
+            atmo.fog_start = fmax(preset.fog_start, min_start, min_start);
+            atmo.fog_end = fmax(preset.fog_end, atmo.fog_start + min_span, atmo.fog_start + min_span);
             atmo.fog_density = density;
         } else {
-            atmo.fog_start = preset.fog_start.max(220.0);
-            atmo.fog_end = preset.fog_end.max(atmo.fog_start + 950.0);
+            atmo.fog_start = fmax(preset.fog_start, 220.0, 220.0);
+            atmo.fog_end = fmax(preset.fog_end, atmo.fog_start + 950.0, atmo.fog_start + 950.0);
             atmo.fog_density = if preset.use_fog { 0.36 } else { 0.26 };
         }
 
-        atmo.wetness = preset.wetness.clamp(0.0, 1.0);
-        atmo.specular_alpha = preset.specular_alpha.clamp(0.05, 0.85);
+        atmo.wetness = fclamp(preset.wetness, 0.0, 1.0, 0.0);
+        atmo.specular_alpha = fclamp(preset.specular_alpha, 0.05, 0.85, 0.25);
         // RBR TrackSettings `Specular_Glossiness` is in ~2.5..8.0 scale; map to crisp Phong exponent.
-        atmo.specular_glossiness = (preset.specular_glossiness * 16.0).clamp(44.0, 128.0);
-        atmo.terrain_reflectance = preset.terrain_reflectance.clamp(0.0, 0.40);
-        atmo.precipitation_intensity = preset.precipitation_intensity.clamp(0.0, 1.0);
+        atmo.specular_glossiness = fclamp(preset.specular_glossiness * 16.0, 44.0, 128.0, 64.0);
+        atmo.terrain_reflectance = fclamp(preset.terrain_reflectance, 0.0, 0.40, 0.06);
+        atmo.precipitation_intensity = fclamp(preset.precipitation_intensity, 0.0, 1.0, 0.0);
         atmo
     }
 }

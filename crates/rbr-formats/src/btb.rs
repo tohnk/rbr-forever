@@ -658,14 +658,35 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
 }
 
 fn parse_btb_color3(raw: &str) -> Option<[f32; 3]> {
-    // Supports space-separated (`0.5 0.5 0.5 1.0`) or comma-decimal (`0,5 0,5 0,5`) or
-    // comma-separated (`0.5, 0.5, 0.5`) BTB INI vector formats.
-    let vals: Vec<f32> = if raw.contains(' ') || raw.contains('\t') {
-        raw.split_whitespace().filter_map(parse_btb_f32).collect()
+    // Supports space-separated (`0.5 0.5 0.5 1.0`), comma-decimal space-separated (`0,5 0,5 0,5`),
+    // European comma-decimal comma-separated (`0,8627451,0,8627451,0,8627451` — 6 or 8 tokens),
+    // and dot-decimal CSV (`0.5, 0.5, 0.5`).
+    let trimmed = raw.trim().trim_matches('"');
+    let vals: Vec<f32> = if trimmed.contains(' ') || trimmed.contains('\t') {
+        trimmed
+            .split_whitespace()
+            .map(|t| t.trim_end_matches(','))
+            .filter_map(parse_btb_f32)
+            .collect()
     } else {
-        raw.split(',').filter_map(parse_btb_f32).collect()
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if (parts.len() == 6 || parts.len() == 8)
+            && !trimmed.contains('.')
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        {
+            parts
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter_map(|pair| format!("{}.{}", pair[0], pair[1]).parse::<f32>().ok())
+                .collect()
+        } else {
+            parts.into_iter().filter_map(parse_btb_f32).collect()
+        }
     };
-    if vals.len() >= 3 {
+    if vals.len() >= 3 && vals[0].is_finite() && vals[1].is_finite() && vals[2].is_finite() {
         Some([
             vals[0].clamp(0.0, 2.0),
             vals[1].clamp(0.0, 2.0),
@@ -761,7 +782,7 @@ fn parse_materials_doc(doc: &IniDoc) -> HashMap<String, BtbMaterial> {
             specular_color,
             specular_power,
             is_transparent: tech_low.contains("transparent") || tech_low.contains("alpha"),
-            is_up_normal: tech_low.ends_with("up"),
+            is_up_normal: tech_low.ends_with("up") || tech_low.ends_with("upinstanced"),
             is_vert_lerp: eff_low.contains("vertlerp"),
             has_bump: eff_low.contains("bump"),
             has_specular: eff_low.contains("specular"),
@@ -1039,5 +1060,37 @@ additiveTexture=Textures\marks_add.dds
         let ma_vl = &mats["mat_ma_vl"];
         assert!(ma_vl.is_multiply_add && ma_vl.is_vert_lerp);
         assert_eq!(ma_vl.second_diffuse_basename.as_deref(), Some("gravel.dds"));
+    }
+
+    #[test]
+    fn s5b_btb_seam_parses_european_6_token_specular_color_and_up_instanced() {
+        let ini = r#"
+[MATERIALS]
+[eu_spec]
+effectName=BTB_DiffuseSpecular
+techniqueName=DefaultUpInstanced
+diffuseTexture=road.dds
+specularTexture=road_s.dds
+SpecularColor=0,8627451,0,8627451,0,8627451
+SpecularPower=16
+
+[eu_trans_up]
+effectName=BTB_Diffuse
+techniqueName=TransparentUpInstanced
+diffuseTexture=grass.dds
+"#;
+        let mats = parse_materials_ini_str(ini);
+        let spec = &mats["eu_spec"];
+        assert!(spec.is_up_normal, "DefaultUpInstanced must set is_up_normal");
+        for (c, &v) in spec.specular_color.iter().enumerate() {
+            assert!(
+                (v - 0.8627451).abs() < 1e-4,
+                "channel {c} expected ~0.8627451, got {v}"
+            );
+        }
+        assert!(
+            mats["eu_trans_up"].is_up_normal && mats["eu_trans_up"].is_transparent,
+            "TransparentUpInstanced must set both is_up_normal and is_transparent"
+        );
     }
 }

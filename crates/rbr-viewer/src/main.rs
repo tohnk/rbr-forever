@@ -467,6 +467,8 @@ struct ReplayRig {
     replay_just_seeked: bool,
     show_hud: bool,
     virtual_mirror_enabled: bool,
+    digidash_layout: Arc<DigidashLayout>,
+    minidash_layout: Arc<MinidashLayout>,
     audio_muted: bool,
     cam_mode: DriveCameraMode,
     smooth_cam_eye: Vec3,
@@ -1552,6 +1554,9 @@ fn build_replay_scene_from_recording(
     let target = scene.start_pose.position + scene.start_pose.forward * 6.0 + Vec3::Y * 0.9;
     let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
 
+    let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
+    let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
+
     Ok((
         scene,
         ReplayRig {
@@ -1574,6 +1579,8 @@ fn build_replay_scene_from_recording(
             replay_just_seeked: true,
             show_hud: !cli.no_hud,
             virtual_mirror_enabled: true,
+            digidash_layout,
+            minidash_layout,
             audio_muted: cli.no_audio,
             cam_mode: if cli.tv_cam {
                 DriveCameraMode::TracksideTv
@@ -1835,8 +1842,8 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
             rig.virtual_mirror_enabled,
         )
         .1,
-        digidash_layout: None,
-        minidash_layout: None,
+        digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
+        minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: None,
         pacenote: None,
         banner,
@@ -1893,8 +1900,8 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
             rig.virtual_mirror_enabled,
         )
         .1,
-        digidash_layout: None,
-        minidash_layout: None,
+        digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
+        minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string()),
         pacenote: None,
         banner: Some(HudBannerDisplay {
@@ -2147,6 +2154,16 @@ fn sync_renderer_to_replay_pose(
         reverse: pose.frame.gear_idx == 0,
         headlights: rrig.headlights_on,
     });
+    let wipers_active =
+        rrig.weather_preset.kind.is_rain() || rrig.weather_preset.kind.is_snow();
+    let wiper_angle_rad = if wipers_active {
+        let phase = (rrig.player.time_s.max(0.0) * 0.95 * std::f32::consts::TAU)
+            .rem_euclid(std::f32::consts::TAU);
+        0.5 * (1.0 - phase.cos()) * 1.10
+    } else {
+        0.0
+    };
+    renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
     renderer.update_precipitation(dt_precip, car_vel_render);
     renderer.update_windscreen(
@@ -2157,9 +2174,8 @@ fn sync_renderer_to_replay_pose(
             is_snow: rrig.weather_preset.kind.is_snow(),
             speed_mps: car_vel_render.length(),
             water_depth_m: 0.0,
-            wiper_angle_rad: 0.0,
-            wipers_active: rrig.weather_preset.kind.is_rain()
-                || rrig.weather_preset.kind.is_snow(),
+            wiper_angle_rad,
+            wipers_active,
             crack_damage: 0.0,
         },
     );
@@ -2173,23 +2189,48 @@ fn sync_renderer_to_replay_pose(
     ));
     renderer.update_animated_characters(rrig.player.time_s);
     renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
-    if rrig.show_hud {
-        renderer.set_hud(Some(build_replay_hud_state(rrig, pose)));
-    } else {
-        renderer.set_hud(None);
-    }
+    // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
+    // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
+    renderer.set_hud(Some(build_replay_hud_state(rrig, pose)));
 }
 
+/// Builds a world-space car-mounted `Camera` from a `<car>.ini` `[Cam_*]` definition, honoring
+/// car chassis roll (`body_mat` + valid non-degenerate `CarCameraDef::up`, while staying immune to
+/// Z-up exporter `Up = (0, 0.05, 0.998)` artifacts ignored by `RBR!0x004663f0`) and `<car>.ini`
+/// `Near` clip distance.
+///
+/// Provenance: rbr_sse_non4gb:0x00469210, rbr_sse_non4gb:0x004663f0
 fn transform_car_cam_def(
     def: &CarCameraDef,
     body_mat: Mat4,
     ground_offset_y: f32,
     aspect: f32,
-) -> (Vec3, Vec3, f32) {
+) -> (Vec3, Vec3, Camera) {
     let shift = Vec3::Y * ground_offset_y;
-    let eye = body_mat.transform_point3(Vec3::from(def.pos) + shift);
-    let target = body_mat.transform_point3(Vec3::from(def.target) + shift);
-    (eye, target, def.widescreen_fov_x_deg(aspect))
+    let local_eye = Vec3::from(def.pos) + shift;
+    let local_target = Vec3::from(def.target) + shift;
+    let local_fwd = (local_target - local_eye).normalize_or(Vec3::NEG_Z);
+    let raw_up = Vec3::from(def.up);
+    let local_up = if raw_up.is_finite() && raw_up.length_squared() > 1e-6 {
+        let u = raw_up.normalize();
+        // Shipped `<car>.ini` files from Z-up 3ds Max exporters frequently author `Up = (0, 0, 1)`
+        // or `(0, 0.05, 0.998)` nearly collinear with `.sgc` forward `-Z`; retail `RBR!0x004663f0`
+        // ignores `Up` and aligns the camera to car-body roof up (`Vec3::Y`). Honor valid Y-up
+        // tilted `def.up` vectors while falling back to car-body `Vec3::Y` for Z-up artifacts.
+        if u.y > 0.5 && u.dot(local_fwd).abs() < 0.85 {
+            u
+        } else {
+            Vec3::Y
+        }
+    } else {
+        Vec3::Y
+    };
+    let eye = body_mat.transform_point3(local_eye);
+    let target = body_mat.transform_point3(local_target);
+    let world_up = body_mat.transform_vector3(local_up).normalize_or(Vec3::Y);
+    let cam = Camera::look_at_with_up(eye, target, world_up, def.widescreen_fov_x_deg(aspect))
+        .with_near_plane(def.near);
+    (eye, target, cam)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2245,58 +2286,63 @@ fn compute_chase_camera_from_pose(
         }
         DriveCameraMode::Bonnet => {
             if let Some(def) = car_ini.and_then(|c| c.bonnet2.or(c.bonnet)) {
-                let (eye, target, fov_x) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
+                let (eye, target, cam) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
                 *prev_eye = eye;
                 *prev_target = target;
-                Camera::look_at(eye, target, fov_x)
+                cam
             } else {
-                let eye = cog + fwd * 0.45 + Vec3::Y * 0.92;
-                let target = eye + fwd * 25.0 - Vec3::Y * 0.5;
+                let car_up = body_mat.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+                let eye = cog + fwd * 0.45 + car_up * 0.92;
+                let target = eye + fwd * 25.0 - car_up * 0.5;
                 *prev_eye = eye;
                 *prev_target = target;
-                Camera::look_at(eye, target, 72.0)
+                Camera::look_at_with_up(eye, target, car_up, 72.0).with_near_plane(0.11)
             }
         }
         DriveCameraMode::Bumper => {
             if let Some(def) = car_ini.and_then(|c| c.bonnet.or(c.bonnet2)) {
-                let (eye, target, fov_x) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
+                let (eye, target, cam) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
                 *prev_eye = eye;
                 *prev_target = target;
-                Camera::look_at(eye, target, fov_x)
+                cam
             } else {
-                let eye = cog + fwd * 1.45 + Vec3::Y * 0.55;
-                let target = eye + fwd * 25.0 - Vec3::Y * 0.3;
+                let car_up = body_mat.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+                let eye = cog + fwd * 1.45 + car_up * 0.55;
+                let target = eye + fwd * 25.0 - car_up * 0.3;
                 *prev_eye = eye;
                 *prev_target = target;
-                Camera::look_at(eye, target, 74.0)
+                Camera::look_at_with_up(eye, target, car_up, 74.0).with_near_plane(0.08)
             }
         }
         DriveCameraMode::Cockpit => {
             if let Some(def) = car_ini.and_then(|c| c.internal) {
-                let (eye, target, fov_x) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
+                let (eye, target, cam) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
                 *prev_eye = eye;
                 *prev_target = target;
-                Camera::look_at(eye, target, fov_x)
+                cam
             } else {
-                let eye = cog - right * 0.32 - fwd * 0.25 + Vec3::Y * 0.85;
-                let target = eye + fwd * 20.0 - Vec3::Y * 0.6;
+                let car_up = body_mat.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+                let car_right = car_up.cross(fwd).normalize_or(right);
+                let eye = cog - car_right * 0.32 - fwd * 0.25 + car_up * 0.85;
+                let target = eye + fwd * 20.0 - car_up * 0.6;
                 *prev_eye = eye;
                 *prev_target = target;
-                Camera::look_at(eye, target, 72.0)
+                Camera::look_at_with_up(eye, target, car_up, 72.0).with_near_plane(0.11)
             }
         }
         DriveCameraMode::Backseat => {
             if let Some(def) = car_ini.and_then(|c| c.backseat.or(c.internal)) {
-                let (eye, target, fov_x) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
+                let (eye, target, cam) = transform_car_cam_def(&def, body_mat, ground_offset_y, aspect);
                 *prev_eye = eye;
                 *prev_target = target;
-                Camera::look_at(eye, target, fov_x)
+                cam
             } else {
-                let eye = cog - fwd * 0.40 + Vec3::Y * 0.88;
-                let target = eye + fwd * 20.0 - Vec3::Y * 0.5;
+                let car_up = body_mat.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+                let eye = cog - fwd * 0.40 + car_up * 0.88;
+                let target = eye + fwd * 20.0 - car_up * 0.5;
                 *prev_eye = eye;
                 *prev_target = target;
-                Camera::look_at(eye, target, 74.0)
+                Camera::look_at_with_up(eye, target, car_up, 74.0).with_near_plane(0.11)
             }
         }
         DriveCameraMode::TracksideHero => {
@@ -3594,6 +3640,8 @@ impl ViewerApp {
         };
         let dx = dx_phys as f32 * inv_scale;
         let dy = dy_phys as f32 * inv_scale;
+        self.camera.up = Vec3::Y;
+        self.camera.near_plane = rbr_render::NEAR_PLANE;
         self.camera.yaw += dx * 0.004;
         self.camera.pitch = (self.camera.pitch - dy * 0.004).clamp(-1.45, 1.45);
     }
@@ -4554,6 +4602,9 @@ impl ViewerApp {
                     audio.set_music_mode(MusicMode::Replay);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
+                    let (mirror_rtt, mirror_virtual) =
+                        resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled);
+                    renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
                     renderer.set_hud(Some(build_empty_replay_hud_state(rrig)));
                 }
                 if self.menu.status_message.is_none() {
@@ -5057,6 +5108,8 @@ impl ViewerApp {
         } else {
             14.0
         };
+        self.camera.up = Vec3::Y;
+        self.camera.near_plane = rbr_render::NEAR_PLANE;
         let fwd = self.camera.forward();
         let right = self.camera.right();
         let mut delta = Vec3::ZERO;
@@ -10906,6 +10959,8 @@ mod tests {
                 replay_just_seeked: true,
                 show_hud: false,
                 virtual_mirror_enabled: false,
+                digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
+                minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
                 audio_muted: true,
                 cam_mode: super::DriveCameraMode::TracksideTv,
                 smooth_cam_eye: glam::Vec3::ZERO,
@@ -15207,5 +15262,146 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fast_s5r1_transform_car_cam_def_honors_roll_near_plane_and_z_up_artifact_guard() {
+        use glam::{Mat4, Vec3};
+        let rolled_body = Mat4::from_rotation_z(30.0f32.to_radians());
+        let expected_car_up = rolled_body.transform_vector3(Vec3::Y).normalize();
+
+        // 1. Standard Y-up `<car>.ini` camera with `Near = 0.0831`.
+        let def_standard = rbr_formats::ini::CarCameraDef {
+            fov_rad: 1.308997,
+            near: 0.0831,
+            pos: [0.0, 0.82, -1.35],
+            target: [0.0, 0.67, -5.05],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        };
+        let (_, _, cam_std) =
+            super::transform_car_cam_def(&def_standard, rolled_body, 0.0, 16.0 / 9.0);
+        assert!(
+            cam_std.up_vector().dot(expected_car_up) > 0.99,
+            "standard car camera must roll with chassis body_mat: got {:?}, expected {:?}",
+            cam_std.up_vector(),
+            expected_car_up
+        );
+        assert!(
+            (cam_std.effective_near_plane() - 0.0831).abs() < 1e-5,
+            "camera must propagate <car>.ini Near (0.0831), got {}",
+            cam_std.effective_near_plane()
+        );
+
+        // 2. Z-up exporter artifact (`Up = [0.0, 0.049457, 0.998776]`, shipped in 124_Abarth_RGT.ini)
+        // must NOT tilt/flip the camera; matches `RBR!0x004663f0` car-roof up.
+        let def_z_up = rbr_formats::ini::CarCameraDef {
+            fov_rad: 1.308997,
+            near: 0.1101,
+            pos: [0.352368, 0.855047, -0.705047],
+            target: [0.339627, 0.604750, -3.726423],
+            up: [0.0, 0.049457, 0.998776],
+            show_exterior: true,
+        };
+        let (_, _, cam_zup) =
+            super::transform_car_cam_def(&def_z_up, rolled_body, 0.0, 16.0 / 9.0);
+        assert!(
+            cam_zup.up_vector().dot(expected_car_up) > 0.99,
+            "Z-up exporter Up artifact must fall back cleanly to car-body up: got {:?}, expected {:?}",
+            cam_zup.up_vector(),
+            expected_car_up
+        );
+        assert!((cam_zup.effective_near_plane() - 0.1101).abs() < 1e-5);
+
+        // 3. Explicit valid Y-up tilted `CarCameraDef::up` (e.g. slight local tilt) is honored.
+        let tilt_up = Vec3::new(0.25, 0.9682458, 0.0).normalize();
+        let def_tilted = rbr_formats::ini::CarCameraDef {
+            up: tilt_up.to_array(),
+            ..def_standard
+        };
+        let (_, _, cam_tilted) =
+            super::transform_car_cam_def(&def_tilted, Mat4::IDENTITY, 0.0, 16.0 / 9.0);
+        assert!(
+            cam_tilted.up_vector().dot(tilt_up) > 0.99,
+            "explicit valid Y-up CarCameraDef::up tilt must be honored: got {:?}, expected {:?}",
+            cam_tilted.up_vector(),
+            tilt_up
+        );
+    }
+
+    #[test]
+    fn s5b_l9_replay_digidash_layout_paused_banner_when_hud_hidden_and_rain_wipers() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.col").is_file() {
+            return;
+        }
+        let frame = sample_replay_frame();
+        let rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-41_O".to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                physics_pack: "default".to_string(),
+                stage_time_s: 5.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+            },
+            frames: vec![frame, {
+                let mut f2 = frame;
+                f2.time_s = 5.0;
+                f2
+            }],
+        };
+
+        let mut cli = test_cli_args(root.clone());
+        cli.weather = Some(rbr_formats::ini::WeatherPresetKind::HeavyRain);
+        cli.no_audio = true;
+        let (scene, mut rrig) =
+            super::build_replay_scene_from_recording(&cli, rec, "s5b_l9_test", "wet")
+                .expect("build rain replay scene");
+
+        // 1. ReplayRig loads canonical 1280 digidash & minidash layouts and passes them into HudState.
+        let vis_rev_max_x = rrig
+            .digidash_layout
+            .rev_led_pos
+            .iter()
+            .filter(|p| p[0] < 450 && p[1] < 450)
+            .map(|p| p[0])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            vis_rev_max_x >= 300,
+            "replay must load canonical 1280 digidash layout"
+        );
+
+        rrig.show_hud = false;
+        rrig.player.paused = true;
+        rrig.cam_mode = super::DriveCameraMode::Cockpit;
+        let pose = rrig.player.sample_at(0.4).expect("sample replay pose");
+        let hud = super::build_replay_hud_state(&rrig, &pose);
+        assert!(hud.digidash_layout.is_some() && hud.minidash_layout.is_some());
+        assert_eq!(hud.dash_mode, super::HudDashMode::Off);
+        assert_eq!(
+            hud.banner.as_ref().map(|b| b.title.as_str()),
+            Some("REPLAY PAUSED")
+        );
+
+        // 2. sync_renderer_to_replay_pose submits HudDashMode::Off (keeping REPLAY PAUSED visible)
+        //    and animates replay wipers in HeavyRain.
+        let mut renderer = super::Renderer::new_headless(&scene).expect("headless replay renderer");
+        rrig.player.time_s = 0.5;
+        super::sync_renderer_to_replay_pose(&mut renderer, &rrig, &pose, glam::Vec3::ZERO, 0.05);
+        let cam = super::Camera::look_at(
+            scene.start_pose.position - scene.start_pose.forward * 5.0 + glam::Vec3::Y * 1.8,
+            scene.start_pose.position + glam::Vec3::Y * 0.8,
+            55.0,
+        );
+        let _ = renderer
+            .render_to_rgba8(640, 360, &cam)
+            .expect("render paused hidden-HUD replay frame");
+        assert!(
+            renderer.last_hud_quad_count() > 20,
+            "REPLAY PAUSED banner must still emit HUD quads when show_hud=false (quads={})",
+            renderer.last_hud_quad_count()
+        );
     }
 }

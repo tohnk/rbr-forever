@@ -43,22 +43,61 @@ pub struct Camera {
     pub eye: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    /// World-space reference up vector (defaults to `Vec3::Y` for horizon-level cameras; car-mounted
+    /// cameras supply transformed car-body up so the view rolls with the chassis).
+    pub up: Vec3,
     /// Horizontal field of view in degrees.
     pub fov_x_deg: f32,
+    /// Near clip plane in metres (clamped to `[0.02, 2.0]` when building projection matrices).
+    pub near_plane: f32,
 }
 
 impl Camera {
-    /// Builds a camera looking from `eye` toward `target`.
+    /// Builds a horizon-level camera looking from `eye` toward `target`.
     #[must_use]
     pub fn look_at(eye: Vec3, target: Vec3, fov_x_deg: f32) -> Self {
+        Self::look_at_with_up(eye, target, Vec3::Y, fov_x_deg)
+    }
+
+    /// Builds a camera looking from `eye` toward `target` with explicit world-space reference `up`.
+    #[must_use]
+    pub fn look_at_with_up(eye: Vec3, target: Vec3, up: Vec3, fov_x_deg: f32) -> Self {
         let dir = (target - eye).normalize_or(Vec3::Z);
         let pitch = dir.y.clamp(-0.999, 0.999).asin();
         let yaw = dir.x.atan2(dir.z);
+        let safe_up = if up.is_finite() && up.length_squared() > 1e-8 {
+            up.normalize()
+        } else {
+            Vec3::Y
+        };
         Self {
             eye,
             yaw,
             pitch,
+            up: safe_up,
             fov_x_deg,
+            near_plane: NEAR_PLANE,
+        }
+    }
+
+    /// Returns this camera with a custom near clip plane (clamped safely to `[0.02, 2.0]` metres).
+    #[must_use]
+    pub fn with_near_plane(mut self, near_plane: f32) -> Self {
+        self.near_plane = if near_plane.is_finite() {
+            near_plane.clamp(0.02, 2.0)
+        } else {
+            NEAR_PLANE
+        };
+        self
+    }
+
+    /// Effective sanitized near clip plane in metres (`[0.02, 2.0]`).
+    #[must_use]
+    pub fn effective_near_plane(&self) -> f32 {
+        if self.near_plane.is_finite() {
+            self.near_plane.clamp(0.02, 2.0)
+        } else {
+            NEAR_PLANE
         }
     }
 
@@ -102,26 +141,58 @@ impl Camera {
         Vec3::new(self.yaw.sin() * cp, self.pitch.sin(), self.yaw.cos() * cp).normalize_or(Vec3::Z)
     }
 
-    /// Unit right vector in left-handed Y-up space (`Y × forward`).
+    /// Unit right vector in left-handed Y-up space (`up × forward`), honoring camera roll.
     #[must_use]
     pub fn right(&self) -> Vec3 {
-        Vec3::Y.cross(self.forward()).normalize_or(Vec3::X)
+        let fwd = self.forward();
+        let ref_up = if self.up.is_finite() && self.up.length_squared() > 1e-8 {
+            self.up.normalize()
+        } else {
+            Vec3::Y
+        };
+        let r = ref_up.cross(fwd);
+        if r.length_squared() > 1e-8 {
+            return r.normalize();
+        }
+        let fallback = Vec3::Y.cross(fwd);
+        if fallback.length_squared() > 1e-8 {
+            fallback.normalize()
+        } else {
+            Vec3::X.cross(fwd).normalize_or(Vec3::X)
+        }
     }
 
-    /// Left-handed view matrix.
+    /// Orthonormal camera up vector in left-handed space (`forward × right`).
+    #[must_use]
+    pub fn up_vector(&self) -> Vec3 {
+        let fwd = self.forward();
+        let right = self.right();
+        fwd.cross(right).normalize_or(Vec3::Y)
+    }
+
+    /// Left-handed view matrix honoring `self.up` roll.
     #[must_use]
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_to_lh(self.eye, self.forward(), Vec3::Y)
+        Mat4::look_to_lh(self.eye, self.forward(), self.up_vector())
     }
 
     /// Reversed-Z left-handed perspective projection (`1.0` at near, `0.0` at far).
     #[must_use]
     pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
-        let aspect = aspect.max(0.01);
-        let fov_x = self.fov_x_deg.to_radians();
-        let fov_y = 2.0 * ((fov_x * 0.5).tan() / aspect).atan();
+        let aspect = if aspect.is_finite() {
+            aspect.clamp(0.01, 100.0)
+        } else {
+            16.0 / 9.0
+        };
+        let fov_x_deg = if self.fov_x_deg.is_finite() {
+            self.fov_x_deg.clamp(1.0, 175.0)
+        } else {
+            60.0
+        };
+        let fov_x = fov_x_deg.to_radians();
+        let fov_y = (2.0 * ((fov_x * 0.5).tan() / aspect).atan()).clamp(0.01, std::f32::consts::PI - 0.01);
         // Swapping near & far in `perspective_lh` produces exact D3D/wgpu reversed-Z (`z in 0..1`).
-        Mat4::perspective_lh(fov_y, aspect, FAR_PLANE, NEAR_PLANE)
+        Mat4::perspective_lh(fov_y, aspect, FAR_PLANE, self.effective_near_plane())
     }
 
     /// Combined view-projection matrix.
@@ -192,11 +263,16 @@ impl FrustumPlanes {
 }
 
 /// Squared Euclidean distance from `point` to the closest point on the AABB `[min, max]`.
-/// Returns `0.0` when `point` lies inside the box.
+/// Returns `0.0` when `point` lies inside the box or when any coordinate is non-finite.
 #[must_use]
 pub fn aabb_distance_sq(point: Vec3, min: Vec3, max: Vec3) -> f32 {
-    let clamped = point.clamp(min, max);
-    (point - clamped).length_squared()
+    if !point.is_finite() || !min.is_finite() || !max.is_finite() {
+        return 0.0;
+    }
+    let lo = min.min(max);
+    let hi = min.max(max);
+    let d = (lo - point).max(Vec3::ZERO).max(point - hi);
+    d.length_squared()
 }
 
 #[cfg(test)]
@@ -246,5 +322,62 @@ mod tests {
         // Closest-point AABB distance
         assert_eq!(aabb_distance_sq(Vec3::ZERO, Vec3::splat(-1.0), Vec3::splat(1.0)), 0.0);
         assert!((aabb_distance_sq(Vec3::new(4.0, 0.0, 0.0), Vec3::splat(-1.0), Vec3::splat(1.0)) - 9.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fast_s5r1_camera_honors_roll_up_and_custom_near_plane() {
+        // 1. 90-degree clockwise roll (camera roof points along +X while looking along +Z):
+        // in LH Y-up space, right = (+X) x (+Z) = -Y and true up = +X.
+        let rolled = Camera::look_at_with_up(Vec3::ZERO, Vec3::Z, Vec3::X, 60.0);
+        assert!((rolled.right() - Vec3::NEG_Y).length() < 1e-5, "right={:?}", rolled.right());
+        assert!((rolled.up_vector() - Vec3::X).length() < 1e-5, "up={:?}", rolled.up_vector());
+        let vp_level = Camera::look_at(Vec3::ZERO, Vec3::Z, 60.0).view_projection(16.0 / 9.0);
+        let vp_rolled = rolled.view_projection(16.0 / 9.0);
+        let pt = Vec3::new(0.0, 1.0, 5.0);
+        let ndc_level = vp_level.project_point3(pt);
+        let ndc_rolled = vp_rolled.project_point3(pt);
+        assert!(ndc_level.x.abs() < 1e-4 && ndc_level.y > 0.2);
+        // Under 90-degree CW roll, world +Y maps to camera -X (left side of screen).
+        assert!(
+            ndc_rolled.x < -0.2 && ndc_rolled.y.abs() < 1e-4,
+            "rolled projection must rotate world +Y onto -X: {ndc_rolled:?}"
+        );
+
+        // 2. Inverted rollover (`up = -Y`) must cleanly flip camera basis without NaN.
+        let inverted = Camera::look_at_with_up(Vec3::ZERO, Vec3::Z, Vec3::NEG_Y, 60.0);
+        assert!((inverted.right() - Vec3::NEG_X).length() < 1e-5);
+        assert!((inverted.up_vector() - Vec3::NEG_Y).length() < 1e-5);
+        assert!(inverted.view_projection(16.0 / 9.0).is_finite());
+
+        // 3. Degenerate collinear / zero / NaN `up` vectors fall back safely to finite orthonormal basis.
+        for bad_up in [Vec3::Z, Vec3::NEG_Z, Vec3::ZERO, Vec3::splat(f32::NAN)] {
+            let c = Camera::look_at_with_up(Vec3::ZERO, Vec3::Z, bad_up, 60.0);
+            assert!(c.right().is_finite() && (c.right().length() - 1.0).abs() < 1e-5);
+            assert!(c.up_vector().is_finite() && (c.up_vector().length() - 1.0).abs() < 1e-5);
+            assert!(c.right().dot(c.forward()).abs() < 1e-5);
+            assert!(c.view_projection(16.0 / 9.0).is_finite());
+        }
+
+        // 4. Custom `<car>.ini` `Near` (e.g. `0.0831` vs default `NEAR_PLANE = 0.15`):
+        let cam_default = Camera::look_at(Vec3::ZERO, Vec3::Z, 60.0);
+        let cam_near = cam_default.with_near_plane(0.0831);
+        assert!((cam_near.effective_near_plane() - 0.0831).abs() < 1e-6);
+        let vp_near = cam_near.view_projection(16.0 / 9.0);
+        let p_at_custom_near = vp_near.project_point3(Vec3::new(0.0, 0.0, 0.0831));
+        assert!(
+            (p_at_custom_near.z - 1.0).abs() < 1e-4,
+            "custom near plane must map to reversed-Z 1.0, got {}",
+            p_at_custom_near.z
+        );
+        // Box at z in [0.09, 0.12] is clipped by default 0.15 near plane, but visible at 0.0831.
+        let fr_default = FrustumPlanes::from_reversed_z_view_proj(cam_default.view_projection(16.0 / 9.0));
+        let fr_custom = FrustumPlanes::from_reversed_z_view_proj(vp_near);
+        assert!(!fr_default.intersects_aabb(Vec3::new(-0.01, -0.01, 0.09), Vec3::new(0.01, 0.01, 0.12)));
+        assert!(fr_custom.intersects_aabb(Vec3::new(-0.01, -0.01, 0.09), Vec3::new(0.01, 0.01, 0.12)));
+
+        // Near plane clamping and NaN safety.
+        assert!((cam_default.with_near_plane(0.001).effective_near_plane() - 0.02).abs() < 1e-6);
+        assert!((cam_default.with_near_plane(5.0).effective_near_plane() - 2.0).abs() < 1e-6);
+        assert!((cam_default.with_near_plane(f32::NAN).effective_near_plane() - NEAR_PLANE).abs() < 1e-6);
     }
 }

@@ -97,8 +97,9 @@ pub fn compute_rearview_camera(body_mat: Mat4, mirror_local_pos: Option<Vec3>) -
         .transform_vector3(Vec3::Y)
         .normalize_or(Vec3::Y);
     let target = eye + car_back * 45.0 - car_up * 1.4;
-    // Wide panoramic horizontal FOV (~92° at 384×112 -> ~33° vertical FOV) matching a rally mirror.
-    Camera::look_at(eye, target, 92.0)
+    // Wide panoramic horizontal FOV (~92° at 384×112 -> ~33° vertical FOV) matching a rally mirror,
+    // aligned with the car's own roll axis (`car_up`).
+    Camera::look_at_with_up(eye, target, car_up, 92.0)
 }
 
 /// GPU resources for the offscreen rearview mirror RTT target and top-center virtual mirror overlay.
@@ -330,9 +331,11 @@ impl RearviewMirrorRenderer {
     ) {
         let sw = viewport_w.max(1) as f32;
         let sh = viewport_h.max(1) as f32;
-        let s = (sh / 720.0).clamp(0.75, 2.25);
-        let mw = (324.0 * s).min(sw * 0.44);
-        let mh = 92.0 * s;
+        let s = crate::hud::hud_ui_scale(sw, sh);
+        // Preserve exact `384×112` (`3.43:1`) inner mirror glass aspect across all viewport widths,
+        // accounting for the shader bezel margins (`bx = 0.016`, `by = 0.055`).
+        let mw = (290.0 * s).min(sw * 0.44);
+        let mh = mw * (0.968 / 0.890) * (MIRROR_RTT_HEIGHT as f32 / MIRROR_RTT_WIDTH as f32);
         let mx = (sw - mw) * 0.5;
         let my = 14.0 * s;
 

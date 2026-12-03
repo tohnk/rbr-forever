@@ -94,6 +94,7 @@ struct SkidAnchor {
     right: Vec3,
     color: [f32; 3],
     alpha: f32,
+    v_acc: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -338,12 +339,23 @@ impl EffectsRenderer {
 
     pub(crate) fn set_precipitation(&mut self, is_snow: bool, intensity: f32) {
         self.precip_is_snow = is_snow;
-        self.precip_intensity = intensity.clamp(0.0, 1.0);
+        self.precip_intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     pub(crate) fn step_precipitation(&mut self, dt: f32, vehicle_vel_render: Vec3) {
-        self.precip_time = (self.precip_time + dt.clamp(0.0, 0.1)) % 10_000.0;
-        self.precip_vehicle_vel = vehicle_vel_render;
+        if !self.precip_time.is_finite() {
+            self.precip_time = 0.0;
+        }
+        if dt.is_finite() && dt > 0.0 {
+            self.precip_time = (self.precip_time + dt.clamp(0.0, 0.1)) % 10_000.0;
+        }
+        if vehicle_vel_render.is_finite() {
+            self.precip_vehicle_vel = vehicle_vel_render;
+        }
     }
 
     #[must_use]
@@ -357,6 +369,12 @@ impl EffectsRenderer {
         self.wheel_anchors = [None; 4];
         self.emit_accum = [0.0; 4];
         self.particles.clear();
+        if !self.precip_time.is_finite() {
+            self.precip_time = 0.0;
+        }
+        if !self.precip_vehicle_vel.is_finite() {
+            self.precip_vehicle_vel = Vec3::ZERO;
+        }
     }
 
     /// Breaks continuous skidmark ribbon anchors across a vehicle teleport (Call-for-Help /
@@ -384,6 +402,9 @@ impl EffectsRenderer {
     /// Advances active particles and emits new skidmark ribbon segments + surface-aware wheel
     /// spray plumes/clods for the 4 wheels.
     pub(crate) fn update(&mut self, wheels: &[WheelEffectInput; 4], dt: f32) {
+        if !dt.is_finite() {
+            return;
+        }
         let dt = dt.clamp(0.0, 0.1);
         if dt <= 1e-6 {
             return;
@@ -394,7 +415,7 @@ impl EffectsRenderer {
         while i < self.particles.len() {
             let p = &mut self.particles[i];
             p.age += dt;
-            if p.age >= p.lifetime {
+            if !p.age.is_finite() || p.age >= p.lifetime || !p.pos.is_finite() || !p.vel.is_finite() {
                 self.particles.swap_remove(i);
                 continue;
             }
@@ -407,14 +428,44 @@ impl EffectsRenderer {
 
         // 2. Process each wheel for skidmarks & surface-aware particle emission.
         for (wi, w) in wheels.iter().enumerate() {
-            if !w.grounded || w.normal_load < 350.0 {
+            if !w.grounded
+                || !w.normal_load.is_finite()
+                || w.normal_load < 350.0
+                || !w.contact_pos.is_finite()
+                || !w.velocity.is_finite()
+            {
                 self.wheel_anchors[wi] = None;
                 continue;
             }
 
             let speed = w.velocity.length();
-            let slip_mag = w.slip_ratio.abs().hypot(w.slip_angle.abs() * 1.35);
-            let effective_surface = if w.water_depth_m > 0.03 {
+            let slip_r = if w.slip_ratio.is_finite() {
+                w.slip_ratio.abs()
+            } else {
+                0.0
+            };
+            let slip_a = if w.slip_angle.is_finite() {
+                w.slip_angle.abs()
+            } else {
+                0.0
+            };
+            let slip_mag = slip_r.hypot(slip_a * 1.35);
+            let water_depth_m = if w.water_depth_m.is_finite() {
+                w.water_depth_m.max(0.0)
+            } else {
+                0.0
+            };
+            let tyre_width = if w.tyre_width.is_finite() {
+                w.tyre_width
+            } else {
+                0.24
+            };
+            let contact_n = if w.contact_normal.is_finite() {
+                w.contact_normal.normalize_or(Vec3::Y)
+            } else {
+                Vec3::Y
+            };
+            let effective_surface = if water_depth_m > 0.03 {
                 EffectSurfaceKind::Water
             } else {
                 w.surface
@@ -423,16 +474,23 @@ impl EffectsRenderer {
             // ---- Skidmark / Tyre-Rut Ribbon ----
             let (skid_color, skid_alpha) = skid_style(effective_surface, slip_mag, speed);
             if skid_alpha > 0.04 {
-                let n = w.contact_normal.normalize_or(Vec3::Y);
+                let n = contact_n;
                 let lifted = w.contact_pos + n * 0.024;
-                let half_w = (w.tyre_width * 0.52).clamp(0.08, 0.22);
+                let half_w = (tyre_width * 0.52).clamp(0.08, 0.22);
 
                 if let Some(prev) = self.wheel_anchors[wi] {
                     let delta = lifted - prev.pos;
                     let dist = delta.length();
                     if (0.22..=4.0).contains(&dist) {
                         let fwd = delta / dist;
-                        let right = n.cross(fwd).normalize_or(prev.right);
+                        let mut right = n.cross(fwd).normalize_or(prev.right);
+                        // Avoid self-intersecting bowtie twists on 180° hairpin/reverse turns by
+                        // keeping ribbon orientation continuous across sharp direction reversals.
+                        if right.dot(prev.right) < 0.0 {
+                            right = -right;
+                        }
+                        let v0 = prev.v_acc;
+                        let v1 = v0 + dist * 0.5;
                         let p0 = prev.pos - prev.right * half_w;
                         let p1 = prev.pos + prev.right * half_w;
                         let p2 = lifted + right * half_w;
@@ -444,25 +502,25 @@ impl EffectsRenderer {
                             v: [
                                 EffectVertex {
                                     position: p0.to_array(),
-                                    uv: [0.0, 0.0],
+                                    uv: [0.0, v0],
                                     color: c_prev,
                                     params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p1.to_array(),
-                                    uv: [1.0, 0.0],
+                                    uv: [1.0, v0],
                                     color: c_prev,
                                     params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p2.to_array(),
-                                    uv: [1.0, 1.0],
+                                    uv: [1.0, v1],
                                     color: c_cur,
                                     params: [0.0, strip],
                                 },
                                 EffectVertex {
                                     position: p3.to_array(),
-                                    uv: [0.0, 1.0],
+                                    uv: [0.0, v1],
                                     color: c_cur,
                                     params: [0.0, strip],
                                 },
@@ -474,6 +532,7 @@ impl EffectsRenderer {
                             right,
                             color: skid_color,
                             alpha: skid_alpha,
+                            v_acc: v1 % 64.0,
                         });
                     } else if dist > 4.0 {
                         // Discontinuity (reset / stage teleport): start fresh anchor.
@@ -487,6 +546,7 @@ impl EffectsRenderer {
                         right,
                         color: skid_color,
                         alpha: skid_alpha,
+                        v_acc: 0.0,
                     });
                 }
             } else {
@@ -494,8 +554,11 @@ impl EffectsRenderer {
             }
 
             // ---- Surface-Aware Wheel Spray Particles ----
-            let rate = particle_emit_rate(effective_surface, speed, slip_mag, w.water_depth_m);
-            if rate > 0.1 {
+            let rate = particle_emit_rate(effective_surface, speed, slip_mag, water_depth_m);
+            if rate.is_finite() && rate > 0.1 {
+                if !self.emit_accum[wi].is_finite() {
+                    self.emit_accum[wi] = 0.0;
+                }
                 self.emit_accum[wi] = (self.emit_accum[wi] + rate * dt).min(12.0);
                 let count = self.emit_accum[wi].floor() as usize;
                 self.emit_accum[wi] -= count as f32;
@@ -688,7 +751,14 @@ impl EffectsRenderer {
     pub(crate) fn upload(&mut self, queue: &wgpu::Queue, camera: &Camera) {
         self.skid_verts_scratch.clear();
         self.skid_inds_scratch.clear();
-        for q in &self.skid_ring {
+        // Iterate oldest -> newest across ring wrap so newer skidmarks always blend over older ones.
+        let (tail, head) = if self.skid_ring.len() == MAX_SKID_SEGMENTS && self.skid_cursor > 0 {
+            let split = self.skid_cursor.min(self.skid_ring.len());
+            (&self.skid_ring[split..], &self.skid_ring[..split])
+        } else {
+            (self.skid_ring.as_slice(), &[][..])
+        };
+        for q in tail.iter().chain(head.iter()) {
             let base = self.skid_verts_scratch.len() as u32;
             self.skid_verts_scratch.extend_from_slice(&q.v);
             self.skid_inds_scratch
@@ -702,9 +772,8 @@ impl EffectsRenderer {
         self.particle_verts_scratch.clear();
         self.particle_inds_scratch.clear();
         if !self.particles.is_empty() {
-            let cam_fwd = camera.forward();
             let cam_right = camera.right();
-            let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+            let cam_up = camera.up_vector();
 
             // Back-to-front ordering along view axis keeps translucent dust plumes artifact-free.
             let mut order: Vec<(usize, f32)> = self
@@ -782,7 +851,7 @@ impl EffectsRenderer {
                 .clamp(0.0, MAX_PRECIP_PARTICLES as f32) as usize;
             let cam_fwd = camera.forward();
             let cam_right = camera.right();
-            let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+            let cam_up = camera.up_vector();
             let span_xz = if self.precip_is_snow { 22.0 } else { 20.0 };
             let span_y = 14.0;
             let box_center = camera.eye + cam_fwd * 5.5;
@@ -846,7 +915,7 @@ impl EffectsRenderer {
                 let to_p = pos - camera.eye;
                 let dist_sq = to_p.length_squared();
                 // Keep raindrops/snowflakes outside cockpit glass & avoid near-plane popping.
-                if dist_sq < 1.15 || dist_sq > (span_xz * span_xz) {
+                if !pos.is_finite() || !dist_sq.is_finite() || dist_sq < 1.15 || dist_sq > (span_xz * span_xz) {
                     continue;
                 }
                 if to_p.dot(cam_fwd) < 0.35 {
@@ -855,7 +924,7 @@ impl EffectsRenderer {
                 let dist = dist_sq.sqrt();
                 let dist_fade = (1.0 - (dist / span_xz)).clamp(0.0, 1.0);
                 let final_alpha = (alpha * (0.35 + 0.65 * dist_fade)).clamp(0.0, 0.88);
-                if final_alpha < 0.02 {
+                if !final_alpha.is_finite() || final_alpha < 0.02 {
                     continue;
                 }
 

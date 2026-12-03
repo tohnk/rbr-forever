@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-pub use camera::{Camera, CameraPreset, FrustumPlanes};
+pub use camera::{Camera, CameraPreset, FrustumPlanes, NEAR_PLANE};
 pub use car_loader::{CarLoadOptions, TyreKind, load_car_into_scene};
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{

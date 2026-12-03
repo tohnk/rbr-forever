@@ -23,16 +23,17 @@ pub const PARTICLE_LAYER_WATER_SPLASH: u32 = 3;
 pub const PARTICLE_LAYER_SNOWFLAKE: u32 = 4;
 pub const PARTICLE_LAYER_SKIDMARK: u32 = 5;
 
-/// Uniform texel resolution for 2D windscreen droplet/wiper/crack array layers (`256×256 × 5`).
+/// Uniform texel resolution for 2D windscreen droplet/wiper/crack/snow array layers (`256×256 × 6`).
 pub const WINDSCREEN_LAYER_SIZE: u32 = 256;
 /// Number of layers in the 2D windscreen `texture_2d_array`.
-pub const WINDSCREEN_LAYER_COUNT: u32 = 5;
+pub const WINDSCREEN_LAYER_COUNT: u32 = 6;
 
 pub const WS_LAYER_RAIN_ADD: u32 = 0;
 pub const WS_LAYER_RAIN_SUB: u32 = 1;
 pub const WS_LAYER_RAIN_STREAK: u32 = 2;
 pub const WS_LAYER_WIPER_TRAIL: u32 = 3;
 pub const WS_LAYER_BROKEN: u32 = 4;
+pub const WS_LAYER_SNOW_ADD: u32 = 5;
 
 /// Decoded CPU-side sprite stacks loaded from `Textures/particles.dat` + `Textures/WS_Broken.dds`.
 pub struct ShippedSpriteAtlases {
@@ -103,13 +104,13 @@ impl ShippedSpriteAtlases {
             }
         }
 
-        // ---- 2. 2D Windscreen Raindrop, Wiper-Trail & Crack Atlas (`256×256 × 5`) ----
+        // ---- 2. 2D Windscreen Raindrop, Wiper-Trail, Crack & Snow Atlas (`256×256 × 6`) ----
         let mut windscreen_layers = Vec::with_capacity(WINDSCREEN_LAYER_COUNT as usize);
         let ws_specs: [SpriteLayerSpec; 4] = [
             (&["WS_Rain_Add.dds", "WS_Rain2_Add.dds", "WS_Rain3_Add.dds"], gen_fallback_rain_add),
             (&["WS_Rain_Sub.dds", "WS_Rain2_Sub.dds", "WS_Rain3_Sub.dds"], gen_fallback_rain_sub),
             (&["WS_Rain_Adddropline.dds", "WS_Rain_addenddrop.dds"], gen_fallback_rain_streak),
-            (&["WS_Wiper_Trail.dds", "WS_Snow_add.dds"], gen_fallback_wiper_trail),
+            (&["WS_Wiper_Trail.dds"], gen_fallback_wiper_trail),
         ];
         for (names, fallback) in ws_specs {
             if let Some(rgba) = load_from_dat(names, WINDSCREEN_LAYER_SIZE, true) {
@@ -145,6 +146,18 @@ impl ShippedSpriteAtlases {
             windscreen_layers.push(rgba);
         } else {
             windscreen_layers.push(gen_fallback_broken_glass(WINDSCREEN_LAYER_SIZE));
+        }
+
+        // Layer 5: `WS_Snow_add.dds` (`RBR!0x00451770` `[ECX+0x4c]`) dedicated windscreen snow crystal.
+        if let Some(rgba) = load_from_dat(
+            &["WS_Snow_add.dds", "g_snow01.dds", "g_snow03.dds"],
+            WINDSCREEN_LAYER_SIZE,
+            true,
+        ) {
+            loaded += 1;
+            windscreen_layers.push(rgba);
+        } else {
+            windscreen_layers.push(gen_fallback_snowflake(WINDSCREEN_LAYER_SIZE));
         }
 
         Self {
@@ -481,8 +494,13 @@ mod tests {
         }
         let atlases = ShippedSpriteAtlases::load(Some(&root));
         assert_eq!(
-            atlases.shipped_textures_loaded, 11,
-            "expected all 6 particle/skidmark + 4 WS_* + WS_Broken.dds layers to decode"
+            atlases.shipped_textures_loaded, 12,
+            "expected all 6 particle/skidmark + 4 WS_* + WS_Broken.dds + WS_Snow_add.dds layers to decode"
+        );
+        assert_ne!(
+            atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize],
+            atlases.windscreen_layers[WS_LAYER_WIPER_TRAIL as usize],
+            "WS_Snow_add.dds must load into its own dedicated WS_LAYER_SNOW_ADD slot"
         );
         for (i, layer) in atlases.particle_layers.iter().enumerate() {
             assert_eq!(layer.len(), (PARTICLE_LAYER_SIZE * PARTICLE_LAYER_SIZE * 4) as usize);

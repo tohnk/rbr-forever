@@ -134,6 +134,9 @@ struct GpuDraw {
     light_switch: Option<(CarLightKind, bool)>,
     crew_role: Option<CrewRole>,
     is_rearview_mirror: bool,
+    is_player_car: bool,
+    start_clock_lamp: Option<bool>,
+    animated_char_idx: Option<usize>,
     source_prop_id: Option<u32>,
 }
 
@@ -811,7 +814,13 @@ impl Renderer {
                     if d.lit { 1.0 } else { 0.0 },
                 ],
                 extra: [
-                    if d.is_sky { 1.0 } else { 0.0 },
+                    if d.is_rearview_mirror {
+                        2.0
+                    } else if d.is_sky {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     d.shininess,
                     d.transform_slot as f32,
                     d.btb_shader_mode as u32 as f32,
@@ -850,6 +859,9 @@ impl Renderer {
                 light_switch: d.light_switch,
                 crew_role: d.crew_role,
                 is_rearview_mirror: d.is_rearview_mirror,
+                is_player_car: d.is_player_car,
+                start_clock_lamp: d.start_clock_lamp,
+                animated_char_idx: d.animated_char_idx,
                 source_prop_id: d.source_prop_id,
             });
         }
@@ -917,9 +929,9 @@ impl Renderer {
         };
         let clock_draw_uniform = DrawUniform {
             base_color: [1.0, 1.0, 1.0, 1.0],
-            flags: [0.0, 1.0, 0.18, 0.0], // cutout = 1.0, alpha_ref = 0.18, lit = 0.0 (unlit LED)
+            flags: [0.0, 0.0, 0.0, 0.0], // opaque unlit LED board (`HedgeHog3D.dll!0x100706c0`)
             extra: [0.0, 0.0, 0.0, 0.0],
-            spec_color: [1.0, 1.0, 1.0, 1.35], // emissive_boost = 1.35 for bright 3D digits
+            spec_color: [1.0, 1.0, 1.0, 1.35], // emissive_boost = 1.35 (self-lit in unlit shader path)
         };
         let live_world_renderer = LiveWorldRenderer::new(
             &device,
@@ -1090,11 +1102,12 @@ impl Renderer {
         }
     }
 
-    /// Clears all persistent skidmarks, particle trails, knocked-prop hide flags, triggered
-    /// trackside character timers, and 2D windscreen droplets (e.g. on stage restart).
+    /// Clears all persistent skidmarks, particle trails, dynamic tumbling props, knocked-prop hide
+    /// flags, triggered trackside character timers, and 2D windscreen droplets (e.g. stage restart).
     pub fn clear_effects(&mut self) {
         self.effects_renderer.clear();
         self.windscreen_renderer.clear();
+        self.live_world_renderer.clear_dynamic_props();
         self.knocked_props.clear();
         self.reset_triggered_characters();
     }
@@ -1188,7 +1201,11 @@ impl Renderer {
     /// Updates cockpit/exterior steering wheel rotation (`±270°` per `Misc/LM_Driver.ini.sample`).
     /// Positive `steer_wheel_angle_rad` turns the top of the wheel left (`+X` in `.sgc` LH space).
     pub fn set_steering_wheel_angle(&mut self, steer_wheel_angle_rad: f32) {
-        self.steer_wheel_angle_rad = steer_wheel_angle_rad;
+        self.steer_wheel_angle_rad = if steer_wheel_angle_rad.is_finite() {
+            steer_wheel_angle_rad.clamp(-std::f32::consts::TAU, std::f32::consts::TAU)
+        } else {
+            0.0
+        };
         self.refresh_steering_and_panel_models();
     }
 
@@ -1196,7 +1213,11 @@ impl Renderer {
     ///
     /// Provenance: rbr_sse_non4gb:0x005f4840, rbr_sse_non4gb:0x005f4a30
     pub fn set_wiper_angle(&mut self, angle_rad: f32) {
-        self.wiper_angle_rad = angle_rad.clamp(0.0, 1.65);
+        self.wiper_angle_rad = if angle_rad.is_finite() {
+            angle_rad.clamp(0.0, 1.65)
+        } else {
+            0.0
+        };
         self.refresh_steering_and_panel_models();
     }
 
@@ -1238,7 +1259,11 @@ impl Renderer {
 
     /// Sets dusk/night atmospheric darkness (`0.0` daylight .. `0.7` twilight .. `1.0` full night).
     pub fn set_night_dusk(&mut self, factor: f32) {
-        self.atmosphere.night_dusk_factor = factor.clamp(0.0, 1.0);
+        self.atmosphere.night_dusk_factor = if factor.is_finite() {
+            factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     /// Returns the active dusk/night atmospheric darkness factor (`0.0..=1.0`).
@@ -1249,7 +1274,59 @@ impl Renderer {
 
     /// Sets left and right headlamp damage attenuation (`0.0` intact .. `1.0` smashed).
     pub fn set_headlight_damage(&mut self, left_dmg: f32, right_dmg: f32) {
-        self.headlight_damage = [left_dmg.clamp(0.0, 1.0), right_dmg.clamp(0.0, 1.0)];
+        let l = if left_dmg.is_finite() {
+            left_dmg.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let r = if right_dmg.is_finite() {
+            right_dmg.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.headlight_damage = [l, r];
+    }
+
+    /// Current GPU quad buffer capacity of the 2D HUD / menu overlay renderer.
+    #[must_use]
+    pub const fn hud_quad_capacity(&self) -> usize {
+        self.hud_renderer.quad_capacity()
+    }
+
+    /// Number of 2D HUD / menu quads emitted on the most recent rendered frame.
+    #[must_use]
+    pub const fn last_hud_quad_count(&self) -> usize {
+        self.hud_renderer.last_quad_count()
+    }
+
+    /// Number of additive car/start-clock light flare quads emitted on the most recent frame.
+    #[must_use]
+    pub const fn last_flare_quad_count(&self) -> u32 {
+        self.live_world_renderer.active_flare_quads()
+    }
+
+    /// Returns whether a car light-switch draw (`e_light_*_lit`, brake, reverse) should be visible,
+    /// extinguishing `_lit` headlight meshes when the front bumper is detached or that side's
+    /// headlamp is smashed (`damage >= 0.99`).
+    fn is_light_switch_visible(&self, d: &GpuDraw) -> bool {
+        let Some((kind, pred_on)) = d.light_switch else {
+            return true;
+        };
+        let active = if kind == CarLightKind::Headlight {
+            let front_bumper_detached =
+                self.detached_panels[SgcDetachablePanelKind::FrontBumper.index()].detached;
+            let side_smashed = if d.transform_slot != 0 && d.bounds_center.x > 0.08 {
+                self.headlight_damage[0] >= 0.99
+            } else if d.transform_slot != 0 && d.bounds_center.x < -0.08 {
+                self.headlight_damage[1] >= 0.99
+            } else {
+                self.headlight_damage[0] >= 0.99 && self.headlight_damage[1] >= 0.99
+            };
+            self.car_lights.headlights && !front_bumper_detached && !side_smashed
+        } else {
+            self.car_lights.is_kind_on(kind)
+        };
+        active == pred_on
     }
 
     /// Computes world-space left & right dynamic car headlight spotlight uniforms
@@ -1270,23 +1347,28 @@ impl Renderer {
         let mut left_local = glam::Vec3::new(0.55, 0.62, -1.95);
         let mut right_local = glam::Vec3::new(-0.55, 0.62, -1.95);
         let mut beam_rgb = [1.0f32, 0.96, 0.86];
+        let mut found_rgb = false;
         let mut found_l = false;
         let mut found_r = false;
         for f in &self.car_light_flares {
             if f.kind != CarLightKind::Headlight {
                 continue;
             }
-            beam_rgb = [
-                f.color_rgb[0].clamp(0.5, 1.0),
-                f.color_rgb[1].clamp(0.5, 1.0),
-                f.color_rgb[2].clamp(0.5, 1.0),
-            ];
+            let max_rgb = f.color_rgb[0].max(f.color_rgb[1]).max(f.color_rgb[2]);
+            if !found_rgb && max_rgb >= 0.05 {
+                beam_rgb = [
+                    f.color_rgb[0].clamp(0.5, 1.0),
+                    f.color_rgb[1].clamp(0.5, 1.0),
+                    f.color_rgb[2].clamp(0.5, 1.0),
+                ];
+                found_rgb = true;
+            }
             let part = f.car_part.to_ascii_lowercase();
             let p = glam::Vec3::from(f.pos);
-            if part.contains("_lf") || (!found_l && p.x >= 0.0) {
+            if !found_l && (part.contains("_lf") || (!part.contains("_rf") && p.x >= 0.0)) {
                 left_local = p;
                 found_l = true;
-            } else if part.contains("_rf") || (!found_r && p.x < 0.0) {
+            } else if !found_r && (part.contains("_rf") || (!part.contains("_lf") && p.x < 0.0)) {
                 right_local = p;
                 found_r = true;
             }
@@ -1305,12 +1387,12 @@ impl Renderer {
         // Boost perceived beam punch cleanly in dusk/night/fog/rain while keeping daylight realistic.
         let env_boost = 1.0 + night * 1.15 + self.atmosphere.overcast_factor * 0.25;
         let int_l = if base_on {
-            ((1.0 - self.headlight_damage[0] * 0.90) * env_boost).max(0.0)
+            ((1.0 - self.headlight_damage[0]) * env_boost).max(0.0)
         } else {
             0.0
         };
         let int_r = if base_on {
-            ((1.0 - self.headlight_damage[1] * 0.90) * env_boost).max(0.0)
+            ((1.0 - self.headlight_damage[1]) * env_boost).max(0.0)
         } else {
             0.0
         };
@@ -1521,7 +1603,7 @@ impl Renderer {
         let lm = &self.lm_driver_config;
         let drv = self.driver_anim;
 
-        for ch in &mut self.animated_characters {
+        for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
             // Distance-cull CPU skinning for distant world-static trackside characters (`> 125m`)
             // so 40+ authored stage characters stay fast at 60+ fps.
             if ch.transform_slot == 0 {
@@ -1577,7 +1659,23 @@ impl Renderer {
                         (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
                     }
                 }
-                CharacterBehaviorKind::StartMarshal | CharacterBehaviorKind::StaticLoop => {
+                CharacterBehaviorKind::StartMarshal => {
+                    if self.start_clock_state.active {
+                        let dur = ch.animation.as_ref().map_or(0.0, |a| a.duration().max(0.0));
+                        if self.start_clock_state.green_light {
+                            (ch.animation.as_ref(), dur, false)
+                        } else {
+                            let rem_s = self.start_clock_state.minutes as f32 * 60.0
+                                + self.start_clock_state.seconds as f32
+                                + self.start_clock_state.centiseconds as f32 * 0.01;
+                            let frac = (1.0 - rem_s.clamp(0.0, 5.0) / 5.0).clamp(0.0, 1.0);
+                            (ch.animation.as_ref(), frac * dur, false)
+                        }
+                    } else {
+                        (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                    }
+                }
+                CharacterBehaviorKind::StaticLoop => {
                     (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
                 }
             };
@@ -1585,10 +1683,20 @@ impl Renderer {
             let posed_meshes =
                 ch.character
                     .evaluate_pose(active_anim, sample_time, looping, ch.unit_scale);
-            let normal_mat = glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose();
-            let flip_winding = ch.world_matrix.determinant() < 0.0;
+            let world_det = ch.world_matrix.determinant();
+            let normal_mat = if world_det.is_finite() && world_det.abs() > 1e-8 {
+                glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose()
+            } else {
+                glam::Mat3::IDENTITY
+            };
+            let flip_winding = world_det.is_finite() && world_det < 0.0;
+            let mut char_min = glam::Vec3::splat(f32::INFINITY);
+            let mut char_max = glam::Vec3::splat(f32::NEG_INFINITY);
 
-            for (posed, (vstart, base_verts)) in posed_meshes.iter().zip(ch.mesh_slices.iter()) {
+            for (mesh_idx, vstart, base_verts) in &ch.mesh_slices {
+                let Some(posed) = posed_meshes.get(*mesh_idx) else {
+                    continue;
+                };
                 let n = posed.positions.len().min(base_verts.len());
                 if n == 0 {
                     continue;
@@ -1603,6 +1711,10 @@ impl Renderer {
                 {
                     let mut v = base_v;
                     let wp = ch.world_matrix.transform_point3(glam::Vec3::from(pos));
+                    if wp.is_finite() {
+                        char_min = char_min.min(wp);
+                        char_max = char_max.max(wp);
+                    }
                     let mut wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
                     if flip_winding {
                         wn = -wn;
@@ -1617,6 +1729,22 @@ impl Renderer {
                     byte_offset,
                     bytemuck::cast_slice(&gpu_scratch),
                 );
+            }
+
+            // Keep world-space culling AABB synchronized with live root motion (birds flying
+            // up to 147 m, bolting deer 14 m, dodging marshals 6-8 m).
+            if ch.transform_slot == 0 && char_min.is_finite() && char_max.is_finite() {
+                let pad = glam::Vec3::splat(0.45);
+                let bmin = char_min - pad;
+                let bmax = char_max + pad;
+                let bctr = (bmin + bmax) * 0.5;
+                for d in &mut self.draws {
+                    if d.animated_char_idx == Some(char_idx) {
+                        d.bounds_min = bmin;
+                        d.bounds_max = bmax;
+                        d.bounds_center = bctr;
+                    }
+                }
             }
         }
     }
@@ -1766,6 +1894,10 @@ impl Renderer {
             );
         }
 
+        let virtual_mirror_drawn = self.virtual_mirror_visible && self.menu_state.is_none();
+        let render_mirror_rtt = self.mirror_enabled
+            && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
+            && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         let hl = self.compute_headlight_uniforms();
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
@@ -1827,7 +1959,12 @@ impl Renderer {
             headlight_pos_r: hl.pos_r,
             headlight_dir_r: hl.dir_r,
             headlight_color: hl.color,
-            headlight_params: hl.params,
+            headlight_params: [
+                hl.params[0],
+                hl.params[1],
+                hl.params[2],
+                if render_mirror_rtt { 1.0 } else { 0.0 },
+            ],
             models: self.models.map(|m| m.to_cols_array_2d()),
         };
         self.queue
@@ -1851,6 +1988,7 @@ impl Renderer {
             &self.car_light_flares,
             self.car_lights,
             detached_flags,
+            self.headlight_damage,
             atmo.wetness,
             self.start_clock_matrix,
             self.start_clock_state,
@@ -1896,7 +2034,14 @@ impl Renderer {
                     if d.index_count == 0
                         || d.layer == RenderLayer::Sky
                         || d.layer == RenderLayer::Transparent
+                        || d.lod == LodClass::Far
                         || (6..=10).contains(&d.transform_slot)
+                    {
+                        continue;
+                    }
+                    if let Some(want_green) = d.start_clock_lamp
+                        && (!self.start_clock_state.active
+                            || self.start_clock_state.green_light != want_green)
                     {
                         continue;
                     }
@@ -1905,9 +2050,7 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if let Some((kind, pred_on)) = d.light_switch
-                        && self.car_lights.is_kind_on(kind) != pred_on
-                    {
+                    if !self.is_light_switch_visible(d) {
                         continue;
                     }
                     if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
@@ -1959,9 +2102,6 @@ impl Renderer {
 
         // 0b. Offscreen Rearview Mirror RTT pass (`384 × 112`) feeding both 3D interior mirror
         // glass (`i_mirror_intglass`) and the top-center virtual interior mirror overlay.
-        let render_mirror_rtt = self.mirror_enabled
-            && (self.virtual_mirror_visible || self.has_3d_mirror_mesh)
-            && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         if render_mirror_rtt {
             let mirror_cam = compute_rearview_camera(flare_body, self.car_interior_mirror_pos);
             let mirror_aspect = MIRROR_RTT_WIDTH as f32 / MIRROR_RTT_HEIGHT as f32;
@@ -2012,13 +2152,22 @@ impl Renderer {
             let mut m_layer: Option<RenderLayer> = None;
             let mut m_tex: Option<usize> = None;
             for d in &self.draws {
-                // Skip player's own cabin/wheels/crew/mirror so rear lens has an unobstructed view.
+                // Skip player's own cabin/wheels/crew/mirror (both dynamic & static) and coarse
+                // `LodClass::Far` (>550 m) terrain so the 420 m-capped rear lens stays clean.
                 if d.index_count == 0
                     || d.layer == RenderLayer::Transparent
+                    || d.lod == LodClass::Far
                     || d.crew_role.is_some()
                     || d.is_rearview_mirror
+                    || d.is_player_car
                     || (1..=5).contains(&d.transform_slot)
                     || d.transform_slot >= STEERING_WHEEL_SLOT
+                {
+                    continue;
+                }
+                if let Some(want_green) = d.start_clock_lamp
+                    && (!self.start_clock_state.active
+                        || self.start_clock_state.green_light != want_green)
                 {
                     continue;
                 }
@@ -2035,6 +2184,12 @@ impl Renderer {
                     }
                     let dist_sq = aabb_distance_sq(mirror_cam.eye, d.bounds_min, d.bounds_max);
                     if dist_sq > 420.0 * 420.0 {
+                        continue;
+                    }
+                    if self.culling_enabled
+                        && d.max_draw_dist > 0.0
+                        && dist_sq > d.max_draw_dist * d.max_draw_dist
+                    {
                         continue;
                     }
                 }
@@ -2101,9 +2256,16 @@ impl Renderer {
 
             let mut cur_layer: Option<RenderLayer> = None;
             let mut cur_tex_set: Option<usize> = None;
+            let mut transparent_draws: Vec<(usize, f32)> = Vec::new();
 
-            for d in &self.draws {
+            for (draw_idx, d) in self.draws.iter().enumerate() {
                 if d.index_count == 0 {
+                    continue;
+                }
+                if let Some(want_green) = d.start_clock_lamp
+                    && (!self.start_clock_state.active
+                        || self.start_clock_state.green_light != want_green)
+                {
                     continue;
                 }
                 if let Some(pid) = d.source_prop_id
@@ -2114,12 +2276,10 @@ impl Renderer {
                 if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                     continue;
                 }
-                if let Some((kind, pred_on)) = d.light_switch
-                    && self.car_lights.is_kind_on(kind) != pred_on
-                {
+                if !self.is_light_switch_visible(d) {
                     continue;
                 }
-                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
+                if d.transform_slot != 0
                     && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
                 {
                     continue;
@@ -2153,11 +2313,23 @@ impl Renderer {
                         }
                     }
                 }
+                // Defer `RenderLayer::Transparent` draws until after opaque dynamic props / start
+                // clock / skidmarks, then submit them strictly back-to-front by camera distance.
+                if d.layer == RenderLayer::Transparent {
+                    let world_c = if d.transform_slot == 0 {
+                        d.bounds_center
+                    } else {
+                        self.models[d.transform_slot as usize].transform_point3(d.bounds_center)
+                    };
+                    let d2 = (world_c - camera.eye).length_squared();
+                    transparent_draws.push((draw_idx, if d2.is_finite() { d2 } else { 0.0 }));
+                    continue;
+                }
                 if cur_layer != Some(d.layer) {
                     let pipe = match d.layer {
                         RenderLayer::Sky | RenderLayer::Opaque => &self.opaque_pipeline,
                         RenderLayer::Cutout => &self.cutout_pipeline,
-                        RenderLayer::Transparent => &self.transparent_pipeline,
+                        RenderLayer::Transparent => unreachable!(),
                     };
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.frame_bind_group, &[]);
@@ -2180,24 +2352,51 @@ impl Renderer {
                 stats.main_tris_submitted += u64::from(d.index_count / 3);
             }
 
-            // 2a. 3D Stage-Start Digital Countdown Clock (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`).
+            // 2a-2c. Flush opaque/cutout START_CLOCK, dynamic tumbling props, and road skidmarks
+            // BEFORE RenderLayer::Transparent so foreground car glass & ghost car blend over them.
             self.live_world_renderer.draw_start_clock(
                 &mut pass,
                 &self.cutout_pipeline,
                 &self.frame_bind_group,
             );
-
-            // 2b. Live 6-DOF tumbling breakable trackside props (fences, poles, markers).
             self.live_world_renderer.draw_dynamic_props(
                 &mut pass,
                 &self.opaque_pipeline,
                 &self.frame_bind_group,
                 &self.tex_set_bind_groups[self.white_tex_set_idx],
             );
-
-            // 3. Dynamic tyre skidmarks, wheel-spray particles, 3D precipitation, and car light flares.
             self.effects_renderer
                 .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
+
+            // 2d. Back-to-front sorted `RenderLayer::Transparent` draws (car windows, ghost, decals).
+            if !transparent_draws.is_empty() {
+                transparent_draws.sort_by(|a, b| b.1.total_cmp(&a.1));
+                pass.set_pipeline(&self.transparent_pipeline);
+                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                let mut t_tex_set: Option<usize> = None;
+                for (draw_idx, _) in transparent_draws {
+                    let d = &self.draws[draw_idx];
+                    if d.is_rearview_mirror && render_mirror_rtt {
+                        pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
+                        t_tex_set = None;
+                    } else if t_tex_set != Some(d.tex_set_idx) {
+                        pass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
+                        t_tex_set = Some(d.tex_set_idx);
+                    }
+                    pass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
+                    pass.draw_indexed(
+                        d.first_index..d.first_index + d.index_count,
+                        d.vertex_offset,
+                        0..1,
+                    );
+                    stats.main_draws_submitted += 1;
+                    stats.main_tris_submitted += u64::from(d.index_count / 3);
+                }
+            }
+
+            // 3. Translucent wheel-spray particles, 3D precipitation, and additive car light flares.
             self.effects_renderer
                 .draw_particles(&mut pass, &self.shadow_frame_bind_group);
             self.effects_renderer
@@ -2206,9 +2405,12 @@ impl Renderer {
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
 
-        // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass (`WS_Broken.dds`).
-        self.windscreen_renderer
-            .render(&self.queue, &mut encoder, target_view, width, height);
+        // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
+        // (`WS_Broken.dds`); suppressed while the full-screen launcher menu is active.
+        if self.menu_state.is_none() {
+            self.windscreen_renderer
+                .render(&self.queue, &mut encoder, target_view, width, height);
+        }
 
         // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
         if render_mirror_rtt && self.virtual_mirror_visible && self.menu_state.is_none() {
@@ -2218,6 +2420,7 @@ impl Renderer {
 
         if self.hud_state.is_some() || self.menu_state.is_some() {
             self.hud_renderer.render(
+                &self.device,
                 &self.queue,
                 &mut encoder,
                 target_view,
@@ -2225,6 +2428,8 @@ impl Renderer {
                 self.hud_state.as_ref(),
                 self.menu_state.as_ref(),
             );
+        } else {
+            self.hud_renderer.clear_last_quad_count();
         }
 
         self.last_frame_stats = stats;
@@ -2233,6 +2438,24 @@ impl Renderer {
 
     /// Renders a frame headlessly into an offscreen texture and returns tightly-packed `RGBA8` bytes.
     pub fn render_to_rgba8(&mut self, width: u32, height: u32, camera: &Camera) -> Result<Vec<u8>> {
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(RenderError::Gpu(format!(
+                "invalid offscreen render dimensions {width}x{height} (must be in 1..={max_dim})"
+            )));
+        }
+        let unpadded_bpr = width
+            .checked_mul(4)
+            .ok_or_else(|| RenderError::Gpu(format!("render width overflow: {width}")))?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr
+            .checked_add(align - 1)
+            .map(|v| (v / align) * align)
+            .ok_or_else(|| RenderError::Gpu(format!("padded row stride overflow: {width}")))?;
+        let readback_size = u64::from(padded_bpr)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| RenderError::Gpu(format!("readback buffer size overflow: {width}x{height}")))?;
+
         let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen_color"),
             size: wgpu::Extent3d {
@@ -2249,11 +2472,6 @@ impl Renderer {
         });
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_to_view(&color_view, width, height, camera);
-
-        let unpadded_bpr = width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-        let readback_size = u64::from(padded_bpr) * u64::from(height);
 
         let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen_readback"),
@@ -2411,14 +2629,20 @@ fn upload_dds(
     let base_mip_idx = image
         .mips
         .iter()
-        .position(|m| m.width <= max_dim && m.height <= max_dim)
+        .position(|m| m.width > 0 && m.height > 0 && m.width <= max_dim && m.height <= max_dim)
         .unwrap_or(0);
-    let Some(base_mip) = image.mips.get(base_mip_idx) else {
+    let Some(base_mip) = image
+        .mips
+        .get(base_mip_idx)
+        .filter(|m| m.width > 0 && m.height > 0)
+    else {
         return upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255]);
     };
 
     let can_hw_bc = supports_bc
         && image.format.is_block_compressed()
+        && base_mip.width > 0
+        && base_mip.height > 0
         && base_mip.width <= max_dim
         && base_mip.height <= max_dim
         && base_mip.width.is_multiple_of(4)
@@ -2497,6 +2721,33 @@ fn upload_dds(
     upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255])
 }
 
+fn downsample_rgba8_box(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for y in 0..nh as usize {
+        let sy0 = (y * 2).min(h as usize - 1);
+        let sy1 = (sy0 + 1).min(h as usize - 1);
+        for x in 0..nw as usize {
+            let sx0 = (x * 2).min(w as usize - 1);
+            let sx1 = (sx0 + 1).min(w as usize - 1);
+            let i00 = (sy0 * w as usize + sx0) * 4;
+            let i10 = (sy0 * w as usize + sx1) * 4;
+            let i01 = (sy1 * w as usize + sx0) * 4;
+            let i11 = (sy1 * w as usize + sx1) * 4;
+            let o = (y * nw as usize + x) * 4;
+            for c in 0..4 {
+                let sum = u32::from(src[i00 + c])
+                    + u32::from(src[i10 + c])
+                    + u32::from(src[i01 + c])
+                    + u32::from(src[i11 + c]);
+                dst[o + c] = (sum / 4) as u8;
+            }
+        }
+    }
+    (nw, nh, dst)
+}
+
 fn upload_rgba8(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2517,34 +2768,12 @@ fn upload_rgba8(
     let mut owned: Option<Vec<u8>> = None;
     while w > max_dim || h > max_dim {
         let src: &[u8] = owned.as_deref().unwrap_or(rgba);
-        let nw = (w / 2).max(1);
-        let nh = (h / 2).max(1);
-        let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
-        for y in 0..nh as usize {
-            let sy0 = (y * 2).min(h as usize - 1);
-            let sy1 = (sy0 + 1).min(h as usize - 1);
-            for x in 0..nw as usize {
-                let sx0 = (x * 2).min(w as usize - 1);
-                let sx1 = (sx0 + 1).min(w as usize - 1);
-                let i00 = (sy0 * w as usize + sx0) * 4;
-                let i10 = (sy0 * w as usize + sx1) * 4;
-                let i01 = (sy1 * w as usize + sx0) * 4;
-                let i11 = (sy1 * w as usize + sx1) * 4;
-                let o = (y * nw as usize + x) * 4;
-                for c in 0..4 {
-                    let sum = u32::from(src[i00 + c])
-                        + u32::from(src[i10 + c])
-                        + u32::from(src[i01 + c])
-                        + u32::from(src[i11 + c]);
-                    dst[o + c] = (sum / 4) as u8;
-                }
-            }
-        }
+        let (nw, nh, dst) = downsample_rgba8_box(src, w, h);
         w = nw;
         h = nh;
         owned = Some(dst);
     }
-    let upload_bytes: &[u8] = owned.as_deref().unwrap_or(rgba);
+    let mip_level_count = w.max(h).ilog2() + 1;
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(name),
         size: wgpu::Extent3d {
@@ -2552,32 +2781,45 @@ fn upload_rgba8(
             height: h,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        upload_bytes,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(w * 4),
-            rows_per_image: Some(h),
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
+
+    let mut cur_w = w;
+    let mut cur_h = h;
+    let mut mip_owned: Option<Vec<u8>> = owned;
+    for level in 0..mip_level_count {
+        let bytes: &[u8] = mip_owned.as_deref().unwrap_or(rgba);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cur_w * 4),
+                rows_per_image: Some(cur_h),
+            },
+            wgpu::Extent3d {
+                width: cur_w,
+                height: cur_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if level + 1 < mip_level_count {
+            let (nw, nh, next_bytes) = downsample_rgba8_box(bytes, cur_w, cur_h);
+            cur_w = nw;
+            cur_h = nh;
+            mip_owned = Some(next_bytes);
+        }
+    }
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
@@ -2608,5 +2850,32 @@ mod tests {
         let dy = (tex_b_y - tex_a_y) - (tex_b_y - tex_a_y).round();
         assert!(dx.abs() < 1e-3, "non-integer texel drift dx={dx}");
         assert!(dy.abs() < 1e-3, "non-integer texel drift dy={dy}");
+    }
+
+    #[test]
+    fn s5b_l13_downsample_rgba8_box_averages_2x2_and_handles_odd_dimensions() {
+        // 4x4 checkerboard of white (255) and black (0) -> 2x2 uniform mid-gray (128).
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let c = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                let idx = (y * 4 + x) * 4;
+                src[idx..idx + 4].copy_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let (w1, h1, m1) = downsample_rgba8_box(&src, 4, 4);
+        assert_eq!((w1, h1), (2, 2));
+        for px in m1.as_chunks::<4>().0 {
+            assert!((127..=128).contains(&px[0]) && px[3] == 255);
+        }
+        let (w2, h2, m2) = downsample_rgba8_box(&m1, w1, h1);
+        assert_eq!((w2, h2), (1, 1));
+        assert!((127..=128).contains(&m2[0]));
+
+        // Non-power-of-two 3x1 -> 1x1 without panic.
+        let odd = vec![200u8, 100, 50, 255, 100, 200, 150, 255, 0, 0, 0, 255];
+        let (wo, ho, mo) = downsample_rgba8_box(&odd, 3, 1);
+        assert_eq!((wo, ho), (1, 1));
+        assert_eq!(mo.len(), 4);
     }
 }

@@ -196,12 +196,19 @@ fn load_character_cached(
         .unwrap_or_else(|| infer_sgs_unit_scale(&character, sgs_rel_path));
     let initial_pose =
         character.evaluate_pose(animation.as_ref(), opts.time_offset_s, true, unit_scale);
-    let normal_mat = Mat3::from_mat4(opts.world_matrix).inverse().transpose();
-    let flip_winding = opts.world_matrix.determinant() < 0.0;
+    let world_det = opts.world_matrix.determinant();
+    let normal_mat = if world_det.is_finite() && world_det.abs() > 1e-8 {
+        Mat3::from_mat4(opts.world_matrix).inverse().transpose()
+    } else {
+        Mat3::IDENTITY
+    };
+    let flip_winding = world_det.is_finite() && world_det < 0.0;
     let bounds_center = opts.world_matrix.w_axis.truncate();
     let tint = opts.ambient_tint;
 
     let mut mesh_slices = Vec::with_capacity(character.meshes.len());
+
+    let char_idx = scene.animated_characters.len();
 
     for (mesh_idx, mesh) in character.meshes.iter().enumerate() {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
@@ -210,9 +217,15 @@ fn load_character_cached(
         let posed = &initial_pose[mesh_idx];
         let vbase = scene.vertices.len() as u32;
         let mut base_verts = Vec::with_capacity(mesh.positions.len());
+        let mut mesh_min = Vec3::splat(f32::INFINITY);
+        let mut mesh_max = Vec3::splat(f32::NEG_INFINITY);
 
         for vi in 0..mesh.positions.len() {
             let wp = opts.world_matrix.transform_point3(Vec3::from(posed.positions[vi]));
+            if wp.is_finite() {
+                mesh_min = mesh_min.min(wp);
+                mesh_max = mesh_max.max(wp);
+            }
             let mut wn = normal_mat.mul_vec3(Vec3::from(posed.normals[vi]));
             if flip_winding {
                 wn = -wn;
@@ -228,17 +241,27 @@ fn load_character_cached(
             base_verts.push(v);
             scene.vertices.push(v);
         }
-        mesh_slices.push((vbase, base_verts));
+        mesh_slices.push((mesh_idx, vbase, base_verts));
 
-        let draw_bounds_min = if opts.transform_slot == 0 {
-            bounds_center - Vec3::new(1.8, 0.4, 1.8)
+        let (draw_bounds_min, draw_bounds_max, draw_center) = if opts.transform_slot == 0 {
+            if mesh_min.is_finite() && mesh_max.is_finite() {
+                let pad = Vec3::splat(0.45);
+                let bmin = mesh_min - pad;
+                let bmax = mesh_max + pad;
+                (bmin, bmax, (bmin + bmax) * 0.5)
+            } else {
+                (
+                    bounds_center - Vec3::new(1.8, 0.4, 1.8),
+                    bounds_center + Vec3::new(1.8, 2.8, 1.8),
+                    bounds_center,
+                )
+            }
         } else {
-            Vec3::splat(f32::INFINITY)
-        };
-        let draw_bounds_max = if opts.transform_slot == 0 {
-            bounds_center + Vec3::new(1.8, 2.8, 1.8)
-        } else {
-            Vec3::splat(f32::NEG_INFINITY)
+            (
+                Vec3::splat(f32::INFINITY),
+                Vec3::splat(f32::NEG_INFINITY),
+                bounds_center,
+            )
         };
 
         if mesh.face_blocks.is_empty() {
@@ -247,7 +270,7 @@ fn load_character_cached(
             scene.draws.push(DrawSurface {
                 layer: RenderLayer::Opaque,
                 lod: LodClass::Always,
-                bounds_center,
+                bounds_center: draw_center,
                 bounds_min: draw_bounds_min,
                 bounds_max: draw_bounds_max,
                 max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
@@ -274,6 +297,9 @@ fn load_character_cached(
                 detachable_panel: None,
                 crew_role: opts.crew_role,
                 is_rearview_mirror: false,
+                is_player_car: false,
+                start_clock_lamp: None,
+                animated_char_idx: Some(char_idx),
                 source_prop_id: None,
             });
             continue;
@@ -302,7 +328,7 @@ fn load_character_cached(
             scene.draws.push(DrawSurface {
                 layer: RenderLayer::Opaque,
                 lod: LodClass::Always,
-                bounds_center,
+                bounds_center: draw_center,
                 bounds_min: draw_bounds_min,
                 bounds_max: draw_bounds_max,
                 max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
@@ -333,6 +359,9 @@ fn load_character_cached(
                 detachable_panel: None,
                 crew_role: opts.crew_role,
                 is_rearview_mirror: false,
+                is_player_car: false,
+                start_clock_lamp: None,
+                animated_char_idx: Some(char_idx),
                 source_prop_id: None,
             });
         }
@@ -361,13 +390,15 @@ fn load_character_cached(
     Ok(())
 }
 
-/// Auto-calibrates `.sgs` raw coordinate units (`0.001` mm -> m for humans/deer/crew, or
-/// proportional scaling if a species like `bird_03.sgs` uses centimeters or meters).
+/// Auto-calibrates `.sgs` raw coordinate units by evaluating the character's rest pose at
+/// `scale = 1.0` (so `skin_init_matrix` scaling on `kangaroo_01.sgs` / `sheep_01_02.sgs` and
+/// centimeter authoring on `cow_01.sgs` / `deer_01.sgs` all resolve to plausible physical meters).
 fn infer_sgs_unit_scale(character: &SgsCharacter, sgs_rel_path: &str) -> f32 {
+    let rest_pose = character.evaluate_pose(None, 0.0, false, 1.0);
     let mut mn = Vec3::splat(f32::INFINITY);
     let mut mx = Vec3::splat(f32::NEG_INFINITY);
-    for m in &character.meshes {
-        for p in &m.positions {
+    for pm in &rest_pose {
+        for p in &pm.positions {
             let v = Vec3::from(*p);
             if v.is_finite() {
                 mn = mn.min(v);
@@ -375,10 +406,11 @@ fn infer_sgs_unit_scale(character: &SgsCharacter, sgs_rel_path: &str) -> f32 {
             }
         }
     }
-    let span = if mn.is_finite() && mx.is_finite() {
-        (mx - mn).max_element()
+    let (span, height) = if mn.is_finite() && mx.is_finite() {
+        let ext = mx - mn;
+        (ext.max_element(), ext.y.max(1e-4))
     } else {
-        1750.0
+        (1750.0, 1750.0)
     };
     let low = sgs_rel_path.to_ascii_lowercase();
     if low.contains("bird") {
@@ -388,11 +420,16 @@ fn infer_sgs_unit_scale(character: &SgsCharacter, sgs_rel_path: &str) -> f32 {
         } else {
             0.65 / span.max(0.2)
         }
-    } else if span > 200.0 {
+    } else if low.contains("rabbit") {
+        (0.55 / span).clamp(0.00005, 1.0)
+    } else if height > 500.0 {
+        // Millimeter-authored humans, marshals, crew, and `kangaroo_01` (`skin_init_matrix` 10×).
         0.001
-    } else if span > 20.0 {
+    } else if height > 40.0 {
+        // Centimeter-authored wildlife (`cow_01` height ~176 cm, `deer_01`, etc.).
         0.01
-    } else if span > 5.0 {
+    } else if height > 4.0 {
+        // Decimeter-authored wildlife (`sheep_01_02` after `0.0778×` `skin_init_matrix`).
         0.1
     } else {
         1.0
@@ -525,7 +562,7 @@ where
         let opts = CharacterSpawnOptions {
             sga_rel_path: Some(sga),
             world_matrix: world_mat,
-            time_offset_s: phase,
+            time_offset_s: if spawned == 0 { 0.0 } else { phase },
             behavior: if spawned == 0 {
                 CharacterBehaviorKind::StartMarshal
             } else {
@@ -572,7 +609,11 @@ where
             continue;
         }
         let base = pl.load_script_basename();
-        if base.contains("frontend") || base.contains("prize") || base.contains("mechanic") {
+        if base.contains("frontend")
+            || base.contains("prize")
+            || base.contains("mechanic")
+            || base.contains("redbull")
+        {
             continue;
         }
         let dist = p.distance(start_pos);
@@ -585,6 +626,19 @@ where
         }
     }
     near_start.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Prioritize ground wildlife hazards (`deer`/`moose`/`cow`/`kangaroo`/`rabbit`/`sheep`)
+    // and scripted `birdstrike` encounters ahead of ambient `load_bird.lua` flocks so large
+    // flocks never starve stage deer hazards (`track-53_O` / `track-54_O`).
+    wildlife.sort_by_key(|&idx| {
+        let base = placements[idx].load_script_basename();
+        if !base.contains("bird") {
+            0u8
+        } else if base.contains("birdstrike") {
+            1u8
+        } else {
+            2u8
+        }
+    });
 
     let mut chosen_indices: Vec<usize> = Vec::with_capacity(48);
     for &(_, idx) in near_start.iter().take(16) {
@@ -632,13 +686,15 @@ where
                 pos.y = gy;
             }
         }
-        let pitch = pl.euler_deg[0].to_radians();
-        let yaw = pl.euler_deg[1].to_radians();
-        let roll = pl.euler_deg[2].to_radians();
+        let san_angle = |deg: f32| if deg.is_finite() { deg.to_radians() } else { 0.0 };
+        let san_scale = |s: f32| if s.is_finite() { s.clamp(0.5, 2.0) } else { 1.0 };
+        let pitch = san_angle(pl.euler_deg[0]);
+        let yaw = san_angle(pl.euler_deg[1]);
+        let roll = san_angle(pl.euler_deg[2]);
         let scl = Vec3::new(
-            pl.scale[0].clamp(0.5, 2.0),
-            pl.scale[1].clamp(0.5, 2.0),
-            pl.scale[2].clamp(0.5, 2.0),
+            san_scale(pl.scale[0]),
+            san_scale(pl.scale[1]),
+            san_scale(pl.scale[2]),
         );
         let world_mat =
             Mat4::from_scale_rotation_translation(scl, glam::Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll), pos);
@@ -679,7 +735,11 @@ where
             crew_role: None,
             behavior,
             trigger_radius_m: trigger_radius,
-            time_offset_s: (order as f32 * 0.73) % 4.0,
+            time_offset_s: if is_start {
+                0.0
+            } else {
+                (order as f32 * 0.73) % 4.0
+            },
             ambient_tint: pl.ambient_rgba_f32(),
             unit_scale_override: None,
         };
@@ -878,6 +938,45 @@ pub(crate) struct LiveWorldRenderer {
     flare_ib: wgpu::Buffer,
     flare_verts_cpu: Vec<FlareVertex>,
     active_flare_indices: u32,
+}
+
+/// Computes the `[0.0, 1.0]` intensity attenuation factor for a car light flare given
+/// `[left_headlight_damage, right_headlight_damage]` (each `0.0` intact .. `1.0` smashed).
+///
+/// Non-headlight flares (`Brake`, `Reverse`, `Taillight`) are unaffected (`1.0`). Headlight side
+/// follows `.sgc` car-local conventions (`_lf` / `+X` = left, `_rf` / `-X` = right; centered
+/// generic lamps average both sides).
+#[must_use]
+pub(crate) fn headlight_flare_damage_scale(
+    flare: &CarLightFlareDef,
+    headlight_damage: [f32; 2],
+) -> f32 {
+    if flare.kind != CarLightKind::Headlight {
+        return 1.0;
+    }
+    let dmg_l = if headlight_damage[0].is_finite() {
+        headlight_damage[0].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dmg_r = if headlight_damage[1].is_finite() {
+        headlight_damage[1].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let part = flare.car_part.to_ascii_lowercase();
+    let dmg = if part.contains("_lf") {
+        dmg_l
+    } else if part.contains("_rf") {
+        dmg_r
+    } else if flare.pos[0] > 0.05 {
+        dmg_l
+    } else if flare.pos[0] < -0.05 {
+        dmg_r
+    } else {
+        0.5 * (dmg_l + dmg_r)
+    };
+    (1.0 - dmg).clamp(0.0, 1.0)
 }
 
 impl LiveWorldRenderer {
@@ -1203,6 +1302,13 @@ impl LiveWorldRenderer {
         pass.draw_indexed(0..(START_CLOCK_DIGITS * 6) as u32, 0, 0..1);
     }
 
+    /// Clears all active dynamic tumbling props (e.g. on stage restart / `clear_effects`).
+    pub(crate) fn clear_dynamic_props(&mut self) {
+        self.prop_verts_cpu.clear();
+        self.prop_indices_cpu.clear();
+        self.active_prop_indices = 0;
+    }
+
     /// Rebuilds the dynamic tumbling prop vertex/index buffers for the latest physics state.
     pub(crate) fn update_dynamic_props(
         &mut self,
@@ -1245,96 +1351,19 @@ impl LiveWorldRenderer {
         flares: &[CarLightFlareDef],
         lights: VehicleLightState,
         panel_detached: [bool; 7],
+        headlight_damage: [f32; 2],
         wetness: f32,
         start_clock_matrix: Option<Mat4>,
         start_clock_state: StartClockDisplayState,
     ) {
         self.flare_verts_cpu.clear();
-        let cam_fwd = camera.forward();
-        let cam_right = Vec3::Y.cross(cam_fwd).normalize_or(Vec3::X);
-        let cam_up = cam_fwd.cross(cam_right).normalize_or(Vec3::Y);
+        let cam_right = camera.right();
+        let cam_up = camera.up_vector();
         let car_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
 
-        for flare in flares {
-            if count >= MAX_LIGHT_FLARES {
-                break;
-            }
-            if !lights.is_kind_on(flare.kind) {
-                continue;
-            }
-            if flare.kind == CarLightKind::Headlight
-                && panel_detached[SgcDetachablePanelKind::FrontBumper.index()]
-            {
-                continue;
-            }
-            let world_pos = car_body_mat.transform_point3(Vec3::from(flare.pos));
-            let to_cam = (camera.eye - world_pos).normalize_or(Vec3::Y);
-            let center = world_pos + to_cam * 0.06;
-            let half = flare.size.clamp(0.08, 0.55);
-            let r_vec = cam_right * half;
-            let u_vec = cam_up * half;
-            let alpha = match flare.kind {
-                CarLightKind::Brake => 1.35,
-                CarLightKind::Headlight => 1.45,
-                CarLightKind::Reverse => 1.15,
-                CarLightKind::Taillight => 0.85,
-                CarLightKind::LightGlass => continue,
-            };
-            let col = [
-                flare.color_rgb[0],
-                flare.color_rgb[1],
-                flare.color_rgb[2],
-                alpha,
-            ];
-            let corners = [
-                (center - r_vec - u_vec, [0.0, 1.0]),
-                (center + r_vec - u_vec, [1.0, 1.0]),
-                (center + r_vec + u_vec, [1.0, 0.0]),
-                (center - r_vec + u_vec, [0.0, 0.0]),
-            ];
-            for (p, uv) in corners {
-                self.flare_verts_cpu.push(FlareVertex {
-                    position: p.to_array(),
-                    uv,
-                    color: col,
-                });
-            }
-            count += 1;
-
-            if wetness > 0.25 && count < MAX_LIGHT_FLARES {
-                let h_above = (world_pos.y - car_ground_y).clamp(0.15, 1.6);
-                let cam_dist = (camera.eye - world_pos).length();
-                let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
-                let ground_pt = Vec3::new(world_pos.x, car_ground_y + 0.04, world_pos.z);
-                let refl_center = ground_pt + to_cam * 0.10 - Vec3::Y * (h_above * 0.12);
-                let rx = cam_right * (half * 0.85);
-                let ry = Vec3::Y * (stretch * 0.45);
-                let refl_alpha = alpha * wetness * 0.36;
-                let rcol = [
-                    flare.color_rgb[0],
-                    flare.color_rgb[1],
-                    flare.color_rgb[2],
-                    refl_alpha,
-                ];
-                let r_corners = [
-                    (refl_center - rx - ry, [0.0, 1.0]),
-                    (refl_center + rx - ry, [1.0, 1.0]),
-                    (refl_center + rx + ry * 0.35, [1.0, 0.0]),
-                    (refl_center - rx + ry * 0.35, [0.0, 0.0]),
-                ];
-                for (p, uv) in r_corners {
-                    self.flare_verts_cpu.push(FlareVertex {
-                        position: p.to_array(),
-                        uv,
-                        color: rcol,
-                    });
-                }
-                count += 1;
-            }
-        }
-
-        // Start-clock red/green launch traffic light additive flare (`HedgeHog3D.dll!0x10070b20` lines 460-544)
+        // Emit start-clock red/green launch traffic light additive flare FIRST (`HedgeHog3D.dll!0x10070b20`)
+        // so high-flare custom cars can never starve the start-line traffic light at `MAX_LIGHT_FLARES`.
         if let Some(cmat) = start_clock_matrix
             && start_clock_state.active
             && count < MAX_LIGHT_FLARES
@@ -1374,6 +1403,114 @@ impl LiveWorldRenderer {
             }
         }
 
+        let body_rot = Mat3::from_mat4(car_body_mat);
+        for flare in flares {
+            if count >= MAX_LIGHT_FLARES {
+                break;
+            }
+            if !lights.is_kind_on(flare.kind) {
+                continue;
+            }
+            if flare.kind == CarLightKind::Headlight
+                && panel_detached[SgcDetachablePanelKind::FrontBumper.index()]
+            {
+                continue;
+            }
+            let dmg_scale = headlight_flare_damage_scale(flare, headlight_damage);
+            if dmg_scale <= 0.01 {
+                continue;
+            }
+            let world_pos = car_body_mat.transform_point3(Vec3::from(flare.pos));
+            let to_cam = (camera.eye - world_pos).normalize_or(Vec3::Y);
+            // Hemisphere normal culling (`HedgeHog3D.dll!0x10016fd0` / `0x10070b20`): headlights
+            // (`normal.z < 0`) must not shine backward through the chassis into Chase/Cockpit
+            // views, and brake/tail/reverse lamps (`normal.z > 0`) must not shine forward.
+            let local_n = Vec3::from(flare.normal);
+            let facing = if local_n.is_finite() && local_n.length_squared() > 1e-4 {
+                let world_n = body_rot.mul_vec3(local_n).normalize_or(Vec3::Y);
+                let f = world_n.dot(to_cam);
+                if f <= 0.05 {
+                    continue;
+                }
+                f.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let center = world_pos + to_cam * 0.06;
+            let size_scale = (0.55 + 0.45 * facing)
+                * if flare.kind == CarLightKind::Headlight {
+                    0.45 + 0.55 * dmg_scale
+                } else {
+                    1.0
+                };
+            let half = flare.size.clamp(0.08, 0.55) * size_scale;
+            let r_vec = cam_right * half;
+            let u_vec = cam_up * half;
+            let alpha = match flare.kind {
+                CarLightKind::Brake => 1.35 * facing,
+                CarLightKind::Headlight => 1.45 * dmg_scale * facing,
+                CarLightKind::Reverse => 1.15 * facing,
+                CarLightKind::Taillight => 0.85 * facing,
+                CarLightKind::LightGlass => continue,
+            };
+            let col = [
+                flare.color_rgb[0],
+                flare.color_rgb[1],
+                flare.color_rgb[2],
+                alpha,
+            ];
+            let corners = [
+                (center - r_vec - u_vec, [0.0, 1.0]),
+                (center + r_vec - u_vec, [1.0, 1.0]),
+                (center + r_vec + u_vec, [1.0, 0.0]),
+                (center - r_vec + u_vec, [0.0, 0.0]),
+            ];
+            for (p, uv) in corners {
+                self.flare_verts_cpu.push(FlareVertex {
+                    position: p.to_array(),
+                    uv,
+                    color: col,
+                });
+            }
+            count += 1;
+
+            if wetness > 0.25 && count < MAX_LIGHT_FLARES {
+                let cam_dist = (camera.eye - world_pos).length();
+                let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
+                // Keep width horizontal (`Vec3::Y × to_cam`) so the reflection never collapses
+                // under 90° camera roll, and offset horizontally toward camera so `base_pt.y`
+                // stays strictly above `car_ground_y` even for low-slung bumper cameras.
+                let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
+                let horiz_to_cam = Vec3::new(to_cam.x, 0.0, to_cam.z).normalize_or_zero();
+                let rx = horiz_right * (half * 0.85);
+                let bottom_y = car_ground_y + 0.03;
+                let top_y = bottom_y + stretch * 0.65;
+                let base_pt = Vec3::new(world_pos.x, bottom_y, world_pos.z) + horiz_to_cam * 0.10;
+                let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + horiz_to_cam * 0.10;
+                let refl_alpha = alpha * wetness * 0.36;
+                let rcol = [
+                    flare.color_rgb[0],
+                    flare.color_rgb[1],
+                    flare.color_rgb[2],
+                    refl_alpha,
+                ];
+                let r_corners = [
+                    (base_pt - rx, [0.0, 1.0]),
+                    (base_pt + rx, [1.0, 1.0]),
+                    (top_pt + rx, [1.0, 0.0]),
+                    (top_pt - rx, [0.0, 0.0]),
+                ];
+                for (p, uv) in r_corners {
+                    self.flare_verts_cpu.push(FlareVertex {
+                        position: p.to_array(),
+                        uv,
+                        color: rcol,
+                    });
+                }
+                count += 1;
+            }
+        }
+
         self.active_flare_indices = (count * 6) as u32;
         if !self.flare_verts_cpu.is_empty() {
             queue.write_buffer(
@@ -1382,6 +1519,10 @@ impl LiveWorldRenderer {
                 bytemuck::cast_slice(&self.flare_verts_cpu),
             );
         }
+    }
+
+    pub(crate) const fn active_flare_quads(&self) -> u32 {
+        self.active_flare_indices / 6
     }
 
     pub(crate) fn draw_dynamic_props<'a>(
@@ -1486,9 +1627,13 @@ fn load_start_clock_digits_rgba(
             return (rgba, w, h, true);
         }
     }
-    // Procedural fallback: 1024×128 RGBA8 with 11 crisp 7-segment glyphs (`0..9` + `:`) at 80px stride.
+    // Procedural fallback: 1024×128 opaque dark LED board with 11 crisp 7-segment glyphs
+    // (`0..9` + `:`) at 80px stride, matching shipped opaque `start_clock_digits.dds` (`HedgeHog3D.dll!0x100706c0`).
     let (w, h) = (1024u32, 128u32);
     let mut img = vec![0u8; (w * h * 4) as usize];
+    for px in img.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[8, 10, 14, 255]);
+    }
     let seg_masks: [u8; 10] = [
         0b111_0111, // 0
         0b010_0100, // 1
@@ -1578,5 +1723,81 @@ fn append_oriented_box(
             });
         }
         indices.extend_from_slice(&[fbase, fbase + 1, fbase + 2, fbase, fbase + 2, fbase + 3]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
+
+    use super::headlight_flare_damage_scale;
+
+    fn make_flare(kind: CarLightKind, car_part: &str, pos: [f32; 3]) -> CarLightFlareDef {
+        CarLightFlareDef {
+            id: 0,
+            kind,
+            pos,
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 0.96, 0.86],
+            size: 0.28,
+            car_part: car_part.to_string(),
+        }
+    }
+
+    #[test]
+    fn fast_s5r1_headlight_flare_damage_scale_attenuates_per_side() {
+        let lf = make_flare(CarLightKind::Headlight, "light_lf", [0.55, 0.62, -1.95]);
+        let rf = make_flare(CarLightKind::Headlight, "light_rf", [-0.55, 0.62, -1.95]);
+        let pos_left = make_flare(CarLightKind::Headlight, "light", [0.50, 0.62, -1.95]);
+        let pos_right = make_flare(CarLightKind::Headlight, "light", [-0.50, 0.62, -1.95]);
+        let center = make_flare(CarLightKind::Headlight, "light", [0.0, 0.62, -1.95]);
+        let brake = make_flare(CarLightKind::Brake, "brake_lb", [0.55, 0.65, 1.95]);
+
+        // Left smashed, right intact: left drops to 0.0, right stays 1.0.
+        assert!((headlight_flare_damage_scale(&lf, [1.0, 0.0]) - 0.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&rf, [1.0, 0.0]) - 1.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&pos_left, [1.0, 0.0]) - 0.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&pos_right, [1.0, 0.0]) - 1.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&center, [1.0, 0.0]) - 0.5).abs() < 1e-6);
+
+        // Partial damage scales smoothly; non-headlight flares stay 1.0; NaN stays safe 1.0.
+        assert!((headlight_flare_damage_scale(&lf, [0.4, 0.8]) - 0.6).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&rf, [0.4, 0.8]) - 0.2).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&brake, [1.0, 1.0]) - 1.0).abs() < 1e-6);
+        assert!((headlight_flare_damage_scale(&lf, [f32::NAN, 1.0]) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn s5b_m11_wet_reflection_quad_survives_90deg_roll_and_stays_above_ground() {
+        use glam::Vec3;
+
+        use crate::camera::Camera;
+
+        let world_pos = Vec3::new(0.55, 0.65, -2.0);
+        let car_ground_y = 0.0f32;
+        let rolled_cam = Camera::look_at_with_up(
+            Vec3::new(0.0, 1.2, -8.0),
+            Vec3::new(0.0, 0.65, -2.0),
+            Vec3::X, // 90° roll!
+            60.0,
+        );
+        let to_cam = (rolled_cam.eye - world_pos).normalize();
+        let cam_right = rolled_cam.right();
+        let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
+        let rx = horiz_right * 0.25;
+        let bottom_y = car_ground_y + 0.03;
+        let top_y = bottom_y + 0.50;
+        let p0 = Vec3::new(world_pos.x, bottom_y, world_pos.z) - rx;
+        let p1 = Vec3::new(world_pos.x, bottom_y, world_pos.z) + rx;
+        let p2 = Vec3::new(world_pos.x, top_y, world_pos.z) + rx;
+        let area = (p1 - p0).cross(p2 - p0).length();
+        assert!(
+            area > 0.20,
+            "wet-road reflection quad must keep non-zero area under 90° camera roll (area={area})"
+        );
+        assert!(p0.y > car_ground_y && p1.y > car_ground_y && p2.y > car_ground_y);
+        // Contrast: naive `cam_right` under 90° roll is nearly collinear with `Vec3::Y`!
+        let naive_area = (cam_right * 0.50).cross(Vec3::Y * 0.50).length();
+        assert!(naive_area < 0.05, "expected naive cam_right to collapse under 90° roll");
     }
 }

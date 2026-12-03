@@ -10,9 +10,9 @@ use rbr_formats::ini::{CarIniData, CarLightKind, IniDoc, parse_car_ini};
 use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperSide};
 
 use crate::scene::{
-    BtbShaderMode, CarCrewAnchors, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface,
-    GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset,
-    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    BtbShaderMode, CarCrewAnchors, CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh,
+    DrawSurface, GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose,
+    TextureAsset, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
 
@@ -100,29 +100,36 @@ pub fn load_car_into_scene(
             .meshes
             .iter()
             .any(|m| m.name.eq_ignore_ascii_case("e_wiper_r")),
+        interior_mirror: car_scene.meshes.iter().any(|m| {
+            let low = m.name.to_ascii_lowercase();
+            low.starts_with("e_")
+                && (low.contains("mirror_intglass")
+                    || low.contains("mirrorglass_int")
+                    || low == "e_mirror_int"
+                    || low == "e_room_mirror"
+                    || low == "e_roommirror")
+        }),
     };
 
-    // Index car textures (`[TSDefault]` livery aliases, `Cars/<car>/Textures/`, `Cars/Textures/`, `Textures/`).
-    let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_ref());
-
-    // Build merged material specs: seed from `.sgc` embedded materials, then overlay authoritative
-    // `<car>_shaders.ini` material definitions (required by 36+ RSF custom cars such as C2 S1600
-    // whose `.sgc` omits embedded `.dds` material chunks).
-    let mut mat_specs: BTreeMap<String, CarMaterialSpec> = BTreeMap::new();
-    for mat in &car_scene.materials {
-        let key = mat.name.to_ascii_lowercase();
-        mat_specs.insert(key, CarMaterialSpec::from_sgc(mat));
-    }
-    if let Some(sh) = shaders_ini.as_ref() {
-        merge_shaders_ini_materials(sh, &mut mat_specs);
-    }
-
-    // Resolve every merged material into GPU texture indices (sharing uploaded DDS via cache).
+    // Build merged material specs and resolve GPU textures only for non-ghost cars (ghost cars
+    // hardcode `tex0: 0` with translucent cyan shading, so decoding/uploading car DDS textures
+    // would waste VRAM and inflate `car_textures_total`/`resolved`).
     let mut mat_map: BTreeMap<String, ResolvedCarMaterial> = BTreeMap::new();
-    let mut loaded_tex_cache: BTreeMap<String, usize> = BTreeMap::new();
-    for (key, spec) in &mat_specs {
-        let resolved = resolve_material_spec(spec, &tex_index, &mut loaded_tex_cache, scene);
-        mat_map.insert(key.clone(), resolved);
+    if !opts.as_ghost {
+        let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_ref());
+        let mut mat_specs: BTreeMap<String, CarMaterialSpec> = BTreeMap::new();
+        for mat in &car_scene.materials {
+            let key = mat.name.to_ascii_lowercase();
+            mat_specs.insert(key, CarMaterialSpec::from_sgc(mat));
+        }
+        if let Some(sh) = shaders_ini.as_ref() {
+            merge_shaders_ini_materials(sh, &mut mat_specs);
+        }
+        let mut loaded_tex_cache: BTreeMap<String, usize> = BTreeMap::new();
+        for (key, spec) in &mat_specs {
+            let resolved = resolve_material_spec(spec, &tex_index, &mut loaded_tex_cache, scene);
+            mat_map.insert(key.clone(), resolved);
+        }
     }
 
     // Compute minimum Y of the active tarmac/gravel/snow wheels (or all exterior meshes)
@@ -218,6 +225,7 @@ pub fn load_car_into_scene(
     let mut wheel_maxs = [Vec3::splat(f32::NEG_INFINITY); 4];
     let mut panel_mins = [Vec3::splat(f32::INFINITY); 7];
     let mut panel_maxs = [Vec3::splat(f32::NEG_INFINITY); 7];
+    let mut has_embedded_crew = false;
 
     // Emit GPU draws for every visible exterior mesh & face block.
     for ((mesh, node_arr), world_arr) in car_scene
@@ -239,6 +247,21 @@ pub fn load_car_into_scene(
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             continue;
         }
+
+        let embedded_crew_role = if opts.as_ghost {
+            None
+        } else {
+            let low = mesh.name.to_ascii_lowercase();
+            if low == "e_codriver" || low.starts_with("e_codriver_") {
+                has_embedded_crew = true;
+                Some(CrewRole::CoDriver)
+            } else if low == "e_drivers" || low == "e_driver" || low.starts_with("e_driver_") {
+                has_embedded_crew = true;
+                Some(CrewRole::Driver)
+            } else {
+                None
+            }
+        };
 
         let wheel_slot = classify_wheel_slot(&mesh.name);
         let car_part = if opts.dynamic_car && !opts.as_ghost {
@@ -279,10 +302,13 @@ pub fn load_car_into_scene(
 
         // Steering wheel & windshield wiper vertices live in spindle-local `object_offset` space
         // while `models[11|20|21]` carry `body_mat * node_matrix * R_z(angle)`.
-        let mesh_mat = if is_steering_wheel {
+        let (mesh_mat, runtime_node_mat) = if is_steering_wheel {
             let node_m = local_shift * Mat4::from_cols_array_2d(node_arr);
             scene.car_steering_node_matrix = Some(node_m);
-            Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4())
+            (
+                Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4()),
+                Some(node_m),
+            )
         } else if let Some(side) = wiper_side {
             let node_m = local_shift * Mat4::from_cols_array_2d(node_arr);
             let obj_m = Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4());
@@ -313,13 +339,21 @@ pub fn load_car_into_scene(
                 SgcWiperSide::Left => scene.car_wiper_left_node = Some((node_m, sweep_sign)),
                 SgcWiperSide::Right => scene.car_wiper_right_node = Some((node_m, sweep_sign)),
             }
-            obj_m
+            (obj_m, Some(node_m))
         } else {
-            base_transform * Mat4::from_cols_array_2d(world_arr)
+            (base_transform * Mat4::from_cols_array_2d(world_arr), None)
         };
-        let det = mesh_mat.determinant();
-        let flip_winding = det < 0.0;
-        let normal_mat = Mat3::from_mat4(mesh_mat).inverse().transpose();
+        let combined_det = match runtime_node_mat {
+            Some(nm) => (nm * mesh_mat).determinant(),
+            None => mesh_mat.determinant(),
+        };
+        let flip_winding = combined_det < 0.0;
+        let mesh_det = mesh_mat.determinant();
+        let normal_mat = if mesh_det.abs() > 1e-8 {
+            Mat3::from_mat4(mesh_mat).inverse().transpose()
+        } else {
+            Mat3::from_mat4(mesh_mat)
+        };
         let vbase = scene.vertices.len() as u32;
 
         scene.vertices.reserve(mesh.positions.len());
@@ -337,6 +371,9 @@ pub fn load_car_into_scene(
             }
             let raw_n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
             let mut n = normal_mat.mul_vec3(Vec3::from(raw_n));
+            // 3ds Max `.sgc` exporter stores normals pre-negated on negative-determinant nodes
+            // (including `PORSCHE911_SCRS_GrpB.sgc` reflected wiper `NodeTM`s); cancel that sign
+            // here so `sign(det(M)) * cof(M)` in `shader.wgsl` yields exact outward world normals.
             if flip_winding {
                 n = -n;
             }
@@ -382,35 +419,62 @@ pub fn load_car_into_scene(
         } else {
             0.0
         };
+        let is_wing_mirror = mesh_low.contains("_lf")
+            || mesh_low.contains("_rf")
+            || mesh_low.ends_with("_l")
+            || mesh_low.ends_with("_r");
         let is_rearview_mirror = !opts.as_ghost
+            && !is_wing_mirror
             && (mesh_low.contains("mirror_intglass")
                 || mesh_low.contains("mirrorglass_int")
+                || mesh_low == "e_mirror_int"
                 || mesh_low == "i_mirror_int");
         let is_window_mesh = !is_rearview_mirror
             && (mesh_low.contains("window")
                 || mesh_low.contains("windscreen")
                 || mesh_low.contains("glass"));
 
-        if is_rearview_mirror {
+        // Car-local transform (`local_shift * world_arr`) used for interior rearview mirror anchor
+        // so both `dynamic_car == true` and `dynamic_car == false` store car-local coordinates
+        // (never double-transforming by `car_to_world_static` inside `compute_rearview_camera`).
+        let car_local_mat = local_shift * Mat4::from_cols_array_2d(world_arr);
+        let record_mirror_anchor = |indices: &[u16], scene: &mut SceneData| {
             let mut sum = Vec3::ZERO;
             let mut cnt = 0u32;
-            for p in &mesh.positions {
-                let wp = mesh_mat.transform_point3(Vec3::from(*p));
-                if wp.is_finite() {
-                    sum += wp;
-                    cnt += 1;
+            for &idx in indices {
+                if let Some(&p) = mesh.positions.get(idx as usize) {
+                    let lp = car_local_mat.transform_point3(Vec3::from(p));
+                    if lp.is_finite() {
+                        sum += lp;
+                        cnt += 1;
+                    }
                 }
             }
             if cnt > 0 {
                 scene.car_crew_anchors.interior_mirror_pos = Some(sum / cnt as f32);
             }
+        };
+
+        if is_rearview_mirror {
+            let all_idx: Vec<u16> = (0..mesh.positions.len()).map(|i| i as u16).collect();
+            record_mirror_anchor(&all_idx, scene);
         }
 
         if mesh.face_blocks.is_empty() {
-            let ibase = scene.indices.len() as u32;
-            push_indices(&mut scene.indices, &mesh.indices, flip_winding);
+            let (draw_vbase, ibase, index_count) = if is_rearview_mirror {
+                push_remapped_mirror_slice(
+                    scene,
+                    vbase,
+                    &mesh.indices,
+                    flip_winding,
+                )
+            } else {
+                let ib = scene.indices.len() as u32;
+                push_indices(&mut scene.indices, &mesh.indices, flip_winding);
+                (vbase, ib, (mesh.indices.len() / 3 * 3) as u32)
+            };
             scene.draws.push(DrawSurface {
-                layer: if is_window_mesh {
+                layer: if opts.as_ghost || is_window_mesh {
                     RenderLayer::Transparent
                 } else {
                     RenderLayer::Opaque
@@ -420,9 +484,9 @@ pub fn load_car_into_scene(
                 bounds_min: Vec3::splat(f32::INFINITY),
                 bounds_max: Vec3::splat(f32::NEG_INFINITY),
                 max_draw_dist: 0.0,
-                vertex_offset: vbase,
+                vertex_offset: draw_vbase,
                 first_index: ibase,
-                index_count: (mesh.indices.len() / 3 * 3) as u32,
+                index_count,
                 tex0: 0,
                 tex1: None,
                 tex2: None,
@@ -436,7 +500,9 @@ pub fn load_car_into_scene(
                 lit: !is_rearview_mirror,
                 is_sky: false,
                 emissive_boost,
-                base_color: if is_rearview_mirror {
+                base_color: if opts.as_ghost {
+                    [0.36, 0.86, 1.0, 0.34]
+                } else if is_rearview_mirror {
                     [1.0, 1.0, 1.0, 1.0]
                 } else {
                     [0.7, 0.7, 0.72, if is_window_mesh { 0.4 } else { 1.0 }]
@@ -445,8 +511,11 @@ pub fn load_car_into_scene(
                 transform_slot,
                 light_switch,
                 detachable_panel,
-                crew_role: None,
+                crew_role: embedded_crew_role,
                 is_rearview_mirror,
+                is_player_car: !opts.as_ghost,
+                start_clock_lamp: None,
+                animated_char_idx: None,
                 source_prop_id: None,
             });
             continue;
@@ -483,9 +552,6 @@ pub fn load_car_into_scene(
                 .unwrap_or_else(|| fb.material_name.to_ascii_lowercase());
             let resolved = ini_mat_name
                 .and_then(|n| mat_map.get(&n.to_ascii_lowercase()))
-                .filter(|m| m.tex0 != 0)
-                .or_else(|| mat_map.get(&fb.material_name.to_ascii_lowercase()).filter(|m| m.tex0 != 0))
-                .or_else(|| ini_mat_name.and_then(|n| mat_map.get(&n.to_ascii_lowercase())))
                 .or_else(|| mat_map.get(&fb.material_name.to_ascii_lowercase()))
                 .copied()
                 .unwrap_or(ResolvedCarMaterial {
@@ -498,7 +564,11 @@ pub fn load_car_into_scene(
 
             let is_mirror_fb = is_rearview_mirror
                 || (!opts.as_ghost
+                    && !is_wing_mirror
                     && (mat_name_low.contains("mirror_int") || mat_name_low.contains("mirrorglass")));
+            if is_mirror_fb && scene.car_crew_anchors.interior_mirror_pos.is_none() {
+                record_mirror_anchor(&mesh.indices[start..start + count], scene);
+            }
             let is_glass = !is_mirror_fb
                 && (is_window_mesh
                     || ini_shader.contains("glass")
@@ -524,12 +594,22 @@ pub fn load_car_into_scene(
                 1.0
             };
 
-            let ibase = scene.indices.len() as u32;
-            push_indices(
-                &mut scene.indices,
-                &mesh.indices[start..start + count],
-                flip_winding,
-            );
+            let (draw_vbase, ibase, index_count) = if is_mirror_fb {
+                push_remapped_mirror_slice(
+                    scene,
+                    vbase,
+                    &mesh.indices[start..start + count],
+                    flip_winding,
+                )
+            } else {
+                let ib = scene.indices.len() as u32;
+                push_indices(
+                    &mut scene.indices,
+                    &mesh.indices[start..start + count],
+                    flip_winding,
+                );
+                (vbase, ib, count as u32)
+            };
 
             scene.draws.push(DrawSurface {
                 layer: if opts.as_ghost {
@@ -542,9 +622,9 @@ pub fn load_car_into_scene(
                 bounds_min: Vec3::splat(f32::INFINITY),
                 bounds_max: Vec3::splat(f32::NEG_INFINITY),
                 max_draw_dist: 0.0,
-                vertex_offset: vbase,
+                vertex_offset: draw_vbase,
                 first_index: ibase,
-                index_count: count as u32,
+                index_count,
                 tex0: if opts.as_ghost { 0 } else { resolved.tex0 },
                 tex1: None,
                 tex2: None,
@@ -607,8 +687,11 @@ pub fn load_car_into_scene(
                 transform_slot,
                 light_switch,
                 detachable_panel,
-                crew_role: None,
+                crew_role: embedded_crew_role,
                 is_rearview_mirror: is_mirror_fb,
+                is_player_car: !opts.as_ghost,
+                start_clock_lamp: None,
+                animated_char_idx: None,
                 source_prop_id: None,
             });
         }
@@ -638,17 +721,20 @@ pub fn load_car_into_scene(
         scene.car_crew_anchors = anchors;
 
         // Attach authentic animated interior driver (`SGS/richard.sgs`) & co-driver (`SGS/robert.sgs`)
-        // matching `RBR!0x00466710` (`scripts/richard.lua`, `scripts/robert.lua`).
-        crate::live_world::load_interior_crew_into_scene(
-            game_root,
-            opts.dynamic_car,
-            if opts.dynamic_car {
-                Mat4::IDENTITY
-            } else {
-                car_to_world_static * local_shift.inverse()
-            },
-            scene,
-        );
+        // matching `RBR!0x00466710` (`scripts/richard.lua`, `scripts/robert.lua`), unless the car
+        // already includes active embedded static crew meshes (e.g. `fiesta_rally2_23` `e_drivers`).
+        if !has_embedded_crew {
+            crate::live_world::load_interior_crew_into_scene(
+                game_root,
+                opts.dynamic_car,
+                if opts.dynamic_car {
+                    Mat4::IDENTITY
+                } else {
+                    car_to_world_static * local_shift.inverse()
+                },
+                scene,
+            );
+        }
     }
 
     if opts.as_ghost {
@@ -742,11 +828,102 @@ fn resolve_mesh_light_switch(
     None
 }
 
+/// Emits a dedicated vertex/index slice for a 3D rearview mirror glass surface whose `uv0`
+/// atlas sub-rect is normalized to `[0, 1]^2` and horizontally flipped (`1.0 - u`) so the full
+/// offscreen rearview-mirror RTT fills the physical glass with authentic mirror orientation.
+fn push_remapped_mirror_slice(
+    scene: &mut SceneData,
+    src_vbase: u32,
+    indices: &[u16],
+    flip_winding: bool,
+) -> (u32, u32, u32) {
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for &idx in indices {
+        if let Some(v) = scene.vertices.get((src_vbase + u32::from(idx)) as usize) {
+            if v.uv0[0].is_finite() && v.uv0[1].is_finite() {
+                min_u = min_u.min(v.uv0[0]);
+                max_u = max_u.max(v.uv0[0]);
+                min_v = min_v.min(v.uv0[1]);
+                max_v = max_v.max(v.uv0[1]);
+            }
+            if v.position[0].is_finite() && v.position[1].is_finite() {
+                min_x = min_x.min(v.position[0]);
+                max_x = max_x.max(v.position[0]);
+                min_y = min_y.min(v.position[1]);
+                max_y = max_y.max(v.position[1]);
+            }
+        }
+    }
+    let span_u = max_u - min_u;
+    let span_v = max_v - min_v;
+    let use_uv = span_u.is_finite() && span_v.is_finite() && span_u > 1e-4 && span_v > 1e-4;
+    let span_x = (max_x - min_x).max(1e-4);
+    let span_y = (max_y - min_y).max(1e-4);
+
+    let new_vbase = scene.vertices.len() as u32;
+    let ibase = scene.indices.len() as u32;
+    let mut remap: BTreeMap<u16, u32> = BTreeMap::new();
+    let tri_count = indices.len() / 3;
+    scene.indices.reserve(tri_count * 3);
+
+    for tri in indices.as_chunks::<3>().0 {
+        let ordered = if flip_winding {
+            [tri[0], tri[2], tri[1]]
+        } else {
+            [tri[0], tri[1], tri[2]]
+        };
+        for orig_idx in ordered {
+            let local_idx = *remap.entry(orig_idx).or_insert_with(|| {
+                let mut v = scene
+                    .vertices
+                    .get((src_vbase + u32::from(orig_idx)) as usize)
+                    .copied()
+                    .unwrap_or(GpuVertex {
+                        position: [0.0; 3],
+                        normal: [0.0, 1.0, 0.0],
+                        color: [1.0; 4],
+                        uv0: [0.5, 0.5],
+                        uv1: [0.5, 0.5],
+                    });
+                let (u_norm, v_norm) = if use_uv {
+                    (
+                        ((v.uv0[0] - min_u) / span_u).clamp(0.0, 1.0),
+                        ((v.uv0[1] - min_v) / span_v).clamp(0.0, 1.0),
+                    )
+                } else {
+                    (
+                        ((v.position[0] - min_x) / span_x).clamp(0.0, 1.0),
+                        (1.0 - (v.position[1] - min_y) / span_y).clamp(0.0, 1.0),
+                    )
+                };
+                // Horizontally flip RTT (`1.0 - u`) to match a real mirror reflection.
+                v.uv0 = [1.0 - u_norm, v_norm];
+                v.uv1 = v.uv0;
+                let dst = (scene.vertices.len() as u32) - new_vbase;
+                scene.vertices.push(v);
+                dst
+            });
+            scene.indices.push(local_idx);
+        }
+    }
+
+    (new_vbase, ibase, (tri_count * 3) as u32)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExteriorPartPresence {
     steering_wheel: bool,
     wiper_l: bool,
     wiper_r: bool,
+    interior_mirror: bool,
 }
 
 fn should_draw_exterior_mesh(
@@ -758,11 +935,12 @@ fn should_draw_exterior_mesh(
     ext_parts: ExteriorPartPresence,
 ) -> bool {
     let low = mesh.name.to_ascii_lowercase();
-    // Allow interior fallbacks when a car lacks exterior steering wheel or wiper meshes.
+    // Allow interior fallbacks when a car lacks exterior steering wheel, wiper, or interior mirror.
     if !as_ghost
         && ((low == "i_steeringwheel" && !ext_parts.steering_wheel)
             || (low == "i_wiper_l" && !ext_parts.wiper_l)
-            || (low == "i_wiper_r" && !ext_parts.wiper_r))
+            || (low == "i_wiper_r" && !ext_parts.wiper_r)
+            || (low == "i_mirror_int" && !ext_parts.interior_mirror))
     {
         return true;
     }
@@ -777,6 +955,29 @@ fn should_draw_exterior_mesh(
         || low.contains("premove")
     {
         return false;
+    }
+    // Retail `HedgeHog3D.dll!0x1001fc70` + `0x10005bc0` + `0x10068e30`: `CGeomObjectCarSwitched`
+    // starts hidden (`is_visible = 0`) and only turns on when `SwitchBox` matches `Predicate`
+    // (`"on"` or `"off"`). Sections with `Switch = true` and `Predicate = NotUsed` (1,307 across
+    // shipped RSF cars: disabled static crew, lightpods, plates, `_lit` lamps) or unknown switch
+    // boxes must stay hidden — evaluated BEFORE `_lit` fallback so disabled `_lit` meshes never glow.
+    if let Some(ini) = car_ini
+        && let Some(sec) = ini.section(&mesh.name)
+        && sec.get_bool("Switch") == Some(true)
+    {
+        let pred = sec.get_unquoted("Predicate").unwrap_or("").trim();
+        let sb = sec.get_unquoted("SwitchBox").unwrap_or("").trim();
+        let pred_valid = pred.eq_ignore_ascii_case("on") || pred.eq_ignore_ascii_case("off");
+        if !pred_valid || sb.is_empty() || low.contains("extralight") {
+            return false;
+        }
+        let is_known_light = parsed_car_ini
+            .and_then(|c| c.light_switches.get(&low))
+            .is_some();
+        let is_cold_brakedisc = low.contains("brakedisc") && pred.eq_ignore_ascii_case("off");
+        if !is_known_light && !is_cold_brakedisc {
+            return false;
+        }
     }
     // Keep `_lit` light meshes for live SwitchBox lighting (skip on ghost & hot brakedisc overlays).
     if low.ends_with("_lit") {
@@ -793,14 +994,6 @@ fn should_draw_exterior_mesh(
         return false;
     }
     if low.contains("wheel_snow") && tyre != TyreKind::Snow {
-        return false;
-    }
-    // Skip night-stage optional extra lightpods `e_extralight*`.
-    if let Some(ini) = car_ini
-        && let Some(sec) = ini.section(&mesh.name)
-        && sec.get_bool("Switch") == Some(true)
-        && low.contains("extralight")
-    {
         return false;
     }
     true
@@ -934,35 +1127,32 @@ fn merge_shaders_ini_materials(
 
     for mat_key in material_keys {
         let sec = shaders_ini.section(&mat_key);
-        let diffuse_channel = sec.and_then(|s| s.get_bool("DiffuseChannel"));
         let opacity_channel = sec.and_then(|s| s.get_bool("OpacityChannel")).unwrap_or(false);
-        let transparency = sec
+        let transparency_opt = sec
             .and_then(|s| s.get_f32("Transparency"))
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
-        let diffuse = sec
+            .map(|v| v.clamp(0.0, 1.0));
+        let diffuse_opt = sec
             .and_then(|s| s.get_unquoted("Diffuse"))
-            .and_then(parse_rgb_triplet)
-            .unwrap_or([0.75, 0.75, 0.78]);
-        let raw_shine = sec.and_then(|s| s.get_f32("Shininess")).unwrap_or(0.15);
-        let shininess = if raw_shine > 1.0 {
-            raw_shine.clamp(8.0, 64.0)
-        } else if raw_shine > 0.01 {
-            (raw_shine * 128.0).clamp(8.0, 64.0)
-        } else {
-            24.0
-        };
+            .and_then(parse_rgb_triplet);
+        let shininess_opt = sec.and_then(|s| s.get_f32("Shininess")).map(|raw_shine| {
+            if raw_shine > 1.0 {
+                raw_shine.clamp(8.0, 64.0)
+            } else if raw_shine > 0.01 {
+                (raw_shine * 128.0).clamp(8.0, 64.0)
+            } else {
+                24.0
+            }
+        });
 
-        let shader_tex = if diffuse_channel == Some(false) {
-            None
-        } else {
-            diffuse_bitmaps
-                .get(&mat_key)
-                .or_else(|| opacity_bitmaps.get(&mat_key))
-                .cloned()
-        };
+        // `HedgeHog3D.dll!0x1003e1c3` & `0x1007b413` unconditionally bind `<mat>_diffuse_bitmap`
+        // whenever present without checking `DiffuseChannel = false`.
+        let shader_tex = diffuse_bitmaps
+            .get(&mat_key)
+            .or_else(|| opacity_bitmaps.get(&mat_key))
+            .cloned();
 
         let has_opacity_map = opacity_bitmaps.contains_key(&mat_key);
+        let transparency = transparency_opt.unwrap_or(0.0);
         let transparent = opacity_channel
             || has_opacity_map
             || transparency > 0.01
@@ -970,29 +1160,37 @@ fn merge_shaders_ini_materials(
             || mat_key.contains("window")
             || mat_key.contains("windscreen")
             || mat_key.contains("glass");
-        let opacity = if transparency > 0.01 {
-            (1.0 - transparency).clamp(0.05, 1.0)
-        } else {
-            1.0
-        };
+        let opacity_opt = transparency_opt.map(|t| {
+            if t > 0.01 {
+                (1.0 - t).clamp(0.05, 1.0)
+            } else {
+                1.0
+            }
+        });
 
         if let Some(existing) = specs.get_mut(&mat_key) {
             if let Some(tex) = shader_tex {
                 existing.diffuse_tex = Some(tex);
             }
-            existing.diffuse = diffuse;
-            existing.opacity = opacity;
+            if let Some(d) = diffuse_opt {
+                existing.diffuse = d;
+            }
+            if let Some(o) = opacity_opt {
+                existing.opacity = o;
+            }
             existing.transparent |= transparent;
-            existing.shininess = shininess;
+            if let Some(sh) = shininess_opt {
+                existing.shininess = sh;
+            }
         } else {
             specs.insert(
                 mat_key,
                 CarMaterialSpec {
                     diffuse_tex: shader_tex,
-                    diffuse,
-                    opacity,
+                    diffuse: diffuse_opt.unwrap_or([0.75, 0.75, 0.78]),
+                    opacity: opacity_opt.unwrap_or(1.0),
                     transparent,
-                    shininess,
+                    shininess: shininess_opt.unwrap_or(24.0),
                 },
             );
         }
@@ -1140,17 +1338,43 @@ impl CarTextureIndex {
     }
 
     fn index_dir(&mut self, dir: &Path) {
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
+        let mut queue = std::collections::VecDeque::from([dir.to_path_buf()]);
+        while let Some(cur) = queue.pop_front() {
             let Ok(rd) = fs::read_dir(&cur) else {
                 continue;
             };
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+            let mut files: Vec<PathBuf> = Vec::new();
             for entry in rd.flatten() {
                 let p = entry.path();
                 if p.is_dir() {
-                    stack.push(p);
-                } else if p
-                    .extension()
+                    subdirs.push(p);
+                } else {
+                    files.push(p);
+                }
+            }
+            // Deterministic traversal prioritizing `Textures/` ahead of `Options/` / `Wheels_textures/`.
+            subdirs.sort_by(|a, b| {
+                let rank = |p: &Path| -> (u8, String) {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let prio = if name == "textures" {
+                        0
+                    } else if name.contains("option") {
+                        2
+                    } else {
+                        1
+                    };
+                    (prio, name)
+                };
+                rank(a).cmp(&rank(b))
+            });
+            files.sort();
+            for p in files {
+                if p.extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("dds"))
                     && let Some(fname) = p.file_name().and_then(|n| n.to_str())
@@ -1161,6 +1385,9 @@ impl CarTextureIndex {
                         self.by_stem.entry(stem.to_string()).or_insert_with(|| p.clone());
                     }
                 }
+            }
+            for sd in subdirs {
+                queue.push_back(sd);
             }
         }
     }
@@ -1189,6 +1416,7 @@ impl CarTextureIndex {
         } else {
             self.by_basename
                 .get(base)
+                .or_else(|| self.by_stem.get(base))
                 .or_else(|| {
                     base.strip_suffix(".tga")
                         .and_then(|s| self.by_basename.get(&format!("{s}.dds")))
@@ -1205,5 +1433,61 @@ impl CarTextureIndex {
             name: raw_name.to_string(),
             image,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s5b_l13_l15_shaders_ini_diffuse_channel_false_preserves_sgc_and_deterministic_index() {
+        // 1. L13: DiffuseChannel=false still binds *_diffuse_bitmap and preserves SGC fields when omitted.
+        let ini_text = concat!(
+            "[body_diffuse_bitmap]\n",
+            "FileName = body_albedo.dds\n",
+            "[body]\n",
+            "DiffuseChannel = false\n",
+        );
+        let doc = IniDoc::parse_bytes(ini_text.as_bytes());
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            "body".to_string(),
+            CarMaterialSpec {
+                diffuse_tex: None,
+                diffuse: [0.25, 0.50, 0.75],
+                opacity: 0.42,
+                shininess: 38.0,
+                transparent: false,
+            },
+        );
+        merge_shaders_ini_materials(&doc, &mut specs);
+        let m = specs.get("body").expect("body spec");
+        assert_eq!(m.diffuse_tex.as_deref(), Some("body_albedo.dds"));
+        assert!((m.diffuse[0] - 0.25).abs() < 1e-6 && (m.diffuse[2] - 0.75).abs() < 1e-6);
+        assert!((m.opacity - 0.42).abs() < 1e-6);
+        assert!((m.shininess - 38.0).abs() < 1e-6);
+
+        // 2. L15a: CarTextureIndex walks breadth-first with Textures/ prioritized ahead of Options/.
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_s5b_l15_car_tex_idx_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let car_dir = tmp.join("Cars/TestCar");
+        fs::create_dir_all(car_dir.join("Options/AltLivery")).unwrap();
+        fs::create_dir_all(car_dir.join("Textures")).unwrap();
+        let opt_dds = car_dir.join("Options/AltLivery/shared.dds");
+        let tex_dds = car_dir.join("Textures/shared.dds");
+        fs::write(&opt_dds, b"opt").unwrap();
+        fs::write(&tex_dds, b"tex").unwrap();
+
+        let idx = CarTextureIndex::build(&tmp, &car_dir, None);
+        let chosen = idx.by_basename.get("shared.dds").expect("shared.dds indexed");
+        assert_eq!(
+            chosen, &tex_dds,
+            "Textures/ must win deterministically over Options/ even though 'Options' < 'Textures' alphabetically"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
