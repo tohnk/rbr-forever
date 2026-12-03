@@ -240,6 +240,9 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        is_player_car: false,
+        start_clock_lamp: None,
+        animated_char_idx: None,
         source_prop_id: None,
     });
 
@@ -275,6 +278,9 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        is_player_car: false,
+        start_clock_lamp: None,
+        animated_char_idx: None,
         source_prop_id: None,
     });
 
@@ -361,6 +367,9 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             detachable_panel: None,
             crew_role: None,
             is_rearview_mirror: false,
+            is_player_car: false,
+            start_clock_lamp: None,
+            animated_char_idx: None,
             source_prop_id: None,
         });
 
@@ -485,6 +494,9 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        is_player_car: false,
+        start_clock_lamp: None,
+        animated_char_idx: None,
         source_prop_id: None,
     });
 
@@ -903,6 +915,9 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        is_player_car: false,
+        start_clock_lamp: None,
+        animated_char_idx: None,
         source_prop_id: None,
     });
 
@@ -940,6 +955,9 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
             detachable_panel: None,
             crew_role: None,
             is_rearview_mirror: false,
+            is_player_car: false,
+            start_clock_lamp: None,
+            animated_char_idx: None,
             source_prop_id: None,
         });
     }

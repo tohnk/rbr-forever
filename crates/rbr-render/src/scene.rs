@@ -369,6 +369,15 @@ pub struct DrawSurface {
     pub crew_role: Option<CrewRole>,
     /// When `true`, binds the live offscreen rearview-mirror RTT texture instead of `tex0`.
     pub is_rearview_mirror: bool,
+    /// When `true`, this draw belongs to the player's own vehicle (static or dynamic) and is
+    /// excluded from the offscreen rearview-mirror RTT pass.
+    pub is_player_car: bool,
+    /// Optional `START_CLOCK` static launch lamp state (`Some(false)` = red lamp, `Some(true)` =
+    /// green lamp), gated dynamically by `StartClockDisplayState`.
+    pub start_clock_lamp: Option<bool>,
+    /// Optional index into `SceneData::animated_characters` so `update_animated_characters` can
+    /// dynamically keep this draw's world-space culling AABB synchronized with root motion.
+    pub animated_char_idx: Option<usize>,
     /// Optional breakable stage prop ID matching `StageCollision` (`rbr-physics`); hidden once
     /// the prop is knocked loose and handed off to `update_dynamic_props`.
     pub source_prop_id: Option<u32>,

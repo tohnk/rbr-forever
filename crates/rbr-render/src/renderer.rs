@@ -134,6 +134,9 @@ struct GpuDraw {
     light_switch: Option<(CarLightKind, bool)>,
     crew_role: Option<CrewRole>,
     is_rearview_mirror: bool,
+    is_player_car: bool,
+    start_clock_lamp: Option<bool>,
+    animated_char_idx: Option<usize>,
     source_prop_id: Option<u32>,
 }
 
@@ -811,7 +814,13 @@ impl Renderer {
                     if d.lit { 1.0 } else { 0.0 },
                 ],
                 extra: [
-                    if d.is_sky { 1.0 } else { 0.0 },
+                    if d.is_rearview_mirror {
+                        2.0
+                    } else if d.is_sky {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     d.shininess,
                     d.transform_slot as f32,
                     d.btb_shader_mode as u32 as f32,
@@ -850,6 +859,9 @@ impl Renderer {
                 light_switch: d.light_switch,
                 crew_role: d.crew_role,
                 is_rearview_mirror: d.is_rearview_mirror,
+                is_player_car: d.is_player_car,
+                start_clock_lamp: d.start_clock_lamp,
+                animated_char_idx: d.animated_char_idx,
                 source_prop_id: d.source_prop_id,
             });
         }
@@ -917,9 +929,9 @@ impl Renderer {
         };
         let clock_draw_uniform = DrawUniform {
             base_color: [1.0, 1.0, 1.0, 1.0],
-            flags: [0.0, 1.0, 0.18, 0.0], // cutout = 1.0, alpha_ref = 0.18, lit = 0.0 (unlit LED)
+            flags: [0.0, 0.0, 0.0, 0.0], // opaque unlit LED board (`HedgeHog3D.dll!0x100706c0`)
             extra: [0.0, 0.0, 0.0, 0.0],
-            spec_color: [1.0, 1.0, 1.0, 1.35], // emissive_boost = 1.35 for bright 3D digits
+            spec_color: [1.0, 1.0, 1.0, 1.35], // emissive_boost = 1.35 (self-lit in unlit shader path)
         };
         let live_world_renderer = LiveWorldRenderer::new(
             &device,
@@ -1549,7 +1561,7 @@ impl Renderer {
         let lm = &self.lm_driver_config;
         let drv = self.driver_anim;
 
-        for ch in &mut self.animated_characters {
+        for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
             // Distance-cull CPU skinning for distant world-static trackside characters (`> 125m`)
             // so 40+ authored stage characters stay fast at 60+ fps.
             if ch.transform_slot == 0 {
@@ -1615,6 +1627,8 @@ impl Renderer {
                     .evaluate_pose(active_anim, sample_time, looping, ch.unit_scale);
             let normal_mat = glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose();
             let flip_winding = ch.world_matrix.determinant() < 0.0;
+            let mut char_min = glam::Vec3::splat(f32::INFINITY);
+            let mut char_max = glam::Vec3::splat(f32::NEG_INFINITY);
 
             for (posed, (vstart, base_verts)) in posed_meshes.iter().zip(ch.mesh_slices.iter()) {
                 let n = posed.positions.len().min(base_verts.len());
@@ -1631,6 +1645,10 @@ impl Renderer {
                 {
                     let mut v = base_v;
                     let wp = ch.world_matrix.transform_point3(glam::Vec3::from(pos));
+                    if wp.is_finite() {
+                        char_min = char_min.min(wp);
+                        char_max = char_max.max(wp);
+                    }
                     let mut wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
                     if flip_winding {
                         wn = -wn;
@@ -1645,6 +1663,22 @@ impl Renderer {
                     byte_offset,
                     bytemuck::cast_slice(&gpu_scratch),
                 );
+            }
+
+            // Keep world-space culling AABB synchronized with live root motion (birds flying
+            // up to 147 m, bolting deer 14 m, dodging marshals 6-8 m).
+            if ch.transform_slot == 0 && char_min.is_finite() && char_max.is_finite() {
+                let pad = glam::Vec3::splat(0.45);
+                let bmin = char_min - pad;
+                let bmax = char_max + pad;
+                let bctr = (bmin + bmax) * 0.5;
+                for d in &mut self.draws {
+                    if d.animated_char_idx == Some(char_idx) {
+                        d.bounds_min = bmin;
+                        d.bounds_max = bmax;
+                        d.bounds_center = bctr;
+                    }
+                }
             }
         }
     }
@@ -1925,7 +1959,14 @@ impl Renderer {
                     if d.index_count == 0
                         || d.layer == RenderLayer::Sky
                         || d.layer == RenderLayer::Transparent
+                        || d.lod == LodClass::Far
                         || (6..=10).contains(&d.transform_slot)
+                    {
+                        continue;
+                    }
+                    if let Some(want_green) = d.start_clock_lamp
+                        && (!self.start_clock_state.active
+                            || self.start_clock_state.green_light != want_green)
                     {
                         continue;
                     }
@@ -2041,13 +2082,22 @@ impl Renderer {
             let mut m_layer: Option<RenderLayer> = None;
             let mut m_tex: Option<usize> = None;
             for d in &self.draws {
-                // Skip player's own cabin/wheels/crew/mirror so rear lens has an unobstructed view.
+                // Skip player's own cabin/wheels/crew/mirror (both dynamic & static) and coarse
+                // `LodClass::Far` (>550 m) terrain so the 420 m-capped rear lens stays clean.
                 if d.index_count == 0
                     || d.layer == RenderLayer::Transparent
+                    || d.lod == LodClass::Far
                     || d.crew_role.is_some()
                     || d.is_rearview_mirror
+                    || d.is_player_car
                     || (1..=5).contains(&d.transform_slot)
                     || d.transform_slot >= STEERING_WHEEL_SLOT
+                {
+                    continue;
+                }
+                if let Some(want_green) = d.start_clock_lamp
+                    && (!self.start_clock_state.active
+                        || self.start_clock_state.green_light != want_green)
                 {
                     continue;
                 }
@@ -2064,6 +2114,12 @@ impl Renderer {
                     }
                     let dist_sq = aabb_distance_sq(mirror_cam.eye, d.bounds_min, d.bounds_max);
                     if dist_sq > 420.0 * 420.0 {
+                        continue;
+                    }
+                    if self.culling_enabled
+                        && d.max_draw_dist > 0.0
+                        && dist_sq > d.max_draw_dist * d.max_draw_dist
+                    {
                         continue;
                     }
                 }
@@ -2130,9 +2186,39 @@ impl Renderer {
 
             let mut cur_layer: Option<RenderLayer> = None;
             let mut cur_tex_set: Option<usize> = None;
+            let mut flushed_opaque_dynamic = false;
 
             for d in &self.draws {
+                if !flushed_opaque_dynamic && d.layer == RenderLayer::Transparent {
+                    // 2a-2c. Flush opaque/cutout START_CLOCK, dynamic tumbling props, and road
+                    // skidmarks BEFORE RenderLayer::Transparent so foreground car glass & ghost car
+                    // blend over them instead of being overwritten.
+                    self.live_world_renderer.draw_start_clock(
+                        &mut pass,
+                        &self.cutout_pipeline,
+                        &self.frame_bind_group,
+                    );
+                    self.live_world_renderer.draw_dynamic_props(
+                        &mut pass,
+                        &self.opaque_pipeline,
+                        &self.frame_bind_group,
+                        &self.tex_set_bind_groups[self.white_tex_set_idx],
+                    );
+                    self.effects_renderer
+                        .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
+                    pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                    pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    cur_layer = None;
+                    cur_tex_set = None;
+                    flushed_opaque_dynamic = true;
+                }
                 if d.index_count == 0 {
+                    continue;
+                }
+                if let Some(want_green) = d.start_clock_lamp
+                    && (!self.start_clock_state.active
+                        || self.start_clock_state.green_light != want_green)
+                {
                     continue;
                 }
                 if let Some(pid) = d.source_prop_id
@@ -2209,24 +2295,23 @@ impl Renderer {
                 stats.main_tris_submitted += u64::from(d.index_count / 3);
             }
 
-            // 2a. 3D Stage-Start Digital Countdown Clock (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`).
-            self.live_world_renderer.draw_start_clock(
-                &mut pass,
-                &self.cutout_pipeline,
-                &self.frame_bind_group,
-            );
+            if !flushed_opaque_dynamic {
+                self.live_world_renderer.draw_start_clock(
+                    &mut pass,
+                    &self.cutout_pipeline,
+                    &self.frame_bind_group,
+                );
+                self.live_world_renderer.draw_dynamic_props(
+                    &mut pass,
+                    &self.opaque_pipeline,
+                    &self.frame_bind_group,
+                    &self.tex_set_bind_groups[self.white_tex_set_idx],
+                );
+                self.effects_renderer
+                    .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
+            }
 
-            // 2b. Live 6-DOF tumbling breakable trackside props (fences, poles, markers).
-            self.live_world_renderer.draw_dynamic_props(
-                &mut pass,
-                &self.opaque_pipeline,
-                &self.frame_bind_group,
-                &self.tex_set_bind_groups[self.white_tex_set_idx],
-            );
-
-            // 3. Dynamic tyre skidmarks, wheel-spray particles, 3D precipitation, and car light flares.
-            self.effects_renderer
-                .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
+            // 3. Translucent wheel-spray particles, 3D precipitation, and additive car light flares.
             self.effects_renderer
                 .draw_particles(&mut pass, &self.shadow_frame_bind_group);
             self.effects_renderer

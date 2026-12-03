@@ -91,8 +91,8 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
         forward: spawn_fwd,
     };
 
-    // Load textures lazily on demand and deduplicate by lowercased basename.
-    let mut tex_slots: HashMap<String, usize> = HashMap::new();
+    // Load textures lazily on demand and deduplicate by lowercased basename (`None` caches misses).
+    let mut tex_slots: HashMap<String, Option<usize>> = HashMap::new();
     let mut tex_total = 0usize;
     let mut tex_resolved = 0usize;
 
@@ -103,16 +103,16 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                 return None;
             }
             if let Some(&slot) = tex_slots.get(&key) {
-                return Some(slot);
+                return slot;
             }
             tex_total += 1;
             if let Some(asset) = decode_btb_texture(tex_zip, &key) {
                 let slot = scene.push_texture(asset);
-                tex_slots.insert(key, slot);
+                tex_slots.insert(key, Some(slot));
                 tex_resolved += 1;
                 Some(slot)
             } else {
-                tex_slots.insert(key, 0);
+                tex_slots.insert(key, None);
                 None
             }
         };
@@ -437,40 +437,118 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
         let center = (batch.min_pos + batch.max_pos) * 0.5;
         scene.vertices.extend_from_slice(&batch.verts);
         scene.indices.extend_from_slice(&batch.indices);
-        scene.draws.push(DrawSurface {
-            layer: batch.layer,
-            lod: batch.lod,
-            bounds_center: center,
-            bounds_min: batch.min_pos,
-            bounds_max: batch.max_pos,
-            max_draw_dist: batch.max_draw_dist,
-            vertex_offset: vbase,
-            first_index: ibase,
-            index_count: icount,
-            tex0: batch.tex0,
-            tex1: batch.tex1,
-            tex2: batch.tex2,
-            tex3: batch.tex3,
-            has_second_tex: batch.has_second_tex,
-            vert_lerp_blend: batch.has_second_tex,
-            btb_shader_mode: batch.btb_shader_mode,
-            specular_color: batch.specular_color,
-            alpha_cutout: batch.alpha_cutout,
-            // `BTB_Diffuse.fx` `Transparent` Pass1 writes depth at `AlphaRef = 200/255`; using
-            // `0.55` for single-pass foliage cutouts cleanly removes pale alpha-fringe halos.
-            alpha_ref: 0.55,
-            lit: false,
-            is_sky: false,
-            emissive_boost: 0.0,
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            shininess: batch.specular_power,
-            transform_slot: 0,
-            light_switch: None,
-            detachable_panel: None,
-            crew_role: None,
-            is_rearview_mirror: false,
-            source_prop_id: batch.source_prop_id,
-        });
+        if batch.alpha_cutout {
+            // Exact two-pass `BTB_Diffuse.fx` `technique Transparent` parity:
+            // Pass 1 writes depth for opaque cores (`AlphaRef = 200/255`), and Pass 2 alpha-blends
+            // soft-alpha road decals (`Skidmark01.dds`, `marcas_ruedas2.dds`, `piedrecitas.dds`)
+            // and leaf fringes (`alpha < 200/255`) with `depth_compare = Greater` (no double-blend).
+            scene.draws.push(DrawSurface {
+                layer: RenderLayer::Cutout,
+                lod: batch.lod,
+                bounds_center: center,
+                bounds_min: batch.min_pos,
+                bounds_max: batch.max_pos,
+                max_draw_dist: batch.max_draw_dist,
+                vertex_offset: vbase,
+                first_index: ibase,
+                index_count: icount,
+                tex0: batch.tex0,
+                tex1: batch.tex1,
+                tex2: batch.tex2,
+                tex3: batch.tex3,
+                has_second_tex: batch.has_second_tex,
+                vert_lerp_blend: batch.has_second_tex,
+                btb_shader_mode: batch.btb_shader_mode,
+                specular_color: batch.specular_color,
+                alpha_cutout: true,
+                alpha_ref: 200.0 / 255.0,
+                lit: false,
+                is_sky: false,
+                emissive_boost: 0.0,
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                shininess: batch.specular_power,
+                transform_slot: 0,
+                light_switch: None,
+                detachable_panel: None,
+                crew_role: None,
+                is_rearview_mirror: false,
+                is_player_car: false,
+                start_clock_lamp: None,
+                animated_char_idx: None,
+                source_prop_id: batch.source_prop_id,
+            });
+            scene.draws.push(DrawSurface {
+                layer: RenderLayer::Transparent,
+                lod: batch.lod,
+                bounds_center: center,
+                bounds_min: batch.min_pos,
+                bounds_max: batch.max_pos,
+                max_draw_dist: batch.max_draw_dist,
+                vertex_offset: vbase,
+                first_index: ibase,
+                index_count: icount,
+                tex0: batch.tex0,
+                tex1: batch.tex1,
+                tex2: batch.tex2,
+                tex3: batch.tex3,
+                has_second_tex: batch.has_second_tex,
+                vert_lerp_blend: batch.has_second_tex,
+                btb_shader_mode: batch.btb_shader_mode,
+                specular_color: batch.specular_color,
+                alpha_cutout: false,
+                alpha_ref: 0.0,
+                lit: false,
+                is_sky: false,
+                emissive_boost: 0.0,
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                shininess: batch.specular_power,
+                transform_slot: 0,
+                light_switch: None,
+                detachable_panel: None,
+                crew_role: None,
+                is_rearview_mirror: false,
+                is_player_car: false,
+                start_clock_lamp: None,
+                animated_char_idx: None,
+                source_prop_id: batch.source_prop_id,
+            });
+        } else {
+            scene.draws.push(DrawSurface {
+                layer: batch.layer,
+                lod: batch.lod,
+                bounds_center: center,
+                bounds_min: batch.min_pos,
+                bounds_max: batch.max_pos,
+                max_draw_dist: batch.max_draw_dist,
+                vertex_offset: vbase,
+                first_index: ibase,
+                index_count: icount,
+                tex0: batch.tex0,
+                tex1: batch.tex1,
+                tex2: batch.tex2,
+                tex3: batch.tex3,
+                has_second_tex: batch.has_second_tex,
+                vert_lerp_blend: batch.has_second_tex,
+                btb_shader_mode: batch.btb_shader_mode,
+                specular_color: batch.specular_color,
+                alpha_cutout: false,
+                alpha_ref: 0.0,
+                lit: false,
+                is_sky: false,
+                emissive_boost: 0.0,
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                shininess: batch.specular_power,
+                transform_slot: 0,
+                light_switch: None,
+                detachable_panel: None,
+                crew_role: None,
+                is_rearview_mirror: false,
+                is_player_car: false,
+                start_clock_lamp: None,
+                animated_char_idx: None,
+                source_prop_id: batch.source_prop_id,
+            });
+        }
     }
 
     scene.stage_textures_total = tex_total;

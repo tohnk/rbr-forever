@@ -411,6 +411,22 @@ impl CarIniData {
                 let Some(kind) = classify_light_point_name(&part_lower) else {
                     continue;
                 };
+                // Skip disabled optional night-stage extra lightpods (`Active = false`, e.g.
+                // `Point_light_bon1..4` / `Point_light1..4_{lf,rf}`) whose meshes are hidden;
+                // keep standard headlights/taillights/brake/reverse lamps even when daylight
+                // `*_settings.ini` defaults them to `Active = false`.
+                let is_extra_lightpod = kind == CarLightKind::Headlight
+                    && (part_lower.contains("bon")
+                        || part_lower.contains("extra")
+                        || part_lower.contains("ramp")
+                        || part_lower.contains("pod")
+                        || part_lower.starts_with("point_light1")
+                        || part_lower.starts_with("point_light2")
+                        || part_lower.starts_with("point_light3")
+                        || part_lower.starts_with("point_light4"));
+                if is_extra_lightpod && sec.get_bool("Active") == Some(false) {
+                    continue;
+                }
                 let r = sec.get_f32("Red").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
                 let g = sec.get_f32("Green").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
                 let b = sec.get_f32("Blue").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
@@ -534,7 +550,11 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         let lower = sec.name.to_ascii_lowercase();
         if lower.starts_with("point_light") {
             if let Some(pos) = sec.get_vec3("Pos") {
-                let normal = sec.get_vec3("Normal").unwrap_or([0.0, 0.0, 1.0]);
+                let default_normal = match classify_light_point_name(&lower) {
+                    Some(CarLightKind::Headlight) => [0.0, 0.0, -1.0],
+                    _ => [0.0, 0.0, 1.0],
+                };
+                let normal = sec.get_vec3("Normal").unwrap_or(default_normal);
                 light_points.insert(lower, CarPointDef { pos, normal });
             }
             continue;
@@ -932,6 +952,51 @@ impl TextureFilenameMap {
     pub fn parse_bytes(bytes: &[u8]) -> Self {
         let text = decode_latin1(bytes);
         Self::parse_str(&text)
+    }
+
+    /// Parses binary RSF `Maps/TextureFilenameMap.dat` (little-endian `u32` pair count followed
+    /// by `count` pairs of NUL-terminated Latin-1 `(orig, target)` paths).
+    #[must_use]
+    pub fn parse_dat_bytes(bytes: &[u8]) -> Self {
+        let mut mappings = BTreeMap::new();
+        if bytes.len() < 4 {
+            return Self { mappings };
+        }
+        let pair_count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let mut cursor = 4usize;
+        let read_cstr = |buf: &[u8], pos: &mut usize| -> Option<String> {
+            if *pos >= buf.len() {
+                return None;
+            }
+            let rel_end = buf[*pos..].iter().position(|&b| b == 0)?;
+            let s = decode_latin1(&buf[*pos..*pos + rel_end]);
+            *pos += rel_end + 1;
+            Some(s)
+        };
+        for _ in 0..pair_count {
+            let Some(orig) = read_cstr(bytes, &mut cursor) else {
+                break;
+            };
+            let Some(target) = read_cstr(bytes, &mut cursor) else {
+                break;
+            };
+            let key = normalize_rel_path(orig.trim());
+            let val = normalize_rel_path(target.trim());
+            if !key.is_empty() && !val.is_empty() {
+                mappings.insert(key, val);
+            }
+        }
+        Self { mappings }
+    }
+
+    /// Merges entries from `other` into `self` (overwriting matching keys).
+    pub fn extend(&mut self, other: Self) {
+        self.mappings.extend(other.mappings);
+    }
+
+    /// Iterates over all `(normalized_key, normalized_target)` entries.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.mappings.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     #[must_use]

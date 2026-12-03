@@ -364,9 +364,10 @@ fn eval_one_headlight(
     let beam_col = frame.headlight_color.rgb * (intensity * cone * atten);
 
     // Forward specular glint on wet asphalt/gravel road ahead (`HedgeHog3D.dll!0x10018670`).
-    let hl_h = normalize(l_dir + v);
+    let hl_h_raw = l_dir + v;
+    let hl_h = select(world_n, normalize(hl_h_raw), dot(hl_h_raw, hl_h_raw) > 1e-8);
     let hl_spec_pow = mix(20.0, 68.0, wetness);
-    let hl_spec = pow(max(dot(world_n, hl_h), 0.0), hl_spec_pow)
+    let hl_spec = pow(clamp(dot(world_n, hl_h), 0.0, 1.0), hl_spec_pow)
         * (0.08 + wetness * 0.55)
         * smoothstep(0.65, 0.96, world_n.y);
 
@@ -440,6 +441,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
+    // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): the offscreen mirror RTT is already
+    // shaded, shadowed, night-adapted, fogged, and tonemapped, so output it directly with subtle
+    // cool anti-glare tint (matching `mirror.rs` virtual overlay) instead of double-shading it.
+    if (draw.extra.x > 1.5) {
+        let tinted = s0.rgb * vec3<f32>(0.94, 0.97, 1.0);
+        return vec4<f32>(tinted, 1.0);
+    }
+
     let btb_mode = u32(draw.extra.w + 0.5);
     if (btb_mode == 4u) {
         // BTB_DiffuseMultiplyAdd.fx / BTB_DiffuseMultiplyAddVertLerp.fx:
@@ -447,8 +456,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         surface = surface * s2.rgb + s3.rgb;
     }
 
-    let v = normalize(frame.eye_pos.xyz - in.world_pos);
-    let h = normalize(sun_l + v);
+    let to_eye = frame.eye_pos.xyz - in.world_pos;
+    let v = select(n_geom, normalize(to_eye), dot(to_eye, to_eye) > 1e-10);
+    let h_raw = sun_l + v;
+    let h = select(n_geom, normalize(h_raw), dot(h_raw, h_raw) > 1e-8);
     let wetness = clamp(frame.weather_params.x, 0.0, 1.0);
     let spec_alpha = clamp(frame.weather_params.y, 0.05, 0.85);
     let spec_gloss = clamp(frame.weather_params.z, 40.0, 128.0);
@@ -484,7 +495,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Tiered reflectivity by material gloss: matte/interior (<=20), painted body (~68), glass/chrome (>=90).
         let gloss_t = clamp((base_gloss - 18.0) / 86.0, 0.0, 1.0);
-        let ndv = max(dot(n_geom, v), 0.0);
+        let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
         let schlick = pow(1.0 - ndv, 4.5);
         let f0 = mix(0.008, 0.055, gloss_t);
         let f_edge = mix(0.035, 0.34, gloss_t);
@@ -537,7 +548,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
             let puddle = smoothstep(0.32, 0.85, p_noise);
             btb_rgb *= 1.0 - wetness * up_facing * (0.16 + 0.14 * puddle);
-            let ndv = max(dot(n_eff, v), 0.0);
+            let ndv = clamp(dot(n_eff, v), 0.0, 1.0);
             let grazing = pow(1.0 - ndv, 5.0);
             let tex_grain = clamp(dot(surface, vec3<f32>(0.299, 0.587, 0.114)) * 3.0, 0.30, 1.10);
             let fresnel_w = clamp(
@@ -559,48 +570,54 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // D3D9 baked vertex colour modulation linearized for sRGB target + directional shadow darkening
         // + energy-conserving rain-soaked darkening & subtle grazing puddle sheen (`HedgeHog3D.dll!0x100526f0`).
         let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
-        let is_sky_surf = draw.extra.x > 0.5;
-        let shadow_mod = select(
-            mix(1.0 - frame.shadow_params.z, 1.0, shadow_vis),
-            1.0,
-            is_sky_surf,
-        );
-        // Dim pre-lit terrain under overcast/storm skies and dusk/night so headlights illuminate dark roads.
-        let overcast_dim = select(
-            (1.0 - frame.fog_params.z * 0.16) * day_scale,
-            (1.0 - frame.fog_params.z * 0.20) * (day_scale * 0.72),
-            is_sky_surf,
-        );
-        var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
-        if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
-            let up_facing = smoothstep(0.72, 0.97, n_geom.y);
-            // Keep grass/moss verges matte & darker when rain-soaked rather than shiny mirrors.
-            let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
-            let wet_mask = 1.0 - greenness * 0.88;
-            let p_noise = 0.5
-                + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
-                + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
-            let puddle = smoothstep(0.32, 0.85, p_noise);
-            // Rain-soaked asphalt & gravel darkens porous diffuse albedo while preserving grain contrast.
-            stage_rgb *= 1.0 - wetness * up_facing * (0.18 + 0.14 * puddle);
-            let ndv = max(dot(n_geom, v), 0.0);
-            let grazing = pow(1.0 - ndv, 5.0);
-            let tex_grain = clamp(dot(surface, vec3<f32>(0.299, 0.587, 0.114)) * 3.0, 0.30, 1.10);
-            let fresnel_w = clamp(
-                (0.008 + 0.12 * grazing) * wetness * up_facing * wet_mask
-                    * (0.25 + 0.75 * puddle) * (0.55 + 0.45 * tex_grain) * (0.75 + terr_refl * 1.8),
-                0.0,
-                0.22,
+        if (draw.spec_color.w > 0.0) {
+            // Self-illuminated unlit LED / launch lamp (`START_CLOCK` digits & red/green lamps,
+            // `HedgeHog3D.dll!0x100706c0`): bypass shadow/overcast/night darkening so LEDs stay bright.
+            lit_rgb = surface * vcol_lin * draw.spec_color.w;
+        } else {
+            let is_sky_surf = draw.extra.x > 0.5;
+            let shadow_mod = select(
+                mix(1.0 - frame.shadow_params.z, 1.0, shadow_vis),
+                1.0,
+                is_sky_surf,
             );
-            let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss)
-                * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
-            stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
-                + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
+            // Dim pre-lit terrain under overcast/storm skies and dusk/night so headlights illuminate dark roads.
+            let overcast_dim = select(
+                (1.0 - frame.fog_params.z * 0.16) * day_scale,
+                (1.0 - frame.fog_params.z * 0.20) * (day_scale * 0.72),
+                is_sky_surf,
+            );
+            var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
+            if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
+                let up_facing = smoothstep(0.72, 0.97, n_geom.y);
+                // Keep grass/moss verges matte & darker when rain-soaked rather than shiny mirrors.
+                let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
+                let wet_mask = 1.0 - greenness * 0.88;
+                let p_noise = 0.5
+                    + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
+                    + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
+                let puddle = smoothstep(0.32, 0.85, p_noise);
+                // Rain-soaked asphalt & gravel darkens porous diffuse albedo while preserving grain contrast.
+                stage_rgb *= 1.0 - wetness * up_facing * (0.18 + 0.14 * puddle);
+                let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
+                let grazing = pow(1.0 - ndv, 5.0);
+                let tex_grain = clamp(dot(surface, vec3<f32>(0.299, 0.587, 0.114)) * 3.0, 0.30, 1.10);
+                let fresnel_w = clamp(
+                    (0.008 + 0.12 * grazing) * wetness * up_facing * wet_mask
+                        * (0.25 + 0.75 * puddle) * (0.55 + 0.45 * tex_grain) * (0.75 + terr_refl * 1.8),
+                    0.0,
+                    0.22,
+                );
+                let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss)
+                    * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
+                stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
+                    + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
+            }
+            if (!is_sky_surf) {
+                stage_rgb += evaluate_headlights(in.world_pos, n_geom, v, surface * vcol_lin, wetness);
+            }
+            lit_rgb = stage_rgb;
         }
-        if (!is_sky_surf) {
-            stage_rgb += evaluate_headlights(in.world_pos, n_geom, v, surface * vcol_lin, wetness);
-        }
-        lit_rgb = stage_rgb;
     }
 
     // Distance atmospheric fog (`Maps/TrackSettings*.ini`: FogStart/FogEnd/FogRed/Green/Blue).

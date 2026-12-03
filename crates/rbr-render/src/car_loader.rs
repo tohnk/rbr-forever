@@ -100,6 +100,14 @@ pub fn load_car_into_scene(
             .meshes
             .iter()
             .any(|m| m.name.eq_ignore_ascii_case("e_wiper_r")),
+        interior_mirror: car_scene.meshes.iter().any(|m| {
+            let low = m.name.to_ascii_lowercase();
+            low.starts_with("e_")
+                && (low.contains("mirror_intglass")
+                    || low.contains("mirrorglass_int")
+                    || low == "e_room_mirror"
+                    || low == "e_roommirror")
+        }),
     };
 
     // Index car textures (`[TSDefault]` livery aliases, `Cars/<car>/Textures/`, `Cars/Textures/`, `Textures/`).
@@ -382,7 +390,12 @@ pub fn load_car_into_scene(
         } else {
             0.0
         };
+        let is_wing_mirror = mesh_low.contains("_lf")
+            || mesh_low.contains("_rf")
+            || mesh_low.ends_with("_l")
+            || mesh_low.ends_with("_r");
         let is_rearview_mirror = !opts.as_ghost
+            && !is_wing_mirror
             && (mesh_low.contains("mirror_intglass")
                 || mesh_low.contains("mirrorglass_int")
                 || mesh_low == "i_mirror_int");
@@ -391,24 +404,45 @@ pub fn load_car_into_scene(
                 || mesh_low.contains("windscreen")
                 || mesh_low.contains("glass"));
 
-        if is_rearview_mirror {
+        // Car-local transform (`local_shift * world_arr`) used for interior rearview mirror anchor
+        // so both `dynamic_car == true` and `dynamic_car == false` store car-local coordinates
+        // (never double-transforming by `car_to_world_static` inside `compute_rearview_camera`).
+        let car_local_mat = local_shift * Mat4::from_cols_array_2d(world_arr);
+        let record_mirror_anchor = |indices: &[u16], scene: &mut SceneData| {
             let mut sum = Vec3::ZERO;
             let mut cnt = 0u32;
-            for p in &mesh.positions {
-                let wp = mesh_mat.transform_point3(Vec3::from(*p));
-                if wp.is_finite() {
-                    sum += wp;
-                    cnt += 1;
+            for &idx in indices {
+                if let Some(&p) = mesh.positions.get(idx as usize) {
+                    let lp = car_local_mat.transform_point3(Vec3::from(p));
+                    if lp.is_finite() {
+                        sum += lp;
+                        cnt += 1;
+                    }
                 }
             }
             if cnt > 0 {
                 scene.car_crew_anchors.interior_mirror_pos = Some(sum / cnt as f32);
             }
+        };
+
+        if is_rearview_mirror {
+            let all_idx: Vec<u16> = (0..mesh.positions.len()).map(|i| i as u16).collect();
+            record_mirror_anchor(&all_idx, scene);
         }
 
         if mesh.face_blocks.is_empty() {
-            let ibase = scene.indices.len() as u32;
-            push_indices(&mut scene.indices, &mesh.indices, flip_winding);
+            let (draw_vbase, ibase, index_count) = if is_rearview_mirror {
+                push_remapped_mirror_slice(
+                    scene,
+                    vbase,
+                    &mesh.indices,
+                    flip_winding,
+                )
+            } else {
+                let ib = scene.indices.len() as u32;
+                push_indices(&mut scene.indices, &mesh.indices, flip_winding);
+                (vbase, ib, (mesh.indices.len() / 3 * 3) as u32)
+            };
             scene.draws.push(DrawSurface {
                 layer: if is_window_mesh {
                     RenderLayer::Transparent
@@ -420,9 +454,9 @@ pub fn load_car_into_scene(
                 bounds_min: Vec3::splat(f32::INFINITY),
                 bounds_max: Vec3::splat(f32::NEG_INFINITY),
                 max_draw_dist: 0.0,
-                vertex_offset: vbase,
+                vertex_offset: draw_vbase,
                 first_index: ibase,
-                index_count: (mesh.indices.len() / 3 * 3) as u32,
+                index_count,
                 tex0: 0,
                 tex1: None,
                 tex2: None,
@@ -447,6 +481,9 @@ pub fn load_car_into_scene(
                 detachable_panel,
                 crew_role: None,
                 is_rearview_mirror,
+                is_player_car: !opts.as_ghost,
+                start_clock_lamp: None,
+                animated_char_idx: None,
                 source_prop_id: None,
             });
             continue;
@@ -498,7 +535,11 @@ pub fn load_car_into_scene(
 
             let is_mirror_fb = is_rearview_mirror
                 || (!opts.as_ghost
+                    && !is_wing_mirror
                     && (mat_name_low.contains("mirror_int") || mat_name_low.contains("mirrorglass")));
+            if is_mirror_fb && scene.car_crew_anchors.interior_mirror_pos.is_none() {
+                record_mirror_anchor(&mesh.indices[start..start + count], scene);
+            }
             let is_glass = !is_mirror_fb
                 && (is_window_mesh
                     || ini_shader.contains("glass")
@@ -524,12 +565,22 @@ pub fn load_car_into_scene(
                 1.0
             };
 
-            let ibase = scene.indices.len() as u32;
-            push_indices(
-                &mut scene.indices,
-                &mesh.indices[start..start + count],
-                flip_winding,
-            );
+            let (draw_vbase, ibase, index_count) = if is_mirror_fb {
+                push_remapped_mirror_slice(
+                    scene,
+                    vbase,
+                    &mesh.indices[start..start + count],
+                    flip_winding,
+                )
+            } else {
+                let ib = scene.indices.len() as u32;
+                push_indices(
+                    &mut scene.indices,
+                    &mesh.indices[start..start + count],
+                    flip_winding,
+                );
+                (vbase, ib, count as u32)
+            };
 
             scene.draws.push(DrawSurface {
                 layer: if opts.as_ghost {
@@ -542,9 +593,9 @@ pub fn load_car_into_scene(
                 bounds_min: Vec3::splat(f32::INFINITY),
                 bounds_max: Vec3::splat(f32::NEG_INFINITY),
                 max_draw_dist: 0.0,
-                vertex_offset: vbase,
+                vertex_offset: draw_vbase,
                 first_index: ibase,
-                index_count: count as u32,
+                index_count,
                 tex0: if opts.as_ghost { 0 } else { resolved.tex0 },
                 tex1: None,
                 tex2: None,
@@ -609,6 +660,9 @@ pub fn load_car_into_scene(
                 detachable_panel,
                 crew_role: None,
                 is_rearview_mirror: is_mirror_fb,
+                is_player_car: !opts.as_ghost,
+                start_clock_lamp: None,
+                animated_char_idx: None,
                 source_prop_id: None,
             });
         }
@@ -742,11 +796,102 @@ fn resolve_mesh_light_switch(
     None
 }
 
+/// Emits a dedicated vertex/index slice for a 3D rearview mirror glass surface whose `uv0`
+/// atlas sub-rect is normalized to `[0, 1]^2` and horizontally flipped (`1.0 - u`) so the full
+/// offscreen rearview-mirror RTT fills the physical glass with authentic mirror orientation.
+fn push_remapped_mirror_slice(
+    scene: &mut SceneData,
+    src_vbase: u32,
+    indices: &[u16],
+    flip_winding: bool,
+) -> (u32, u32, u32) {
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for &idx in indices {
+        if let Some(v) = scene.vertices.get((src_vbase + u32::from(idx)) as usize) {
+            if v.uv0[0].is_finite() && v.uv0[1].is_finite() {
+                min_u = min_u.min(v.uv0[0]);
+                max_u = max_u.max(v.uv0[0]);
+                min_v = min_v.min(v.uv0[1]);
+                max_v = max_v.max(v.uv0[1]);
+            }
+            if v.position[0].is_finite() && v.position[1].is_finite() {
+                min_x = min_x.min(v.position[0]);
+                max_x = max_x.max(v.position[0]);
+                min_y = min_y.min(v.position[1]);
+                max_y = max_y.max(v.position[1]);
+            }
+        }
+    }
+    let span_u = max_u - min_u;
+    let span_v = max_v - min_v;
+    let use_uv = span_u.is_finite() && span_v.is_finite() && span_u > 1e-4 && span_v > 1e-4;
+    let span_x = (max_x - min_x).max(1e-4);
+    let span_y = (max_y - min_y).max(1e-4);
+
+    let new_vbase = scene.vertices.len() as u32;
+    let ibase = scene.indices.len() as u32;
+    let mut remap: BTreeMap<u16, u32> = BTreeMap::new();
+    let tri_count = indices.len() / 3;
+    scene.indices.reserve(tri_count * 3);
+
+    for tri in indices.as_chunks::<3>().0 {
+        let ordered = if flip_winding {
+            [tri[0], tri[2], tri[1]]
+        } else {
+            [tri[0], tri[1], tri[2]]
+        };
+        for orig_idx in ordered {
+            let local_idx = *remap.entry(orig_idx).or_insert_with(|| {
+                let mut v = scene
+                    .vertices
+                    .get((src_vbase + u32::from(orig_idx)) as usize)
+                    .copied()
+                    .unwrap_or(GpuVertex {
+                        position: [0.0; 3],
+                        normal: [0.0, 1.0, 0.0],
+                        color: [1.0; 4],
+                        uv0: [0.5, 0.5],
+                        uv1: [0.5, 0.5],
+                    });
+                let (u_norm, v_norm) = if use_uv {
+                    (
+                        ((v.uv0[0] - min_u) / span_u).clamp(0.0, 1.0),
+                        ((v.uv0[1] - min_v) / span_v).clamp(0.0, 1.0),
+                    )
+                } else {
+                    (
+                        ((v.position[0] - min_x) / span_x).clamp(0.0, 1.0),
+                        (1.0 - (v.position[1] - min_y) / span_y).clamp(0.0, 1.0),
+                    )
+                };
+                // Horizontally flip RTT (`1.0 - u`) to match a real mirror reflection.
+                v.uv0 = [1.0 - u_norm, v_norm];
+                v.uv1 = v.uv0;
+                let dst = (scene.vertices.len() as u32) - new_vbase;
+                scene.vertices.push(v);
+                dst
+            });
+            scene.indices.push(local_idx);
+        }
+    }
+
+    (new_vbase, ibase, (tri_count * 3) as u32)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExteriorPartPresence {
     steering_wheel: bool,
     wiper_l: bool,
     wiper_r: bool,
+    interior_mirror: bool,
 }
 
 fn should_draw_exterior_mesh(
@@ -758,11 +903,12 @@ fn should_draw_exterior_mesh(
     ext_parts: ExteriorPartPresence,
 ) -> bool {
     let low = mesh.name.to_ascii_lowercase();
-    // Allow interior fallbacks when a car lacks exterior steering wheel or wiper meshes.
+    // Allow interior fallbacks when a car lacks exterior steering wheel, wiper, or interior mirror.
     if !as_ghost
         && ((low == "i_steeringwheel" && !ext_parts.steering_wheel)
             || (low == "i_wiper_l" && !ext_parts.wiper_l)
-            || (low == "i_wiper_r" && !ext_parts.wiper_r))
+            || (low == "i_wiper_r" && !ext_parts.wiper_r)
+            || (low == "i_mirror_int" && !ext_parts.interior_mirror))
     {
         return true;
     }
@@ -777,6 +923,29 @@ fn should_draw_exterior_mesh(
         || low.contains("premove")
     {
         return false;
+    }
+    // Retail `HedgeHog3D.dll!0x1001fc70` + `0x10005bc0` + `0x10068e30`: `CGeomObjectCarSwitched`
+    // starts hidden (`is_visible = 0`) and only turns on when `SwitchBox` matches `Predicate`
+    // (`"on"` or `"off"`). Sections with `Switch = true` and `Predicate = NotUsed` (1,307 across
+    // shipped RSF cars: disabled static crew, lightpods, plates, `_lit` lamps) or unknown switch
+    // boxes must stay hidden — evaluated BEFORE `_lit` fallback so disabled `_lit` meshes never glow.
+    if let Some(ini) = car_ini
+        && let Some(sec) = ini.section(&mesh.name)
+        && sec.get_bool("Switch") == Some(true)
+    {
+        let pred = sec.get_unquoted("Predicate").unwrap_or("").trim();
+        let sb = sec.get_unquoted("SwitchBox").unwrap_or("").trim();
+        let pred_valid = pred.eq_ignore_ascii_case("on") || pred.eq_ignore_ascii_case("off");
+        if !pred_valid || sb.is_empty() || low.contains("extralight") {
+            return false;
+        }
+        let is_known_light = parsed_car_ini
+            .and_then(|c| c.light_switches.get(&low))
+            .is_some();
+        let is_cold_brakedisc = low.contains("brakedisc") && pred.eq_ignore_ascii_case("off");
+        if !is_known_light && !is_cold_brakedisc {
+            return false;
+        }
     }
     // Keep `_lit` light meshes for live SwitchBox lighting (skip on ghost & hot brakedisc overlays).
     if low.ends_with("_lit") {
@@ -793,14 +962,6 @@ fn should_draw_exterior_mesh(
         return false;
     }
     if low.contains("wheel_snow") && tyre != TyreKind::Snow {
-        return false;
-    }
-    // Skip night-stage optional extra lightpods `e_extralight*`.
-    if let Some(ini) = car_ini
-        && let Some(sec) = ini.section(&mesh.name)
-        && sec.get_bool("Switch") == Some(true)
-        && low.contains("extralight")
-    {
         return false;
     }
     true

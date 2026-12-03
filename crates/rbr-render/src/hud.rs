@@ -786,6 +786,14 @@ impl HudRenderer {
     }
 }
 
+fn finite_clamp(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
 fn srgb(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
     let to_lin = |c: u8| (f32::from(c) / 255.0).powf(2.2);
     [to_lin(r), to_lin(g), to_lin(b), a]
@@ -805,7 +813,9 @@ impl HudBatch<'_> {
 
     fn push_quad(&mut self, rect: [f32; 4], uv0: [f32; 2], uv1: [f32; 2], color: [f32; 4]) {
         let [x, y, w, h] = rect;
-        if self.verts.len() / 4 >= MAX_HUD_QUAD_CAPACITY || w <= 0.0 || h <= 0.0 {
+        if self.verts.len() / 4 >= MAX_HUD_QUAD_CAPACITY
+            || !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+        {
             return;
         }
         let base = self.verts.len() as u32;
@@ -916,16 +926,17 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, s: f32) {
     let bar_w = w - 24.0 * s;
     let bar_h = 7.0 * s;
     b.rect(bar_x, bar_y, bar_w, bar_h, srgb(255, 255, 255, 0.14));
-    let fill = hud.progress_01.clamp(0.0, 1.0);
+    let fill = finite_clamp(hud.progress_01, 0.0, 1.0, 0.0);
     b.rect(bar_x, bar_y, bar_w * fill, bar_h, srgb(245, 166, 35, 0.95));
     // Car marker pip on progress bar
-    let pip_x = (bar_x + bar_w * fill - 2.0 * s).clamp(bar_x, bar_x + bar_w - 4.0 * s);
+    let pip_x = (bar_x + bar_w * fill - 2.0 * s).clamp(bar_x, (bar_x + bar_w - 4.0 * s).max(bar_x));
     b.rect(pip_x, bar_y - 2.0 * s, 4.0 * s, bar_h + 4.0 * s, srgb(255, 255, 255, 1.0));
 
-    let rem_txt = if hud.distance_remaining_m >= 1000.0 {
-        format!("{:.2} KM LEFT", hud.distance_remaining_m / 1000.0)
+    let rem_m = finite_clamp(hud.distance_remaining_m, 0.0, 999_999.0, 0.0);
+    let rem_txt = if rem_m >= 1000.0 {
+        format!("{:.2} KM LEFT", rem_m / 1000.0)
     } else {
-        format!("{:.0} M LEFT", hud.distance_remaining_m)
+        format!("{:.0} M LEFT", rem_m)
     };
     let pct_txt = format!("{:3.0}%", fill * 100.0);
     b.text(bar_x, y + 75.0 * s, &rem_txt, 1.3 * s, text_dim);
@@ -985,9 +996,10 @@ fn draw_pacenote_card(
     let label: String = pn.label.chars().take(24).collect();
     b.text_shadow(tx, y + 14.0 * s, &label, 2.15 * s, srgb(250, 252, 255, 1.0));
 
+    let dist_ahead = finite_clamp(pn.distance_ahead_m, 0.0, 9999.0, 0.0);
     let dist_line = match pn.next_gap_m {
-        Some(gap) => format!("IN {:3.0}M   NEXT {gap}M", pn.distance_ahead_m),
-        None => format!("IN {:3.0}M", pn.distance_ahead_m),
+        Some(gap) => format!("IN {:3.0}M   NEXT {gap}M", dist_ahead),
+        None => format!("IN {:3.0}M", dist_ahead),
     };
     b.text(tx, y + 46.0 * s, &dist_line, 1.65 * s, srgb(255, 212, 96, 0.98));
 }
@@ -1032,7 +1044,12 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
     // Subtle LCD screen inner frame
     b.rect(ox + 4.0 * s, oy + 4.0 * s, panel_w - 8.0 * s, dash_h - 6.0 * s, srgb(14, 21, 30, 0.72));
 
-    let rpm_ratio = (hud.engine_rpm / hud.redline_rpm.max(1000.0)).clamp(0.0, 1.05);
+    let rpm_ratio = finite_clamp(
+        hud.engine_rpm / finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0),
+        0.0,
+        1.05,
+        0.0,
+    );
 
     // 1. Two top shift-change LEDs (`shift_led_pos[0..2]`)
     let shift_warn = rpm_ratio >= 0.88;
@@ -1120,7 +1137,7 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
     }
 
     // 4. Turbo boost bar (`turbo_x/y`, visible segments < 450)
-    let boost = hud.turbo_boost_01.clamp(0.0, 1.0);
+    let boost = finite_clamp(hud.turbo_boost_01, 0.0, 1.0, 0.0);
     let vis_turbo: Vec<[i32; 2]> = layout
         .turbo_x
         .iter()
@@ -1177,31 +1194,35 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
     );
 
     // 6. Digital Speedometer (`speed_pos`) & Engine Temp (`engine_temp_pos`)
+    let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
     let spd_x = (map_x(layout.speed_pos[0]) - 42.0 * s).max(gx + gw + 8.0 * s);
     let spd_y = map_y(layout.speed_pos[1]) - 18.0 * s;
-    let spd_txt = format!("{:3.0}", hud.speed_kmh.max(0.0));
+    let spd_txt = format!("{:3.0}", spd_kmh);
     b.text_shadow(spd_x, spd_y, &spd_txt, 3.3 * s, srgb(248, 252, 255, 1.0));
     b.text(spd_x + 4.0 * s, spd_y - 13.0 * s, "KM/H", 1.05 * s, srgb(156, 176, 200, 0.90));
 
+    let eng_temp = finite_clamp(hud.engine_temp_c, 40.0, 140.0, 90.0);
     let tmp_x = (map_x(layout.engine_temp_pos[0]) - 40.0 * s).max(gx + gw + 10.0 * s);
     let tmp_y = map_y(layout.engine_temp_pos[1]) - 12.0 * s;
-    let tmp_col = if hud.engine_temp_c >= 108.0 {
+    let tmp_col = if eng_temp >= 108.0 {
         srgb(255, 68, 52, 1.0)
     } else {
         srgb(142, 218, 245, 0.95)
     };
     b.text(tmp_x, tmp_y - 11.0 * s, "TEMP", 1.0 * s, srgb(156, 176, 200, 0.85));
-    let tmp_txt = format!("{:3.0}C", hud.engine_temp_c.clamp(40.0, 140.0));
+    let tmp_txt = format!("{:3.0}C", eng_temp);
     b.text_shadow(tmp_x, tmp_y, &tmp_txt, 1.65 * s, tmp_col);
 
     // 7. Stage Trip Distance 1 (driven) & Distance 2 (remaining) at `dist1_pos` / `dist2_pos`
     let d1_x = map_x(layout.dist1_pos[0]) - 40.0 * s;
     let d1_y = map_y(layout.dist1_pos[1]) - 14.0 * s;
     b.text(d1_x, d1_y - 10.0 * s, "DIST", 0.95 * s, srgb(156, 176, 200, 0.85));
-    let d1_txt = format!("{:4.2}KM", (hud.distance_driven_m / 1000.0).max(0.0));
+    let dist_driven_km = finite_clamp(hud.distance_driven_m / 1000.0, 0.0, 999.99, 0.0);
+    let d1_txt = format!("{:4.2}KM", dist_driven_km);
     b.text(d1_x, d1_y, &d1_txt, 1.3 * s, srgb(228, 238, 250, 0.95));
     let d2_y = map_y(layout.dist2_pos[1]) - 14.0 * s;
-    let d2_txt = format!("-{:4.2}", (hud.distance_remaining_m / 1000.0).max(0.0));
+    let dist_rem_km = finite_clamp(hud.distance_remaining_m / 1000.0, 0.0, 999.99, 0.0);
+    let d2_txt = format!("-{:4.2}", dist_rem_km);
     b.text(d1_x, d2_y, &d2_txt, 1.3 * s, srgb(248, 200, 88, 0.95));
 
     // 8. Six authentic warning indicator lamps (`warning_pos[0..6]`)
@@ -1297,7 +1318,12 @@ fn draw_minidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         srgb(14, 21, 30, 0.68),
     );
 
-    let rpm_ratio = (hud.engine_rpm / hud.redline_rpm.max(1000.0)).clamp(0.0, 1.05);
+    let rpm_ratio = finite_clamp(
+        hud.engine_rpm / finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0),
+        0.0,
+        1.05,
+        0.0,
+    );
 
     // 1. Dual shift-change LEDs (`shift_led_pos[0..2]`)
     let shift_warn = rpm_ratio >= 0.88;
@@ -1438,16 +1464,19 @@ fn draw_minidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
     );
 
     // 4. Speedometer + label positioned from `speed_pos` / `speed_label_pos`
-    let spd_txt = format!("{:3.0}", hud.speed_kmh.max(0.0));
+    let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
+    let spd_txt = format!("{:3.0}", spd_kmh);
     let spd_w = b.text_width(&spd_txt, 3.0 * s);
-    let spd_x = (map_x(layout.speed_pos[0]) - spd_w * 0.55)
-        .clamp(ox + 8.0 * s, ox + panel_w - spd_w - 8.0 * s);
+    let spd_min_x = ox + 8.0 * s;
+    let spd_max_x = (ox + panel_w - spd_w - 8.0 * s).max(spd_min_x);
+    let spd_x = (map_x(layout.speed_pos[0]) - spd_w * 0.55).clamp(spd_min_x, spd_max_x);
     let spd_y = (map_y(layout.speed_pos[1]) - 8.0 * s)
         .clamp(oy + 24.0 * s, oy + dash_h - 32.0 * s);
     b.text_shadow(spd_x, spd_y, &spd_txt, 3.0 * s, srgb(248, 250, 255, 1.0));
     let lbl_w = b.text_width("KM/H", 1.0 * s);
-    let lbl_x = (map_x(layout.speed_label_pos[0]) - lbl_w * 0.5)
-        .clamp(ox + 8.0 * s, ox + panel_w - lbl_w - 8.0 * s);
+    let lbl_min_x = ox + 8.0 * s;
+    let lbl_max_x = (ox + panel_w - lbl_w - 8.0 * s).max(lbl_min_x);
+    let lbl_x = (map_x(layout.speed_label_pos[0]) - lbl_w * 0.5).clamp(lbl_min_x, lbl_max_x);
     let lbl_y = (map_y(layout.speed_label_pos[1]) - 11.0 * s)
         .clamp(oy + 18.0 * s, oy + dash_h - 14.0 * s);
     b.text(lbl_x, lbl_y, "KM/H", 1.0 * s, srgb(165, 180, 200, 0.9));
@@ -1491,9 +1520,9 @@ fn draw_pedal_and_steer_footer(
     let half_w = (w - 12.0 * s) * 0.46;
     let p_h = 5.0 * s;
     let pedals = [
-        (hud.throttle.clamp(0.0, 1.0), srgb(48, 218, 92, 0.96)),
-        (hud.brake.clamp(0.0, 1.0), srgb(240, 52, 42, 0.96)),
-        (hud.handbrake.clamp(0.0, 1.0), srgb(248, 178, 24, 0.96)),
+        (finite_clamp(hud.throttle, 0.0, 1.0, 0.0), srgb(48, 218, 92, 0.96)),
+        (finite_clamp(hud.brake, 0.0, 1.0, 0.0), srgb(240, 52, 42, 0.96)),
+        (finite_clamp(hud.handbrake, 0.0, 1.0, 0.0), srgb(248, 178, 24, 0.96)),
     ];
     for (idx, (val, col)) in pedals.iter().enumerate() {
         let py = y + idx as f32 * (p_h + 2.5 * s);
@@ -1507,7 +1536,7 @@ fn draw_pedal_and_steer_footer(
     let mid = sx + sw_bar * 0.5;
     b.rect(sx, y + 1.0 * s, sw_bar, 7.0 * s, srgb(255, 255, 255, 0.12));
     b.rect(mid - 1.0 * s, y, 2.0 * s, 18.0 * s, srgb(255, 255, 255, 0.45));
-    let defl = (-hud.steer).clamp(-1.0, 1.0) * (sw_bar * 0.48);
+    let defl = finite_clamp(-hud.steer, -1.0, 1.0, 0.0) * (sw_bar * 0.48);
     if defl >= 0.0 {
         b.rect(mid, y + 1.0 * s, defl, 7.0 * s, srgb(85, 195, 255, 0.95));
     } else {
@@ -1516,7 +1545,7 @@ fn draw_pedal_and_steer_footer(
 
     let ffb_y = y + 11.0 * s;
     b.rect(sx, ffb_y, sw_bar, 5.0 * s, srgb(255, 255, 255, 0.08));
-    let ffb_val = hud.ffb_output.clamp(-1.0, 1.0);
+    let ffb_val = finite_clamp(hud.ffb_output, -1.0, 1.0, 0.0);
     let ffb_col = if ffb_val.abs() >= 0.92 {
         srgb(245, 56, 46, 0.98)
     } else {
@@ -2325,7 +2354,7 @@ fn draw_generic_menu_panel(
             b.rect(
                 bx,
                 by,
-                bw * fill.clamp(0.0, 1.0),
+                bw * finite_clamp(fill, 0.0, 1.0, 0.0),
                 10.0 * s,
                 tone_color(row.badge_tone),
             );
@@ -2369,7 +2398,7 @@ fn draw_generic_menu_panel(
         b.rect(
             right_x + 14.0 * s,
             dy,
-            gw * g_fill.clamp(0.0, 1.0),
+            gw * finite_clamp(*g_fill, 0.0, 1.0, 0.0),
             14.0 * s,
             tone_color(*g_tone),
         );
@@ -2810,5 +2839,118 @@ mod tests {
             moved_verts >= 40,
             "draw_minidash_cluster must change geometry when hud.minidash_layout changes (moved_verts={moved_verts})"
         );
+    }
+
+    #[test]
+    fn s5b_h12_hud_handles_huge_speed_and_all_nan_inf_telemetry_without_panic_or_nan_verts() {
+        use super::{
+            HudBatch, HudDashMode, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
+            HudState, HudVertex, HudWarnings, MenuFocusPane, MenuOverlayState, MenuPanelRow,
+            MenuPanelView, MenuTab, MenuTone, draw_digidash_cluster, draw_launcher_menu,
+            draw_minidash_cluster, draw_pacenote_card, draw_stage_timer_panel,
+        };
+
+        for bad_val in [f32::MAX, 1e15, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -500.0] {
+            let hud = HudState {
+                stage_name: "TEST".to_string(),
+                surface_name: "GRAVEL".to_string(),
+                race_time_text: "00:10.00".to_string(),
+                penalty_text: None,
+                progress_01: bad_val,
+                distance_remaining_m: bad_val,
+                distance_driven_m: bad_val,
+                speed_kmh: bad_val,
+                engine_rpm: bad_val,
+                redline_rpm: bad_val,
+                turbo_boost_01: bad_val,
+                engine_temp_c: bad_val,
+                gear_label: "3".to_string(),
+                auto_shift: false,
+                throttle: bad_val,
+                brake: bad_val,
+                handbrake: bad_val,
+                steer: bad_val,
+                ffb_output: bad_val,
+                off_track: false,
+                call_for_help_penalty_s: bad_val,
+                call_for_help_key_label: "F".to_string(),
+                camera_label: "CHASE".to_string(),
+                input_label: "KB".to_string(),
+                audio_label: "LIVE".to_string(),
+                dash_mode: HudDashMode::Minidash,
+                warnings: HudWarnings::default(),
+                virtual_mirror_active: false,
+                digidash_layout: None,
+                minidash_layout: None,
+                mechanical_alert: None,
+                pacenote: Some(HudPacenoteDisplay {
+                    short_code: "3L".to_string(),
+                    label: "THREE LEFT".to_string(),
+                    distance_ahead_m: bad_val,
+                    next_gap_m: Some(50),
+                    severity: HudNoteSeverity::Medium,
+                    direction: HudNoteDirection::Left,
+                }),
+                banner: None,
+                pause_menu: None,
+                stage_results: None,
+            };
+
+            let mut verts: Vec<HudVertex> = Vec::new();
+            let mut inds: Vec<u32> = Vec::new();
+            let mut batch = HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut verts,
+                inds: &mut inds,
+            };
+            draw_stage_timer_panel(&mut batch, &hud, 1.0);
+            draw_pacenote_card(&mut batch, hud.pacenote.as_ref().unwrap(), 1280.0, 1.0, false);
+            draw_minidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0);
+            draw_digidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0);
+
+            let menu = MenuOverlayState {
+                active_tab: MenuTab::Garage,
+                stages: Vec::new(),
+                cars: Vec::new(),
+                selected_stage: 0,
+                selected_car: 0,
+                focus: MenuFocusPane::Stages,
+                condition_label: "DRY".to_string(),
+                countdown_enabled: true,
+                ghost_enabled: false,
+                has_pb_replay: false,
+                status_message: None,
+                hovered_tab: None,
+                hovered_row: None,
+                panel: Some(MenuPanelView {
+                    header_right: "TEST".to_string(),
+                    left_title: "LEFT".to_string(),
+                    left_rows: vec![MenuPanelRow {
+                        label: "BAR".to_string(),
+                        value_text: "50%".to_string(),
+                        badge: None,
+                        badge_tone: MenuTone::Accent,
+                        bar_01: Some(bad_val),
+                        checked: None,
+                    }],
+                    selected_row: 0,
+                    right_title: "RIGHT".to_string(),
+                    right_lines: Vec::new(),
+                    right_gauge: Some(("GAUGE".to_string(), bad_val, MenuTone::Good)),
+                    footer_summary: "SUM".to_string(),
+                    footer_actions: "ACT".to_string(),
+                }),
+            };
+            draw_launcher_menu(&mut batch, &menu, 1280.0, 720.0, 1.0);
+
+            assert!(!verts.is_empty());
+            assert!(
+                verts
+                    .iter()
+                    .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite() && v.uv[0].is_finite() && v.uv[1].is_finite()),
+                "non-finite vertex emitted for bad_val={bad_val:?}"
+            );
+        }
     }
 }

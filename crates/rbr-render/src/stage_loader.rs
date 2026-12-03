@@ -136,6 +136,8 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
                     alpha_cutout: t0_trans,
                     alpha_ref: 0.35,
                     is_sky: true,
+                    emissive_boost: 0.0,
+                    start_clock_lamp: None,
                 },
             );
         }
@@ -245,6 +247,9 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
                 detachable_panel: None,
                 crew_role: None,
                 is_rearview_mirror: false,
+                is_player_car: false,
+                start_clock_lamp: None,
+                animated_char_idx: None,
                 source_prop_id: None,
             });
         }
@@ -287,6 +292,8 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
                 alpha_cutout: is_cutout,
                 alpha_ref: 0.42,
                 is_sky: false,
+                emissive_boost: 0.0,
+                start_clock_lamp: None,
             },
         );
     }
@@ -306,6 +313,29 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
             for mesh in &io.meshes {
                 if mesh.vertices.is_empty() || mesh.indices.is_empty() {
                     continue;
+                }
+                let mut start_clock_lamp: Option<bool> = None;
+                let mut emissive_boost = 0.0f32;
+                if is_start_clock
+                    && let Some(ti) = mesh.tex_idx0
+                    && ti >= 0
+                    && let Some(tinfo) = stage.header.textures.get(ti as usize)
+                {
+                    let tlow = tinfo.filename.to_ascii_lowercase();
+                    // Skip static placeholder digits quad (replaced by LiveWorldRenderer's
+                    // dynamic 3D LED board per `HedgeHog3D.dll!0x100706c0`).
+                    if tlow.contains("digits_placeholder") {
+                        continue;
+                    }
+                    // Gate static red/green launch lamps dynamically by `StartClockDisplayState`
+                    // so both lamps never render simultaneously lit.
+                    if tlow.contains("redlight_on") {
+                        start_clock_lamp = Some(false);
+                        emissive_boost = 1.25;
+                    } else if tlow.contains("greenlight_on") {
+                        start_clock_lamp = Some(true);
+                        emissive_boost = 1.25;
+                    }
                 }
                 let (tex0, t0_trans) = resolve_tex_slot(&lbs_tex_map, mesh.tex_idx0);
                 let (tex1, has_second) = match mesh.tex_idx1 {
@@ -334,6 +364,8 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
                         alpha_cutout: t0_trans,
                         alpha_ref: 0.4,
                         is_sky: false,
+                        emissive_boost,
+                        start_clock_lamp,
                     },
                 );
             }
@@ -353,6 +385,8 @@ struct DrawSpec {
     alpha_cutout: bool,
     alpha_ref: f32,
     is_sky: bool,
+    emissive_boost: f32,
+    start_clock_lamp: Option<bool>,
 }
 
 fn push_simple_mesh(
@@ -434,7 +468,7 @@ fn push_simple_mesh(
         alpha_ref: spec.alpha_ref,
         lit: false,
         is_sky: spec.is_sky,
-        emissive_boost: 0.0,
+        emissive_boost: spec.emissive_boost,
         base_color: [1.0; 4],
         shininess: 0.0,
         transform_slot: 0,
@@ -442,6 +476,9 @@ fn push_simple_mesh(
         detachable_panel: None,
         crew_role: None,
         is_rearview_mirror: false,
+        is_player_car: false,
+        start_clock_lamp: spec.start_clock_lamp,
+        animated_char_idx: None,
         source_prop_id: None,
     });
 }
@@ -598,7 +635,7 @@ fn load_stage_atmosphere(game_root: &Path, stem_path: &Path) -> Atmosphere {
 }
 
 /// Multi-source case-insensitive texture index for a stage (`_textures.rbz`, RSF deduplicated
-/// sibling archives via `TextureFilenameMap*.ini`, and loose `.dds` files).
+/// sibling archives via `TextureFilenameMap.dat` / `TextureFilenameMap*.ini`, and loose `.dds`).
 struct StageTextureIndex {
     /// Lowercased basename (e.g. `"ar_superbowl_1.dds"`) -> `(priority, source)`.
     by_basename: BTreeMap<String, (u8, TexSource)>,
@@ -607,6 +644,10 @@ struct StageTextureIndex {
     /// Full normalized entry path -> `TexSource` (for `TextureFilenameMap` remaps).
     by_path: BTreeMap<String, TexSource>,
     remap: TextureFilenameMap,
+    /// Lowercased `<stage_stem>_textures` prefix (e.g. `"track-23_o_textures"`).
+    stem_tex_prefix: String,
+    /// Lowercased preferred weather/surface condition (`"dry"`, `"damp"`, `"wet"`, `"new"`).
+    cond: String,
 }
 
 #[derive(Debug, Clone)]
@@ -617,62 +658,123 @@ enum TexSource {
 
 impl StageTextureIndex {
     fn build(game_root: &Path, stem_path: &Path, preferred_condition: &str) -> Self {
+        let stem_lower = stem_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let cond = preferred_condition.to_ascii_lowercase();
         let mut idx = Self {
             by_basename: BTreeMap::new(),
             by_stem: BTreeMap::new(),
             by_path: BTreeMap::new(),
             remap: TextureFilenameMap::default(),
+            stem_tex_prefix: format!("{stem_lower}_textures"),
+            cond: cond.clone(),
         };
-        let cond = preferred_condition.to_ascii_lowercase();
 
-        // Load RSF TextureFilenameMap*.ini if present in stage folder.
+        // 1. Load binary `Maps/TextureFilenameMap.dat` (RSF weather-variant deduplication) if present.
+        let maps_dir = game_root.join("Maps");
+        let maps_dat = maps_dir.join("TextureFilenameMap.dat");
+        if maps_dat.is_file()
+            && let Ok(bytes) = fs::read(&maps_dat)
+        {
+            idx.remap.extend(TextureFilenameMap::parse_dat_bytes(&bytes));
+        }
+
+        // 2. Load stage-folder `TextureFilenameMap*.dat` / `TextureFilenameMap*.ini` overlays.
         if let Some(dir) = stem_path.parent()
             && let Ok(rd) = fs::read_dir(dir)
         {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    let low = name.to_ascii_lowercase();
-                    if low.starts_with("texturefilenamemap")
-                        && low.ends_with(".ini")
-                        && let Ok(bytes) = fs::read(&p)
-                    {
-                        idx.remap = TextureFilenameMap::parse_bytes(&bytes);
+            let mut map_files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| {
+                            let low = name.to_ascii_lowercase();
+                            low.starts_with("texturefilenamemap")
+                                && (low.ends_with(".ini") || (low.ends_with(".dat") && p != &maps_dat))
+                        })
+                })
+                .collect();
+            map_files.sort();
+            for p in map_files {
+                if let Ok(bytes) = fs::read(&p) {
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dat")) {
+                        idx.remap.extend(TextureFilenameMap::parse_dat_bytes(&bytes));
+                    } else {
+                        idx.remap.extend(TextureFilenameMap::parse_bytes(&bytes));
                     }
                 }
             }
         }
 
-        // Primary `_textures.rbz` for this exact stem.
+        // 3. Primary `_textures.rbz` for this exact stem.
         let primary_rbz = PathBuf::from(format!("{}_textures.rbz", stem_path.display()));
         if primary_rbz.is_file() {
             idx.index_rbz(&primary_rbz, &cond, 0);
         }
 
-        // Sibling `*_textures.rbz` in the same stage folder (for RSF deduplicated weather variants).
+        // Collect any sibling archive stems explicitly targeted by `idx.remap` for this stage
+        // (e.g., `track-23_o_textures/... -> track-23_e_textures/...`).
+        let mut remap_target_archives: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let prefix_slash = format!("{}/", idx.stem_tex_prefix);
+        for (k, v) in idx.remap.iter() {
+            if k.starts_with(&prefix_slash)
+                && let Some((first_seg, _)) = v.split_once('/')
+                && first_seg.ends_with("_textures")
+                && first_seg != idx.stem_tex_prefix
+            {
+                remap_target_archives.insert(format!("{first_seg}.rbz"));
+            }
+        }
+
+        // Same-track prefix in root `Maps/` (e.g. `track-23_O` -> `track-23_`), so weather-variant
+        // siblings (`track-23_E_textures.rbz`, `track-23_M_textures.rbz`) are indexed without
+        // scanning all 90 unrelated stages in `Maps/`.
+        let same_track_prefix = stem_lower
+            .rsplit_once('_')
+            .map(|(head, _)| format!("{head}_"));
+
+        // 4. Sibling `*_textures.rbz` in the same stage folder (or matching siblings in `Maps/`).
         if let Some(dir) = stem_path.parent() {
+            let in_root_maps = dir == maps_dir;
             let mut siblings = Vec::new();
             if let Ok(rd) = fs::read_dir(dir) {
                 for entry in rd.flatten() {
                     let p = entry.path();
-                    if p != primary_rbz
-                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
-                        && name.to_ascii_lowercase().ends_with("_textures.rbz")
-                    {
+                    if p == primary_rbz {
+                        continue;
+                    }
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let low = name.to_ascii_lowercase();
+                    if !low.ends_with("_textures.rbz") {
+                        continue;
+                    }
+                    let allowed = if !in_root_maps {
+                        true
+                    } else {
+                        remap_target_archives.contains(&low)
+                            || same_track_prefix
+                                .as_deref()
+                                .is_some_and(|pref| low.starts_with(pref))
+                    };
+                    if allowed {
                         siblings.push(p);
                     }
                 }
             }
             siblings.sort();
             for sib in siblings {
-                // Only index sibling archives inside a dedicated stage subfolder (e.g. Maps/127-Loch Ard/),
-                // not all 90 stages inside Maps/!
-                if dir != game_root.join("Maps") {
-                    idx.index_rbz(&sib, &cond, 10);
-                }
+                idx.index_rbz(&sib, &cond, 10);
             }
             // Loose .dds files inside stage subfolder (or Textures/)
-            if dir != game_root.join("Maps") {
+            if !in_root_maps {
                 idx.index_loose_dir(dir, 2);
             }
         }
@@ -689,6 +791,16 @@ impl StageTextureIndex {
         let Ok(entries) = list_rbz_entries(archive) else {
             return;
         };
+        let archive_stem = archive
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let archive_prefix = if archive_stem.is_empty() {
+            String::new()
+        } else {
+            format!("{archive_stem}/")
+        };
         for entry in entries {
             let norm = entry.replace('\\', "/").to_ascii_lowercase();
             if !norm.ends_with(".dds") {
@@ -696,18 +808,25 @@ impl StageTextureIndex {
             }
             let cond_penalty: u8 = if norm.contains(&format!("/{cond}/")) || norm.starts_with(&format!("{cond}/")) {
                 0
-            } else if norm.contains("/dry/") || norm.contains("/normal/") {
+            } else if cond == "wet" && (norm.contains("/damp/") || norm.starts_with("damp/")) {
                 1
+            } else if norm.contains("/dry/") || norm.contains("/normal/") {
+                if cond == "wet" { 2 } else { 1 }
             } else if norm.contains("/new/") {
-                2
-            } else {
                 3
+            } else {
+                4
             };
             let prio = base_prio.saturating_add(cond_penalty);
             let src = TexSource::Rbz {
                 archive: archive.to_path_buf(),
                 entry,
             };
+            if !archive_prefix.is_empty() && !norm.starts_with(&archive_prefix) {
+                self.by_path
+                    .entry(format!("{archive_prefix}{norm}"))
+                    .or_insert_with(|| src.clone());
+            }
             self.insert(norm, prio, src);
         }
     }
@@ -761,6 +880,25 @@ impl StageTextureIndex {
         }
     }
 
+    fn resolve_remapped_source(&self, probe: &str) -> Option<&TexSource> {
+        let mut cur = self.remap.resolve(probe)?;
+        for _ in 0..3 {
+            if let Some(src) = self.by_path.get(cur) {
+                return Some(src);
+            }
+            let prefixed = format!("{}/{}", self.stem_tex_prefix, cur);
+            if let Some(src) = self.by_path.get(&prefixed) {
+                return Some(src);
+            }
+            if let Some(next) = self.remap.resolve(cur).or_else(|| self.remap.resolve(&prefixed)) {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
     fn load_texture(&self, raw_name: &str) -> Option<TextureAsset> {
         let norm = raw_name.trim().replace('\\', "/").to_ascii_lowercase();
         let base = norm.rsplit('/').next().unwrap_or(&norm);
@@ -775,21 +913,51 @@ impl StageTextureIndex {
         }
 
         let mut found: Option<&TexSource> = None;
+
+        // 1. Exact condition-qualified path in primary archive (if present verbatim).
         for cand in &candidates {
-            if let Some((_, src)) = self.by_basename.get(cand) {
+            let exact = format!("{}/{}/{}", self.stem_tex_prefix, self.cond, cand);
+            if let Some(src) = self.by_path.get(&exact) {
                 found = Some(src);
                 break;
+            }
+        }
+
+        // 2. Authoritative `TextureFilenameMap.dat` / `TextureFilenameMap*.ini` remaps
+        // (checked BEFORE generic basename fallback so e.g. `151-Bergheim` `wet->damp`
+        // remaps never fall back to `dry/`).
+        if found.is_none() && !self.remap.is_empty() {
+            'remap_outer: for cand in &candidates {
+                let probes = [
+                    format!("{}/{}/{}", self.stem_tex_prefix, self.cond, cand),
+                    format!("{}/{}/normal/{}", self.stem_tex_prefix, self.cond, cand),
+                    format!("{}/{}/new/{}", self.stem_tex_prefix, self.cond, cand),
+                    format!("{}/{}", self.stem_tex_prefix, cand),
+                ];
+                for probe in &probes {
+                    if let Some(src) = self.resolve_remapped_source(probe) {
+                        found = Some(src);
+                        break 'remap_outer;
+                    }
+                }
+            }
+            if found.is_none() {
+                found = self.resolve_remapped_source(&norm);
+            }
+        }
+
+        // 3. Priority-ordered basename & stem fallback across primary + same-track sibling archives.
+        if found.is_none() {
+            for cand in &candidates {
+                if let Some((_, src)) = self.by_basename.get(cand) {
+                    found = Some(src);
+                    break;
+                }
             }
         }
         if found.is_none()
             && let Some(stem) = base.rsplit_once('.').map(|(s, _)| s)
             && let Some((_, src)) = self.by_stem.get(stem)
-        {
-            found = Some(src);
-        }
-        if found.is_none()
-            && let Some(remapped) = self.remap.resolve(&norm)
-            && let Some(src) = self.by_path.get(remapped)
         {
             found = Some(src);
         }

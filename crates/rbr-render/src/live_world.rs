@@ -203,6 +203,8 @@ fn load_character_cached(
 
     let mut mesh_slices = Vec::with_capacity(character.meshes.len());
 
+    let char_idx = scene.animated_characters.len();
+
     for (mesh_idx, mesh) in character.meshes.iter().enumerate() {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             continue;
@@ -210,9 +212,15 @@ fn load_character_cached(
         let posed = &initial_pose[mesh_idx];
         let vbase = scene.vertices.len() as u32;
         let mut base_verts = Vec::with_capacity(mesh.positions.len());
+        let mut mesh_min = Vec3::splat(f32::INFINITY);
+        let mut mesh_max = Vec3::splat(f32::NEG_INFINITY);
 
         for vi in 0..mesh.positions.len() {
             let wp = opts.world_matrix.transform_point3(Vec3::from(posed.positions[vi]));
+            if wp.is_finite() {
+                mesh_min = mesh_min.min(wp);
+                mesh_max = mesh_max.max(wp);
+            }
             let mut wn = normal_mat.mul_vec3(Vec3::from(posed.normals[vi]));
             if flip_winding {
                 wn = -wn;
@@ -230,15 +238,25 @@ fn load_character_cached(
         }
         mesh_slices.push((vbase, base_verts));
 
-        let draw_bounds_min = if opts.transform_slot == 0 {
-            bounds_center - Vec3::new(1.8, 0.4, 1.8)
+        let (draw_bounds_min, draw_bounds_max, draw_center) = if opts.transform_slot == 0 {
+            if mesh_min.is_finite() && mesh_max.is_finite() {
+                let pad = Vec3::splat(0.45);
+                let bmin = mesh_min - pad;
+                let bmax = mesh_max + pad;
+                (bmin, bmax, (bmin + bmax) * 0.5)
+            } else {
+                (
+                    bounds_center - Vec3::new(1.8, 0.4, 1.8),
+                    bounds_center + Vec3::new(1.8, 2.8, 1.8),
+                    bounds_center,
+                )
+            }
         } else {
-            Vec3::splat(f32::INFINITY)
-        };
-        let draw_bounds_max = if opts.transform_slot == 0 {
-            bounds_center + Vec3::new(1.8, 2.8, 1.8)
-        } else {
-            Vec3::splat(f32::NEG_INFINITY)
+            (
+                Vec3::splat(f32::INFINITY),
+                Vec3::splat(f32::NEG_INFINITY),
+                bounds_center,
+            )
         };
 
         if mesh.face_blocks.is_empty() {
@@ -247,7 +265,7 @@ fn load_character_cached(
             scene.draws.push(DrawSurface {
                 layer: RenderLayer::Opaque,
                 lod: LodClass::Always,
-                bounds_center,
+                bounds_center: draw_center,
                 bounds_min: draw_bounds_min,
                 bounds_max: draw_bounds_max,
                 max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
@@ -274,6 +292,9 @@ fn load_character_cached(
                 detachable_panel: None,
                 crew_role: opts.crew_role,
                 is_rearview_mirror: false,
+                is_player_car: false,
+                start_clock_lamp: None,
+                animated_char_idx: Some(char_idx),
                 source_prop_id: None,
             });
             continue;
@@ -302,7 +323,7 @@ fn load_character_cached(
             scene.draws.push(DrawSurface {
                 layer: RenderLayer::Opaque,
                 lod: LodClass::Always,
-                bounds_center,
+                bounds_center: draw_center,
                 bounds_min: draw_bounds_min,
                 bounds_max: draw_bounds_max,
                 max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
@@ -333,6 +354,9 @@ fn load_character_cached(
                 detachable_panel: None,
                 crew_role: opts.crew_role,
                 is_rearview_mirror: false,
+                is_player_car: false,
+                start_clock_lamp: None,
+                animated_char_idx: Some(char_idx),
                 source_prop_id: None,
             });
         }
@@ -1295,6 +1319,7 @@ impl LiveWorldRenderer {
         let car_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
 
+        let body_rot = Mat3::from_mat4(car_body_mat);
         for flare in flares {
             if count >= MAX_LIGHT_FLARES {
                 break;
@@ -1313,20 +1338,35 @@ impl LiveWorldRenderer {
             }
             let world_pos = car_body_mat.transform_point3(Vec3::from(flare.pos));
             let to_cam = (camera.eye - world_pos).normalize_or(Vec3::Y);
-            let center = world_pos + to_cam * 0.06;
-            let size_scale = if flare.kind == CarLightKind::Headlight {
-                0.45 + 0.55 * dmg_scale
+            // Hemisphere normal culling (`HedgeHog3D.dll!0x10016fd0` / `0x10070b20`): headlights
+            // (`normal.z < 0`) must not shine backward through the chassis into Chase/Cockpit
+            // views, and brake/tail/reverse lamps (`normal.z > 0`) must not shine forward.
+            let local_n = Vec3::from(flare.normal);
+            let facing = if local_n.is_finite() && local_n.length_squared() > 1e-4 {
+                let world_n = body_rot.mul_vec3(local_n).normalize_or(Vec3::Y);
+                let f = world_n.dot(to_cam);
+                if f <= 0.05 {
+                    continue;
+                }
+                f.clamp(0.0, 1.0)
             } else {
                 1.0
             };
+            let center = world_pos + to_cam * 0.06;
+            let size_scale = (0.55 + 0.45 * facing)
+                * if flare.kind == CarLightKind::Headlight {
+                    0.45 + 0.55 * dmg_scale
+                } else {
+                    1.0
+                };
             let half = flare.size.clamp(0.08, 0.55) * size_scale;
             let r_vec = cam_right * half;
             let u_vec = cam_up * half;
             let alpha = match flare.kind {
-                CarLightKind::Brake => 1.35,
-                CarLightKind::Headlight => 1.45 * dmg_scale,
-                CarLightKind::Reverse => 1.15,
-                CarLightKind::Taillight => 0.85,
+                CarLightKind::Brake => 1.35 * facing,
+                CarLightKind::Headlight => 1.45 * dmg_scale * facing,
+                CarLightKind::Reverse => 1.15 * facing,
+                CarLightKind::Taillight => 0.85 * facing,
                 CarLightKind::LightGlass => continue,
             };
             let col = [
@@ -1538,9 +1578,13 @@ fn load_start_clock_digits_rgba(
             return (rgba, w, h, true);
         }
     }
-    // Procedural fallback: 1024×128 RGBA8 with 11 crisp 7-segment glyphs (`0..9` + `:`) at 80px stride.
+    // Procedural fallback: 1024×128 opaque dark LED board with 11 crisp 7-segment glyphs
+    // (`0..9` + `:`) at 80px stride, matching shipped opaque `start_clock_digits.dds` (`HedgeHog3D.dll!0x100706c0`).
     let (w, h) = (1024u32, 128u32);
     let mut img = vec![0u8; (w * h * 4) as usize];
+    for px in img.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[8, 10, 14, 255]);
+    }
     let seg_masks: [u8; 10] = [
         0b111_0111, // 0
         0b010_0100, // 1
