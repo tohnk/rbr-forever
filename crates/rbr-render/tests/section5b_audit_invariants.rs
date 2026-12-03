@@ -5,15 +5,21 @@
 
 use std::path::PathBuf;
 
-use glam::{Mat4, Vec3};
-use rbr_formats::ini::{CarLightFlareDef, CarLightKind, TextureFilenameMap};
+use glam::{Mat3, Mat4, Vec3};
+use rbr_formats::dds::{DdsFormat, DdsImage, DdsMipLevel};
+use rbr_formats::ini::{
+    CarLightFlareDef, CarLightKind, TextureFilenameMap, TrackWeatherPreset, WeatherPresetKind,
+};
 use rbr_render::btb_loader::load_btb_stage;
-use rbr_render::scene::LodClass;
+use rbr_render::camera::aabb_distance_sq;
+use rbr_render::particle_atlas::{ShippedSpriteAtlases, WS_LAYER_SNOW_ADD, WS_LAYER_WIPER_TRAIL};
+use rbr_render::scene::{LodClass, TextureAsset, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT};
 use rbr_render::{
     Atmosphere, BtbShaderMode, Camera, CarLoadOptions, DrawSurface, DynamicPropRenderItem,
-    GpuVertex, RenderLayer, Renderer, SceneData, StageLoadOptions, StageStartPose,
-    StartClockDisplayState, VehicleLightState, load_animated_character_into_scene,
-    load_car_into_scene, load_stage,
+    EffectSurfaceKind, GpuVertex, MenuFocusPane, MenuOverlayState, MenuTab, RenderLayer, Renderer,
+    SceneData, StageLoadOptions, StageStartPose, StartClockDisplayState, VehicleLightState,
+    WheelEffectInput, WindscreenOverlayInput, load_animated_character_into_scene,
+    load_car_into_scene, load_stage, spawn_stage_start_marshals,
 };
 
 fn game_root() -> Option<PathBuf> {
@@ -693,5 +699,646 @@ fn s5b_h11_animated_character_dynamic_aabb_tracks_root_motion() {
     assert!(
         renderer.last_frame_stats().main_draws_submitted >= 1,
         "moved character must NOT be frustum-culled by stale spawn-origin AABB (best_pos={best_pos:?}, cam_eye={cam_eye:?})"
+    );
+}
+
+#[test]
+fn s5b_m7_effects_nan_dt_and_nan_wheel_do_not_poison_particles_or_precip() {
+    let scene = SceneData::new();
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let preset = TrackWeatherPreset::default_for(WeatherPresetKind::HeavyRain, 1.0);
+    renderer.set_weather_preset(&preset);
+
+    let good_wheel = WheelEffectInput {
+        grounded: true,
+        contact_pos: Vec3::new(0.0, 0.0, 0.0),
+        contact_normal: Vec3::Y,
+        velocity: Vec3::new(0.0, 0.0, 22.0),
+        normal_load: 3500.0,
+        slip_ratio: 0.55,
+        slip_angle: 0.25,
+        tyre_width: 0.24,
+        surface: EffectSurfaceKind::Gravel,
+        water_depth_m: 0.0,
+        spray_origin: Vec3::new(0.0, 0.2, 0.0),
+    };
+    let mut wheels = [good_wheel; 4];
+    for step in 0..5 {
+        for (i, w) in wheels.iter_mut().enumerate() {
+            w.contact_pos = Vec3::new(i as f32, 0.0, step as f32 * 0.8);
+            w.spray_origin = w.contact_pos + Vec3::Y * 0.2;
+        }
+        renderer.update_effects(&wheels, 0.05);
+    }
+    let (_, initial_particles) = renderer.effect_counts();
+    assert!(initial_particles > 0, "expected active particles before NaN injection");
+
+    // Inject NaN dt and NaN wheel contact/load/slip + NaN precip dt.
+    let mut bad_wheels = wheels;
+    bad_wheels[0].contact_pos = Vec3::NAN;
+    bad_wheels[0].normal_load = f32::NAN;
+    bad_wheels[1].slip_ratio = f32::NAN;
+    bad_wheels[2].velocity = Vec3::NAN;
+    renderer.update_effects(&bad_wheels, f32::NAN);
+    renderer.update_effects(&bad_wheels, 0.05);
+    renderer.update_precipitation(f32::NAN, Vec3::NAN);
+    renderer.update_precipitation(0.05, Vec3::new(0.0, 0.0, 15.0));
+
+    let cam = Camera::look_at(Vec3::new(0.0, 1.5, -4.0), Vec3::new(0.0, 1.5, 4.0), 60.0);
+    let _ = renderer.render_to_rgba8(128, 128, &cam).expect("render after NaN");
+    assert!(
+        renderer.active_precip_count() > 0 && renderer.active_precip_count() < 1200,
+        "precipitation must continue normally without NaN 1200-quad saturation (got {})",
+        renderer.active_precip_count()
+    );
+
+    // Step enough idle frames with airborne wheels so all pre-existing particles must expire cleanly.
+    let idle = [WheelEffectInput::default(); 4];
+    for _ in 0..80 {
+        renderer.update_effects(&idle, 0.05);
+    }
+    let (_, remaining_particles) = renderer.effect_counts();
+    assert_eq!(
+        remaining_particles, 0,
+        "NaN dt must not turn existing particles into immortal zombies"
+    );
+}
+
+#[test]
+fn s5b_m8_m9_m12_windscreen_nan_clear_snow_layer_and_micro_step_wiper_clearing() {
+    // M9: Dedicated WS_Snow_add.dds layer in ShippedSpriteAtlases.
+    if let Some(root) = game_root()
+        && root.join("Textures/particles.dat").is_file()
+    {
+        let atlases = ShippedSpriteAtlases::load(Some(&root));
+        assert_eq!(atlases.shipped_textures_loaded, 12);
+        assert_ne!(
+            atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize],
+            atlases.windscreen_layers[WS_LAYER_WIPER_TRAIL as usize]
+        );
+    }
+
+    let scene = SceneData::new();
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::Z * 5.0, 60.0);
+
+    // M8: NaN dt & negative precip must not poison droplet spawning or expiry.
+    renderer.update_windscreen(
+        f32::NAN,
+        WindscreenOverlayInput {
+            visible: true,
+            is_snow: false,
+            precip_intensity: f32::NAN,
+            speed_mps: f32::NAN,
+            water_depth_m: f32::NAN,
+            wipers_active: false,
+            wiper_angle_rad: f32::NAN,
+            crack_damage: f32::NAN,
+        },
+    );
+    renderer.update_windscreen(
+        0.5,
+        WindscreenOverlayInput {
+            visible: true,
+            precip_intensity: -5.0,
+            ..WindscreenOverlayInput::default()
+        },
+    );
+    for _ in 0..15 {
+        renderer.update_windscreen(
+            0.05,
+            WindscreenOverlayInput {
+                visible: true,
+                precip_intensity: 0.9,
+                speed_mps: 12.0,
+                wiper_angle_rad: 1.10,
+                ..WindscreenOverlayInput::default()
+            },
+        );
+    }
+    assert!(
+        renderer.windscreen_drop_count() > 5,
+        "raindrops must spawn immediately after NaN/negative precip steps"
+    );
+
+    // M12: Micro-step park return (`d_ang = 0.00367 < 0.008`, `wipers_active = false`) must still wipe drops.
+    let mut ang = 1.10f32;
+    let wiped_before = renderer.windscreen_wiped_total();
+    for _ in 0..300 {
+        ang = (ang - 1.10 / 300.0).max(0.0);
+        renderer.update_windscreen(
+            0.005,
+            WindscreenOverlayInput {
+                visible: true,
+                precip_intensity: 0.0,
+                wipers_active: false,
+                wiper_angle_rad: ang,
+                ..WindscreenOverlayInput::default()
+            },
+        );
+    }
+    assert!(
+        renderer.windscreen_wiped_total() > wiped_before,
+        "high-FPS park-return wiper micro-steps with wipers_active=false must still clear droplets"
+    );
+
+    // M8 (clear): clear_windscreen() must also clear crack_damage / last_input so cracked glass disappears.
+    let clean_rgba = {
+        let mut r_clean = Renderer::new_headless(&scene).expect("clean");
+        r_clean.render_to_rgba8(128, 128, &cam).expect("clean render")
+    };
+    renderer.update_windscreen(
+        0.05,
+        WindscreenOverlayInput {
+            visible: true,
+            crack_damage: 1.0,
+            wiper_angle_rad: 1.0,
+            ..WindscreenOverlayInput::default()
+        },
+    );
+    renderer.clear_windscreen();
+    let after_clear_rgba = renderer.render_to_rgba8(128, 128, &cam).expect("after clear");
+    assert_eq!(
+        clean_rgba, after_clear_rgba,
+        "clear_windscreen() must reset last_input so WS_Broken.dds does not persist"
+    );
+}
+
+#[test]
+fn s5b_m10_m13_sgs_posed_unit_scale_and_wildlife_deer_priority() {
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // M10: Shipped SGS wildlife & marshal models must evaluate to physically plausible heights.
+    let checks: &[(&str, f32, f32)] = &[
+        ("SGS/cow_01.sgs", 1.1, 2.3),
+        ("SGS/kangaroo_01.sgs", 0.8, 2.0),
+        ("SGS/sheep_01_02.sgs", 0.5, 1.3),
+        ("SGS/deer_01.sgs", 0.8, 2.2),
+        ("SGS/ar_marshal_00.sgs", 1.4, 2.1),
+        ("SGS/bird_03.sgs", 0.10, 0.85),
+    ];
+    for &(rel, min_h, max_h) in checks {
+        if !root.join(rel).is_file() {
+            continue;
+        }
+        let mut scene = SceneData::new();
+        load_animated_character_into_scene(&root, rel, None, Mat4::IDENTITY, 0.0, &mut scene)
+            .expect("load sgs");
+        let ch = &scene.animated_characters[0];
+        let posed = ch.character.evaluate_pose(None, 0.0, false, ch.unit_scale);
+        let mut mn_y = f32::INFINITY;
+        let mut mx_y = f32::NEG_INFINITY;
+        for pm in &posed {
+            for p in &pm.positions {
+                mn_y = mn_y.min(p[1]);
+                mx_y = mx_y.max(p[1]);
+            }
+        }
+        let h = mx_y - mn_y;
+        assert!(
+            h >= min_h && h <= max_h,
+            "{rel} posed height {h:.3} m (scale={}) outside plausible [{min_h}, {max_h}] m",
+            ch.unit_scale
+        );
+    }
+
+    // M13: Stages with 60-100 ambient birds + 3 deer (`track-53_O`, `track-54_O`) must spawn all deer.
+    for stem in ["Maps/track-53_O", "Maps/track-54_O"] {
+        if !root.join(format!("{stem}.lbs")).is_file() {
+            continue;
+        }
+        let mut scene = load_stage(&root, &StageLoadOptions::new(stem)).expect("load stage");
+        let _ = spawn_stage_start_marshals(&root, &mut scene, |_, _, y| y);
+        let deer_count = scene
+            .animated_characters
+            .iter()
+            .filter(|c| c.name.to_ascii_lowercase().contains("deer"))
+            .count();
+        assert!(
+            deer_count >= 3,
+            "{stem} must prioritize ground deer hazards ahead of ambient bird flocks (got {deer_count} deer)"
+        );
+    }
+}
+
+#[test]
+fn s5b_m14_clear_effects_clears_dynamic_props_and_menu_suppresses_windscreen() {
+    let scene = SceneData::new();
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::Z * 5.0, 60.0);
+
+    // 1. clear_effects() must also zero live_world_renderer dynamic props.
+    renderer.update_dynamic_props(&[
+        DynamicPropRenderItem {
+            model_matrix: Mat4::from_translation(Vec3::new(0.0, 0.5, 4.0)),
+            half_extents: Vec3::splat(0.5),
+            color_rgb: [0.8, 0.2, 0.2],
+        },
+        DynamicPropRenderItem {
+            model_matrix: Mat4::from_translation(Vec3::new(1.0, 0.5, 4.0)),
+            half_extents: Vec3::splat(0.5),
+            color_rgb: [0.2, 0.8, 0.2],
+        },
+    ]);
+    assert!(renderer.live_world_stats().2 > 0);
+    renderer.clear_effects();
+    assert_eq!(
+        renderer.live_world_stats().2,
+        0,
+        "clear_effects() must clear active dynamic tumbling props"
+    );
+
+    // 2. menu_state.is_some() must suppress 2D windscreen rain/crack overlay.
+    let menu = MenuOverlayState {
+        active_tab: MenuTab::SingleStage,
+        stages: Vec::new(),
+        cars: Vec::new(),
+        selected_stage: 0,
+        selected_car: 0,
+        focus: MenuFocusPane::Stages,
+        condition_label: "DRY".to_string(),
+        countdown_enabled: true,
+        ghost_enabled: false,
+        has_pb_replay: false,
+        status_message: None,
+        hovered_tab: None,
+        hovered_row: None,
+        panel: None,
+    };
+    renderer.set_menu(Some(menu.clone()));
+    let clean_menu = renderer.render_to_rgba8(256, 144, &cam).expect("clean menu");
+
+    renderer.update_windscreen(
+        0.1,
+        WindscreenOverlayInput {
+            visible: true,
+            precip_intensity: 1.0,
+            crack_damage: 1.0,
+            ..WindscreenOverlayInput::default()
+        },
+    );
+    renderer.set_menu(Some(menu));
+    let menu_with_ws = renderer.render_to_rgba8(256, 144, &cam).expect("menu with ws");
+    assert_eq!(
+        clean_menu, menu_with_ws,
+        "launcher menu must suppress 2D windscreen drops & cracked glass"
+    );
+}
+
+#[test]
+fn s5b_m15_m18_m20_car_wiper_reflection_extensionless_tex_and_embedded_crew() {
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // M15: `PORSCHE911_SCRS_GrpB.sgc` reflected wiper `NodeTM` (`det = -1`) must flip winding AND
+    // preserve outward normals under `sign(det) * cof(M)` normal transform!
+    let porsche = "Cars/PORSCHE911_SCRS_GrpB/PORSCHE911_SCRS_GrpB.sgc";
+    if root.join(porsche).is_file() {
+        let mut scene = SceneData::new();
+        let mut opts = CarLoadOptions::new(porsche);
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut scene).expect("load Porsche 911 SCRS");
+        let (node_l, _) = scene
+            .car_wiper_left_node
+            .expect("Porsche 911 SCRS left wiper node");
+        assert!(
+            node_l.determinant() < 0.0,
+            "expected negative-det wiper NodeTM on Porsche 911 SCRS"
+        );
+        let wiper_draws: Vec<&DrawSurface> = scene
+            .draws
+            .iter()
+            .filter(|d| d.transform_slot == WIPER_LEFT_SLOT || d.transform_slot == WIPER_RIGHT_SLOT)
+            .collect();
+        assert!(!wiper_draws.is_empty(), "expected Porsche wiper draws");
+        let mut aligned = 0usize;
+        let mut total = 0usize;
+        for d in wiper_draws {
+            let nm = if d.transform_slot == WIPER_LEFT_SLOT {
+                node_l
+            } else {
+                scene.car_wiper_right_node.unwrap().0
+            };
+            let inv_t_d = Mat3::from_mat4(nm).inverse().transpose();
+            let idxs = &scene.indices[d.first_index as usize..(d.first_index + d.index_count) as usize];
+            for tri in idxs.as_chunks::<3>().0 {
+                let v0 = scene.vertices[(d.vertex_offset + tri[0]) as usize];
+                let v1 = scene.vertices[(d.vertex_offset + tri[1]) as usize];
+                let v2 = scene.vertices[(d.vertex_offset + tri[2]) as usize];
+                let p0 = nm.transform_point3(Vec3::from(v0.position));
+                let p1 = nm.transform_point3(Vec3::from(v1.position));
+                let p2 = nm.transform_point3(Vec3::from(v2.position));
+                let geom_n = (p1 - p0).cross(p2 - p0);
+                if geom_n.length_squared() < 1e-10 {
+                    continue;
+                }
+                let wn = (inv_t_d * Vec3::from(v0.normal)).normalize_or(Vec3::Y);
+                if wn.dot(geom_n) > 0.0 {
+                    aligned += 1;
+                }
+                total += 1;
+            }
+        }
+        assert!(
+            total > 0 && aligned * 100 / total >= 90,
+            "Porsche reflected wipers must align flipped winding with outward normals ({aligned}/{total})"
+        );
+    }
+
+    // M18: `leon_cupra_grn` extensionless `Leon_Cupra_grn_transparent_dynamic` resolves (`tex0 != 0`).
+    let leon = "Cars/leon_cupra_grn/leon_cupra_grn.sgc";
+    if root.join(leon).is_file() {
+        let mut scene = SceneData::new();
+        let opts = CarLoadOptions::new(leon);
+        load_car_into_scene(&root, &opts, &mut scene).expect("load leon_cupra_grn");
+        let resolved_invisible = scene.textures.iter().any(|t| {
+            t.name()
+                .to_ascii_lowercase()
+                .contains("transparent_dynamic")
+        });
+        assert!(
+            resolved_invisible,
+            "extensionless Leon_Cupra_grn_transparent_dynamic must resolve via by_stem"
+        );
+    }
+
+    // M20: `fiesta_rally2_23` active embedded `e_drivers` gets `crew_role.is_some()` and skips richard/robert.
+    let fiesta = "Cars/fiesta_rally2_23/fiesta_rally2.sgc";
+    if root.join(fiesta).is_file() {
+        let mut scene = SceneData::new();
+        let opts = CarLoadOptions::new(fiesta);
+        load_car_into_scene(&root, &opts, &mut scene).expect("load fiesta_rally2_23");
+        assert!(
+            scene.draws.iter().any(|d| d.crew_role.is_some()),
+            "fiesta_rally2_23 active embedded e_drivers must be tagged with crew_role"
+        );
+        assert!(
+            !scene
+                .animated_characters
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("richard") || c.name.eq_ignore_ascii_case("robert")),
+            "fiesta_rally2_23 must not duplicate animated richard/robert over embedded e_drivers"
+        );
+    }
+}
+
+#[test]
+fn s5b_m16_headlight_damage_extinguishes_beam_and_lit_mesh_and_zero_rgb_fallback() {
+    let mut scene = SceneData::new();
+    scene.car_is_dynamic = true;
+    scene.car_initial_body_matrix = Mat4::IDENTITY;
+    // Zero-RGB headlight flare (matching `i20_wrc_21` / `Twingo_R1` / `PORSCHE_GT3_RGT`).
+    scene.car_light_flares = vec![CarLightFlareDef {
+        id: 0,
+        car_part: "light_lf".to_string(),
+        kind: CarLightKind::Headlight,
+        pos: [0.55, 0.62, -1.95],
+        normal: [0.0, 0.0, -1.0],
+        color_rgb: [0.0, 0.0, 0.0],
+        size: 0.30,
+    }];
+    // Road quad in front of the car (`-Z`, y = 0, CW viewed from above).
+    let (r_vb, r_ib) = push_quad(
+        &mut scene,
+        [
+            Vec3::new(-6.0, 0.0, -4.0),
+            Vec3::new(-6.0, 0.0, -24.0),
+            Vec3::new(6.0, 0.0, -24.0),
+            Vec3::new(6.0, 0.0, -4.0),
+        ],
+        Vec3::Y,
+        [0.8, 0.8, 0.8, 1.0],
+    );
+    scene.draws.push(make_draw(r_vb, r_ib, RenderLayer::Opaque, LodClass::Always));
+
+    // `_lit` headlight mesh attached to dynamic chassis slot 1.
+    let (l_vb, l_ib) = push_quad(
+        &mut scene,
+        [
+            Vec3::new(0.2, 0.4, -2.0),
+            Vec3::new(0.9, 0.4, -2.0),
+            Vec3::new(0.9, 1.0, -2.0),
+            Vec3::new(0.2, 1.0, -2.0),
+        ],
+        Vec3::NEG_Z,
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    let mut lit_mesh = make_draw(l_vb, l_ib, RenderLayer::Opaque, LodClass::Always);
+    lit_mesh.lit = true;
+    lit_mesh.emissive_boost = 1.65;
+    lit_mesh.transform_slot = 1;
+    lit_mesh.light_switch = Some((CarLightKind::Headlight, true));
+    scene.draws.push(lit_mesh);
+
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    renderer.set_night_dusk(1.0);
+    renderer.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+
+    let cam = Camera::look_at(Vec3::new(0.0, 1.6, 0.5), Vec3::new(0.0, 0.2, -12.0), 60.0);
+
+    // 1. Intact zero-RGB headlight must keep bright warm fallback beam on the night road.
+    renderer.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    renderer.set_headlight_damage(0.0, 0.0);
+    let intact_rgba = renderer.render_to_rgba8(128, 128, &cam).expect("intact");
+
+    // 2. Fully smashed (`1.0, 1.0`) must be pixel-identical to headlights OFF (zero residual beam,
+    // zero glowing `_lit` headlight mesh).
+    renderer.set_headlight_damage(1.0, 1.0);
+    let smashed_rgba = renderer.render_to_rgba8(128, 128, &cam).expect("smashed");
+
+    renderer.set_vehicle_lights(VehicleLightState::default());
+    renderer.set_headlight_damage(0.0, 0.0);
+    let off_rgba = renderer.render_to_rgba8(128, 128, &cam).expect("off");
+
+    assert_eq!(
+        smashed_rgba, off_rgba,
+        "100% smashed headlights must completely extinguish both spotlight beams and _lit meshes"
+    );
+    let intact_sum: u64 = intact_rgba.iter().map(|&b| u64::from(b)).sum();
+    let off_sum: u64 = off_rgba.iter().map(|&b| u64::from(b)).sum();
+    assert!(
+        intact_sum > off_sum + 20_000,
+        "zero-RGB headlight flare must retain bright warm fallback beam (intact={intact_sum}, off={off_sum})"
+    );
+}
+
+#[test]
+fn s5b_m17_render_to_rgba8_zero_dim_camera_nan_aabb_inverted_and_setter_nan_guards() {
+    let mut scene = SceneData::new();
+    // Degenerate 0x0 DDS texture must fall back cleanly instead of panicking in create_texture.
+    scene.textures.push(TextureAsset::Dds {
+        name: "zero.dds".to_string(),
+        image: DdsImage {
+            width: 0,
+            height: 0,
+            format: DdsFormat::Bc1,
+            mips: vec![DdsMipLevel {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            }],
+        },
+    });
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer with 0x0 DDS");
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::Z * 5.0, 60.0);
+
+    assert!(renderer.render_to_rgba8(0, 64, &cam).is_err());
+    assert!(renderer.render_to_rgba8(64, 0, &cam).is_err());
+    assert!(renderer.render_to_rgba8(u32::MAX, 64, &cam).is_err());
+
+    // NaN setters must stay finite and safe.
+    renderer.set_night_dusk(f32::NAN);
+    assert_eq!(renderer.night_dusk(), 0.0);
+    renderer.set_wiper_angle(f32::NAN);
+    renderer.set_steering_wheel_angle(f32::NAN);
+    let rgba = renderer.render_to_rgba8(64, 64, &cam).expect("valid render after NaN setters");
+    assert_eq!(rgba.len(), 64 * 64 * 4);
+
+    // Camera projection with degenerate FOV/aspect must stay finite.
+    for bad_fov in [0.0, -45.0, 180.0, 270.0, f32::NAN, f32::INFINITY] {
+        let bad_cam = Camera::look_at(Vec3::ZERO, Vec3::Z, bad_fov);
+        for bad_aspect in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let vp = bad_cam.view_projection(bad_aspect);
+            assert!(
+                vp.to_cols_array().iter().all(|v| v.is_finite()),
+                "non-finite VP for fov={bad_fov}, aspect={bad_aspect}"
+            );
+        }
+    }
+
+    // Inverted / NaN AABB distance must never panic.
+    let d_inv = aabb_distance_sq(Vec3::new(3.0, 0.0, 0.0), Vec3::ONE, Vec3::NEG_ONE);
+    assert!((d_inv - 4.0).abs() < 1e-5, "inverted AABB distance^2 expected 4.0, got {d_inv}");
+    assert_eq!(aabb_distance_sq(Vec3::ZERO, Vec3::NAN, Vec3::ONE), 0.0);
+}
+
+#[test]
+fn s5b_m19_btb_mirrored_normals_and_is_terrain_batch_separation() {
+    let tmp = std::env::temp_dir().join("rbr_s5b_m19_btb_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let track_dir = tmp.join("RX_CONTENT/Tracks/TestBtbM19");
+    let objs_dir = track_dir.join("Objects");
+    let tex_dir = track_dir.join("Textures");
+    std::fs::create_dir_all(&objs_dir).unwrap();
+    std::fs::create_dir_all(&tex_dir).unwrap();
+    std::fs::write(
+        track_dir.join("spawn.ini"),
+        "[SPAWN]\nm12=0\nm13=0\nm14=0\nangleZ=0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        track_dir.join("materials.ini"),
+        "[MATERIALS]\n[shared_m]\neffectName=BTB_Diffuse\ntechniqueName=Default\ndiffuseTexture=diff.dds\n",
+    )
+    .unwrap();
+    std::fs::write(
+        track_dir.join("objectlist.ini"),
+        "[OBJECTS]\ncount=2\n\
+         [Object_0]\nfile=t_ground\nxform=t_ground\ncloneCount=1\nLODIn=0\nLODOut=1000\nVisible=1\n\
+         [Object_1]\nfile=o_wall\nxform=o_wall\ncloneCount=1\nLODIn=0\nLODOut=1000\nVisible=1\n",
+    )
+    .unwrap();
+
+    fn push_x_name(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn push_x_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn push_x_ints(buf: &mut Vec<u8>, vals: &[u32]) {
+        buf.extend_from_slice(&6u16.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    fn push_x_floats(buf: &mut Vec<u8>, vals: &[f32]) {
+        buf.extend_from_slice(&7u16.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    // Single CW triangle in YZ plane at `x = +1` with outward LH normal `(+1, 0, 0)`.
+    let mut x_bin = Vec::new();
+    x_bin.extend_from_slice(b"xof 0303bin 0032");
+    push_x_name(&mut x_bin, "Mesh");
+    x_bin.extend_from_slice(&10u16.to_le_bytes());
+    push_x_ints(&mut x_bin, &[3]);
+    push_x_floats(&mut x_bin, &[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+    push_x_ints(&mut x_bin, &[1, 3, 0, 1, 2]);
+    push_x_name(&mut x_bin, "MeshNormals");
+    x_bin.extend_from_slice(&10u16.to_le_bytes());
+    push_x_ints(&mut x_bin, &[1]);
+    push_x_floats(&mut x_bin, &[1.0, 0.0, 0.0]);
+    push_x_ints(&mut x_bin, &[1, 3, 0, 0, 0]);
+    x_bin.extend_from_slice(&11u16.to_le_bytes());
+    push_x_name(&mut x_bin, "MeshMaterialList");
+    x_bin.extend_from_slice(&10u16.to_le_bytes());
+    push_x_ints(&mut x_bin, &[1, 1, 0]);
+    push_x_name(&mut x_bin, "Material");
+    x_bin.extend_from_slice(&10u16.to_le_bytes());
+    push_x_floats(&mut x_bin, &[1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    push_x_name(&mut x_bin, "TextureFilename");
+    x_bin.extend_from_slice(&10u16.to_le_bytes());
+    push_x_str(&mut x_bin, "shared_m");
+    x_bin.extend_from_slice(&11u16.to_le_bytes());
+    x_bin.extend_from_slice(&11u16.to_le_bytes());
+    x_bin.extend_from_slice(&11u16.to_le_bytes());
+    x_bin.extend_from_slice(&11u16.to_le_bytes());
+
+    std::fs::write(objs_dir.join("t_ground.x"), &x_bin).unwrap();
+    std::fs::write(objs_dir.join("o_wall.x"), &x_bin).unwrap();
+    let id_bytes: Vec<u8> = Mat4::IDENTITY
+        .to_cols_array()
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let mirror_x_bytes: Vec<u8> = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))
+        .to_cols_array()
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    std::fs::write(objs_dir.join("t_ground.xform"), &id_bytes).unwrap();
+    std::fs::write(objs_dir.join("o_wall.xform"), &mirror_x_bytes).unwrap();
+
+    let scene = load_btb_stage(&track_dir).expect("load synthetic M19 BTB");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 1. `t_ground` (Opaque) and `o_wall` (Cutout) sharing `shared_m` must emit 2 distinct batches.
+    assert_eq!(scene.draws.len(), 2, "terrain and non-terrain must not merge into one batch");
+    assert!(scene.draws.iter().any(|d| d.layer == RenderLayer::Opaque));
+    let wall_draw = scene
+        .draws
+        .iter()
+        .find(|d| d.layer == RenderLayer::Cutout)
+        .expect("o_wall Cutout draw");
+
+    // 2. Mirrored `o_wall` (`diag(-1, 1, 1)`) must flip winding AND have `wn` aligned with
+    // the flipped triangle's LH CW outward geometric normal (`-X`).
+    let idx0 = scene.indices[wall_draw.first_index as usize];
+    let idx1 = scene.indices[wall_draw.first_index as usize + 1];
+    let idx2 = scene.indices[wall_draw.first_index as usize + 2];
+    let v0 = scene.vertices[(wall_draw.vertex_offset + idx0) as usize];
+    let v1 = scene.vertices[(wall_draw.vertex_offset + idx1) as usize];
+    let v2 = scene.vertices[(wall_draw.vertex_offset + idx2) as usize];
+    let geom_n = (Vec3::from(v1.position) - Vec3::from(v0.position))
+        .cross(Vec3::from(v2.position) - Vec3::from(v0.position))
+        .normalize();
+    let wn = Vec3::from(v0.normal);
+    assert!(
+        wn.dot(geom_n) > 0.99 && wn.x < -0.99,
+        "mirrored BTB normal must match flipped outward face normal (wn={wn:?}, geom_n={geom_n:?})"
     );
 }

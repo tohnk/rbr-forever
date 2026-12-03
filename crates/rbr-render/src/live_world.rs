@@ -385,13 +385,15 @@ fn load_character_cached(
     Ok(())
 }
 
-/// Auto-calibrates `.sgs` raw coordinate units (`0.001` mm -> m for humans/deer/crew, or
-/// proportional scaling if a species like `bird_03.sgs` uses centimeters or meters).
+/// Auto-calibrates `.sgs` raw coordinate units by evaluating the character's rest pose at
+/// `scale = 1.0` (so `skin_init_matrix` scaling on `kangaroo_01.sgs` / `sheep_01_02.sgs` and
+/// centimeter authoring on `cow_01.sgs` / `deer_01.sgs` all resolve to plausible physical meters).
 fn infer_sgs_unit_scale(character: &SgsCharacter, sgs_rel_path: &str) -> f32 {
+    let rest_pose = character.evaluate_pose(None, 0.0, false, 1.0);
     let mut mn = Vec3::splat(f32::INFINITY);
     let mut mx = Vec3::splat(f32::NEG_INFINITY);
-    for m in &character.meshes {
-        for p in &m.positions {
+    for pm in &rest_pose {
+        for p in &pm.positions {
             let v = Vec3::from(*p);
             if v.is_finite() {
                 mn = mn.min(v);
@@ -399,10 +401,11 @@ fn infer_sgs_unit_scale(character: &SgsCharacter, sgs_rel_path: &str) -> f32 {
             }
         }
     }
-    let span = if mn.is_finite() && mx.is_finite() {
-        (mx - mn).max_element()
+    let (span, height) = if mn.is_finite() && mx.is_finite() {
+        let ext = mx - mn;
+        (ext.max_element(), ext.y.max(1e-4))
     } else {
-        1750.0
+        (1750.0, 1750.0)
     };
     let low = sgs_rel_path.to_ascii_lowercase();
     if low.contains("bird") {
@@ -412,11 +415,16 @@ fn infer_sgs_unit_scale(character: &SgsCharacter, sgs_rel_path: &str) -> f32 {
         } else {
             0.65 / span.max(0.2)
         }
-    } else if span > 200.0 {
+    } else if low.contains("rabbit") {
+        (0.35 / height).clamp(0.0005, 1.0)
+    } else if height > 500.0 {
+        // Millimeter-authored humans, marshals, crew, and `kangaroo_01` (`skin_init_matrix` 10×).
         0.001
-    } else if span > 20.0 {
+    } else if height > 40.0 {
+        // Centimeter-authored wildlife (`cow_01` height ~176 cm, `deer_01`, etc.).
         0.01
-    } else if span > 5.0 {
+    } else if height > 4.0 {
+        // Decimeter-authored wildlife (`sheep_01_02` after `0.0778×` `skin_init_matrix`).
         0.1
     } else {
         1.0
@@ -596,7 +604,11 @@ where
             continue;
         }
         let base = pl.load_script_basename();
-        if base.contains("frontend") || base.contains("prize") || base.contains("mechanic") {
+        if base.contains("frontend")
+            || base.contains("prize")
+            || base.contains("mechanic")
+            || base.contains("redbull")
+        {
             continue;
         }
         let dist = p.distance(start_pos);
@@ -609,6 +621,19 @@ where
         }
     }
     near_start.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Prioritize ground wildlife hazards (`deer`/`moose`/`cow`/`kangaroo`/`rabbit`/`sheep`)
+    // and scripted `birdstrike` encounters ahead of ambient `load_bird.lua` flocks so large
+    // flocks never starve stage deer hazards (`track-53_O` / `track-54_O`).
+    wildlife.sort_by_key(|&idx| {
+        let base = placements[idx].load_script_basename();
+        if !base.contains("bird") {
+            0u8
+        } else if base.contains("birdstrike") {
+            1u8
+        } else {
+            2u8
+        }
+    });
 
     let mut chosen_indices: Vec<usize> = Vec::with_capacity(48);
     for &(_, idx) in near_start.iter().take(16) {
@@ -1266,6 +1291,13 @@ impl LiveWorldRenderer {
         pass.draw_indexed(0..(START_CLOCK_DIGITS * 6) as u32, 0, 0..1);
     }
 
+    /// Clears all active dynamic tumbling props (e.g. on stage restart / `clear_effects`).
+    pub(crate) fn clear_dynamic_props(&mut self) {
+        self.prop_verts_cpu.clear();
+        self.prop_indices_cpu.clear();
+        self.active_prop_indices = 0;
+    }
+
     /// Rebuilds the dynamic tumbling prop vertex/index buffers for the latest physics state.
     pub(crate) fn update_dynamic_props(
         &mut self,
@@ -1391,13 +1423,17 @@ impl LiveWorldRenderer {
             count += 1;
 
             if wetness > 0.25 && count < MAX_LIGHT_FLARES {
-                let h_above = (world_pos.y - car_ground_y).clamp(0.15, 1.6);
                 let cam_dist = (camera.eye - world_pos).length();
                 let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
-                let ground_pt = Vec3::new(world_pos.x, car_ground_y + 0.04, world_pos.z);
-                let refl_center = ground_pt + to_cam * 0.10 - Vec3::Y * (h_above * 0.12);
-                let rx = cam_right * (half * 0.85);
-                let ry = Vec3::Y * (stretch * 0.45);
+                // Keep width horizontal (`Vec3::Y × to_cam`) so the reflection never collapses
+                // under 90° camera roll, and anchor bottom strictly above `car_ground_y` so the
+                // opaque road mesh never depth-clips the lower half of the reflection streak.
+                let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
+                let rx = horiz_right * (half * 0.85);
+                let bottom_y = car_ground_y + 0.03;
+                let top_y = bottom_y + stretch * 0.65;
+                let base_pt = Vec3::new(world_pos.x, bottom_y, world_pos.z) + to_cam * 0.10;
+                let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + to_cam * 0.10;
                 let refl_alpha = alpha * wetness * 0.36;
                 let rcol = [
                     flare.color_rgb[0],
@@ -1406,10 +1442,10 @@ impl LiveWorldRenderer {
                     refl_alpha,
                 ];
                 let r_corners = [
-                    (refl_center - rx - ry, [0.0, 1.0]),
-                    (refl_center + rx - ry, [1.0, 1.0]),
-                    (refl_center + rx + ry * 0.35, [1.0, 0.0]),
-                    (refl_center - rx + ry * 0.35, [0.0, 0.0]),
+                    (base_pt - rx, [0.0, 1.0]),
+                    (base_pt + rx, [1.0, 1.0]),
+                    (top_pt + rx, [1.0, 0.0]),
+                    (top_pt - rx, [0.0, 0.0]),
                 ];
                 for (p, uv) in r_corners {
                     self.flare_verts_cpu.push(FlareVertex {
@@ -1716,5 +1752,39 @@ mod tests {
         assert!((headlight_flare_damage_scale(&rf, [0.4, 0.8]) - 0.2).abs() < 1e-6);
         assert!((headlight_flare_damage_scale(&brake, [1.0, 1.0]) - 1.0).abs() < 1e-6);
         assert!((headlight_flare_damage_scale(&lf, [f32::NAN, 1.0]) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn s5b_m11_wet_reflection_quad_survives_90deg_roll_and_stays_above_ground() {
+        use glam::Vec3;
+
+        use crate::camera::Camera;
+
+        let world_pos = Vec3::new(0.55, 0.65, -2.0);
+        let car_ground_y = 0.0f32;
+        let rolled_cam = Camera::look_at_with_up(
+            Vec3::new(0.0, 1.2, -8.0),
+            Vec3::new(0.0, 0.65, -2.0),
+            Vec3::X, // 90° roll!
+            60.0,
+        );
+        let to_cam = (rolled_cam.eye - world_pos).normalize();
+        let cam_right = rolled_cam.right();
+        let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
+        let rx = horiz_right * 0.25;
+        let bottom_y = car_ground_y + 0.03;
+        let top_y = bottom_y + 0.50;
+        let p0 = Vec3::new(world_pos.x, bottom_y, world_pos.z) - rx;
+        let p1 = Vec3::new(world_pos.x, bottom_y, world_pos.z) + rx;
+        let p2 = Vec3::new(world_pos.x, top_y, world_pos.z) + rx;
+        let area = (p1 - p0).cross(p2 - p0).length();
+        assert!(
+            area > 0.20,
+            "wet-road reflection quad must keep non-zero area under 90° camera roll (area={area})"
+        );
+        assert!(p0.y > car_ground_y && p1.y > car_ground_y && p2.y > car_ground_y);
+        // Contrast: naive `cam_right` under 90° roll is nearly collinear with `Vec3::Y`!
+        let naive_area = (cam_right * 0.50).cross(Vec3::Y * 0.50).length();
+        assert!(naive_area < 0.05, "expected naive cam_right to collapse under 90° roll");
     }
 }

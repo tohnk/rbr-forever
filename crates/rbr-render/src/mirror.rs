@@ -331,7 +331,7 @@ impl RearviewMirrorRenderer {
     ) {
         let sw = viewport_w.max(1) as f32;
         let sh = viewport_h.max(1) as f32;
-        let s = (sh / 720.0).clamp(0.75, 2.25);
+        let s = crate::hud::hud_ui_scale(sw, sh);
         let mw = (324.0 * s).min(sw * 0.44);
         let mh = 92.0 * s;
         let mx = (sw - mw) * 0.5;

@@ -122,7 +122,8 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
     // Spatial + material + LOD-tier (+ optional movable KSH prop ID) draw batch key.
     // Keeping visible `CollisionModel == 1` instances unmerged under `Some(prop_id)` allows
     // `Renderer::set_knocked_props` to hide each knocked static prop cleanly on dynamic handoff.
-    let mut batches: BTreeMap<(String, i32, i32, u8, Option<u32>), BatchAccum> = BTreeMap::new();
+    type BtbBatchKey = (String, i32, i32, u8, Option<u32>, bool);
+    let mut batches: BTreeMap<BtbBatchKey, BatchAccum> = BTreeMap::new();
     // Tracks the exact same `next_prop_id` counter over `CollisionModel == 1 | 2` as
     // `StageCollision::load_btb_stage` (`rbr_rx.dll!0x1001dee0`).
     let mut next_prop_id = 1u32;
@@ -203,7 +204,13 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                 None
             };
             let mat4 = Mat4::from_cols_array(raw_xf);
-            let flip_winding = mat4.determinant() < 0.0;
+            let det = mat4.determinant();
+            let flip_winding = det < 0.0;
+            let normal_mat = if det.abs() > 1e-8 {
+                glam::Mat3::from_mat4(mat4).inverse().transpose()
+            } else {
+                glam::Mat3::from_mat4(mat4)
+            };
 
             // Anchor grid cell using the transformed origin or first vertex.
             let sample_p = mesh
@@ -234,6 +241,7 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                     cell_z,
                     lod_tier,
                     instance_prop_id,
+                    is_terrain,
                 );
                 let batch = batches.entry(batch_key).or_insert_with(|| {
                     let (
@@ -393,7 +401,7 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                         let raw_n = tri_norms[k]
                             .and_then(|ni| mesh.normals.get(ni as usize).copied())
                             .unwrap_or([0.0, 1.0, 0.0]);
-                        mat4.transform_vector3(Vec3::from(raw_n)).normalize_or(Vec3::Y)
+                        normal_mat.mul_vec3(Vec3::from(raw_n)).normalize_or(Vec3::Y)
                     };
                     let uv0 = mesh.uv0.get(vi).copied().unwrap_or([0.0, 0.0]);
                     let uv1 = mesh.uv1.get(vi).copied().unwrap_or(uv0);

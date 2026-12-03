@@ -1102,11 +1102,12 @@ impl Renderer {
         }
     }
 
-    /// Clears all persistent skidmarks, particle trails, knocked-prop hide flags, triggered
-    /// trackside character timers, and 2D windscreen droplets (e.g. on stage restart).
+    /// Clears all persistent skidmarks, particle trails, dynamic tumbling props, knocked-prop hide
+    /// flags, triggered trackside character timers, and 2D windscreen droplets (e.g. stage restart).
     pub fn clear_effects(&mut self) {
         self.effects_renderer.clear();
         self.windscreen_renderer.clear();
+        self.live_world_renderer.clear_dynamic_props();
         self.knocked_props.clear();
         self.reset_triggered_characters();
     }
@@ -1200,7 +1201,11 @@ impl Renderer {
     /// Updates cockpit/exterior steering wheel rotation (`±270°` per `Misc/LM_Driver.ini.sample`).
     /// Positive `steer_wheel_angle_rad` turns the top of the wheel left (`+X` in `.sgc` LH space).
     pub fn set_steering_wheel_angle(&mut self, steer_wheel_angle_rad: f32) {
-        self.steer_wheel_angle_rad = steer_wheel_angle_rad;
+        self.steer_wheel_angle_rad = if steer_wheel_angle_rad.is_finite() {
+            steer_wheel_angle_rad.clamp(-std::f32::consts::TAU, std::f32::consts::TAU)
+        } else {
+            0.0
+        };
         self.refresh_steering_and_panel_models();
     }
 
@@ -1208,7 +1213,11 @@ impl Renderer {
     ///
     /// Provenance: rbr_sse_non4gb:0x005f4840, rbr_sse_non4gb:0x005f4a30
     pub fn set_wiper_angle(&mut self, angle_rad: f32) {
-        self.wiper_angle_rad = angle_rad.clamp(0.0, 1.65);
+        self.wiper_angle_rad = if angle_rad.is_finite() {
+            angle_rad.clamp(0.0, 1.65)
+        } else {
+            0.0
+        };
         self.refresh_steering_and_panel_models();
     }
 
@@ -1250,7 +1259,11 @@ impl Renderer {
 
     /// Sets dusk/night atmospheric darkness (`0.0` daylight .. `0.7` twilight .. `1.0` full night).
     pub fn set_night_dusk(&mut self, factor: f32) {
-        self.atmosphere.night_dusk_factor = factor.clamp(0.0, 1.0);
+        self.atmosphere.night_dusk_factor = if factor.is_finite() {
+            factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     /// Returns the active dusk/night atmospheric darkness factor (`0.0..=1.0`).
@@ -1292,6 +1305,30 @@ impl Renderer {
         self.live_world_renderer.active_flare_quads()
     }
 
+    /// Returns whether a car light-switch draw (`e_light_*_lit`, brake, reverse) should be visible,
+    /// extinguishing `_lit` headlight meshes when the front bumper is detached or that side's
+    /// headlamp is smashed (`damage >= 0.99`).
+    fn is_light_switch_visible(&self, d: &GpuDraw) -> bool {
+        let Some((kind, pred_on)) = d.light_switch else {
+            return true;
+        };
+        let active = if kind == CarLightKind::Headlight {
+            let front_bumper_detached =
+                self.detached_panels[SgcDetachablePanelKind::FrontBumper.index()].detached;
+            let side_smashed = if d.transform_slot != 0 && d.bounds_center.x > 0.08 {
+                self.headlight_damage[0] >= 0.99
+            } else if d.transform_slot != 0 && d.bounds_center.x < -0.08 {
+                self.headlight_damage[1] >= 0.99
+            } else {
+                self.headlight_damage[0] >= 0.99 && self.headlight_damage[1] >= 0.99
+            };
+            self.car_lights.headlights && !front_bumper_detached && !side_smashed
+        } else {
+            self.car_lights.is_kind_on(kind)
+        };
+        active == pred_on
+    }
+
     /// Computes world-space left & right dynamic car headlight spotlight uniforms
     /// (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`).
     fn compute_headlight_uniforms(&self) -> HeadlightUniforms {
@@ -1316,17 +1353,20 @@ impl Renderer {
             if f.kind != CarLightKind::Headlight {
                 continue;
             }
-            beam_rgb = [
-                f.color_rgb[0].clamp(0.5, 1.0),
-                f.color_rgb[1].clamp(0.5, 1.0),
-                f.color_rgb[2].clamp(0.5, 1.0),
-            ];
+            let max_rgb = f.color_rgb[0].max(f.color_rgb[1]).max(f.color_rgb[2]);
+            if max_rgb >= 0.05 {
+                beam_rgb = [
+                    f.color_rgb[0].clamp(0.5, 1.0),
+                    f.color_rgb[1].clamp(0.5, 1.0),
+                    f.color_rgb[2].clamp(0.5, 1.0),
+                ];
+            }
             let part = f.car_part.to_ascii_lowercase();
             let p = glam::Vec3::from(f.pos);
-            if part.contains("_lf") || (!found_l && p.x >= 0.0) {
+            if !found_l && (part.contains("_lf") || (!part.contains("_rf") && p.x >= 0.0)) {
                 left_local = p;
                 found_l = true;
-            } else if part.contains("_rf") || (!found_r && p.x < 0.0) {
+            } else if !found_r && (part.contains("_rf") || (!part.contains("_lf") && p.x < 0.0)) {
                 right_local = p;
                 found_r = true;
             }
@@ -1345,12 +1385,12 @@ impl Renderer {
         // Boost perceived beam punch cleanly in dusk/night/fog/rain while keeping daylight realistic.
         let env_boost = 1.0 + night * 1.15 + self.atmosphere.overcast_factor * 0.25;
         let int_l = if base_on {
-            ((1.0 - self.headlight_damage[0] * 0.90) * env_boost).max(0.0)
+            ((1.0 - self.headlight_damage[0]) * env_boost).max(0.0)
         } else {
             0.0
         };
         let int_r = if base_on {
-            ((1.0 - self.headlight_damage[1] * 0.90) * env_boost).max(0.0)
+            ((1.0 - self.headlight_damage[1]) * env_boost).max(0.0)
         } else {
             0.0
         };
@@ -1975,9 +2015,7 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if let Some((kind, pred_on)) = d.light_switch
-                        && self.car_lights.is_kind_on(kind) != pred_on
-                    {
+                    if !self.is_light_switch_visible(d) {
                         continue;
                     }
                     if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
@@ -2229,9 +2267,7 @@ impl Renderer {
                 if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                     continue;
                 }
-                if let Some((kind, pred_on)) = d.light_switch
-                    && self.car_lights.is_kind_on(kind) != pred_on
-                {
+                if !self.is_light_switch_visible(d) {
                     continue;
                 }
                 if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
@@ -2320,9 +2356,12 @@ impl Renderer {
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
 
-        // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass (`WS_Broken.dds`).
-        self.windscreen_renderer
-            .render(&self.queue, &mut encoder, target_view, width, height);
+        // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
+        // (`WS_Broken.dds`); suppressed while the full-screen launcher menu is active.
+        if self.menu_state.is_none() {
+            self.windscreen_renderer
+                .render(&self.queue, &mut encoder, target_view, width, height);
+        }
 
         // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
         if render_mirror_rtt && self.virtual_mirror_visible && self.menu_state.is_none() {
@@ -2350,6 +2389,24 @@ impl Renderer {
 
     /// Renders a frame headlessly into an offscreen texture and returns tightly-packed `RGBA8` bytes.
     pub fn render_to_rgba8(&mut self, width: u32, height: u32, camera: &Camera) -> Result<Vec<u8>> {
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(RenderError::Gpu(format!(
+                "invalid offscreen render dimensions {width}x{height} (must be in 1..={max_dim})"
+            )));
+        }
+        let unpadded_bpr = width
+            .checked_mul(4)
+            .ok_or_else(|| RenderError::Gpu(format!("render width overflow: {width}")))?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr
+            .checked_add(align - 1)
+            .map(|v| (v / align) * align)
+            .ok_or_else(|| RenderError::Gpu(format!("padded row stride overflow: {width}")))?;
+        let readback_size = u64::from(padded_bpr)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| RenderError::Gpu(format!("readback buffer size overflow: {width}x{height}")))?;
+
         let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen_color"),
             size: wgpu::Extent3d {
@@ -2366,11 +2423,6 @@ impl Renderer {
         });
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_to_view(&color_view, width, height, camera);
-
-        let unpadded_bpr = width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-        let readback_size = u64::from(padded_bpr) * u64::from(height);
 
         let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen_readback"),
@@ -2528,14 +2580,20 @@ fn upload_dds(
     let base_mip_idx = image
         .mips
         .iter()
-        .position(|m| m.width <= max_dim && m.height <= max_dim)
+        .position(|m| m.width > 0 && m.height > 0 && m.width <= max_dim && m.height <= max_dim)
         .unwrap_or(0);
-    let Some(base_mip) = image.mips.get(base_mip_idx) else {
+    let Some(base_mip) = image
+        .mips
+        .get(base_mip_idx)
+        .filter(|m| m.width > 0 && m.height > 0)
+    else {
         return upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255]);
     };
 
     let can_hw_bc = supports_bc
         && image.format.is_block_compressed()
+        && base_mip.width > 0
+        && base_mip.height > 0
         && base_mip.width <= max_dim
         && base_mip.height <= max_dim
         && base_mip.width.is_multiple_of(4)

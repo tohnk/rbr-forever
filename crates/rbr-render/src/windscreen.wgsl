@@ -2,8 +2,8 @@ struct WsVsIn {
     @location(0) pos_ndc: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // x: array layer (0=RainAdd, 1=RainSub, 2=RainStreak, 3=WiperTrail, 4=BrokenGlass)
-    // y: blend_mode (0=water meniscus/streak, 1=darken rim, 2=glass crack, 3=subtle wiper mist trail)
+    // x: array layer (0=RainAdd, 1=RainSub, 2=RainStreak, 3=WiperTrail, 4=BrokenGlass, 5=SnowAdd)
+    // y: blend_mode (0=water meniscus/streak/snow, 1=darken rim, 2=glass crack, 3=subtle wiper mist trail)
     @location(3) params: vec2<f32>,
 };
 
@@ -33,7 +33,7 @@ fn vs_windscreen(in: WsVsIn) -> WsVsOut {
 
 @fragment
 fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
-    let layer = i32(clamp(in.params.x + 0.5, 0.0, 4.0));
+    let layer = i32(clamp(in.params.x + 0.5, 0.0, 5.0));
     let texel = textureSample(ws_tex, ws_sampler, in.uv, layer);
     // Keep all 2D windscreen glass effects strictly above the cockpit dashboard/steering wheel cowl.
     let glass_mask = smoothstep(0.80, 0.65, in.screen_v);

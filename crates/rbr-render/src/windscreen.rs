@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::particle_atlas::{
     ShippedSpriteAtlases, WINDSCREEN_LAYER_SIZE, WS_LAYER_BROKEN, WS_LAYER_RAIN_ADD,
-    WS_LAYER_RAIN_STREAK, WS_LAYER_RAIN_SUB, WS_LAYER_WIPER_TRAIL,
+    WS_LAYER_RAIN_STREAK, WS_LAYER_RAIN_SUB, WS_LAYER_SNOW_ADD, WS_LAYER_WIPER_TRAIL,
 };
 
 const MAX_DROPS: usize = 220;
@@ -98,6 +98,7 @@ pub(crate) struct WindscreenRenderer {
     spawn_accum: f32,
     rng_state: u32,
     prev_wiper_angle_rad: f32,
+    last_trail_blade_ang: f32,
     last_input: WindscreenOverlayInput,
     wiped_count_total: u64,
 }
@@ -261,6 +262,7 @@ impl WindscreenRenderer {
             spawn_accum: 0.0,
             rng_state: 0x2004_05f5,
             prev_wiper_angle_rad: 0.0,
+            last_trail_blade_ang: blade_polar_angle(0.0),
             last_input: WindscreenOverlayInput::default(),
             wiped_count_total: 0,
         }
@@ -280,37 +282,67 @@ impl WindscreenRenderer {
         self.spawn_accum = 0.0;
         self.active_indices = 0;
         self.wiped_count_total = 0;
+        self.prev_wiper_angle_rad = 0.0;
+        self.last_trail_blade_ang = blade_polar_angle(0.0);
+        self.last_input = WindscreenOverlayInput::default();
     }
 
     /// Advances 2D windscreen droplet accumulation, airflow streaking (`RBR!0x005f3960`,
     /// `0x005f6820`), and dual wiper-blade sweep clearing (`RBR!0x005f5960`, `0x005f5ff0`).
     ///
     /// Provenance: rbr_sse_non4gb:0x005f23f0, rbr_sse_non4gb:0x005f3960, rbr_sse_non4gb:0x005f55d0, rbr_sse_non4gb:0x005f5960, rbr_sse_non4gb:0x005f5ff0, rbr_sse_non4gb:0x005f6820
-    pub(crate) fn step(&mut self, dt: f32, input: WindscreenOverlayInput) {
+    pub(crate) fn step(&mut self, dt: f32, raw_input: WindscreenOverlayInput) {
+        let san = |v: f32, lo: f32, hi: f32, default: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { default }
+        };
+        let input = WindscreenOverlayInput {
+            visible: raw_input.visible,
+            is_snow: raw_input.is_snow,
+            precip_intensity: san(raw_input.precip_intensity, 0.0, 1.0, 0.0),
+            speed_mps: san(raw_input.speed_mps, -200.0, 200.0, 0.0),
+            water_depth_m: san(raw_input.water_depth_m, 0.0, 5.0, 0.0),
+            wipers_active: raw_input.wipers_active,
+            wiper_angle_rad: san(raw_input.wiper_angle_rad, 0.0, 1.65, self.prev_wiper_angle_rad),
+            crack_damage: san(raw_input.crack_damage, 0.0, 1.0, 0.0),
+        };
         self.last_input = input;
-        let dt = dt.clamp(0.0, 0.10);
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.10) } else { 0.0 };
+        if !self.spawn_accum.is_finite() {
+            self.spawn_accum = 0.0;
+        }
+        if !self.prev_wiper_angle_rad.is_finite() {
+            self.prev_wiper_angle_rad = 0.0;
+        }
+        if !self.last_trail_blade_ang.is_finite() {
+            self.last_trail_blade_ang = blade_polar_angle(self.prev_wiper_angle_rad);
+        }
 
         // Map `wiper_angle_rad` (`0.0` parked right .. `1.10` full sweep left) into 2D screen polar
         // blade angle relative to bottom-hinged pivots (`0.22 rad` near right edge -> `2.42 rad` left).
         let cur_blade_ang = blade_polar_angle(input.wiper_angle_rad);
         let prev_blade_ang = blade_polar_angle(self.prev_wiper_angle_rad);
-        let blade_moved = (cur_blade_ang - prev_blade_ang).abs() > 0.008;
+        let blade_moved = (cur_blade_ang - prev_blade_ang).abs() > 1e-5;
 
         // Spawn fading `Effect Wiper Trail` smear quads (`RBR!0x005f5ff0`: Life=0.6s, Alpha=0x40)
-        // whenever wipers sweep across a wet/rainy windscreen.
-        if blade_moved && (input.precip_intensity > 0.05 || !self.drops.is_empty()) {
-            for pivot in [LEFT_WIPER_PIVOT, RIGHT_WIPER_PIVOT] {
-                if self.trails.len() >= MAX_WIPER_TRAILS {
-                    self.trails.remove(0);
+        // whenever accumulated blade arc since the last trail exceeds `0.02 rad` (preventing
+        // high-FPS / park-return sweeps from dropping trails).
+        let trail_arc = (cur_blade_ang - self.last_trail_blade_ang).abs();
+        if trail_arc > 0.02 {
+            if input.precip_intensity > 0.05 || !self.drops.is_empty() {
+                for pivot in [LEFT_WIPER_PIVOT, RIGHT_WIPER_PIVOT] {
+                    if self.trails.len() >= MAX_WIPER_TRAILS {
+                        self.trails.remove(0);
+                    }
+                    self.trails.push(WiperTrailQuad {
+                        pivot,
+                        angle_a: self.last_trail_blade_ang,
+                        angle_b: cur_blade_ang,
+                        age_s: 0.0,
+                        life_s: 0.60,
+                    });
                 }
-                self.trails.push(WiperTrailQuad {
-                    pivot,
-                    angle_a: prev_blade_ang,
-                    angle_b: cur_blade_ang,
-                    age_s: 0.0,
-                    life_s: 0.60,
-                });
             }
+            self.last_trail_blade_ang = cur_blade_ang;
         }
         self.prev_wiper_angle_rad = input.wiper_angle_rad;
 
@@ -464,8 +496,8 @@ impl WindscreenRenderer {
                 push_uv_quad(
                     &mut self.verts_cpu,
                     corners,
-                    [0.97, 0.98, 1.0, alpha * 0.68],
-                    WS_LAYER_WIPER_TRAIL as f32,
+                    [0.97, 0.98, 1.0, alpha * 0.75],
+                    WS_LAYER_SNOW_ADD as f32,
                     0.0,
                 );
                 quads += 1;

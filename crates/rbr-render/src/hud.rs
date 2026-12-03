@@ -257,6 +257,13 @@ pub enum MenuHit {
     FooterLaunch,
 }
 
+/// Uniform UI scale anchored to `1280×720` so HUD, launcher menu, pause menu, and virtual mirror
+/// proportions stay consistent without horizontal collisions on `4:3` / `5:4` or ultrawide viewports.
+#[must_use]
+pub(crate) fn hud_ui_scale(sw: f32, sh: f32) -> f32 {
+    (sw / 1280.0).min(sh / 720.0).clamp(0.75, 2.25)
+}
+
 /// Computes exact pixel hit-test for mouse hover/click inside [`MenuOverlayState`], sharing the
 /// exact layout geometry of [`draw_launcher_menu`].
 #[must_use]
@@ -267,7 +274,7 @@ pub fn menu_hit_test(
 ) -> MenuHit {
     let sw = viewport.0.max(1) as f32;
     let sh = viewport.1.max(1) as f32;
-    let s = (sh / 720.0).clamp(0.75, 2.25);
+    let s = hud_ui_scale(sw, sh);
     let (mx, my) = mouse_xy;
 
     let pad = 26.0 * s;
@@ -354,7 +361,7 @@ pub fn pause_menu_hit_test(
     }
     let sw = viewport.0.max(1) as f32;
     let sh = viewport.1.max(1) as f32;
-    let s = (sh / 720.0).clamp(0.75, 2.25);
+    let s = hud_ui_scale(sw, sh);
     let (mx, my) = mouse_xy;
     let mw = (440.0 * s).min(sw - 40.0 * s);
     let row_h = 38.0 * s;
@@ -697,8 +704,8 @@ impl HudRenderer {
 
         let sw = viewport.0.max(1) as f32;
         let sh = viewport.1.max(1) as f32;
-        // Uniform UI scale anchored to 720p so HUD proportions stay crisp across 720p..4K Retina.
-        let s = (sh / 720.0).clamp(0.75, 2.25);
+        // Uniform UI scale anchored to 1280×720 so HUD proportions stay crisp across 4:3..4K.
+        let s = hud_ui_scale(sw, sh);
 
         let mut b = HudBatch {
             sw,
@@ -727,13 +734,24 @@ impl HudRenderer {
                 || hud.off_track
                 || hud.mechanical_alert.is_some()
             {
-                draw_bottom_left_status(&mut b, hud, sh, s);
+                draw_bottom_left_status(&mut b, hud, sw, sh, s);
             }
             if let Some(banner) = &hud.banner
                 && hud.pause_menu.is_none()
                 && hud.stage_results.is_none()
             {
-                draw_center_banner(&mut b, banner, sw, sh, s);
+                let min_top_y = if hud.pacenote.is_some() {
+                    if hud.virtual_mirror_active {
+                        206.0 * s
+                    } else {
+                        104.0 * s
+                    }
+                } else if hud.virtual_mirror_active {
+                    118.0 * s
+                } else {
+                    20.0 * s
+                };
+                draw_center_banner(&mut b, banner, sw, sh, s, min_top_y);
             }
             if let Some(results) = &hud.stage_results
                 && hud.pause_menu.is_none()
@@ -860,12 +878,7 @@ impl HudBatch<'_> {
         let gw = 8.0 * sc;
         let gh = 8.0 * sc;
         for ch in text.chars() {
-            let up = ch.to_ascii_uppercase();
-            let code = up as u32;
-            if (32..=95).contains(&code) && code != 32 {
-                let idx = code - 32;
-                let col = idx % 16;
-                let row = idx / 16;
+            if let Some((col, row)) = map_hud_char_to_atlas_cell(ch) {
                 let u0 = (col * CELL_W) as f32 / ATLAS_W as f32;
                 let v0 = (row * CELL_H) as f32 / ATLAS_H as f32;
                 let u1 = ((col + 1) * CELL_W) as f32 / ATLAS_W as f32;
@@ -1018,15 +1031,64 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         }
     };
 
-    // Scale virtual digidash canvas (`~368 × 278` for 1280.ini) proportionally into bottom-right.
-    let mut ref_max_x = 368.0f32;
-    let mut ref_max_y = 278.0f32;
-    for &[lx, ly] in &layout.rev_led_pos {
-        if (0..450).contains(&lx) && (0..450).contains(&ly) {
-            ref_max_x = ref_max_x.max(lx as f32 + 48.0);
-            ref_max_y = ref_max_y.max(ly as f32 + 42.0);
+    // Extract valid strictly-increasing on-canvas turbo boost segments (capped to RBR's 7 bars).
+    // RSF loose `digidash_{1024,1280,1600}.ini` relocate offscreen slots 7..8 onto slot 0 (`201`),
+    // and `misc.rbz:digidash_640.ini` places them at `300` past the `[100..172]` stride (`12`).
+    let mut vis_turbo: Vec<[i32; 2]> = Vec::with_capacity(7);
+    for (&tx, &ty) in layout.turbo_x.iter().zip(&layout.turbo_y) {
+        if !(0..450).contains(&tx) || !(0..450).contains(&ty) {
+            continue;
+        }
+        if let Some(&[prev_x, _]) = vis_turbo.last() {
+            if tx <= prev_x {
+                continue;
+            }
+            if vis_turbo.len() >= 2 {
+                let stride = (vis_turbo[1][0] - vis_turbo[0][0]).max(4);
+                if tx - prev_x > stride * 3 {
+                    break;
+                }
+            }
+        }
+        vis_turbo.push([tx, ty]);
+        if vis_turbo.len() == 7 {
+            break;
         }
     }
+
+    // Derive virtual digidash canvas dynamically from all valid on-screen layout elements so
+    // `digidash_{640,800,1024,1280,1600}.ini` scale proportionally without crushing or overlap.
+    let mut raw_max_x = 120.0f32;
+    let mut raw_max_y = 100.0f32;
+    let mut include_pt = |vx: i32, vy: i32| {
+        if (0..450).contains(&vx) && (0..450).contains(&vy) {
+            raw_max_x = raw_max_x.max(vx as f32);
+            raw_max_y = raw_max_y.max(vy as f32);
+        }
+    };
+    for &[lx, ly] in &layout.rev_led_pos {
+        include_pt(lx, ly);
+    }
+    for &[tx, ty] in &vis_turbo {
+        include_pt(tx, ty);
+    }
+    for &[sx, sy] in &layout.shift_led_pos {
+        include_pt(sx, sy);
+    }
+    for &[nx, ny] in &layout.rpm_number_pos {
+        include_pt(nx, ny);
+    }
+    for &[wx, wy] in &layout.warning_pos {
+        include_pt(wx, wy);
+    }
+    include_pt(layout.gear_x[8], layout.gear_y[8]);
+    include_pt(layout.speed_pos[0], layout.speed_pos[1]);
+    include_pt(layout.engine_temp_pos[0], layout.engine_temp_pos[1]);
+    include_pt(layout.dist1_pos[0], layout.dist1_pos[1]);
+    include_pt(layout.dist2_pos[0], layout.dist2_pos[1]);
+    let ref_max_x = (raw_max_x * 1.10).max(120.0);
+    let ref_max_y = (raw_max_y * 1.11).max(100.0);
+
     let panel_w = 342.0 * s;
     let dash_h = 224.0 * s;
     let foot_h = 30.0 * s;
@@ -1037,6 +1099,16 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
     let sy_scale = (dash_h - 8.0 * s) / ref_max_y;
     let map_x = |vx: i32| ox + 6.0 * s + vx as f32 * sx_scale;
     let map_y = |vy: i32| oy + 4.0 * s + vy as f32 * sy_scale;
+    let clamp_x = |x: f32, w: f32| {
+        let min_x = ox + 6.0 * s;
+        let max_x = (ox + panel_w - w - 6.0 * s).max(min_x);
+        x.clamp(min_x, max_x)
+    };
+    let clamp_y = |y: f32, h: f32| {
+        let min_y = oy + 6.0 * s;
+        let max_y = (oy + dash_h - h - 4.0 * s).max(min_y);
+        y.clamp(min_y, max_y)
+    };
 
     // Carbon-dark rally LCD bezel + accent trim
     b.rect(ox, oy, panel_w, total_h, srgb(9, 13, 20, 0.88));
@@ -1066,11 +1138,11 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         } else {
             srgb(255, 42, 32, 1.0)
         };
-        let px = map_x(lx);
-        let py = map_y(ly);
-        b.rect(px - 10.0 * s, py - 3.0 * s, 26.0 * s, 7.0 * s, col);
+        let px = clamp_x(map_x(lx) - 10.0 * s, 26.0 * s);
+        let py = clamp_y(map_y(ly) - 3.0 * s, 7.0 * s);
+        b.rect(px, py, 26.0 * s, 7.0 * s, col);
         if lit {
-            b.rect_outline(px - 11.0 * s, py - 4.0 * s, 28.0 * s, 9.0 * s, 1.0 * s, srgb(255, 255, 255, 0.65));
+            b.rect_outline(px - 1.0 * s, py - 1.0 * s, 28.0 * s, 9.0 * s, 1.0 * s, srgb(255, 255, 255, 0.65));
         }
     }
 
@@ -1095,14 +1167,14 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         } else {
             srgb(244, 44, 34, 1.0)
         };
-        let px = map_x(*lx);
-        let py = map_y(*ly);
         // Vertical bars along left rising leg (low X), horizontal blocks along top sweep.
         let (bw, bh) = if order < 7 {
             (13.0 * s, 7.5 * s)
         } else {
             (8.2 * s, 13.0 * s)
         };
+        let px = clamp_x(map_x(*lx), bw);
+        let py = clamp_y(map_y(*ly), bh);
         b.rect(px, py, bw, bh, color);
     }
 
@@ -1117,38 +1189,43 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         } else {
             srgb(180, 196, 214, 0.92)
         };
-        b.text(map_x(nx), map_y(ny), &digit, 1.15 * s, col);
+        b.text(
+            clamp_x(map_x(nx), 10.0 * s),
+            clamp_y(map_y(ny), 10.0 * s),
+            &digit,
+            1.15 * s,
+            col,
+        );
     }
-    if (0..450).contains(&layout.x1000_label_pos[0]) {
+    if (0..450).contains(&layout.x1000_label_pos[0])
+        && (0..450).contains(&layout.x1000_label_pos[1])
+    {
         let x1k_w = b.text_width("X1000", 1.0 * s);
         let min_after_8 = if (0..450).contains(&layout.rpm_number_pos[7][0]) {
             map_x(layout.rpm_number_pos[7][0]) + 12.0 * s
         } else {
             map_x(layout.x1000_label_pos[0]) + 28.0 * s
         };
-        let x1k_x = min_after_8.min(ox + panel_w - x1k_w - 8.0 * s);
+        let x1k_x = clamp_x(min_after_8, x1k_w);
+        let x1k_y = clamp_y(map_y(layout.x1000_label_pos[1]), 10.0 * s);
         b.text(
             x1k_x,
-            map_y(layout.x1000_label_pos[1]),
+            x1k_y,
             "X1000",
             1.0 * s,
             srgb(148, 166, 188, 0.88),
         );
     }
 
-    // 4. Turbo boost bar (`turbo_x/y`, visible segments < 450)
+    // 4. Turbo boost bar (`vis_turbo`, up to 7 strictly-increasing on-canvas segments)
     let boost = finite_clamp(hud.turbo_boost_01, 0.0, 1.0, 0.0);
-    let vis_turbo: Vec<[i32; 2]> = layout
-        .turbo_x
-        .iter()
-        .zip(&layout.turbo_y)
-        .filter(|&(&tx, &ty)| (0..450).contains(&tx) && (0..450).contains(&ty))
-        .map(|(&tx, &ty)| [tx, ty])
-        .collect();
-    if (0..450).contains(&layout.turbo_label_pos[0]) {
+    if (0..450).contains(&layout.turbo_label_pos[0])
+        && (0..450).contains(&layout.turbo_label_pos[1])
+    {
+        let tw = b.text_width("TURBO", 1.05 * s);
         b.text(
-            map_x(layout.turbo_label_pos[0]),
-            map_y(layout.turbo_label_pos[1]),
+            clamp_x(map_x(layout.turbo_label_pos[0]), tw),
+            clamp_y(map_y(layout.turbo_label_pos[1]), 10.0 * s),
             "TURBO",
             1.05 * s,
             srgb(138, 186, 232, 0.92),
@@ -1165,14 +1242,23 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         } else {
             srgb(248, 152, 28, 0.98)
         };
-        b.rect(map_x(*tx), map_y(*ty) - 2.0 * s, 14.0 * s, 9.0 * s, col);
+        let px = clamp_x(map_x(*tx), 14.0 * s);
+        let py = clamp_y(map_y(*ty) - 2.0 * s, 9.0 * s);
+        b.rect(px, py, 14.0 * s, 9.0 * s, col);
     }
 
     // 5. Large center-right Gear LCD box (anchored to `gear_x[8], gear_y[8]` Backlight)
-    let gx = map_x(layout.gear_x[8]) - 36.0 * s;
-    let gy = map_y(layout.gear_y[8]) - 4.0 * s;
     let gw = 54.0 * s;
     let gh = 68.0 * s;
+    let (raw_gx, raw_gy) = if (0..450).contains(&layout.gear_x[8])
+        && (0..450).contains(&layout.gear_y[8])
+    {
+        (map_x(layout.gear_x[8]) - 36.0 * s, map_y(layout.gear_y[8]) - 4.0 * s)
+    } else {
+        (ox + panel_w * 0.52, oy + dash_h * 0.40)
+    };
+    let gx = clamp_x(raw_gx, gw);
+    let gy = clamp_y(raw_gy, gh);
     b.rect(gx, gy, gw, gh, srgb(18, 26, 36, 0.96));
     b.rect_outline(gx, gy, gw, gh, 1.4 * s, srgb(245, 166, 35, 0.88));
     let gl_w = b.text_width(&hud.gear_label, 4.5 * s);
@@ -1195,34 +1281,77 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
 
     // 6. Digital Speedometer (`speed_pos`) & Engine Temp (`engine_temp_pos`)
     let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
-    let spd_x = (map_x(layout.speed_pos[0]) - 42.0 * s).max(gx + gw + 8.0 * s);
-    let spd_y = map_y(layout.speed_pos[1]) - 18.0 * s;
     let spd_txt = format!("{:3.0}", spd_kmh);
+    let spd_w = b.text_width(&spd_txt, 3.3 * s);
+    let raw_spd_x = if (0..450).contains(&layout.speed_pos[0]) {
+        map_x(layout.speed_pos[0]) - 42.0 * s
+    } else {
+        gx + gw + 8.0 * s
+    };
+    let raw_spd_y = if (0..450).contains(&layout.speed_pos[1]) {
+        map_y(layout.speed_pos[1]) - 18.0 * s
+    } else {
+        gy + 34.0 * s
+    };
+    let spd_min_x = (gx + gw + 8.0 * s).min((ox + panel_w - spd_w - 6.0 * s).max(ox + 6.0 * s));
+    let spd_x = raw_spd_x.clamp(spd_min_x, (ox + panel_w - spd_w - 6.0 * s).max(spd_min_x));
+    let spd_y = clamp_y(raw_spd_y, 28.0 * s);
     b.text_shadow(spd_x, spd_y, &spd_txt, 3.3 * s, srgb(248, 252, 255, 1.0));
-    b.text(spd_x + 4.0 * s, spd_y - 13.0 * s, "KM/H", 1.05 * s, srgb(156, 176, 200, 0.90));
+    b.text(spd_x + 4.0 * s, clamp_y(spd_y - 13.0 * s, 10.0 * s), "KM/H", 1.05 * s, srgb(156, 176, 200, 0.90));
 
     let eng_temp = finite_clamp(hud.engine_temp_c, 40.0, 140.0, 90.0);
-    let tmp_x = (map_x(layout.engine_temp_pos[0]) - 40.0 * s).max(gx + gw + 10.0 * s);
-    let tmp_y = map_y(layout.engine_temp_pos[1]) - 12.0 * s;
+    let tmp_txt = format!("{:3.0}C", eng_temp);
+    let tmp_w = b.text_width(&tmp_txt, 1.65 * s);
+    let raw_tmp_x = if (0..450).contains(&layout.engine_temp_pos[0]) {
+        map_x(layout.engine_temp_pos[0]) - 40.0 * s
+    } else {
+        gx + gw + 10.0 * s
+    };
+    let raw_tmp_y = if (0..450).contains(&layout.engine_temp_pos[1]) {
+        map_y(layout.engine_temp_pos[1]) - 12.0 * s
+    } else {
+        gy + 4.0 * s
+    };
+    let tmp_min_x = (gx + gw + 10.0 * s).min((ox + panel_w - tmp_w - 6.0 * s).max(ox + 6.0 * s));
+    let tmp_x = raw_tmp_x.clamp(tmp_min_x, (ox + panel_w - tmp_w - 6.0 * s).max(tmp_min_x));
+    let tmp_y = clamp_y(raw_tmp_y, 16.0 * s).min((spd_y - 26.0 * s).max(oy + 16.0 * s));
     let tmp_col = if eng_temp >= 108.0 {
         srgb(255, 68, 52, 1.0)
     } else {
         srgb(142, 218, 245, 0.95)
     };
-    b.text(tmp_x, tmp_y - 11.0 * s, "TEMP", 1.0 * s, srgb(156, 176, 200, 0.85));
-    let tmp_txt = format!("{:3.0}C", eng_temp);
+    b.text(tmp_x, clamp_y(tmp_y - 11.0 * s, 10.0 * s), "TEMP", 1.0 * s, srgb(156, 176, 200, 0.85));
     b.text_shadow(tmp_x, tmp_y, &tmp_txt, 1.65 * s, tmp_col);
 
     // 7. Stage Trip Distance 1 (driven) & Distance 2 (remaining) at `dist1_pos` / `dist2_pos`
-    let d1_x = map_x(layout.dist1_pos[0]) - 40.0 * s;
-    let d1_y = map_y(layout.dist1_pos[1]) - 14.0 * s;
-    b.text(d1_x, d1_y - 10.0 * s, "DIST", 0.95 * s, srgb(156, 176, 200, 0.85));
     let dist_driven_km = finite_clamp(hud.distance_driven_m / 1000.0, 0.0, 999.99, 0.0);
     let d1_txt = format!("{:4.2}KM", dist_driven_km);
-    b.text(d1_x, d1_y, &d1_txt, 1.3 * s, srgb(228, 238, 250, 0.95));
-    let d2_y = map_y(layout.dist2_pos[1]) - 14.0 * s;
     let dist_rem_km = finite_clamp(hud.distance_remaining_m / 1000.0, 0.0, 999.99, 0.0);
     let d2_txt = format!("-{:4.2}", dist_rem_km);
+    let dist_w = b.text_width(&d1_txt, 1.3 * s).max(b.text_width(&d2_txt, 1.3 * s));
+    let raw_d1_x = if (0..450).contains(&layout.dist1_pos[0]) {
+        map_x(layout.dist1_pos[0]) - 40.0 * s
+    } else {
+        ox + 66.0 * s
+    };
+    let d1_max_x = (gx - dist_w - 6.0 * s).max(ox + 6.0 * s);
+    let d1_x = raw_d1_x.clamp(ox + 6.0 * s, d1_max_x);
+    let d1_y = clamp_y(
+        if (0..450).contains(&layout.dist1_pos[1]) {
+            map_y(layout.dist1_pos[1]) - 14.0 * s
+        } else {
+            gy + 8.0 * s
+        },
+        14.0 * s,
+    );
+    b.text(d1_x, clamp_y(d1_y - 10.0 * s, 10.0 * s), "DIST", 0.95 * s, srgb(156, 176, 200, 0.85));
+    b.text(d1_x, d1_y, &d1_txt, 1.3 * s, srgb(228, 238, 250, 0.95));
+    let raw_d2_y = if (0..450).contains(&layout.dist2_pos[1]) {
+        map_y(layout.dist2_pos[1]) - 14.0 * s
+    } else {
+        d1_y + 24.0 * s
+    };
+    let d2_y = clamp_y(raw_d2_y.max(d1_y + 14.0 * s), 14.0 * s);
     b.text(d1_x, d2_y, &d2_txt, 1.3 * s, srgb(248, 200, 88, 0.95));
 
     // 8. Six authentic warning indicator lamps (`warning_pos[0..6]`)
@@ -1239,8 +1368,8 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
             continue;
         }
         let (lbl, active, lit_col) = warn_specs[wi];
-        let px = map_x(wx) - 10.0 * s;
-        let py = map_y(wy) - 12.0 * s;
+        let px = clamp_x(map_x(wx) - 10.0 * s, 16.0 * s);
+        let py = clamp_y(map_y(wy) - 12.0 * s, 13.0 * s);
         let bg = if active { lit_col } else { srgb(32, 38, 48, 0.65) };
         let fg = if active { srgb(12, 14, 18, 1.0) } else { srgb(112, 124, 140, 0.72) };
         b.rect(px, py, 16.0 * s, 13.0 * s, bg);
@@ -1573,38 +1702,49 @@ pub fn format_off_track_cfh_prompt(key_label: &str, penalty_s: f32) -> String {
     format!("OFF TRACK - PRESS [{key}] CALL FOR HELP (+{pen:.0}S)")
 }
 
-fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sh: f32, s: f32) {
+fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32, s: f32) {
     let x = 18.0 * s;
     let y = sh - 36.0 * s;
     let mut alert_y = y - 30.0 * s;
+    let right_dash_left = match hud.dash_mode {
+        HudDashMode::Digidash => sw - 342.0 * s - 18.0 * s,
+        HudDashMode::Minidash => sw - 244.0 * s - 18.0 * s,
+        HudDashMode::Off => sw - 18.0 * s,
+    };
+    let max_bar_w = (right_dash_left - 12.0 * s - x).max(120.0 * s);
 
     if hud.off_track {
-        let warn = format_off_track_cfh_prompt(
+        let warn_raw = format_off_track_cfh_prompt(
             &hud.call_for_help_key_label,
             hud.call_for_help_penalty_s,
         );
-        let ww = b.text_width(&warn, 1.5 * s) + 20.0 * s;
+        let warn = truncate_hud_text_to_width(&warn_raw, 1.5 * s, (max_bar_w - 20.0 * s).max(40.0 * s));
+        let ww = (b.text_width(&warn, 1.5 * s) + 20.0 * s).min(max_bar_w);
         b.rect(x, alert_y, ww, 24.0 * s, srgb(210, 48, 32, 0.92));
         b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, &warn, 1.5 * s, srgb(255, 255, 255, 1.0));
         alert_y -= 28.0 * s;
     }
 
-    if let Some(alert) = &hud.mechanical_alert {
-        let aw = b.text_width(alert, 1.45 * s) + 20.0 * s;
-        let bg = if alert.contains("HYDROLOCK") || alert.contains("FLAT") || alert.contains("PUNCTURE") {
+    if let Some(alert_raw) = &hud.mechanical_alert {
+        let alert = truncate_hud_text_to_width(alert_raw, 1.45 * s, (max_bar_w - 20.0 * s).max(40.0 * s));
+        let aw = (b.text_width(&alert, 1.45 * s) + 20.0 * s).min(max_bar_w);
+        let bg = if alert_raw.contains("HYDROLOCK")
+            || alert_raw.contains("FLAT")
+            || alert_raw.contains("PUNCTURE")
+        {
             srgb(205, 44, 28, 0.92)
         } else {
             srgb(212, 132, 22, 0.92)
         };
         b.rect(x, alert_y, aw, 24.0 * s, bg);
-        b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, alert, 1.45 * s, srgb(255, 255, 255, 1.0));
+        b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, &alert, 1.45 * s, srgb(255, 255, 255, 1.0));
     }
 
     if hud.dash_mode == HudDashMode::Off {
         return;
     }
 
-    let status = if hud.input_label == "RPL" {
+    let status_raw = if hud.input_label == "RPL" {
         format!(
             "CAM:{}  AUD:{}  [SPACE] PAUSE  [</>] SCRUB  [+/-] SPEED  [C] CAM  [TAB] MENU",
             hud.camera_label, hud.audio_label
@@ -1615,12 +1755,20 @@ fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sh: f32, s: f32
             hud.camera_label, hud.input_label, hud.audio_label
         )
     };
-    let sw = b.text_width(&status, 1.2 * s) + 16.0 * s;
-    b.rect(x, y, sw, 20.0 * s, srgb(10, 14, 22, 0.72));
+    let status = truncate_hud_text_to_width(&status_raw, 1.2 * s, (max_bar_w - 16.0 * s).max(40.0 * s));
+    let bar_w = (b.text_width(&status, 1.2 * s) + 16.0 * s).min(max_bar_w);
+    b.rect(x, y, bar_w, 20.0 * s, srgb(10, 14, 22, 0.72));
     b.text(x + 8.0 * s, y + 5.0 * s, &status, 1.2 * s, srgb(185, 198, 215, 0.92));
 }
 
-fn draw_center_banner(b: &mut HudBatch<'_>, banner: &HudBannerDisplay, sw: f32, sh: f32, s: f32) {
+fn draw_center_banner(
+    b: &mut HudBatch<'_>,
+    banner: &HudBannerDisplay,
+    sw: f32,
+    sh: f32,
+    s: f32,
+    min_top_y: f32,
+) {
     let accent = match banner.kind {
         HudBannerKind::Countdown => srgb(245, 166, 35, 0.98),
         HudBannerKind::Go => srgb(48, 218, 92, 0.98),
@@ -1629,25 +1777,35 @@ fn draw_center_banner(b: &mut HudBatch<'_>, banner: &HudBannerDisplay, sw: f32, 
         HudBannerKind::Warning => srgb(236, 46, 38, 0.98),
     };
 
-    let title_scale = if banner.title.len() <= 3 { 6.0 * s } else { 3.6 * s };
+    let title_scale = if banner.title.chars().count() <= 3 {
+        6.0 * s
+    } else {
+        3.6 * s
+    };
     let sub_scale = 1.85 * s;
-    let tw = b.text_width(&banner.title, title_scale);
-    let subw = b.text_width(&banner.subtitle, sub_scale);
-    let bw = tw.max(subw).max(220.0 * s) + 56.0 * s;
+    let max_bw = (sw - 24.0 * s).max(160.0 * s);
+    let max_txt_w = (max_bw - 40.0 * s).max(40.0 * s);
+    let title = truncate_hud_text_to_width(&banner.title, title_scale, max_txt_w);
+    let subtitle = truncate_hud_text_to_width(&banner.subtitle, sub_scale, max_txt_w);
+    let tw = b.text_width(&title, title_scale);
+    let subw = b.text_width(&subtitle, sub_scale);
+    let bw = (tw.max(subw).max(220.0 * s) + 56.0 * s).min(max_bw);
     let bh = (title_scale * 8.0 + 46.0 * s).max(88.0 * s);
     let bx = (sw - bw) * 0.5;
-    let by = sh * 0.28 - bh * 0.5;
+    let by = (sh * 0.28 - bh * 0.5)
+        .max(min_top_y)
+        .min((sh - bh - 12.0 * s).max(min_top_y));
 
     b.rect(bx, by, bw, bh, srgb(8, 12, 20, 0.86));
     b.rect(bx, by, bw, 4.0 * s, accent);
     b.rect(bx, by + bh - 4.0 * s, bw, 4.0 * s, accent);
 
-    b.text_centered(sw * 0.5, by + 14.0 * s, &banner.title, title_scale, accent);
-    if !banner.subtitle.is_empty() {
+    b.text_centered(sw * 0.5, by + 14.0 * s, &title, title_scale, accent);
+    if !subtitle.is_empty() {
         b.text_centered(
             sw * 0.5,
             by + bh - 24.0 * s,
-            &banner.subtitle,
+            &subtitle,
             sub_scale,
             srgb(242, 246, 252, 0.96),
         );
@@ -1661,13 +1819,17 @@ fn draw_pause_menu_overlay(b: &mut HudBatch<'_>, pause: &PauseMenuOverlay, sw: f
     let mh = 112.0 * s + pause.items.len() as f32 * row_h;
     let bx = (sw - mw) * 0.5;
     let by = (sh - mh) * 0.5;
+    let max_text_w = (mw - 24.0 * s).max(40.0 * s);
+    let max_item_w = (mw - 52.0 * s).max(40.0 * s);
 
     b.rect(bx, by, mw, mh, srgb(12, 17, 27, 0.97));
     b.rect(bx, by, mw, 42.0 * s, srgb(208, 42, 32, 0.96));
     b.rect_outline(bx, by, mw, mh, 1.5 * s, srgb(255, 255, 255, 0.20));
 
-    b.text_centered(sw * 0.5, by + 11.0 * s, "STAGE PAUSED", 2.1 * s, srgb(255, 255, 255, 1.0));
-    let sub = format!("{}  |  {}", pause.stage_name, pause.subtitle);
+    let hdr = truncate_hud_text_to_width("STAGE PAUSED", 2.1 * s, max_text_w);
+    b.text_centered(sw * 0.5, by + 11.0 * s, &hdr, 2.1 * s, srgb(255, 255, 255, 1.0));
+    let sub_raw = format!("{}  |  {}", pause.stage_name, pause.subtitle);
+    let sub = truncate_hud_text_to_width(&sub_raw, 1.25 * s, max_text_w);
     b.text_centered(sw * 0.5, by + 52.0 * s, &sub, 1.25 * s, srgb(255, 224, 128, 0.96));
 
     let list_y = by + 76.0 * s;
@@ -1695,19 +1857,25 @@ fn draw_pause_menu_overlay(b: &mut HudBatch<'_>, pause: &PauseMenuOverlay, sw: f
                 srgb(255, 255, 255, 0.12)
             },
         );
+        let item_trunc = truncate_hud_text_to_width(item, 1.55 * s, max_item_w);
         b.text_centered(
             sw * 0.5,
             ry + 9.0 * s,
-            item,
+            &item_trunc,
             1.55 * s,
             srgb(248, 250, 255, 1.0),
         );
     }
 
+    let hint = truncate_hud_text_to_width(
+        "[UP/DN / CLICK] SELECT   [ENTER] CONFIRM   [ESC] RESUME",
+        1.15 * s,
+        max_text_w,
+    );
     b.text_centered(
         sw * 0.5,
         by + mh - 24.0 * s,
-        "[UP/DN / CLICK] SELECT   [ENTER] CONFIRM   [ESC] RESUME",
+        &hint,
         1.15 * s,
         srgb(176, 192, 214, 0.92),
     );
@@ -1729,18 +1897,23 @@ fn draw_stage_results_overlay(
     b.rect(px, py, pw, ph, srgb(12, 17, 27, 0.96));
     b.rect(px, py, pw, 42.0 * s, srgb(232, 152, 24, 0.96));
     b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(255, 255, 255, 0.22));
+    let title_max_w = ((pw - 48.0 * s) * 0.52).max(80.0 * s);
+    let title_trunc = truncate_hud_text_to_width(&res.title, 2.1 * s, title_max_w);
     b.text_shadow(
         px + 18.0 * s,
         py + 11.0 * s,
-        &res.title,
+        &title_trunc,
         2.1 * s,
         srgb(12, 16, 22, 1.0),
     );
-    let stw = b.text_width(&res.stage_name, 1.5 * s);
+    let title_w = b.text_width(&title_trunc, 2.1 * s);
+    let stage_max_w = (pw - 48.0 * s - title_w).max(60.0 * s);
+    let stage_trunc = truncate_hud_text_to_width(&res.stage_name, 1.5 * s, stage_max_w);
+    let stw = b.text_width(&stage_trunc, 1.5 * s);
     b.text(
         px + pw - stw - 18.0 * s,
         py + 14.0 * s,
-        &res.stage_name,
+        &stage_trunc,
         1.5 * s,
         srgb(16, 22, 30, 0.96),
     );
@@ -1751,7 +1924,8 @@ fn draw_stage_results_overlay(
     let top_y = py + 56.0 * s;
 
     // Left pane: Sector splits + Total timing card
-    b.text_shadow(lx, top_y, "SECTOR SPLITS & TELEMETRY", 1.45 * s, srgb(255, 224, 108, 1.0));
+    let sec_hdr = truncate_hud_text_to_width("SECTOR SPLITS & TELEMETRY", 1.45 * s, col_w);
+    b.text_shadow(lx, top_y, &sec_hdr, 1.45 * s, srgb(255, 224, 108, 1.0));
     let rows = [
         ("SPLIT 1", res.split1.as_str(), MenuTone::Accent),
         ("SPLIT 2", res.split2.as_str(), MenuTone::Accent),
@@ -1778,33 +1952,36 @@ fn draw_stage_results_overlay(
             if y + 18.0 * s > py + ph - 42.0 * s {
                 break;
             }
-            let trunc: String = b_line.chars().take(44).collect();
+            let trunc = truncate_hud_text_to_width(b_line, 1.12 * s, (col_w - 8.0 * s).max(40.0 * s));
             b.text(lx + 4.0 * s, y, &trunc, 1.12 * s, srgb(252, 198, 134, 0.96));
             y += 18.0 * s;
         }
     }
 
     // Right pane: Stage / Rally / Hotseat Leaderboard
-    b.text_shadow(rx, top_y, &res.standings_title, 1.45 * s, srgb(255, 224, 108, 1.0));
+    let st_hdr = truncate_hud_text_to_width(&res.standings_title, 1.45 * s, col_w);
+    b.text_shadow(rx, top_y, &st_hdr, 1.45 * s, srgb(255, 224, 108, 1.0));
     let mut ry = top_y + 28.0 * s;
     for (left_txt, right_txt, tone) in res.standings_rows.iter().take(11) {
         if ry + 20.0 * s > py + ph - 42.0 * s {
             break;
         }
         let col = tone_color(*tone);
-        let trunc: String = left_txt.chars().take(28).collect();
-        b.text_shadow(rx + 6.0 * s, ry, &trunc, 1.25 * s, col);
         let rw = b.text_width(right_txt, 1.25 * s);
+        let left_max_w = (col_w - 18.0 * s - rw).max(32.0 * s);
+        let trunc = truncate_hud_text_to_width(left_txt, 1.25 * s, left_max_w);
+        b.text_shadow(rx + 6.0 * s, ry, &trunc, 1.25 * s, col);
         b.text(rx + col_w - 6.0 * s - rw, ry, right_txt, 1.25 * s, col);
         ry += 22.0 * s;
     }
 
     // Footer action hint
     b.rect(px + 18.0 * s, py + ph - 36.0 * s, pw - 36.0 * s, 26.0 * s, srgb(18, 25, 38, 0.96));
+    let footer_trunc = truncate_hud_text_to_width(&res.footer_hint, 1.25 * s, (pw - 48.0 * s).max(40.0 * s));
     b.text_centered(
         sw * 0.5,
         py + ph - 28.0 * s,
-        &res.footer_hint,
+        &footer_trunc,
         1.25 * s,
         srgb(130, 212, 255, 0.98),
     );
@@ -1964,7 +2141,9 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             );
         }
 
-        let name: String = item.name.chars().take(26).collect();
+        let sx = left_x + col_w - 165.0 * s;
+        let max_stage_w = (sx - (left_x + 14.0 * s) - 8.0 * s).max(24.0 * s);
+        let name = truncate_hud_text_to_width(&item.name, 1.5 * s, max_stage_w);
         b.text_shadow(
             left_x + 14.0 * s,
             ry + 8.0 * s,
@@ -1978,7 +2157,6 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             "SNOW" => srgb(100, 198, 238, 0.92),
             _ => srgb(212, 132, 38, 0.92),
         };
-        let sx = left_x + col_w - 165.0 * s;
         b.rect(sx, ry + 5.0 * s, 60.0 * s, 18.0 * s, surf_col);
         b.text(
             sx + 5.0 * s,
@@ -2038,7 +2216,9 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             );
         }
 
-        let name: String = item.name.chars().take(30).collect();
+        let tw = b.text_width(&item.tag, 1.2 * s);
+        let max_car_w = (col_w - 28.0 * s - tw - 8.0 * s).max(24.0 * s);
+        let name = truncate_hud_text_to_width(&item.name, 1.5 * s, max_car_w);
         b.text_shadow(
             right_x + 14.0 * s,
             ry + 8.0 * s,
@@ -2046,7 +2226,6 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             1.5 * s,
             srgb(248, 250, 255, 1.0),
         );
-        let tw = b.text_width(&item.tag, 1.2 * s);
         b.text(
             right_x + col_w - 14.0 * s - tw,
             ry + 9.0 * s,
@@ -2517,10 +2696,11 @@ fn draw_menu_column_box(
     b.rect(x, y, w, h, srgb(16, 22, 34, 0.94));
     b.rect(x, y, w, 28.0 * s, srgb(24, 34, 52, 0.98));
     b.rect_outline(x, y, w, h, if focused { 2.0 * s } else { 1.0 * s }, border);
+    let title_trunc = truncate_hud_text_to_width(title, 1.55 * s, (w - 24.0 * s).max(24.0 * s));
     b.text_shadow(
         x + 12.0 * s,
         y + 8.0 * s,
-        title,
+        &title_trunc,
         1.55 * s,
         if focused {
             srgb(255, 224, 96, 1.0)
@@ -2538,7 +2718,64 @@ fn scroll_window_start(selected: usize, total: usize, visible: usize) -> usize {
     selected.saturating_sub(half).min(total - visible)
 }
 
-/// Builds the 128×40 `R8Unorm` 5×7 bitmap font atlas (ASCII `32..=95` + solid white cell at row 4).
+/// Maps any Unicode character to its `(col, row)` cell in the `128×40` bitmap font atlas,
+/// normalizing typographic dashes/diacritics, routing `|`, `{`, `}`, `~`, `` ` ``, `°` to row 4,
+/// and falling back to `'?'` for unknown printable symbols.
+fn map_hud_char_to_atlas_cell(ch: char) -> Option<(u32, u32)> {
+    if ch.is_whitespace() || ch.is_control() {
+        return None;
+    }
+    let normalized = match ch {
+        '—' | '–' | '−' | '‐' => '-',
+        '‘' | '’' => '\'',
+        '“' | '”' => '"',
+        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'A',
+        'É' | 'È' | 'Ê' | 'Ë' | 'é' | 'è' | 'ê' | 'ë' => 'E',
+        'Í' | 'Ì' | 'Î' | 'Ï' | 'í' | 'ì' | 'î' | 'ï' => 'I',
+        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' | 'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'O',
+        'Ú' | 'Ù' | 'Û' | 'Ü' | 'ú' | 'ù' | 'û' | 'ü' => 'U',
+        'Ñ' | 'ñ' => 'N',
+        'Ç' | 'ç' | 'Č' | 'č' | 'Ć' | 'ć' => 'C',
+        'Ý' | 'Ÿ' | 'ý' | 'ÿ' => 'Y',
+        'Š' | 'š' | 'ß' => 'S',
+        'Ž' | 'ž' => 'Z',
+        'Ř' | 'ř' => 'R',
+        'Ł' | 'ł' => 'L',
+        other => other,
+    };
+    match normalized {
+        '|' => Some((1, 4)),
+        '{' => Some((2, 4)),
+        '}' => Some((3, 4)),
+        '~' => Some((4, 4)),
+        '`' => Some((5, 4)),
+        '°' => Some((6, 4)),
+        c => {
+            let up = c.to_ascii_uppercase();
+            let code = up as u32;
+            if (33..=95).contains(&code) {
+                let idx = code - 32;
+                Some((idx % 16, idx / 16))
+            } else {
+                let idx = (b'?' - 32) as u32;
+                Some((idx % 16, idx / 16))
+            }
+        }
+    }
+}
+
+/// Extra row-4 bitmap glyphs (`col 1..=6`) stored alongside the solid-white fill cell (`col 0`).
+const EXTENDED_GLYPHS_ROW4: [(u32, [u8; 7]); 6] = [
+    (1, [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]), // '|'
+    (2, [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02]), // '{'
+    (3, [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08]), // '}'
+    (4, [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00]), // '~'
+    (5, [0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00]), // '`'
+    (6, [0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00]), // '°'
+];
+
+/// Builds the 128×40 `R8Unorm` 5×7 bitmap font atlas (ASCII `32..=95`, solid white cell at
+/// row 4 col 0, and extended UI glyphs `|`, `{`, `}`, `~`, `` ` ``, `°` at row 4 cols 1..=6).
 fn build_font_atlas() -> Vec<u8> {
     let mut pixels = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
 
@@ -2563,6 +2800,21 @@ fn build_font_atlas() -> Vec<u8> {
         for dx in 0..CELL_W {
             let py = 4 * CELL_H + dy;
             pixels[(py * ATLAS_W + dx) as usize] = 255;
+        }
+    }
+
+    // Extended glyphs in row 4, cols 1..=6 (`|`, `{`, `}`, `~`, `` ` ``, `°`).
+    for (col, rows) in EXTENDED_GLYPHS_ROW4 {
+        let cell_x = col * CELL_W;
+        let cell_y = 4 * CELL_H;
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    let px = cell_x + rx + 1;
+                    let py = cell_y + ry as u32;
+                    pixels[(py * ATLAS_W + px) as usize] = 255;
+                }
+            }
         }
     }
 
@@ -2951,6 +3203,320 @@ mod tests {
                     .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite() && v.uv[0].is_finite() && v.uv[1].is_finite()),
                 "non-finite vertex emitted for bad_val={bad_val:?}"
             );
+        }
+    }
+
+    #[test]
+    fn s5b_m1_m2_digidash_turbo_dedup_and_all_five_resolution_layouts() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use rbr_formats::digidash::load_digidash_layout;
+
+        use super::{HudBatch, HudDashMode, HudState, HudWarnings, draw_digidash_cluster};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("misc.rbz").is_file() {
+            return;
+        }
+        for res_w in [640u32, 800, 1024, 1280, 1600] {
+            let layout = load_digidash_layout(&root, res_w);
+            for boost in [0.5f32, 0.95] {
+                let hud = HudState {
+                    stage_name: "TEST".to_string(),
+                    surface_name: "GRAVEL".to_string(),
+                    race_time_text: "00:12.34".to_string(),
+                    penalty_text: None,
+                    progress_01: 0.3,
+                    distance_remaining_m: 1500.0,
+                    distance_driven_m: 500.0,
+                    speed_kmh: 120.0,
+                    engine_rpm: 6200.0,
+                    redline_rpm: 7500.0,
+                    turbo_boost_01: boost,
+                    engine_temp_c: 92.0,
+                    gear_label: "4".to_string(),
+                    auto_shift: false,
+                    throttle: 0.7,
+                    brake: 0.0,
+                    handbrake: 0.0,
+                    steer: 0.0,
+                    ffb_output: 0.1,
+                    off_track: false,
+                    call_for_help_penalty_s: 10.0,
+                    call_for_help_key_label: "F".to_string(),
+                    camera_label: "COCKPIT".to_string(),
+                    input_label: "KB".to_string(),
+                    audio_label: "FMOD".to_string(),
+                    dash_mode: HudDashMode::Digidash,
+                    warnings: HudWarnings {
+                        coolant_hot: true,
+                        radiator: true,
+                        headlights: true,
+                        gearbox: true,
+                        turbo: true,
+                        handbrake: true,
+                    },
+                    virtual_mirror_active: false,
+                    digidash_layout: Some(Arc::new(layout.clone())),
+                    minidash_layout: None,
+                    mechanical_alert: None,
+                    pacenote: None,
+                    banner: None,
+                    pause_menu: None,
+                    stage_results: None,
+                };
+                let mut verts = Vec::new();
+                let mut inds = Vec::new();
+                let mut batch = HudBatch {
+                    sw: 1280.0,
+                    sh: 720.0,
+                    verts: &mut verts,
+                    inds: &mut inds,
+                };
+                draw_digidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0);
+                // Extract turbo quads (`w == 14.0, h == 9.0` in screen space).
+                let mut turbo_rects: Vec<(f32, [f32; 4])> = Vec::new();
+                let mut warn_rects: Vec<(f32, f32)> = Vec::new();
+                for q in verts.as_chunks::<4>().0 {
+                    let x0 = (q[0].pos[0] + 1.0) * 0.5 * 1280.0;
+                    let x1 = (q[1].pos[0] + 1.0) * 0.5 * 1280.0;
+                    let y0 = (1.0 - q[0].pos[1]) * 0.5 * 720.0;
+                    let y1 = (1.0 - q[2].pos[1]) * 0.5 * 720.0;
+                    let w = x1 - x0;
+                    let h = y1 - y0;
+                    assert!(
+                        x0 >= 918.0 && x1 <= 1265.0 && y0 >= 446.0 && y1 <= 705.0,
+                        "digidash_{res_w} quad out of panel bounds: [{x0},{y0}]..[{x1},{y1}]"
+                    );
+                    if (w - 14.0).abs() < 0.5 && (h - 9.0).abs() < 0.5 {
+                        turbo_rects.push((x0, q[0].color));
+                    }
+                    if (w - 16.0).abs() < 0.5 && (h - 13.0).abs() < 0.5 {
+                        warn_rects.push((x0, y0));
+                    }
+                }
+                assert_eq!(
+                    turbo_rects.len(),
+                    7,
+                    "digidash_{res_w} must emit exactly 7 turbo segments (no duplicate slot-0 overdraw)"
+                );
+                for win in turbo_rects.windows(2) {
+                    assert!(
+                        win[1].0 > win[0].0 + 1.0,
+                        "digidash_{res_w} turbo bars must have strictly increasing X: {turbo_rects:?}"
+                    );
+                }
+                // Leftmost turbo bar (slot 0) must stay cool blue (`b > r`), never overdrawn orange.
+                assert!(
+                    turbo_rects[0].1[2] > turbo_rects[0].1[0],
+                    "digidash_{res_w} boost={boost} leftmost turbo bar must remain blue"
+                );
+                // Warning lamps must not overlap horizontally on any resolution bucket.
+                assert_eq!(warn_rects.len(), 6, "digidash_{res_w} must draw all 6 warning lamps");
+                for win in warn_rects.windows(2) {
+                    assert!(
+                        win[1].0 >= win[0].0 + 15.5,
+                        "digidash_{res_w} warning lamps overlap: {warn_rects:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s5b_m3_font_atlas_renders_pipe_em_dash_and_diacritics() {
+        use super::{ATLAS_W, CELL_H, CELL_W, HudBatch, build_font_atlas};
+
+        let atlas = build_font_atlas();
+        let mut pipe_lit = 0usize;
+        for dy in 0..CELL_H {
+            for dx in 0..CELL_W {
+                let px = CELL_W + dx; // row 4, col 1
+                let py = 4 * CELL_H + dy;
+                if atlas[(py * ATLAS_W + px) as usize] > 0 {
+                    pipe_lit += 1;
+                }
+            }
+        }
+        assert!(pipe_lit >= 5, "pipe glyph '|' must have lit pixels in row 4 col 1");
+
+        for sample in ["A|B", "A—B", "ŠČŘ", "{°}~"] {
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let mut b = HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut verts,
+                inds: &mut inds,
+            };
+            b.text(10.0, 10.0, sample, 1.5, [1.0; 4]);
+            assert_eq!(
+                verts.len() / 4,
+                sample.chars().count(),
+                "every printable char in '{sample}' must emit a visible glyph quad"
+            );
+        }
+    }
+
+    #[test]
+    fn s5b_m4_m5_m6_banner_below_pacenote_4_3_scale_and_pause_truncation() {
+        use super::{
+            HudBannerDisplay, HudBannerKind, HudBatch, HudDashMode, HudNoteDirection,
+            HudNoteSeverity, HudPacenoteDisplay, HudState, HudWarnings, PauseMenuOverlay,
+            draw_bottom_left_status, draw_center_banner, draw_pacenote_card,
+            draw_pause_menu_overlay, draw_stage_timer_panel, hud_ui_scale,
+        };
+
+        // M4: Center banner never overlaps active pacenote card when virtual mirror is active.
+        for (sw, sh) in [(1280.0f32, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            let s = hud_ui_scale(sw, sh);
+            let mut pn_v = Vec::new();
+            let mut pn_i = Vec::new();
+            let mut b_pn = HudBatch { sw, sh, verts: &mut pn_v, inds: &mut pn_i };
+            let pn = HudPacenoteDisplay {
+                short_code: "3L".to_string(),
+                label: "THREE LEFT".to_string(),
+                distance_ahead_m: 80.0,
+                next_gap_m: None,
+                severity: HudNoteSeverity::Medium,
+                direction: HudNoteDirection::Left,
+            };
+            draw_pacenote_card(&mut b_pn, &pn, sw, s, true);
+            let pn_bot = pn_v
+                .iter()
+                .map(|v| (1.0 - v.pos[1]) * 0.5 * sh)
+                .fold(f32::NEG_INFINITY, f32::max);
+
+            let mut bn_v = Vec::new();
+            let mut bn_i = Vec::new();
+            let mut b_bn = HudBatch { sw, sh, verts: &mut bn_v, inds: &mut bn_i };
+            let banner = HudBannerDisplay {
+                title: "5".to_string(),
+                subtitle: "GET READY".to_string(),
+                kind: HudBannerKind::Countdown,
+            };
+            draw_center_banner(&mut b_bn, &banner, sw, sh, s, 206.0 * s);
+            let bn_top = bn_v
+                .iter()
+                .map(|v| (1.0 - v.pos[1]) * 0.5 * sh)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                bn_top > pn_bot + 4.0,
+                "at {sw}x{sh} center banner top ({bn_top}) must sit below pacenote bottom ({pn_bot})"
+            );
+        }
+
+        // M5: 4:3 and 5:4 viewports avoid stage-timer / pacenote and bottom-left / digidash collisions.
+        for (sw, sh) in [(800.0f32, 600.0), (1024.0, 768.0), (1280.0, 1024.0), (1600.0, 1200.0)] {
+            let s = hud_ui_scale(sw, sh);
+            let hud = HudState {
+                stage_name: "HARWOOD FOREST".to_string(),
+                surface_name: "GRAVEL".to_string(),
+                race_time_text: "01:23.45".to_string(),
+                penalty_text: None,
+                progress_01: 0.4,
+                distance_remaining_m: 2400.0,
+                distance_driven_m: 1600.0,
+                speed_kmh: 95.0,
+                engine_rpm: 5000.0,
+                redline_rpm: 7500.0,
+                turbo_boost_01: 0.4,
+                engine_temp_c: 90.0,
+                gear_label: "3".to_string(),
+                auto_shift: false,
+                throttle: 0.5,
+                brake: 0.0,
+                handbrake: 0.0,
+                steer: 0.0,
+                ffb_output: 0.0,
+                off_track: false,
+                call_for_help_penalty_s: 10.0,
+                call_for_help_key_label: "F".to_string(),
+                camera_label: "COCKPIT".to_string(),
+                input_label: "WHEEL".to_string(),
+                audio_label: "FMOD".to_string(),
+                dash_mode: HudDashMode::Digidash,
+                warnings: HudWarnings::default(),
+                virtual_mirror_active: false,
+                digidash_layout: None,
+                minidash_layout: None,
+                mechanical_alert: None,
+                pacenote: Some(HudPacenoteDisplay {
+                    short_code: "3L".to_string(),
+                    label: "THREE LEFT".to_string(),
+                    distance_ahead_m: 80.0,
+                    next_gap_m: None,
+                    severity: HudNoteSeverity::Medium,
+                    direction: HudNoteDirection::Left,
+                }),
+                banner: None,
+                pause_menu: None,
+                stage_results: None,
+            };
+            let mut tv = Vec::new();
+            let mut ti = Vec::new();
+            let mut bt = HudBatch { sw, sh, verts: &mut tv, inds: &mut ti };
+            draw_stage_timer_panel(&mut bt, &hud, s);
+            let timer_right = tv
+                .iter()
+                .map(|v| (v.pos[0] + 1.0) * 0.5 * sw)
+                .fold(f32::NEG_INFINITY, f32::max);
+
+            let mut pv = Vec::new();
+            let mut pi = Vec::new();
+            let mut bp = HudBatch { sw, sh, verts: &mut pv, inds: &mut pi };
+            draw_pacenote_card(&mut bp, hud.pacenote.as_ref().unwrap(), sw, s, false);
+            let pn_left = pv
+                .iter()
+                .map(|v| (v.pos[0] + 1.0) * 0.5 * sw)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                timer_right < pn_left,
+                "at {sw}x{sh} timer right ({timer_right}) must not collide with pacenote left ({pn_left})"
+            );
+
+            let mut sv = Vec::new();
+            let mut si = Vec::new();
+            let mut bs = HudBatch { sw, sh, verts: &mut sv, inds: &mut si };
+            draw_bottom_left_status(&mut bs, &hud, sw, sh, s);
+            let status_right = sv
+                .iter()
+                .map(|v| (v.pos[0] + 1.0) * 0.5 * sw)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let dash_left = sw - 342.0 * s - 18.0 * s;
+            assert!(
+                status_right <= dash_left - 8.0 * s,
+                "at {sw}x{sh} bottom-left status right ({status_right}) must stay left of digidash ({dash_left})"
+            );
+        }
+
+        // M6: Pause menu truncates long 75-char subtitle and footer inside modal box at 640x360 & 1280x720.
+        let pause = PauseMenuOverlay {
+            stage_name: "VERY LONG RALLY STAGE NAME WITH MULTIPLE SECTORS".to_string(),
+            subtitle: "SUBTITLE WITH EXCESSIVE TELEMETRY DETAILS 01:23.45".to_string(),
+            items: vec!["RESUME STAGE".to_string(), "RESTART STAGE".to_string()],
+            selected: 0,
+            hovered: None,
+        };
+        for (sw, sh) in [(640.0f32, 360.0), (1280.0, 720.0)] {
+            let s = hud_ui_scale(sw, sh);
+            let mw = (440.0 * s).min(sw - 40.0 * s);
+            let bx = (sw - mw) * 0.5;
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let mut b = HudBatch { sw, sh, verts: &mut verts, inds: &mut inds };
+            draw_pause_menu_overlay(&mut b, &pause, sw, sh, s);
+            // Skip full-screen scrim quad (index 0).
+            for q in verts.as_chunks::<4>().0.iter().skip(1) {
+                let x0 = (q[0].pos[0] + 1.0) * 0.5 * sw;
+                let x1 = (q[1].pos[0] + 1.0) * 0.5 * sw;
+                assert!(
+                    x0 >= bx - 1.0 && x1 <= bx + mw + 1.0,
+                    "at {sw}x{sh} pause menu quad [{x0}..{x1}] overflowed modal [{bx}..{}]",
+                    bx + mw
+                );
+            }
         }
     }
 }

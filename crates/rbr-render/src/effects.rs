@@ -338,12 +338,23 @@ impl EffectsRenderer {
 
     pub(crate) fn set_precipitation(&mut self, is_snow: bool, intensity: f32) {
         self.precip_is_snow = is_snow;
-        self.precip_intensity = intensity.clamp(0.0, 1.0);
+        self.precip_intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     pub(crate) fn step_precipitation(&mut self, dt: f32, vehicle_vel_render: Vec3) {
-        self.precip_time = (self.precip_time + dt.clamp(0.0, 0.1)) % 10_000.0;
-        self.precip_vehicle_vel = vehicle_vel_render;
+        if !self.precip_time.is_finite() {
+            self.precip_time = 0.0;
+        }
+        if dt.is_finite() && dt > 0.0 {
+            self.precip_time = (self.precip_time + dt.clamp(0.0, 0.1)) % 10_000.0;
+        }
+        if vehicle_vel_render.is_finite() {
+            self.precip_vehicle_vel = vehicle_vel_render;
+        }
     }
 
     #[must_use]
@@ -357,6 +368,12 @@ impl EffectsRenderer {
         self.wheel_anchors = [None; 4];
         self.emit_accum = [0.0; 4];
         self.particles.clear();
+        if !self.precip_time.is_finite() {
+            self.precip_time = 0.0;
+        }
+        if !self.precip_vehicle_vel.is_finite() {
+            self.precip_vehicle_vel = Vec3::ZERO;
+        }
     }
 
     /// Breaks continuous skidmark ribbon anchors across a vehicle teleport (Call-for-Help /
@@ -384,6 +401,9 @@ impl EffectsRenderer {
     /// Advances active particles and emits new skidmark ribbon segments + surface-aware wheel
     /// spray plumes/clods for the 4 wheels.
     pub(crate) fn update(&mut self, wheels: &[WheelEffectInput; 4], dt: f32) {
+        if !dt.is_finite() {
+            return;
+        }
         let dt = dt.clamp(0.0, 0.1);
         if dt <= 1e-6 {
             return;
@@ -394,7 +414,7 @@ impl EffectsRenderer {
         while i < self.particles.len() {
             let p = &mut self.particles[i];
             p.age += dt;
-            if p.age >= p.lifetime {
+            if !p.age.is_finite() || p.age >= p.lifetime || !p.pos.is_finite() || !p.vel.is_finite() {
                 self.particles.swap_remove(i);
                 continue;
             }
@@ -407,14 +427,44 @@ impl EffectsRenderer {
 
         // 2. Process each wheel for skidmarks & surface-aware particle emission.
         for (wi, w) in wheels.iter().enumerate() {
-            if !w.grounded || w.normal_load < 350.0 {
+            if !w.grounded
+                || !w.normal_load.is_finite()
+                || w.normal_load < 350.0
+                || !w.contact_pos.is_finite()
+                || !w.velocity.is_finite()
+            {
                 self.wheel_anchors[wi] = None;
                 continue;
             }
 
             let speed = w.velocity.length();
-            let slip_mag = w.slip_ratio.abs().hypot(w.slip_angle.abs() * 1.35);
-            let effective_surface = if w.water_depth_m > 0.03 {
+            let slip_r = if w.slip_ratio.is_finite() {
+                w.slip_ratio.abs()
+            } else {
+                0.0
+            };
+            let slip_a = if w.slip_angle.is_finite() {
+                w.slip_angle.abs()
+            } else {
+                0.0
+            };
+            let slip_mag = slip_r.hypot(slip_a * 1.35);
+            let water_depth_m = if w.water_depth_m.is_finite() {
+                w.water_depth_m.max(0.0)
+            } else {
+                0.0
+            };
+            let tyre_width = if w.tyre_width.is_finite() {
+                w.tyre_width
+            } else {
+                0.24
+            };
+            let contact_n = if w.contact_normal.is_finite() {
+                w.contact_normal.normalize_or(Vec3::Y)
+            } else {
+                Vec3::Y
+            };
+            let effective_surface = if water_depth_m > 0.03 {
                 EffectSurfaceKind::Water
             } else {
                 w.surface
@@ -423,9 +473,9 @@ impl EffectsRenderer {
             // ---- Skidmark / Tyre-Rut Ribbon ----
             let (skid_color, skid_alpha) = skid_style(effective_surface, slip_mag, speed);
             if skid_alpha > 0.04 {
-                let n = w.contact_normal.normalize_or(Vec3::Y);
+                let n = contact_n;
                 let lifted = w.contact_pos + n * 0.024;
-                let half_w = (w.tyre_width * 0.52).clamp(0.08, 0.22);
+                let half_w = (tyre_width * 0.52).clamp(0.08, 0.22);
 
                 if let Some(prev) = self.wheel_anchors[wi] {
                     let delta = lifted - prev.pos;
@@ -494,8 +544,11 @@ impl EffectsRenderer {
             }
 
             // ---- Surface-Aware Wheel Spray Particles ----
-            let rate = particle_emit_rate(effective_surface, speed, slip_mag, w.water_depth_m);
-            if rate > 0.1 {
+            let rate = particle_emit_rate(effective_surface, speed, slip_mag, water_depth_m);
+            if rate.is_finite() && rate > 0.1 {
+                if !self.emit_accum[wi].is_finite() {
+                    self.emit_accum[wi] = 0.0;
+                }
                 self.emit_accum[wi] = (self.emit_accum[wi] + rate * dt).min(12.0);
                 let count = self.emit_accum[wi].floor() as usize;
                 self.emit_accum[wi] -= count as f32;
@@ -845,7 +898,7 @@ impl EffectsRenderer {
                 let to_p = pos - camera.eye;
                 let dist_sq = to_p.length_squared();
                 // Keep raindrops/snowflakes outside cockpit glass & avoid near-plane popping.
-                if dist_sq < 1.15 || dist_sq > (span_xz * span_xz) {
+                if !pos.is_finite() || !dist_sq.is_finite() || dist_sq < 1.15 || dist_sq > (span_xz * span_xz) {
                     continue;
                 }
                 if to_p.dot(cam_fwd) < 0.35 {
@@ -854,7 +907,7 @@ impl EffectsRenderer {
                 let dist = dist_sq.sqrt();
                 let dist_fade = (1.0 - (dist / span_xz)).clamp(0.0, 1.0);
                 let final_alpha = (alpha * (0.35 + 0.65 * dist_fade)).clamp(0.0, 0.88);
-                if final_alpha < 0.02 {
+                if !final_alpha.is_finite() || final_alpha < 0.02 {
                     continue;
                 }
 

@@ -178,8 +178,20 @@ fn vs_main(in: VsIn) -> VsOut {
     let slot = min(u32(draw.extra.z + 0.5), 21u);
     let model = frame.models[slot];
     let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
-    let model3 = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
-    let world_n = normalize(model3 * in.normal);
+    // Transform normals by `sign(det(M)) * cof(M) = |det(M)| * M^{-T}` so reflected (`det < 0`,
+    // e.g. `PORSCHE911_SCRS_GrpB.sgc` wipers) and non-uniformly scaled dynamic slots keep accurate
+    // outward normals without NaN on zeroed hidden slots.
+    let m0 = model[0].xyz;
+    let m1 = model[1].xyz;
+    let m2 = model[2].xyz;
+    let c0 = cross(m1, m2);
+    let c1 = cross(m2, m0);
+    let c2 = cross(m0, m1);
+    let det = dot(m0, c0);
+    let cof = mat3x3<f32>(c0, c1, c2);
+    let n_raw = (cof * in.normal) * select(1.0, -1.0, det < 0.0);
+    let n_len2 = dot(n_raw, n_raw);
+    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), n_raw * inverseSqrt(n_len2), n_len2 > 1e-12);
 
     var out: VsOut;
     out.clip_pos = frame.view_proj * vec4<f32>(world_p, 1.0);

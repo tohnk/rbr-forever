@@ -10,9 +10,9 @@ use rbr_formats::ini::{CarIniData, CarLightKind, IniDoc, parse_car_ini};
 use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperSide};
 
 use crate::scene::{
-    BtbShaderMode, CarCrewAnchors, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface,
-    GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset,
-    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    BtbShaderMode, CarCrewAnchors, CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh,
+    DrawSurface, GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose,
+    TextureAsset, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
 
@@ -226,6 +226,7 @@ pub fn load_car_into_scene(
     let mut wheel_maxs = [Vec3::splat(f32::NEG_INFINITY); 4];
     let mut panel_mins = [Vec3::splat(f32::INFINITY); 7];
     let mut panel_maxs = [Vec3::splat(f32::NEG_INFINITY); 7];
+    let mut has_embedded_crew = false;
 
     // Emit GPU draws for every visible exterior mesh & face block.
     for ((mesh, node_arr), world_arr) in car_scene
@@ -247,6 +248,21 @@ pub fn load_car_into_scene(
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             continue;
         }
+
+        let embedded_crew_role = if opts.as_ghost {
+            None
+        } else {
+            let low = mesh.name.to_ascii_lowercase();
+            if low == "e_codriver" || low.starts_with("e_codriver_") {
+                has_embedded_crew = true;
+                Some(CrewRole::CoDriver)
+            } else if low == "e_drivers" || low == "e_driver" || low.starts_with("e_driver_") {
+                has_embedded_crew = true;
+                Some(CrewRole::Driver)
+            } else {
+                None
+            }
+        };
 
         let wheel_slot = classify_wheel_slot(&mesh.name);
         let car_part = if opts.dynamic_car && !opts.as_ghost {
@@ -287,10 +303,13 @@ pub fn load_car_into_scene(
 
         // Steering wheel & windshield wiper vertices live in spindle-local `object_offset` space
         // while `models[11|20|21]` carry `body_mat * node_matrix * R_z(angle)`.
-        let mesh_mat = if is_steering_wheel {
+        let (mesh_mat, runtime_node_mat) = if is_steering_wheel {
             let node_m = local_shift * Mat4::from_cols_array_2d(node_arr);
             scene.car_steering_node_matrix = Some(node_m);
-            Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4())
+            (
+                Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4()),
+                Some(node_m),
+            )
         } else if let Some(side) = wiper_side {
             let node_m = local_shift * Mat4::from_cols_array_2d(node_arr);
             let obj_m = Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4());
@@ -321,13 +340,21 @@ pub fn load_car_into_scene(
                 SgcWiperSide::Left => scene.car_wiper_left_node = Some((node_m, sweep_sign)),
                 SgcWiperSide::Right => scene.car_wiper_right_node = Some((node_m, sweep_sign)),
             }
-            obj_m
+            (obj_m, Some(node_m))
         } else {
-            base_transform * Mat4::from_cols_array_2d(world_arr)
+            (base_transform * Mat4::from_cols_array_2d(world_arr), None)
         };
-        let det = mesh_mat.determinant();
-        let flip_winding = det < 0.0;
-        let normal_mat = Mat3::from_mat4(mesh_mat).inverse().transpose();
+        let combined_det = match runtime_node_mat {
+            Some(nm) => (nm * mesh_mat).determinant(),
+            None => mesh_mat.determinant(),
+        };
+        let flip_winding = combined_det < 0.0;
+        let mesh_det = mesh_mat.determinant();
+        let normal_mat = if mesh_det.abs() > 1e-8 {
+            Mat3::from_mat4(mesh_mat).inverse().transpose()
+        } else {
+            Mat3::from_mat4(mesh_mat)
+        };
         let vbase = scene.vertices.len() as u32;
 
         scene.vertices.reserve(mesh.positions.len());
@@ -345,6 +372,9 @@ pub fn load_car_into_scene(
             }
             let raw_n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
             let mut n = normal_mat.mul_vec3(Vec3::from(raw_n));
+            // 3ds Max `.sgc` exporter stores normals pre-negated on negative-determinant nodes
+            // (including `PORSCHE911_SCRS_GrpB.sgc` reflected wiper `NodeTM`s); cancel that sign
+            // here so `sign(det(M)) * cof(M)` in `shader.wgsl` yields exact outward world normals.
             if flip_winding {
                 n = -n;
             }
@@ -479,7 +509,7 @@ pub fn load_car_into_scene(
                 transform_slot,
                 light_switch,
                 detachable_panel,
-                crew_role: None,
+                crew_role: embedded_crew_role,
                 is_rearview_mirror,
                 is_player_car: !opts.as_ghost,
                 start_clock_lamp: None,
@@ -658,7 +688,7 @@ pub fn load_car_into_scene(
                 transform_slot,
                 light_switch,
                 detachable_panel,
-                crew_role: None,
+                crew_role: embedded_crew_role,
                 is_rearview_mirror: is_mirror_fb,
                 is_player_car: !opts.as_ghost,
                 start_clock_lamp: None,
@@ -692,17 +722,20 @@ pub fn load_car_into_scene(
         scene.car_crew_anchors = anchors;
 
         // Attach authentic animated interior driver (`SGS/richard.sgs`) & co-driver (`SGS/robert.sgs`)
-        // matching `RBR!0x00466710` (`scripts/richard.lua`, `scripts/robert.lua`).
-        crate::live_world::load_interior_crew_into_scene(
-            game_root,
-            opts.dynamic_car,
-            if opts.dynamic_car {
-                Mat4::IDENTITY
-            } else {
-                car_to_world_static * local_shift.inverse()
-            },
-            scene,
-        );
+        // matching `RBR!0x00466710` (`scripts/richard.lua`, `scripts/robert.lua`), unless the car
+        // already includes active embedded static crew meshes (e.g. `fiesta_rally2_23` `e_drivers`).
+        if !has_embedded_crew {
+            crate::live_world::load_interior_crew_into_scene(
+                game_root,
+                opts.dynamic_car,
+                if opts.dynamic_car {
+                    Mat4::IDENTITY
+                } else {
+                    car_to_world_static * local_shift.inverse()
+                },
+                scene,
+            );
+        }
     }
 
     if opts.as_ghost {
@@ -1350,6 +1383,7 @@ impl CarTextureIndex {
         } else {
             self.by_basename
                 .get(base)
+                .or_else(|| self.by_stem.get(base))
                 .or_else(|| {
                     base.strip_suffix(".tga")
                         .and_then(|s| self.by_basename.get(&format!("{s}.dds")))

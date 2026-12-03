@@ -179,9 +179,18 @@ impl Camera {
     /// Reversed-Z left-handed perspective projection (`1.0` at near, `0.0` at far).
     #[must_use]
     pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
-        let aspect = aspect.max(0.01);
-        let fov_x = self.fov_x_deg.to_radians();
-        let fov_y = 2.0 * ((fov_x * 0.5).tan() / aspect).atan();
+        let aspect = if aspect.is_finite() {
+            aspect.clamp(0.01, 100.0)
+        } else {
+            16.0 / 9.0
+        };
+        let fov_x_deg = if self.fov_x_deg.is_finite() {
+            self.fov_x_deg.clamp(1.0, 175.0)
+        } else {
+            60.0
+        };
+        let fov_x = fov_x_deg.to_radians();
+        let fov_y = (2.0 * ((fov_x * 0.5).tan() / aspect).atan()).clamp(0.01, std::f32::consts::PI - 0.01);
         // Swapping near & far in `perspective_lh` produces exact D3D/wgpu reversed-Z (`z in 0..1`).
         Mat4::perspective_lh(fov_y, aspect, FAR_PLANE, self.effective_near_plane())
     }
@@ -254,11 +263,16 @@ impl FrustumPlanes {
 }
 
 /// Squared Euclidean distance from `point` to the closest point on the AABB `[min, max]`.
-/// Returns `0.0` when `point` lies inside the box.
+/// Returns `0.0` when `point` lies inside the box or when any coordinate is non-finite.
 #[must_use]
 pub fn aabb_distance_sq(point: Vec3, min: Vec3, max: Vec3) -> f32 {
-    let clamped = point.clamp(min, max);
-    (point - clamped).length_squared()
+    if !point.is_finite() || !min.is_finite() || !max.is_finite() {
+        return 0.0;
+    }
+    let lo = min.min(max);
+    let hi = min.max(max);
+    let d = (lo - point).max(Vec3::ZERO).max(point - hi);
+    d.length_squared()
 }
 
 #[cfg(test)]
