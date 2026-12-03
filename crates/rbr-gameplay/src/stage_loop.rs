@@ -28,10 +28,16 @@ pub const OUTSIDE_ASSISTANCE_PENALTY_REALISTIC_S: f32 = 35.0;
 /// or Championship Novice, `RBR!0x00576710`).
 pub const CALL_FOR_HELP_PENALTY_S: f32 = OUTSIDE_ASSISTANCE_PENALTY_SAFE_S;
 /// Retail `CHUD` outside-assistance charge delay (`1.0 s`, `RBR!0x00573900` -> `0x00576710`,
-/// constant at `0x00795e14`): `CSigOutsideAssistance` arms `CHUD+0x270 = 0.0` and only adds the
-/// tier penalty to `CHUD+0x140` (and stage penalty record `0x004939f0`) when `age` crosses `1.0 s`
-/// while the stage clock is running.
+/// constant at `0x00795e14`): `CSigOutsideAssistance` resets `CHUD+0x270 = 0.0`, and each running
+/// update advances `new_age = age + dt` and posts the tier penalty to `CHUD+0x140` (and stage
+/// penalty record `0x004939f0`) whenever `new_age < 4.5 && new_age >= 1.0 && (new_age - dt) < 1.0`.
 pub const OUTSIDE_ASSISTANCE_CHARGE_DELAY_S: f32 = 1.0;
+/// Retail `CHUD+0x270` active outside-assistance window ceiling (`4.5 s`, `0x0073b9b0`,
+/// `RBR!0x00576710`).
+const OUTSIDE_ASSISTANCE_WINDOW_S: f32 = 4.5;
+/// Retail `CHUD+0x270` inactive outside-assistance sentinel (`9999.9 s`, `0x00746a7c`,
+/// `RBR!0x005772e0`).
+const OUTSIDE_ASSISTANCE_INACTIVE_AGE_S: f32 = 9999.9;
 /// Retail Call-for-Help 3D linear-speed rejection threshold (`1.5 m/s` = `5.4 km/h`,
 /// `RBR!0x004e7730` / `0x0072dcdc`).
 pub const CALL_FOR_HELP_MAX_SPEED_MPS: f32 = 1.5;
@@ -205,9 +211,9 @@ pub struct StageSession {
     bov_cooldown_s: f32,
     backfire_cooldown_s: f32,
     impact_cooldown_s: f32,
-    /// Pending `CHUD+0x270` outside-assistance timer (`Some(age_s)` while `< 1.0 s`, `None` when
-    /// idle or already charged; `RBR!0x00573900` -> `0x00576710`).
-    pending_assistance_age_s: Option<f32>,
+    /// Retail `CHUD+0x270` outside-assistance timer (`0.0` on signal, `9999.9` inactive;
+    /// `RBR!0x005772e0` / `0x00573900` / `0x00576710`).
+    outside_assistance_age_s: f32,
     skip_countdown: bool,
 }
 
@@ -376,7 +382,7 @@ impl StageSession {
             bov_cooldown_s: 0.0,
             backfire_cooldown_s: 0.0,
             impact_cooldown_s: 0.0,
-            pending_assistance_age_s: None,
+            outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
             skip_countdown,
         }
     }
@@ -405,7 +411,7 @@ impl StageSession {
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
-        self.pending_assistance_age_s = None;
+        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
 
         if self.skip_countdown {
             self.phase = StagePhase::Running;
@@ -487,10 +493,11 @@ impl StageSession {
     }
 
     /// Elapsed seconds since the most recent uncharged outside-assistance recovery signal
-    /// (`CHUD+0x270`, `RBR!0x00573900` -> `0x00576710`), or `None` when no charge is pending.
+    /// (`CHUD+0x270`, `RBR!0x00573900` -> `0x00576710`), or `None` once `age >= 1.0 s` or idle.
     #[must_use]
-    pub const fn pending_outside_assistance_age_s(&self) -> Option<f32> {
-        self.pending_assistance_age_s
+    pub fn pending_outside_assistance_age_s(&self) -> Option<f32> {
+        (self.outside_assistance_age_s < OUTSIDE_ASSISTANCE_CHARGE_DELAY_S)
+            .then_some(self.outside_assistance_age_s)
     }
 
     /// Computes a Call-for-Help recovery respawn pose `(pos_phys, fwd_phys)` on the nearest
@@ -526,7 +533,7 @@ impl StageSession {
         // Retail `CHUD::OnOutsideAssistance` (`RBR!0x00573900` -> `0x00576710`): reset `CHUD+0x270`
         // to `0.0` so the penalty posts to `CHUD+0x140` (and UDP wire offset 12) when age crosses
         // `1.0 s` while running, superseding any earlier uncharged signal.
-        self.pending_assistance_age_s = Some(0.0);
+        self.outside_assistance_age_s = 0.0;
         self.resets_count += 1;
 
         let (pos, fwd) = self
@@ -560,7 +567,7 @@ impl StageSession {
             return None;
         }
         let penalty_s = self.assistance_rule.penalty_s();
-        self.pending_assistance_age_s = Some(0.0);
+        self.outside_assistance_age_s = 0.0;
         self.resets_count += 1;
 
         let (pos, fwd) = self
@@ -791,16 +798,19 @@ impl StageSession {
         if matches!(self.phase, StagePhase::Running) && (was_running || jump_started_this_tick) {
             if was_running {
                 self.race_time_s += dt;
-                // Retail `RBR!0x00576710`: advance `CHUD+0x270` while the stage clock is running
-                // (`CHUD+0x144 == 0`) and post the active outside-assistance penalty to
-                // `CHUD+0x140` / `0x004939f0` on the exact `1.0 s` crossing (`0x00795e14`).
-                if let Some(prev_age) = self.pending_assistance_age_s {
-                    let new_age = prev_age + dt;
-                    if new_age >= OUTSIDE_ASSISTANCE_CHARGE_DELAY_S {
-                        self.pending_assistance_age_s = None;
+                // Exact retail `RBR!0x00576710` (`CHUD::UpdateOutsideAssistance`, Stage A 1:1):
+                // keep advancing `CHUD+0x270` through `[0.0, 4.5)` and test `new_age >= 1.0` AND
+                // `f32(new_age - dt) < 1.0` (matching SSE `addss` + `subss`, including retail's
+                // rare consecutive-frame double charge when `f32(1.0 + dt) - dt` rounds to
+                // `0.99999994` on NGP 11/12/12/13-step frame batches).
+                if self.outside_assistance_age_s < OUTSIDE_ASSISTANCE_WINDOW_S {
+                    let new_age = self.outside_assistance_age_s + dt;
+                    self.outside_assistance_age_s = new_age;
+                    if (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S..OUTSIDE_ASSISTANCE_WINDOW_S)
+                        .contains(&new_age)
+                        && (new_age - dt) < OUTSIDE_ASSISTANCE_CHARGE_DELAY_S
+                    {
                         self.penalties_s += self.assistance_rule.penalty_s();
-                    } else {
-                        self.pending_assistance_age_s = Some(new_age);
                     }
                 }
             }
@@ -873,7 +883,7 @@ impl StageSession {
             return None;
         }
         // Retail `RBR!0x00576791` skips charging once `CHUD+0x144` (clock stopped) is set.
-        self.pending_assistance_age_s = None;
+        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         let result = StageResult {
             raw_time_s: self.race_time_s,
             penalties_s: self.penalties_s,

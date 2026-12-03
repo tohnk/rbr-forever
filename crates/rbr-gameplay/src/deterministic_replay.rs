@@ -285,6 +285,14 @@ pub fn simulate_rpl_deterministically(
                 }
             }
 
+            // Dispatch held `RPL_FLAG_DIRECT_GEAR` requests AND releases at the input cadence via
+            // `apply_direct_gear_gate` (`held_gate = true`) before stepping physics so high-rate
+            // replays (e.g. 600 Hz zero-substep ticks) never drop a direct-gear pulse or gate
+            // release while preserving live held-Reverse lockout debounce across unbroken holds.
+            if sim.apply_direct_gear_gate(direct_gear_req) {
+                shift_events += 1;
+            }
+
             let car_in = CarInputs {
                 throttle: ctrl.throttle,
                 brake: ctrl.brake,

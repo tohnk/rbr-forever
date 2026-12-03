@@ -11006,6 +11006,7 @@ mod tests {
             }
             let wrap_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
             assert!(matches!(wrap_cmd, super::MenuCommand::LaunchDrive { .. }));
+            let _ = menu.commit_launched_drive();
             let fresh_s0 = menu.active_campaign.as_ref().unwrap();
             assert_eq!(fresh_s0.rally_index, 0);
             assert_eq!(fresh_s0.championship_points.get(&player_name).copied().unwrap_or(0), 0);
@@ -11079,6 +11080,130 @@ mod tests {
                 0,
                 "Bob's campaign.ini must not contain Alice's AI points"
             );
+
+            // Failed next-rally launch transactional rollback:
+            // Finish Canberra as "Retry Alice", inject an England load failure through
+            // `apply_launch_drive_outcome(..., Err(...))`, switch active profile to "Retry Bob"
+            // through Controls, and retry England successfully -> Bob MUST own England with 0
+            // points and NO Alice/AI leakage! Also verify Alice retrying as Alice keeps her points.
+            menu.profiles = vec![
+                rbr_formats::profile::DriverProfile::new("Retry Alice"),
+                rbr_formats::profile::DriverProfile::new("Retry Bob"),
+            ];
+            menu.selected_profile = 0;
+            menu.active_tab = super::MenuTab::Rally;
+            menu.selected_rally_idx = 0;
+            menu.season_tier = 1;
+            menu.active_campaign = None;
+
+            complete_stage(&mut menu, 60.0);
+            let r_alice_len = menu.active_campaign.as_ref().unwrap().itinerary.len();
+            for _ in 1..r_alice_len {
+                complete_stage(&mut menu, 60.0);
+            }
+            let retry_alice_done = menu.active_campaign.as_ref().unwrap();
+            assert!(retry_alice_done.rally_finished);
+            assert_eq!(retry_alice_done.player_name, "Retry Alice");
+            assert_eq!(retry_alice_done.championship_points.get("Retry Alice"), Some(&10));
+            let retry_ai = retry_alice_done
+                .standings
+                .iter()
+                .find(|s| !s.is_player && !s.retired && s.championship_points == 8)
+                .expect("expected P2 AI in Retry Alice Canberra")
+                .driver_name
+                .clone();
+
+            // Trigger England launch as Alice, then fail the scene/rig load!
+            let failed_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+            assert!(matches!(failed_cmd, super::MenuCommand::LaunchDrive { .. }));
+            let mut results_dismissed = false;
+            assert!(
+                super::apply_launch_drive_outcome::<(), &str>(
+                    &mut menu,
+                    &mut results_dismissed,
+                    Err("injected England load failure"),
+                )
+                .is_none()
+            );
+            // Prior finished Canberra campaign must remain untouched after failed load!
+            {
+                let retained = menu.active_campaign.as_ref().unwrap();
+                assert_eq!(retained.rally_index, 0);
+                assert!(retained.rally_finished);
+                assert_eq!(retained.player_name, "Retry Alice");
+                assert_eq!(menu.selected_rally_idx, 0);
+            }
+
+            // Switch to "Retry Bob" via real Controls tab (row 13) and retry England!
+            menu.active_tab = super::MenuTab::Controls;
+            menu.selected_control_row = 13;
+            let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+            assert_eq!(menu.active_profile_name(), "Retry Bob");
+
+            menu.active_tab = super::MenuTab::Rally;
+            let bob_retry_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+            let bob_stage_spec = match bob_retry_cmd {
+                super::MenuCommand::LaunchDrive { stage_spec, .. } => stage_spec,
+                other => panic!("expected LaunchDrive on Bob retry, got {other:?}"),
+            };
+            let (_, bob_tok) = super::apply_launch_drive_outcome::<(), &str>(
+                &mut menu,
+                &mut results_dismissed,
+                Ok(()),
+            )
+            .expect("Bob retry launch must commit");
+            menu.submit_finish(
+                &bob_stage_spec,
+                60.0,
+                0.0,
+                None,
+                None,
+                "XSARA",
+                None,
+                rbr_physics::VehicleDamageState::default(),
+                None,
+                bob_tok,
+            );
+            let bob_retry = menu.active_campaign.as_ref().unwrap();
+            assert_eq!(
+                bob_retry.player_name, "Retry Bob",
+                "failed Alice launch must not pin Bob's retry to Alice's campaign"
+            );
+            assert_eq!(bob_retry.rally_index, 1);
+            assert_eq!(bob_retry.current_stage_idx, 1);
+            assert!(!bob_retry.championship_points.contains_key("Retry Alice"));
+            assert_eq!(bob_retry.championship_points.get(&retry_ai).copied().unwrap_or(0), 0);
+            let saved_retry =
+                rbr_gameplay::RallyCampaign::load_saved_points(&tmp_saves.join("campaign.ini"));
+            assert!(!saved_retry.contains_key("Retry Alice"));
+            assert_eq!(saved_retry.get("Retry Bob").copied().unwrap_or(0), 0);
+            assert_eq!(saved_retry.get(&retry_ai).copied().unwrap_or(0), 0);
+
+            // Also verify same-owner retry after failed launch still preserves Alice's points!
+            menu.selected_profile = 0; // Retry Alice
+            menu.selected_rally_idx = 0;
+            menu.active_campaign = None;
+            complete_stage(&mut menu, 60.0);
+            let a_len = menu.active_campaign.as_ref().unwrap().itinerary.len();
+            for _ in 1..a_len {
+                complete_stage(&mut menu, 60.0);
+            }
+            let fail2 = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+            assert!(matches!(fail2, super::MenuCommand::LaunchDrive { .. }));
+            assert!(
+                super::apply_launch_drive_outcome::<(), &str>(
+                    &mut menu,
+                    &mut results_dismissed,
+                    Err("transient load failure"),
+                )
+                .is_none()
+            );
+            complete_stage(&mut menu, 60.0);
+            let alice_retry = menu.active_campaign.as_ref().unwrap();
+            assert_eq!(alice_retry.player_name, "Retry Alice");
+            assert_eq!(alice_retry.rally_index, 1);
+            assert_eq!(alice_retry.championship_points.get("Retry Alice"), Some(&10));
+            assert_eq!(alice_retry.championship_points.get(&retry_ai), Some(&8));
         }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

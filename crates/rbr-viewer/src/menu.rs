@@ -212,6 +212,10 @@ pub struct LauncherMenu {
     /// Staged target run mode queued by `MenuCommand::LaunchDrive` until `build_scene_and_rig`
     /// succeeds, so a failed relaunch never revokes the retained rig's mode or attempt token.
     pending_launch_mode: Option<ActiveRunMode>,
+    /// Staged `(rally_idx, RallyCampaign)` candidate queued by `MenuCommand::LaunchDrive` until
+    /// `build_scene_and_rig` succeeds, so a failed launch never overwrites `active_campaign` or
+    /// pins a subsequent profile's retry to the previous profile's campaign.
+    pending_launch_campaign: Option<(usize, RallyCampaign)>,
     /// Monotonic counter issuing one-shot run attempt tokens for launched Campaign / Hotseat slots.
     next_run_attempt_token: u64,
     /// Unconsumed token for the currently loaded Campaign stage slot or Hotseat driver turn.
@@ -400,6 +404,7 @@ impl LauncherMenu {
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
             pending_launch_mode: None,
+            pending_launch_campaign: None,
             next_run_attempt_token: 1,
             active_run_attempt_token: None,
         };
@@ -1042,17 +1047,29 @@ impl LauncherMenu {
     /// Stages the intended run mode for an upcoming `MenuCommand::LaunchDrive` without mutating
     /// the currently loaded rig's mode or attempt token until the replacement rig finishes loading.
     pub fn prepare_launch_mode(&mut self, mode: ActiveRunMode) {
+        if mode != ActiveRunMode::RallyCampaign {
+            self.pending_launch_campaign = None;
+        }
         self.pending_launch_mode = Some(mode);
     }
 
     /// Commits a staged `MenuCommand::LaunchDrive` after the new `DrivingRig` has loaded cleanly,
-    /// updating `active_run_mode` and returning a fresh one-shot attempt token for Campaign/Hotseat.
+    /// updating `active_run_mode`, committing any staged Championship campaign transition, and
+    /// returning a fresh one-shot attempt token for Campaign/Hotseat.
     pub fn commit_launched_drive(&mut self) -> Option<u64> {
         let mode = self
             .pending_launch_mode
             .take()
             .unwrap_or(ActiveRunMode::SingleStage);
         self.active_run_mode = mode;
+        if self.active_run_mode == ActiveRunMode::RallyCampaign {
+            if let Some((rally_idx, camp)) = self.pending_launch_campaign.take() {
+                self.selected_rally_idx = rally_idx;
+                self.active_campaign = Some(camp);
+            }
+        } else {
+            self.pending_launch_campaign = None;
+        }
         match self.active_run_mode {
             ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => {
                 Some(self.allocate_run_attempt_token())
@@ -1065,9 +1082,11 @@ impl LauncherMenu {
     }
 
     /// Discards a staged `MenuCommand::LaunchDrive` when scene/rig loading fails, preserving the
-    /// retained rig's `active_run_mode` and unconsumed `active_run_attempt_token` intact.
+    /// retained rig's `active_run_mode`, `active_campaign`, `selected_rally_idx`, and unconsumed
+    /// `active_run_attempt_token` intact.
     pub fn cancel_pending_launch(&mut self) {
         self.pending_launch_mode = None;
+        self.pending_launch_campaign = None;
     }
 
     /// Returns the unconsumed attempt token for the currently loaded Campaign / Hotseat rig.
@@ -1557,51 +1576,60 @@ impl LauncherMenu {
             }
             KeyCode::KeyN | KeyCode::Backspace => {
                 self.active_campaign = None;
+                self.pending_launch_campaign = None;
                 self.clear_active_run_attempt();
                 self.status_message = Some("SELECT A CHAMPIONSHIP RALLY TO BEGIN".to_string());
             }
             KeyCode::Enter | KeyCode::Space => {
                 let player_name = self.active_profile_name().to_string();
-                let mut carried_points = None;
-                if let Some(prev) = self.active_campaign.as_ref()
-                    && prev.rally_finished
-                {
-                    // Advance to next rally in the 6-rally Championship season, carrying over
-                    // accumulated points only across same-season rallies owned by the same
-                    // driver profile; switching profiles or wrapping back to rally 0 begins a
-                    // fresh season at 0 points.
-                    let total_rallies = self.season.rallies.len().max(1);
-                    let next_idx = (prev.rally_index + 1) % total_rallies;
-                    if next_idx > 0
-                        && prev.season_tier == self.season_tier
-                        && prev.player_name == player_name
+                let mut staged: Option<(usize, RallyCampaign)> = None;
+                let continue_existing = self
+                    .active_campaign
+                    .as_ref()
+                    .is_some_and(|c| !c.rally_finished && c.player_name == player_name);
+                if !continue_existing {
+                    let (target_idx, carried_points) = if let Some(prev) =
+                        self.active_campaign.as_ref()
+                        && prev.rally_finished
                     {
-                        carried_points = Some(prev.championship_points.clone());
-                    }
-                    self.selected_rally_idx = next_idx;
-                    self.active_campaign = None;
-                }
-                if self.active_campaign.is_none() {
-                    self.active_campaign = RallyCampaign::from_season_index(
+                        // Advance to next rally in the 6-rally Championship season, carrying over
+                        // accumulated points only across same-season rallies owned by the same
+                        // driver profile; switching profiles or wrapping back to rally 0 begins a
+                        // fresh season at 0 points.
+                        let total_rallies = self.season.rallies.len().max(1);
+                        let next_idx = (prev.rally_index + 1) % total_rallies;
+                        let pts = (next_idx > 0
+                            && prev.season_tier == self.season_tier
+                            && prev.player_name == player_name)
+                            .then(|| prev.championship_points.clone());
+                        (next_idx, pts)
+                    } else {
+                        (self.selected_rally_idx, None)
+                    };
+                    if let Some(camp) = RallyCampaign::from_season_index(
                         &self.season,
-                        self.selected_rally_idx,
+                        target_idx,
                         self.season_tier,
                         &self.catalog,
                         &self.par_times,
                         self.ai_roster.clone(),
                         &player_name,
-                    )
-                    .map(|camp| match carried_points.as_ref() {
-                        Some(pts) => camp.with_prior_championship_points(pts),
-                        None => camp,
-                    });
-                    if let Some(camp) = self.active_campaign.as_ref() {
+                    ) {
+                        let camp = match carried_points.as_ref() {
+                            Some(pts) => camp.with_prior_championship_points(pts),
+                            None => camp,
+                        };
                         for st in &camp.itinerary {
                             self.record_stage_sidecar_expectation(&st.stage_spec);
                         }
+                        staged = Some((target_idx, camp));
                     }
                 }
-                if let (Some(camp), Some(car)) = (self.active_campaign.as_ref(), self.current_car())
+                let launch_camp = staged
+                    .as_ref()
+                    .map(|(_, c)| c)
+                    .or(self.active_campaign.as_ref());
+                if let (Some(camp), Some(car)) = (launch_camp, self.current_car())
                     && let Some(st) = camp.current_stage().cloned()
                 {
                     let damage = camp.persistent_damage;
@@ -1612,6 +1640,7 @@ impl LauncherMenu {
                         &st.condition,
                     );
                     self.prepare_launch_mode(ActiveRunMode::RallyCampaign);
+                    self.pending_launch_campaign = staged;
                     self.open = false;
                     return MenuCommand::LaunchDrive {
                         stage_spec: st.stage_spec,

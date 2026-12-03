@@ -2235,6 +2235,57 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
         }
         assert!((s.penalties_s - pen_pre_fin).abs() < 1e-4);
     }
+
+    // (e) Exact Stage A retail `RBR!0x00576710` `f32` `addss`/`subss` crossing quirk:
+    //     on NGP's 11/12/12/13-step frame batches (`0x3c7a4fa5`, `0x3c888889`, `0x3c888889`,
+    //     `0x3c93e93f`), frame 60 hits `age == 1.0` (`+35 s`, wire `36.0`) and frame 61 computes
+    //     `f32(1.0 + dt) - dt == 0.99999994 < 1.0` (second `+35 s`, wire `71.015274`) for BOTH
+    //     manual CFH and non-retirement spectator recovery!
+    let ngp_batch_dts = [
+        f32::from_bits(0x3c7a_4fa5),
+        f32::from_bits(0x3c88_8889),
+        f32::from_bits(0x3c88_8889),
+        f32::from_bits(0x3c93_e93f),
+    ];
+    for use_spectator in [false, true] {
+        let mut s = make_sess();
+        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        if use_spectator {
+            assert!(s.trigger_spectator_recovery().is_some());
+        } else {
+            assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+        }
+        for frame in 1..=64 {
+            let dt = ngp_batch_dts[(frame - 1) % 4];
+            let _ = s.update(&idle_veh, &CarInputs::default(), dt);
+            let wire = wire_race_time(&s, &idle_veh);
+            match frame {
+                59 => {
+                    assert_eq!(s.penalties_s, 0.0);
+                    assert!((wire - 0.9819445).abs() < 1e-5, "frame 59 wire={wire}");
+                }
+                60 => {
+                    assert!((s.penalties_s - 35.0).abs() < 1e-4);
+                    assert!((wire - 36.0).abs() < 1e-5, "frame 60 wire={wire}");
+                }
+                61 => {
+                    assert!(
+                        (s.penalties_s - 70.0).abs() < 1e-4,
+                        "retail RBR!0x00576710 posts second +35 s on frame 61 (spectator={use_spectator}), got {}",
+                        s.penalties_s
+                    );
+                    assert!(
+                        (wire - 71.015274).abs() < 1e-4,
+                        "frame 61 wire[12] must match retail 71.015274 s, got {wire}"
+                    );
+                }
+                64 => {
+                    assert!((s.penalties_s - 70.0).abs() < 1e-4);
+                }
+                _ => {}
+            }
+        }
+    }
     assert_eq!(CALL_FOR_HELP_PENALTY_S, 10.0);
     assert_eq!(CALL_FOR_HELP_MAX_SPEED_MPS, 1.5);
     assert_eq!(rbr_gameplay::OUTSIDE_ASSISTANCE_CHARGE_DELAY_S, 1.0);
@@ -2654,6 +2705,111 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     assert_ne!(
         res_reslam.summary.trajectory_hash_u64, res_hold.summary.trajectory_hash_u64,
         "releasing Reverse gate must disarm lockout so a fresh slam charges wear again"
+    );
+
+    // 6. High-rate 600 Hz v8 replay (where even ticks run 0 physics substeps because 300 < 600):
+    //    (a) A 1-tick Neutral (`DIRECT_GEAR = 1`) pulse on tick 0 (zero-substep tick!) MUST be
+    //        dispatched just like tick 1 (1-substep tick), yielding 1 shift and Neutral (`1`).
+    //    (b) Unbroken 24-tick held Reverse at 600 Hz (12 physics substeps) preserves held-Reverse
+    //        debounce (`shift_events == 0`, RLE split invariant `[24]` == `[1; 24]`), and a 1-tick
+    //        release on a zero-substep tick disarms lockout so a second slam diverges!
+    let make_rpl_hz = |hz: u32, packets: Vec<RplInputPacket>| -> RplReplayFile {
+        let mut rpl = RplInputRecorder::new().finish("Shift600Hz", 10, 0, 0, 0, hz, None);
+        rpl.total_frames = packets.iter().map(|p| u32::from(p.repeat_count)).sum();
+        rpl.packets = packets;
+        RplReplayFile::parse(&rpl.encode_v8()).expect("parse encoded v8 600 Hz rpl")
+    };
+    let rpl_600_tick0 = make_rpl_hz(
+        600,
+        vec![
+            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)),
+            pkt(179, throttle_ctrl(0, 0)),
+        ],
+    );
+    let rpl_600_tick1 = make_rpl_hz(
+        600,
+        vec![
+            pkt(1, throttle_ctrl(0, 0)),
+            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)),
+            pkt(178, throttle_ctrl(0, 0)),
+        ],
+    );
+    let res_600_t0 = simulate_rpl_deterministically(
+        &rpl_600_tick0,
+        &stage,
+        &cfg,
+        surfaces.tyre_for_surface(StageSurface::Tarmac),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_600_t1 = simulate_rpl_deterministically(
+        &rpl_600_tick1,
+        &stage,
+        &cfg,
+        surfaces.tyre_for_surface(StageSurface::Tarmac),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(
+        (res_600_t0.summary.shift_events, res_600_t0.summary.final_fingerprint.gear_idx),
+        (1, 1),
+        "600 Hz zero-substep tick 0 direct-gear Neutral pulse must dispatch 1 shift to Neutral"
+    );
+    assert_eq!(
+        (res_600_t1.summary.shift_events, res_600_t1.summary.final_fingerprint.gear_idx),
+        (1, 1)
+    );
+
+    let rpl_600_rev_hold = make_rpl_hz(
+        600,
+        vec![
+            pkt(720, throttle_ctrl(0, 0)),
+            pkt(24, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+            pkt(2, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
+            pkt(360, throttle_ctrl(0, 0)),
+        ],
+    );
+    let rpl_600_rev_zero_substep_release = make_rpl_hz(
+        600,
+        vec![
+            pkt(720, throttle_ctrl(0, 0)),
+            pkt(12, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+            // Tick 732 (even -> 0 physics substeps) releases DIRECT_GEAR, disarming Reverse latch!
+            pkt(1, throttle_ctrl(0, 0)),
+            pkt(11, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
+            pkt(2, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
+            pkt(360, throttle_ctrl(0, 0)),
+        ],
+    );
+    let res_600_hold = simulate_rpl_deterministically(
+        &rpl_600_rev_hold,
+        &stage,
+        &cfg,
+        surfaces.tyre_for_surface(StageSurface::Tarmac),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    let res_600_rel = simulate_rpl_deterministically(
+        &rpl_600_rev_zero_substep_release,
+        &stage,
+        &cfg,
+        surfaces.tyre_for_surface(StageSurface::Tarmac),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::NEG_Y,
+        &opts,
+    );
+    assert_eq!(res_600_hold.summary.shift_events, 1);
+    assert_eq!(res_600_rel.summary.shift_events, 1);
+    assert_eq!(
+        res_600_hold.summary.final_fingerprint, res_hold.summary.final_fingerprint,
+        "600 Hz 24-tick unbroken Reverse hold must match 300 Hz 12-tick hold (live 0.92 health) bit-for-bit"
+    );
+    assert_ne!(
+        res_600_rel.summary.trajectory_hash_u64, res_600_hold.summary.trajectory_hash_u64,
+        "600 Hz zero-substep gate release must disarm Reverse lockout so a second slam pays wear"
     );
 }
 
