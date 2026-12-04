@@ -15,6 +15,7 @@ pub mod postprocess;
 pub mod renderer;
 pub mod scene;
 pub mod stage_loader;
+pub mod turntable;
 pub mod windscreen;
 
 use std::fmt;
@@ -26,11 +27,12 @@ pub use car_loader::{
 };
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{
-    HudBannerDisplay, HudBannerKind, HudDashMode, HudNoteDirection, HudNoteSeverity,
-    HudPacenoteDisplay, HudState, HudWarnings, LoadingOverlayState, MenuCarItem, MenuDetailLine,
-    MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
-    MenuTone, PauseMenuOverlay, PostStageResultsOverlay, StageMinimapPreview,
-    format_off_track_cfh_prompt, menu_hit_test, pause_menu_hit_test, stage_minimap_rect,
+    CarTurntableOverlay, HudBannerDisplay, HudBannerKind, HudDashMode, HudNoteDirection,
+    HudNoteSeverity, HudPacenoteDisplay, HudState, HudWarnings, LoadingOverlayState, MenuCarItem,
+    MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView,
+    MenuStageItem, MenuTab, MenuTone, PauseMenuOverlay, PostStageResultsOverlay,
+    StageMinimapPreview, TurntableCardRects, car_turntable_rects, format_off_track_cfh_prompt,
+    menu_hit_test, pause_menu_hit_test, stage_minimap_rect,
 };
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
 pub use hud_icons::{
@@ -50,6 +52,7 @@ pub use scene::{
     RenderLayer, SceneData, StageStartPose, StartClockDisplayState, VehicleLightState,
 };
 pub use stage_loader::{StageLoadOptions, load_stage, load_stage_with_progress};
+pub use turntable::{TurntableCarKey, TurntablePose};
 pub use windscreen::WindscreenOverlayInput;
 
 /// Unified error type for `rbr-render`.

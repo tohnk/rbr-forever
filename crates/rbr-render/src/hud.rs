@@ -253,6 +253,26 @@ pub struct StageMinimapPreview {
     pub total_descent_m: f32,
 }
 
+/// Visual metadata for the live 3D car turntable showroom card in `SingleStage` & `Garage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarTurntableOverlay {
+    pub car_name: String,
+    pub tyre_label: String,
+    pub headlights_on: bool,
+    pub loading: bool,
+    pub has_model: bool,
+    pub error_text: Option<String>,
+    pub hovered: bool,
+}
+
+/// Pixel bounds of the 3D car turntable card (`card`, `header`, and inner 3D `viewport`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurntableCardRects {
+    pub card: [f32; 4],
+    pub header: [f32; 4],
+    pub viewport: [f32; 4],
+}
+
 /// Complete state snapshot rendered by the native GPU Stage & Car Launcher + Garage/Campaign overlay.
 #[derive(Debug, Clone)]
 pub struct MenuOverlayState {
@@ -275,6 +295,8 @@ pub struct MenuOverlayState {
     pub panel: Option<MenuPanelView>,
     /// Optional 2D stage minimap & elevation profile preview for the active stage.
     pub stage_minimap: Option<Arc<StageMinimapPreview>>,
+    /// Optional live 3D car turntable showroom card (`SingleStage` bottom-right & `Garage` right-top).
+    pub car_preview: Option<CarTurntableOverlay>,
 }
 
 /// Interactive in-stage Pause Menu modal overlay (`Esc` while driving).
@@ -312,6 +334,7 @@ pub enum MenuHit {
     StageRow(usize),
     CarRow(usize),
     PanelRow(usize),
+    CarPreview,
     FooterLaunch,
 }
 
@@ -449,6 +472,66 @@ pub fn stage_minimap_rect(viewport: (u32, u32), menu: &MenuOverlayState) -> Opti
     stage_minimap_rect_for_layout(&lay, menu)
 }
 
+fn car_turntable_rects_for_layout(
+    lay: &LauncherLayout,
+    menu: &MenuOverlayState,
+) -> Option<TurntableCardRects> {
+    menu.car_preview.as_ref()?;
+    let s = lay.s;
+    if lay.col_h < 340.0 * s {
+        return None;
+    }
+    let rects = if menu.active_tab == MenuTab::Garage && menu.panel.is_some() {
+        let ty = lay.col_y + 34.0 * s;
+        let th = (lay.col_h * 0.48)
+            .min(lay.col_h - 246.0 * s)
+            .max(160.0 * s);
+        let cw = (lay.col_w - 24.0 * s).max(0.0);
+        let cx = lay.right_x + 12.0 * s;
+        let header_h = 22.0 * s;
+        TurntableCardRects {
+            card: [cx, ty, cw, th],
+            header: [cx, ty, cw, header_h],
+            viewport: [
+                cx + 2.0 * s,
+                ty + header_h,
+                (cw - 4.0 * s).max(0.0),
+                (th - header_h - 2.0 * s).max(0.0),
+            ],
+        }
+    } else if menu.active_tab == MenuTab::SingleStage || menu.panel.is_none() {
+        let (_, preview_y, preview_h, _) = lay.single_stage_preview_split()?;
+        let header_h = 24.0 * s;
+        TurntableCardRects {
+            card: [lay.right_x, preview_y, lay.col_w, preview_h],
+            header: [lay.right_x, preview_y, lay.col_w, header_h],
+            viewport: [
+                lay.right_x + 2.0 * s,
+                preview_y + header_h,
+                (lay.col_w - 4.0 * s).max(0.0),
+                (preview_h - header_h - 2.0 * s).max(0.0),
+            ],
+        }
+    } else {
+        return None;
+    };
+    (rects.viewport[2] >= 48.0 * s && rects.viewport[3] >= 36.0 * s).then_some(rects)
+}
+
+/// Computes the exact pixel rectangles (`card`, `header`, and inner 3D `viewport`) of the
+/// Launcher (`SingleStage`) or `Garage` 3D car turntable showroom card, or `None` when inactive
+/// or on ultra-short viewports (`col_h < 340 * s`).
+#[must_use]
+pub fn car_turntable_rects(
+    viewport: (u32, u32),
+    menu: &MenuOverlayState,
+) -> Option<TurntableCardRects> {
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let lay = LauncherLayout::compute(sw, sh);
+    car_turntable_rects_for_layout(&lay, menu)
+}
+
 /// Computes exact pixel hit-test for mouse hover/click inside [`MenuOverlayState`], sharing the
 /// exact layout geometry of [`draw_launcher_menu`].
 #[must_use]
@@ -483,7 +566,15 @@ pub fn menu_hit_test(
         return MenuHit::FooterLaunch;
     }
 
-    // 3. Two-column body lists (matching `draw_launcher_menu`'s `panel.is_some()` branch & fallback)
+    // 3. Live 3D Car Turntable interactive orbit/zoom viewport
+    if let Some(rects) = car_turntable_rects_for_layout(&lay, menu) {
+        let [vx, vy, vw, vh] = rects.viewport;
+        if mx >= vx && mx <= vx + vw && my >= vy && my <= vy + vh {
+            return MenuHit::CarPreview;
+        }
+    }
+
+    // 4. Two-column body lists (matching `draw_launcher_menu`'s `panel.is_some()` branch & fallback)
     if menu.active_tab != MenuTab::SingleStage
         && let Some(panel) = &menu.panel
     {
@@ -501,15 +592,23 @@ pub fn menu_hit_test(
             }
         }
     } else {
+        let split_opt = lay.single_stage_preview_split();
         let left_dock_active = stage_minimap_rect_for_layout(&lay, menu).is_some();
+        let right_dock_active = car_turntable_rects_for_layout(&lay, menu).is_some();
         let left_visible_rows = if left_dock_active
-            && let Some((_, _, _, split_rows)) = lay.single_stage_preview_split()
+            && let Some((_, _, _, split_rows)) = split_opt
         {
             split_rows
         } else {
             lay.visible_rows
         };
-        let right_visible_rows = lay.visible_rows;
+        let right_visible_rows = if right_dock_active
+            && let Some((_, _, _, split_rows)) = split_opt
+        {
+            split_rows
+        } else {
+            lay.visible_rows
+        };
 
         if mx >= lay.left_x
             && mx <= lay.left_x + lay.col_w
@@ -2707,6 +2806,10 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             .stage_minimap
             .as_deref()
             .zip(stage_minimap_rect_for_layout(&lay, menu));
+        let car_panel = menu
+            .car_preview
+            .as_ref()
+            .zip(car_turntable_rects_for_layout(&lay, menu));
         draw_generic_menu_panel(
             b,
             panel,
@@ -2714,6 +2817,7 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             menu.status_message.as_deref(),
             hovered_panel_row,
             minimap_panel,
+            car_panel,
         );
         return;
     }
@@ -2727,16 +2831,23 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     let stages_focused = menu.focus == MenuFocusPane::Stages;
     let cars_focused = menu.focus == MenuFocusPane::Cars;
 
+    let split_opt = lay.single_stage_preview_split();
     let left_minimap_rect = stage_minimap_rect_for_layout(&lay, menu);
+    let right_turntable_rects = car_turntable_rects_for_layout(&lay, menu);
     let (left_box_h, left_visible_rows) = if left_minimap_rect.is_some()
-        && let Some((list_box_h, _, _, split_rows)) = lay.single_stage_preview_split()
+        && let Some((list_box_h, _, _, split_rows)) = split_opt
     {
         (list_box_h, split_rows)
     } else {
         (col_h, lay.visible_rows)
     };
-    let right_box_h = col_h;
-    let right_visible_rows = lay.visible_rows;
+    let (right_box_h, right_visible_rows) = if right_turntable_rects.is_some()
+        && let Some((list_box_h, _, _, split_rows)) = split_opt
+    {
+        (list_box_h, split_rows)
+    } else {
+        (col_h, lay.visible_rows)
+    };
 
     draw_menu_column_box(
         b,
@@ -2889,6 +3000,9 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
 
     if let (Some(preview), Some(rect)) = (menu.stage_minimap.as_deref(), left_minimap_rect) {
         draw_stage_minimap_card(b, preview, rect, s);
+    }
+    if let (Some(car_ov), Some(rects)) = (menu.car_preview.as_ref(), right_turntable_rects) {
+        draw_car_turntable_card(b, car_ov, rects, s);
     }
 
     // Bottom launch summary & keybinding strip
@@ -3101,6 +3215,7 @@ fn draw_generic_menu_panel(
     status_message: Option<&str>,
     hovered_row: Option<usize>,
     stage_minimap: Option<(&StageMinimapPreview, [f32; 4])>,
+    car_preview: Option<(&CarTurntableOverlay, TurntableCardRects)>,
 ) {
     let s = lay.s;
     let left_x = lay.left_x;
@@ -3221,8 +3336,13 @@ fn draw_generic_menu_panel(
         }
     }
 
-    // Right info / standings / briefing panel
-    let mut dy = col_y + 38.0 * s;
+    // Right info / standings / briefing panel (shifted cleanly below Garage 3D turntable when active)
+    let mut dy = if let Some((car_ov, rects)) = car_preview {
+        draw_car_turntable_card(b, car_ov, rects, s);
+        rects.card[1] + rects.card[3] + 10.0 * s
+    } else {
+        col_y + 38.0 * s
+    };
     if let Some((g_label, g_fill, g_tone)) = &panel.right_gauge {
         b.text_shadow(right_x + 14.0 * s, dy, g_label, 1.35 * s, tone_color(*g_tone));
         dy += 18.0 * s;
@@ -3844,6 +3964,193 @@ fn draw_stage_minimap_card(
     }
 }
 
+/// Renders the outer frame, header caption pills (car name, tyre compound, `[H]` headlights state,
+/// `LOADING...`), and dark studio fallback well for the live 3D car turntable showroom card.
+/// When `overlay.has_model` is true, `CarTurntableRenderer::render_overlay` composites the 4× MSAA
+/// 3D studio RTT directly into `rects.viewport` right after `HudRenderer::render`.
+fn draw_car_turntable_card(
+    b: &mut HudBatch<'_>,
+    overlay: &CarTurntableOverlay,
+    rects: TurntableCardRects,
+    s: f32,
+) {
+    let [x, y, w, h] = rects.card;
+    let [hx, hy, hw, hh] = rects.header;
+    let [vx, vy, vw, vh] = rects.viewport;
+    if !(x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && s.is_finite()
+        && w > 40.0
+        && h > 40.0
+        && s > 0.0)
+    {
+        return;
+    }
+
+    // Outer frame + header bar
+    b.rect(x, y, w, h, srgb(13, 19, 30, 0.96));
+    b.rect(hx, hy, hw, hh, srgb(22, 31, 47, 0.98));
+    b.rect(
+        hx,
+        hy,
+        3.0 * s,
+        hh,
+        if overlay.hovered {
+            srgb(248, 174, 38, 0.98)
+        } else {
+            srgb(58, 184, 248, 0.96)
+        },
+    );
+    b.rect(
+        hx,
+        hy + hh - 1.0 * s,
+        hw,
+        1.0 * s,
+        srgb(255, 255, 255, 0.12),
+    );
+    b.rect_outline(
+        x,
+        y,
+        w,
+        h,
+        if overlay.hovered { 1.6 * s } else { 1.2 * s },
+        if overlay.hovered {
+            srgb(248, 174, 38, 0.85)
+        } else {
+            srgb(255, 255, 255, 0.16)
+        },
+    );
+
+    // Header right pills: [TYRE] + [[H] LIGHTS] + optional [LOADING...]
+    let mut cursor_r = hx + hw - 8.0 * s;
+    let pill_h = (15.0 * s).min((hh - 4.0 * s).max(8.0 * s));
+    let pill_y = hy + (hh - pill_h) * 0.5;
+    let pill_scale = 0.94 * s;
+    let pill_ty = pill_y + (pill_h - 6.8 * s).max(1.0 * s) * 0.5;
+
+    let tyre_txt: String = overlay
+        .tyre_label
+        .chars()
+        .take(6)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if !tyre_txt.is_empty() {
+        let tw = (b.text_width(&tyre_txt, pill_scale) + 10.0 * s).max(46.0 * s);
+        let tx = cursor_r - tw;
+        if tx > hx + 56.0 * s {
+            let tyre_col = match tyre_txt.as_str() {
+                "TARMAC" => srgb(44, 132, 224, 0.94),
+                "SNOW" => srgb(100, 198, 238, 0.94),
+                _ => srgb(212, 132, 38, 0.94),
+            };
+            b.rect(tx, pill_y, tw, pill_h, tyre_col);
+            let inner_w = b.text_width(&tyre_txt, pill_scale);
+            b.text_bold(
+                tx + (tw - inner_w).max(2.0 * s) * 0.5,
+                pill_ty,
+                &tyre_txt,
+                pill_scale,
+                srgb(10, 14, 20, 1.0),
+            );
+            cursor_r = tx - 6.0 * s;
+        }
+    }
+
+    let lights_txt = if overlay.headlights_on {
+        "[H] LIGHTS:ON"
+    } else {
+        "[H] LIGHTS"
+    };
+    let lw = b.text_width(lights_txt, pill_scale) + 10.0 * s;
+    let lx = cursor_r - lw;
+    if lx > hx + 72.0 * s {
+        let (bg, fg) = if overlay.headlights_on {
+            (srgb(248, 192, 54, 0.96), srgb(12, 16, 22, 1.0))
+        } else {
+            (srgb(34, 46, 66, 0.92), srgb(186, 202, 222, 0.92))
+        };
+        b.rect(lx, pill_y, lw, pill_h, bg);
+        b.rect_outline(lx, pill_y, lw, pill_h, 0.8 * s, srgb(255, 255, 255, 0.14));
+        b.text_bold(lx + 5.0 * s, pill_ty, lights_txt, pill_scale, fg);
+        cursor_r = lx - 6.0 * s;
+    }
+
+    if overlay.loading {
+        let load_txt = "LOADING...";
+        let load_w = b.text_width(load_txt, pill_scale) + 10.0 * s;
+        let load_x = cursor_r - load_w;
+        if load_x > hx + 72.0 * s {
+            b.rect(load_x, pill_y, load_w, pill_h, srgb(232, 92, 42, 0.94));
+            b.text_bold(
+                load_x + 5.0 * s,
+                pill_ty,
+                load_txt,
+                pill_scale,
+                srgb(252, 250, 246, 1.0),
+            );
+            cursor_r = load_x - 6.0 * s;
+        }
+    }
+
+    // Header left: Car Name
+    let title_scale = 1.15 * s;
+    let hdr_text_y = hy + (hh - 10.5 * s).max(2.0 * s) * 0.5;
+    let title_max_w = (cursor_r - (hx + 10.0 * s)).max(0.0);
+    if title_max_w > 12.0 * s {
+        let name_trunc = truncate_hud_text_to_width(&overlay.car_name, title_scale, title_max_w);
+        b.text_shadow_bold(
+            hx + 10.0 * s,
+            hdr_text_y,
+            &name_trunc,
+            title_scale,
+            srgb(246, 250, 255, 1.0),
+        );
+    }
+
+    // Studio viewport well backdrop (painted over by 3D RTT when `overlay.has_model` is true)
+    b.rect(vx, vy, vw, vh, srgb(8, 12, 20, 0.98));
+    if !overlay.has_model {
+        let msg = if overlay.loading {
+            "LOADING 3D SHOWROOM PREVIEW..."
+        } else {
+            overlay
+                .error_text
+                .as_deref()
+                .unwrap_or("SELECT A CAR FOR 3D PREVIEW")
+        };
+        let msg_trunc = truncate_hud_text_to_width(msg, 1.15 * s, (vw - 20.0 * s).max(0.0));
+        if !msg_trunc.is_empty() {
+            b.text_centered(
+                vx + vw * 0.5,
+                vy + vh * 0.46,
+                &msg_trunc,
+                1.15 * s,
+                if overlay.loading {
+                    srgb(122, 212, 255, 0.96)
+                } else {
+                    srgb(162, 178, 200, 0.90)
+                },
+            );
+        }
+        let hint = truncate_hud_text_to_width(
+            "DRAG TO ORBIT  |  SCROLL TO ZOOM  |  RIGHT-CLICK RESET",
+            0.94 * s,
+            (vw - 20.0 * s).max(0.0),
+        );
+        if !hint.is_empty() && vh > 56.0 * s {
+            b.text_centered(
+                vx + vw * 0.5,
+                vy + vh - 18.0 * s,
+                &hint,
+                0.94 * s,
+                srgb(138, 156, 178, 0.78),
+            );
+        }
+    }
+}
+
 fn scroll_window_start(selected: usize, total: usize, visible: usize) -> usize {
     if total <= visible {
         return 0;
@@ -4439,6 +4746,7 @@ mod tests {
                     total_climb_m: bad_val,
                     total_descent_m: bad_val,
                 })),
+                car_preview: None,
             };
             draw_launcher_menu(&mut batch, &menu, 1280.0, 720.0, 1.0);
 
@@ -5021,6 +5329,7 @@ mod tests {
                 hovered_row: None,
                 panel: None,
                 stage_minimap: None,
+                car_preview: None,
             };
 
             // Footer click always yields FooterLaunch (even on ultra-short 640x180).
@@ -5325,6 +5634,7 @@ mod tests {
                 hovered_row: None,
                 panel: None,
                 stage_minimap: Some(Arc::clone(&dense_preview)),
+                car_preview: None,
             };
 
             let rect_opt = stage_minimap_rect((vw, vh), &ss_menu);
@@ -5440,6 +5750,220 @@ mod tests {
             assert!(panel_rect[0] >= lay.right_x);
             assert!(panel_rect[0] + panel_rect[2] <= lay.right_x + lay.col_w + 0.5);
             assert!(panel_rect[1] + panel_rect[3] <= lay.col_y + lay.col_h + 0.5);
+        }
+    }
+
+    #[test]
+    fn p6_turntable_layout_disjoint_and_hit_test_parity_360p_to_4k() {
+        use super::{
+            CarTurntableOverlay, HudBatch, LauncherLayout, MenuCarItem, MenuDetailLine,
+            MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelView, MenuStageItem, MenuTab,
+            car_turntable_rects, draw_launcher_menu, menu_hit_test, scroll_window_start,
+        };
+        use crate::turntable::TurntablePose;
+
+        // Verify NaN/Inf sanitization on TurntablePose
+        let bad_pose = TurntablePose {
+            yaw_rad: f32::NAN,
+            pitch_rad: f32::INFINITY,
+            zoom_factor: f32::NEG_INFINITY,
+            headlights: true,
+            front_camber_rad: f32::NAN,
+            front_ride_delta_m: 99.0,
+            rear_ride_delta_m: -99.0,
+            front_steer_rad: f32::INFINITY,
+        }
+        .sanitized();
+        assert!(bad_pose.yaw_rad.is_finite());
+        assert!((0.06..=0.78).contains(&bad_pose.pitch_rad));
+        assert!((0.65..=1.85).contains(&bad_pose.zoom_factor));
+        assert!(bad_pose.front_camber_rad.is_finite());
+        assert!((-0.035..=0.035).contains(&bad_pose.front_ride_delta_m));
+        assert!((-0.035..=0.035).contains(&bad_pose.rear_ride_delta_m));
+        assert!(bad_pose.front_steer_rad.is_finite());
+
+        let preview = Arc::new(StageMinimapPreview {
+            title: "BAREYO [BTB]".to_string(),
+            surface: "TARMAC".to_string(),
+            points_2d: vec![[-0.4, 0.2], [0.0, -0.3], [0.4, 0.1]],
+            extent_norm: [1.0, 0.7],
+            segment_severity: vec![0, 2],
+            split1_vertex: Some(1),
+            split2_vertex: None,
+            split1_frac: Some(0.5),
+            split2_frac: None,
+            elevation_m: vec![100.0; 64],
+            length_km: 7.7,
+            min_elev_m: 100.0,
+            max_elev_m: 100.0,
+            total_climb_m: 0.0,
+            total_descent_m: 0.0,
+        });
+        let car_ov = CarTurntableOverlay {
+            car_name: "CITROEN XSARA WRC".to_string(),
+            tyre_label: "TARMAC".to_string(),
+            headlights_on: true,
+            loading: false,
+            has_model: true,
+            error_text: None,
+            hovered: true,
+        };
+        let stages: Vec<MenuStageItem> = (0..20)
+            .map(|i| MenuStageItem {
+                name: format!("STAGE {i}"),
+                surface: "TARMAC".to_string(),
+                length_text: "6.0 KM".to_string(),
+                is_btb: false,
+                pb_text: None,
+            })
+            .collect();
+        let cars: Vec<MenuCarItem> = (0..20)
+            .map(|i| MenuCarItem {
+                name: format!("CAR {i}"),
+                tag: "NGP7".to_string(),
+            })
+            .collect();
+
+        for (vw, vh) in [
+            (640u32, 180u32),
+            (640, 280),
+            (640, 360),
+            (640, 480),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1080),
+            (3840, 2160),
+        ] {
+            let sw = vw as f32;
+            let sh = vh as f32;
+            let lay = LauncherLayout::compute(sw, sh);
+
+            let ss_menu = MenuOverlayState {
+                active_tab: MenuTab::SingleStage,
+                stages: stages.clone(),
+                cars: cars.clone(),
+                selected_stage: 8,
+                selected_car: 12,
+                focus: MenuFocusPane::Cars,
+                condition_label: "DRY".to_string(),
+                countdown_enabled: true,
+                ghost_enabled: true,
+                has_pb_replay: false,
+                status_message: None,
+                hovered_tab: None,
+                hovered_row: None,
+                panel: None,
+                stage_minimap: Some(Arc::clone(&preview)),
+                car_preview: Some(car_ov.clone()),
+            };
+
+            let rects_opt = car_turntable_rects((vw, vh), &ss_menu);
+            if lay.col_h < 340.0 * lay.s {
+                assert!(rects_opt.is_none(), "short {vw}x{vh} must hide turntable");
+                continue;
+            }
+            let rects = rects_opt.expect("turntable active at 360p..4K");
+            let mini = stage_minimap_rect((vw, vh), &ss_menu).expect("minimap active");
+
+            // Strictly disjoint from stage_minimap (left column), tab bar, car rows above, and footer
+            assert!(mini[0] + mini[2] < rects.card[0], "minimap and turntable must be disjoint");
+            assert!(rects.card[1] > lay.tab_y + lay.tab_h);
+            assert!(rects.card[1] + rects.card[3] <= lay.fy + 0.5);
+
+            // Hit-test parity: inside viewport -> CarPreview; above dock -> exact StageRow & CarRow
+            assert_eq!(
+                menu_hit_test(
+                    (vw, vh),
+                    (
+                        rects.viewport[0] + rects.viewport[2] * 0.5,
+                        rects.viewport[1] + rects.viewport[3] * 0.5,
+                    ),
+                    &ss_menu,
+                ),
+                MenuHit::CarPreview
+            );
+            let (_, _, _, split_rows) = lay.single_stage_preview_split().unwrap();
+            let car_start = scroll_window_start(ss_menu.selected_car, ss_menu.cars.len(), split_rows);
+            for slot in 0..split_rows {
+                let y = lay.list_top + (slot as f32 + 0.5) * lay.row_h;
+                assert_eq!(
+                    menu_hit_test((vw, vh), (lay.right_x + 30.0 * lay.s, y), &ss_menu),
+                    MenuHit::CarRow(car_start + slot),
+                    "SingleStage CarRow slot {slot} parity at {vw}x{vh}"
+                );
+            }
+
+            // Garage tab: right-top showroom leaves room for all 9 Garage right_lines below
+            let garage_menu = MenuOverlayState {
+                active_tab: MenuTab::Garage,
+                stage_minimap: None,
+                panel: Some(MenuPanelView {
+                    header_right: "GARAGE".to_string(),
+                    left_title: "CAR SETUP".to_string(),
+                    left_rows: (0..16)
+                        .map(|i| MenuPanelRow {
+                            label: format!("PARAM {i}"),
+                            value_text: "50%".to_string(),
+                            badge: None,
+                            badge_tone: MenuTone::Accent,
+                            bar_01: Some(0.5),
+                            checked: None,
+                        })
+                        .collect(),
+                    selected_row: 0,
+                    right_title: "LIVE SETUP TELEMETRY".to_string(),
+                    right_lines: (0..9)
+                        .map(|i| MenuDetailLine {
+                            left: format!("LINE {i}"),
+                            right: "VAL".to_string(),
+                            tone: if i == 0 { MenuTone::Heading } else { MenuTone::Normal },
+                        })
+                        .collect(),
+                    right_gauge: None,
+                    footer_summary: "SUM".to_string(),
+                    footer_actions: "ACT".to_string(),
+                }),
+                ..ss_menu
+            };
+            let g_rects = car_turntable_rects((vw, vh), &garage_menu)
+                .expect("Garage turntable active at 360p..4K");
+            assert!(g_rects.card[0] >= lay.right_x);
+            assert!(g_rects.card[0] + g_rects.card[2] <= lay.right_x + lay.col_w + 0.5);
+            let dy_start = g_rects.card[1] + g_rects.card[3] + 10.0 * lay.s;
+            let max_y = lay.col_y + lay.col_h - 18.0 * lay.s;
+            // All 9 Garage lines need `23*s + 8*20*s = 183*s` vertical space (minus last 2*s margin)
+            assert!(
+                max_y - dy_start >= 180.0 * lay.s,
+                "Garage telemetry room {:.1} < {:.1} at {vw}x{vh}",
+                max_y - dy_start,
+                180.0 * lay.s
+            );
+            assert_eq!(
+                menu_hit_test(
+                    (vw, vh),
+                    (
+                        g_rects.viewport[0] + g_rects.viewport[2] * 0.5,
+                        g_rects.viewport[1] + g_rects.viewport[3] * 0.5,
+                    ),
+                    &garage_menu,
+                ),
+                MenuHit::CarPreview
+            );
+
+            // Emit HUD quads at 720p and confirm total quads remain < 1500
+            if (vw, vh) == (1280, 720) {
+                let mut verts = Vec::new();
+                let mut inds = Vec::new();
+                let mut batch = HudBatch {
+                    sw,
+                    sh,
+                    verts: &mut verts,
+                    inds: &mut inds,
+                };
+                draw_launcher_menu(&mut batch, &garage_menu, sw, sh, lay.s);
+                assert!(verts.len() / 4 < 1500);
+                assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+            }
         }
     }
 }
