@@ -1,21 +1,25 @@
 //! 2D GPU-accelerated rally HUD overlay (speedometer, LED tachometer, gear badge, pedal/steer
-//! gauges, stage timer & progress bar, color-coded co-driver pacenote card, and center banners).
+//! gauges, stage timer & progress bar, graphical co-driver pacenote card with corner icons and
+//! modifier pills, and center banners).
 //!
-//! Uses a single batched `wgpu` draw call backed by a deterministic built-in 5×7 bitmap font
-//! atlas (`128 × 40` `R8Unorm`) so both interactive windows and headless offscreen PNGs render
-//! identically with zero external font dependencies.
+//! Uses a single batched `wgpu` draw call backed by a `1024 × 1024` `R8Unorm` Signed Distance
+//! Field (SDF) `DejaVuSans.ttf` glyph atlas (`ab_glyph` + exact linear-time EDT) and a
+//! `512 × 512` `Rgba8UnormSrgb` `4 × 4` pacenote icon atlas (loaded from RBR/RSF's shipped
+//! `Generic/PC_Generic_*.bnk` + `PC_*_01.dds` with crisp procedural SDF fallback).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use rbr_formats::digidash::{DigidashLayout, MinidashLayout};
 
-const ATLAS_W: u32 = 128;
-const ATLAS_H: u32 = 40;
-const CELL_W: u32 = 8;
-const CELL_H: u32 = 8;
+use crate::hud_font::{HUD_FONT_CAP_UNIT, HUD_FONT_EM_UNIT, effective_text_scale, hud_font_atlas};
+use crate::hud_icons::{HudIconAtlas, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers};
+
 const INITIAL_HUD_QUAD_CAPACITY: usize = 4096;
 const MAX_HUD_QUAD_CAPACITY: usize = 65_536;
+const SDF_BIAS_REGULAR: f32 = 0.50;
+const SDF_BIAS_BOLD: f32 = 0.47;
 
 /// Visual severity color class for the co-driver pacenote badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +43,33 @@ pub enum HudNoteDirection {
 /// Active co-driver pacenote callout displayed at top-center.
 #[derive(Debug, Clone)]
 pub struct HudPacenoteDisplay {
+    pub note_id: Option<u32>,
     pub short_code: String,
     pub label: String,
     pub distance_ahead_m: f32,
     pub next_gap_m: Option<u32>,
     pub severity: HudNoteSeverity,
     pub direction: HudNoteDirection,
+    pub icon: Option<HudPacenoteIcon>,
+    pub modifiers: HudPacenoteModifiers,
+    pub next_link: Option<HudPacenoteLink>,
+}
+
+impl Default for HudPacenoteDisplay {
+    fn default() -> Self {
+        Self {
+            note_id: None,
+            short_code: String::new(),
+            label: String::new(),
+            distance_ahead_m: 0.0,
+            next_gap_m: None,
+            severity: HudNoteSeverity::Info,
+            direction: HudNoteDirection::None,
+            icon: None,
+            modifiers: HudPacenoteModifiers::default(),
+            next_link: None,
+        }
+    }
 }
 
 /// Center-screen banner tone.
@@ -549,6 +574,9 @@ struct HudVertex {
     pos: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
+    /// `params[0]`: `0.0` solid rect, `1.0` SDF glyph, `2.0` sRGB RGBA icon.
+    /// `params[1]`: SDF edge bias (`0.50` regular, `0.47` semi-bold).
+    params: [f32; 2],
 }
 
 /// GPU pipeline & dynamically-grown vertex/index buffers for the 2D rally HUD overlay.
@@ -568,13 +596,14 @@ impl HudRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         color_format: wgpu::TextureFormat,
+        game_root: Option<&Path>,
     ) -> Self {
-        let atlas_pixels = build_font_atlas();
-        let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("hud_font_atlas"),
+        let font_atlas = hud_font_atlas();
+        let font_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud_sdf_font_atlas"),
             size: wgpu::Extent3d {
-                width: ATLAS_W,
-                height: ATLAS_H,
+                width: font_atlas.width,
+                height: font_atlas.height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -586,29 +615,69 @@ impl HudRenderer {
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &atlas_tex,
+                texture: &font_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &atlas_pixels,
+            &font_atlas.pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(ATLAS_W),
-                rows_per_image: Some(ATLAS_H),
+                bytes_per_row: Some(font_atlas.width),
+                rows_per_image: Some(font_atlas.height),
             },
             wgpu::Extent3d {
-                width: ATLAS_W,
-                height: ATLAS_H,
+                width: font_atlas.width,
+                height: font_atlas.height,
                 depth_or_array_layers: 1,
             },
         );
-        let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let font_view = font_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let icon_atlas = HudIconAtlas::load(game_root);
+        let icon_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud_pacenote_icon_atlas"),
+            size: wgpu::Extent3d {
+                width: icon_atlas.width,
+                height: icon_atlas.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &icon_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &icon_atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(icon_atlas.width * 4),
+                rows_per_image: Some(icon_atlas.height),
+            },
+            wgpu::Extent3d {
+                width: icon_atlas.width,
+                height: icon_atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let icon_view = icon_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("hud_font_sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            label: Some("hud_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -628,6 +697,16 @@ impl HudRenderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
@@ -640,10 +719,14 @@ impl HudRenderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                    resource: wgpu::BindingResource::TextureView(&font_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&icon_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
             ],
@@ -685,6 +768,11 @@ impl HudRenderer {
                             format: wgpu::VertexFormat::Float32x4,
                             offset: 16,
                             shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 32,
+                            shader_location: 3,
                         },
                     ],
                 }],
@@ -893,10 +981,22 @@ impl HudBatch<'_> {
         [(x / self.sw) * 2.0 - 1.0, 1.0 - (y / self.sh) * 2.0]
     }
 
-    fn push_quad(&mut self, rect: [f32; 4], uv0: [f32; 2], uv1: [f32; 2], color: [f32; 4]) {
+    fn push_quad(
+        &mut self,
+        rect: [f32; 4],
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        color: [f32; 4],
+        params: [f32; 2],
+    ) {
         let [x, y, w, h] = rect;
         if self.verts.len() / 4 >= MAX_HUD_QUAD_CAPACITY
-            || !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+            || !(x.is_finite()
+                && y.is_finite()
+                && w.is_finite()
+                && h.is_finite()
+                && w > 0.0
+                && h > 0.0)
         {
             return;
         }
@@ -905,17 +1005,26 @@ impl HudBatch<'_> {
         let p1 = self.to_ndc(x + w, y);
         let p2 = self.to_ndc(x + w, y + h);
         let p3 = self.to_ndc(x, y + h);
-        self.verts.push(HudVertex { pos: p0, uv: [uv0[0], uv0[1]], color });
-        self.verts.push(HudVertex { pos: p1, uv: [uv1[0], uv0[1]], color });
-        self.verts.push(HudVertex { pos: p2, uv: [uv1[0], uv1[1]], color });
-        self.verts.push(HudVertex { pos: p3, uv: [uv0[0], uv1[1]], color });
+        self.verts.push(HudVertex { pos: p0, uv: [uv0[0], uv0[1]], color, params });
+        self.verts.push(HudVertex { pos: p1, uv: [uv1[0], uv0[1]], color, params });
+        self.verts.push(HudVertex { pos: p2, uv: [uv1[0], uv1[1]], color, params });
+        self.verts.push(HudVertex { pos: p3, uv: [uv0[0], uv1[1]], color, params });
         self.inds.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
-        // Center of the solid white cell at row 4, col 0 of the 128x40 font atlas.
-        let uv = [4.0 / ATLAS_W as f32, 36.0 / ATLAS_H as f32];
-        self.push_quad([x, y, w, h], uv, uv, color);
+        self.push_quad([x, y, w, h], [0.0, 0.0], [0.0, 0.0], color, [0.0, SDF_BIAS_REGULAR]);
+    }
+
+    fn icon(
+        &mut self,
+        rect: [f32; 4],
+        icon: HudPacenoteIcon,
+        flip_horizontal: bool,
+        tint: [f32; 4],
+    ) {
+        let (uv0, uv1) = icon.cell_uvs(flip_horizontal);
+        self.push_quad(rect, uv0, uv1, tint, [2.0, 0.0]);
     }
 
     fn rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
@@ -933,31 +1042,55 @@ impl HudBatch<'_> {
         measure_hud_text_width(text, px_scale)
     }
 
-    fn text(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+    fn text_styled(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+        edge_bias: f32,
+    ) {
+        let atlas = hud_font_atlas();
         let sc = Self::effective_text_scale(px_scale);
-        let snap = sc <= 2.0;
-        let mut cx = if snap { x.round() } else { x };
-        let cy = if snap { y.round() } else { y };
-        let adv = 6.0 * sc;
-        let gw = 8.0 * sc;
-        let gh = 8.0 * sc;
+        let em = HUD_FONT_EM_UNIT * sc;
+        let baseline_y = y + HUD_FONT_CAP_UNIT * sc;
+        let mut cx = x;
         for ch in text.chars() {
-            if let Some((col, row)) = map_hud_char_to_atlas_cell(ch) {
-                let u0 = (col * CELL_W) as f32 / ATLAS_W as f32;
-                let v0 = (row * CELL_H) as f32 / ATLAS_H as f32;
-                let u1 = ((col + 1) * CELL_W) as f32 / ATLAS_W as f32;
-                let v1 = ((row + 1) * CELL_H) as f32 / ATLAS_H as f32;
-                let qx = if snap { cx.round() } else { cx };
-                self.push_quad([qx, cy, gw, gh], [u0, v0], [u1, v1], color);
+            if ch == '\t' {
+                cx += atlas.char_advance(ch, sc);
+                continue;
             }
-            cx += adv;
+            let g = atlas.resolve(ch);
+            if g.has_quad {
+                let qx = cx + g.offset_em[0] * em;
+                let qy = baseline_y + g.offset_em[1] * em;
+                let qw = g.size_em[0] * em;
+                let qh = g.size_em[1] * em;
+                self.push_quad([qx, qy, qw, qh], g.uv0, g.uv1, color, [1.0, edge_bias]);
+            }
+            cx += g.advance_em * em;
         }
     }
 
+    fn text(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        self.text_styled(x, y, text, px_scale, color, SDF_BIAS_REGULAR);
+    }
+
+    fn text_bold(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        self.text_styled(x, y, text, px_scale, color, SDF_BIAS_BOLD);
+    }
+
     fn text_shadow(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
-        let off = (px_scale * 0.75).max(1.0);
-        self.text(x + off, y + off, text, px_scale, srgb(0, 0, 0, 0.75));
+        let off = (px_scale * 0.65).max(0.75);
+        self.text(x + off, y + off, text, px_scale, srgb(0, 0, 0, 0.72));
         self.text(x, y, text, px_scale, color);
+    }
+
+    fn text_shadow_bold(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        let off = (px_scale * 0.65).max(0.75);
+        self.text_bold(x + off, y + off, text, px_scale, srgb(0, 0, 0, 0.72));
+        self.text_bold(x, y, text, px_scale, color);
     }
 
     fn text_centered(&mut self, cx: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
@@ -1022,6 +1155,61 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, s: f32) {
     b.text(x + w - 12.0 * s - pw, y + 75.0 * s, &pct_txt, 1.3 * s, text_hi);
 }
 
+/// Strips trailing modifier words appended by `PaceNoteCatalog::format_callout` so the card
+/// title stays crisp when modifier pills are displayed separately on row 2.
+fn strip_pacenote_modifier_suffixes(label: &str, mods: HudPacenoteModifiers) -> &str {
+    fn strip_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+        let len = text.len();
+        let slen = suffix.len();
+        if len > slen && text.is_char_boundary(len - slen) {
+            let (head, tail) = text.split_at(len - slen);
+            if tail.eq_ignore_ascii_case(suffix) && !head.trim().is_empty() {
+                return Some(head.trim_end());
+            }
+        }
+        None
+    }
+    let mut s = label.trim_end();
+    if mods.maybe
+        && let Some(h) = strip_ci(s, " MAYBE")
+    {
+        s = h;
+    }
+    if mods.dont_cut {
+        if let Some(h) = strip_ci(s, " DON'T CUT") {
+            s = h;
+        }
+    } else if mods.cut
+        && let Some(h) = strip_ci(s, " CUT")
+    {
+        s = h;
+    }
+    if mods.narrows {
+        if let Some(h) = strip_ci(s, " NARROWS") {
+            s = h;
+        }
+    } else if mods.widens
+        && let Some(h) = strip_ci(s, " WIDENS")
+    {
+        s = h;
+    }
+    if mods.tightens_bad {
+        if let Some(h) = strip_ci(s, " TIGHTENS BAD") {
+            s = h;
+        }
+    } else if mods.tightens
+        && let Some(h) = strip_ci(s, " TIGHTENS")
+    {
+        s = h;
+    }
+    if mods.long
+        && let Some(h) = strip_ci(s, " LONG")
+    {
+        s = h;
+    }
+    s
+}
+
 fn draw_pacenote_card(
     b: &mut HudBatch<'_>,
     pn: &HudPacenoteDisplay,
@@ -1039,55 +1227,174 @@ fn draw_pacenote_card(
         16.0 * s
     };
 
-    let (badge_bg, badge_fg) = match pn.severity {
-        HudNoteSeverity::HairpinOrTight => (srgb(224, 38, 34, 0.96), srgb(255, 255, 255, 1.0)),
-        HudNoteSeverity::Medium => (srgb(242, 128, 22, 0.96), srgb(18, 18, 20, 1.0)),
-        HudNoteSeverity::Fast => (srgb(68, 198, 72, 0.96), srgb(14, 20, 14, 1.0)),
-        HudNoteSeverity::Hazard => (srgb(255, 214, 10, 0.98), srgb(18, 18, 20, 1.0)),
-        HudNoteSeverity::Info => (srgb(42, 138, 232, 0.96), srgb(255, 255, 255, 1.0)),
+    let severity_col = match pn.severity {
+        HudNoteSeverity::HairpinOrTight => srgb(228, 42, 36, 0.98),
+        HudNoteSeverity::Medium => srgb(245, 134, 24, 0.98),
+        HudNoteSeverity::Fast => srgb(68, 206, 78, 0.98),
+        HudNoteSeverity::Hazard => srgb(255, 214, 14, 0.98),
+        HudNoteSeverity::Info => srgb(52, 152, 242, 0.98),
     };
 
-    b.rect(x, y, w, h, srgb(10, 14, 22, 0.88));
-    b.rect_outline(x, y, w, h, 1.5 * s, badge_bg);
+    b.rect(x, y, w, h, srgb(10, 14, 22, 0.90));
+    b.rect_outline(x, y, w, h, 1.5 * s, severity_col);
 
-    // Color-coded corner badge on left
+    // Graphical corner / hazard icon well on left (`66*s × 62*s`) with contrast-safe backing:
+    // dark slate for colored arrows/caution, amber sign for dark bridge arch, pale ice for blue splash.
+    let icon = pn.icon.unwrap_or_else(|| {
+        HudPacenoteIcon::infer(
+            pn.note_id,
+            &pn.short_code,
+            &pn.label,
+            pn.severity,
+            pn.direction,
+        )
+    });
+    let flip_h = icon.is_mirrorable_corner() && pn.direction == HudNoteDirection::Left;
+
     let bx = x + 7.0 * s;
     let by = y + 7.0 * s;
-    let bw = 74.0 * s;
+    let bw = 66.0 * s;
     let bh = h - 14.0 * s;
-    b.rect(bx, by, bw, bh, badge_bg);
-
-    let dir_glyph = match pn.direction {
-        HudNoteDirection::Left => "<<<",
-        HudNoteDirection::Right => ">>>",
-        HudNoteDirection::Straight => "^^^",
-        HudNoteDirection::None => "!!!",
+    let well_bg = match icon {
+        HudPacenoteIcon::Bridge => srgb(248, 204, 52, 0.96),
+        HudPacenoteIcon::WaterSplash => srgb(208, 232, 248, 0.96),
+        _ => srgb(16, 22, 32, 0.96),
     };
-    let code_scale = if pn.short_code.chars().count() <= 2 {
-        3.1 * s
-    } else {
-        2.2 * s
-    };
-    let short_code =
-        truncate_hud_text_to_width(&pn.short_code, code_scale, (bw - 4.0 * s).max(12.0));
-    let cw = b.text_width(&short_code, code_scale);
-    b.text(bx + (bw - cw) * 0.5, by + 8.0 * s, &short_code, code_scale, badge_fg);
-    let dw = b.text_width(dir_glyph, 1.5 * s);
-    b.text(bx + (bw - dw) * 0.5, by + bh - 16.0 * s, dir_glyph, 1.5 * s, badge_fg);
+    b.rect(bx, by, bw, bh, well_bg);
+    b.rect_outline(bx, by, bw, bh, 2.5 * s, severity_col);
 
-    // Callout text & distance countdown
+    let icon_sz = 50.0 * s;
+    let ix = bx + (bw - icon_sz) * 0.5;
+    let iy = by + (bh - icon_sz) * 0.5 - 1.0 * s;
+    b.icon([ix, iy, icon_sz, icon_sz], icon, flip_h, [1.0, 1.0, 1.0, 1.0]);
+
+    // Compact short-code micro-pill tucked into the bottom-right corner of the icon well.
+    if !pn.short_code.is_empty() {
+        let sc_scale = 0.92 * s;
+        let sc_txt =
+            truncate_hud_text_to_width(&pn.short_code, sc_scale, (bw - 12.0 * s).max(12.0 * s));
+        if !sc_txt.is_empty() {
+            let tw = b.text_width(&sc_txt, sc_scale);
+            let pw = (tw + 7.0 * s).min(bw - 6.0 * s);
+            let ph = 13.0 * s;
+            let px = bx + bw - pw - 3.0 * s;
+            let py = by + bh - ph - 3.0 * s;
+            b.rect(px, py, pw, ph, srgb(8, 12, 18, 0.90));
+            b.rect_outline(px, py, pw, ph, 1.0 * s, severity_col);
+            b.text_bold(
+                px + (pw - tw) * 0.5,
+                py + (ph - HUD_FONT_CAP_UNIT * sc_scale) * 0.5,
+                &sc_txt,
+                sc_scale,
+                srgb(248, 250, 255, 1.0),
+            );
+        }
+    }
+
+    // Right column: callout title, optional color-coded modifier pills, and distance / link row.
     let tx = bx + bw + 12.0 * s;
-    let max_label_w = (x + w - 10.0 * s - tx).max(24.0 * s);
-    let raw_label: String = pn.label.chars().take(24).collect();
-    let label = truncate_hud_text_to_width(&raw_label, 2.15 * s, max_label_w);
-    b.text_shadow(tx, y + 14.0 * s, &label, 2.15 * s, srgb(250, 252, 255, 1.0));
+    let max_right = x + w - 10.0 * s;
+    let max_label_w = (max_right - tx).max(24.0 * s);
+    let has_mods = pn.modifiers.any();
 
     let dist_ahead = finite_clamp(pn.distance_ahead_m, 0.0, 9999.0, 0.0);
-    let dist_line = match pn.next_gap_m {
-        Some(gap) => format!("IN {:3.0}M   NEXT {gap}M", dist_ahead),
-        None => format!("IN {:3.0}M", dist_ahead),
+    let dist_prefix = format!("IN {:3.0}M", dist_ahead);
+
+    let (dist_y, dist_scale) = if has_mods {
+        let base_label = strip_pacenote_modifier_suffixes(&pn.label, pn.modifiers);
+        let title_scale = 1.85 * s;
+        let title = truncate_hud_text_to_width(base_label, title_scale, max_label_w);
+        b.text_shadow_bold(tx, y + 7.0 * s, &title, title_scale, srgb(250, 252, 255, 1.0));
+
+        // Row 2: Color-coded modifier pill strip.
+        type ModifierPill = (&'static str, [f32; 4], [f32; 4]);
+        let mut pills: [Option<ModifierPill>; 6] = [None; 6];
+        let mut pill_n = 0usize;
+        let mut push_pill = |txt: &'static str, bg: [f32; 4], fg: [f32; 4]| {
+            if pill_n < pills.len() {
+                pills[pill_n] = Some((txt, bg, fg));
+                pill_n += 1;
+            }
+        };
+        if pn.modifiers.dont_cut {
+            push_pill("NO CUT", srgb(218, 40, 36, 0.96), srgb(255, 255, 255, 1.0));
+        } else if pn.modifiers.cut {
+            push_pill("CUT", srgb(56, 184, 82, 0.96), srgb(12, 18, 14, 1.0));
+        }
+        if pn.modifiers.tightens_bad {
+            push_pill("TIGHTENS!", srgb(220, 42, 34, 0.96), srgb(255, 255, 255, 1.0));
+        } else if pn.modifiers.tightens {
+            push_pill("TIGHTENS", srgb(240, 134, 24, 0.96), srgb(18, 16, 14, 1.0));
+        }
+        if pn.modifiers.long {
+            push_pill("LONG", srgb(48, 138, 224, 0.96), srgb(255, 255, 255, 1.0));
+        }
+        if pn.modifiers.narrows {
+            push_pill("NARROWS", srgb(246, 190, 24, 0.96), srgb(18, 16, 12, 1.0));
+        } else if pn.modifiers.widens {
+            push_pill("WIDENS", srgb(62, 192, 98, 0.96), srgb(12, 18, 14, 1.0));
+        }
+        if pn.modifiers.maybe {
+            push_pill("MAYBE", srgb(112, 126, 148, 0.94), srgb(248, 250, 255, 1.0));
+        }
+
+        let pill_y = y + 29.0 * s;
+        let pill_h = 16.0 * s;
+        let pill_scale = 1.05 * s;
+        let mut px = tx;
+        for (txt, bg, fg) in pills.into_iter().flatten() {
+            let tw = b.text_width(txt, pill_scale);
+            let pw = tw + 10.0 * s;
+            if px + pw > max_right {
+                break;
+            }
+            b.rect(px, pill_y, pw, pill_h, bg);
+            b.text_bold(
+                px + 5.0 * s,
+                pill_y + (pill_h - HUD_FONT_CAP_UNIT * pill_scale) * 0.5,
+                txt,
+                pill_scale,
+                fg,
+            );
+            px += pw + 5.0 * s;
+        }
+
+        (y + 52.0 * s, 1.45 * s)
+    } else {
+        let title_scale = 2.05 * s;
+        let title = truncate_hud_text_to_width(&pn.label, title_scale, max_label_w);
+        b.text_shadow_bold(tx, y + 13.0 * s, &title, title_scale, srgb(250, 252, 255, 1.0));
+        (y + 45.0 * s, 1.55 * s)
     };
-    b.text(tx, y + 46.0 * s, &dist_line, 1.65 * s, srgb(255, 212, 96, 0.98));
+
+    // Distance & connector link (`INTO` / `ONTO` / `AND` or `NEXT <gap>M`).
+    b.text_bold(tx, dist_y, &dist_prefix, dist_scale, srgb(255, 212, 96, 0.98));
+    let after_dist_x = tx + b.text_width(&dist_prefix, dist_scale) + 12.0 * s;
+    if let Some(link) = pn.next_link {
+        let link_txt = link.label();
+        let link_scale = (dist_scale * 0.85).max(1.0 * s);
+        let tw = b.text_width(link_txt, link_scale);
+        let lw = tw + 12.0 * s;
+        let lh = 16.0 * s;
+        if after_dist_x + lw <= max_right {
+            let ly = dist_y + (HUD_FONT_CAP_UNIT * dist_scale - lh) * 0.5;
+            b.rect(after_dist_x, ly, lw, lh, srgb(62, 186, 248, 0.95));
+            b.text_bold(
+                after_dist_x + 6.0 * s,
+                ly + (lh - HUD_FONT_CAP_UNIT * link_scale) * 0.5,
+                link_txt,
+                link_scale,
+                srgb(10, 16, 24, 1.0),
+            );
+        }
+    } else if let Some(gap) = pn.next_gap_m {
+        let next_txt = format!("NEXT {gap}M");
+        let avail = (max_right - after_dist_x).max(0.0);
+        let next_trunc = truncate_hud_text_to_width(&next_txt, dist_scale, avail);
+        if !next_trunc.is_empty() {
+            b.text(after_dist_x, dist_y, &next_trunc, dist_scale, srgb(214, 226, 242, 0.94));
+        }
+    }
 }
 
 /// Renders RBR's authentic curved 28-LED WRC Digidash driven directly by `Misc/digidash_*.ini`
@@ -1446,7 +1753,8 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         let bg = if active { lit_col } else { srgb(32, 38, 48, 0.65) };
         let fg = if active { srgb(12, 14, 18, 1.0) } else { srgb(112, 124, 140, 0.72) };
         b.rect(px, py, 16.0 * s, 13.0 * s, bg);
-        b.text(px + 4.5 * s, py + 2.5 * s, lbl, 1.05 * s, fg);
+        let lw_txt = b.text_width(lbl, 1.05 * s);
+        b.text(px + (16.0 * s - lw_txt) * 0.5, py + 2.8 * s, lbl, 1.05 * s, fg);
     }
 
     // 9. Compact pedal bars + steering/NGP FFB strip along footer
@@ -1748,7 +2056,8 @@ fn draw_minidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
         let bg = if active { lit_col } else { srgb(32, 38, 48, 0.65) };
         let fg = if active { srgb(12, 14, 18, 1.0) } else { srgb(112, 124, 140, 0.72) };
         b.rect(px, py, lw, lh, bg);
-        b.text(px + 4.0 * s, py + 2.0 * s, lbl, 0.95 * s, fg);
+        let lw_txt = b.text_width(lbl, 0.95 * s);
+        b.text(px + (lw - lw_txt) * 0.5, py + 2.5 * s, lbl, 0.95 * s, fg);
     }
 
     draw_pedal_and_steer_footer(b, hud, ox + 10.0 * s, oy + dash_h + 2.0 * s, panel_w - 20.0 * s, s);
@@ -2428,34 +2737,15 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
 }
 
 fn hud_effective_text_scale(px_scale: f32) -> f32 {
-    // Clamp below 1.0 to exact 1:1 atlas texels so 5×7 bitmap strokes never drop out
-    // under nearest-neighbor sampling on lower-resolution windows (e.g. 960×540).
-    if px_scale < 1.25 { 1.0 } else { px_scale }
+    effective_text_scale(px_scale)
 }
 
 fn measure_hud_text_width(text: &str, px_scale: f32) -> f32 {
-    let sc = hud_effective_text_scale(px_scale);
-    let adv = 6.0 * sc;
-    text.chars().count() as f32 * adv
+    hud_font_atlas().measure_width(text, px_scale)
 }
 
 fn truncate_hud_text_to_width(text: &str, px_scale: f32, max_w: f32) -> String {
-    let adv = 6.0 * hud_effective_text_scale(px_scale);
-    if adv <= 0.0 || max_w <= 0.0 {
-        return String::new();
-    }
-    let max_chars = (max_w / adv).floor() as usize;
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_string();
-    }
-    if max_chars >= 4 {
-        let mut out: String = text.chars().take(max_chars - 3).collect();
-        out.push_str("...");
-        out
-    } else {
-        text.chars().take(max_chars).collect()
-    }
+    hud_font_atlas().truncate_to_width(text, px_scale, max_w)
 }
 
 #[derive(Debug, Clone)]
@@ -2849,180 +3139,6 @@ fn scroll_window_start(selected: usize, total: usize, visible: usize) -> usize {
     selected.saturating_sub(half).min(total - visible)
 }
 
-/// Maps any Unicode character to its `(col, row)` cell in the `128×40` bitmap font atlas,
-/// normalizing typographic dashes/diacritics, routing `|`, `{`, `}`, `~`, `` ` ``, `°` to row 4,
-/// and falling back to `'?'` for unknown printable symbols.
-fn map_hud_char_to_atlas_cell(ch: char) -> Option<(u32, u32)> {
-    if ch.is_whitespace() || ch.is_control() {
-        return None;
-    }
-    let normalized = match ch {
-        '—' | '–' | '−' | '‐' => '-',
-        '‘' | '’' => '\'',
-        '“' | '”' => '"',
-        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'A',
-        'É' | 'È' | 'Ê' | 'Ë' | 'é' | 'è' | 'ê' | 'ë' => 'E',
-        'Í' | 'Ì' | 'Î' | 'Ï' | 'í' | 'ì' | 'î' | 'ï' => 'I',
-        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' | 'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'O',
-        'Ú' | 'Ù' | 'Û' | 'Ü' | 'ú' | 'ù' | 'û' | 'ü' => 'U',
-        'Ñ' | 'ñ' => 'N',
-        'Ç' | 'ç' | 'Č' | 'č' | 'Ć' | 'ć' => 'C',
-        'Ý' | 'Ÿ' | 'ý' | 'ÿ' => 'Y',
-        'Š' | 'š' | 'ß' => 'S',
-        'Ž' | 'ž' => 'Z',
-        'Ř' | 'ř' => 'R',
-        'Ł' | 'ł' => 'L',
-        other => other,
-    };
-    match normalized {
-        '|' => Some((1, 4)),
-        '{' => Some((2, 4)),
-        '}' => Some((3, 4)),
-        '~' => Some((4, 4)),
-        '`' => Some((5, 4)),
-        '°' => Some((6, 4)),
-        c => {
-            let up = c.to_ascii_uppercase();
-            let code = up as u32;
-            if (33..=95).contains(&code) {
-                let idx = code - 32;
-                Some((idx % 16, idx / 16))
-            } else {
-                let idx = (b'?' - 32) as u32;
-                Some((idx % 16, idx / 16))
-            }
-        }
-    }
-}
-
-/// Extra row-4 bitmap glyphs (`col 1..=6`) stored alongside the solid-white fill cell (`col 0`).
-const EXTENDED_GLYPHS_ROW4: [(u32, [u8; 7]); 6] = [
-    (1, [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]), // '|'
-    (2, [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02]), // '{'
-    (3, [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08]), // '}'
-    (4, [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00]), // '~'
-    (5, [0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00]), // '`'
-    (6, [0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00]), // '°'
-];
-
-/// Builds the 128×40 `R8Unorm` 5×7 bitmap font atlas (ASCII `32..=95`, solid white cell at
-/// row 4 col 0, and extended UI glyphs `|`, `{`, `}`, `~`, `` ` ``, `°` at row 4 cols 1..=6).
-fn build_font_atlas() -> Vec<u8> {
-    let mut pixels = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
-
-    for code in 32u32..=95 {
-        let rows = glyph_5x7(code as u8);
-        let idx = code - 32;
-        let cell_x = (idx % 16) * CELL_W;
-        let cell_y = (idx / 16) * CELL_H;
-        for (ry, &bits) in rows.iter().enumerate() {
-            for rx in 0..5u32 {
-                if (bits & (1 << (4 - rx))) != 0 {
-                    let px = cell_x + rx + 1;
-                    let py = cell_y + ry as u32;
-                    pixels[(py * ATLAS_W + px) as usize] = 255;
-                }
-            }
-        }
-    }
-
-    // Solid white 8x8 cell at row 4, col 0 for filled HUD rectangles.
-    for dy in 0..CELL_H {
-        for dx in 0..CELL_W {
-            let py = 4 * CELL_H + dy;
-            pixels[(py * ATLAS_W + dx) as usize] = 255;
-        }
-    }
-
-    // Extended glyphs in row 4, cols 1..=6 (`|`, `{`, `}`, `~`, `` ` ``, `°`).
-    for (col, rows) in EXTENDED_GLYPHS_ROW4 {
-        let cell_x = col * CELL_W;
-        let cell_y = 4 * CELL_H;
-        for (ry, &bits) in rows.iter().enumerate() {
-            for rx in 0..5u32 {
-                if (bits & (1 << (4 - rx))) != 0 {
-                    let px = cell_x + rx + 1;
-                    let py = cell_y + ry as u32;
-                    pixels[(py * ATLAS_W + px) as usize] = 255;
-                }
-            }
-        }
-    }
-
-    pixels
-}
-
-/// Crisp 5×7 bitmap glyphs for ASCII `32..=95` (5 LSBs per row, MSB on the left).
-const fn glyph_5x7(ch: u8) -> [u8; 7] {
-    match ch {
-        b' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        b'"' => [0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00],
-        b'#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        b'$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
-        b'%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        b'&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-        b'\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
-        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        b'*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00],
-        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        b'/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        b'3' => [0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E],
-        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-        b';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
-        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        b'?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-        b'@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
-        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-        b'\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
-        b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-        b'^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
-        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3273,6 +3389,7 @@ mod tests {
                     next_gap_m: Some(50),
                     severity: HudNoteSeverity::Medium,
                     direction: HudNoteDirection::Left,
+                    ..HudPacenoteDisplay::default()
                 }),
                 banner: None,
                 pause_menu: None,
@@ -3457,20 +3574,34 @@ mod tests {
 
     #[test]
     fn s5b_m3_font_atlas_renders_pipe_em_dash_and_diacritics() {
-        use super::{ATLAS_W, CELL_H, CELL_W, HudBatch, build_font_atlas};
+        use super::{HudBatch, hud_font_atlas};
 
-        let atlas = build_font_atlas();
-        let mut pipe_lit = 0usize;
-        for dy in 0..CELL_H {
-            for dx in 0..CELL_W {
-                let px = CELL_W + dx; // row 4, col 1
-                let py = 4 * CELL_H + dy;
-                if atlas[(py * ATLAS_W + px) as usize] > 0 {
-                    pipe_lit += 1;
+        let atlas = hud_font_atlas();
+        let qmark = atlas.get_exact('?').expect("fallback '?' glyph present");
+        for ch in ['|', '—', 'Š', 'Č', 'Ř', '{', '°', '}', '~'] {
+            let g = atlas
+                .get_exact(ch)
+                .unwrap_or_else(|| panic!("expected distinct SDF glyph for '{ch}'"));
+            assert!(g.has_quad, "glyph '{ch}' must have visible quad");
+            assert_ne!(
+                g.uv0, qmark.uv0,
+                "glyph '{ch}' must not collapse onto fallback '?'"
+            );
+            // Verify the glyph's atlas cell contains real inside (>128) and outside (<128) SDF texels.
+            let x0 = (g.uv0[0] * atlas.width as f32).floor() as u32;
+            let y0 = (g.uv0[1] * atlas.height as f32).floor() as u32;
+            let x1 = (g.uv1[0] * atlas.width as f32).ceil().min(atlas.width as f32) as u32;
+            let y1 = (g.uv1[1] * atlas.height as f32).ceil().min(atlas.height as f32) as u32;
+            let mut inside_px = 0usize;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    if atlas.pixels[(py * atlas.width + px) as usize] > 128 {
+                        inside_px += 1;
+                    }
                 }
             }
+            assert!(inside_px >= 10, "SDF glyph '{ch}' must contain lit interior texels");
         }
-        assert!(pipe_lit >= 5, "pipe glyph '|' must have lit pixels in row 4 col 1");
 
         for sample in ["A|B", "A—B", "ŠČŘ", "{°}~"] {
             let mut verts = Vec::new();
@@ -3512,6 +3643,7 @@ mod tests {
                 next_gap_m: None,
                 severity: HudNoteSeverity::Medium,
                 direction: HudNoteDirection::Left,
+                ..HudPacenoteDisplay::default()
             };
             draw_pacenote_card(&mut b_pn, &pn, sw, s, true);
             let pn_bot = pn_v
@@ -3580,6 +3712,7 @@ mod tests {
                     next_gap_m: None,
                     severity: HudNoteSeverity::Medium,
                     direction: HudNoteDirection::Left,
+                    ..HudPacenoteDisplay::default()
                 }),
                 banner: None,
                 pause_menu: None,
@@ -3796,6 +3929,7 @@ mod tests {
                     next_gap_m: Some(50),
                     severity: HudNoteSeverity::Medium,
                     direction: HudNoteDirection::Left,
+                    ..HudPacenoteDisplay::default()
                 }),
                 banner: None,
                 pause_menu: None,
@@ -3987,5 +4121,100 @@ mod tests {
         }
         assert_eq!(verts.len() / 4, MAX_HUD_QUAD_CAPACITY);
         assert_eq!(inds.len() / 6, MAX_HUD_QUAD_CAPACITY);
+    }
+
+    #[test]
+    fn p6_pacenote_card_multi_modifier_stays_inside_408x76_from_360p_to_4k() {
+        use super::{
+            HudBatch, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon,
+            HudPacenoteLink, HudPacenoteModifiers, draw_pacenote_card, hud_ui_scale,
+            strip_pacenote_modifier_suffixes,
+        };
+
+        let all_mods = HudPacenoteModifiers {
+            long: true,
+            tightens: false,
+            tightens_bad: true,
+            narrows: true,
+            widens: false,
+            dont_cut: true,
+            cut: false,
+            maybe: true,
+        };
+        assert_eq!(
+            strip_pacenote_modifier_suffixes(
+                "HAIRPIN LEFT LONG TIGHTENS BAD NARROWS DON'T CUT MAYBE",
+                all_mods
+            ),
+            "HAIRPIN LEFT"
+        );
+
+        let pn = HudPacenoteDisplay {
+            note_id: Some(0),
+            short_code: "ÉÉLONG".to_string(),
+            label: "HAIRPIN LEFT LONG TIGHTENS BAD NARROWS DON'T CUT MAYBE".to_string(),
+            distance_ahead_m: 65.0,
+            next_gap_m: None,
+            severity: HudNoteSeverity::HairpinOrTight,
+            direction: HudNoteDirection::Left,
+            icon: Some(HudPacenoteIcon::Hairpin),
+            modifiers: all_mods,
+            next_link: Some(HudPacenoteLink::Into),
+        };
+
+        for (sw, sh) in [
+            (640.0f32, 360.0),
+            (800.0, 600.0),
+            (1280.0, 720.0),
+            (2560.0, 1440.0),
+            (3840.0, 2160.0),
+        ] {
+            let s = hud_ui_scale(sw, sh);
+            let card_w = 408.0 * s;
+            let card_h = 76.0 * s;
+            let card_x = (sw - card_w) * 0.5;
+            let card_y = 16.0 * s;
+
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let mut b = HudBatch {
+                sw,
+                sh,
+                verts: &mut verts,
+                inds: &mut inds,
+            };
+            draw_pacenote_card(&mut b, &pn, sw, s, false);
+
+            // Must emit at least 1 textured icon quad (`params[0] == 2.0`) with flipped Left UVs.
+            let icon_quads: Vec<_> = verts
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|q| (q[0].params[0] - 2.0).abs() < 0.01)
+                .collect();
+            assert_eq!(icon_quads.len(), 1, "expected 1 pacenote icon quad at {sw}x{sh}");
+            assert!(
+                icon_quads[0][0].uv[0] > icon_quads[0][1].uv[0],
+                "Left hairpin icon must mirror horizontal UVs (u0 > u1)"
+            );
+
+            // Every quad (rects, icon, and SDF glyphs) must stay cleanly inside card bounds.
+            let pad = 3.0 * s;
+            for q in verts.as_chunks::<4>().0 {
+                let x0 = (q[0].pos[0] + 1.0) * 0.5 * sw;
+                let x1 = (q[1].pos[0] + 1.0) * 0.5 * sw;
+                let y0 = (1.0 - q[0].pos[1]) * 0.5 * sh;
+                let y1 = (1.0 - q[2].pos[1]) * 0.5 * sh;
+                assert!(
+                    x0 >= card_x - pad
+                        && x1 <= card_x + card_w + pad
+                        && y0 >= card_y - pad
+                        && y1 <= card_y + card_h + pad,
+                    "at {sw}x{sh} quad [{x0:.1},{y0:.1}]..[{x1:.1},{y1:.1}] escaped card [{card_x:.1},{card_y:.1}]..[{:.1},{:.1}]",
+                    card_x + card_w,
+                    card_y + card_h
+                );
+            }
+        }
     }
 }

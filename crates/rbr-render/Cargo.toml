@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ab_glyph = "0.2"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

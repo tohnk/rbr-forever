@@ -46,8 +46,8 @@ use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
     BannerKind, CALL_FOR_HELP_MAX_SPEED_MPS, DeterministicReplayConfig, DrivelineProjection,
-    DrivelineTrack, OutsideAssistanceRule, ReplayDrivelineCursor, ReplayPlayer, ReplayPose,
-    ReplayRecorder, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
+    DrivelineTrack, OutsideAssistanceRule, PaceNoteLink, ReplayDrivelineCursor, ReplayPlayer,
+    ReplayPose, ReplayRecorder, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
     TracksideTvCameraController, UdpTelemetryBroadcaster, format_stage_time,
     simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
@@ -60,7 +60,8 @@ use rbr_render::renderer::request_device;
 use rbr_render::{
     Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DriverAnimInput,
     DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudDashMode,
-    HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudState, HudWarnings, MenuTab,
+    HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink,
+    HudPacenoteModifiers, HudState, HudWarnings, MenuTab,
     PauseMenuOverlay, PostStageResultsOverlay, Renderer, RendererConfig, SceneData,
     StageLoadOptions, StartClockDisplayState, TyreKind, VehicleLightState, WheelEffectInput,
     WindscreenOverlayInput, adapter_supports_hdr_msaa_4x, load_car_into_scene, load_stage, pause_menu_hit_test, save_png,
@@ -1634,24 +1635,44 @@ fn build_hud_state(
     let spare_tyre_key_label = short_key_label(bindings.get(BindAction::SpareTyre));
     let ignition_key_label = short_key_label(bindings.get(BindAction::IgnitionStarter));
 
-    let pacenote = sess.display_pacenote().map(|pn| HudPacenoteDisplay {
-        short_code: pn.short_code,
-        label: pn.label,
-        distance_ahead_m: pn.distance_ahead_m,
-        next_gap_m: pn.next_gap_m,
-        severity: match pn.severity {
+    let pacenote = sess.display_pacenote().map(|pn| {
+        let severity = match pn.severity {
             NoteSeverity::HairpinOrTight => HudNoteSeverity::HairpinOrTight,
             NoteSeverity::Medium => HudNoteSeverity::Medium,
             NoteSeverity::Fast => HudNoteSeverity::Fast,
             NoteSeverity::Hazard => HudNoteSeverity::Hazard,
             NoteSeverity::Info => HudNoteSeverity::Info,
-        },
-        direction: match pn.direction {
+        };
+        let direction = match pn.direction {
             NoteDirection::Left => HudNoteDirection::Left,
             NoteDirection::Right => HudNoteDirection::Right,
             NoteDirection::Straight => HudNoteDirection::Straight,
             NoteDirection::None => HudNoteDirection::None,
-        },
+        };
+        let icon = HudPacenoteIcon::infer(
+            Some(pn.note_id),
+            &pn.short_code,
+            &pn.label,
+            severity,
+            direction,
+        );
+        let next_link = pn.next_link.map(|link| match link {
+            PaceNoteLink::Into => HudPacenoteLink::Into,
+            PaceNoteLink::Onto => HudPacenoteLink::Onto,
+            PaceNoteLink::And => HudPacenoteLink::And,
+        });
+        HudPacenoteDisplay {
+            note_id: Some(pn.note_id),
+            short_code: pn.short_code,
+            label: pn.label,
+            distance_ahead_m: pn.distance_ahead_m,
+            next_gap_m: pn.next_gap_m,
+            severity,
+            direction,
+            icon: Some(icon),
+            modifiers: HudPacenoteModifiers::from_dls_flags(pn.flags),
+            next_link,
+        }
     });
 
     let banner = sess.banner.as_ref().map(|b| HudBannerDisplay {

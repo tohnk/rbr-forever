@@ -1527,6 +1527,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
             next_gap_m: Some(120),
             severity: HudNoteSeverity::Medium,
             direction: HudNoteDirection::Left,
+            ..HudPacenoteDisplay::default()
         }),
         banner: None,
     };
@@ -1931,6 +1932,7 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
             next_gap_m: Some(50),
             severity: HudNoteSeverity::Medium,
             direction: HudNoteDirection::Left,
+            ..HudPacenoteDisplay::default()
         }),
         banner: Some(HudBannerDisplay {
             title: "STAGE FINISH".to_string(),

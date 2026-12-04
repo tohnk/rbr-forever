@@ -7,12 +7,24 @@
 use std::path::PathBuf;
 
 use rbr_formats::dls::DlsCalloutNote;
-use rbr_formats::pacenote::{NoteDirection, NoteSeverity, PaceNoteCatalog, quantize_callout_distance};
+use rbr_formats::pacenote::{
+    NoteDirection, NoteSeverity, PaceNoteCatalog, flags as pacenote_flags,
+    quantize_callout_distance,
+};
+
+/// Short connector callout between consecutive pacenotes (`< 15 m` = `INTO`/`ONTO`, `15..35 m` = `AND`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaceNoteLink {
+    Into,
+    Onto,
+    And,
+}
 
 /// Active pacenote badge state rendered by the 2D GPU HUD.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudPaceNote {
     pub note_id: u32,
+    pub flags: u32,
     pub label: String,
     pub short_code: String,
     pub severity: NoteSeverity,
@@ -20,7 +32,26 @@ pub struct HudPaceNote {
     pub note_distance_m: f32,
     pub distance_ahead_m: f32,
     pub next_gap_m: Option<u32>,
+    pub next_link: Option<PaceNoteLink>,
     pub age_s: f32,
+}
+
+fn compute_next_link(note_id: u32, flags: u32, raw_gap: Option<f32>) -> Option<PaceNoteLink> {
+    let dist = raw_gap?;
+    if (flags & pacenote_flags::STICKY) != 0 {
+        return None;
+    }
+    if dist < 15.0 {
+        Some(if note_id == 27 {
+            PaceNoteLink::Onto
+        } else {
+            PaceNoteLink::Into
+        })
+    } else if dist < 35.0 {
+        Some(PaceNoteLink::And)
+    } else {
+        None
+    }
 }
 
 /// Emitted when a pacenote enters the speed-adaptive co-driver callout window.
@@ -118,6 +149,7 @@ impl PaceNoteScheduler {
                 let next_gap_m = self.gap_to_following(idx);
                 return Some(HudPaceNote {
                     note_id: note.note_id,
+                    flags: note.flags,
                     label,
                     short_code,
                     severity,
@@ -125,6 +157,7 @@ impl PaceNoteScheduler {
                     note_distance_m: note.distance_m,
                     distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
                     next_gap_m: next_gap_m.and_then(quantize_callout_distance),
+                    next_link: compute_next_link(note.note_id, note.flags, next_gap_m),
                     age_s: 0.0,
                 });
             }
@@ -205,6 +238,7 @@ impl PaceNoteScheduler {
 
             let hud_note = HudPaceNote {
                 note_id: note.note_id,
+                flags: note.flags,
                 label,
                 short_code,
                 severity,
@@ -212,6 +246,7 @@ impl PaceNoteScheduler {
                 note_distance_m: note.distance_m,
                 distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
                 next_gap_m: raw_gap.and_then(quantize_callout_distance),
+                next_link: compute_next_link(note.note_id, note.flags, raw_gap),
                 age_s: 0.0,
             };
             self.active = Some(hud_note.clone());
@@ -243,5 +278,71 @@ impl PaceNoteScheduler {
         })?;
         let gap = next.distance_m - cur.distance_m;
         (1.0..=550.0).contains(&gap).then_some(gap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use rbr_formats::dls::DlsCalloutNote;
+    use rbr_formats::pacenote::{PaceNoteCatalog, flags as pn_flags};
+
+    use super::{PaceNoteLink, PaceNoteScheduler};
+
+    #[test]
+    fn scheduler_surfaces_flags_and_into_onto_and_links() {
+        let catalog = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent_rbr_root"));
+        let notes = vec![
+            DlsCalloutNote {
+                note_id: 0, // Hairpin Left (gap 12m => INTO)
+                flags: pn_flags::DONT_CUT | pn_flags::TIGHTENS_BAD,
+                distance_m: 100.0,
+            },
+            DlsCalloutNote {
+                note_id: 27, // Bridge (gap 10m => ONTO)
+                flags: pn_flags::NARROWS,
+                distance_m: 112.0,
+            },
+            DlsCalloutNote {
+                note_id: 8, // Medium Right (gap 25m => AND)
+                flags: pn_flags::LONG,
+                distance_m: 122.0,
+            },
+            DlsCalloutNote {
+                note_id: 3, // Medium Left (STICKY suppresses link even with 10m gap)
+                flags: pn_flags::STICKY,
+                distance_m: 147.0,
+            },
+            DlsCalloutNote {
+                note_id: 6, // Easy Right (gap 80m => quantized next_gap_m = Some(80), no link)
+                flags: 0,
+                distance_m: 157.0,
+            },
+            DlsCalloutNote {
+                note_id: 22, // Finish
+                flags: 0,
+                distance_m: 237.0,
+            },
+        ];
+
+        let mut sched = PaceNoteScheduler::new(notes, catalog);
+        let peek0 = sched.peek_next(0.0).expect("peek first note");
+        assert_eq!(peek0.note_id, 0);
+        assert_eq!(peek0.flags, pn_flags::DONT_CUT | pn_flags::TIGHTENS_BAD);
+        assert_eq!(peek0.next_link, Some(PaceNoteLink::Into));
+        assert_eq!(peek0.next_gap_m, None);
+
+        let mut fired = Vec::new();
+        for step in 0..=26 {
+            fired.extend(sched.update(step as f32 * 10.0, 20.0, 0.016));
+        }
+        assert_eq!(fired.len(), 6);
+        assert_eq!(fired[0].hud_note.next_link, Some(PaceNoteLink::Into));
+        assert_eq!(fired[1].hud_note.next_link, Some(PaceNoteLink::Onto));
+        assert_eq!(fired[2].hud_note.next_link, Some(PaceNoteLink::And));
+        assert_eq!(fired[3].hud_note.next_link, None);
+        assert_eq!(fired[4].hud_note.next_link, None);
+        assert_eq!(fired[4].hud_note.next_gap_m, Some(80));
     }
 }
