@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use glam::Vec3;
 use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
+use rbr_formats::fidelity::FidelityMode;
 use rbr_formats::pacenote::{PaceNoteCatalog, StagePaceNoteOverrides};
 use rbr_physics::{CarInputs, VehicleState};
 
 use crate::driveline::{DrivelineProjection, DrivelineTrack};
 use crate::pacenotes::{HudPaceNote, PaceNoteScheduler};
+use crate::practice::{PracticeSector, StageSessionSnapshot};
 
 /// Penalty seconds for rolling past the start threshold during countdown.
 pub const FALSE_START_PENALTY_S: f32 = 10.0;
@@ -37,7 +39,7 @@ pub const OUTSIDE_ASSISTANCE_CHARGE_DELAY_S: f32 = 1.0;
 const OUTSIDE_ASSISTANCE_WINDOW_S: f32 = 4.5;
 /// Retail `CHUD+0x270` inactive outside-assistance sentinel (`9999.9 s`, `0x00746a7c`,
 /// `RBR!0x005772e0`).
-const OUTSIDE_ASSISTANCE_INACTIVE_AGE_S: f32 = 9999.9;
+pub(crate) const OUTSIDE_ASSISTANCE_INACTIVE_AGE_S: f32 = 9999.9;
 /// Retail Call-for-Help 3D linear-speed rejection threshold (`1.5 m/s` = `5.4 km/h`,
 /// `RBR!0x004e7730` / `0x0072dcdc`).
 pub const CALL_FOR_HELP_MAX_SPEED_MPS: f32 = 1.5;
@@ -106,6 +108,11 @@ pub struct StageResult {
     pub impact_count: u32,
     pub tyres_changed: u32,
     pub max_speed_kmh: f32,
+    /// Active/latched rules fidelity mode (`StageBEnhanced` if any running tick used Stage B).
+    pub fidelity_mode: FidelityMode,
+    /// True whenever Quick Rewind, Checkpoint Recall, or Instant Sector Jump was used during this
+    /// run (strictly blocks PB, ghost, Campaign, Hotseat, and Rally School record submission).
+    pub practice_tainted: bool,
 }
 
 /// Lifecycle phase of a stage run.
@@ -185,6 +192,18 @@ pub struct StageSession {
     pub car_index: i32,
     /// Retail `RBR!0x00576710` outside-assistance penalty tier for Call-for-Help / spectator recovery.
     pub assistance_rule: OutsideAssistanceRule,
+    /// Stage A/B fidelity toggle (`AuthenticNgp75` default; preserved across `reset()`).
+    pub fidelity_mode: FidelityMode,
+    /// Monotonically latched once any `Running` tick executes in `FidelityMode::StageBEnhanced`
+    /// so toggling back mid-stage cannot launder provenance.
+    pub stage_b_active_during_run: bool,
+    /// Monotonically latched when Quick Rewind, Checkpoint Recall, or Instant Sector Jump is used;
+    /// cleared ONLY by a full `[R]` `reset()`.
+    pub practice_tainted: bool,
+    /// Number of Quick Rewind / Checkpoint Recall operations performed in this run.
+    pub practice_rewinds_used: u32,
+    /// Most recent Instant Sector Practice launch target (`Start` for normal runs).
+    pub practice_sector: PracticeSector,
     pub driveline: DrivelineTrack,
     pub markers: DlsStageMarkers,
     pub pacenotes: PaceNoteScheduler,
@@ -194,6 +213,9 @@ pub struct StageSession {
     pub false_start: bool,
     pub split1_s: Option<f32>,
     pub split2_s: Option<f32>,
+    /// Minimum split index still eligible to trigger (`0` = all, `1` = Split 2 only, `2` = none)
+    /// so jumping to Split 1/2 does not emit a bogus frame-1 `00:00.00` split chime.
+    split_trigger_min_index: u8,
     pub resets_count: u32,
     pub impact_count: u32,
     pub tyres_changed: u32,
@@ -214,6 +236,9 @@ pub struct StageSession {
     /// Retail `CHUD+0x270` outside-assistance timer (`0.0` on signal, `9999.9` inactive;
     /// `RBR!0x005772e0` / `0x00573900` / `0x00576710`).
     outside_assistance_age_s: f32,
+    /// One-shot charge latch for `STAGE-B-S4-1` (`true` while idle or already charged; cleared to
+    /// `false` when a new CFH/spectator recovery signal arms `outside_assistance_age_s = 0.0`).
+    outside_assistance_charged: bool,
     skip_countdown: bool,
 }
 
@@ -356,6 +381,11 @@ impl StageSession {
             stage_index,
             car_index: 0,
             assistance_rule: OutsideAssistanceRule::default(),
+            fidelity_mode: FidelityMode::default(),
+            stage_b_active_during_run: false,
+            practice_tainted: false,
+            practice_rewinds_used: 0,
+            practice_sector: PracticeSector::Start,
             driveline,
             markers,
             pacenotes,
@@ -365,6 +395,7 @@ impl StageSession {
             false_start: false,
             split1_s: None,
             split2_s: None,
+            split_trigger_min_index: 0,
             resets_count: 0,
             impact_count: 0,
             tyres_changed: 0,
@@ -383,6 +414,7 @@ impl StageSession {
             backfire_cooldown_s: 0.0,
             impact_cooldown_s: 0.0,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
+            outside_assistance_charged: true,
             skip_countdown,
         }
     }
@@ -407,6 +439,7 @@ impl StageSession {
         self.false_start = false;
         self.split1_s = None;
         self.split2_s = None;
+        self.split_trigger_min_index = 0;
         self.resets_count = 0;
         self.impact_count = 0;
         self.tyres_changed = 0;
@@ -419,6 +452,11 @@ impl StageSession {
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
+        self.outside_assistance_charged = true;
+        self.stage_b_active_during_run = matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
+        self.practice_tainted = false;
+        self.practice_rewinds_used = 0;
+        self.practice_sector = PracticeSector::Start;
 
         if self.skip_countdown {
             self.phase = StagePhase::Running;
@@ -493,6 +531,208 @@ impl StageSession {
         self.assistance_rule = rule;
     }
 
+    /// Updates the live Stage A/B fidelity mode without eagerly tainting provenance while paused
+    /// or mutating an already-finished `StagePhase::Finished(StageResult)`. Preserved across
+    /// [`Self::reset`].
+    pub fn set_fidelity_mode(&mut self, mode: FidelityMode) {
+        self.fidelity_mode = mode;
+    }
+
+    /// Effective fidelity mode for this run (`StageBEnhanced` if currently enabled or latched
+    /// during any previous running tick of the current run).
+    #[must_use]
+    pub const fn effective_fidelity_mode(&self) -> FidelityMode {
+        if self.stage_b_active_during_run || matches!(self.fidelity_mode, FidelityMode::StageBEnhanced)
+        {
+            FidelityMode::StageBEnhanced
+        } else {
+            FidelityMode::AuthenticNgp75
+        }
+    }
+
+    /// Captures all mutable stage-session timing, projection, cooldown, and pacenote cursor state
+    /// for Quick Rewind or Practice Checkpoints.
+    #[must_use]
+    pub fn capture_snapshot(&self) -> StageSessionSnapshot {
+        StageSessionSnapshot {
+            race_time_s: self.race_time_s,
+            penalties_s: self.penalties_s,
+            false_start: self.false_start,
+            split1_s: self.split1_s,
+            split2_s: self.split2_s,
+            split_trigger_min_index: self.split_trigger_min_index,
+            resets_count: self.resets_count,
+            impact_count: self.impact_count,
+            tyres_changed: self.tyres_changed,
+            max_speed_kmh: self.max_speed_kmh,
+            projection: self.projection,
+            total_steps: self.total_steps,
+            prev_car_pos_phys: self.prev_car_pos_phys,
+            last_beep_sent: self.last_beep_sent,
+            prev_gear_idx: self.prev_gear_idx,
+            prev_throttle: self.prev_throttle,
+            prev_vel_phys: self.prev_vel_phys,
+            bov_cooldown_s: self.bov_cooldown_s,
+            backfire_cooldown_s: self.backfire_cooldown_s,
+            impact_cooldown_s: self.impact_cooldown_s,
+            outside_assistance_age_s: self.outside_assistance_age_s,
+            outside_assistance_charged: self.outside_assistance_charged,
+            stage_b_active_during_run: self.stage_b_active_during_run,
+            pacenote_cursor: self.pacenotes.capture_cursor(),
+        }
+    }
+
+    /// Restores mutable session state from a practice snapshot, enforcing monotonic anti-laundering
+    /// on both `practice_tainted` (always becomes `true`) and `stage_b_active_during_run`
+    /// (monotonic OR), and resynchronizing pacenotes with zero audio bursts.
+    pub fn restore_snapshot(
+        &mut self,
+        snap: &StageSessionSnapshot,
+        speed_mps: f32,
+        banner_title: impl Into<String>,
+        banner_subtitle: impl Into<String>,
+    ) {
+        self.phase = StagePhase::Running;
+        self.race_time_s = snap.race_time_s;
+        self.penalties_s = snap.penalties_s;
+        self.false_start = snap.false_start;
+        self.split1_s = snap.split1_s;
+        self.split2_s = snap.split2_s;
+        self.split_trigger_min_index = snap.split_trigger_min_index;
+        self.resets_count = snap.resets_count;
+        self.impact_count = snap.impact_count;
+        self.tyres_changed = snap.tyres_changed;
+        self.max_speed_kmh = snap.max_speed_kmh;
+        self.projection = snap.projection;
+        self.total_steps = snap.total_steps;
+        self.prev_car_pos_phys = snap.prev_car_pos_phys;
+        self.last_beep_sent = snap.last_beep_sent;
+        self.prev_gear_idx = snap.prev_gear_idx;
+        self.prev_throttle = snap.prev_throttle;
+        self.prev_vel_phys = snap.prev_vel_phys;
+        self.bov_cooldown_s = snap.bov_cooldown_s;
+        self.backfire_cooldown_s = snap.backfire_cooldown_s;
+        self.impact_cooldown_s = snap.impact_cooldown_s;
+        self.outside_assistance_age_s = snap.outside_assistance_age_s;
+        self.outside_assistance_charged = snap.outside_assistance_charged;
+        // Monotonic anti-laundering flags: never cleared by rewind or checkpoint recall!
+        self.practice_tainted = true;
+        self.practice_rewinds_used = self.practice_rewinds_used.saturating_add(1);
+        self.stage_b_active_during_run |=
+            snap.stage_b_active_during_run || matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
+        self.pacenotes
+            .restore_cursor(&snap.pacenote_cursor, self.projection.distance_m, speed_mps);
+        self.banner = Some(StageBanner {
+            title: banner_title.into(),
+            subtitle: banner_subtitle.into(),
+            kind: BannerKind::Warning,
+            remaining_s: 1.8,
+        });
+    }
+
+    /// Resolves the driveline distance `(target_dist_m, is_authored_split)` for an Instant Sector
+    /// Practice launch (`Start`, `Split1`, `Split2`). Falls back to 1/3 and 2/3 stage length when
+    /// a stage lacks authored split markers (provided `stage_length_m() >= 60.0`).
+    #[must_use]
+    pub fn resolve_sector_target(&self, sector: PracticeSector) -> Option<(f32, bool)> {
+        let start = self.start_dist_m;
+        let finish = self.markers.finish_m;
+        let length = self.stage_length_m();
+        match sector {
+            PracticeSector::Start => Some((start, true)),
+            PracticeSector::Split1 => {
+                if let Some(s1) = self.markers.split1_m
+                    && s1.is_finite()
+                    && s1 > start + 15.0
+                    && s1 < finish - 25.0
+                {
+                    return Some((s1, true));
+                }
+                (length >= 60.0).then_some((start + length / 3.0, false))
+            }
+            PracticeSector::Split2 => {
+                if let Some(s2) = self.markers.split2_m
+                    && s2.is_finite()
+                    && s2 > start + 15.0
+                    && s2 < finish - 25.0
+                {
+                    return Some((s2, true));
+                }
+                (length >= 60.0).then_some((start + 2.0 * length / 3.0, false))
+            }
+        }
+    }
+
+    /// Jumps the stage session immediately into `StagePhase::Running` at `sector` (zero countdown),
+    /// anchoring on the exact driveline distance via `project_near_distance` (safe on looping
+    /// stages), setting `split_trigger_min_index` to prevent phantom frame-1 split chimes,
+    /// resynchronizing pacenotes without audio bursts, and tainting the run (`practice_tainted = true`).
+    ///
+    /// Returns `(spawn_pos_phys, spawn_fwd_phys, target_dist_m)` when the target sector is valid.
+    pub fn jump_to_sector(
+        &mut self,
+        sector: PracticeSector,
+        start_spawn_pose: (Vec3, Vec3),
+    ) -> Option<(Vec3, Vec3, f32)> {
+        let (target_dist_m, is_authored) = self.resolve_sector_target(sector)?;
+        let (pos, fwd) = match sector {
+            PracticeSector::Start => start_spawn_pose,
+            PracticeSector::Split1 | PracticeSector::Split2 => {
+                self.driveline.sample_at_distance(target_dist_m)?
+            }
+        };
+
+        self.projection = self
+            .driveline
+            .project_near_distance(pos, target_dist_m, 25.0);
+        self.prev_car_pos_phys = pos;
+        self.phase = StagePhase::Running;
+        self.race_time_s = 0.0;
+        self.penalties_s = 0.0;
+        self.false_start = false;
+        self.split1_s = None;
+        self.split2_s = None;
+        self.split_trigger_min_index = match sector {
+            PracticeSector::Start => 0,
+            PracticeSector::Split1 => 1,
+            PracticeSector::Split2 => 2,
+        };
+        self.resets_count = 0;
+        self.impact_count = 0;
+        self.tyres_changed = 0;
+        self.max_speed_kmh = 0.0;
+        self.last_beep_sent = Some(0);
+        self.prev_gear_idx = 2;
+        self.prev_throttle = 0.0;
+        self.prev_vel_phys = Vec3::ZERO;
+        self.bov_cooldown_s = 0.0;
+        self.backfire_cooldown_s = 0.0;
+        self.impact_cooldown_s = 0.0;
+        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
+        self.outside_assistance_charged = true;
+        self.practice_tainted = true;
+        self.practice_sector = sector;
+        self.stage_b_active_during_run |= matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
+        self.pacenotes
+            .resync_for_practice(self.projection.distance_m, 0.0);
+
+        let km = ((target_dist_m - self.start_dist_m).max(0.0)) * 0.001;
+        let title = if sector == PracticeSector::Start {
+            "PRACTICE: START".to_string()
+        } else if is_authored {
+            format!("SECTOR: {} ({km:.2} KM)", sector.label())
+        } else {
+            format!("SECTOR: {} EST ({km:.2} KM)", sector.label())
+        };
+        self.banner = Some(StageBanner {
+            title,
+            subtitle: "PRACTICE MODE - NO PB".to_string(),
+            kind: BannerKind::Warning,
+            remaining_s: 2.2,
+        });
+        Some((pos, fwd, target_dist_m))
+    }
+
     /// Active outside-assistance penalty in seconds (`10` / `20` / `35 s`, `RBR!0x00576710`).
     #[must_use]
     pub const fn outside_assistance_penalty_s(&self) -> f32 {
@@ -541,6 +781,7 @@ impl StageSession {
         // to `0.0` so the penalty posts to `CHUD+0x140` (and UDP wire offset 12) when age crosses
         // `1.0 s` while running, superseding any earlier uncharged signal.
         self.outside_assistance_age_s = 0.0;
+        self.outside_assistance_charged = false;
         self.resets_count += 1;
 
         let (pos, fwd) = self
@@ -575,6 +816,7 @@ impl StageSession {
         }
         let penalty_s = self.assistance_rule.penalty_s();
         self.outside_assistance_age_s = 0.0;
+        self.outside_assistance_charged = false;
         self.resets_count += 1;
 
         let (pos, fwd) = self
@@ -809,20 +1051,33 @@ impl StageSession {
         }
 
         if matches!(self.phase, StagePhase::Running) && (was_running || jump_started_this_tick) {
+            if matches!(self.fidelity_mode, FidelityMode::StageBEnhanced) {
+                self.stage_b_active_during_run = true;
+            }
             if was_running {
                 self.race_time_s += dt;
-                // Exact retail `RBR!0x00576710` (`CHUD::UpdateOutsideAssistance`, Stage A 1:1):
-                // keep advancing `CHUD+0x270` through `[0.0, 4.5)` and test `new_age >= 1.0` AND
-                // `f32(new_age - dt) < 1.0` (matching SSE `addss` + `subss`, including retail's
-                // rare consecutive-frame double charge when `f32(1.0 + dt) - dt` rounds to
-                // `0.99999994` on NGP 11/12/12/13-step frame batches).
+                // Stage A (`AuthenticNgp75`): exact retail `RBR!0x00576710` (`addss` + `subss`),
+                // including retail's rare consecutive-frame double charge when `f32(1.0 + dt) - dt`
+                // rounds to `0.99999994` on NGP 11/12/12/13-step frame batches.
+                // Stage B (`StageBEnhanced`, `STAGE-B-S4-1`): eliminates back-subtraction entirely
+                // via one-shot charge latch + pre-add monotonic check (`<= 1` charge per trigger).
                 if self.outside_assistance_age_s < OUTSIDE_ASSISTANCE_WINDOW_S {
-                    let new_age = self.outside_assistance_age_s + dt;
+                    let old_age = self.outside_assistance_age_s;
+                    let new_age = old_age + dt;
                     self.outside_assistance_age_s = new_age;
-                    if (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S..OUTSIDE_ASSISTANCE_WINDOW_S)
-                        .contains(&new_age)
-                        && (new_age - dt) < OUTSIDE_ASSISTANCE_CHARGE_DELAY_S
-                    {
+                    let should_charge =
+                        if self.fidelity_mode.fixes_outside_assistance_double_charge() {
+                            !self.outside_assistance_charged
+                                && old_age < OUTSIDE_ASSISTANCE_CHARGE_DELAY_S
+                                && (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S..OUTSIDE_ASSISTANCE_WINDOW_S)
+                                    .contains(&new_age)
+                        } else {
+                            (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S..OUTSIDE_ASSISTANCE_WINDOW_S)
+                                .contains(&new_age)
+                                && (new_age - dt) < OUTSIDE_ASSISTANCE_CHARGE_DELAY_S
+                        };
+                    if should_charge {
+                        self.outside_assistance_charged = true;
                         self.penalties_s += self.assistance_rule.penalty_s();
                     }
                 }
@@ -830,8 +1085,9 @@ impl StageSession {
             self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
             let dist = self.projection.distance_m;
 
-            // Check Split 1 & Split 2 crossings.
-            if self.split1_s.is_none()
+            // Check Split 1 & Split 2 crossings (guarded by `split_trigger_min_index` after Sector Jump).
+            if self.split_trigger_min_index < 1
+                && self.split1_s.is_none()
                 && let Some(s1_m) = self.markers.split1_m
                 && dist >= s1_m
             {
@@ -849,7 +1105,8 @@ impl StageSession {
                 });
             }
 
-            if self.split2_s.is_none()
+            if self.split_trigger_min_index < 2
+                && self.split2_s.is_none()
                 && let Some(s2_m) = self.markers.split2_m
                 && dist >= s2_m
             {
@@ -897,6 +1154,7 @@ impl StageSession {
         }
         // Retail `RBR!0x00576791` skips charging once `CHUD+0x144` (clock stopped) is set.
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
+        self.outside_assistance_charged = true;
         let result = StageResult {
             raw_time_s: self.race_time_s,
             penalties_s: self.penalties_s,
@@ -908,6 +1166,8 @@ impl StageSession {
             impact_count: self.impact_count,
             tyres_changed: self.tyres_changed,
             max_speed_kmh: self.max_speed_kmh,
+            fidelity_mode: self.effective_fidelity_mode(),
+            practice_tainted: self.practice_tainted,
         };
         let subtitle = if result.penalties_s > 0.0 {
             format!(
@@ -1075,5 +1335,124 @@ mod tests {
             (sess.penalties_s - (prev_pen + CALL_FOR_HELP_PENALTY_S)).abs() < 1e-4,
             "spectator recovery must charge +10 s at exact 1.000 s crossing"
         );
+    }
+
+    #[test]
+    fn sector_jump_split_guards_and_monotonic_taint() {
+        let samples: Vec<DrivelineSample> = (0..=40)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 10.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: (i as f32) * 10.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(150.0),
+            split2_m: Some(280.0),
+            finish_m: 380.0,
+            stop_control_m: Some(400.0),
+        };
+        let mut sched = PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        sched.set_callout_lead_s(2.5);
+        let start_pose = (Vec3::new(0.0, -10.0, 0.0), Vec3::NEG_Y);
+        let mut sess = StageSession::from_parts(
+            "Sector Test".to_string(),
+            10,
+            dl,
+            markers,
+            sched,
+            start_pose.0,
+            false,
+        );
+
+        // Clean snapshot at t=5s before any practice action.
+        sess.phase = StagePhase::Running;
+        sess.race_time_s = 5.0;
+        let clean_snap = sess.capture_snapshot();
+        assert!(!sess.practice_tainted);
+
+        // Jump to Split 1 -> Running immediately, tainted, no frame-1 Split 1 chime!
+        let (pos1, _fwd1, d1) = sess
+            .jump_to_sector(PracticeSector::Split1, start_pose)
+            .expect("Split 1 target");
+        assert!((d1 - 150.0).abs() < 1e-3);
+        assert!(sess.practice_tainted);
+        assert!(matches!(sess.phase, StagePhase::Running));
+        let st1 = VehicleState {
+            cog_pos_phys: pos1,
+            ..VehicleState::default()
+        };
+        let ev1 = sess.update(&st1, &CarInputs::default(), 0.05);
+        assert!(
+            !ev1.iter()
+                .any(|e| matches!(e, StageEvent::SplitCrossed { split_index: 1, .. })),
+            "Split 1 jump must not fire phantom frame-1 Split 1 chime"
+        );
+        assert!(sess.split1_s.is_none());
+
+        // Advancing past Split 2 fires Split 2 normally.
+        let st2 = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -282.0, 0.0),
+            ..VehicleState::default()
+        };
+        // Step incrementally so project_continuous follows smoothly.
+        for y in (160..=285).step_by(20) {
+            let st = VehicleState {
+                cog_pos_phys: Vec3::new(0.0, -(y as f32), 0.0),
+                ..VehicleState::default()
+            };
+            sess.update(&st, &CarInputs::default(), 0.05);
+        }
+        sess.update(&st2, &CarInputs::default(), 0.05);
+        assert!(sess.split2_s.is_some());
+
+        // Jump to Split 2 -> neither Split 1 nor Split 2 fires on frame 1.
+        let (pos2, _fwd2, d2) = sess
+            .jump_to_sector(PracticeSector::Split2, start_pose)
+            .expect("Split 2 target");
+        assert!((d2 - 280.0).abs() < 1e-3);
+        let ev2 = sess.update(
+            &VehicleState {
+                cog_pos_phys: pos2,
+                ..VehicleState::default()
+            },
+            &CarInputs::default(),
+            0.05,
+        );
+        assert!(
+            !ev2.iter()
+                .any(|e| matches!(e, StageEvent::SplitCrossed { .. })),
+            "Split 2 jump must suppress both Split 1 and Split 2 chimes"
+        );
+
+        // Recalling the earlier clean snapshot keeps `practice_tainted == true` AND Stage B provenance.
+        sess.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        sess.update(
+            &VehicleState {
+                cog_pos_phys: pos2,
+                ..VehicleState::default()
+            },
+            &CarInputs::default(),
+            0.05,
+        );
+        assert!(sess.stage_b_active_during_run);
+        sess.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+        sess.restore_snapshot(&clean_snap, 0.0, "CHECKPOINT", "RECALLED");
+        assert!(sess.practice_tainted);
+        assert!(
+            sess.stage_b_active_during_run,
+            "restoring clean Authentic snapshot must never launder Stage B provenance"
+        );
+
+        // Full reset clears practice_tainted and re-evaluates stage_b_active_during_run cleanly.
+        sess.reset();
+        assert!(!sess.practice_tainted);
+        assert!(!sess.stage_b_active_during_run);
+        assert_eq!(sess.fidelity_mode, FidelityMode::AuthenticNgp75);
     }
 }

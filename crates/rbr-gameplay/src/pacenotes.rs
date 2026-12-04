@@ -36,6 +36,16 @@ pub struct HudPaceNote {
     pub age_s: f32,
 }
 
+/// Lightweight cursor snapshot of [`PaceNoteScheduler`] for Quick Rewind / Practice Checkpoints
+/// (avoids cloning the entire stage pacenote vector on every 5 Hz snapshot).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaceNoteCursorSnapshot {
+    pub next_idx: usize,
+    pub prev_dist_m: Option<f32>,
+    pub active: Option<HudPaceNote>,
+    pub notes_fingerprint: u64,
+}
+
 fn compute_next_link(note_id: u32, flags: u32, raw_gap: Option<f32>) -> Option<PaceNoteLink> {
     let dist = raw_gap?;
     if (flags & pacenote_flags::STICKY) != 0 {
@@ -326,6 +336,130 @@ impl PaceNoteScheduler {
     #[must_use]
     pub fn active_note(&self) -> Option<&HudPaceNote> {
         self.active.as_ref()
+    }
+
+    /// Lightweight fingerprint of the current sorted pacenote list so practice snapshot restores
+    /// automatically detect Pacenote Editor mutations and fall back to [`Self::resync_for_practice`].
+    #[must_use]
+    pub fn notes_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (self.notes.len() as u64);
+        for n in &self.notes {
+            let word = (u64::from(n.note_id) << 32)
+                | (u64::from(n.flags) << 16)
+                | u64::from(n.distance_m.to_bits());
+            h ^= word;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Captures the scheduler cursor without cloning the `notes` vector.
+    #[must_use]
+    pub fn capture_cursor(&self) -> PaceNoteCursorSnapshot {
+        PaceNoteCursorSnapshot {
+            next_idx: self.next_idx,
+            prev_dist_m: self.prev_dist_m,
+            active: self.active.clone(),
+            notes_fingerprint: self.notes_fingerprint(),
+        }
+    }
+
+    /// Restores a previously captured cursor cleanly with zero audio burst.
+    /// If the note list was edited in Pacenote Editor since capture (`notes_fingerprint` mismatch),
+    /// falls back cleanly to [`Self::resync_for_practice`].
+    pub fn restore_cursor(
+        &mut self,
+        snap: &PaceNoteCursorSnapshot,
+        current_dist_m: f32,
+        speed_mps: f32,
+    ) {
+        if snap.notes_fingerprint != self.notes_fingerprint() || snap.next_idx > self.notes.len() {
+            self.resync_for_practice(current_dist_m, speed_mps);
+            return;
+        }
+        let dist = if current_dist_m.is_finite() {
+            current_dist_m
+        } else {
+            0.0
+        };
+        let speed = if speed_mps.is_finite() {
+            speed_mps.max(0.0)
+        } else {
+            0.0
+        };
+        let lead_m = (38.0 + speed * self.callout_lead_s).clamp(38.0, 145.0);
+        self.next_idx = snap.next_idx;
+        self.prev_dist_m = snap.prev_dist_m.or(Some(dist));
+        self.active = snap.active.clone();
+        self.fired_at_dist_m.resize(self.notes.len(), None);
+        for (i, slot) in self.fired_at_dist_m.iter_mut().enumerate() {
+            if i < self.next_idx {
+                let d = self.notes[i].distance_m;
+                *slot = Some((d - lead_m).min(dist));
+            } else {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Resynchronizes the scheduler after an Instant Sector Jump (or Pacenote Editor invalidation)
+    /// so notes already inside the `[dist + 5 m, dist + lead_m]` lead window do NOT burst-fire all
+    /// at once in audio, while the imminent corner is displayed on the HUD and all notes beyond
+    /// `dist + lead_m` call normally.
+    pub fn resync_for_practice(&mut self, current_dist_m: f32, speed_mps: f32) {
+        let dist = if current_dist_m.is_finite() {
+            current_dist_m
+        } else {
+            0.0
+        };
+        let speed = if speed_mps.is_finite() {
+            speed_mps.max(0.0)
+        } else {
+            0.0
+        };
+        let lead_m = (38.0 + speed * self.callout_lead_s).clamp(38.0, 145.0);
+        let first_idx = self.notes.partition_point(|n| n.distance_m < dist + 5.0);
+        let after_lead = self
+            .notes
+            .partition_point(|n| n.distance_m <= dist + lead_m);
+
+        self.fired_at_dist_m.resize(self.notes.len(), None);
+        for (i, slot) in self.fired_at_dist_m.iter_mut().enumerate() {
+            if i < after_lead {
+                let d = self.notes[i].distance_m;
+                *slot = Some((d - lead_m).min(dist));
+            } else {
+                *slot = None;
+            }
+        }
+        self.next_idx = after_lead;
+        self.prev_dist_m = Some(dist);
+
+        // Display the first imminent formattable note inside the lead window on the HUD without
+        // queuing a multi-note audio burst.
+        self.active = None;
+        for idx in first_idx..after_lead {
+            let note = self.notes[idx];
+            if let Some((label, short_code, severity, direction)) =
+                self.catalog.format_callout(note.note_id, note.flags)
+            {
+                let raw_gap = self.gap_to_following(idx);
+                self.active = Some(HudPaceNote {
+                    note_id: note.note_id,
+                    flags: note.flags,
+                    label,
+                    short_code,
+                    severity,
+                    direction,
+                    note_distance_m: note.distance_m,
+                    distance_ahead_m: (note.distance_m - dist).max(0.0),
+                    next_gap_m: compute_next_gap_m(note.flags, raw_gap),
+                    next_link: compute_next_link(note.note_id, note.flags, raw_gap),
+                    age_s: 0.0,
+                });
+                break;
+            }
+        }
     }
 
     /// Resets the scheduler to the start of a stage (or post-recovery driveline distance).
@@ -661,5 +795,56 @@ mod tests {
         sched.reset_to_defaults(0.0);
         assert!(!sched.is_modified_from_default());
         assert_eq!(sched.notes(), &initial[..]);
+    }
+
+    #[test]
+    fn pacenote_resync_for_practice_zero_burst_at_high_speed() {
+        let mut sched = PaceNoteScheduler::new(
+            vec![
+                DlsCalloutNote { note_id: 2, flags: 0, distance_m: 120.0 },
+                DlsCalloutNote { note_id: 3, flags: 0, distance_m: 145.0 },
+                DlsCalloutNote { note_id: 4, flags: 0, distance_m: 175.0 },
+                DlsCalloutNote { note_id: 5, flags: 0, distance_m: 205.0 },
+                DlsCalloutNote { note_id: 6, flags: 0, distance_m: 310.0 },
+            ],
+            PaceNoteCatalog::load_from_game_root(std::path::Path::new("/nonexistent")),
+        );
+        sched.set_callout_lead_s(2.5);
+
+        // At 100 m & 40 m/s, lead_m = clamp(38 + 40*2.5, 38, 145) = 138 m (window 105..=238 m).
+        // All 4 notes at 120/145/175/205 m lie inside the lead window -> resync must emit 0 audio
+        // triggers on the next tick while displaying the imminent 120 m note on HUD.
+        sched.resync_for_practice(100.0, 40.0);
+        assert_eq!(
+            sched.active_note().map(|n| n.note_distance_m),
+            Some(120.0),
+            "imminent note inside lead window must remain visible on HUD"
+        );
+        let first_tick = sched.update(100.6, 40.0, 0.016);
+        assert!(
+            first_tick.is_empty(),
+            "resync_for_practice must prevent multi-note audio burst"
+        );
+
+        // Capture cursor, advance to trigger the 310 m note, then restore cursor and verify
+        // 0 burst at 100.6 m and clean firing once reaching 180 m (180 + 138 >= 310).
+        let snap = sched.capture_cursor();
+        let fired_310 = sched.update(180.0, 40.0, 0.016);
+        assert_eq!(fired_310.len(), 1);
+        assert!((fired_310[0].hud_note.note_distance_m - 310.0).abs() < 1e-4);
+
+        sched.restore_cursor(&snap, 100.6, 40.0);
+        assert!(sched.update(101.0, 40.0, 0.016).is_empty());
+        let re_fired = sched.update(180.0, 40.0, 0.016);
+        assert_eq!(re_fired.len(), 1);
+        assert!((re_fired[0].hud_note.note_distance_m - 310.0).abs() < 1e-4);
+
+        // Mutating notes invalidates notes_fingerprint -> restore_cursor falls back cleanly.
+        sched.insert_note(
+            DlsCalloutNote { note_id: 7, flags: 0, distance_m: 155.0 },
+            100.0,
+        );
+        sched.restore_cursor(&snap, 100.0, 40.0);
+        assert!(sched.update(100.5, 40.0, 0.016).is_empty());
     }
 }

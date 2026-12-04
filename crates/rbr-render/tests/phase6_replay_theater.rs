@@ -110,6 +110,8 @@ fn make_replay_theater_hud(
         },
         replay_theater: Some(theater),
         pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
     }
 }
 

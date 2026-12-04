@@ -155,6 +155,26 @@ impl ReplayRecorder {
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
+
+    /// Truncates recorded frames strictly newer than `max_time_s` (plus tolerance) and marks the
+    /// next sample as a track reset so Quick Rewind / Checkpoint Recall keeps explicit CLI
+    /// `--record-replay` timelines strictly time-monotonic.
+    pub fn truncate_to_time(&mut self, max_time_s: f32) {
+        let limit = if max_time_s.is_finite() {
+            max_time_s + 1e-4
+        } else {
+            0.0
+        };
+        while let Some(last) = self.frames.last() {
+            if last.time_s > limit {
+                self.frames.pop();
+            } else {
+                break;
+            }
+        }
+        self.accum_s = 0.0;
+        self.mark_reset_on_track();
+    }
 }
 
 /// Interpolated render pose & telemetry sampled from a [`ReplayRecording`].

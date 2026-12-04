@@ -7,6 +7,7 @@
 pub mod deterministic_replay;
 pub mod driveline;
 pub mod pacenotes;
+pub mod practice;
 pub mod rally;
 pub mod replay_session;
 pub mod school;
@@ -24,7 +25,14 @@ pub use deterministic_replay::{
 pub use driveline::{
     DrivelineProjection, DrivelineSample, DrivelineTrack, ReplayDrivelineCursor,
 };
-pub use pacenotes::{HudPaceNote, PaceNoteLink, PaceNoteScheduler, PaceNoteTrigger};
+pub use pacenotes::{
+    HudPaceNote, PaceNoteCursorSnapshot, PaceNoteLink, PaceNoteScheduler, PaceNoteTrigger,
+};
+pub use practice::{
+    PracticeCheckpoint, PracticeRewindBuffer, PracticeSector, PracticeSnapshot, REWIND_CAPACITY,
+    REWIND_SAMPLE_INTERVAL_S, REWIND_STEP_S, REWIND_WINDOW_S, StageSessionSnapshot,
+};
+pub use rbr_formats::fidelity::FidelityMode;
 pub use rally::{
     AiBulletinKind, AiStageBulletin, CHAMPIONSHIP_POINTS, HotseatDriver, HotseatMode,
     HotseatSession, RallyCampaign, RallyStageEntry, SERVICE_OVERTIME_PENALTY_PER_MIN_S,
