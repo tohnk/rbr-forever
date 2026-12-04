@@ -70,6 +70,7 @@ pub(crate) struct PostProcessRenderer {
     encode_srgb: bool,
     linear_sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
+    last_uniform_bytes: Option<[u8; 32]>,
     src_bgl: wgpu::BindGroupLayout,
     bloom_input_bgl: wgpu::BindGroupLayout,
     black_bloom_bg: wgpu::BindGroup,
@@ -292,6 +293,7 @@ impl PostProcessRenderer {
             encode_srgb,
             linear_sampler,
             uniform_buf,
+            last_uniform_bytes: None,
             src_bgl,
             bloom_input_bgl,
             black_bloom_bg,
@@ -496,7 +498,7 @@ impl PostProcessRenderer {
     /// Runs the multipass bloom pyramid (when enabled & viewport >= 4×4) and composites +
     /// GT-Filmic tone-maps `hdr_resolved` into `target_view`.
     pub(crate) fn execute_bloom_and_tonemap(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
@@ -525,7 +527,13 @@ impl PostProcessRenderer {
             bloom_a: [1.0, bloom_intensity, threshold, knee],
             bloom_b: [0.85, if self.encode_srgb { 1.0 } else { 0.0 }, 0.0, 0.0],
         };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        let bytes = bytemuck::bytes_of(&u);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(bytes);
+        if self.last_uniform_bytes != Some(key) {
+            queue.write_buffer(&self.uniform_buf, 0, bytes);
+            self.last_uniform_bytes = Some(key);
+        }
 
         if run_bloom {
             // 1. Prefilter: hdr_resolved -> bloom mip 0

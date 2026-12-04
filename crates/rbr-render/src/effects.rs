@@ -125,17 +125,21 @@ pub(crate) struct EffectsRenderer {
     atlas_bg: wgpu::BindGroup,
     _atlas_tex: wgpu::Texture,
     skid_vb: wgpu::Buffer,
-    skid_ib: wgpu::Buffer,
     particle_vb: wgpu::Buffer,
-    particle_ib: wgpu::Buffer,
     precip_vb: wgpu::Buffer,
-    precip_ib: wgpu::Buffer,
+    /// Shared static quad index buffer covering `MAX_SKID_SEGMENTS` (`1600 >= 1200 >= 1024`)
+    /// quads, uploaded once at creation (0 per-frame IB rebuilds/uploads).
+    quad_ib: wgpu::Buffer,
 
     skid_ring: Vec<SkidQuad>,
     skid_cursor: usize,
+    skid_dirty: bool,
+    active_skid_indices: u32,
     wheel_anchors: [Option<SkidAnchor>; 4],
     emit_accum: [f32; 4],
     particles: Vec<Particle>,
+    active_particle_indices: u32,
+    active_precip_indices: u32,
     rng_state: u64,
 
     precip_is_snow: bool,
@@ -144,11 +148,9 @@ pub(crate) struct EffectsRenderer {
     precip_vehicle_vel: Vec3,
 
     skid_verts_scratch: Vec<EffectVertex>,
-    skid_inds_scratch: Vec<u32>,
     particle_verts_scratch: Vec<EffectVertex>,
-    particle_inds_scratch: Vec<u32>,
+    particle_order_scratch: Vec<(usize, f32)>,
     precip_verts_scratch: Vec<EffectVertex>,
-    precip_inds_scratch: Vec<u32>,
 }
 
 impl EffectsRenderer {
@@ -280,22 +282,10 @@ impl EffectsRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let skid_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("skid_ib"),
-            size: (MAX_SKID_SEGMENTS * 6) as u64 * 4,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let particle_vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("particle_vb"),
             size: (MAX_PARTICLES * 4) as u64 * v_size,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let particle_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("particle_ib"),
-            size: (MAX_PARTICLES * 6) as u64 * 4,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let precip_vb = device.create_buffer(&wgpu::BufferDescriptor {
@@ -304,12 +294,25 @@ impl EffectsRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let precip_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("precip_ib"),
-            size: (MAX_PRECIP_PARTICLES * 6) as u64 * 4,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let max_quads = MAX_SKID_SEGMENTS
+            .max(MAX_PARTICLES)
+            .max(MAX_PRECIP_PARTICLES);
+        let mut quad_indices = Vec::with_capacity(max_quads * 6);
+        for q in 0..max_quads as u32 {
+            let b = q * 4;
+            quad_indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let quad_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("effects_shared_quad_ib"),
+            size: (quad_indices.len() * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX,
+            mapped_at_creation: true,
         });
+        quad_ib
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&quad_indices));
+        quad_ib.unmap();
 
         Self {
             skid_pipeline,
@@ -317,27 +320,27 @@ impl EffectsRenderer {
             atlas_bg,
             _atlas_tex: atlas_tex,
             skid_vb,
-            skid_ib,
             particle_vb,
-            particle_ib,
             precip_vb,
-            precip_ib,
+            quad_ib,
             skid_ring: Vec::with_capacity(MAX_SKID_SEGMENTS),
             skid_cursor: 0,
+            skid_dirty: false,
+            active_skid_indices: 0,
             wheel_anchors: [None; 4],
             emit_accum: [0.0; 4],
             particles: Vec::with_capacity(MAX_PARTICLES),
+            active_particle_indices: 0,
+            active_precip_indices: 0,
             rng_state: 0x5EED_CAFE_1234_5678,
             precip_is_snow: false,
             precip_intensity: 0.0,
             precip_time: 0.0,
             precip_vehicle_vel: Vec3::ZERO,
             skid_verts_scratch: Vec::with_capacity(MAX_SKID_SEGMENTS * 4),
-            skid_inds_scratch: Vec::with_capacity(MAX_SKID_SEGMENTS * 6),
             particle_verts_scratch: Vec::with_capacity(MAX_PARTICLES * 4),
-            particle_inds_scratch: Vec::with_capacity(MAX_PARTICLES * 6),
+            particle_order_scratch: Vec::with_capacity(MAX_PARTICLES),
             precip_verts_scratch: Vec::with_capacity(MAX_PRECIP_PARTICLES * 4),
-            precip_inds_scratch: Vec::with_capacity(MAX_PRECIP_PARTICLES * 6),
         }
     }
 
@@ -364,21 +367,35 @@ impl EffectsRenderer {
 
     #[must_use]
     pub(crate) fn active_precip_count(&self) -> usize {
-        self.precip_inds_scratch.len() / 6
+        (self.active_precip_indices as usize) / 6
     }
 
     pub(crate) fn clear(&mut self) {
         self.skid_ring.clear();
         self.skid_cursor = 0;
+        self.skid_dirty = false;
+        self.active_skid_indices = 0;
         self.wheel_anchors = [None; 4];
         self.emit_accum = [0.0; 4];
         self.particles.clear();
+        self.active_particle_indices = 0;
         if !self.precip_time.is_finite() {
             self.precip_time = 0.0;
         }
         if !self.precip_vehicle_vel.is_finite() {
             self.precip_vehicle_vel = Vec3::ZERO;
         }
+    }
+
+    /// Full scene-swap reset preserving GPU pipelines, atlas, and scratch capacities.
+    #[allow(dead_code)]
+    pub(crate) fn reset_for_scene(&mut self, is_snow: bool, intensity: f32) {
+        self.clear();
+        self.set_precipitation(is_snow, intensity);
+        self.precip_time = 0.0;
+        self.precip_vehicle_vel = Vec3::ZERO;
+        self.active_precip_indices = 0;
+        self.rng_state = 0x5EED_CAFE_1234_5678;
     }
 
     /// Breaks continuous skidmark ribbon anchors across a vehicle teleport (Call-for-Help /
@@ -598,6 +615,7 @@ impl EffectsRenderer {
             self.skid_ring[self.skid_cursor] = quad;
             self.skid_cursor = (self.skid_cursor + 1) % MAX_SKID_SEGMENTS;
         }
+        self.skid_dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -753,42 +771,42 @@ impl EffectsRenderer {
 
     /// Uploads current skidmark quads and camera-facing particle billboards to GPU buffers.
     pub(crate) fn upload(&mut self, queue: &wgpu::Queue, camera: &Camera) {
-        self.skid_verts_scratch.clear();
-        self.skid_inds_scratch.clear();
-        // Iterate oldest -> newest across ring wrap so newer skidmarks always blend over older ones.
-        let (tail, head) = if self.skid_ring.len() == MAX_SKID_SEGMENTS && self.skid_cursor > 0 {
-            let split = self.skid_cursor.min(self.skid_ring.len());
-            (&self.skid_ring[split..], &self.skid_ring[..split])
-        } else {
-            (self.skid_ring.as_slice(), &[][..])
-        };
-        for q in tail.iter().chain(head.iter()) {
-            let base = self.skid_verts_scratch.len() as u32;
-            self.skid_verts_scratch.extend_from_slice(&q.v);
-            self.skid_inds_scratch
-                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-        if !self.skid_verts_scratch.is_empty() {
-            queue.write_buffer(&self.skid_vb, 0, bytemuck::cast_slice(&self.skid_verts_scratch));
-            queue.write_buffer(&self.skid_ib, 0, bytemuck::cast_slice(&self.skid_inds_scratch));
+        if self.skid_dirty {
+            self.skid_verts_scratch.clear();
+            // Iterate oldest -> newest across ring wrap so newer skidmarks always blend over older ones.
+            let (tail, head) = if self.skid_ring.len() == MAX_SKID_SEGMENTS && self.skid_cursor > 0 {
+                let split = self.skid_cursor.min(self.skid_ring.len());
+                (&self.skid_ring[split..], &self.skid_ring[..split])
+            } else {
+                (self.skid_ring.as_slice(), &[][..])
+            };
+            for q in tail.iter().chain(head.iter()) {
+                self.skid_verts_scratch.extend_from_slice(&q.v);
+            }
+            self.active_skid_indices = ((self.skid_verts_scratch.len() / 4) * 6) as u32;
+            if !self.skid_verts_scratch.is_empty() {
+                queue.write_buffer(&self.skid_vb, 0, bytemuck::cast_slice(&self.skid_verts_scratch));
+            }
+            self.skid_dirty = false;
         }
 
         self.particle_verts_scratch.clear();
-        self.particle_inds_scratch.clear();
+        self.active_particle_indices = 0;
         if !self.particles.is_empty() {
             let cam_right = camera.right();
             let cam_up = camera.up_vector();
 
             // Back-to-front ordering along view axis keeps translucent dust plumes artifact-free.
-            let mut order: Vec<(usize, f32)> = self
-                .particles
-                .iter()
-                .enumerate()
-                .map(|(idx, p)| (idx, (p.pos - camera.eye).length_squared()))
-                .collect();
-            order.sort_by(|a, b| b.1.total_cmp(&a.1));
+            self.particle_order_scratch.clear();
+            for (idx, p) in self.particles.iter().enumerate() {
+                self.particle_order_scratch
+                    .push((idx, (p.pos - camera.eye).length_squared()));
+            }
+            self.particle_order_scratch
+                .sort_by(|a, b| b.1.total_cmp(&a.1));
 
-            for (idx, _) in order {
+            for i in 0..self.particle_order_scratch.len() {
+                let idx = self.particle_order_scratch[i].0;
                 let p = self.particles[idx];
                 let t = (p.age / p.lifetime).clamp(0.0, 1.0);
                 let size = p.size_start + (p.size_end - p.size_start) * t.sqrt();
@@ -802,7 +820,6 @@ impl EffectsRenderer {
                 }
                 let r = cam_right * half;
                 let u = cam_up * half;
-                let base = self.particle_verts_scratch.len() as u32;
                 let col = [p.color[0], p.color[1], p.color[2], alpha];
                 let params = [p.mode, p.seed];
                 self.particle_verts_scratch.push(EffectVertex {
@@ -829,26 +846,20 @@ impl EffectsRenderer {
                     color: col,
                     params,
                 });
-                self.particle_inds_scratch
-                    .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
+            self.active_particle_indices = ((self.particle_verts_scratch.len() / 4) * 6) as u32;
             if !self.particle_verts_scratch.is_empty() {
                 queue.write_buffer(
                     &self.particle_vb,
                     0,
                     bytemuck::cast_slice(&self.particle_verts_scratch),
                 );
-                queue.write_buffer(
-                    &self.particle_ib,
-                    0,
-                    bytemuck::cast_slice(&self.particle_inds_scratch),
-                );
             }
         }
 
         // Build camera-relative 3D falling rain streaks or swirling snowflakes (`RBR!0x005e2850`).
         self.precip_verts_scratch.clear();
-        self.precip_inds_scratch.clear();
+        self.active_precip_indices = 0;
         if self.precip_intensity > 0.01 {
             let count = ((MAX_PRECIP_PARTICLES as f32) * self.precip_intensity)
                 .round()
@@ -939,7 +950,6 @@ impl EffectsRenderer {
                     (side * half_w, v_dir * half_h)
                 };
 
-                let base = self.precip_verts_scratch.len() as u32;
                 let col = [color[0], color[1], color[2], final_alpha];
                 let params = [mode, h3];
                 self.precip_verts_scratch.push(EffectVertex {
@@ -966,71 +976,59 @@ impl EffectsRenderer {
                     color: col,
                     params,
                 });
-                self.precip_inds_scratch
-                    .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
 
+            self.active_precip_indices = ((self.precip_verts_scratch.len() / 4) * 6) as u32;
             if !self.precip_verts_scratch.is_empty() {
                 queue.write_buffer(
                     &self.precip_vb,
                     0,
                     bytemuck::cast_slice(&self.precip_verts_scratch),
                 );
-                queue.write_buffer(
-                    &self.precip_ib,
-                    0,
-                    bytemuck::cast_slice(&self.precip_inds_scratch),
-                );
             }
         }
-    }
-
-    pub(crate) fn draw_precipitation<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        frame_bg: &'a wgpu::BindGroup,
-    ) {
-        if self.precip_inds_scratch.is_empty() {
-            return;
-        }
-        pass.set_pipeline(&self.particle_pipeline);
-        pass.set_bind_group(0, frame_bg, &[]);
-        pass.set_bind_group(1, &self.atlas_bg, &[]);
-        pass.set_vertex_buffer(0, self.precip_vb.slice(..));
-        pass.set_index_buffer(self.precip_ib.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.precip_inds_scratch.len() as u32, 0, 0..1);
     }
 
     pub(crate) fn draw_skidmarks<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         frame_bg: &'a wgpu::BindGroup,
-    ) {
-        if self.skid_inds_scratch.is_empty() {
-            return;
+    ) -> bool {
+        if self.active_skid_indices == 0 {
+            return false;
         }
         pass.set_pipeline(&self.skid_pipeline);
         pass.set_bind_group(0, frame_bg, &[]);
         pass.set_bind_group(1, &self.atlas_bg, &[]);
         pass.set_vertex_buffer(0, self.skid_vb.slice(..));
-        pass.set_index_buffer(self.skid_ib.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.skid_inds_scratch.len() as u32, 0, 0..1);
+        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.active_skid_indices, 0, 0..1);
+        true
     }
 
-    pub(crate) fn draw_particles<'a>(
+    /// Renders wheel spray particles followed by 3D rain/snow sharing a single pipeline, bind-group,
+    /// and static quad index-buffer setup.
+    pub(crate) fn draw_particles_and_precipitation<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         frame_bg: &'a wgpu::BindGroup,
-    ) {
-        if self.particle_inds_scratch.is_empty() {
-            return;
+    ) -> bool {
+        if self.active_particle_indices == 0 && self.active_precip_indices == 0 {
+            return false;
         }
         pass.set_pipeline(&self.particle_pipeline);
         pass.set_bind_group(0, frame_bg, &[]);
         pass.set_bind_group(1, &self.atlas_bg, &[]);
-        pass.set_vertex_buffer(0, self.particle_vb.slice(..));
-        pass.set_index_buffer(self.particle_ib.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.particle_inds_scratch.len() as u32, 0, 0..1);
+        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint32);
+        if self.active_particle_indices > 0 {
+            pass.set_vertex_buffer(0, self.particle_vb.slice(..));
+            pass.draw_indexed(0..self.active_particle_indices, 0, 0..1);
+        }
+        if self.active_precip_indices > 0 {
+            pass.set_vertex_buffer(0, self.precip_vb.slice(..));
+            pass.draw_indexed(0..self.active_precip_indices, 0, 0..1);
+        }
+        true
     }
 }
 

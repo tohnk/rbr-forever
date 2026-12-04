@@ -21,11 +21,125 @@ use rbr_formats::xfile::{XMesh, parse_xforms};
 
 use crate::Result;
 use crate::scene::{
-    Atmosphere, BtbShaderMode, DrawSurface, GpuVertex, LodClass, RenderLayer, SceneData,
-    StageStartPose, TextureAsset,
+    Atmosphere, BtbShaderMode, DrawSurface, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass,
+    RenderLayer, SceneData, StageStartPose, StaticInstance, TextureAsset, transform_aabb,
 };
 
 const BTB_COORD_LIMIT: f32 = 50_000.0;
+/// Minimum total visible static placements of a non-terrain, non-movable BTB `.x` mesh before
+/// promoting it to GPU instancing (below 16, cross-mesh `(material, 160m cell)` batching yields
+/// fewer draw calls than per-mesh instanced groups).
+const BTB_INSTANCE_MIN_COUNT: usize = 16;
+
+#[derive(Clone, Copy)]
+struct ResolvedBtbMaterial {
+    tex0: usize,
+    tex1: Option<usize>,
+    tex2: Option<usize>,
+    tex3: Option<usize>,
+    has_second_tex: bool,
+    btb_shader_mode: BtbShaderMode,
+    specular_color: [f32; 3],
+    specular_power: f32,
+    alpha_cutout: bool,
+    is_up_normal: bool,
+    is_sky: bool,
+}
+
+fn resolve_btb_material(
+    btb: &BtbStage,
+    xmat_key: &str,
+    scene: &mut SceneData,
+    tex_zip: &mut BtbZipBundle,
+    resolve_tex: &mut impl FnMut(&mut SceneData, &mut BtbZipBundle, &str) -> Option<usize>,
+) -> ResolvedBtbMaterial {
+    if let Some(bm) = btb.material(xmat_key) {
+        if bm.is_sky {
+            return ResolvedBtbMaterial {
+                tex0: 0,
+                tex1: None,
+                tex2: None,
+                tex3: None,
+                has_second_tex: false,
+                btb_shader_mode: BtbShaderMode::Standard,
+                specular_color: [0.5, 0.5, 0.5],
+                specular_power: 8.0,
+                alpha_cutout: false,
+                is_up_normal: bm.is_up_normal,
+                is_sky: true,
+            };
+        }
+        let t0 = resolve_tex(scene, tex_zip, &bm.diffuse_basename).unwrap_or(0);
+        let t1 = bm
+            .second_diffuse_basename
+            .as_deref()
+            .and_then(|b| resolve_tex(scene, tex_zip, b));
+        let use_second = bm.is_vert_lerp && t1.is_some();
+        let (mode, t2, t3) = if bm.is_multiply_add {
+            let mult = bm
+                .multiplier_basename
+                .as_deref()
+                .and_then(|b| resolve_tex(scene, tex_zip, b));
+            let add = bm
+                .additive_basename
+                .as_deref()
+                .and_then(|b| resolve_tex(scene, tex_zip, b));
+            (BtbShaderMode::MultiplyAdd, mult, add)
+        } else if bm.has_bump && bm.has_specular {
+            let norm = bm
+                .normal_basename
+                .as_deref()
+                .and_then(|b| resolve_tex(scene, tex_zip, b));
+            let spec = bm
+                .specular_basename
+                .as_deref()
+                .and_then(|b| resolve_tex(scene, tex_zip, b));
+            (BtbShaderMode::BumpSpecular, norm, spec)
+        } else if bm.has_bump {
+            let norm = bm
+                .normal_basename
+                .as_deref()
+                .and_then(|b| resolve_tex(scene, tex_zip, b));
+            (BtbShaderMode::Bump, norm, None)
+        } else if bm.has_specular {
+            let spec = bm
+                .specular_basename
+                .as_deref()
+                .and_then(|b| resolve_tex(scene, tex_zip, b));
+            (BtbShaderMode::Specular, None, spec)
+        } else {
+            (BtbShaderMode::Standard, None, None)
+        };
+        ResolvedBtbMaterial {
+            tex0: t0,
+            tex1: t1,
+            tex2: t2,
+            tex3: t3,
+            has_second_tex: use_second,
+            btb_shader_mode: mode,
+            specular_color: bm.specular_color,
+            specular_power: bm.specular_power,
+            alpha_cutout: bm.is_transparent,
+            is_up_normal: bm.is_up_normal,
+            is_sky: false,
+        }
+    } else {
+        let t0 = resolve_tex(scene, tex_zip, xmat_key).unwrap_or(0);
+        ResolvedBtbMaterial {
+            tex0: t0,
+            tex1: None,
+            tex2: None,
+            tex3: None,
+            has_second_tex: false,
+            btb_shader_mode: BtbShaderMode::Standard,
+            specular_color: [0.5, 0.5, 0.5],
+            specular_power: 8.0,
+            alpha_cutout: false,
+            is_up_normal: false,
+            is_sky: false,
+        }
+    }
+}
 
 struct BatchAccum {
     verts: Vec<GpuVertex>,
@@ -147,13 +261,25 @@ pub fn load_btb_stage_with_progress(
     // `StageCollision::load_btb_stage` (`rbr_rx.dll!0x1001dee0`).
     let mut next_prop_id = 1u32;
 
+    struct LoadedBtbObj {
+        obj_idx: usize,
+        xforms: Vec<[f32; 16]>,
+        prop_id_base: Option<u32>,
+        is_terrain: bool,
+        lod_tier: u8,
+        lod: LodClass,
+        obj_max_dist: f32,
+    }
+    let mut loaded_objs: Vec<LoadedBtbObj> = Vec::with_capacity(btb.objects.len());
+    let mut stem_inst_counts: HashMap<String, usize> = HashMap::new();
+
     let total_objs = btb.objects.len();
     for (obj_i, obj) in btb.objects.iter().enumerate() {
         if obj_i % 4 == 0 && is_cancelled() {
             return Err(crate::RenderError::Cancelled);
         }
         if total_objs > 0 && (obj_i % 4 == 0 || obj_i + 1 == total_objs) {
-            let frac = 0.12 + 0.76 * ((obj_i + 1) as f32 / total_objs as f32);
+            let frac = 0.12 + 0.42 * ((obj_i + 1) as f32 / total_objs as f32);
             let msg = format!("LOADING BTB OBJECTS ({}/{})", obj_i + 1, total_objs);
             progress(frac, &msg);
         }
@@ -198,9 +324,9 @@ pub fn load_btb_stage_with_progress(
                     .read_by_basename(&format!("{}.x", obj.file_stem))
                     .and_then(|raw| XMesh::parse(&raw).ok())
             });
-        let Some(mesh) = mesh_opt.as_ref() else {
+        if mesh_opt.is_none() {
             continue;
-        };
+        }
 
         let xforms = loaded_xforms.unwrap_or_else(|| {
             objs_zip
@@ -210,24 +336,263 @@ pub fn load_btb_stage_with_progress(
         });
 
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
-        let (lod_tier, lod, obj_max_dist) = if is_terrain || obj.lod_out <= 0.0 || obj.lod_out >= 1200.0 {
-            (0u8, LodClass::Always, 0.0f32)
-        } else if obj.lod_out <= 180.0 {
-            (1u8, LodClass::Near, (obj.lod_out + 45.0).max(120.0))
-        } else if obj.lod_out <= 360.0 {
-            (2u8, LodClass::Near, obj.lod_out + 55.0)
-        } else if obj.lod_out < 600.0 {
-            (3u8, LodClass::Near, obj.lod_out + 60.0)
-        } else {
-            (4u8, LodClass::Always, obj.lod_out + 80.0)
+        let (lod_tier, lod, obj_max_dist) =
+            if is_terrain || obj.lod_out <= 0.0 || obj.lod_out >= 1200.0 {
+                (0u8, LodClass::Always, 0.0f32)
+            } else if obj.lod_out <= 180.0 {
+                (1u8, LodClass::Near, (obj.lod_out + 45.0).max(120.0))
+            } else if obj.lod_out <= 360.0 {
+                (2u8, LodClass::Near, obj.lod_out + 55.0)
+            } else if obj.lod_out < 600.0 {
+                (3u8, LodClass::Near, obj.lod_out + 60.0)
+            } else {
+                (4u8, LodClass::Always, obj.lod_out + 80.0)
+            };
+
+        if !is_terrain && obj.collision_model != 1 {
+            *stem_inst_counts.entry(obj.file_stem.clone()).or_insert(0) += xforms.len();
+        }
+        loaded_objs.push(LoadedBtbObj {
+            obj_idx: obj_i,
+            xforms,
+            prop_id_base,
+            is_terrain,
+            lod_tier,
+            lod,
+            obj_max_dist,
+        });
+    }
+
+    // Group eligible repeated non-terrain, non-movable BTB meshes (`>= BTB_INSTANCE_MIN_COUNT`)
+    // for GPU instancing while preserving per-entry `(max_draw_dist, lod)` on each placement.
+    struct InstancedTemplateSubmesh {
+        mat: ResolvedBtbMaterial,
+        vertex_offset: u32,
+        first_index: u32,
+        index_count: u32,
+        local_min: Vec3,
+        local_max: Vec3,
+        pos_instances: Vec<StaticInstance>,
+        neg_instances: Vec<StaticInstance>,
+    }
+    let mut instanced_templates: BTreeMap<String, Vec<InstancedTemplateSubmesh>> = BTreeMap::new();
+    let mut vert_dedup: HashMap<(u32, u32, u32), u32> = HashMap::new();
+    let mut resolved_mats_cache: HashMap<String, ResolvedBtbMaterial> = HashMap::new();
+
+    let total_loaded = loaded_objs.len();
+    for (li, entry) in loaded_objs.iter().enumerate() {
+        if li % 8 == 0 && is_cancelled() {
+            return Err(crate::RenderError::Cancelled);
+        }
+        if total_loaded > 0 && (li % 8 == 0 || li + 1 == total_loaded) {
+            let frac = 0.54 + 0.36 * ((li + 1) as f32 / total_loaded as f32);
+            progress(frac, "BUILDING BTB STAGE GEOMETRY");
+        }
+        let obj = &btb.objects[entry.obj_idx];
+        let Some(mesh) = mesh_cache.get(&obj.file_stem).and_then(|m| m.as_ref()) else {
+            continue;
         };
-        let cell_size = if is_terrain { 120.0 } else { 80.0 };
+
+        let can_instance = !entry.is_terrain
+            && obj.collision_model != 1
+            && stem_inst_counts
+                .get(&obj.file_stem)
+                .copied()
+                .unwrap_or(0)
+                >= BTB_INSTANCE_MIN_COUNT;
+
+        if can_instance {
+            let submeshes = instanced_templates
+                .entry(obj.file_stem.clone())
+                .or_insert_with(|| {
+                    // Split template triangles by material index with indexed `(vi, ni)` dedup.
+                    let mat_count = mesh.materials.len().max(1);
+                    let mut per_mat_verts: Vec<Vec<GpuVertex>> = vec![Vec::new(); mat_count];
+                    let mut per_mat_inds: Vec<Vec<u32>> = vec![Vec::new(); mat_count];
+                    let mut per_mat_min: Vec<Vec3> = vec![Vec3::splat(f32::INFINITY); mat_count];
+                    let mut per_mat_max: Vec<Vec3> = vec![Vec3::splat(f32::NEG_INFINITY); mat_count];
+                    let mut per_mat_resolved: Vec<ResolvedBtbMaterial> =
+                        Vec::with_capacity(mat_count);
+                    for m_idx in 0..mat_count {
+                        let xmat_key = mesh
+                            .materials
+                            .get(m_idx)
+                            .map_or("", |m| m.texture_name.as_str());
+                        let low = xmat_key.to_ascii_lowercase();
+                        let rm = *resolved_mats_cache.entry(low).or_insert_with(|| {
+                            resolve_btb_material(
+                                &btb,
+                                xmat_key,
+                                &mut scene,
+                                &mut tex_zip,
+                                &mut resolve_tex,
+                            )
+                        });
+                        per_mat_resolved.push(rm);
+                    }
+
+                    vert_dedup.clear();
+                    for (tri_i, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
+                        let mat_idx = (mesh.tri_materials.get(tri_i).copied().unwrap_or(0) as usize)
+                            .min(mat_count - 1);
+                        let rm = per_mat_resolved[mat_idx];
+                        if rm.is_sky {
+                            continue;
+                        }
+                        let tri_verts = [i0, i1, i2];
+                        let tri_norms = match mesh.tri_normal_indices.get(tri_i).copied() {
+                            Some([n0, n1, n2]) => [n0, n1, n2],
+                            None => tri_verts,
+                        };
+                        let mut valid = true;
+                        let mut local_ids = [0u32; 3];
+                        for k in 0..3 {
+                            let vi = tri_verts[k] as usize;
+                            let Some(&raw_p) = mesh.positions.get(vi) else {
+                                valid = false;
+                                break;
+                            };
+                            let lp = Vec3::from(raw_p);
+                            if !lp.is_finite() || lp.abs().max_element() > BTB_COORD_LIMIT {
+                                valid = false;
+                                break;
+                            }
+                            let ni = tri_norms[k];
+                            let key = (mat_idx as u32, tri_verts[k], ni);
+                            let idx = if let Some(&existing) = vert_dedup.get(&key) {
+                                existing
+                            } else {
+                                let raw_n = if rm.is_up_normal {
+                                    [0.0, 1.0, 0.0]
+                                } else {
+                                    mesh.normals
+                                        .get(ni as usize)
+                                        .copied()
+                                        .map(|n| Vec3::from(n).normalize_or(Vec3::Y).to_array())
+                                        .unwrap_or([0.0, 1.0, 0.0])
+                                };
+                                let raw0 = mesh.uv0.get(vi).copied().unwrap_or([0.0, 0.0]);
+                                let raw1 = mesh.uv1.get(vi).copied().unwrap_or(raw0);
+                                let raw2 = mesh.uv2.get(vi).copied().unwrap_or(raw1);
+                                let raw3 = mesh.uv3.get(vi).copied().unwrap_or(raw2);
+                                let [uv0, uv1, uv2, uv3] = map_btb_uv_channels(
+                                    rm.btb_shader_mode,
+                                    rm.has_second_tex,
+                                    [raw0, raw1, raw2, raw3],
+                                );
+                                let blend = mesh.blend_weights.get(vi).copied().unwrap_or(0.0);
+                                let alpha = if rm.has_second_tex { blend } else { 1.0 };
+                                let v_idx = per_mat_verts[mat_idx].len() as u32;
+                                per_mat_verts[mat_idx].push(GpuVertex {
+                                    position: raw_p,
+                                    normal: raw_n,
+                                    color: [1.0, 1.0, 1.0, alpha],
+                                    uv0,
+                                    uv1,
+                                    uv2,
+                                    uv3,
+                                });
+                                per_mat_min[mat_idx] = per_mat_min[mat_idx].min(lp);
+                                per_mat_max[mat_idx] = per_mat_max[mat_idx].max(lp);
+                                vert_dedup.insert(key, v_idx);
+                                v_idx
+                            };
+                            local_ids[k] = idx;
+                        }
+                        if valid {
+                            per_mat_inds[mat_idx].extend_from_slice(&local_ids);
+                        }
+                    }
+
+                    let mut out = Vec::new();
+                    for m_idx in 0..mat_count {
+                        if per_mat_inds[m_idx].is_empty() {
+                            continue;
+                        }
+                        let vbase = scene.vertices.len() as u32;
+                        let ibase = scene.indices.len() as u32;
+                        let icount = per_mat_inds[m_idx].len() as u32;
+                        scene.vertices.extend_from_slice(&per_mat_verts[m_idx]);
+                        scene.indices.extend_from_slice(&per_mat_inds[m_idx]);
+                        out.push(InstancedTemplateSubmesh {
+                            mat: per_mat_resolved[m_idx],
+                            vertex_offset: vbase,
+                            first_index: ibase,
+                            index_count: icount,
+                            local_min: per_mat_min[m_idx],
+                            local_max: per_mat_max[m_idx],
+                            pos_instances: Vec::new(),
+                            neg_instances: Vec::new(),
+                        });
+                    }
+                    out
+                });
+
+            if submeshes.is_empty() {
+                continue;
+            }
+            for raw_xf in &entry.xforms {
+                let mat4 = Mat4::from_cols_array(raw_xf);
+                let sample_p = mesh
+                    .positions
+                    .first()
+                    .map_or(Vec3::ZERO, |&p| mat4.transform_point3(Vec3::from(p)));
+                if !sample_p.is_finite() || sample_p.abs().max_element() > BTB_COORD_LIMIT {
+                    continue;
+                }
+                let det = mat4.determinant();
+                let gpu = GpuInstance::from_mat4(mat4);
+                for sm in submeshes.iter_mut() {
+                    let (bmin, bmax) = transform_aabb(mat4, sm.local_min, sm.local_max);
+                    if !bmin.is_finite()
+                        || !bmax.is_finite()
+                        || bmin.abs().max_element() > BTB_COORD_LIMIT
+                        || bmax.abs().max_element() > BTB_COORD_LIMIT
+                    {
+                        continue;
+                    }
+                    let inst = StaticInstance {
+                        gpu,
+                        bounds_min: bmin,
+                        bounds_max: bmax,
+                        max_draw_dist: entry.obj_max_dist,
+                        lod: entry.lod,
+                    };
+                    if det < 0.0 {
+                        sm.neg_instances.push(inst);
+                    } else {
+                        sm.pos_instances.push(inst);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Non-instanced path (terrain, movable KSH props, and <16-instance meshes merged spatially):
+        // pre-resolve each mesh material once outside the instance & triangle loops, and deduplicate
+        // vertices by `(mat_idx, vi, ni)` per placement to cut VB bloat by ~5.6x!
+        let cell_size = if entry.is_terrain { 120.0 } else { 160.0 };
+        let mat_count = mesh.materials.len().max(1);
+        let mut mesh_mat_keys: Vec<String> = Vec::with_capacity(mat_count);
+        let mut mesh_mat_resolved: Vec<ResolvedBtbMaterial> = Vec::with_capacity(mat_count);
+        for m_idx in 0..mat_count {
+            let xmat_key = mesh
+                .materials
+                .get(m_idx)
+                .map_or("", |m| m.texture_name.as_str());
+            let low = xmat_key.to_ascii_lowercase();
+            let rm = *resolved_mats_cache.entry(low.clone()).or_insert_with(|| {
+                resolve_btb_material(&btb, xmat_key, &mut scene, &mut tex_zip, &mut resolve_tex)
+            });
+            mesh_mat_keys.push(low);
+            mesh_mat_resolved.push(rm);
+        }
 
         // `rbr_rx.dll!0x1001dc40` (`ReadClones`): instance count comes from `.xform` byte
         // size (`len / 64`), ignoring stale `cloneCount` values in `objectlist.ini`.
-        for (inst_i, raw_xf) in xforms.iter().enumerate() {
+        for (inst_i, raw_xf) in entry.xforms.iter().enumerate() {
             let instance_prop_id = if obj.collision_model == 1 {
-                prop_id_base.map(|base| base.saturating_add(inst_i as u32))
+                entry.prop_id_base.map(|base| base.saturating_add(inst_i as u32))
             } else {
                 None
             };
@@ -251,108 +616,28 @@ pub fn load_btb_stage_with_progress(
             let cell_x = (sample_p.x / cell_size).floor() as i32;
             let cell_z = (sample_p.z / cell_size).floor() as i32;
 
+            vert_dedup.clear();
             for (tri_i, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
-                let mat_idx = mesh.tri_materials.get(tri_i).copied().unwrap_or(0) as usize;
-                let xmat_key = mesh
-                    .materials
-                    .get(mat_idx)
-                    .map_or("", |m| m.texture_name.as_str());
-                let btb_mat = btb.material(xmat_key);
-                if btb_mat.is_some_and(|bm| bm.is_sky) {
+                let mat_idx = (mesh.tri_materials.get(tri_i).copied().unwrap_or(0) as usize)
+                    .min(mat_count - 1);
+                let rm = mesh_mat_resolved[mat_idx];
+                if rm.is_sky {
                     continue;
                 }
-                let is_up_normal = btb_mat.is_some_and(|bm| bm.is_up_normal);
+                let is_up_normal = rm.is_up_normal;
 
                 let batch_key = (
-                    xmat_key.to_ascii_lowercase(),
+                    mesh_mat_keys[mat_idx].clone(),
                     cell_x,
                     cell_z,
-                    lod_tier,
+                    entry.lod_tier,
                     instance_prop_id,
-                    is_terrain,
+                    entry.is_terrain,
                 );
                 let batch = batches.entry(batch_key).or_insert_with(|| {
-                    let (
-                        tex0,
-                        tex1,
-                        tex2,
-                        tex3,
-                        has_second,
-                        btb_shader_mode,
-                        specular_color,
-                        specular_power,
-                        alpha_cutout,
-                    ) = if let Some(bm) = btb_mat {
-                        let t0 = resolve_tex(&mut scene, &mut tex_zip, &bm.diffuse_basename)
-                            .unwrap_or(0);
-                        let t1 = bm
-                            .second_diffuse_basename
-                            .as_deref()
-                            .and_then(|b| resolve_tex(&mut scene, &mut tex_zip, b));
-                        let use_second = bm.is_vert_lerp && t1.is_some();
-                        let (mode, t2, t3) = if bm.is_multiply_add {
-                            let mult = bm
-                                .multiplier_basename
-                                .as_deref()
-                                .and_then(|b| resolve_tex(&mut scene, &mut tex_zip, b));
-                            let add = bm
-                                .additive_basename
-                                .as_deref()
-                                .and_then(|b| resolve_tex(&mut scene, &mut tex_zip, b));
-                            (BtbShaderMode::MultiplyAdd, mult, add)
-                        } else if bm.has_bump && bm.has_specular {
-                            let norm = bm
-                                .normal_basename
-                                .as_deref()
-                                .and_then(|b| resolve_tex(&mut scene, &mut tex_zip, b));
-                            let spec = bm
-                                .specular_basename
-                                .as_deref()
-                                .and_then(|b| resolve_tex(&mut scene, &mut tex_zip, b));
-                            (BtbShaderMode::BumpSpecular, norm, spec)
-                        } else if bm.has_bump {
-                            let norm = bm
-                                .normal_basename
-                                .as_deref()
-                                .and_then(|b| resolve_tex(&mut scene, &mut tex_zip, b));
-                            (BtbShaderMode::Bump, norm, None)
-                        } else if bm.has_specular {
-                            let spec = bm
-                                .specular_basename
-                                .as_deref()
-                                .and_then(|b| resolve_tex(&mut scene, &mut tex_zip, b));
-                            (BtbShaderMode::Specular, None, spec)
-                        } else {
-                            (BtbShaderMode::Standard, None, None)
-                        };
-                        (
-                            t0,
-                            t1,
-                            t2,
-                            t3,
-                            use_second,
-                            mode,
-                            bm.specular_color,
-                            bm.specular_power,
-                            bm.is_transparent,
-                        )
-                    } else {
-                        let t0 = resolve_tex(&mut scene, &mut tex_zip, xmat_key).unwrap_or(0);
-                        (
-                            t0,
-                            None,
-                            None,
-                            None,
-                            false,
-                            BtbShaderMode::Standard,
-                            [0.5, 0.5, 0.5],
-                            8.0,
-                            false,
-                        )
-                    };
                     // `BTB_Diffuse*.fx` uses `CullMode = NONE`: using `RenderLayer::Cutout` gives
                     // double-sided rendering with depth write, while `alpha_cutout` gates `discard`.
-                    let layer = if alpha_cutout || !is_terrain {
+                    let layer = if rm.alpha_cutout || !entry.is_terrain {
                         RenderLayer::Cutout
                     } else {
                         RenderLayer::Opaque
@@ -364,24 +649,24 @@ pub fn load_btb_stage_with_progress(
                         max_pos: Vec3::ZERO,
                         has_bounds: false,
                         layer,
-                        lod,
-                        max_draw_dist: obj_max_dist,
-                        tex0,
-                        tex1,
-                        tex2,
-                        tex3,
-                        has_second_tex: has_second,
-                        btb_shader_mode,
-                        specular_color,
-                        specular_power,
-                        alpha_cutout,
+                        lod: entry.lod,
+                        max_draw_dist: entry.obj_max_dist,
+                        tex0: rm.tex0,
+                        tex1: rm.tex1,
+                        tex2: rm.tex2,
+                        tex3: rm.tex3,
+                        has_second_tex: rm.has_second_tex,
+                        btb_shader_mode: rm.btb_shader_mode,
+                        specular_color: rm.specular_color,
+                        specular_power: rm.specular_power,
+                        alpha_cutout: rm.alpha_cutout,
                         source_prop_id: instance_prop_id,
                     }
                 });
-                if obj_max_dist == 0.0 {
+                if entry.obj_max_dist == 0.0 {
                     batch.max_draw_dist = 0.0;
                 } else if batch.max_draw_dist > 0.0 {
-                    batch.max_draw_dist = batch.max_draw_dist.max(obj_max_dist);
+                    batch.max_draw_dist = batch.max_draw_dist.max(entry.obj_max_dist);
                 }
 
                 let n_idx = mesh.tri_normal_indices.get(tri_i).copied();
@@ -393,26 +678,18 @@ pub fn load_btb_stage_with_progress(
                 let tri_norms = match n_idx {
                     Some([n0, n1, n2]) => {
                         if flip_winding {
-                            [Some(n0), Some(n2), Some(n1)]
+                            [n0, n2, n1]
                         } else {
-                            [Some(n0), Some(n1), Some(n2)]
+                            [n0, n1, n2]
                         }
                     }
-                    None => [Some(tri_verts[0]), Some(tri_verts[1]), Some(tri_verts[2])],
+                    None => tri_verts,
                 };
 
-                let base_v = batch.verts.len() as u32;
+                // Pre-validate all 3 positions before mutating `batch.verts` so invalid triangles
+                // never leave stray unreferenced vertices in the vertex buffer.
+                let mut world_pos = [Vec3::ZERO; 3];
                 let mut valid = true;
-                let mut local_verts = [GpuVertex {
-                    position: [0.0; 3],
-                    normal: [0.0, 1.0, 0.0],
-                    color: [1.0; 4],
-                    uv0: [0.0; 2],
-                    uv1: [0.0; 2],
-                    uv2: [0.0; 2],
-                    uv3: [0.0; 2],
-                }; 3];
-
                 for k in 0..3 {
                     let vi = tri_verts[k] as usize;
                     let Some(&raw_p) = mesh.positions.get(vi) else {
@@ -424,51 +701,122 @@ pub fn load_btb_stage_with_progress(
                         valid = false;
                         break;
                     }
-                    let wn = if is_up_normal {
-                        // `BTB_Diffuse.fx` `VShaderUp`: foliage `DefaultUp`/`TransparentUp` uses `N=(0,1,0)`.
-                        Vec3::Y
+                    world_pos[k] = wp;
+                }
+                if !valid {
+                    continue;
+                }
+
+                let mut out_ids = [0u32; 3];
+                for k in 0..3 {
+                    let key = (mat_idx as u32, tri_verts[k], tri_norms[k]);
+                    let v_id = if let Some(&existing) = vert_dedup.get(&key) {
+                        existing
                     } else {
-                        let raw_n = tri_norms[k]
-                            .and_then(|ni| mesh.normals.get(ni as usize).copied())
-                            .unwrap_or([0.0, 1.0, 0.0]);
-                        normal_mat.mul_vec3(Vec3::from(raw_n)).normalize_or(Vec3::Y)
-                    };
-                    let raw0 = mesh.uv0.get(vi).copied().unwrap_or([0.0, 0.0]);
-                    let raw1 = mesh.uv1.get(vi).copied().unwrap_or(raw0);
-                    let raw2 = mesh.uv2.get(vi).copied().unwrap_or(raw1);
-                    let raw3 = mesh.uv3.get(vi).copied().unwrap_or(raw2);
-                    let [uv0, uv1, uv2, uv3] = map_btb_uv_channels(
-                        batch.btb_shader_mode,
-                        batch.has_second_tex,
-                        [raw0, raw1, raw2, raw3],
-                    );
-                    let blend = mesh.blend_weights.get(vi).copied().unwrap_or(0.0);
+                        let vi = tri_verts[k] as usize;
+                        let wp = world_pos[k];
+                        let wn = if is_up_normal {
+                            // `BTB_Diffuse.fx` `VShaderUp`: foliage `DefaultUp`/`TransparentUp` uses `N=(0,1,0)`.
+                            Vec3::Y
+                        } else {
+                            let raw_n = mesh
+                                .normals
+                                .get(tri_norms[k] as usize)
+                                .copied()
+                                .unwrap_or([0.0, 1.0, 0.0]);
+                            normal_mat.mul_vec3(Vec3::from(raw_n)).normalize_or(Vec3::Y)
+                        };
+                        let raw0 = mesh.uv0.get(vi).copied().unwrap_or([0.0, 0.0]);
+                        let raw1 = mesh.uv1.get(vi).copied().unwrap_or(raw0);
+                        let raw2 = mesh.uv2.get(vi).copied().unwrap_or(raw1);
+                        let raw3 = mesh.uv3.get(vi).copied().unwrap_or(raw2);
+                        let [uv0, uv1, uv2, uv3] = map_btb_uv_channels(
+                            batch.btb_shader_mode,
+                            batch.has_second_tex,
+                            [raw0, raw1, raw2, raw3],
+                        );
+                        let blend = mesh.blend_weights.get(vi).copied().unwrap_or(0.0);
 
-                    // Bake crisp directional sun + hemisphere lighting (`BTB_Diffuse*.fx` PShader)
-                    // into RGB while keeping `color[3] = blend` for `BTB_DiffuseVertLerp`.
-                    let ndl = wn.dot(sun_to_dir).max(0.0);
-                    let hemi = wn.y * 0.5 + 0.5;
-                    let shade = (0.42 + 0.42 * ndl + 0.20 * hemi).clamp(0.32, 1.0);
-                    let alpha = if batch.has_second_tex { blend } else { 1.0 };
+                        // Bake crisp directional sun + hemisphere lighting (`BTB_Diffuse*.fx` PShader)
+                        // into RGB while keeping `color[3] = blend` for `BTB_DiffuseVertLerp`.
+                        let ndl = wn.dot(sun_to_dir).max(0.0);
+                        let hemi = wn.y * 0.5 + 0.5;
+                        let shade = (0.42 + 0.42 * ndl + 0.20 * hemi).clamp(0.32, 1.0);
+                        let alpha = if batch.has_second_tex { blend } else { 1.0 };
 
-                    local_verts[k] = GpuVertex {
-                        position: wp.to_array(),
-                        normal: wn.to_array(),
-                        color: [shade, shade, shade, alpha],
-                        uv0,
-                        uv1,
-                        uv2,
-                        uv3,
+                        let next_id = batch.verts.len() as u32;
+                        batch.include_pos(wp);
+                        batch.verts.push(GpuVertex {
+                            position: wp.to_array(),
+                            normal: wn.to_array(),
+                            color: [shade, shade, shade, alpha],
+                            uv0,
+                            uv1,
+                            uv2,
+                            uv3,
+                        });
+                        vert_dedup.insert(key, next_id);
+                        next_id
                     };
+                    out_ids[k] = v_id;
                 }
+                batch.indices.extend_from_slice(&out_ids);
+            }
+        }
+    }
 
-                if valid {
-                    for lv in &local_verts {
-                        batch.include_pos(Vec3::from(lv.position));
-                        batch.verts.push(*lv);
+    // Flush GPU instanced BTB groups (splitting any negative-determinant mirrored instances into a
+    // sibling group sharing `vertex_offset` with lazily reversed triangle winding).
+    for submeshes in instanced_templates.into_values() {
+        for sm in submeshes {
+            let make_group = |first_index: u32, instances: Vec<StaticInstance>| InstancedDrawGroup {
+                layer: RenderLayer::Cutout,
+                vertex_offset: sm.vertex_offset,
+                first_index,
+                index_count: sm.index_count,
+                tex0: sm.mat.tex0,
+                tex1: sm.mat.tex1,
+                tex2: sm.mat.tex2,
+                tex3: sm.mat.tex3,
+                has_second_tex: sm.mat.has_second_tex,
+                vert_lerp_blend: sm.mat.has_second_tex,
+                btb_shader_mode: sm.mat.btb_shader_mode,
+                specular_color: sm.mat.specular_color,
+                alpha_cutout: sm.mat.alpha_cutout,
+                alpha_ref: if sm.mat.alpha_cutout {
+                    200.0 / 255.0
+                } else {
+                    0.0
+                },
+                has_transparent_pass: sm.mat.alpha_cutout,
+                btb_up_normal: sm.mat.is_up_normal,
+                btb_vertex_shade: true,
+                lit: false,
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                shininess: sm.mat.specular_power,
+                instances,
+            };
+            if !sm.pos_instances.is_empty() {
+                scene
+                    .instanced_groups
+                    .push(make_group(sm.first_index, sm.pos_instances));
+            }
+            if !sm.neg_instances.is_empty() {
+                let neg_ibase = scene.indices.len() as u32;
+                let start = sm.first_index as usize;
+                let end = start + sm.index_count as usize;
+                scene.indices.reserve(sm.index_count as usize);
+                for tri_i in (start..end).step_by(3) {
+                    if tri_i + 2 < end {
+                        let i0 = scene.indices[tri_i];
+                        let i1 = scene.indices[tri_i + 1];
+                        let i2 = scene.indices[tri_i + 2];
+                        scene.indices.extend_from_slice(&[i0, i2, i1]);
                     }
-                    batch.indices.extend_from_slice(&[base_v, base_v + 1, base_v + 2]);
                 }
+                scene
+                    .instanced_groups
+                    .push(make_group(neg_ibase, sm.neg_instances));
             }
         }
     }

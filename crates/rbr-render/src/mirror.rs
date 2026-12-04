@@ -170,6 +170,7 @@ pub(crate) struct RearviewMirrorRenderer {
     overlay_pipeline: wgpu::RenderPipeline,
     overlay_bind_group: wgpu::BindGroup,
     overlay_rect_buf: wgpu::Buffer,
+    last_overlay_uniform: Option<[u8; 32]>,
     encode_srgb: bool,
 }
 
@@ -375,6 +376,7 @@ impl RearviewMirrorRenderer {
             overlay_pipeline,
             overlay_bind_group,
             overlay_rect_buf,
+            last_overlay_uniform: None,
             encode_srgb: !color_format.is_srgb(),
         }
     }
@@ -399,7 +401,7 @@ pub fn virtual_mirror_rect(sw: f32, sh: f32, hud_scale: f32) -> [f32; 4] {
 impl RearviewMirrorRenderer {
     /// Draws the top-center virtual interior rearview mirror bezel over `target_view`.
     pub(crate) fn render_overlay(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
@@ -419,7 +421,13 @@ impl RearviewMirrorRenderer {
             rect_ndc: [x0, y_bot, x1, y_top],
             params: [1.0, if self.encode_srgb { 1.0 } else { 0.0 }, 0.0, 0.0],
         };
-        queue.write_buffer(&self.overlay_rect_buf, 0, bytemuck::bytes_of(&u));
+        let bytes = bytemuck::bytes_of(&u);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(bytes);
+        if self.last_overlay_uniform != Some(key) {
+            queue.write_buffer(&self.overlay_rect_buf, 0, bytes);
+            self.last_overlay_uniform = Some(key);
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("rbr_virtual_mirror_overlay_pass"),

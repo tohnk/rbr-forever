@@ -924,7 +924,6 @@ pub(crate) struct LiveWorldRenderer {
     prop_ib: wgpu::Buffer,
     prop_draw_bg: wgpu::BindGroup,
     prop_verts_cpu: Vec<GpuVertex>,
-    prop_indices_cpu: Vec<u32>,
     active_prop_indices: u32,
 
     // 3D Stage-Start Digital Clock (`Textures/start_clock_digits.dds`, 8 quads = 32 verts / 48 inds)
@@ -934,6 +933,7 @@ pub(crate) struct LiveWorldRenderer {
     clock_tex_bg: wgpu::BindGroup,
     clock_verts_cpu: Vec<GpuVertex>,
     clock_active: bool,
+    last_clock_key: Option<([u32; 16], StartClockDisplayState)>,
     clock_shipped_dds_loaded: bool,
 
     // Emissive car & start-clock light flares rendered with additive blending
@@ -968,10 +968,9 @@ pub(crate) fn headlight_flare_damage_scale(
     } else {
         0.0
     };
-    let part = flare.car_part.to_ascii_lowercase();
-    let dmg = if part.contains("_lf") {
+    let dmg = if contains_ascii_ci(flare.car_part.as_bytes(), b"_lf") {
         dmg_l
-    } else if part.contains("_rf") {
+    } else if contains_ascii_ci(flare.car_part.as_bytes(), b"_rf") {
         dmg_r
     } else if flare.pos[0] > 0.05 {
         dmg_l
@@ -981,6 +980,16 @@ pub(crate) fn headlight_flare_damage_scale(
         0.5 * (dmg_l + dmg_r)
     };
     (1.0 - dmg).clamp(0.0, 1.0)
+}
+
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
 impl LiveWorldRenderer {
@@ -1006,12 +1015,25 @@ impl LiveWorldRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mut static_prop_idx = Vec::with_capacity(MAX_DYNAMIC_PROP_BOXES * INDICES_PER_BOX);
+        for box_i in 0..MAX_DYNAMIC_PROP_BOXES as u32 {
+            let box_base = box_i * VERTS_PER_BOX as u32;
+            for face_i in 0..6u32 {
+                let fb = box_base + face_i * 4;
+                static_prop_idx.extend_from_slice(&[fb, fb + 1, fb + 2, fb, fb + 2, fb + 3]);
+            }
+        }
         let prop_ib = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live_world_prop_ib"),
-            size: (MAX_DYNAMIC_PROP_BOXES * INDICES_PER_BOX * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+            size: (static_prop_idx.len() * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX,
+            mapped_at_creation: true,
         });
+        prop_ib
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&static_prop_idx));
+        prop_ib.unmap();
 
         let make_draw_bg = |label: &str, bytes: &[u8]| -> wgpu::BindGroup {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1214,7 +1236,6 @@ impl LiveWorldRenderer {
             prop_ib,
             prop_draw_bg,
             prop_verts_cpu: Vec::with_capacity(MAX_DYNAMIC_PROP_BOXES * VERTS_PER_BOX),
-            prop_indices_cpu: Vec::with_capacity(MAX_DYNAMIC_PROP_BOXES * INDICES_PER_BOX),
             active_prop_indices: 0,
             clock_vb,
             clock_ib,
@@ -1222,6 +1243,7 @@ impl LiveWorldRenderer {
             clock_tex_bg,
             clock_verts_cpu: Vec::with_capacity(START_CLOCK_DIGITS * 4),
             clock_active: false,
+            last_clock_key: None,
             clock_shipped_dds_loaded,
             flare_pipeline,
             flare_vb,
@@ -1241,11 +1263,16 @@ impl LiveWorldRenderer {
         clock_matrix: Option<Mat4>,
         state: StartClockDisplayState,
     ) {
-        self.clock_verts_cpu.clear();
         let Some(mat) = clock_matrix.filter(|_| state.active) else {
             self.clock_active = false;
+            self.last_clock_key = None;
             return;
         };
+        let key = (mat.to_cols_array().map(f32::to_bits), state);
+        if self.clock_active && self.last_clock_key == Some(key) {
+            return;
+        }
+        self.clock_verts_cpu.clear();
         let glyphs = state.glyph_indices();
         // Verified against `START_CLOCK_DIGITS_PLACEHOLDER` in `track-10_O.lbs` & `HedgeHog3D.dll!0x10070b20`:
         // Left-to-right X = [-0.4719 .. +0.5083] (8 * 0.122525), Top-to-bottom Y = [0.4008 .. 0.1730], Z = -0.168.
@@ -1292,58 +1319,67 @@ impl LiveWorldRenderer {
         }
         queue.write_buffer(&self.clock_vb, 0, bytemuck::cast_slice(&self.clock_verts_cpu));
         self.clock_active = true;
+        self.last_clock_key = Some(key);
+    }
+
+    /// Clears transient per-scene geometry/state when swapping stages via `Renderer::reload_scene`.
+    #[allow(dead_code)]
+    pub(crate) fn clear_transient_scene_state(&mut self) {
+        self.clear_dynamic_props();
+        self.clock_verts_cpu.clear();
+        self.clock_active = false;
+        self.last_clock_key = None;
+        self.flare_verts_cpu.clear();
+        self.active_flare_indices = 0;
     }
 
     pub(crate) fn draw_start_clock<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
-        cutout_pipeline: &'a wgpu::RenderPipeline,
-        frame_bg: &'a wgpu::BindGroup,
-    ) {
+        pipeline: &'a wgpu::RenderPipeline,
+        bind_pipeline: bool,
+    ) -> bool {
         if !self.clock_active {
-            return;
+            return false;
         }
-        pass.set_pipeline(cutout_pipeline);
-        pass.set_bind_group(0, frame_bg, &[]);
+        if bind_pipeline {
+            pass.set_pipeline(pipeline);
+        }
         pass.set_bind_group(1, &self.clock_tex_bg, &[]);
         pass.set_bind_group(2, &self.clock_draw_bg, &[0]);
         pass.set_vertex_buffer(0, self.clock_vb.slice(..));
         pass.set_index_buffer(self.clock_ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..(START_CLOCK_DIGITS * 6) as u32, 0, 0..1);
+        true
     }
 
     /// Clears all active dynamic tumbling props (e.g. on stage restart / `clear_effects`).
     pub(crate) fn clear_dynamic_props(&mut self) {
         self.prop_verts_cpu.clear();
-        self.prop_indices_cpu.clear();
         self.active_prop_indices = 0;
     }
 
-    /// Rebuilds the dynamic tumbling prop vertex/index buffers for the latest physics state.
+    /// Rebuilds the dynamic tumbling prop vertex buffer for the latest physics state (using the
+    /// static pre-uploaded `prop_ib`).
     pub(crate) fn update_dynamic_props(
         &mut self,
         queue: &wgpu::Queue,
         items: &[DynamicPropRenderItem],
     ) {
         self.prop_verts_cpu.clear();
-        self.prop_indices_cpu.clear();
+        let mut boxes = 0usize;
         for item in items.iter().take(MAX_DYNAMIC_PROP_BOXES) {
             append_oriented_box(
                 &mut self.prop_verts_cpu,
-                &mut self.prop_indices_cpu,
                 item.model_matrix,
                 item.half_extents,
                 item.color_rgb,
             );
+            boxes += 1;
         }
-        self.active_prop_indices = self.prop_indices_cpu.len() as u32;
+        self.active_prop_indices = (boxes * INDICES_PER_BOX) as u32;
         if !self.prop_verts_cpu.is_empty() {
             queue.write_buffer(&self.prop_vb, 0, bytemuck::cast_slice(&self.prop_verts_cpu));
-            queue.write_buffer(
-                &self.prop_ib,
-                0,
-                bytemuck::cast_slice(&self.prop_indices_cpu),
-            );
         }
     }
 
@@ -1539,19 +1575,21 @@ impl LiveWorldRenderer {
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         opaque_pipeline: &'a wgpu::RenderPipeline,
-        frame_bg: &'a wgpu::BindGroup,
+        bind_pipeline: bool,
         white_tex_bg: &'a wgpu::BindGroup,
-    ) {
+    ) -> bool {
         if self.active_prop_indices == 0 {
-            return;
+            return false;
         }
-        pass.set_pipeline(opaque_pipeline);
-        pass.set_bind_group(0, frame_bg, &[]);
+        if bind_pipeline {
+            pass.set_pipeline(opaque_pipeline);
+        }
         pass.set_bind_group(1, white_tex_bg, &[]);
         pass.set_bind_group(2, &self.prop_draw_bg, &[0]);
         pass.set_vertex_buffer(0, self.prop_vb.slice(..));
         pass.set_index_buffer(self.prop_ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.active_prop_indices, 0, 0..1);
+        true
     }
 
     pub(crate) fn draw_light_flares<'a>(
@@ -1698,12 +1736,10 @@ fn load_start_clock_digits_rgba(
 
 fn append_oriented_box(
     verts: &mut Vec<GpuVertex>,
-    indices: &mut Vec<u32>,
     model: Mat4,
     he: Vec3,
     rgb: [f32; 3],
 ) {
-    let base = verts.len() as u32;
     let hx = he.x.max(0.03);
     let hy = he.y.max(0.03);
     let hz = he.z.max(0.03);
@@ -1719,9 +1755,8 @@ fn append_oriented_box(
     ];
 
     let color = [rgb[0], rgb[1], rgb[2], 1.0];
-    for (fi, (n_loc, corners)) in faces.iter().enumerate() {
+    for (n_loc, corners) in &faces {
         let wn = nmat.mul_vec3(Vec3::from(*n_loc)).normalize_or(Vec3::Y).to_array();
-        let fbase = base + (fi as u32) * 4;
         for c in corners {
             let wp = model.transform_point3(Vec3::from(*c)).to_array();
             verts.push(GpuVertex {
@@ -1734,7 +1769,6 @@ fn append_oriented_box(
                 uv3: [0.5, 0.5],
             });
         }
-        indices.extend_from_slice(&[fbase, fbase + 1, fbase + 2, fbase, fbase + 2, fbase + 3]);
     }
 }
 

@@ -311,7 +311,7 @@ pub enum BtbShaderMode {
 /// Per-frame GPU draw & culling telemetry recorded by [`crate::Renderer::render_to_view`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameRenderStats {
-    /// Total non-empty `DrawSurface`s registered in the scene.
+    /// Total non-empty logical draws (`DrawSurface`s + `InstancedDrawGroup`s) registered in the scene.
     pub total_draws: usize,
     /// Draws submitted in the main camera pass after frustum and LOD culling.
     pub main_draws_submitted: usize,
@@ -325,6 +325,109 @@ pub struct FrameRenderStats {
     pub shadow_cascade_draws: [usize; 3],
     /// Static draws skipped by orthographic cascade frustum/LOD culling across all 3 cascades.
     pub shadow_draws_culled: usize,
+    /// Instanced draw calls submitted in the main camera pass (subset of `main_draws_submitted`).
+    pub instanced_draws_submitted: usize,
+    /// Total surviving instances rendered across main-pass instanced draw calls.
+    pub instances_submitted: usize,
+    /// Total instances culled (frustum or LOD/distance) in the main pass Pass-1 cull.
+    pub instances_culled: usize,
+    /// Instanced draw calls submitted per CSM shadow cascade (subset of `shadow_cascade_draws`).
+    pub shadow_instanced_draws: [usize; 3],
+    /// Total draws submitted in the offscreen rearview-mirror RTT pass.
+    pub mirror_draws_submitted: usize,
+    /// Total `set_pipeline` calls across shadow, mirror, and main 3D passes.
+    pub pipeline_switches: usize,
+    /// Total `set_bind_group` calls across shadow, mirror, and main 3D passes.
+    pub bind_group_switches: usize,
+    /// `set_bind_group` calls inside the main 3D pass.
+    pub main_bind_group_switches: usize,
+    /// `set_bind_group` calls inside all 3 CSM shadow cascade passes.
+    pub shadow_bind_group_switches: usize,
+    /// Deduplicated texture bind-group count for the active uploaded scene.
+    pub unique_tex_sets: usize,
+    /// Deduplicated `DrawUniform` slot count for the active uploaded scene.
+    pub unique_draw_uniforms: usize,
+}
+
+/// Per-instance GPU transform payload bound at vertex slot `1` (`@location(7..=10)`, `64 B`).
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuInstance {
+    /// Column-major 4×4 model-to-world transform matrix.
+    pub model: [[f32; 4]; 4],
+}
+
+impl GpuInstance {
+    /// Identity matrix stored at slot `0` of the persistent GPU instance buffer for all
+    /// non-instanced static/dynamic draws and sub-renderers.
+    pub const IDENTITY: Self = Self {
+        model: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+
+    /// `wgpu` instance vertex buffer layout at `@location(7..=10)` (`11 <= 16` total attributes).
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![
+            7 => Float32x4,
+            8 => Float32x4,
+            9 => Float32x4,
+            10 => Float32x4,
+        ],
+    };
+
+    #[must_use]
+    pub fn from_mat4(mat: Mat4) -> Self {
+        Self {
+            model: mat.to_cols_array_2d(),
+        }
+    }
+}
+
+/// One static world placement inside an [`InstancedDrawGroup`], carrying per-instance culling bounds
+/// and visibility distance (`BTB` `LODOut` can vary across placements of the same `.x` mesh).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticInstance {
+    pub gpu: GpuInstance,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+    pub max_draw_dist: f32,
+    pub lod: LodClass,
+}
+
+/// Repeated static stage/BTB mesh rendered via hardware GPU instancing (Model A chunked CPU cull).
+#[derive(Debug, Clone)]
+pub struct InstancedDrawGroup {
+    pub layer: RenderLayer,
+    pub vertex_offset: u32,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub tex0: usize,
+    pub tex1: Option<usize>,
+    pub tex2: Option<usize>,
+    pub tex3: Option<usize>,
+    pub has_second_tex: bool,
+    pub vert_lerp_blend: bool,
+    pub btb_shader_mode: BtbShaderMode,
+    pub specular_color: [f32; 3],
+    pub alpha_cutout: bool,
+    pub alpha_ref: f32,
+    /// When `true` on a `Cutout` BTB foliage/glass material, emits a matching Pass-2 `Transparent`
+    /// fringe draw reusing the exact surviving Pass-1 main-camera instance slice.
+    pub has_transparent_pass: bool,
+    /// Forces `world_n = vec3(0, 1, 0)` in `vs_main` (`BTB_Diffuse*Up.fx`).
+    pub btb_up_normal: bool,
+    /// Computes BTB sun+hemisphere vertex shade in `vs_main` into `out.color.rgb` (preserving `color.a`).
+    pub btb_vertex_shade: bool,
+    pub lit: bool,
+    pub base_color: [f32; 4],
+    pub shininess: f32,
+    pub instances: Vec<StaticInstance>,
 }
 
 /// One draw call over a slice of a scene's vertex/index buffers.
@@ -657,12 +760,27 @@ impl Default for StageStartPose {
     }
 }
 
+/// Exact affine AABB transform (Arvo's method: `c' = M*c`, `h' = |M3|*h`).
+#[inline]
+#[must_use]
+pub(crate) fn transform_aabb(mat: Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+    let center = (min + max) * 0.5;
+    let half = (max - min).abs() * 0.5;
+    let wc = mat.transform_point3(center);
+    let wx = mat.x_axis.truncate().abs() * half.x
+        + mat.y_axis.truncate().abs() * half.y
+        + mat.z_axis.truncate().abs() * half.z;
+    (wc - wx, wc + wx)
+}
+
 /// Complete CPU-side renderable scene (stage + optional car) ready for GPU upload.
 #[derive(Debug, Clone)]
 pub struct SceneData {
     pub vertices: Vec<GpuVertex>,
     pub indices: Vec<u32>,
     pub draws: Vec<DrawSurface>,
+    /// Repeated static stage/BTB meshes rendered via GPU instancing (Model A chunked CPU cull).
+    pub instanced_groups: Vec<InstancedDrawGroup>,
     pub textures: Vec<TextureAsset>,
     pub atmosphere: Atmosphere,
     pub start_pose: StageStartPose,
@@ -716,6 +834,7 @@ impl SceneData {
             vertices: Vec::new(),
             indices: Vec::new(),
             draws: Vec::new(),
+            instanced_groups: Vec::new(),
             textures: vec![TextureAsset::solid_rgba("<white>", [255, 255, 255, 255])],
             atmosphere: Atmosphere::default(),
             start_pose: StageStartPose::default(),

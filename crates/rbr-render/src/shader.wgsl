@@ -45,6 +45,9 @@ struct DrawUniform {
     extra: vec4<f32>,
     // rgb: SpecularColor (BTB materials.ini), w: emissive_boost (>= 0.0 for active `_lit` car light meshes)
     spec_color: vec4<f32>,
+    // x: use_instance_matrix (1=slot-1 GpuInstance, 0=frame.models[slot]),
+    // y: btb_up_normal (1=force world_n=(0,1,0)), z: btb_vertex_shade (1=bake sun+hemi shade into color.rgb), w: reserved
+    inst_flags: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -82,23 +85,36 @@ struct VsIn {
     @location(6) uv3: vec2<f32>,
 };
 
+struct InstIn {
+    @location(7) inst_col0: vec4<f32>,
+    @location(8) inst_col1: vec4<f32>,
+    @location(9) inst_col2: vec4<f32>,
+    @location(10) inst_col3: vec4<f32>,
+};
+
 struct ShadowCutoutOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv0: vec2<f32>,
 };
 
-@vertex
-fn vs_shadow(in: VsIn) -> @builtin(position) vec4<f32> {
+fn resolve_model_matrix(inst: InstIn) -> mat4x4<f32> {
+    if (draw.inst_flags.x > 0.5) {
+        return mat4x4<f32>(inst.inst_col0, inst.inst_col1, inst.inst_col2, inst.inst_col3);
+    }
     let slot = min(u32(draw.extra.z + 0.5), 21u);
-    let model = frame.models[slot];
+    return frame.models[slot];
+}
+
+@vertex
+fn vs_shadow(in: VsIn, inst: InstIn) -> @builtin(position) vec4<f32> {
+    let model = resolve_model_matrix(inst);
     let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
     return shadow_cascade.light_view_proj * vec4<f32>(world_p, 1.0);
 }
 
 @vertex
-fn vs_shadow_cutout(in: VsIn) -> ShadowCutoutOut {
-    let slot = min(u32(draw.extra.z + 0.5), 21u);
-    let model = frame.models[slot];
+fn vs_shadow_cutout(in: VsIn, inst: InstIn) -> ShadowCutoutOut {
+    let model = resolve_model_matrix(inst);
     let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
     var out: ShadowCutoutOut;
     out.clip_pos = shadow_cascade.light_view_proj * vec4<f32>(world_p, 1.0);
@@ -178,13 +194,12 @@ struct VsOut {
 };
 
 @vertex
-fn vs_main(in: VsIn) -> VsOut {
-    let slot = min(u32(draw.extra.z + 0.5), 21u);
-    let model = frame.models[slot];
+fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
+    let model = resolve_model_matrix(inst);
     let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
     // Transform normals by `sign(det(M)) * cof(M) = |det(M)| * M^{-T}` so reflected (`det < 0`,
-    // e.g. `PORSCHE911_SCRS_GrpB.sgc` wipers) and non-uniformly scaled dynamic slots keep accurate
-    // outward normals without NaN on zeroed hidden slots.
+    // e.g. `PORSCHE911_SCRS_GrpB.sgc` wipers or mirrored BTB instances) and non-uniformly scaled
+    // slots keep accurate outward normals without NaN on zeroed hidden slots.
     let m0 = model[0].xyz;
     let m1 = model[1].xyz;
     let m2 = model[2].xyz;
@@ -195,13 +210,25 @@ fn vs_main(in: VsIn) -> VsOut {
     let cof = mat3x3<f32>(c0, c1, c2);
     let n_raw = (cof * in.normal) * select(1.0, -1.0, det < 0.0);
     let n_len2 = dot(n_raw, n_raw);
-    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), n_raw * inverseSqrt(n_len2), n_len2 > 1e-12);
+    var world_n = select(vec3<f32>(0.0, 1.0, 0.0), n_raw * inverseSqrt(n_len2), n_len2 > 1e-12);
+    if (draw.inst_flags.y > 0.5) {
+        world_n = vec3<f32>(0.0, 1.0, 0.0);
+    }
+
+    var v_color = in.color;
+    if (draw.inst_flags.z > 0.5) {
+        let sun_l = normalize(frame.sun_dir.xyz);
+        let ndl = max(dot(world_n, sun_l), 0.0);
+        let hemi = world_n.y * 0.5 + 0.5;
+        let shade = clamp(0.42 + 0.42 * ndl + 0.20 * hemi, 0.32, 1.0);
+        v_color = vec4<f32>(shade, shade, shade, in.color.a);
+    }
 
     var out: VsOut;
     out.clip_pos = frame.view_proj * vec4<f32>(world_p, 1.0);
     out.world_pos = world_p;
     out.world_normal = world_n;
-    out.color = in.color;
+    out.color = v_color;
     out.uv0 = in.uv0;
     out.uv1 = in.uv1;
     out.uv2 = in.uv2;
@@ -432,41 +459,23 @@ fn evaluate_headlights(
     return hl_l + hl_r;
 }
 
-@fragment
-fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    // Perform all texture lookups, screen-space derivatives, and shadow PCF in uniform control
-    // flow BEFORE any conditional `discard` (strict WGSL uniformity compliance).
-    let s0 = textureSample(tex0, tex_sampler, in.uv0);
-    let s1 = textureSample(tex1, tex_sampler, in.uv1);
-    let s2 = textureSample(tex2, tex_sampler, in.uv2);
-    let s3 = textureSample(tex3, tex_sampler, in.uv3);
-
-    let n_geom = normalize(in.world_normal);
-    let sun_l = normalize(frame.sun_dir.xyz);
-    let dpx = dpdx(in.world_pos);
-    let dpy = dpdy(in.world_pos);
-    let duvx = dpdx(in.uv2);
-    let duvy = dpdy(in.uv2);
-    let shadow_vis = sample_shadow_pcf(in.world_pos, n_geom, sun_l);
-
-    var surface = s0.rgb * draw.base_color.rgb;
-    var alpha = s0.a * draw.base_color.a;
-
-    if (draw.flags.x > 1.5) {
-        // BTB_Diffuse*VertLerp.fx: mix(tex0, tex1, blend) preserving tex0.a.
-        let w = clamp(in.color.a, 0.0, 1.0);
-        surface = mix(surface, s1.rgb * draw.base_color.rgb, w);
-    } else if (draw.flags.x > 0.5) {
-        // Classic RLDoubleTexture (`HedgeHog3D.dll`): second texture weighted by (tex1.a * vertex.a).
-        let w = clamp(s1.a * in.color.a, 0.0, 1.0);
-        surface = mix(surface, s1.rgb, w);
-        alpha = 1.0;
-    }
-
-    if (draw.flags.y > 0.5 && alpha < draw.flags.z) {
-        discard;
-    }
-
+// Shared linear HDR surface lighting, shadows, wetness, headlights, and fog — strictly free of
+// `discard` so `fs_main_opaque` retains Early-Z / Apple TBDR HSR while `fs_main_cutout` evaluates
+// 27-tap CSM shadows strictly AFTER alpha-cutout `discard` (`textureSampleCompareLevel` is valid
+// in non-uniform control flow).
+fn shade_surface(
+    in: VsOut,
+    is_front: bool,
+    s0: vec4<f32>,
+    s2: vec4<f32>,
+    s3: vec4<f32>,
+    surface_in: vec3<f32>,
+    alpha: f32,
+    dpx: vec3<f32>,
+    dpy: vec3<f32>,
+    duvx: vec2<f32>,
+    duvy: vec2<f32>,
+) -> vec4<f32> {
     // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): when the live mirror RTT pass is
     // active (`frame.headlight_params.w > 0.5`), pass linear HDR RTT radiance directly into the
     // main HDR buffer (tonemapped once by `rbr_tonemap_pass`) with subtle cool anti-glare tint.
@@ -482,6 +491,14 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
         return vec4<f32>(vec3<f32>(0.05, 0.06, 0.08) * day_scale_m, 1.0);
     }
 
+    let n_geom = normalize(in.world_normal);
+    let sun_l = normalize(frame.sun_dir.xyz);
+    var shadow_vis = 1.0;
+    if (draw.extra.x < 0.5 && (draw.flags.w > 0.5 || draw.spec_color.w <= 0.0)) {
+        shadow_vis = sample_shadow_pcf(in.world_pos, n_geom, sun_l);
+    }
+
+    var surface = surface_in;
     let btb_mode = u32(draw.extra.w + 0.5);
     if (btb_mode == 4u) {
         // BTB_DiffuseMultiplyAdd.fx / BTB_DiffuseMultiplyAddVertLerp.fx:
@@ -670,4 +687,108 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     // Output clamped linear HDR radiance (bloom + GT-Filmic tone mapping run in `postprocess.wgsl`).
     let hdr_rgb = clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(32.0));
     return vec4<f32>(hdr_rgb, alpha);
+}
+
+// Early-Z / Apple TBDR HSR-safe entry point (NO `discard` anywhere) used by `opaque_pipeline`,
+// `double_sided_opaque_pipeline`, `transparent_pipeline`, and 1x mirror equivalents.
+@fragment
+fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let s0 = textureSample(tex0, tex_sampler, in.uv0);
+    var surface = s0.rgb * draw.base_color.rgb;
+    var alpha = s0.a * draw.base_color.a;
+
+    if (draw.flags.x > 1.5) {
+        let s1 = textureSample(tex1, tex_sampler, in.uv1);
+        let w = clamp(in.color.a, 0.0, 1.0);
+        surface = mix(surface, s1.rgb * draw.base_color.rgb, w);
+    } else if (draw.flags.x > 0.5) {
+        let s1 = textureSample(tex1, tex_sampler, in.uv1);
+        let w = clamp(s1.a * in.color.a, 0.0, 1.0);
+        surface = mix(surface, s1.rgb, w);
+        alpha = 1.0;
+    }
+
+    let btb_mode = u32(draw.extra.w + 0.5);
+    var s2 = vec4<f32>(1.0);
+    var s3 = vec4<f32>(0.0);
+    var dpx = vec3<f32>(0.0);
+    var dpy = vec3<f32>(0.0);
+    var duvx = vec2<f32>(0.0);
+    var duvy = vec2<f32>(0.0);
+    if (btb_mode == 1u || btb_mode == 3u) {
+        s2 = textureSample(tex2, tex_sampler, in.uv2);
+        dpx = dpdx(in.world_pos);
+        dpy = dpdy(in.world_pos);
+        duvx = dpdx(in.uv2);
+        duvy = dpdy(in.uv2);
+    } else if (btb_mode == 4u) {
+        s2 = textureSample(tex2, tex_sampler, in.uv2);
+    }
+    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u) {
+        s3 = textureSample(tex3, tex_sampler, in.uv3);
+    }
+
+    return shade_surface(in, is_front, s0, s2, s3, surface, alpha, dpx, dpy, duvx, duvy);
+}
+
+// Ultra-cheap depth-only alpha-cutout prepass (`ColorWrites::empty()`): runs ONLY `tex0` alpha
+// test + `discard` with zero shadow PCF / lighting / fog so `cutout_pipeline` (`depth_compare =
+// Equal`, `depth_write = false`) shades only the single visible frontmost foliage surface per pixel.
+@fragment
+fn fs_cutout_depth(in: VsOut) -> @location(0) vec4<f32> {
+    var alpha = textureSample(tex0, tex_sampler, in.uv0).a * draw.base_color.a;
+    if (draw.flags.x > 0.5 && draw.flags.x <= 1.5) {
+        alpha = 1.0;
+    }
+    if (draw.flags.y > 0.5 && alpha < draw.flags.z) {
+        discard;
+    }
+    return vec4<f32>(0.0);
+}
+
+// Alpha-cutout entry point used strictly by `cutout_pipeline` (`alpha_cutout == true`): all
+// implicit-derivative texture fetches & screen-space derivatives run in uniform control flow
+// before `discard`, while 27-tap CSM shadows (`textureSampleCompareLevel`) run strictly AFTER.
+@fragment
+fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let s0 = textureSample(tex0, tex_sampler, in.uv0);
+    var surface = s0.rgb * draw.base_color.rgb;
+    var alpha = s0.a * draw.base_color.a;
+
+    if (draw.flags.x > 1.5) {
+        let s1 = textureSample(tex1, tex_sampler, in.uv1);
+        let w = clamp(in.color.a, 0.0, 1.0);
+        surface = mix(surface, s1.rgb * draw.base_color.rgb, w);
+    } else if (draw.flags.x > 0.5) {
+        let s1 = textureSample(tex1, tex_sampler, in.uv1);
+        let w = clamp(s1.a * in.color.a, 0.0, 1.0);
+        surface = mix(surface, s1.rgb, w);
+        alpha = 1.0;
+    }
+
+    let btb_mode = u32(draw.extra.w + 0.5);
+    var s2 = vec4<f32>(1.0);
+    var s3 = vec4<f32>(0.0);
+    var dpx = vec3<f32>(0.0);
+    var dpy = vec3<f32>(0.0);
+    var duvx = vec2<f32>(0.0);
+    var duvy = vec2<f32>(0.0);
+    if (btb_mode == 1u || btb_mode == 3u) {
+        s2 = textureSample(tex2, tex_sampler, in.uv2);
+        dpx = dpdx(in.world_pos);
+        dpy = dpdy(in.world_pos);
+        duvx = dpdx(in.uv2);
+        duvy = dpdy(in.uv2);
+    } else if (btb_mode == 4u) {
+        s2 = textureSample(tex2, tex_sampler, in.uv2);
+    }
+    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u) {
+        s3 = textureSample(tex3, tex_sampler, in.uv3);
+    }
+
+    if (draw.flags.y > 0.5 && alpha < draw.flags.z) {
+        discard;
+    }
+
+    return shade_surface(in, is_front, s0, s2, s3, surface, alpha, dpx, dpy, duvx, duvy);
 }
