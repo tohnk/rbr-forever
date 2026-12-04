@@ -43,8 +43,9 @@ pub use fmod_synth::{
     FmodDiscreteRuntime, FmodEvalParams, FmodOneShotBank, FmodPcmLoop, FmodTriggeredClip,
 };
 pub use mixer::{
-    AmbientAudioClips, AudioVehicleParams, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS, MAX_RETIRED_CLIPS,
-    MixerState, MusicMode, SurfaceAudioClass, UiSfxKind, VoiceBus,
+    AmbientAudioClips, AudioVehicleParams, MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE,
+    MAX_ONE_SHOTS, MAX_RETIRED_CLIPS, MixerState, MusicMode, SurfaceAudioClass, UiSfxKind,
+    VoiceBus,
 };
 
 /// Maximum queued RT commands retained in the bounded producer->callback mailbox.
@@ -406,6 +407,8 @@ enum AudioCommand {
     },
     EnqueueCodriverClip(Arc<AudioClip>),
     ClearCodriverQueue,
+    EnqueueCodriverPreviewClip(Arc<AudioClip>),
+    ClearCodriverPreviewQueue,
     TriggerFmodBackfire {
         interior: bool,
         intensity: f32,
@@ -427,20 +430,29 @@ impl AudioCommand {
             Self::PlayOneShot {
                 bus: VoiceBus::Ui,
                 ..
-            }
+            } | Self::EnqueueCodriverPreviewClip(_)
+                | Self::ClearCodriverPreviewQueue
         )
     }
 
     #[inline]
     fn owns_clip(&self) -> bool {
-        matches!(self, Self::PlayOneShot { .. } | Self::EnqueueCodriverClip(_))
+        matches!(
+            self,
+            Self::PlayOneShot { .. }
+                | Self::EnqueueCodriverClip(_)
+                | Self::EnqueueCodriverPreviewClip(_)
+        )
     }
 
     #[inline]
     fn into_clip(self) -> Option<Arc<AudioClip>> {
         match self {
-            Self::PlayOneShot { clip, .. } | Self::EnqueueCodriverClip(clip) => Some(clip),
+            Self::PlayOneShot { clip, .. }
+            | Self::EnqueueCodriverClip(clip)
+            | Self::EnqueueCodriverPreviewClip(clip) => Some(clip),
             Self::ClearCodriverQueue
+            | Self::ClearCodriverPreviewQueue
             | Self::TriggerFmodBackfire { .. }
             | Self::TriggerFmodBlowoff { .. } => None,
         }
@@ -562,6 +574,49 @@ impl AudioMailbox {
             inner
                 .queue
                 .push_back((cmd_gen, AudioCommand::ClearCodriverQueue));
+        }
+        drop(to_drop);
+    }
+
+    /// Purges queued UI co-driver preview clips off the RT thread and schedules an RT-safe
+    /// [`AudioCommand::ClearCodriverPreviewQueue`] to silence any active audition clip.
+    fn clear_codriver_preview_queue(&self) {
+        let mut to_drop: Vec<Arc<AudioClip>> = Vec::new();
+        if let Ok(mut inner) = self.inner.lock() {
+            if !inner.retired.is_empty() {
+                to_drop.append(&mut inner.retired);
+            }
+            let mut kept = VecDeque::with_capacity(MAX_PENDING_COMMANDS);
+            while let Some((cmd_gen, cmd)) = inner.queue.pop_front() {
+                if matches!(
+                    cmd,
+                    AudioCommand::EnqueueCodriverPreviewClip(_)
+                        | AudioCommand::ClearCodriverPreviewQueue
+                ) {
+                    if let Some(clip) = cmd.into_clip() {
+                        to_drop.push(clip);
+                    }
+                } else {
+                    kept.push_back((cmd_gen, cmd));
+                }
+            }
+            inner.queue = kept;
+            if inner.queue.len() >= MAX_PENDING_COMMANDS {
+                let drop_idx = inner
+                    .queue
+                    .iter()
+                    .position(|(_, c)| !c.is_ui())
+                    .unwrap_or(0);
+                if let Some((_, evicted)) = inner.queue.remove(drop_idx)
+                    && let Some(clip) = evicted.into_clip()
+                {
+                    to_drop.push(clip);
+                }
+            }
+            let cmd_gen = inner.current_generation;
+            inner
+                .queue
+                .push_back((cmd_gen, AudioCommand::ClearCodriverPreviewQueue));
         }
         drop(to_drop);
     }
@@ -738,6 +793,17 @@ fn sync_mixer_inputs(
                 }
                 AudioCommand::ClearCodriverQueue => {
                     mixer.clear_codriver_queue();
+                    mixer.drain_retired_into(&mut inner.retired);
+                }
+                AudioCommand::EnqueueCodriverPreviewClip(clip) => {
+                    if let Err(returned) = mixer.try_enqueue_codriver_preview_clip(clip)
+                        && inner.retired.len() < inner.retired.capacity()
+                    {
+                        inner.retired.push(returned);
+                    }
+                }
+                AudioCommand::ClearCodriverPreviewQueue => {
+                    mixer.clear_codriver_preview_queue();
                     mixer.drain_retired_into(&mut inner.retired);
                 }
                 AudioCommand::TriggerFmodBackfire {
@@ -1683,6 +1749,31 @@ impl AudioEngine {
     /// or UI SFX (e.g. mid-stage voice pack / pacenote style / profile switch).
     pub fn clear_codriver_queue(&mut self) {
         self.mailbox.clear_codriver_queue();
+    }
+
+    /// Auditions a sequence of co-driver `.ogg`/`.wav` clips on the dedicated UI preview bus
+    /// (plays cleanly even while `vehicle_paused == true` without disturbing frozen stage speech
+    /// or ducking music). Returns the number of clips queued (0 when muted or empty).
+    pub fn audition_codriver_clips(&mut self, clips: &[PathBuf]) -> usize {
+        if self.muted {
+            return 0;
+        }
+        self.clear_codriver_preview();
+        let mut count = 0usize;
+        for path in clips.iter().take(MAX_CODRIVER_PREVIEW_QUEUE) {
+            if let Some(clip) = self.load_or_cache_codriver(path) {
+                self.mailbox
+                    .push_bounded(AudioCommand::EnqueueCodriverPreviewClip(clip));
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Stops and clears any active or queued Pacenote Editor audition clips without affecting
+    /// frozen stage co-driver speech.
+    pub fn clear_codriver_preview(&mut self) {
+        self.mailbox.clear_codriver_preview_queue();
     }
 
     /// Smoothly mutes or unmutes the real-time mixer output lock-free.

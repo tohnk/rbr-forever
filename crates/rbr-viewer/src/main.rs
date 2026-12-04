@@ -31,13 +31,16 @@ use rbr_formats::catalog::GameCatalog;
 use rbr_formats::digidash::{
     DigidashLayout, MinidashLayout, load_digidash_layout, load_minidash_layout,
 };
-use rbr_formats::dls::DlsFile;
+use rbr_formats::dls::{DlsCalloutNote, DlsFile};
 use rbr_formats::ini::{
     CarCameraDef, CarIniData, IniDoc, TrackWeatherPreset, WeatherPresetKind,
     load_track_weather_preset, parse_cars_ini,
 };
 use rbr_formats::lbs::LbsFile;
-use rbr_formats::pacenote::{NoteDirection, NoteSeverity, PaceNoteCatalog};
+use rbr_formats::pacenote::{
+    NoteDirection, NoteSeverity, PaceNoteCatalog, StagePaceNoteOverrides,
+    flags as pacenote_flags,
+};
 use rbr_formats::profile::{BindAction, ControlBindings};
 use rbr_formats::replay::{
     GhoGhostFile, RPL_FLAG_SHIFT_DOWN, RPL_FLAG_SHIFT_UP, ReplayRecording, RplControlFrame,
@@ -63,14 +66,15 @@ use rbr_render::{
     Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DriverAnimInput,
     DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudDashMode,
     HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink,
-    HudPacenoteModifiers, HudState, HudWarnings, LoadingOverlayState, MenuHit, MenuTab,
-    PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError, Renderer,
-    RendererConfig, ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
+    HudPacenoteModifiers, HudState, HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone,
+    PaceNoteEditorHit, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
+    PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError, Renderer, RendererConfig,
+    ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, SceneData, StageLoadOptions, StartClockDisplayState, TurntableCarKey,
     TurntablePose, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
     adapter_supports_hdr_msaa_4x, load_car_into_scene, load_car_into_scene_with_progress,
-    load_stage_with_progress, menu_hit_test, pause_menu_hit_test, replay_theater_hit_test,
-    replay_theater_scrub_fraction, save_png, spawn_stage_start_marshals,
+    load_stage_with_progress, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
+    replay_theater_hit_test, replay_theater_scrub_fraction, save_png, spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -87,10 +91,19 @@ use crate::menu::{
 #[cfg(test)]
 use crate::menu::{CONTROL_KEYBIND_ROW_START, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT};
 
-const PAUSE_MENU_ITEMS: [&str; 6] = [
+const PAUSE_IDX_RESUME: usize = 0;
+const PAUSE_IDX_RESTART: usize = 1;
+const PAUSE_IDX_CFH: usize = 2;
+const PAUSE_IDX_PACENOTE_EDITOR: usize = 3;
+const PAUSE_IDX_CONTROLS: usize = 4;
+const PAUSE_IDX_LAUNCHER: usize = 5;
+const PAUSE_IDX_EXIT: usize = 6;
+
+const PAUSE_MENU_ITEMS: [&str; 7] = [
     "RESUME STAGE",
     "RESTART STAGE",
     "CALL FOR HELP (+10S)",
+    "PACENOTE EDITOR [O]",
     "CONTROLS & KEYBINDINGS",
     "STAGE & CAR LAUNCHER",
     "RETIRE / EXIT",
@@ -1107,6 +1120,10 @@ fn build_driving_rig_prepared(
             cli.no_countdown,
         )
     };
+    if let Ok(Some(overrides)) = StagePaceNoteOverrides::load_for_stage(&cli.saves_dir, stage_stem)
+    {
+        session.apply_pacenote_overrides(&overrides);
+    }
     let driveline_phys: Vec<Vec3> = session
         .driveline
         .samples()
@@ -2228,6 +2245,7 @@ fn build_hud_state_localized(
         pause_menu,
         stage_results,
         replay_theater: None,
+        pacenote_editor: None,
     }
 }
 
@@ -2417,6 +2435,7 @@ fn build_replay_hud_state_localized(
         pause_menu: None,
         stage_results: None,
         replay_theater: Some(build_replay_theater_overlay_localized(rig, menu)),
+        pacenote_editor: None,
     }
 }
 
@@ -2480,6 +2499,7 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         pause_menu: None,
         stage_results: None,
         replay_theater: None,
+        pacenote_editor: None,
     }
 }
 
@@ -4040,6 +4060,7 @@ fn run_window_app(
         pause_menu_open: false,
         pause_menu_selected: 0,
         pause_menu_hovered: None,
+        pacenote_editor: None,
         stage_results_dismissed: false,
         school_tracker: None,
         prev_cam_eye: None,
@@ -4438,6 +4459,70 @@ impl CarTurntableLoader {
     }
 }
 
+struct PaceNoteEditorSession {
+    selected_row: usize,
+    /// `0` = ALL categories, `1..=N` = `catalog.categories()[category_idx - 1]`.
+    category_idx: usize,
+    dirty: bool,
+    has_saved_override: bool,
+    confirm_reset: bool,
+    status_message: Option<String>,
+    status_tone: MenuTone,
+    hovered: Option<PaceNoteEditorHit>,
+    wheel_accum: f32,
+}
+
+fn editor_palette_for_category(catalog: &PaceNoteCatalog, category_idx: usize) -> (String, Vec<u32>) {
+    if category_idx == 0 {
+        return (
+            "ALL".to_string(),
+            catalog.all_notes().into_iter().map(|d| d.id).collect(),
+        );
+    }
+    let cats = catalog.categories();
+    if let Some(&cat) = cats.get(category_idx - 1) {
+        (
+            cat.label().to_string(),
+            catalog
+                .notes_in_category(cat)
+                .into_iter()
+                .map(|d| d.id)
+                .collect(),
+        )
+    } else {
+        (
+            "ALL".to_string(),
+            catalog.all_notes().into_iter().map(|d| d.id).collect(),
+        )
+    }
+}
+
+fn editor_category_index_for_note(catalog: &PaceNoteCatalog, note_id: u32) -> usize {
+    let Some(def) = catalog.get(note_id) else {
+        return 0;
+    };
+    let cats = catalog.categories();
+    cats.iter()
+        .position(|&c| c == def.category)
+        .map_or(0, |i| i + 1)
+}
+
+fn nearest_pacenote_row(notes: &[DlsCalloutNote], car_dist_m: f32) -> usize {
+    if notes.is_empty() {
+        return 0;
+    }
+    let mut best_idx = 0usize;
+    let mut best_delta = f32::INFINITY;
+    for (i, n) in notes.iter().enumerate() {
+        let d = (n.distance_m - car_dist_m).abs();
+        if d < best_delta {
+            best_delta = d;
+            best_idx = i;
+        }
+    }
+    best_idx
+}
+
 struct ViewerApp {
     cli: CliArgs,
     scene: SceneData,
@@ -4467,6 +4552,7 @@ struct ViewerApp {
     pause_menu_open: bool,
     pause_menu_selected: usize,
     pause_menu_hovered: Option<usize>,
+    pacenote_editor: Option<PaceNoteEditorSession>,
     stage_results_dismissed: bool,
     school_tracker: Option<SchoolTriggerSession>,
     prev_cam_eye: Option<Vec3>,
@@ -4617,6 +4703,7 @@ impl ViewerApp {
             && self.input_mgr.window_focused()
             && !self.menu.open
             && !self.pause_menu_open
+            && self.pacenote_editor.is_none()
             && self
                 .rig
                 .as_ref()
@@ -4944,6 +5031,10 @@ impl ViewerApp {
             self.last_cursor = None;
             self.reset_turntable_drag();
             self.reset_replay_scrub_drag();
+            if let Some(ed) = self.pacenote_editor.as_mut() {
+                ed.hovered = None;
+                ed.wheel_accum = 0.0;
+            }
             self.input_mgr.stop_ffb();
         }
     }
@@ -5104,8 +5195,619 @@ impl ViewerApp {
         changed
     }
 
+    fn open_pacenote_editor(&mut self) -> bool {
+        if self.rig.is_none() {
+            return false;
+        }
+        self.pause_menu_open = false;
+        self.pause_menu_hovered = None;
+        self.input_mgr.stop_ffb();
+        self.keys_down.clear();
+        self.reset_mouse_drag();
+        self.reset_replay_scrub_drag();
+
+        let Some(rig) = self.rig.as_ref() else {
+            return false;
+        };
+
+        let car_dist = rig.session.projection.distance_m;
+        let notes = rig.session.pacenotes.notes();
+        let selected_row = nearest_pacenote_row(notes, car_dist);
+        let category_idx = notes
+            .get(selected_row)
+            .map_or(0, |n| editor_category_index_for_note(rig.session.pacenotes.catalog(), n.note_id));
+        let has_saved_override =
+            StagePaceNoteOverrides::override_path(&self.cli.saves_dir, &rig.stage_spec).is_file();
+        let dirty = !has_saved_override && rig.session.pacenotes.is_modified_from_default();
+
+        self.pacenote_editor = Some(PaceNoteEditorSession {
+            selected_row,
+            category_idx,
+            dirty,
+            has_saved_override,
+            confirm_reset: false,
+            status_message: None,
+            status_tone: MenuTone::Normal,
+            hovered: None,
+            wheel_accum: 0.0,
+        });
+        true
+    }
+
+    fn close_pacenote_editor(&mut self) {
+        if self.pacenote_editor.take().is_some() {
+            if let Some(rig) = self.rig.as_mut()
+                && let Some(audio) = rig.audio.as_mut()
+            {
+                audio.clear_codriver_preview();
+            }
+            self.keys_down.clear();
+            self.input_mgr.reset_steering_state();
+            self.last_frame = Instant::now();
+        }
+    }
+
+    fn build_pacenote_editor_overlay(&self) -> Option<PaceNoteEditorOverlay> {
+        let session = self.pacenote_editor.as_ref()?;
+        let rig = self.rig.as_ref()?;
+        let car_dist = rig.session.projection.distance_m;
+        let sched = &rig.session.pacenotes;
+        let catalog = sched.catalog();
+
+        let mut rows = Vec::with_capacity(sched.note_count());
+        for i in 0..sched.note_count() {
+            let Some(pn) = sched.format_editor_note_at(i, car_dist) else {
+                continue;
+            };
+            let severity = match pn.severity {
+                NoteSeverity::HairpinOrTight => HudNoteSeverity::HairpinOrTight,
+                NoteSeverity::Medium => HudNoteSeverity::Medium,
+                NoteSeverity::Fast => HudNoteSeverity::Fast,
+                NoteSeverity::Hazard => HudNoteSeverity::Hazard,
+                NoteSeverity::Info => HudNoteSeverity::Info,
+            };
+            let direction = match pn.direction {
+                NoteDirection::Left => HudNoteDirection::Left,
+                NoteDirection::Right => HudNoteDirection::Right,
+                NoteDirection::Straight => HudNoteDirection::Straight,
+                NoteDirection::None => HudNoteDirection::None,
+            };
+            let icon = HudPacenoteIcon::infer(
+                Some(pn.note_id),
+                &pn.short_code,
+                &pn.label,
+                severity,
+                direction,
+            );
+            let modifiers = HudPacenoteModifiers::from_dls_flags(pn.flags);
+            let next_link = pn.next_link.map(|l| match l {
+                PaceNoteLink::Into => HudPacenoteLink::Into,
+                PaceNoteLink::Onto => HudPacenoteLink::Onto,
+                PaceNoteLink::And => HudPacenoteLink::And,
+            });
+            rows.push(PaceNoteEditorRow {
+                note_index: i,
+                note_id: pn.note_id,
+                distance_m: pn.note_distance_m,
+                delta_from_car_m: pn.note_distance_m - car_dist,
+                short_code: pn.short_code,
+                label: pn.label,
+                severity,
+                direction,
+                icon,
+                modifiers,
+                no_link: (pn.flags & pacenote_flags::NO_LINK) != 0,
+                next_link,
+                next_gap_m: pn.next_gap_m,
+            });
+        }
+
+        let selected_row = session.selected_row.min(rows.len().saturating_sub(1));
+        let (category_label, palette) = editor_palette_for_category(catalog, session.category_idx);
+        let call_position_text = if let Some(sel) = rows.get(selected_row) {
+            if let Some(pos) = palette.iter().position(|&id| id == sel.note_id) {
+                format!("{}/{}", pos + 1, palette.len())
+            } else {
+                format!("-/{}", palette.len())
+            }
+        } else {
+            format!("0/{}", palette.len())
+        };
+        let voice_short = catalog
+            .active_voice_pack
+            .split('/')
+            .filter(|seg| !seg.eq_ignore_ascii_case("male") && !seg.eq_ignore_ascii_case("female"))
+            .map(str::to_ascii_uppercase)
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let voice_label = format!(
+            "{} | {}",
+            if voice_short.is_empty() {
+                "CO-DRIVER".to_string()
+            } else {
+                voice_short
+            },
+            catalog.active_style.to_ascii_uppercase()
+        );
+
+        Some(PaceNoteEditorOverlay {
+            stage_name: rig.session.stage_name.clone(),
+            voice_label,
+            car_distance_m: car_dist,
+            stage_length_m: rig.session.stage_length_m(),
+            rows,
+            selected_row,
+            category_label,
+            call_position_text,
+            dirty: session.dirty,
+            has_saved_override: session.has_saved_override,
+            confirm_reset: session.confirm_reset,
+            audio_muted: rig.audio_muted,
+            status_message: session.status_message.clone(),
+            status_tone: session.status_tone,
+            hovered: session.hovered,
+            labels: self.menu.build_pacenote_editor_labels(),
+        })
+    }
+
+    fn apply_pacenote_editor_hit(&mut self, hit: PaceNoteEditorHit) {
+        if hit == PaceNoteEditorHit::Close {
+            self.play_ui_sfx(UiSfxKind::Back);
+            self.close_pacenote_editor();
+            return;
+        }
+        let Some(rig) = self.rig.as_mut() else {
+            self.pacenote_editor = None;
+            return;
+        };
+        let Some(ed) = self.pacenote_editor.as_mut() else {
+            return;
+        };
+        let car_dist = rig.session.projection.distance_m.max(0.0);
+        let stage_max_m = rig
+            .session
+            .markers
+            .finish_m
+            .max(rig.session.driveline.total_length_m())
+            .max(car_dist + 100.0);
+        let note_count = rig.session.pacenotes.note_count();
+        if note_count > 0 {
+            ed.selected_row = ed.selected_row.min(note_count - 1);
+        } else {
+            ed.selected_row = 0;
+        }
+
+        if hit != PaceNoteEditorHit::ResetDefault {
+            ed.confirm_reset = false;
+        }
+
+        let mut sfx: Option<UiSfxKind> = None;
+        match hit {
+            PaceNoteEditorHit::Close => unreachable!(),
+            PaceNoteEditorHit::JumpToCar => {
+                if note_count > 0 {
+                    ed.selected_row = nearest_pacenote_row(rig.session.pacenotes.notes(), car_dist);
+                    if let Some(n) = rig.session.pacenotes.notes().get(ed.selected_row) {
+                        ed.category_idx =
+                            editor_category_index_for_note(rig.session.pacenotes.catalog(), n.note_id);
+                    }
+                    sfx = Some(UiSfxKind::CursorUp);
+                }
+            }
+            PaceNoteEditorHit::ListScrollUp => {
+                if ed.selected_row > 0 {
+                    ed.selected_row -= 1;
+                    sfx = Some(UiSfxKind::CursorUp);
+                }
+            }
+            PaceNoteEditorHit::ListScrollDown => {
+                if ed.selected_row + 1 < note_count {
+                    ed.selected_row += 1;
+                    sfx = Some(UiSfxKind::CursorDown);
+                }
+            }
+            PaceNoteEditorHit::SelectRow(idx) => {
+                if idx < note_count {
+                    ed.selected_row = idx;
+                    if let Some(n) = rig.session.pacenotes.notes().get(idx) {
+                        ed.category_idx =
+                            editor_category_index_for_note(rig.session.pacenotes.catalog(), n.note_id);
+                    }
+                    sfx = Some(UiSfxKind::CursorUp);
+                }
+            }
+            PaceNoteEditorHit::Audition => {
+                if let Some(trig) = rig
+                    .session
+                    .pacenotes
+                    .preview_trigger_for_index(ed.selected_row, car_dist)
+                {
+                    if rig.audio_muted {
+                        ed.status_message = Some("AUDIO MUTED".to_string());
+                        ed.status_tone = MenuTone::Warning;
+                    } else if let Some(audio) = rig.audio.as_mut() {
+                        let queued = audio.audition_codriver_clips(&trig.voice_clips);
+                        if queued > 0 {
+                            ed.status_message = Some(format!("PLAYING: {}", trig.hud_note.label));
+                            ed.status_tone = MenuTone::Accent;
+                        } else {
+                            ed.status_message = Some("NO VOICE CLIP FOR NOTE".to_string());
+                            ed.status_tone = MenuTone::Warning;
+                        }
+                    } else {
+                        ed.status_message = Some(format!("PREVIEW: {}", trig.hud_note.label));
+                        ed.status_tone = MenuTone::Accent;
+                    }
+                }
+            }
+            PaceNoteEditorHit::PrevCategory | PaceNoteEditorHit::NextCategory => {
+                let total_cats = rig.session.pacenotes.catalog().categories().len() + 1;
+                if total_cats > 0 {
+                    ed.category_idx = if hit == PaceNoteEditorHit::PrevCategory {
+                        (ed.category_idx + total_cats - 1) % total_cats
+                    } else {
+                        (ed.category_idx + 1) % total_cats
+                    };
+                    sfx = Some(UiSfxKind::CursorUp);
+                }
+            }
+            PaceNoteEditorHit::PrevCall | PaceNoteEditorHit::NextCall => {
+                if let Some(&cur) = rig.session.pacenotes.notes().get(ed.selected_row) {
+                    let (_, palette) =
+                        editor_palette_for_category(rig.session.pacenotes.catalog(), ed.category_idx);
+                    if !palette.is_empty() {
+                        let next_id = if let Some(pos) = palette.iter().position(|&id| id == cur.note_id)
+                        {
+                            let next_pos = if hit == PaceNoteEditorHit::PrevCall {
+                                (pos + palette.len() - 1) % palette.len()
+                            } else {
+                                (pos + 1) % palette.len()
+                            };
+                            palette[next_pos]
+                        } else {
+                            palette[0]
+                        };
+                        let updated = DlsCalloutNote {
+                            note_id: next_id,
+                            ..cur
+                        };
+                        if let Some(new_idx) =
+                            rig.session.pacenotes.update_note(ed.selected_row, updated, car_dist)
+                        {
+                            ed.selected_row = new_idx;
+                            ed.dirty = true;
+                            if let Some(h) =
+                                rig.session.pacenotes.format_editor_note_at(new_idx, car_dist)
+                            {
+                                ed.status_message = Some(format!("SET: {}", h.label));
+                                ed.status_tone = MenuTone::Accent;
+                            }
+                            sfx = Some(UiSfxKind::CursorUp);
+                        }
+                    }
+                }
+            }
+            PaceNoteEditorHit::NudgeDistance(delta_m) => {
+                if let Some(&cur) = rig.session.pacenotes.notes().get(ed.selected_row) {
+                    let new_dist = (cur.distance_m + delta_m as f32).clamp(0.0, stage_max_m);
+                    let updated = DlsCalloutNote {
+                        distance_m: new_dist,
+                        ..cur
+                    };
+                    if let Some(new_idx) =
+                        rig.session.pacenotes.update_note(ed.selected_row, updated, car_dist)
+                    {
+                        ed.selected_row = new_idx;
+                        ed.dirty = true;
+                        ed.status_message = Some(format!("MOVED TO {:.1}M", new_dist));
+                        ed.status_tone = MenuTone::Accent;
+                        sfx = Some(UiSfxKind::CursorUp);
+                    }
+                }
+            }
+            PaceNoteEditorHit::SnapToCar => {
+                if let Some(&cur) = rig.session.pacenotes.notes().get(ed.selected_row) {
+                    let updated = DlsCalloutNote {
+                        distance_m: car_dist,
+                        ..cur
+                    };
+                    if let Some(new_idx) =
+                        rig.session.pacenotes.update_note(ed.selected_row, updated, car_dist)
+                    {
+                        ed.selected_row = new_idx;
+                        ed.dirty = true;
+                        ed.status_message = Some(format!("SNAPPED TO CAR @ {:.1}M", car_dist));
+                        ed.status_tone = MenuTone::Accent;
+                        sfx = Some(UiSfxKind::Confirm);
+                    }
+                }
+            }
+            PaceNoteEditorHit::ToggleModifier(m) => {
+                if let Some(&cur) = rig.session.pacenotes.notes().get(ed.selected_row) {
+                    let updated = DlsCalloutNote {
+                        flags: pacenote_flags::toggle_modifier(cur.flags, m.flag_bit()),
+                        ..cur
+                    };
+                    if let Some(new_idx) =
+                        rig.session.pacenotes.update_note(ed.selected_row, updated, car_dist)
+                    {
+                        ed.selected_row = new_idx;
+                        ed.dirty = true;
+                        sfx = Some(UiSfxKind::Confirm);
+                    }
+                }
+            }
+            PaceNoteEditorHit::ToggleNoLink => {
+                if let Some(&cur) = rig.session.pacenotes.notes().get(ed.selected_row) {
+                    let updated = DlsCalloutNote {
+                        flags: pacenote_flags::toggle_modifier(cur.flags, pacenote_flags::NO_LINK),
+                        ..cur
+                    };
+                    if let Some(new_idx) =
+                        rig.session.pacenotes.update_note(ed.selected_row, updated, car_dist)
+                    {
+                        ed.selected_row = new_idx;
+                        ed.dirty = true;
+                        let is_off = (updated.flags & pacenote_flags::NO_LINK) != 0;
+                        ed.status_message = Some(if is_off {
+                            "LINK SUPPRESSED (NO LINK)".to_string()
+                        } else {
+                            "AUTO LINK ENABLED".to_string()
+                        });
+                        ed.status_tone = MenuTone::Accent;
+                        sfx = Some(UiSfxKind::Confirm);
+                    }
+                }
+            }
+            PaceNoteEditorHit::AddAtCar => {
+                let (_, palette) =
+                    editor_palette_for_category(rig.session.pacenotes.catalog(), ed.category_idx);
+                let default_id = if ed.category_idx == 0 {
+                    8 // RIGHT 4
+                } else {
+                    palette.first().copied().unwrap_or(8)
+                };
+                let inserted = rig.session.pacenotes.insert_note(
+                    DlsCalloutNote {
+                        note_id: default_id,
+                        flags: 0,
+                        distance_m: car_dist,
+                    },
+                    car_dist,
+                );
+                ed.selected_row = inserted;
+                ed.dirty = true;
+                ed.status_message = Some(format!("ADDED NOTE @ {:.0}M", car_dist));
+                ed.status_tone = MenuTone::Good;
+                sfx = Some(UiSfxKind::Confirm);
+            }
+            PaceNoteEditorHit::DeleteSelected => {
+                if rig
+                    .session
+                    .pacenotes
+                    .remove_note(ed.selected_row, car_dist)
+                    .is_some()
+                {
+                    let new_len = rig.session.pacenotes.note_count();
+                    ed.selected_row = ed.selected_row.min(new_len.saturating_sub(1));
+                    ed.dirty = true;
+                    ed.status_message = Some(format!("DELETED NOTE ({new_len} REMAINING)"));
+                    ed.status_tone = MenuTone::Warning;
+                    sfx = Some(UiSfxKind::Back);
+                }
+            }
+            PaceNoteEditorHit::SaveOverrides => {
+                let ov = StagePaceNoteOverrides {
+                    stage_spec: rig.stage_spec.clone(),
+                    style: Some(rig.session.pacenotes.catalog().active_style.clone()),
+                    notes: rig.session.pacenotes.notes().to_vec(),
+                };
+                match ov.save_for_stage(&self.cli.saves_dir, rig.session.pacenotes.catalog()) {
+                    Ok(_) => {
+                        ed.dirty = false;
+                        ed.has_saved_override = true;
+                        ed.status_message = Some(format!("SAVED OVERRIDES ({} NOTES)", ov.notes.len()));
+                        ed.status_tone = MenuTone::Good;
+                        sfx = Some(UiSfxKind::Confirm);
+                    }
+                    Err(e) => {
+                        ed.status_message = Some(format!("SAVE FAILED: {e}"));
+                        ed.status_tone = MenuTone::Danger;
+                        sfx = Some(UiSfxKind::Error);
+                    }
+                }
+            }
+            PaceNoteEditorHit::ResetDefault => {
+                if !ed.confirm_reset {
+                    ed.confirm_reset = true;
+                    ed.status_message = Some("CLICK AGAIN TO RESET TO STAGE DEFAULT".to_string());
+                    ed.status_tone = MenuTone::Warning;
+                    sfx = Some(UiSfxKind::CursorDown);
+                } else {
+                    rig.session.pacenotes.reset_to_defaults(car_dist);
+                    let _ = StagePaceNoteOverrides::delete_for_stage(
+                        &self.cli.saves_dir,
+                        &rig.stage_spec,
+                    );
+                    ed.dirty = false;
+                    ed.has_saved_override = false;
+                    ed.confirm_reset = false;
+                    ed.selected_row = nearest_pacenote_row(rig.session.pacenotes.notes(), car_dist);
+                    ed.status_message = Some("RESET TO STAGE DEFAULT".to_string());
+                    ed.status_tone = MenuTone::Good;
+                    sfx = Some(UiSfxKind::Confirm);
+                }
+            }
+        }
+        if let Some(kind) = sfx {
+            self.play_ui_sfx(kind);
+        }
+    }
+
+    fn handle_pacenote_editor_key_headless(&mut self, code: KeyCode, repeat: bool) {
+        if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+            self.keys_down.insert(code);
+            return;
+        }
+        let shift_held = self.keys_down.contains(&KeyCode::ShiftLeft)
+            || self.keys_down.contains(&KeyCode::ShiftRight);
+        if repeat
+            && matches!(
+                code,
+                KeyCode::Escape
+                    | KeyCode::KeyO
+                    | KeyCode::Space
+                    | KeyCode::Enter
+                    | KeyCode::KeyA
+                    | KeyCode::Insert
+                    | KeyCode::Delete
+                    | KeyCode::Backspace
+                    | KeyCode::KeyL
+                    | KeyCode::KeyS
+                    | KeyCode::KeyC
+            )
+        {
+            return;
+        }
+        match code {
+            KeyCode::Escape | KeyCode::KeyO => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::Close);
+            }
+            KeyCode::ArrowUp => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::ListScrollUp);
+            }
+            KeyCode::ArrowDown => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::ListScrollDown);
+            }
+            KeyCode::PageUp => {
+                for _ in 0..5 {
+                    self.apply_pacenote_editor_hit(PaceNoteEditorHit::ListScrollUp);
+                }
+            }
+            KeyCode::PageDown => {
+                for _ in 0..5 {
+                    self.apply_pacenote_editor_hit(PaceNoteEditorHit::ListScrollDown);
+                }
+            }
+            KeyCode::Home | KeyCode::KeyJ => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::JumpToCar);
+            }
+            KeyCode::ArrowLeft => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::PrevCall);
+            }
+            KeyCode::ArrowRight => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::NextCall);
+            }
+            KeyCode::BracketLeft => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::PrevCategory);
+            }
+            KeyCode::BracketRight => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::NextCategory);
+            }
+            KeyCode::Minus | KeyCode::NumpadSubtract => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::NudgeDistance(if shift_held {
+                    -10
+                } else {
+                    -1
+                }));
+            }
+            KeyCode::Equal | KeyCode::NumpadAdd => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::NudgeDistance(if shift_held {
+                    10
+                } else {
+                    1
+                }));
+            }
+            KeyCode::KeyC => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::SnapToCar);
+            }
+            KeyCode::Space | KeyCode::Enter => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::Audition);
+            }
+            KeyCode::KeyA | KeyCode::Insert => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::AddAtCar);
+            }
+            KeyCode::Delete | KeyCode::Backspace => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::DeleteSelected);
+            }
+            KeyCode::KeyL => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::ToggleNoLink);
+            }
+            KeyCode::KeyS => {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::SaveOverrides);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_pacenote_editor_mouse_press_headless(&mut self, mx: f32, my: f32) -> bool {
+        let Some(overlay) = self.build_pacenote_editor_overlay() else {
+            return false;
+        };
+        if let Some(hit) = pacenote_editor_hit_test((self.width, self.height), (mx, my), &overlay) {
+            self.apply_pacenote_editor_hit(hit);
+        }
+        // Modal editor consumes all clicks while open so FreeFly camera drag never activates.
+        true
+    }
+
+    fn handle_pacenote_editor_mouse_move_headless(&mut self, mx: f32, my: f32) -> bool {
+        let Some(overlay) = self.build_pacenote_editor_overlay() else {
+            return false;
+        };
+        let hit = pacenote_editor_hit_test((self.width, self.height), (mx, my), &overlay);
+        if let Some(ed) = self.pacenote_editor.as_mut() {
+            ed.hovered = hit;
+        }
+        true
+    }
+
+    fn handle_pacenote_editor_mouse_wheel_headless(
+        &mut self,
+        delta: MouseScrollDelta,
+        scale_factor: f64,
+    ) -> bool {
+        if self.pacenote_editor.is_none() {
+            return false;
+        }
+        let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor as f32
+        } else {
+            1.0
+        };
+        let step_delta = match delta {
+            MouseScrollDelta::LineDelta(_, y) => -y,
+            MouseScrollDelta::PixelDelta(pos) => -(pos.y as f32) / (32.0 * sf),
+        };
+        if !step_delta.is_finite() {
+            return true;
+        }
+        let mut steps = 0i32;
+        if let Some(ed) = self.pacenote_editor.as_mut() {
+            ed.wheel_accum += step_delta;
+            while ed.wheel_accum >= 1.0 {
+                ed.wheel_accum -= 1.0;
+                steps += 1;
+            }
+            while ed.wheel_accum <= -1.0 {
+                ed.wheel_accum += 1.0;
+                steps -= 1;
+            }
+        }
+        if steps > 0 {
+            for _ in 0..steps.min(12) {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::ListScrollDown);
+            }
+        } else if steps < 0 {
+            for _ in 0..(-steps).min(12) {
+                self.apply_pacenote_editor_hit(PaceNoteEditorHit::ListScrollUp);
+            }
+        }
+        true
+    }
+
     fn build_stage_results_overlay(&self) -> Option<PostStageResultsOverlay> {
-        if self.stage_results_dismissed || self.pause_menu_open {
+        if self.stage_results_dismissed || self.pause_menu_open || self.pacenote_editor.is_some() {
             return None;
         }
         let rig = self.rig.as_ref()?;
@@ -5129,15 +5831,16 @@ impl ViewerApp {
 
     fn activate_pause_menu_choice_headless(&mut self, idx: usize) -> bool {
         match idx {
-            0 => {
+            PAUSE_IDX_RESUME => {
                 // Resume Stage
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
+                self.close_pacenote_editor();
                 self.keys_down.clear();
                 self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
             }
-            1 => {
+            PAUSE_IDX_RESTART => {
                 // Restart Stage
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
@@ -5145,18 +5848,26 @@ impl ViewerApp {
                 self.keys_down.clear();
                 self.last_frame = Instant::now();
             }
-            2 => {
+            PAUSE_IDX_CFH => {
                 // Call for Help (dynamic retail +10s/+20s/+35s)
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
+                self.close_pacenote_editor();
                 self.trigger_call_for_help();
                 self.keys_down.clear();
                 self.last_frame = Instant::now();
             }
-            3 => {
+            PAUSE_IDX_PACENOTE_EDITOR => {
+                // In-Game Pacenote Editor (`[O]`)
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.open_pacenote_editor();
+            }
+            PAUSE_IDX_CONTROLS => {
                 // Controls & Keybindings
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
+                self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
                 self.menu.active_tab = MenuTab::Controls;
@@ -5164,10 +5875,11 @@ impl ViewerApp {
                 self.menu.open = true;
                 self.keys_down.clear();
             }
-            4 => {
+            PAUSE_IDX_LAUNCHER => {
                 // Stage & Car Launcher
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
+                self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
                 self.menu.active_tab = MenuTab::SingleStage;
@@ -5175,8 +5887,9 @@ impl ViewerApp {
                 self.menu.open = true;
                 self.keys_down.clear();
             }
-            5 => {
+            PAUSE_IDX_EXIT => {
                 // Retire / Exit
+                self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 return true;
             }
@@ -5340,6 +6053,7 @@ impl ViewerApp {
 
         self.pause_menu_open = false;
         self.pause_menu_hovered = None;
+        self.close_pacenote_editor();
         self.menu.open = false;
         self.clear_turntable_preview();
         self.reset_mouse_drag();
@@ -5564,6 +6278,7 @@ impl ViewerApp {
         // Release frontend audio stream before opening the stage/replay AudioEngine stream.
         self.menu_audio = None;
         self.pause_menu_open = false;
+        self.close_pacenote_editor();
         self.input_mgr.stop_ffb();
         self.prev_cam_eye = None;
 
@@ -5808,6 +6523,7 @@ impl ViewerApp {
                         rig.session.pacenotes.set_catalog(cat);
                         if let Some(audio) = rig.audio.as_mut() {
                             audio.clear_codriver_queue();
+                            audio.clear_codriver_preview();
                         }
                         rig.active_pacenote_voice = Some((voice_pack, pacenote_style));
                         rig.pacenote_catalog_reloads += 1;
@@ -5945,6 +6661,7 @@ impl ViewerApp {
                 // Synchronous path (headless tests / non-windowed execution).
                 self.menu_audio = None;
                 self.pause_menu_open = false;
+                self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
 
@@ -6026,6 +6743,7 @@ impl ViewerApp {
                 }
                 self.menu_audio = None;
                 self.pause_menu_open = false;
+                self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
@@ -6103,6 +6821,7 @@ impl ViewerApp {
                 }
                 self.menu_audio = None;
                 self.pause_menu_open = false;
+                self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
@@ -6356,6 +7075,7 @@ impl ViewerApp {
                         } else {
                             self.menu_audio = None;
                             self.pause_menu_open = false;
+                            self.close_pacenote_editor();
                             self.input_mgr.stop_ffb();
                             self.prev_cam_eye = None;
                             rcli.tv_cam = true;
@@ -6450,6 +7170,7 @@ impl ViewerApp {
     fn trigger_full_restart(&mut self) {
         self.stage_results_dismissed = false;
         self.prev_cam_eye = None;
+        self.close_pacenote_editor();
         self.input_mgr.stop_ffb();
         self.input_mgr.reset_steering_state();
         self.menu.clear_finish_outcome();
@@ -6561,6 +7282,52 @@ impl ViewerApp {
                         Some(&self.menu),
                     );
                 }
+            }
+            return;
+        }
+
+        // Split-Wings In-Game Pacenote Editor modal (`[O]` / Pause Menu): freeze physics, stage
+        // clock, FFB, and stage audio (`MusicMode::Off` for crisp UI-bus audition playback) while
+        // keeping the live 3D corner view clear in the center corridor.
+        if self.pacenote_editor.is_some() {
+            self.reset_mouse_drag();
+            self.reset_replay_scrub_drag();
+            self.input_mgr.drain_events();
+            self.input_mgr.stop_ffb();
+            let editor_overlay = self.build_pacenote_editor_overlay();
+            let bindings = self.input_mgr.bindings().clone();
+            if let Some(rig) = self.rig.as_mut() {
+                if let Some(audio) = rig.audio.as_mut() {
+                    audio.set_muted(rig.audio_muted);
+                    audio.set_vehicle_paused(true);
+                    audio.set_music_mode(MusicMode::Off);
+                }
+                if let Some(renderer) = self.renderer.as_mut() {
+                    sync_renderer_to_sim_localized(
+                        renderer,
+                        rig,
+                        None,
+                        None,
+                        None,
+                        &bindings,
+                        Some(&self.menu),
+                    );
+                    let (mirror_rtt, _) = resolve_rearview_mirror_flags(rig.cam_mode, false);
+                    renderer.set_rearview_mirror(mirror_rtt, false);
+                    let mut hud = build_hud_state_localized(
+                        rig,
+                        None,
+                        None,
+                        None,
+                        &bindings,
+                        Some(&self.menu),
+                    );
+                    hud.virtual_mirror_active = false;
+                    hud.pacenote_editor = editor_overlay;
+                    renderer.set_hud(Some(hud));
+                }
+            } else {
+                self.pacenote_editor = None;
             }
             return;
         }
@@ -7450,6 +8217,12 @@ impl ViewerApp {
                     return false;
                 }
 
+                // Split-Wings In-Game Pacenote Editor modal keyboard intercept (`[O]` / `[Esc]`).
+                if self.pacenote_editor.is_some() {
+                    self.handle_pacenote_editor_key_headless(code, repeat);
+                    return false;
+                }
+
                 // Post-Stage Results overlay shortcuts (`Enter` -> Menu / next stage, `R` -> Restart).
                 if !repeat
                     && !self.stage_results_dismissed
@@ -7713,6 +8486,16 @@ impl ViewerApp {
                                 && rig.cam_mode != DriveCameraMode::FreeFly
                             {
                                 rig.sim.shift_down();
+                                return false;
+                            }
+                            if code == KeyCode::KeyO {
+                                let results_blocking = !self.stage_results_dismissed
+                                    && self.rig.as_ref().is_some_and(|r| {
+                                        matches!(r.session.phase, StagePhase::Finished(_))
+                                    });
+                                if !results_blocking && self.open_pacenote_editor() {
+                                    self.play_ui_sfx(UiSfxKind::Confirm);
+                                }
                                 return false;
                             }
                         }
@@ -8131,6 +8914,11 @@ impl ApplicationHandler for ViewerApp {
                         }
                         return;
                     }
+                    if self.pacenote_editor.is_some()
+                        && self.handle_pacenote_editor_mouse_press_headless(mx, my)
+                    {
+                        return;
+                    }
                     if self.replay_rig.is_some() && self.handle_replay_mouse_press_headless() {
                         return;
                     }
@@ -8161,6 +8949,9 @@ impl ApplicationHandler for ViewerApp {
                 if self.menu.open {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_mouse_wheel_headless(delta, scale_factor);
+                } else if self.pacenote_editor.is_some() {
+                    let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                    self.handle_pacenote_editor_mouse_wheel_headless(delta, scale_factor);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -8197,6 +8988,11 @@ impl ApplicationHandler for ViewerApp {
                     if let Some(idx) = self.pause_menu_hovered {
                         self.pause_menu_selected = idx;
                     }
+                    return;
+                }
+                if self.pacenote_editor.is_some()
+                    && self.handle_pacenote_editor_mouse_move_headless(mx, my)
+                {
                     return;
                 }
                 if self.replay_rig.is_some() && self.handle_replay_mouse_move_headless(mx, my) {
@@ -12988,6 +13784,7 @@ mod tests {
             pause_menu_open: false,
             pause_menu_selected: 0,
             pause_menu_hovered: None,
+            pacenote_editor: None,
             stage_results_dismissed: false,
             school_tracker: None,
             prev_cam_eye: None,
@@ -16250,16 +17047,16 @@ mod tests {
             "non-None menu mouse click must clear stale status_message"
         );
 
-        // Pause choice 3 -> Controls tab; then pause choice 4 -> Stage & Car Launcher must reset to SingleStage.
-        assert!(!app.activate_pause_menu_choice_headless(3));
+        // Pause choice PAUSE_IDX_CONTROLS (4) -> Controls tab; then PAUSE_IDX_LAUNCHER (5) -> Stage & Car Launcher must reset to SingleStage.
+        assert!(!app.activate_pause_menu_choice_headless(super::PAUSE_IDX_CONTROLS));
         assert_eq!(app.menu.active_tab, super::MenuTab::Controls);
         app.menu.open = false;
-        assert!(!app.activate_pause_menu_choice_headless(4));
+        assert!(!app.activate_pause_menu_choice_headless(super::PAUSE_IDX_LAUNCHER));
         assert!(app.menu.open);
         assert_eq!(
             app.menu.active_tab,
             super::MenuTab::SingleStage,
-            "Pause choice 4 ('Stage & Car Launcher') must always switch to MenuTab::SingleStage"
+            "Pause choice PAUSE_IDX_LAUNCHER ('Stage & Car Launcher') must always switch to MenuTab::SingleStage"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
@@ -19524,5 +20321,201 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn p6_pacenote_editor_e2e_crud_persistence_isolation_and_locale() {
+        use rbr_formats::locale::LocaleCode;
+        use rbr_formats::pacenote::{StagePaceNoteOverrides, flags as pn_flags};
+        use rbr_render::{PaceNoteEditorHit, PaceNoteEditorModifier};
+        use winit::event::{ElementState, MouseScrollDelta};
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.lbs").is_file() || !root.join("Cars/XSARA/XSARA.sgc").is_file()
+        {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_p6_pacenote_editor_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        cli.stage = Some("Maps/track-41_O".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.drive = true;
+        cli.no_countdown = false; // also verify Countdown freeze/resume!
+        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
+        let rig = rig.expect("rig present");
+        let orig_default_count = rig.session.pacenotes.default_notes().len();
+        assert!(orig_default_count >= 20);
+
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli.clone(), Some(rig), None);
+        assert!(app.is_driving_controls_active());
+
+        // 1. Open via `[O]` during Countdown -> freezes countdown clock and car pose!
+        assert!(!app.handle_key_input_headless(KeyCode::KeyO, ElementState::Pressed, false));
+        assert!(app.pacenote_editor.is_some());
+        assert!(!app.is_driving_controls_active());
+        let countdown_before = match app.rig.as_ref().unwrap().session.phase {
+            super::StagePhase::Countdown { remaining_s } => remaining_s,
+            _ => panic!("expected Countdown phase"),
+        };
+        let pos_before = app.rig.as_ref().unwrap().sim.state.cog_pos_phys;
+        // Driving keys (`KeyW`, `KeyR`, `KeyF`) and mouse clicks/drags must be fully isolated while open.
+        assert!(!app.handle_key_input_headless(KeyCode::KeyW, ElementState::Pressed, false));
+        assert!(!app.handle_key_input_headless(KeyCode::KeyR, ElementState::Pressed, false));
+        assert!(!app.handle_key_input_headless(KeyCode::KeyF, ElementState::Pressed, false));
+        assert!(app.handle_pacenote_editor_mouse_press_headless(640.0, 360.0));
+        assert!(!app.mouse_dragging);
+        app.update_frame(0.05);
+        app.update_frame(0.05);
+        let countdown_after = match app.rig.as_ref().unwrap().session.phase {
+            super::StagePhase::Countdown { remaining_s } => remaining_s,
+            _ => panic!("expected Countdown phase preserved"),
+        };
+        assert!(
+            (countdown_after - countdown_before).abs() < 1e-6,
+            "countdown timer must freeze while Pacenote Editor is open"
+        );
+        assert_eq!(app.rig.as_ref().unwrap().sim.state.cog_pos_phys, pos_before);
+
+        // Close via `[Esc]`, then re-open via Pause Menu `PAUSE_IDX_PACENOTE_EDITOR` (3).
+        assert!(!app.handle_key_input_headless(KeyCode::Escape, ElementState::Pressed, false));
+        assert!(app.pacenote_editor.is_none());
+        assert!(app.is_driving_controls_active());
+
+        app.pause_menu_open = true;
+        assert!(!app.activate_pause_menu_choice_headless(super::PAUSE_IDX_PACENOTE_EDITOR));
+        assert!(!app.pause_menu_open);
+        assert!(app.pacenote_editor.is_some());
+
+        // 2. Wheel scroll + category/call cycle + distance nudge tracking sorted index.
+        let sel0 = app.pacenote_editor.as_ref().unwrap().selected_row;
+        assert!(app.handle_pacenote_editor_mouse_wheel_headless(
+            MouseScrollDelta::LineDelta(0.0, -2.0),
+            1.0
+        ));
+        assert_eq!(
+            app.pacenote_editor.as_ref().unwrap().selected_row,
+            (sel0 + 2).min(orig_default_count - 1)
+        );
+        let cur_row = app.pacenote_editor.as_ref().unwrap().selected_row;
+        let orig_id = app.rig.as_ref().unwrap().session.pacenotes.notes()[cur_row].note_id;
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::NextCategory);
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::PrevCategory);
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::NextCall);
+        let new_id = app.rig.as_ref().unwrap().session.pacenotes.notes()[cur_row].note_id;
+        assert_ne!(new_id, orig_id, "NextCall must change selected note_id");
+        assert!(app.pacenote_editor.as_ref().unwrap().dirty);
+
+        // Toggle opposite modifiers (DontCut -> Cut clears DontCut) and NO_LINK (`KeyL`).
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::ToggleModifier(PaceNoteEditorModifier::DontCut));
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::ToggleModifier(PaceNoteEditorModifier::Cut));
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::ToggleNoLink);
+        let edited_flags = app.rig.as_ref().unwrap().session.pacenotes.notes()[cur_row].flags;
+        assert_eq!(edited_flags & pn_flags::DONT_CUT, 0);
+        assert_ne!(edited_flags & pn_flags::CUT, 0);
+        assert_ne!(edited_flags & pn_flags::NO_LINK, 0);
+
+        // Nudge distance +10m twice and verify selection tracks moved sorted position.
+        let before_dist = app.rig.as_ref().unwrap().session.pacenotes.notes()[cur_row].distance_m;
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::NudgeDistance(10));
+        let tracked_idx = app.pacenote_editor.as_ref().unwrap().selected_row;
+        let after_dist = app.rig.as_ref().unwrap().session.pacenotes.notes()[tracked_idx].distance_m;
+        assert!((after_dist - (before_dist + 10.0)).abs() < 0.05);
+
+        // Add @ Car, Audition (`Space`), Delete, then Add @ Car again so count = orig + 1.
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::AddAtCar);
+        assert_eq!(app.rig.as_ref().unwrap().session.pacenotes.note_count(), orig_default_count + 1);
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::Audition);
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::DeleteSelected);
+        assert_eq!(app.rig.as_ref().unwrap().session.pacenotes.note_count(), orig_default_count);
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::AddAtCar);
+        let added_idx = app.pacenote_editor.as_ref().unwrap().selected_row;
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::SnapToCar);
+        assert_eq!(app.rig.as_ref().unwrap().session.pacenotes.note_count(), orig_default_count + 1);
+
+        // Focused(false) preserves unsaved edits while clearing hover & keys_down.
+        app.pacenote_editor.as_mut().unwrap().hovered = Some(PaceNoteEditorHit::SaveOverrides);
+        app.handle_window_focus_headless(false);
+        assert!(app.pacenote_editor.as_ref().unwrap().dirty);
+        assert!(app.pacenote_editor.as_ref().unwrap().hovered.is_none());
+        app.handle_window_focus_headless(true);
+
+        // 3. Save Overrides -> persists under saves_dir/pacenotes/ -> survives `[R]` Restart AND fresh stage load!
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::SaveOverrides);
+        assert!(!app.pacenote_editor.as_ref().unwrap().dirty);
+        assert!(app.pacenote_editor.as_ref().unwrap().has_saved_override);
+        let ov_path = StagePaceNoteOverrides::override_path(&tmp_saves, "Maps/track-41_O");
+        assert!(ov_path.is_file(), "override file must exist under saves_dir/pacenotes/");
+        let _ = added_idx;
+
+        // `[R]` full stage restart closes editor and preserves saved overrides in live scheduler.
+        app.trigger_full_restart();
+        assert!(app.pacenote_editor.is_none());
+        assert_eq!(
+            app.rig.as_ref().unwrap().session.pacenotes.note_count(),
+            orig_default_count + 1
+        );
+
+        // Fresh stage load via `build_scene_and_rig` automatically loads saved overrides!
+        let (_scene2, rig2) = super::build_scene_and_rig(&cli, None).expect("reload Harwood rig");
+        let rig2 = rig2.expect("reloaded rig");
+        assert_eq!(
+            rig2.session.pacenotes.note_count(),
+            orig_default_count + 1,
+            "fresh stage load must apply saved StagePaceNoteOverrides"
+        );
+        assert_eq!(
+            rig2.session.pacenotes.default_notes().len(),
+            orig_default_count,
+            "fresh stage load must preserve immutable default_notes"
+        );
+
+        // 4. Two-step Reset to Default restores default_notes() and deletes override file!
+        assert!(app.open_pacenote_editor());
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::ResetDefault);
+        assert!(
+            app.pacenote_editor.as_ref().unwrap().confirm_reset,
+            "first Reset click must arm two-step confirmation"
+        );
+        assert!(ov_path.is_file());
+        app.apply_pacenote_editor_hit(PaceNoteEditorHit::ResetDefault);
+        assert!(!app.pacenote_editor.as_ref().unwrap().confirm_reset);
+        assert!(!app.pacenote_editor.as_ref().unwrap().has_saved_override);
+        assert_eq!(
+            app.rig.as_ref().unwrap().session.pacenotes.note_count(),
+            orig_default_count
+        );
+        assert!(!ov_path.is_file(), "confirmed Reset must delete saved override file");
+        app.close_pacenote_editor();
+
+        // 5. Replay mode `[O]` isolation: no-op when only replay_rig is active.
+        app.rig = None;
+        assert!(!app.handle_key_input_headless(KeyCode::KeyO, ElementState::Pressed, false));
+        assert!(app.pacenote_editor.is_none());
+
+        // 6. Localized labels & 7-item Pause Menu across Eng / Cze / Ger.
+        let eng_pause = app.menu.build_pause_menu_items(10.0);
+        assert_eq!(eng_pause.len(), 7);
+        assert!(eng_pause[super::PAUSE_IDX_PACENOTE_EDITOR].contains("[O]"));
+        app.menu.set_locale(LocaleCode::Cze);
+        let cze_labels = app.menu.build_pacenote_editor_labels();
+        assert_ne!(cze_labels, rbr_render::PaceNoteEditorLabels::default());
+        let cze_pause = app.menu.build_pause_menu_items(20.0);
+        assert_eq!(cze_pause.len(), 7);
+        assert!(cze_pause[super::PAUSE_IDX_PACENOTE_EDITOR].contains("[O]"));
+        assert_ne!(cze_pause[super::PAUSE_IDX_PACENOTE_EDITOR], eng_pause[super::PAUSE_IDX_PACENOTE_EDITOR]);
+        app.menu.set_locale(LocaleCode::Ger);
+        let ger_labels = app.menu.build_pacenote_editor_labels();
+        assert_ne!(ger_labels, rbr_render::PaceNoteEditorLabels::default());
+        assert_ne!(ger_labels, cze_labels);
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }

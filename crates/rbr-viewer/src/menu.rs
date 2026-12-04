@@ -36,8 +36,8 @@ use rbr_physics::{
 use rbr_render::{
     CarTurntableOverlay, HudBannerDisplay, HudBannerKind, MenuCarItem, MenuDetailLine,
     MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
-    MenuTone, PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview, TurntableCarKey,
-    TyreKind, UiLocaleLabels, menu_hit_test,
+    MenuTone, PaceNoteEditorLabels, PostStageResultsOverlay, ReplayTheaterLabels,
+    StageMinimapPreview, TurntableCarKey, TyreKind, UiLocaleLabels, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -647,13 +647,40 @@ impl LauncherMenu {
         }
     }
 
-    /// Builds the 6 Pause Menu action labels for the active locale while keeping dynamic CFH penalty.
+    /// Builds localized chrome labels for [`rbr_render::PaceNoteEditorOverlay`] using shipped
+    /// `Strings/bstrings.*` keys while keeping exact English defaults for `LocaleCode::Eng`.
+    #[must_use]
+    pub fn build_pacenote_editor_labels(&self) -> PaceNoteEditorLabels {
+        if self.locale_code == LocaleCode::Eng {
+            return PaceNoteEditorLabels::default();
+        }
+        let pn = self.tr_ui("PACENOTES", "PACENOTES");
+        let edit = self.tr_ui("EDIT", "EDITOR");
+        PaceNoteEditorLabels {
+            title: format!("{pn} — {edit}"),
+            notes_header: pn,
+            jump_car: self.tr_ui("CAR", "AT CAR"),
+            play: self.tr_ui("PC_L_PLAY", "PLAY"),
+            add_at_car: format!("+ {}", self.tr_ui("ADD", "ADD @ CAR")),
+            delete: self.tr_ui("DELETE", "DELETE"),
+            save: self.tr_ui("SAVE", "SAVE OVERRIDES"),
+            reset: self.tr_ui("MNU_RESET", "RESET DEFAULT"),
+            confirm_reset: format!("{}?", self.tr_ui("MNU_RESET", "RESET")),
+            close: format!("{} [ESC]", self.tr_ui("BACK", "CLOSE")),
+            auto_link: "AUTO LINK".to_string(),
+            no_link: "NO LINK".to_string(),
+            snap_car: self.tr_ui("CAR", "CAR"),
+        }
+    }
+
+    /// Builds the 7 Pause Menu action labels for the active locale while keeping dynamic CFH penalty.
     #[must_use]
     pub fn build_pause_menu_items(&self, cfh_penalty_s: f32) -> Vec<String> {
         vec![
             self.tr_ui("RESUME", "RESUME STAGE"),
             self.tr_ui("RESTART", "RESTART STAGE"),
             format!("{} (+{cfh_penalty_s:.0}S)", self.tr_ui("HELPCALL", "CALL FOR HELP")),
+            format!("{} [O]", self.tr_ui("PACENOTES", "PACENOTE EDITOR")),
             self.tr_ui("INPUT", "CONTROLS & KEYBINDINGS"),
             self.tr_ui("EXIT2MM", "STAGE & CAR LAUNCHER"),
             self.tr_ui("RETIRE", "RETIRE / QUIT"),

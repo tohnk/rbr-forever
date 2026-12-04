@@ -30,11 +30,13 @@ pub use hud::{
     CarTurntableOverlay, HudBannerDisplay, HudBannerKind, HudDashMode, HudNoteDirection,
     HudNoteSeverity, HudPacenoteDisplay, HudState, HudWarnings, LoadingOverlayState, MenuCarItem,
     MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView,
-    MenuStageItem, MenuTab, MenuTone, PauseMenuOverlay, PostStageResultsOverlay,
-    REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit,
-    ReplayTheaterLabels, ReplayTheaterOverlay, StageMinimapPreview, TurntableCardRects,
-    UiLocaleLabels, car_turntable_rects, format_off_track_cfh_prompt, menu_hit_test,
-    pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction, stage_minimap_rect,
+    MenuStageItem, MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels,
+    PaceNoteEditorModifier, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
+    PostStageResultsOverlay, REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS, ReplayCameraPill,
+    ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels, ReplayTheaterOverlay,
+    StageMinimapPreview, TurntableCardRects, UiLocaleLabels, car_turntable_rects,
+    format_off_track_cfh_prompt, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
+    replay_theater_hit_test, replay_theater_scrub_fraction, stage_minimap_rect,
 };
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
 pub use hud_icons::{

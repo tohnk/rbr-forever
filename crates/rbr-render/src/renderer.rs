@@ -2141,7 +2141,12 @@ impl Renderer {
         }
 
         let overlay_active = self.menu_state.is_some() || self.loading_state.is_some();
-        let virtual_mirror_drawn = self.virtual_mirror_visible && !overlay_active;
+        let pacenote_editor_active = self
+            .hud_state
+            .as_ref()
+            .is_some_and(|h| h.pacenote_editor.is_some());
+        let virtual_mirror_drawn =
+            self.virtual_mirror_visible && !overlay_active && !pacenote_editor_active;
         let render_mirror_rtt = self.mirror_enabled
             && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
             && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
@@ -2665,7 +2670,7 @@ impl Renderer {
         }
 
         // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
-        if render_mirror_rtt && self.virtual_mirror_visible && !overlay_active {
+        if render_mirror_rtt && virtual_mirror_drawn {
             self.mirror_renderer
                 .render_overlay(&self.queue, &mut encoder, target_view, width, height);
         }

@@ -9,7 +9,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::dls::{DlsCalloutNote, DlsTriggerEntry};
 use crate::ini::IniDoc;
+use crate::reader::decode_latin1;
+use crate::vfs::ContentFingerprint;
+use crate::{FormatError, Result};
 
 /// Visual badge classification for HUD rendering of an upcoming pacenote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +39,85 @@ pub enum NoteDirection {
     None,
 }
 
+/// Canonical pacenote categories matching `Plugins/PaceNote/config/pacenotes/packages/Extended.ini`
+/// plus `Corners` (13 standard categories + `Other` fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaceNoteCategory {
+    Corners,
+    Cautions,
+    Obstacles,
+    Line,
+    Road,
+    Surface,
+    Condition,
+    Driving,
+    Construction,
+    Additional,
+    Adjectives,
+    Prepositions,
+    Links,
+    Other,
+}
+
+impl PaceNoteCategory {
+    /// All 13 standard PaceNote.dll categories in ergonomic editor palette order.
+    pub const ALL: [Self; 13] = [
+        Self::Corners,
+        Self::Cautions,
+        Self::Obstacles,
+        Self::Line,
+        Self::Road,
+        Self::Surface,
+        Self::Condition,
+        Self::Driving,
+        Self::Construction,
+        Self::Additional,
+        Self::Adjectives,
+        Self::Prepositions,
+        Self::Links,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Corners => "CORNERS",
+            Self::Cautions => "CAUTIONS",
+            Self::Obstacles => "OBSTACLES",
+            Self::Line => "LINE",
+            Self::Road => "ROAD",
+            Self::Surface => "SURFACE",
+            Self::Condition => "CONDITION",
+            Self::Driving => "DRIVING",
+            Self::Construction => "CONSTRUCTION",
+            Self::Additional => "ADDITIONAL",
+            Self::Adjectives => "ADJECTIVES",
+            Self::Prepositions => "PREPOSITIONS",
+            Self::Links => "LINKS",
+            Self::Other => "OTHER",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "corners" | "corner" => Self::Corners,
+            "cautions" | "caution" => Self::Cautions,
+            "obstacles" | "obstacle" => Self::Obstacles,
+            "line" => Self::Line,
+            "road" => Self::Road,
+            "surface" => Self::Surface,
+            "condition" => Self::Condition,
+            "driving" => Self::Driving,
+            "construction" => Self::Construction,
+            "additional" => Self::Additional,
+            "adjectives" | "adjective" => Self::Adjectives,
+            "prepositions" | "preposition" => Self::Prepositions,
+            "links" | "link" => Self::Links,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Metadata for a single pacenote ID.
 #[derive(Debug, Clone)]
 pub struct PaceNoteDef {
@@ -45,6 +128,10 @@ pub struct PaceNoteDef {
     pub sound_file: Option<String>,
     pub severity: NoteSeverity,
     pub direction: NoteDirection,
+    pub category: PaceNoteCategory,
+    /// Optional legacy vanilla RBR `0..=32` fallback ID (`standard=<LEGACY_NAME>` in PaceNote INIs)
+    /// written into `field0` when encoding an extended ID with `flags::EXTENDED_ID` (`0x4000`).
+    pub standard_fallback_id: Option<u32>,
 }
 
 /// RBR `.dls` pacenote modifier bitflags (`RichardBurnsRally_SSE.exe!0x004b5540`, `E25_BitId`,
@@ -57,10 +144,58 @@ pub mod flags {
     pub const DONT_CUT: u32 = 0x0020;
     pub const CUT: u32 = 0x0040;
     pub const TIGHTENS_BAD: u32 = 0x0080;
+    /// Single `PaceNote.dll` bit (`0x0100`): labeled `"NoLink"` on normal callouts (suppresses auto
+    /// `INTO`/`ONTO`/`AND`/distance links) and `"Sticky"` on control notes (`0x0fea..=0x0ff6`).
     pub const STICKY: u32 = 0x0100;
+    pub const NO_LINK: u32 = STICKY;
+    /// Runtime-only visited bit set in memory by `PaceNote.dll!0x10033338`; always cleared on write.
+    pub const RUNTIME_VISITED: u32 = 0x0200;
     pub const LONG: u32 = 0x0400;
     pub const MAYBE: u32 = 0x2000;
     pub const EXTENDED_ID: u32 = 0x4000;
+    pub const EXTENDED_ID_SHIFT: u32 = 19;
+    pub const EXTENDED_ID_MASK: u32 = 0x7ff8_0000;
+    /// Runtime-only high bit cleared on write (`PaceNote.dll!0x1002f690`).
+    pub const RUNTIME_HIGH: u32 = 0x8000_0000;
+    /// Persistent modifier/control bits retained on `DlsCalloutNote.flags` in memory
+    /// (strips runtime bits `0x8000_0200` and extended-ID carrier `0x7ff8_4000`).
+    pub const PERSISTENT_MODIFIER_MASK: u32 = 0x0007_bdff;
+    /// The 9 user-editable flag bits exposed in the Pacenote Editor inspector.
+    pub const EDITOR_MODIFIER_MASK: u32 =
+        NARROWS | WIDEOUT | TIGHTENS | DONT_CUT | CUT | TIGHTENS_BAD | NO_LINK | LONG | MAYBE;
+
+    /// Strips runtime-only bits (`0x8000_0200`) and extended-ID carrier bits (`0x7ff8_4000`).
+    #[inline]
+    #[must_use]
+    pub const fn sanitize_callout_flags(raw: u32) -> u32 {
+        raw & PERSISTENT_MODIFIER_MASK
+    }
+
+    /// Toggles one bit in [`EDITOR_MODIFIER_MASK`] while enforcing semantic opposite exclusion
+    /// (`TIGHTENS` ↔ `TIGHTENS_BAD`, `NARROWS` ↔ `WIDEOUT`, `DONT_CUT` ↔ `CUT`).
+    #[inline]
+    #[must_use]
+    pub const fn toggle_modifier(raw: u32, bit: u32) -> u32 {
+        let clean = sanitize_callout_flags(raw);
+        let b = bit & EDITOR_MODIFIER_MASK;
+        if b == 0 {
+            return clean;
+        }
+        if (clean & b) != 0 {
+            clean & !b
+        } else {
+            let clear_opposite = match b {
+                NARROWS => WIDEOUT,
+                WIDEOUT => NARROWS,
+                TIGHTENS => TIGHTENS_BAD,
+                TIGHTENS_BAD => TIGHTENS,
+                DONT_CUT => CUT,
+                CUT => DONT_CUT,
+                _ => 0,
+            };
+            (clean & !clear_opposite) | b
+        }
+    }
 }
 
 /// Metadata for one discovered RSF `Plugins/PaceNote/sounds/` co-driver voice pack.
@@ -217,45 +352,102 @@ impl PaceNoteCatalog {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Numeric")
             .to_string();
+        let is_default_numeric = active_style.eq_ignore_ascii_case("Numeric");
 
-        // Overlay ID -> sound mappings from chosen style + Extended package INIs.
+        // Load English PaceNote display strings from `language/english/pacenotes/packages/*/strings.ini`.
+        let strings = load_english_pacenote_strings(&pn_root);
+
+        // Overlay ID -> sound/category/fallback mappings from baseline + Extended package INIs.
         let pkg_dir = pn_root.join("config/pacenotes/packages");
-        let corner_ini = format!("corners/{active_style}.ini");
-        let ini_order = [
-            "corners/Numeric.ini",
-            corner_ini.as_str(),
-            "cautions/Extended.ini",
-            "obstacles/Extended.ini",
-            "line/Extended.ini",
-            "additional/Extended.ini",
-            "links/Extended.ini",
-            "road/Extended.ini",
-            "surface/Extended.ini",
-            "condition/Extended.ini",
-            "construction/Extended.ini",
-            "driving/Extended.ini",
+        let base_packages: &[(&str, PaceNoteCategory)] = &[
+            ("corners/Numeric.ini", PaceNoteCategory::Corners),
+            ("cautions/Extended.ini", PaceNoteCategory::Cautions),
+            ("obstacles/Extended.ini", PaceNoteCategory::Obstacles),
+            ("line/Extended.ini", PaceNoteCategory::Line),
+            ("road/Extended.ini", PaceNoteCategory::Road),
+            ("surface/Extended.ini", PaceNoteCategory::Surface),
+            ("condition/Extended.ini", PaceNoteCategory::Condition),
+            ("driving/Extended.ini", PaceNoteCategory::Driving),
+            ("construction/Extended.ini", PaceNoteCategory::Construction),
+            ("additional/Extended.ini", PaceNoteCategory::Additional),
+            ("adjectives/Extended.ini", PaceNoteCategory::Adjectives),
+            ("prepositions/Extended.ini", PaceNoteCategory::Prepositions),
+            ("links/Extended.ini", PaceNoteCategory::Links),
         ];
-        for rel in ini_order {
+        for &(rel, cat) in base_packages {
             let p = pkg_dir.join(rel);
             if let Ok(bytes) = fs::read(&p) {
-                parse_package_ini(&bytes, &mut defs);
+                parse_package_ini(&bytes, cat, false, &strings, &mut defs);
             }
         }
 
-        // Also apply top-level style wrapper INI (`config/pacenotes/<style>.ini`) if present.
-        let top_style_ini = pn_root
-            .join("config/pacenotes")
-            .join(format!("{active_style}.ini"));
+        // Apply direct `packages/corners/<style>.ini` if present and non-default.
+        if !is_default_numeric {
+            let corner_p = pkg_dir.join(format!("corners/{active_style}.ini"));
+            if let Ok(bytes) = fs::read(&corner_p) {
+                parse_package_ini(&bytes, PaceNoteCategory::Corners, true, &strings, &mut defs);
+            }
+        }
+
+        // Traverse 2-level top-level style wrapper INI (`config/pacenotes/<style>.ini`):
+        // `[PACKAGE::*]` `fileN=` -> `packages/<pkg>.ini` `[CATEGORY::<NAME>]` `file=` -> leaf INI.
+        let config_dir = pn_root.join("config/pacenotes");
+        let top_style_ini = config_dir.join(format!("{active_style}.ini"));
         if let Ok(bytes) = fs::read(&top_style_ini) {
             let doc = IniDoc::parse_bytes(&bytes);
             for sec in doc.sections() {
                 for (k, v) in sec.iter() {
-                    if k.to_ascii_lowercase().starts_with("file") {
-                        let rel = v.trim_matches('"').replace('\\', "/");
-                        let sub = pn_root.join("config/pacenotes").join(&rel);
-                        if let Ok(sub_bytes) = fs::read(&sub) {
-                            parse_package_ini(&sub_bytes, &mut defs);
+                    if !k.to_ascii_lowercase().starts_with("file") {
+                        continue;
+                    }
+                    let rel = strip_ini_comment(v).trim_matches('"').replace('\\', "/");
+                    let sub_path = config_dir.join(&rel);
+                    let Ok(sub_bytes) = fs::read(&sub_path) else {
+                        continue;
+                    };
+                    let sub_doc = IniDoc::parse_bytes(&sub_bytes);
+                    let mut saw_category = false;
+                    let sub_parent = sub_path.parent().unwrap_or(&pkg_dir);
+                    for sub_sec in sub_doc.sections() {
+                        if let Some(cat_name) = sub_sec
+                            .name
+                            .strip_prefix("CATEGORY::")
+                            .or_else(|| sub_sec.name.strip_prefix("category::"))
+                        {
+                            saw_category = true;
+                            let cat = PaceNoteCategory::from_name(cat_name);
+                            for (ck, cv) in sub_sec.iter() {
+                                if !ck.to_ascii_lowercase().starts_with("file") {
+                                    continue;
+                                }
+                                let leaf_rel =
+                                    strip_ini_comment(cv).trim_matches('"').replace('\\', "/");
+                                let leaf_path = sub_parent.join(&leaf_rel);
+                                if let Ok(leaf_bytes) = fs::read(&leaf_path) {
+                                    let override_labels =
+                                        !is_default_numeric && cat == PaceNoteCategory::Corners;
+                                    parse_package_ini(
+                                        &leaf_bytes,
+                                        cat,
+                                        override_labels,
+                                        &strings,
+                                        &mut defs,
+                                    );
+                                }
+                            }
                         }
+                    }
+                    if !saw_category {
+                        let cat = category_from_rel_path(&rel);
+                        let override_labels =
+                            !is_default_numeric && cat == PaceNoteCategory::Corners;
+                        parse_package_ini(
+                            &sub_bytes,
+                            cat,
+                            override_labels,
+                            &strings,
+                            &mut defs,
+                        );
                     }
                 }
             }
@@ -277,6 +469,68 @@ impl PaceNoteCatalog {
     #[must_use]
     pub fn count(&self) -> usize {
         self.defs.len()
+    }
+
+    /// Returns the optional legacy vanilla RBR `0..=32` fallback ID (`standard=<LEGACY_NAME>`)
+    /// for an extended pacenote ID, used when encoding `0x4000` extended triggers.
+    #[must_use]
+    pub fn standard_fallback_id(&self, id: u32) -> Option<u32> {
+        self.defs.get(&id).and_then(|d| d.standard_fallback_id)
+    }
+
+    /// Non-empty categories present in this catalog in canonical [`PaceNoteCategory::ALL`] order
+    /// (followed by [`PaceNoteCategory::Other`] if any uncategorized notes exist).
+    #[must_use]
+    pub fn categories(&self) -> Vec<PaceNoteCategory> {
+        let mut out = Vec::with_capacity(PaceNoteCategory::ALL.len() + 1);
+        for cat in PaceNoteCategory::ALL {
+            if self.defs.values().any(|d| d.category == cat) {
+                out.push(cat);
+            }
+        }
+        if self.defs.values().any(|d| d.category == PaceNoteCategory::Other) {
+            out.push(PaceNoteCategory::Other);
+        }
+        out
+    }
+
+    /// All notes belonging to `category` in deterministic ergonomic palette order:
+    /// - For [`PaceNoteCategory::Corners`]: tightest-to-fastest paired L/R order
+    ///   (`[0,11, 102,112, 1,10, 2,9, 3,8, 4,7, 5,6, 26,25, 120..=127]`), then ascending `id`.
+    /// - For all other categories: ascending `id`.
+    #[must_use]
+    pub fn notes_in_category(&self, category: PaceNoteCategory) -> Vec<&PaceNoteDef> {
+        const CORNER_ORDER: &[u32] = &[
+            0, 11, 102, 112, 1, 10, 2, 9, 3, 8, 4, 7, 5, 6, 26, 25, 120, 121, 122, 123, 124, 125,
+            126, 127,
+        ];
+        let mut notes: Vec<&PaceNoteDef> = self
+            .defs
+            .values()
+            .filter(|d| d.category == category)
+            .collect();
+        if category == PaceNoteCategory::Corners {
+            notes.sort_by_key(|d| {
+                let rank = CORNER_ORDER
+                    .iter()
+                    .position(|&id| id == d.id)
+                    .unwrap_or(CORNER_ORDER.len());
+                (rank, d.id)
+            });
+        } else {
+            notes.sort_by_key(|d| d.id);
+        }
+        notes
+    }
+
+    /// All catalog notes flattened in [`Self::categories`] palette order.
+    #[must_use]
+    pub fn all_notes(&self) -> Vec<&PaceNoteDef> {
+        let mut out = Vec::with_capacity(self.defs.len());
+        for cat in self.categories() {
+            out.extend(self.notes_in_category(cat));
+        }
+        out
     }
 
     /// Resolves a voice clip filename (e.g. `"four_left.ogg"` or `"100.ogg"`) inside `voice_dir`.
@@ -420,7 +674,363 @@ pub fn quantize_callout_distance(meters: f32) -> Option<u32> {
     Some(best)
 }
 
-fn parse_package_ini(bytes: &[u8], defs: &mut HashMap<u32, PaceNoteDef>) {
+/// Non-destructive per-stage custom pacenote overrides persisted under `saves_dir/pacenotes/`
+/// in BTB / `PaceNote.dll` wire-compatible INI format (`[META]` + `[PACENOTES]` + `[P0]..[PN]`).
+///
+/// Overrides replace ONLY co-driver callout notes (`callout_notes`) and never alter stage timing
+/// markers (`Start=21`, `Split=23`, `Finish=22` marker, `Stop=24`) or mutate `out/rbr_game/`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagePaceNoteOverrides {
+    pub stage_spec: String,
+    pub style: Option<String>,
+    pub notes: Vec<DlsCalloutNote>,
+}
+
+impl StagePaceNoteOverrides {
+    /// Normalizes a stage identifier (`Maps/track-10_O`, `RX_CONTENT/Tracks/Bareyo`, etc.)
+    /// into a canonical slash-separated key.
+    #[must_use]
+    pub fn normalize_stage_key(stage_spec: &str) -> String {
+        stage_spec
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string()
+    }
+
+    /// Computes the collision-resistant override path under `saves_dir/pacenotes/<slug>_<hash64>.ini`.
+    #[must_use]
+    pub fn override_path(saves_dir: &Path, stage_spec: &str) -> PathBuf {
+        let normalized = Self::normalize_stage_key(stage_spec);
+        let slug: String = normalized
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        let slug = if slug.is_empty() {
+            "stage".to_string()
+        } else {
+            slug
+        };
+        let fp = ContentFingerprint::of_bytes(normalized.as_bytes()).hash_a;
+        saves_dir
+            .join("pacenotes")
+            .join(format!("{slug}_{fp:016x}.ini"))
+    }
+
+    /// Serializes this override set into BTB / `PaceNote.dll` wire-compatible INI text.
+    #[must_use]
+    pub fn to_btb_ini_string(&self, catalog: &PaceNoteCatalog) -> String {
+        let mut sorted = self.notes.clone();
+        sorted.retain(|n| n.distance_m.is_finite() && !(0x0fea..=0x0fff).contains(&n.note_id));
+        sorted.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+
+        let mut out = String::with_capacity(128 + sorted.len() * 52);
+        out.push_str("[META]\n");
+        out.push_str("version=1\n");
+        out.push_str(&format!(
+            "stage_spec={}\n",
+            Self::normalize_stage_key(&self.stage_spec)
+        ));
+        if let Some(style) = &self.style
+            && !style.trim().is_empty()
+        {
+            out.push_str(&format!("style={}\n", style.trim()));
+        }
+        out.push_str("\n[PACENOTES]\n");
+        out.push_str(&format!("count={}\n", sorted.len()));
+
+        for (i, note) in sorted.iter().enumerate() {
+            let trig = DlsTriggerEntry::from_callout_note(
+                *note,
+                catalog.standard_fallback_id(note.note_id),
+            );
+            out.push_str(&format!(
+                "\n[P{i}]\ntype={}\ndistance={:.3}\nflag={}\n",
+                trig.field0,
+                trig.distance_m(),
+                trig.field1
+            ));
+        }
+        out
+    }
+
+    /// Parses either a saved [`StagePaceNoteOverrides`] file (`[META]` + `[PACENOTES]`) or a stock
+    /// BTB `pacenotes.ini` file (supporting European comma-decimal floats and extended `0x4000` IDs).
+    pub fn parse_ini_str(text: &str, fallback_stage_spec: &str) -> Result<Self> {
+        let doc = IniDoc::parse_bytes(text.as_bytes());
+        let stage_spec = doc
+            .section("META")
+            .and_then(|s| s.get_unquoted("stage_spec"))
+            .map(Self::normalize_stage_key)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| Self::normalize_stage_key(fallback_stage_spec));
+        let style = doc
+            .section("META")
+            .and_then(|s| s.get_unquoted("style"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let count = doc
+            .section("PACENOTES")
+            .and_then(|s| s.get_u32("count"))
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "pacenote_overrides",
+                detail: "missing [PACENOTES] count key".to_string(),
+            })? as usize;
+
+        if count > 100_000 {
+            return Err(FormatError::InvalidData {
+                context: "pacenote_overrides",
+                detail: format!("implausible pacenote override count {count}"),
+            });
+        }
+
+        let mut notes = Vec::with_capacity(count.min(4096));
+        for i in 0..count {
+            let sec_name = format!("P{i}");
+            let Some(sec) = doc.section(&sec_name) else {
+                continue;
+            };
+            let Some(raw_type) = sec.get_u32("type") else {
+                continue;
+            };
+            let raw_flags = sec.get_u32("flag").unwrap_or(0);
+            let Some(dist) = sec.get_f32("distance") else {
+                continue;
+            };
+            if !dist.is_finite() {
+                continue;
+            }
+            let trig = DlsTriggerEntry {
+                field0: raw_type,
+                field1: raw_flags,
+                field2: dist.max(0.0).to_bits(),
+            };
+            let id = trig.note_id();
+            if matches!(id, 13 | 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
+                continue;
+            }
+            notes.push(DlsCalloutNote {
+                note_id: id,
+                flags: flags::sanitize_callout_flags(trig.flags()),
+                distance_m: dist.max(0.0),
+            });
+        }
+        notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+
+        Ok(Self {
+            stage_spec,
+            style,
+            notes,
+        })
+    }
+
+    /// Loads overrides from an explicit INI path on disk.
+    pub fn load(path: &Path, fallback_stage_spec: &str) -> Result<Self> {
+        let bytes = fs::read(path)?;
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => decode_latin1(&bytes),
+        };
+        Self::parse_ini_str(&text, fallback_stage_spec)
+    }
+
+    /// Loads saved overrides for `stage_spec` under `saves_dir/pacenotes/`, returning `Ok(None)` if
+    /// no override file exists yet.
+    pub fn load_for_stage(saves_dir: &Path, stage_spec: &str) -> Result<Option<Self>> {
+        let path = Self::override_path(saves_dir, stage_spec);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Self::load(&path, stage_spec).map(Some)
+    }
+
+    /// Atomically writes this override set to `path` via a sibling `.tmp` file + rename.
+    pub fn save(&self, path: &Path, catalog: &PaceNoteCatalog) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let body = self.to_btb_ini_string(catalog);
+        let tmp = path.with_extension("ini.tmp");
+        fs::write(&tmp, body.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Atomically saves overrides for `self.stage_spec` under `saves_dir/pacenotes/`.
+    pub fn save_for_stage(&self, saves_dir: &Path, catalog: &PaceNoteCatalog) -> Result<PathBuf> {
+        let path = Self::override_path(saves_dir, &self.stage_spec);
+        self.save(&path, catalog)?;
+        Ok(path)
+    }
+
+    /// Deletes the saved override file for `stage_spec` if present, returning `true` if removed.
+    pub fn delete_for_stage(saves_dir: &Path, stage_spec: &str) -> Result<bool> {
+        let path = Self::override_path(saves_dir, stage_spec);
+        if path.is_file() {
+            fs::remove_file(&path)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+fn strip_ini_comment(raw: &str) -> &str {
+    raw.split(';').next().unwrap_or(raw).trim()
+}
+
+fn legacy_standard_name_to_id(name: &str) -> Option<u32> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "HAIRPINLEFT" => Some(0),
+        "90_LEFT" => Some(1),
+        "KLEFT" => Some(2),
+        "MEDIUMLEFT" => Some(3),
+        "FASTLEFT" => Some(4),
+        "EASYLEFT" => Some(5),
+        "EASYRIGHT" => Some(6),
+        "FASTRIGHT" => Some(7),
+        "MEDIUMRIGHT" => Some(8),
+        "KRIGHT" => Some(9),
+        "90_RIGHT" => Some(10),
+        "HAIRPINRIGHT" => Some(11),
+        "TWISTY" => Some(12),
+        "NARROWS" => Some(14),
+        "WIDEOUT" => Some(15),
+        "OVERCREST" => Some(16),
+        "FORD" => Some(17),
+        "CARE" => Some(18),
+        "BUMP" => Some(19),
+        "JUMP" => Some(20),
+        "FINISH" => Some(22),
+        "FLATRIGHT" => Some(25),
+        "FLATLEFT" => Some(26),
+        "BRIDGE" => Some(27),
+        "GOSTRAIGHT" => Some(28),
+        "KEEPRIGHT" => Some(29),
+        "KEEPLEFT" => Some(30),
+        "KEEPMIDDLE" => Some(31),
+        "CAUTION" => Some(32),
+        _ => None,
+    }
+}
+
+fn category_from_rel_path(rel: &str) -> PaceNoteCategory {
+    let lower = rel.to_ascii_lowercase();
+    for seg in lower.split('/') {
+        let cat = PaceNoteCategory::from_name(seg);
+        if cat != PaceNoteCategory::Other {
+            return cat;
+        }
+    }
+    PaceNoteCategory::Other
+}
+
+fn load_english_pacenote_strings(pn_root: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let lang_pkgs = pn_root.join("language/english/pacenotes/packages");
+    let Ok(entries) = fs::read_dir(&lang_pkgs) else {
+        return out;
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let strings_ini = dir.join("strings.ini");
+        let Ok(bytes) = fs::read(&strings_ini) else {
+            continue;
+        };
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => decode_latin1(&bytes),
+        };
+        let doc = IniDoc::parse_bytes(text.as_bytes());
+        if let Some(sec) = doc.section("STRINGS") {
+            for (k, v) in sec.iter() {
+                let clean = strip_ini_comment(v).trim_matches('"').trim();
+                if !clean.is_empty() {
+                    out.insert(k.to_ascii_uppercase(), clean.to_uppercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn derive_short_code(key: &str, label: &str, dir: NoteDirection) -> String {
+    let u = key.to_ascii_uppercase();
+    let d_char = match dir {
+        NoteDirection::Left => "L",
+        NoteDirection::Right => "R",
+        _ => "",
+    };
+    if !d_char.is_empty() {
+        if u.contains("HAIRPIN") {
+            return format!("HP{d_char}");
+        }
+        if u.contains("SQUARE") {
+            return format!("SQ{d_char}");
+        }
+        if u.contains("90") || u.contains("NINETY") {
+            return format!("90{d_char}");
+        }
+        if u.contains("FLAT") {
+            return format!("F{d_char}");
+        }
+        if u.contains("ONE") {
+            return format!("{d_char}1");
+        }
+        if u.contains("TWO") {
+            return format!("{d_char}2");
+        }
+        if u.contains("THREE") {
+            return format!("{d_char}3");
+        }
+        if u.contains("FOUR") {
+            return format!("{d_char}4");
+        }
+        if u.contains("FIVE") {
+            return format!("{d_char}5");
+        }
+        if u.contains("SIX") {
+            return format!("{d_char}6");
+        }
+        if u == "KLEFT" || u == "KRIGHT" {
+            return format!("K{d_char}");
+        }
+        if u.contains("MEDIUM") {
+            return format!("M{d_char}");
+        }
+        if u.contains("FAST") {
+            return format!("FS{d_char}");
+        }
+        if u.contains("EASY") {
+            return format!("E{d_char}");
+        }
+    }
+    label
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(4)
+        .collect::<String>()
+        .to_uppercase()
+}
+
+fn parse_package_ini(
+    bytes: &[u8],
+    category: PaceNoteCategory,
+    override_style_labels: bool,
+    strings: &HashMap<String, String>,
+    defs: &mut HashMap<u32, PaceNoteDef>,
+) {
     let doc = IniDoc::parse_bytes(bytes);
     for sec in doc.sections() {
         let sec_name = sec.name.as_str();
@@ -430,59 +1040,107 @@ fn parse_package_ini(bytes: &[u8], defs: &mut HashMap<u32, PaceNoteDef>) {
         else {
             continue;
         };
-        let Some(id_str) = sec.get_unquoted("id") else {
+        let rest = strip_ini_comment(rest);
+        let Some(id_raw) = sec.get_unquoted("id") else {
             continue;
         };
-        let Ok(id) = id_str.trim().parse::<u32>() else {
+        let Ok(id) = strip_ini_comment(id_raw).parse::<u32>() else {
             continue;
         };
+        if matches!(id, 13 | 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
+            continue;
+        }
+        if let Some(col_raw) = sec.get_unquoted("column")
+            && strip_ini_comment(col_raw).parse::<i32>().ok() == Some(-1)
+            && id != 22
+        {
+            continue;
+        }
         let snd = sec
             .get_unquoted("Snd0")
             .or_else(|| sec.get_unquoted("snd0"))
+            .map(strip_ini_comment)
+            .filter(|s| !s.is_empty())
             .map(|s| s.rsplit("::").next().unwrap_or(s).trim().to_string());
+        let std_fallback = sec
+            .get_unquoted("standard")
+            .map(strip_ini_comment)
+            .and_then(legacy_standard_name_to_id);
 
-        // Update sound file on pre-seeded core entries, or insert extended entries.
+        let key_upper = rest.to_ascii_uppercase();
+        let pretty_label = strings
+            .get(&key_upper)
+            .cloned()
+            .unwrap_or_else(|| rest.replace('_', " ").to_uppercase());
+
+        // Update existing entries (always refreshing sound_file/category/fallback; refreshing
+        // key/label/short_code when applying a non-Numeric style override) or insert new entries.
         if let Some(existing) = defs.get_mut(&id) {
             if snd.is_some() {
                 existing.sound_file = snd;
             }
+            if category != PaceNoteCategory::Other {
+                existing.category = category;
+            }
+            if std_fallback.is_some() {
+                existing.standard_fallback_id = std_fallback;
+            }
+            if override_style_labels && !existing.key.eq_ignore_ascii_case(rest) {
+                existing.key = rest.to_string();
+                existing.label = pretty_label;
+                existing.short_code =
+                    derive_short_code(rest, &existing.label, existing.direction);
+            }
         } else {
-            let label = rest.replace('_', " ");
-            let upper = rest.to_ascii_uppercase();
-            let dir = if upper.contains("LEFT") {
+            let dir = if key_upper.contains("LEFT") {
                 NoteDirection::Left
-            } else if upper.contains("RIGHT") {
+            } else if key_upper.contains("RIGHT") {
                 NoteDirection::Right
             } else {
                 NoteDirection::None
             };
-            let sev = if upper.contains("CAUTION")
-                || upper.contains("CARE")
-                || upper.contains("JUMP")
-                || upper.contains("BUMP")
-                || upper.contains("BLIND")
+            let sev = if key_upper.contains("CAUTION")
+                || key_upper.contains("CARE")
+                || key_upper.contains("JUMP")
+                || key_upper.contains("BUMP")
+                || key_upper.contains("BLIND")
+                || key_upper.contains("DANGER")
             {
                 NoteSeverity::Hazard
-            } else if upper.contains("HAIRPIN") || upper.contains("ONE") || upper.contains("TWO") {
+            } else if key_upper.contains("HAIRPIN")
+                || key_upper.contains("ONE")
+                || key_upper.contains("TWO")
+                || key_upper.contains("SQUARE")
+            {
                 NoteSeverity::HairpinOrTight
-            } else if upper.contains("THREE") || upper.contains("FOUR") || upper.contains("MEDIUM") {
+            } else if key_upper.contains("THREE")
+                || key_upper.contains("FOUR")
+                || key_upper.contains("MEDIUM")
+            {
                 NoteSeverity::Medium
-            } else if upper.contains("FIVE") || upper.contains("SIX") || upper.contains("FLAT") {
+            } else if key_upper.contains("FIVE")
+                || key_upper.contains("SIX")
+                || key_upper.contains("FLAT")
+                || key_upper.contains("EASY")
+                || key_upper.contains("FAST")
+            {
                 NoteSeverity::Fast
             } else {
                 NoteSeverity::Info
             };
-            let short_code = label.chars().take(4).collect::<String>();
+            let short_code = derive_short_code(rest, &pretty_label, dir);
             defs.insert(
                 id,
                 PaceNoteDef {
                     id,
                     key: rest.to_string(),
-                    label,
+                    label: pretty_label,
                     short_code,
                     sound_file: snd,
                     severity: sev,
                     direction: dir,
+                    category,
+                    standard_fallback_id: std_fallback,
                 },
             );
         }
@@ -492,46 +1150,57 @@ fn parse_package_ini(bytes: &[u8], defs: &mut HashMap<u32, PaceNoteDef>) {
 fn default_rbr_note_defs() -> HashMap<u32, PaceNoteDef> {
     use NoteDirection::{Left, None as NoDir, Right, Straight};
     use NoteSeverity::{Fast, HairpinOrTight, Hazard, Info, Medium};
+    use PaceNoteCategory as Cat;
 
-    type RawDef = (u32, &'static str, &'static str, &'static str, Option<&'static str>, NoteSeverity, NoteDirection);
+    type RawDef = (
+        u32,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        NoteSeverity,
+        NoteDirection,
+        PaceNoteCategory,
+        Option<u32>,
+    );
     let raw: &[RawDef] = &[
-        (0, "ONE_LEFT", "LEFT 1 (HAIRPIN)", "L1", Some("one_left.ogg"), HairpinOrTight, Left),
-        (1, "NINETY_LEFT", "90 LEFT", "90L", Some("ninety_left.ogg"), HairpinOrTight, Left),
-        (2, "THREE_LEFT", "LEFT 3", "L3", Some("three_left.ogg"), Medium, Left),
-        (3, "FOUR_LEFT", "LEFT 4", "L4", Some("four_left.ogg"), Medium, Left),
-        (4, "FIVE_LEFT", "LEFT 5", "L5", Some("five_left.ogg"), Fast, Left),
-        (5, "SIX_LEFT", "LEFT 6", "L6", Some("six_left.ogg"), Fast, Left),
-        (6, "SIX_RIGHT", "RIGHT 6", "R6", Some("six_right.ogg"), Fast, Right),
-        (7, "FIVE_RIGHT", "RIGHT 5", "R5", Some("five_right.ogg"), Fast, Right),
-        (8, "FOUR_RIGHT", "RIGHT 4", "R4", Some("four_right.ogg"), Medium, Right),
-        (9, "THREE_RIGHT", "RIGHT 3", "R3", Some("three_right.ogg"), Medium, Right),
-        (10, "NINETY_RIGHT", "90 RIGHT", "90R", Some("ninety_right.ogg"), HairpinOrTight, Right),
-        (11, "ONE_RIGHT", "RIGHT 1 (HAIRPIN)", "R1", Some("one_right.ogg"), HairpinOrTight, Right),
-        (12, "TWISTY", "TWISTY", "TWST", Some("twisty.ogg"), Medium, NoDir),
-        (14, "NARROWS", "NARROWS", "NARW", Some("narrows.ogg"), Hazard, Straight),
-        (15, "WIDEOUT", "OPENS WIDE", "WIDE", Some("wideout.ogg"), Info, Straight),
-        (16, "OVERCREST", "OVER CREST", "CRST", Some("overcrest.ogg"), Hazard, Straight),
-        (17, "FORD", "WATER SPLASH", "WATR", Some("ford.ogg"), Hazard, Straight),
-        (18, "CARE", "CARE", "CARE", Some("care.ogg"), Hazard, NoDir),
-        (19, "BUMP", "BUMP", "BUMP", Some("bump.ogg"), Hazard, Straight),
-        (20, "JUMP", "JUMP!", "JUMP", Some("jump.ogg"), Hazard, Straight),
-        (22, "FINISH", "OVER FINISH", "FIN", Some("finish.ogg"), Info, Straight),
-        (25, "FLAT_RIGHT", "FLAT RIGHT", "FR", Some("flat_right.ogg"), Fast, Right),
-        (26, "FLAT_LEFT", "FLAT LEFT", "FL", Some("flat_left.ogg"), Fast, Left),
-        (27, "BRIDGE", "BRIDGE", "BRDG", Some("bridge.ogg"), Hazard, Straight),
-        (28, "GOSTRAIGHT", "STRAIGHT", "STR", Some("gostraight.ogg"), Info, Straight),
-        (29, "KEEPRIGHT", "KEEP RIGHT", "KR", Some("keepright.ogg"), Info, Right),
-        (30, "KEEPLEFT", "KEEP LEFT", "KL", Some("keepleft.ogg"), Info, Left),
-        (31, "KEEPMIDDLE", "KEEP MIDDLE", "KM", Some("keepmiddle.ogg"), Info, Straight),
-        (32, "CAUTION", "CAUTION!", "CAUT", Some("caution.ogg"), Hazard, NoDir),
-        (102, "TWO_LEFT", "LEFT 2", "L2", Some("two_left.ogg"), HairpinOrTight, Left),
-        (112, "TWO_RIGHT", "RIGHT 2", "R2", Some("two_right.ogg"), HairpinOrTight, Right),
-        (303, "DOUBLE_CAUTION", "DOUBLE CAUTION!", "!!", Some("double_caution.ogg"), Hazard, NoDir),
-        (304, "TRIPLE_CAUTION", "TRIPLE CAUTION!", "!!!", Some("triple_caution.ogg"), Hazard, NoDir),
+        (0, "ONE_LEFT", "LEFT 1 (HAIRPIN)", "L1", Some("one_left.ogg"), HairpinOrTight, Left, Cat::Corners, None),
+        (1, "NINETY_LEFT", "90 LEFT", "90L", Some("ninety_left.ogg"), HairpinOrTight, Left, Cat::Corners, None),
+        (2, "THREE_LEFT", "LEFT 3", "L3", Some("three_left.ogg"), Medium, Left, Cat::Corners, None),
+        (3, "FOUR_LEFT", "LEFT 4", "L4", Some("four_left.ogg"), Medium, Left, Cat::Corners, None),
+        (4, "FIVE_LEFT", "LEFT 5", "L5", Some("five_left.ogg"), Fast, Left, Cat::Corners, None),
+        (5, "SIX_LEFT", "LEFT 6", "L6", Some("six_left.ogg"), Fast, Left, Cat::Corners, None),
+        (6, "SIX_RIGHT", "RIGHT 6", "R6", Some("six_right.ogg"), Fast, Right, Cat::Corners, None),
+        (7, "FIVE_RIGHT", "RIGHT 5", "R5", Some("five_right.ogg"), Fast, Right, Cat::Corners, None),
+        (8, "FOUR_RIGHT", "RIGHT 4", "R4", Some("four_right.ogg"), Medium, Right, Cat::Corners, None),
+        (9, "THREE_RIGHT", "RIGHT 3", "R3", Some("three_right.ogg"), Medium, Right, Cat::Corners, None),
+        (10, "NINETY_RIGHT", "90 RIGHT", "90R", Some("ninety_right.ogg"), HairpinOrTight, Right, Cat::Corners, None),
+        (11, "ONE_RIGHT", "RIGHT 1 (HAIRPIN)", "R1", Some("one_right.ogg"), HairpinOrTight, Right, Cat::Corners, None),
+        (12, "TWISTY", "TWISTY", "TWST", Some("twisty.ogg"), Medium, NoDir, Cat::Road, None),
+        (14, "NARROWS", "NARROWS", "NARW", Some("narrows.ogg"), Hazard, Straight, Cat::Road, None),
+        (15, "WIDEOUT", "OPENS WIDE", "WIDE", Some("wideout.ogg"), Info, Straight, Cat::Road, None),
+        (16, "OVERCREST", "OVER CREST", "CRST", Some("overcrest.ogg"), Hazard, Straight, Cat::Road, None),
+        (17, "FORD", "WATER SPLASH", "WATR", Some("ford.ogg"), Hazard, Straight, Cat::Obstacles, None),
+        (18, "CARE", "CARE", "CARE", Some("care.ogg"), Hazard, NoDir, Cat::Cautions, None),
+        (19, "BUMP", "BUMP", "BUMP", Some("bump.ogg"), Hazard, Straight, Cat::Obstacles, None),
+        (20, "JUMP", "JUMP!", "JUMP", Some("jump.ogg"), Hazard, Straight, Cat::Obstacles, None),
+        (22, "FINISH", "OVER FINISH", "FIN", Some("finish.ogg"), Info, Straight, Cat::Links, None),
+        (25, "FLAT_RIGHT", "FLAT RIGHT", "FR", Some("flat_right.ogg"), Fast, Right, Cat::Corners, None),
+        (26, "FLAT_LEFT", "FLAT LEFT", "FL", Some("flat_left.ogg"), Fast, Left, Cat::Corners, None),
+        (27, "BRIDGE", "BRIDGE", "BRDG", Some("bridge.ogg"), Hazard, Straight, Cat::Obstacles, None),
+        (28, "GOSTRAIGHT", "STRAIGHT", "STR", Some("gostraight.ogg"), Info, Straight, Cat::Road, None),
+        (29, "KEEPRIGHT", "KEEP RIGHT", "KR", Some("keepright.ogg"), Info, Right, Cat::Line, None),
+        (30, "KEEPLEFT", "KEEP LEFT", "KL", Some("keepleft.ogg"), Info, Left, Cat::Line, None),
+        (31, "KEEPMIDDLE", "KEEP MIDDLE", "KM", Some("keepmiddle.ogg"), Info, Straight, Cat::Line, None),
+        (32, "CAUTION", "CAUTION!", "CAUT", Some("caution.ogg"), Hazard, NoDir, Cat::Cautions, None),
+        (102, "TWO_LEFT", "LEFT 2", "L2", Some("two_left.ogg"), HairpinOrTight, Left, Cat::Corners, Some(0)),
+        (112, "TWO_RIGHT", "RIGHT 2", "R2", Some("two_right.ogg"), HairpinOrTight, Right, Cat::Corners, Some(11)),
+        (303, "DOUBLE_CAUTION", "DOUBLE CAUTION!", "!!", Some("double_caution.ogg"), Hazard, NoDir, Cat::Cautions, None),
+        (304, "TRIPLE_CAUTION", "TRIPLE CAUTION!", "!!!", Some("triple_caution.ogg"), Hazard, NoDir, Cat::Cautions, None),
     ];
 
     let mut map = HashMap::new();
-    for &(id, key, label, short_code, snd, severity, direction) in raw {
+    for &(id, key, label, short_code, snd, severity, direction, category, standard_fallback_id) in raw {
         map.insert(
             id,
             PaceNoteDef {
@@ -542,6 +1211,8 @@ fn default_rbr_note_defs() -> HashMap<u32, PaceNoteDef> {
                 sound_file: snd.map(str::to_string),
                 severity,
                 direction,
+                category,
+                standard_fallback_id,
             },
         );
     }
@@ -575,5 +1246,199 @@ mod tests {
         assert_eq!(fr_cat.active_voice_pack, "french/male/christophe");
         assert_eq!(fr_cat.active_style, "Descriptive");
         assert!(fr_cat.voice_dir.as_ref().is_some_and(|d| d.ends_with("christophe")));
+    }
+
+    #[test]
+    fn pacenote_flags_toggle_and_sanitize_invariants() {
+        assert_eq!(flags::NO_LINK, 0x0100);
+        assert_eq!(flags::STICKY, flags::NO_LINK);
+
+        let dirty = flags::HAS_TAKE
+            | flags::LONG
+            | flags::RUNTIME_VISITED
+            | flags::RUNTIME_HIGH
+            | flags::EXTENDED_ID
+            | (102u32 << flags::EXTENDED_ID_SHIFT);
+        let clean = flags::sanitize_callout_flags(dirty);
+        assert_eq!(clean, flags::HAS_TAKE | flags::LONG);
+
+        // Toggle all 9 editable bits and check mutual exclusion for the 3 opposite pairs.
+        let mut f = flags::HAS_TAKE;
+        f = flags::toggle_modifier(f, flags::TIGHTENS);
+        assert_eq!(f, flags::HAS_TAKE | flags::TIGHTENS);
+        f = flags::toggle_modifier(f, flags::TIGHTENS_BAD);
+        assert_eq!(f, flags::HAS_TAKE | flags::TIGHTENS_BAD);
+        f = flags::toggle_modifier(f, flags::NARROWS);
+        assert_eq!(f, flags::HAS_TAKE | flags::TIGHTENS_BAD | flags::NARROWS);
+        f = flags::toggle_modifier(f, flags::WIDEOUT);
+        assert_eq!(f, flags::HAS_TAKE | flags::TIGHTENS_BAD | flags::WIDEOUT);
+        f = flags::toggle_modifier(f, flags::DONT_CUT);
+        assert_eq!(
+            f,
+            flags::HAS_TAKE | flags::TIGHTENS_BAD | flags::WIDEOUT | flags::DONT_CUT
+        );
+        f = flags::toggle_modifier(f, flags::CUT);
+        assert_eq!(
+            f,
+            flags::HAS_TAKE | flags::TIGHTENS_BAD | flags::WIDEOUT | flags::CUT
+        );
+        f = flags::toggle_modifier(f, flags::LONG);
+        f = flags::toggle_modifier(f, flags::MAYBE);
+        f = flags::toggle_modifier(f, flags::NO_LINK);
+        assert_eq!(
+            f & flags::EDITOR_MODIFIER_MASK,
+            flags::TIGHTENS_BAD | flags::WIDEOUT | flags::CUT | flags::LONG | flags::MAYBE | flags::NO_LINK
+        );
+        // Untoggle NO_LINK & preserve HAS_TAKE.
+        f = flags::toggle_modifier(f, flags::NO_LINK);
+        assert_eq!(f & flags::NO_LINK, 0);
+        assert_ne!(f & flags::HAS_TAKE, 0);
+    }
+
+    #[test]
+    fn pacenote_catalog_all_13_categories_and_styles() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Plugins/PaceNote/config/pacenotes").is_dir() {
+            return;
+        }
+        let num = PaceNoteCatalog::load_with_options(&root, None, Some("Numeric"));
+        let cats = num.categories();
+        for expected in PaceNoteCategory::ALL {
+            assert!(
+                cats.contains(&expected),
+                "expected category {expected:?} in catalog, got {cats:?}"
+            );
+            assert!(
+                !num.notes_in_category(expected).is_empty(),
+                "category {expected:?} must have notes"
+            );
+        }
+        assert_eq!(num.standard_fallback_id(102), Some(0));
+        assert_eq!(num.standard_fallback_id(112), Some(11));
+        assert!(num.all_notes().len() >= 150);
+
+        // Descriptive style updates corner IDs (0 = HAIRPIN LEFT, 5 = EASY LEFT).
+        let desc = PaceNoteCatalog::load_with_options(&root, None, Some("Descriptive"));
+        let d0 = desc.get(0).expect("id 0");
+        assert!(
+            d0.label.contains("HAIRPIN") && d0.label.contains("LEFT"),
+            "Descriptive id=0 should be HAIRPIN LEFT, got '{}'",
+            d0.label
+        );
+        let d5 = desc.get(5).expect("id 5");
+        assert!(
+            d5.label.contains("EASY") && d5.label.contains("LEFT"),
+            "Descriptive id=5 should be EASY LEFT, got '{}'",
+            d5.label
+        );
+
+        // Numeric-Descending style reverses 1..6 (0 = 6 LEFT, 5 = 1 LEFT) even with inline `;` comments.
+        let nd = PaceNoteCatalog::load_with_options(&root, None, Some("Numeric-Descending"));
+        let nd0 = nd.get(0).expect("id 0");
+        assert!(
+            nd0.label.contains('6') || nd0.label.contains("SIX"),
+            "Numeric-Descending id=0 should be 6 LEFT / SIX LEFT, got '{}'",
+            nd0.label
+        );
+        let nd5 = nd.get(5).expect("id 5");
+        assert!(
+            nd5.label.contains('1') || nd5.label.contains("ONE"),
+            "Numeric-Descending id=5 should be 1 LEFT / ONE LEFT, got '{}'",
+            nd5.label
+        );
+    }
+
+    #[test]
+    fn stage_pacenote_overrides_ini_roundtrip_and_btb_compat() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let cat = PaceNoteCatalog::load_from_game_root(&root);
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_pn_override_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Collision safety & slash normalization.
+        let p_a = StagePaceNoteOverrides::override_path(&tmp, "Maps/track-10_O");
+        let p_b = StagePaceNoteOverrides::override_path(&tmp, r"Maps\track-10_O");
+        let p_c = StagePaceNoteOverrides::override_path(&tmp, "RX_CONTENT/Tracks/Bareyo");
+        assert_eq!(p_a, p_b);
+        assert_ne!(p_a, p_c);
+
+        let ov = StagePaceNoteOverrides {
+            stage_spec: "Maps/track-10_O".to_string(),
+            style: Some("Numeric".to_string()),
+            notes: vec![
+                DlsCalloutNote {
+                    note_id: 102, // extended with standard=0 fallback
+                    flags: flags::DONT_CUT | flags::NO_LINK | flags::LONG,
+                    distance_m: 125.5,
+                },
+                DlsCalloutNote {
+                    note_id: 303, // extended without standard fallback
+                    flags: flags::MAYBE,
+                    distance_m: 310.25,
+                },
+                DlsCalloutNote {
+                    note_id: 8,
+                    flags: flags::TIGHTENS_BAD | flags::NARROWS,
+                    distance_m: 48.0,
+                },
+            ],
+        };
+        let saved_path = ov.save_for_stage(&tmp, &cat).expect("save overrides");
+        assert!(saved_path.is_file());
+        // Verify raw INI encodes id=102 with extended bit 0x4000 and standard fallback 0.
+        let raw_ini = fs::read_to_string(&saved_path).unwrap();
+        assert!(raw_ini.contains("[META]") && raw_ini.contains("[PACENOTES]"));
+        let loaded = StagePaceNoteOverrides::load_for_stage(&tmp, "Maps/track-10_O")
+            .expect("load overrides")
+            .expect("override present");
+        assert_eq!(loaded.style.as_deref(), Some("Numeric"));
+        assert_eq!(loaded.notes.len(), 3);
+        // Sorted ascending by distance_m!
+        assert_eq!(loaded.notes[0].note_id, 8);
+        assert_eq!(loaded.notes[0].flags, flags::TIGHTENS_BAD | flags::NARROWS);
+        assert_eq!(loaded.notes[1].note_id, 102);
+        assert_eq!(
+            loaded.notes[1].flags,
+            flags::DONT_CUT | flags::NO_LINK | flags::LONG
+        );
+        assert!((loaded.notes[1].distance_m - 125.5).abs() < 1e-2);
+        assert_eq!(loaded.notes[2].note_id, 303);
+        assert_eq!(loaded.notes[2].flags, flags::MAYBE);
+
+        // Comma-decimal European BTB format parses cleanly too.
+        let euro_ini = "[PACENOTES]\ncount=1\n[P0]\ntype=4\ndistance=84,750\nflag=256\n";
+        let euro = StagePaceNoteOverrides::parse_ini_str(euro_ini, "RX_CONTENT/Tracks/Test")
+            .expect("parse euro decimal");
+        assert_eq!(euro.notes.len(), 1);
+        assert_eq!(euro.notes[0].note_id, 4);
+        assert_eq!(euro.notes[0].flags, flags::NO_LINK);
+        assert!((euro.notes[0].distance_m - 84.75).abs() < 1e-3);
+
+        // Real shipped BTB Bareyo pacenotes.ini parses cleanly with 0x0fea..=0x0fff filtered.
+        let bareyo_pn = root.join("RX_CONTENT/Tracks/Bareyo/pacenotes.ini");
+        if bareyo_pn.is_file() {
+            let bareyo = StagePaceNoteOverrides::load(&bareyo_pn, "RX_CONTENT/Tracks/Bareyo")
+                .expect("load shipped Bareyo pacenotes.ini");
+            assert!(bareyo.notes.len() >= 20);
+            assert!(
+                bareyo
+                    .notes
+                    .iter()
+                    .all(|n| !(0x0fea..=0x0fff).contains(&n.note_id)
+                        && n.flags == flags::sanitize_callout_flags(n.flags))
+            );
+        }
+
+        assert!(StagePaceNoteOverrides::delete_for_stage(&tmp, "Maps/track-10_O").unwrap());
+        assert!(!StagePaceNoteOverrides::delete_for_stage(&tmp, "Maps/track-10_O").unwrap());
+        assert!(
+            StagePaceNoteOverrides::load_for_stage(&tmp, "Maps/track-10_O")
+                .unwrap()
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

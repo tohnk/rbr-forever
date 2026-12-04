@@ -1531,6 +1531,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         }),
         banner: None,
         replay_theater: None,
+        pacenote_editor: None,
     };
 
     renderer.set_hide_driver_in_cockpit(true);
@@ -1777,6 +1778,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         pause_menu: None,
         stage_results: None,
         replay_theater: None,
+        pacenote_editor: None,
     };
 
     renderer.set_hud(Some(base_hud.clone()));
@@ -1946,6 +1948,7 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
             kind: HudBannerKind::Finish,
         }),
         replay_theater: None,
+        pacenote_editor: None,
         pause_menu: None,
         stage_results: Some(PostStageResultsOverlay {
             title: "STAGE COMPLETE // CHAMPIONSHIP".to_string(),
@@ -2236,6 +2239,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         pause_menu: None,
         stage_results: None,
         replay_theater: None,
+        pacenote_editor: None,
     };
 
     let simple_menu = MenuOverlayState {
@@ -2428,6 +2432,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         pacenote: None,
         banner: None,
         replay_theater: None,
+        pacenote_editor: None,
         pause_menu: Some(PauseMenuOverlay {
             stage_name: "HARWOOD".to_string(),
             subtitle: "PAUSED".to_string(),

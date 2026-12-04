@@ -409,6 +409,7 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
         pacenote,
         banner: None,
         replay_theater: None,
+        pacenote_editor: None,
     }
 }
 

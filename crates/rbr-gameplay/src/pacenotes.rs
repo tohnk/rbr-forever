@@ -54,6 +54,23 @@ fn compute_next_link(note_id: u32, flags: u32, raw_gap: Option<f32>) -> Option<P
     }
 }
 
+fn compute_next_gap_m(flags: u32, raw_gap: Option<f32>) -> Option<u32> {
+    if (flags & pacenote_flags::NO_LINK) != 0 {
+        return None;
+    }
+    raw_gap.and_then(quantize_callout_distance)
+}
+
+fn sanitize_and_sort_notes(mut notes: Vec<DlsCalloutNote>) -> Vec<DlsCalloutNote> {
+    notes.retain(|n| n.distance_m.is_finite());
+    for n in &mut notes {
+        n.flags = pacenote_flags::sanitize_callout_flags(n.flags);
+        n.distance_m = n.distance_m.max(0.0);
+    }
+    notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    notes
+}
+
 /// Emitted when a pacenote enters the speed-adaptive co-driver callout window.
 #[derive(Debug, Clone)]
 pub struct PaceNoteTrigger {
@@ -64,6 +81,7 @@ pub struct PaceNoteTrigger {
 /// Tracks upcoming `.dls` pacenotes along the stage driveline (`RBR!0x004783b0`).
 #[derive(Debug, Clone)]
 pub struct PaceNoteScheduler {
+    default_notes: Vec<DlsCalloutNote>,
     notes: Vec<DlsCalloutNote>,
     /// Car driveline distance at which each note was fired (`None` if unfired/re-armed).
     fired_at_dist_m: Vec<Option<f32>>,
@@ -77,10 +95,24 @@ pub struct PaceNoteScheduler {
 
 impl PaceNoteScheduler {
     #[must_use]
-    pub fn new(mut notes: Vec<DlsCalloutNote>, catalog: PaceNoteCatalog) -> Self {
-        notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    pub fn new(notes: Vec<DlsCalloutNote>, catalog: PaceNoteCatalog) -> Self {
+        let sorted = sanitize_and_sort_notes(notes);
+        Self::new_with_defaults(sorted.clone(), sorted, catalog)
+    }
+
+    /// Constructs a scheduler retaining the immutable stage-default note list alongside an active
+    /// (possibly user-overridden) note list.
+    #[must_use]
+    pub fn new_with_defaults(
+        default_notes: Vec<DlsCalloutNote>,
+        active_notes: Vec<DlsCalloutNote>,
+        catalog: PaceNoteCatalog,
+    ) -> Self {
+        let default_notes = sanitize_and_sort_notes(default_notes);
+        let notes = sanitize_and_sort_notes(active_notes);
         let fired_at_dist_m = vec![None; notes.len()];
         Self {
+            default_notes,
             notes,
             fired_at_dist_m,
             catalog,
@@ -109,6 +141,180 @@ impl PaceNoteScheduler {
     #[must_use]
     pub fn note_count(&self) -> usize {
         self.notes.len()
+    }
+
+    #[must_use]
+    pub fn notes(&self) -> &[DlsCalloutNote] {
+        &self.notes
+    }
+
+    #[must_use]
+    pub fn default_notes(&self) -> &[DlsCalloutNote] {
+        &self.default_notes
+    }
+
+    /// Returns `true` when the active pacenote list differs from the stage's original `.dls`/BTB
+    /// default pacenotes.
+    #[must_use]
+    pub fn is_modified_from_default(&self) -> bool {
+        if self.notes.len() != self.default_notes.len() {
+            return true;
+        }
+        self.notes.iter().zip(self.default_notes.iter()).any(|(a, b)| {
+            a.note_id != b.note_id
+                || a.flags != b.flags
+                || (a.distance_m - b.distance_m).abs() >= 1e-3
+        })
+    }
+
+    /// Inserts a new pacenote stably sorted by distance, resyncing cursor state at
+    /// `current_dist_m`, and returns the inserted index.
+    pub fn insert_note(&mut self, mut note: DlsCalloutNote, current_dist_m: f32) -> usize {
+        let fallback_dist = if current_dist_m.is_finite() {
+            current_dist_m.max(0.0)
+        } else {
+            0.0
+        };
+        note.distance_m = if note.distance_m.is_finite() {
+            note.distance_m.max(0.0)
+        } else {
+            fallback_dist
+        };
+        note.flags = pacenote_flags::sanitize_callout_flags(note.flags);
+        let idx = self.notes.partition_point(|n| n.distance_m <= note.distance_m);
+        self.notes.insert(idx, note);
+        self.fired_at_dist_m.resize(self.notes.len(), None);
+        self.seek_to_distance(current_dist_m);
+        idx
+    }
+
+    /// Updates an existing pacenote at `idx` (re-sorting if its distance changed), resyncing
+    /// cursor state at `current_dist_m`, and returns its new sorted index.
+    pub fn update_note(
+        &mut self,
+        idx: usize,
+        note: DlsCalloutNote,
+        current_dist_m: f32,
+    ) -> Option<usize> {
+        if idx >= self.notes.len() {
+            return None;
+        }
+        self.notes.remove(idx);
+        let new_idx = self.insert_note(note, current_dist_m);
+        Some(new_idx)
+    }
+
+    /// Removes the pacenote at `idx`, resyncing cursor state at `current_dist_m`, and returns the
+    /// removed note.
+    pub fn remove_note(&mut self, idx: usize, current_dist_m: f32) -> Option<DlsCalloutNote> {
+        if idx >= self.notes.len() {
+            return None;
+        }
+        let removed = self.notes.remove(idx);
+        self.fired_at_dist_m.resize(self.notes.len(), None);
+        self.seek_to_distance(current_dist_m);
+        Some(removed)
+    }
+
+    /// Replaces the active pacenote list while preserving [`Self::default_notes`] untouched, and
+    /// resyncs cursor state at `current_dist_m`.
+    pub fn replace_notes(&mut self, notes: Vec<DlsCalloutNote>, current_dist_m: f32) {
+        self.notes = sanitize_and_sort_notes(notes);
+        self.fired_at_dist_m = vec![None; self.notes.len()];
+        self.seek_to_distance(current_dist_m);
+    }
+
+    /// Restores the active pacenote list back to [`Self::default_notes`] and resyncs at
+    /// `current_dist_m`.
+    pub fn reset_to_defaults(&mut self, current_dist_m: f32) {
+        let defaults = self.default_notes.clone();
+        self.replace_notes(defaults, current_dist_m);
+    }
+
+    /// Pure in-memory (zero disk I/O) HUD formatting of the pacenote at `idx` for 60 FPS editor
+    /// list rendering, falling back to `CUSTOM #<id>` for unknown custom note IDs.
+    #[must_use]
+    pub fn format_editor_note_at(&self, idx: usize, current_dist_m: f32) -> Option<HudPaceNote> {
+        let &note = self.notes.get(idx)?;
+        let raw_gap = self.gap_to_following(idx);
+        let (label, short_code, severity, direction) = self
+            .catalog
+            .format_callout(note.note_id, note.flags)
+            .unwrap_or_else(|| {
+                (
+                    format!("CUSTOM #{}", note.note_id),
+                    format!("#{}", note.note_id),
+                    NoteSeverity::Info,
+                    NoteDirection::None,
+                )
+            });
+        Some(HudPaceNote {
+            note_id: note.note_id,
+            flags: note.flags,
+            label,
+            short_code,
+            severity,
+            direction,
+            note_distance_m: note.distance_m,
+            distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
+            next_gap_m: compute_next_gap_m(note.flags, raw_gap),
+            next_link: compute_next_link(note.note_id, note.flags, raw_gap),
+            age_s: 0.0,
+        })
+    }
+
+    /// Builds an on-demand audio/HUD audition trigger for the note at `idx` (resolves `.ogg` clips
+    /// from the active voice pack, including modifier & link/distance clips).
+    #[must_use]
+    pub fn preview_trigger_for_index(
+        &self,
+        idx: usize,
+        current_dist_m: f32,
+    ) -> Option<PaceNoteTrigger> {
+        let &note = self.notes.get(idx)?;
+        let raw_gap = self.gap_to_following(idx);
+        self.preview_trigger_for_note(note, raw_gap, current_dist_m)
+    }
+
+    /// Builds an on-demand audio/HUD audition trigger for an arbitrary [`DlsCalloutNote`].
+    #[must_use]
+    pub fn preview_trigger_for_note(
+        &self,
+        note: DlsCalloutNote,
+        raw_gap_m: Option<f32>,
+        current_dist_m: f32,
+    ) -> Option<PaceNoteTrigger> {
+        let clean_flags = pacenote_flags::sanitize_callout_flags(note.flags);
+        let (label, short_code, severity, direction) = self
+            .catalog
+            .format_callout(note.note_id, clean_flags)
+            .unwrap_or_else(|| {
+                (
+                    format!("CUSTOM #{}", note.note_id),
+                    format!("#{}", note.note_id),
+                    NoteSeverity::Info,
+                    NoteDirection::None,
+                )
+            });
+        let voice_clips = self
+            .catalog
+            .sound_clips_for(note.note_id, clean_flags, raw_gap_m);
+        Some(PaceNoteTrigger {
+            hud_note: HudPaceNote {
+                note_id: note.note_id,
+                flags: clean_flags,
+                label,
+                short_code,
+                severity,
+                direction,
+                note_distance_m: note.distance_m,
+                distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
+                next_gap_m: compute_next_gap_m(clean_flags, raw_gap_m),
+                next_link: compute_next_link(note.note_id, clean_flags, raw_gap_m),
+                age_s: 0.0,
+            },
+            voice_clips,
+        })
     }
 
     #[must_use]
@@ -156,7 +362,7 @@ impl PaceNoteScheduler {
                     direction,
                     note_distance_m: note.distance_m,
                     distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-                    next_gap_m: next_gap_m.and_then(quantize_callout_distance),
+                    next_gap_m: compute_next_gap_m(note.flags, next_gap_m),
                     next_link: compute_next_link(note.note_id, note.flags, next_gap_m),
                     age_s: 0.0,
                 });
@@ -245,7 +451,7 @@ impl PaceNoteScheduler {
                 direction,
                 note_distance_m: note.distance_m,
                 distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-                next_gap_m: raw_gap.and_then(quantize_callout_distance),
+                next_gap_m: compute_next_gap_m(note.flags, raw_gap),
                 next_link: compute_next_link(note.note_id, note.flags, raw_gap),
                 age_s: 0.0,
             };
@@ -344,5 +550,116 @@ mod tests {
         assert_eq!(fired[3].hud_note.next_link, None);
         assert_eq!(fired[4].hud_note.next_link, None);
         assert_eq!(fired[4].hud_note.next_gap_m, Some(80));
+    }
+
+    #[test]
+    fn scheduler_crud_sort_cursor_sync_and_reset_defaults() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let catalog = PaceNoteCatalog::load_from_game_root(&root);
+        let initial = vec![
+            DlsCalloutNote {
+                note_id: 8,
+                flags: 0,
+                distance_m: 100.0,
+            },
+            DlsCalloutNote {
+                note_id: 3,
+                flags: 0,
+                distance_m: 200.0,
+            },
+        ];
+        let mut sched = PaceNoteScheduler::new(initial.clone(), catalog);
+        assert!(!sched.is_modified_from_default());
+        assert_eq!(sched.notes().len(), 2);
+        assert_eq!(sched.default_notes().len(), 2);
+
+        // Insert out-of-order note behind car (car at 120m) and one ahead (150m).
+        let i_behind = sched.insert_note(
+            DlsCalloutNote {
+                note_id: 0,
+                flags: pn_flags::DONT_CUT,
+                distance_m: 50.0,
+            },
+            120.0,
+        );
+        assert_eq!(i_behind, 0);
+        assert!(sched.is_modified_from_default());
+
+        let i_ahead = sched.insert_note(
+            DlsCalloutNote {
+                note_id: 102,
+                flags: pn_flags::NO_LINK | pn_flags::LONG,
+                distance_m: 150.0,
+            },
+            120.0,
+        );
+        assert_eq!(i_ahead, 2);
+
+        // Nudge note 2 (150m) past note 3 (200m) to 210m -> returned sorted index must be 3!
+        let moved = sched
+            .update_note(
+                i_ahead,
+                DlsCalloutNote {
+                    note_id: 102,
+                    flags: pn_flags::NO_LINK | pn_flags::LONG,
+                    distance_m: 210.0,
+                },
+                120.0,
+            )
+            .expect("valid update");
+        assert_eq!(moved, 3);
+        assert!((sched.notes()[3].distance_m - 210.0).abs() < 1e-4);
+
+        // Verify NO_LINK suppresses next_link AND next_gap_m AND link voice clips in preview.
+        let i_close = sched.insert_note(
+            DlsCalloutNote {
+                note_id: 5,
+                flags: 0,
+                distance_m: 220.0,
+            },
+            120.0,
+        );
+        assert_eq!(i_close, 4);
+        let prev_nolink = sched
+            .preview_trigger_for_index(3, 120.0)
+            .expect("preview NO_LINK note");
+        assert_eq!(prev_nolink.hud_note.next_link, None);
+        assert_eq!(prev_nolink.hud_note.next_gap_m, None);
+        assert!(
+            !prev_nolink
+                .voice_clips
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "into.ogg" || n == "and.ogg"))
+        );
+
+        // Cursor sync at 120m: driving at 120m must NOT phantom-fire behind-car notes (50m/100m),
+        // and driving to 180m fires the ahead note (200m).
+        let fired_at_120 = sched.update(120.0, 10.0, 0.016);
+        assert!(
+            fired_at_120.is_empty(),
+            "behind-car notes must not phantom-fire after edit"
+        );
+        let fired_at_180 = sched.update(180.0, 20.0, 0.016);
+        assert_eq!(fired_at_180.len(), 3); // 200m, 210m, 220m enter 88m lead window
+
+        // Format editor note at unknown ID falls back gracefully without disk I/O.
+        let i_unk = sched.insert_note(
+            DlsCalloutNote {
+                note_id: 999,
+                flags: 0,
+                distance_m: 300.0,
+            },
+            120.0,
+        );
+        let unk_hud = sched
+            .format_editor_note_at(i_unk, 120.0)
+            .expect("unknown custom note formatted for editor");
+        assert_eq!(unk_hud.label, "CUSTOM #999");
+
+        // Remove unknown note and reset to defaults.
+        assert!(sched.remove_note(i_unk, 120.0).is_some());
+        sched.reset_to_defaults(0.0);
+        assert!(!sched.is_modified_from_default());
+        assert_eq!(sched.notes(), &initial[..]);
     }
 }

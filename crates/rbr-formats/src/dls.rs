@@ -175,6 +175,42 @@ impl DlsTriggerEntry {
     pub fn distance_m(&self) -> f32 {
         f32::from_bits(self.field2)
     }
+
+    /// Encodes a [`DlsCalloutNote`] into a 12-byte retail / `PaceNote.dll` trigger entry
+    /// (`PaceNote.dll!0x1000ee40..0x1000ef21`, `BtbFile::writePaceNote!0x1002f687..0x1002f695`).
+    ///
+    /// When `note.note_id` is an extended ID (`33..0x0fea`) with a distinct legacy `standard=`
+    /// fallback ID (`<= 32`), encodes `field0 = standard_id` and packs `note_id` in `field1`
+    /// bits `19..=30` with `flags::EXTENDED_ID` (`0x4000`) set so vanilla RBR falls back cleanly
+    /// while `PaceNote.dll` and our loader decode the exact extended ID.
+    #[must_use]
+    pub fn from_callout_note(note: DlsCalloutNote, standard_fallback_id: Option<u32>) -> Self {
+        let clean = crate::pacenote::flags::sanitize_callout_flags(note.flags);
+        let dist = if note.distance_m.is_finite() {
+            note.distance_m.max(0.0)
+        } else {
+            0.0
+        };
+        let (field0, field1) = if note.note_id > 32
+            && note.note_id < 0x0fea
+            && let Some(std_id) =
+                standard_fallback_id.filter(|&s| s <= 32 && s != note.note_id)
+        {
+            (
+                std_id & 0x7fff,
+                clean
+                    | crate::pacenote::flags::EXTENDED_ID
+                    | ((note.note_id & 0x0fff) << crate::pacenote::flags::EXTENDED_ID_SHIFT),
+            )
+        } else {
+            (note.note_id & 0xffff, clean)
+        };
+        Self {
+            field0,
+            field1,
+            field2: dist.to_bits(),
+        }
+    }
 }
 
 /// Decoded stage timing markers (`Start`, `Split 1`, `Split 2`, `Finish`, `Stop Control`)
@@ -1037,8 +1073,10 @@ impl DlsFile {
         })
     }
 
-    /// Extracts all co-driver callout notes (excluding stage timing IDs `21`, `23`, `24` and
-    /// bare distance link placeholders `13`) sorted ascending by driveline distance in meters.
+    /// Extracts all co-driver callout notes (excluding stage timing IDs `21`, `23`, `24`,
+    /// bare distance link placeholders `13`, and `PaceNote.dll` control/filename metadata IDs
+    /// `0x0fea..=0x0fff`) sorted ascending by driveline distance in meters, with sanitized
+    /// persistent modifier flags.
     #[must_use]
     pub fn callout_notes(&self) -> Vec<DlsCalloutNote> {
         let Some(dl) = self.driveline_set() else {
@@ -1050,18 +1088,338 @@ impl DlsFile {
             .filter_map(|t| {
                 let d = t.distance_m();
                 let id = t.note_id();
-                if !d.is_finite() || matches!(id, 13 | 21 | 23 | 24) {
+                if !d.is_finite()
+                    || matches!(id, 13 | 21 | 23 | 24)
+                    || (0x0fea..=0x0fff).contains(&id)
+                {
                     return None;
                 }
                 Some(DlsCalloutNote {
                     note_id: id,
-                    flags: t.flags(),
+                    flags: crate::pacenote::flags::sanitize_callout_flags(t.flags()),
                     distance_m: d,
                 })
             })
             .collect();
         notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
         notes
+    }
+
+    /// Rewrites ONLY the `"Driveline"` animation set's pacenote trigger table (`hdr[6]`/`hdr[14]`)
+    /// inside an existing `.dls` byte stream, preserving all non-callout triggers (`13 | 21 | 23 |
+    /// 24 | 0x0fea..=0x0fff`), stage markers, splines, cameras, emitters, named nodes, and Rally
+    /// School exercise data while shifting all affected file offsets with checked arithmetic.
+    ///
+    /// Verified across all 90 shipped RSF/vanilla `.dls` files (including `hdr[6] == 0`
+    /// `track-68_M.dls`, `0x0ffe`/`0x0fff` `track-151_{M,O}.dls`, and multi-set stages).
+    pub fn patch_pacenote_triggers(
+        original_bytes: &[u8],
+        callout_notes: &[DlsCalloutNote],
+        fallback_id_for: impl Fn(u32) -> Option<u32>,
+    ) -> Result<Vec<u8>> {
+        if original_bytes.len() < 56 {
+            return Err(FormatError::UnexpectedEof {
+                offset: 0,
+                needed: 56,
+                available: original_bytes.len(),
+            });
+        }
+        if &original_bytes[0..8] != DLS_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "MINAATAD",
+                actual: format!("{:02x?}", &original_bytes[0..8]),
+            });
+        }
+        let major_version = u32::from_le_bytes(original_bytes[8..12].try_into().unwrap());
+        if major_version != 18 {
+            return Err(FormatError::UnsupportedVersion {
+                format: "dls",
+                version: major_version,
+            });
+        }
+
+        let mut section_offsets = [0i32; 10];
+        for (i, slot) in section_offsets.iter_mut().enumerate() {
+            let off = 16 + i * 4;
+            *slot = i32::from_le_bytes(original_bytes[off..off + 4].try_into().unwrap());
+        }
+        let sec0_off = checked_section_offset(original_bytes.len(), section_offsets[0], "dls.sets")?;
+        let str_pool_off =
+            checked_section_offset(original_bytes.len(), section_offsets[7], "dls.strings")?;
+        if str_pool_off + 4 > original_bytes.len() {
+            return Err(FormatError::UnexpectedEof {
+                offset: str_pool_off,
+                needed: 4,
+                available: original_bytes.len() - str_pool_off,
+            });
+        }
+        let str_pool_len = u32::from_le_bytes(
+            original_bytes[str_pool_off..str_pool_off + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        if str_pool_off + 4 + str_pool_len > original_bytes.len() {
+            return Err(FormatError::UnexpectedEof {
+                offset: str_pool_off + 4,
+                needed: str_pool_len,
+                available: original_bytes.len().saturating_sub(str_pool_off + 4),
+            });
+        }
+        let str_pool_bytes = &original_bytes[str_pool_off + 4..str_pool_off + 4 + str_pool_len];
+        let read_pool_str = |rel: u32| -> String {
+            let off = rel as usize;
+            if off >= str_pool_bytes.len() {
+                return String::new();
+            }
+            let slice = &str_pool_bytes[off..];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            crate::reader::decode_latin1(&slice[..end])
+        };
+
+        if sec0_off + 4 > original_bytes.len() {
+            return Err(FormatError::UnexpectedEof {
+                offset: sec0_off,
+                needed: 4,
+                available: original_bytes.len() - sec0_off,
+            });
+        }
+        let set_count =
+            u32::from_le_bytes(original_bytes[sec0_off..sec0_off + 4].try_into().unwrap()) as usize;
+        let table_need = set_count
+            .checked_mul(8)
+            .and_then(|b| sec0_off.checked_add(4)?.checked_add(b))
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "dls.patch",
+                detail: format!("overflowing set_count {set_count}"),
+            })?;
+        if set_count > 4096 || table_need > original_bytes.len() {
+            return Err(FormatError::InvalidData {
+                context: "dls.patch",
+                detail: format!("invalid set_count {set_count}"),
+            });
+        }
+
+        let mut set_offs = Vec::with_capacity(set_count);
+        let mut set_hdrs = Vec::with_capacity(set_count);
+        let mut dl_idx: Option<usize> = None;
+        for i in 0..set_count {
+            let entry_off = sec0_off + 4 + i * 8;
+            let set_off = u32::from_le_bytes(
+                original_bytes[entry_off..entry_off + 4].try_into().unwrap(),
+            ) as usize;
+            if set_off + 68 > original_bytes.len() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: set_off,
+                    needed: 68,
+                    available: original_bytes.len().saturating_sub(set_off),
+                });
+            }
+            let mut hdr = [0u32; 17];
+            for (k, word) in hdr.iter_mut().enumerate() {
+                let woff = set_off + k * 4;
+                *word = u32::from_le_bytes(original_bytes[woff..woff + 4].try_into().unwrap());
+            }
+            let name = read_pool_str(hdr[0]);
+            if dl_idx.is_none() && name.eq_ignore_ascii_case("driveline") {
+                dl_idx = Some(i);
+            }
+            set_offs.push(set_off);
+            set_hdrs.push(hdr);
+        }
+        let dl_idx = dl_idx.ok_or_else(|| FormatError::InvalidData {
+            context: "dls.patch",
+            detail: "no Driveline animation set found".to_string(),
+        })?;
+        let dl_set_off = set_offs[dl_idx];
+        let dl_hdr = set_hdrs[dl_idx];
+        let old_cnt = dl_hdr[6] as usize;
+        let trig_off = dl_hdr[14] as usize;
+        let old_bytes = old_cnt
+            .checked_mul(12)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "dls.patch",
+                detail: format!("overflowing trigger count {old_cnt}"),
+            })?;
+        let trig_end = trig_off
+            .checked_add(old_bytes)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "dls.patch",
+                detail: "overflowing trigger range".to_string(),
+            })?;
+        if trig_end > original_bytes.len()
+            || sec0_off >= trig_off
+            || dl_set_off + 68 > trig_off
+        {
+            return Err(FormatError::InvalidData {
+                context: "dls.patch",
+                detail: format!(
+                    "unexpected trigger slice {trig_off}..{trig_end} (sec0={sec0_off}, dl_set={dl_set_off})"
+                ),
+            });
+        }
+        for &sec in &section_offsets {
+            if sec >= 0 {
+                let s = sec as usize;
+                if s > trig_off && s < trig_end {
+                    return Err(FormatError::InvalidData {
+                        context: "dls.patch",
+                        detail: format!("section offset {s} overlaps trigger table {trig_off}..{trig_end}"),
+                    });
+                }
+            }
+        }
+        for &soff in &set_offs {
+            if soff > trig_off && soff < trig_end {
+                return Err(FormatError::InvalidData {
+                    context: "dls.patch",
+                    detail: format!("animation set offset {soff} overlaps trigger table {trig_off}..{trig_end}"),
+                });
+            }
+        }
+
+        // Preserve non-callout triggers verbatim (stage markers 21/23/24, distance placeholders 13,
+        // and PaceNote.dll 0x0fea..=0x0fff metadata records) while replacing all callout notes.
+        let mut preserved = Vec::new();
+        for i in 0..old_cnt {
+            let o = trig_off + i * 12;
+            let entry = DlsTriggerEntry {
+                field0: u32::from_le_bytes(original_bytes[o..o + 4].try_into().unwrap()),
+                field1: u32::from_le_bytes(original_bytes[o + 4..o + 8].try_into().unwrap()),
+                field2: u32::from_le_bytes(original_bytes[o + 8..o + 12].try_into().unwrap()),
+            };
+            let id = entry.note_id();
+            if matches!(id, 13 | 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
+                preserved.push(entry);
+            }
+        }
+
+        let mut merged = Vec::with_capacity(preserved.len() + callout_notes.len());
+        merged.extend(preserved);
+        for &note in callout_notes {
+            if !note.distance_m.is_finite()
+                || matches!(note.note_id, 13 | 21 | 23 | 24)
+                || (0x0fea..=0x0fff).contains(&note.note_id)
+            {
+                continue;
+            }
+            merged.push(DlsTriggerEntry::from_callout_note(
+                note,
+                fallback_id_for(note.note_id),
+            ));
+        }
+        merged.sort_by(|a, b| a.distance_m().total_cmp(&b.distance_m()));
+
+        let new_cnt = u32::try_from(merged.len()).map_err(|_| FormatError::InvalidData {
+            context: "dls.patch",
+            detail: "merged trigger count exceeds u32::MAX".to_string(),
+        })?;
+        let new_bytes = merged
+            .len()
+            .checked_mul(12)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "dls.patch",
+                detail: "overflowing new trigger byte size".to_string(),
+            })?;
+        let delta = (new_bytes as isize) - (old_bytes as isize);
+
+        let mut out = Vec::with_capacity(
+            original_bytes
+                .len()
+                .checked_add_signed(delta)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "dls.patch",
+                    detail: "output size overflow".to_string(),
+                })?,
+        );
+        out.extend_from_slice(&original_bytes[..trig_off]);
+        for entry in &merged {
+            out.extend_from_slice(&entry.field0.to_le_bytes());
+            out.extend_from_slice(&entry.field1.to_le_bytes());
+            out.extend_from_slice(&entry.field2.to_le_bytes());
+        }
+        out.extend_from_slice(&original_bytes[trig_end..]);
+
+        let shift_u32 = |val: u32| -> Result<u32> {
+            let shifted = (val as usize)
+                .checked_add_signed(delta)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "dls.patch",
+                    detail: format!("offset {val} + {delta} underflow/overflow"),
+                })?;
+            u32::try_from(shifted).map_err(|_| FormatError::InvalidData {
+                context: "dls.patch",
+                detail: format!("shifted offset {shifted} exceeds u32::MAX"),
+            })
+        };
+        let shift_i32 = |val: i32| -> Result<i32> {
+            let shifted = (val as usize)
+                .checked_add_signed(delta)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "dls.patch",
+                    detail: format!("section offset {val} + {delta} underflow/overflow"),
+                })?;
+            i32::try_from(shifted).map_err(|_| FormatError::InvalidData {
+                context: "dls.patch",
+                detail: format!("shifted section offset {shifted} exceeds i32::MAX"),
+            })
+        };
+
+        // 1. Shift top-level section offsets (`s != 0`, `>= 0`) at bytes 16..56.
+        for (s, &raw) in section_offsets.iter().enumerate() {
+            if s != 0 && raw >= 0 && (raw as usize) >= trig_end {
+                let updated = shift_i32(raw)?;
+                let pos = 16 + s * 4;
+                out[pos..pos + 4].copy_from_slice(&updated.to_le_bytes());
+            }
+        }
+
+        // 2. Shift Section 0 animation set directory entries and each set's `hdr[9..=16]`.
+        let mut new_set_offs = Vec::with_capacity(set_count);
+        for (i, &old_set_off) in set_offs.iter().enumerate() {
+            let shifted_set_off =
+                if old_set_off > trig_end || (i > dl_idx && old_set_off == trig_end) {
+                    shift_u32(old_set_off as u32)? as usize
+                } else {
+                    old_set_off
+                };
+            let dir_pos = sec0_off + 4 + i * 8;
+            out[dir_pos..dir_pos + 4].copy_from_slice(&(shifted_set_off as u32).to_le_bytes());
+            new_set_offs.push(shifted_set_off);
+        }
+
+        for (i, (&new_set_off, old_hdr)) in new_set_offs.iter().zip(set_hdrs.iter()).enumerate() {
+            if i == dl_idx {
+                let cnt_pos = new_set_off + 6 * 4;
+                out[cnt_pos..cnt_pos + 4].copy_from_slice(&new_cnt.to_le_bytes());
+                for (k, &val) in old_hdr.iter().enumerate().skip(9) {
+                    if k == 14 {
+                        continue;
+                    }
+                    let vu = val as usize;
+                    let should_shift = vu > trig_end
+                        || (vu == trig_end
+                            && (old_bytes > 0 || k == 16 || (k == 15 && old_hdr[7] > 0)));
+                    if should_shift {
+                        let updated = shift_u32(val)?;
+                        let wpos = new_set_off + k * 4;
+                        out[wpos..wpos + 4].copy_from_slice(&updated.to_le_bytes());
+                    }
+                }
+            } else {
+                for (k, &val) in old_hdr.iter().enumerate().skip(9) {
+                    let vu = val as usize;
+                    let should_shift =
+                        vu > trig_end || (vu == trig_end && (old_bytes > 0 || i > dl_idx));
+                    if should_shift {
+                        let updated = shift_u32(val)?;
+                        let wpos = new_set_off + k * 4;
+                        out[wpos..wpos + 4].copy_from_slice(&updated.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        Ok(out)
     }
 }
 
@@ -1136,6 +1494,168 @@ mod tests {
                 nn.name,
                 nn.node_id
             );
+        }
+    }
+
+    #[test]
+    fn dls_trigger_extended_id_encode_decode_roundtrip() {
+        use crate::pacenote::flags;
+
+        let std_note = DlsCalloutNote {
+            note_id: 8,
+            flags: flags::DONT_CUT | flags::LONG | flags::RUNTIME_VISITED | flags::RUNTIME_HIGH,
+            distance_m: 142.5,
+        };
+        let t_std = DlsTriggerEntry::from_callout_note(std_note, None);
+        assert_eq!(t_std.field0, 8);
+        assert_eq!(t_std.field1, flags::DONT_CUT | flags::LONG);
+        assert_eq!(t_std.note_id(), 8);
+        assert!((t_std.distance_m() - 142.5).abs() < 1e-5);
+
+        // Extended ID with legacy standard fallback (102 TWO_LEFT -> 0 HAIRPINLEFT).
+        let ext_fb = DlsCalloutNote {
+            note_id: 102,
+            flags: flags::TIGHTENS_BAD | flags::NO_LINK,
+            distance_m: 320.25,
+        };
+        let t_fb = DlsTriggerEntry::from_callout_note(ext_fb, Some(0));
+        assert_eq!(t_fb.field0, 0);
+        assert_ne!(t_fb.field1 & flags::EXTENDED_ID, 0);
+        assert_eq!(t_fb.note_id(), 102);
+        assert_eq!(
+            flags::sanitize_callout_flags(t_fb.flags()),
+            flags::TIGHTENS_BAD | flags::NO_LINK
+        );
+
+        // Extended ID without standard fallback (303 DOUBLE_CAUTION -> field0=303, no 0x4000).
+        let ext_nofb = DlsCalloutNote {
+            note_id: 303,
+            flags: flags::MAYBE,
+            distance_m: 500.0,
+        };
+        let t_nofb = DlsTriggerEntry::from_callout_note(ext_nofb, None);
+        assert_eq!(t_nofb.field0, 303);
+        assert_eq!(t_nofb.field1 & flags::EXTENDED_ID, 0);
+        assert_eq!(t_nofb.note_id(), 303);
+        assert_eq!(flags::sanitize_callout_flags(t_nofb.flags()), flags::MAYBE);
+    }
+
+    #[test]
+    fn dls_patch_pacenote_triggers_corpus_roundtrip() {
+        use crate::pacenote::{PaceNoteCatalog, flags};
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let maps_dir = root.join("Maps");
+        if !maps_dir.is_dir() {
+            return;
+        }
+        let cat = PaceNoteCatalog::load_from_game_root(&root);
+        let mut dls_paths = Vec::new();
+        fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        collect(&p, out);
+                    } else if p
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("dls"))
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        collect(&maps_dir, &mut dls_paths);
+        dls_paths.sort();
+        assert!(dls_paths.len() >= 80, "expected >=80 shipped .dls files");
+
+        for p in &dls_paths {
+            let orig = std::fs::read(p).unwrap();
+            let parsed = DlsFile::parse(&orig)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", p.display()));
+            let orig_notes = parsed.callout_notes();
+            // Zero 0x0fea..=0x0fff metadata ghosts may leak into callout_notes (esp. track-151_{M,O}.dls).
+            assert!(
+                orig_notes
+                    .iter()
+                    .all(|n| !(0x0fea..=0x0fff).contains(&n.note_id)
+                        && n.flags == flags::sanitize_callout_flags(n.flags)),
+                "callout_notes leaked metadata or unsanitized flags in {}",
+                p.display()
+            );
+
+            // Grow by +25 mixed standard + extended 0x4000 notes, then shrink to 1 note, then restore.
+            let mut grown = orig_notes.clone();
+            for k in 0..25u32 {
+                let (nid, flg) = match k % 3 {
+                    0 => (102, flags::DONT_CUT | flags::NO_LINK),
+                    1 => (303, flags::MAYBE),
+                    _ => (8, flags::LONG | flags::TIGHTENS),
+                };
+                grown.push(DlsCalloutNote {
+                    note_id: nid,
+                    flags: flg,
+                    distance_m: 15.0 + k as f32 * 17.5,
+                });
+            }
+            let grown_bytes = DlsFile::patch_pacenote_triggers(&orig, &grown, |id| {
+                cat.standard_fallback_id(id)
+            })
+            .unwrap_or_else(|e| panic!("grow patch failed on {}: {e}", p.display()));
+            let grown_parsed = DlsFile::parse(&grown_bytes)
+                .unwrap_or_else(|e| panic!("reparse grown {} failed: {e}", p.display()));
+            assert_eq!(grown_parsed.stage_markers(), parsed.stage_markers());
+            assert_eq!(grown_parsed.tv_camera_zones(), parsed.tv_camera_zones());
+            assert_eq!(grown_parsed.named_nodes, parsed.named_nodes);
+            assert_eq!(grown_parsed.school_exercise, parsed.school_exercise);
+            assert_eq!(grown_parsed.callout_notes().len(), grown.len());
+
+            // Shrink to 1 note (preserving Finish=22 only when the stage originally had a Finish marker).
+            let shrunk = if let Some(m) = parsed.stage_markers() {
+                vec![DlsCalloutNote {
+                    note_id: 22,
+                    flags: 0,
+                    distance_m: m.finish_m,
+                }]
+            } else {
+                vec![DlsCalloutNote {
+                    note_id: 8,
+                    flags: flags::LONG,
+                    distance_m: 120.0,
+                }]
+            };
+            let shrunk_bytes = DlsFile::patch_pacenote_triggers(&grown_bytes, &shrunk, |id| {
+                cat.standard_fallback_id(id)
+            })
+            .unwrap_or_else(|e| panic!("shrink patch failed on {}: {e}", p.display()));
+            let shrunk_parsed = DlsFile::parse(&shrunk_bytes)
+                .unwrap_or_else(|e| panic!("reparse shrunk {} failed: {e}", p.display()));
+            assert_eq!(shrunk_parsed.callout_notes().len(), 1);
+            assert_eq!(shrunk_parsed.stage_markers(), parsed.stage_markers());
+            assert_eq!(shrunk_parsed.tv_camera_zones(), parsed.tv_camera_zones());
+            assert_eq!(shrunk_parsed.named_nodes, parsed.named_nodes);
+            assert_eq!(shrunk_parsed.school_exercise, parsed.school_exercise);
+
+            // Restore original notes from shrunk_bytes -> exact callout_notes and file size match.
+            let restored_bytes =
+                DlsFile::patch_pacenote_triggers(&shrunk_bytes, &orig_notes, |id| {
+                    cat.standard_fallback_id(id)
+                })
+                .unwrap_or_else(|e| panic!("restore patch failed on {}: {e}", p.display()));
+            assert_eq!(
+                restored_bytes.len(),
+                orig.len(),
+                "restored .dls byte length mismatch on {}",
+                p.display()
+            );
+            let restored_parsed = DlsFile::parse(&restored_bytes)
+                .unwrap_or_else(|e| panic!("reparse restored {} failed: {e}", p.display()));
+            assert_eq!(restored_parsed.callout_notes(), orig_notes);
+            assert_eq!(restored_parsed.stage_markers(), parsed.stage_markers());
+            assert_eq!(restored_parsed.named_nodes, parsed.named_nodes);
         }
     }
 }

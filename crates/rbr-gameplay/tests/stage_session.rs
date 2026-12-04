@@ -339,3 +339,52 @@ fn real_rsf_campaign_service_park_school_setup_and_tv_cameras() {
     let f2 = tv.evaluate(1200.0, p2, Vec3::ZERO, 0.016);
     assert_ne!(f1.active_cam_id, f2.active_cam_id);
 }
+
+#[test]
+fn stage_session_overrides_survive_reset_and_preserve_markers() {
+    use rbr_formats::dls::DlsCalloutNote;
+    use std::path::Path;
+
+    let game_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    let stage_base = game_root.join("Maps/track-41_O");
+    if !stage_base.with_extension("dls").is_file() {
+        return;
+    }
+    let mut sess = StageSession::load_for_stage(&game_root, &stage_base, Vec3::ZERO, false);
+    let orig_markers = sess.markers;
+    let orig_defaults = sess.pacenotes.default_notes().to_vec();
+    assert!(!orig_defaults.is_empty());
+    assert!(!sess.pacenotes.is_modified_from_default());
+
+    let ov = rbr_formats::pacenote::StagePaceNoteOverrides {
+        stage_spec: "Maps/track-41_O".to_string(),
+        style: Some("Numeric".to_string()),
+        notes: vec![
+            DlsCalloutNote {
+                note_id: 102,
+                flags: rbr_formats::pacenote::flags::DONT_CUT | rbr_formats::pacenote::flags::NO_LINK,
+                distance_m: orig_markers.start_m + 60.0,
+            },
+            DlsCalloutNote {
+                note_id: 303,
+                flags: rbr_formats::pacenote::flags::MAYBE,
+                distance_m: orig_markers.start_m + 140.0,
+            },
+        ],
+    };
+    sess.apply_pacenote_overrides(&ov);
+    assert_eq!(sess.markers, orig_markers, "markers must never be altered by pacenote overrides");
+    assert_eq!(sess.pacenotes.default_notes(), &orig_defaults[..]);
+    assert_eq!(sess.pacenotes.notes().len(), 2);
+    assert!(sess.pacenotes.is_modified_from_default());
+
+    // `[R]` full stage reset must preserve active overridden pacenotes while rewinding cursor.
+    sess.reset();
+    assert_eq!(sess.markers, orig_markers);
+    assert_eq!(sess.pacenotes.notes().len(), 2);
+    assert_eq!(sess.pacenotes.notes()[0].note_id, 102);
+    assert_eq!(
+        sess.pacenotes.peek_next(orig_markers.start_m).map(|n| n.note_id),
+        Some(102)
+    );
+}
