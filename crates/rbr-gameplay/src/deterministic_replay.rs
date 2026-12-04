@@ -14,8 +14,8 @@ use rbr_formats::replay::{
 };
 use rbr_formats::setup::CarSetupDoc;
 use rbr_physics::{
-    CarInputs, CarPhysicsConfig, FIXED_DT, StageCollision, TyreCompound, VehicleSim,
-    VehicleStateFingerprint,
+    CarInputs, CarPhysicsConfig, FIXED_DT, StageCollision, TyreCompound, VehicleDamageState,
+    VehicleSim, VehicleStateFingerprint,
 };
 
 use crate::driveline::{DrivelineProjection, DrivelineTrack};
@@ -128,6 +128,12 @@ pub fn simulate_rpl_deterministically(
         start_fwd_phys,
     );
     sim.set_weather_conditions(opts.road_wetness, opts.ambient_temp_offset_k);
+
+    if let Some(snap) = &rpl.damage_snapshot
+        && !snap.is_pristine()
+    {
+        sim.set_stage_start_damage(VehicleDamageState::from_rpl_damage_snapshot(snap));
+    }
 
     let mut applied_embedded_setup = false;
     if opts.apply_embedded_setup
@@ -956,6 +962,80 @@ mod tests {
             direct_sim.state.fingerprint(),
             wet_res.summary.final_fingerprint,
             "deterministic .rpl resimulation with weather conditions must match direct VehicleSim bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn damaged_rpl_hgmd_snapshot_reduces_performance_and_remains_bitwise_deterministic() {
+        let cfg_doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "DamageParity".into(),
+            StageSurface::Tarmac,
+            &cfg_doc,
+            &cfg_doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let stage = flat_test_stage_with_surfaces(0, SurfaceDatabase::default());
+        let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+
+        let mut rec = RplInputRecorder::new();
+        for _ in 0..900 {
+            rec.push_frame(
+                RplControlFrame {
+                    throttle: 1.0,
+                    ..RplControlFrame::default()
+                },
+                [0.0; 3],
+            );
+        }
+        let pristine_rpl = rec.finish("PristineDmgTest", 41, 0, 0, 0, 300, None);
+        let mut damaged_rpl = pristine_rpl.clone();
+        let mut dmg = VehicleDamageState {
+            cylinder_damage: [0.90, 0.90, 0.0, 0.0], // 2 dead cylinders (-50% power)
+            clutch_health: 0.50,
+            ..VehicleDamageState::default()
+        };
+        dmg.hub_damage[0] = 0.45;
+        damaged_rpl.damage_snapshot = Some(dmg.to_rpl_damage_snapshot());
+
+        // Round-trip damaged_rpl through binary v8 encoding before simulating.
+        let parsed_damaged =
+            RplReplayFile::parse(&damaged_rpl.encode_v8()).expect("parse damaged v8 rpl");
+
+        let opts = DeterministicReplayConfig::new("flat", "car", "pack");
+        let pristine_res = simulate_rpl_deterministically(
+            &pristine_rpl,
+            &stage,
+            &cfg,
+            tyre.clone(),
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+            &opts,
+        );
+        let damaged_det = verify_rpl_bitwise_determinism(
+            &parsed_damaged,
+            &stage,
+            &cfg,
+            tyre,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+            &opts,
+        );
+        assert!(
+            damaged_det.bitwise_identical && damaged_det.encoded_bytes_identical,
+            "damaged .rpl resimulation must be bitwise deterministic across repeated runs"
+        );
+        assert!(
+            damaged_det.run_a.max_speed_kmh + 5.0 < pristine_res.summary.max_speed_kmh,
+            "damaged car (max {:.1} km/h) must be strictly slower than pristine (max {:.1} km/h)",
+            damaged_det.run_a.max_speed_kmh,
+            pristine_res.summary.max_speed_kmh
+        );
+        assert_ne!(
+            damaged_det.run_a.trajectory_hash_u64,
+            pristine_res.summary.trajectory_hash_u64
         );
     }
 }

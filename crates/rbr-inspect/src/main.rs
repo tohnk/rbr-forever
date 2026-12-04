@@ -432,8 +432,36 @@ fn inspect_bytes(
         }
         "rpl" => {
             let rpl = RplReplayFile::parse(bytes)?;
+            let damage_summary = match &rpl.damage_snapshot {
+                Some(snap) if snap.is_pristine() => format!(
+                    "HGMD(pristine, diff={}, scale={:.2}, tyre={})",
+                    snap.damage_difficulty, snap.damage_scale, snap.active_tyre_compound
+                ),
+                Some(snap) => format!(
+                    "HGMD(damaged, engine_alive={}, oil={:.2}, rad={:.2}, turbo={:.2}, clutch={:.2}, max_deform={:.2}, detached_panels={}, diff={})",
+                    snap.engine.engine_alive != 0,
+                    snap.engine.oil_level,
+                    snap.engine.radiator_damage,
+                    snap.engine
+                        .turbo_boost_damage
+                        .max(snap.engine.turbo_oil_damage),
+                    snap.drivetrain.clutch_health,
+                    snap.max_zone_deform(),
+                    snap.detached_panel_count(),
+                    snap.damage_difficulty
+                ),
+                None if rpl.has_damage_block => "HGMD(legacy-stub)".to_string(),
+                None => "none".to_string(),
+            };
+            let mr_summary = match &rpl.mr_replay_trailer {
+                Some(mr) => format!(
+                    "v{}/items={}/{:.2}s",
+                    mr.version, mr.item_count, mr.time_s
+                ),
+                None => "none".to_string(),
+            };
             Ok(format!(
-                "{label}: RPL (v{}, name='{}', stage_id={}, car_slot={}, input_hz={}, {} RLE packets, {} total ticks, embedded_setup={})\n",
+                "{label}: RPL (v{}, name='{}', stage_id={}, car_slot={}, input_hz={}, {} RLE packets, {} total ticks, damage={}, splits=[{:.2},{:.2},{:.2}], mr_trailer={}, embedded_setup={})\n",
                 rpl.version,
                 rpl.name,
                 rpl.stage_id,
@@ -441,6 +469,11 @@ fn inspect_bytes(
                 rpl.input_hz(),
                 rpl.packets.len(),
                 rpl.total_frames,
+                damage_summary,
+                rpl.replay_info[0],
+                rpl.replay_info[1],
+                rpl.replay_info[2],
+                mr_summary,
                 rpl.embedded_setup_lsp.is_some()
             ))
         }
@@ -841,8 +874,24 @@ mod tests {
 
         let mut rpl_rec = rbr_formats::replay::RplInputRecorder::new();
         rpl_rec.push_frame(rbr_formats::replay::RplControlFrame::default(), [0.0; 3]);
-        let rpl_bytes = rpl_rec.finish("Test", 41, 0, 0, 0, 300, None).encode_v8();
+        let mut rpl_doc = rpl_rec.finish("Test", 41, 0, 0, 0, 300, None);
+        let rpl_bytes = rpl_doc.encode_v8();
         let rpl_out = inspect_bytes("test.rpl", "test.rpl", &rpl_bytes).unwrap();
-        assert!(rpl_out.contains("RPL (v8"));
+        assert!(rpl_out.contains("RPL (v8") && rpl_out.contains("HGMD(pristine"));
+
+        let mut damaged_snap = rbr_formats::replay::RplDamageSnapshot::default();
+        damaged_snap.zones[4][1] = 0.55;
+        damaged_snap.mounted_panels[0] = 2;
+        damaged_snap.engine.radiator_damage = 0.40;
+        rpl_doc.damage_snapshot = Some(damaged_snap);
+        rpl_doc.replay_info[0] = 21.5;
+        rpl_doc.replay_info[2] = 63.25;
+        let damaged_out = inspect_bytes("damaged.rpl", "damaged.rpl", &rpl_doc.encode_v8()).unwrap();
+        assert!(
+            damaged_out.contains("HGMD(damaged")
+                && damaged_out.contains("detached_panels=1")
+                && damaged_out.contains("splits=[21.50,0.00,63.25]"),
+            "unexpected rpl inspect output: {damaged_out}"
+        );
     }
 }

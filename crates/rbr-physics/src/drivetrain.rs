@@ -18,6 +18,7 @@
 
 use std::f32::consts::TAU;
 
+use rbr_formats::replay::RplDamageSnapshot;
 use rbr_formats::sgc::SgcDetachablePanelKind;
 
 use crate::car_config::{
@@ -195,6 +196,216 @@ impl VehicleDamageState {
     #[must_use]
     pub const fn is_panel_detached(&self, panel: SgcDetachablePanelKind) -> bool {
         self.panel_detached[panel.index()]
+    }
+
+    /// Writes this [`VehicleDamageState`] into an existing retail [`RplDamageSnapshot`],
+    /// preserving unrelated session metadata (such as `damage_difficulty`, `damage_scale`,
+    /// `gameflow_rng_seed`, and tyre compound indices).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004edfe0, rbr_sse_non4gb:0x00567930, rbr_sse_non4gb:0x0050c410, rbr_sse_non4gb:0x0053b0a0
+    pub fn apply_to_rpl_damage_snapshot(&self, snap: &mut RplDamageSnapshot) {
+        let unit = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
+
+        for (zone, &d) in snap.zones.iter_mut().zip(self.deform_zones.iter()) {
+            zone[1] = unit(d, 0.0);
+        }
+        for (cyl, &d) in snap
+            .engine
+            .cylinders
+            .iter_mut()
+            .zip(self.cylinder_damage.iter())
+        {
+            cyl[3] = unit(d, 0.0);
+        }
+        snap.engine.oil_level = unit(self.oil_level, 1.0);
+        let eh = unit(self.engine_health, 1.0);
+        snap.engine.oil_pump_health = eh;
+        snap.engine.aux_health = eh;
+        snap.engine.oil_cooler_damage = unit(self.oil_sump_damage, 0.0);
+        snap.engine.radiator_damage = unit(self.radiator_damage, 0.0);
+        let td = unit(self.turbo_damage, 0.0);
+        snap.engine.turbo_boost_damage = td;
+        snap.engine.turbo_oil_damage = td;
+        snap.engine.engine_alive = u32::from(!self.hydrolocked && self.is_engine_alive());
+
+        for c in 0..4 {
+            snap.wheels[c][0] = unit(self.top_mount_damage[c], 0.0);
+            snap.wheels[c][1] = unit(self.top_mount_damage_side[c], 0.0);
+            snap.wheels[c][4] = if self.hub_damage[c].is_finite() {
+                self.hub_damage[c].clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            snap.wheels[c][5] = unit(self.wheel_axial_damage[c], 0.0);
+            snap.shocks[c] = unit(self.damper_fade[c], 0.0);
+        }
+
+        // Mounted panels (`[FrontBumper, RearBumper, RearWing, Unused]`, `0=attached, 1=loose, 2=detached`).
+        snap.mounted_panels[0] = if self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()]
+        {
+            2
+        } else {
+            u32::from(self.aero_front_damage.min(2))
+        };
+        snap.mounted_panels[1] =
+            if self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] {
+                2
+            } else {
+                0
+            };
+        snap.mounted_panels[2] = if self.panel_detached[SgcDetachablePanelKind::RearWing.index()] {
+            2
+        } else {
+            u32::from(self.aero_rear_damage.min(2))
+        };
+
+        // Hinged panels (`[0=DoorLeft, 1=DoorRight, 2=Bonnet, 3=Exhaust]`, `[attached, lock, spring]`).
+        snap.hinged_panels[0][0] =
+            u32::from(!self.panel_detached[SgcDetachablePanelKind::DoorLeft.index()]);
+        snap.hinged_panels[1][0] =
+            u32::from(!self.panel_detached[SgcDetachablePanelKind::DoorRight.index()]);
+        snap.hinged_panels[2][0] =
+            u32::from(!self.panel_detached[SgcDetachablePanelKind::Bonnet.index()]);
+        snap.hinged_panels[3][0] =
+            u32::from(!self.panel_detached[SgcDetachablePanelKind::Exhaust.index()]);
+
+        let broken_ws = (unit(self.windshield_damage, 0.0) * 9.0).round() as usize;
+        for (i, slot) in snap.windshield.iter_mut().enumerate() {
+            *slot = u32::from(i >= broken_ws);
+        }
+
+        snap.drivetrain.clutch_health = unit(self.clutch_health, 1.0);
+        let gb = unit(self.gearbox_health, 1.0);
+        snap.drivetrain.gear_health = [gb; 10];
+        snap.drivetrain.gearbox_oil_health = gb;
+
+        let left_intact = u32::from(unit(self.headlight_damage[0], 0.0) < 0.5);
+        let right_intact = u32::from(unit(self.headlight_damage[1], 0.0) < 0.5);
+        snap.lights[0] = left_intact;
+        snap.lights[1] = left_intact;
+        snap.lights[2] = right_intact;
+        snap.lights[3] = right_intact;
+    }
+
+    /// Converts this [`VehicleDamageState`] into a full 1,996-byte retail [`RplDamageSnapshot`].
+    #[must_use]
+    pub fn to_rpl_damage_snapshot(&self) -> RplDamageSnapshot {
+        let mut snap = RplDamageSnapshot::default();
+        self.apply_to_rpl_damage_snapshot(&mut snap);
+        snap
+    }
+
+    /// Decodes a retail 1,996-byte [`RplDamageSnapshot`] into a simulation [`VehicleDamageState`].
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004eee00, rbr_sse_non4gb:0x00567b90, rbr_sse_non4gb:0x0050cbe0, rbr_sse_non4gb:0x0053b460
+    #[must_use]
+    pub fn from_rpl_damage_snapshot(snap: &RplDamageSnapshot) -> Self {
+        let unit = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
+
+        let mut deform_zones = [0.0f32; 64];
+        let mut any_deform = false;
+        for (dst, zone) in deform_zones.iter_mut().zip(snap.zones.iter()) {
+            let v = unit(zone[1], 0.0);
+            *dst = v;
+            if v > 0.0 {
+                any_deform = true;
+            }
+        }
+
+        let mut cylinder_damage = [0.0f32; 4];
+        for (dst, cyl) in cylinder_damage
+            .iter_mut()
+            .zip(snap.engine.cylinders.iter())
+        {
+            *dst = unit(cyl[3], 0.0);
+        }
+        let oil_level = unit(snap.engine.oil_level, 1.0);
+        let engine_health = unit(snap.engine.oil_pump_health, 1.0)
+            .min(unit(snap.engine.aux_health, 1.0));
+        let oil_sump_damage = unit(snap.engine.oil_cooler_damage, 0.0);
+        let radiator_damage = unit(snap.engine.radiator_damage, 0.0);
+        let turbo_damage = unit(snap.engine.turbo_boost_damage, 0.0)
+            .max(unit(snap.engine.turbo_oil_damage, 0.0))
+            .max(unit(snap.engine.turbo_hosing_damage, 0.0));
+        let dead_by_other = engine_health < 0.101
+            || oil_level < 0.10
+            || cylinder_damage.iter().filter(|&&d| d > 0.7).count() >= 3;
+        let hydrolocked = snap.engine.engine_alive == 0 && !dead_by_other;
+
+        let clutch_health = unit(snap.drivetrain.clutch_health, 1.0);
+        let mean_gears = snap
+            .drivetrain
+            .gear_health
+            .iter()
+            .map(|&g| unit(g, 1.0))
+            .sum::<f32>()
+            / 10.0;
+        let gearbox_health = mean_gears.min(unit(snap.drivetrain.gearbox_oil_health, 1.0));
+
+        let mut damper_fade = [0.0f32; 4];
+        let mut top_mount_damage = [0.0f32; 4];
+        let mut top_mount_damage_side = [0.0f32; 4];
+        let mut wheel_axial_damage = [0.0f32; 4];
+        let mut hub_damage = [0.0f32; 4];
+        for c in 0..4 {
+            damper_fade[c] = unit(snap.shocks[c], 0.0);
+            top_mount_damage[c] = unit(snap.wheels[c][0], 0.0);
+            top_mount_damage_side[c] = unit(snap.wheels[c][1], 0.0);
+            hub_damage[c] = if snap.wheels[c][4].is_finite() {
+                snap.wheels[c][4].clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            wheel_axial_damage[c] = unit(snap.wheels[c][5], 0.0);
+        }
+
+        let mut panel_detached = [false; 7];
+        panel_detached[SgcDetachablePanelKind::FrontBumper.index()] = snap.mounted_panels[0] >= 2;
+        panel_detached[SgcDetachablePanelKind::RearBumper.index()] = snap.mounted_panels[1] >= 2;
+        panel_detached[SgcDetachablePanelKind::RearWing.index()] = snap.mounted_panels[2] >= 2;
+        panel_detached[SgcDetachablePanelKind::Bonnet.index()] = snap.hinged_panels[2][0] == 0;
+        panel_detached[SgcDetachablePanelKind::DoorLeft.index()] = snap.hinged_panels[0][0] == 0;
+        panel_detached[SgcDetachablePanelKind::DoorRight.index()] = snap.hinged_panels[1][0] == 0;
+        panel_detached[SgcDetachablePanelKind::Exhaust.index()] = snap.hinged_panels[3][0] == 0;
+
+        let aero_front_damage = snap.mounted_panels[0].min(2) as u8;
+        let aero_rear_damage = snap.mounted_panels[2].min(2) as u8;
+
+        let broken_ws = snap.windshield.iter().filter(|&&v| v == 0).count();
+        let windshield_damage = (broken_ws as f32 / 9.0).clamp(0.0, 1.0);
+
+        let left_broken = [snap.lights[0], snap.lights[1]]
+            .iter()
+            .filter(|&&v| v == 0)
+            .count();
+        let right_broken = [snap.lights[2], snap.lights[3]]
+            .iter()
+            .filter(|&&v| v == 0)
+            .count();
+
+        Self {
+            engine_health,
+            cylinder_damage,
+            turbo_damage,
+            radiator_damage,
+            oil_level,
+            oil_sump_damage,
+            clutch_health,
+            gearbox_health,
+            hydrolocked,
+            aero_front_damage,
+            aero_rear_damage,
+            damper_fade,
+            top_mount_damage,
+            top_mount_damage_side,
+            wheel_axial_damage,
+            hub_damage,
+            deform_zones,
+            deform_revision: u32::from(any_deform),
+            panel_detached,
+            windshield_damage,
+            headlight_damage: [left_broken as f32 * 0.5, right_broken as f32 * 0.5],
+        }
     }
     /// Exact NGP 7.5 engine power multiplier from cylinder & block health (`NGP.dll!0x1004c830`).
     ///
@@ -2250,4 +2461,98 @@ pub fn step_drivetrain(cfg: &CarPhysicsConfig, input: DrivetrainStepInput) -> Dr
             ..PowertrainStepInput::default()
         },
     )
+}
+
+#[cfg(test)]
+mod rpl_damage_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn pristine_vehicle_damage_roundtrips_rpl_snapshot() {
+        let pristine = VehicleDamageState::default();
+        let snap = pristine.to_rpl_damage_snapshot();
+        assert!(snap.is_pristine());
+        assert_eq!(snap, RplDamageSnapshot::default());
+        let decoded = VehicleDamageState::from_rpl_damage_snapshot(&snap);
+        assert_eq!(decoded.engine_health, pristine.engine_health);
+        assert_eq!(decoded.cylinder_damage, pristine.cylinder_damage);
+        assert_eq!(decoded.oil_level, pristine.oil_level);
+        assert_eq!(decoded.clutch_health, pristine.clutch_health);
+        assert_eq!(decoded.gearbox_health, pristine.gearbox_health);
+        assert_eq!(decoded.hydrolocked, pristine.hydrolocked);
+        assert_eq!(decoded.deform_zones, pristine.deform_zones);
+        assert_eq!(decoded.deform_revision, 0);
+        assert_eq!(decoded.panel_detached, pristine.panel_detached);
+        assert_eq!(decoded.aero_front_damage, 0);
+        assert_eq!(decoded.aero_rear_damage, 0);
+        assert_eq!(decoded.windshield_damage, 0.0);
+        assert_eq!(decoded.headlight_damage, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn damaged_vehicle_damage_roundtrips_binary_hgmd_snapshot() {
+        let mut dmg = VehicleDamageState {
+            engine_health: 0.64,
+            cylinder_damage: [0.15, 0.80, 0.0, 0.42],
+            turbo_damage: 0.55,
+            radiator_damage: 0.37,
+            oil_level: 0.71,
+            oil_sump_damage: 0.28,
+            clutch_health: 0.52,
+            gearbox_health: 0.68,
+            hydrolocked: false,
+            aero_front_damage: 2,
+            aero_rear_damage: 1,
+            damper_fade: [0.10, 0.25, 0.40, 0.55],
+            top_mount_damage: [0.20, 0.0, 0.35, 0.12],
+            top_mount_damage_side: [0.05, 0.18, 0.0, 0.22],
+            wheel_axial_damage: [0.44, 0.11, 0.0, 0.29],
+            hub_damage: [-0.45, 0.30, -0.10, 0.60],
+            deform_zones: [0.0; 64],
+            deform_revision: 3,
+            panel_detached: [true, false, false, true, true, false, true],
+            windshield_damage: 5.0 / 9.0,
+            headlight_damage: [1.0, 0.0],
+        };
+        dmg.deform_zones[3] = 0.65;
+        dmg.deform_zones[42] = 0.91;
+
+        let encoded = dmg.to_rpl_damage_snapshot().encode();
+        let parsed = RplDamageSnapshot::parse(&encoded).expect("parse binary HGMD");
+        assert!(!parsed.is_pristine());
+        let rt = VehicleDamageState::from_rpl_damage_snapshot(&parsed);
+
+        assert!((rt.engine_health - dmg.engine_health).abs() < 1e-6);
+        assert_eq!(rt.cylinder_damage, dmg.cylinder_damage);
+        assert!((rt.turbo_damage - dmg.turbo_damage).abs() < 1e-6);
+        assert!((rt.radiator_damage - dmg.radiator_damage).abs() < 1e-6);
+        assert!((rt.oil_level - dmg.oil_level).abs() < 1e-6);
+        assert!((rt.oil_sump_damage - dmg.oil_sump_damage).abs() < 1e-6);
+        assert!((rt.clutch_health - dmg.clutch_health).abs() < 1e-6);
+        assert!((rt.gearbox_health - dmg.gearbox_health).abs() < 1e-5);
+        assert!(!rt.hydrolocked);
+        assert_eq!(rt.aero_front_damage, 2);
+        assert_eq!(rt.aero_rear_damage, 1);
+        assert_eq!(rt.damper_fade, dmg.damper_fade);
+        assert_eq!(rt.top_mount_damage, dmg.top_mount_damage);
+        assert_eq!(rt.top_mount_damage_side, dmg.top_mount_damage_side);
+        assert_eq!(rt.wheel_axial_damage, dmg.wheel_axial_damage);
+        assert_eq!(rt.hub_damage, dmg.hub_damage);
+        assert_eq!(rt.deform_zones, dmg.deform_zones);
+        assert!(rt.deform_revision > 0);
+        assert_eq!(rt.panel_detached, dmg.panel_detached);
+        assert!((rt.windshield_damage - dmg.windshield_damage).abs() < 1e-5);
+        assert_eq!(rt.headlight_damage, dmg.headlight_damage);
+
+        // Separate hydrolocked case (engine killed while oil/block/cylinders remain above kill thresholds).
+        let hydro = VehicleDamageState {
+            hydrolocked: true,
+            ..VehicleDamageState::default()
+        };
+        let hydro_rt = VehicleDamageState::from_rpl_damage_snapshot(
+            &RplDamageSnapshot::parse(&hydro.to_rpl_damage_snapshot().encode()).unwrap(),
+        );
+        assert!(hydro_rt.hydrolocked);
+        assert!(!hydro_rt.is_engine_alive());
+    }
 }

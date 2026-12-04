@@ -819,6 +819,13 @@ impl VehicleSim {
         self.set_damage(damage);
     }
 
+    /// Returns the stage-start baseline mechanical & body damage snapshot (captured for
+    /// deterministic `.rpl` v8 `HGMD` export and stage restarts).
+    #[must_use]
+    pub const fn stage_start_damage(&self) -> VehicleDamageState {
+        self.stage_start_damage
+    }
+
     /// Snapshots the live vehicle mechanical & body damage state for rally persistence.
     #[must_use]
     pub const fn damage(&self) -> VehicleDamageState {

@@ -941,7 +941,11 @@ fn read_len_str(r: &mut Reader<'_>) -> Result<String> {
 const GHO_MAGIC: &[u8; 8] = b"SOHGRACT";
 const GHC_MAGIC: u32 = 0x4748_5354; // "GHST" in u32 LE at offset 8
 const DMGH_MAGIC: &[u8; 4] = b"HGMD"; // 0x444d4748 "DMGH"
+const GMDC_MAGIC: &[u8; 4] = b"GMDC"; // 0x43444d47 "CDMG"
+const SCOE_MAGIC: &[u8; 4] = b"SCOE"; // 0x454f4353 "EOCS"
 const CSTP_MAGIC: &[u8; 4] = b"PTSC"; // 0x43535450 "CSTP"
+/// Exact retail byte size of an RBR `HGMD` v3 replay damage snapshot (`RBR!0x00567930` / `0x00567b90`).
+pub const RPL_HGMD_SIZE: usize = 1996;
 const MAX_RPL_EXPANDED_FRAMES: u32 = 5_000_000;
 
 /// Extracts a lightweight stage hint `(stage_id, stage_spec)` from the leading header bytes of
@@ -1003,7 +1007,10 @@ pub fn peek_replay_stage_hint(path: &Path) -> Option<(Option<u32>, Option<String
     peek_replay_stage_hint_bytes(&buf[..read_total], Some(file_len))
 }
 
-/// Standard IEEE 802.3 CRC-32 helper (`RBR!0x00490c00` table-driven CRC-32).
+/// Standard IEEE 802.3 CRC-32 helper (`RBR!0x00446f80` / `0x004470c0`, used by `trackinfo.dat`,
+/// season records, and profiles).
+///
+/// Provenance: rbr_sse_non4gb:0x00446f80
 #[must_use]
 pub fn rbr_crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -1013,6 +1020,27 @@ pub fn rbr_crc32(bytes: &[u8]) -> u32 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xedb8_8320 & mask);
         }
+    }
+    !crc
+}
+
+/// Retail RBR `CCRC32::Compute` (`RBR!0x00490c00` + `0x00490c40`), used by `.rpl`, RLE
+/// `state_crc8`, `.ghc`, and `.rbr` files.
+///
+/// In `CCRC32::InitTable` (`0x00490c40`), instruction `0x00490d40` executes `mov eax, edx`
+/// (reflecting the loop index `edx` instead of the polynomial accumulator `ecx`), populating
+/// `table[idx] = u32::from(idx).reverse_bits()` (`0x00490d65`).
+///
+/// Provenance: rbr_sse_non4gb:0x00490c00, rbr_sse_non4gb:0x00490c40
+#[must_use]
+pub fn rbr_replay_crc32(bytes: &[u8]) -> u32 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        let idx = (crc as u8) ^ b;
+        crc = (crc >> 8) ^ u32::from(idx).reverse_bits();
     }
     !crc
 }
@@ -1099,13 +1127,15 @@ impl GhoGhostFile {
                     ),
                 });
             }
-            // Native `RBR!0x00492eb0`/`0x004930d0`: IEEE CRC-32 over `&data[8..8 + body_len]`.
-            let computed = rbr_crc32(&data[8..body_end]);
-            if computed != crc {
+            // Native `RBR!0x00492eb0`/`0x004930d0`: retail `CCRC32::Compute` (`0x00490c00`) over
+            // `&data[8..8 + body_len]` (also accept IEEE CRC-32 for synthetic legacy test fixtures).
+            let computed_retail = rbr_replay_crc32(&data[8..body_end]);
+            let computed_ieee = rbr_crc32(&data[8..body_end]);
+            if crc != computed_retail && crc != computed_ieee {
                 return Err(FormatError::InvalidData {
                     context: "ghc",
                     detail: format!(
-                        "GHC checksum mismatch (header={crc:#010x}, computed={computed:#010x})"
+                        "GHC checksum mismatch (header={crc:#010x}, computed={computed_retail:#010x})"
                     ),
                 });
             }
@@ -1554,7 +1584,7 @@ pub fn rbr_state_crc8(pos_xyz: [f32; 3]) -> u8 {
     bytes[0..4].copy_from_slice(&pos_xyz[0].to_le_bytes());
     bytes[4..8].copy_from_slice(&pos_xyz[1].to_le_bytes());
     bytes[8..12].copy_from_slice(&pos_xyz[2].to_le_bytes());
-    (rbr_crc32(&bytes) & 0xff) as u8
+    (rbr_replay_crc32(&bytes) & 0xff) as u8
 }
 
 /// One 12-byte RLE control input packet inside an RBR `.rpl` replay (`RBR!0x00499ff0`).
@@ -1668,7 +1698,10 @@ impl RplInputRecorder {
             total_frames: self.total_frames,
             packets: self.packets.clone(),
             has_damage_block: true,
+            damage_snapshot: Some(RplDamageSnapshot::default()),
+            replay_info: [0.0; 6],
             embedded_setup_lsp,
+            mr_replay_trailer: None,
             wet_water_override: None,
             input_hz_override: (!(30..=600).contains(&hz)).then_some(hz),
         }
@@ -1676,6 +1709,620 @@ impl RplInputRecorder {
 }
 
 const RBRX_MAGIC: &[u8; 4] = b"RBRX";
+
+/// Retail RBR `CEngineDamage` binary sub-block inside `HGMD`/`GMDC` #1 (112 bytes = 28 DWORDs,
+/// `RBR!0x0050c410` writer / `0x0050cbe0` reader).
+///
+/// Provenance: rbr_sse_non4gb:0x0050c410, rbr_sse_non4gb:0x0050cbe0
+#[derive(Debug, Clone, PartialEq)]
+pub struct RplEngineDamage {
+    /// 4 cylinders × 4 `f32` in wire order `[+0x14, +0x0c (head gasket), +0x10, +0x08 (cylinder_damage)]`.
+    /// Pristine: `[0.0, 0.0, 1.0, 0.0]` per cylinder.
+    pub cylinders: [[f32; 4]; 4],
+    /// Sump oil level / block health (`+0x58`, pristine `1.0`).
+    pub oil_level: f32,
+    /// `COilPumpDamage` / oil pump health (`+0x5c`, pristine `1.0`).
+    pub oil_pump_health: f32,
+    /// `COilCoolerDamage` / oil sump damage (`+0x60`, pristine `0.0`).
+    pub oil_cooler_damage: f32,
+    /// Coolant / radiator reserve (`+0x50`, pristine `1.0`).
+    pub coolant_level: f32,
+    /// `CEngineRadiatorDamage` (`+0x54`, pristine `0.0`).
+    pub radiator_damage: f32,
+    /// Engine auxiliary health (`+0x4c`, pristine `1.0`).
+    pub aux_health: f32,
+    /// `CWaterPumpDamage` intact flag (`+0x48`, pristine `1`).
+    pub water_pump_intact: u32,
+    /// `CTurboHosingDamage` / intercooler damage (`+0x64`, pristine `0.0`).
+    pub turbo_hosing_damage: f32,
+    /// Auxiliary turbo float (`+0x68`, pristine `0.0`).
+    pub turbo_aux: f32,
+    /// `CTurboDamage` oil-leak / wear (`+0x70`, pristine `0.0`).
+    pub turbo_oil_damage: f32,
+    /// `CTurboDamage` boost damage (`+0x6c`, pristine `0.0`).
+    pub turbo_boost_damage: f32,
+    /// Engine alive flag (`+0x74`, pristine `1`; zeroed on catastrophic kill `RBR!0x004ef6a6`).
+    pub engine_alive: u32,
+}
+
+impl Default for RplEngineDamage {
+    fn default() -> Self {
+        Self {
+            cylinders: [[0.0, 0.0, 1.0, 0.0]; 4],
+            oil_level: 1.0,
+            oil_pump_health: 1.0,
+            oil_cooler_damage: 0.0,
+            coolant_level: 1.0,
+            radiator_damage: 0.0,
+            aux_health: 1.0,
+            water_pump_intact: 1,
+            turbo_hosing_damage: 0.0,
+            turbo_aux: 0.0,
+            turbo_oil_damage: 0.0,
+            turbo_boost_damage: 0.0,
+            engine_alive: 1,
+        }
+    }
+}
+
+impl RplEngineDamage {
+    #[must_use]
+    pub fn is_pristine(&self) -> bool {
+        self.cylinders.iter().all(|c| {
+            c[0].abs() < 1e-6
+                && c[1].abs() < 1e-6
+                && (c[2] - 1.0).abs() < 1e-6
+                && c[3].abs() < 1e-6
+        }) && (self.oil_level - 1.0).abs() < 1e-6
+            && (self.oil_pump_health - 1.0).abs() < 1e-6
+            && self.oil_cooler_damage.abs() < 1e-6
+            && (self.coolant_level - 1.0).abs() < 1e-6
+            && self.radiator_damage.abs() < 1e-6
+            && (self.aux_health - 1.0).abs() < 1e-6
+            && self.water_pump_intact != 0
+            && self.turbo_hosing_damage.abs() < 1e-6
+            && self.turbo_aux.abs() < 1e-6
+            && self.turbo_oil_damage.abs() < 1e-6
+            && self.turbo_boost_damage.abs() < 1e-6
+            && self.engine_alive != 0
+    }
+}
+
+/// Retail RBR drivetrain, brakes, differentials, battery, and hydraulics binary sub-block inside
+/// `HGMD`/`GMDC` #3 (140 bytes = 35 DWORDs, `RBR!0x00502d20` writer / `0x00503610` reader).
+///
+/// Provenance: rbr_sse_non4gb:0x00502d20, rbr_sse_non4gb:0x00503610
+#[derive(Debug, Clone, PartialEq)]
+pub struct RplDrivetrainDamage {
+    /// 10 gear health floats (`CGearboxDamage`, `+0x48..+0x6c`, pristine `1.0`).
+    pub gear_health: [f32; 10],
+    /// 4 corners `[LF, RF, LB, RB]` × `[brake_status (0=ok), caliper_intact (1), driveshaft_intact (1)]`.
+    pub corner_brakes_shafts: [[u32; 3]; 4],
+    /// 3 differentials `[Front, Center, Rear]` × `(intact_flag, health)` (pristine `(1, 1.0)`).
+    pub diffs: [(u32, f32); 3],
+    /// `CGearActuatorDamage` intact flag (`+0x78`, pristine `1`).
+    pub gear_actuator_intact: u32,
+    /// `CStarterDamage` intact flag (`+0x7c`, pristine `1`).
+    pub starter_intact: u32,
+    /// `CBrakeCircuitDamage` intact flag (`+0x80`, pristine `1`).
+    pub brake_circuit_intact: u32,
+    /// `CClutchDamage` health (`+0x84`, pristine `1.0`).
+    pub clutch_health: f32,
+    /// Gearbox oil / multiplier health (`+0x88`, pristine `1.0`).
+    pub gearbox_oil_health: f32,
+    /// `CBatteryDamage` health (`+0x8c`, pristine `1.0`).
+    pub battery_health: f32,
+    /// `CHydraulicsDamage` intact flag (`+0x90`, pristine `1`).
+    pub hydraulics_intact: u32,
+}
+
+impl Default for RplDrivetrainDamage {
+    fn default() -> Self {
+        Self {
+            gear_health: [1.0; 10],
+            corner_brakes_shafts: [[0, 1, 1]; 4],
+            diffs: [(1, 1.0); 3],
+            gear_actuator_intact: 1,
+            starter_intact: 1,
+            brake_circuit_intact: 1,
+            clutch_health: 1.0,
+            gearbox_oil_health: 1.0,
+            battery_health: 1.0,
+            hydraulics_intact: 1,
+        }
+    }
+}
+
+impl RplDrivetrainDamage {
+    #[must_use]
+    pub fn is_pristine(&self) -> bool {
+        self.gear_health.iter().all(|&g| (g - 1.0).abs() < 1e-6)
+            && self
+                .corner_brakes_shafts
+                .iter()
+                .all(|&c| c == [0, 1, 1])
+            && self
+                .diffs
+                .iter()
+                .all(|&(intact, h)| intact != 0 && (h - 1.0).abs() < 1e-6)
+            && self.gear_actuator_intact != 0
+            && self.starter_intact != 0
+            && self.brake_circuit_intact != 0
+            && (self.clutch_health - 1.0).abs() < 1e-6
+            && (self.gearbox_oil_health - 1.0).abs() < 1e-6
+            && (self.battery_health - 1.0).abs() < 1e-6
+            && self.hydraulics_intact != 0
+    }
+}
+
+/// Complete byte-exact retail 1,996-byte `HGMD` v3 replay damage snapshot (`RBR!0x00567930` writer
+/// / `0x00567b90` reader wrapping `CCarDamageHandler::WriteBinary` `0x004edfe0` / `ReadBinary`
+/// `0x004eee00` plus the 6 `CGameflow` snapshot DWORDs).
+///
+/// Provenance: rbr_sse_non4gb:0x00567930, rbr_sse_non4gb:0x00567b90, rbr_sse_non4gb:0x004edfe0, rbr_sse_non4gb:0x004eee00
+#[derive(Debug, Clone, PartialEq)]
+pub struct RplDamageSnapshot {
+    /// Format version (`3`, strictly checked by `0x00567bd0`).
+    pub version: u32,
+    /// 64 body deformation zones (`[sensitivity, deform_01, aux2, aux3]`; pristine `[0.0005, 0.0, 0.0, 0.0]`).
+    pub zones: [[f32; 4]; 64],
+    /// Engine / cooling / lubrication / turbo damage (`GMDC` #1).
+    pub engine: RplEngineDamage,
+    /// Per-corner tyre damage (`[LF, RF, LB, RB]`, 8 floats each; `0x00531820`/`0x00531a70`).
+    pub tyres: [[f32; 8]; 4],
+    /// Per-corner wheel & suspension damage (`[LF, RF, LB, RB]`, 13 floats each; `0x0053b0a0`/`0x0053b460`).
+    /// Wire order: `[top_mount, top_mount_side, steering_rod, control_arm, hub_damage, wheel_axial..]`
+    pub wheels: [[f32; 13]; 4],
+    /// Per-corner shock absorber fade (`[LF, RF, LB, RB]`; `0x0052d970`/`0x0052d9c0`).
+    pub shocks: [f32; 4],
+    /// 4 hinged panels (`[DoorLeft, DoorRight, Bonnet, Exhaust]`), each `[attached, lock, spring]`
+    /// (`0x0051cd70`/`0x0051ce40`; pristine `[1, 1, 1]`).
+    pub hinged_panels: [[u32; 3]; 4],
+    /// 4 mounted panels (`[FrontBumper, RearBumper, RearWing, Unused]`; `0x00521650`/`0x00521690`;
+    /// `0` = attached, `1` = loose/damaged, `2` = detached).
+    pub mounted_panels: [u32; 4],
+    /// 9 windshield segment intact flags (`CWindshieldDamage`; pristine `1`, `0` = cracked/broken).
+    pub windshield: [u32; 9],
+    /// Drivetrain, brakes, diffs, battery, and hydraulics (`GMDC` #3).
+    pub drivetrain: RplDrivetrainDamage,
+    /// 48 lamp intact flags (`0x004f1a00`/`0x004f1cd0`; pristine `1`, `0` = broken).
+    pub lights: [u32; 48],
+    /// `CElectricalDamage` intact flag (`+0x3c00`; pristine `1`).
+    pub electrical_intact: u32,
+    /// Damage scale (`0.0 / 0.2 / 0.7 / 1.0` per `RBR!0x004ebfb0`).
+    pub damage_scale: f32,
+    /// `CCarDamageHandler` RNG seed (`+0x3de8`, pristine `1`).
+    pub damage_rng_seed: u32,
+    /// Damage difficulty enum (`0` = Off, `1` = Safe, `2` = Reduced, `3` = Realistic).
+    pub damage_difficulty: u32,
+    /// `CGameflow+0x17838` active tyre compound index.
+    pub active_tyre_compound: u32,
+    /// `CGameflow+0x17834 + slot` tyre compound index.
+    pub slot_tyre_compound: u32,
+    /// `CGameflow+0x1783c` stage-start RNG seed (`time(NULL)`).
+    pub gameflow_rng_seed: u32,
+    /// `CGameflow+0x17850..+0x17858` game mode & replay flags (pristine `[1, 1, 0]`).
+    pub gameflow_flags: [u32; 3],
+}
+
+impl Default for RplDamageSnapshot {
+    fn default() -> Self {
+        Self {
+            version: 3,
+            zones: [[0.0005, 0.0, 0.0, 0.0]; 64],
+            engine: RplEngineDamage::default(),
+            tyres: [[0.0; 8]; 4],
+            wheels: [[0.0; 13]; 4],
+            shocks: [0.0; 4],
+            hinged_panels: [[1, 1, 1]; 4],
+            mounted_panels: [0; 4],
+            windshield: [1; 9],
+            drivetrain: RplDrivetrainDamage::default(),
+            lights: [1; 48],
+            electrical_intact: 1,
+            damage_scale: 1.0,
+            damage_rng_seed: 1,
+            damage_difficulty: 3,
+            active_tyre_compound: 0,
+            slot_tyre_compound: 0,
+            gameflow_rng_seed: 0,
+            gameflow_flags: [1, 1, 0],
+        }
+    }
+}
+
+impl RplDamageSnapshot {
+    /// Parses a full 1,996-byte retail `HGMD` v3 replay damage snapshot (`RBR!0x00567b90` +
+    /// `0x004eee00`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00567b90, rbr_sse_non4gb:0x004eee00
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() < RPL_HGMD_SIZE {
+            return Err(FormatError::UnexpectedEof {
+                offset: 0,
+                needed: RPL_HGMD_SIZE,
+                available: data.len(),
+            });
+        }
+        let mut r = Reader::new(&data[..RPL_HGMD_SIZE]);
+        let magic = r.read_bytes(4)?;
+        if magic != DMGH_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "HGMD",
+                actual: format!("{magic:02x?}"),
+            });
+        }
+        let version = r.read_u32()?;
+        if version != 3 {
+            return Err(FormatError::UnsupportedVersion {
+                format: "rpl_hgmd",
+                version,
+            });
+        }
+        let num_zones_1 = r.read_u32()?;
+        let num_zones_2 = r.read_u32()?;
+        if num_zones_1 != 64 || num_zones_2 != 64 {
+            return Err(FormatError::InvalidData {
+                context: "rpl_hgmd",
+                detail: format!(
+                    "expected 64/64 deformation zones, got {num_zones_1}/{num_zones_2}"
+                ),
+            });
+        }
+        let mut zones = [[0.0f32; 4]; 64];
+        for zone in &mut zones {
+            for v in zone {
+                *v = r.read_f32()?;
+            }
+        }
+        let gmdc1 = r.read_bytes(4)?;
+        if gmdc1 != GMDC_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "GMDC (#1)",
+                actual: format!("{gmdc1:02x?}"),
+            });
+        }
+        let mut cylinders = [[0.0f32; 4]; 4];
+        for cyl in &mut cylinders {
+            for v in cyl {
+                *v = r.read_f32()?;
+            }
+        }
+        let engine = RplEngineDamage {
+            cylinders,
+            oil_level: r.read_f32()?,
+            oil_pump_health: r.read_f32()?,
+            oil_cooler_damage: r.read_f32()?,
+            coolant_level: r.read_f32()?,
+            radiator_damage: r.read_f32()?,
+            aux_health: r.read_f32()?,
+            water_pump_intact: r.read_u32()?,
+            turbo_hosing_damage: r.read_f32()?,
+            turbo_aux: r.read_f32()?,
+            turbo_oil_damage: r.read_f32()?,
+            turbo_boost_damage: r.read_f32()?,
+            engine_alive: r.read_u32()?,
+        };
+        let mut tyres = [[0.0f32; 8]; 4];
+        for corner in &mut tyres {
+            for v in corner {
+                *v = r.read_f32()?;
+            }
+        }
+        let mut wheels = [[0.0f32; 13]; 4];
+        for corner in &mut wheels {
+            for v in corner {
+                *v = r.read_f32()?;
+            }
+        }
+        let mut shocks = [0.0f32; 4];
+        for s in &mut shocks {
+            *s = r.read_f32()?;
+        }
+        let gmdc2 = r.read_bytes(4)?;
+        if gmdc2 != GMDC_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "GMDC (#2)",
+                actual: format!("{gmdc2:02x?}"),
+            });
+        }
+        let mut hinged_panels = [[0u32; 3]; 4];
+        for panel in &mut hinged_panels {
+            for v in panel {
+                *v = r.read_u32()?;
+            }
+        }
+        let mut mounted_panels = [0u32; 4];
+        for v in &mut mounted_panels {
+            *v = r.read_u32()?;
+        }
+        let mut windshield = [0u32; 9];
+        for v in &mut windshield {
+            *v = r.read_u32()?;
+        }
+        let gmdc3 = r.read_bytes(4)?;
+        if gmdc3 != GMDC_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "GMDC (#3)",
+                actual: format!("{gmdc3:02x?}"),
+            });
+        }
+        let mut gear_health = [0.0f32; 10];
+        for v in &mut gear_health {
+            *v = r.read_f32()?;
+        }
+        let mut corner_brakes_shafts = [[0u32; 3]; 4];
+        for corner in &mut corner_brakes_shafts {
+            for v in corner {
+                *v = r.read_u32()?;
+            }
+        }
+        let mut diffs = [(0u32, 0.0f32); 3];
+        for diff in &mut diffs {
+            let intact = r.read_u32()?;
+            let health = r.read_f32()?;
+            *diff = (intact, health);
+        }
+        let drivetrain = RplDrivetrainDamage {
+            gear_health,
+            corner_brakes_shafts,
+            diffs,
+            gear_actuator_intact: r.read_u32()?,
+            starter_intact: r.read_u32()?,
+            brake_circuit_intact: r.read_u32()?,
+            clutch_health: r.read_f32()?,
+            gearbox_oil_health: r.read_f32()?,
+            battery_health: r.read_f32()?,
+            hydraulics_intact: r.read_u32()?,
+        };
+        let mut lights = [0u32; 48];
+        for v in &mut lights {
+            *v = r.read_u32()?;
+        }
+        let electrical_intact = r.read_u32()?;
+        let damage_scale = r.read_f32()?;
+        let damage_rng_seed = r.read_u32()?;
+        let damage_difficulty = r.read_u32()?;
+        let scoe = r.read_bytes(4)?;
+        if scoe != SCOE_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "SCOE",
+                actual: format!("{scoe:02x?}"),
+            });
+        }
+        let active_tyre_compound = r.read_u32()?;
+        let slot_tyre_compound = r.read_u32()?;
+        let gameflow_rng_seed = r.read_u32()?;
+        let gameflow_flags = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+        let closing = r.read_bytes(4)?;
+        if closing != DMGH_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "closing HGMD",
+                actual: format!("{closing:02x?}"),
+            });
+        }
+        debug_assert_eq!(r.pos(), RPL_HGMD_SIZE);
+        Ok(Self {
+            version,
+            zones,
+            engine,
+            tyres,
+            wheels,
+            shocks,
+            hinged_panels,
+            mounted_panels,
+            windshield,
+            drivetrain,
+            lights,
+            electrical_intact,
+            damage_scale,
+            damage_rng_seed,
+            damage_difficulty,
+            active_tyre_compound,
+            slot_tyre_compound,
+            gameflow_rng_seed,
+            gameflow_flags,
+        })
+    }
+
+    /// Encodes this snapshot into the exact 1,996-byte retail `HGMD` v3 wire layout
+    /// (`RBR!0x00567930` + `0x004edfe0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00567930, rbr_sse_non4gb:0x004edfe0
+    #[must_use]
+    pub fn encode(&self) -> [u8; RPL_HGMD_SIZE] {
+        struct Writer<'a> {
+            out: &'a mut [u8; RPL_HGMD_SIZE],
+            pos: usize,
+        }
+        impl Writer<'_> {
+            fn bytes(&mut self, b: &[u8]) {
+                self.out[self.pos..self.pos + b.len()].copy_from_slice(b);
+                self.pos += b.len();
+            }
+            fn u32(&mut self, v: u32) {
+                self.bytes(&v.to_le_bytes());
+            }
+            fn f32(&mut self, v: f32) {
+                self.bytes(&v.to_le_bytes());
+            }
+        }
+        let mut out = [0u8; RPL_HGMD_SIZE];
+        let mut w = Writer {
+            out: &mut out,
+            pos: 0,
+        };
+
+        w.bytes(DMGH_MAGIC);
+        w.u32(if self.version == 0 { 3 } else { self.version });
+        w.u32(64);
+        w.u32(64);
+        for zone in &self.zones {
+            for &v in zone {
+                w.f32(v);
+            }
+        }
+        w.bytes(GMDC_MAGIC);
+        for cyl in &self.engine.cylinders {
+            for &v in cyl {
+                w.f32(v);
+            }
+        }
+        w.f32(self.engine.oil_level);
+        w.f32(self.engine.oil_pump_health);
+        w.f32(self.engine.oil_cooler_damage);
+        w.f32(self.engine.coolant_level);
+        w.f32(self.engine.radiator_damage);
+        w.f32(self.engine.aux_health);
+        w.u32(self.engine.water_pump_intact);
+        w.f32(self.engine.turbo_hosing_damage);
+        w.f32(self.engine.turbo_aux);
+        w.f32(self.engine.turbo_oil_damage);
+        w.f32(self.engine.turbo_boost_damage);
+        w.u32(self.engine.engine_alive);
+
+        for corner in &self.tyres {
+            for &v in corner {
+                w.f32(v);
+            }
+        }
+        for corner in &self.wheels {
+            for &v in corner {
+                w.f32(v);
+            }
+        }
+        for &s in &self.shocks {
+            w.f32(s);
+        }
+        w.bytes(GMDC_MAGIC);
+        for panel in &self.hinged_panels {
+            for &v in panel {
+                w.u32(v);
+            }
+        }
+        for &v in &self.mounted_panels {
+            w.u32(v);
+        }
+        for &v in &self.windshield {
+            w.u32(v);
+        }
+        w.bytes(GMDC_MAGIC);
+        for &v in &self.drivetrain.gear_health {
+            w.f32(v);
+        }
+        for corner in &self.drivetrain.corner_brakes_shafts {
+            for &v in corner {
+                w.u32(v);
+            }
+        }
+        for &(intact, health) in &self.drivetrain.diffs {
+            w.u32(intact);
+            w.f32(health);
+        }
+        w.u32(self.drivetrain.gear_actuator_intact);
+        w.u32(self.drivetrain.starter_intact);
+        w.u32(self.drivetrain.brake_circuit_intact);
+        w.f32(self.drivetrain.clutch_health);
+        w.f32(self.drivetrain.gearbox_oil_health);
+        w.f32(self.drivetrain.battery_health);
+        w.u32(self.drivetrain.hydraulics_intact);
+        for &v in &self.lights {
+            w.u32(v);
+        }
+        w.u32(self.electrical_intact);
+        w.f32(self.damage_scale);
+        w.u32(self.damage_rng_seed);
+        w.u32(self.damage_difficulty);
+        w.bytes(SCOE_MAGIC);
+        w.u32(self.active_tyre_compound);
+        w.u32(self.slot_tyre_compound);
+        w.u32(self.gameflow_rng_seed);
+        for &v in &self.gameflow_flags {
+            w.u32(v);
+        }
+        w.bytes(DMGH_MAGIC);
+        debug_assert_eq!(w.pos, RPL_HGMD_SIZE);
+        out
+    }
+
+    /// Returns `true` when every mechanical, suspension, body-zone, panel, glass, and lighting
+    /// channel in this snapshot is undamaged (ignoring session metadata such as RNG seeds or
+    /// difficulty flags).
+    #[must_use]
+    pub fn is_pristine(&self) -> bool {
+        self.zones
+            .iter()
+            .all(|z| z[1].abs() < 1e-6 && z[2].abs() < 1e-6 && z[3].abs() < 1e-6)
+            && self.engine.is_pristine()
+            && self
+                .tyres
+                .iter()
+                .all(|c| c.iter().all(|&v| v.abs() < 1e-6))
+            && self
+                .wheels
+                .iter()
+                .all(|c| c.iter().all(|&v| v.abs() < 1e-6))
+            && self.shocks.iter().all(|&v| v.abs() < 1e-6)
+            && self.hinged_panels.iter().all(|&p| p == [1, 1, 1])
+            && self.mounted_panels.iter().all(|&v| v == 0)
+            && self.windshield.iter().all(|&v| v != 0)
+            && self.drivetrain.is_pristine()
+            && self.lights.iter().all(|&v| v != 0)
+            && self.electrical_intact != 0
+    }
+
+    /// Peak plastic deformation across all 64 body zones (`zones[i][1]`).
+    #[must_use]
+    pub fn max_zone_deform(&self) -> f32 {
+        self.zones
+            .iter()
+            .map(|z| if z[1].is_finite() { z[1].clamp(0.0, 1.0) } else { 0.0 })
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Number of detached body panels across the 3 mounted (`FrontBumper`, `RearBumper`,
+    /// `RearWing`) and 4 hinged (`DoorLeft`, `DoorRight`, `Bonnet`, `Exhaust`) slots.
+    #[must_use]
+    pub fn detached_panel_count(&self) -> usize {
+        let mounted = self.mounted_panels[..3]
+            .iter()
+            .filter(|&&v| v >= 2)
+            .count();
+        let hinged = self.hinged_panels.iter().filter(|p| p[0] == 0).count();
+        mounted + hinged
+    }
+}
+
+/// Retail `NMrReplay::CMrReplayManager` v8 trailer written after `PTSC` by `RBR!0x00619e20` and
+/// read by `RBR!0x0061a030` (absent in v7 `.rpl` files such as `demo1.rpl`).
+///
+/// Provenance: rbr_sse_non4gb:0x00619e20, rbr_sse_non4gb:0x0061a030
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RplMrReplayTrailer {
+    /// Format version (`0`, strictly checked by `0x0061a030`).
+    pub version: u32,
+    /// Number of tracked detached-body/car replay items (`0` for an empty 12-byte trailer).
+    pub item_count: u32,
+    /// Replay duration / timestamp in seconds.
+    pub time_s: f32,
+    /// Raw trailing per-item table + streams when `item_count > 0`.
+    pub raw_payload: Vec<u8>,
+}
+
+impl RplMrReplayTrailer {
+    /// Encodes this trailer into retail `0x00619e20` format (12 bytes when `item_count == 0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00619e20
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.raw_payload.len());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.item_count.to_le_bytes());
+        out.extend_from_slice(&self.time_s.to_le_bytes());
+        out.extend_from_slice(&self.raw_payload);
+        out
+    }
+}
 
 /// Parsed authentic RBR `CReplayManager` `.rpl` deterministic input replay (`RBR!0x0049a2b0` /
 /// `0x00499b60` / `0x0049a970`).
@@ -1698,7 +2345,14 @@ pub struct RplReplayFile {
     pub total_frames: u32,
     pub packets: Vec<RplInputPacket>,
     pub has_damage_block: bool,
+    /// Full 1,996-byte retail `HGMD` v3 stage-start damage snapshot (`RBR!0x00567930`/`0x00567b90`),
+    /// or `None` for legacy 12-byte clean-room stubs or v5/v6 streams without `HGMD`.
+    pub damage_snapshot: Option<RplDamageSnapshot>,
+    /// 6 replay-info floats immediately following `HGMD` (`[split1_s, split2_s, finish_s, weather3, weather4, weather5]`).
+    pub replay_info: [f32; 6],
     pub embedded_setup_lsp: Option<String>,
+    /// Optional `NMrReplay::CMrReplayManager` v8 trailer (`RBR!0x00619e20` / `0x0061a030`).
+    pub mr_replay_trailer: Option<RplMrReplayTrailer>,
     /// Optional explicit `.col` v4 wet-only water activation override stored in a trailing
     /// `RBRX` extension block (leaving all native header fields untouched).
     pub wet_water_override: Option<bool>,
@@ -1739,19 +2393,20 @@ impl RplReplayFile {
                 ),
             });
         }
-        // Native `RBR!0x0049a2b0`: v8 verifies IEEE CRC-32 over `&data[4..declared_size]`.
-        // (Legacy v7 files such as shipped `demo1.rpl` use a different CRC coverage and are not
-        // rejected by the v8 rule.)
-        if version == 8 {
-            let computed = rbr_crc32(&data[4..declared_len]);
-            if computed != checksum {
-                return Err(FormatError::InvalidData {
-                    context: "rpl",
-                    detail: format!(
-                        "RPL v8 checksum mismatch (header={checksum:#010x}, computed={computed:#010x})"
-                    ),
-                });
-            }
+        // Native `RBR!0x0049a2b0`/`0x0049a970`/`0x0049b140`: all retail `.rpl` versions (v5..=v9,
+        // including v7 `Ghosts/demo1.rpl`) verify `CCRC32::Compute` (`0x00490c00`/`0x00490c40`)
+        // over `&data[4..declared_size]`. Also accept IEEE CRC-32 for pre-Item-A clean-room v8
+        // replays so existing saved files remain readable.
+        let computed_retail = rbr_replay_crc32(&data[4..declared_len]);
+        let crc_valid = checksum == computed_retail
+            || (version == 8 && checksum == rbr_crc32(&data[4..declared_len]));
+        if !crc_valid {
+            return Err(FormatError::InvalidData {
+                context: "rpl",
+                detail: format!(
+                    "RPL v{version} checksum mismatch (header={checksum:#010x}, computed={computed_retail:#010x})"
+                ),
+            });
         }
         let raw_name = r.read_bytes(16)?;
         let name_end = raw_name
@@ -1815,9 +2470,50 @@ impl RplReplayFile {
         }
 
         let tail = &data[r.pos()..declared_len];
-        let has_damage_block = tail.starts_with(DMGH_MAGIC);
-        let (embedded_setup_lsp, setup_end) = extract_embedded_car_setup_lsp(tail);
-        let (wet_water_override, input_hz_override) = extract_rbrx_extensions(&tail[setup_end..]);
+        let mut pos = 0usize;
+        let (has_damage_block, damage_snapshot) = if tail.len() >= RPL_HGMD_SIZE
+            && &tail[0..4] == DMGH_MAGIC
+            && &tail[RPL_HGMD_SIZE - 4..RPL_HGMD_SIZE] == DMGH_MAGIC
+        {
+            let snap = RplDamageSnapshot::parse(&tail[..RPL_HGMD_SIZE])?;
+            pos = RPL_HGMD_SIZE;
+            (true, Some(snap))
+        } else if tail.len() >= 12 && &tail[0..4] == DMGH_MAGIC {
+            // Legacy 12-byte clean-room stub (`HGMD`, version=3, 0).
+            pos = 12;
+            (true, None)
+        } else {
+            (false, None)
+        };
+
+        let mut replay_info = [0.0f32; 6];
+        if pos + 24 <= tail.len()
+            && !tail[pos..].starts_with(CSTP_MAGIC)
+            && !tail[pos..].starts_with(RBRX_MAGIC)
+        {
+            for slot in &mut replay_info {
+                *slot = f32::from_le_bytes(tail[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+            }
+        }
+
+        let (embedded_setup_lsp, rel_setup_end) = extract_embedded_car_setup_lsp(&tail[pos..]);
+        let after_setup = &tail[pos + rel_setup_end..];
+        let (wet_water_override, input_hz_override, mr_slice) =
+            extract_rbrx_extensions(after_setup);
+        let mr_replay_trailer =
+            if mr_slice.len() >= 12 && u32::from_le_bytes(mr_slice[0..4].try_into().unwrap()) == 0 {
+                let item_count = u32::from_le_bytes(mr_slice[4..8].try_into().unwrap());
+                let time_s = f32::from_le_bytes(mr_slice[8..12].try_into().unwrap());
+                Some(RplMrReplayTrailer {
+                    version: 0,
+                    item_count,
+                    time_s,
+                    raw_payload: mr_slice[12..].to_vec(),
+                })
+            } else {
+                None
+            };
 
         Ok(Self {
             checksum,
@@ -1832,7 +2528,10 @@ impl RplReplayFile {
             total_frames,
             packets,
             has_damage_block,
+            damage_snapshot,
+            replay_info,
             embedded_setup_lsp,
+            mr_replay_trailer,
             wet_water_override,
             input_hz_override,
         })
@@ -1840,16 +2539,18 @@ impl RplReplayFile {
 
     /// Encodes a version-8 RBR `.rpl` replay stream (`RBR!0x0049a970`).
     ///
-    /// Note: emits RBR's v8 header, RLE packets, minimal `HGMD` v3 header, the 6 replay-info
-    /// DWORDs (`RBR!0x0049a970` `+0x14..+0x28`), optional `PTSC` (`CSTP`) length-framed
-    /// `CarSetup` LSP text, and (only when `wet_water_override` is `Some`) a trailing 12-byte
-    /// `RBRX` extension block. Full retail component-damage tree serialization (`0x00567930`) is
-    /// tracked separately as a partial-fidelity gap.
+    /// Emits RBR's v8 header, RLE packets, full 1,996-byte retail `HGMD` v3 damage snapshot
+    /// (`0x00567930` + `0x004edfe0`), the 6 `replay_info` floats (`0x0049a970`), optional `PTSC`
+    /// (`CSTP`) length-framed `CarSetup` LSP text (`0x005472d0`), `NMrReplay::CMrReplayManager`
+    /// trailer (`0x00619e20`), optional trailing `RBRX` v1/v2 extension block, and retail
+    /// `rbr_replay_crc32` (`0x00490c00` / `0x00490c40`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x0049a970
+    /// Provenance: rbr_sse_non4gb:0x0049a970, rbr_sse_non4gb:0x00567930, rbr_sse_non4gb:0x005472d0, rbr_sse_non4gb:0x00619e20
     #[must_use]
     pub fn encode_v8(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(160 + self.packets.len() * 12);
+        let mut out = Vec::with_capacity(
+            76 + self.packets.len() * 12 + RPL_HGMD_SIZE + 24 + 32,
+        );
         out.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder
         out.extend_from_slice(&0u32.to_le_bytes()); // total size placeholder
         out.extend_from_slice(&8u32.to_le_bytes()); // version 8
@@ -1875,13 +2576,20 @@ impl RplReplayFile {
             out.push(p.state_crc8);
             out.extend_from_slice(&p.inputs);
         }
-        // Minimal DMGH header + 6 replay-info DWORDs (`RBR!0x0049a970`) + optional PTSC-framed CarSetup.
-        out.extend_from_slice(DMGH_MAGIC);
-        out.extend_from_slice(&3u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        for _ in 0..6 {
-            out.extend_from_slice(&0u32.to_le_bytes());
+
+        // Block A: Full 1,996-byte retail `HGMD` v3 damage snapshot (`RBR!0x00567930` / `0x004edfe0`).
+        let hgmd = self
+            .damage_snapshot
+            .as_ref()
+            .map_or_else(|| RplDamageSnapshot::default().encode(), RplDamageSnapshot::encode);
+        out.extend_from_slice(&hgmd);
+
+        // Block B: 6 replay-info floats (`[split1_s, split2_s, finish_s, weather3, weather4, weather5]`).
+        for f in self.replay_info {
+            out.extend_from_slice(&f.to_le_bytes());
         }
+
+        // Block C: Optional `PTSC` (`CSTP`) length-framed CarSetup LSP (`RBR!0x005472d0`).
         if let Some(lsp) = &self.embedded_setup_lsp {
             let lsp_bytes = lsp.as_bytes();
             let framed_len = (lsp_bytes.len() + 1) as u32;
@@ -1890,6 +2598,22 @@ impl RplReplayFile {
             out.extend_from_slice(lsp_bytes);
             out.push(0);
         }
+
+        // Block D: `NMrReplay::CMrReplayManager` trailer (`RBR!0x00619e20`), emitted BEFORE any
+        // optional `RBRX` extension so retail `0x00499b60 -> 0x0061a030` reads `version == 0`.
+        if let Some(mr) = &self.mr_replay_trailer {
+            out.extend_from_slice(&mr.encode());
+        } else {
+            let duration_s = sum_frames as f32 / self.input_hz() as f32;
+            let empty_mr = RplMrReplayTrailer {
+                version: 0,
+                item_count: 0,
+                time_s: duration_s,
+                raw_payload: Vec::new(),
+            };
+            out.extend_from_slice(&empty_mr.encode());
+        }
+
         if let Some(hz) = self.input_hz_override {
             let clamped_hz = hz.clamp(1, 10_000);
             let mut flags: u32 = 4;
@@ -1909,7 +2633,7 @@ impl RplReplayFile {
 
         let total_size = out.len() as u32;
         out[4..8].copy_from_slice(&total_size.to_le_bytes());
-        let crc = rbr_crc32(&out[4..]);
+        let crc = rbr_replay_crc32(&out[4..]);
         out[0..4].copy_from_slice(&crc.to_le_bytes());
         out
     }
@@ -2055,9 +2779,10 @@ fn extract_embedded_car_setup_lsp(tail: &[u8]) -> (Option<String>, usize) {
     (Some(decode_latin1(&slice[..end])), start + end)
 }
 
-fn extract_rbrx_extensions(after_setup: &[u8]) -> (Option<bool>, Option<u32>) {
+fn extract_rbrx_extensions(after_setup: &[u8]) -> (Option<bool>, Option<u32>, &[u8]) {
     if after_setup.len() >= 16 {
-        let blk = &after_setup[after_setup.len() - 16..];
+        let split = after_setup.len() - 16;
+        let blk = &after_setup[split..];
         if &blk[0..4] == RBRX_MAGIC {
             let ver = u32::from_le_bytes(blk[4..8].try_into().unwrap());
             let flags = u32::from_le_bytes(blk[8..12].try_into().unwrap());
@@ -2065,21 +2790,22 @@ fn extract_rbrx_extensions(after_setup: &[u8]) -> (Option<bool>, Option<u32>) {
             if ver == 2 {
                 let wet = ((flags & 1) != 0).then_some((flags & 2) != 0);
                 let rate = ((flags & 4) != 0 && (1..=10_000).contains(&hz)).then_some(hz);
-                return (wet, rate);
+                return (wet, rate, &after_setup[..split]);
             }
         }
     }
     if after_setup.len() >= 12 {
-        let blk = &after_setup[after_setup.len() - 12..];
+        let split = after_setup.len() - 12;
+        let blk = &after_setup[split..];
         if &blk[0..4] == RBRX_MAGIC {
             let ver = u32::from_le_bytes(blk[4..8].try_into().unwrap());
             let flags = u32::from_le_bytes(blk[8..12].try_into().unwrap());
             if ver == 1 && (flags & 1) != 0 {
-                return (Some((flags & 2) != 0), None);
+                return (Some((flags & 2) != 0), None, &after_setup[..split]);
             }
         }
     }
-    (None, None)
+    (None, None, after_setup)
 }
 
 #[cfg(test)]
@@ -2665,5 +3391,144 @@ mod tests {
         assert!((tr[0][0] - 0.0).abs() < 1e-5);
         assert!((tr[1][0] - 1.0).abs() < 1e-5);
         assert!((tr[2][0] - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rpl_v8_hgmd_damage_snapshot_and_mr_trailer_roundtrip() {
+        let mut snap = RplDamageSnapshot::default();
+        assert!(snap.is_pristine());
+        assert_eq!(snap.max_zone_deform(), 0.0);
+        assert_eq!(snap.detached_panel_count(), 0);
+
+        snap.zones[7][1] = 0.72;
+        snap.zones[31][1] = 0.45;
+        snap.engine.cylinders[0][3] = 0.85;
+        snap.engine.cylinders[2][1] = 0.35;
+        snap.engine.oil_level = 0.62;
+        snap.engine.oil_pump_health = 0.78;
+        snap.engine.oil_cooler_damage = 0.41;
+        snap.engine.radiator_damage = 0.55;
+        snap.engine.turbo_boost_damage = 0.65;
+        snap.engine.turbo_oil_damage = 0.25;
+        snap.engine.engine_alive = 1;
+        snap.tyres[1][3] = 0.33;
+        snap.wheels[0][0] = 0.40;
+        snap.wheels[0][1] = 0.22;
+        snap.wheels[0][4] = -0.35;
+        snap.wheels[0][5] = 0.51;
+        snap.shocks = [0.15, 0.25, 0.05, 0.30];
+        snap.hinged_panels[0] = [0, 0, 1]; // DoorLeft detached
+        snap.hinged_panels[2] = [0, 1, 0]; // Bonnet detached
+        snap.mounted_panels[0] = 2; // FrontBumper detached
+        snap.mounted_panels[2] = 1; // RearWing loose
+        snap.windshield[0] = 0;
+        snap.windshield[1] = 0;
+        snap.windshield[2] = 0;
+        snap.drivetrain.gear_health[2] = 0.55;
+        snap.drivetrain.clutch_health = 0.48;
+        snap.drivetrain.gearbox_oil_health = 0.60;
+        snap.lights[0] = 0;
+        snap.lights[1] = 0;
+        snap.damage_scale = 0.7;
+        snap.damage_rng_seed = 0x1234_5678;
+        snap.damage_difficulty = 2;
+        snap.active_tyre_compound = 4;
+        snap.slot_tyre_compound = 4;
+        snap.gameflow_rng_seed = 0xdead_beef;
+        snap.gameflow_flags = [3, 2, 1];
+
+        assert!(!snap.is_pristine());
+        assert!((snap.max_zone_deform() - 0.72).abs() < 1e-6);
+        assert_eq!(snap.detached_panel_count(), 3);
+
+        let raw_hgmd = snap.encode();
+        assert_eq!(raw_hgmd.len(), RPL_HGMD_SIZE);
+        let parsed_snap = RplDamageSnapshot::parse(&raw_hgmd).expect("parse HGMD snapshot");
+        assert_eq!(parsed_snap, snap);
+
+        let mut rec = RplInputRecorder::new();
+        rec.push_frame(
+            RplControlFrame {
+                throttle: 0.9,
+                steer: -0.25,
+                ..RplControlFrame::default()
+            },
+            [1.0, 2.0, 3.0],
+        );
+        rec.push_frame(
+            RplControlFrame {
+                throttle: 0.9,
+                steer: -0.25,
+                ..RplControlFrame::default()
+            },
+            [1.0, 2.0, 3.0],
+        );
+        let mut rpl = rec.finish(
+            "DamagedTest",
+            41,
+            5,
+            1,
+            0,
+            240,
+            Some("((\"CarSetup\" Car (\"Car\" MaxSteeringLock 0.8)))".to_string()),
+        );
+        rpl.damage_snapshot = Some(snap.clone());
+        rpl.replay_info = [12.34, 29.87, 54.12, 8.0, 15.0, 0.5];
+        rpl.set_wet_water_override(true);
+        rpl.input_hz_override = Some(1000);
+
+        let encoded = rpl.encode_v8();
+        assert_eq!(
+            u32::from_le_bytes(encoded[0..4].try_into().unwrap()),
+            rbr_replay_crc32(&encoded[4..])
+        );
+        // Verify exact HGMD placement immediately after header+RLE and NMrReplay before RBRX.
+        let rle_end = 76 + rpl.packets.len() * 12;
+        assert_eq!(&encoded[rle_end..rle_end + RPL_HGMD_SIZE], &raw_hgmd);
+        assert_eq!(&encoded[encoded.len() - 16..encoded.len() - 12], b"RBRX");
+        let mr_off = encoded.len() - 16 - 12;
+        assert_eq!(u32::from_le_bytes(encoded[mr_off..mr_off + 4].try_into().unwrap()), 0);
+
+        let parsed = RplReplayFile::parse(&encoded).expect("parse damaged v8 rpl");
+        assert!(parsed.has_damage_block);
+        assert_eq!(parsed.damage_snapshot, Some(snap));
+        assert_eq!(parsed.replay_info, rpl.replay_info);
+        assert_eq!(parsed.embedded_setup_lsp, rpl.embedded_setup_lsp);
+        assert_eq!(parsed.wet_water_override, Some(true));
+        assert_eq!(parsed.input_hz_override, Some(1000));
+        let mr = parsed.mr_replay_trailer.expect("NMrReplay trailer present");
+        assert_eq!(mr.version, 0);
+        assert_eq!(mr.item_count, 0);
+        assert!((mr.time_s - 0.002).abs() < 1e-6);
+
+        // Legacy 12-byte clean-room HGMD stub + IEEE CRC-32 remains readable.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&0u32.to_le_bytes()); // crc
+        legacy.extend_from_slice(&0u32.to_le_bytes()); // size
+        legacy.extend_from_slice(&8u32.to_le_bytes()); // v8
+        legacy.extend_from_slice(&[b'L'; 15]);
+        legacy.push(0);
+        for _ in 0..10 {
+            legacy.extend_from_slice(&0u32.to_le_bytes());
+        }
+        legacy.extend_from_slice(&1u32.to_le_bytes()); // rle_count = 1
+        legacy.extend_from_slice(&1u32.to_le_bytes()); // total_frames = 1
+        legacy.extend_from_slice(&1u16.to_le_bytes());
+        legacy.push(0);
+        legacy.extend_from_slice(&[0u8; 9]);
+        legacy.extend_from_slice(DMGH_MAGIC);
+        legacy.extend_from_slice(&3u32.to_le_bytes());
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..6 {
+            legacy.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let len = legacy.len() as u32;
+        legacy[4..8].copy_from_slice(&len.to_le_bytes());
+        let ieee_crc = rbr_crc32(&legacy[4..]);
+        legacy[0..4].copy_from_slice(&ieee_crc.to_le_bytes());
+        let parsed_legacy = RplReplayFile::parse(&legacy).expect("parse legacy stub v8 rpl");
+        assert!(parsed_legacy.has_damage_block);
+        assert!(parsed_legacy.damage_snapshot.is_none());
+        assert!(parsed_legacy.mr_replay_trailer.is_none());
     }
 }
