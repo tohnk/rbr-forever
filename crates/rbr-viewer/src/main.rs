@@ -3372,6 +3372,14 @@ fn finalize_drive_test_rpl(
     if rig.stage_collision.wet_weather_active() != (wetness_mode == 2) {
         rpl.set_wet_water_override(rig.stage_collision.wet_weather_active());
     }
+    rpl.damage_snapshot = Some(rig.sim.stage_start_damage().to_rpl_damage_snapshot());
+    let finish_s = match &rig.session.phase {
+        StagePhase::Finished(res) => res.raw_time_s,
+        _ => rig.session.race_time_s,
+    };
+    rpl.replay_info[0] = rig.session.split1_s.unwrap_or(0.0);
+    rpl.replay_info[1] = rig.session.split2_s.unwrap_or(0.0);
+    rpl.replay_info[2] = finish_s;
     rpl
 }
 
@@ -15819,7 +15827,17 @@ mod tests {
         cli.drive = true;
         cli.no_countdown = true;
         let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build IMPREZA03 rig");
-        let rig = rig.expect("rig present");
+        let mut rig = rig.expect("rig present");
+        let mut carried_dmg = rbr_physics::VehicleDamageState {
+            radiator_damage: 0.42,
+            aero_front_damage: 2,
+            ..rbr_physics::VehicleDamageState::default()
+        };
+        carried_dmg.panel_detached[0] = true;
+        rig.sim.set_stage_start_damage(carried_dmg);
+        rig.session.split1_s = Some(19.25);
+        rig.session.split2_s = Some(41.50);
+        rig.session.race_time_s = 68.75;
         let mut rec = RplInputRecorder::new();
         rec.push_frame(
             RplControlFrame {
@@ -15831,6 +15849,16 @@ mod tests {
         let rpl = super::finalize_drive_test_rpl(&cli, &rig, rec);
         let parsed = RplReplayFile::parse(&rpl.encode_v8()).expect("parse v8 rpl");
         assert_eq!(parsed.car_slot, 5, "IMPREZA03 must record car_slot == 5, not 0");
+        let snap = parsed
+            .damage_snapshot
+            .as_ref()
+            .expect("exported v8 rpl must embed stage-start HGMD damage snapshot");
+        assert!(!snap.is_pristine());
+        assert!((snap.engine.radiator_damage - 0.42).abs() < 1e-5);
+        assert_eq!(snap.mounted_panels[0], 2);
+        assert!((parsed.replay_info[0] - 19.25).abs() < 1e-4);
+        assert!((parsed.replay_info[1] - 41.50).abs() < 1e-4);
+        assert!((parsed.replay_info[2] - 68.75).abs() < 1e-4);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

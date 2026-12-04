@@ -1126,12 +1126,61 @@ fn sweep_p3p4_season_locale_setups_replays_and_dls_tv_cameras() {
     let demo_bytes = read_rbz_entry(&ghosts_rbz, "Ghosts/demo1.rpl").expect("read demo1.rpl");
     let demo = rbr_formats::replay::RplReplayFile::parse(&demo_bytes).expect("parse demo1.rpl");
     assert_eq!(demo.version, 7);
+    assert_eq!(demo.checksum, 0x297b_dcbb);
+    assert_eq!(
+        rbr_formats::replay::rbr_replay_crc32(&demo_bytes[4..]),
+        demo.checksum,
+        "demo1.rpl retail CRC-32 must match header checksum exactly"
+    );
+    // Flipping any payload byte in v7 demo1.rpl must fail CRC validation.
+    let mut bad_demo = demo_bytes.clone();
+    bad_demo[16] ^= 0x01;
+    assert!(
+        rbr_formats::replay::RplReplayFile::parse(&bad_demo).is_err(),
+        "corrupted v7 demo1.rpl must fail CRC check"
+    );
     assert_eq!(demo.name, "Teachers Pet");
     assert_eq!(demo.stage_id, 71);
     assert_eq!(demo.car_slot, 5);
     assert_eq!(demo.packets.len(), 554);
     assert_eq!(demo.expanded_frame_count(), 6937);
     assert!(demo.has_damage_block);
+    let demo_snap = demo
+        .damage_snapshot
+        .as_ref()
+        .expect("demo1.rpl must decode full 1,996-byte HGMD snapshot");
+    assert!(demo_snap.is_pristine());
+    assert_eq!(
+        &demo_snap.encode()[..],
+        &demo_bytes[6724..8720],
+        "re-encoded HGMD snapshot must match shipped demo1.rpl byte-for-byte"
+    );
+    assert_eq!(demo_snap.damage_difficulty, 1);
+    assert!((demo_snap.damage_scale - 0.2).abs() < 1e-6);
+    assert_eq!(demo_snap.active_tyre_compound, 3);
+    assert_eq!(demo_snap.gameflow_rng_seed, 0x40c5_c86c);
+    assert!((demo.replay_info[0] - 46.999_855).abs() < 1e-4);
+    assert_eq!(demo.replay_info[1], 0.0);
+    assert!((demo.replay_info[2] - 62.499_62).abs() < 1e-4);
+    assert!((demo.replay_info[3] - 8.0).abs() < 1e-4);
+    assert!((demo.replay_info[4] - 15.0).abs() < 1e-4);
+    assert_eq!(demo.replay_info[5], 0.0);
+    assert!(demo.mr_replay_trailer.is_none());
+
+    // Re-encoding demo1.rpl as v8 preserves every HGMD field, replay_info, and CarSetup,
+    // and emits a valid 12-byte NMrReplay trailer with retail CRC.
+    let demo_v8 = rbr_formats::replay::RplReplayFile::parse(&demo.encode_v8())
+        .expect("reparse demo1 re-encoded as v8");
+    assert_eq!(demo_v8.version, 8);
+    assert_eq!(demo_v8.damage_snapshot, demo.damage_snapshot);
+    assert_eq!(demo_v8.replay_info, demo.replay_info);
+    assert_eq!(demo_v8.embedded_setup_lsp, demo.embedded_setup_lsp);
+    let demo_mr = demo_v8
+        .mr_replay_trailer
+        .expect("v8 re-encode must emit NMrReplay trailer");
+    assert_eq!(demo_mr.version, 0);
+    assert_eq!(demo_mr.item_count, 0);
+
     let embedded_lsp = demo
         .embedded_setup_lsp
         .as_deref()

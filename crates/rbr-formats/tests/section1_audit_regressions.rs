@@ -21,7 +21,7 @@ use rbr_formats::lsp::LspDocument;
 use rbr_formats::profile::DriverProfile;
 use rbr_formats::replay::{
     GhoGhostFile, ReplayFrame, ReplayHeader, ReplayRecording, RplControlFrame, RplInputPacket,
-    RplInputRecorder, RplReplayFile, StageRecord, StageRecordBook, rbr_crc32,
+    RplInputRecorder, RplReplayFile, StageRecord, StageRecordBook, rbr_crc32, rbr_replay_crc32,
 };
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, TrackInfoDat};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges, RangeSpec};
@@ -645,11 +645,15 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
     bad_crc[12] ^= 0x55;
     assert!(RplReplayFile::parse(&bad_crc).is_err());
 
-    // Mismatched total_frames vs packet sum (even with valid CRC) must fail.
+    // Mismatched total_frames vs packet sum (even with valid retail CRC) must fail on total_frames.
     bytes[72..76].copy_from_slice(&999u32.to_le_bytes());
-    let new_crc = rbr_crc32(&bytes[4..]);
+    let new_crc = rbr_replay_crc32(&bytes[4..]);
     bytes[0..4].copy_from_slice(&new_crc.to_le_bytes());
-    assert!(RplReplayFile::parse(&bytes).is_err());
+    let frame_err = RplReplayFile::parse(&bytes).expect_err("mismatched total_frames must fail");
+    assert!(
+        frame_err.to_string().contains("total_frames"),
+        "expected total_frames error, got: {frame_err}"
+    );
 
     // Saturating expanded_frame_count never panics on overflow.
     let huge = RplReplayFile {
