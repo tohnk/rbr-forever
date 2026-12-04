@@ -71,7 +71,7 @@ impl HudFontAtlas {
         self.glyphs.len()
     }
 
-    /// Returns the baked glyph entry for `ch` if directly present in the 244-glyph table.
+    /// Returns the baked glyph entry for `ch` if directly present in the 347-glyph table.
     #[must_use]
     pub fn get_exact(&self, ch: char) -> Option<&SdfGlyph> {
         self.glyphs.get(&ch)
@@ -373,13 +373,14 @@ pub fn effective_text_scale(px_scale: f32) -> f32 {
     }
 }
 
-/// Returns the deterministic 244-glyph character set baked into the SDF font atlas:
+/// Returns the deterministic 347-glyph character set baked into the `1024×1024` SDF font atlas:
 /// - 95 printable ASCII (`0x20..=0x7E`)
 /// - 96 Latin-1 (`0xA0..=0xFF`, including `°`, `±`, `×`, `÷`, `À–ÿ`, `ß`)
-/// - 39 Central/Eastern European Latin Extended-A (Czech, Polish, Hungarian, Slovak, Turkish)
-/// - 14 typographic punctuation & directional arrows (`‐–—‘’“”•…−←↑→↓`)
+/// - 42 Central/Eastern/Western European Latin Extended-A (Czech, Polish, Hungarian, Slovak, French `ŒœŸ`)
+/// - 18 typographic punctuation, currency & directional arrows (`‐–—‘’“”•…−←↑→↓„‚€№`)
+/// - 96 full Cyrillic BMP block (`U+0400..=U+045F`: Russian `А–Я`, `а–я`, `Ёё`, plus Ukrainian/Serbian/Belarusian)
 fn collect_glyph_charset() -> Vec<char> {
-    let mut chars = Vec::with_capacity(244);
+    let mut chars = Vec::with_capacity(347);
     for code in 0x20u32..=0x7Eu32 {
         if let Some(ch) = char::from_u32(code) {
             chars.push(ch);
@@ -390,16 +391,21 @@ fn collect_glyph_charset() -> Vec<char> {
             chars.push(ch);
         }
     }
-    for ch in "ČčĆćĎďĚěŁłŃńŇňŐőŘřŚśŠšŤťŮůŰűŹźŻżŽžĄąĘęı".chars() {
+    for ch in "ČčĆćĎďĚěŁłŃńŇňŐőŘřŚśŠšŤťŮůŰűŹźŻżŽžĄąĘęıŒœŸ".chars() {
         chars.push(ch);
     }
-    for ch in "‐–—‘’“”•…−←↑→↓".chars() {
+    for ch in "‐–—‘’“”•…−←↑→↓„‚€№".chars() {
         chars.push(ch);
+    }
+    for code in 0x0400u32..=0x045Fu32 {
+        if let Some(ch) = char::from_u32(code) {
+            chars.push(ch);
+        }
     }
     chars
 }
 
-/// Accent/symbol fallback for Unicode codepoints outside the 244 directly baked glyphs.
+/// Accent/symbol fallback for Unicode codepoints outside the 347 directly baked glyphs.
 fn fallback_unicode_char(ch: char) -> Option<char> {
     match ch {
         'Ā' | 'Ă' => Some('A'),
@@ -418,8 +424,10 @@ fn fallback_unicode_char(ch: char) -> Option<char> {
         'ţ' | 'ț' => Some('t'),
         'Ū' | 'Ŭ' | 'Ų' => Some('U'),
         'ū' | 'ŭ' | 'ų' => Some('u'),
-        '‚' | '‛' | '′' => Some('\''),
-        '„' | '‟' | '″' => Some('"'),
+        'Ґ' => Some('Г'),
+        'ґ' => Some('г'),
+        '‛' | '′' => Some('\''),
+        '‟' | '″' => Some('"'),
         '‒' | '―' => Some('—'),
         '·' | '∙' | '●' => Some('•'),
         '◀' => Some('←'),

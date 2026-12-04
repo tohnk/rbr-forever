@@ -33,8 +33,8 @@ pub use hud::{
     MenuStageItem, MenuTab, MenuTone, PauseMenuOverlay, PostStageResultsOverlay,
     REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit,
     ReplayTheaterLabels, ReplayTheaterOverlay, StageMinimapPreview, TurntableCardRects,
-    car_turntable_rects, format_off_track_cfh_prompt, menu_hit_test, pause_menu_hit_test,
-    replay_theater_hit_test, replay_theater_scrub_fraction, stage_minimap_rect,
+    UiLocaleLabels, car_turntable_rects, format_off_track_cfh_prompt, menu_hit_test,
+    pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction, stage_minimap_rect,
 };
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
 pub use hud_icons::{
