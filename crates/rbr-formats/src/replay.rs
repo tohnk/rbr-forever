@@ -2,7 +2,8 @@
 //! record book (`records.ini`).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use crate::ini::IniDoc;
@@ -942,6 +943,65 @@ const GHC_MAGIC: u32 = 0x4748_5354; // "GHST" in u32 LE at offset 8
 const DMGH_MAGIC: &[u8; 4] = b"HGMD"; // 0x444d4748 "DMGH"
 const CSTP_MAGIC: &[u8; 4] = b"PTSC"; // 0x43535450 "CSTP"
 const MAX_RPL_EXPANDED_FRAMES: u32 = 5_000_000;
+
+/// Extracts a lightweight stage hint `(stage_id, stage_spec)` from the leading header bytes of
+/// any supported replay/ghost format (`.rbrrpl`, `.gho`, `.ghc`, or `.rpl`) without decoding
+/// frame payloads.
+#[must_use]
+pub fn peek_replay_stage_hint_bytes(
+    data: &[u8],
+    file_len: Option<u64>,
+) -> Option<(Option<u32>, Option<String>)> {
+    if data.starts_with(REPLAY_MAGIC) {
+        let mut r = Reader::new(&data[REPLAY_MAGIC.len()..]);
+        let stage_spec = read_len_str(&mut r).ok()?;
+        let trimmed = stage_spec.trim();
+        if !trimmed.is_empty() {
+            return Some((None, Some(trimmed.to_string())));
+        }
+        return None;
+    }
+    if data.starts_with(GHO_MAGIC) && data.len() >= 12 {
+        let stage_id = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+        return Some((Some(stage_id), None));
+    }
+    if data.len() >= 16
+        && u32::from_le_bytes([data[8], data[9], data[10], data[11]]) == GHC_MAGIC
+    {
+        let stage_id = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+        return Some((Some(stage_id), None));
+    }
+    if data.len() >= 76 {
+        let declared_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        let version = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+        if (5..=9).contains(&version)
+            && declared_size >= 76
+            && file_len.is_none_or(|fl| u64::from(declared_size) <= fl)
+        {
+            let stage_id = u32::from_le_bytes([data[28], data[29], data[30], data[31]]);
+            return Some((Some(stage_id), None));
+        }
+    }
+    None
+}
+
+/// Reads at most 512 header bytes from a replay/ghost file on disk and returns
+/// `Some((stage_id, stage_spec))` for `.rbrrpl`, `.gho`, `.ghc`, or `.rpl` files.
+#[must_use]
+pub fn peek_replay_stage_hint(path: &Path) -> Option<(Option<u32>, Option<String>)> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut buf = [0u8; 512];
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        let n = file.read(&mut buf[read_total..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    peek_replay_stage_hint_bytes(&buf[..read_total], Some(file_len))
+}
 
 /// Standard IEEE 802.3 CRC-32 helper (`RBR!0x00490c00` table-driven CRC-32).
 #[must_use]

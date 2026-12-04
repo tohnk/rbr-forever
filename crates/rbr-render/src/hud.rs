@@ -222,6 +222,37 @@ pub struct MenuPanelView {
     pub footer_actions: String,
 }
 
+/// Compact, GPU-ready 2D stage plan-view & elevation profile preview rendered in the Launcher.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageMinimapPreview {
+    /// Display title for the preview card header (e.g. `"BAREYO [BTB]"` or `"SS1 HARWOOD FOREST"`).
+    pub title: String,
+    /// Surface pill text (`"TARMAC"` | `"GRAVEL"` | `"SNOW"`).
+    pub surface: String,
+    /// Downsampled 2D polyline in isotropic centered normalized coords `[-0.5, 0.5]^2`
+    /// (`+x` = East/right, `+y` = South/down so North is up), capped to `<= 144` vertices.
+    /// Split 1 & Split 2 vertices are pinned exactly when present.
+    pub points_2d: Vec<[f32; 2]>,
+    /// Isotropic bounding-box extents `[dx / span, dy / span]` in `(0.0, 1.0]` (`max == 1.0`).
+    pub extent_norm: [f32; 2],
+    /// Per-segment corner severity (`len == points_2d.len().saturating_sub(1)`):
+    /// `0` = Fast/Straight (`R > 95 m`), `1` = Medium (`35..=95 m`), `2` = Tight/Hairpin (`R < 35 m`).
+    pub segment_severity: Vec<u8>,
+    /// Exact vertex index inside `points_2d` for Split 1 / Split 2 markers (if present).
+    pub split1_vertex: Option<usize>,
+    pub split2_vertex: Option<usize>,
+    /// Normalized timed-stage split fractions in `(0.0, 1.0)` for elevation chart guides.
+    pub split1_frac: Option<f32>,
+    pub split2_frac: Option<f32>,
+    /// Uniformly distance-sampled raw altitudes (m) across `[eff_start, eff_finish]` (`64` samples).
+    pub elevation_m: Vec<f32>,
+    pub length_km: f32,
+    pub min_elev_m: f32,
+    pub max_elev_m: f32,
+    pub total_climb_m: f32,
+    pub total_descent_m: f32,
+}
+
 /// Complete state snapshot rendered by the native GPU Stage & Car Launcher + Garage/Campaign overlay.
 #[derive(Debug, Clone)]
 pub struct MenuOverlayState {
@@ -242,6 +273,8 @@ pub struct MenuOverlayState {
     pub hovered_row: Option<(MenuFocusPane, usize)>,
     /// Active panel content when `active_tab != MenuTab::SingleStage`.
     pub panel: Option<MenuPanelView>,
+    /// Optional 2D stage minimap & elevation profile preview for the active stage.
+    pub stage_minimap: Option<Arc<StageMinimapPreview>>,
 }
 
 /// Interactive in-stage Pause Menu modal overlay (`Esc` while driving).
@@ -366,6 +399,54 @@ impl LauncherLayout {
             fy,
         }
     }
+
+    /// Computes `(list_box_h, preview_y, preview_h, visible_rows)` for the `SingleStage`
+    /// docked preview card split. Returns `None` on ultra-short viewports (`col_h < 340 * s`)
+    /// so lists degrade gracefully without overlapping the footer.
+    fn single_stage_preview_split(&self) -> Option<(f32, f32, f32, usize)> {
+        if self.col_h < 340.0 * self.s {
+            return None;
+        }
+        let preview_gap = 10.0 * self.s;
+        let preview_h = (self.col_h * 0.44).clamp(150.0 * self.s, 360.0 * self.s);
+        let list_box_h = self.col_h - preview_h - preview_gap;
+        let preview_y = self.col_y + list_box_h + preview_gap;
+        let avail_h = ((self.col_y + list_box_h) - self.list_top).max(0.0);
+        let visible_rows = ((avail_h / self.row_h).floor() as usize).clamp(1, 15);
+        Some((list_box_h, preview_y, preview_h, visible_rows))
+    }
+}
+
+fn stage_minimap_rect_for_layout(lay: &LauncherLayout, menu: &MenuOverlayState) -> Option<[f32; 4]> {
+    menu.stage_minimap.as_ref()?;
+    let s = lay.s;
+    if lay.col_h < 340.0 * s {
+        return None;
+    }
+    let rect = if menu.active_tab != MenuTab::SingleStage && menu.panel.is_some() {
+        let card_h = (lay.col_h * 0.38).clamp(148.0 * s, 186.0 * s);
+        [
+            lay.right_x + 12.0 * s,
+            lay.col_y + lay.col_h - card_h - 8.0 * s,
+            (lay.col_w - 24.0 * s).max(0.0),
+            card_h,
+        ]
+    } else {
+        let (_, preview_y, preview_h, _) = lay.single_stage_preview_split()?;
+        [lay.left_x, preview_y, lay.col_w, preview_h]
+    };
+    (rect[2] >= 80.0 * s && rect[3] >= 60.0 * s).then_some(rect)
+}
+
+/// Computes the exact pixel rectangle `[x, y, w, h]` of the Launcher 2D stage minimap & elevation
+/// preview card for `menu` at `viewport`, or `None` when no minimap is active or the viewport is
+/// too short (`col_h < 340 * s`) to dock it cleanly without clipping.
+#[must_use]
+pub fn stage_minimap_rect(viewport: (u32, u32), menu: &MenuOverlayState) -> Option<[f32; 4]> {
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let lay = LauncherLayout::compute(sw, sh);
+    stage_minimap_rect_for_layout(&lay, menu)
 }
 
 /// Computes exact pixel hit-test for mouse hover/click inside [`MenuOverlayState`], sharing the
@@ -403,28 +484,53 @@ pub fn menu_hit_test(
     }
 
     // 3. Two-column body lists (matching `draw_launcher_menu`'s `panel.is_some()` branch & fallback)
-    if my >= lay.list_top && my < lay.list_top + lay.visible_rows as f32 * lay.row_h {
-        let slot = ((my - lay.list_top) / lay.row_h).floor() as usize;
-        if menu.active_tab != MenuTab::SingleStage
-            && let Some(panel) = &menu.panel
+    if menu.active_tab != MenuTab::SingleStage
+        && let Some(panel) = &menu.panel
+    {
+        if my >= lay.list_top
+            && my < lay.list_top + lay.visible_rows as f32 * lay.row_h
+            && mx >= lay.left_x
+            && mx <= lay.left_x + lay.col_w
         {
-            if mx >= lay.left_x && mx <= lay.left_x + lay.col_w {
-                let start =
-                    scroll_window_start(panel.selected_row, panel.left_rows.len(), lay.visible_rows);
-                let idx = start + slot;
-                if idx < panel.left_rows.len() {
-                    return MenuHit::PanelRow(idx);
-                }
-            }
-        } else if mx >= lay.left_x && mx <= lay.left_x + lay.col_w {
+            let slot = ((my - lay.list_top) / lay.row_h).floor() as usize;
             let start =
-                scroll_window_start(menu.selected_stage, menu.stages.len(), lay.visible_rows);
+                scroll_window_start(panel.selected_row, panel.left_rows.len(), lay.visible_rows);
+            let idx = start + slot;
+            if idx < panel.left_rows.len() {
+                return MenuHit::PanelRow(idx);
+            }
+        }
+    } else {
+        let left_dock_active = stage_minimap_rect_for_layout(&lay, menu).is_some();
+        let left_visible_rows = if left_dock_active
+            && let Some((_, _, _, split_rows)) = lay.single_stage_preview_split()
+        {
+            split_rows
+        } else {
+            lay.visible_rows
+        };
+        let right_visible_rows = lay.visible_rows;
+
+        if mx >= lay.left_x
+            && mx <= lay.left_x + lay.col_w
+            && my >= lay.list_top
+            && my < lay.list_top + left_visible_rows as f32 * lay.row_h
+        {
+            let slot = ((my - lay.list_top) / lay.row_h).floor() as usize;
+            let start =
+                scroll_window_start(menu.selected_stage, menu.stages.len(), left_visible_rows);
             let idx = start + slot;
             if idx < menu.stages.len() {
                 return MenuHit::StageRow(idx);
             }
-        } else if mx >= lay.right_x && mx <= lay.right_x + lay.col_w {
-            let start = scroll_window_start(menu.selected_car, menu.cars.len(), lay.visible_rows);
+        } else if mx >= lay.right_x
+            && mx <= lay.right_x + lay.col_w
+            && my >= lay.list_top
+            && my < lay.list_top + right_visible_rows as f32 * lay.row_h
+        {
+            let slot = ((my - lay.list_top) / lay.row_h).floor() as usize;
+            let start =
+                scroll_window_start(menu.selected_car, menu.cars.len(), right_visible_rows);
             let idx = start + slot;
             if idx < menu.cars.len() {
                 return MenuHit::CarRow(idx);
@@ -1040,6 +1146,84 @@ impl HudBatch<'_> {
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         self.push_quad([x, y, w, h], [0.0, 0.0], [0.0, 0.0], color, [0.0, SDF_BIAS_REGULAR]);
+    }
+
+    fn push_poly4(
+        &mut self,
+        pts: [[f32; 2]; 4],
+        uvs: [[f32; 2]; 4],
+        color: [f32; 4],
+        params: [f32; 2],
+    ) {
+        if self.verts.len() / 4 >= MAX_HUD_QUAD_CAPACITY
+            || !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+            || !uvs.iter().all(|u| u[0].is_finite() && u[1].is_finite())
+            || !color.iter().all(|c| c.is_finite())
+            || !params.iter().all(|p| p.is_finite())
+        {
+            return;
+        }
+        let base = self.verts.len() as u32;
+        for i in 0..4 {
+            self.verts.push(HudVertex {
+                pos: self.to_ndc(pts[i][0], pts[i][1]),
+                uv: uvs[i],
+                color,
+                params,
+            });
+        }
+        self.inds
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn line_aa(&mut self, p0: [f32; 2], p1: [f32; 2], thickness: f32, color: [f32; 4]) {
+        if !(p0[0].is_finite()
+            && p0[1].is_finite()
+            && p1[0].is_finite()
+            && p1[1].is_finite()
+            && thickness.is_finite()
+            && thickness > 0.0)
+        {
+            return;
+        }
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if !len.is_finite() || len < 0.05 {
+            return;
+        }
+        let tx = dx / len;
+        let ty = dy / len;
+        let nx = -ty;
+        let ny = tx;
+        let half = thickness * 0.5 + 1.0;
+        let cap = (thickness * 0.22).min(1.5);
+        let ax = p0[0] - tx * cap;
+        let ay = p0[1] - ty * cap;
+        let bx = p1[0] + tx * cap;
+        let by = p1[1] + ty * cap;
+        let pts = [
+            [ax - nx * half, ay - ny * half],
+            [bx - nx * half, by - ny * half],
+            [bx + nx * half, by + ny * half],
+            [ax + nx * half, ay + ny * half],
+        ];
+        let uvs = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        self.push_poly4(pts, uvs, color, [3.0, 0.0]);
+    }
+
+    fn circle_aa(&mut self, cx: f32, cy: f32, radius: f32, color: [f32; 4]) {
+        if !(cx.is_finite() && cy.is_finite() && radius.is_finite() && radius > 0.0) {
+            return;
+        }
+        let r = radius + 1.0;
+        self.push_quad(
+            [cx - r, cy - r, r * 2.0, r * 2.0],
+            [-1.0, -1.0],
+            [1.0, 1.0],
+            color,
+            [3.0, 1.0],
+        );
     }
 
     fn icon(
@@ -2519,12 +2703,17 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         && let Some(panel) = &menu.panel
     {
         let hovered_panel_row = menu.hovered_row.map(|(_, idx)| idx);
+        let minimap_panel = menu
+            .stage_minimap
+            .as_deref()
+            .zip(stage_minimap_rect_for_layout(&lay, menu));
         draw_generic_menu_panel(
             b,
             panel,
             &lay,
             menu.status_message.as_deref(),
             hovered_panel_row,
+            minimap_panel,
         );
         return;
     }
@@ -2538,16 +2727,27 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     let stages_focused = menu.focus == MenuFocusPane::Stages;
     let cars_focused = menu.focus == MenuFocusPane::Cars;
 
+    let left_minimap_rect = stage_minimap_rect_for_layout(&lay, menu);
+    let (left_box_h, left_visible_rows) = if left_minimap_rect.is_some()
+        && let Some((list_box_h, _, _, split_rows)) = lay.single_stage_preview_split()
+    {
+        (list_box_h, split_rows)
+    } else {
+        (col_h, lay.visible_rows)
+    };
+    let right_box_h = col_h;
+    let right_visible_rows = lay.visible_rows;
+
     draw_menu_column_box(
         b,
-        [left_x, col_y, col_w, col_h],
+        [left_x, col_y, col_w, left_box_h],
         "STAGES (CLASSIC + BTB)",
         stages_focused,
         s,
     );
     draw_menu_column_box(
         b,
-        [right_x, col_y, col_w, col_h],
+        [right_x, col_y, col_w, right_box_h],
         "CARS (NGP 7.5)",
         cars_focused,
         s,
@@ -2556,11 +2756,11 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     // Visible list geometry (shared with `menu_hit_test`)
     let list_top = lay.list_top;
     let row_h = lay.row_h;
-    let visible_rows = lay.visible_rows;
 
     // Render Stages rows
-    let stage_start = scroll_window_start(menu.selected_stage, menu.stages.len(), visible_rows);
-    for (slot, idx) in (stage_start..(stage_start + visible_rows).min(menu.stages.len())).enumerate()
+    let stage_start = scroll_window_start(menu.selected_stage, menu.stages.len(), left_visible_rows);
+    for (slot, idx) in
+        (stage_start..(stage_start + left_visible_rows).min(menu.stages.len())).enumerate()
     {
         let item = &menu.stages[idx];
         let ry = list_top + slot as f32 * row_h;
@@ -2635,8 +2835,10 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     }
 
     // Render Cars rows
-    let car_start = scroll_window_start(menu.selected_car, menu.cars.len(), visible_rows);
-    for (slot, idx) in (car_start..(car_start + visible_rows).min(menu.cars.len())).enumerate() {
+    let car_start = scroll_window_start(menu.selected_car, menu.cars.len(), right_visible_rows);
+    for (slot, idx) in
+        (car_start..(car_start + right_visible_rows).min(menu.cars.len())).enumerate()
+    {
         let item = &menu.cars[idx];
         let ry = list_top + slot as f32 * row_h;
         let selected = idx == menu.selected_car;
@@ -2683,6 +2885,10 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             1.2 * s,
             srgb(168, 186, 208, 0.92),
         );
+    }
+
+    if let (Some(preview), Some(rect)) = (menu.stage_minimap.as_deref(), left_minimap_rect) {
+        draw_stage_minimap_card(b, preview, rect, s);
     }
 
     // Bottom launch summary & keybinding strip
@@ -2894,6 +3100,7 @@ fn draw_generic_menu_panel(
     lay: &LauncherLayout,
     status_message: Option<&str>,
     hovered_row: Option<usize>,
+    stage_minimap: Option<(&StageMinimapPreview, [f32; 4])>,
 ) {
     let s = lay.s;
     let left_x = lay.left_x;
@@ -3039,7 +3246,7 @@ fn draw_generic_menu_panel(
         dy += 24.0 * s;
     }
 
-    let max_y = col_y + col_h - 18.0 * s;
+    let max_y = stage_minimap.map_or(col_y + col_h - 18.0 * s, |(_, rect)| rect[1] - 8.0 * s);
     let right_inner_w = (col_w - 28.0 * s).max(0.0);
     for line in &panel.right_lines {
         if dy + 18.0 * s > max_y {
@@ -3072,6 +3279,10 @@ fn draw_generic_menu_panel(
         } else {
             20.0 * s
         };
+    }
+
+    if let Some((preview, rect)) = stage_minimap {
+        draw_stage_minimap_card(b, preview, rect, s);
     }
 
     // Bottom footer box
@@ -3155,6 +3366,482 @@ fn draw_menu_column_box(
             srgb(190, 202, 218, 0.92)
         },
     );
+}
+
+/// Renders the compact 2D stage plan-view map (left 47%) and elevation profile chart (right 53%)
+/// inside `rect`, strictly clamping every emitted vertex within `rect` even under adversarial
+/// NaN/Inf inputs.
+fn draw_stage_minimap_card(
+    b: &mut HudBatch<'_>,
+    preview: &StageMinimapPreview,
+    rect: [f32; 4],
+    s: f32,
+) {
+    let [x, y, w, h] = rect;
+    if !(x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && s.is_finite()
+        && w > 40.0
+        && h > 40.0
+        && s > 0.0)
+    {
+        return;
+    }
+
+    // Outer card frame + header bar
+    let hdr_h = (24.0 * s).min(h * 0.30);
+    b.rect(x, y, w, h, srgb(13, 19, 30, 0.96));
+    b.rect(x, y, w, hdr_h, srgb(22, 31, 47, 0.98));
+    b.rect(x, y, 3.0 * s, hdr_h, srgb(232, 72, 38, 0.96));
+    b.rect(
+        x,
+        y + hdr_h - 1.0 * s,
+        w,
+        1.0 * s,
+        srgb(255, 255, 255, 0.12),
+    );
+    b.rect_outline(x, y, w, h, 1.2 * s, srgb(255, 255, 255, 0.16));
+
+    // Header right: stage length + surface pill
+    let len_str = if preview.length_km.is_finite() && preview.length_km > 0.005 {
+        format!("{:.2} KM", preview.length_km.clamp(0.0, 999.99))
+    } else {
+        "- KM".to_string()
+    };
+    let len_scale = 1.12 * s;
+    let len_w = b.text_width(&len_str, len_scale);
+    let len_x = x + w - 10.0 * s - len_w;
+    let hdr_text_y = y + (hdr_h - 11.0 * s).max(2.0 * s) * 0.5;
+    if len_x > x + 36.0 * s {
+        b.text_bold(len_x, hdr_text_y, &len_str, len_scale, srgb(228, 238, 252, 0.98));
+    }
+
+    let surf_txt: String = preview
+        .surface
+        .chars()
+        .take(6)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let surf_w = (54.0 * s).min(w * 0.22);
+    let surf_h = (15.0 * s).min((hdr_h - 4.0 * s).max(8.0 * s));
+    let surf_x = len_x - 8.0 * s - surf_w;
+    let title_right_limit = if !surf_txt.is_empty() && surf_x > x + 64.0 * s {
+        let surf_col = match surf_txt.as_str() {
+            "TARMAC" => srgb(44, 132, 224, 0.94),
+            "SNOW" => srgb(100, 198, 238, 0.94),
+            _ => srgb(212, 132, 38, 0.94),
+        };
+        let surf_y = y + (hdr_h - surf_h) * 0.5;
+        b.rect(surf_x, surf_y, surf_w, surf_h, surf_col);
+        let st_scale = 0.96 * s;
+        let st_w = b.text_width(&surf_txt, st_scale);
+        b.text_bold(
+            surf_x + (surf_w - st_w).max(2.0 * s) * 0.5,
+            surf_y + (surf_h - 6.8 * s).max(1.0 * s) * 0.5,
+            &surf_txt,
+            st_scale,
+            srgb(10, 14, 20, 1.0),
+        );
+        surf_x - 8.0 * s
+    } else {
+        len_x - 8.0 * s
+    };
+
+    let title_scale = 1.18 * s;
+    let title_max_w = (title_right_limit - (x + 10.0 * s)).max(0.0);
+    if title_max_w > 12.0 * s {
+        let title_trunc = truncate_hud_text_to_width(&preview.title, title_scale, title_max_w);
+        b.text_shadow_bold(
+            x + 10.0 * s,
+            hdr_text_y,
+            &title_trunc,
+            title_scale,
+            srgb(246, 250, 255, 1.0),
+        );
+    }
+
+    // Inner body split: left 47% 2D plan-view map, right 53% elevation profile & telemetry
+    let pad = 8.0 * s;
+    let body_x = x + pad;
+    let body_y = y + hdr_h + 6.0 * s;
+    let body_w = (w - 2.0 * pad).max(0.0);
+    let body_h = (h - hdr_h - 12.0 * s).max(0.0);
+    if body_w < 36.0 * s || body_h < 28.0 * s {
+        return;
+    }
+
+    let mid_gap = 10.0 * s;
+    let map_w = ((body_w - mid_gap) * 0.47).max(20.0 * s);
+    let map_x = body_x;
+    let map_y = body_y;
+    let map_h = body_h;
+
+    let elev_x = map_x + map_w + mid_gap;
+    let elev_w = (body_w - map_w - mid_gap).max(20.0 * s);
+
+    // --- Left well: 2D Stage Map ---
+    b.rect(map_x, map_y, map_w, map_h, srgb(8, 12, 20, 0.96));
+    b.rect_outline(map_x, map_y, map_w, map_h, 1.0 * s, srgb(255, 255, 255, 0.11));
+
+    // Subtle 2x2 tactical grid lines
+    for frac in [0.25f32, 0.5, 0.75] {
+        let alpha = if (frac - 0.5).abs() < 0.01 { 0.07 } else { 0.035 };
+        let gx = map_x + map_w * frac;
+        let gy = map_y + map_h * frac;
+        b.rect(gx, map_y + 1.0 * s, 1.0 * s, (map_h - 2.0 * s).max(0.0), srgb(180, 210, 245, alpha));
+        b.rect(map_x + 1.0 * s, gy, (map_w - 2.0 * s).max(0.0), 1.0 * s, srgb(180, 210, 245, alpha));
+    }
+    // Subtle North indicator in top-right of map well
+    let n_scale = 0.92 * s;
+    let n_w = b.text_width("N", n_scale);
+    if map_w > n_w + 12.0 * s && map_h > 18.0 * s {
+        b.text_bold(
+            map_x + map_w - n_w - 5.0 * s,
+            map_y + 3.0 * s,
+            "N",
+            n_scale,
+            srgb(156, 178, 206, 0.62),
+        );
+    }
+
+    let pad_m = (12.0 * s).max(7.0).min(map_w.min(map_h) * 0.35);
+    let inner_w = (map_w - 2.0 * pad_m).max(1.0);
+    let inner_h = (map_h - 2.0 * pad_m).max(1.0);
+    let ext_x = finite_clamp(preview.extent_norm[0], 0.02, 1.0, 1.0);
+    let ext_y = finite_clamp(preview.extent_norm[1], 0.02, 1.0, 1.0);
+    let fit_scale = (inner_w / ext_x).min(inner_h / ext_y);
+    let map_cx = map_x + map_w * 0.5;
+    let map_cy = map_y + map_h * 0.5;
+    let min_sx = map_x + pad_m;
+    let max_sx = map_x + map_w - pad_m;
+    let min_sy = map_y + pad_m;
+    let max_sy = map_y + map_h - pad_m;
+
+    let screen_pts: Vec<Option<[f32; 2]>> = preview
+        .points_2d
+        .iter()
+        .map(|p| {
+            if p[0].is_finite() && p[1].is_finite() {
+                Some([
+                    (map_cx + p[0] * fit_scale).clamp(min_sx, max_sx),
+                    (map_cy + p[1] * fit_scale).clamp(min_sy, max_sy),
+                ])
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let valid_segments: Vec<(usize, [f32; 2], [f32; 2])> = (0..screen_pts.len().saturating_sub(1))
+        .filter_map(|i| Some((i, screen_pts[i]?, screen_pts[i + 1]?)))
+        .collect();
+
+    if valid_segments.is_empty() {
+        let msg = truncate_hud_text_to_width("NO DRIVELINE PREVIEW", 1.0 * s, (map_w - 12.0 * s).max(0.0));
+        if !msg.is_empty() {
+            b.text_centered(
+                map_cx,
+                map_cy - 5.0 * s,
+                &msg,
+                1.0 * s,
+                srgb(154, 170, 192, 0.85),
+            );
+        }
+    } else {
+        // Pass 1: Dark outer road casing for crisp legibility on looping / crossing stages
+        let casing_w = (4.6 * s).min(pad_m * 0.7);
+        let road_w = (2.4 * s).min(casing_w * 0.65);
+        for &(_, p0, p1) in &valid_segments {
+            b.line_aa(p0, p1, casing_w, srgb(6, 9, 15, 0.96));
+        }
+        // Pass 2: Corner-severity colored road core
+        for &(seg_idx, p0, p1) in &valid_segments {
+            let sev = preview.segment_severity.get(seg_idx).copied().unwrap_or(0);
+            let col = match sev {
+                0 => srgb(68, 206, 78, 0.98),
+                1 => srgb(245, 152, 28, 0.98),
+                _ => srgb(236, 52, 42, 0.98),
+            };
+            b.line_aa(p0, p1, road_w, col);
+        }
+
+        // Split 1 (cyan) & Split 2 (gold) pins
+        let split_outer_r = (3.5 * s).min(pad_m * 0.55);
+        let split_inner_r = (2.3 * s).min(split_outer_r * 0.72);
+        if let Some(s1_idx) = preview.split1_vertex
+            && let Some(Some(p)) = screen_pts.get(s1_idx)
+        {
+            b.circle_aa(p[0], p[1], split_outer_r, srgb(245, 248, 255, 0.95));
+            b.circle_aa(p[0], p[1], split_inner_r, srgb(58, 196, 255, 1.0));
+        }
+        if let Some(s2_idx) = preview.split2_vertex
+            && let Some(Some(p)) = screen_pts.get(s2_idx)
+        {
+            b.circle_aa(p[0], p[1], split_outer_r, srgb(245, 248, 255, 0.95));
+            b.circle_aa(p[0], p[1], split_inner_r, srgb(255, 204, 46, 1.0));
+        }
+
+        // Start & Finish pins (with slight perpendicular offset on closed/looping stages)
+        let mut start_p = valid_segments[0].1;
+        let mut finish_p = valid_segments[valid_segments.len() - 1].2;
+        let sdx = finish_p[0] - start_p[0];
+        let sdy = finish_p[1] - start_p[1];
+        if (sdx * sdx + sdy * sdy).sqrt() < 12.0 * s {
+            let tdx = valid_segments[0].2[0] - valid_segments[0].1[0];
+            let tdy = valid_segments[0].2[1] - valid_segments[0].1[1];
+            let tlen = (tdx * tdx + tdy * tdy).sqrt();
+            let (nx, ny) = if tlen > 1e-3 {
+                (-tdy / tlen, tdx / tlen)
+            } else {
+                (0.0, -1.0)
+            };
+            let off = (4.2 * s).min(pad_m * 0.5);
+            start_p = [
+                (start_p[0] - nx * off).clamp(min_sx, max_sx),
+                (start_p[1] - ny * off).clamp(min_sy, max_sy),
+            ];
+            finish_p = [
+                (finish_p[0] + nx * off).clamp(min_sx, max_sx),
+                (finish_p[1] + ny * off).clamp(min_sy, max_sy),
+            ];
+        }
+
+        // Start emerald pin
+        let start_outer_r = (4.4 * s).min(pad_m * 0.65);
+        let start_inner_r = (3.0 * s).min(start_outer_r * 0.72);
+        b.circle_aa(start_p[0], start_p[1], start_outer_r, srgb(248, 252, 255, 0.98));
+        b.circle_aa(start_p[0], start_p[1], start_inner_r, srgb(42, 224, 108, 1.0));
+
+        // Finish 2x2 checkered micro-badge with crimson frame
+        let cell = (3.2 * s).max(2.0).min(pad_m * 0.42);
+        let fx = (finish_p[0] - cell).clamp(map_x + 2.0 * s, map_x + map_w - cell * 2.0 - 2.0 * s);
+        let fy = (finish_p[1] - cell).clamp(map_y + 2.0 * s, map_y + map_h - cell * 2.0 - 2.0 * s);
+        let w_sq = srgb(246, 250, 255, 0.98);
+        let b_sq = srgb(12, 16, 24, 0.98);
+        b.rect(fx, fy, cell, cell, w_sq);
+        b.rect(fx + cell, fy, cell, cell, b_sq);
+        b.rect(fx, fy + cell, cell, cell, b_sq);
+        b.rect(fx + cell, fy + cell, cell, cell, w_sq);
+        b.rect_outline(
+            fx - 1.0 * s,
+            fy - 1.0 * s,
+            cell * 2.0 + 2.0 * s,
+            cell * 2.0 + 2.0 * s,
+            (1.1 * s).max(0.8),
+            srgb(236, 52, 42, 0.98),
+        );
+    }
+
+    // --- Right well: Elevation Profile & Telemetry ---
+    let (min_e, max_e) = if preview.min_elev_m.is_finite()
+        && preview.max_elev_m.is_finite()
+        && preview.max_elev_m >= preview.min_elev_m
+    {
+        (preview.min_elev_m, preview.max_elev_m)
+    } else {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in &preview.elevation_m {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if lo.is_finite() && hi.is_finite() {
+            (lo, hi)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    let climb = finite_clamp(preview.total_climb_m, 0.0, 99_999.0, 0.0);
+    let descent = finite_clamp(preview.total_descent_m, 0.0, 99_999.0, 0.0);
+
+    // Top telemetry strip
+    let tel_h = (20.0 * s).min(body_h * 0.26);
+    b.rect(elev_x, body_y, elev_w, tel_h, srgb(16, 23, 35, 0.92));
+    b.rect_outline(elev_x, body_y, elev_w, tel_h, 1.0 * s, srgb(255, 255, 255, 0.08));
+
+    let tel_scale = 1.02 * s;
+    let tel_ty = body_y + (tel_h - 9.5 * s).max(1.0 * s) * 0.5;
+    let alt_str = format!("ALT {:.0}-{:.0}M", min_e, max_e);
+    let alt_w = b.text_width(&alt_str, tel_scale);
+    let climb_str = format!("+{climb:.0}M / -{descent:.0}M");
+    let right_edge = elev_x + elev_w - 6.0 * s;
+    let alt_x = right_edge - alt_w;
+    if alt_x > elev_x + 40.0 * s {
+        b.text(alt_x, tel_ty, &alt_str, tel_scale, srgb(218, 228, 242, 0.94));
+        let max_climb_w = (alt_x - (elev_x + 6.0 * s) - 6.0 * s).max(0.0);
+        let climb_trunc = truncate_hud_text_to_width(&climb_str, tel_scale, max_climb_w);
+        b.text_bold(
+            elev_x + 6.0 * s,
+            tel_ty,
+            &climb_trunc,
+            tel_scale,
+            srgb(122, 218, 255, 0.98),
+        );
+    } else {
+        let climb_trunc =
+            truncate_hud_text_to_width(&climb_str, tel_scale, (elev_w - 12.0 * s).max(0.0));
+        b.text_bold(
+            elev_x + 6.0 * s,
+            tel_ty,
+            &climb_trunc,
+            tel_scale,
+            srgb(122, 218, 255, 0.98),
+        );
+    }
+
+    // Elevation chart well + bottom axis labels
+    let axis_h = (13.0 * s).min(body_h * 0.16);
+    let chart_y = body_y + tel_h + 4.0 * s;
+    let chart_h = (body_h - tel_h - axis_h - 6.0 * s).max(16.0 * s);
+    b.rect(elev_x, chart_y, elev_w, chart_h, srgb(8, 12, 20, 0.96));
+    b.rect_outline(elev_x, chart_y, elev_w, chart_h, 1.0 * s, srgb(255, 255, 255, 0.11));
+
+    let plot_pad_x = (6.0 * s).max(4.0).min(elev_w * 0.2);
+    let plot_pad_y = (6.0 * s).max(4.0).min(chart_h * 0.25);
+    let plot_x = elev_x + plot_pad_x;
+    let plot_w = (elev_w - 2.0 * plot_pad_x).max(4.0);
+    let plot_y = chart_y + plot_pad_y;
+    let plot_h = (chart_h - 2.0 * plot_pad_y).max(4.0);
+    let base_y = plot_y + plot_h;
+
+    // Horizontal min / mid / max guides
+    for frac in [0.0f32, 0.5, 1.0] {
+        let gy = plot_y + plot_h * frac;
+        b.rect(
+            plot_x,
+            gy,
+            plot_w,
+            1.0 * s,
+            srgb(180, 210, 245, if (frac - 0.5).abs() < 0.01 { 0.09 } else { 0.06 }),
+        );
+    }
+
+    // Plot elevation area fill + AA ridge line
+    let mid_e = 0.5 * (min_e + max_e);
+    let visual_span = (max_e - min_e).max(5.0);
+    let e_lo = mid_e - 0.5 * visual_span;
+
+    if preview.elevation_m.len() >= 2 {
+        let n = preview.elevation_m.len();
+        let elev_pts: Vec<[f32; 2]> = preview
+            .elevation_m
+            .iter()
+            .enumerate()
+            .map(|(i, &raw)| {
+                let t = i as f32 / (n - 1) as f32;
+                let ex = plot_x + t * plot_w;
+                let val = if raw.is_finite() { raw } else { mid_e };
+                let norm = ((val - e_lo) / visual_span).clamp(0.0, 1.0);
+                let ey = (plot_y + (1.0 - norm) * plot_h).clamp(plot_y, base_y);
+                [ex, ey]
+            })
+            .collect();
+
+        let fill_col = srgb(58, 168, 238, 0.28);
+        let fill_uvs = [[0.0, 0.0]; 4];
+        for pair in elev_pts.windows(2) {
+            let p0 = pair[0];
+            let p1 = pair[1];
+            b.push_poly4(
+                [p0, p1, [p1[0], base_y], [p0[0], base_y]],
+                fill_uvs,
+                fill_col,
+                [0.0, SDF_BIAS_REGULAR],
+            );
+        }
+        let ridge_w = (2.0 * s).min(plot_pad_y * 0.75);
+        for pair in elev_pts.windows(2) {
+            b.line_aa(pair[0], pair[1], ridge_w, srgb(122, 218, 255, 0.98));
+        }
+    }
+
+    // Vertical S1 & S2 split guides on elevation chart
+    let s1_frac = preview
+        .split1_frac
+        .filter(|v| v.is_finite() && *v > 0.02 && *v < 0.98);
+    let s2_frac = preview
+        .split2_frac
+        .filter(|v| v.is_finite() && *v > 0.02 && *v < 0.98);
+    if let Some(f1) = s1_frac {
+        let sx1 = plot_x + f1 * plot_w;
+        b.rect(sx1 - 0.75 * s, plot_y, 1.5 * s, plot_h, srgb(58, 196, 255, 0.72));
+    }
+    if let Some(f2) = s2_frac {
+        let sx2 = plot_x + f2 * plot_w;
+        b.rect(sx2 - 0.75 * s, plot_y, 1.5 * s, plot_h, srgb(255, 204, 46, 0.72));
+    }
+
+    // Subtle chart altitude labels (top-left max, bottom-left min) with crisp contrast backdrop
+    let lbl_scale = 0.92 * s;
+    if chart_h >= 34.0 * s {
+        let hi_lbl = format!("{max_e:.0}M");
+        let lo_lbl = format!("{min_e:.0}M");
+        let hi_w = b.text_width(&hi_lbl, lbl_scale);
+        let lo_w = b.text_width(&lo_lbl, lbl_scale);
+        let pill_h = 10.5 * s;
+        let lx = elev_x + 4.0 * s;
+        b.rect(lx, chart_y + 2.0 * s, hi_w + 5.0 * s, pill_h, srgb(8, 12, 20, 0.82));
+        b.text(
+            lx + 2.5 * s,
+            chart_y + 3.5 * s,
+            &hi_lbl,
+            lbl_scale,
+            srgb(194, 214, 238, 0.94),
+        );
+        let lo_pill_y = chart_y + chart_h - pill_h - 2.0 * s;
+        b.rect(lx, lo_pill_y, lo_w + 5.0 * s, pill_h, srgb(8, 12, 20, 0.82));
+        b.text(
+            lx + 2.5 * s,
+            lo_pill_y + 1.5 * s,
+            &lo_lbl,
+            lbl_scale,
+            srgb(194, 214, 238, 0.94),
+        );
+    }
+
+    // Bottom axis labels: START, S1, S2, FINISH
+    let axis_y = (chart_y + chart_h + 2.5 * s).min(y + h - 10.0 * s);
+    let axis_scale = 0.94 * s;
+    let start_w = b.text_width("START", axis_scale);
+    let finish_w = b.text_width("FINISH", axis_scale);
+    if elev_w > start_w + finish_w + 10.0 * s {
+        b.text_bold(
+            elev_x + 2.0 * s,
+            axis_y,
+            "START",
+            axis_scale,
+            srgb(74, 224, 126, 0.96),
+        );
+        b.text_bold(
+            elev_x + elev_w - 2.0 * s - finish_w,
+            axis_y,
+            "FINISH",
+            axis_scale,
+            srgb(242, 92, 82, 0.96),
+        );
+        let left_bound = elev_x + 2.0 * s + start_w + 6.0 * s;
+        let right_bound = elev_x + elev_w - 2.0 * s - finish_w - 6.0 * s;
+        let mut prev_right = left_bound;
+        if let Some(f1) = s1_frac {
+            let w1 = b.text_width("S1", axis_scale);
+            let x1 = plot_x + f1 * plot_w - w1 * 0.5;
+            if x1 >= prev_right && x1 + w1 <= right_bound {
+                b.text_bold(x1, axis_y, "S1", axis_scale, srgb(58, 196, 255, 0.98));
+                prev_right = x1 + w1 + 4.0 * s;
+            }
+        }
+        if let Some(f2) = s2_frac {
+            let w2 = b.text_width("S2", axis_scale);
+            let x2 = plot_x + f2 * plot_w - w2 * 0.5;
+            if x2 >= prev_right && x2 + w2 <= right_bound {
+                b.text_bold(x2, axis_y, "S2", axis_scale, srgb(255, 204, 46, 0.98));
+            }
+        }
+    }
 }
 
 fn scroll_window_start(selected: usize, total: usize, visible: usize) -> usize {
@@ -3432,9 +4119,12 @@ fn draw_loading_overlay(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
-        MenuPanelRow, MenuTone, compute_panel_row_layout, format_off_track_cfh_prompt,
-        measure_hud_text_width, truncate_hud_text_to_width,
+        MenuPanelRow, MenuTone, StageMinimapPreview, compute_panel_row_layout,
+        format_off_track_cfh_prompt, measure_hud_text_width, stage_minimap_rect,
+        truncate_hud_text_to_width,
     };
 
     #[test]
@@ -3732,6 +4422,23 @@ mod tests {
                     footer_summary: "SUM".to_string(),
                     footer_actions: "ACT".to_string(),
                 }),
+                stage_minimap: Some(Arc::new(StageMinimapPreview {
+                    title: "ADVERSARIAL STAGE".to_string(),
+                    surface: "GRAVEL".to_string(),
+                    points_2d: vec![[-0.4, 0.2], [bad_val, bad_val], [0.4, -0.3]],
+                    extent_norm: [bad_val, 0.0],
+                    segment_severity: vec![0, 2],
+                    split1_vertex: Some(1),
+                    split2_vertex: Some(99),
+                    split1_frac: Some(bad_val),
+                    split2_frac: Some(0.65),
+                    elevation_m: vec![100.0, bad_val, 220.0],
+                    length_km: bad_val,
+                    min_elev_m: bad_val,
+                    max_elev_m: bad_val,
+                    total_climb_m: bad_val,
+                    total_descent_m: bad_val,
+                })),
             };
             draw_launcher_menu(&mut batch, &menu, 1280.0, 720.0, 1.0);
 
@@ -4313,6 +5020,7 @@ mod tests {
                 hovered_tab: None,
                 hovered_row: None,
                 panel: None,
+                stage_minimap: None,
             };
 
             // Footer click always yields FooterLaunch (even on ultra-short 640x180).
@@ -4506,6 +5214,232 @@ mod tests {
                     card_y + card_h
                 );
             }
+        }
+    }
+
+    #[test]
+    fn p6_stage_minimap_layout_bounds_hit_parity_and_nan_safety_360p_to_4k() {
+        use super::{
+            HudBatch, LauncherLayout, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit,
+            MenuOverlayState, MenuPanelView, MenuStageItem, MenuTab, draw_launcher_menu,
+            draw_stage_minimap_card, menu_hit_test, scroll_window_start,
+        };
+
+        // Construct a worst-case 144-point winding rally preview with both splits.
+        let pts_144: Vec<[f32; 2]> = (0..144)
+            .map(|i| {
+                let t = i as f32 / 143.0;
+                let x = -0.48 + 0.96 * t;
+                let y = 0.42 * (t * std::f32::consts::TAU * 2.5).sin();
+                [x, y]
+            })
+            .collect();
+        let sev_144: Vec<u8> = (0..143).map(|i| (i % 3) as u8).collect();
+        let elev_64: Vec<f32> = (0..64)
+            .map(|i| 90.0 + 225.0 * (i as f32 / 63.0).sin().abs())
+            .collect();
+        let dense_preview = Arc::new(StageMinimapPreview {
+            title: "BAREYO [BTB]".to_string(),
+            surface: "TARMAC".to_string(),
+            points_2d: pts_144,
+            extent_norm: [1.0, 0.84],
+            segment_severity: sev_144,
+            split1_vertex: Some(48),
+            split2_vertex: Some(96),
+            split1_frac: Some(0.33),
+            split2_frac: Some(0.67),
+            elevation_m: elev_64,
+            length_km: 7.71,
+            min_elev_m: 90.0,
+            max_elev_m: 315.0,
+            total_climb_m: 287.0,
+            total_descent_m: 162.0,
+        });
+
+        let adversarial_preview = StageMinimapPreview {
+            title: "ADVERSARIAL NAN STAGE".to_string(),
+            surface: "SNOW".to_string(),
+            points_2d: vec![
+                [-50.0, 50.0],
+                [f32::NAN, 0.1],
+                [0.25, f32::INFINITY],
+                [99.0, -99.0],
+            ],
+            extent_norm: [f32::NAN, -1.0],
+            segment_severity: vec![0, 1, 2],
+            split1_vertex: Some(0),
+            split2_vertex: Some(999),
+            split1_frac: Some(f32::NAN),
+            split2_frac: Some(1.5),
+            elevation_m: vec![f32::NEG_INFINITY, 100.0, f32::NAN, 200.0],
+            length_km: f32::INFINITY,
+            min_elev_m: f32::NAN,
+            max_elev_m: f32::INFINITY,
+            total_climb_m: f32::NAN,
+            total_descent_m: -50.0,
+        };
+
+        let stages: Vec<MenuStageItem> = (0..24)
+            .map(|i| MenuStageItem {
+                name: format!("STAGE {:02}", i + 1),
+                surface: "GRAVEL".to_string(),
+                length_text: "6.4 KM".to_string(),
+                is_btb: i % 3 == 0,
+                pb_text: None,
+            })
+            .collect();
+        let cars: Vec<MenuCarItem> = (0..18)
+            .map(|i| MenuCarItem {
+                name: format!("CAR {:02}", i + 1),
+                tag: "NGP7".to_string(),
+            })
+            .collect();
+
+        for (vw, vh) in [
+            (640u32, 180u32),
+            (640, 280),
+            (640, 360),
+            (640, 480),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1080),
+            (3840, 2160),
+        ] {
+            let sw = vw as f32;
+            let sh = vh as f32;
+            let lay = LauncherLayout::compute(sw, sh);
+
+            let ss_menu = MenuOverlayState {
+                active_tab: MenuTab::SingleStage,
+                stages: stages.clone(),
+                cars: cars.clone(),
+                selected_stage: 10,
+                selected_car: 4,
+                focus: MenuFocusPane::Stages,
+                condition_label: "DRY".to_string(),
+                countdown_enabled: true,
+                ghost_enabled: true,
+                has_pb_replay: false,
+                status_message: None,
+                hovered_tab: None,
+                hovered_row: None,
+                panel: None,
+                stage_minimap: Some(Arc::clone(&dense_preview)),
+            };
+
+            let rect_opt = stage_minimap_rect((vw, vh), &ss_menu);
+            if lay.col_h < 340.0 * lay.s {
+                assert!(
+                    rect_opt.is_none(),
+                    "minimap must collapse on short viewport {vw}x{vh}"
+                );
+                continue;
+            }
+            let rect = rect_opt.expect("minimap must dock cleanly at 360p..4K");
+
+            // Strictly disjoint from top tab bar, right column, and bottom footer.
+            assert!(rect[1] > lay.tab_y + lay.tab_h);
+            assert!(rect[1] + rect[3] <= lay.fy + 0.5);
+            assert!(rect[0] + rect[2] <= lay.right_x + 0.5);
+
+            // Hit-testing above the dock matches split rows; inside minimap returns None.
+            let (_, _, _, split_rows) = lay.single_stage_preview_split().unwrap();
+            let st_start = scroll_window_start(ss_menu.selected_stage, ss_menu.stages.len(), split_rows);
+            assert_eq!(
+                menu_hit_test((vw, vh), (lay.left_x + 24.0 * lay.s, lay.list_top + 0.5 * lay.row_h), &ss_menu),
+                MenuHit::StageRow(st_start)
+            );
+            assert_eq!(
+                menu_hit_test((vw, vh), (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5), &ss_menu),
+                MenuHit::None,
+                "click inside minimap card at {vw}x{vh} must never phantom-click a stage row"
+            );
+
+            // Every vertex emitted by `draw_stage_minimap_card` (both dense & adversarial) stays
+            // strictly finite and inside `rect` (within 0.75px for AA feather margin).
+            for (label, preview_ref) in [
+                ("dense", dense_preview.as_ref()),
+                ("adversarial", &adversarial_preview),
+            ] {
+                let mut verts = Vec::new();
+                let mut inds = Vec::new();
+                let mut batch = HudBatch {
+                    sw,
+                    sh,
+                    verts: &mut verts,
+                    inds: &mut inds,
+                };
+                draw_stage_minimap_card(&mut batch, preview_ref, rect, lay.s);
+                assert!(!verts.is_empty(), "{label} card emitted zero verts at {vw}x{vh}");
+                for v in &verts {
+                    assert!(
+                        v.pos[0].is_finite() && v.pos[1].is_finite() && v.uv[0].is_finite() && v.uv[1].is_finite(),
+                        "{label} emitted non-finite vertex at {vw}x{vh}"
+                    );
+                    let sx = (v.pos[0] + 1.0) * 0.5 * sw;
+                    let sy = (1.0 - v.pos[1]) * 0.5 * sh;
+                    assert!(
+                        sx >= rect[0] - 1.5
+                            && sx <= rect[0] + rect[2] + 1.5
+                            && sy >= rect[1] - 1.5
+                            && sy <= rect[1] + rect[3] + 1.5,
+                        "{label} vertex ({sx:.1},{sy:.1}) escaped rect {rect:?} at {vw}x{vh}"
+                    );
+                }
+            }
+
+            // Full SingleStage draw with max-144-pt preview stays well below 1500 quads at 720p.
+            if (vw, vh) == (1280, 720) {
+                let mut verts = Vec::new();
+                let mut inds = Vec::new();
+                let mut batch = HudBatch {
+                    sw,
+                    sh,
+                    verts: &mut verts,
+                    inds: &mut inds,
+                };
+                draw_launcher_menu(&mut batch, &ss_menu, sw, sh, lay.s);
+                let total_quads = verts.len() / 4;
+                assert!(
+                    total_quads < 1500,
+                    "SingleStage + 144-pt minimap quad count must stay < 1500 (got {total_quads})"
+                );
+            }
+
+            // Rally / panel mode docks cleanly inside the right column without overlapping left list.
+            let rally_menu = MenuOverlayState {
+                active_tab: MenuTab::Rally,
+                panel: Some(MenuPanelView {
+                    header_right: "RALLY".to_string(),
+                    left_title: "RALLIES".to_string(),
+                    left_rows: vec![MenuPanelRow {
+                        label: "GREAT BRITAIN".to_string(),
+                        value_text: "6 STG".to_string(),
+                        badge: Some("RAIN 20%".to_string()),
+                        badge_tone: MenuTone::Good,
+                        bar_01: None,
+                        checked: None,
+                    }],
+                    selected_row: 0,
+                    right_title: "SCHEDULE".to_string(),
+                    right_lines: (0..20)
+                        .map(|i| MenuDetailLine {
+                            left: format!("LINE {i}"),
+                            right: "03:45.00".to_string(),
+                            tone: MenuTone::Normal,
+                        })
+                        .collect(),
+                    right_gauge: None,
+                    footer_summary: "SUM".to_string(),
+                    footer_actions: "ACT".to_string(),
+                }),
+                ..ss_menu
+            };
+            let panel_rect = stage_minimap_rect((vw, vh), &rally_menu)
+                .expect("panel minimap rect active at 360p..4K");
+            assert!(panel_rect[0] >= lay.right_x);
+            assert!(panel_rect[0] + panel_rect[2] <= lay.right_x + lay.col_w + 0.5);
+            assert!(panel_rect[1] + panel_rect[3] <= lay.col_y + lay.col_h + 0.5);
         }
     }
 }

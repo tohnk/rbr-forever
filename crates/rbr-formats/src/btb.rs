@@ -528,6 +528,17 @@ fn parse_canonical_index(rest: &str) -> Option<usize> {
     rest.parse::<usize>().ok()
 }
 
+/// Loads ONLY `driveline.ini` and stage timing markers from `pacenotes.ini` for a BTB stage
+/// directory without parsing `materials.ini`, `mat.ini`, or `objectlist.ini`.
+#[must_use]
+pub fn load_btb_driveline_and_markers(
+    stage_dir: &Path,
+) -> (Vec<LbsDrivelinePoint>, Option<DlsStageMarkers>) {
+    let driveline = load_driveline(stage_dir);
+    let (markers, _) = load_pacenotes(stage_dir);
+    (driveline, markers)
+}
+
 fn load_driveline(dir: &Path) -> Vec<LbsDrivelinePoint> {
     let Ok(bytes) = fs::read(dir.join("driveline.ini")) else {
         return Vec::new();

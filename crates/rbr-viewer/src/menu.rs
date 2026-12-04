@@ -5,16 +5,23 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKind};
+use rbr_formats::dls::{DlsFile, DlsStageMarkers};
 use rbr_formats::ini::{IniDoc, InputFilterConfig};
+use rbr_formats::lbs::{LbsDrivelinePoint, LbsFile};
 use rbr_formats::locale::LocaleStringTable;
 use rbr_formats::lsp::LspDocument;
 use rbr_formats::pacenote::{PaceNoteCatalog, VoicePackInfo};
 use rbr_formats::profile::{BindAction, ControlBindings, DriverProfile};
-use rbr_formats::replay::{GhoGhostFile, ReplayRecording, RplReplayFile, StageRecord, StageRecordBook};
+use rbr_formats::replay::{
+    GhoGhostFile, ReplayRecording, RplReplayFile, StageRecord, StageRecordBook,
+    peek_replay_stage_hint,
+};
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
+use rbr_formats::trk::TrkFile;
 use rbr_formats::vfs::{
     CarPhysicsIdentity, ContentFingerprint, RbrVfs, list_rbz_entries, read_rbz_entry,
 };
@@ -28,7 +35,8 @@ use rbr_physics::{
 };
 use rbr_render::{
     MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
-    MenuPanelView, MenuStageItem, MenuTab, MenuTone, PostStageResultsOverlay, menu_hit_test,
+    MenuPanelView, MenuStageItem, MenuTab, MenuTone, PostStageResultsOverlay, StageMinimapPreview,
+    menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -112,6 +120,7 @@ pub struct ReplayBrowserItem {
     pub format_badge: String,
     pub subtitle: String,
     pub stage_id: Option<u32>,
+    pub stage_spec: Option<String>,
     pub duration_hint: String,
     pub source: ReplayBrowserSource,
 }
@@ -240,6 +249,9 @@ pub struct LauncherMenu {
     pub last_finish_note: Option<String>,
     /// Most recent Rally School attempt outcome (cleared on launch/restart).
     pub last_school_outcome: Option<SchoolAttemptOutcome>,
+    /// Bounded 64-entry LRU cache of 2D stage minimap & elevation previews (caches misses too)
+    /// so redraws and mouse hit-testing are O(1) `Arc::clone` with zero disk I/O.
+    stage_preview_cache: RefCell<StagePreviewCache>,
 }
 
 impl LauncherMenu {
@@ -431,6 +443,7 @@ impl LauncherMenu {
             active_run_attempt_token: None,
             last_finish_note: None,
             last_school_outcome: None,
+            stage_preview_cache: RefCell::new(StagePreviewCache::default()),
         };
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
@@ -846,11 +859,14 @@ impl LauncherMenu {
                             .and_then(|s| s.to_str())
                             .unwrap_or("replay")
                             .to_string();
+                        let (hint_stage_id, hint_stage_spec) =
+                            peek_replay_stage_hint(&p).unwrap_or((None, None));
                         items.push(ReplayBrowserItem {
                             title: name,
                             format_badge: ext.to_ascii_uppercase(),
                             subtitle: p.to_string_lossy().to_string(),
-                            stage_id: None,
+                            stage_id: hint_stage_id,
+                            stage_spec: hint_stage_spec,
                             duration_hint: format!(
                                 "{} KB",
                                 fs::metadata(&p).map_or(0, |m| m.len() / 1024)
@@ -888,6 +904,7 @@ impl LauncherMenu {
                         format_badge: "GHO".to_string(),
                         subtitle: format!("ghosts.rbz::{entry}"),
                         stage_id: st_id,
+                        stage_spec: None,
                         duration_hint: dur,
                         source: ReplayBrowserSource::RbzGhost {
                             rbz_path: rbz_path.clone(),
@@ -909,6 +926,7 @@ impl LauncherMenu {
                         format_badge: "RPL".to_string(),
                         subtitle: format!("ghosts.rbz::{entry}"),
                         stage_id: st_id,
+                        stage_spec: None,
                         duration_hint: dur,
                         source: ReplayBrowserSource::RbzRpl {
                             rbz_path: rbz_path.clone(),
@@ -2733,6 +2751,8 @@ impl LauncherMenu {
             MenuTab::Replays => Some(self.build_replays_panel()),
         };
 
+        let stage_minimap = self.stage_minimap_for_active_tab();
+
         MenuOverlayState {
             active_tab: self.active_tab,
             stages,
@@ -2748,7 +2768,109 @@ impl LauncherMenu {
             hovered_tab: self.hovered_tab,
             hovered_row: self.hovered_row,
             panel,
+            stage_minimap,
         }
+    }
+
+    fn catalog_stage_for_spec(&self, spec: &str) -> Option<&CatalogStage> {
+        let norm = spec.replace('\\', "/").to_ascii_lowercase();
+        let norm_leaf = norm.rsplit('/').next().unwrap_or(&norm);
+        self.catalog.stages.iter().find(|s| {
+            let candidate = s.spec.replace('\\', "/").to_ascii_lowercase();
+            candidate == norm || candidate.rsplit('/').next() == Some(norm_leaf)
+        })
+    }
+
+    fn resolve_minimap_target(&self) -> Option<(String, String, String)> {
+        match self.active_tab {
+            MenuTab::SingleStage => {
+                let st = self.current_stage()?;
+                let title = if st.kind == StageFormatKind::BtbRx {
+                    format!("{} [BTB]", st.display_name.to_ascii_uppercase())
+                } else {
+                    st.display_name.to_ascii_uppercase()
+                };
+                Some((st.spec.clone(), title, st.surface_hint.clone()))
+            }
+            MenuTab::Rally => {
+                if self.in_service_park() {
+                    return None;
+                }
+                if let Some(hs) = &self.active_hotseat {
+                    let surface = self
+                        .catalog_stage_for_spec(&hs.stage_spec)
+                        .map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
+                    return Some((
+                        hs.stage_spec.clone(),
+                        hs.stage_name.to_ascii_uppercase(),
+                        surface,
+                    ));
+                }
+                let active_name = self.active_profile_name();
+                if let Some(camp) = &self.active_campaign
+                    && (camp.rally_finished || camp.player_name == active_name)
+                {
+                    let st = camp.current_stage().or_else(|| camp.itinerary.last())?;
+                    let spec = self.stage_spec_for_id(st.stage_id);
+                    let surface = self
+                        .catalog_stage_for_spec(&spec)
+                        .map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
+                    let title = format!(
+                        "SS{} {}",
+                        st.stage_index + 1,
+                        st.stage_name.to_ascii_uppercase()
+                    );
+                    return Some((spec, title, surface));
+                }
+                let r = self.season.rallies.get(self.selected_rally_idx)?;
+                let tier_stages = r.stages_for_tier(self.season_tier);
+                let ss1 = tier_stages.first()?;
+                let spec = self.stage_spec_for_id(ss1.stage_id);
+                let cat = self.catalog_stage_for_spec(&spec);
+                let name = cat.map_or_else(
+                    || format!("STAGE #{}", ss1.stage_id),
+                    |s| s.display_name.clone(),
+                );
+                let surface = cat.map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
+                Some((spec, format!("SS1 {}", name.to_ascii_uppercase()), surface))
+            }
+            MenuTab::School => {
+                let l = self.school.lessons.get(self.selected_lesson)?;
+                let spec = self.stage_spec_for_id(l.stage_id);
+                let title = format!("{} {}", l.code, l.title.to_ascii_uppercase());
+                Some((spec, title, l.surface.to_ascii_uppercase()))
+            }
+            MenuTab::Replays => {
+                let it = self.replay_items.get(self.selected_replay_row)?;
+                let spec = if let Some(ref s) = it.stage_spec {
+                    s.clone()
+                } else {
+                    let sid = it.stage_id?;
+                    self.stage_spec_for_id(sid)
+                };
+                let cat = self.catalog_stage_for_spec(&spec);
+                let title = cat
+                    .map_or_else(|| it.title.clone(), |s| s.display_name.clone())
+                    .to_ascii_uppercase();
+                let surface = cat.map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
+                Some((spec, title, surface))
+            }
+            MenuTab::Garage | MenuTab::Controls => None,
+        }
+    }
+
+    fn stage_minimap_for_active_tab(&self) -> Option<Arc<StageMinimapPreview>> {
+        let (spec, title, surface) = self.resolve_minimap_target()?;
+        let cache_key = format!(
+            "{}|{}|{}",
+            spec.replace('\\', "/").to_ascii_lowercase(),
+            title,
+            surface
+        );
+        self.stage_preview_cache.borrow_mut().get_or_load(
+            &cache_key,
+            || build_stage_minimap_preview_for_stage(&self.game_root, &spec, &title, &surface),
+        )
     }
 
     /// Updates live mouse hover state for all 6 tabs and visible list rows.
@@ -5272,4 +5394,762 @@ pub(crate) fn resolve_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf 
         return direct;
     }
     game_root.join("Maps").join(&norm_stem).with_extension("")
+}
+
+const STAGE_PREVIEW_CACHE_CAP: usize = 64;
+const MAX_MINIMAP_POINTS: usize = 144;
+const MINIMAP_ELEVATION_SAMPLES: usize = 64;
+
+#[derive(Default)]
+struct StagePreviewCache {
+    /// Most-recently-used entries at the front; caches `None` misses too.
+    entries: Vec<(String, Option<Arc<StageMinimapPreview>>)>,
+}
+
+impl StagePreviewCache {
+    fn get_or_load<F>(&mut self, key: &str, loader: F) -> Option<Arc<StageMinimapPreview>>
+    where
+        F: FnOnce() -> Option<StageMinimapPreview>,
+    {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            if pos != 0 {
+                let item = self.entries.remove(pos);
+                self.entries.insert(0, item);
+            }
+            return self.entries[0].1.clone();
+        }
+        let built = loader().map(Arc::new);
+        self.entries.insert(0, (key.to_string(), built.clone()));
+        if self.entries.len() > STAGE_PREVIEW_CACHE_CAP {
+            self.entries.truncate(STAGE_PREVIEW_CACHE_CAP);
+        }
+        built
+    }
+}
+
+/// Streams a stage's driveline & timing markers from disk (`<= 46 KB` for classic `.lbs`,
+/// `driveline.ini` + `pacenotes.ini` only for BTB) and builds a GPU-ready [`StageMinimapPreview`].
+pub(crate) fn build_stage_minimap_preview_for_stage(
+    game_root: &Path,
+    stage_spec: &str,
+    title: &str,
+    surface: &str,
+) -> Option<StageMinimapPreview> {
+    let stage_base = resolve_stage_base(game_root, stage_spec);
+    let (points, markers) = if rbr_formats::btb::is_btb_stage_dir(&stage_base) {
+        rbr_formats::btb::load_btb_driveline_and_markers(&stage_base)
+    } else {
+        let mut pts = LbsFile::read_driveline_from_file(&stage_base.with_extension("lbs"))
+            .unwrap_or_default();
+        if pts.is_empty()
+            && let Ok(trk_pts) =
+                TrkFile::read_driveline_from_file(&stage_base.with_extension("trk"))
+        {
+            pts = trk_pts
+                .into_iter()
+                .map(|p| LbsDrivelinePoint {
+                    position: p.position,
+                    tangent: p.tangent,
+                    distance: p.distance,
+                })
+                .collect();
+        }
+        let dls_path = stage_base.with_extension("dls");
+        let markers = fs::metadata(&dls_path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= 4 * 1024 * 1024)
+            .and_then(|_| fs::read(&dls_path).ok())
+            .and_then(|bytes| DlsFile::parse(&bytes).ok())
+            .and_then(|dls| dls.stage_markers());
+        (pts, markers)
+    };
+    build_stage_minimap_preview_from_points(&points, markers, title, surface)
+}
+
+/// Builds a normalized, RDP-downsampled [`StageMinimapPreview`] from raw physics RH Z-up
+/// driveline points and optional stage start/split/finish markers.
+pub(crate) fn build_stage_minimap_preview_from_points(
+    raw_points: &[LbsDrivelinePoint],
+    markers: Option<DlsStageMarkers>,
+    title: &str,
+    surface: &str,
+) -> Option<StageMinimapPreview> {
+    // 1. Keep only finite 3D positions.
+    let mut clean: Vec<([f32; 3], f32)> = raw_points
+        .iter()
+        .filter(|p| p.position.iter().all(|v| v.is_finite()))
+        .map(|p| (p.position, p.distance))
+        .collect();
+    if clean.len() < 2 {
+        return None;
+    }
+
+    // 2. Ensure finite, monotonically non-decreasing cumulative 3D distance.
+    let stored_valid = clean.iter().all(|(_, d)| d.is_finite())
+        && clean.windows(2).all(|w| w[1].1 >= w[0].1)
+        && (clean.last().unwrap().1 - clean[0].1) > 1.0;
+    if !stored_valid {
+        let mut acc = 0.0f32;
+        clean[0].1 = 0.0;
+        for i in 1..clean.len() {
+            let a = clean[i - 1].0;
+            let b = clean[i].0;
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let dz = b[2] - a[2];
+            acc += (dx * dx + dy * dy + dz * dz).sqrt();
+            clean[i].1 = acc;
+        }
+    }
+
+    let first_d = clean[0].1;
+    let last_d = clean.last().unwrap().1;
+    let (eff_start, eff_finish) = if let Some(m) = markers
+        && m.start_m.is_finite()
+        && m.finish_m.is_finite()
+        && m.finish_m > m.start_m + 1.0
+    {
+        let s = m.start_m.clamp(first_d, last_d);
+        let f = m.finish_m.clamp(first_d, last_d);
+        if f > s + 1.0 {
+            (s, f)
+        } else {
+            (first_d, last_d)
+        }
+    } else {
+        (first_d, last_d)
+    };
+
+    // 3. Crop polyline to [eff_start, eff_finish] with exact endpoint interpolation.
+    let mut cropped: Vec<([f32; 3], f32)> = Vec::with_capacity(clean.len() + 2);
+    cropped.push((sample_driveline_pos_at_dist(&clean, eff_start), eff_start));
+    for &(pos, dist) in &clean {
+        if dist > eff_start + 1e-3 && dist < eff_finish - 1e-3 {
+            cropped.push((pos, dist));
+        }
+    }
+    cropped.push((sample_driveline_pos_at_dist(&clean, eff_finish), eff_finish));
+    if cropped.len() < 2 {
+        return None;
+    }
+
+    // 4. Raw elevation stats + 64 uniform-distance altitude samples.
+    let mut min_elev_m = f32::INFINITY;
+    let mut max_elev_m = f32::NEG_INFINITY;
+    let mut total_climb_m = 0.0f32;
+    let mut total_descent_m = 0.0f32;
+    for (i, &(pos, _)) in cropped.iter().enumerate() {
+        let z = pos[2];
+        min_elev_m = min_elev_m.min(z);
+        max_elev_m = max_elev_m.max(z);
+        if i > 0 {
+            let dz = z - cropped[i - 1].0[2];
+            if dz > 0.0 {
+                total_climb_m += dz;
+            } else {
+                total_descent_m += -dz;
+            }
+        }
+    }
+    let stage_span_m = (eff_finish - eff_start).max(0.0);
+    let mut elevation_m = Vec::with_capacity(MINIMAP_ELEVATION_SAMPLES);
+    for i in 0..MINIMAP_ELEVATION_SAMPLES {
+        let t = i as f32 / (MINIMAP_ELEVATION_SAMPLES - 1) as f32;
+        let d = eff_start + t * stage_span_m;
+        elevation_m.push(sample_driveline_pos_at_dist(&cropped, d)[2]);
+    }
+
+    // 5. Resolve & pin Split 1 / Split 2 vertices directly into `cropped`.
+    let split1_dist = markers
+        .and_then(|m| m.split1_m)
+        .filter(|d| d.is_finite() && *d > eff_start + 1.0 && *d < eff_finish - 1.0);
+    let split2_dist = markers.and_then(|m| m.split2_m).filter(|d| {
+        let lower = split1_dist.unwrap_or(eff_start) + 1.0;
+        d.is_finite() && *d > lower && *d < eff_finish - 1.0
+    });
+    let split1_frac = split1_dist.map(|d| (d - eff_start) / stage_span_m.max(1e-3));
+    let split2_frac = split2_dist.map(|d| (d - eff_start) / stage_span_m.max(1e-3));
+
+    let split1_raw_idx = split1_dist.map(|d| insert_or_snap_driveline_point(&mut cropped, d));
+    let split2_raw_idx = split2_dist.map(|d| insert_or_snap_driveline_point(&mut cropped, d));
+
+    // 6. Top-down chirality-exact projection `(u = +x, v = -y)` -> isotropic centered `[-0.5, 0.5]^2`.
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &(pos, _) in &cropped {
+        let u = pos[0];
+        let v = -pos[1];
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let dx = (max_u - min_u).max(0.0);
+    let dy = (max_v - min_v).max(0.0);
+    let span = dx.max(dy).max(1e-3);
+    let cu = 0.5 * (min_u + max_u);
+    let cv = 0.5 * (min_v + max_v);
+    let norm_pts: Vec<[f32; 2]> = cropped
+        .iter()
+        .map(|&(pos, _)| [(pos[0] - cu) / span, (-pos[1] - cv) / span])
+        .collect();
+    let extent_norm = [(dx / span).clamp(0.02, 1.0), (dy / span).clamp(0.02, 1.0)];
+
+    // 7. Sector-preserving Ramer-Douglas-Peucker simplification (`<= 144` vertices).
+    let mut anchors = vec![0usize];
+    if let Some(i1) = split1_raw_idx
+        && i1 > 0
+        && i1 + 1 < norm_pts.len()
+    {
+        anchors.push(i1);
+    }
+    if let Some(i2) = split2_raw_idx
+        && i2 > *anchors.last().unwrap()
+        && i2 + 1 < norm_pts.len()
+    {
+        anchors.push(i2);
+    }
+    anchors.push(norm_pts.len() - 1);
+
+    let mut eps = 0.002f32;
+    let mut kept_raw_indices: Vec<usize> = Vec::new();
+    let mut split1_vertex = None;
+    let mut split2_vertex = None;
+    for _ in 0..24 {
+        kept_raw_indices.clear();
+        split1_vertex = None;
+        split2_vertex = None;
+        for seg in anchors.windows(2) {
+            let sub = rdp_keep_indices(&norm_pts, seg[0], seg[1], eps);
+            let skip = usize::from(!kept_raw_indices.is_empty());
+            kept_raw_indices.extend_from_slice(&sub[skip..]);
+            let end_raw = seg[1];
+            if split1_raw_idx == Some(end_raw) {
+                split1_vertex = Some(kept_raw_indices.len() - 1);
+            }
+            if split2_raw_idx == Some(end_raw) {
+                split2_vertex = Some(kept_raw_indices.len() - 1);
+            }
+        }
+        if kept_raw_indices.len() <= MAX_MINIMAP_POINTS {
+            break;
+        }
+        eps *= 1.35;
+    }
+
+    let points_2d: Vec<[f32; 2]> = kept_raw_indices.iter().map(|&i| norm_pts[i]).collect();
+    if points_2d.len() < 2 {
+        return None;
+    }
+
+    // 8. Per-segment corner severity from true-meter minimum turning radius across raw samples.
+    let mut segment_severity = Vec::with_capacity(points_2d.len() - 1);
+    for pair in kept_raw_indices.windows(2) {
+        let r_min = min_turning_radius_m(&cropped, pair[0], pair[1]);
+        let sev = if r_min < 35.0 {
+            2
+        } else if r_min <= 95.0 {
+            1
+        } else {
+            0
+        };
+        segment_severity.push(sev);
+    }
+
+    Some(StageMinimapPreview {
+        title: title.to_string(),
+        surface: surface.to_string(),
+        points_2d,
+        extent_norm,
+        segment_severity,
+        split1_vertex,
+        split2_vertex,
+        split1_frac,
+        split2_frac,
+        elevation_m,
+        length_km: (stage_span_m / 1000.0).max(0.0),
+        min_elev_m,
+        max_elev_m,
+        total_climb_m,
+        total_descent_m,
+    })
+}
+
+fn sample_driveline_pos_at_dist(pts: &[([f32; 3], f32)], target_d: f32) -> [f32; 3] {
+    if pts.is_empty() {
+        return [0.0; 3];
+    }
+    if target_d <= pts[0].1 {
+        return pts[0].0;
+    }
+    let last = pts.len() - 1;
+    if target_d >= pts[last].1 {
+        return pts[last].0;
+    }
+    let idx = pts.partition_point(|&(_, d)| d < target_d).clamp(1, last);
+    let (p0, d0) = pts[idx - 1];
+    let (p1, d1) = pts[idx];
+    let span = d1 - d0;
+    let t = if span > 1e-5 {
+        ((target_d - d0) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [
+        p0[0] + (p1[0] - p0[0]) * t,
+        p0[1] + (p1[1] - p0[1]) * t,
+        p0[2] + (p1[2] - p0[2]) * t,
+    ]
+}
+
+fn insert_or_snap_driveline_point(pts: &mut Vec<([f32; 3], f32)>, target_d: f32) -> usize {
+    let idx = pts.partition_point(|&(_, d)| d < target_d);
+    if idx < pts.len() && (pts[idx].1 - target_d).abs() < 0.1 {
+        return idx;
+    }
+    if idx > 0 && (pts[idx - 1].1 - target_d).abs() < 0.1 {
+        return idx - 1;
+    }
+    let pos = sample_driveline_pos_at_dist(pts, target_d);
+    let insert_at = idx.clamp(1, pts.len().saturating_sub(1));
+    pts.insert(insert_at, (pos, target_d));
+    insert_at
+}
+
+fn rdp_keep_indices(pts: &[[f32; 2]], start: usize, end: usize, eps: f32) -> Vec<usize> {
+    if end <= start + 1 {
+        return if start == end {
+            vec![start]
+        } else {
+            vec![start, end]
+        };
+    }
+    let mut keep = vec![false; end - start + 1];
+    keep[0] = true;
+    keep[end - start] = true;
+    let eps_sq = eps * eps;
+    let mut stack = vec![(start, end)];
+    while let Some((lo, hi)) = stack.pop() {
+        if hi <= lo + 1 {
+            continue;
+        }
+        let a = pts[lo];
+        let b = pts[hi];
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let ab_len_sq = abx * abx + aby * aby;
+        let mut max_d_sq = -1.0f32;
+        let mut max_idx = lo;
+        for (i, p) in pts.iter().enumerate().take(hi).skip(lo + 1) {
+            let d_sq = if ab_len_sq > 1e-12 {
+                let apx = p[0] - a[0];
+                let apy = p[1] - a[1];
+                let cross = apx * aby - apy * abx;
+                (cross * cross) / ab_len_sq
+            } else {
+                let dx = p[0] - a[0];
+                let dy = p[1] - a[1];
+                dx * dx + dy * dy
+            };
+            if d_sq > max_d_sq {
+                max_d_sq = d_sq;
+                max_idx = i;
+            }
+        }
+        if max_d_sq > eps_sq && max_idx > lo && max_idx < hi {
+            keep[max_idx - start] = true;
+            stack.push((lo, max_idx));
+            stack.push((max_idx, hi));
+        }
+    }
+    keep.into_iter()
+        .enumerate()
+        .filter_map(|(off, k)| k.then_some(start + off))
+        .collect()
+}
+
+fn min_turning_radius_m(pts: &[([f32; 3], f32)], raw_lo: usize, raw_hi: usize) -> f32 {
+    const WINDOW_M: f32 = 14.0;
+    if pts.len() < 3 {
+        return f32::INFINITY;
+    }
+    let last = pts.len() - 1;
+    let mut min_r = f32::INFINITY;
+    for k in raw_lo..=raw_hi.min(last) {
+        if k == 0 || k == last {
+            continue;
+        }
+        let dk = pts[k].1;
+        let mut a = k - 1;
+        while a > 0 && dk - pts[a].1 < WINDOW_M {
+            a -= 1;
+        }
+        let mut b = k + 1;
+        while b < last && pts[b].1 - dk < WINDOW_M {
+            b += 1;
+        }
+        let pa = pts[a].0;
+        let pk = pts[k].0;
+        let pb = pts[b].0;
+        let ux = pk[0] - pa[0];
+        let uy = pk[1] - pa[1];
+        let vx = pb[0] - pk[0];
+        let vy = pb[1] - pk[1];
+        let wx = pb[0] - pa[0];
+        let wy = pb[1] - pa[1];
+        let lu = (ux * ux + uy * uy).sqrt();
+        let lv = (vx * vx + vy * vy).sqrt();
+        let lw = (wx * wx + wy * wy).sqrt();
+        if lu > 1.0 && lv > 1.0 && lw > 0.25 {
+            let area2 = (ux * vy - uy * vx).abs();
+            if area2 > 1e-4 {
+                let r = (lu * lv * lw) / (2.0 * area2);
+                if r.is_finite() {
+                    min_r = min_r.min(r);
+                }
+            } else if ux * vx + uy * vy < -0.5 * lu * lv {
+                // Nearly collinear 180-degree reversal -> hairpin
+                min_r = min_r.min(5.0);
+            }
+        }
+    }
+    min_r
+}
+
+#[cfg(test)]
+mod stage_minimap_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use rbr_formats::btb::load_btb_driveline_and_markers;
+    use rbr_formats::lbs::{LbsDrivelinePoint, LbsFile};
+    use rbr_formats::replay::{
+        GhoGhostFile, ReplayFrame, ReplayHeader, ReplayRecording, RplReplayFile,
+        peek_replay_stage_hint, peek_replay_stage_hint_bytes,
+    };
+    use rbr_formats::trk::TrkFile;
+    use rbr_gameplay::{RallyCampaign, ServiceParkSession};
+    use rbr_physics::VehicleDamageState;
+    use rbr_render::MenuTab;
+    use winit::keyboard::KeyCode;
+
+    use super::{
+        LauncherMenu, build_stage_minimap_preview_for_stage,
+        build_stage_minimap_preview_from_points,
+    };
+
+    fn game_root_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game")
+    }
+
+    #[test]
+    fn p6_stage_minimap_stream_loader_all_shipped_stages_and_edge_cases() {
+        let root = game_root_dir();
+        if !root.join("Maps/track-10_O.lbs").is_file() {
+            return;
+        }
+
+        // 1. Streaming `.lbs` and `.trk` readers match full parse point-for-point on classic stages.
+        for rel in [
+            "Maps/track-10_O",
+            "Maps/track-61_O",
+            "Maps/127-Loch Ard/track-127_N",
+            "Maps/151-Bergheim/track-151_O",
+        ] {
+            let lbs_path = root.join(format!("{rel}.lbs"));
+            let streamed = LbsFile::read_driveline_from_file(&lbs_path)
+                .expect("stream lbs driveline");
+            let full = LbsFile::parse(&std::fs::read(&lbs_path).expect("read lbs"))
+                .expect("parse full lbs")
+                .driveline;
+            assert_eq!(
+                streamed, full,
+                "streaming .lbs driveline must match full parse for {rel}"
+            );
+
+            let trk_path = root.join(format!("{rel}.trk"));
+            if trk_path.is_file() {
+                let trk_streamed = TrkFile::read_driveline_from_file(&trk_path)
+                    .expect("stream trk driveline");
+                let trk_full = TrkFile::parse(&std::fs::read(&trk_path).expect("read trk"))
+                    .expect("parse full trk")
+                    .driveline;
+                assert_eq!(
+                    trk_streamed, trk_full,
+                    "streaming .trk driveline must match full parse for {rel}"
+                );
+            }
+        }
+
+        // 2. BTB fast driveline+markers loader matches Bareyo & Bareyo II (opposite climb/descent!).
+        let bareyo = build_stage_minimap_preview_for_stage(
+            &root,
+            "RX_CONTENT/Tracks/Bareyo",
+            "BAREYO [BTB]",
+            "TARMAC",
+        )
+        .expect("Bareyo preview");
+        let bareyo_rev = build_stage_minimap_preview_for_stage(
+            &root,
+            "RX_CONTENT/Tracks/Bareyo II",
+            "BAREYO II [BTB]",
+            "TARMAC",
+        )
+        .expect("Bareyo II preview");
+        let (btb_pts, btb_markers) =
+            load_btb_driveline_and_markers(&root.join("RX_CONTENT/Tracks/Bareyo"));
+        assert!(btb_pts.len() > 1000 && btb_markers.is_some());
+        assert!(bareyo.points_2d.len() <= 144 && bareyo.elevation_m.len() == 64);
+        assert!(bareyo.split1_vertex.is_some() && bareyo.split2_vertex.is_some());
+        assert!(
+            bareyo.total_descent_m > bareyo.total_climb_m + 50.0
+                && bareyo_rev.total_climb_m > bareyo_rev.total_descent_m + 50.0
+                && (bareyo.total_climb_m - bareyo_rev.total_descent_m).abs() < 12.0
+                && (bareyo.total_descent_m - bareyo_rev.total_climb_m).abs() < 12.0,
+            "Bareyo ({:.1}/{:.1}) and Bareyo II ({:.1}/{:.1}) climb/descent must mirror within start/finish gate offset",
+            bareyo.total_climb_m,
+            bareyo.total_descent_m,
+            bareyo_rev.total_climb_m,
+            bareyo_rev.total_descent_m
+        );
+
+        // 3. Shipped edge-case stages: flat (track-69_O), extreme AR (track-4_O), looping (track-88_M, 151-Bergheim).
+        for spec in [
+            "Maps/track-69_O",
+            "Maps/track-4_O",
+            "Maps/track-88_M",
+            "Maps/151-Bergheim/track-151_O",
+        ] {
+            let p = build_stage_minimap_preview_for_stage(&root, spec, spec, "GRAVEL")
+                .unwrap_or_else(|| panic!("preview failed for {spec}"));
+            assert!(p.points_2d.len() >= 2 && p.points_2d.len() <= 144);
+            assert_eq!(p.segment_severity.len(), p.points_2d.len() - 1);
+            assert_eq!(p.elevation_m.len(), 64);
+            assert!(p.points_2d.iter().all(|pt| pt[0].is_finite() && pt[1].is_finite()));
+            assert!(p.extent_norm[0].is_finite() && p.extent_norm[1].is_finite());
+            assert!(p.extent_norm[0] > 0.0 && p.extent_norm[1] > 0.0);
+        }
+
+        // 4. Synthetic NaN/Inf sanitization & < 2 finite points -> None.
+        let bad_pts = vec![
+            LbsDrivelinePoint {
+                position: [f32::NAN, 0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0],
+                distance: 0.0,
+            },
+            LbsDrivelinePoint {
+                position: [10.0, 0.0, 5.0],
+                tangent: [1.0, 0.0, 0.0],
+                distance: 10.0,
+            },
+        ];
+        assert!(build_stage_minimap_preview_from_points(&bad_pts, None, "BAD", "GRAVEL").is_none());
+
+        let mixed_pts = vec![
+            LbsDrivelinePoint {
+                position: [0.0, 0.0, 100.0],
+                tangent: [1.0, 0.0, 0.0],
+                distance: f32::NAN,
+            },
+            LbsDrivelinePoint {
+                position: [f32::INFINITY, 0.0, 100.0],
+                tangent: [1.0, 0.0, 0.0],
+                distance: 5.0,
+            },
+            LbsDrivelinePoint {
+                position: [50.0, 20.0, 112.0],
+                tangent: [1.0, 0.0, 0.0],
+                distance: -1.0,
+            },
+        ];
+        let cleaned = build_stage_minimap_preview_from_points(&mixed_pts, None, "MIX", "GRAVEL")
+            .expect("cleaned finite preview");
+        assert_eq!(cleaned.points_2d.len(), 2);
+        assert!(cleaned.length_km > 0.05 && cleaned.total_climb_m > 11.5);
+
+        // 5. Replay header stage hint peeking across .rbrrpl, .gho, .ghc, and .rpl.
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_stage_minimap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create test dir under out/");
+        let rec = ReplayRecording {
+            header: ReplayHeader {
+                stage_spec: "Maps/track-10_O".to_string(),
+                car_path: "Cars/xsara/xsara.sgc".to_string(),
+                physics_pack: "xsara".to_string(),
+                stage_time_s: 120.0,
+                penalties_s: 0.0,
+                sample_hz: 60.0,
+            },
+            frames: vec![ReplayFrame {
+                time_s: 0.0,
+                car_origin_phys: [0.0; 3],
+                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                speed_kmh: 0.0,
+                engine_rpm: 900.0,
+                gear_idx: 1,
+                surface_id: 0,
+                flags: 0,
+                throttle: 0.0,
+                brake: 0.0,
+                steer: 0.0,
+                handbrake: 0.0,
+                wheel_steer: [0.0; 4],
+                wheel_spin: [0.0; 4],
+                wheel_jounce: [0.0; 4],
+            }],
+        };
+        let rbrrpl_path = tmp_dir.join("pb.rbrrpl");
+        std::fs::write(&rbrrpl_path, rec.encode()).expect("write rbrrpl");
+        assert_eq!(
+            peek_replay_stage_hint(&rbrrpl_path),
+            Some((None, Some("Maps/track-10_O".to_string())))
+        );
+
+        let gho = GhoGhostFile::from_replay_recording(&rec, 41, 0);
+        assert_eq!(
+            peek_replay_stage_hint_bytes(&gho.encode_gho(), None),
+            Some((Some(41), None))
+        );
+        let mut ghc_bytes = vec![0u8; 56];
+        ghc_bytes[8..12].copy_from_slice(&0x4748_5354u32.to_le_bytes());
+        ghc_bytes[12..16].copy_from_slice(&41u32.to_le_bytes());
+        assert_eq!(
+            peek_replay_stage_hint_bytes(&ghc_bytes, Some(56)),
+            Some((Some(41), None))
+        );
+        let mut rpl_bytes = vec![0u8; 80];
+        rpl_bytes[4..8].copy_from_slice(&80u32.to_le_bytes());
+        rpl_bytes[8..12].copy_from_slice(&8u32.to_le_bytes());
+        rpl_bytes[28..32].copy_from_slice(&61u32.to_le_bytes());
+        assert_eq!(
+            peek_replay_stage_hint_bytes(&rpl_bytes, Some(80)),
+            Some((Some(61), None))
+        );
+        // Verify real shipped demo1.rpl if present inside ghosts.rbz
+        let rbz = root.join("ghosts.rbz");
+        if rbz.is_file()
+            && let Ok(bytes) = rbr_formats::vfs::read_rbz_entry(&rbz, "Ghosts/demo1.rpl")
+            && let Ok(parsed) = RplReplayFile::parse(&bytes)
+        {
+            assert_eq!(
+                peek_replay_stage_hint_bytes(&bytes, Some(bytes.len() as u64)),
+                Some((Some(parsed.stage_id), None))
+            );
+        }
+
+        // 6. LRU cache hit latency: 100 repeated to_overlay_state() calls must be < 20 ms & reuse Arc!
+        let menu = LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+        let first = menu.to_overlay_state().stage_minimap.expect("initial minimap");
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let next = menu.to_overlay_state().stage_minimap.expect("cached minimap");
+            assert!(Arc::ptr_eq(&first, &next), "cache hit must reuse Arc without rebuilding");
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(
+            elapsed_ms < 20.0,
+            "100 cached to_overlay_state() calls took {elapsed_ms:.2} ms (limit 20 ms)"
+        );
+    }
+
+    #[test]
+    fn p6_launcher_minimap_switches_cleanly_across_all_six_tabs() {
+        let root = game_root_dir();
+        if !root.join("Maps/track-10_O.lbs").is_file() {
+            return;
+        }
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_stage_minimap_tabs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create test dir under out/");
+        let mut menu =
+            LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+
+        // Tab 1: SingleStage (classic & BTB)
+        let ss1 = menu.to_overlay_state().stage_minimap.expect("SingleStage initial minimap");
+        let ss1_again = menu.to_overlay_state().stage_minimap.expect("SingleStage cached minimap");
+        assert!(Arc::ptr_eq(&ss1, &ss1_again));
+
+        if let Some(btb_idx) = menu
+            .catalog
+            .stages
+            .iter()
+            .position(|s| s.spec.to_ascii_lowercase().contains("bareyo"))
+        {
+            menu.selected_stage = btb_idx;
+            let btb_m = menu.to_overlay_state().stage_minimap.expect("BTB SingleStage minimap");
+            assert!(btb_m.title.contains("[BTB]") && btb_m.points_2d.len() >= 10);
+        }
+
+        // Tab 2: Rally (selector, Hotseat, active campaign, Service Park -> None)
+        menu.active_tab = MenuTab::Rally;
+        let rally_sel = menu.to_overlay_state().stage_minimap.expect("Rally selector SS1 minimap");
+        assert!(rally_sel.title.starts_with("SS1 "));
+
+        let _ = menu.handle_key(KeyCode::KeyH, false);
+        assert!(menu.active_hotseat.is_some());
+        let hs_m = menu.to_overlay_state().stage_minimap.expect("Hotseat minimap");
+        assert!(hs_m.points_2d.len() >= 2);
+        let _ = menu.handle_key(KeyCode::KeyN, false);
+        assert!(menu.active_hotseat.is_none());
+
+        if let Some(mut camp) = RallyCampaign::from_season_index(
+            &menu.season,
+            0,
+            1,
+            &menu.catalog,
+            &menu.par_times,
+            menu.ai_roster.clone(),
+            menu.active_profile_name(),
+        ) {
+            menu.active_campaign = Some(camp.clone());
+            let camp_m = menu.to_overlay_state().stage_minimap.expect("Active campaign minimap");
+            assert!(camp_m.title.starts_with("SS1 "));
+
+            // Entering Service Park must suppress stage_minimap so gauge + standings never clip.
+            camp.active_service_park = Some(ServiceParkSession::from_damage(
+                camp.title.clone(),
+                0,
+                None,
+                &VehicleDamageState::default(),
+                30,
+                0,
+                0,
+            ));
+            menu.active_campaign = Some(camp);
+            assert!(menu.in_service_park());
+            assert!(
+                menu.to_overlay_state().stage_minimap.is_none(),
+                "Service Park must hide stage_minimap"
+            );
+            menu.active_campaign = None;
+        }
+
+        // Tab 3: School
+        menu.active_tab = MenuTab::School;
+        let school_m = menu.to_overlay_state().stage_minimap.expect("School lesson minimap");
+        assert!(school_m.points_2d.len() >= 2);
+
+        // Tab 4: Garage -> None (reserved for 3D car turntable)
+        menu.active_tab = MenuTab::Garage;
+        assert!(menu.to_overlay_state().stage_minimap.is_none());
+
+        // Tab 5: Controls -> None
+        menu.active_tab = MenuTab::Controls;
+        assert!(menu.to_overlay_state().stage_minimap.is_none());
+
+        // Tab 6: Replays (ghosts.rbz .gho / .rpl)
+        menu.active_tab = MenuTab::Replays;
+        if let Some(idx) = menu.replay_items.iter().position(|it| it.stage_id.is_some()) {
+            menu.selected_replay_row = idx;
+            let rep_m = menu.to_overlay_state().stage_minimap.expect("Replay stage minimap");
+            assert!(rep_m.points_2d.len() >= 2);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

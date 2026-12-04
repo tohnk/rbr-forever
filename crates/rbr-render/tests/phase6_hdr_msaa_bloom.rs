@@ -394,6 +394,7 @@ fn p6_hud_stays_crisp_post_tonemap_unaffected_by_hdr_bloom() {
         hovered_tab: None,
         hovered_row: None,
         panel: None,
+        stage_minimap: None,
     };
     r.set_menu(Some(menu));
 

@@ -5,6 +5,10 @@
 //! - `FUN_0046a530`: chunk `(3, 0x14)` driveline points (`32` bytes each)
 //! - `FUN_0046e300`: chunk `(3, 0x16)` shape collision meshes + object instances
 
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
 use crate::reader::Reader;
 use crate::{FormatError, Result};
 
@@ -120,6 +124,92 @@ impl TrkFile {
     #[must_use]
     pub fn total_length(&self) -> f32 {
         self.driveline.last().map_or(0.0, |p| p.distance)
+    }
+
+    /// Streams chunk headers from a `.trk` file on disk and decodes ONLY chunk `(3, 0x14)`
+    /// (driveline), skipping collision shape meshes via `Seek`.
+    pub fn read_driveline_from_file(path: &Path) -> Result<Vec<TrkDrivelinePoint>> {
+        const MAX_HDR_SIZE: usize = 1024;
+        const MAX_DRIVELINE_PAYLOAD: usize = 16 * 1024 * 1024;
+
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut reader = BufReader::with_capacity(16 * 1024, file);
+        let mut pos: u64 = 0;
+
+        while pos < file_len {
+            if file_len - pos < 4 {
+                return Err(FormatError::UnexpectedEof {
+                    offset: pos as usize,
+                    needed: 4,
+                    available: (file_len - pos) as usize,
+                });
+            }
+            let mut u32_buf = [0u8; 4];
+            reader.read_exact(&mut u32_buf)?;
+            let hdr_size = u32::from_le_bytes(u32_buf) as usize;
+            pos += 4;
+
+            if !(8..=MAX_HDR_SIZE).contains(&hdr_size)
+                || (hdr_size as u64) + 4 > file_len.saturating_sub(pos)
+            {
+                return Err(FormatError::InvalidData {
+                    context: "trk",
+                    detail: format!(
+                        "invalid chunk header size {hdr_size} at offset {:#x}",
+                        pos - 4
+                    ),
+                });
+            }
+
+            let mut pair_buf = [0u8; 8];
+            reader.read_exact(&mut pair_buf)?;
+            let chunk_type = u32::from_le_bytes([
+                pair_buf[0],
+                pair_buf[1],
+                pair_buf[2],
+                pair_buf[3],
+            ]);
+            let chunk_id = u32::from_le_bytes([
+                pair_buf[4],
+                pair_buf[5],
+                pair_buf[6],
+                pair_buf[7],
+            ]);
+            if hdr_size > 8 {
+                reader.seek(SeekFrom::Current((hdr_size - 8) as i64))?;
+            }
+            pos += hdr_size as u64;
+
+            reader.read_exact(&mut u32_buf)?;
+            let payload_size = u32::from_le_bytes(u32_buf) as usize;
+            pos += 4;
+
+            if (payload_size as u64) > file_len.saturating_sub(pos) {
+                return Err(FormatError::UnexpectedEof {
+                    offset: pos as usize,
+                    needed: payload_size,
+                    available: file_len.saturating_sub(pos) as usize,
+                });
+            }
+
+            if chunk_type == 3 && chunk_id == 0x14 {
+                if payload_size > MAX_DRIVELINE_PAYLOAD {
+                    return Err(FormatError::InvalidData {
+                        context: "trk.driveline",
+                        detail: format!("implausible driveline chunk size {payload_size}"),
+                    });
+                }
+                let mut payload = vec![0u8; payload_size];
+                reader.read_exact(&mut payload)?;
+                return parse_driveline_chunk(&payload);
+            }
+
+            reader.seek(SeekFrom::Current(payload_size as i64))?;
+            pos += payload_size as u64;
+        }
+
+        Ok(Vec::new())
     }
 }
 
