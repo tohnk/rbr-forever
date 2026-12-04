@@ -113,82 +113,114 @@ pub struct RallySchoolCurriculum {
     pub lessons: Vec<RallySchoolLesson>,
 }
 
+struct SchoolLessonSpec {
+    code: &'static str,
+    adv: bool,
+    title_key: &'static str,
+    default_title: &'static str,
+    stage_id: u32,
+    surface: &'static str,
+    ghost: Option<&'static str>,
+    setup: &'static str,
+    gold: f32,
+}
+
+// Exact retail 17-lesson stage ID table (`RBR!0x005657f0`, indices `0..=16`), matching
+// `Strings/bstrings.*` (`B1..B6`, `A1..A6`, `A8..A12`) and `ghosts.rbz` (`rse*.gho`).
+// Provenance: rbr_sse_non4gb:0x005694ed, rbr_sse_non4gb:0x005657f0
+const SCHOOL_LESSON_SPECS: [SchoolLessonSpec; 17] = [
+    SchoolLessonSpec { code: "B1", adv: false, title_key: "SU_BASIC_CNTR", default_title: "Basic Control", stage_id: 81, surface: "Gravel", ghost: None, setup: "Physics/school/gravel.lsp", gold: 28.0 },
+    SchoolLessonSpec { code: "B2", adv: false, title_key: "BD_AND_G_CHANGE", default_title: "Moderate Speed Handling", stage_id: 87, surface: "Gravel", ghost: Some("Ghosts/rse1.gho"), setup: "Physics/school/gravel.lsp", gold: 70.0 },
+    SchoolLessonSpec { code: "B3", adv: false, title_key: "BRK_T_GRAVEL", default_title: "Gravel Braking", stage_id: 83, surface: "Gravel", ghost: Some("Ghosts/rse2.gho"), setup: "Physics/school/gravel.lsp", gold: 9.0 },
+    SchoolLessonSpec { code: "B4", adv: false, title_key: "POS_A_GEAR_CHNG", default_title: "Corner Sequencing", stage_id: 82, surface: "Gravel", ghost: Some("Ghosts/rse3.gho"), setup: "Physics/school/gravel.lsp", gold: 25.0 },
+    SchoolLessonSpec { code: "B5", adv: false, title_key: "SPST_TRIAL", default_title: "Basic Graduation Test", stage_id: 80, surface: "Gravel", ghost: Some("Ghosts/rse0.gho"), setup: "Physics/school/gravel.lsp", gold: 90.0 },
+    SchoolLessonSpec { code: "B6", adv: false, title_key: "TAKE_A_RIDE", default_title: "Richard Burns Demo", stage_id: 79, surface: "Gravel", ghost: None, setup: "Physics/school/gravel.lsp", gold: 78.0 },
+    SchoolLessonSpec { code: "A1", adv: true, title_key: "HBT_GRAVEL", default_title: "Gravel Handbrake Turn", stage_id: 78, surface: "Gravel", ghost: Some("Ghosts/rse6.gho"), setup: "Physics/school/gravel.lsp", gold: 17.0 },
+    SchoolLessonSpec { code: "A2", adv: true, title_key: "OVRS1_LFBR", default_title: "Left-Foot Braking", stage_id: 77, surface: "Gravel", ghost: Some("Ghosts/rse7.gho"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
+    SchoolLessonSpec { code: "A3", adv: true, title_key: "OVRS2_LO", default_title: "Lift-Off Oversteer", stage_id: 76, surface: "Gravel", ghost: Some("Ghosts/rse8.gho"), setup: "Physics/school/gravel.lsp", gold: 12.0 },
+    SchoolLessonSpec { code: "A4", adv: true, title_key: "PWRSLIDE", default_title: "Powerslide", stage_id: 84, surface: "Gravel", ghost: Some("Ghosts/rse9.gho"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
+    SchoolLessonSpec { code: "A5", adv: true, title_key: "TAR_B_HANDLING", default_title: "Tarmac Handling", stage_id: 85, surface: "Tarmac", ghost: None, setup: "Physics/school/tarmac.lsp", gold: 22.0 },
+    SchoolLessonSpec { code: "A6", adv: true, title_key: "BRK_T_TARMAC", default_title: "Tarmac Braking", stage_id: 86, surface: "Tarmac", ghost: Some("Ghosts/rse11.gho"), setup: "Physics/school/tarmac.lsp", gold: 9.0 },
+    SchoolLessonSpec { code: "A8", adv: true, title_key: "HBT_TARMAC", default_title: "Tarmac Handbrake Turn", stage_id: 73, surface: "Tarmac", ghost: Some("Ghosts/rse12.gho"), setup: "Physics/school/tarmac.lsp", gold: 13.0 },
+    SchoolLessonSpec { code: "A9", adv: true, title_key: "SFT_SUSP", default_title: "Soft Suspension Feel", stage_id: 88, surface: "Gravel", ghost: Some("Ghosts/rse13.gho"), setup: "Physics/school/sfgravel.lsp", gold: 35.0 },
+    SchoolLessonSpec { code: "A10", adv: true, title_key: "HRD_SUSP", default_title: "Stiff Suspension Feel", stage_id: 89, surface: "Gravel", ghost: None, setup: "Physics/school/tarmac.lsp", gold: 35.0 },
+    SchoolLessonSpec { code: "A11", adv: true, title_key: "SCND_FLICK", default_title: "Scandinavian Flick", stage_id: 75, surface: "Gravel", ghost: Some("Ghosts/rse15.gho"), setup: "Physics/school/gravel.lsp", gold: 11.0 },
+    SchoolLessonSpec { code: "A12", adv: true, title_key: "QUAL_TRIAL", default_title: "Final Rally School Test", stage_id: 74, surface: "Gravel", ghost: Some("Ghosts/rse5.gho"), setup: "Physics/school/gravel.lsp", gold: 80.0 },
+];
+
 impl RallySchoolCurriculum {
-    /// Builds all 17 authentic RBR Rally School lessons using `bstrings.eng` (or fallback copy).
+    /// Builds all 17 authentic RBR Rally School lessons using `Strings/bstrings.*` (or English fallback).
     #[must_use]
     pub fn build(locale: Option<&LocaleStringTable>) -> Self {
-        struct Spec {
-            code: &'static str,
-            adv: bool,
-            title: &'static str,
-            stage_id: u32,
-            surface: &'static str,
-            ghost: Option<&'static str>,
-            setup: &'static str,
-            gold: f32,
-        }
-        // Exact retail 17-lesson stage ID table (`RBR!0x005657f0`, indices `0..=16`), matching
-        // `Strings/bstrings.eng` (`B1..B6`, `A1..A6`, `A8..A12`) and `ghosts.rbz` (`rse*.gho`).
-        // Provenance: rbr_sse_non4gb:0x005694ed, rbr_sse_non4gb:0x005657f0
-        let specs = [
-            Spec { code: "B1", adv: false, title: "Basic Control", stage_id: 81, surface: "Gravel", ghost: None, setup: "Physics/school/gravel.lsp", gold: 28.0 },
-            Spec { code: "B2", adv: false, title: "Moderate Speed Handling", stage_id: 87, surface: "Gravel", ghost: Some("Ghosts/rse1.gho"), setup: "Physics/school/gravel.lsp", gold: 70.0 },
-            Spec { code: "B3", adv: false, title: "Gravel Braking", stage_id: 83, surface: "Gravel", ghost: Some("Ghosts/rse2.gho"), setup: "Physics/school/gravel.lsp", gold: 9.0 },
-            Spec { code: "B4", adv: false, title: "Corner Sequencing", stage_id: 82, surface: "Gravel", ghost: Some("Ghosts/rse3.gho"), setup: "Physics/school/gravel.lsp", gold: 25.0 },
-            Spec { code: "B5", adv: false, title: "Basic Graduation Test", stage_id: 80, surface: "Gravel", ghost: Some("Ghosts/rse0.gho"), setup: "Physics/school/gravel.lsp", gold: 90.0 },
-            Spec { code: "B6", adv: false, title: "Richard Burns Demo", stage_id: 79, surface: "Gravel", ghost: None, setup: "Physics/school/gravel.lsp", gold: 78.0 },
-            Spec { code: "A1", adv: true, title: "Gravel Handbrake Turn", stage_id: 78, surface: "Gravel", ghost: Some("Ghosts/rse6.gho"), setup: "Physics/school/gravel.lsp", gold: 17.0 },
-            Spec { code: "A2", adv: true, title: "Left-Foot Braking", stage_id: 77, surface: "Gravel", ghost: Some("Ghosts/rse7.gho"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
-            Spec { code: "A3", adv: true, title: "Lift-Off Oversteer", stage_id: 76, surface: "Gravel", ghost: Some("Ghosts/rse8.gho"), setup: "Physics/school/gravel.lsp", gold: 12.0 },
-            Spec { code: "A4", adv: true, title: "Powerslide", stage_id: 84, surface: "Gravel", ghost: Some("Ghosts/rse9.gho"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
-            Spec { code: "A5", adv: true, title: "Tarmac Handling", stage_id: 85, surface: "Tarmac", ghost: None, setup: "Physics/school/tarmac.lsp", gold: 22.0 },
-            Spec { code: "A6", adv: true, title: "Tarmac Braking", stage_id: 86, surface: "Tarmac", ghost: Some("Ghosts/rse11.gho"), setup: "Physics/school/tarmac.lsp", gold: 9.0 },
-            Spec { code: "A8", adv: true, title: "Tarmac Handbrake Turn", stage_id: 73, surface: "Tarmac", ghost: Some("Ghosts/rse12.gho"), setup: "Physics/school/tarmac.lsp", gold: 13.0 },
-            Spec { code: "A9", adv: true, title: "Soft Suspension Feel", stage_id: 88, surface: "Gravel", ghost: Some("Ghosts/rse13.gho"), setup: "Physics/school/sfgravel.lsp", gold: 35.0 },
-            Spec { code: "A10", adv: true, title: "Stiff Suspension Feel", stage_id: 89, surface: "Gravel", ghost: None, setup: "Physics/school/tarmac.lsp", gold: 35.0 },
-            Spec { code: "A11", adv: true, title: "Scandinavian Flick", stage_id: 75, surface: "Gravel", ghost: Some("Ghosts/rse15.gho"), setup: "Physics/school/gravel.lsp", gold: 11.0 },
-            Spec { code: "A12", adv: true, title: "Final Rally School Test", stage_id: 74, surface: "Gravel", ghost: Some("Ghosts/rse5.gho"), setup: "Physics/school/gravel.lsp", gold: 80.0 },
-        ];
-
-        let lessons = specs
-            .into_iter()
-            .map(|sp| {
-                let si_key = format!("{}SI", sp.code);
-                let instr_key = format!("{}INSTR", sp.code);
-                let cs_key = format!("{}CS", sp.code);
-                let short_instruction = locale
-                    .and_then(|l| l.get(&si_key))
-                    .unwrap_or(sp.title)
-                    .to_string();
-                let briefing = locale
-                    .and_then(|l| l.get(&instr_key))
-                    .unwrap_or(sp.title)
-                    .to_string();
-                let setup_note = locale
-                    .and_then(|l| l.get(&cs_key))
-                    .unwrap_or("Standard school setup")
-                    .to_string();
-                RallySchoolLesson {
-                    code: sp.code.to_string(),
-                    is_advanced: sp.adv,
-                    title: sp.title.to_string(),
-                    short_instruction,
-                    briefing,
-                    setup_note,
-                    stage_id: sp.stage_id,
-                    surface: sp.surface.to_string(),
-                    ghost_rbz_entry: sp.ghost.map(str::to_string),
-                    school_setup_entry: sp.setup.to_string(),
-                    gold_time_s: sp.gold,
-                    silver_time_s: sp.gold * 1.12,
-                    bronze_time_s: sp.gold * 1.28,
-                    best_time_s: None,
-                    medal: SchoolMedal::None,
-                }
+        let lessons = SCHOOL_LESSON_SPECS
+            .iter()
+            .map(|sp| RallySchoolLesson {
+                code: sp.code.to_string(),
+                is_advanced: sp.adv,
+                title: sp.default_title.to_string(),
+                short_instruction: sp.default_title.to_string(),
+                briefing: sp.default_title.to_string(),
+                setup_note: "Standard school setup".to_string(),
+                stage_id: sp.stage_id,
+                surface: sp.surface.to_string(),
+                ghost_rbz_entry: sp.ghost.map(str::to_string),
+                school_setup_entry: sp.setup.to_string(),
+                gold_time_s: sp.gold,
+                silver_time_s: sp.gold * 1.12,
+                bronze_time_s: sp.gold * 1.28,
+                best_time_s: None,
+                medal: SchoolMedal::None,
             })
             .collect();
+        let mut curriculum = Self { lessons };
+        curriculum.apply_locale(locale);
+        curriculum
+    }
 
-        Self { lessons }
+    /// Re-localizes all 17 Rally School lesson titles, short instructions, briefings, and setup
+    /// notes in-place from `locale` without modifying persisted `best_time_s` or `medal` grades.
+    /// When `use_localized_titles` is `false` (English default) or a key is missing/`"translate"`,
+    /// preserves the canonical English title while still populating `bstrings.*` body copy.
+    pub fn apply_locale(&mut self, locale: Option<&LocaleStringTable>) {
+        self.apply_locale_with_titles(locale, false);
+    }
+
+    /// Re-localizes all 17 lessons in-place; when `localize_titles` is `true`, replaces lesson
+    /// titles using the 17 shipped `bstrings.*` title keys (`SU_BASIC_CNTR`..`QUAL_TRIAL`) as well.
+    pub fn apply_locale_with_titles(
+        &mut self,
+        locale: Option<&LocaleStringTable>,
+        localize_titles: bool,
+    ) {
+        for lesson in &mut self.lessons {
+            let Some(sp) = SCHOOL_LESSON_SPECS.iter().find(|s| s.code == lesson.code) else {
+                continue;
+            };
+            let title = if localize_titles {
+                locale
+                    .and_then(|l| l.get_clean(sp.title_key))
+                    .unwrap_or(sp.default_title)
+            } else {
+                sp.default_title
+            };
+            let si_key = format!("{}SI", sp.code);
+            let instr_key = format!("{}INSTR", sp.code);
+            let cs_key = format!("{}CS", sp.code);
+            let sa_key = format!("{}SA", sp.code);
+            lesson.title = title.to_string();
+            lesson.short_instruction = locale
+                .and_then(|l| l.get_clean(&si_key))
+                .unwrap_or(title)
+                .to_string();
+            lesson.briefing = locale
+                .and_then(|l| l.get_clean(&instr_key))
+                .unwrap_or(title)
+                .to_string();
+            lesson.setup_note = locale
+                .and_then(|l| l.get_clean(&cs_key).or_else(|| l.get_clean(&sa_key)))
+                .unwrap_or("Standard school setup")
+                .to_string();
+        }
     }
 
     pub fn load_progress(&mut self, path: &Path) {

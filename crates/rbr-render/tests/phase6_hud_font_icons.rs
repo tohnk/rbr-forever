@@ -144,8 +144,8 @@ fn p6_sdf_font_atlas_244_glyphs_tabular_digits_and_proportional_truncation() {
     assert_eq!(atlas.pixels.len(), (FONT_ATLAS_SIZE * FONT_ATLAS_SIZE) as usize);
     assert_eq!(
         atlas.glyph_count(),
-        244,
-        "expected exactly 244 baked SDF glyphs (95 ASCII + 96 Latin-1 + 39 CEE + 14 symbols)"
+        347,
+        "expected exactly 347 baked SDF glyphs (95 ASCII + 96 Latin-1 + 42 CEE/Latin-Ext + 18 symbols + 96 Cyrillic)"
     );
 
     // Smooth SDF gradient check: must contain exterior (0), interior (>128), and smooth ramp texels.
@@ -211,9 +211,10 @@ fn p6_sdf_font_atlas_244_glyphs_tabular_digits_and_proportional_truncation() {
         "expected proportional DejaVuSans advances (W={w_adv}, i={i_adv})"
     );
 
-    // Diacritics, typographic punctuation, and arrows must all be baked distinctly (not '?').
+    // Diacritics, Cyrillic (full U+0400..=U+045F), extra European punctuation, and arrows must all
+    // be baked distinctly (never falling back to '?').
     let qmark = atlas.get_exact('?').expect("?");
-    for ch in "ŠČŘŁÁÉÍÓÚÜÖÄÑÇßŐŰĚŮĎŤŇĄĘŚŹŻŃ|—–…°±×÷←↑→↓".chars() {
+    for ch in "ŠČŘŁÁÉÍÓÚÜÖÄÑÇßŐŰĚŮĎŤŇĄĘŚŹŻŃŒœŸ„‚€№|—–…°±×÷←↑→↓АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя".chars() {
         let g = atlas
             .get_exact(ch)
             .unwrap_or_else(|| panic!("missing baked SDF glyph for '{ch}' (U+{:04X})", ch as u32));
@@ -224,11 +225,43 @@ fn p6_sdf_font_atlas_244_glyphs_tabular_digits_and_proportional_truncation() {
         );
         assert!(g.uv0[0].is_finite() && g.uv1[1].is_finite() && g.advance_em > 0.0);
     }
+    for cp in 0x0400u32..=0x045Fu32 {
+        let ch = char::from_u32(cp).unwrap();
+        let g = atlas
+            .get_exact(ch)
+            .unwrap_or_else(|| panic!("missing Cyrillic glyph U+{cp:04X}"));
+        assert!(g.has_quad && g.uv0 != qmark.uv0 && g.advance_em > 0.0);
+    }
 
-    // Proportional truncation invariant across diverse Unicode strings, scales, and narrow budgets.
+    // Verify 100% glyph coverage across all 8 normalized shipped `bstrings.*` tables in `strings.rbz`.
+    let root = game_root_dir();
+    if root.join("strings.rbz").is_file() {
+        for &code in &rbr_formats::locale::LocaleCode::ALL {
+            let tbl = rbr_formats::locale::LocaleStringTable::load_from_game_root(&root, code.ext())
+                .unwrap_or_else(|e| panic!("load bstrings.{}: {e}", code.ext()));
+            for (key, val) in tbl.iter() {
+                for ch in val.chars().chain(val.to_uppercase().chars()) {
+                    if ch.is_whitespace() || ch.is_control() || ch == '?' {
+                        continue;
+                    }
+                    let g = atlas.resolve(ch);
+                    assert_ne!(
+                        g.uv0, qmark.uv0,
+                        "unbaked glyph '{ch}' (U+{:04X}) in bstrings.{} key={key}",
+                        ch as u32,
+                        code.ext()
+                    );
+                }
+            }
+        }
+    }
+
+    // Proportional truncation invariant across diverse Unicode strings (Czech, Polish, German, Cyrillic).
     let samples = [
         "ŠKODA FABIA RS RALLY2 — BARUM RALLY ZLÍN",
         "RAJD POLSKI ŁÓDŹ / ČESKÝ KRUMLOV (24°C)",
+        "SCHNELLRALLYE — FAHRZEUGABSTIMMUNG & ÜBERSTEUERN",
+        "БЫСТРОЕ РАЛЛИ — ШКОЛА РАЛЛИ И ПОВТОРЫ (№1 €99)",
         "WWWWWWWWWWWWWWWWWWWWWWWW",
         "iiiiiiiiiiiiiiiiiiiiiiii",
         "THREE LEFT TIGHTENS BAD DON'T CUT OVER CREST",

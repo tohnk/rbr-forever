@@ -11,7 +11,7 @@ use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKin
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
 use rbr_formats::ini::{IniDoc, InputFilterConfig};
 use rbr_formats::lbs::{LbsDrivelinePoint, LbsFile};
-use rbr_formats::locale::LocaleStringTable;
+use rbr_formats::locale::{LocaleCode, LocaleStringTable};
 use rbr_formats::lsp::LspDocument;
 use rbr_formats::pacenote::{PaceNoteCatalog, VoicePackInfo};
 use rbr_formats::profile::{BindAction, ControlBindings, DriverProfile};
@@ -26,17 +26,18 @@ use rbr_formats::vfs::{
     CarPhysicsIdentity, ContentFingerprint, RbrVfs, list_rbz_entries, read_rbz_entry,
 };
 use rbr_gameplay::{
-    HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageResult,
-    format_stage_time,
+    BannerKind, HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageBanner,
+    StageResult, format_stage_time,
 };
 use rbr_physics::{
     CarPhysicsConfig, FfbSettings, StageCollision, StageSurface, StageSurfaceOutcome,
     SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
-    CarTurntableOverlay, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState,
-    MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone, PostStageResultsOverlay,
-    StageMinimapPreview, TurntableCarKey, TyreKind, menu_hit_test,
+    CarTurntableOverlay, HudBannerDisplay, HudBannerKind, MenuCarItem, MenuDetailLine,
+    MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
+    MenuTone, PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview, TurntableCarKey,
+    TyreKind, UiLocaleLabels, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -48,6 +49,13 @@ use crate::input::{
 /// Default NGP 7.5 `ffbDeadZoneThreshold` (`NGP.dll!0x100646b0`, 8% of max DI torque) enabled
 /// whenever the user sets `FFB CENTER DEADZONE > 0%` without an explicit saved threshold.
 pub const DEFAULT_FFB_DEADZONE_THRESHOLD: f32 = 0.08;
+
+/// Row index of the interactive 8-language `Strings/bstrings.*` selector inside `[5] CONTROLS`.
+pub const CONTROL_ROW_LANGUAGE: usize = 14;
+/// First keybinding row index inside `[5] CONTROLS` (`BindAction::ALL` follows sequentially).
+pub const CONTROL_KEYBIND_ROW_START: usize = 15;
+/// Total interactive rows in `[5] CONTROLS`.
+pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
 /// Distinguishes a Garage setup override (bound to an exact 4-file [`CarPhysicsIdentity`] and
 /// [`StageSurface`]) from an authored mode setup (e.g. Rally School `Physics/school/*.lsp`).
@@ -161,6 +169,7 @@ pub struct LauncherMenu {
     pub hovered_row: Option<(MenuFocusPane, usize)>,
 
     // Shipped Pillar #4 datasets
+    pub locale_code: LocaleCode,
     pub locale: Option<LocaleStringTable>,
     pub season: SeasonData,
     pub par_times: StageParTimes,
@@ -273,7 +282,10 @@ impl LauncherMenu {
     ) -> Self {
         let catalog = GameCatalog::scan(game_root);
         let records = StageRecordBook::load(&saves_dir.join("records.ini"));
-        let locale = LocaleStringTable::load_from_game_root(game_root, "eng").ok();
+        let base_filter = load_rbr_input_filter_baseline(game_root);
+        let (input_filter, ffb_settings, locale_code) =
+            load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
+        let locale = LocaleStringTable::load_from_game_root(game_root, locale_code.ext()).ok();
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
         let par_times = StageParTimes::load_from_misc_rbz(game_root, "Misc/times.ini")
             .unwrap_or_default();
@@ -296,6 +308,9 @@ impl LauncherMenu {
         let pacenote_lead_s = active_prof.pacenote_lead_s;
 
         let mut school = RallySchoolCurriculum::build(locale.as_ref());
+        if locale_code != LocaleCode::Eng {
+            school.apply_locale_with_titles(locale.as_ref(), true);
+        }
         school.load_progress(&saves_dir.join("school.ini"));
 
         let selected_stage = initial_stage
@@ -348,10 +363,6 @@ impl LauncherMenu {
             .position(|c| c.eq_ignore_ascii_case(initial_condition))
             .unwrap_or(0);
 
-        let base_filter = load_rbr_input_filter_baseline(game_root);
-        let (input_filter, ffb_settings) =
-            load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
-
         let mut stages_expecting_explicit_surface = HashSet::new();
         let mut stages_expecting_recorded_bases = Vec::new();
         let mut stages_expecting_classic_snapshots = Vec::new();
@@ -401,6 +412,7 @@ impl LauncherMenu {
             status_message: None,
             hovered_tab: None,
             hovered_row: None,
+            locale_code,
             locale,
             season,
             par_times,
@@ -459,6 +471,248 @@ impl LauncherMenu {
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
         menu
+    }
+
+    /// Looks up a clean localized UI label from the active `Strings/bstrings.<ext>` table,
+    /// returning `english_default` verbatim when English is active or when a key is absent /
+    /// contains a retail `"translate"` placeholder.
+    #[must_use]
+    pub fn tr_ui(&self, key: &str, english_default: &str) -> String {
+        if self.locale_code == LocaleCode::Eng {
+            return english_default.to_string();
+        }
+        self.locale
+            .as_ref()
+            .and_then(|l| l.get_clean(key))
+            .map(|v| {
+                v.trim()
+                    .trim_end_matches(|c: char| c.is_whitespace() || c == ':')
+                    .to_uppercase()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| english_default.to_string())
+    }
+
+    /// Localizes a canonical stage/tyre surface token (`TARMAC`/`GRAVEL`/`SNOW`) via `bstrings.*`.
+    #[must_use]
+    pub fn tr_surface(&self, raw_surface: &str) -> String {
+        let up = raw_surface.trim().to_uppercase();
+        if self.locale_code == LocaleCode::Eng {
+            return up;
+        }
+        match up.as_str() {
+            "TARMAC" => self.tr_ui("TARMAC", "TARMAC"),
+            "SNOW" => self.tr_ui("SNOW", "SNOW"),
+            "GRAVEL" => self.tr_ui("GRAVEL", "GRAVEL"),
+            _ => up,
+        }
+    }
+
+    /// Localizes a [`SchoolMedal`] for UI display while keeping `SchoolMedal::label()` canonical
+    /// ASCII for `school.ini` persistence.
+    #[must_use]
+    pub fn tr_medal(&self, medal: SchoolMedal) -> String {
+        match medal {
+            SchoolMedal::Gold => self.tr_ui("GOLD", "GOLD"),
+            SchoolMedal::Silver => self.tr_ui("SILVER", "SILVER"),
+            SchoolMedal::Bronze => self.tr_ui("BRONZE", "BRONZE"),
+            SchoolMedal::None => "-".to_string(),
+        }
+    }
+
+    /// Localizes a [`BindAction`] display row label using shipped `bstrings.*` control keys.
+    #[must_use]
+    pub fn tr_bind_action(&self, act: BindAction) -> String {
+        if self.locale_code == LocaleCode::Eng {
+            return act.label().to_uppercase();
+        }
+        match act {
+            BindAction::Throttle => self.tr_ui("THROTTLE", act.label()),
+            BindAction::Brake => self.tr_ui("BRAKE", act.label()),
+            BindAction::Handbrake => self.tr_ui("HANDBRAKE", act.label()),
+            BindAction::SteerLeft => format!(
+                "{} {}",
+                self.tr_ui("STEERING", "STEER"),
+                self.tr_ui("LEFT", "LEFT")
+            ),
+            BindAction::SteerRight => format!(
+                "{} {}",
+                self.tr_ui("STEERING", "STEER"),
+                self.tr_ui("RIGHT", "RIGHT")
+            ),
+            BindAction::Clutch => self.tr_ui("CLUTCH", act.label()),
+            BindAction::ShiftUp => self.tr_ui("GEARUP", act.label()),
+            BindAction::ShiftDown => self.tr_ui("GEARDWN", act.label()),
+            BindAction::IgnitionStarter => self.tr_ui("IGNITION", act.label()),
+            BindAction::CycleCamera => self.tr_ui("CH_CAM", act.label()),
+            BindAction::CallForHelp => self.tr_ui("HELPCALL", act.label()),
+            _ => act.label().to_uppercase(),
+        }
+    }
+
+    /// Switches the active UI locale live: reloads `Strings/bstrings.<ext>` (preferring loose
+    /// `<game_root>/Strings/bstrings.<ext>` overrides), updates Rally School lesson copy in-place
+    /// without touching earned medals or best times, clears the stage minimap label cache, and
+    /// persists `[UI] language = <ext>` to `controls.ini`.
+    pub fn set_locale(&mut self, code: LocaleCode) {
+        self.locale_code = code;
+        self.locale = LocaleStringTable::load_from_game_root(&self.game_root, code.ext()).ok();
+        self.school
+            .apply_locale_with_titles(self.locale.as_ref(), code != LocaleCode::Eng);
+        self.stage_preview_cache.borrow_mut().entries.clear();
+        let _ = save_controls(
+            &self.saves_dir.join("controls.ini"),
+            &self.input_filter,
+            &self.ffb_settings,
+            self.locale_code,
+        );
+    }
+
+    /// Builds the live [`UiLocaleLabels`] chrome table consumed by `rbr_render::Renderer::set_ui_locale`.
+    #[must_use]
+    pub fn build_ui_locale_labels(&self) -> UiLocaleLabels {
+        if self.locale_code == LocaleCode::Eng {
+            return UiLocaleLabels::default();
+        }
+        let stage = self.tr_ui("STAGE", "STAGE");
+        let cars = self.tr_ui("CARS", "CARS");
+        let cond = self.tr_ui("WEATHER", "COND");
+        let ghost = self.tr_ui("GHOSTCARS", "GHOST");
+        let on = self.tr_ui("ON", "ON");
+        let off = self.tr_ui("OFF", "OFF");
+        let sp = self.tr_ui("SP", "SERVICE");
+        UiLocaleLabels {
+            tabs: [
+                format!("[1] {}", self.tr_ui("QUICK_RALLY", "SINGLE STAGE")),
+                format!("[2] {} / {sp}", self.tr_ui("RALLY_SEASON", "RALLY")),
+                format!("[3] {}", self.tr_ui("RALLY_SCHOOL", "RALLY SCHOOL")),
+                format!("[4] {}", self.tr_ui("CAR_TUNE", "GARAGE")),
+                format!("[5] {}", self.tr_ui("INPUT", "CONTROLS")),
+                format!("[6] {}", self.tr_ui("REPLAYS", "REPLAYS")),
+            ],
+            header_title: "RBR NATIVE // RALLY SIMULATOR".to_string(),
+            stages_suffix: stage.clone(),
+            cars_suffix: cars.clone(),
+            stages_col_title: format!("{stage} (CLASSIC + BTB)"),
+            cars_col_title: format!("{cars} (NGP 7.5)"),
+            stage_prefix: stage,
+            car_prefix: cars,
+            cond_prefix: cond,
+            ghost_prefix: ghost,
+            on_label: on,
+            off_label: off,
+            drive_label: self.tr_ui("PC_L_PLAY", "DRIVE"),
+            watch_pb_label: self.tr_ui("VIEWREPLAY", "WATCH PB"),
+            countdown_label: "COUNTDOWN".to_string(),
+            switch_tab_label: "TABS".to_string(),
+            nav_single_stage: UiLocaleLabels::default().nav_single_stage,
+            nav_panel: UiLocaleLabels::default().nav_panel,
+            pause_header: self.tr_ui("PAUSED", "STAGE PAUSED"),
+            pause_hint: format!(
+                "[UP/DN]   [ENTER] {}   [ESC] {}",
+                self.tr_ui("CONTINUE", "CONFIRM"),
+                self.tr_ui("RESUME", "RESUME")
+            ),
+            results_splits_header: self.tr_ui("SPLT_TMS", "SECTOR SPLITS & TELEMETRY"),
+            results_row_labels: [
+                self.tr_ui("SPLIT_1", "SPLIT 1"),
+                self.tr_ui("SPLIT_2", "SPLIT 2"),
+                self.tr_ui("TIME", "RAW STAGE TIME"),
+                self.tr_ui("PENALTY", "PENALTIES"),
+                self.tr_ui("TOTAL_T", "TOTAL TIME"),
+                self.tr_ui("GSPEED", "PEAK SPEED"),
+            ],
+            results_bulletins_header: self.tr_ui("RALLY_RESULTS", "RALLY RADIO BULLETINS"),
+            cfh_label: self.tr_ui("HELPCALL", "CALL FOR HELP"),
+            off_track_prefix: self.tr_ui("WRONGWAY", "OFF TRACK"),
+            press_label: "PRESS".to_string(),
+            lights_label: "LIGHTS".to_string(),
+        }
+    }
+
+    /// Builds localized labels for the interactive Replay Theater bottom bar (`#33`/`#34` contract).
+    #[must_use]
+    pub fn build_replay_theater_labels(&self) -> ReplayTheaterLabels {
+        if self.locale_code == LocaleCode::Eng {
+            return ReplayTheaterLabels::default();
+        }
+        ReplayTheaterLabels {
+            play: self.tr_ui("PC_L_PLAY", "PLAY"),
+            pause: self.tr_ui("PAUSE", "PAUSE"),
+            clean_hide: format!("{} [U]", self.tr_ui("HIDE_INFO", "CLEAN")),
+            clean_show: "SHOW UI [U]".to_string(),
+            camera_prefix: self.tr_ui("CAMERA", "CAM"),
+            split1_tag: "S1".to_string(),
+            split2_tag: "S2".to_string(),
+        }
+    }
+
+    /// Builds the 6 Pause Menu action labels for the active locale while keeping dynamic CFH penalty.
+    #[must_use]
+    pub fn build_pause_menu_items(&self, cfh_penalty_s: f32) -> Vec<String> {
+        vec![
+            self.tr_ui("RESUME", "RESUME STAGE"),
+            self.tr_ui("RESTART", "RESTART STAGE"),
+            format!("{} (+{cfh_penalty_s:.0}S)", self.tr_ui("HELPCALL", "CALL FOR HELP")),
+            self.tr_ui("INPUT", "CONTROLS & KEYBINDINGS"),
+            self.tr_ui("EXIT2MM", "STAGE & CAR LAUNCHER"),
+            self.tr_ui("RETIRE", "RETIRE / QUIT"),
+        ]
+    }
+
+    /// Localizes a [`StageBanner`] emitted by `rbr-gameplay` without coupling `StageSession` to UI locale.
+    #[must_use]
+    pub fn localize_stage_banner(&self, b: &StageBanner) -> HudBannerDisplay {
+        let kind = match b.kind {
+            BannerKind::Countdown => HudBannerKind::Countdown,
+            BannerKind::Go => HudBannerKind::Go,
+            BannerKind::Split => HudBannerKind::Split,
+            BannerKind::Finish => HudBannerKind::Finish,
+            BannerKind::Warning => HudBannerKind::Warning,
+        };
+        if self.locale_code == LocaleCode::Eng {
+            return HudBannerDisplay {
+                title: b.title.clone(),
+                subtitle: b.subtitle.clone(),
+                kind,
+            };
+        }
+        let title_up = b.title.trim().to_uppercase();
+        let title = if title_up == "FALSE START!" || title_up.contains("FALSE START") {
+            self.tr_ui("FSTART", &b.title)
+        } else if title_up == "SPLIT 1" {
+            self.tr_ui("SPLIT_1", &b.title)
+        } else if title_up == "SPLIT 2" {
+            self.tr_ui("SPLIT_2", &b.title)
+        } else if title_up == "STAGE FINISH" {
+            self.tr_ui("RSM_FINISH", &b.title)
+        } else if title_up == "GO!" {
+            self.tr_ui("RSM_START", &b.title)
+        } else if title_up == "CALL FOR HELP" {
+            self.tr_ui("HELPCALL", &b.title)
+        } else if title_up == "WRONG WAY" {
+            self.tr_ui("WRONGWAY", &b.title)
+        } else {
+            b.title.clone()
+        };
+        HudBannerDisplay {
+            title,
+            subtitle: b.subtitle.clone(),
+            kind,
+        }
+    }
+
+    /// Returns the localized `"REPLAY PAUSED"` center banner title (`"REPLAY PAUSED"` in English).
+    #[must_use]
+    pub fn replay_paused_banner_title(&self) -> String {
+        if self.locale_code == LocaleCode::Eng {
+            return "REPLAY PAUSED".to_string();
+        }
+        format!(
+            "{} {}",
+            self.tr_ui("REPLAY", "REPLAY"),
+            self.tr_ui("PAUSED", "PAUSED")
+        )
     }
 
     /// Synchronizes Garage `.lsp` setup and `r_*.lsp` ranges to the currently selected car & stage surface.
@@ -1480,7 +1734,7 @@ impl LauncherMenu {
             if is_reserved_rebind_key(code) || parse_key_code(&key_name).is_none() {
                 self.status_message = Some(format!(
                     "CANNOT BIND '{}' - PRESS ANOTHER KEY (ESC TO CANCEL)",
-                    key_name.to_ascii_uppercase()
+                    key_name.to_uppercase()
                 ));
                 return MenuCommand::None;
             }
@@ -2341,7 +2595,7 @@ impl LauncherMenu {
     }
 
     fn handle_controls_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
-        let control_rows = 14 + BindAction::ALL.len();
+        let control_rows = CONTROLS_ROW_COUNT;
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
                 self.selected_control_row = self.selected_control_row.saturating_sub(1);
@@ -2417,7 +2671,7 @@ impl LauncherMenu {
                             self.save_active_profile();
                             self.status_message = Some(format!(
                                 "CO-DRIVER VOICE: {}",
-                                self.active_voice_pack_id().to_ascii_uppercase()
+                                self.active_voice_pack_id().to_uppercase()
                             ));
                         }
                     }
@@ -2432,7 +2686,7 @@ impl LauncherMenu {
                             self.save_active_profile();
                             self.status_message = Some(format!(
                                 "PACENOTE STYLE: {}",
-                                self.active_pacenote_style().to_ascii_uppercase()
+                                self.active_pacenote_style().to_uppercase()
                             ));
                         }
                     }
@@ -2462,7 +2716,7 @@ impl LauncherMenu {
                                 self.pacenote_lead_s = p.pacenote_lead_s;
                                 self.status_message = Some(format!(
                                     "ACTIVE PROFILE: {}{}",
-                                    p.name.to_ascii_uppercase(),
+                                    p.name.to_uppercase(),
                                     if p.mulligatawny_unlocked {
                                         " [MULLIGATAWNY ALL-UNLOCKED]"
                                     } else {
@@ -2472,13 +2726,27 @@ impl LauncherMenu {
                             }
                         }
                     }
+                    CONTROL_ROW_LANGUAGE => {
+                        let next = if dir > 0.0 {
+                            self.locale_code.next()
+                        } else {
+                            self.locale_code.prev()
+                        };
+                        self.set_locale(next);
+                        self.status_message = Some(format!(
+                            "{}: {} ({})",
+                            self.tr_ui("LANGUAGE", "UI LANGUAGE"),
+                            next.native_label(),
+                            next.ext().to_ascii_uppercase()
+                        ));
+                    }
                     _ => return MenuCommand::None,
                 }
                 return self.apply_controls_cmd();
             }
             KeyCode::KeyF => {
                 let path = self.saves_dir.join("controls.ini");
-                let r1 = save_controls(&path, &self.input_filter, &self.ffb_settings);
+                let r1 = save_controls(&path, &self.input_filter, &self.ffb_settings, self.locale_code);
                 let r2 = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
                 self.save_active_profile();
                 match (r1, r2) {
@@ -2496,10 +2764,12 @@ impl LauncherMenu {
                 self.ffb_settings = FfbSettings::default();
                 self.bindings = ControlBindings::default();
                 self.pacenote_lead_s = 2.5;
+                // Preserve active UI language across controls/FFB defaults reset.
                 let _ = save_controls(
                     &self.saves_dir.join("controls.ini"),
                     &self.input_filter,
                     &self.ffb_settings,
+                    self.locale_code,
                 );
                 let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
                 self.save_active_profile();
@@ -2508,15 +2778,31 @@ impl LauncherMenu {
                 return self.apply_controls_cmd();
             }
             KeyCode::Enter | KeyCode::Space => {
-                if self.selected_control_row >= 14 {
-                    if let Some(&act) = BindAction::ALL.get(self.selected_control_row - 14) {
+                if self.selected_control_row >= CONTROL_KEYBIND_ROW_START {
+                    if let Some(&act) =
+                        BindAction::ALL.get(self.selected_control_row - CONTROL_KEYBIND_ROW_START)
+                    {
                         self.awaiting_rebind = Some(act);
                         self.status_message = Some(format!(
-                            "PRESS NEW KEY FOR {} (ESC TO CANCEL)",
-                            act.label()
+                            "{} ({})",
+                            self.tr_ui(
+                                "PRESSNBUT",
+                                &format!("PRESS NEW KEY FOR {}", act.label())
+                            ),
+                            self.tr_ui("PC_NEWBUTTON_ESC", "ESC TO CANCEL")
                         ));
                         return MenuCommand::None;
                     }
+                } else if self.selected_control_row == CONTROL_ROW_LANGUAGE {
+                    let next = self.locale_code.next();
+                    self.set_locale(next);
+                    self.status_message = Some(format!(
+                        "{}: {} ({})",
+                        self.tr_ui("LANGUAGE", "UI LANGUAGE"),
+                        next.native_label(),
+                        next.ext().to_ascii_uppercase()
+                    ));
+                    return self.apply_controls_cmd();
                 } else if self.selected_control_row == 9 {
                     self.ffb_settings.invert = !self.ffb_settings.invert;
                     self.status_message = Some(format!(
@@ -2742,7 +3028,7 @@ impl LauncherMenu {
                 };
                 MenuStageItem {
                     name: s.display_name.clone(),
-                    surface: s.surface_hint.clone(),
+                    surface: self.tr_surface(&s.surface_hint),
                     length_text,
                     is_btb: s.kind == StageFormatKind::BtbRx,
                     pb_text,
@@ -2779,7 +3065,7 @@ impl LauncherMenu {
             selected_stage: self.selected_stage,
             selected_car: self.selected_car,
             focus: self.focus,
-            condition_label: self.current_condition().to_ascii_uppercase(),
+            condition_label: self.current_condition().to_uppercase(),
             countdown_enabled: self.countdown_enabled,
             ghost_enabled: self.ghost_enabled,
             has_pb_replay: self.pb_replay_for_selected_stage().is_some(),
@@ -2818,7 +3104,7 @@ impl LauncherMenu {
                 sgc_path: car.sgc_rel_path.clone(),
                 tyre,
             },
-            car.display_name.to_ascii_uppercase(),
+            car.display_name.to_uppercase(),
         ))
     }
 
@@ -2868,13 +3154,13 @@ impl LauncherMenu {
     fn car_preview_for_active_tab(&self) -> Option<CarTurntableOverlay> {
         let (key, car_name) = self.desired_turntable_car()?;
         let tyre_label = match key.tyre {
-            TyreKind::Tarmac => "TARMAC",
-            TyreKind::Gravel => "GRAVEL",
-            TyreKind::Snow => "SNOW",
+            TyreKind::Tarmac => self.tr_surface("TARMAC"),
+            TyreKind::Gravel => self.tr_surface("GRAVEL"),
+            TyreKind::Snow => self.tr_surface("SNOW"),
         };
         Some(CarTurntableOverlay {
             car_name,
-            tyre_label: tyre_label.to_string(),
+            tyre_label,
             headlights_on: self.preview_headlights,
             loading: self.preview_loading,
             has_model: self.preview_has_model,
@@ -2897,11 +3183,11 @@ impl LauncherMenu {
             MenuTab::SingleStage => {
                 let st = self.current_stage()?;
                 let title = if st.kind == StageFormatKind::BtbRx {
-                    format!("{} [BTB]", st.display_name.to_ascii_uppercase())
+                    format!("{} [BTB]", st.display_name.to_uppercase())
                 } else {
-                    st.display_name.to_ascii_uppercase()
+                    st.display_name.to_uppercase()
                 };
-                Some((st.spec.clone(), title, st.surface_hint.clone()))
+                Some((st.spec.clone(), title, self.tr_surface(&st.surface_hint)))
             }
             MenuTab::Rally => {
                 if self.in_service_park() {
@@ -2913,8 +3199,8 @@ impl LauncherMenu {
                         .map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
                     return Some((
                         hs.stage_spec.clone(),
-                        hs.stage_name.to_ascii_uppercase(),
-                        surface,
+                        hs.stage_name.to_uppercase(),
+                        self.tr_surface(&surface),
                     ));
                 }
                 let active_name = self.active_profile_name();
@@ -2929,9 +3215,9 @@ impl LauncherMenu {
                     let title = format!(
                         "SS{} {}",
                         st.stage_index + 1,
-                        st.stage_name.to_ascii_uppercase()
+                        st.stage_name.to_uppercase()
                     );
-                    return Some((spec, title, surface));
+                    return Some((spec, title, self.tr_surface(&surface)));
                 }
                 let r = self.season.rallies.get(self.selected_rally_idx)?;
                 let tier_stages = r.stages_for_tier(self.season_tier);
@@ -2943,13 +3229,13 @@ impl LauncherMenu {
                     |s| s.display_name.clone(),
                 );
                 let surface = cat.map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
-                Some((spec, format!("SS1 {}", name.to_ascii_uppercase()), surface))
+                Some((spec, format!("SS1 {}", name.to_uppercase()), self.tr_surface(&surface)))
             }
             MenuTab::School => {
                 let l = self.school.lessons.get(self.selected_lesson)?;
                 let spec = self.stage_spec_for_id(l.stage_id);
-                let title = format!("{} {}", l.code, l.title.to_ascii_uppercase());
-                Some((spec, title, l.surface.to_ascii_uppercase()))
+                let title = format!("{} {}", l.code, l.title.to_uppercase());
+                Some((spec, title, self.tr_surface(&l.surface)))
             }
             MenuTab::Replays => {
                 let it = self.replay_items.get(self.selected_replay_row)?;
@@ -2962,9 +3248,9 @@ impl LauncherMenu {
                 let cat = self.catalog_stage_for_spec(&spec);
                 let title = cat
                     .map_or_else(|| it.title.clone(), |s| s.display_name.clone())
-                    .to_ascii_uppercase();
+                    .to_uppercase();
                 let surface = cat.map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
-                Some((spec, title, surface))
+                Some((spec, title, self.tr_surface(&surface)))
             }
             MenuTab::Garage | MenuTab::Controls => None,
         }
@@ -3058,7 +3344,7 @@ impl LauncherMenu {
                 self.selected_setup_row != prev
             }
             MenuTab::Controls => {
-                let row_count = 14 + BindAction::ALL.len();
+                let row_count = CONTROLS_ROW_COUNT;
                 let prev = self.selected_control_row;
                 self.selected_control_row = clamp_step(prev, row_count);
                 self.selected_control_row != prev
@@ -3172,12 +3458,13 @@ impl LauncherMenu {
                         }
                     }
                     MenuTab::Controls => {
-                        let max_row = 14 + BindAction::ALL.len() - 1;
+                        let max_row = CONTROLS_ROW_COUNT - 1;
                         let already = self.selected_control_row == idx;
                         self.selected_control_row = idx.min(max_row);
-                        if self.selected_control_row >= 14 {
+                        if self.selected_control_row >= CONTROL_KEYBIND_ROW_START {
                             self.handle_controls_key(KeyCode::Enter, can_resume)
-                        } else if already || matches!(self.selected_control_row, 9..=13) {
+                        } else if already || matches!(self.selected_control_row, 9..=CONTROL_ROW_LANGUAGE)
+                        {
                             self.handle_controls_key(KeyCode::ArrowRight, can_resume)
                         } else {
                             MenuCommand::None
@@ -3218,12 +3505,12 @@ impl LauncherMenu {
 
         match self.active_run_mode {
             ActiveRunMode::RallyCampaign => {
-                title = "STAGE COMPLETE // CHAMPIONSHIP".to_string();
-                standings_title = "OVERALL RALLY STANDINGS".to_string();
+                title = self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // CHAMPIONSHIP");
+                standings_title = self.tr_ui("OVERALLSTAND", "OVERALL RALLY STANDINGS");
                 if let Some(camp) = &self.active_campaign {
                     for (rank, st) in camp.standings.iter().take(7).enumerate() {
                         let right = if st.retired {
-                            "DNF".to_string()
+                            self.tr_ui("DNF_ABREV", "DNF")
                         } else {
                             format_stage_time(st.total_time_s)
                         };
@@ -3235,7 +3522,7 @@ impl LauncherMenu {
                             MenuTone::Normal
                         };
                         standings_rows.push((
-                            format!("{:2}. {}", rank + 1, st.driver_name.to_ascii_uppercase()),
+                            format!("{:2}. {}", rank + 1, st.driver_name.to_uppercase()),
                             right,
                             tone,
                         ));
@@ -3246,8 +3533,8 @@ impl LauncherMenu {
                 }
             }
             ActiveRunMode::Hotseat => {
-                title = "STAGE COMPLETE // HOTSEAT & RBC".to_string();
-                standings_title = "HOTSEAT / RBC LEADERBOARD".to_string();
+                title = self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // HOTSEAT & RBC");
+                standings_title = self.tr_ui("OVERALLSTAND", "HOTSEAT / RBC LEADERBOARD");
                 if let Some(hs) = &self.active_hotseat {
                     for (rank, d) in hs.sorted_standings().iter().take(6).enumerate() {
                         let right = d
@@ -3261,7 +3548,7 @@ impl LauncherMenu {
                             MenuTone::Muted
                         };
                         standings_rows.push((
-                            format!("{:2}. {}", rank + 1, d.name.to_ascii_uppercase()),
+                            format!("{:2}. {}", rank + 1, d.name.to_uppercase()),
                             right,
                             tone,
                         ));
@@ -3271,53 +3558,61 @@ impl LauncherMenu {
             ActiveRunMode::RallySchool { lesson_idx } => {
                 title = match &self.last_school_outcome {
                     Some(SchoolAttemptOutcome::Failed(_)) => {
-                        "RALLY SCHOOL EVALUATION // FAILED".to_string()
+                        if self.locale_code == LocaleCode::Eng {
+                            "RALLY SCHOOL EVALUATION // FAILED".to_string()
+                        } else {
+                            format!(
+                                "{} // {}",
+                                self.tr_ui("PERF_EVAL", "RALLY SCHOOL EVALUATION"),
+                                self.tr_ui("LESFAIL", "FAILED")
+                            )
+                        }
                     }
-                    _ => "RALLY SCHOOL EVALUATION".to_string(),
+                    _ => self.tr_ui("PERF_EVAL", "RALLY SCHOOL EVALUATION"),
                 };
-                standings_title = "LESSON TARGETS & MEDALS".to_string();
+                standings_title = self.tr_ui("RALLY_SCHOOL", "LESSON TARGETS & MEDALS");
                 if let Some(l) = self.school.lessons.get(lesson_idx) {
                     standings_rows.push((
-                        "GOLD MEDAL TARGET".to_string(),
+                        self.tr_ui("GOLD", "GOLD MEDAL TARGET"),
                         format_stage_time(l.gold_time_s),
                         MenuTone::Heading,
                     ));
                     standings_rows.push((
-                        "SILVER MEDAL TARGET".to_string(),
+                        self.tr_ui("SILVER", "SILVER MEDAL TARGET"),
                         format_stage_time(l.silver_time_s),
                         MenuTone::Accent,
                     ));
                     standings_rows.push((
-                        "BRONZE MEDAL TARGET".to_string(),
+                        self.tr_ui("BRONZE", "BRONZE MEDAL TARGET"),
                         format_stage_time(l.bronze_time_s),
                         MenuTone::Warning,
                     ));
                     match &self.last_school_outcome {
                         Some(SchoolAttemptOutcome::Failed(_)) => {
                             standings_rows.push((
-                                "ATTEMPT RESULT".to_string(),
-                                "FAILED".to_string(),
+                                self.tr_ui("PERF_EVAL", "ATTEMPT RESULT"),
+                                self.tr_ui("LESFAIL", "FAILED"),
                                 MenuTone::Danger,
                             ));
                         }
                         Some(SchoolAttemptOutcome::Medal(SchoolMedal::None)) => {
                             standings_rows.push((
-                                "ATTEMPT RESULT".to_string(),
-                                "NO MEDAL".to_string(),
+                                self.tr_ui("PERF_EVAL", "ATTEMPT RESULT"),
+                                self.tr_ui("NONE", "NO MEDAL"),
                                 MenuTone::Warning,
                             ));
                         }
                         Some(SchoolAttemptOutcome::Medal(m)) => {
                             standings_rows.push((
-                                "YOUR AWARDED MEDAL".to_string(),
-                                m.label().to_string(),
+                                self.tr_ui("LESPASS", "YOUR AWARDED MEDAL"),
+                                self.tr_medal(*m),
                                 MenuTone::Good,
                             ));
                         }
                         None => {
                             standings_rows.push((
-                                "YOUR AWARDED MEDAL".to_string(),
-                                l.medal.label().to_string(),
+                                self.tr_ui("LESPASS", "YOUR AWARDED MEDAL"),
+                                self.tr_medal(l.medal),
                                 MenuTone::Good,
                             ));
                         }
@@ -3325,20 +3620,20 @@ impl LauncherMenu {
                 }
             }
             ActiveRunMode::SingleStage => {
-                title = "STAGE COMPLETE // TIMING SHEET".to_string();
-                standings_title = "STAGE BENCHMARKS".to_string();
+                title = self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // TIMING SHEET");
+                standings_title = self.tr_ui("OVERALLSTAND", "STAGE BENCHMARKS");
                 let stage_id = parse_track_id_from_spec(stage_spec);
                 let driver_label = launching_profile_name
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| self.active_profile_name());
                 standings_rows.push((
-                    format!("1. {}", driver_label.to_ascii_uppercase()),
+                    format!("1. {}", driver_label.to_uppercase()),
                     format_stage_time(res.total_time_s),
                     MenuTone::Heading,
                 ));
                 if let Some(pb) = self.records.get(stage_spec) {
                     standings_rows.push((
-                        "PERSONAL BEST".to_string(),
+                        self.tr_ui("PERSONALBEST", "PERSONAL BEST"),
                         format_stage_time(pb.best_time_s),
                         MenuTone::Good,
                     ));
@@ -3384,7 +3679,7 @@ impl LauncherMenu {
 
         PostStageResultsOverlay {
             title,
-            stage_name: stage_name.to_ascii_uppercase(),
+            stage_name: stage_name.to_uppercase(),
             raw_time: format_stage_time(res.raw_time_s),
             penalties: if res.penalties_s > 0.0 {
                 format!("+{:.1}S", res.penalties_s)
@@ -3402,7 +3697,16 @@ impl LauncherMenu {
             standings_title,
             standings_rows,
             bulletins,
-            footer_hint: "[ENTER] CONTINUE TO MENU   [R] RESTART STAGE   [ESC] PAUSE".to_string(),
+            footer_hint: if self.locale_code == LocaleCode::Eng {
+                "[ENTER] CONTINUE TO MENU   [R] RESTART STAGE   [ESC] PAUSE".to_string()
+            } else {
+                format!(
+                    "[ENTER] {}   [R] {}   [ESC] {}",
+                    self.tr_ui("CONTINUE", "CONTINUE"),
+                    self.tr_ui("RESTART", "RESTART"),
+                    self.tr_ui("PAUSED", "PAUSE")
+                )
+            },
         }
     }
 
@@ -3424,7 +3728,7 @@ impl LauncherMenu {
                         ("WAIT", MenuTone::Muted)
                     };
                     MenuPanelRow {
-                        label: d.name.to_ascii_uppercase(),
+                        label: d.name.to_uppercase(),
                         value_text: d
                             .last_stage_time_s
                             .map_or_else(|| "--:--.--".to_string(), format_stage_time),
@@ -3438,27 +3742,27 @@ impl LauncherMenu {
 
             let mut right_lines = vec![
                 MenuDetailLine {
-                    left: format!("STAGE: {}", hs.stage_name.to_ascii_uppercase()),
-                    right: hs.condition.to_ascii_uppercase(),
+                    left: format!("{}: {}", self.tr_ui("STAGE", "STAGE"), hs.stage_name.to_uppercase()),
+                    right: hs.condition.to_uppercase(),
                     tone: MenuTone::Heading,
                 },
                 MenuDetailLine {
                     left: if hs.round_complete {
-                        "FINAL STANDINGS".to_string()
+                        self.tr_ui("OVERALLSTAND", "FINAL STANDINGS")
                     } else {
-                        format!("CURRENT TURN: {}", hs.active_driver_name().to_ascii_uppercase())
+                        format!("CURRENT TURN: {}", hs.active_driver_name().to_uppercase())
                     },
                     right: if hs.rbc_target_s.is_some() {
-                        "RB CHALLENGE".to_string()
+                        self.tr_ui("RB_CHALLENGE", "RB CHALLENGE")
                     } else {
-                        "HOTSEAT".to_string()
+                        self.tr_ui("HOT_STAGE", "HOTSEAT")
                     },
                     tone: MenuTone::Accent,
                 },
             ];
             for (rank, d) in hs.sorted_standings().iter().enumerate() {
                 right_lines.push(MenuDetailLine {
-                    left: format!("{}. {}", rank + 1, d.name.to_ascii_uppercase()),
+                    left: format!("{}. {}", rank + 1, d.name.to_uppercase()),
                     right: d
                         .last_stage_time_s
                         .map_or_else(|| "WAITING".to_string(), format_stage_time),
@@ -3474,20 +3778,20 @@ impl LauncherMenu {
 
             return MenuPanelView {
                 header_right: if hs.rbc_target_s.is_some() {
-                    "RICHARD BURNS CHALLENGE (RBCTIMES.INI)".to_string()
+                    self.tr_ui("RB_CHALLENGE", "RICHARD BURNS CHALLENGE (RBCTIMES.INI)")
                 } else {
                     format!("LOCAL HOTSEAT // {} DRIVERS", hs.drivers.len())
                 },
                 left_title: "HOTSEAT / RBC TURN ORDER".to_string(),
                 left_rows,
                 selected_row: hs.active_driver_idx,
-                right_title: "STANDINGS & TARGET TIMES".to_string(),
+                right_title: self.tr_ui("OVERALLSTAND", "STANDINGS & TARGET TIMES"),
                 right_lines,
                 right_gauge: None,
                 footer_summary: format!(
                     "STAGE: {}  |  DRIVER: {}  |  STATUS: {}",
-                    hs.stage_name.to_ascii_uppercase(),
-                    hs.active_driver_name().to_ascii_uppercase(),
+                    hs.stage_name.to_uppercase(),
+                    hs.active_driver_name().to_uppercase(),
                     if hs.round_complete { "COMPLETE" } else { "READY" }
                 ),
                 footer_actions: if hs.round_complete {
@@ -3495,7 +3799,7 @@ impl LauncherMenu {
                 } else {
                     format!(
                         "[ENTER] DRIVE AS {}   [N] CANCEL HOTSEAT",
-                        hs.active_driver_name().to_ascii_uppercase()
+                        hs.active_driver_name().to_uppercase()
                     )
                 },
             };
@@ -3531,7 +3835,7 @@ impl LauncherMenu {
                 sp.items
                     .iter()
                     .map(|it| MenuPanelRow {
-                        label: it.part_name.to_ascii_uppercase(),
+                        label: it.part_name.to_uppercase(),
                         value_text: format!("{:.0}% | {:.0}S", it.damage_01 * 100.0, it.repair_time_s),
                         badge: None,
                         badge_tone: if it.damage_01 > 0.6 {
@@ -3547,26 +3851,26 @@ impl LauncherMenu {
 
             let mut right_lines = vec![
                 MenuDetailLine {
-                    left: format!("RALLY: {}", camp.title.to_ascii_uppercase()),
+                    left: format!("RALLY: {}", camp.title.to_uppercase()),
                     right: format!("P{} OVERALL", camp.player_position()),
                     tone: MenuTone::Heading,
                 },
                 MenuDetailLine {
-                    left: "ALLOWED SERVICE TIME".to_string(),
+                    left: self.tr_ui("SP_ALLOW", "ALLOWED SERVICE TIME"),
                     right: format!("{} MIN", sp.allowed_minutes),
                     tone: MenuTone::Normal,
                 },
                 MenuDetailLine {
-                    left: "SELECTED WORKLOAD".to_string(),
+                    left: self.tr_ui("SP_ESTIM", "SELECTED WORKLOAD"),
                     right: format!("{:.1} MIN ({:.0}S)", used_s / 60.0, used_s),
                     tone: gauge_tone,
                 },
                 MenuDetailLine {
-                    left: "OVERTIME PENALTY (10S/MIN)".to_string(),
+                    left: self.tr_ui("SP_PEN", "OVERTIME PENALTY (10S/MIN)"),
                     right: if penalty_s > 0.0 {
                         format!("+{penalty_s:.0}S")
                     } else {
-                        "NONE".to_string()
+                        self.tr_ui("NONE", "NONE")
                     },
                     tone: if penalty_s > 0.0 {
                         MenuTone::Danger
@@ -3582,7 +3886,7 @@ impl LauncherMenu {
             ];
             for (rank, st) in camp.standings.iter().take(6).enumerate() {
                 right_lines.push(MenuDetailLine {
-                    left: format!("{}. {}", rank + 1, st.driver_name.to_ascii_uppercase()),
+                    left: format!("{}. {}", rank + 1, st.driver_name.to_uppercase()),
                     right: format_stage_time(st.total_time_s),
                     tone: if st.is_player {
                         MenuTone::Heading
@@ -3592,18 +3896,19 @@ impl LauncherMenu {
                 });
             }
 
+            let sp_title = self.tr_ui("SP", "SERVICE PARK");
             let joblist_title = self
                 .locale
                 .as_ref()
-                .and_then(|l| l.get("SERV_JOBLIST"))
+                .and_then(|l| l.get_clean("SERV_JOBLIST"))
                 .unwrap_or("JOB LIST")
-                .to_ascii_uppercase();
+                .to_uppercase();
             return MenuPanelView {
-                header_right: format!("SERVICE PARK // {} MIN WINDOW", sp.allowed_minutes),
-                left_title: format!("SERVICE PARK {joblist_title} (SPACE TO TOGGLE)"),
+                header_right: format!("{sp_title} // {} MIN", sp.allowed_minutes),
+                left_title: format!("{sp_title} {joblist_title} (SPACE)"),
                 left_rows,
                 selected_row: self.selected_service_item,
-                right_title: "SERVICE CLOCK & STANDINGS".to_string(),
+                right_title: self.tr_ui("OVERALLSTAND", "SERVICE CLOCK & STANDINGS"),
                 right_lines,
                 right_gauge: Some((
                     format!(
@@ -3681,7 +3986,7 @@ impl LauncherMenu {
                     left: format!(
                         "{:2}. {}",
                         rank + 1,
-                        st.driver_name.to_ascii_uppercase()
+                        st.driver_name.to_uppercase()
                     ),
                     right,
                     tone: if st.is_player {
@@ -3715,19 +4020,19 @@ impl LauncherMenu {
             return MenuPanelView {
                 header_right: format!(
                     "{} // SS{}/{}",
-                    camp.title.to_ascii_uppercase(),
+                    camp.title.to_uppercase(),
                     (camp.current_stage_idx + 1).min(camp.itinerary.len()),
                     camp.itinerary.len()
                 ),
-                left_title: "RALLY ITINERARY (SEASON.DAT)".to_string(),
+                left_title: self.tr_ui("SCHEDULE", "RALLY ITINERARY (SEASON.DAT)"),
                 left_rows,
                 selected_row: camp.current_stage_idx,
-                right_title: "RALLY & AI STANDINGS (AIDRV.INI)".to_string(),
+                right_title: self.tr_ui("OVERALLSTAND", "RALLY & AI STANDINGS (AIDRV.INI)"),
                 right_lines,
                 right_gauge: None,
                 footer_summary: format!(
                     "ACTIVE: {}  |  POS: P{}  |  CAR DAMAGE: {:.0}%",
-                    camp.title.to_ascii_uppercase(),
+                    camp.title.to_uppercase(),
                     camp.player_position(),
                     camp.persistent_damage.overall_damage_01() * 100.0
                 ),
@@ -3747,7 +4052,7 @@ impl LauncherMenu {
             .map(|r| {
                 let st_cnt = r.stages_for_tier(self.season_tier).len();
                 MenuPanelRow {
-                    label: r.name.to_ascii_uppercase(),
+                    label: r.name.to_uppercase(),
                     value_text: format!("{st_cnt} STG | {:.0}C", r.setup.temperature_c),
                     badge: Some(format!("RAIN {:.0}%", r.setup.rain_chance)),
                     badge_tone: if r.setup.rain_chance >= 50.0 {
@@ -3768,7 +4073,7 @@ impl LauncherMenu {
         }];
         if let Some(r) = self.season.rallies.get(self.selected_rally_idx) {
             right_lines.push(MenuDetailLine {
-                left: format!("RALLY: {}", r.name.to_ascii_uppercase()),
+                left: format!("RALLY: {}", r.name.to_uppercase()),
                 right: format!(
                     "TEMP {:.0}C / FOG {:.0}%",
                     r.setup.temperature_c, r.setup.fog_chance
@@ -3796,10 +4101,10 @@ impl LauncherMenu {
 
         MenuPanelView {
             header_right: format!("{} RALLIES IN SEASON.DAT", self.season.rallies.len()),
-            left_title: "CHAMPIONSHIP RALLIES (SEASON.DAT)".to_string(),
+            left_title: self.tr_ui("RALLY_SEASON", "CHAMPIONSHIP RALLIES (SEASON.DAT)"),
             left_rows,
             selected_row: self.selected_rally_idx,
-            right_title: "RALLY SCHEDULE & WEATHER".to_string(),
+            right_title: self.tr_ui("SCHEDULE", "RALLY SCHEDULE & WEATHER"),
             right_lines,
             right_gauge: None,
             footer_summary: format!(
@@ -3828,8 +4133,8 @@ impl LauncherMenu {
                     label: format!("{} {}", l.code, l.title),
                     value_text: l
                         .best_time_s
-                        .map_or_else(|| l.surface.to_ascii_uppercase(), format_stage_time),
-                    badge: Some(l.medal.label().to_string()),
+                        .map_or_else(|| self.tr_surface(&l.surface), format_stage_time),
+                    badge: Some(self.tr_medal(l.medal)),
                     badge_tone,
                     bar_01: None,
                     checked: None,
@@ -3840,12 +4145,16 @@ impl LauncherMenu {
         let mut right_lines = Vec::new();
         if let Some(l) = self.school.lessons.get(self.selected_lesson) {
             right_lines.push(MenuDetailLine {
-                left: format!("{} // {}", l.code, l.title.to_ascii_uppercase()),
-                right: l.surface.to_ascii_uppercase(),
+                left: format!("{} // {}", l.code, l.title.to_uppercase()),
+                right: self.tr_surface(&l.surface),
                 tone: MenuTone::Heading,
             });
             right_lines.push(MenuDetailLine {
-                left: format!("GOAL: {}", l.short_instruction.to_ascii_uppercase()),
+                left: format!(
+                    "{}: {}",
+                    self.tr_ui("LESSON_INST", "GOAL"),
+                    l.short_instruction.to_uppercase()
+                ),
                 right: String::new(),
                 tone: MenuTone::Accent,
             });
@@ -3856,19 +4165,31 @@ impl LauncherMenu {
                     format_stage_time(l.silver_time_s),
                     format_stage_time(l.bronze_time_s)
                 ),
-                right: l.medal.label().to_string(),
+                right: self.tr_medal(l.medal),
                 tone: MenuTone::Good,
             });
             right_lines.push(MenuDetailLine {
-                left: format!("SETUP: {}", l.school_setup_entry.to_ascii_uppercase()),
+                left: format!(
+                    "{}: {}",
+                    self.tr_ui("SSETUP", "SETUP"),
+                    l.school_setup_entry.to_uppercase()
+                ),
                 right: if self.ghost_enabled && l.ghost_rbz_entry.is_some() {
-                    "GHOST: ON".to_string()
+                    format!(
+                        "{}: {}",
+                        self.tr_ui("GHOSTCARS", "GHOST"),
+                        self.tr_ui("ON", "ON")
+                    )
                 } else {
-                    "GHOST: OFF".to_string()
+                    format!(
+                        "{}: {}",
+                        self.tr_ui("GHOSTCARS", "GHOST"),
+                        self.tr_ui("OFF", "OFF")
+                    )
                 },
                 tone: MenuTone::Muted,
             });
-            // Word-wrap authentic bstrings.eng briefing text!
+            // Word-wrap authentic localized bstrings.* briefing text (Unicode-aware char wrapping).
             for wrapped in wrap_uppercase(&l.briefing, 46).into_iter().take(9) {
                 right_lines.push(MenuDetailLine {
                     left: wrapped,
@@ -3884,18 +4205,37 @@ impl LauncherMenu {
             .iter()
             .filter(|l| l.medal != SchoolMedal::None)
             .count();
+        let school_title = self.tr_ui("RALLY_SCHOOL", "RALLY SCHOOL");
+        let bstr_ext = self.locale_code.ext().to_ascii_uppercase();
         MenuPanelView {
-            header_right: format!("RALLY SCHOOL // {passed}/{} PASSED", self.school.lessons.len()),
-            left_title: "LESSONS (BASIC B1-B6 / ADV A1-A12)".to_string(),
+            header_right: format!("{school_title} // {passed}/{}", self.school.lessons.len()),
+            left_title: if self.locale_code == LocaleCode::Eng {
+                "LESSONS (BASIC B1-B6 / ADV A1-A12)".to_string()
+            } else {
+                format!(
+                    "{} / {}",
+                    self.tr_ui("BAS_DRIVING", "BASIC"),
+                    self.tr_ui("ADV_TECH", "ADVANCED")
+                )
+            },
             left_rows,
             selected_row: self.selected_lesson,
-            right_title: "INSTRUCTOR BRIEFING (BSTRINGS.ENG)".to_string(),
+            right_title: if self.locale_code == LocaleCode::Eng {
+                "INSTRUCTOR BRIEFING (BSTRINGS.ENG)".to_string()
+            } else {
+                format!("{} (BSTRINGS.{bstr_ext})", self.tr_ui("LESSON_INST", "BRIEFING"))
+            },
             right_lines,
             right_gauge: None,
             footer_summary: format!(
-                "RALLY SCHOOL  |  COMPLETED: {passed}/{}  |  INSTRUCTOR GHOST: {}",
+                "{school_title}  |  {passed}/{}  |  {}: {}",
                 self.school.lessons.len(),
-                if self.ghost_enabled { "ON" } else { "OFF" }
+                self.tr_ui("GHOSTCARS", "INSTRUCTOR GHOST"),
+                if self.ghost_enabled {
+                    self.tr_ui("ON", "ON")
+                } else {
+                    self.tr_ui("OFF", "OFF")
+                }
             ),
             footer_actions: "[ENTER] START LESSON   [G] TOGGLE INSTRUCTOR .GHO GHOST".to_string(),
         }
@@ -3950,11 +4290,11 @@ impl LauncherMenu {
             let display_surface = if !surface_known {
                 "UNAVAILABLE".to_string()
             } else {
-                cached_surface.unwrap_or("gravel").to_ascii_uppercase()
+                self.tr_surface(cached_surface.unwrap_or("gravel"))
             };
             let right_lines = vec![
                 MenuDetailLine {
-                    left: car_name.to_ascii_uppercase(),
+                    left: car_name.to_uppercase(),
                     right: "UNAVAILABLE".to_string(),
                     tone: MenuTone::Warning,
                 },
@@ -4009,7 +4349,7 @@ impl LauncherMenu {
                 right_gauge: None,
                 footer_summary: format!(
                     "CAR: {}  |  SURFACE: {}  |  SETUP: UNAVAILABLE",
-                    car_name.to_ascii_uppercase(),
+                    car_name.to_uppercase(),
                     display_surface
                 ),
                 footer_actions:
@@ -4028,9 +4368,16 @@ impl LauncherMenu {
             }
         };
 
+        let spr_lbl = self.tr_ui("CS_SPR_STIFF", "SPRING RATE");
+        let bump_lbl = self.tr_ui("CS_BUMP", "DAMPER BUMP");
+        let reb_lbl = self.tr_ui("CS_REBOUND", "DAMPER REBOUND");
         let left_rows = vec![
             MenuPanelRow {
-                label: "FRONT SPRING RATE".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "FRONT SPRING RATE".to_string()
+                } else {
+                    format!("F {spr_lbl}")
+                },
                 value_text: format!("{:.0} N/M", s.corners[0].spring_stiffness),
                 badge: None,
                 badge_tone: MenuTone::Accent,
@@ -4042,7 +4389,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "REAR SPRING RATE".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "REAR SPRING RATE".to_string()
+                } else {
+                    format!("R {spr_lbl}")
+                },
                 value_text: format!("{:.0} N/M", s.corners[2].spring_stiffness),
                 badge: None,
                 badge_tone: MenuTone::Accent,
@@ -4054,7 +4405,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FRONT DAMPER BUMP".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "FRONT DAMPER BUMP".to_string()
+                } else {
+                    format!("F {bump_lbl}")
+                },
                 value_text: format!("{:.0}", s.corners[0].damping_bump),
                 badge: None,
                 badge_tone: MenuTone::Good,
@@ -4066,7 +4421,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FRONT DAMPER REBOUND".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "FRONT DAMPER REBOUND".to_string()
+                } else {
+                    format!("F {reb_lbl}")
+                },
                 value_text: format!("{:.0}", s.corners[0].damping_rebound),
                 badge: None,
                 badge_tone: MenuTone::Good,
@@ -4078,7 +4437,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "REAR DAMPER BUMP".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "REAR DAMPER BUMP".to_string()
+                } else {
+                    format!("R {bump_lbl}")
+                },
                 value_text: format!("{:.0}", s.corners[2].damping_bump),
                 badge: None,
                 badge_tone: MenuTone::Good,
@@ -4090,7 +4453,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "REAR DAMPER REBOUND".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "REAR DAMPER REBOUND".to_string()
+                } else {
+                    format!("R {reb_lbl}")
+                },
                 value_text: format!("{:.0}", s.corners[2].damping_rebound),
                 badge: None,
                 badge_tone: MenuTone::Good,
@@ -4102,7 +4469,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FRONT ANTI-ROLL BAR".to_string(),
+                label: self.tr_ui("CS_FROLL_STIFF", "FRONT ANTI-ROLL BAR"),
                 value_text: format!("{:.0} N/M", s.front_roll_bar_stiffness),
                 badge: None,
                 badge_tone: MenuTone::Warning,
@@ -4114,7 +4481,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "REAR ANTI-ROLL BAR".to_string(),
+                label: self.tr_ui("CS_RROLL_STIFF", "REAR ANTI-ROLL BAR"),
                 value_text: format!("{:.0} N/M", s.rear_roll_bar_stiffness),
                 badge: None,
                 badge_tone: MenuTone::Warning,
@@ -4126,7 +4493,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FRONT CAMBER INCL".to_string(),
+                label: self.tr_ui("CS_CAMBER", "FRONT CAMBER INCL"),
                 value_text: format!("{:+.2} DEG", s.corners[0].wheel_axis_inclination.to_degrees()),
                 badge: None,
                 badge_tone: MenuTone::Accent,
@@ -4138,7 +4505,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FRONT BRAKE PRESSURE".to_string(),
+                label: self.tr_ui("CS_MAXF_BRK_PSI", "FRONT BRAKE PRESSURE"),
                 value_text: format!("{:.2} MPA", s.max_brake_pressure_front * 1e-6),
                 badge: None,
                 badge_tone: MenuTone::Danger,
@@ -4150,7 +4517,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "REAR BRAKE PRESSURE".to_string(),
+                label: self.tr_ui("CS_MAXR_BRK_PSI", "REAR BRAKE PRESSURE"),
                 value_text: format!("{:.2} MPA", s.max_brake_pressure_rear * 1e-6),
                 badge: None,
                 badge_tone: MenuTone::Danger,
@@ -4162,7 +4529,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "HANDBRAKE PCT (NGP)".to_string(),
+                label: self.tr_ui("HANDBRAKE", "HANDBRAKE PCT (NGP)"),
                 value_text: format!("{:.0}%", s.handbrake_pct_ngp * 100.0),
                 badge: None,
                 badge_tone: MenuTone::Warning,
@@ -4174,7 +4541,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "CENTER DIFF TORQUE".to_string(),
+                label: self.tr_ui("CS_CDIF_TOR", "CENTER DIFF TORQUE"),
                 value_text: format!("{:.0} NM", s.center_diff_max_torque),
                 badge: None,
                 badge_tone: MenuTone::Heading,
@@ -4208,7 +4575,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "TYRE PRESSURE (ALL)".to_string(),
+                label: self.tr_ui("TYRES", "TYRE PRESSURE (ALL)"),
                 value_text: format!("{:.0} KPA", s.corners[0].tyre_pressure_pa * 1e-3),
                 badge: None,
                 badge_tone: MenuTone::Accent,
@@ -4222,9 +4589,9 @@ impl LauncherMenu {
             MenuPanelRow {
                 label: "ANTI-LAG SYSTEM (ALS)".to_string(),
                 value_text: if (s.engine_features_ngp & 1) != 0 {
-                    "ENABLED".to_string()
+                    self.tr_ui("ENABLED", "ENABLED")
                 } else {
-                    "OFF".to_string()
+                    self.tr_ui("DISABLED", "OFF")
                 },
                 badge: None,
                 badge_tone: MenuTone::Good,
@@ -4236,7 +4603,7 @@ impl LauncherMenu {
         let bias_f = s.brake_bias_front() * 100.0;
         let right_lines = vec![
             MenuDetailLine {
-                left: car_name.to_ascii_uppercase(),
+                left: car_name.to_uppercase(),
                 right: format!("R_{}.LSP", self.setup_surface.to_ascii_uppercase()),
                 tone: MenuTone::Heading,
             },
@@ -4254,7 +4621,7 @@ impl LauncherMenu {
                 tone: MenuTone::Normal,
             },
             MenuDetailLine {
-                left: "MAX STEERING LOCK".to_string(),
+                left: self.tr_ui("CS_MXSTEER_LCK", "MAX STEERING LOCK"),
                 right: format!("{:.2} TURNS", s.max_steering_lock),
                 tone: MenuTone::Normal,
             },
@@ -4321,7 +4688,7 @@ impl LauncherMenu {
                     self.setup_surface.to_ascii_uppercase()
                 )
             },
-            left_title: "CAR SETUP PARAMETERS (.LSP)".to_string(),
+            left_title: self.tr_ui("CARSETT", "CAR SETUP PARAMETERS (.LSP)"),
             left_rows,
             selected_row: self.selected_setup_row,
             right_title: "LIVE SETUP TELEMETRY & .LSP I/O".to_string(),
@@ -4330,19 +4697,27 @@ impl LauncherMenu {
             footer_summary: if surface_known {
                 format!(
                     "CAR: {}  |  SURFACE: {}  |  BRAKE BIAS: {bias_f:.1}% F",
-                    car_name.to_ascii_uppercase(),
-                    self.setup_surface.to_ascii_uppercase()
+                    car_name.to_uppercase(),
+                    self.tr_surface(&self.setup_surface)
                 )
             } else {
                 format!(
                     "CAR: {}  |  SURFACE: {} (UNAVAILABLE)  |  BRAKE BIAS: {bias_f:.1}% F",
-                    car_name.to_ascii_uppercase(),
-                    self.setup_surface.to_ascii_uppercase()
+                    car_name.to_uppercase(),
+                    self.tr_surface(&self.setup_surface)
                 )
             },
-            footer_actions:
+            footer_actions: if self.locale_code == LocaleCode::Eng {
                 "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
-                    .to_string(),
+                    .to_string()
+            } else {
+                format!(
+                    "[LEFT/RIGHT]   [F] {} .LSP   [L] {} .LSP   [R] {}",
+                    self.tr_ui("SAVE", "SAVE"),
+                    self.tr_ui("LOAD", "LOAD"),
+                    self.tr_ui("MNU_RESET", "RESET")
+                )
+            },
         }
     }
 
@@ -4352,13 +4727,15 @@ impl LauncherMenu {
         let voice_label = self
             .voice_packs
             .get(self.selected_voice_pack)
-            .map_or_else(|| "STEVE (EN)".to_string(), |v| v.label.to_ascii_uppercase());
-        let style_label = self.active_pacenote_style().to_ascii_uppercase();
-        let prof_name = self.active_profile_name().to_ascii_uppercase();
+            .map_or_else(|| "STEVE (EN)".to_string(), |v| v.label.to_uppercase());
+        let style_label = self.active_pacenote_style().to_uppercase();
+        let prof_name = self.active_profile_name().to_uppercase();
         let prof_mull = self
             .active_profile()
             .is_some_and(|p| p.mulligatawny_unlocked);
 
+        let ffb_lbl = self.tr_ui("FRCFEEDBK", "FFB");
+        let fade_lbl = self.tr_ui("F_SPDFADE", "SPEED FADE");
         let mut left_rows = vec![
             MenuPanelRow {
                 label: "KB STEER RISE RATE".to_string(),
@@ -4377,7 +4754,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "KB SPEED FADE".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "KB SPEED FADE".to_string()
+                } else {
+                    format!("KB {fade_lbl}")
+                },
                 value_text: format!("{:.0}%", f.steer_digital.max_speed_fade * 100.0),
                 badge: None,
                 badge_tone: MenuTone::Warning,
@@ -4385,7 +4766,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "PAD STICK SPEED FADE".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "PAD STICK SPEED FADE".to_string()
+                } else {
+                    format!("PAD {fade_lbl}")
+                },
                 value_text: format!("{:.0}%", f.steer_stick.max_speed_fade * 100.0),
                 badge: None,
                 badge_tone: MenuTone::Warning,
@@ -4393,7 +4778,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FFB MASTER GAIN".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "FFB MASTER GAIN".to_string()
+                } else {
+                    ffb_lbl.clone()
+                },
                 value_text: format!("{:.0}%", ffb.gain * 100.0),
                 badge: None,
                 badge_tone: MenuTone::Good,
@@ -4401,7 +4790,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FFB TARMAC SENS".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "FFB TARMAC SENS".to_string()
+                } else {
+                    format!("FFB {}", self.tr_ui("TARMAC", "TARMAC"))
+                },
                 value_text: format!("{:.0}%", ffb.sensitivity_tarmac_pct),
                 badge: None,
                 badge_tone: MenuTone::Accent,
@@ -4409,7 +4802,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FFB GRAVEL SENS".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "FFB GRAVEL SENS".to_string()
+                } else {
+                    format!("FFB {}", self.tr_ui("GRAVEL", "GRAVEL"))
+                },
                 value_text: format!("{:.0}%", ffb.sensitivity_gravel_pct),
                 badge: None,
                 badge_tone: MenuTone::Warning,
@@ -4417,7 +4814,11 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "FFB SNOW SENS".to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "FFB SNOW SENS".to_string()
+                } else {
+                    format!("FFB {}", self.tr_ui("SNOW", "SNOW"))
+                },
                 value_text: format!("{:.0}%", ffb.sensitivity_snow_pct),
                 badge: None,
                 badge_tone: MenuTone::Accent,
@@ -4433,8 +4834,16 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "INVERT FFB POLARITY".to_string(),
-                value_text: if ffb.invert { "YES" } else { "NO" }.to_string(),
+                label: if self.locale_code == LocaleCode::Eng {
+                    "INVERT FFB POLARITY".to_string()
+                } else {
+                    format!("{} FFB", self.tr_ui("INVERSE", "INVERT"))
+                },
+                value_text: if ffb.invert {
+                    self.tr_ui("ON", "YES")
+                } else {
+                    self.tr_ui("OFF", "NO")
+                },
                 badge: None,
                 badge_tone: MenuTone::Good,
                 bar_01: None,
@@ -4449,7 +4858,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "PACENOTE CALLOUT STYLE".to_string(),
+                label: self.tr_ui("PACENOTES", "PACENOTE CALLOUT STYLE"),
                 value_text: style_label.clone(),
                 badge: None,
                 badge_tone: MenuTone::Good,
@@ -4465,7 +4874,7 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "CAREER PROFILE".to_string(),
+                label: self.tr_ui("DRIVER_PROFILE", "CAREER PROFILE"),
                 value_text: prof_name.clone(),
                 badge: if prof_mull {
                     Some("ALL UNLOCK".to_string())
@@ -4476,14 +4885,22 @@ impl LauncherMenu {
                 bar_01: None,
                 checked: None,
             },
+            MenuPanelRow {
+                label: self.tr_ui("LANGUAGE", "UI LANGUAGE"),
+                value_text: self.locale_code.native_label().to_string(),
+                badge: Some(self.locale_code.ext().to_ascii_uppercase()),
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
         ];
 
         for act in BindAction::ALL {
             let is_waiting = self.awaiting_rebind == Some(act);
             left_rows.push(MenuPanelRow {
-                label: act.label().to_ascii_uppercase(),
+                label: self.tr_bind_action(act),
                 value_text: if is_waiting {
-                    "PRESS KEY...".to_string()
+                    self.tr_ui("PRESSNBUT", "PRESS KEY...")
                 } else {
                     let bound = self.bindings.get(act);
                     if bound.is_empty() {
@@ -4589,18 +5006,21 @@ impl LauncherMenu {
 
         MenuPanelView {
             header_right: format!(
-                "CONTROLS // {} VOICES // {} PROFILES",
-                self.voice_packs.len(),
+                "{} // {} // {} PROFILES",
+                self.tr_ui("INPUT", "CONTROLS"),
+                self.locale_code.native_label(),
                 self.profiles.len()
             ),
-            left_title: "FILTER, FFB, CO-DRIVER & KEY REBIND".to_string(),
+            left_title: self.tr_ui("FILT_SETT", "FILTER, FFB, CO-DRIVER & KEY REBIND"),
             left_rows,
             selected_row: self.selected_control_row,
-            right_title: "PROFILE, PACENOTE & ACTIVE KEYS".to_string(),
+            right_title: self.tr_ui("DRIVER_PROFILE", "PROFILE, PACENOTE & ACTIVE KEYS"),
             right_lines,
             right_gauge: None,
             footer_summary: format!(
-                "PROFILE: {prof_name}  |  VOICE: {voice_label} ({style_label})  |  FFB: {:.0}%",
+                "PROFILE: {prof_name}  |  {}: {}  |  VOICE: {voice_label}  |  FFB: {:.0}%",
+                self.tr_ui("LANGUAGE", "LANG"),
+                self.locale_code.native_label(),
                 ffb.gain * 100.0
             ),
             footer_actions:
@@ -4634,7 +5054,7 @@ impl LauncherMenu {
         }];
         if let Some(it) = self.replay_items.get(self.selected_replay_row) {
             right_lines.push(MenuDetailLine {
-                left: it.title.to_ascii_uppercase(),
+                left: it.title.to_uppercase(),
                 right: it.format_badge.clone(),
                 tone: MenuTone::Accent,
             });
@@ -4676,16 +5096,28 @@ impl LauncherMenu {
         });
 
         MenuPanelView {
-            header_right: format!("{} REPLAYS & GHOSTS", self.replay_items.len()),
-            left_title: "USER REPLAYS + GHOSTS.RBZ (.GHO/.RPL)".to_string(),
+            header_right: format!(
+                "{} {}",
+                self.replay_items.len(),
+                self.tr_ui("REPLAYS", "REPLAYS & GHOSTS")
+            ),
+            left_title: self.tr_ui("REPLAYS", "USER REPLAYS + GHOSTS.RBZ (.GHO/.RPL)"),
             left_rows,
             selected_row: self.selected_replay_row,
-            right_title: "REPLAY DETAILS & TV CAMERAS".to_string(),
+            right_title: self.tr_ui("VIEWREPLAY", "REPLAY DETAILS & TV CAMERAS"),
             right_lines,
             right_gauge: None,
             footer_summary: "SUPPORTS .RBRRPL, AUTHENTIC RBR .GHO (GHOSTCAR V2), .GHC & .RPL"
                 .to_string(),
-            footer_actions: "[ENTER] WATCH 3D REPLAY (WITH TV CAMS)   [G] RACE AS GHOST".to_string(),
+            footer_actions: if self.locale_code == LocaleCode::Eng {
+                "[ENTER] WATCH 3D REPLAY (WITH TV CAMS)   [G] RACE AS GHOST".to_string()
+            } else {
+                format!(
+                    "[ENTER] {}   [G] {}",
+                    self.tr_ui("VIEWREPLAY", "WATCH REPLAY"),
+                    self.tr_ui("GHOSTCARS", "RACE AS GHOST")
+                )
+            },
         }
     }
 }
@@ -4694,16 +5126,21 @@ fn wrap_uppercase(text: &str, max_chars: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for para in text.lines() {
         let mut cur = String::new();
+        let mut cur_chars = 0usize;
         for word in para.split_whitespace() {
-            let up = word.to_ascii_uppercase();
+            let up = word.to_uppercase();
+            let up_chars = up.chars().count();
             if cur.is_empty() {
                 cur = up;
-            } else if cur.len() + 1 + up.len() <= max_chars {
+                cur_chars = up_chars;
+            } else if cur_chars + 1 + up_chars <= max_chars {
                 cur.push(' ');
                 cur.push_str(&up);
+                cur_chars += 1 + up_chars;
             } else {
                 lines.push(cur);
                 cur = up;
+                cur_chars = up_chars;
             }
         }
         if !cur.is_empty() {
@@ -4713,13 +5150,23 @@ fn wrap_uppercase(text: &str, max_chars: usize) -> Vec<String> {
     lines
 }
 
-fn load_saved_controls(path: &Path, base_filter: InputFilterConfig) -> (InputFilterConfig, FfbSettings) {
+fn load_saved_controls(
+    path: &Path,
+    base_filter: InputFilterConfig,
+) -> (InputFilterConfig, FfbSettings, LocaleCode) {
     let mut filter = base_filter;
     let mut ffb = FfbSettings::default();
+    let mut locale = LocaleCode::Eng;
     let Ok(bytes) = fs::read(path) else {
-        return (filter, ffb);
+        return (filter, ffb, locale);
     };
     let doc = IniDoc::parse_bytes(&bytes);
+    if let Some(sec) = doc.section("UI")
+        && let Some(raw_lang) = sec.get_unquoted("language")
+        && let Some(parsed) = LocaleCode::from_code(raw_lang)
+    {
+        locale = parsed;
+    }
     if let Some(sec) = doc.section("Filter") {
         if let Some(v) = sec.get_f32("kb_rise_rate")
             && v.is_finite()
@@ -4784,17 +5231,23 @@ fn load_saved_controls(path: &Path, base_filter: InputFilterConfig) -> (InputFil
     if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
         ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
     }
-    (filter, ffb)
+    (filter, ffb, locale)
 }
 
-fn save_controls(path: &Path, f: &InputFilterConfig, ffb: &FfbSettings) -> std::io::Result<()> {
+fn save_controls(
+    path: &Path,
+    f: &InputFilterConfig,
+    ffb: &FfbSettings,
+    locale: LocaleCode,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
     let text = format!(
-        "[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n",
+        "[UI]\nlanguage = {}\n\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n",
+        locale.ext(),
         f.steer_digital.rise_rate,
         f.steer_digital.fall_rate,
         f.steer_digital.max_speed_fade,

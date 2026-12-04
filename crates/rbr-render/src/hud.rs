@@ -893,6 +893,87 @@ struct HudVertex {
     params: [f32; 2],
 }
 
+/// Localized chrome labels stored on [`crate::Renderer`] so switching UI language updates
+/// Launcher, Pause Menu, Post-Stage Results, and HUD prompts live without breaking struct literals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiLocaleLabels {
+    pub tabs: [String; 6],
+    pub header_title: String,
+    pub stages_suffix: String,
+    pub cars_suffix: String,
+    pub stages_col_title: String,
+    pub cars_col_title: String,
+    pub stage_prefix: String,
+    pub car_prefix: String,
+    pub cond_prefix: String,
+    pub ghost_prefix: String,
+    pub on_label: String,
+    pub off_label: String,
+    pub drive_label: String,
+    pub watch_pb_label: String,
+    pub countdown_label: String,
+    pub switch_tab_label: String,
+    pub nav_single_stage: String,
+    pub nav_panel: String,
+    pub pause_header: String,
+    pub pause_hint: String,
+    pub results_splits_header: String,
+    pub results_row_labels: [String; 6],
+    pub results_bulletins_header: String,
+    pub cfh_label: String,
+    pub off_track_prefix: String,
+    pub press_label: String,
+    pub lights_label: String,
+}
+
+impl Default for UiLocaleLabels {
+    fn default() -> Self {
+        Self {
+            tabs: [
+                "[1] SINGLE STAGE".to_string(),
+                "[2] RALLY / SERVICE".to_string(),
+                "[3] RALLY SCHOOL".to_string(),
+                "[4] GARAGE".to_string(),
+                "[5] CONTROLS".to_string(),
+                "[6] REPLAYS".to_string(),
+            ],
+            header_title: "RBR NATIVE // RALLY SIMULATOR".to_string(),
+            stages_suffix: "STAGES".to_string(),
+            cars_suffix: "CARS".to_string(),
+            stages_col_title: "STAGES (CLASSIC + BTB)".to_string(),
+            cars_col_title: "CARS (NGP 7.5)".to_string(),
+            stage_prefix: "STAGE".to_string(),
+            car_prefix: "CAR".to_string(),
+            cond_prefix: "COND".to_string(),
+            ghost_prefix: "GHOST".to_string(),
+            on_label: "ON".to_string(),
+            off_label: "OFF".to_string(),
+            drive_label: "DRIVE".to_string(),
+            watch_pb_label: "WATCH PB".to_string(),
+            countdown_label: "COUNTDOWN".to_string(),
+            switch_tab_label: "SWITCH TAB".to_string(),
+            nav_single_stage: "[UP/DN] SELECT  [LEFT/RIGHT] PANE  [1-6] OR [/] TABS  [TAB] RESUME  [ESC] QUIT".to_string(),
+            nav_panel: "[1-6] OR [/] TABS   [UP/DN] SELECT   [LEFT/RIGHT] ADJUST   [TAB] RESUME   [ESC] QUIT".to_string(),
+            pause_header: "STAGE PAUSED".to_string(),
+            pause_hint: "[UP/DN / CLICK] SELECT   [ENTER] CONFIRM   [ESC] RESUME".to_string(),
+            results_splits_header: "SECTOR SPLITS & TELEMETRY".to_string(),
+            results_row_labels: [
+                "SPLIT 1".to_string(),
+                "SPLIT 2".to_string(),
+                "RAW STAGE TIME".to_string(),
+                "PENALTIES".to_string(),
+                "TOTAL TIME".to_string(),
+                "PEAK SPEED".to_string(),
+            ],
+            results_bulletins_header: "RALLY RADIO BULLETINS".to_string(),
+            cfh_label: "CALL FOR HELP".to_string(),
+            off_track_prefix: "OFF TRACK".to_string(),
+            press_label: "PRESS".to_string(),
+            lights_label: "LIGHTS".to_string(),
+        }
+    }
+}
+
 /// GPU pipeline & dynamically-grown vertex/index buffers for the 2D rally HUD overlay.
 pub(crate) struct HudRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -903,6 +984,7 @@ pub(crate) struct HudRenderer {
     last_quad_count: usize,
     vertices: Vec<HudVertex>,
     indices: Vec<u32>,
+    ui_locale: UiLocaleLabels,
 }
 
 impl HudRenderer {
@@ -1123,6 +1205,7 @@ impl HudRenderer {
             last_quad_count: 0,
             vertices: Vec::with_capacity(1024),
             indices: Vec::with_capacity(1536),
+            ui_locale: UiLocaleLabels::default(),
         }
     }
 
@@ -1154,6 +1237,10 @@ impl HudRenderer {
         self.last_quad_count = 0;
     }
 
+    pub(crate) fn set_ui_locale(&mut self, labels: UiLocaleLabels) {
+        self.ui_locale = labels;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render(
         &mut self,
@@ -1174,6 +1261,7 @@ impl HudRenderer {
         // Uniform UI scale anchored to 1280×720 so HUD proportions stay crisp across 4:3..4K.
         let s = hud_ui_scale(sw, sh);
 
+        let ui_locale = &self.ui_locale;
         let mut b = HudBatch {
             sw,
             sh,
@@ -1185,7 +1273,7 @@ impl HudRenderer {
         if let Some(loading) = loading {
             draw_loading_overlay(&mut b, loading, sw, sh, s);
         } else if let Some(menu) = menu {
-            draw_launcher_menu(&mut b, menu, sw, sh, s);
+            draw_launcher_menu_localized(&mut b, menu, ui_locale, sw, sh, s);
         } else if let Some(hud) = hud {
             let clean_video = hud.replay_theater.as_ref().is_some_and(|rt| rt.clean_video);
             if clean_video {
@@ -1208,7 +1296,7 @@ impl HudRenderer {
                     || hud.off_track
                     || hud.mechanical_alert.is_some()
                 {
-                    draw_bottom_left_status(&mut b, hud, sw, sh, s);
+                    draw_bottom_left_status_localized(&mut b, hud, ui_locale, sw, sh, s);
                 }
                 if let Some(rt) = &hud.replay_theater
                     && hud.pause_menu.is_none()
@@ -1236,10 +1324,10 @@ impl HudRenderer {
                 if let Some(results) = &hud.stage_results
                     && hud.pause_menu.is_none()
                 {
-                    draw_stage_results_overlay(&mut b, results, sw, sh, s);
+                    draw_stage_results_overlay_localized(&mut b, results, ui_locale, sw, sh, s);
                 }
                 if let Some(pause) = &hud.pause_menu {
-                    draw_pause_menu_overlay(&mut b, pause, sw, sh, s);
+                    draw_pause_menu_overlay_localized(&mut b, pause, ui_locale, sw, sh, s);
                 }
             }
         }
@@ -1521,13 +1609,12 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, s: f32) {
     b.rect(x, y, 4.0 * s, h, accent);
     b.rect_outline(x, y, w, h, 1.0 * s, srgb(255, 255, 255, 0.12));
 
-    // Stage name + surface pill
-    let surf_txt: String = hud.surface_name.chars().take(10).collect();
+    // Stage name + surface pill (proportional pixel-width truncation for all 8 locales)
+    let surf_txt = truncate_hud_text_to_width(&hud.surface_name, 1.2 * s, 96.0 * s);
     let surf_w = b.text_width(&surf_txt, 1.2 * s) + 10.0 * s;
     let surf_x = x + w - surf_w - 8.0 * s;
     let max_stage_w = (surf_x - (x + 12.0 * s) - 6.0 * s).max(12.0);
-    let raw_stage: String = hud.stage_name.chars().take(18).collect();
-    let short_stage = truncate_hud_text_to_width(&raw_stage, 1.45 * s, max_stage_w);
+    let short_stage = truncate_hud_text_to_width(&hud.stage_name, 1.45 * s, max_stage_w);
     b.text_shadow(x + 12.0 * s, y + 9.0 * s, &short_stage, 1.45 * s, text_dim);
     b.rect(surf_x, y + 7.0 * s, surf_w, 16.0 * s, srgb(34, 48, 68, 0.90));
     b.text(surf_x + 5.0 * s, y + 10.0 * s, &surf_txt, 1.2 * s, srgb(130, 210, 255, 0.98));
@@ -2535,7 +2622,19 @@ pub fn format_off_track_cfh_prompt(key_label: &str, penalty_s: f32) -> String {
     format!("OFF TRACK - PRESS [{key}] CALL FOR HELP (+{pen:.0}S)")
 }
 
+#[cfg(test)]
 fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32, s: f32) {
+    draw_bottom_left_status_localized(b, hud, &UiLocaleLabels::default(), sw, sh, s);
+}
+
+fn draw_bottom_left_status_localized(
+    b: &mut HudBatch<'_>,
+    hud: &HudState,
+    locale: &UiLocaleLabels,
+    sw: f32,
+    sh: f32,
+    s: f32,
+) {
     let x = 18.0 * s;
     let y = sh - 36.0 * s;
     let mut alert_y = y - 30.0 * s;
@@ -2554,10 +2653,28 @@ fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f3
     let max_bar_w = (right_dash_left - 12.0 * s - x).max(120.0 * s);
 
     if hud.off_track {
-        let warn_raw = format_off_track_cfh_prompt(
-            &hud.call_for_help_key_label,
-            hud.call_for_help_penalty_s,
-        );
+        let warn_raw = if locale.off_track_prefix == "OFF TRACK"
+            && locale.press_label == "PRESS"
+            && locale.cfh_label == "CALL FOR HELP"
+        {
+            format_off_track_cfh_prompt(
+                &hud.call_for_help_key_label,
+                hud.call_for_help_penalty_s,
+            )
+        } else {
+            let pen = if hud.call_for_help_penalty_s.is_finite() && hud.call_for_help_penalty_s > 0.0
+            {
+                hud.call_for_help_penalty_s
+            } else {
+                10.0
+            };
+            let key = hud.call_for_help_key_label.trim();
+            let key = if key.is_empty() { "F" } else { key };
+            format!(
+                "{} - {} [{}] {} (+{pen:.0}S)",
+                locale.off_track_prefix, locale.press_label, key, locale.cfh_label
+            )
+        };
         let warn = truncate_hud_text_to_width(&warn_raw, 1.5 * s, (max_bar_w - 20.0 * s).max(40.0 * s));
         let ww = (b.text_width(&warn, 1.5 * s) + 20.0 * s).min(max_bar_w);
         b.rect(x, alert_y, ww, 24.0 * s, srgb(210, 48, 32, 0.92));
@@ -2652,7 +2769,19 @@ fn draw_center_banner(
     }
 }
 
+#[cfg(test)]
 fn draw_pause_menu_overlay(b: &mut HudBatch<'_>, pause: &PauseMenuOverlay, sw: f32, sh: f32, s: f32) {
+    draw_pause_menu_overlay_localized(b, pause, &UiLocaleLabels::default(), sw, sh, s);
+}
+
+fn draw_pause_menu_overlay_localized(
+    b: &mut HudBatch<'_>,
+    pause: &PauseMenuOverlay,
+    locale: &UiLocaleLabels,
+    sw: f32,
+    sh: f32,
+    s: f32,
+) {
     b.rect(0.0, 0.0, sw, sh, srgb(4, 8, 14, 0.72));
     let mw = (440.0 * s).min(sw - 40.0 * s);
     let row_h = 38.0 * s;
@@ -2666,7 +2795,7 @@ fn draw_pause_menu_overlay(b: &mut HudBatch<'_>, pause: &PauseMenuOverlay, sw: f
     b.rect(bx, by, mw, 42.0 * s, srgb(208, 42, 32, 0.96));
     b.rect_outline(bx, by, mw, mh, 1.5 * s, srgb(255, 255, 255, 0.20));
 
-    let hdr = truncate_hud_text_to_width("STAGE PAUSED", 2.1 * s, max_text_w);
+    let hdr = truncate_hud_text_to_width(&locale.pause_header, 2.1 * s, max_text_w);
     b.text_centered(sw * 0.5, by + 11.0 * s, &hdr, 2.1 * s, srgb(255, 255, 255, 1.0));
     let sub_raw = format!("{}  |  {}", pause.stage_name, pause.subtitle);
     let sub = truncate_hud_text_to_width(&sub_raw, 1.25 * s, max_text_w);
@@ -2707,11 +2836,7 @@ fn draw_pause_menu_overlay(b: &mut HudBatch<'_>, pause: &PauseMenuOverlay, sw: f
         );
     }
 
-    let hint = truncate_hud_text_to_width(
-        "[UP/DN / CLICK] SELECT   [ENTER] CONFIRM   [ESC] RESUME",
-        1.15 * s,
-        max_text_w,
-    );
+    let hint = truncate_hud_text_to_width(&locale.pause_hint, 1.15 * s, max_text_w);
     b.text_centered(
         sw * 0.5,
         by + mh - 24.0 * s,
@@ -2721,9 +2846,10 @@ fn draw_pause_menu_overlay(b: &mut HudBatch<'_>, pause: &PauseMenuOverlay, sw: f
     );
 }
 
-fn draw_stage_results_overlay(
+fn draw_stage_results_overlay_localized(
     b: &mut HudBatch<'_>,
     res: &PostStageResultsOverlay,
+    locale: &UiLocaleLabels,
     sw: f32,
     sh: f32,
     s: f32,
@@ -2764,21 +2890,23 @@ fn draw_stage_results_overlay(
     let top_y = py + 56.0 * s;
 
     // Left pane: Sector splits + Total timing card
-    let sec_hdr = truncate_hud_text_to_width("SECTOR SPLITS & TELEMETRY", 1.45 * s, col_w);
+    let sec_hdr = truncate_hud_text_to_width(&locale.results_splits_header, 1.45 * s, col_w);
     b.text_shadow(lx, top_y, &sec_hdr, 1.45 * s, srgb(255, 224, 108, 1.0));
     let rows = [
-        ("SPLIT 1", res.split1.as_str(), MenuTone::Accent),
-        ("SPLIT 2", res.split2.as_str(), MenuTone::Accent),
-        ("RAW STAGE TIME", res.raw_time.as_str(), MenuTone::Normal),
-        ("PENALTIES", res.penalties.as_str(), MenuTone::Warning),
-        ("TOTAL TIME", res.total_time.as_str(), MenuTone::Good),
-        ("PEAK SPEED", res.max_speed.as_str(), MenuTone::Muted),
+        (locale.results_row_labels[0].as_str(), res.split1.as_str(), MenuTone::Accent),
+        (locale.results_row_labels[1].as_str(), res.split2.as_str(), MenuTone::Accent),
+        (locale.results_row_labels[2].as_str(), res.raw_time.as_str(), MenuTone::Normal),
+        (locale.results_row_labels[3].as_str(), res.penalties.as_str(), MenuTone::Warning),
+        (locale.results_row_labels[4].as_str(), res.total_time.as_str(), MenuTone::Good),
+        (locale.results_row_labels[5].as_str(), res.max_speed.as_str(), MenuTone::Muted),
     ];
     let mut y = top_y + 28.0 * s;
     for (lbl, val, tone) in rows {
         b.rect(lx, y - 3.0 * s, col_w, 24.0 * s, srgb(20, 28, 42, 0.85));
-        b.text(lx + 10.0 * s, y + 3.0 * s, lbl, 1.28 * s, srgb(186, 200, 218, 0.94));
         let vw = b.text_width(val, 1.38 * s);
+        let lbl_max_w = (col_w - 26.0 * s - vw).max(24.0 * s);
+        let lbl_trunc = truncate_hud_text_to_width(lbl, 1.28 * s, lbl_max_w);
+        b.text(lx + 10.0 * s, y + 3.0 * s, &lbl_trunc, 1.28 * s, srgb(186, 200, 218, 0.94));
         b.text_shadow(lx + col_w - 10.0 * s - vw, y + 2.0 * s, val, 1.38 * s, tone_color(tone));
         y += 28.0 * s;
     }
@@ -2786,7 +2914,8 @@ fn draw_stage_results_overlay(
     // AI Stage Bulletins below timing card on left pane (`RBR!0x00591c80`)
     if !res.bulletins.is_empty() {
         y += 10.0 * s;
-        b.text_shadow(lx, y, "RALLY RADIO BULLETINS", 1.35 * s, srgb(248, 166, 48, 1.0));
+        let bul_hdr = truncate_hud_text_to_width(&locale.results_bulletins_header, 1.35 * s, col_w);
+        b.text_shadow(lx, y, &bul_hdr, 1.35 * s, srgb(248, 166, 48, 1.0));
         y += 22.0 * s;
         for b_line in res.bulletins.iter().take(4) {
             if y + 18.0 * s > py + ph - 42.0 * s {
@@ -2827,7 +2956,45 @@ fn draw_stage_results_overlay(
     );
 }
 
-fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh: f32, _s: f32) {
+/// Maps localized stage/tyre surface pills across all 8 `bstrings.*` languages to authentic colors.
+fn surface_pill_color(label: &str) -> [f32; 4] {
+    let up = label.trim().to_uppercase();
+    if up.contains("TARMAC")
+        || up.contains("ASFALT")
+        || up.contains("ASPHALT")
+        || up.contains("АСФАЛЬТ")
+    {
+        srgb(44, 132, 224, 0.94)
+    } else if up.contains("SNOW")
+        || up.contains("SNÍH")
+        || up.contains("SNIH")
+        || up.contains("SCHNEE")
+        || up.contains("NEIGE")
+        || up.contains("NEVE")
+        || up.contains("ŚNIEG")
+        || up.contains("SNIEG")
+        || up.contains("NIEVE")
+        || up.contains("СНЕГ")
+    {
+        srgb(100, 198, 238, 0.94)
+    } else {
+        srgb(212, 132, 38, 0.94)
+    }
+}
+
+#[cfg(test)]
+fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh: f32, s: f32) {
+    draw_launcher_menu_localized(b, menu, &UiLocaleLabels::default(), sw, sh, s);
+}
+
+fn draw_launcher_menu_localized(
+    b: &mut HudBatch<'_>,
+    menu: &MenuOverlayState,
+    locale: &UiLocaleLabels,
+    sw: f32,
+    sh: f32,
+    _s: f32,
+) {
     // Full-screen translucent carbon scrim
     b.rect(0.0, 0.0, sw, sh, srgb(6, 10, 18, 0.91));
 
@@ -2843,28 +3010,36 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     b.rect(px, py, pw, 42.0 * s, srgb(208, 42, 32, 0.96));
     b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(255, 255, 255, 0.16));
 
+    let right_hdr = menu.panel.as_ref().map(|p| p.header_right.clone()).unwrap_or_else(|| {
+        format!(
+            "{} {}  |  {} {}",
+            menu.stages.len(),
+            locale.stages_suffix,
+            menu.cars.len(),
+            locale.cars_suffix
+        )
+    });
+    let right_hdr_trunc = truncate_hud_text_to_width(&right_hdr, 1.45 * s, (pw * 0.44).max(80.0 * s));
+    let cw = b.text_width(&right_hdr_trunc, 1.45 * s);
+    let left_hdr_max = (pw - cw - 48.0 * s).max(80.0 * s);
+    let left_hdr = truncate_hud_text_to_width(&locale.header_title, 2.15 * s, left_hdr_max);
     b.text_shadow(
         px + 18.0 * s,
         py + 12.0 * s,
-        "RBR NATIVE // RALLY SIMULATOR",
+        &left_hdr,
         2.15 * s,
         srgb(255, 255, 255, 1.0),
     );
-    let right_hdr = menu
-        .panel
-        .as_ref()
-        .map(|p| p.header_right.clone())
-        .unwrap_or_else(|| format!("{} STAGES  |  {} CARS", menu.stages.len(), menu.cars.len()));
-    let cw = b.text_width(&right_hdr, 1.45 * s);
     b.text_shadow(
         px + pw - cw - 18.0 * s,
         py + 14.0 * s,
-        &right_hdr,
+        &right_hdr_trunc,
         1.45 * s,
         srgb(255, 232, 180, 1.0),
     );
 
-    // Horizontal 6-tab navigation bar
+    // Horizontal 6-tab navigation bar (pixel-width truncated for long localized tab names)
+    let tab_text_max_w = (lay.tab_w - 10.0 * s).max(16.0 * s);
     for (ti, tab) in MenuTab::ALL.iter().enumerate() {
         let tx = px + 18.0 * s + ti as f32 * (lay.tab_w + lay.tab_gap);
         let active = *tab == menu.active_tab;
@@ -2894,10 +3069,11 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
                 srgb(255, 255, 255, 0.10)
             },
         );
+        let tab_label = truncate_hud_text_to_width(&locale.tabs[ti], 1.35 * s, tab_text_max_w);
         b.text_centered(
             tx + lay.tab_w * 0.5,
             lay.tab_y + 8.0 * s,
-            tab.label(),
+            &tab_label,
             1.35 * s,
             fg,
         );
@@ -2918,6 +3094,7 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         draw_generic_menu_panel(
             b,
             panel,
+            locale,
             &lay,
             menu.status_message.as_deref(),
             hovered_panel_row,
@@ -2957,14 +3134,14 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
     draw_menu_column_box(
         b,
         [left_x, col_y, col_w, left_box_h],
-        "STAGES (CLASSIC + BTB)",
+        &locale.stages_col_title,
         stages_focused,
         s,
     );
     draw_menu_column_box(
         b,
         [right_x, col_y, col_w, right_box_h],
-        "CARS (NGP 7.5)",
+        &locale.cars_col_title,
         cars_focused,
         s,
     );
@@ -3018,16 +3195,13 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
             srgb(248, 250, 255, 1.0),
         );
 
-        let surf_col = match item.surface.as_str() {
-            "TARMAC" => srgb(44, 132, 224, 0.92),
-            "SNOW" => srgb(100, 198, 238, 0.92),
-            _ => srgb(212, 132, 38, 0.92),
-        };
+        let surf_col = surface_pill_color(&item.surface);
+        let surf_pill_txt = truncate_hud_text_to_width(&item.surface.to_uppercase(), 1.15 * s, 50.0 * s);
         b.rect(sx, ry + 5.0 * s, 60.0 * s, 18.0 * s, surf_col);
         b.text(
             sx + 5.0 * s,
             ry + 9.0 * s,
-            &item.surface.chars().take(6).collect::<String>(),
+            &surf_pill_txt,
             1.15 * s,
             srgb(12, 16, 22, 1.0),
         );
@@ -3107,7 +3281,7 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         draw_stage_minimap_card(b, preview, rect, s);
     }
     if let (Some(car_ov), Some(rects)) = (menu.car_preview.as_ref(), right_turntable_rects) {
-        draw_car_turntable_card(b, car_ov, rects, s);
+        draw_car_turntable_card(b, car_ov, locale, rects, s);
     }
 
     // Bottom launch summary & keybinding strip
@@ -3131,11 +3305,19 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         .get(menu.selected_car)
         .map_or("-", |c| c.name.as_str());
     let summary = format!(
-        "STAGE: {}   |   CAR: {}   |   COND: {}   |   GHOST: {}",
+        "{}: {}   |   {}: {}   |   {}: {}   |   {}: {}",
+        locale.stage_prefix,
         sel_stage.chars().take(24).collect::<String>(),
+        locale.car_prefix,
         sel_car.chars().take(24).collect::<String>(),
+        locale.cond_prefix,
         menu.condition_label,
-        if menu.ghost_enabled { "ON" } else { "OFF" },
+        locale.ghost_prefix,
+        if menu.ghost_enabled {
+            locale.on_label.as_str()
+        } else {
+            locale.off_label.as_str()
+        },
     );
     let max_footer_w = (pw - 60.0 * s).max(0.0);
     let summary_trunc = truncate_hud_text_to_width(&summary, 1.45 * s, max_footer_w);
@@ -3158,13 +3340,22 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         );
     } else {
         let replay_hint = if menu.has_pb_replay {
-            "  [P] WATCH PB"
+            format!("  [P] {}", locale.watch_pb_label)
         } else {
-            ""
+            String::new()
         };
         let action_line = format!(
-            "[ENTER] DRIVE{replay_hint}   [V] COND   [G] GHOST   [T] COUNTDOWN:{}   [1-6] SWITCH TAB",
-            if menu.countdown_enabled { "ON" } else { "OFF" }
+            "[ENTER] {}{replay_hint}   [V] {}   [G] {}   [T] {}:{}   [1-6] {}",
+            locale.drive_label,
+            locale.cond_prefix,
+            locale.ghost_prefix,
+            locale.countdown_label,
+            if menu.countdown_enabled {
+                locale.on_label.as_str()
+            } else {
+                locale.off_label.as_str()
+            },
+            locale.switch_tab_label,
         );
         let action_trunc = truncate_hud_text_to_width(&action_line, 1.35 * s, max_footer_w);
         b.text(
@@ -3176,8 +3367,7 @@ fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh
         );
     }
 
-    let nav_line = "[UP/DN] SELECT  [LEFT/RIGHT] PANE  [1-6] OR [/] TABS  [TAB] RESUME  [ESC] QUIT";
-    let nav_trunc = truncate_hud_text_to_width(nav_line, 1.25 * s, max_footer_w);
+    let nav_trunc = truncate_hud_text_to_width(&locale.nav_single_stage, 1.25 * s, max_footer_w);
     b.text(
         px + 30.0 * s,
         fy + 58.0 * s,
@@ -3222,8 +3412,8 @@ fn compute_panel_row_layout(
     let val_scale = 1.3 * s;
     let badge_scale = 1.1 * s;
 
-    let raw_label: String = row.label.chars().take(26).collect();
-    let raw_label_w = measure_hud_text_width(&raw_label, label_scale);
+    let raw_label = row.label.as_str();
+    let raw_label_w = measure_hud_text_width(raw_label, label_scale);
 
     let mut bar: Option<(f32, f32)> = None;
     let mut badge: Option<(f32, f32, String)> = None;
@@ -3257,7 +3447,7 @@ fn compute_panel_row_layout(
             left_limit = bx;
         }
     } else if let Some(raw_badge) = &row.badge {
-        let badge_str: String = raw_badge.chars().take(8).collect();
+        let badge_str = truncate_hud_text_to_width(raw_badge, badge_scale, 70.0 * s);
         let bw = (measure_hud_text_width(&badge_str, badge_scale) + 10.0 * s).min(80.0 * s);
         let max_bx = (right_edge - bw).max(text_x);
         let default_bx = left_x + col_w - 202.0 * s;
@@ -3291,7 +3481,7 @@ fn compute_panel_row_layout(
     }
 
     let max_label_w = (left_limit - gap - text_x).max(0.0);
-    let label = truncate_hud_text_to_width(&raw_label, label_scale, max_label_w);
+    let label = truncate_hud_text_to_width(raw_label, label_scale, max_label_w);
 
     PanelRowLayout {
         label,
@@ -3313,9 +3503,11 @@ fn tone_color(tone: MenuTone) -> [f32; 4] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_generic_menu_panel(
     b: &mut HudBatch<'_>,
     panel: &MenuPanelView,
+    locale: &UiLocaleLabels,
     lay: &LauncherLayout,
     status_message: Option<&str>,
     hovered_row: Option<usize>,
@@ -3443,7 +3635,7 @@ fn draw_generic_menu_panel(
 
     // Right info / standings / briefing panel (shifted cleanly below Garage 3D turntable when active)
     let mut dy = if let Some((car_ov, rects)) = car_preview {
-        draw_car_turntable_card(b, car_ov, rects, s);
+        draw_car_turntable_card(b, car_ov, locale, rects, s);
         rects.card[1] + rects.card[3] + 10.0 * s
     } else {
         col_y + 38.0 * s
@@ -3493,8 +3685,7 @@ fn draw_generic_menu_panel(
         } else {
             (right_inner_w - rw - 8.0 * s).max(0.0)
         };
-        let left_raw: String = line.left.chars().take(54).collect();
-        let left_trunc = truncate_hud_text_to_width(&left_raw, scale, max_left_w);
+        let left_trunc = truncate_hud_text_to_width(&line.left, scale, max_left_w);
         b.text_shadow(right_x + 14.0 * s, dy, &left_trunc, scale, col);
         if !line.right.is_empty() {
             b.text(right_x + col_w - 14.0 * s - rw, dy, &line.right, scale, col);
@@ -3549,11 +3740,7 @@ fn draw_generic_menu_panel(
             srgb(130, 212, 255, 0.98),
         );
     }
-    let nav_trunc = truncate_hud_text_to_width(
-        "[1-6] OR [/] TABS   [UP/DN] SELECT   [LEFT/RIGHT] ADJUST   [TAB] RESUME   [ESC] QUIT",
-        1.22 * s,
-        max_footer_w,
-    );
+    let nav_trunc = truncate_hud_text_to_width(&locale.nav_panel, 1.22 * s, max_footer_w);
     b.text(
         px + 30.0 * s,
         fy + 58.0 * s,
@@ -3643,24 +3830,19 @@ fn draw_stage_minimap_card(
         b.text_bold(len_x, hdr_text_y, &len_str, len_scale, srgb(228, 238, 252, 0.98));
     }
 
-    let surf_txt: String = preview
-        .surface
-        .chars()
-        .take(6)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let surf_w = (54.0 * s).min(w * 0.22);
+    let st_scale = 0.96 * s;
+    let surf_w = (58.0 * s).min(w * 0.24);
+    let surf_txt = truncate_hud_text_to_width(
+        &preview.surface.to_uppercase(),
+        st_scale,
+        (surf_w - 6.0 * s).max(12.0 * s),
+    );
     let surf_h = (15.0 * s).min((hdr_h - 4.0 * s).max(8.0 * s));
     let surf_x = len_x - 8.0 * s - surf_w;
     let title_right_limit = if !surf_txt.is_empty() && surf_x > x + 64.0 * s {
-        let surf_col = match surf_txt.as_str() {
-            "TARMAC" => srgb(44, 132, 224, 0.94),
-            "SNOW" => srgb(100, 198, 238, 0.94),
-            _ => srgb(212, 132, 38, 0.94),
-        };
+        let surf_col = surface_pill_color(&preview.surface);
         let surf_y = y + (hdr_h - surf_h) * 0.5;
         b.rect(surf_x, surf_y, surf_w, surf_h, surf_col);
-        let st_scale = 0.96 * s;
         let st_w = b.text_width(&surf_txt, st_scale);
         b.text_bold(
             surf_x + (surf_w - st_w).max(2.0 * s) * 0.5,
@@ -4076,6 +4258,7 @@ fn draw_stage_minimap_card(
 fn draw_car_turntable_card(
     b: &mut HudBatch<'_>,
     overlay: &CarTurntableOverlay,
+    locale: &UiLocaleLabels,
     rects: TurntableCardRects,
     s: f32,
 ) {
@@ -4135,21 +4318,16 @@ fn draw_car_turntable_card(
     let pill_scale = 0.94 * s;
     let pill_ty = pill_y + (pill_h - 6.8 * s).max(1.0 * s) * 0.5;
 
-    let tyre_txt: String = overlay
-        .tyre_label
-        .chars()
-        .take(6)
-        .collect::<String>()
-        .to_ascii_uppercase();
+    let tyre_txt = truncate_hud_text_to_width(
+        &overlay.tyre_label.to_uppercase(),
+        pill_scale,
+        (w * 0.24).max(46.0 * s),
+    );
     if !tyre_txt.is_empty() {
         let tw = (b.text_width(&tyre_txt, pill_scale) + 10.0 * s).max(46.0 * s);
         let tx = cursor_r - tw;
         if tx > hx + 56.0 * s {
-            let tyre_col = match tyre_txt.as_str() {
-                "TARMAC" => srgb(44, 132, 224, 0.94),
-                "SNOW" => srgb(100, 198, 238, 0.94),
-                _ => srgb(212, 132, 38, 0.94),
-            };
+            let tyre_col = surface_pill_color(&overlay.tyre_label);
             b.rect(tx, pill_y, tw, pill_h, tyre_col);
             let inner_w = b.text_width(&tyre_txt, pill_scale);
             b.text_bold(
@@ -4164,11 +4342,11 @@ fn draw_car_turntable_card(
     }
 
     let lights_txt = if overlay.headlights_on {
-        "[H] LIGHTS:ON"
+        format!("[H] {}:{}", locale.lights_label, locale.on_label)
     } else {
-        "[H] LIGHTS"
+        format!("[H] {}", locale.lights_label)
     };
-    let lw = b.text_width(lights_txt, pill_scale) + 10.0 * s;
+    let lw = b.text_width(&lights_txt, pill_scale) + 10.0 * s;
     let lx = cursor_r - lw;
     if lx > hx + 72.0 * s {
         let (bg, fg) = if overlay.headlights_on {
@@ -4178,7 +4356,7 @@ fn draw_car_turntable_card(
         };
         b.rect(lx, pill_y, lw, pill_h, bg);
         b.rect_outline(lx, pill_y, lw, pill_h, 0.8 * s, srgb(255, 255, 255, 0.14));
-        b.text_bold(lx + 5.0 * s, pill_ty, lights_txt, pill_scale, fg);
+        b.text_bold(lx + 5.0 * s, pill_ty, &lights_txt, pill_scale, fg);
         cursor_r = lx - 6.0 * s;
     }
 

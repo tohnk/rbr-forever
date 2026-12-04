@@ -84,6 +84,8 @@ use crate::menu::{
     ActiveRunMode, LaunchSetupOverride, LauncherMenu, MenuCommand, resolve_stage_base,
     resolve_stage_spec_for_id,
 };
+#[cfg(test)]
+use crate::menu::{CONTROL_KEYBIND_ROW_START, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT};
 
 const PAUSE_MENU_ITEMS: [&str; 6] = [
     "RESUME STAGE",
@@ -2031,12 +2033,24 @@ fn build_replay_scene_from_recording_prepared(
     ))
 }
 
+#[cfg(test)]
 fn build_hud_state(
     rig: &DrivingRig,
     pause_menu: Option<PauseMenuOverlay>,
     stage_results: Option<PostStageResultsOverlay>,
     school_prompt: Option<String>,
     bindings: &ControlBindings,
+) -> HudState {
+    build_hud_state_localized(rig, pause_menu, stage_results, school_prompt, bindings, None)
+}
+
+fn build_hud_state_localized(
+    rig: &DrivingRig,
+    pause_menu: Option<PauseMenuOverlay>,
+    stage_results: Option<PostStageResultsOverlay>,
+    school_prompt: Option<String>,
+    bindings: &ControlBindings,
+    menu: Option<&LauncherMenu>,
 ) -> HudState {
     let st = &rig.sim.state;
     let sess = &rig.session;
@@ -2084,16 +2098,22 @@ fn build_hud_state(
         }
     });
 
-    let banner = sess.banner.as_ref().map(|b| HudBannerDisplay {
-        title: b.title.clone(),
-        subtitle: b.subtitle.clone(),
-        kind: match b.kind {
-            BannerKind::Countdown => HudBannerKind::Countdown,
-            BannerKind::Go => HudBannerKind::Go,
-            BannerKind::Split => HudBannerKind::Split,
-            BannerKind::Finish => HudBannerKind::Finish,
-            BannerKind::Warning => HudBannerKind::Warning,
-        },
+    let banner = sess.banner.as_ref().map(|b| {
+        if let Some(m) = menu {
+            m.localize_stage_banner(b)
+        } else {
+            HudBannerDisplay {
+                title: b.title.clone(),
+                subtitle: b.subtitle.clone(),
+                kind: match b.kind {
+                    BannerKind::Countdown => HudBannerKind::Countdown,
+                    BannerKind::Go => HudBannerKind::Go,
+                    BannerKind::Split => HudBannerKind::Split,
+                    BannerKind::Finish => HudBannerKind::Finish,
+                    BannerKind::Warning => HudBannerKind::Warning,
+                },
+            }
+        }
     });
 
     let penalty_text = if sess.penalties_s > 0.0 {
@@ -2169,9 +2189,11 @@ fn build_hud_state(
     let (_, virtual_mirror_active) =
         resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled);
 
+    let base_surface = friendly_surface_label(st.current_surface_name());
+    let surface_name = menu.map_or(base_surface.clone(), |m| m.tr_surface(&base_surface));
     HudState {
         stage_name: sess.stage_name.clone(),
-        surface_name: friendly_surface_label(st.current_surface_name()),
+        surface_name,
         race_time_text: format_stage_time(sess.total_time_s()),
         penalty_text,
         progress_01: sess.progress_01(),
@@ -2209,7 +2231,15 @@ fn build_hud_state(
     }
 }
 
+#[cfg(test)]
 fn build_replay_theater_overlay(rig: &ReplayRig) -> ReplayTheaterOverlay {
+    build_replay_theater_overlay_localized(rig, None)
+}
+
+fn build_replay_theater_overlay_localized(
+    rig: &ReplayRig,
+    menu: Option<&LauncherMenu>,
+) -> ReplayTheaterOverlay {
     let raw_dur = rig.player.duration_s();
     let dur = if raw_dur.is_finite() && raw_dur > 0.0 {
         raw_dur
@@ -2267,11 +2297,23 @@ fn build_replay_theater_overlay(rig: &ReplayRig) -> ReplayTheaterOverlay {
         active_camera: rig.cam_mode.index(),
         tv_zone_label,
         hovered: rig.theater_hovered,
-        labels: ReplayTheaterLabels::default(),
+        labels: menu.map_or_else(
+            ReplayTheaterLabels::default,
+            LauncherMenu::build_replay_theater_labels,
+        ),
     }
 }
 
+#[cfg(test)]
 fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
+    build_replay_hud_state_localized(rig, pose, None)
+}
+
+fn build_replay_hud_state_localized(
+    rig: &ReplayRig,
+    pose: &ReplayPose,
+    menu: Option<&LauncherMenu>,
+) -> HudState {
     let f = &pose.frame;
     let gear_label = match f.gear_idx {
         0 => "R".to_string(),
@@ -2282,7 +2324,10 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
     let progress = (rig.player.time_s / dur).clamp(0.0, 1.0);
     let banner = if rig.player.paused && !rig.scrub_dragging {
         Some(HudBannerDisplay {
-            title: "REPLAY PAUSED".to_string(),
+            title: menu.map_or_else(
+                || "REPLAY PAUSED".to_string(),
+                LauncherMenu::replay_paused_banner_title,
+            ),
             subtitle: "[SPACE] RESUME   [LEFT/RIGHT] SCRUB   [TAB] MENU".to_string(),
             kind: HudBannerKind::Split,
         })
@@ -2304,9 +2349,10 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
     };
     let raw_surf = rig.surface_db.material(f.surface_id).name;
     let surface_name = if raw_surf.trim().is_empty() {
-        "REPLAY".to_string()
+        menu.map_or_else(|| "REPLAY".to_string(), |m| m.tr_ui("REPLAY", "REPLAY"))
     } else {
-        friendly_surface_label(&raw_surf)
+        let base = friendly_surface_label(&raw_surf);
+        menu.map_or(base.clone(), |m| m.tr_surface(&base))
     };
     let audio_label = if rig.audio_muted {
         "MUTE".to_string()
@@ -2370,7 +2416,7 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         banner,
         pause_menu: None,
         stage_results: None,
-        replay_theater: Some(build_replay_theater_overlay(rig)),
+        replay_theater: Some(build_replay_theater_overlay_localized(rig, menu)),
     }
 }
 
@@ -2555,13 +2601,14 @@ fn build_wheel_effect_inputs(
     })
 }
 
-fn sync_renderer_to_sim(
+fn sync_renderer_to_sim_localized(
     renderer: &mut Renderer,
     rig: &DrivingRig,
     pause_menu: Option<PauseMenuOverlay>,
     stage_results: Option<PostStageResultsOverlay>,
     school_prompt: Option<String>,
     bindings: &ControlBindings,
+    menu: Option<&LauncherMenu>,
 ) {
     let st = &rig.sim.state;
     let body = st.render_body_matrix();
@@ -2643,21 +2690,34 @@ fn sync_renderer_to_sim(
         renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     }
 
-    renderer.set_hud(Some(build_hud_state(
+    renderer.set_hud(Some(build_hud_state_localized(
         rig,
         pause_menu,
         stage_results,
         school_prompt,
         bindings,
+        menu,
     )));
 }
 
+#[cfg(test)]
 fn sync_renderer_to_replay_pose(
     renderer: &mut Renderer,
     rrig: &ReplayRig,
     pose: &ReplayPose,
     car_vel_render: Vec3,
     dt_precip: f32,
+) {
+    sync_renderer_to_replay_pose_localized(renderer, rrig, pose, car_vel_render, dt_precip, None);
+}
+
+fn sync_renderer_to_replay_pose_localized(
+    renderer: &mut Renderer,
+    rrig: &ReplayRig,
+    pose: &ReplayPose,
+    car_vel_render: Vec3,
+    dt_precip: f32,
+    menu: Option<&LauncherMenu>,
 ) {
     renderer.set_vehicle_pose(
         pose.body_render_mat,
@@ -2714,7 +2774,7 @@ fn sync_renderer_to_replay_pose(
     renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
     // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
-    renderer.set_hud(Some(build_replay_hud_state(rrig, pose)));
+    renderer.set_hud(Some(build_replay_hud_state_localized(rrig, pose, menu)));
 }
 
 /// Builds a world-space car-mounted `Camera` from a `<car>.ini` `[Cam_*]` definition, honoring
@@ -3441,7 +3501,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let car_vel_r =
                     pose.render_forward.normalize_or(Vec3::Z) * (pose.frame.speed_kmh / 3.6);
-                sync_renderer_to_replay_pose(&mut renderer, &rrig, &pose, car_vel_r, 0.25);
+                sync_renderer_to_replay_pose_localized(
+                    &mut renderer,
+                    &rrig,
+                    &pose,
+                    car_vel_r,
+                    0.25,
+                    None,
+                );
                 cam_out
             } else if cli.open_menu {
                 Camera::from_preset(cli.camera, scene.start_pose)
@@ -3464,6 +3531,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if rrig.player.recording.frames.is_empty() {
                     menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
                 }
+                renderer.set_ui_locale(menu.build_ui_locale_labels());
                 sync_menu_turntable_for_screenshot(&cli.game_root, &mut menu, &mut renderer);
                 renderer.set_hud(None);
                 renderer.set_menu(Some(menu.to_overlay_state()));
@@ -3791,7 +3859,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 );
             }
-            sync_renderer_to_sim(&mut renderer, rig, None, None, None, &menu.bindings);
+            renderer.set_ui_locale(menu.build_ui_locale_labels());
+            sync_renderer_to_sim_localized(
+                &mut renderer,
+                rig,
+                None,
+                None,
+                None,
+                &menu.bindings,
+                Some(&menu),
+            );
             let mut eye = Vec3::NAN;
             let mut target = Vec3::NAN;
             let aspect = cli.width as f32 / cli.height.max(1) as f32;
@@ -3849,8 +3926,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..RendererConfig::default()
             },
         )?;
+        renderer.set_ui_locale(menu.build_ui_locale_labels());
         if let Some(r) = &rig {
-            sync_renderer_to_sim(&mut renderer, r, None, None, None, &menu.bindings);
+            sync_renderer_to_sim_localized(
+                &mut renderer,
+                r,
+                None,
+                None,
+                None,
+                &menu.bindings,
+                Some(&menu),
+            );
         }
         if menu.open {
             sync_menu_turntable_for_screenshot(&cli.game_root, &mut menu, &mut renderer);
@@ -4552,13 +4638,14 @@ impl ViewerApp {
         let stage_name = self
             .rig
             .as_ref()
-            .map_or_else(|| "STAGE".to_string(), |r| r.session.stage_name.to_ascii_uppercase());
+            .map_or_else(|| "STAGE".to_string(), |r| r.session.stage_name.to_uppercase());
         let subtitle = self.rig.as_ref().map_or_else(
-            || "PAUSED".to_string(),
+            || self.menu.tr_ui("PAUSED", "PAUSED"),
             |r| {
                 format!(
-                    "{}  |  TIME {}  |  DMG {:.0}%",
-                    r.sim.config.name.to_ascii_uppercase(),
+                    "{}  |  {} {}  |  DMG {:.0}%",
+                    r.sim.config.name.to_uppercase(),
+                    self.menu.tr_ui("TIME", "TIME"),
                     format_stage_time(r.session.total_time_s()),
                     r.sim.state.damage.overall_damage_01() * 100.0
                 )
@@ -4568,8 +4655,7 @@ impl ViewerApp {
             || outside_assistance_rule_for_menu(&self.menu).penalty_s(),
             |r| r.session.outside_assistance_penalty_s(),
         );
-        let mut items: Vec<String> = PAUSE_MENU_ITEMS.iter().map(|s| (*s).to_string()).collect();
-        items[2] = format!("CALL FOR HELP (+{cfh_penalty_s:.0}S)");
+        let items = self.menu.build_pause_menu_items(cfh_penalty_s);
         Some(PauseMenuOverlay {
             stage_name,
             subtitle,
@@ -4707,7 +4793,7 @@ impl ViewerApp {
             let Some(rrig) = self.replay_rig.as_ref() else {
                 return false;
             };
-            let overlay = build_replay_theater_overlay(rrig);
+            let overlay = build_replay_theater_overlay_localized(rrig, Some(&self.menu));
             replay_theater_hit_test((self.width, self.height), self.mouse_pos, &overlay)
         };
         let Some(hit) = hit else {
@@ -4798,7 +4884,7 @@ impl ViewerApp {
             return false;
         };
         if rrig.scrub_dragging {
-            let overlay = build_replay_theater_overlay(rrig);
+            let overlay = build_replay_theater_overlay_localized(rrig, Some(&self.menu));
             if let Some(frac) = replay_theater_scrub_fraction((self.width, self.height), mx, &overlay)
             {
                 let target_t = frac * rrig.player.duration_s().max(0.0);
@@ -4818,13 +4904,14 @@ impl ViewerApp {
         let sw = self.width.max(1) as f32;
         let sh = self.height.max(1) as f32;
         let ui_scale = (sw / 1280.0).min(sh / 720.0).clamp(0.50, 2.25);
+        let menu_ref = &self.menu;
         if let Some(rrig_mut) = self.replay_rig.as_mut() {
             if rrig_mut.clean_video {
                 rrig_mut.show_restore_pill = my.is_finite() && my >= sh - 64.0 * ui_scale;
             } else {
                 rrig_mut.show_restore_pill = false;
             }
-            let overlay = build_replay_theater_overlay(rrig_mut);
+            let overlay = build_replay_theater_overlay_localized(rrig_mut, Some(menu_ref));
             rrig_mut.theater_hovered =
                 replay_theater_hit_test((self.width, self.height), (mx, my), &overlay);
         }
@@ -5151,6 +5238,7 @@ impl ViewerApp {
                 &self.scene,
             ) {
                 Ok(mut new_r) => {
+                    new_r.set_ui_locale(self.menu.build_ui_locale_labels());
                     let pause = self.build_pause_overlay();
                     let results = self.build_stage_results_overlay();
                     let prompt = self
@@ -5158,13 +5246,14 @@ impl ViewerApp {
                         .as_ref()
                         .map(SchoolTriggerSession::hud_objective_prompt);
                     if let Some(rig) = &self.rig {
-                        sync_renderer_to_sim(
+                        sync_renderer_to_sim_localized(
                             &mut new_r,
                             rig,
                             pause,
                             results,
                             prompt,
                             self.input_mgr.bindings(),
+                            Some(&self.menu),
                         );
                     }
                     self.renderer = Some(new_r);
@@ -5693,6 +5782,9 @@ impl ViewerApp {
             } => {
                 self.input_mgr.set_filter_config(filter);
                 self.input_mgr.set_bindings(*bindings);
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_ui_locale(self.menu.build_ui_locale_labels());
+                }
                 if let Some(rig) = self.rig.as_mut() {
                     rig.sim.ffb_settings = ffb;
                     let voice_changed = rig.active_pacenote_voice.as_ref().is_none_or(|(v, s)| {
@@ -6451,13 +6543,14 @@ impl ViewerApp {
                     audio.set_music_mode(MusicMode::Frontend);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
-                    sync_renderer_to_sim(
+                    sync_renderer_to_sim_localized(
                         renderer,
                         rig,
                         pause_overlay,
                         None,
                         school_prompt,
                         &bindings,
+                        Some(&self.menu),
                     );
                 }
             }
@@ -6698,7 +6791,14 @@ impl ViewerApp {
                     } else {
                         dt * rrig.player.speed_scale
                     };
-                    sync_renderer_to_replay_pose(renderer, rrig, &pose, car_vel_r, dt_precip);
+                    sync_renderer_to_replay_pose_localized(
+                        renderer,
+                        rrig,
+                        &pose,
+                        car_vel_r,
+                        dt_precip,
+                        Some(&self.menu),
+                    );
                 }
                 let needs_title = self.last_window_title.is_empty()
                     || self.last_title_update.elapsed().as_millis() >= 100;
@@ -6993,7 +7093,15 @@ impl ViewerApp {
                 .as_ref()
                 .map(SchoolTriggerSession::hud_objective_prompt);
             if let Some(renderer) = self.renderer.as_mut() {
-                sync_renderer_to_sim(renderer, rig, None, stage_results, school_prompt, &bindings);
+                sync_renderer_to_sim_localized(
+                    renderer,
+                    rig,
+                    None,
+                    stage_results,
+                    school_prompt,
+                    &bindings,
+                    Some(&self.menu),
+                );
                 renderer.update_effects(&wheel_fx, drive_dt);
                 renderer.update_precipitation(
                     drive_dt,
@@ -7877,14 +7985,16 @@ impl ApplicationHandler for ViewerApp {
         )
         .expect("init renderer");
 
+        renderer.set_ui_locale(self.menu.build_ui_locale_labels());
         if let Some(rig) = &self.rig {
-            sync_renderer_to_sim(
+            sync_renderer_to_sim_localized(
                 &mut renderer,
                 rig,
                 None,
                 None,
                 None,
                 self.input_mgr.bindings(),
+                Some(&self.menu),
             );
         }
         if let Some(load) = &self.active_load {
@@ -15301,7 +15411,7 @@ mod tests {
         // 1. Rebind capture must ignore OS key-repeat Enter and reject reserved Tab/SuperLeft.
         app.menu.open = true;
         app.menu.active_tab = super::MenuTab::Controls;
-        app.menu.selected_control_row = 14; // Throttle
+        app.menu.selected_control_row = super::CONTROL_KEYBIND_ROW_START; // Throttle
         app.handle_key_input_headless(
             winit::keyboard::KeyCode::Enter,
             winit::event::ElementState::Pressed,
@@ -16948,7 +17058,7 @@ mod tests {
         }
         assert_eq!(
             app.menu.selected_control_row,
-            14 + rbr_formats::profile::BindAction::ALL.len() - 1
+            super::CONTROLS_ROW_COUNT - 1
         );
         // Scroll up while awaiting_rebind is suppressed.
         app.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Throttle);
@@ -19102,5 +19212,289 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn p6_bstrings_live_locale_switch_persistence_row14_and_school_medals() {
+        use rbr_formats::locale::{LocaleCode, LocaleStringTable};
+        use rbr_gameplay::{BannerKind, SchoolMedal, StageBanner, StageResult};
+
+        let real_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !real_root.join("strings.rbz").is_file() {
+            return;
+        }
+        let tmp_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_bstrings_locale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        let tmp_game = tmp_base.join("game");
+        let tmp_saves = tmp_base.join("saves");
+        std::fs::create_dir_all(tmp_game.join("Strings")).unwrap();
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+        std::fs::copy(real_root.join("strings.rbz"), tmp_game.join("strings.rbz")).unwrap();
+        let cyr_locf = LocaleStringTable::encode_locf(&[
+            ("QUICK_RALLY", "БЫСТРОЕ РАЛЛИ"),
+            ("RALLY_SEASON", "СЕЗОН РАЛЛИ"),
+            ("RALLY_SCHOOL", "ШКОЛА РАЛЛИ"),
+            ("CAR_TUNE", "НАСТРОЙКА АВТО"),
+            ("INPUT", "УПРАВЛЕНИЕ"),
+            ("REPLAYS", "ПОВТОРЫ"),
+            ("LANGUAGE", "ЯЗЫК ИНТЕРФЕЙСА"),
+            ("PAUSE", "ПАУЗА"),
+            ("PAUSED", "ПАУЗА"),
+            ("PC_L_PLAY", "ИГРАТЬ"),
+            ("HIDE_INFO", "СКРЫТЬ"),
+            ("CAMERA", "КАМЕРА"),
+            ("RESUME", "ПРОДОЛЖИТЬ"),
+            ("RESTART", "ПОВТОРИТЬ"),
+            ("HELPCALL", "ПОМОЩЬ"),
+            ("EXIT2MM", "ГЛАВНОЕ МЕНЮ"),
+            ("RETIRE", "СОЙТИ"),
+            ("HT_STAGE_RES", "РЕЗУЛЬТАТЫ СУ"),
+            ("SPLT_TMS", "СЕКТОРА"),
+            ("SPLIT_1", "СЕКТОР 1"),
+            ("SPLIT_2", "СЕКТОР 2"),
+            ("FSTART", "ФАЛЬСТАРТ"),
+            ("RSM_FINISH", "ФИНИШ"),
+            ("BRK_T_GRAVEL", "ТОРМОЖЕНИЕ НА ГРАВИИ"),
+            ("B3SI", "Остановите автомобиль в зоне торможения."),
+            ("B3INSTR", "Разгонитесь по гравию и остановитесь точно в створе ворот."),
+            ("GOLD", "ЗОЛОТО"),
+        ]);
+        std::fs::write(tmp_game.join("Strings/bstrings.rus"), &cyr_locf).unwrap();
+
+        let mut menu = super::LauncherMenu::new(
+            &tmp_game,
+            tmp_saves.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        assert_eq!(menu.locale_code, LocaleCode::Eng);
+        assert_eq!(menu.build_ui_locale_labels(), rbr_render::UiLocaleLabels::default());
+
+        // Award Gold medal + best_time_s on B3 BEFORE switching locales.
+        let b3_idx = menu
+            .school
+            .lessons
+            .iter()
+            .position(|l| l.code == "B3")
+            .expect("B3 lesson");
+        menu.school.lessons[b3_idx].record_graded_attempt(7.42, SchoolMedal::Gold);
+        assert_eq!(menu.school.lessons[b3_idx].medal, SchoolMedal::Gold);
+        assert_eq!(menu.school.lessons[b3_idx].best_time_s, Some(7.42));
+
+        // Cycle Controls Row 14 via keyboard: Eng -> Cze -> Fre -> Ger -> Ita -> Pol -> Rus.
+        menu.active_tab = super::MenuTab::Controls;
+        menu.selected_control_row = super::CONTROL_ROW_LANGUAGE;
+        let cmd1 = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, true);
+        assert!(matches!(cmd1, super::MenuCommand::ApplyLiveControls { .. }));
+        assert!(menu.open, "cycling Row 14 language must NOT close menu");
+        assert_eq!(menu.locale_code, LocaleCode::Cze);
+        let cze_labels = menu.build_ui_locale_labels();
+        assert_ne!(cze_labels.tabs[0], "[1] SINGLE STAGE");
+        assert!(
+            menu.school.lessons[b3_idx].title != "Gravel Braking",
+            "B3 title must localize in Czech, got {}",
+            menu.school.lessons[b3_idx].title
+        );
+        assert!(
+            menu.school.lessons.iter().any(|l| l.short_instruction.contains("Vyzkoušej")),
+            "normalized Czech Vyzkoušej copy must be live in Rally School"
+        );
+        assert_eq!(menu.school.lessons[b3_idx].medal, SchoolMedal::Gold);
+        assert_eq!(menu.school.lessons[b3_idx].best_time_s, Some(7.42));
+
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, true);
+        assert!(menu.open);
+        assert_eq!(menu.locale_code, LocaleCode::Fre);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, true); // Ger
+        assert_eq!(menu.locale_code, LocaleCode::Ger);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, true); // Ita
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, true); // Pol
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, true); // Rus
+        assert_eq!(menu.locale_code, LocaleCode::Rus);
+
+        assert_eq!(menu.school.lessons[b3_idx].title, "ТОРМОЖЕНИЕ НА ГРАВИИ");
+        assert_eq!(menu.school.lessons[b3_idx].medal, SchoolMedal::Gold);
+        assert_eq!(menu.school.lessons[b3_idx].best_time_s, Some(7.42));
+        let rus_ui = menu.build_ui_locale_labels();
+        assert_eq!(rus_ui.tabs[0], "[1] БЫСТРОЕ РАЛЛИ");
+        assert_eq!(rus_ui.tabs[4], "[5] УПРАВЛЕНИЕ");
+        assert_eq!(rus_ui.pause_header, "ПАУЗА");
+        let rus_rt = menu.build_replay_theater_labels();
+        assert_eq!(rus_rt.play, "ИГРАТЬ");
+        assert_eq!(rus_rt.pause, "ПАУЗА");
+        assert_eq!(rus_rt.clean_hide, "СКРЫТЬ [U]");
+        assert_eq!(rus_rt.camera_prefix, "КАМЕРА");
+        let pause_items = menu.build_pause_menu_items(10.0);
+        assert_eq!(pause_items[0], "ПРОДОЛЖИТЬ");
+        assert_eq!(pause_items[2], "ПОМОЩЬ (+10S)");
+        let res = StageResult {
+            raw_time_s: 120.0,
+            penalties_s: 10.0,
+            total_time_s: 130.0,
+            split1_s: Some(40.0),
+            split2_s: Some(80.0),
+            false_start: false,
+            resets_count: 0,
+            tyres_changed: 0,
+            max_speed_kmh: 162.0,
+            impact_count: 0,
+        };
+        let post_res = menu.build_post_stage_results(&res, "Maps/track-41_O", "Harwood", None);
+        assert_eq!(post_res.title, "РЕЗУЛЬТАТЫ СУ");
+        for (raw_title, expected) in [
+            ("FALSE START!", "ФАЛЬСТАРТ"),
+            ("SPLIT 1", "СЕКТОР 1"),
+            ("STAGE FINISH", "ФИНИШ"),
+            ("CALL FOR HELP", "ПОМОЩЬ"),
+        ] {
+            let b = menu.localize_stage_banner(&StageBanner {
+                title: raw_title.to_string(),
+                subtitle: String::new(),
+                kind: BannerKind::Warning,
+                remaining_s: 2.0,
+            });
+            assert_eq!(b.title, expected);
+        }
+
+        // `[R]` reset in Controls must preserve active `LocaleCode::Rus` in `controls.ini`!
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyR, true);
+        assert_eq!(menu.locale_code, LocaleCode::Rus);
+
+        let reloaded = super::LauncherMenu::new(
+            &tmp_game,
+            tmp_saves.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        assert_eq!(reloaded.locale_code, LocaleCode::Rus);
+        assert_eq!(reloaded.build_ui_locale_labels().tabs[0], "[1] БЫСТРОЕ РАЛЛИ");
+
+        let _ = std::fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn p6_bstrings_czech_and_cyrillic_russian_gpu_visual_renders() {
+        use rbr_formats::locale::{LocaleCode, LocaleStringTable};
+
+        let real_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !real_root.join("strings.rbz").is_file() {
+            return;
+        }
+        let tmp_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_bstrings_gpu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        let tmp_game = tmp_base.join("game");
+        let tmp_saves = tmp_base.join("saves");
+        std::fs::create_dir_all(tmp_game.join("Strings")).unwrap();
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+        std::fs::copy(real_root.join("strings.rbz"), tmp_game.join("strings.rbz")).unwrap();
+        let cyr_locf = LocaleStringTable::encode_locf(&[
+            ("QUICK_RALLY", "БЫСТРОЕ РАЛЛИ"),
+            ("RALLY_SEASON", "СЕЗОН РАЛЛИ"),
+            ("RALLY_SCHOOL", "ШКОЛА РАЛЛИ"),
+            ("CAR_TUNE", "НАСТРОЙКА АВТО"),
+            ("INPUT", "УПРАВЛЕНИЕ"),
+            ("REPLAYS", "ПОВТОРЫ"),
+            ("LANGUAGE", "ЯЗЫК ИНТЕРФЕЙСА"),
+            ("FILT_SETT", "ФИЛЬТРЫ, FFB И КЛАВИШИ"),
+            ("FRCFEEDBK", "ОБРАТНАЯ СВЯЗЬ (FFB)"),
+            ("F_SPDFADE", "ЗАТУХАНИЕ ПО СКОРОСТИ"),
+            ("INVERSE", "ИНВЕРСИЯ"),
+            ("PACENOTES", "СТЕНОГРАММА"),
+            ("DRIVER_PROFILE", "ПРОФИЛЬ ПИЛОТА"),
+            ("THROTTLE", "ГАЗ"),
+            ("BRAKE", "ТОРМОЗ"),
+            ("HANDBRAKE", "РУЧНОЙ ТОРМОЗ"),
+            ("STEERING", "РУЛЬ"),
+            ("LEFT", "ВЛЕВО"),
+            ("RIGHT", "ВПРАВО"),
+            ("CLUTCH", "СЦЕПЛЕНИЕ"),
+            ("GEARUP", "ПЕРЕДАЧА ВВЕРХ"),
+            ("GEARDWN", "ПЕРЕДАЧА ВНИЗ"),
+            ("IGNITION", "ЗАЖИГАНИЕ"),
+            ("CH_CAM", "СМЕНА КАМЕРЫ"),
+            ("HELPCALL", "ВЫЗОВ ПОМОЩИ"),
+            ("TARMAC", "АСФАЛЬТ"),
+            ("GRAVEL", "ГРАВИЙ"),
+            ("SNOW", "СНЕГ"),
+            ("ON", "ВКЛ"),
+            ("OFF", "ВЫКЛ"),
+            ("SP", "СЕРВИС"),
+        ]);
+        std::fs::write(tmp_game.join("Strings/bstrings.rus"), &cyr_locf).unwrap();
+
+        let scene = rbr_render::SceneData::default();
+        let mut renderer = rbr_render::Renderer::new_headless(&scene).expect("headless renderer");
+        let cam = rbr_render::Camera::look_at(
+            glam::Vec3::new(0.0, 2.0, 5.0),
+            glam::Vec3::ZERO,
+            45.0,
+        );
+
+        let mut menu = super::LauncherMenu::new(
+            &tmp_game,
+            tmp_saves.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        menu.active_tab = super::MenuTab::School;
+        menu.selected_lesson = 14; // A10 — displays Czech `Vyzkoušej` + `Žádné`!
+
+        renderer.set_ui_locale(menu.build_ui_locale_labels());
+        renderer.set_menu(Some(menu.to_overlay_state()));
+        let eng_rgba = renderer.render_to_rgba8(1280, 720, &cam).expect("render eng");
+
+        menu.set_locale(LocaleCode::Cze);
+        renderer.set_ui_locale(menu.build_ui_locale_labels());
+        renderer.set_menu(Some(menu.to_overlay_state()));
+        let cze_rgba = renderer.render_to_rgba8(1280, 720, &cam).expect("render cze");
+        let renders_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
+        rbr_render::save_png(renders_dir.join("p6_locale_cze_1280.png"), 1280, 720, &cze_rgba)
+            .expect("save p6_locale_cze_1280.png");
+
+        let cze_diff: usize = cze_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(eng_rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[0] != b[0] || a[1] != b[1] || a[2] != b[2])
+            .count();
+        assert!(cze_diff > 10_000, "Czech render must visibly differ from English ({cze_diff} px)");
+
+        menu.active_tab = super::MenuTab::Controls;
+        menu.selected_control_row = super::CONTROL_ROW_LANGUAGE;
+        menu.set_locale(LocaleCode::Rus);
+        renderer.set_ui_locale(menu.build_ui_locale_labels());
+        renderer.set_menu(Some(menu.to_overlay_state()));
+        let rus_rgba = renderer.render_to_rgba8(1280, 720, &cam).expect("render rus");
+        rbr_render::save_png(renders_dir.join("p6_locale_rus_1280.png"), 1280, 720, &rus_rgba)
+            .expect("save p6_locale_rus_1280.png");
+
+        let mut cyr_midtone_aa = 0usize;
+        for y in 72..580usize {
+            for x in 48..1232usize {
+                let o = (y * 1280 + x) * 4;
+                let lum = (u32::from(rus_rgba[o]) + u32::from(rus_rgba[o + 1]) + u32::from(rus_rgba[o + 2])) / 3;
+                if (70..=210).contains(&lum) {
+                    cyr_midtone_aa += 1;
+                }
+            }
+        }
+        assert!(
+            cyr_midtone_aa > 5_000,
+            "expected smooth anti-aliased Cyrillic SDF typography edges, got {cyr_midtone_aa}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_base);
     }
 }

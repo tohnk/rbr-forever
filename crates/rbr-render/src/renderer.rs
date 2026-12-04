@@ -13,7 +13,8 @@ use wgpu::util::DeviceExt;
 use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::hud::{
-    HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, car_turntable_rects,
+    HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, UiLocaleLabels,
+    car_turntable_rects,
 };
 use crate::live_world::LiveWorldRenderer;
 use crate::mirror::{
@@ -1503,6 +1504,11 @@ impl Renderer {
             0.0
         };
         self.headlight_damage = [l, r];
+    }
+
+    /// Updates the live localized UI chrome labels rendered by the 2D HUD / Launcher overlay.
+    pub fn set_ui_locale(&mut self, labels: UiLocaleLabels) {
+        self.hud_renderer.set_ui_locale(labels);
     }
 
     /// Current GPU quad buffer capacity of the 2D HUD / menu overlay renderer.
