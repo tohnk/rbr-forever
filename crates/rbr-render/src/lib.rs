@@ -6,6 +6,8 @@ pub mod camera;
 pub mod car_loader;
 pub mod effects;
 pub mod hud;
+pub mod hud_font;
+pub mod hud_icons;
 pub mod live_world;
 pub mod mirror;
 pub mod particle_atlas;
@@ -27,6 +29,10 @@ pub use hud::{
     MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
     PauseMenuOverlay, PostStageResultsOverlay, format_off_track_cfh_prompt, menu_hit_test,
     pause_menu_hit_test,
+};
+pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
+pub use hud_icons::{
+    HudIconAtlas, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, ICON_ATLAS_SIZE,
 };
 pub use live_world::{
     CharacterSpawnOptions, load_animated_character_into_scene, load_interior_crew_into_scene,

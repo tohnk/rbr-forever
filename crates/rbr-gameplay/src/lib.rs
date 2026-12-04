@@ -24,7 +24,7 @@ pub use deterministic_replay::{
 pub use driveline::{
     DrivelineProjection, DrivelineSample, DrivelineTrack, ReplayDrivelineCursor,
 };
-pub use pacenotes::{HudPaceNote, PaceNoteScheduler, PaceNoteTrigger};
+pub use pacenotes::{HudPaceNote, PaceNoteLink, PaceNoteScheduler, PaceNoteTrigger};
 pub use rally::{
     AiBulletinKind, AiStageBulletin, CHAMPIONSHIP_POINTS, HotseatDriver, HotseatMode,
     HotseatSession, RallyCampaign, RallyStageEntry, SERVICE_OVERTIME_PENALTY_PER_MIN_S,

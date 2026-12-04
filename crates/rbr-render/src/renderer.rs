@@ -1064,7 +1064,8 @@ impl Renderer {
         let postprocess = PostProcessRenderer::new(&device, &queue, config.color_format, msaa_samples);
         let windscreen_renderer =
             WindscreenRenderer::new(&device, &queue, config.color_format, &atlases);
-        let hud_renderer = HudRenderer::new(&device, &queue, config.color_format);
+        let hud_renderer =
+            HudRenderer::new(&device, &queue, config.color_format, scene.game_root.as_deref());
 
         Ok(Self {
             device,
