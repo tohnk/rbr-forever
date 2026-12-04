@@ -99,14 +99,14 @@ impl RbrVfs {
     pub fn mount_rbz(&mut self, archive_path: impl AsRef<Path>) -> Result<usize> {
         let archive_path = archive_path.as_ref().to_path_buf();
         let file = File::open(&archive_path)?;
-        let mut zip = ZipArchive::new(file)?;
+        let zip = ZipArchive::new(file)?;
         let mut count = 0usize;
-        for i in 0..zip.len() {
-            let entry = zip.by_index(i)?;
-            if entry.is_dir() {
+        // Zero-seek central directory scan (`file_names()` reads only the parsed in-RAM CD).
+        for raw in zip.file_names() {
+            if raw.ends_with('/') || raw.ends_with('\\') {
                 continue;
             }
-            let raw_name = entry.name().to_string();
+            let raw_name = raw.to_string();
             let key = normalize_rel_path(&raw_name);
             self.rbz_index
                 .insert(key, (archive_path.clone(), raw_name));
@@ -266,16 +266,12 @@ fn read_rbz_entry_with_name(archive_path: &Path, entry_name: &str) -> Result<(Ve
     }
 
     let want = normalize_rel_path(entry_name);
-    let mut found_idx = None;
-    for i in 0..zip.len() {
-        let e = zip.by_index(i)?;
-        if normalize_rel_path(e.name()) == want {
-            found_idx = Some(i);
-            break;
-        }
-    }
-    let idx = found_idx.ok_or_else(|| FormatError::NotFound(entry_name.to_string()))?;
-    let mut entry = zip.by_index(idx)?;
+    let found_name = zip
+        .file_names()
+        .find(|n| !n.ends_with('/') && !n.ends_with('\\') && normalize_rel_path(n) == want)
+        .map(str::to_string)
+        .ok_or_else(|| FormatError::NotFound(entry_name.to_string()))?;
+    let mut entry = zip.by_name(&found_name)?;
     let actual_name = entry.name().to_string();
     let sz = entry.size();
     let bytes = read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, &actual_name)?;
@@ -290,15 +286,49 @@ pub fn read_rbz_entry(archive_path: &Path, entry_name: &str) -> Result<Vec<u8>> 
 /// Lists all non-directory entry names inside a `.rbz` ZIP archive.
 pub fn list_rbz_entries(archive_path: &Path) -> Result<Vec<String>> {
     let file = File::open(archive_path)?;
-    let mut zip = ZipArchive::new(file)?;
+    let zip = ZipArchive::new(file)?;
     let mut out = Vec::with_capacity(zip.len());
-    for i in 0..zip.len() {
-        let entry = zip.by_index(i)?;
-        if !entry.is_dir() {
-            out.push(entry.name().to_string());
+    for name in zip.file_names() {
+        if !name.ends_with('/') && !name.ends_with('\\') {
+            out.push(name.to_string());
         }
     }
     Ok(out)
+}
+
+/// Reusable open `.rbz` archive handle avoiding repeated file opens and ZIP central-directory
+/// re-parses when reading multiple entries from the same stage texture archive.
+pub struct OpenRbzArchive {
+    zip: ZipArchive<File>,
+}
+
+impl OpenRbzArchive {
+    pub fn open(archive_path: &Path) -> Result<Self> {
+        let file = File::open(archive_path)?;
+        Ok(Self {
+            zip: ZipArchive::new(file)?,
+        })
+    }
+
+    /// Reads a single named entry out of the already-open `.rbz` archive (case-insensitive fallback).
+    pub fn read_entry(&mut self, entry_name: &str) -> Result<Vec<u8>> {
+        if let Ok(mut entry) = self.zip.by_name(entry_name) {
+            let actual_name = entry.name().to_string();
+            let sz = entry.size();
+            return read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, &actual_name);
+        }
+        let want = normalize_rel_path(entry_name);
+        let found_name = self
+            .zip
+            .file_names()
+            .find(|n| !n.ends_with('/') && !n.ends_with('\\') && normalize_rel_path(n) == want)
+            .map(str::to_string)
+            .ok_or_else(|| FormatError::NotFound(entry_name.to_string()))?;
+        let mut entry = self.zip.by_name(&found_name)?;
+        let actual_name = entry.name().to_string();
+        let sz = entry.size();
+        read_zip_entry_bounded(&mut entry, sz, MAX_ZIP_MEMBER_BYTES, &actual_name)
+    }
 }
 
 /// Deterministic 128-bit content fingerprint `(len, hash_a, hash_b)` computed over the exact bytes

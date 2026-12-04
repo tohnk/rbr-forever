@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::path::PathBuf;
 
 use bytemuck::{Pod, Zeroable};
 use rbr_formats::dds::{DdsFormat, DdsImage};
@@ -11,6 +12,7 @@ use rbr_formats::ini::{CarLightFlareDef, CarLightKind, TrackWeatherPreset};
 use rbr_formats::sgc::SgcDetachablePanelKind;
 use wgpu::util::DeviceExt;
 
+use crate::asset_cache::LoadCacheStats;
 use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::hud::{
@@ -29,8 +31,8 @@ use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CharacterBehaviorKind, CrewRole,
     DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DynamicPropRenderItem,
     FrameRenderStats, GpuInstance, GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer,
-    STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState, TextureAsset, VehicleLightState,
-    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState, TextureAsset,
+    VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, downsample_rgba8_box,
 };
 use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
@@ -298,18 +300,18 @@ pub struct Renderer {
     supports_bc: bool,
     adapter_name: String,
 
-    #[allow(dead_code)]
     tex_bgl: wgpu::BindGroupLayout,
-    #[allow(dead_code)]
     draw_bgl: wgpu::BindGroupLayout,
-    #[allow(dead_code)]
     sampler: wgpu::Sampler,
-    #[allow(dead_code)]
     default_white_view: wgpu::TextureView,
-    #[allow(dead_code)]
     default_normal_view: wgpu::TextureView,
-    #[allow(dead_code)]
     default_black_view: wgpu::TextureView,
+
+    loaded_game_root: Option<PathBuf>,
+    pipelines_compiled: u64,
+    pipelines_reused: u64,
+    scene_reloads: u64,
+    game_root_atlas_uploads: u64,
 
     shadow_opaque_pipeline: wgpu::RenderPipeline,
     shadow_cutout_pipeline: wgpu::RenderPipeline,
@@ -1033,27 +1035,7 @@ impl Renderer {
             .map(load_lm_driver_config)
             .unwrap_or_default();
 
-        let initial_body = scene.car_initial_body_matrix;
-        let mut models = [glam::Mat4::IDENTITY; MAX_MODEL_SLOTS];
-        models[0] = glam::Mat4::IDENTITY;
-        for m in &mut models[1..=5] {
-            *m = initial_body;
-        }
-        for m in &mut models[6..=10] {
-            *m = glam::Mat4::ZERO;
-        }
-        models[STEERING_WHEEL_SLOT as usize] = scene
-            .car_steering_node_matrix
-            .map_or(initial_body, |n| initial_body * n);
-        for pi in 0..7 {
-            models[DETACHABLE_PANEL_SLOT_BASE as usize + pi] = initial_body;
-        }
-        models[WIPER_LEFT_SLOT as usize] = scene
-            .car_wiper_left_node
-            .map_or(initial_body, |(n, _)| initial_body * n);
-        models[WIPER_RIGHT_SLOT as usize] = scene
-            .car_wiper_right_node
-            .map_or(initial_body, |(n, _)| initial_body * n);
+        let models = initial_models_for_scene(scene);
 
         let atlases = ShippedSpriteAtlases::load(scene.game_root.as_deref());
         let shipped_sprite_textures_loaded = atlases.shipped_textures_loaded;
@@ -1076,6 +1058,14 @@ impl Renderer {
             HudRenderer::new(&device, &queue, config.color_format, scene.game_root.as_deref());
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
+        // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
+        // all persistent sub-renderers (`29` at MSAA 1×, `32` at MSAA 4× with 1× mirror variants).
+        let core_pipelines = if mirror_pipelines_1x.is_some() { 12u64 } else { 9u64 };
+        let sub_pipelines = 1 + 1 + 2 + 1 + 4 + 1 + 10;
+        let pipelines_compiled = core_pipelines + sub_pipelines;
+        let loaded_game_root = scene.game_root.clone();
+        let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
+
         Ok(Self {
             device,
             queue,
@@ -1090,6 +1080,11 @@ impl Renderer {
             default_white_view,
             default_normal_view,
             default_black_view,
+            loaded_game_root,
+            pipelines_compiled,
+            pipelines_reused: 0,
+            scene_reloads: 0,
+            game_root_atlas_uploads,
             shadow_opaque_pipeline,
             shadow_cutout_pipeline,
             sky_pipeline,
@@ -1159,6 +1154,149 @@ impl Renderer {
             menu_state: None,
             loading_state: None,
         })
+    }
+
+    /// Swaps the active stage/car GPU scene in place while reusing all compiled render pipelines,
+    /// bind group layouts, samplers, shadow CSM targets, HDR/bloom post-processing targets, mirror
+    /// RTT, HUD font/icon atlases, and shipped sprite arrays (zero pipeline recompilation and
+    /// zero peak-VRAM doubling).
+    pub fn reload_scene(&mut self, scene: &SceneData) {
+        // 1. Release old stage/car GPU buffers & textures BEFORE allocating the new scene so
+        //    switching between heavy BTB stages never doubles peak VRAM.
+        self.scene_gpu = None;
+        self.device.poll(wgpu::Maintain::Poll);
+
+        // 2. Lazily upgrade/refresh the 4 game-root-backed atlases if `scene.game_root` transitioned
+        //    (e.g. interactive startup `SceneData::new()` (`None`) -> first loaded stage (`Some`)).
+        if scene.game_root.is_some() && scene.game_root != self.loaded_game_root {
+            let root = scene.game_root.as_deref();
+            let atlases = ShippedSpriteAtlases::load(root);
+            self.shipped_sprite_textures_loaded = atlases.shipped_textures_loaded;
+            self.effects_renderer.reload_atlases(&self.queue, &atlases);
+            self.windscreen_renderer.reload_atlases(&self.queue, &atlases);
+            self.live_world_renderer.reload_start_clock_texture(
+                &self.device,
+                &self.queue,
+                &self.tex_bgl,
+                &self.sampler,
+                &self.default_white_view,
+                root,
+            );
+            self.hud_renderer.reload_icon_atlas(&self.queue, root);
+            self.lm_driver_config = root.map(load_lm_driver_config).unwrap_or_default();
+            self.loaded_game_root = scene.game_root.clone();
+            self.game_root_atlas_uploads += 1;
+        }
+
+        // 3. Upload only per-scene GPU resources (VB/IB/DrawUniforms/scene textures/sorted draws).
+        let scene_gpu = build_scene_gpu_resources(
+            &self.device,
+            &self.queue,
+            self.supports_bc,
+            &self.tex_bgl,
+            &self.draw_bgl,
+            &self.sampler,
+            &self.default_white_view,
+            &self.default_normal_view,
+            &self.default_black_view,
+            scene,
+        );
+        self.has_3d_mirror_mesh = scene_gpu.has_3d_mirror_mesh;
+        self.scene_gpu = Some(scene_gpu);
+
+        // Ensure slot 0 of the persistent instance VB remains valid `IDENTITY` for non-instanced draws.
+        self.queue.write_buffer(
+            &self.instance_gpu_buffer,
+            0,
+            bytemuck::bytes_of(&GpuInstance::IDENTITY),
+        );
+
+        // 4. Exhaustive stale-state reset preventing any cross-stage/cross-car state leaks.
+        self.instance_cpu_scratch.clear();
+        self.instance_pass_slices.clear();
+        self.cutout_vis_scratch.clear();
+        self.transparent_scratch.clear();
+        self.skin_gpu_scratch.clear();
+        self.deform_local_scratch.clear();
+        self.knocked_props.clear();
+        self.last_frame_stats = FrameRenderStats::default();
+
+        self.atmosphere = scene.atmosphere;
+        self.models = initial_models_for_scene(scene);
+        self.car_static_body_matrix = scene.car_initial_body_matrix;
+        self.car_is_dynamic = scene.car_is_dynamic;
+        self.car_wheel_pivots = scene.car_wheel_pivots;
+        self.car_steering_node_matrix = scene.car_steering_node_matrix;
+        self.steer_wheel_angle_rad = 0.0;
+        self.car_wiper_left_node = scene.car_wiper_left_node;
+        self.car_wiper_right_node = scene.car_wiper_right_node;
+        self.wiper_angle_rad = 0.0;
+        self.car_panel_pivots = scene.car_panel_pivots;
+        self.detached_panels = [DetachedPanelPose::default(); 7];
+        self.car_light_flares = scene.car_light_flares.clone();
+        self.car_lights = VehicleLightState::default();
+        self.headlight_damage = [0.0; 2];
+        self.deformable_car_meshes = scene.deformable_car_meshes.clone();
+        self.applied_deform_revision = Some(0);
+        self.animated_characters = scene.animated_characters.clone();
+        self.driver_anim = DriverAnimInput::default();
+        self.hide_driver_in_cockpit = false;
+        self.start_clock_matrix = scene.start_clock_matrix;
+        self.start_clock_state = StartClockDisplayState::default();
+        self.car_interior_mirror_pos = scene.car_crew_anchors.interior_mirror_pos;
+        self.mirror_enabled = true;
+        self.virtual_mirror_visible = false;
+        self.ghost_wheel_pivots = scene.ghost_wheel_pivots;
+
+        self.hud_state = None;
+        self.menu_state = None;
+        self.loading_state = None;
+
+        self.effects_renderer.reset_for_scene(
+            scene.atmosphere.weather_kind.is_snow(),
+            scene.atmosphere.precipitation_intensity,
+        );
+        self.windscreen_renderer.reset_for_scene();
+        self.live_world_renderer.clear_transient_scene_state();
+        self.hud_renderer.clear_last_quad_count();
+        self.turntable_renderer.clear_car();
+
+        self.scene_reloads += 1;
+        self.pipelines_reused += self.pipelines_compiled;
+    }
+
+    /// Total GPU `wgpu::RenderPipeline`s compiled during `Renderer::from_device`.
+    #[must_use]
+    pub const fn pipelines_compiled(&self) -> u64 {
+        self.pipelines_compiled
+    }
+
+    /// Cumulative GPU `wgpu::RenderPipeline` compilations avoided via [`Self::reload_scene`].
+    #[must_use]
+    pub const fn pipelines_reused(&self) -> u64 {
+        self.pipelines_reused
+    }
+
+    /// Number of in-place scene swaps completed via [`Self::reload_scene`].
+    #[must_use]
+    pub const fn scene_reloads(&self) -> u64 {
+        self.scene_reloads
+    }
+
+    /// Number of times game-root-backed atlases (`particles.dat`, `WS_Broken.dds`,
+    /// `start_clock_digits.dds`, `HudIconAtlas`) were uploaded to the GPU.
+    #[must_use]
+    pub const fn game_root_atlas_uploads(&self) -> u64 {
+        self.game_root_atlas_uploads
+    }
+
+    /// Merges this renderer's pipeline-reuse counters into a [`LoadCacheStats`] snapshot.
+    #[must_use]
+    pub const fn merge_cache_stats(&self, mut stats: LoadCacheStats) -> LoadCacheStats {
+        stats.pipelines_compiled = self.pipelines_compiled;
+        stats.pipelines_reused = self.pipelines_reused;
+        stats.scene_reloads = self.scene_reloads;
+        stats
     }
 
     /// Enables or disables real-time 3-cascade directional sunlight shadow maps.
@@ -4443,6 +4581,31 @@ pub fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Qu
     Ok((device, queue, supports_bc))
 }
 
+fn initial_models_for_scene(scene: &SceneData) -> [glam::Mat4; MAX_MODEL_SLOTS] {
+    let initial_body = scene.car_initial_body_matrix;
+    let mut models = [glam::Mat4::IDENTITY; MAX_MODEL_SLOTS];
+    models[0] = glam::Mat4::IDENTITY;
+    for m in &mut models[1..=5] {
+        *m = initial_body;
+    }
+    for m in &mut models[6..=10] {
+        *m = glam::Mat4::ZERO;
+    }
+    models[STEERING_WHEEL_SLOT as usize] = scene
+        .car_steering_node_matrix
+        .map_or(initial_body, |n| initial_body * n);
+    for pi in 0..7 {
+        models[DETACHABLE_PANEL_SLOT_BASE as usize + pi] = initial_body;
+    }
+    models[WIPER_LEFT_SLOT as usize] = scene
+        .car_wiper_left_node
+        .map_or(initial_body, |(n, _)| initial_body * n);
+    models[WIPER_RIGHT_SLOT as usize] = scene
+        .car_wiper_right_node
+        .map_or(initial_body, |(n, _)| initial_body * n);
+    models
+}
+
 pub(crate) fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -4457,7 +4620,91 @@ pub(crate) fn upload_texture(
             data,
         } => upload_rgba8(device, queue, name, *width, *height, data),
         TextureAsset::Dds { name, image } => upload_dds(device, queue, name, image, supports_bc),
+        TextureAsset::SharedDds { name, image } => {
+            upload_dds(device, queue, name, image, supports_bc)
+        }
+        TextureAsset::SharedRgba8Mips { name, mips } => upload_rgba8_mips(device, queue, name, mips),
     }
+}
+
+fn upload_rgba8_mips(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    name: &str,
+    mips: &[Rgba8MipLevel],
+) -> wgpu::TextureView {
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let base_idx = mips
+        .iter()
+        .position(|m| m.width > 0 && m.height > 0 && m.width <= max_dim && m.height <= max_dim)
+        .unwrap_or(0);
+    let Some(base) = mips
+        .get(base_idx)
+        .filter(|m| m.width > 0 && m.height > 0)
+    else {
+        return upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255]);
+    };
+    if base.width > max_dim || base.height > max_dim {
+        return upload_rgba8(device, queue, name, base.width, base.height, &base.data);
+    }
+
+    let mut valid_mips: Vec<&Rgba8MipLevel> = Vec::with_capacity(mips.len() - base_idx);
+    let mut ew = base.width;
+    let mut eh = base.height;
+    for m in &mips[base_idx..] {
+        let expected = (m.width as usize)
+            .checked_mul(m.height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if m.width != ew || m.height != eh || expected != Some(m.data.len()) {
+            break;
+        }
+        valid_mips.push(m);
+        if ew == 1 && eh == 1 {
+            break;
+        }
+        ew = (ew / 2).max(1);
+        eh = (eh / 2).max(1);
+    }
+    if valid_mips.is_empty() {
+        return upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255]);
+    }
+    let mip_level_count = valid_mips.len() as u32;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(name),
+        size: wgpu::Extent3d {
+            width: base.width,
+            height: base.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, mip) in valid_mips.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &mip.data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mip.width * 4),
+                rows_per_image: Some(mip.height),
+            },
+            wgpu::Extent3d {
+                width: mip.width,
+                height: mip.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 fn upload_dds(
@@ -4561,33 +4808,6 @@ fn upload_dds(
         return upload_rgba8(device, queue, name, base_mip.width, base_mip.height, &rgba);
     }
     upload_rgba8(device, queue, name, 1, 1, &[255, 0, 255, 255])
-}
-
-fn downsample_rgba8_box(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
-    let nw = (w / 2).max(1);
-    let nh = (h / 2).max(1);
-    let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
-    for y in 0..nh as usize {
-        let sy0 = (y * 2).min(h as usize - 1);
-        let sy1 = (sy0 + 1).min(h as usize - 1);
-        for x in 0..nw as usize {
-            let sx0 = (x * 2).min(w as usize - 1);
-            let sx1 = (sx0 + 1).min(w as usize - 1);
-            let i00 = (sy0 * w as usize + sx0) * 4;
-            let i10 = (sy0 * w as usize + sx1) * 4;
-            let i01 = (sy1 * w as usize + sx0) * 4;
-            let i11 = (sy1 * w as usize + sx1) * 4;
-            let o = (y * nw as usize + x) * 4;
-            for c in 0..4 {
-                let sum = u32::from(src[i00 + c])
-                    + u32::from(src[i10 + c])
-                    + u32::from(src[i01 + c])
-                    + u32::from(src[i11 + c]);
-                dst[o + c] = (sum / 4) as u8;
-            }
-        }
-    }
-    (nw, nh, dst)
 }
 
 fn upload_rgba8(

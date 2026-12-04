@@ -11,7 +11,9 @@
 //! - Batches instanced geometry spatially by `(material, 250m grid cell, LOD)` for high FPS.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{Mat4, Vec3};
@@ -19,11 +21,13 @@ use rbr_formats::btb::{BtbStage, BtbZipBundle, basename_lower};
 use rbr_formats::dds::DdsImage;
 use rbr_formats::xfile::{XMesh, parse_xforms};
 
-use crate::Result;
+use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
     Atmosphere, BtbShaderMode, DrawSurface, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass,
-    RenderLayer, SceneData, StageStartPose, StaticInstance, TextureAsset, transform_aabb,
+    RenderLayer, Rgba8MipLevel, SceneData, StageStartPose, StaticInstance, TextureAsset,
+    build_rgba8_mip_chain, transform_aabb,
 };
+use crate::{RenderError, Result};
 
 const BTB_COORD_LIMIT: f32 = 50_000.0;
 /// Minimum total visible static placements of a non-terrain, non-movable BTB `.x` mesh before
@@ -175,28 +179,76 @@ impl BatchAccum {
     }
 }
 
-/// Loads a BTB/RX stage directory into a [`SceneData`] ready for [`crate::Renderer`].
+/// Loads a BTB/RX stage directory into a [`SceneData`] ready for [`crate::Renderer`], using
+/// [`global_asset_cache`].
 pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
-    load_btb_stage_with_progress(stage_dir, &mut |_, _| {}, None)
+    load_btb_stage_with_cache(stage_dir, &mut |_, _| {}, None, global_asset_cache())
 }
 
 /// Loads a BTB/RX stage directory while reporting monotonic `0.0..=1.0` progress and checking
-/// optional cooperative cancellation via `cancel`.
+/// optional cooperative cancellation via `cancel`, using [`global_asset_cache`].
 pub fn load_btb_stage_with_progress(
     stage_dir: &Path,
     progress: &mut dyn FnMut(f32, &str),
     cancel: Option<&AtomicBool>,
 ) -> Result<SceneData> {
+    load_btb_stage_with_cache(stage_dir, progress, cancel, global_asset_cache())
+}
+
+/// Loads a BTB/RX stage directory using an explicit bounded [`AssetCache`].
+pub fn load_btb_stage_with_cache(
+    stage_dir: &Path,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+    cache: &AssetCache,
+) -> Result<SceneData> {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     if is_cancelled() {
-        return Err(crate::RenderError::Cancelled);
+        return Err(RenderError::Cancelled);
     }
     progress(0.05, "OPENING BTB STAGE ARCHIVES");
-    let btb = BtbStage::load_metadata(stage_dir)?;
-    let mut objs_zip = btb.open_objects_archive()?;
-    let mut tex_zip = btb.open_textures_archive()?;
+    let (canon_dir, ini_stamps) = AssetCache::btb_meta_stamps(stage_dir);
+    let btb: Arc<BtbStage> = if let Some(cached) = cache.get_btb_meta(&canon_dir, ini_stamps) {
+        cached
+    } else {
+        let parsed = BtbStage::load_metadata(stage_dir)?;
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let arc = Arc::new(parsed);
+        cache.insert_btb_meta(&canon_dir, ini_stamps, Arc::clone(&arc));
+        arc
+    };
+
+    let objs_zip_path = btb.dir.join("Objects.zip");
+    let objs_stamp = StampedPath::from_path(&objs_zip_path);
+    let objs_cached_dir = objs_stamp.as_ref().and_then(|sp| cache.get_archive_dir(sp));
+    let mut objs_zip = BtbZipBundle::open_with_cached_entries(
+        &objs_zip_path,
+        &btb.dir.join("Objects"),
+        objs_cached_dir.as_deref(),
+    )?;
+    if objs_cached_dir.is_none()
+        && let Some(ref sp) = objs_stamp
+    {
+        cache.insert_archive_dir(sp, objs_zip.entry_names().into());
+    }
+
+    let tex_zip_path = btb.dir.join("Textures.zip");
+    let tex_stamp = StampedPath::from_path(&tex_zip_path);
+    let tex_cached_dir = tex_stamp.as_ref().and_then(|sp| cache.get_archive_dir(sp));
+    let mut tex_zip = BtbZipBundle::open_with_cached_entries(
+        &tex_zip_path,
+        &btb.dir.join("Textures"),
+        tex_cached_dir.as_deref(),
+    )?;
+    if tex_cached_dir.is_none()
+        && let Some(ref sp) = tex_stamp
+    {
+        cache.insert_archive_dir(sp, tex_zip.entry_names().into());
+    }
     if is_cancelled() {
-        return Err(crate::RenderError::Cancelled);
+        return Err(RenderError::Cancelled);
     }
 
     let mut scene = SceneData::new();
@@ -239,7 +291,9 @@ pub fn load_btb_stage_with_progress(
                 return slot;
             }
             tex_total += 1;
-            if let Some(asset) = decode_btb_texture(tex_zip, &key) {
+            if let Some(asset) =
+                decode_btb_texture_cached(tex_zip, tex_stamp.as_ref(), &key, cache, cancel)
+            {
                 let slot = scene.push_texture(asset);
                 tex_slots.insert(key, Some(slot));
                 tex_resolved += 1;
@@ -250,20 +304,21 @@ pub fn load_btb_stage_with_progress(
             }
         };
 
-    // Cache decoded `.x` meshes since multiple `Object_*` entries can reference the same mesh.
-    let mut mesh_cache: HashMap<String, Option<XMesh>> = HashMap::new();
-    // Spatial + material + LOD-tier (+ optional movable KSH prop ID) draw batch key.
+    // Local per-stage memo table backed by cross-reload `AssetCache` (`Arc<XMesh>`).
+    let mut mesh_cache: HashMap<String, Option<Arc<XMesh>>> = HashMap::new();
+    // Spatial + interned-material + LOD-tier (+ optional movable KSH prop ID) draw batch key.
     // Keeping visible `CollisionModel == 1` instances unmerged under `Some(prop_id)` allows
     // `Renderer::set_knocked_props` to hide each knocked static prop cleanly on dynamic handoff.
-    type BtbBatchKey = (String, i32, i32, u8, Option<u32>, bool);
+    type BtbBatchKey = (usize, i32, i32, u8, Option<u32>, bool);
     let mut batches: BTreeMap<BtbBatchKey, BatchAccum> = BTreeMap::new();
+    let mut mat_key_ids: HashMap<String, usize> = HashMap::new();
     // Tracks the exact same `next_prop_id` counter over `CollisionModel == 1 | 2` as
     // `StageCollision::load_btb_stage` (`rbr_rx.dll!0x1001dee0`).
     let mut next_prop_id = 1u32;
 
     struct LoadedBtbObj {
         obj_idx: usize,
-        xforms: Vec<[f32; 16]>,
+        xforms: Arc<[[f32; 16]]>,
         prop_id_base: Option<u32>,
         is_terrain: bool,
         lod_tier: u8,
@@ -276,33 +331,41 @@ pub fn load_btb_stage_with_progress(
     let total_objs = btb.objects.len();
     for (obj_i, obj) in btb.objects.iter().enumerate() {
         if obj_i % 4 == 0 && is_cancelled() {
-            return Err(crate::RenderError::Cancelled);
+            return Err(RenderError::Cancelled);
         }
         if total_objs > 0 && (obj_i % 4 == 0 || obj_i + 1 == total_objs) {
             let frac = 0.12 + 0.42 * ((obj_i + 1) as f32 / total_objs as f32);
             let msg = format!("LOADING BTB OBJECTS ({}/{})", obj_i + 1, total_objs);
             progress(frac, &msg);
         }
-        let mut loaded_xforms: Option<Vec<[f32; 16]>> = None;
+        let mut loaded_xforms: Option<Arc<[[f32; 16]]>> = None;
         let prop_id_base = if obj.collision_model == 1 || obj.collision_model == 2 {
             let has_col_bounds = if obj.col_box.is_some() {
                 true
             } else {
+                if !mesh_cache.contains_key(&obj.file_stem) {
+                    let loaded = load_xmesh_cached(
+                        &mut objs_zip,
+                        objs_stamp.as_ref(),
+                        &obj.file_stem,
+                        cache,
+                        cancel,
+                    )?;
+                    mesh_cache.insert(obj.file_stem.clone(), loaded);
+                }
                 mesh_cache
-                    .entry(obj.file_stem.clone())
-                    .or_insert_with(|| {
-                        objs_zip
-                            .read_by_basename(&format!("{}.x", obj.file_stem))
-                            .and_then(|raw| XMesh::parse(&raw).ok())
-                    })
-                    .as_ref()
+                    .get(&obj.file_stem)
+                    .and_then(|m| m.as_ref())
                     .is_some_and(|m| !m.positions.is_empty())
             };
             if has_col_bounds {
-                let xforms = objs_zip
-                    .read_by_basename(&format!("{}.xform", obj.xform_stem))
-                    .and_then(|raw| parse_xforms(&raw).ok())
-                    .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array()]);
+                let xforms = load_xforms_cached(
+                    &mut objs_zip,
+                    objs_stamp.as_ref(),
+                    &obj.xform_stem,
+                    cache,
+                    cancel,
+                )?;
                 let base = next_prop_id;
                 next_prop_id = next_prop_id.saturating_add(xforms.len() as u32);
                 loaded_xforms = Some(xforms);
@@ -317,23 +380,30 @@ pub fn load_btb_stage_with_progress(
         if !obj.visible {
             continue;
         }
-        let mesh_opt = mesh_cache
-            .entry(obj.file_stem.clone())
-            .or_insert_with(|| {
-                objs_zip
-                    .read_by_basename(&format!("{}.x", obj.file_stem))
-                    .and_then(|raw| XMesh::parse(&raw).ok())
-            });
-        if mesh_opt.is_none() {
+        if !mesh_cache.contains_key(&obj.file_stem) {
+            let loaded = load_xmesh_cached(
+                &mut objs_zip,
+                objs_stamp.as_ref(),
+                &obj.file_stem,
+                cache,
+                cancel,
+            )?;
+            mesh_cache.insert(obj.file_stem.clone(), loaded);
+        }
+        if mesh_cache.get(&obj.file_stem).and_then(|m| m.as_ref()).is_none() {
             continue;
         }
 
-        let xforms = loaded_xforms.unwrap_or_else(|| {
-            objs_zip
-                .read_by_basename(&format!("{}.xform", obj.xform_stem))
-                .and_then(|raw| parse_xforms(&raw).ok())
-                .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array()])
-        });
+        let xforms = match loaded_xforms {
+            Some(xf) => xf,
+            None => load_xforms_cached(
+                &mut objs_zip,
+                objs_stamp.as_ref(),
+                &obj.xform_stem,
+                cache,
+                cancel,
+            )?,
+        };
 
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
         let (lod_tier, lod, obj_max_dist) =
@@ -531,7 +601,7 @@ pub fn load_btb_stage_with_progress(
             if submeshes.is_empty() {
                 continue;
             }
-            for raw_xf in &entry.xforms {
+            for raw_xf in entry.xforms.iter() {
                 let mat4 = Mat4::from_cols_array(raw_xf);
                 let sample_p = mesh
                     .positions
@@ -573,7 +643,7 @@ pub fn load_btb_stage_with_progress(
         // vertices by `(mat_idx, vi, ni)` per placement to cut VB bloat by ~5.6x!
         let cell_size = if entry.is_terrain { 120.0 } else { 160.0 };
         let mat_count = mesh.materials.len().max(1);
-        let mut mesh_mat_keys: Vec<String> = Vec::with_capacity(mat_count);
+        let mut mesh_mat_ids: Vec<usize> = Vec::with_capacity(mat_count);
         let mut mesh_mat_resolved: Vec<ResolvedBtbMaterial> = Vec::with_capacity(mat_count);
         for m_idx in 0..mat_count {
             let xmat_key = mesh
@@ -584,7 +654,9 @@ pub fn load_btb_stage_with_progress(
             let rm = *resolved_mats_cache.entry(low.clone()).or_insert_with(|| {
                 resolve_btb_material(&btb, xmat_key, &mut scene, &mut tex_zip, &mut resolve_tex)
             });
-            mesh_mat_keys.push(low);
+            let next_id = mat_key_ids.len();
+            let mat_id = *mat_key_ids.entry(low).or_insert(next_id);
+            mesh_mat_ids.push(mat_id);
             mesh_mat_resolved.push(rm);
         }
 
@@ -627,7 +699,7 @@ pub fn load_btb_stage_with_progress(
                 let is_up_normal = rm.is_up_normal;
 
                 let batch_key = (
-                    mesh_mat_keys[mat_idx].clone(),
+                    mesh_mat_ids[mat_idx],
                     cell_x,
                     cell_z,
                     entry.lod_tier,
@@ -955,25 +1027,192 @@ pub fn load_btb_stage_with_progress(
     Ok(scene)
 }
 
-fn decode_btb_texture(tex_zip: &mut BtbZipBundle, basename_lower: &str) -> Option<TextureAsset> {
-    let bytes = tex_zip.read_by_basename(basename_lower)?;
-    if bytes.starts_with(b"DDS ")
-        && let Ok(dds) = DdsImage::parse(&bytes)
-    {
-        return Some(TextureAsset::Dds {
-            name: basename_lower.to_string(),
-            image: dds,
-        });
+fn load_xmesh_cached(
+    objs_zip: &mut BtbZipBundle,
+    objs_stamp: Option<&StampedPath>,
+    file_stem: &str,
+    cache: &AssetCache,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Arc<XMesh>>> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let fname = format!("{file_stem}.x");
+    if let (Some(sp), Some(entry)) = (objs_stamp, objs_zip.resolve_entry_name(&fname).map(str::to_string)) {
+        if let Some(cached) = cache.get_btb_xmesh(sp, &entry) {
+            return Ok(Some(cached));
+        }
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let Some(raw) = objs_zip.read_archive_entry(&entry) else {
+            return Ok(None);
+        };
+        let Ok(parsed) = XMesh::parse(&raw) else {
+            return Ok(None);
+        };
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let arc = Arc::new(parsed);
+        cache.insert_btb_xmesh(sp, &entry, Arc::clone(&arc));
+        return Ok(Some(arc));
     }
-    if let Ok(img) = image::load_from_memory(&bytes) {
+    if let Some(loose_path) = objs_zip.resolve_loose_path(&fname) {
+        let sp = StampedPath::from_path(&loose_path);
+        if let Some(ref sp) = sp
+            && let Some(cached) = cache.get_btb_xmesh(sp, "")
+        {
+            return Ok(Some(cached));
+        }
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let Ok(raw) = fs::read(&loose_path) else {
+            return Ok(None);
+        };
+        let Ok(parsed) = XMesh::parse(&raw) else {
+            return Ok(None);
+        };
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let arc = Arc::new(parsed);
+        if let Some(ref sp) = sp {
+            cache.insert_btb_xmesh(sp, "", Arc::clone(&arc));
+        }
+        return Ok(Some(arc));
+    }
+    Ok(None)
+}
+
+fn load_xforms_cached(
+    objs_zip: &mut BtbZipBundle,
+    objs_stamp: Option<&StampedPath>,
+    xform_stem: &str,
+    cache: &AssetCache,
+    cancel: Option<&AtomicBool>,
+) -> Result<Arc<[[f32; 16]]>> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let fname = format!("{xform_stem}.xform");
+    if let (Some(sp), Some(entry)) = (objs_stamp, objs_zip.resolve_entry_name(&fname).map(str::to_string)) {
+        if let Some(cached) = cache.get_btb_xforms(sp, &entry) {
+            return Ok(cached);
+        }
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        if let Some(raw) = objs_zip.read_archive_entry(&entry)
+            && let Ok(parsed) = parse_xforms(&raw)
+        {
+            if is_cancelled() {
+                return Err(RenderError::Cancelled);
+            }
+            let arc: Arc<[[f32; 16]]> = parsed.into();
+            cache.insert_btb_xforms(sp, &entry, Arc::clone(&arc));
+            return Ok(arc);
+        }
+    } else if let Some(loose_path) = objs_zip.resolve_loose_path(&fname) {
+        let sp = StampedPath::from_path(&loose_path);
+        if let Some(ref sp) = sp
+            && let Some(cached) = cache.get_btb_xforms(sp, "")
+        {
+            return Ok(cached);
+        }
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        if let Ok(raw) = fs::read(&loose_path)
+            && let Ok(parsed) = parse_xforms(&raw)
+        {
+            if is_cancelled() {
+                return Err(RenderError::Cancelled);
+            }
+            let arc: Arc<[[f32; 16]]> = parsed.into();
+            if let Some(ref sp) = sp {
+                cache.insert_btb_xforms(sp, "", Arc::clone(&arc));
+            }
+            return Ok(arc);
+        }
+    }
+    Ok(Arc::from([Mat4::IDENTITY.to_cols_array()]))
+}
+
+fn cached_tex_to_asset(name: &str, cached: CachedTexture) -> TextureAsset {
+    match cached {
+        CachedTexture::Dds(image) => TextureAsset::SharedDds {
+            name: name.to_string(),
+            image,
+        },
+        CachedTexture::Rgba8Mips(mips) => TextureAsset::SharedRgba8Mips {
+            name: name.to_string(),
+            mips,
+        },
+    }
+}
+
+fn decode_btb_texture_bytes(bytes: &[u8]) -> Option<CachedTexture> {
+    if bytes.starts_with(b"DDS ")
+        && let Ok(dds) = DdsImage::parse(bytes)
+    {
+        return Some(CachedTexture::Dds(Arc::new(dds)));
+    }
+    if let Ok(img) = image::load_from_memory(bytes) {
         let rgba = img.to_rgba8();
         let (width, height) = rgba.dimensions();
-        return Some(TextureAsset::Rgba8 {
-            name: basename_lower.to_string(),
-            width,
-            height,
-            data: rgba.into_raw(),
-        });
+        let mips: Arc<[Rgba8MipLevel]> =
+            build_rgba8_mip_chain(width, height, rgba.into_raw()).into();
+        return Some(CachedTexture::Rgba8Mips(mips));
+    }
+    None
+}
+
+fn decode_btb_texture_cached(
+    tex_zip: &mut BtbZipBundle,
+    tex_stamp: Option<&StampedPath>,
+    basename_lower: &str,
+    cache: &AssetCache,
+    cancel: Option<&AtomicBool>,
+) -> Option<TextureAsset> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return None;
+    }
+    if let (Some(sp), Some(entry)) = (
+        tex_stamp,
+        tex_zip.resolve_entry_name(basename_lower).map(str::to_string),
+    ) {
+        if let Some(cached) = cache.get_archive_texture(sp, &entry) {
+            return Some(cached_tex_to_asset(basename_lower, cached));
+        }
+        if is_cancelled() {
+            return None;
+        }
+        let bytes = tex_zip.read_archive_entry(&entry)?;
+        let decoded = decode_btb_texture_bytes(&bytes)?;
+        if is_cancelled() {
+            return None;
+        }
+        cache.insert_archive_texture(sp, &entry, decoded.clone());
+        return Some(cached_tex_to_asset(basename_lower, decoded));
+    }
+    if let Some(loose_path) = tex_zip.resolve_loose_path(basename_lower) {
+        let sp = StampedPath::from_path(&loose_path);
+        if let Some(ref sp) = sp
+            && let Some(cached) = cache.get_loose_texture(sp)
+        {
+            return Some(cached_tex_to_asset(basename_lower, cached));
+        }
+        if is_cancelled() {
+            return None;
+        }
+        let bytes = fs::read(&loose_path).ok()?;
+        let decoded = decode_btb_texture_bytes(&bytes)?;
+        if is_cancelled() {
+            return None;
+        }
+        if let Some(ref sp) = sp {
+            cache.insert_loose_texture(sp, decoded.clone());
+        }
+        return Some(cached_tex_to_asset(basename_lower, decoded));
     }
     None
 }

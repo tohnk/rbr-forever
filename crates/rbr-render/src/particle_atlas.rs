@@ -167,6 +167,40 @@ impl ShippedSpriteAtlases {
         }
     }
 
+    /// Writes RGBA8 layer bytes into an existing `D2Array` texture of matching `(size, layers.len())`.
+    pub fn write_rgba8_array_layers(
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        size: u32,
+        layers: &[Vec<u8>],
+    ) {
+        for (i, data) in layers.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: i as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size * 4),
+                    rows_per_image: Some(size),
+                },
+                wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
     /// Uploads a slice of uniform RGBA8 layers into a `wgpu::Texture` (`D2Array`) + view.
     #[must_use]
     pub fn upload_rgba8_array(
@@ -191,31 +225,7 @@ impl ShippedSpriteAtlases {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        for (i, data) in layers.iter().enumerate() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: i as u32,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(size * 4),
-                    rows_per_image: Some(size),
-                },
-                wgpu::Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        Self::write_rgba8_array_layers(queue, &tex, size, layers);
         let view = tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()

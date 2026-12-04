@@ -123,7 +123,7 @@ pub(crate) struct EffectsRenderer {
     skid_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
     atlas_bg: wgpu::BindGroup,
-    _atlas_tex: wgpu::Texture,
+    atlas_tex: wgpu::Texture,
     skid_vb: wgpu::Buffer,
     particle_vb: wgpu::Buffer,
     precip_vb: wgpu::Buffer,
@@ -318,7 +318,7 @@ impl EffectsRenderer {
             skid_pipeline,
             particle_pipeline,
             atlas_bg,
-            _atlas_tex: atlas_tex,
+            atlas_tex,
             skid_vb,
             particle_vb,
             precip_vb,
@@ -387,8 +387,18 @@ impl EffectsRenderer {
         }
     }
 
+    /// Refreshes the shipped `particles.dat` sprite array in-place when `game_root` transitions
+    /// from `None` (procedural fallback) to `Some(root)` without rebuilding any GPU pipelines.
+    pub(crate) fn reload_atlases(&self, queue: &wgpu::Queue, atlases: &ShippedSpriteAtlases) {
+        ShippedSpriteAtlases::write_rgba8_array_layers(
+            queue,
+            &self.atlas_tex,
+            PARTICLE_LAYER_SIZE,
+            &atlases.particle_layers,
+        );
+    }
+
     /// Full scene-swap reset preserving GPU pipelines, atlas, and scratch capacities.
-    #[allow(dead_code)]
     pub(crate) fn reset_for_scene(&mut self, is_snow: bool, intensity: f32) {
         self.clear();
         self.set_precipitation(is_snow, intensity);

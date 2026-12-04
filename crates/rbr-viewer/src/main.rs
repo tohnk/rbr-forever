@@ -63,21 +63,24 @@ use rbr_physics::{
     SurfaceDatabase, SurfaceType, TyrePunctureState, VehicleSim, phys_to_render, render_to_phys,
     resolve_physics_for_car,
 };
+use rbr_render::asset_cache::{FileStamp, canonicalize_key};
 use rbr_render::renderer::request_device;
 use rbr_render::{
-    Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DriverAnimInput,
-    DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudCustomization,
-    HudDashMode, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon,
-    HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState, HudWarnings,
-    LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorOverlay,
-    PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError,
-    Renderer, RendererConfig, ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit,
-    ReplayTheaterLabels, ReplayTheaterOverlay, SceneData, StageLoadOptions, StartClockDisplayState,
+    AssetCache, Atmosphere, Camera, CameraPreset, CarLoadOptions, DEFAULT_MAX_CACHE_BYTES,
+    DetachedPanelPose, DriverAnimInput, DynamicPropRenderItem, EffectSurfaceKind,
+    HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode, HudNoteDirection,
+    HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers,
+    HudPracticeBadge, HudState, HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone,
+    PaceNoteEditorHit, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
+    PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError, Renderer, RendererConfig,
+    ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
+    ReplayTheaterOverlay, SceneData, StageLoadOptions, StartClockDisplayState,
     TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay, TelemetryGraphSample, TurntableCarKey,
     TurntablePose, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
-    adapter_supports_hdr_msaa_4x, load_car_into_scene, load_car_into_scene_with_progress,
-    load_stage_with_progress, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
-    replay_theater_hit_test, replay_theater_scrub_fraction, save_png, spawn_stage_start_marshals,
+    adapter_supports_hdr_msaa_4x, global_asset_cache, load_car_into_scene_with_cache,
+    load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
+    replay_theater_hit_test, replay_theater_scrub_fraction, save_png,
+    spawn_stage_start_marshals_with_cache,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -1109,6 +1112,108 @@ fn resolve_car_slot_from_cars_ini(game_root: &Path, car_sgc: &str) -> Option<usi
     None
 }
 
+/// Builds an empty [`SceneData`] tagged with `game_root` so shipped GPU atlases (`particles.dat`,
+/// `WS_Broken.dds`, `start_clock_digits.dds`, `HudIconAtlas`, `LM_Driver.ini`) upload once at
+/// startup instead of starting on procedural fallbacks and refreshing on first stage launch.
+fn empty_scene_for_root(game_root: &Path) -> SceneData {
+    let mut scene = SceneData::new();
+    scene.game_root = Some(game_root.to_path_buf());
+    scene
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WarmVfsKey {
+    canon_root: PathBuf,
+    root_rbz_stamps: Vec<(String, FileStamp)>,
+    dir_mtimes: [Option<u128>; 3],
+}
+
+impl WarmVfsKey {
+    fn dir_mtime_nanos(path: &Path) -> Option<u128> {
+        fs::metadata(path)
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_nanos())
+    }
+
+    fn for_root(game_root: &Path) -> Self {
+        let canon_root = canonicalize_key(game_root);
+        let mut root_rbz_stamps: Vec<(String, FileStamp)> = Vec::new();
+        if let Ok(rd) = fs::read_dir(&canon_root) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rbz"))
+                    && let Some(stamp) = FileStamp::from_path(&path)
+                {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    root_rbz_stamps.push((name, stamp));
+                }
+            }
+        }
+        root_rbz_stamps.sort_by(|a, b| a.0.cmp(&b.0));
+        let dir_mtimes = [
+            Self::dir_mtime_nanos(&canon_root),
+            Self::dir_mtime_nanos(&canon_root.join("Physics")),
+            Self::dir_mtime_nanos(&canon_root.join("Maps")),
+        ];
+        Self {
+            canon_root,
+            root_rbz_stamps,
+            dir_mtimes,
+        }
+    }
+}
+
+struct CachedGameVfs {
+    key: WarmVfsKey,
+    vfs: Arc<RbrVfs>,
+    surfaces: Arc<SurfaceDatabase>,
+}
+
+/// Process-local warm `(RbrVfs, SurfaceDatabase)` cache owned by [`ViewerApp`] so repeated
+/// stage/replay reloads skip the 11,136-file directory walk and 6 root `.rbz` mounts while
+/// keeping `RbrVfs::open_game_root` pure and uncached for filesystem-mutating unit tests.
+#[derive(Clone, Default)]
+struct WarmVfsCache {
+    inner: Arc<Mutex<Option<CachedGameVfs>>>,
+}
+
+impl WarmVfsCache {
+    fn get_or_open(
+        &self,
+        game_root: &Path,
+    ) -> Result<(Arc<RbrVfs>, Arc<SurfaceDatabase>), String> {
+        let key = WarmVfsKey::for_root(game_root);
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.key == key
+            {
+                return Ok((Arc::clone(&cached.vfs), Arc::clone(&cached.surfaces)));
+            }
+        }
+        let vfs = RbrVfs::open_game_root(game_root).map_err(|e| e.to_string())?;
+        let surfaces = SurfaceDatabase::load_from_vfs(&vfs).map_err(|e| e.to_string())?;
+        let vfs = Arc::new(vfs);
+        let surfaces = Arc::new(surfaces);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(CachedGameVfs {
+                key,
+                vfs: Arc::clone(&vfs),
+                surfaces: Arc::clone(&surfaces),
+            });
+        }
+        Ok((vfs, surfaces))
+    }
+}
+
 type BuiltPreparedDrivingRig = (PreparedDrivingRig, TyreKind, Option<(String, TyreKind)>);
 
 #[allow(clippy::too_many_arguments)]
@@ -1119,6 +1224,7 @@ fn build_driving_rig_prepared(
     start_pos_render: Vec3,
     start_fwd_render: Vec3,
     pacenote_opts: Option<(&str, &str, f32)>,
+    vfs_cache: Option<&WarmVfsCache>,
     progress: &mut dyn FnMut(f32, &str),
     cancel: Option<&AtomicBool>,
 ) -> Result<BuiltPreparedDrivingRig, AsyncLoadError> {
@@ -1130,12 +1236,18 @@ fn build_driving_rig_prepared(
     let canonical_car_sgc = normalize_car_spec(&cli.game_root, car_sgc);
     let car_sgc = canonical_car_sgc.as_str();
     let stage_base = resolve_stage_base(&cli.game_root, stage_stem);
-    let vfs = RbrVfs::open_game_root(&cli.game_root)
-        .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
-    let surfaces = SurfaceDatabase::load_from_vfs(&vfs)
-        .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+    let (vfs, surfaces) = if let Some(vc) = vfs_cache {
+        vc.get_or_open(&cli.game_root)
+            .map_err(AsyncLoadError::Failed)?
+    } else {
+        let vfs = RbrVfs::open_game_root(&cli.game_root)
+            .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+        let surfaces = SurfaceDatabase::load_from_vfs(&vfs)
+            .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+        (Arc::new(vfs), Arc::new(surfaces))
+    };
     let mut stage_collision =
-        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.clone())
+        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.as_ref().clone())
             .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
     if is_cancelled() {
         return Err(AsyncLoadError::Cancelled);
@@ -1637,6 +1749,15 @@ fn resimulate_rpl_to_recording(
     rpl: &RplReplayFile,
     label: &str,
 ) -> Result<ReplayRecording, Box<dyn std::error::Error>> {
+    resimulate_rpl_to_recording_with_vfs(cli, rpl, label, None)
+}
+
+fn resimulate_rpl_to_recording_with_vfs(
+    cli: &CliArgs,
+    rpl: &RplReplayFile,
+    label: &str,
+    vfs_cache: Option<&WarmVfsCache>,
+) -> Result<ReplayRecording, Box<dyn std::error::Error>> {
     let cat = GameCatalog::scan(&cli.game_root);
     let stage_spec = if let Some(st) = &cli.stage {
         st.clone()
@@ -1653,12 +1774,18 @@ fn resimulate_rpl_to_recording(
         .map(|c| normalize_car_spec(&cli.game_root, c))
         .unwrap_or_else(|| resolve_car_sgc_for_slot(&cli.game_root, &cat, rpl.car_slot));
 
-    let vfs = RbrVfs::open_game_root(&cli.game_root)?;
-    let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
+    let (vfs, surfaces) = if let Some(vc) = vfs_cache {
+        vc.get_or_open(&cli.game_root)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+    } else {
+        let vfs = RbrVfs::open_game_root(&cli.game_root)?;
+        let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
+        (Arc::new(vfs), Arc::new(surfaces))
+    };
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
     let rpl_condition = resolve_rpl_condition(cli, rpl);
     let mut stage_collision =
-        StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.clone())?;
+        StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.as_ref().clone())?;
     stage_collision.set_wet_weather_active(resolve_rpl_wet_water(cli, rpl));
     let dominant = stage_collision.dominant_surface();
     let (pack_name, pack_source) =
@@ -1747,6 +1874,8 @@ fn resimulate_rpl_to_recording(
 fn build_replay_scene_and_rig_prepared(
     cli: &CliArgs,
     replay_path: &Path,
+    asset_cache: &AssetCache,
+    vfs_cache: Option<&WarmVfsCache>,
     progress: &mut dyn FnMut(f32, &str),
     cancel: Option<&AtomicBool>,
 ) -> Result<(SceneData, PreparedReplayRig), AsyncLoadError> {
@@ -1767,7 +1896,7 @@ fn build_replay_scene_and_rig_prepared(
         }
         let cond = resolve_rpl_condition(cli, &rpl).to_string();
         progress(0.12, "SIMULATING 300 HZ DETERMINISTIC .RPL");
-        let rec = resimulate_rpl_to_recording(cli, &rpl, &label)?;
+        let rec = resimulate_rpl_to_recording_with_vfs(cli, &rpl, &label, vfs_cache)?;
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
@@ -1785,6 +1914,8 @@ fn build_replay_scene_and_rig_prepared(
         rec,
         &label,
         &resolved_condition,
+        asset_cache,
+        vfs_cache,
         &mut |p, msg| progress(0.24 + p * 0.70, msg),
         cancel,
     )
@@ -1794,8 +1925,15 @@ fn build_replay_scene_and_rig(
     cli: &CliArgs,
     replay_path: &Path,
 ) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
-    let (scene, prep) = build_replay_scene_and_rig_prepared(cli, replay_path, &mut |_, _| {}, None)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    let (scene, prep) = build_replay_scene_and_rig_prepared(
+        cli,
+        replay_path,
+        global_asset_cache(),
+        None,
+        &mut |_, _| {},
+        None,
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
     let rig = prep.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
     Ok((scene, rig))
 }
@@ -1913,6 +2051,7 @@ fn resolve_replay_audio_identity(
     (car_path, replay_car_slot, replay_audio_car_name)
 }
 
+#[cfg(test)]
 fn build_replay_scene_from_recording(
     cli: &CliArgs,
     rec: ReplayRecording,
@@ -1924,6 +2063,8 @@ fn build_replay_scene_from_recording(
         rec,
         label,
         stage_condition,
+        global_asset_cache(),
+        None,
         &mut |_, _| {},
         None,
     )
@@ -1932,11 +2073,14 @@ fn build_replay_scene_from_recording(
     Ok((scene, rig))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_replay_scene_from_recording_prepared(
     cli: &CliArgs,
     mut rec: ReplayRecording,
     label: &str,
     stage_condition: &str,
+    asset_cache: &AssetCache,
+    vfs_cache: Option<&WarmVfsCache>,
     progress: &mut dyn FnMut(f32, &str),
     cancel: Option<&AtomicBool>,
 ) -> Result<(SceneData, PreparedReplayRig), AsyncLoadError> {
@@ -1973,11 +2117,12 @@ fn build_replay_scene_from_recording_prepared(
 
     let mut stage_opts = StageLoadOptions::new(&rec.header.stage_spec);
     stage_opts.condition = stage_condition.to_string();
-    let mut scene = load_stage_with_progress(
+    let mut scene = load_stage_with_cache(
         &cli.game_root,
         &stage_opts,
         &mut |p, msg| progress(p * 0.50, msg),
         cancel,
+        asset_cache,
     )?;
     if is_cancelled() {
         return Err(AsyncLoadError::Cancelled);
@@ -1985,7 +2130,12 @@ fn build_replay_scene_from_recording_prepared(
 
     progress(0.55, "LOADING REPLAY SURFACE & WEATHER");
     let stage_base = resolve_stage_base(&cli.game_root, &rec.header.stage_spec);
-    let surface_db = SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default();
+    let surface_db = vfs_cache
+        .and_then(|vc| vc.get_or_open(&cli.game_root).ok())
+        .map(|(_, s)| s.as_ref().clone())
+        .unwrap_or_else(|| {
+            SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default()
+        });
     let stage_collision =
         StageCollision::load_stage(&stage_base, stage_condition, "new", surface_db.clone()).ok();
     let dominant_surface = stage_collision
@@ -2011,27 +2161,33 @@ fn build_replay_scene_from_recording_prepared(
     let mut car_opts = CarLoadOptions::new(&rec.header.car_path);
     car_opts.tyre = chosen_tyre;
     car_opts.dynamic_car = true;
-    load_car_into_scene_with_progress(
+    load_car_into_scene_with_cache(
         &cli.game_root,
         &car_opts,
         &mut scene,
         &mut |p, msg| progress(0.62 + p * 0.24, msg),
         cancel,
+        asset_cache,
     )?;
     if is_cancelled() {
         return Err(AsyncLoadError::Cancelled);
     }
 
     progress(0.88, "LOADING TRACKSIDE TV CAMERAS & MARSHALS");
-    let _marshals = spawn_stage_start_marshals(&cli.game_root, &mut scene, |x, z, fallback_y| {
-        if let Some(col) = stage_collision.as_ref()
-            && let Some(hit) = col.ground_below(x, z, fallback_y + 4.0)
-        {
-            hit.position.z
-        } else {
-            fallback_y
-        }
-    });
+    let _marshals = spawn_stage_start_marshals_with_cache(
+        &cli.game_root,
+        &mut scene,
+        |x, z, fallback_y| {
+            if let Some(col) = stage_collision.as_ref()
+                && let Some(hit) = col.ground_below(x, z, fallback_y + 4.0)
+            {
+                hit.position.z
+            } else {
+                fallback_y
+            }
+        },
+        asset_cache,
+    );
 
     let sess_for_dl = StageSession::load_for_stage(
         &cli.game_root,
@@ -3288,9 +3444,24 @@ fn build_scene_and_rig(
     cli: &CliArgs,
     pacenote_opts: Option<(&str, &str, f32)>,
 ) -> Result<(SceneData, Option<DrivingRig>), Box<dyn std::error::Error>> {
-    let (scene, prep_rig) =
-        build_scene_and_rig_prepared(cli, pacenote_opts, &mut |_, _| {}, None)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    build_scene_and_rig_with_caches(cli, pacenote_opts, global_asset_cache(), None)
+}
+
+fn build_scene_and_rig_with_caches(
+    cli: &CliArgs,
+    pacenote_opts: Option<(&str, &str, f32)>,
+    asset_cache: &AssetCache,
+    vfs_cache: Option<&WarmVfsCache>,
+) -> Result<(SceneData, Option<DrivingRig>), Box<dyn std::error::Error>> {
+    let (scene, prep_rig) = build_scene_and_rig_prepared(
+        cli,
+        pacenote_opts,
+        asset_cache,
+        vfs_cache,
+        &mut |_, _| {},
+        None,
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
     let rig = prep_rig.map(|r| r.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate)));
     Ok((scene, rig))
 }
@@ -3298,6 +3469,8 @@ fn build_scene_and_rig(
 fn build_scene_and_rig_prepared(
     cli: &CliArgs,
     pacenote_opts: Option<(&str, &str, f32)>,
+    asset_cache: &AssetCache,
+    vfs_cache: Option<&WarmVfsCache>,
     progress: &mut dyn FnMut(f32, &str),
     cancel: Option<&AtomicBool>,
 ) -> Result<(SceneData, Option<PreparedDrivingRig>), AsyncLoadError> {
@@ -3309,14 +3482,15 @@ fn build_scene_and_rig_prepared(
     let mut scene = if let Some(stem) = &cli.stage {
         let mut opts = StageLoadOptions::new(stem);
         opts.condition.clone_from(&cli.condition);
-        load_stage_with_progress(
+        load_stage_with_cache(
             &cli.game_root,
             &opts,
             &mut |p, msg| progress(p * 0.45, msg),
             cancel,
+            asset_cache,
         )?
     } else {
-        SceneData::new()
+        empty_scene_for_root(&cli.game_root)
     };
     if is_cancelled() {
         return Err(AsyncLoadError::Cancelled);
@@ -3343,6 +3517,7 @@ fn build_scene_and_rig_prepared(
             scene.start_pose.position,
             scene.start_pose.forward,
             pacenote_opts,
+            vfs_cache,
             progress,
             cancel,
         )?;
@@ -3401,12 +3576,13 @@ fn build_scene_and_rig_prepared(
         let mut opts = CarLoadOptions::new(car_path);
         opts.tyre = chosen_tyre;
         opts.dynamic_car = rig.is_some();
-        load_car_into_scene_with_progress(
+        load_car_into_scene_with_cache(
             &cli.game_root,
             &opts,
             &mut scene,
             &mut |p, msg| progress(0.66 + p * 0.20, msg),
             cancel,
+            asset_cache,
         )?;
     }
 
@@ -3418,12 +3594,13 @@ fn build_scene_and_rig_prepared(
         let mut gopts = CarLoadOptions::new(gcar);
         gopts.tyre = gtyre;
         gopts.as_ghost = true;
-        if let Err(err) = load_car_into_scene_with_progress(
+        if let Err(err) = load_car_into_scene_with_cache(
             &cli.game_root,
             &gopts,
             &mut scene,
             &mut |_, _| {},
             cancel,
+            asset_cache,
         ) {
             if matches!(err, RenderError::Cancelled) {
                 return Err(AsyncLoadError::Cancelled);
@@ -3439,15 +3616,20 @@ fn build_scene_and_rig_prepared(
     // (skipped in car-only preview where no stage is loaded).
     let marshals = if cli.stage.is_some() {
         progress(0.90, "SPAWNING START MARSHALS & CREW");
-        spawn_stage_start_marshals(&cli.game_root, &mut scene, |x, z, fallback_y| {
-            if let Some(ref r) = rig
-                && let Some(hit) = r.stage_collision.ground_below(x, z, fallback_y + 4.0)
-            {
-                hit.position.z
-            } else {
-                fallback_y
-            }
-        })
+        spawn_stage_start_marshals_with_cache(
+            &cli.game_root,
+            &mut scene,
+            |x, z, fallback_y| {
+                if let Some(ref r) = rig
+                    && let Some(hit) = r.stage_collision.ground_below(x, z, fallback_y + 4.0)
+                {
+                    hit.position.z
+                } else {
+                    fallback_y
+                }
+            },
+            asset_cache,
+        )
     } else {
         0
     };
@@ -3580,10 +3762,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(tab) = cli.menu_tab {
                 menu.active_tab = tab;
             }
-            let initial_cam = Camera::from_preset(cli.camera, SceneData::new().start_pose);
+            let initial_scene = empty_scene_for_root(&cli.game_root);
+            let initial_cam = Camera::from_preset(cli.camera, initial_scene.start_pose);
             return run_window_app(
                 cli,
-                SceneData::new(),
+                initial_scene,
                 None,
                 None,
                 menu,
@@ -3731,10 +3914,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && !cli.open_menu
         && (cli.stage.is_some() || cli.car.is_some())
     {
-        let initial_cam = Camera::from_preset(cli.camera, SceneData::new().start_pose);
+        let initial_scene = empty_scene_for_root(&cli.game_root);
+        let initial_cam = Camera::from_preset(cli.camera, initial_scene.start_pose);
         return run_window_app(
             cli,
-            SceneData::new(),
+            initial_scene,
             None,
             None,
             menu,
@@ -3749,7 +3933,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (scene, mut rig) = if cli.stage.is_some() || cli.car.is_some() {
         build_scene_and_rig(&cli, Some((&voice_pack, &pn_style, pn_lead)))?
     } else {
-        (SceneData::new(), None)
+        (empty_scene_for_root(&cli.game_root), None)
     };
 
     // Headless drive-test mode (supports `--record-replay <path.rbrrpl|path.rpl>` & `--ghost` too!)
@@ -4192,6 +4376,8 @@ fn run_window_app(
         stage_results_dismissed: false,
         school_tracker: None,
         prev_cam_eye: None,
+        asset_cache: Arc::new(AssetCache::new(DEFAULT_MAX_CACHE_BYTES)),
+        vfs_cache: WarmVfsCache::default(),
         async_loading: true,
         active_load: None,
         last_frame: Instant::now(),
@@ -4304,6 +4490,7 @@ const TURNTABLE_AUTO_SPIN_RAD_S: f32 = 0.30;
 fn load_turntable_preview_scene_sync(
     game_root: &Path,
     key: &TurntableCarKey,
+    asset_cache: &AssetCache,
     cancel: Option<&AtomicBool>,
 ) -> std::result::Result<SceneData, RenderError> {
     let mut scene = SceneData::new();
@@ -4312,7 +4499,14 @@ fn load_turntable_preview_scene_sync(
     opts.tyre = key.tyre;
     opts.dynamic_car = true;
     opts.preview_only = true;
-    load_car_into_scene_with_progress(game_root, &opts, &mut scene, &mut |_, _| {}, cancel)?;
+    load_car_into_scene_with_cache(
+        game_root,
+        &opts,
+        &mut scene,
+        &mut |_, _| {},
+        cancel,
+        asset_cache,
+    )?;
     Ok(scene)
 }
 
@@ -4323,7 +4517,7 @@ fn sync_menu_turntable_for_screenshot(
     renderer: &mut Renderer,
 ) {
     if let Some((key, _)) = menu.desired_turntable_car() {
-        match load_turntable_preview_scene_sync(game_root, &key, None) {
+        match load_turntable_preview_scene_sync(game_root, &key, global_asset_cache(), None) {
             Ok(car_scene) => {
                 renderer.set_turntable_car(key, &car_scene, (Vec3::ZERO, Vec3::ZERO));
                 let (camber, front_ride, rear_ride) = menu.garage_turntable_stance();
@@ -4563,16 +4757,24 @@ impl CarTurntableLoader {
         &mut self,
         game_root: &Path,
         desired: Option<TurntableCarKey>,
+        asset_cache: &Arc<AssetCache>,
         now: Instant,
     ) -> Option<(TurntableCarKey, SceneData)> {
         let root_owned = game_root.to_path_buf();
+        let cache_owned = Arc::clone(asset_cache);
         self.sync_and_poll_with_spawner(desired, now, |key, generation, cancel, tx| {
             let root_bg = root_owned.clone();
+            let cache_bg = Arc::clone(&cache_owned);
             let tx_bg = tx.clone();
             let spawn_res = std::thread::Builder::new()
                 .name("rbr-turntable-loader".to_string())
                 .spawn(move || {
-                    let res = load_turntable_preview_scene_sync(&root_bg, &key, Some(&cancel));
+                    let res = load_turntable_preview_scene_sync(
+                        &root_bg,
+                        &key,
+                        &cache_bg,
+                        Some(&cancel),
+                    );
                     let _ = tx_bg.send((generation, res));
                 });
             if spawn_res.is_err() {
@@ -4685,6 +4887,8 @@ struct ViewerApp {
     stage_results_dismissed: bool,
     school_tracker: Option<SchoolTriggerSession>,
     prev_cam_eye: Option<Vec3>,
+    asset_cache: Arc<AssetCache>,
+    vfs_cache: WarmVfsCache,
     async_loading: bool,
     active_load: Option<ActiveAsyncLoad>,
     last_frame: Instant,
@@ -5206,10 +5410,12 @@ impl ViewerApp {
         }
         let desired = self.menu.desired_turntable_car().map(|(k, _)| k);
         let now = Instant::now();
-        if let Some((key, car_scene)) =
-            self.turntable_loader
-                .sync_and_poll(&self.cli.game_root, desired, now)
-        {
+        if let Some((key, car_scene)) = self.turntable_loader.sync_and_poll(
+            &self.cli.game_root,
+            desired,
+            &self.asset_cache,
+            now,
+        ) {
             renderer.set_turntable_car(key, &car_scene, (Vec3::ZERO, Vec3::ZERO));
         }
 
@@ -6102,53 +6308,68 @@ impl ViewerApp {
     }
 
     fn reload_gpu_scene(&mut self, new_scene: SceneData) {
+        self.clear_turntable_preview();
         self.scene = new_scene;
-        if let Some(old) = self.renderer.as_ref() {
-            let device = old.device().clone();
-            let queue = old.queue().clone();
-            let supports_bc = old.supports_bc();
-            let adapter_name = old.adapter_name().to_string();
-            let color_format = self
-                .surface_config
-                .as_ref()
-                .map_or(wgpu::TextureFormat::Rgba8UnormSrgb, |cfg| cfg.format);
-            let mut cfg = old.config();
-            cfg.color_format = color_format;
-            // Release old stage/car GPU textures & vertex buffers before allocating the new scene
-            // so switching stages/cars does not double peak VRAM.
-            self.renderer = None;
-            match Renderer::from_device(
-                device,
-                queue,
-                supports_bc,
-                adapter_name,
-                cfg,
-                &self.scene,
-            ) {
-                Ok(mut new_r) => {
-                    new_r.set_ui_locale(self.menu.build_ui_locale_labels());
-                    let pause = self.build_pause_overlay();
-                    let results = self.build_stage_results_overlay();
-                    let prompt = self
-                        .school_tracker
-                        .as_ref()
-                        .map(SchoolTriggerSession::hud_objective_prompt);
-                    if let Some(rig) = &self.rig {
-                        sync_renderer_to_sim_localized(
-                            &mut new_r,
-                            rig,
-                            pause,
-                            results,
-                            prompt,
-                            self.input_mgr.bindings(),
-                            Some(&self.menu),
-                        );
+        if self.renderer.is_some() {
+            let target_color_format = self.surface_config.as_ref().map(|cfg| cfg.format);
+            let needs_rebuild = self.renderer.as_ref().is_some_and(|r| {
+                target_color_format.is_some_and(|fmt| r.config().color_format != fmt)
+            });
+            if !needs_rebuild {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.reload_scene(&self.scene);
+                }
+            } else if let Some(old) = self.renderer.as_ref() {
+                let device = old.device().clone();
+                let queue = old.queue().clone();
+                let supports_bc = old.supports_bc();
+                let adapter_name = old.adapter_name().to_string();
+                let mut cfg = old.config();
+                if let Some(fmt) = target_color_format {
+                    cfg.color_format = fmt;
+                }
+                // Release old stage/car GPU textures & vertex buffers before allocating the new scene
+                // so switching stages/cars does not double peak VRAM.
+                self.renderer = None;
+                match Renderer::from_device(
+                    device,
+                    queue,
+                    supports_bc,
+                    adapter_name,
+                    cfg,
+                    &self.scene,
+                ) {
+                    Ok(new_r) => {
+                        self.renderer = Some(new_r);
                     }
-                    self.renderer = Some(new_r);
+                    Err(err) => {
+                        eprintln!("Error reloading GPU scene: {err}");
+                    }
                 }
-                Err(err) => {
-                    eprintln!("Error reloading GPU scene: {err}");
+            }
+            if let Some(mut renderer) = self.renderer.take() {
+                renderer.set_ui_locale(self.menu.build_ui_locale_labels());
+                let pause = self.build_pause_overlay();
+                let results = self.build_stage_results_overlay();
+                let prompt = self
+                    .school_tracker
+                    .as_ref()
+                    .map(SchoolTriggerSession::hud_objective_prompt);
+                if let Some(rig) = &self.rig {
+                    sync_renderer_to_sim_localized(
+                        &mut renderer,
+                        rig,
+                        pause,
+                        results,
+                        prompt,
+                        self.input_mgr.bindings(),
+                        Some(&self.menu),
+                    );
                 }
+                self.renderer = Some(renderer);
+                // Free duplicate CPU scene vertex/index/texture buffers after GPU upload succeeds
+                // while retaining lightweight `car_ini`, `car_ground_offset_y`, `start_pose`, and `game_root`.
+                self.scene.release_uploaded_buffers();
             }
         }
         // Reset frame timestamp after blocking disk/physics/GPU scene reload so frame 1 does not
@@ -6288,6 +6509,8 @@ impl ViewerApp {
         let pn_lead = self.menu.pacenote_lead_s;
         let profile_name = self.menu.active_profile_name().to_string();
         let ffb_settings = self.menu.ffb_settings;
+        let asset_cache = Arc::clone(&self.asset_cache);
+        let vfs_cache = self.vfs_cache.clone();
 
         self.spawn_async_load(
             "LOADING STAGE".to_string(),
@@ -6307,6 +6530,8 @@ impl ViewerApp {
                 let (scene, mut rig) = build_scene_and_rig_prepared(
                     &cli,
                     Some((&voice_pack, &pn_style, pn_lead)),
+                    &asset_cache,
+                    Some(&vfs_cache),
                     &mut report,
                     Some(cancel.as_ref()),
                 )?;
@@ -6339,6 +6564,8 @@ impl ViewerApp {
             .replace('_', " ")
             .to_ascii_uppercase();
         let cond = rcli.condition.to_ascii_uppercase();
+        let asset_cache = Arc::clone(&self.asset_cache);
+        let vfs_cache = self.vfs_cache.clone();
 
         self.spawn_async_load(
             "REPLAY THEATER".to_string(),
@@ -6358,6 +6585,8 @@ impl ViewerApp {
                 let (scene, replay_rig) = build_replay_scene_and_rig_prepared(
                     &rcli,
                     &replay_path,
+                    &asset_cache,
+                    Some(&vfs_cache),
                     &mut report,
                     Some(cancel.as_ref()),
                 )?;
@@ -6764,6 +6993,8 @@ impl ViewerApp {
                     let profile_name = self.menu.active_profile_name().to_string();
                     let ffb_settings = self.menu.ffb_settings;
                     let game_root = self.cli.game_root.clone();
+                    let asset_cache = Arc::clone(&self.asset_cache);
+                    let vfs_cache = self.vfs_cache.clone();
 
                     self.spawn_async_load(
                         mode_label,
@@ -6783,6 +7014,8 @@ impl ViewerApp {
                             let (mut new_scene, mut new_rig) = build_scene_and_rig_prepared(
                                 &next_cli,
                                 Some((&voice_pack, &pn_style, pn_lead)),
+                                &asset_cache,
+                                Some(&vfs_cache),
                                 &mut report,
                                 Some(cancel.as_ref()),
                             )?;
@@ -6829,12 +7062,13 @@ impl ViewerApp {
                                     let mut gopts = CarLoadOptions::new(gcar);
                                     gopts.tyre = gtyre;
                                     gopts.as_ghost = true;
-                                    if let Err(err) = load_car_into_scene_with_progress(
+                                    if let Err(err) = load_car_into_scene_with_cache(
                                         &game_root,
                                         &gopts,
                                         &mut new_scene,
                                         &mut |_, _| {},
                                         Some(cancel.as_ref()),
+                                        &asset_cache,
                                     ) && matches!(err, RenderError::Cancelled)
                                     {
                                         return Err(AsyncLoadError::Cancelled);
@@ -6858,8 +7092,12 @@ impl ViewerApp {
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
 
-                let build_res =
-                    build_scene_and_rig(&next_cli, Some((&voice_pack, &pn_style, pn_lead)));
+                let build_res = build_scene_and_rig_with_caches(
+                    &next_cli,
+                    Some((&voice_pack, &pn_style, pn_lead)),
+                    &self.asset_cache,
+                    Some(&self.vfs_cache),
+                );
                 if let Some(((mut new_scene, mut new_rig), committed_token)) =
                     apply_launch_drive_outcome(
                         &mut self.menu,
@@ -6910,7 +7148,14 @@ impl ViewerApp {
                             let mut gopts = CarLoadOptions::new(gcar);
                             gopts.tyre = gtyre;
                             gopts.as_ghost = true;
-                            let _ = load_car_into_scene(&self.cli.game_root, &gopts, &mut new_scene);
+                            let _ = load_car_into_scene_with_cache(
+                                &self.cli.game_root,
+                                &gopts,
+                                &mut new_scene,
+                                &mut |_, _| {},
+                                None,
+                                &self.asset_cache,
+                            );
                         }
                     }
                     if let Some(rig) = new_rig.as_mut() {
@@ -6945,7 +7190,16 @@ impl ViewerApp {
                 self.prev_cam_eye = None;
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                 rcli.tv_cam = true;
-                match build_replay_scene_and_rig(&rcli, &replay_path) {
+                match build_replay_scene_and_rig_prepared(
+                    &rcli,
+                    &replay_path,
+                    &self.asset_cache,
+                    Some(&self.vfs_cache),
+                    &mut |_, _| {},
+                    None,
+                )
+                .map(|(s, p)| (s, p.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate))))
+                {
                     Ok((new_scene, mut new_rrig)) => {
                         new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                         let initial_title = format_replay_window_title(
@@ -6981,6 +7235,8 @@ impl ViewerApp {
                     let (stage_name, cond) =
                         self.resolve_stage_loading_meta(&recording.header.stage_spec, "dry");
                     let car_name = self.resolve_car_loading_name(&recording.header.car_path);
+                    let asset_cache = Arc::clone(&self.asset_cache);
+                    let vfs_cache = self.vfs_cache.clone();
                     self.spawn_async_load(
                         "REPLAY THEATER".to_string(),
                         stage_name,
@@ -7001,6 +7257,8 @@ impl ViewerApp {
                                 *recording,
                                 &label,
                                 "dry",
+                                &asset_cache,
+                                Some(&vfs_cache),
                                 &mut report,
                                 Some(cancel.as_ref()),
                             )?;
@@ -7024,7 +7282,18 @@ impl ViewerApp {
                 self.prev_cam_eye = None;
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                 rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
-                match build_replay_scene_from_recording(&rcli, *recording, &label, "dry") {
+                match build_replay_scene_from_recording_prepared(
+                    &rcli,
+                    *recording,
+                    &label,
+                    "dry",
+                    &self.asset_cache,
+                    Some(&self.vfs_cache),
+                    &mut |_, _| {},
+                    None,
+                )
+                .map(|(s, p)| (s, p.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate))))
+                {
                     Ok((new_scene, mut new_rrig)) => {
                         new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                         let initial_title = format_replay_window_title(
@@ -7085,6 +7354,8 @@ impl ViewerApp {
                                 .garage_setup_override_for(cs, &stage_spec_hint, &resolved_cond)
                         });
                         let game_root = self.cli.game_root.clone();
+                        let asset_cache = Arc::clone(&self.asset_cache);
+                        let vfs_cache = self.vfs_cache.clone();
                         self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
                         self.spawn_async_load(
                             "GHOST RACE".to_string(),
@@ -7105,7 +7376,12 @@ impl ViewerApp {
                                     return Err(AsyncLoadError::Cancelled);
                                 }
                                 report(0.06, "SIMULATING 300 HZ DETERMINISTIC .RPL GHOST");
-                                let rec = resimulate_rpl_to_recording(&rcli, &rpl, &label)?;
+                                let rec = resimulate_rpl_to_recording_with_vfs(
+                                    &rcli,
+                                    &rpl,
+                                    &label,
+                                    Some(&vfs_cache),
+                                )?;
                                 if cancel.load(Ordering::Relaxed) {
                                     return Err(AsyncLoadError::Cancelled);
                                 }
@@ -7147,6 +7423,8 @@ impl ViewerApp {
                                 let (mut new_scene, mut new_rig) = build_scene_and_rig_prepared(
                                     &next_cli,
                                     Some((&voice_pack, &pn_style, pn_lead)),
+                                    &asset_cache,
+                                    Some(&vfs_cache),
                                     &mut |p, msg| report(0.24 + p * 0.66, msg),
                                     Some(cancel.as_ref()),
                                 )?;
@@ -7186,12 +7464,13 @@ impl ViewerApp {
                                         let mut gopts = CarLoadOptions::new(gcar);
                                         gopts.tyre = gtyre;
                                         gopts.as_ghost = true;
-                                        let _ = load_car_into_scene_with_progress(
+                                        let _ = load_car_into_scene_with_cache(
                                             &game_root,
                                             &gopts,
                                             &mut new_scene,
                                             &mut |_, _| {},
                                             Some(cancel.as_ref()),
+                                            &asset_cache,
                                         );
                                     }
                                 }
@@ -7204,6 +7483,8 @@ impl ViewerApp {
                         );
                     } else {
                         rcli.tv_cam = true;
+                        let asset_cache = Arc::clone(&self.asset_cache);
+                        let vfs_cache = self.vfs_cache.clone();
                         self.spawn_async_load(
                             "REPLAY THEATER".to_string(),
                             stage_name,
@@ -7223,7 +7504,12 @@ impl ViewerApp {
                                     return Err(AsyncLoadError::Cancelled);
                                 }
                                 report(0.06, "SIMULATING 300 HZ DETERMINISTIC .RPL");
-                                let rec = resimulate_rpl_to_recording(&rcli, &rpl, &label)?;
+                                let rec = resimulate_rpl_to_recording_with_vfs(
+                                    &rcli,
+                                    &rpl,
+                                    &label,
+                                    Some(&vfs_cache),
+                                )?;
                                 if cancel.load(Ordering::Relaxed) {
                                     return Err(AsyncLoadError::Cancelled);
                                 }
@@ -7232,6 +7518,8 @@ impl ViewerApp {
                                     rec,
                                     &label,
                                     &resolved_cond,
+                                    &asset_cache,
+                                    Some(&vfs_cache),
                                     &mut |p, msg| report(0.24 + p * 0.70, msg),
                                     Some(cancel.as_ref()),
                                 )?;
@@ -7249,7 +7537,12 @@ impl ViewerApp {
                     }
                     return false;
                 }
-                match resimulate_rpl_to_recording(&rcli, &rpl, &label) {
+                match resimulate_rpl_to_recording_with_vfs(
+                    &rcli,
+                    &rpl,
+                    &label,
+                    Some(&self.vfs_cache),
+                ) {
                     Ok(rec) => {
                         if as_ghost {
                             let car_sgc = self.menu.current_car().map_or_else(
@@ -7278,12 +7571,24 @@ impl ViewerApp {
                             self.input_mgr.stop_ffb();
                             self.prev_cam_eye = None;
                             rcli.tv_cam = true;
-                            match build_replay_scene_from_recording(
+                            match build_replay_scene_from_recording_prepared(
                                 &rcli,
                                 rec,
                                 &label,
                                 &resolved_cond,
-                            ) {
+                                &self.asset_cache,
+                                Some(&self.vfs_cache),
+                                &mut |_, _| {},
+                                None,
+                            )
+                            .map(|(s, p)| {
+                                (
+                                    s,
+                                    p.map_audio(|spec| {
+                                        spec.map(DeferredStageAudioSpec::instantiate)
+                                    }),
+                                )
+                            }) {
                                 Ok((new_scene, mut new_rrig)) => {
                                     new_rrig.virtual_mirror_enabled =
                                         self.menu.hud_config.show_virtual_mirror;
@@ -9345,6 +9650,7 @@ impl ApplicationHandler for ViewerApp {
         self.surface = Some(surface);
         self.surface_config = Some(surface_config);
         self.renderer = Some(renderer);
+        self.scene.release_uploaded_buffers();
         self.last_frame = Instant::now();
     }
 
@@ -14295,7 +14601,7 @@ mod tests {
         let now = std::time::Instant::now();
         super::ViewerApp {
             cli,
-            scene: rbr_render::SceneData::default(),
+            scene: super::empty_scene_for_root(root),
             rig,
             replay_rig,
             menu_audio: None,
@@ -14331,6 +14637,10 @@ mod tests {
             stage_results_dismissed: false,
             school_tracker: None,
             prev_cam_eye: None,
+            asset_cache: std::sync::Arc::new(rbr_render::AssetCache::new(
+                rbr_render::DEFAULT_MAX_CACHE_BYTES,
+            )),
+            vfs_cache: super::WarmVfsCache::default(),
             async_loading: false,
             active_load: None,
             last_frame: now,

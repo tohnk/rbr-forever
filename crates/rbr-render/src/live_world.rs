@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat3, Mat4, Vec3};
@@ -23,6 +24,7 @@ use rbr_formats::sga::SgaAnimation;
 use rbr_formats::sgc::SgcDetachablePanelKind;
 use rbr_formats::sgs::SgsCharacter;
 
+use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::camera::Camera;
 use crate::scene::{
     AnimatedCharacterInstance, BtbShaderMode, CharacterBehaviorKind, CrewRole, DrawSurface,
@@ -74,27 +76,29 @@ impl Default for CharacterSpawnOptions<'_> {
 }
 
 /// Shared asset cache for bulk-spawning trackside characters cleanly without re-reading disk.
-struct CharacterAssetCache {
+struct CharacterAssetCache<'a> {
     tex_index: BTreeMap<String, PathBuf>,
     uploaded_tex: BTreeMap<String, usize>,
-    sgs_cache: BTreeMap<String, SgsCharacter>,
-    sga_cache: BTreeMap<String, SgaAnimation>,
+    sgs_cache: BTreeMap<String, Arc<SgsCharacter>>,
+    sga_cache: BTreeMap<String, Arc<SgaAnimation>>,
+    asset_cache: &'a AssetCache,
 }
 
-impl CharacterAssetCache {
-    fn new(game_root: &Path) -> Self {
+impl<'a> CharacterAssetCache<'a> {
+    fn new(game_root: &Path, asset_cache: &'a AssetCache) -> Self {
         Self {
             tex_index: index_sgs_textures(game_root),
             uploaded_tex: BTreeMap::new(),
             sgs_cache: BTreeMap::new(),
             sga_cache: BTreeMap::new(),
+            asset_cache,
         }
     }
 
-    fn load_sgs(&mut self, game_root: &Path, rel: &str) -> Result<SgsCharacter> {
+    fn load_sgs(&mut self, game_root: &Path, rel: &str) -> Result<Arc<SgsCharacter>> {
         let key = rel.replace('\\', "/").to_ascii_lowercase();
         if let Some(cached) = self.sgs_cache.get(&key) {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
         let sgs_path = resolve_rel_ci(game_root, rel).ok_or_else(|| {
             RenderError::Io(std::io::Error::new(
@@ -102,22 +106,44 @@ impl CharacterAssetCache {
                 format!("character .sgs not found: {rel}"),
             ))
         })?;
-        let sgs_bytes = fs::read(&sgs_path)?;
-        let parsed = SgsCharacter::parse(&sgs_bytes)?;
-        self.sgs_cache.insert(key, parsed.clone());
-        Ok(parsed)
+        let sp = StampedPath::from_path(&sgs_path);
+        let arc = if let Some(ref sp) = sp
+            && let Some(cached) = self.asset_cache.get_sgs(sp)
+        {
+            cached
+        } else {
+            let sgs_bytes = fs::read(&sgs_path)?;
+            let parsed = Arc::new(SgsCharacter::parse(&sgs_bytes)?);
+            if let Some(ref sp) = sp {
+                self.asset_cache.insert_sgs(sp, Arc::clone(&parsed));
+            }
+            parsed
+        };
+        self.sgs_cache.insert(key, Arc::clone(&arc));
+        Ok(arc)
     }
 
-    fn load_sga(&mut self, game_root: &Path, rel: &str) -> Option<SgaAnimation> {
+    fn load_sga(&mut self, game_root: &Path, rel: &str) -> Option<Arc<SgaAnimation>> {
         let key = rel.replace('\\', "/").to_ascii_lowercase();
         if let Some(cached) = self.sga_cache.get(&key) {
-            return Some(cached.clone());
+            return Some(Arc::clone(cached));
         }
         let path = resolve_rel_ci(game_root, rel)?;
-        let bytes = fs::read(path).ok()?;
-        let parsed = SgaAnimation::parse(&bytes).ok()?;
-        self.sga_cache.insert(key, parsed.clone());
-        Some(parsed)
+        let sp = StampedPath::from_path(&path);
+        let arc = if let Some(ref sp) = sp
+            && let Some(cached) = self.asset_cache.get_sga(sp)
+        {
+            cached
+        } else {
+            let bytes = fs::read(&path).ok()?;
+            let parsed = Arc::new(SgaAnimation::parse(&bytes).ok()?);
+            if let Some(ref sp) = sp {
+                self.asset_cache.insert_sga(sp, Arc::clone(&parsed));
+            }
+            parsed
+        };
+        self.sga_cache.insert(key, Arc::clone(&arc));
+        Some(arc)
     }
 }
 
@@ -133,7 +159,7 @@ pub fn load_animated_character_into_scene(
     time_offset_s: f32,
     scene: &mut SceneData,
 ) -> Result<()> {
-    let mut cache = CharacterAssetCache::new(game_root);
+    let mut cache = CharacterAssetCache::new(game_root, global_asset_cache());
     load_character_cached(
         game_root,
         sgs_rel_path,
@@ -152,16 +178,19 @@ fn load_character_cached(
     game_root: &Path,
     sgs_rel_path: &str,
     opts: &CharacterSpawnOptions<'_>,
-    cache: &mut CharacterAssetCache,
+    cache: &mut CharacterAssetCache<'_>,
     scene: &mut SceneData,
 ) -> Result<()> {
-    let character = cache.load_sgs(game_root, sgs_rel_path)?;
-    let animation = opts
+    let character_arc = cache.load_sgs(game_root, sgs_rel_path)?;
+    let animation_arc = opts
         .sga_rel_path
         .and_then(|rel| cache.load_sga(game_root, rel));
-    let action_animation = opts
+    let action_animation_arc = opts
         .action_sga_rel_path
         .and_then(|rel| cache.load_sga(game_root, rel));
+    let character = (*character_arc).clone();
+    let animation = animation_arc.map(|a| (*a).clone());
+    let action_animation = action_animation_arc.map(|a| (*a).clone());
 
     let mut mat_tex_map: BTreeMap<String, (usize, [f32; 3])> = BTreeMap::new();
     for mat in &character.materials {
@@ -174,16 +203,33 @@ fn load_character_cached(
                 .to_ascii_lowercase();
             if let Some(&cached) = cache.uploaded_tex.get(&stem) {
                 tex_idx = cached;
-            } else if let Some(path) = cache.tex_index.get(&stem)
-                && let Ok(bytes) = fs::read(path)
-                && let Ok(dds) = DdsImage::parse(&bytes)
-            {
-                let idx = scene.push_texture(TextureAsset::Dds {
-                    name: fname.to_string(),
-                    image: dds,
-                });
-                cache.uploaded_tex.insert(stem, idx);
-                tex_idx = idx;
+            } else if let Some(path) = cache.tex_index.get(&stem) {
+                let sp = StampedPath::from_path(path);
+                let dds_opt = if let Some(ref sp) = sp
+                    && let Some(CachedTexture::Dds(img)) = cache.asset_cache.get_loose_texture(sp)
+                {
+                    Some(img)
+                } else if let Ok(bytes) = fs::read(path)
+                    && let Ok(dds) = DdsImage::parse(&bytes)
+                {
+                    let arc = Arc::new(dds);
+                    if let Some(ref sp) = sp {
+                        cache
+                            .asset_cache
+                            .insert_loose_texture(sp, CachedTexture::Dds(Arc::clone(&arc)));
+                    }
+                    Some(arc)
+                } else {
+                    None
+                };
+                if let Some(image) = dds_opt {
+                    let idx = scene.push_texture(TextureAsset::SharedDds {
+                        name: fname.to_string(),
+                        image,
+                    });
+                    cache.uploaded_tex.insert(stem, idx);
+                    tex_idx = idx;
+                }
             }
         }
         mat_tex_map.insert(mat.name.to_ascii_lowercase(), (tex_idx, mat.diffuse));
@@ -450,7 +496,24 @@ pub fn load_interior_crew_into_scene(
     static_world_from_car: Mat4,
     scene: &mut SceneData,
 ) -> usize {
-    let mut cache = CharacterAssetCache::new(game_root);
+    load_interior_crew_into_scene_with_cache(
+        game_root,
+        dynamic_car,
+        static_world_from_car,
+        scene,
+        global_asset_cache(),
+    )
+}
+
+/// Loads interior driver and co-driver crew characters using an explicit bounded [`AssetCache`].
+pub fn load_interior_crew_into_scene_with_cache(
+    game_root: &Path,
+    dynamic_car: bool,
+    static_world_from_car: Mat4,
+    scene: &mut SceneData,
+    asset_cache: &AssetCache,
+) -> usize {
+    let mut cache = CharacterAssetCache::new(game_root, asset_cache);
     let slot = if dynamic_car { 1 } else { 0 };
     let mut loaded = 0usize;
 
@@ -525,12 +588,26 @@ pub fn load_interior_crew_into_scene(
 pub fn spawn_stage_start_marshals<F>(
     game_root: &Path,
     scene: &mut SceneData,
-    mut ground_y_at: F,
+    ground_y_at: F,
 ) -> usize
 where
     F: FnMut(f32, f32, f32) -> f32,
 {
-    let lbs_spawned = spawn_lbs_animated_world(game_root, scene, &mut ground_y_at);
+    spawn_stage_start_marshals_with_cache(game_root, scene, ground_y_at, global_asset_cache())
+}
+
+/// Spawns stage-authored trackside marshals/spectators/wildlife using an explicit [`AssetCache`].
+pub fn spawn_stage_start_marshals_with_cache<F>(
+    game_root: &Path,
+    scene: &mut SceneData,
+    mut ground_y_at: F,
+    asset_cache: &AssetCache,
+) -> usize
+where
+    F: FnMut(f32, f32, f32) -> f32,
+{
+    let lbs_spawned =
+        spawn_lbs_animated_world(game_root, scene, &mut ground_y_at, asset_cache);
     if lbs_spawned > 0 {
         return lbs_spawned;
     }
@@ -546,7 +623,7 @@ where
         ("SGS/br_spectator_01.sgs", "SGA/anim_right_take_picture.sga", 14.0, -3.8, 1.0, 2.7),
     ];
 
-    let mut cache = CharacterAssetCache::new(game_root);
+    let mut cache = CharacterAssetCache::new(game_root, asset_cache);
     let mut spawned = 0usize;
     for (sgs, sga, fwd_off, right_off, face_sign, phase) in specs {
         let base_pos = pose.position + fwd * fwd_off + right * right_off;
@@ -583,6 +660,7 @@ fn spawn_lbs_animated_world<F>(
     game_root: &Path,
     scene: &mut SceneData,
     ground_y_at: &mut F,
+    asset_cache: &AssetCache,
 ) -> usize
 where
     F: FnMut(f32, f32, f32) -> f32,
@@ -590,7 +668,21 @@ where
     if scene.stage_animated_placements.is_empty() {
         return 0;
     }
-    let scripts = ScriptsIndex::load(game_root);
+    let scripts_rbz = game_root.join("Scripts.rbz");
+    let scripts_sp = StampedPath::from_path(&scripts_rbz);
+    let scripts: Arc<ScriptsIndex> = if let Some(ref sp) = scripts_sp
+        && let Some(cached) = asset_cache.get_scripts_index(sp)
+    {
+        cached
+    } else {
+        let loaded = Arc::new(ScriptsIndex::load(game_root));
+        if let Some(ref sp) = scripts_sp
+            && !loaded.is_empty()
+        {
+            asset_cache.insert_scripts_index(sp, Arc::clone(&loaded));
+        }
+        loaded
+    };
     if scripts.is_empty() {
         return 0;
     }
@@ -664,7 +756,7 @@ where
         }
     }
 
-    let mut cache = CharacterAssetCache::new(game_root);
+    let mut cache = CharacterAssetCache::new(game_root, asset_cache);
     let mut spawned = 0usize;
 
     for (order, &idx) in chosen_indices.iter().enumerate() {
@@ -1322,8 +1414,83 @@ impl LiveWorldRenderer {
         self.last_clock_key = Some(key);
     }
 
+    /// Refreshes `Textures/start_clock_digits.dds` when `game_root` transitions without rebuilding pipelines.
+    pub(crate) fn reload_start_clock_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex_bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        white_view: &wgpu::TextureView,
+        game_root: Option<&Path>,
+    ) {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let (clock_rgba, cw, ch, clock_shipped_dds_loaded) =
+            load_start_clock_digits_rgba(game_root, max_dim);
+        let clock_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("start_clock_digits_tex"),
+            size: wgpu::Extent3d {
+                width: cw,
+                height: ch,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &clock_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &clock_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cw * 4),
+                rows_per_image: Some(ch),
+            },
+            wgpu::Extent3d {
+                width: cw,
+                height: ch,
+                depth_or_array_layers: 1,
+            },
+        );
+        let clock_view = clock_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.clock_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("start_clock_tex_bg"),
+            layout: tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&clock_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.clock_shipped_dds_loaded = clock_shipped_dds_loaded;
+    }
+
     /// Clears transient per-scene geometry/state when swapping stages via `Renderer::reload_scene`.
-    #[allow(dead_code)]
     pub(crate) fn clear_transient_scene_state(&mut self) {
         self.clear_dynamic_props();
         self.clock_verts_cpu.clear();
