@@ -30,7 +30,10 @@ pub use rally::{
     HotseatSession, RallyCampaign, RallyStageEntry, SERVICE_OVERTIME_PENALTY_PER_MIN_S,
     ServiceParkSession, ServiceRepairItem, StandingEntry,
 };
-pub use replay_session::{ReplayPlayer, ReplayPose, ReplayRecorder};
+pub use replay_session::{
+    ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary,
+    analyze_replay_timeline,
+};
 pub use school::{RallySchoolCurriculum, RallySchoolLesson, SchoolMedal, SchoolTriggerSession};
 pub use stage_loop::{
     BannerKind, CALL_FOR_HELP_MAX_SPEED_MPS, CALL_FOR_HELP_PENALTY_S,
