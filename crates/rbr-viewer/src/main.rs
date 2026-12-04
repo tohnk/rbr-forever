@@ -778,7 +778,7 @@ fn build_driving_rig(
     let audio = if cli.no_audio && cli.drive_test_secs.is_none() {
         None
     } else {
-        let eng = AudioEngine::new_with_stage_options(
+        let mut eng = AudioEngine::new_with_stage_options(
             &cli.game_root,
             car_slot,
             &sim.config.name,
@@ -786,6 +786,12 @@ fn build_driving_rig(
             stage_music_slot,
             stage_music_slot.wrapping_mul(29).wrapping_add(13),
         );
+        // Pause live playback during blocking stage/car/GPU load & `--menu` startup, and align the
+        // mixer gear baseline to `sim.state.gear_idx` so frame 1 never fires a phantom `1->2` clunk.
+        if !headless_audio {
+            eng.set_vehicle_paused(true);
+        }
+        eng.reset_stage_audio_with_gear(sim.state.gear_idx as i32);
         eprintln!(
             "Audio initialized: eng={} ({} Hz, live={}), slot={car_slot:?}, fmod_bank={:?}",
             eng.engine_bank_label,
@@ -1132,6 +1138,8 @@ fn sanitize_cli_for_menu_launch(base: &CliArgs) -> CliArgs {
     next.condition_explicit = false;
     next.wet_water_override = None;
     next.weather = None;
+    next.night_dusk = 0.0;
+    next.verify_determinism = false;
     next.tv_cam = false;
     next.record_replay = None;
     next.replay_path = None;
@@ -1519,6 +1527,7 @@ fn build_replay_scene_from_recording(
         .wrapping_mul(31)
         .wrapping_add(rec.frames.len() as u32)
         .wrapping_add(7);
+    let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
     // Skip creating an unused headless `AudioEngine` on static `--replay --screenshot` renders.
     let mut audio = if cli.no_audio || cli.screenshot.is_some() {
         None
@@ -1533,6 +1542,8 @@ fn build_replay_scene_from_recording(
         ))
     };
     if let Some(audio) = audio.as_mut() {
+        audio.set_vehicle_paused(true);
+        audio.reset_stage_audio_with_gear(i32::from(init_gear));
         let rain_lvl = if weather_preset.kind.is_rain() {
             weather_preset.precipitation_intensity
         } else {
@@ -1552,7 +1563,6 @@ fn build_replay_scene_from_recording(
 
     let eye = scene.start_pose.position - scene.start_pose.forward * 6.0 + Vec3::Y * 2.2;
     let target = scene.start_pose.position + scene.start_pose.forward * 6.0 + Vec3::Y * 0.9;
-    let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
 
     let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
@@ -2969,10 +2979,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         rig.sim.shift_down();
                     }
                 }
+                // Retail `.rpl` `byte[3]` polarity (`RBR!0x0048d139`) is `-1 = left, +1 = right`;
+                // negate at the `CarInputs` (`+1 = left`) boundary on both encode and feedback.
                 let ctrl = RplControlFrame {
                     throttle: inp.throttle,
                     brake: inp.brake,
-                    steer: inp.steer,
+                    steer: -inp.steer,
                     handbrake: inp.handbrake,
                     clutch: inp.clutch,
                     flags,
@@ -2982,7 +2994,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inp = CarInputs {
                     throttle: q.throttle,
                     brake: q.brake,
-                    steer: q.steer,
+                    steer: -q.steer,
                     handbrake: q.handbrake,
                     clutch: q.clutch,
                     auto_shift: false,
@@ -3729,6 +3741,7 @@ impl ViewerApp {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.keys_down.clear();
+                self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
             }
             1 => {
@@ -3876,6 +3889,7 @@ impl ViewerApp {
         match cmd {
             MenuCommand::None => {}
             MenuCommand::CloseResume => {
+                self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
             }
             MenuCommand::Quit => {
@@ -3938,12 +3952,16 @@ impl ViewerApp {
                             Some(&pacenote_style),
                         );
                         rig.session.pacenotes.set_catalog(cat);
+                        if let Some(audio) = rig.audio.as_mut() {
+                            audio.clear_codriver_queue();
+                        }
                         rig.active_pacenote_voice = Some((voice_pack, pacenote_style));
                         rig.pacenote_catalog_reloads += 1;
                     }
                     rig.session.pacenotes.set_callout_lead_s(pacenote_lead_s);
                 }
                 if !self.menu.open {
+                    self.input_mgr.reset_steering_state();
                     self.last_frame = Instant::now();
                 }
             }
@@ -4202,6 +4220,7 @@ impl ViewerApp {
             rig.smooth_cam_eye = Vec3::NAN;
             rig.smooth_cam_target = Vec3::NAN;
             self.prev_cam_eye = None;
+            self.input_mgr.reset_steering_state();
             rig.recorder.mark_reset_on_track();
             if let Some(telem) = rig.telemetry.as_mut() {
                 telem.reset();
@@ -4210,10 +4229,11 @@ impl ViewerApp {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.break_skid_anchors();
             }
-            if let Some(audio) = rig.audio.as_mut()
-                && !rig.audio_muted
-            {
-                audio.handle_stage_events(&[ev]);
+            if let Some(audio) = rig.audio.as_mut() {
+                audio.reset_stage_audio_with_gear(rig.sim.state.gear_idx as i32);
+                if !rig.audio_muted {
+                    audio.handle_stage_events(&[ev]);
+                }
             }
         } else if matches!(rig.session.phase, StagePhase::Running) {
             let speed_mps = rig.sim.state.linear_vel_phys.length();
@@ -4279,6 +4299,7 @@ impl ViewerApp {
             }
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.reset_triggered_characters();
+                renderer.clear_windscreen();
             }
         }
     }
@@ -4383,6 +4404,7 @@ impl ViewerApp {
                     rrig.tv_cam.reset();
                     if let Some(renderer) = self.renderer.as_mut() {
                         renderer.reset_triggered_characters();
+                        renderer.clear_windscreen();
                     }
                 }
 
@@ -4719,11 +4741,15 @@ impl ViewerApp {
                 rig.smooth_cam_eye = Vec3::NAN;
                 rig.smooth_cam_target = Vec3::NAN;
                 self.prev_cam_eye = None;
+                self.input_mgr.reset_steering_state();
                 rig.recorder.mark_reset_on_track();
                 if let Some(telem) = rig.telemetry.as_mut() {
                     telem.reset();
                 }
                 rig.tv_cam.reset();
+                if let Some(audio) = rig.audio.as_mut() {
+                    audio.reset_stage_audio_with_gear(rig.sim.state.gear_idx as i32);
+                }
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.break_skid_anchors();
                 }
@@ -5179,6 +5205,7 @@ impl ViewerApp {
                             self.pause_menu_open = false;
                             self.pause_menu_hovered = None;
                             self.keys_down.clear();
+                            self.input_mgr.reset_steering_state();
                             self.last_frame = Instant::now();
                         }
                         KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -5316,6 +5343,7 @@ impl ViewerApp {
                                 }
                                 if let Some(renderer) = self.renderer.as_mut() {
                                     renderer.reset_triggered_characters();
+                                    renderer.clear_windscreen();
                                 }
                                 return false;
                             }
@@ -5338,6 +5366,7 @@ impl ViewerApp {
                                 }
                                 if let Some(renderer) = self.renderer.as_mut() {
                                     renderer.reset_triggered_characters();
+                                    renderer.clear_windscreen();
                                 }
                                 return false;
                             }
@@ -5362,6 +5391,7 @@ impl ViewerApp {
                                 }
                                 if let Some(renderer) = self.renderer.as_mut() {
                                     renderer.reset_triggered_characters();
+                                    renderer.clear_windscreen();
                                 }
                                 return false;
                             }

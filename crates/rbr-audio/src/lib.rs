@@ -405,6 +405,7 @@ enum AudioCommand {
         bus: VoiceBus,
     },
     EnqueueCodriverClip(Arc<AudioClip>),
+    ClearCodriverQueue,
     TriggerFmodBackfire {
         interior: bool,
         intensity: f32,
@@ -439,7 +440,9 @@ impl AudioCommand {
     fn into_clip(self) -> Option<Arc<AudioClip>> {
         match self {
             Self::PlayOneShot { clip, .. } | Self::EnqueueCodriverClip(clip) => Some(clip),
-            Self::TriggerFmodBackfire { .. } | Self::TriggerFmodBlowoff { .. } => None,
+            Self::ClearCodriverQueue
+            | Self::TriggerFmodBackfire { .. }
+            | Self::TriggerFmodBlowoff { .. } => None,
         }
     }
 }
@@ -517,6 +520,48 @@ impl AudioMailbox {
             }
             let cmd_gen = inner.current_generation;
             inner.queue.push_back((cmd_gen, cmd));
+        }
+        drop(to_drop);
+    }
+
+    /// Purges queued co-driver clips off the RT thread and schedules an RT-safe
+    /// [`AudioCommand::ClearCodriverQueue`] to silence any currently speaking clip.
+    fn clear_codriver_queue(&self) {
+        let mut to_drop: Vec<Arc<AudioClip>> = Vec::new();
+        if let Ok(mut inner) = self.inner.lock() {
+            if !inner.retired.is_empty() {
+                to_drop.append(&mut inner.retired);
+            }
+            let mut kept = VecDeque::with_capacity(MAX_PENDING_COMMANDS);
+            while let Some((cmd_gen, cmd)) = inner.queue.pop_front() {
+                if matches!(
+                    cmd,
+                    AudioCommand::EnqueueCodriverClip(_) | AudioCommand::ClearCodriverQueue
+                ) {
+                    if let Some(clip) = cmd.into_clip() {
+                        to_drop.push(clip);
+                    }
+                } else {
+                    kept.push_back((cmd_gen, cmd));
+                }
+            }
+            inner.queue = kept;
+            if inner.queue.len() >= MAX_PENDING_COMMANDS {
+                let drop_idx = inner
+                    .queue
+                    .iter()
+                    .position(|(_, c)| !c.is_ui())
+                    .unwrap_or(0);
+                if let Some((_, evicted)) = inner.queue.remove(drop_idx)
+                    && let Some(clip) = evicted.into_clip()
+                {
+                    to_drop.push(clip);
+                }
+            }
+            let cmd_gen = inner.current_generation;
+            inner
+                .queue
+                .push_back((cmd_gen, AudioCommand::ClearCodriverQueue));
         }
         drop(to_drop);
     }
@@ -690,6 +735,10 @@ fn sync_mixer_inputs(
                     {
                         inner.retired.push(returned);
                     }
+                }
+                AudioCommand::ClearCodriverQueue => {
+                    mixer.clear_codriver_queue();
+                    mixer.drain_retired_into(&mut inner.retired);
                 }
                 AudioCommand::TriggerFmodBackfire {
                     interior,
@@ -1628,6 +1677,12 @@ impl AudioEngine {
     pub fn reset_stage_audio(&mut self) {
         let cur_gear = self.shared_params.load_gear();
         self.reset_stage_audio_with_gear(cur_gear);
+    }
+
+    /// Clears queued and in-flight co-driver pacenote speech without resetting engine, ambience,
+    /// or UI SFX (e.g. mid-stage voice pack / pacenote style / profile switch).
+    pub fn clear_codriver_queue(&mut self) {
+        self.mailbox.clear_codriver_queue();
     }
 
     /// Smoothly mutes or unmutes the real-time mixer output lock-free.

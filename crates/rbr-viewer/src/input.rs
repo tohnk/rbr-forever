@@ -781,6 +781,7 @@ impl InputManager {
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
         if !focused {
+            self.kb_steer_state = 0.0;
             self.pad_steer_state = 0.0;
             self.drain_events();
         }

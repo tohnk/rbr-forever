@@ -1908,14 +1908,15 @@ impl LauncherMenu {
                 .map(|doc| LaunchSetupOverride::Authored(Box::new(doc)));
 
                 // Load authentic instructor `.gho` ghost from `ghosts.rbz` when Ghost is enabled!
+                // Use `"car-slot-{}"` so `resolve_ghost_car_and_tyre` renders the recorded car slot
+                // rather than leaking the player's Tab 1 car selection (`S6-SOAK-2`).
                 let ghost_recording = if self.ghost_enabled {
                     lesson.ghost_rbz_entry.as_deref().and_then(|entry| {
                         let bytes =
                             read_rbz_entry(&self.game_root.join("ghosts.rbz"), entry).ok()?;
                         let gho = GhoGhostFile::parse(&bytes).ok()?;
-                        Some(Box::new(
-                            gho.to_replay_recording(&stage_spec, &car.sgc_rel_path),
-                        ))
+                        let gho_car = format!("car-slot-{}", gho.car_slot);
+                        Some(Box::new(gho.to_replay_recording(&stage_spec, &gho_car)))
                     })
                 } else {
                     None
@@ -2592,7 +2593,10 @@ impl LauncherMenu {
                                     .map_or("Cars/XSARA/XSARA.sgc".to_string(), |c| {
                                         c.sgc_rel_path.clone()
                                     });
-                                let rec = gho.to_replay_recording(&stage_spec, &car_sgc);
+                                // Pass `"car-slot-{}"` so replay & ghost playback use the `.gho`'s
+                                // recorded car slot (matching standalone `.gho` loading, `S6-SOAK-2`).
+                                let gho_car = format!("car-slot-{}", gho.car_slot);
+                                let rec = gho.to_replay_recording(&stage_spec, &gho_car);
                                 self.open = false;
                                 if as_ghost {
                                     let setup_override = self.garage_setup_override_for(

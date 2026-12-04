@@ -1387,7 +1387,8 @@ pub const RPL_FLAG_RESPAWN: u8 = 0x40;
 /// `RBR!0x0048d130` decoder / `RBR!0x004e91f0` + `0x00537f20` + `0x00537a80` + `0x00505970` consumers).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RplControlFrame {
-    /// Steering axis `[-1.0, +1.0]` (`byte[3]` signed `i8` / `127.5`).
+    /// Steering axis `[-1.0, +1.0]` in retail RBR polarity (`-1.0 = full left, +1.0 = full right`;
+    /// `byte[3]` signed `i8` / `127.5`, `RBR!0x0048d139` / `0x004e926c`).
     pub steer: f32,
     /// Throttle pedal `[0.0, 1.0]` (`byte[4]` unsigned `u8` / `255.0`).
     pub throttle: f32,

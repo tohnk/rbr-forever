@@ -183,6 +183,15 @@ pub struct WheelState {
     pub spring_force_n: f32,
     pub damper_force_n: f32,
     pub rollbar_force_n: f32,
+    /// Raw retail-signed suspension telemetry (`NGP.dll!0x100cd2b7..0x100cd2da`, `RBR!0x0053e618..0x0053e6df`):
+    /// `strut_travel_raw_m` (`wheel+0x5bc`, decreasing on bump), `spring_bump_force_n`
+    /// (`wheel+0xe74 = f_spring + f_bumpstop_spring`), `damper_total_force_n`
+    /// (`wheel+0xe78 = damper_offset + c_damp_total * v_next`, negative on bump / positive on rebound),
+    /// and `strut_force_n` (`wheel+0xe7c = f_tyre_axial - m_wheel * dv/dt = -f_chassis_axial`).
+    pub strut_travel_raw_m: f32,
+    pub spring_bump_force_n: f32,
+    pub damper_total_force_n: f32,
+    pub strut_force_n: f32,
     /// True while main + helper springs are compressing in series (below `helper_travel`).
     pub helper_spring_active: bool,
     /// Damper mechanical/thermal fade fraction in `[0.0, 1.0]` (`RBR!0x0052dbd0`).
@@ -237,6 +246,10 @@ impl Default for WheelState {
             spring_force_n: 0.0,
             damper_force_n: 0.0,
             rollbar_force_n: 0.0,
+            strut_travel_raw_m: 0.0,
+            spring_bump_force_n: 0.0,
+            damper_total_force_n: 0.0,
+            strut_force_n: 0.0,
             helper_spring_active: false,
             damper_fade: 0.0,
             brake_surf_temp_k: 450.0,
@@ -908,9 +921,12 @@ impl VehicleSim {
                 self.powertrain.stalled = true;
                 self.powertrain.low_rpm_steps = 120;
             }
-            // Clear any pre-reset queued wiper stroke edge while preserving the driver's
-            // headlight/wiper switch preference.
+            // Clear any pre-reset queued wiper stroke edge and reset mid-sweep blade phase back to
+            // park (`0.0`) so `Renderer::clear_effects()` never sees a frame-1 discontinuous sweep
+            // jump on stage restart, while preserving the driver's headlight/wiper switch preference.
             self.wiper_stroke_event = None;
+            self.wiper_phase = 0.0;
+            self.wiper_moving_up = self.wiper_active;
         } else {
             // Call-for-Help / pose-only recovery resets transient kinematics, shift actuator, and
             // turbo boost while preserving persistent brake wear/temps, engine cooling, clutch
@@ -1752,6 +1768,10 @@ impl VehicleSim {
             wstate.compression = comp_now;
             wstate.compression_vel = -v_next;
             wstate.rollbar_force_n = arb_forces[i];
+            wstate.strut_travel_raw_m = s_raw;
+            wstate.spring_bump_force_n = f_spring_bump;
+            wstate.damper_total_force_n = se.damper_offset_n + c_damp_total * v_next;
+            wstate.strut_force_n = -f_chassis_axial;
 
             let static_comp = (wcfg.droop_strut_len - (wcfg.top_mount_vf.z - wcfg.static_hub_z_vf))
                 .clamp(0.0, wcfg.max_travel);
