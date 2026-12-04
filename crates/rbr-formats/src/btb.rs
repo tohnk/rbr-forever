@@ -279,6 +279,7 @@ impl BtbStage {
 /// Case-insensitive reader over a BTB `.zip` archive (`Objects.zip` / `Textures.zip`) with loose
 /// directory fallback.
 pub struct BtbZipBundle {
+    zip_path: Option<PathBuf>,
     zip: Option<ZipArchive<fs::File>>,
     by_basename: HashMap<String, String>,
     loose_dir: PathBuf,
@@ -286,52 +287,86 @@ pub struct BtbZipBundle {
 
 impl BtbZipBundle {
     pub fn open(zip_path: &Path, loose_dir: &Path) -> Result<Self> {
+        Self::open_with_cached_entries(zip_path, loose_dir, None)
+    }
+
+    /// Opens a BTB bundle using an optional pre-cached central-directory entry list.
+    ///
+    /// When `cached_entries` is `Some` and `zip_path` exists, the ZIP file handle is opened lazily
+    /// only if a caller actually reads an entry (zero ZIP opens on 100%-warm asset-cache reloads).
+    pub fn open_with_cached_entries(
+        zip_path: &Path,
+        loose_dir: &Path,
+        cached_entries: Option<&[String]>,
+    ) -> Result<Self> {
         let mut by_basename = HashMap::new();
-        let zip = if zip_path.is_file() {
-            let file = fs::File::open(zip_path)?;
-            let mut archive = ZipArchive::new(file)?;
-            for i in 0..archive.len() {
-                if let Ok(entry) = archive.by_index(i) {
-                    if entry.is_dir() {
+        let has_zip = zip_path.is_file();
+        let (stored_zip_path, zip) = if has_zip {
+            if let Some(entries) = cached_entries {
+                by_basename.reserve(entries.len());
+                for full in entries {
+                    let base = basename_lower(full);
+                    by_basename.entry(base).or_insert_with(|| full.clone());
+                }
+                (Some(zip_path.to_path_buf()), None)
+            } else {
+                let file = fs::File::open(zip_path)?;
+                let archive = ZipArchive::new(file)?;
+                by_basename.reserve(archive.len());
+                // Zero-seek central directory scan (`file_names()` reads only the parsed in-RAM CD).
+                for name in archive.file_names() {
+                    if name.ends_with('/') || name.ends_with('\\') {
                         continue;
                     }
-                    let full = entry.name().to_string();
-                    let base = basename_lower(&full);
-                    by_basename.entry(base).or_insert(full);
+                    let base = basename_lower(name);
+                    by_basename.entry(base).or_insert_with(|| name.to_string());
                 }
+                (Some(zip_path.to_path_buf()), Some(archive))
             }
-            Some(archive)
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
+            zip_path: stored_zip_path,
             zip,
             by_basename,
             loose_dir: loose_dir.to_path_buf(),
         })
     }
 
-    /// Reads a file by basename (e.g. `"t_0_s0_sm0.x"` or `"texturabareyo_b.dds"`).
-    pub fn read_by_basename(&mut self, name: &str) -> Option<Vec<u8>> {
+    /// Returns the backing `.zip` archive path, if present on disk.
+    #[must_use]
+    pub fn zip_path(&self) -> Option<&Path> {
+        self.zip_path.as_deref()
+    }
+
+    /// Returns the loose fallback directory (`Objects/` or `Textures/`).
+    #[must_use]
+    pub fn loose_dir(&self) -> &Path {
+        &self.loose_dir
+    }
+
+    /// Returns all indexed non-directory archive entry names (suitable for central-directory caching).
+    #[must_use]
+    pub fn entry_names(&self) -> Vec<String> {
+        self.by_basename.values().cloned().collect()
+    }
+
+    /// Resolves a basename (case-insensitive) to its exact member name inside the `.zip` archive.
+    #[must_use]
+    pub fn resolve_entry_name(&self, name: &str) -> Option<&str> {
         let key = basename_lower(name);
-        if let (Some(zip), Some(entry_name)) = (self.zip.as_mut(), self.by_basename.get(&key))
-            && let Ok(mut f) = zip.by_name(entry_name)
-        {
-            let sz = f.size();
-            if let Ok(buf) = crate::vfs::read_zip_entry_bounded(
-                &mut f,
-                sz,
-                crate::vfs::MAX_ZIP_MEMBER_BYTES,
-                entry_name,
-            ) {
-                return Some(buf);
-            }
-        }
-        // Loose folder fallback (case-insensitive).
+        self.by_basename.get(&key).map(String::as_str)
+    }
+
+    /// Resolves a basename (case-insensitive) to a loose file under `loose_dir`, if present.
+    #[must_use]
+    pub fn resolve_loose_path(&self, name: &str) -> Option<PathBuf> {
         let direct = self.loose_dir.join(name);
         if direct.is_file() {
-            return fs::read(direct).ok();
+            return Some(direct);
         }
+        let key = basename_lower(name);
         if let Ok(rd) = fs::read_dir(&self.loose_dir) {
             for entry in rd.flatten() {
                 if entry
@@ -339,11 +374,52 @@ impl BtbZipBundle {
                     .to_string_lossy()
                     .eq_ignore_ascii_case(&key)
                 {
-                    return fs::read(entry.path()).ok();
+                    let p = entry.path();
+                    if p.is_file() {
+                        return Some(p);
+                    }
                 }
             }
         }
         None
+    }
+
+    fn ensure_zip_open(&mut self) -> Option<&mut ZipArchive<fs::File>> {
+        if self.zip.is_none()
+            && let Some(path) = self.zip_path.as_ref()
+            && let Ok(file) = fs::File::open(path)
+            && let Ok(archive) = ZipArchive::new(file)
+        {
+            self.zip = Some(archive);
+        }
+        self.zip.as_mut()
+    }
+
+    /// Reads an already-resolved archive member by exact entry name, opening the `.zip` lazily.
+    pub fn read_archive_entry(&mut self, entry_name: &str) -> Option<Vec<u8>> {
+        let zip = self.ensure_zip_open()?;
+        let mut f = zip.by_name(entry_name).ok()?;
+        let sz = f.size();
+        crate::vfs::read_zip_entry_bounded(
+            &mut f,
+            sz,
+            crate::vfs::MAX_ZIP_MEMBER_BYTES,
+            entry_name,
+        )
+        .ok()
+    }
+
+    /// Reads a file by basename (e.g. `"t_0_s0_sm0.x"` or `"texturabareyo_b.dds"`).
+    pub fn read_by_basename(&mut self, name: &str) -> Option<Vec<u8>> {
+        let key = basename_lower(name);
+        if let Some(entry_name) = self.by_basename.get(&key).cloned()
+            && let Some(buf) = self.read_archive_entry(&entry_name)
+        {
+            return Some(buf);
+        }
+        // Loose folder fallback (case-insensitive).
+        let path = self.resolve_loose_path(name)?;
+        fs::read(path).ok()
     }
 
     #[must_use]

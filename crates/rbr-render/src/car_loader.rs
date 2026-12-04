@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{Mat3, Mat4, Vec3};
@@ -10,6 +11,7 @@ use rbr_formats::dds::DdsImage;
 use rbr_formats::ini::{CarIniData, CarLightKind, IniDoc, parse_car_ini};
 use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperSide};
 
+use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
     BtbShaderMode, CarCrewAnchors, CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh,
     DrawSurface, GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose,
@@ -60,23 +62,84 @@ impl CarLoadOptions {
 }
 
 /// Loads a car `.sgc` model + its `.dds` textures and appends its geometry onto `scene`
-/// resting flush on the road at `pose_override.unwrap_or(scene.start_pose)`.
+/// resting flush on the road at `pose_override.unwrap_or(scene.start_pose)`, using
+/// [`global_asset_cache`].
 pub fn load_car_into_scene(
     game_root: &Path,
     opts: &CarLoadOptions,
     scene: &mut SceneData,
 ) -> Result<()> {
-    load_car_into_scene_with_progress(game_root, opts, scene, &mut |_, _| {}, None)
+    load_car_into_scene_with_cache(
+        game_root,
+        opts,
+        scene,
+        &mut |_, _| {},
+        None,
+        global_asset_cache(),
+    )
 }
 
 /// Loads a car `.sgc` model + textures while reporting monotonic `0.0..=1.0` progress and checking
-/// optional cooperative cancellation via `cancel`.
+/// optional cooperative cancellation via `cancel`, using [`global_asset_cache`].
 pub fn load_car_into_scene_with_progress(
     game_root: &Path,
     opts: &CarLoadOptions,
     scene: &mut SceneData,
     progress: &mut dyn FnMut(f32, &str),
     cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    load_car_into_scene_with_cache(
+        game_root,
+        opts,
+        scene,
+        progress,
+        cancel,
+        global_asset_cache(),
+    )
+}
+
+fn load_ini_doc_cached(
+    path: Option<PathBuf>,
+    cache: &AssetCache,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Arc<IniDoc>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let sp = StampedPath::from_path(&path);
+    if let Some(ref sp) = sp
+        && let Some(cached) = cache.get_ini_doc(sp)
+    {
+        return Ok(Some(cached));
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(RenderError::Cancelled);
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(None);
+    };
+    let doc = Arc::new(IniDoc::parse_bytes(&bytes));
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(RenderError::Cancelled);
+    }
+    if let Some(ref sp) = sp {
+        cache.insert_ini_doc(sp, Arc::clone(&doc));
+    }
+    Ok(Some(doc))
+}
+
+/// Loads a car `.sgc` model + textures using an explicit bounded [`AssetCache`].
+///
+/// Only immutable source assets (`.sgc`, sibling `.ini` files, `.dds` textures) are cached;
+/// `opts.tyre`, `opts.dynamic_car`, `opts.as_ghost`, `opts.preview_only`, and `opts.pose_override`
+/// are always evaluated freshly onto `scene`.
+pub fn load_car_into_scene_with_cache(
+    game_root: &Path,
+    opts: &CarLoadOptions,
+    scene: &mut SceneData,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+    cache: &AssetCache,
 ) -> Result<()> {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     if is_cancelled() {
@@ -85,8 +148,23 @@ pub fn load_car_into_scene_with_progress(
     progress(0.08, "PARSING CAR MODEL");
     let sgc_path = resolve_car_sgc(game_root, &opts.sgc_path)?;
     let car_dir = sgc_path.parent().unwrap_or(game_root);
-    let sgc_bytes = fs::read(&sgc_path)?;
-    let car_scene = SgcScene::parse(&sgc_bytes)?;
+    let sgc_sp = StampedPath::from_path(&sgc_path);
+    let car_scene: Arc<SgcScene> = if let Some(ref sp) = sgc_sp
+        && let Some(cached) = cache.get_car_sgc(sp)
+    {
+        cached
+    } else {
+        let sgc_bytes = fs::read(&sgc_path)?;
+        let parsed = SgcScene::parse(&sgc_bytes)?;
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let arc = Arc::new(parsed);
+        if let Some(ref sp) = sgc_sp {
+            cache.insert_car_sgc(sp, Arc::clone(&arc));
+        }
+        arc
+    };
     if is_cancelled() {
         return Err(RenderError::Cancelled);
     }
@@ -101,17 +179,23 @@ pub fn load_car_into_scene_with_progress(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let car_ini = find_sibling_file(car_dir, &format!("{stem_lower}.ini"))
-        .and_then(|p| fs::read(p).ok())
-        .map(|b| IniDoc::parse_bytes(&b));
-    let settings_ini = find_sibling_file(car_dir, &format!("{stem_lower}_settings.ini"))
-        .and_then(|p| fs::read(p).ok())
-        .map(|b| IniDoc::parse_bytes(&b));
-    let shaders_ini = find_sibling_file(car_dir, &format!("{stem_lower}_shaders.ini"))
-        .or_else(|| find_any_shaders_ini(car_dir))
-        .and_then(|p| fs::read(p).ok())
-        .map(|b| IniDoc::parse_bytes(&b));
-    let parsed_car_ini = car_ini.as_ref().map(parse_car_ini);
+    let car_ini = load_ini_doc_cached(
+        find_sibling_file(car_dir, &format!("{stem_lower}.ini")),
+        cache,
+        cancel,
+    )?;
+    let settings_ini = load_ini_doc_cached(
+        find_sibling_file(car_dir, &format!("{stem_lower}_settings.ini")),
+        cache,
+        cancel,
+    )?;
+    let shaders_ini = load_ini_doc_cached(
+        find_sibling_file(car_dir, &format!("{stem_lower}_shaders.ini"))
+            .or_else(|| find_any_shaders_ini(car_dir)),
+        cache,
+        cancel,
+    )?;
+    let parsed_car_ini = car_ini.as_deref().map(parse_car_ini);
     let ext_parts = ExteriorPartPresence {
         steering_wheel: car_scene
             .meshes
@@ -141,13 +225,13 @@ pub fn load_car_into_scene_with_progress(
     // would waste VRAM and inflate `car_textures_total`/`resolved`).
     let mut mat_map: BTreeMap<String, ResolvedCarMaterial> = BTreeMap::new();
     if !opts.as_ghost {
-        let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_ref());
+        let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_deref());
         let mut mat_specs: BTreeMap<String, CarMaterialSpec> = BTreeMap::new();
         for mat in &car_scene.materials {
             let key = mat.name.to_ascii_lowercase();
             mat_specs.insert(key, CarMaterialSpec::from_sgc(mat));
         }
-        if let Some(sh) = shaders_ini.as_ref() {
+        if let Some(sh) = shaders_ini.as_deref() {
             merge_shaders_ini_materials(sh, &mut mat_specs);
         }
         let total_mats = mat_specs.len();
@@ -156,7 +240,14 @@ pub fn load_car_into_scene_with_progress(
             if mat_i % 4 == 0 && is_cancelled() {
                 return Err(RenderError::Cancelled);
             }
-            let resolved = resolve_material_spec(spec, &tex_index, &mut loaded_tex_cache, scene);
+            let resolved = resolve_material_spec(
+                spec,
+                &tex_index,
+                &mut loaded_tex_cache,
+                scene,
+                cache,
+                cancel,
+            )?;
             mat_map.insert(key.clone(), resolved);
             if total_mats > 0 && (mat_i % 4 == 0 || mat_i + 1 == total_mats) {
                 let frac = 0.22 + 0.58 * ((mat_i + 1) as f32 / total_mats as f32);
@@ -178,7 +269,7 @@ pub fn load_car_into_scene_with_progress(
         if !should_draw_exterior_mesh(
             mesh,
             opts.tyre,
-            car_ini.as_ref(),
+            car_ini.as_deref(),
             parsed_car_ini.as_ref(),
             opts.as_ghost,
             ext_parts,
@@ -228,7 +319,7 @@ pub fn load_car_into_scene_with_progress(
         scene.car_ground_offset_y = ground_offset_y;
         scene.car_is_dynamic = opts.dynamic_car;
         if let Some(ref cini) = parsed_car_ini {
-            let mut flares = cini.resolve_light_flares(settings_ini.as_ref());
+            let mut flares = cini.resolve_light_flares(settings_ini.as_deref());
             for f in &mut flares {
                 f.pos[1] += ground_offset_y;
             }
@@ -281,7 +372,7 @@ pub fn load_car_into_scene_with_progress(
         if !should_draw_exterior_mesh(
             mesh,
             opts.tyre,
-            car_ini.as_ref(),
+            car_ini.as_deref(),
             parsed_car_ini.as_ref(),
             opts.as_ghost,
             ext_parts,
@@ -774,7 +865,7 @@ pub fn load_car_into_scene_with_progress(
         // matching `RBR!0x00466710` (`scripts/richard.lua`, `scripts/robert.lua`), unless the car
         // already includes active embedded static crew meshes (e.g. `fiesta_rally2_23` `e_drivers`).
         if !has_embedded_crew && !opts.preview_only {
-            crate::live_world::load_interior_crew_into_scene(
+            crate::live_world::load_interior_crew_into_scene_with_cache(
                 game_root,
                 opts.dynamic_car,
                 if opts.dynamic_car {
@@ -783,6 +874,7 @@ pub fn load_car_into_scene_with_progress(
                     car_to_world_static * local_shift.inverse()
                 },
                 scene,
+                cache,
             );
         }
     }
@@ -1255,35 +1347,37 @@ fn merge_shaders_ini_materials(
 fn resolve_material_spec(
     spec: &CarMaterialSpec,
     tex_index: &CarTextureIndex,
-    cache: &mut BTreeMap<String, usize>,
+    loaded_cache: &mut BTreeMap<String, usize>,
     scene: &mut SceneData,
-) -> ResolvedCarMaterial {
+    asset_cache: &AssetCache,
+    cancel: Option<&AtomicBool>,
+) -> Result<ResolvedCarMaterial> {
     let mut tex0 = 0usize;
     if let Some(fname) = spec.diffuse_tex.as_deref() {
         scene.car_textures_total += 1;
         let key = fname.to_ascii_lowercase();
-        if let Some(&cached) = cache.get(&key) {
+        if let Some(&cached) = loaded_cache.get(&key) {
             tex0 = cached;
             if cached != 0 {
                 scene.car_textures_resolved += 1;
             }
-        } else if let Some(asset) = tex_index.load_texture(fname) {
+        } else if let Some(asset) = tex_index.load_texture(fname, asset_cache, cancel)? {
             let idx = scene.push_texture(asset);
-            cache.insert(key, idx);
+            loaded_cache.insert(key, idx);
             tex0 = idx;
             scene.car_textures_resolved += 1;
         } else {
-            cache.insert(key, 0);
+            loaded_cache.insert(key, 0);
         }
     }
 
-    ResolvedCarMaterial {
+    Ok(ResolvedCarMaterial {
         tex0,
         diffuse: spec.diffuse,
         opacity: spec.opacity,
         transparent: spec.transparent,
         shininess: spec.shininess,
-    }
+    })
 }
 
 fn resolve_case_insensitive_rel(base: &Path, rel: &str) -> Option<PathBuf> {
@@ -1447,7 +1541,12 @@ impl CarTextureIndex {
         }
     }
 
-    fn load_texture(&self, raw_name: &str) -> Option<TextureAsset> {
+    fn load_texture(
+        &self,
+        raw_name: &str,
+        asset_cache: &AssetCache,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<TextureAsset>> {
         let norm = raw_name.trim().replace('\\', "/").to_ascii_lowercase();
         let base = norm.rsplit('/').next().unwrap_or(&norm);
 
@@ -1469,7 +1568,8 @@ impl CarTextureIndex {
         let path: &Path = if let Some(p) = path_owned.as_deref() {
             p
         } else {
-            self.by_basename
+            let Some(p) = self
+                .by_basename
                 .get(base)
                 .or_else(|| self.by_stem.get(base))
                 .or_else(|| {
@@ -1479,15 +1579,41 @@ impl CarTextureIndex {
                 .or_else(|| {
                     base.rsplit_once('.')
                         .and_then(|(s, _)| self.by_stem.get(s))
-                })?
-                .as_path()
+                })
+            else {
+                return Ok(None);
+            };
+            p.as_path()
         };
-        let bytes = fs::read(path).ok()?;
-        let image = DdsImage::parse(&bytes).ok()?;
-        Some(TextureAsset::Dds {
+        let sp = StampedPath::from_path(path);
+        if let Some(ref sp) = sp
+            && let Some(CachedTexture::Dds(img)) = asset_cache.get_loose_texture(sp)
+        {
+            return Ok(Some(TextureAsset::SharedDds {
+                name: raw_name.to_string(),
+                image: img,
+            }));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(RenderError::Cancelled);
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return Ok(None);
+        };
+        let Ok(image) = DdsImage::parse(&bytes) else {
+            return Ok(None);
+        };
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(RenderError::Cancelled);
+        }
+        let arc = Arc::new(image);
+        if let Some(ref sp) = sp {
+            asset_cache.insert_loose_texture(sp, CachedTexture::Dds(Arc::clone(&arc)));
+        }
+        Ok(Some(TextureAsset::SharedDds {
             name: raw_name.to_string(),
-            image,
-        })
+            image: arc,
+        }))
     }
 }
 

@@ -1,5 +1,7 @@
 //! Unified GPU-ready scene representation shared by stage and car loaders.
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
@@ -494,7 +496,84 @@ pub struct DrawSurface {
     pub source_prop_id: Option<u32>,
 }
 
-/// Loaded texture ready for GPU upload (either parsed DDS or fallback RGBA8).
+/// One pre-generated RGBA8 mip level (box-filtered off the main GPU thread for cached BTB
+/// JPEG/PNG textures so warm reloads pay `0.0 ms` of CPU mip generation).
+#[derive(Debug, Clone)]
+pub struct Rgba8MipLevel {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// 2×2 box-filter downsampler used for RGBA8 mipmap generation (handles odd dimensions cleanly).
+#[must_use]
+pub(crate) fn downsample_rgba8_box(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for y in 0..nh as usize {
+        let sy0 = (y * 2).min(h as usize - 1);
+        let sy1 = (sy0 + 1).min(h as usize - 1);
+        for x in 0..nw as usize {
+            let sx0 = (x * 2).min(w as usize - 1);
+            let sx1 = (sx0 + 1).min(w as usize - 1);
+            let i00 = (sy0 * w as usize + sx0) * 4;
+            let i10 = (sy0 * w as usize + sx1) * 4;
+            let i01 = (sy1 * w as usize + sx0) * 4;
+            let i11 = (sy1 * w as usize + sx1) * 4;
+            let o = (y * nw as usize + x) * 4;
+            for c in 0..4 {
+                let sum = u32::from(src[i00 + c])
+                    + u32::from(src[i10 + c])
+                    + u32::from(src[i01 + c])
+                    + u32::from(src[i11 + c]);
+                dst[o + c] = (sum / 4) as u8;
+            }
+        }
+    }
+    (nw, nh, dst)
+}
+
+/// Builds the full box-filtered RGBA8 mipmap chain from mip 0 down to `1×1`.
+///
+/// Running this on the background loader thread removes single-threaded mipgen stalls from the
+/// main GPU thread on cold loads and cuts warm-reload mipgen to `0.0 ms`.
+#[must_use]
+pub fn build_rgba8_mip_chain(width: u32, height: u32, rgba: Vec<u8>) -> Vec<Rgba8MipLevel> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(rgba.len()) {
+        return vec![Rgba8MipLevel {
+            width: 1,
+            height: 1,
+            data: vec![255, 0, 255, 255],
+        }];
+    }
+    let mip_count = (w.max(h).ilog2() + 1) as usize;
+    let mut mips = Vec::with_capacity(mip_count);
+    mips.push(Rgba8MipLevel {
+        width: w,
+        height: h,
+        data: rgba,
+    });
+    while let Some(prev) = mips.last() {
+        if prev.width <= 1 && prev.height <= 1 {
+            break;
+        }
+        let (nw, nh, next_data) = downsample_rgba8_box(&prev.data, prev.width, prev.height);
+        mips.push(Rgba8MipLevel {
+            width: nw,
+            height: nh,
+            data: next_data,
+        });
+    }
+    mips
+}
+
+/// Loaded texture ready for GPU upload (owned or zero-copy `Arc`-shared from [`crate::AssetCache`]).
 #[derive(Debug, Clone)]
 pub enum TextureAsset {
     Dds {
@@ -506,6 +585,14 @@ pub enum TextureAsset {
         width: u32,
         height: u32,
         data: Vec<u8>,
+    },
+    SharedDds {
+        name: String,
+        image: Arc<DdsImage>,
+    },
+    SharedRgba8Mips {
+        name: String,
+        mips: Arc<[Rgba8MipLevel]>,
     },
 }
 
@@ -523,7 +610,10 @@ impl TextureAsset {
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
-            Self::Dds { name, .. } | Self::Rgba8 { name, .. } => name,
+            Self::Dds { name, .. }
+            | Self::Rgba8 { name, .. }
+            | Self::SharedDds { name, .. }
+            | Self::SharedRgba8Mips { name, .. } => name,
         }
     }
 }
@@ -868,6 +958,28 @@ impl SceneData {
         let idx = self.textures.len();
         self.textures.push(tex);
         idx
+    }
+
+    /// Releases bulky CPU-side geometry, draw, texture, and animation payloads after GPU upload
+    /// succeeds, freeing ~100–350 MB of duplicate RAM on heavy stages while keeping lightweight
+    /// scene metadata (`car_ini`, `car_ground_offset_y`, `start_pose`, `game_root`, `atmosphere`).
+    pub fn release_uploaded_buffers(&mut self) {
+        self.vertices.clear();
+        self.vertices.shrink_to_fit();
+        self.indices.clear();
+        self.indices.shrink_to_fit();
+        self.draws.clear();
+        self.draws.shrink_to_fit();
+        self.instanced_groups.clear();
+        self.instanced_groups.shrink_to_fit();
+        self.textures.clear();
+        self.textures.shrink_to_fit();
+        self.deformable_car_meshes.clear();
+        self.deformable_car_meshes.shrink_to_fit();
+        self.animated_characters.clear();
+        self.animated_characters.shrink_to_fit();
+        self.stage_animated_placements.clear();
+        self.stage_animated_placements.shrink_to_fit();
     }
 
     /// Returns a tight `(bounds_min, bounds_max)` AABB for `draw`, using pre-populated bounds when

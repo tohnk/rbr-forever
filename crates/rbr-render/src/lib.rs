@@ -1,6 +1,7 @@
 //! Native `wgpu` renderer (Metal / Vulkan / DX12) for Richard Burns Rally 1.02 + NGP + RSF
 //! stages (`.lbs`/`.lb2` + `_textures.rbz`) and cars (`.sgc` + `.dds`).
 
+pub mod asset_cache;
 pub mod btb_loader;
 pub mod camera;
 pub mod car_loader;
@@ -21,9 +22,12 @@ pub mod windscreen;
 use std::fmt;
 use std::path::Path;
 
+pub use asset_cache::{AssetCache, DEFAULT_MAX_CACHE_BYTES, LoadCacheStats, global_asset_cache};
+pub use btb_loader::{load_btb_stage, load_btb_stage_with_cache, load_btb_stage_with_progress};
 pub use camera::{Camera, CameraPreset, FrustumPlanes, NEAR_PLANE};
 pub use car_loader::{
-    CarLoadOptions, TyreKind, load_car_into_scene, load_car_into_scene_with_progress,
+    CarLoadOptions, TyreKind, load_car_into_scene, load_car_into_scene_with_cache,
+    load_car_into_scene_with_progress,
 };
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{
@@ -47,7 +51,8 @@ pub use hud_icons::{
 };
 pub use live_world::{
     CharacterSpawnOptions, load_animated_character_into_scene, load_interior_crew_into_scene,
-    spawn_stage_start_marshals,
+    load_interior_crew_into_scene_with_cache, spawn_stage_start_marshals,
+    spawn_stage_start_marshals_with_cache,
 };
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
@@ -56,10 +61,12 @@ pub use renderer::{DriverAnimInput, Renderer, RendererConfig};
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarCrewAnchors, CharacterBehaviorKind,
     CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuInstance,
-    GpuVertex, InstancedDrawGroup, LodClass, RenderLayer, SceneData, StageStartPose,
-    StartClockDisplayState, StaticInstance, VehicleLightState,
+    GpuVertex, InstancedDrawGroup, LodClass, RenderLayer, Rgba8MipLevel, SceneData, StageStartPose,
+    StartClockDisplayState, StaticInstance, VehicleLightState, build_rgba8_mip_chain,
 };
-pub use stage_loader::{StageLoadOptions, load_stage, load_stage_with_progress};
+pub use stage_loader::{
+    StageLoadOptions, load_stage, load_stage_with_cache, load_stage_with_progress,
+};
 pub use turntable::{TurntableCarKey, TurntablePose};
 pub use windscreen::WindscreenOverlayInput;
 

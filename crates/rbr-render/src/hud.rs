@@ -1420,6 +1420,7 @@ impl Default for UiLocaleLabels {
 pub(crate) struct HudRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
+    icon_tex: wgpu::Texture,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     quad_capacity: usize,
@@ -1641,6 +1642,7 @@ impl HudRenderer {
         Self {
             pipeline,
             bind_group,
+            icon_tex,
             vertex_buffer,
             index_buffer,
             quad_capacity,
@@ -1665,6 +1667,31 @@ impl HudRenderer {
             mapped_at_creation: false,
         });
         (vertex_buffer, index_buffer)
+    }
+
+    /// Refreshes the pacenote icon atlas texture in-place when `game_root` transitions without
+    /// rebuilding the HUD render pipeline or SDF font atlas.
+    pub(crate) fn reload_icon_atlas(&self, queue: &wgpu::Queue, game_root: Option<&Path>) {
+        let icon_atlas = HudIconAtlas::load(game_root);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.icon_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &icon_atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(icon_atlas.width * 4),
+                rows_per_image: Some(icon_atlas.height),
+            },
+            wgpu::Extent3d {
+                width: icon_atlas.width,
+                height: icon_atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     pub(crate) const fn quad_capacity(&self) -> usize {

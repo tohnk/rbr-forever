@@ -91,7 +91,7 @@ pub struct WindscreenOverlayInput {
 pub(crate) struct WindscreenRenderer {
     pipeline: wgpu::RenderPipeline,
     tex_bg: wgpu::BindGroup,
-    _tex: wgpu::Texture,
+    tex: wgpu::Texture,
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     verts_cpu: Vec<WsVertex>,
@@ -257,7 +257,7 @@ impl WindscreenRenderer {
         Self {
             pipeline,
             tex_bg,
-            _tex: tex,
+            tex,
             vb,
             ib,
             verts_cpu: Vec::with_capacity(MAX_WS_QUADS * 4),
@@ -291,6 +291,23 @@ impl WindscreenRenderer {
         self.prev_wiper_angle_rad = 0.0;
         self.last_trail_blade_ang = blade_polar_angle(0.0);
         self.last_input = WindscreenOverlayInput::default();
+    }
+
+    /// Full scene-swap reset clearing droplets, trails, wiper state, and PRNG seed.
+    pub(crate) fn reset_for_scene(&mut self) {
+        self.clear();
+        self.rng_state = 0x2004_05f5;
+        self.last_viewport_aspect = 16.0 / 9.0;
+    }
+
+    /// Refreshes the shipped `WS_Broken.dds` / raindrop sprite array in-place without rebuilding pipelines.
+    pub(crate) fn reload_atlases(&self, queue: &wgpu::Queue, atlases: &ShippedSpriteAtlases) {
+        ShippedSpriteAtlases::write_rgba8_array_layers(
+            queue,
+            &self.tex,
+            WINDSCREEN_LAYER_SIZE,
+            &atlases.windscreen_layers,
+        );
     }
 
     /// Advances 2D windscreen droplet accumulation, airflow streaking (`RBR!0x005f3960`,

@@ -1,9 +1,10 @@
 //! Loads RBR 1.02 + RSF stages (`.lbs`/`.lb2`, `.ini`, `_textures.rbz`, `TextureFilenameMap*.ini`,
 //! `TrackSettings*.ini`, `.dls`) into a GPU-ready [`SceneData`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{Mat4, Vec3};
@@ -12,8 +13,9 @@ use rbr_formats::dls::DlsFile;
 use rbr_formats::ini::TextureFilenameMap;
 use rbr_formats::lbs::{LbsStageGeometry, LbsTextureRef, LbsVertex};
 use rbr_formats::trk::TrkFile;
-use rbr_formats::vfs::{list_rbz_entries, read_rbz_entry};
+use rbr_formats::vfs::{OpenRbzArchive, list_rbz_entries};
 
+use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
     Atmosphere, BtbShaderMode, DrawSurface, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass,
     RenderLayer, SceneData, StageStartPose, StaticInstance, TextureAsset, transform_aabb,
@@ -44,18 +46,29 @@ impl StageLoadOptions {
 }
 
 /// Loads a classic `.lbs` or BTB/RX (`RX_CONTENT/Tracks/...`) stage from `game_root` into a
-/// fresh [`SceneData`].
+/// fresh [`SceneData`], using the process-wide [`global_asset_cache`].
 pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData> {
-    load_stage_with_progress(game_root, opts, &mut |_, _| {}, None)
+    load_stage_with_cache(game_root, opts, &mut |_, _| {}, None, global_asset_cache())
 }
 
 /// Loads a classic `.lbs` or BTB/RX stage while emitting monotonic `0.0..=1.0` progress callbacks
-/// and honoring optional cooperative cancellation via `cancel`.
+/// and honoring optional cooperative cancellation via `cancel`, using [`global_asset_cache`].
 pub fn load_stage_with_progress(
     game_root: &Path,
     opts: &StageLoadOptions,
     progress: &mut dyn FnMut(f32, &str),
     cancel: Option<&AtomicBool>,
+) -> Result<SceneData> {
+    load_stage_with_cache(game_root, opts, progress, cancel, global_asset_cache())
+}
+
+/// Loads a classic `.lbs` or BTB/RX stage using an explicit bounded [`AssetCache`].
+pub fn load_stage_with_cache(
+    game_root: &Path,
+    opts: &StageLoadOptions,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+    cache: &AssetCache,
 ) -> Result<SceneData> {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     if is_cancelled() {
@@ -63,7 +76,7 @@ pub fn load_stage_with_progress(
     }
     if let Some(btb_dir) = rbr_formats::btb::resolve_btb_stage_dir(game_root, &opts.stage_stem) {
         let mut scene =
-            crate::btb_loader::load_btb_stage_with_progress(&btb_dir, progress, cancel)?;
+            crate::btb_loader::load_btb_stage_with_cache(&btb_dir, progress, cancel, cache)?;
         scene.game_root = Some(game_root.to_path_buf());
         return Ok(scene);
     }
@@ -72,17 +85,33 @@ pub fn load_stage_with_progress(
     let stem_path = resolve_stage_stem(game_root, &opts.stage_stem)?;
     let lbs_path = stem_path.with_extension("lbs");
     let lb2_path = stem_path.with_extension("lb2");
-    let lbs_bytes = fs::read(&lbs_path)?;
-    if is_cancelled() {
-        return Err(RenderError::Cancelled);
-    }
+    let lbs_stamped = StampedPath::from_path(&lbs_path);
+    let lb2_stamped = lb2_path.is_file().then(|| StampedPath::from_path(&lb2_path)).flatten();
 
-    progress(0.14, "PARSING STAGE MESHES");
-    let stage = if lb2_path.is_file() {
-        let lb2_bytes = fs::read(&lb2_path)?;
-        LbsStageGeometry::parse_split(&lbs_bytes, &lb2_bytes)?
+    let stage: Arc<LbsStageGeometry> = if let Some(ref lbs_sp) = lbs_stamped
+        && let Some(cached) = cache.get_lbs(lbs_sp, lb2_stamped.as_ref())
+    {
+        cached
     } else {
-        LbsStageGeometry::parse(&lbs_bytes)?
+        let lbs_bytes = fs::read(&lbs_path)?;
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        progress(0.14, "PARSING STAGE MESHES");
+        let parsed = if lb2_path.is_file() {
+            let lb2_bytes = fs::read(&lb2_path)?;
+            LbsStageGeometry::parse_split(&lbs_bytes, &lb2_bytes)?
+        } else {
+            LbsStageGeometry::parse(&lbs_bytes)?
+        };
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let arc = Arc::new(parsed);
+        if let Some(ref lbs_sp) = lbs_stamped {
+            cache.insert_lbs(lbs_sp, lb2_stamped.as_ref(), Arc::clone(&arc));
+        }
+        arc
     };
     if is_cancelled() {
         return Err(RenderError::Cancelled);
@@ -121,7 +150,7 @@ pub fn load_stage_with_progress(
     // Build texture lookup index from stage `_textures.rbz`, sibling `*_textures.rbz`,
     // `TextureFilenameMap*.ini`, and loose textures, plus sibling `<stem>.ini` `OpacityMap` metadata.
     progress(0.20, "INDEXING STAGE TEXTURES");
-    let tex_index = StageTextureIndex::build(game_root, &stem_path, &opts.condition);
+    let mut tex_index = StageTextureIndex::build(game_root, &stem_path, &opts.condition, cache);
     let stage_opacity_map = load_stage_opacity_map(&stem_path);
     let total_tex = stage.header.textures.len();
     let mut lbs_tex_map: Vec<(usize, bool)> = Vec::with_capacity(total_tex);
@@ -132,7 +161,7 @@ pub fn load_stage_with_progress(
             return Err(RenderError::Cancelled);
         }
         let is_trans = is_texture_transparent(tex_ref, &stage_opacity_map);
-        if let Some(asset) = tex_index.load_texture(&tex_ref.filename) {
+        if let Some(asset) = tex_index.load_texture(&tex_ref.filename, cache, cancel)? {
             let idx = scene.push_texture(asset);
             scene.stage_textures_resolved += 1;
             lbs_tex_map.push((idx, is_trans));
@@ -863,7 +892,15 @@ struct StageTextureIndex {
     by_stem: BTreeMap<String, (u8, TexSource)>,
     /// Full normalized entry path -> `TexSource` (for `TextureFilenameMap` remaps).
     by_path: BTreeMap<String, TexSource>,
-    remap: TextureFilenameMap,
+    /// Cached global `Maps/TextureFilenameMap.dat` (zero-copy `Arc` hit on warm reloads).
+    base_remap: Option<Arc<TextureFilenameMap>>,
+    /// Optional stage-folder `TextureFilenameMap*.dat`/`.ini` overlays taking precedence over `base_remap`.
+    overlay_remap: TextureFilenameMap,
+    /// Pre-stamped archive paths avoiding repeated `canonicalize` + `metadata` per texture lookup.
+    archive_stamps: HashMap<PathBuf, StampedPath>,
+    /// Lazily-opened reusable `.rbz` archive handles (opened at most once per archive per stage
+    /// load on cache misses; zero opens on warm cache hits!).
+    open_archives: HashMap<PathBuf, OpenRbzArchive>,
     /// Lowercased `<stage_stem>_textures` prefix (e.g. `"track-23_o_textures"`).
     stem_tex_prefix: String,
     /// Lowercased preferred weather/surface condition (`"dry"`, `"damp"`, `"wet"`, `"new"`).
@@ -877,7 +914,12 @@ enum TexSource {
 }
 
 impl StageTextureIndex {
-    fn build(game_root: &Path, stem_path: &Path, preferred_condition: &str) -> Self {
+    fn build(
+        game_root: &Path,
+        stem_path: &Path,
+        preferred_condition: &str,
+        cache: &AssetCache,
+    ) -> Self {
         let stem_lower = stem_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -888,18 +930,25 @@ impl StageTextureIndex {
             by_basename: BTreeMap::new(),
             by_stem: BTreeMap::new(),
             by_path: BTreeMap::new(),
-            remap: TextureFilenameMap::default(),
+            base_remap: None,
+            overlay_remap: TextureFilenameMap::default(),
+            archive_stamps: HashMap::new(),
+            open_archives: HashMap::new(),
             stem_tex_prefix: format!("{stem_lower}_textures"),
             cond: cond.clone(),
         };
 
-        // 1. Load binary `Maps/TextureFilenameMap.dat` (RSF weather-variant deduplication) if present.
+        // 1. Load binary `Maps/TextureFilenameMap.dat` (RSF weather-variant deduplication) via cache.
         let maps_dir = game_root.join("Maps");
         let maps_dat = maps_dir.join("TextureFilenameMap.dat");
-        if maps_dat.is_file()
-            && let Ok(bytes) = fs::read(&maps_dat)
-        {
-            idx.remap.extend(TextureFilenameMap::parse_dat_bytes(&bytes));
+        if let Some(sp) = StampedPath::from_path(&maps_dat) {
+            if let Some(cached) = cache.get_tex_map(&sp) {
+                idx.base_remap = Some(cached);
+            } else if let Ok(bytes) = fs::read(&maps_dat) {
+                let parsed = Arc::new(TextureFilenameMap::parse_dat_bytes(&bytes));
+                cache.insert_tex_map(&sp, Arc::clone(&parsed));
+                idx.base_remap = Some(parsed);
+            }
         }
 
         // 2. Load stage-folder `TextureFilenameMap*.dat` / `TextureFilenameMap*.ini` overlays.
@@ -921,11 +970,17 @@ impl StageTextureIndex {
                 .collect();
             map_files.sort();
             for p in map_files {
-                if let Ok(bytes) = fs::read(&p) {
-                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dat")) {
-                        idx.remap.extend(TextureFilenameMap::parse_dat_bytes(&bytes));
-                    } else {
-                        idx.remap.extend(TextureFilenameMap::parse_bytes(&bytes));
+                if let Some(sp) = StampedPath::from_path(&p) {
+                    if let Some(cached) = cache.get_tex_map(&sp) {
+                        idx.overlay_remap.extend((*cached).clone());
+                    } else if let Ok(bytes) = fs::read(&p) {
+                        let parsed = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dat")) {
+                            TextureFilenameMap::parse_dat_bytes(&bytes)
+                        } else {
+                            TextureFilenameMap::parse_bytes(&bytes)
+                        };
+                        cache.insert_tex_map(&sp, Arc::new(parsed.clone()));
+                        idx.overlay_remap.extend(parsed);
                     }
                 }
             }
@@ -934,23 +989,29 @@ impl StageTextureIndex {
         // 3. Primary `_textures.rbz` for this exact stem.
         let primary_rbz = PathBuf::from(format!("{}_textures.rbz", stem_path.display()));
         if primary_rbz.is_file() {
-            idx.index_rbz(&primary_rbz, &cond, 0);
+            idx.index_rbz(&primary_rbz, &cond, 0, cache);
         }
 
-        // Collect any sibling archive stems explicitly targeted by `idx.remap` for this stage
+        // Collect any sibling archive stems explicitly targeted by remaps for this stage
         // (e.g., `track-23_o_textures/... -> track-23_e_textures/...`).
         let mut remap_target_archives: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let prefix_slash = format!("{}/", idx.stem_tex_prefix);
-        for (k, v) in idx.remap.iter() {
-            if k.starts_with(&prefix_slash)
-                && let Some((first_seg, _)) = v.split_once('/')
-                && first_seg.ends_with("_textures")
-                && first_seg != idx.stem_tex_prefix
-            {
-                remap_target_archives.insert(format!("{first_seg}.rbz"));
+        let mut scan_remap = |map: &TextureFilenameMap| {
+            for (k, v) in map.iter() {
+                if k.starts_with(&prefix_slash)
+                    && let Some((first_seg, _)) = v.split_once('/')
+                    && first_seg.ends_with("_textures")
+                    && first_seg != idx.stem_tex_prefix
+                {
+                    remap_target_archives.insert(format!("{first_seg}.rbz"));
+                }
             }
+        };
+        if let Some(ref base) = idx.base_remap {
+            scan_remap(base);
         }
+        scan_remap(&idx.overlay_remap);
 
         // Same-track prefix in root `Maps/` (e.g. `track-23_O` -> `track-23_`), so weather-variant
         // siblings (`track-23_E_textures.rbz`, `track-23_M_textures.rbz`) are indexed without
@@ -991,7 +1052,7 @@ impl StageTextureIndex {
             }
             siblings.sort();
             for sib in siblings {
-                idx.index_rbz(&sib, &cond, 10);
+                idx.index_rbz(&sib, &cond, 10, cache);
             }
             // Loose .dds files inside stage subfolder (or Textures/)
             if !in_root_maps {
@@ -1007,10 +1068,25 @@ impl StageTextureIndex {
         idx
     }
 
-    fn index_rbz(&mut self, archive: &Path, cond: &str, base_prio: u8) {
-        let Ok(entries) = list_rbz_entries(archive) else {
-            return;
+    fn index_rbz(&mut self, archive: &Path, cond: &str, base_prio: u8, cache: &AssetCache) {
+        let stamped = StampedPath::from_path(archive);
+        let entries: Arc<[String]> = if let Some(ref sp) = stamped
+            && let Some(cached) = cache.get_archive_dir(sp)
+        {
+            cached
+        } else {
+            let Ok(list) = list_rbz_entries(archive) else {
+                return;
+            };
+            let arc: Arc<[String]> = list.into();
+            if let Some(ref sp) = stamped {
+                cache.insert_archive_dir(sp, Arc::clone(&arc));
+            }
+            arc
         };
+        if let Some(sp) = stamped {
+            self.archive_stamps.insert(archive.to_path_buf(), sp);
+        }
         let archive_stem = archive
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1021,7 +1097,7 @@ impl StageTextureIndex {
         } else {
             format!("{archive_stem}/")
         };
-        for entry in entries {
+        for entry in entries.iter() {
             let norm = entry.replace('\\', "/").to_ascii_lowercase();
             if !norm.ends_with(".dds") {
                 continue;
@@ -1040,7 +1116,7 @@ impl StageTextureIndex {
             let prio = base_prio.saturating_add(cond_penalty);
             let src = TexSource::Rbz {
                 archive: archive.to_path_buf(),
-                entry,
+                entry: entry.clone(),
             };
             if !archive_prefix.is_empty() && !norm.starts_with(&archive_prefix) {
                 self.by_path
@@ -1100,8 +1176,18 @@ impl StageTextureIndex {
         }
     }
 
+    fn has_remaps(&self) -> bool {
+        !self.overlay_remap.is_empty() || self.base_remap.as_deref().is_some_and(|m| !m.is_empty())
+    }
+
+    fn lookup_remap(&self, key: &str) -> Option<&str> {
+        self.overlay_remap
+            .resolve(key)
+            .or_else(|| self.base_remap.as_deref().and_then(|m| m.resolve(key)))
+    }
+
     fn resolve_remapped_source(&self, probe: &str) -> Option<&TexSource> {
-        let mut cur = self.remap.resolve(probe)?;
+        let mut cur = self.lookup_remap(probe)?;
         for _ in 0..3 {
             if let Some(src) = self.by_path.get(cur) {
                 return Some(src);
@@ -1110,7 +1196,10 @@ impl StageTextureIndex {
             if let Some(src) = self.by_path.get(&prefixed) {
                 return Some(src);
             }
-            if let Some(next) = self.remap.resolve(cur).or_else(|| self.remap.resolve(&prefixed)) {
+            if let Some(next) = self
+                .lookup_remap(cur)
+                .or_else(|| self.lookup_remap(&prefixed))
+            {
                 cur = next;
             } else {
                 break;
@@ -1119,7 +1208,12 @@ impl StageTextureIndex {
         None
     }
 
-    fn load_texture(&self, raw_name: &str) -> Option<TextureAsset> {
+    fn load_texture(
+        &mut self,
+        raw_name: &str,
+        cache: &AssetCache,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<TextureAsset>> {
         let norm = raw_name.trim().replace('\\', "/").to_ascii_lowercase();
         let base = norm.rsplit('/').next().unwrap_or(&norm);
 
@@ -1132,13 +1226,13 @@ impl StageTextureIndex {
             candidates.push(format!("{s}.dds"));
         }
 
-        let mut found: Option<&TexSource> = None;
+        let mut found: Option<TexSource> = None;
 
         // 1. Exact condition-qualified path in primary archive (if present verbatim).
         for cand in &candidates {
             let exact = format!("{}/{}/{}", self.stem_tex_prefix, self.cond, cand);
             if let Some(src) = self.by_path.get(&exact) {
-                found = Some(src);
+                found = Some(src.clone());
                 break;
             }
         }
@@ -1146,7 +1240,7 @@ impl StageTextureIndex {
         // 2. Authoritative `TextureFilenameMap.dat` / `TextureFilenameMap*.ini` remaps
         // (checked BEFORE generic basename fallback so e.g. `151-Bergheim` `wet->damp`
         // remaps never fall back to `dry/`).
-        if found.is_none() && !self.remap.is_empty() {
+        if found.is_none() && self.has_remaps() {
             'remap_outer: for cand in &candidates {
                 let probes = [
                     format!("{}/{}/{}", self.stem_tex_prefix, self.cond, cand),
@@ -1156,13 +1250,13 @@ impl StageTextureIndex {
                 ];
                 for probe in &probes {
                     if let Some(src) = self.resolve_remapped_source(probe) {
-                        found = Some(src);
+                        found = Some(src.clone());
                         break 'remap_outer;
                     }
                 }
             }
             if found.is_none() {
-                found = self.resolve_remapped_source(&norm);
+                found = self.resolve_remapped_source(&norm).cloned();
             }
         }
 
@@ -1170,7 +1264,7 @@ impl StageTextureIndex {
         if found.is_none() {
             for cand in &candidates {
                 if let Some((_, src)) = self.by_basename.get(cand) {
-                    found = Some(src);
+                    found = Some(src.clone());
                     break;
                 }
             }
@@ -1179,19 +1273,90 @@ impl StageTextureIndex {
             && let Some(stem) = base.rsplit_once('.').map(|(s, _)| s)
             && let Some((_, src)) = self.by_stem.get(stem)
         {
-            found = Some(src);
+            found = Some(src.clone());
         }
 
-        let src = found?;
-        let bytes = match src {
-            TexSource::Loose(p) => fs::read(p).ok()?,
-            TexSource::Rbz { archive, entry } => read_rbz_entry(archive, entry).ok()?,
+        let Some(src) = found else {
+            return Ok(None);
         };
-        let image = DdsImage::parse(&bytes).ok()?;
-        Some(TextureAsset::Dds {
-            name: raw_name.to_string(),
-            image,
-        })
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        match src {
+            TexSource::Loose(p) => {
+                let sp = StampedPath::from_path(&p);
+                if let Some(ref sp) = sp
+                    && let Some(CachedTexture::Dds(img)) = cache.get_loose_texture(sp)
+                {
+                    return Ok(Some(TextureAsset::SharedDds {
+                        name: raw_name.to_string(),
+                        image: img,
+                    }));
+                }
+                if is_cancelled() {
+                    return Err(RenderError::Cancelled);
+                }
+                let Ok(bytes) = fs::read(&p) else {
+                    return Ok(None);
+                };
+                let Ok(image) = DdsImage::parse(&bytes) else {
+                    return Ok(None);
+                };
+                if is_cancelled() {
+                    return Err(RenderError::Cancelled);
+                }
+                let arc = Arc::new(image);
+                if let Some(ref sp) = sp {
+                    cache.insert_loose_texture(sp, CachedTexture::Dds(Arc::clone(&arc)));
+                }
+                Ok(Some(TextureAsset::SharedDds {
+                    name: raw_name.to_string(),
+                    image: arc,
+                }))
+            }
+            TexSource::Rbz { archive, entry } => {
+                let sp = self
+                    .archive_stamps
+                    .get(&archive)
+                    .cloned()
+                    .or_else(|| StampedPath::from_path(&archive));
+                if let Some(ref sp) = sp
+                    && let Some(CachedTexture::Dds(img)) = cache.get_archive_texture(sp, &entry)
+                {
+                    return Ok(Some(TextureAsset::SharedDds {
+                        name: raw_name.to_string(),
+                        image: img,
+                    }));
+                }
+                if is_cancelled() {
+                    return Err(RenderError::Cancelled);
+                }
+                let rbz = match self.open_archives.entry(archive.clone()) {
+                    std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let Ok(opened) = OpenRbzArchive::open(&archive) else {
+                            return Ok(None);
+                        };
+                        v.insert(opened)
+                    }
+                };
+                let Ok(bytes) = rbz.read_entry(&entry) else {
+                    return Ok(None);
+                };
+                let Ok(image) = DdsImage::parse(&bytes) else {
+                    return Ok(None);
+                };
+                if is_cancelled() {
+                    return Err(RenderError::Cancelled);
+                }
+                let arc = Arc::new(image);
+                if let Some(ref sp) = sp {
+                    cache.insert_archive_texture(sp, &entry, CachedTexture::Dds(Arc::clone(&arc)));
+                }
+                Ok(Some(TextureAsset::SharedDds {
+                    name: raw_name.to_string(),
+                    image: arc,
+                }))
+            }
+        }
     }
 }
 
