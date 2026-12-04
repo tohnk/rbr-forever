@@ -640,7 +640,7 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
                 finish_m = Some(dist);
                 callouts.push(DlsCalloutNote {
                     note_id: id,
-                    flags,
+                    flags: crate::pacenote::flags::sanitize_callout_flags(flags),
                     distance_m: dist,
                 });
             }
@@ -649,7 +649,7 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
             13 => {}
             _ => callouts.push(DlsCalloutNote {
                 note_id: id,
-                flags,
+                flags: crate::pacenote::flags::sanitize_callout_flags(flags),
                 distance_m: dist,
             }),
         }

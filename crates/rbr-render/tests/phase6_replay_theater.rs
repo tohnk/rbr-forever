@@ -109,6 +109,7 @@ fn make_replay_theater_hud(
             None
         },
         replay_theater: Some(theater),
+        pacenote_editor: None,
     }
 }
 

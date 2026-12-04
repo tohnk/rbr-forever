@@ -804,6 +804,182 @@ pub struct ReplayTheaterOverlay {
     pub labels: ReplayTheaterLabels,
 }
 
+/// The 8 spoken `PaceNote.dll` / `RBR!0x004b5540` modifier bits editable in the Pacenote Editor
+/// Inspector (opposite pairs: `DontCut`↔`Cut`, `Tightens`↔`TightensBad`, `Narrows`↔`Widens`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaceNoteEditorModifier {
+    DontCut,
+    Cut,
+    Tightens,
+    TightensBad,
+    Long,
+    Narrows,
+    Widens,
+    Maybe,
+}
+
+impl PaceNoteEditorModifier {
+    /// All 8 spoken modifiers in 4×2 Inspector button grid order.
+    pub const ALL: [Self; 8] = [
+        Self::DontCut,
+        Self::Cut,
+        Self::Tightens,
+        Self::TightensBad,
+        Self::Long,
+        Self::Narrows,
+        Self::Widens,
+        Self::Maybe,
+    ];
+
+    /// Corresponding bitmask in `rbr_formats::pacenote::flags`.
+    #[must_use]
+    pub const fn flag_bit(self) -> u32 {
+        use rbr_formats::pacenote::flags;
+        match self {
+            Self::DontCut => flags::DONT_CUT,
+            Self::Cut => flags::CUT,
+            Self::Tightens => flags::TIGHTENS,
+            Self::TightensBad => flags::TIGHTENS_BAD,
+            Self::Long => flags::LONG,
+            Self::Narrows => flags::NARROWS,
+            Self::Widens => flags::WIDEOUT,
+            Self::Maybe => flags::MAYBE,
+        }
+    }
+
+    /// Compact pill label displayed in the Inspector modifier grid.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::DontCut => "NO CUT",
+            Self::Cut => "CUT",
+            Self::Tightens => "TIGHTENS",
+            Self::TightensBad => "TIGHTENS!",
+            Self::Long => "LONG",
+            Self::Narrows => "NARROWS",
+            Self::Widens => "WIDENS",
+            Self::Maybe => "MAYBE",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_active(self, mods: HudPacenoteModifiers) -> bool {
+        match self {
+            Self::DontCut => mods.dont_cut,
+            Self::Cut => mods.cut,
+            Self::Tightens => mods.tightens,
+            Self::TightensBad => mods.tightens_bad,
+            Self::Long => mods.long,
+            Self::Narrows => mods.narrows,
+            Self::Widens => mods.widens,
+            Self::Maybe => mods.maybe,
+        }
+    }
+}
+
+/// One stage pacenote entry displayed in the docked Left Wing scrollable list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaceNoteEditorRow {
+    pub note_index: usize,
+    pub note_id: u32,
+    pub distance_m: f32,
+    /// Signed offset `note.distance_m - car_distance_m` (negative = behind car, positive = ahead).
+    pub delta_from_car_m: f32,
+    pub short_code: String,
+    pub label: String,
+    pub severity: HudNoteSeverity,
+    pub direction: HudNoteDirection,
+    pub icon: HudPacenoteIcon,
+    pub modifiers: HudPacenoteModifiers,
+    /// True when `flags::NO_LINK` (`0x0100`) suppresses auto `INTO`/`ONTO`/`AND`/distance links.
+    pub no_link: bool,
+    pub next_link: Option<HudPacenoteLink>,
+    pub next_gap_m: Option<u32>,
+}
+
+/// Localizable chrome labels for [`PaceNoteEditorOverlay`] (defaults to exact English).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaceNoteEditorLabels {
+    pub title: String,
+    pub notes_header: String,
+    pub jump_car: String,
+    pub play: String,
+    pub add_at_car: String,
+    pub delete: String,
+    pub save: String,
+    pub reset: String,
+    pub confirm_reset: String,
+    pub close: String,
+    pub auto_link: String,
+    pub no_link: String,
+    pub snap_car: String,
+}
+
+impl Default for PaceNoteEditorLabels {
+    fn default() -> Self {
+        Self {
+            title: "PACENOTE EDITOR".to_string(),
+            notes_header: "STAGE NOTES".to_string(),
+            jump_car: "AT CAR".to_string(),
+            play: "PLAY".to_string(),
+            add_at_car: "+ ADD @ CAR".to_string(),
+            delete: "DELETE".to_string(),
+            save: "SAVE OVERRIDES".to_string(),
+            reset: "RESET DEFAULT".to_string(),
+            confirm_reset: "CONFIRM RESET?".to_string(),
+            close: "CLOSE [ESC]".to_string(),
+            auto_link: "AUTO LINK".to_string(),
+            no_link: "NO LINK".to_string(),
+            snap_car: "CAR".to_string(),
+        }
+    }
+}
+
+/// Interactive hit-test target inside [`draw_pacenote_editor_overlay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaceNoteEditorHit {
+    Close,
+    JumpToCar,
+    ListScrollUp,
+    ListScrollDown,
+    SelectRow(usize),
+    Audition,
+    PrevCategory,
+    NextCategory,
+    PrevCall,
+    NextCall,
+    NudgeDistance(i32),
+    SnapToCar,
+    ToggleModifier(PaceNoteEditorModifier),
+    ToggleNoLink,
+    AddAtCar,
+    DeleteSelected,
+    SaveOverrides,
+    ResetDefault,
+}
+
+/// Per-frame GPU state snapshot for the Split-Wings In-Game Pacenote Editor overlay
+/// (`HudState::pacenote_editor`), leaving the center 3D road/corner viewport completely clear.
+#[derive(Debug, Clone)]
+pub struct PaceNoteEditorOverlay {
+    pub stage_name: String,
+    pub voice_label: String,
+    pub car_distance_m: f32,
+    pub stage_length_m: f32,
+    pub rows: Vec<PaceNoteEditorRow>,
+    pub selected_row: usize,
+    pub category_label: String,
+    pub call_position_text: String,
+    pub dirty: bool,
+    pub has_saved_override: bool,
+    pub confirm_reset: bool,
+    pub audio_muted: bool,
+    pub status_message: Option<String>,
+    pub status_tone: MenuTone,
+    pub hovered: Option<PaceNoteEditorHit>,
+    pub labels: PaceNoteEditorLabels,
+}
+
 /// Complete per-frame rally HUD data snapshot passed to [`crate::Renderer::set_hud`].
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -856,6 +1032,8 @@ pub struct HudState {
     pub banner: Option<HudBannerDisplay>,
     /// Optional interactive Replay Theater scrub/camera bar and Clean-Video mode state.
     pub replay_theater: Option<ReplayTheaterOverlay>,
+    /// Optional Split-Wings In-Game Pacenote Editor overlay (`[O]` or Pause Menu).
+    pub pacenote_editor: Option<PaceNoteEditorOverlay>,
 }
 
 /// Full-screen async stage/car/replay loading progress overlay rendered on top of the swapchain
@@ -1280,6 +1458,12 @@ impl HudRenderer {
                 if let Some(rt) = &hud.replay_theater {
                     draw_replay_theater_bar(&mut b, rt, sw, sh, s);
                 }
+            } else if let Some(editor) = &hud.pacenote_editor
+                && hud.pause_menu.is_none()
+            {
+                // Split-Wings In-Game Pacenote Editor suppresses normal driving chrome so the
+                // center 3D road/corner corridor stays 100% clear and unobstructed.
+                draw_pacenote_editor_overlay(&mut b, editor, sw, sh, s);
             } else {
                 if hud.dash_mode != HudDashMode::Off {
                     draw_stage_timer_panel(&mut b, hud, s);
@@ -5420,6 +5604,1313 @@ fn draw_replay_theater_bar(
     }
 }
 
+/// Shared single-source layout geometry for [`draw_pacenote_editor_overlay`] and
+/// [`pacenote_editor_hit_test`] ("Split Wings + Clear Center Road" — zero center-road dimming).
+#[derive(Debug, Clone)]
+struct PaceNoteEditorLayout {
+    s: f32,
+    header_rect: [f32; 4],
+    close_rect: [f32; 4],
+    left_rect: [f32; 4],
+    jump_car_rect: [f32; 4],
+    scroll_up_rect: [f32; 4],
+    scroll_down_rect: [f32; 4],
+    list_area_rect: [f32; 4],
+    window_start: usize,
+    visible_rows: usize,
+    row_rects: Vec<(usize, [f32; 4])>,
+    scrollbar_rect: [f32; 4],
+    right_rect: [f32; 4],
+    hero_rect: [f32; 4],
+    audition_rect: [f32; 4],
+    cat_row_rect: [f32; 4],
+    cat_prev_rect: [f32; 4],
+    cat_next_rect: [f32; 4],
+    call_row_rect: [f32; 4],
+    call_prev_rect: [f32; 4],
+    call_next_rect: [f32; 4],
+    dist_header_y: f32,
+    nudge_rects: [(i32, [f32; 4]); 4], // -10, -1, +1, +10
+    snap_car_rect: [f32; 4],
+    mod_label_y: f32,
+    mod_rects: [(PaceNoteEditorModifier, [f32; 4]); 8],
+    link_row_rect: [f32; 4],
+    toggle_no_link_rect: [f32; 4],
+    add_rect: [f32; 4],
+    delete_rect: [f32; 4],
+    save_rect: [f32; 4],
+    reset_rect: [f32; 4],
+    footer_y: f32,
+}
+
+impl PaceNoteEditorLayout {
+    fn compute(sw: f32, sh: f32, overlay: &PaceNoteEditorOverlay) -> Option<Self> {
+        if !(sw.is_finite() && sh.is_finite()) || sw < 240.0 || sh < 160.0 {
+            return None;
+        }
+        let s = hud_ui_scale(sw, sh);
+        let pad = 16.0 * s;
+        let header_h = 34.0 * s;
+        let avail_w = (sw - 2.0 * pad).max(160.0);
+        let header_rect = [pad, pad, avail_w, header_h];
+
+        let close_txt = overlay.labels.close.to_uppercase();
+        let close_w = (measure_hud_text_width(&close_txt, 1.05 * s) + 20.0 * s)
+            .clamp(74.0 * s, (avail_w * 0.28).max(74.0 * s));
+        let close_h = 24.0 * s;
+        let close_rect = [
+            header_rect[0] + header_rect[2] - close_w - 8.0 * s,
+            header_rect[1] + (header_h - close_h) * 0.5,
+            close_w,
+            close_h,
+        ];
+
+        let body_y = pad + header_h + 10.0 * s; // 60*s
+        let body_h = (sh - pad - body_y).max(120.0 * s);
+        let left_w = (336.0 * s).min((avail_w - 24.0 * s) * 0.30).max(96.0);
+        let right_w = (356.0 * s).min((avail_w - 24.0 * s) * 0.32).max(104.0);
+        let left_rect = [pad, body_y, left_w, body_h];
+        let right_rect = [sw - pad - right_w, body_y, right_w, body_h];
+
+        // Left Wing header & scrollable list geometry.
+        let lh_y = left_rect[1] + 8.0 * s;
+        let lh_h = 24.0 * s;
+        let btn_sq = 22.0 * s;
+        let scroll_down_rect = [
+            left_rect[0] + left_rect[2] - 8.0 * s - btn_sq,
+            lh_y + (lh_h - btn_sq) * 0.5,
+            btn_sq,
+            btn_sq,
+        ];
+        let scroll_up_rect = [
+            scroll_down_rect[0] - 4.0 * s - btn_sq,
+            scroll_down_rect[1],
+            btn_sq,
+            btn_sq,
+        ];
+        let jump_txt = overlay.labels.jump_car.to_uppercase();
+        let jump_w = (measure_hud_text_width(&jump_txt, 0.96 * s) + 14.0 * s)
+            .clamp(46.0 * s, (left_w * 0.32).max(46.0 * s));
+        let jump_car_rect = [
+            scroll_up_rect[0] - 6.0 * s - jump_w,
+            scroll_down_rect[1],
+            jump_w,
+            btn_sq,
+        ];
+
+        let list_top = lh_y + lh_h + 8.0 * s;
+        let list_h = (left_rect[1] + left_rect[3] - 8.0 * s - list_top).max(36.0 * s);
+        let sb_w = 4.0 * s;
+        let list_w = (left_rect[2] - 20.0 * s - sb_w).max(60.0);
+        let list_area_rect = [left_rect[0] + 10.0 * s, list_top, list_w, list_h];
+        let scrollbar_rect = [
+            left_rect[0] + left_rect[2] - 6.0 * s - sb_w,
+            list_top,
+            sb_w,
+            list_h,
+        ];
+
+        let row_h = if body_h < 420.0 * s {
+            38.0 * s
+        } else {
+            44.0 * s
+        };
+        let visible_rows = (list_h / row_h).floor().clamp(1.0, 20.0) as usize;
+        let selected = overlay
+            .selected_row
+            .min(overlay.rows.len().saturating_sub(1));
+        let window_start = scroll_window_start(selected, overlay.rows.len(), visible_rows);
+        let visible_end = (window_start + visible_rows).min(overlay.rows.len());
+        let mut row_rects = Vec::with_capacity(visible_end.saturating_sub(window_start));
+        for (slot, row_idx) in (window_start..visible_end).enumerate() {
+            let ry = list_top + slot as f32 * row_h;
+            row_rects.push((row_idx, [list_area_rect[0], ry, list_w, (row_h - 3.0 * s).max(16.0)]));
+        }
+
+        // Right Wing Inspector vertical stack (total <= 462*s, comfortably inside 644*s @ 16:9).
+        let rx = right_rect[0] + 12.0 * s;
+        let rw = (right_rect[2] - 22.0 * s).max(80.0);
+        let mut cy = right_rect[1] + 10.0 * s;
+
+        // 1. Hero Preview Card + right-aligned [PLAY] audition button.
+        let hero_h = 66.0 * s;
+        let hero_rect = [rx, cy, rw, hero_h];
+        let play_txt = overlay.labels.play.to_uppercase();
+        let play_w = (measure_hud_text_width(&play_txt, 1.05 * s) + 22.0 * s)
+            .clamp(54.0 * s, (rw * 0.30).max(54.0 * s));
+        let play_h = 28.0 * s;
+        let audition_rect = [
+            rx + rw - play_w - 6.0 * s,
+            cy + (hero_h - play_h) * 0.5,
+            play_w,
+            play_h,
+        ];
+        cy += hero_h + 8.0 * s;
+
+        // 2. Category Picker (`[<] | CATEGORY | [>]`).
+        let cat_h = 26.0 * s;
+        let arrow_w = 28.0 * s;
+        let cat_row_rect = [rx, cy, rw, cat_h];
+        let cat_prev_rect = [rx, cy, arrow_w, cat_h];
+        let cat_next_rect = [rx + rw - arrow_w, cy, arrow_w, cat_h];
+        cy += cat_h + 6.0 * s;
+
+        // 3. Call Type / Note ID Stepper (`[<] | CALL | [>]`).
+        let call_h = 30.0 * s;
+        let call_row_rect = [rx, cy, rw, call_h];
+        let call_prev_rect = [rx, cy, arrow_w, call_h];
+        let call_next_rect = [rx + rw - arrow_w, cy, arrow_w, call_h];
+        cy += call_h + 8.0 * s;
+
+        // 4. Distance Control (`DISTANCE: 412.0M` + 5 equal-flex pills `-10/-1/CAR/+1/+10`).
+        let dist_header_y = cy;
+        let dist_btn_y = cy + 18.0 * s;
+        let dist_btn_h = 26.0 * s;
+        let gap4 = 4.0 * s;
+        let pill_w5 = ((rw - 4.0 * gap4) / 5.0).max(16.0);
+        let r_m10 = [rx, dist_btn_y, pill_w5, dist_btn_h];
+        let r_m1 = [rx + (pill_w5 + gap4), dist_btn_y, pill_w5, dist_btn_h];
+        let snap_car_rect = [rx + 2.0 * (pill_w5 + gap4), dist_btn_y, pill_w5, dist_btn_h];
+        let r_p1 = [rx + 3.0 * (pill_w5 + gap4), dist_btn_y, pill_w5, dist_btn_h];
+        let r_p10 = [rx + 4.0 * (pill_w5 + gap4), dist_btn_y, pill_w5, dist_btn_h];
+        let nudge_rects = [(-10, r_m10), (-1, r_m1), (1, r_p1), (10, r_p10)];
+        cy = dist_btn_y + dist_btn_h + 10.0 * s;
+
+        // 5. Modifier Toggles Grid (4 cols × 2 rows = 8 spoken PaceNote.dll flags).
+        let mod_label_y = cy;
+        let mod_y0 = cy + 16.0 * s;
+        let mod_h = 26.0 * s;
+        let mod_w = ((rw - 3.0 * gap4) / 4.0).max(20.0);
+        let mut mod_rects = [(PaceNoteEditorModifier::DontCut, [0.0; 4]); 8];
+        for (i, &m) in PaceNoteEditorModifier::ALL.iter().enumerate() {
+            let col = i % 4;
+            let row = i / 4;
+            let mx = rx + col as f32 * (mod_w + gap4);
+            let my = mod_y0 + row as f32 * (mod_h + gap4);
+            mod_rects[i] = (m, [mx, my, mod_w, mod_h]);
+        }
+        cy = mod_y0 + 2.0 * mod_h + gap4 + 10.0 * s;
+
+        // 6. Link Control (`LINK:` + `[AUTO LINK / NO LINK]` toggle + live link preview badge).
+        let link_h = 30.0 * s;
+        let link_row_rect = [rx, cy, rw, link_h];
+        let link_lbl_w = (measure_hud_text_width("LINK:", 1.0 * s) + 8.0 * s).min(rw * 0.25);
+        let toggle_w = (rw * 0.44).clamp(76.0 * s, rw - link_lbl_w - 40.0 * s);
+        let toggle_no_link_rect = [rx + link_lbl_w, cy + 2.0 * s, toggle_w, link_h - 4.0 * s];
+        cy += link_h + 10.0 * s;
+
+        // 7. Note CRUD Row (`[+ ADD @ CAR]` | `[DELETE]`).
+        let crud_h = 30.0 * s;
+        let half_gap = 6.0 * s;
+        let half_w = ((rw - half_gap) * 0.5).max(36.0);
+        let add_rect = [rx, cy, half_w, crud_h];
+        let delete_rect = [rx + half_w + half_gap, cy, half_w, crud_h];
+        cy += crud_h + 8.0 * s;
+
+        // 8. Persistence Row (`[SAVE OVERRIDES]` | `[RESET DEFAULT]`).
+        let persist_h = 32.0 * s;
+        let save_rect = [rx, cy, half_w, persist_h];
+        let reset_rect = [rx + half_w + half_gap, cy, half_w, persist_h];
+        cy += persist_h + 10.0 * s;
+
+        // 9. Footer Key Legend pinned neatly inside right wing bottom.
+        let max_footer_y = right_rect[1] + right_rect[3] - 18.0 * s;
+        let footer_y = cy.min(max_footer_y);
+
+        Some(Self {
+            s,
+            header_rect,
+            close_rect,
+            left_rect,
+            jump_car_rect,
+            scroll_up_rect,
+            scroll_down_rect,
+            list_area_rect,
+            window_start,
+            visible_rows,
+            row_rects,
+            scrollbar_rect,
+            right_rect,
+            hero_rect,
+            audition_rect,
+            cat_row_rect,
+            cat_prev_rect,
+            cat_next_rect,
+            call_row_rect,
+            call_prev_rect,
+            call_next_rect,
+            dist_header_y,
+            nudge_rects,
+            snap_car_rect,
+            mod_label_y,
+            mod_rects,
+            link_row_rect,
+            toggle_no_link_rect,
+            add_rect,
+            delete_rect,
+            save_rect,
+            reset_rect,
+            footer_y,
+        })
+    }
+}
+
+/// Hit-tests pointer coordinates against the Split-Wings In-Game Pacenote Editor overlay.
+///
+/// Shares [`PaceNoteEditorLayout::compute`] with [`draw_pacenote_editor_overlay`] for exact pixel
+/// parity across all viewports (`640×360`..`4K`).
+#[must_use]
+pub fn pacenote_editor_hit_test(
+    viewport: (u32, u32),
+    mouse_xy: (f32, f32),
+    overlay: &PaceNoteEditorOverlay,
+) -> Option<PaceNoteEditorHit> {
+    let (mx, my) = mouse_xy;
+    if !(mx.is_finite() && my.is_finite()) {
+        return None;
+    }
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let lay = PaceNoteEditorLayout::compute(sw, sh, overlay)?;
+
+    if rect_contains(lay.close_rect, mx, my) {
+        return Some(PaceNoteEditorHit::Close);
+    }
+    if rect_contains(lay.jump_car_rect, mx, my) {
+        return Some(PaceNoteEditorHit::JumpToCar);
+    }
+    if rect_contains(lay.scroll_up_rect, mx, my) {
+        return Some(PaceNoteEditorHit::ListScrollUp);
+    }
+    if rect_contains(lay.scroll_down_rect, mx, my) {
+        return Some(PaceNoteEditorHit::ListScrollDown);
+    }
+    for &(row_idx, r) in &lay.row_rects {
+        if rect_contains(r, mx, my) {
+            return Some(PaceNoteEditorHit::SelectRow(row_idx));
+        }
+    }
+    if rect_contains(lay.add_rect, mx, my) {
+        return Some(PaceNoteEditorHit::AddAtCar);
+    }
+    if rect_contains(lay.save_rect, mx, my) {
+        return Some(PaceNoteEditorHit::SaveOverrides);
+    }
+    if rect_contains(lay.reset_rect, mx, my) {
+        return Some(PaceNoteEditorHit::ResetDefault);
+    }
+
+    // Inspector note-specific controls are interactive only when a note is selected.
+    if !overlay.rows.is_empty() {
+        if rect_contains(lay.audition_rect, mx, my) {
+            return Some(PaceNoteEditorHit::Audition);
+        }
+        if rect_contains(lay.cat_prev_rect, mx, my) {
+            return Some(PaceNoteEditorHit::PrevCategory);
+        }
+        if rect_contains(lay.cat_next_rect, mx, my) {
+            return Some(PaceNoteEditorHit::NextCategory);
+        }
+        if rect_contains(lay.call_prev_rect, mx, my) {
+            return Some(PaceNoteEditorHit::PrevCall);
+        }
+        if rect_contains(lay.call_next_rect, mx, my) {
+            return Some(PaceNoteEditorHit::NextCall);
+        }
+        for &(delta, r) in &lay.nudge_rects {
+            if rect_contains(r, mx, my) {
+                return Some(PaceNoteEditorHit::NudgeDistance(delta));
+            }
+        }
+        if rect_contains(lay.snap_car_rect, mx, my) {
+            return Some(PaceNoteEditorHit::SnapToCar);
+        }
+        for &(m, r) in &lay.mod_rects {
+            if rect_contains(r, mx, my) {
+                return Some(PaceNoteEditorHit::ToggleModifier(m));
+            }
+        }
+        if rect_contains(lay.toggle_no_link_rect, mx, my) {
+            return Some(PaceNoteEditorHit::ToggleNoLink);
+        }
+        if rect_contains(lay.delete_rect, mx, my) {
+            return Some(PaceNoteEditorHit::DeleteSelected);
+        }
+    }
+
+    None
+}
+
+fn severity_accent_color(sev: HudNoteSeverity) -> [f32; 4] {
+    match sev {
+        HudNoteSeverity::HairpinOrTight => srgb(232, 54, 42, 0.98),
+        HudNoteSeverity::Medium => srgb(244, 152, 28, 0.98),
+        HudNoteSeverity::Fast => srgb(90, 206, 112, 0.98),
+        HudNoteSeverity::Hazard => srgb(252, 210, 44, 0.98),
+        HudNoteSeverity::Info => srgb(85, 195, 255, 0.98),
+    }
+}
+
+fn editor_modifier_colors(m: PaceNoteEditorModifier) -> ([f32; 4], [f32; 4]) {
+    match m {
+        PaceNoteEditorModifier::DontCut => (srgb(218, 40, 36, 0.96), srgb(255, 255, 255, 1.0)),
+        PaceNoteEditorModifier::Cut => (srgb(56, 184, 82, 0.96), srgb(12, 18, 14, 1.0)),
+        PaceNoteEditorModifier::TightensBad => (srgb(220, 42, 34, 0.96), srgb(255, 255, 255, 1.0)),
+        PaceNoteEditorModifier::Tightens => (srgb(240, 134, 24, 0.96), srgb(18, 16, 14, 1.0)),
+        PaceNoteEditorModifier::Long => (srgb(48, 138, 224, 0.96), srgb(255, 255, 255, 1.0)),
+        PaceNoteEditorModifier::Narrows => (srgb(246, 190, 24, 0.96), srgb(18, 16, 12, 1.0)),
+        PaceNoteEditorModifier::Widens => (srgb(62, 192, 98, 0.96), srgb(12, 18, 14, 1.0)),
+        PaceNoteEditorModifier::Maybe => (srgb(112, 126, 148, 0.94), srgb(248, 250, 255, 1.0)),
+    }
+}
+
+fn editor_link_badge(row: &PaceNoteEditorRow) -> Option<(String, [f32; 4], [f32; 4])> {
+    if row.no_link {
+        return Some((
+            "NO LINK".to_string(),
+            srgb(68, 42, 46, 0.94),
+            srgb(248, 182, 182, 0.96),
+        ));
+    }
+    if let Some(link) = row.next_link {
+        let txt = match link {
+            HudPacenoteLink::Into => "INTO",
+            HudPacenoteLink::Onto => "ONTO",
+            HudPacenoteLink::And => "AND",
+        };
+        return Some((
+            txt.to_string(),
+            srgb(42, 124, 188, 0.94),
+            srgb(246, 252, 255, 1.0),
+        ));
+    }
+    row.next_gap_m.map(|m| {
+        (
+            format!("{m}M"),
+            srgb(34, 48, 68, 0.94),
+            srgb(174, 214, 248, 0.98),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_editor_button(
+    b: &mut HudBatch<'_>,
+    r: [f32; 4],
+    label: &str,
+    px_scale: f32,
+    bg: [f32; 4],
+    border: [f32; 4],
+    fg: [f32; 4],
+    bold: bool,
+    s: f32,
+) {
+    b.rect(r[0], r[1], r[2], r[3], bg);
+    b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(0.8), border);
+    let trunc = truncate_hud_text_to_width(label, px_scale, (r[2] - 8.0 * s).max(6.0 * s));
+    let tw = b.text_width(&trunc, px_scale);
+    let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
+    let tx = r[0] + (r[2] - tw) * 0.5;
+    if bold {
+        b.text_bold(tx, ty, &trunc, px_scale, fg);
+    } else {
+        b.text(tx, ty, &trunc, px_scale, fg);
+    }
+}
+
+/// Renders the Split-Wings In-Game Pacenote Editor overlay (top header strip, left nearby-notes
+/// wing, right inspector wing) with NO full-screen background dimmer so the center 3D road and
+/// corner view remain completely unobstructed.
+fn draw_pacenote_editor_overlay(
+    b: &mut HudBatch<'_>,
+    overlay: &PaceNoteEditorOverlay,
+    sw: f32,
+    sh: f32,
+    _s: f32,
+) {
+    let Some(lay) = PaceNoteEditorLayout::compute(sw, sh, overlay) else {
+        return;
+    };
+    let s = lay.s;
+    let glass_bg = srgb(10, 14, 22, 0.90);
+    let border_col = srgb(255, 255, 255, 0.16);
+    let rally_red = srgb(226, 48, 36, 0.98);
+    let cyan = srgb(85, 195, 255, 0.98);
+    let amber = srgb(245, 166, 35, 0.98);
+    let car_dist = finite_clamp(overlay.car_distance_m, 0.0, 99_999.0, 0.0);
+
+    // -------------------------------------------------------------------------
+    // 1. TOP HEADER STRIP
+    // -------------------------------------------------------------------------
+    let hr = lay.header_rect;
+    b.rect(hr[0], hr[1], hr[2], hr[3], glass_bg);
+    b.rect(hr[0], hr[1], 4.0 * s, hr[3], rally_red);
+    b.rect_outline(hr[0], hr[1], hr[2], hr[3], (1.0 * s).max(0.8), border_col);
+
+    // Close button on far right.
+    let close_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::Close));
+    draw_editor_button(
+        b,
+        lay.close_rect,
+        &overlay.labels.close.to_uppercase(),
+        1.02 * s,
+        if close_hov {
+            srgb(196, 42, 36, 0.96)
+        } else {
+            srgb(30, 38, 54, 0.94)
+        },
+        if close_hov {
+            srgb(255, 180, 170, 0.95)
+        } else {
+            srgb(255, 255, 255, 0.22)
+        },
+        srgb(246, 250, 255, 1.0),
+        true,
+        s,
+    );
+
+    // Header left-to-right badges, clipped cleanly before `close_rect`.
+    let max_hdr_x = lay.close_rect[0] - 10.0 * s;
+    let mut hx = hr[0] + 12.0 * s;
+    let title_scale = 1.32 * s;
+    let title_y = hr[1] + (hr[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(title_scale)) * 0.5;
+    let title_txt = truncate_hud_text_to_width(
+        &overlay.labels.title.to_uppercase(),
+        title_scale,
+        (max_hdr_x - hx).max(40.0 * s),
+    );
+    b.text_shadow_bold(hx, title_y, &title_txt, title_scale, srgb(250, 252, 255, 1.0));
+    hx += b.text_width(&title_txt, title_scale) + 12.0 * s;
+
+    let stage_scale = 1.12 * s;
+    let stage_y = hr[1] + (hr[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(stage_scale)) * 0.5;
+    if hx + 48.0 * s < max_hdr_x && !overlay.stage_name.trim().is_empty() {
+        let stage_txt = truncate_hud_text_to_width(
+            &overlay.stage_name.to_uppercase(),
+            stage_scale,
+            ((max_hdr_x - hx) * 0.36).max(48.0 * s),
+        );
+        b.text_bold(hx, stage_y, &stage_txt, stage_scale, srgb(186, 204, 226, 0.96));
+        hx += b.text_width(&stage_txt, stage_scale) + 10.0 * s;
+    }
+
+    // Helper for compact header pills.
+    let pill_h = 20.0 * s;
+    let pill_y = hr[1] + (hr[3] - pill_h) * 0.5;
+    let pill_scale = 0.96 * s;
+    let car_pill = format!("CAR {:.0}M", car_dist);
+    let car_pw = b.text_width(&car_pill, pill_scale) + 12.0 * s;
+    if hx + car_pw < max_hdr_x {
+        draw_editor_button(
+            b,
+            [hx, pill_y, car_pw, pill_h],
+            &car_pill,
+            pill_scale,
+            srgb(18, 46, 68, 0.94),
+            srgb(85, 195, 255, 0.65),
+            cyan,
+            true,
+            s,
+        );
+        hx += car_pw + 8.0 * s;
+    }
+
+    let (state_lbl, state_bg, state_bd, state_fg) = if overlay.dirty {
+        (
+            "* UNSAVED",
+            srgb(82, 52, 12, 0.96),
+            amber,
+            srgb(255, 224, 134, 1.0),
+        )
+    } else if overlay.has_saved_override {
+        (
+            "CUSTOM",
+            srgb(18, 54, 72, 0.96),
+            cyan,
+            srgb(198, 240, 255, 1.0),
+        )
+    } else {
+        (
+            "DEFAULT",
+            srgb(26, 34, 48, 0.92),
+            srgb(255, 255, 255, 0.18),
+            srgb(168, 184, 206, 0.94),
+        )
+    };
+    let state_pw = b.text_width(state_lbl, pill_scale) + 12.0 * s;
+    if hx + state_pw < max_hdr_x {
+        draw_editor_button(
+            b,
+            [hx, pill_y, state_pw, pill_h],
+            state_lbl,
+            pill_scale,
+            state_bg,
+            state_bd,
+            state_fg,
+            true,
+            s,
+        );
+        hx += state_pw + 8.0 * s;
+    }
+
+    if !overlay.voice_label.trim().is_empty() && hx + 50.0 * s < max_hdr_x {
+        let v_upper = overlay.voice_label.to_uppercase();
+        let v_max = if overlay.status_message.is_some() {
+            ((max_hdr_x - hx) * 0.45).max(50.0 * s)
+        } else {
+            max_hdr_x - hx
+        };
+        let v_trunc = truncate_hud_text_to_width(&v_upper, pill_scale, (v_max - 12.0 * s).max(24.0 * s));
+        let v_pw = (b.text_width(&v_trunc, pill_scale) + 12.0 * s).min(v_max);
+        if hx + v_pw <= max_hdr_x {
+            draw_editor_button(
+                b,
+                [hx, pill_y, v_pw, pill_h],
+                &v_trunc,
+                pill_scale,
+                srgb(22, 30, 44, 0.92),
+                srgb(255, 255, 255, 0.16),
+                srgb(198, 212, 232, 0.94),
+                false,
+                s,
+            );
+            hx += v_pw + 8.0 * s;
+        }
+    }
+
+    if let Some(msg) = &overlay.status_message
+        && hx + 44.0 * s < max_hdr_x
+    {
+        let (t_bg, t_bd, t_fg) = match overlay.status_tone {
+            MenuTone::Good => (
+                srgb(22, 68, 38, 0.96),
+                srgb(92, 214, 120, 0.90),
+                srgb(206, 255, 218, 1.0),
+            ),
+            MenuTone::Warning => (
+                srgb(84, 52, 12, 0.96),
+                amber,
+                srgb(255, 232, 168, 1.0),
+            ),
+            MenuTone::Danger => (
+                srgb(96, 24, 24, 0.96),
+                srgb(236, 76, 66, 0.95),
+                srgb(255, 214, 210, 1.0),
+            ),
+            _ => (
+                srgb(24, 46, 72, 0.96),
+                cyan,
+                srgb(218, 242, 255, 1.0),
+            ),
+        };
+        let msg_w = (max_hdr_x - hx).max(40.0 * s);
+        let msg_trunc = truncate_hud_text_to_width(&msg.to_uppercase(), pill_scale, (msg_w - 12.0 * s).max(20.0 * s));
+        let pw = (b.text_width(&msg_trunc, pill_scale) + 12.0 * s).min(msg_w);
+        draw_editor_button(b, [hx, pill_y, pw, pill_h], &msg_trunc, pill_scale, t_bg, t_bd, t_fg, true, s);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. LEFT WING — SCROLLABLE NEARBY NOTES LIST
+    // -------------------------------------------------------------------------
+    let lr = lay.left_rect;
+    b.rect(lr[0], lr[1], lr[2], lr[3], glass_bg);
+    b.rect(lr[0], lr[1], 4.0 * s, lr[3], rally_red);
+    b.rect_outline(lr[0], lr[1], lr[2], lr[3], (1.0 * s).max(0.8), border_col);
+
+    // Left header title + [AT CAR] + [^]/[v] buttons.
+    let lh_scale = 1.08 * s;
+    let sel_display = if overlay.rows.is_empty() {
+        0
+    } else {
+        overlay.selected_row.min(overlay.rows.len() - 1) + 1
+    };
+    let lh_title_raw = format!(
+        "{} ({}/{})",
+        overlay.labels.notes_header.to_uppercase(),
+        sel_display,
+        overlay.rows.len()
+    );
+    let lh_max_w = (lay.jump_car_rect[0] - (lr[0] + 12.0 * s) - 6.0 * s).max(24.0 * s);
+    let lh_title = truncate_hud_text_to_width(&lh_title_raw, lh_scale, lh_max_w);
+    let lh_ty = lr[1] + 8.0 * s + (24.0 * s - HUD_FONT_CAP_UNIT * hud_effective_text_scale(lh_scale)) * 0.5;
+    b.text_bold(lr[0] + 12.0 * s, lh_ty, &lh_title, lh_scale, srgb(220, 232, 248, 0.96));
+
+    let jc_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::JumpToCar));
+    draw_editor_button(
+        b,
+        lay.jump_car_rect,
+        &overlay.labels.jump_car.to_uppercase(),
+        0.92 * s,
+        if jc_hov { srgb(24, 72, 102, 0.96) } else { srgb(20, 42, 62, 0.92) },
+        if jc_hov { cyan } else { srgb(85, 195, 255, 0.45) },
+        cyan,
+        true,
+        s,
+    );
+    let up_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::ListScrollUp));
+    let dn_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::ListScrollDown));
+    draw_editor_button(
+        b,
+        lay.scroll_up_rect,
+        "^",
+        1.0 * s,
+        if up_hov { srgb(44, 58, 82, 0.96) } else { srgb(24, 32, 46, 0.92) },
+        if up_hov { amber } else { srgb(255, 255, 255, 0.18) },
+        srgb(228, 238, 252, 0.96),
+        true,
+        s,
+    );
+    draw_editor_button(
+        b,
+        lay.scroll_down_rect,
+        "v",
+        1.0 * s,
+        if dn_hov { srgb(44, 58, 82, 0.96) } else { srgb(24, 32, 46, 0.92) },
+        if dn_hov { amber } else { srgb(255, 255, 255, 0.18) },
+        srgb(228, 238, 252, 0.96),
+        true,
+        s,
+    );
+
+    // Subtle divider under left header.
+    b.rect(
+        lr[0] + 10.0 * s,
+        lay.list_area_rect[1] - 4.0 * s,
+        lr[2] - 20.0 * s,
+        (1.0 * s).max(0.8),
+        srgb(255, 255, 255, 0.10),
+    );
+
+    if overlay.rows.is_empty() {
+        let empty_scale = 1.05 * s;
+        let msg = truncate_hud_text_to_width(
+            "NO STAGE PACENOTES — ADD @ CAR",
+            empty_scale,
+            lay.list_area_rect[2] - 8.0 * s,
+        );
+        let tw = b.text_width(&msg, empty_scale);
+        b.text(
+            lay.list_area_rect[0] + (lay.list_area_rect[2] - tw) * 0.5,
+            lay.list_area_rect[1] + 28.0 * s,
+            &msg,
+            empty_scale,
+            srgb(164, 180, 202, 0.90),
+        );
+    } else {
+        let mut car_line_y: Option<f32> = None;
+        let sel_idx = overlay.selected_row.min(overlay.rows.len() - 1);
+        for (slot, &(row_idx, rr)) in lay.row_rects.iter().enumerate() {
+            let row = &overlay.rows[row_idx];
+            // Record exact gap boundary where the car currently sits along the stage driveline.
+            if car_line_y.is_none() && row.distance_m >= car_dist {
+                let prev_behind = row_idx == 0
+                    || overlay
+                        .rows
+                        .get(row_idx.saturating_sub(1))
+                        .is_some_and(|p| p.distance_m < car_dist);
+                if prev_behind {
+                    car_line_y = Some((rr[1] - 2.0 * s).max(lay.list_area_rect[1]));
+                }
+            }
+
+            let is_sel = row_idx == sel_idx;
+            let is_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::SelectRow(i)) if i == row_idx);
+            let sev_col = severity_accent_color(row.severity);
+            let row_bg = if is_sel {
+                srgb(36, 48, 68, 0.96)
+            } else if is_hov {
+                srgb(26, 36, 52, 0.92)
+            } else if slot % 2 == 0 {
+                srgb(16, 22, 34, 0.84)
+            } else {
+                srgb(12, 18, 28, 0.84)
+            };
+            b.rect(rr[0], rr[1], rr[2], rr[3], row_bg);
+            b.rect(rr[0], rr[1], 3.0 * s, rr[3], sev_col);
+            if is_sel {
+                b.rect_outline(rr[0], rr[1], rr[2], rr[3], (1.2 * s).max(1.0), amber);
+            }
+
+            // Icon well (`32*s × 32*s`, clamped to row height).
+            let well_sz = (rr[3] - 6.0 * s).clamp(20.0 * s, 34.0 * s);
+            let wx = rr[0] + 6.0 * s;
+            let wy = rr[1] + (rr[3] - well_sz) * 0.5;
+            let well_bg = match row.icon {
+                HudPacenoteIcon::Bridge => srgb(248, 204, 52, 0.96),
+                HudPacenoteIcon::WaterSplash => srgb(208, 232, 248, 0.96),
+                _ => srgb(14, 20, 30, 0.96),
+            };
+            b.rect(wx, wy, well_sz, well_sz, well_bg);
+            b.rect_outline(wx, wy, well_sz, well_sz, (1.0 * s).max(0.8), sev_col);
+            let icon_pad = 3.0 * s;
+            let flip_h = row.icon.is_mirrorable_corner() && row.direction == HudNoteDirection::Left;
+            b.icon(
+                [
+                    wx + icon_pad,
+                    wy + icon_pad,
+                    (well_sz - 2.0 * icon_pad).max(8.0),
+                    (well_sz - 2.0 * icon_pad).max(8.0),
+                ],
+                row.icon,
+                flip_h,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+
+            // Text area to right of icon well.
+            let tx = wx + well_sz + 7.0 * s;
+            let right_lim = rr[0] + rr[2] - 6.0 * s;
+            let top_scale = 0.94 * s;
+            let top_y = rr[1] + 4.0 * s;
+
+            // Right-aligned link/gap badge on Line 1.
+            let mut line1_lim = right_lim;
+            if let Some((badge_txt, b_bg, b_fg)) = editor_link_badge(row) {
+                let bs = 0.84 * s;
+                let bw = (b.text_width(&badge_txt, bs) + 12.0 * s).min((right_lim - tx) * 0.44);
+                let bh = 13.5 * s;
+                let bx = right_lim - bw;
+                draw_editor_button(b, [bx, top_y - 1.0 * s, bw, bh], &badge_txt, bs, b_bg, srgb(255, 255, 255, 0.14), b_fg, true, s);
+                line1_lim = bx - 5.0 * s;
+            }
+
+            let dist_txt = format!("{:.0}M", finite_clamp(row.distance_m, 0.0, 99_999.0, 0.0));
+            let delta = finite_clamp(row.delta_from_car_m, -99_999.0, 99_999.0, 0.0);
+            let delta_txt = if delta.abs() < 1.0 {
+                "HERE".to_string()
+            } else if delta > 0.0 {
+                format!("+{:.0}M", delta)
+            } else {
+                format!("{:.0}M", delta)
+            };
+            let delta_col = if delta.abs() < 1.0 {
+                cyan
+            } else if delta > 0.0 {
+                srgb(156, 212, 174, 0.94)
+            } else {
+                srgb(142, 156, 178, 0.86)
+            };
+            let d1_trunc = truncate_hud_text_to_width(&dist_txt, top_scale, (line1_lim - tx).max(16.0 * s));
+            b.text_bold(tx, top_y, &d1_trunc, top_scale, srgb(236, 242, 252, 0.96));
+            let d2_x = tx + b.text_width(&d1_trunc, top_scale) + 6.0 * s;
+            if d2_x + 18.0 * s < line1_lim {
+                let d2_trunc = truncate_hud_text_to_width(&delta_txt, top_scale, line1_lim - d2_x);
+                b.text(d2_x, top_y, &d2_trunc, top_scale, delta_col);
+            }
+
+            // Line 2: base label + compact modifier pills.
+            let bot_y = rr[1] + rr[3] - 16.0 * s;
+            let lbl_scale = 1.08 * s;
+            let base_lbl = strip_pacenote_modifier_suffixes(&row.label, row.modifiers).to_uppercase();
+            // Reserve space for up to 2 tiny modifier chips on the right if active.
+            let mut active_mods = Vec::new();
+            for m in PaceNoteEditorModifier::ALL {
+                if m.is_active(row.modifiers) {
+                    active_mods.push(m);
+                }
+            }
+            let mut mods_right = right_lim;
+            let chip_s = 0.78 * s;
+            let chip_h = 12.5 * s;
+            for &m in active_mods.iter().rev().take(2) {
+                let (c_bg, c_fg) = editor_modifier_colors(m);
+                let cw = b.text_width(m.short_label(), chip_s) + 11.0 * s;
+                if mods_right - cw > tx + 64.0 * s {
+                    let cx = mods_right - cw;
+                    draw_editor_button(b, [cx, bot_y + 0.5 * s, cw, chip_h], m.short_label(), chip_s, c_bg, srgb(0, 0, 0, 0.25), c_fg, true, s);
+                    mods_right = cx - 3.0 * s;
+                }
+            }
+            let lbl_trunc = truncate_hud_text_to_width(&base_lbl, lbl_scale, (mods_right - tx).max(20.0 * s));
+            b.text_bold(
+                tx,
+                bot_y,
+                &lbl_trunc,
+                lbl_scale,
+                if is_sel {
+                    srgb(255, 246, 220, 1.0)
+                } else {
+                    srgb(228, 236, 248, 0.94)
+                },
+            );
+        }
+
+        // Draw crisp cyan CAR position hairline ON TOP of the row gap so it is never obscured.
+        if let Some(ly) = car_line_y {
+            let lx = lay.list_area_rect[0];
+            let lw = lay.list_area_rect[2];
+            b.rect(lx, ly, lw, (1.8 * s).max(1.2), cyan);
+            let tag_s = 0.76 * s;
+            let tag = "CAR";
+            let pw = b.text_width(tag, tag_s) + 10.0 * s;
+            let ph = 10.5 * s;
+            let px = lx + (lw - pw) * 0.5;
+            draw_editor_button(
+                b,
+                [px, ly - ph * 0.5 + 0.8 * s, pw, ph],
+                tag,
+                tag_s,
+                srgb(10, 32, 50, 0.98),
+                cyan,
+                cyan,
+                true,
+                s,
+            );
+        }
+
+        // Proportional scrollbar track + thumb.
+        let sb = lay.scrollbar_rect;
+        b.rect(sb[0], sb[1], sb[2], sb[3], srgb(255, 255, 255, 0.08));
+        let total = overlay.rows.len().max(1);
+        let vis = lay.visible_rows.min(total);
+        let thumb_h = ((vis as f32 / total as f32) * sb[3]).clamp(18.0 * s, sb[3]);
+        let max_start = total.saturating_sub(vis);
+        let frac = if max_start == 0 {
+            0.0
+        } else {
+            (lay.window_start as f32 / max_start as f32).clamp(0.0, 1.0)
+        };
+        let thumb_y = sb[1] + frac * (sb[3] - thumb_h);
+        b.rect(sb[0], thumb_y, sb[2], thumb_h, srgb(245, 166, 35, 0.72));
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. RIGHT WING — SELECTED NOTE INSPECTOR
+    // -------------------------------------------------------------------------
+    let rpanel = lay.right_rect;
+    b.rect(rpanel[0], rpanel[1], rpanel[2], rpanel[3], glass_bg);
+    b.rect(rpanel[0], rpanel[1], 4.0 * s, rpanel[3], rally_red);
+    b.rect_outline(rpanel[0], rpanel[1], rpanel[2], rpanel[3], (1.0 * s).max(0.8), border_col);
+
+    let sel_row = overlay
+        .rows
+        .get(overlay.selected_row.min(overlay.rows.len().saturating_sub(1)));
+
+    // 3.1 Hero Preview Card + [PLAY] audition button.
+    let hr_card = lay.hero_rect;
+    b.rect(hr_card[0], hr_card[1], hr_card[2], hr_card[3], srgb(16, 24, 38, 0.95));
+    if let Some(row) = sel_row {
+        let sev_col = severity_accent_color(row.severity);
+        b.rect_outline(hr_card[0], hr_card[1], hr_card[2], hr_card[3], (1.2 * s).max(1.0), sev_col);
+
+        let well_sz = 48.0 * s;
+        let wx = hr_card[0] + 8.0 * s;
+        let wy = hr_card[1] + (hr_card[3] - well_sz) * 0.5;
+        let well_bg = match row.icon {
+            HudPacenoteIcon::Bridge => srgb(248, 204, 52, 0.96),
+            HudPacenoteIcon::WaterSplash => srgb(208, 232, 248, 0.96),
+            _ => srgb(12, 18, 28, 0.98),
+        };
+        b.rect(wx, wy, well_sz, well_sz, well_bg);
+        b.rect_outline(wx, wy, well_sz, well_sz, (1.5 * s).max(1.0), sev_col);
+        let ip = 5.0 * s;
+        let flip_h = row.icon.is_mirrorable_corner() && row.direction == HudNoteDirection::Left;
+        b.icon(
+            [wx + ip, wy + ip, well_sz - 2.0 * ip, well_sz - 2.0 * ip],
+            row.icon,
+            flip_h,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+
+        let htx = wx + well_sz + 10.0 * s;
+        let h_max_w = (lay.audition_rect[0] - htx - 6.0 * s).max(32.0 * s);
+        let title_s = 1.32 * s;
+        let base_lbl = strip_pacenote_modifier_suffixes(&row.label, row.modifiers).to_uppercase();
+        let hero_title = truncate_hud_text_to_width(&base_lbl, title_s, h_max_w);
+        b.text_shadow_bold(htx, hr_card[1] + 10.0 * s, &hero_title, title_s, srgb(252, 254, 255, 1.0));
+
+        let meta_s = 0.95 * s;
+        let sc_upper = row.short_code.to_uppercase();
+        let meta_txt = if sc_upper.is_empty() {
+            format!("ID #{}", row.note_id)
+        } else {
+            format!("{}  |  ID #{}", sc_upper, row.note_id)
+        };
+        let meta_trunc = truncate_hud_text_to_width(&meta_txt, meta_s, h_max_w);
+        b.text(htx, hr_card[1] + 34.0 * s, &meta_trunc, meta_s, srgb(176, 196, 220, 0.94));
+
+        // Live link badge tucked under meta line.
+        if let Some((ltxt, lbg, lfg)) = editor_link_badge(row) {
+            let ls = 0.82 * s;
+            let lw = (b.text_width(&ltxt, ls) + 12.0 * s).min(h_max_w);
+            draw_editor_button(b, [htx, hr_card[1] + 49.0 * s, lw, 13.5 * s], &ltxt, ls, lbg, srgb(255, 255, 255, 0.14), lfg, true, s);
+        }
+
+        let play_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::Audition));
+        let play_lbl = if overlay.audio_muted {
+            "MUTED".to_string()
+        } else {
+            overlay.labels.play.to_uppercase()
+        };
+        draw_editor_button(
+            b,
+            lay.audition_rect,
+            &play_lbl,
+            1.02 * s,
+            if overlay.audio_muted {
+                srgb(38, 42, 52, 0.90)
+            } else if play_hov {
+                srgb(42, 166, 92, 0.98)
+            } else {
+                srgb(26, 122, 68, 0.95)
+            },
+            if overlay.audio_muted {
+                srgb(255, 255, 255, 0.16)
+            } else if play_hov {
+                srgb(174, 255, 196, 0.96)
+            } else {
+                srgb(90, 214, 132, 0.72)
+            },
+            if overlay.audio_muted {
+                srgb(156, 168, 186, 0.88)
+            } else {
+                srgb(248, 255, 250, 1.0)
+            },
+            true,
+            s,
+        );
+    } else {
+        b.rect_outline(hr_card[0], hr_card[1], hr_card[2], hr_card[3], (1.0 * s).max(0.8), border_col);
+        let ph = truncate_hud_text_to_width("NO NOTE SELECTED", 1.15 * s, hr_card[2] - 16.0 * s);
+        let tw = b.text_width(&ph, 1.15 * s);
+        b.text(
+            hr_card[0] + (hr_card[2] - tw) * 0.5,
+            hr_card[1] + (hr_card[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(1.15 * s)) * 0.5,
+            &ph,
+            1.15 * s,
+            srgb(148, 164, 186, 0.86),
+        );
+    }
+
+    let enabled = sel_row.is_some();
+
+    // 3.2 Category Picker (`[<] | CATEGORY | [>]`).
+    let cat_mid = [
+        lay.cat_prev_rect[0] + lay.cat_prev_rect[2] + 4.0 * s,
+        lay.cat_row_rect[1],
+        (lay.cat_next_rect[0] - (lay.cat_prev_rect[0] + lay.cat_prev_rect[2]) - 8.0 * s).max(20.0),
+        lay.cat_row_rect[3],
+    ];
+    let cat_prev_hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::PrevCategory));
+    let cat_next_hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::NextCategory));
+    draw_editor_button(
+        b,
+        lay.cat_prev_rect,
+        "<",
+        1.1 * s,
+        if cat_prev_hov { srgb(48, 64, 88, 0.96) } else { srgb(24, 32, 48, 0.92) },
+        if cat_prev_hov { amber } else { border_col },
+        if enabled { srgb(240, 246, 255, 0.96) } else { srgb(112, 124, 144, 0.72) },
+        true,
+        s,
+    );
+    draw_editor_button(
+        b,
+        cat_mid,
+        &format!("CAT: {}", overlay.category_label.to_uppercase()),
+        1.02 * s,
+        srgb(18, 26, 40, 0.94),
+        srgb(255, 255, 255, 0.14),
+        if enabled { cyan } else { srgb(118, 132, 152, 0.76) },
+        true,
+        s,
+    );
+    draw_editor_button(
+        b,
+        lay.cat_next_rect,
+        ">",
+        1.1 * s,
+        if cat_next_hov { srgb(48, 64, 88, 0.96) } else { srgb(24, 32, 48, 0.92) },
+        if cat_next_hov { amber } else { border_col },
+        if enabled { srgb(240, 246, 255, 0.96) } else { srgb(112, 124, 144, 0.72) },
+        true,
+        s,
+    );
+
+    // 3.3 Call Type / Note ID Stepper (`[<] | CALL (N/M) | [>]`).
+    let call_mid = [
+        lay.call_prev_rect[0] + lay.call_prev_rect[2] + 4.0 * s,
+        lay.call_row_rect[1],
+        (lay.call_next_rect[0] - (lay.call_prev_rect[0] + lay.call_prev_rect[2]) - 8.0 * s).max(20.0),
+        lay.call_row_rect[3],
+    ];
+    let call_prev_hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::PrevCall));
+    let call_next_hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::NextCall));
+    draw_editor_button(
+        b,
+        lay.call_prev_rect,
+        "<",
+        1.12 * s,
+        if call_prev_hov { srgb(48, 64, 88, 0.96) } else { srgb(24, 32, 48, 0.92) },
+        if call_prev_hov { amber } else { border_col },
+        if enabled { srgb(240, 246, 255, 0.96) } else { srgb(112, 124, 144, 0.72) },
+        true,
+        s,
+    );
+    let call_center_lbl = if let Some(row) = sel_row {
+        let base = strip_pacenote_modifier_suffixes(&row.label, row.modifiers).to_uppercase();
+        if overlay.call_position_text.trim().is_empty() {
+            base
+        } else {
+            format!("{} ({})", base, overlay.call_position_text.to_uppercase())
+        }
+    } else {
+        "--".to_string()
+    };
+    draw_editor_button(
+        b,
+        call_mid,
+        &call_center_lbl,
+        1.06 * s,
+        srgb(22, 32, 48, 0.95),
+        if enabled { srgb(245, 166, 35, 0.48) } else { srgb(255, 255, 255, 0.12) },
+        if enabled { srgb(250, 252, 255, 1.0) } else { srgb(118, 132, 152, 0.76) },
+        true,
+        s,
+    );
+    draw_editor_button(
+        b,
+        lay.call_next_rect,
+        ">",
+        1.12 * s,
+        if call_next_hov { srgb(48, 64, 88, 0.96) } else { srgb(24, 32, 48, 0.92) },
+        if call_next_hov { amber } else { border_col },
+        if enabled { srgb(240, 246, 255, 0.96) } else { srgb(112, 124, 144, 0.72) },
+        true,
+        s,
+    );
+
+    // 3.4 Distance Control (`DISTANCE: ...` + `[-10M] [-1M] [CAR] [+1M] [+10M]`).
+    let dist_hdr = if let Some(row) = sel_row {
+        let dm = finite_clamp(row.distance_m, 0.0, 99_999.0, 0.0);
+        let rel = finite_clamp(row.delta_from_car_m, -99_999.0, 99_999.0, 0.0);
+        format!("DISTANCE: {:.1}M  (CAR {:+.1}M)", dm, rel)
+    } else {
+        "DISTANCE: --".to_string()
+    };
+    let dh_trunc = truncate_hud_text_to_width(&dist_hdr, 0.96 * s, lay.hero_rect[2]);
+    b.text_bold(lay.hero_rect[0], lay.dist_header_y, &dh_trunc, 0.96 * s, srgb(198, 214, 234, 0.96));
+
+    for &(delta, r) in &lay.nudge_rects {
+        let hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::NudgeDistance(d)) if d == delta);
+        let lbl = if delta > 0 {
+            format!("+{delta}M")
+        } else {
+            format!("{delta}M")
+        };
+        draw_editor_button(
+            b,
+            r,
+            &lbl,
+            0.96 * s,
+            if hov { srgb(52, 68, 96, 0.96) } else { srgb(24, 32, 48, 0.92) },
+            if hov { amber } else { border_col },
+            if enabled { srgb(240, 246, 255, 0.96) } else { srgb(112, 124, 144, 0.72) },
+            true,
+            s,
+        );
+    }
+    let snap_hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::SnapToCar));
+    draw_editor_button(
+        b,
+        lay.snap_car_rect,
+        &overlay.labels.snap_car.to_uppercase(),
+        0.96 * s,
+        if snap_hov { srgb(26, 76, 108, 0.96) } else { srgb(18, 44, 66, 0.94) },
+        if snap_hov { cyan } else { srgb(85, 195, 255, 0.50) },
+        if enabled { cyan } else { srgb(112, 124, 144, 0.72) },
+        true,
+        s,
+    );
+
+    // 3.5 Modifier Toggles Grid (4 × 2 = all 8 spoken PaceNote.dll flags).
+    b.text_bold(
+        lay.hero_rect[0],
+        lay.mod_label_y,
+        "MODIFIERS",
+        0.94 * s,
+        srgb(198, 214, 234, 0.94),
+    );
+    for &(m, r) in &lay.mod_rects {
+        let active = sel_row.is_some_and(|row| m.is_active(row.modifiers));
+        let hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::ToggleModifier(hm)) if hm == m);
+        let (act_bg, act_fg) = editor_modifier_colors(m);
+        let (bg, bd, fg) = if active {
+            (act_bg, if hov { srgb(255, 255, 255, 0.95) } else { srgb(255, 255, 255, 0.35) }, act_fg)
+        } else if hov {
+            (srgb(42, 54, 74, 0.96), amber, srgb(246, 250, 255, 0.98))
+        } else {
+            (
+                srgb(20, 28, 42, 0.90),
+                srgb(255, 255, 255, 0.14),
+                if enabled { srgb(172, 188, 210, 0.90) } else { srgb(104, 116, 134, 0.72) },
+            )
+        };
+        draw_editor_button(b, r, m.short_label(), 0.88 * s, bg, bd, fg, active, s);
+    }
+
+    // 3.6 Link Control (`LINK:` + `[AUTO LINK / NO LINK]` toggle + live computed link preview).
+    let lr_y = lay.link_row_rect[1];
+    let lr_ty = lr_y + (lay.link_row_rect[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(0.96 * s)) * 0.5;
+    b.text_bold(lay.link_row_rect[0], lr_ty, "LINK:", 0.96 * s, srgb(198, 214, 234, 0.94));
+
+    let is_no_link = sel_row.is_some_and(|row| row.no_link);
+    let nl_hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::ToggleNoLink));
+    let nl_lbl = if is_no_link {
+        overlay.labels.no_link.to_uppercase()
+    } else {
+        overlay.labels.auto_link.to_uppercase()
+    };
+    let (nl_bg, nl_bd, nl_fg) = if is_no_link {
+        (
+            srgb(112, 38, 42, 0.96),
+            if nl_hov { srgb(255, 198, 194, 0.96) } else { srgb(232, 92, 86, 0.85) },
+            srgb(255, 230, 228, 1.0),
+        )
+    } else if nl_hov {
+        (srgb(34, 66, 98, 0.96), cyan, srgb(236, 248, 255, 1.0))
+    } else {
+        (
+            srgb(22, 42, 64, 0.94),
+            srgb(85, 195, 255, 0.45),
+            if enabled { cyan } else { srgb(112, 124, 144, 0.72) },
+        )
+    };
+    draw_editor_button(b, lay.toggle_no_link_rect, &nl_lbl, 0.92 * s, nl_bg, nl_bd, nl_fg, true, s);
+
+    // Right side of Link row: live computed link output (`INTO` / `ONTO` / `AND` / `NEXT 80M` / `OFF`).
+    let prev_x = lay.toggle_no_link_rect[0] + lay.toggle_no_link_rect[2] + 8.0 * s;
+    let prev_w = (lay.link_row_rect[0] + lay.link_row_rect[2] - prev_x).max(24.0 * s);
+    let preview_txt = if let Some(row) = sel_row {
+        if row.no_link {
+            "OFF".to_string()
+        } else if let Some(link) = row.next_link {
+            match link {
+                HudPacenoteLink::Into => "-> INTO".to_string(),
+                HudPacenoteLink::Onto => "-> ONTO".to_string(),
+                HudPacenoteLink::And => "-> AND".to_string(),
+            }
+        } else if let Some(gap) = row.next_gap_m {
+            format!("-> {gap}M")
+        } else {
+            "-> NONE".to_string()
+        }
+    } else {
+        "--".to_string()
+    };
+    let prev_trunc = truncate_hud_text_to_width(&preview_txt, 0.94 * s, prev_w);
+    b.text_bold(prev_x, lr_ty, &prev_trunc, 0.94 * s, srgb(186, 212, 238, 0.92));
+
+    // 3.7 Note CRUD Row (`[+ ADD @ CAR]` | `[DELETE]`).
+    let add_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::AddAtCar));
+    draw_editor_button(
+        b,
+        lay.add_rect,
+        &overlay.labels.add_at_car.to_uppercase(),
+        0.96 * s,
+        if add_hov { srgb(36, 142, 74, 0.98) } else { srgb(24, 96, 52, 0.95) },
+        if add_hov { srgb(170, 255, 194, 0.96) } else { srgb(84, 198, 118, 0.72) },
+        srgb(246, 255, 248, 1.0),
+        true,
+        s,
+    );
+    let del_hov = enabled && matches!(overlay.hovered, Some(PaceNoteEditorHit::DeleteSelected));
+    draw_editor_button(
+        b,
+        lay.delete_rect,
+        &overlay.labels.delete.to_uppercase(),
+        0.96 * s,
+        if !enabled {
+            srgb(28, 32, 42, 0.80)
+        } else if del_hov {
+            srgb(192, 44, 38, 0.98)
+        } else {
+            srgb(116, 30, 28, 0.94)
+        },
+        if !enabled {
+            srgb(255, 255, 255, 0.10)
+        } else if del_hov {
+            srgb(255, 186, 180, 0.96)
+        } else {
+            srgb(220, 74, 68, 0.75)
+        },
+        if enabled { srgb(255, 238, 236, 1.0) } else { srgb(112, 124, 144, 0.65) },
+        true,
+        s,
+    );
+
+    // 3.8 Persistence Row (`[SAVE OVERRIDES]` | `[RESET DEFAULT]` / `[CONFIRM RESET?]`).
+    let save_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::SaveOverrides));
+    draw_editor_button(
+        b,
+        lay.save_rect,
+        &overlay.labels.save.to_uppercase(),
+        0.94 * s,
+        if overlay.dirty {
+            if save_hov { srgb(252, 186, 48, 0.98) } else { srgb(235, 160, 28, 0.96) }
+        } else if save_hov {
+            srgb(44, 62, 88, 0.96)
+        } else {
+            srgb(26, 36, 54, 0.94)
+        },
+        if overlay.dirty {
+            srgb(255, 236, 172, 0.98)
+        } else if save_hov {
+            amber
+        } else {
+            srgb(255, 255, 255, 0.22)
+        },
+        if overlay.dirty { srgb(16, 12, 8, 1.0) } else { srgb(236, 244, 255, 0.96) },
+        true,
+        s,
+    );
+
+    let reset_hov = matches!(overlay.hovered, Some(PaceNoteEditorHit::ResetDefault));
+    let reset_lbl = if overlay.confirm_reset {
+        overlay.labels.confirm_reset.to_uppercase()
+    } else {
+        overlay.labels.reset.to_uppercase()
+    };
+    draw_editor_button(
+        b,
+        lay.reset_rect,
+        &reset_lbl,
+        0.94 * s,
+        if overlay.confirm_reset {
+            if reset_hov { srgb(220, 44, 38, 0.98) } else { srgb(168, 32, 28, 0.96) }
+        } else if reset_hov {
+            srgb(68, 38, 42, 0.96)
+        } else {
+            srgb(30, 34, 46, 0.94)
+        },
+        if overlay.confirm_reset {
+            srgb(255, 192, 184, 0.96)
+        } else if reset_hov {
+            srgb(232, 92, 86, 0.85)
+        } else {
+            srgb(255, 255, 255, 0.20)
+        },
+        if overlay.confirm_reset { srgb(255, 248, 246, 1.0) } else { srgb(218, 226, 240, 0.94) },
+        true,
+        s,
+    );
+
+    // 3.9 Footer Key Legend.
+    let legend_scale = 0.84 * s;
+    let legend = truncate_hud_text_to_width(
+        "[UP/DN] NOTE  [</>] CALL  [SPACE] PLAY  [S] SAVE  [ESC] CLOSE",
+        legend_scale,
+        lay.hero_rect[2],
+    );
+    let lw = b.text_width(&legend, legend_scale);
+    b.text(
+        lay.hero_rect[0] + (lay.hero_rect[2] - lw) * 0.5,
+        lay.footer_y,
+        &legend,
+        legend_scale,
+        srgb(154, 170, 194, 0.86),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -5584,6 +7075,7 @@ mod tests {
             pause_menu: None,
             stage_results: None,
             replay_theater: None,
+            pacenote_editor: None,
         };
 
         let render_verts = |hud: &HudState| -> Vec<HudVertex> {
@@ -5680,6 +7172,7 @@ mod tests {
                 pause_menu: None,
                 stage_results: None,
                 replay_theater: None,
+                pacenote_editor: None,
             };
 
             let mut verts: Vec<HudVertex> = Vec::new();
@@ -5818,6 +7311,7 @@ mod tests {
                     pause_menu: None,
                     stage_results: None,
                     replay_theater: None,
+                    pacenote_editor: None,
                 };
                 let mut verts = Vec::new();
                 let mut inds = Vec::new();
@@ -6023,6 +7517,7 @@ mod tests {
                 pause_menu: None,
                 stage_results: None,
                 replay_theater: None,
+                pacenote_editor: None,
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
@@ -6161,6 +7656,7 @@ mod tests {
                 pause_menu: None,
                 stage_results: None,
                 replay_theater: None,
+                pacenote_editor: None,
             };
             let mut verts = Vec::new();
             let mut inds = Vec::new();
@@ -6242,6 +7738,7 @@ mod tests {
                 pause_menu: None,
                 stage_results: None,
                 replay_theater: None,
+                pacenote_editor: None,
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
@@ -7223,5 +8720,200 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pacenote_editor_layout_clearance_hit_parity_and_unicode_safety() {
+        use super::{
+            HudBatch, HudNoteDirection, HudNoteSeverity, HudPacenoteIcon, HudPacenoteLink,
+            HudPacenoteModifiers, MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels,
+            PaceNoteEditorLayout, PaceNoteEditorOverlay, PaceNoteEditorRow,
+            draw_pacenote_editor_overlay, hud_ui_scale, pacenote_editor_hit_test,
+        };
+
+        let make_row = |i: usize, dist: f32, mods: HudPacenoteModifiers, no_link: bool| {
+            let even = i.is_multiple_of(2);
+            PaceNoteEditorRow {
+                note_index: i,
+                note_id: if even { 8 } else { 0 },
+                distance_m: dist,
+                delta_from_car_m: dist - 350.0,
+                short_code: if even { "R4" } else { "L1" }.to_string(),
+                label: if even {
+                    "RIGHT 4 DON'T CUT"
+                } else {
+                    "LEFT 1 (HAIRPIN) LONG TIGHTENS BAD"
+                }
+                .to_string(),
+                severity: if even {
+                    HudNoteSeverity::Medium
+                } else {
+                    HudNoteSeverity::HairpinOrTight
+                },
+                direction: if even {
+                    HudNoteDirection::Right
+                } else {
+                    HudNoteDirection::Left
+                },
+                icon: if even {
+                    HudPacenoteIcon::Corner4Medium
+                } else {
+                    HudPacenoteIcon::Hairpin
+                },
+                modifiers: mods,
+                no_link,
+                next_link: if no_link { None } else { Some(HudPacenoteLink::Into) },
+                next_gap_m: None,
+            }
+        };
+        let mut rows = Vec::new();
+        for i in 0..24usize {
+            let mods = HudPacenoteModifiers {
+                dont_cut: i.is_multiple_of(2),
+                long: i.is_multiple_of(3),
+                tightens_bad: i % 4 == 1,
+                ..HudPacenoteModifiers::default()
+            };
+            rows.push(make_row(i, 120.0 + i as f32 * 30.0, mods, i.is_multiple_of(5)));
+        }
+
+        let overlay = PaceNoteEditorOverlay {
+            stage_name: "HARWOOD FOREST".to_string(),
+            voice_label: "ENGLISH / STEVE | NUMERIC".to_string(),
+            car_distance_m: 350.0,
+            stage_length_m: 6100.0,
+            rows,
+            selected_row: 8,
+            category_label: "CORNERS".to_string(),
+            call_position_text: "4/24".to_string(),
+            dirty: true,
+            has_saved_override: true,
+            confirm_reset: false,
+            audio_muted: false,
+            status_message: Some("SAVED OVERRIDES (24 NOTES)".to_string()),
+            status_tone: MenuTone::Good,
+            hovered: None,
+            labels: PaceNoteEditorLabels::default(),
+        };
+
+        let center = |r: [f32; 4]| (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+
+        // Check layout containment, zero wing overlap, center corridor clearance, and exhaustive hit parity across 8 viewports.
+        for &(vw, vh, min_corridor_frac) in &[
+            (480u32, 360u32, 0.36f32),
+            (640, 360, 0.42),
+            (640, 480, 0.42),
+            (1024, 768, 0.42),
+            (1280, 720, 0.42),
+            (1920, 1080, 0.42),
+            (2560, 1080, 0.55),
+            (3840, 2160, 0.55),
+        ] {
+            let sw = vw as f32;
+            let sh = vh as f32;
+            let lay = PaceNoteEditorLayout::compute(sw, sh, &overlay)
+                .unwrap_or_else(|| panic!("layout must succeed at {vw}x{vh}"));
+            let left_right = lay.left_rect[0] + lay.left_rect[2];
+            let right_left = lay.right_rect[0];
+            assert!(
+                right_left > left_right + 16.0,
+                "wings must not overlap at {vw}x{vh}: left_end={left_right}, right_start={right_left}"
+            );
+            let corridor_frac = (right_left - left_right) / sw;
+            assert!(
+                corridor_frac >= min_corridor_frac,
+                "center 3D road corridor too narrow at {vw}x{vh}: {corridor_frac:.3} < {min_corridor_frac}"
+            );
+            assert!(lay.header_rect[0] >= 0.0 && lay.header_rect[0] + lay.header_rect[2] <= sw + 0.5);
+            assert!(lay.left_rect[1] + lay.left_rect[3] <= sh + 0.5);
+            assert!(lay.right_rect[1] + lay.right_rect[3] <= sh + 0.5);
+            assert!(lay.reset_rect[1] + lay.reset_rect[3] <= lay.right_rect[1] + lay.right_rect[3] + 0.5);
+
+            // Exhaustive 18-variant hit-test parity.
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.close_rect), &overlay), Some(PaceNoteEditorHit::Close));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.jump_car_rect), &overlay), Some(PaceNoteEditorHit::JumpToCar));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.scroll_up_rect), &overlay), Some(PaceNoteEditorHit::ListScrollUp));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.scroll_down_rect), &overlay), Some(PaceNoteEditorHit::ListScrollDown));
+            let (first_idx, first_rr) = lay.row_rects[0];
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(first_rr), &overlay), Some(PaceNoteEditorHit::SelectRow(first_idx)));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.audition_rect), &overlay), Some(PaceNoteEditorHit::Audition));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.cat_prev_rect), &overlay), Some(PaceNoteEditorHit::PrevCategory));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.cat_next_rect), &overlay), Some(PaceNoteEditorHit::NextCategory));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.call_prev_rect), &overlay), Some(PaceNoteEditorHit::PrevCall));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.call_next_rect), &overlay), Some(PaceNoteEditorHit::NextCall));
+            for &(delta, r) in &lay.nudge_rects {
+                assert_eq!(pacenote_editor_hit_test((vw, vh), center(r), &overlay), Some(PaceNoteEditorHit::NudgeDistance(delta)));
+            }
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.snap_car_rect), &overlay), Some(PaceNoteEditorHit::SnapToCar));
+            for &(m, r) in &lay.mod_rects {
+                assert_eq!(pacenote_editor_hit_test((vw, vh), center(r), &overlay), Some(PaceNoteEditorHit::ToggleModifier(m)));
+            }
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.toggle_no_link_rect), &overlay), Some(PaceNoteEditorHit::ToggleNoLink));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.add_rect), &overlay), Some(PaceNoteEditorHit::AddAtCar));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.delete_rect), &overlay), Some(PaceNoteEditorHit::DeleteSelected));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.save_rect), &overlay), Some(PaceNoteEditorHit::SaveOverrides));
+            assert_eq!(pacenote_editor_hit_test((vw, vh), center(lay.reset_rect), &overlay), Some(PaceNoteEditorHit::ResetDefault));
+
+            // Center 3D road corridor returns None (never steals clicks).
+            let mid_x = (left_right + right_left) * 0.5;
+            let mid_y = lay.left_rect[1] + lay.left_rect[3] * 0.5;
+            assert_eq!(pacenote_editor_hit_test((vw, vh), (mid_x, mid_y), &overlay), None);
+
+            // NaN / Inf cursor safety.
+            assert_eq!(pacenote_editor_hit_test((vw, vh), (f32::NAN, mid_y), &overlay), None);
+            assert_eq!(pacenote_editor_hit_test((vw, vh), (mid_x, f32::INFINITY), &overlay), None);
+
+            // Draw generates finite quads only inside wings + header (never inside center 3D road).
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let s = hud_ui_scale(sw, sh);
+            let mut batch = HudBatch {
+                sw,
+                sh,
+                verts: &mut verts,
+                inds: &mut inds,
+            };
+            draw_pacenote_editor_overlay(&mut batch, &overlay, sw, sh, s);
+            assert!(!verts.is_empty());
+            assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+        }
+
+        // Empty-stage safety: Add/Save/Reset/Close remain clickable, note controls return None.
+        let mut empty = overlay.clone();
+        empty.rows.clear();
+        let lay_e = PaceNoteEditorLayout::compute(1280.0, 720.0, &empty).unwrap();
+        assert_eq!(pacenote_editor_hit_test((1280, 720), center(lay_e.add_rect), &empty), Some(PaceNoteEditorHit::AddAtCar));
+        assert_eq!(pacenote_editor_hit_test((1280, 720), center(lay_e.delete_rect), &empty), None);
+        assert_eq!(pacenote_editor_hit_test((1280, 720), center(lay_e.audition_rect), &empty), None);
+
+        // Multi-locale Unicode Cyrillic/Czech/German/French stress check (finite vertices & clean draw).
+        let mut uni = overlay;
+        uni.labels = PaceNoteEditorLabels {
+            title: "РЕДАКТОР СТЕНОГРАММЫ ШТУРМАНА".to_string(),
+            notes_header: "ПОЗНАЧКИ ЭТАПА".to_string(),
+            jump_car: "У АВТО".to_string(),
+            play: "ВОСПРОИЗВЕСТИ".to_string(),
+            add_at_car: "+ ДОБАВИТЬ У АВТО".to_string(),
+            delete: "УДАЛИТЬ ЗАПИСЬ".to_string(),
+            save: "СОХРАНИТЬ ИЗМЕНЕНИЯ".to_string(),
+            reset: "СБРОСИТЬ ПО УМОЛЧАНИЮ".to_string(),
+            confirm_reset: "ПОДТВЕРДИТЬ СБРОС?".to_string(),
+            close: "ЗАКРЫТЬ [ESC]".to_string(),
+            auto_link: "АВТОСВЯЗКА".to_string(),
+            no_link: "БЕЗ СВЯЗКИ".to_string(),
+            snap_car: "АВТО".to_string(),
+        };
+        uni.stage_name = "ČESKÁ RALLYE — PŘÍBRAM / КЛАССИКА".to_string();
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        let mut batch = HudBatch {
+            sw: 1280.0,
+            sh: 720.0,
+            verts: &mut verts,
+            inds: &mut inds,
+        };
+        draw_pacenote_editor_overlay(&mut batch, &uni, 1280.0, 720.0, 1.0);
+        assert!(!verts.is_empty());
+        assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
     }
 }

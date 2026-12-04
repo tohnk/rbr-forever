@@ -15,6 +15,7 @@ use crate::fmod_synth::FmodOneShotBank;
 pub const MAX_ONE_SHOTS: usize = 24;
 pub const MAX_GRAVEL_VOICES: usize = 8;
 pub const MAX_CODRIVER_QUEUE: usize = 32;
+pub const MAX_CODRIVER_PREVIEW_QUEUE: usize = 16;
 pub const MAX_RETIRED_CLIPS: usize = 256;
 
 #[inline]
@@ -685,6 +686,12 @@ pub struct MixerState {
     active_codriver: Option<OneShotVoice>,
     codriver_gap_samples: usize,
     codriver_env: f32,
+    /// Dedicated UI-bus sequential co-driver preview queue for the in-game Pacenote Editor.
+    /// Advances even while `vehicle_paused == true` without touching stage `codriver_queue` or
+    /// ducking music (worst-case `live_clip_count` = 24 + 32 + 1 + 16 + 1 = 74 << 256).
+    codriver_preview_queue: VecDeque<Arc<AudioClip>>,
+    active_codriver_preview: Option<OneShotVoice>,
+    codriver_preview_gap_samples: usize,
     /// Pre-allocated retirement queue so expired/evicted/cleared `Arc<AudioClip>`s are never
     /// deallocated on the RT audio thread.
     retired_clips: Vec<Arc<AudioClip>>,
@@ -754,6 +761,9 @@ impl MixerState {
             active_codriver: None,
             codriver_gap_samples: 0,
             codriver_env: 0.0,
+            codriver_preview_queue: VecDeque::with_capacity(MAX_CODRIVER_PREVIEW_QUEUE),
+            active_codriver_preview: None,
+            codriver_preview_gap_samples: 0,
             retired_clips: Vec::with_capacity(MAX_RETIRED_CLIPS),
             smooth_rpm: 1100.0,
             smooth_throttle: 0.0,
@@ -847,12 +857,14 @@ impl MixerState {
         self.params = params;
     }
 
-    /// Number of clips currently held live by one-shots or co-driver speech.
+    /// Number of clips currently held live by one-shots or co-driver speech (stage + UI preview).
     #[must_use]
     pub fn live_clip_count(&self) -> usize {
         self.one_shots.len()
             + self.codriver_queue.len()
             + usize::from(self.active_codriver.is_some())
+            + self.codriver_preview_queue.len()
+            + usize::from(self.active_codriver_preview.is_some())
     }
 
     /// True when the pre-allocated retirement sink has guaranteed space for every currently-live
@@ -1012,6 +1024,41 @@ impl MixerState {
         }
         self.codriver_gap_samples = 0;
         self.codriver_env = 0.0;
+    }
+
+    /// Attempts to enqueue a UI-bus co-driver preview clip (for in-game Pacenote Editor audition)
+    /// while upholding the RT zero-free retirement headroom invariant.
+    pub fn try_enqueue_codriver_preview_clip(
+        &mut self,
+        clip: Arc<AudioClip>,
+    ) -> Result<(), Arc<AudioClip>> {
+        if clip.sample_rate == 0 || clip.samples.is_empty() {
+            if self.has_retirement_headroom() {
+                self.retire_clip(clip);
+                return Ok(());
+            }
+            return Err(clip);
+        }
+        if !self.has_retirement_headroom() {
+            return Err(clip);
+        }
+        if self.codriver_preview_queue.len() >= MAX_CODRIVER_PREVIEW_QUEUE {
+            self.retire_clip(clip);
+            return Ok(());
+        }
+        self.codriver_preview_queue.push_back(clip);
+        Ok(())
+    }
+
+    /// Clears queued and active UI-bus co-driver preview clips, retiring them off-thread (zero RT frees).
+    pub fn clear_codriver_preview_queue(&mut self) {
+        while let Some(c) = self.codriver_preview_queue.pop_front() {
+            self.retire_clip(c);
+        }
+        if let Some(active) = self.active_codriver_preview.take() {
+            self.retire_clip(active.clip);
+        }
+        self.codriver_preview_gap_samples = 0;
     }
 
     /// Complete stage reset aligned to explicit destination `gear_idx`: retires active stage
@@ -1442,6 +1489,33 @@ impl MixerState {
                         self.retire_clip(done.clip);
                         self.codriver_gap_samples = (0.045 * sr) as usize;
                     }
+                }
+            }
+
+            // 4b. Dedicated UI-bus co-driver audition queue (advances unconditionally even while
+            //     `vehicle_paused == true`, routes into `ui_l`/`ui_r`, never touches frozen stage
+            //     `codriver_queue` or `codriver_env`/`smooth_duck`, and still obeys master mute).
+            if self.active_codriver_preview.is_none() {
+                if self.codriver_preview_gap_samples > 0 {
+                    self.codriver_preview_gap_samples -= 1;
+                } else if let Some(next_clip) = self.codriver_preview_queue.pop_front() {
+                    self.active_codriver_preview = Some(OneShotVoice {
+                        clip: next_clip,
+                        phase: 0.0,
+                        gain: 0.92,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        bus: VoiceBus::Ui,
+                    });
+                }
+            }
+            if let Some(voice) = &mut self.active_codriver_preview {
+                if let Some(s) = voice.next_sample(sr) {
+                    ui_l += s;
+                    ui_r += s;
+                } else if let Some(done) = self.active_codriver_preview.take() {
+                    self.retire_clip(done.clip);
+                    self.codriver_preview_gap_samples = (0.045 * sr) as usize;
                 }
             }
 

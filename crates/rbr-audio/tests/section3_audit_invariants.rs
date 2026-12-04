@@ -7999,3 +7999,66 @@ proptest! {
         let _ = decode_ogg(&data);
     }
 }
+
+#[test]
+fn p6_pacenote_editor_ui_bus_audition_plays_while_paused_and_isolates_stage_queue() {
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    let clip_a = root.join("Plugins/PaceNote/sounds/english/male/steve/four_right.ogg");
+    let clip_b = root.join("Plugins/PaceNote/sounds/english/male/steve/dontcut.ogg");
+    if !clip_a.is_file() || !clip_b.is_file() {
+        return;
+    }
+
+    let mut engine = AudioEngine::new(&root, "XSARA", true);
+    engine.set_music_mode(MusicMode::Off);
+    engine.set_vehicle_paused(true);
+
+    // Enqueue a stage pacenote clip while paused: after vehicle gate settles, stage queue stays silent (<1e-4 RMS).
+    engine.handle_stage_events(&[rbr_gameplay::StageEvent::PaceNoteAudio {
+        label: "RIGHT 4".to_string(),
+        clips: vec![clip_a.clone()],
+    }]);
+    let _settle = engine.mix_offline(24_000);
+    let frozen_pcm = engine.mix_offline(4096);
+    assert!(
+        rms(&frozen_pcm) < 1e-4,
+        "frozen stage codriver_queue must stay silent while vehicle_paused=true (rms={})",
+        rms(&frozen_pcm)
+    );
+
+    // Audition on UI preview bus while still vehicle_paused=true -> strong audible RMS!
+    let queued = engine.audition_codriver_clips(&[clip_a.clone(), clip_b.clone()]);
+    assert_eq!(queued, 2);
+    let mut peak_rms = 0.0f32;
+    for _ in 0..8 {
+        let pcm = engine.mix_offline(2048);
+        peak_rms = peak_rms.max(rms(&pcm));
+    }
+    assert!(
+        peak_rms > 1e-2,
+        "UI-bus audition_codriver_clips must be audible while vehicle_paused=true (peak_rms={peak_rms})"
+    );
+
+    // Rapid repeated auditions + clear_codriver_preview must retire cleanly & silence immediately.
+    for _ in 0..12 {
+        assert_eq!(engine.audition_codriver_clips(&[clip_a.clone(), clip_b.clone()]), 2);
+        let _ = engine.mix_offline(256);
+    }
+    engine.clear_codriver_preview();
+    let _drain = engine.mix_offline(512);
+    let silent_pcm = engine.mix_offline(2048);
+    assert!(
+        rms(&silent_pcm) < 1e-4,
+        "clear_codriver_preview must immediately silence audition output (rms={})",
+        rms(&silent_pcm)
+    );
+
+    // Master mute must suppress preview audition completely.
+    engine.set_muted(true);
+    assert_eq!(engine.audition_codriver_clips(&[clip_a]), 0);
+    let _mute_ramp = engine.mix_offline(4096);
+    let muted_pcm = engine.mix_offline(2048);
+    assert!(rms(&muted_pcm) < 1e-4);
+}

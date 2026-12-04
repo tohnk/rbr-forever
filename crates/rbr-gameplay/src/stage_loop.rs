@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use glam::Vec3;
 use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
-use rbr_formats::pacenote::PaceNoteCatalog;
+use rbr_formats::pacenote::{PaceNoteCatalog, StagePaceNoteOverrides};
 use rbr_physics::{CarInputs, VehicleState};
 
 use crate::driveline::{DrivelineProjection, DrivelineTrack};
@@ -385,6 +385,13 @@ impl StageSession {
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
             skip_countdown,
         }
+    }
+
+    /// Applies saved per-stage custom pacenote overrides to the live scheduler while preserving
+    /// stage timing markers (`Start`/`Split`/`Finish`/`Stop`) and the immutable stage default list.
+    pub fn apply_pacenote_overrides(&mut self, overrides: &StagePaceNoteOverrides) {
+        self.pacenotes
+            .replace_notes(overrides.notes.clone(), self.start_dist_m);
     }
 
     /// Resets the stage run cleanly back to the start line (used on `R` full restart).
