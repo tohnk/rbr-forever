@@ -17,11 +17,12 @@ Docs: [plan.md](plan.md) · [swarm-workflow.md](swarm-workflow.md) · [workflow.
   - **Low bugs — batch at end:** Group Low-severity findings (deferred, discovered, and verifier polish) into an end-of-round fix sweep before merging.
 - **Backlog separation:** Use [deferred-to-audit.md](deferred-to-audit.md) only for cross-branch handoffs or explicitly user-deferred items, and [stage-b-backlog.md](stage-b-backlog.md) for retail Stage B quirks kept faithful in Stage A.
 
-## Execution & `/swarm` Sizing
+## Execution, Prioritization & `/swarm` Sizing
 
 - **Sequential tasks run in the main session:** Do not suggest or spawn `/swarm` for tasks that are naturally sequential.
-- **Recommend `/swarm` only for parallelizable work:** Before starting a task with independent subsystems or modules, recommend the exact number of read-only `inherit` investigators and their split based on subsystem boundaries (see [swarm-workflow.md](swarm-workflow.md)).
+- **Recommend `/swarm` only for parallelizable work:** Before starting a task with independent subsystems or modules, recommend the exact number of read-only `inherit` investigators and their split strictly along genuine subsystem boundaries (see [swarm-workflow.md](swarm-workflow.md)).
 - **Standard multi-agent workflow:** Parallel read-only `inherit` investigators → sequential synthesis/reconciliation, implementation, and end-of-round bug fixes in the main session (with an optional fresh-context read-only verifier before the bug-fix sweep).
+- **End-of-turn next-step recommendations (highest leverage):** At the end of an implementation turn, recommend next steps ranked by **leverage (`payoff / total wall-clock time`)**, stating for each whether to run **sequentially** in the main session or with **`/swarm`** (with exact investigator count and subsystem split). Factor genuine parallelizability into the time denominator: large multi-subsystem features or cleanly disjoint bundles that naturally utilize 4+ parallel read-only investigators compress discovery wall-clock time and raise leverage, without forcing `/swarm` or extra subagents onto sequential or tightly coupled work.
 
 ## Merge Gate
 
