@@ -38,11 +38,12 @@ pub use hud::{
     MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels,
     PaceNoteEditorModifier, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
     PostStageResultsOverlay, REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS, ReplayCameraPill,
-    ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels, ReplayTheaterOverlay,
-    StageMinimapPreview, TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay, TelemetryGraphSample,
-    TurntableCardRects, UiLocaleLabels, car_turntable_rects, format_off_track_cfh_prompt,
-    menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test, replay_theater_hit_test,
-    replay_theater_scrub_fraction, sanitize_hud_scale, stage_minimap_rect, telemetry_graph_rect,
+    ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels, ReplayTheaterOverlay, SetupCheckRow,
+    SetupCheckStatus, SetupHit, SetupOverlayState, StageMinimapPreview, TELEMETRY_GRAPH_CAPACITY,
+    TelemetryGraphOverlay, TelemetryGraphSample, TurntableCardRects, UiLocaleLabels,
+    car_turntable_rects, format_off_track_cfh_prompt, menu_hit_test, pacenote_editor_hit_test,
+    pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction,
+    sanitize_hud_scale, setup_hit_test, stage_minimap_rect, telemetry_graph_rect,
 };
 pub use rbr_formats::fidelity::FidelityMode;
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};

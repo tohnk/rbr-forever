@@ -67,8 +67,10 @@ pub const CONTROL_ROW_HUD_DASH: usize = 20;
 pub const CONTROL_ROW_HUD_TELEMETRY: usize = 21;
 pub const CONTROL_ROW_HUD_STATUS: usize = 22;
 pub const CONTROL_ROW_HUD_MIRROR: usize = 23;
+/// Row index opening the interactive Game-Folder Setup / Asset Validation screen inside `[5] CONTROLS`.
+pub const CONTROL_ROW_GAME_ROOT: usize = 24;
 /// First keybinding row index inside `[5] CONTROLS` (`BindAction::ALL` follows sequentially).
-pub const CONTROL_KEYBIND_ROW_START: usize = 24;
+pub const CONTROL_KEYBIND_ROW_START: usize = 25;
 /// Total interactive rows in `[5] CONTROLS`.
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
@@ -125,6 +127,7 @@ pub enum MenuCommand {
         fidelity_mode: FidelityMode,
         hud_config: HudCustomization,
     },
+    OpenGameFolderSetup,
     Quit,
 }
 
@@ -493,6 +496,95 @@ impl LauncherMenu {
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
         menu
+    }
+
+    /// Constructs a placeholder [`LauncherMenu`] for first-run desktop Setup before any valid
+    /// `game_root` is selected. Performs **zero** `game_root` disk reads (never probes `./Maps`).
+    #[must_use]
+    pub fn empty_unconfigured(saves_dir: PathBuf) -> Self {
+        let records = StageRecordBook::load(&saves_dir.join("records.ini"));
+        let (input_filter, ffb_settings, locale_code, fidelity_mode, hud_config) =
+            load_saved_controls(&saves_dir.join("controls.ini"), InputFilterConfig::default());
+        let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
+        let mut school = RallySchoolCurriculum::build(None);
+        school.load_progress(&saves_dir.join("school.ini"));
+        Self {
+            open: false,
+            active_tab: MenuTab::SingleStage,
+            game_root: PathBuf::new(),
+            catalog: GameCatalog {
+                stages: Vec::new(),
+                cars: Vec::new(),
+            },
+            records,
+            saves_dir,
+            selected_stage: 0,
+            selected_car: 0,
+            focus: MenuFocusPane::Stages,
+            condition_idx: 0,
+            countdown_enabled: true,
+            ghost_enabled: true,
+            status_message: None,
+            hovered_tab: None,
+            hovered_row: None,
+            locale_code,
+            locale: None,
+            season: SeasonData::default(),
+            par_times: StageParTimes::default(),
+            rbc_times: StageParTimes::default(),
+            ai_roster: AiDriverRoster::default(),
+            selected_rally_idx: 0,
+            season_tier: 1,
+            active_campaign: None,
+            active_hotseat: None,
+            selected_service_item: 0,
+            school,
+            selected_lesson: 0,
+            setup_doc: CarSetupDoc::default(),
+            setup_ranges: CarSetupRanges::default(),
+            setup_car_key: String::new(),
+            setup_pack_name: String::new(),
+            setup_identity: None,
+            setup_surface: "gravel".to_string(),
+            setup_front_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
+            setup_bumpstop_supported: false,
+            selected_stage_surface_cache: None,
+            setup_selection_context: None,
+            stages_expecting_explicit_surface: RefCell::new(HashSet::new()),
+            stages_expecting_recorded_bases: RefCell::new(Vec::new()),
+            stages_expecting_classic_snapshots: RefCell::new(Vec::new()),
+            stages_expecting_btb_snapshots: RefCell::new(Vec::new()),
+            selected_setup_row: 0,
+            input_filter,
+            ffb_settings,
+            fidelity_mode,
+            hud_config,
+            bindings,
+            awaiting_rebind: None,
+            voice_packs: Vec::new(),
+            selected_voice_pack: 0,
+            pacenote_styles: Vec::new(),
+            selected_style: 0,
+            pacenote_lead_s: 2.5,
+            profiles: vec![DriverProfile::default()],
+            selected_profile: 0,
+            selected_control_row: 0,
+            replay_items: Vec::new(),
+            selected_replay_row: 0,
+            active_run_mode: ActiveRunMode::SingleStage,
+            pending_launch_mode: None,
+            pending_launch_campaign: None,
+            next_run_attempt_token: 1,
+            active_run_attempt_token: None,
+            last_finish_note: None,
+            last_school_outcome: None,
+            stage_preview_cache: RefCell::new(StagePreviewCache::default()),
+            preview_headlights: false,
+            hovered_car_preview: false,
+            preview_loading: false,
+            preview_has_model: false,
+            preview_error: None,
+        }
     }
 
     /// Looks up a clean localized UI label from the active `Strings/bstrings.<ext>` table,
@@ -2967,6 +3059,8 @@ impl LauncherMenu {
                         ));
                         return MenuCommand::None;
                     }
+                } else if self.selected_control_row == CONTROL_ROW_GAME_ROOT {
+                    return MenuCommand::OpenGameFolderSetup;
                 } else if self.selected_control_row == CONTROL_ROW_LANGUAGE {
                     let next = self.locale_code.next();
                     self.set_locale(next);
@@ -3659,7 +3753,9 @@ impl LauncherMenu {
                         let max_row = CONTROLS_ROW_COUNT - 1;
                         let already = self.selected_control_row == idx;
                         self.selected_control_row = idx.min(max_row);
-                        if self.selected_control_row >= CONTROL_KEYBIND_ROW_START {
+                        if self.selected_control_row >= CONTROL_KEYBIND_ROW_START
+                            || self.selected_control_row == CONTROL_ROW_GAME_ROOT
+                        {
                             self.handle_controls_key(KeyCode::Enter, can_resume)
                         } else if already
                             || matches!(
@@ -5207,6 +5303,22 @@ impl LauncherMenu {
                 badge_tone: MenuTone::Normal,
                 bar_01: None,
                 checked: Some(self.hud_config.show_virtual_mirror),
+            },
+            MenuPanelRow {
+                label: "GAME FOLDER".to_string(),
+                value_text: self
+                    .game_root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(
+                        || self.game_root.to_string_lossy().into_owned(),
+                        str::to_string,
+                    ),
+                badge: Some("CHANGE".to_string()),
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
             },
         ];
 

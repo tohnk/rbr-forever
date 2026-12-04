@@ -16,8 +16,8 @@ use crate::asset_cache::LoadCacheStats;
 use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::hud::{
-    HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, UiLocaleLabels,
-    car_turntable_rects,
+    HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, SetupOverlayState,
+    UiLocaleLabels, car_turntable_rects,
 };
 use crate::live_world::{LiveWorldRenderer, contains_ascii_ci};
 use crate::mirror::{
@@ -391,6 +391,7 @@ pub struct Renderer {
     hud_state: Option<HudState>,
     menu_state: Option<MenuOverlayState>,
     loading_state: Option<LoadingOverlayState>,
+    setup_state: Option<SetupOverlayState>,
 }
 
 impl Renderer {
@@ -1153,6 +1154,7 @@ impl Renderer {
             hud_state: None,
             menu_state: None,
             loading_state: None,
+            setup_state: None,
         })
     }
 
@@ -1251,6 +1253,7 @@ impl Renderer {
         self.hud_state = None;
         self.menu_state = None;
         self.loading_state = None;
+        self.setup_state = None;
 
         self.effects_renderer.reset_for_scene(
             scene.atmosphere.weather_kind.is_snow(),
@@ -1506,6 +1509,11 @@ impl Renderer {
     /// Sets or clears the full-screen async loading progress overlay.
     pub fn set_loading(&mut self, loading: Option<LoadingOverlayState>) {
         self.loading_state = loading;
+    }
+
+    /// Sets or clears the full-screen Game-Folder Setup & Asset Validation overlay.
+    pub fn set_setup(&mut self, setup: Option<SetupOverlayState>) {
+        self.setup_state = setup;
     }
 
     /// Uploads an isolated preview car onto the Launcher/Garage 3D studio turntable without
@@ -2168,17 +2176,17 @@ impl Renderer {
         height: u32,
         camera: &Camera,
     ) {
-        // Fast path during full-screen async loading: clear directly to dark slate and render the
-        // SDF loading progress card without burning shadow-map, 4× MSAA 3D, or bloom GPU passes.
-        if let Some(loading) = self.loading_state.as_ref() {
+        // Fast path during full-screen async loading or desktop Game-Folder Setup: clear directly
+        // to dark slate and render the SDF overlay card without burning shadow/MSAA 3D/bloom passes.
+        if self.loading_state.is_some() || self.setup_state.is_some() {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("rbr_loading_encoder"),
+                    label: Some("rbr_fullscreen_overlay_encoder"),
                 });
             {
                 let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("rbr_loading_clear"),
+                    label: Some("rbr_fullscreen_overlay_clear"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: target_view,
                         resolve_target: None,
@@ -2205,7 +2213,8 @@ impl Renderer {
                 (width, height),
                 None,
                 None,
-                Some(loading),
+                self.loading_state.as_ref(),
+                self.setup_state.as_ref(),
             );
             self.last_frame_stats = FrameRenderStats::default();
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -3834,7 +3843,11 @@ impl Renderer {
             None
         };
 
-        if self.hud_state.is_some() || self.menu_state.is_some() || self.loading_state.is_some() {
+        if self.hud_state.is_some()
+            || self.menu_state.is_some()
+            || self.loading_state.is_some()
+            || self.setup_state.is_some()
+        {
             self.hud_renderer.render(
                 &self.device,
                 &self.queue,
@@ -3844,6 +3857,7 @@ impl Renderer {
                 self.hud_state.as_ref(),
                 self.menu_state.as_ref(),
                 self.loading_state.as_ref(),
+                self.setup_state.as_ref(),
             );
         } else {
             self.hud_renderer.clear_last_quad_count();
