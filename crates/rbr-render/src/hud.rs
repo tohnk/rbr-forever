@@ -568,6 +568,30 @@ pub struct HudState {
     pub banner: Option<HudBannerDisplay>,
 }
 
+/// Full-screen async stage/car/replay loading progress overlay rendered on top of the swapchain
+/// while a background worker thread decodes geometry, textures, physics, or replay streams.
+#[derive(Debug, Clone)]
+pub struct LoadingOverlayState {
+    /// Mode badge (e.g. `"SINGLE STAGE"`, `"RALLY CHAMPIONSHIP"`, `"REPLAY THEATER"`).
+    pub mode_label: String,
+    /// Human-readable stage title (e.g. `"HARWOOD FOREST"`).
+    pub stage_name: String,
+    /// Human-readable car name (e.g. `"SUBARU IMPREZA WRC 2003"`).
+    pub car_name: String,
+    /// Condition / weather pill (e.g. `"DRY"`, `"WET"`, `"GRAVEL | DRY"`).
+    pub condition_label: String,
+    /// Live active step description (e.g. `"LOADING STAGE TEXTURES (42/118)"`).
+    pub phase_label: String,
+    /// Monotonic progress fraction in `0.0..=1.0`.
+    pub progress_01: f32,
+    /// Elapsed wall-clock seconds since load start (drives animated bar sweep & timer).
+    pub elapsed_s: f32,
+    /// Whether `[ESC] CANCEL` is currently permitted.
+    pub cancellable: bool,
+    /// Concise footer hint / rally tip.
+    pub tip_text: String,
+}
+
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct HudVertex {
@@ -850,6 +874,7 @@ impl HudRenderer {
         viewport: (u32, u32),
         hud: Option<&HudState>,
         menu: Option<&MenuOverlayState>,
+        loading: Option<&LoadingOverlayState>,
     ) {
         self.vertices.clear();
         self.indices.clear();
@@ -866,9 +891,10 @@ impl HudRenderer {
             inds: &mut self.indices,
         };
 
-        // When the full-screen launcher menu is active, suppress underlying stage HUD quads so
-        // stale driving overlays never bleed behind the menu or waste quad budget.
-        if let Some(menu) = menu {
+        // Full-screen async loading overlay takes top priority, suppressing underlying menu/HUD.
+        if let Some(loading) = loading {
+            draw_loading_overlay(&mut b, loading, sw, sh, s);
+        } else if let Some(menu) = menu {
             draw_launcher_menu(&mut b, menu, sw, sh, s);
         } else if let Some(hud) = hud {
             if hud.dash_mode != HudDashMode::Off {
@@ -3137,6 +3163,271 @@ fn scroll_window_start(selected: usize, total: usize, visible: usize) -> usize {
     }
     let half = visible / 2;
     selected.saturating_sub(half).min(total - visible)
+}
+
+/// Renders the full-screen rally stage/car loading progress screen with animated sweep bar,
+/// milestone indicators, live phase text, elapsed timer, and optional `[ESC] CANCEL` pill.
+fn draw_loading_overlay(
+    b: &mut HudBatch<'_>,
+    loading: &LoadingOverlayState,
+    sw: f32,
+    sh: f32,
+    s: f32,
+) {
+    // Full-screen deep motorsport charcoal-navy backdrop.
+    b.rect(0.0, 0.0, sw, sh, srgb(8, 12, 20, 0.98));
+    // Subtle top rally crimson header stripe & bottom rail.
+    b.rect(0.0, 0.0, sw, 5.0 * s, srgb(224, 48, 34, 0.98));
+    b.rect(0.0, sh - 3.0 * s, sw, 3.0 * s, srgb(245, 166, 35, 0.55));
+
+    let card_w = (760.0 * s).min((sw - 40.0 * s).max(260.0 * s));
+    let card_h = (284.0 * s).min((sh - 40.0 * s).max(200.0 * s));
+    let cx = (sw - card_w) * 0.5;
+    let cy = (sh - card_h) * 0.5;
+    let pad = 26.0 * s;
+    let inner_w = (card_w - 2.0 * pad).max(40.0 * s);
+
+    // Card frame with rally-red left accent bar and subtle bevel outline.
+    b.rect(cx, cy, card_w, card_h, srgb(14, 20, 32, 0.96));
+    b.rect(cx, cy, 5.0 * s, card_h, srgb(228, 52, 36, 0.98));
+    b.rect_outline(cx, cy, card_w, card_h, 1.5 * s, srgb(255, 255, 255, 0.16));
+
+    // Top row: mode badge (left), condition badge (middle-right), elapsed timer (far right).
+    let header_y = cy + 20.0 * s;
+    let mode_txt = if loading.mode_label.trim().is_empty() {
+        "LOADING STAGE"
+    } else {
+        loading.mode_label.as_str()
+    };
+    let badge_scale = 1.25 * s;
+    let mode_trunc = truncate_hud_text_to_width(mode_txt, badge_scale, inner_w * 0.45);
+    let mode_w = b.text_width(&mode_trunc, badge_scale) + 16.0 * s;
+    let badge_h = 22.0 * s;
+    b.rect(cx + pad, header_y, mode_w, badge_h, srgb(224, 52, 36, 0.96));
+    b.text_bold(
+        cx + pad + 8.0 * s,
+        header_y + (badge_h - HUD_FONT_CAP_UNIT * hud_effective_text_scale(badge_scale)) * 0.5,
+        &mode_trunc,
+        badge_scale,
+        srgb(255, 255, 255, 1.0),
+    );
+
+    let elapsed = finite_clamp(loading.elapsed_s, 0.0, 9999.0, 0.0);
+    let mins = (elapsed / 60.0).floor() as u32;
+    let secs = elapsed - (mins as f32) * 60.0;
+    let elapsed_txt = format!("{mins:02}:{secs:04.1}");
+    let timer_scale = 1.35 * s;
+    let timer_w = b.text_width(&elapsed_txt, timer_scale);
+    let timer_x = cx + card_w - pad - timer_w;
+    b.text_bold(
+        timer_x,
+        header_y + (badge_h - HUD_FONT_CAP_UNIT * hud_effective_text_scale(timer_scale)) * 0.5,
+        &elapsed_txt,
+        timer_scale,
+        srgb(186, 200, 220, 0.94),
+    );
+
+    if !loading.condition_label.trim().is_empty() {
+        let cond_avail = (timer_x - (cx + pad + mode_w + 18.0 * s) - 16.0 * s).max(0.0);
+        let cond_scale = 1.15 * s;
+        let cond_trunc = truncate_hud_text_to_width(
+            loading.condition_label.trim(),
+            cond_scale,
+            (cond_avail - 14.0 * s).max(0.0),
+        );
+        if !cond_trunc.is_empty() {
+            let cw = b.text_width(&cond_trunc, cond_scale) + 14.0 * s;
+            let cond_x = timer_x - cw - 12.0 * s;
+            b.rect(cond_x, header_y, cw, badge_h, srgb(28, 44, 68, 0.94));
+            b.rect_outline(cond_x, header_y, cw, badge_h, 1.0 * s, srgb(92, 178, 245, 0.45));
+            b.text_bold(
+                cond_x + 7.0 * s,
+                header_y
+                    + (badge_h - HUD_FONT_CAP_UNIT * hud_effective_text_scale(cond_scale)) * 0.5,
+                &cond_trunc,
+                cond_scale,
+                srgb(142, 214, 255, 0.98),
+            );
+        }
+    }
+
+    // Stage headline + car subheading.
+    let title_y = cy + 60.0 * s;
+    let title_scale = 2.55 * s;
+    let stage_title = if loading.stage_name.trim().is_empty() {
+        "PREPARING STAGE"
+    } else {
+        loading.stage_name.as_str()
+    };
+    let stage_trunc = truncate_hud_text_to_width(stage_title, title_scale, inner_w);
+    b.text_shadow_bold(cx + pad, title_y, &stage_trunc, title_scale, srgb(250, 252, 255, 1.0));
+
+    let car_y = cy + 94.0 * s;
+    let car_scale = 1.48 * s;
+    let car_line = if loading.car_name.trim().is_empty() {
+        "RALLY STAGE SESSION".to_string()
+    } else {
+        format!("VEHICLE: {}", loading.car_name.trim())
+    };
+    let car_trunc = truncate_hud_text_to_width(&car_line, car_scale, inner_w);
+    b.text(cx + pad, car_y, &car_trunc, car_scale, srgb(138, 206, 255, 0.96));
+
+    // Divider line.
+    let div_y = cy + 122.0 * s;
+    b.rect(cx + pad, div_y, inner_w, 1.0 * s, srgb(255, 255, 255, 0.12));
+
+    // Phase label + tabular percentage readout.
+    let prog = finite_clamp(loading.progress_01, 0.0, 1.0, 0.0);
+    let pct_txt = format!("{:3.0}%", (prog * 100.0).round());
+    let pct_scale = 1.75 * s;
+    let pct_w = b.text_width(&pct_txt, pct_scale);
+    let phase_y = cy + 138.0 * s;
+    let phase_scale = 1.38 * s;
+    let phase_max_w = (inner_w - pct_w - 16.0 * s).max(24.0 * s);
+    let phase_str = if loading.phase_label.trim().is_empty() {
+        "LOADING ASSETS..."
+    } else {
+        loading.phase_label.as_str()
+    };
+    let phase_trunc = truncate_hud_text_to_width(phase_str, phase_scale, phase_max_w);
+    b.text_bold(cx + pad, phase_y + 2.0 * s, &phase_trunc, phase_scale, srgb(235, 242, 252, 0.96));
+    b.text_bold(
+        cx + card_w - pad - pct_w,
+        phase_y,
+        &pct_txt,
+        pct_scale,
+        srgb(255, 212, 92, 1.0),
+    );
+
+    // Wide animated progress bar with smooth rally-amber fill + travelling specular shimmer.
+    let bar_x = cx + pad;
+    let bar_y = cy + 164.0 * s;
+    let bar_w = inner_w;
+    let bar_h = 18.0 * s;
+    b.rect(bar_x, bar_y, bar_w, bar_h, srgb(8, 12, 20, 0.94));
+    b.rect_outline(bar_x, bar_y, bar_w, bar_h, 1.2 * s, srgb(255, 255, 255, 0.22));
+
+    let fill_w = (bar_w - 4.0 * s) * prog;
+    if fill_w > 0.5 {
+        b.rect(
+            bar_x + 2.0 * s,
+            bar_y + 2.0 * s,
+            fill_w,
+            bar_h - 4.0 * s,
+            srgb(242, 146, 26, 0.98),
+        );
+        // Top highlight strip for depth.
+        b.rect(
+            bar_x + 2.0 * s,
+            bar_y + 2.0 * s,
+            fill_w,
+            (bar_h - 4.0 * s) * 0.32,
+            srgb(255, 224, 130, 0.52),
+        );
+    }
+    // Travelling activity pulse across the track (shows smooth 60 FPS liveness during big archive reads).
+    let pulse_w = (bar_w * 0.14).max(28.0 * s);
+    let cycle = (elapsed * 0.65).fract();
+    let pulse_x = bar_x + 2.0 * s + cycle * (bar_w - 4.0 * s + pulse_w) - pulse_w;
+    let vis_l = pulse_x.max(bar_x + 2.0 * s);
+    let vis_r = (pulse_x + pulse_w).min(bar_x + bar_w - 2.0 * s);
+    if vis_r > vis_l {
+        b.rect(
+            vis_l,
+            bar_y + 2.0 * s,
+            vis_r - vis_l,
+            bar_h - 4.0 * s,
+            srgb(255, 246, 210, 0.22),
+        );
+    }
+
+    // 4 milestone stage pills below the bar (`STAGE`, `PHYSICS`, `VEHICLE`, `GPU & AUDIO`).
+    let steps = [
+        ("1. STAGE", 0.44f32),
+        ("2. PHYSICS", 0.66),
+        ("3. VEHICLE", 0.86),
+        ("4. GPU & AUDIO", 0.95),
+    ];
+    let step_y = cy + 194.0 * s;
+    let step_gap = 10.0 * s;
+    let step_w = (inner_w - step_gap * 3.0) / 4.0;
+    let step_h = 22.0 * s;
+    let step_scale = 1.05 * s;
+    for (idx, (lbl, done_at)) in steps.iter().enumerate() {
+        let sx = bar_x + idx as f32 * (step_w + step_gap);
+        let prev_at = if idx == 0 { 0.0 } else { steps[idx - 1].1 };
+        let is_done = prog >= *done_at;
+        let is_active = !is_done && prog >= prev_at;
+        let (bg, border, fg) = if is_done {
+            (
+                srgb(26, 68, 42, 0.92),
+                srgb(74, 218, 118, 0.85),
+                srgb(172, 248, 192, 0.98),
+            )
+        } else if is_active {
+            (
+                srgb(58, 44, 18, 0.94),
+                srgb(248, 186, 48, 0.95),
+                srgb(255, 232, 148, 1.0),
+            )
+        } else {
+            (
+                srgb(18, 24, 36, 0.86),
+                srgb(255, 255, 255, 0.12),
+                srgb(122, 138, 158, 0.82),
+            )
+        };
+        b.rect(sx, step_y, step_w, step_h, bg);
+        b.rect_outline(sx, step_y, step_w, step_h, 1.0 * s, border);
+        let st_trunc = truncate_hud_text_to_width(lbl, step_scale, (step_w - 10.0 * s).max(10.0 * s));
+        let tw = b.text_width(&st_trunc, step_scale);
+        b.text_bold(
+            sx + (step_w - tw) * 0.5,
+            step_y + (step_h - HUD_FONT_CAP_UNIT * hud_effective_text_scale(step_scale)) * 0.5,
+            &st_trunc,
+            step_scale,
+            fg,
+        );
+    }
+
+    // Bottom footer row inside card: rally tip (left) + `[ESC] CANCEL` pill (right, if cancellable).
+    let foot_y = cy + card_h - 38.0 * s;
+    b.rect(cx + pad, foot_y - 10.0 * s, inner_w, 1.0 * s, srgb(255, 255, 255, 0.10));
+
+    let mut tip_max_w = inner_w;
+    if loading.cancellable {
+        let cancel_txt = "[ESC] CANCEL";
+        let cancel_scale = 1.15 * s;
+        let cw = b.text_width(cancel_txt, cancel_scale) + 16.0 * s;
+        let ch = 22.0 * s;
+        let cancel_x = cx + card_w - pad - cw;
+        let cancel_y = foot_y - 3.0 * s;
+        b.rect(cancel_x, cancel_y, cw, ch, srgb(44, 24, 28, 0.94));
+        b.rect_outline(cancel_x, cancel_y, cw, ch, 1.0 * s, srgb(232, 74, 62, 0.85));
+        b.text_bold(
+            cancel_x + 8.0 * s,
+            cancel_y + (ch - HUD_FONT_CAP_UNIT * hud_effective_text_scale(cancel_scale)) * 0.5,
+            cancel_txt,
+            cancel_scale,
+            srgb(255, 198, 192, 0.98),
+        );
+        tip_max_w = (cancel_x - (cx + pad) - 14.0 * s).max(20.0 * s);
+    }
+
+    let tip = if loading.tip_text.trim().is_empty() {
+        "TIP: PRESS [TAB] FOR LAUNCHER/GARAGE, [C] TO CYCLE CAMERAS, [H] TO TOGGLE DIGIDASH"
+    } else {
+        loading.tip_text.as_str()
+    };
+    let tip_scale = 1.12 * s;
+    let tip_trunc = truncate_hud_text_to_width(tip, tip_scale, tip_max_w);
+    b.text(
+        cx + pad,
+        foot_y + 2.0 * s,
+        &tip_trunc,
+        tip_scale,
+        srgb(165, 182, 204, 0.92),
+    );
 }
 
 #[cfg(test)]

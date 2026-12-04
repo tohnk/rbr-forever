@@ -21,14 +21,16 @@ use std::fmt;
 use std::path::Path;
 
 pub use camera::{Camera, CameraPreset, FrustumPlanes, NEAR_PLANE};
-pub use car_loader::{CarLoadOptions, TyreKind, load_car_into_scene};
+pub use car_loader::{
+    CarLoadOptions, TyreKind, load_car_into_scene, load_car_into_scene_with_progress,
+};
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{
     HudBannerDisplay, HudBannerKind, HudDashMode, HudNoteDirection, HudNoteSeverity,
-    HudPacenoteDisplay, HudState, HudWarnings, MenuCarItem, MenuDetailLine, MenuFocusPane,
-    MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
-    PauseMenuOverlay, PostStageResultsOverlay, format_off_track_cfh_prompt, menu_hit_test,
-    pause_menu_hit_test,
+    HudPacenoteDisplay, HudState, HudWarnings, LoadingOverlayState, MenuCarItem, MenuDetailLine,
+    MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
+    MenuTone, PauseMenuOverlay, PostStageResultsOverlay, format_off_track_cfh_prompt,
+    menu_hit_test, pause_menu_hit_test,
 };
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
 pub use hud_icons::{
@@ -47,7 +49,7 @@ pub use scene::{
     CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuVertex,
     RenderLayer, SceneData, StageStartPose, StartClockDisplayState, VehicleLightState,
 };
-pub use stage_loader::{StageLoadOptions, load_stage};
+pub use stage_loader::{StageLoadOptions, load_stage, load_stage_with_progress};
 pub use windscreen::WindscreenOverlayInput;
 
 /// Unified error type for `rbr-render`.
@@ -57,6 +59,7 @@ pub enum RenderError {
     Io(std::io::Error),
     Gpu(String),
     Png(String),
+    Cancelled,
 }
 
 impl fmt::Display for RenderError {
@@ -66,6 +69,7 @@ impl fmt::Display for RenderError {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Gpu(msg) => write!(f, "GPU error: {msg}"),
             Self::Png(msg) => write!(f, "PNG encode error: {msg}"),
+            Self::Cancelled => write!(f, "load cancelled"),
         }
     }
 }

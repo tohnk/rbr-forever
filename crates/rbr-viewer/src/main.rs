@@ -19,7 +19,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
@@ -61,11 +62,11 @@ use rbr_render::{
     Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DriverAnimInput,
     DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudDashMode,
     HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink,
-    HudPacenoteModifiers, HudState, HudWarnings, MenuTab,
-    PauseMenuOverlay, PostStageResultsOverlay, Renderer, RendererConfig, SceneData,
-    StageLoadOptions, StartClockDisplayState, TyreKind, VehicleLightState, WheelEffectInput,
-    WindscreenOverlayInput, adapter_supports_hdr_msaa_4x, load_car_into_scene, load_stage, pause_menu_hit_test, save_png,
-    spawn_stage_start_marshals,
+    HudPacenoteModifiers, HudState, HudWarnings, LoadingOverlayState, MenuTab, PauseMenuOverlay,
+    PostStageResultsOverlay, RenderError, Renderer, RendererConfig, SceneData, StageLoadOptions,
+    StartClockDisplayState, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
+    adapter_supports_hdr_msaa_4x, load_car_into_scene, load_car_into_scene_with_progress,
+    load_stage_with_progress, pause_menu_hit_test, save_png, spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -428,14 +429,61 @@ fn usage() -> String {
         .to_string()
 }
 
-struct DrivingRig {
+/// Pure `Send` audio initialization parameters built on the async loader thread so `cpal::Stream`
+/// inside [`AudioEngine`] is always instantiated safely on the main UI thread during commit.
+#[derive(Debug, Clone)]
+struct DeferredStageAudioSpec {
+    game_root: PathBuf,
+    car_slot: Option<usize>,
+    car_name: String,
+    headless: bool,
+    stage_music_slot: u32,
+    music_seed: u32,
+    initial_gear_idx: i32,
+    pause_initially: bool,
+    rain_lvl: f32,
+    wind_lvl: f32,
+    crowd_lvl: f32,
+    log_init: bool,
+}
+
+impl DeferredStageAudioSpec {
+    fn instantiate(self) -> AudioEngine {
+        let mut eng = AudioEngine::new_with_stage_options(
+            &self.game_root,
+            self.car_slot,
+            &self.car_name,
+            self.headless,
+            self.stage_music_slot,
+            self.music_seed,
+        );
+        if self.pause_initially {
+            eng.set_vehicle_paused(true);
+        }
+        eng.reset_stage_audio_with_gear(self.initial_gear_idx);
+        eng.set_environment_audio(self.rain_lvl, self.wind_lvl, self.crowd_lvl);
+        if self.log_init {
+            eprintln!(
+                "Audio initialized: eng={} ({} Hz, live={}), slot={:?}, fmod_bank={:?}",
+                eng.engine_bank_label,
+                eng.sample_rate,
+                eng.output_active,
+                self.car_slot,
+                eng.fmod_bank.as_ref().map(|b| (&b.bank_name, b.total_samples)),
+            );
+        }
+        eng
+    }
+}
+
+struct DrivingRig<A = Option<AudioEngine>> {
     stage_spec: String,
     car_sgc: String,
     launching_profile_name: String,
     stage_collision: StageCollision,
     sim: VehicleSim,
     session: StageSession,
-    audio: Option<AudioEngine>,
+    audio: A,
     telemetry: Option<UdpTelemetryBroadcaster>,
     recorder: ReplayRecorder,
     record_out_path: Option<PathBuf>,
@@ -468,14 +516,60 @@ struct DrivingRig {
     pacenote_catalog_reloads: usize,
 }
 
-struct ReplayRig {
+type PreparedDrivingRig = DrivingRig<Option<DeferredStageAudioSpec>>;
+
+impl<A> DrivingRig<A> {
+    fn map_audio<B>(self, f: impl FnOnce(A) -> B) -> DrivingRig<B> {
+        DrivingRig {
+            stage_spec: self.stage_spec,
+            car_sgc: self.car_sgc,
+            launching_profile_name: self.launching_profile_name,
+            stage_collision: self.stage_collision,
+            sim: self.sim,
+            session: self.session,
+            audio: f(self.audio),
+            telemetry: self.telemetry,
+            recorder: self.recorder,
+            record_out_path: self.record_out_path,
+            ghost: self.ghost,
+            pb_submitted: self.pb_submitted,
+            run_attempt_token: self.run_attempt_token,
+            driveline_phys: self.driveline_phys,
+            tv_cam: self.tv_cam,
+            auto_shift: self.auto_shift,
+            manual_clutch: self.manual_clutch,
+            dash_mode: self.dash_mode,
+            virtual_mirror_enabled: self.virtual_mirror_enabled,
+            digidash_layout: self.digidash_layout,
+            minidash_layout: self.minidash_layout,
+            prev_gear_idx: self.prev_gear_idx,
+            gear_shift_timer_s: self.gear_shift_timer_s,
+            audio_muted: self.audio_muted,
+            input_label: self.input_label,
+            last_inputs: self.last_inputs,
+            cam_mode: self.cam_mode,
+            smooth_cam_eye: self.smooth_cam_eye,
+            smooth_cam_target: self.smooth_cam_target,
+            weather_preset: self.weather_preset,
+            night_dusk: self.night_dusk,
+            headlights_auto_night: self.headlights_auto_night,
+            headlights_auto_weather: self.headlights_auto_weather,
+            prev_detached_panels: self.prev_detached_panels,
+            spectator_reset_cooldown_s: self.spectator_reset_cooldown_s,
+            active_pacenote_voice: self.active_pacenote_voice,
+            pacenote_catalog_reloads: self.pacenote_catalog_reloads,
+        }
+    }
+}
+
+struct ReplayRig<A = Option<AudioEngine>> {
     stage_name: String,
     player: ReplayPlayer,
     driveline: DrivelineTrack,
     tv_driveline_proj: Option<DrivelineProjection>,
     tv_driveline_cursor: ReplayDrivelineCursor,
     tv_cam: TracksideTvCameraController,
-    audio: Option<AudioEngine>,
+    audio: A,
     surface_db: SurfaceDatabase,
     prev_replay_time_s: f32,
     prev_replay_pos_r: Option<Vec3>,
@@ -494,6 +588,180 @@ struct ReplayRig {
     weather_preset: TrackWeatherPreset,
     night_dusk: f32,
     headlights_on: bool,
+}
+
+type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
+
+impl<A> ReplayRig<A> {
+    fn map_audio<B>(self, f: impl FnOnce(A) -> B) -> ReplayRig<B> {
+        ReplayRig {
+            stage_name: self.stage_name,
+            player: self.player,
+            driveline: self.driveline,
+            tv_driveline_proj: self.tv_driveline_proj,
+            tv_driveline_cursor: self.tv_driveline_cursor,
+            tv_cam: self.tv_cam,
+            audio: f(self.audio),
+            surface_db: self.surface_db,
+            prev_replay_time_s: self.prev_replay_time_s,
+            prev_replay_pos_r: self.prev_replay_pos_r,
+            prev_replay_wheel_spin: self.prev_replay_wheel_spin,
+            prev_replay_gear: self.prev_replay_gear,
+            gear_shift_timer_s: self.gear_shift_timer_s,
+            replay_just_seeked: self.replay_just_seeked,
+            show_hud: self.show_hud,
+            virtual_mirror_enabled: self.virtual_mirror_enabled,
+            digidash_layout: self.digidash_layout,
+            minidash_layout: self.minidash_layout,
+            audio_muted: self.audio_muted,
+            cam_mode: self.cam_mode,
+            smooth_cam_eye: self.smooth_cam_eye,
+            smooth_cam_target: self.smooth_cam_target,
+            weather_preset: self.weather_preset,
+            night_dusk: self.night_dusk,
+            headlights_on: self.headlights_on,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum AsyncLoadError {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<RenderError> for AsyncLoadError {
+    fn from(err: RenderError) -> Self {
+        match err {
+            RenderError::Cancelled => Self::Cancelled,
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+impl From<Box<dyn std::error::Error>> for AsyncLoadError {
+    fn from(err: Box<dyn std::error::Error>) -> Self {
+        Self::Failed(err.to_string())
+    }
+}
+
+impl std::fmt::Display for AsyncLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "load cancelled"),
+            Self::Failed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+enum AsyncLoadPayload {
+    Drive {
+        scene: Box<SceneData>,
+        rig: Option<Box<PreparedDrivingRig>>,
+        from_menu_launch: bool,
+    },
+    Replay {
+        scene: Box<SceneData>,
+        replay_rig: Box<PreparedReplayRig>,
+        initial_title: String,
+    },
+}
+
+struct LoadProgressShared {
+    progress_01: f32,
+    phase_label: String,
+}
+
+impl LoadProgressShared {
+    fn update(&mut self, frac: f32, label: &str) {
+        if frac.is_finite() {
+            self.progress_01 = self.progress_01.max(frac.clamp(0.0, 1.0));
+        }
+        if !label.is_empty() {
+            self.phase_label.clear();
+            self.phase_label.push_str(label);
+        }
+    }
+}
+
+enum AsyncLoadStage {
+    Running {
+        rx: mpsc::Receiver<Result<AsyncLoadPayload, AsyncLoadError>>,
+    },
+    PendingFinalize {
+        payload: Box<AsyncLoadPayload>,
+        painted_finalize_frame: bool,
+    },
+}
+
+struct ActiveAsyncLoad {
+    mode_label: String,
+    stage_name: String,
+    car_name: String,
+    condition_label: String,
+    tip_text: String,
+    started_at: Instant,
+    cancellable: bool,
+    from_menu_launch: bool,
+    is_drive_launch: bool,
+    failure_prefix: &'static str,
+    progress: Arc<Mutex<LoadProgressShared>>,
+    cancel: Arc<AtomicBool>,
+    stage: AsyncLoadStage,
+}
+
+impl ActiveAsyncLoad {
+    fn to_overlay_state(&self) -> LoadingOverlayState {
+        let (progress_01, phase_label) = self
+            .progress
+            .lock()
+            .map_or((0.0, "LOADING ASSETS...".to_string()), |g| {
+                (g.progress_01, g.phase_label.clone())
+            });
+        LoadingOverlayState {
+            mode_label: self.mode_label.clone(),
+            stage_name: self.stage_name.clone(),
+            car_name: self.car_name.clone(),
+            condition_label: self.condition_label.clone(),
+            phase_label,
+            progress_01,
+            elapsed_s: self.started_at.elapsed().as_secs_f32(),
+            cancellable: self.cancellable,
+            tip_text: self.tip_text.clone(),
+        }
+    }
+}
+
+const LOADING_TIPS: [&str; 6] = [
+    "PRESS [C] TO CYCLE CHASE, BONNET, BUMPER, COCKPIT & TRACKSIDE TV CAMERAS",
+    "PRESS [TAB] TO OPEN THE LAUNCHER, GARAGE SETUP, CONTROLS & REPLAY THEATER",
+    "PRESS [F] FOR CALL FOR HELP IF YOU GO OFF TRACK, OR [R] FOR A FULL STAGE RESTART",
+    "PRESS [T] TO CYCLE DAYLIGHT, DUSK & NIGHT HEADLIGHT LIGHTING ON ANY STAGE",
+    "PRESS [H] TO SWITCH BETWEEN FULL WRC DIGIDASH, COMPACT MINIDASH & CLEAN HUD",
+    "NGP 7.5 PHYSICS RUNS AT 300 HZ WITH FULL TYRE THERMAL, WEAR & ACTIVE DIFF SIMULATION",
+];
+
+fn pick_loading_tip(seed_text: &str) -> String {
+    let mut hash = 2166136261u32;
+    for b in seed_text.bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(16777619);
+    }
+    LOADING_TIPS[(hash as usize) % LOADING_TIPS.len()].to_string()
+}
+
+fn friendly_stage_display_name(stage_spec: &str) -> String {
+    let tail = stage_spec.rsplit('/').next().unwrap_or(stage_spec);
+    tail.replace('_', " ").to_ascii_uppercase()
+}
+
+fn friendly_car_display_name(car_spec: &str) -> String {
+    Path::new(car_spec)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(car_spec)
+        .replace('_', " ")
+        .to_ascii_uppercase()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,23 +980,37 @@ fn resolve_car_slot_from_cars_ini(game_root: &Path, car_sgc: &str) -> Option<usi
     None
 }
 
-type BuiltDrivingRig = (DrivingRig, TyreKind, Option<(String, TyreKind)>);
+type BuiltPreparedDrivingRig = (PreparedDrivingRig, TyreKind, Option<(String, TyreKind)>);
 
-fn build_driving_rig(
+#[allow(clippy::too_many_arguments)]
+fn build_driving_rig_prepared(
     cli: &CliArgs,
     stage_stem: &str,
     car_sgc: &str,
     start_pos_render: Vec3,
     start_fwd_render: Vec3,
     pacenote_opts: Option<(&str, &str, f32)>,
-) -> Result<BuiltDrivingRig, Box<dyn std::error::Error>> {
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<BuiltPreparedDrivingRig, AsyncLoadError> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
+    progress(0.46, "LOADING STAGE COLLISION & SURFACES");
     let canonical_car_sgc = normalize_car_spec(&cli.game_root, car_sgc);
     let car_sgc = canonical_car_sgc.as_str();
     let stage_base = resolve_stage_base(&cli.game_root, stage_stem);
-    let vfs = RbrVfs::open_game_root(&cli.game_root)?;
-    let surfaces = SurfaceDatabase::load_from_vfs(&vfs)?;
+    let vfs = RbrVfs::open_game_root(&cli.game_root)
+        .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs)
+        .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
     let mut stage_collision =
-        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.clone())?;
+        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.clone())
+            .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
     if let Some(wet_override) = cli.wet_water_override {
         stage_collision.set_wet_weather_active(wet_override);
     }
@@ -736,11 +1018,15 @@ fn build_driving_rig(
     let tyre_kind = cli.tyre.unwrap_or_else(|| stage_surface_to_tyre(dominant));
     let physics_surface = cli.tyre.map_or(dominant, tyre_kind_to_stage_surface);
 
+    progress(0.55, "CONFIGURING NGP 7.5 VEHICLE PHYSICS");
     let (pack_name, pack_source) =
-        resolve_physics_for_car(&cli.game_root, Some(car_sgc), cli.physics.as_deref())?;
-    let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, physics_surface)?;
+        resolve_physics_for_car(&cli.game_root, Some(car_sgc), cli.physics.as_deref())
+            .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+    let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, physics_surface)
+        .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
     if let Some(setup_path) = &cli.setup_path {
-        let setup_doc = CarSetupDoc::load_from_file(setup_path)?;
+        let setup_doc = CarSetupDoc::load_from_file(setup_path)
+            .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
         car_cfg.apply_setup(&setup_doc);
         eprintln!(
             "Applied car setup '{}' (brake bias {:.1}% F, front spring {:.0} N/m)",
@@ -761,7 +1047,11 @@ fn build_driving_rig(
         start_pos_phys,
         start_fwd_phys,
     );
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
 
+    progress(0.61, "LOADING DRIVELINE & CO-DRIVER PACENOTES");
     let mut session = if let Some((voice, style, lead_s)) = pacenote_opts {
         StageSession::load_for_stage_with_pacenotes(
             &cli.game_root,
@@ -797,28 +1087,20 @@ fn build_driving_rig(
     let audio = if cli.no_audio && cli.drive_test_secs.is_none() {
         None
     } else {
-        let mut eng = AudioEngine::new_with_stage_options(
-            &cli.game_root,
+        Some(DeferredStageAudioSpec {
+            game_root: cli.game_root.clone(),
             car_slot,
-            &sim.config.name,
-            headless_audio,
+            car_name: sim.config.name.clone(),
+            headless: headless_audio,
             stage_music_slot,
-            stage_music_slot.wrapping_mul(29).wrapping_add(13),
-        );
-        // Pause live playback during blocking stage/car/GPU load & `--menu` startup, and align the
-        // mixer gear baseline to `sim.state.gear_idx` so frame 1 never fires a phantom `1->2` clunk.
-        if cli.drive_test_secs.is_none() {
-            eng.set_vehicle_paused(true);
-        }
-        eng.reset_stage_audio_with_gear(sim.state.gear_idx as i32);
-        eprintln!(
-            "Audio initialized: eng={} ({} Hz, live={}), slot={car_slot:?}, fmod_bank={:?}",
-            eng.engine_bank_label,
-            eng.sample_rate,
-            eng.output_active,
-            eng.fmod_bank.as_ref().map(|b| (&b.bank_name, b.total_samples)),
-        );
-        Some(eng)
+            music_seed: stage_music_slot.wrapping_mul(29).wrapping_add(13),
+            initial_gear_idx: sim.state.gear_idx as i32,
+            pause_initially: cli.drive_test_secs.is_none(),
+            rain_lvl: 0.0,
+            wind_lvl: 0.25,
+            crowd_lvl: 0.55,
+            log_init: true,
+        })
     };
 
     let telemetry = match cli.telemetry_udp {
@@ -1321,26 +1603,60 @@ fn resimulate_rpl_to_recording(
     }
 }
 
-fn build_replay_scene_and_rig(
+fn build_replay_scene_and_rig_prepared(
     cli: &CliArgs,
     replay_path: &Path,
-) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<(SceneData, PreparedReplayRig), AsyncLoadError> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
     let label = replay_path.display().to_string();
     let is_rpl = replay_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
     let (rec, resolved_condition) = if is_rpl {
+        progress(0.05, "PARSING RETAIL .RPL REPLAY");
         let rpl = load_rpl_file_or_rbz(&cli.game_root, replay_path)?;
+        if is_cancelled() {
+            return Err(AsyncLoadError::Cancelled);
+        }
         let cond = resolve_rpl_condition(cli, &rpl).to_string();
-        (resimulate_rpl_to_recording(cli, &rpl, &label)?, cond)
+        progress(0.12, "SIMULATING 300 HZ DETERMINISTIC .RPL");
+        let rec = resimulate_rpl_to_recording(cli, &rpl, &label)?;
+        if is_cancelled() {
+            return Err(AsyncLoadError::Cancelled);
+        }
+        (rec, cond)
     } else {
+        progress(0.08, "READING REPLAY RECORDING");
         (
-            ReplayRecording::load_any_from_file(replay_path)?,
+            ReplayRecording::load_any_from_file(replay_path)
+                .map_err(|e| AsyncLoadError::Failed(e.to_string()))?,
             cli.condition.clone(),
         )
     };
-    build_replay_scene_from_recording(cli, rec, &label, &resolved_condition)
+    build_replay_scene_from_recording_prepared(
+        cli,
+        rec,
+        &label,
+        &resolved_condition,
+        &mut |p, msg| progress(0.24 + p * 0.70, msg),
+        cancel,
+    )
+}
+
+fn build_replay_scene_and_rig(
+    cli: &CliArgs,
+    replay_path: &Path,
+) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
+    let (scene, prep) = build_replay_scene_and_rig_prepared(cli, replay_path, &mut |_, _| {}, None)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    let rig = prep.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+    Ok((scene, rig))
 }
 
 /// Extracts a numeric stage slot (`0..99`) from a stage spec (`Maps/track-41_O`, `stage-41`, etc.)
@@ -1458,10 +1774,35 @@ fn resolve_replay_audio_identity(
 
 fn build_replay_scene_from_recording(
     cli: &CliArgs,
-    mut rec: ReplayRecording,
+    rec: ReplayRecording,
     label: &str,
     stage_condition: &str,
 ) -> Result<(SceneData, ReplayRig), Box<dyn std::error::Error>> {
+    let (scene, prep) = build_replay_scene_from_recording_prepared(
+        cli,
+        rec,
+        label,
+        stage_condition,
+        &mut |_, _| {},
+        None,
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    let rig = prep.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+    Ok((scene, rig))
+}
+
+fn build_replay_scene_from_recording_prepared(
+    cli: &CliArgs,
+    mut rec: ReplayRecording,
+    label: &str,
+    stage_condition: &str,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<(SceneData, PreparedReplayRig), AsyncLoadError> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
     // Resolve `stage-<id>` / `car-slot-<n>` placeholders emitted by standalone `.gho` files!
     if let Some(id_str) = rec.header.stage_spec.strip_prefix("stage-")
         && let Ok(stage_id) = id_str.parse::<u32>()
@@ -1491,8 +1832,17 @@ fn build_replay_scene_from_recording(
 
     let mut stage_opts = StageLoadOptions::new(&rec.header.stage_spec);
     stage_opts.condition = stage_condition.to_string();
-    let mut scene = load_stage(&cli.game_root, &stage_opts)?;
+    let mut scene = load_stage_with_progress(
+        &cli.game_root,
+        &stage_opts,
+        &mut |p, msg| progress(p * 0.50, msg),
+        cancel,
+    )?;
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
 
+    progress(0.55, "LOADING REPLAY SURFACE & WEATHER");
     let stage_base = resolve_stage_base(&cli.game_root, &rec.header.stage_spec);
     let surface_db = SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default();
     let stage_collision =
@@ -1520,8 +1870,18 @@ fn build_replay_scene_from_recording(
     let mut car_opts = CarLoadOptions::new(&rec.header.car_path);
     car_opts.tyre = chosen_tyre;
     car_opts.dynamic_car = true;
-    load_car_into_scene(&cli.game_root, &car_opts, &mut scene)?;
+    load_car_into_scene_with_progress(
+        &cli.game_root,
+        &car_opts,
+        &mut scene,
+        &mut |p, msg| progress(0.62 + p * 0.24, msg),
+        cancel,
+    )?;
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
 
+    progress(0.88, "LOADING TRACKSIDE TV CAMERAS & MARSHALS");
     let _marshals = spawn_stage_start_marshals(&cli.game_root, &mut scene, |x, z, fallback_y| {
         if let Some(col) = stage_collision.as_ref()
             && let Some(hit) = col.ground_below(x, z, fallback_y + 4.0)
@@ -1547,30 +1907,31 @@ fn build_replay_scene_from_recording(
         .wrapping_add(rec.frames.len() as u32)
         .wrapping_add(7);
     let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
+    let rain_lvl = if weather_preset.kind.is_rain() {
+        weather_preset.precipitation_intensity
+    } else {
+        0.0
+    };
+    let wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
     // Skip creating an unused headless `AudioEngine` on static `--replay --screenshot` renders.
-    let mut audio = if cli.no_audio || cli.screenshot.is_some() {
+    let audio = if cli.no_audio || cli.screenshot.is_some() {
         None
     } else {
-        Some(AudioEngine::new_with_stage_options(
-            &cli.game_root,
-            replay_car_slot,
-            &replay_audio_car_name,
-            cfg!(test),
-            replay_stage_slot,
-            replay_music_seed,
-        ))
+        Some(DeferredStageAudioSpec {
+            game_root: cli.game_root.clone(),
+            car_slot: replay_car_slot,
+            car_name: replay_audio_car_name,
+            headless: cfg!(test),
+            stage_music_slot: replay_stage_slot,
+            music_seed: replay_music_seed,
+            initial_gear_idx: i32::from(init_gear),
+            pause_initially: true,
+            rain_lvl,
+            wind_lvl,
+            crowd_lvl: 0.55,
+            log_init: false,
+        })
     };
-    if let Some(audio) = audio.as_mut() {
-        audio.set_vehicle_paused(true);
-        audio.reset_stage_audio_with_gear(i32::from(init_gear));
-        let rain_lvl = if weather_preset.kind.is_rain() {
-            weather_preset.precipitation_intensity
-        } else {
-            0.0
-        };
-        let wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
-        audio.set_environment_audio(rain_lvl, wind_lvl, 0.55);
-    }
 
     let stage_name = rec
         .header
@@ -1976,7 +2337,7 @@ fn format_replay_speed_scale(speed_scale: f32) -> String {
     }
 }
 
-fn format_replay_window_title(rrig: &ReplayRig, pose: Option<&ReplayPose>) -> String {
+fn format_replay_window_title<A>(rrig: &ReplayRig<A>, pose: Option<&ReplayPose>) -> String {
     if let Some(pose) = pose {
         let f = &pose.frame;
         let gear_label = match f.gear_idx {
@@ -2613,14 +2974,39 @@ fn build_scene_and_rig(
     cli: &CliArgs,
     pacenote_opts: Option<(&str, &str, f32)>,
 ) -> Result<(SceneData, Option<DrivingRig>), Box<dyn std::error::Error>> {
+    let (scene, prep_rig) =
+        build_scene_and_rig_prepared(cli, pacenote_opts, &mut |_, _| {}, None)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    let rig = prep_rig.map(|r| r.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate)));
+    Ok((scene, rig))
+}
+
+fn build_scene_and_rig_prepared(
+    cli: &CliArgs,
+    pacenote_opts: Option<(&str, &str, f32)>,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<(SceneData, Option<PreparedDrivingRig>), AsyncLoadError> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
     let t0 = Instant::now();
     let mut scene = if let Some(stem) = &cli.stage {
         let mut opts = StageLoadOptions::new(stem);
         opts.condition.clone_from(&cli.condition);
-        load_stage(&cli.game_root, &opts)?
+        load_stage_with_progress(
+            &cli.game_root,
+            &opts,
+            &mut |p, msg| progress(p * 0.45, msg),
+            cancel,
+        )?
     } else {
         SceneData::new()
     };
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
 
     let normalized_car = cli
         .car
@@ -2636,13 +3022,15 @@ fn build_scene_and_rig(
     if wants_drive
         && let (Some(stem), Some(car_sgc)) = (&cli.stage, &normalized_car)
     {
-        let (mut built_rig, auto_tyre, gcar) = build_driving_rig(
+        let (mut built_rig, auto_tyre, gcar) = build_driving_rig_prepared(
             cli,
             stem,
             car_sgc,
             scene.start_pose.position,
             scene.start_pose.forward,
             pacenote_opts,
+            progress,
+            cancel,
         )?;
         let is_snow = auto_tyre == TyreKind::Snow;
         let weather_preset = resolve_stage_weather_preset(
@@ -2665,13 +3053,13 @@ fn build_scene_and_rig(
             built_rig.sim.set_wipers(true);
         }
         if let Some(audio) = built_rig.audio.as_mut() {
-            let rain_lvl = if weather_preset.kind.is_rain() {
+            audio.rain_lvl = if weather_preset.kind.is_rain() {
                 weather_preset.precipitation_intensity
             } else {
                 0.0
             };
-            let wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
-            audio.set_environment_audio(rain_lvl, wind_lvl, 0.55);
+            audio.wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
+            audio.crowd_lvl = 0.55;
         }
         let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
         built_rig.sim.set_weather_conditions(road_wet, temp_off_k);
@@ -2699,21 +3087,44 @@ fn build_scene_and_rig(
         let mut opts = CarLoadOptions::new(car_path);
         opts.tyre = chosen_tyre;
         opts.dynamic_car = rig.is_some();
-        load_car_into_scene(&cli.game_root, &opts, &mut scene)?;
+        load_car_into_scene_with_progress(
+            &cli.game_root,
+            &opts,
+            &mut scene,
+            &mut |p, msg| progress(0.66 + p * 0.20, msg),
+            cancel,
+        )?;
     }
 
     if let Some((gcar, gtyre)) = ghost_car_spec {
+        if is_cancelled() {
+            return Err(AsyncLoadError::Cancelled);
+        }
+        progress(0.87, "LOADING GHOST VEHICLE");
         let mut gopts = CarLoadOptions::new(gcar);
         gopts.tyre = gtyre;
         gopts.as_ghost = true;
-        if let Err(err) = load_car_into_scene(&cli.game_root, &gopts, &mut scene) {
+        if let Err(err) = load_car_into_scene_with_progress(
+            &cli.game_root,
+            &gopts,
+            &mut scene,
+            &mut |_, _| {},
+            cancel,
+        ) {
+            if matches!(err, RenderError::Cancelled) {
+                return Err(AsyncLoadError::Cancelled);
+            }
             eprintln!("Warning: could not load ghost car mesh ({err})");
         }
     }
 
+    if is_cancelled() {
+        return Err(AsyncLoadError::Cancelled);
+    }
     // Spawn authentic `.sgs`/`.sga` start-line countdown marshal & trackside spectators snapped to terrain
     // (skipped in car-only preview where no stage is loaded).
     let marshals = if cli.stage.is_some() {
+        progress(0.90, "SPAWNING START MARSHALS & CREW");
         spawn_stage_start_marshals(&cli.game_root, &mut scene, |x, z, fallback_y| {
             if let Some(ref r) = rig
                 && let Some(hit) = r.stage_collision.ground_below(x, z, fallback_y + 4.0)
@@ -2834,6 +3245,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
 
+        if cli.screenshot.is_none() && !cli.open_menu {
+            let mut menu = LauncherMenu::new(
+                &cli.game_root,
+                cli.saves_dir.clone(),
+                cli.stage.as_deref(),
+                cli.car.as_deref(),
+                &cli.condition,
+                !cli.no_countdown,
+                false,
+            );
+            if let Some(tab) = cli.menu_tab {
+                menu.active_tab = tab;
+            }
+            let initial_cam = Camera::from_preset(cli.camera, SceneData::new().start_pose);
+            return run_window_app(
+                cli,
+                SceneData::new(),
+                None,
+                None,
+                menu,
+                initial_cam,
+                Some(InitialAsyncRequest::ReplayPath(rpl_path)),
+            );
+        }
+
         let (scene, mut rrig) = build_replay_scene_and_rig(&cli, &rpl_path)?;
         if let Some(out_path) = &cli.screenshot {
             let mut renderer = Renderer::new_headless_with_config(
@@ -2938,7 +3374,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
         }
         let initial_cam = Camera::from_preset(cli.camera, scene.start_pose);
-        return run_window_app(cli, scene, None, Some(rrig), menu, initial_cam);
+        return run_window_app(cli, scene, None, Some(rrig), menu, initial_cam, None);
     }
 
     let mut menu = LauncherMenu::new(
@@ -2952,6 +3388,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     if let Some(tab) = cli.menu_tab {
         menu.active_tab = tab;
+    }
+
+    // Interactive CLI launch with `--stage` or `--car` (no `--screenshot`, `--drive-test`, or
+    // `--menu`): open the window immediately and stream loading progress on a background thread.
+    if cli.screenshot.is_none()
+        && cli.drive_test_secs.is_none()
+        && !cli.open_menu
+        && (cli.stage.is_some() || cli.car.is_some())
+    {
+        let initial_cam = Camera::from_preset(cli.camera, SceneData::new().start_pose);
+        return run_window_app(
+            cli,
+            SceneData::new(),
+            None,
+            None,
+            menu,
+            initial_cam,
+            Some(InitialAsyncRequest::StartupCli),
+        );
     }
 
     let voice_pack = menu.active_voice_pack_id();
@@ -3302,7 +3757,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    run_window_app(cli, scene, rig, None, menu, initial_cam)
+    run_window_app(cli, scene, rig, None, menu, initial_cam, None)
+}
+
+enum InitialAsyncRequest {
+    StartupCli,
+    ReplayPath(PathBuf),
 }
 
 fn run_window_app(
@@ -3312,6 +3772,7 @@ fn run_window_app(
     replay_rig: Option<ReplayRig>,
     mut menu: LauncherMenu,
     initial_cam: Camera,
+    initial_async: Option<InitialAsyncRequest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut input_mgr = InputManager::new_with_game_root(true, Some(&cli.game_root));
     if menu.saves_dir.join("controls.ini").is_file() {
@@ -3324,7 +3785,8 @@ fn run_window_app(
         r.sim.ffb_settings = menu.ffb_settings;
         r.launching_profile_name = menu.active_profile_name().to_string();
     }
-    // Lightweight frontend AudioEngine when opening directly into `--menu` with no stage loaded yet.
+    // Lightweight frontend AudioEngine when opening directly into `--menu` or async startup with no
+    // stage AudioEngine active yet.
     let menu_audio = if rig.is_none() && replay_rig.is_none() && !cli.no_audio {
         let mut eng = AudioEngine::new(&cli.game_root, "frontend", false);
         eng.set_vehicle_paused(true);
@@ -3365,10 +3827,18 @@ fn run_window_app(
         stage_results_dismissed: false,
         school_tracker: None,
         prev_cam_eye: None,
+        async_loading: true,
+        active_load: None,
         last_frame: Instant::now(),
         last_title_update: Instant::now(),
         last_window_title: String::new(),
     };
+    if let Some(req) = initial_async {
+        match req {
+            InitialAsyncRequest::StartupCli => app.start_startup_cli_async_load(),
+            InitialAsyncRequest::ReplayPath(path) => app.start_replay_path_async_load(path, false),
+        }
+    }
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -3488,6 +3958,8 @@ struct ViewerApp {
     stage_results_dismissed: bool,
     school_tracker: Option<SchoolTriggerSession>,
     prev_cam_eye: Option<Vec3>,
+    async_loading: bool,
+    active_load: Option<ActiveAsyncLoad>,
     last_frame: Instant,
     last_title_update: Instant,
     last_window_title: String,
@@ -3943,6 +4415,455 @@ impl ViewerApp {
         self.last_frame = Instant::now();
     }
 
+    fn resolve_stage_loading_meta(&self, stage_spec: &str, condition: &str) -> (String, String) {
+        let cond_up = condition.to_ascii_uppercase();
+        if let Some(st) = self
+            .menu
+            .catalog
+            .stages
+            .iter()
+            .find(|s| s.spec.eq_ignore_ascii_case(stage_spec))
+        {
+            let cond = if st.length_km > 0.05 {
+                format!(
+                    "{}  |  {}  |  {:.1} KM",
+                    st.surface_hint.to_ascii_uppercase(),
+                    cond_up,
+                    st.length_km
+                )
+            } else {
+                format!("{}  |  {}", st.surface_hint.to_ascii_uppercase(), cond_up)
+            };
+            (st.display_name.to_ascii_uppercase(), cond)
+        } else {
+            (friendly_stage_display_name(stage_spec), cond_up)
+        }
+    }
+
+    fn resolve_car_loading_name(&self, car_sgc: &str) -> String {
+        let norm = normalize_car_spec(&self.cli.game_root, car_sgc);
+        if let Some(car) = self
+            .menu
+            .catalog
+            .cars
+            .iter()
+            .find(|c| c.sgc_rel_path.eq_ignore_ascii_case(&norm))
+        {
+            car.display_name.to_ascii_uppercase()
+        } else {
+            friendly_car_display_name(&norm)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_async_load<F>(
+        &mut self,
+        mode_label: String,
+        stage_name: String,
+        car_name: String,
+        condition_label: String,
+        cancellable: bool,
+        from_menu_launch: bool,
+        is_drive_launch: bool,
+        failure_prefix: &'static str,
+        worker: F,
+    ) where
+        F: FnOnce(Arc<Mutex<LoadProgressShared>>, Arc<AtomicBool>) -> Result<AsyncLoadPayload, AsyncLoadError>
+            + Send
+            + 'static,
+    {
+        // Compile-time guarantee that `AsyncLoadPayload` and `AsyncLoadError` stay `Send`.
+        fn assert_send<T: Send>() {}
+        assert_send::<AsyncLoadPayload>();
+        assert_send::<AsyncLoadError>();
+
+        self.pause_menu_open = false;
+        self.pause_menu_hovered = None;
+        self.menu.open = false;
+        self.reset_mouse_drag();
+        self.keys_down.clear();
+        self.input_mgr.stop_ffb();
+        self.prev_cam_eye = None;
+
+        let tip_text = pick_loading_tip(&format!("{stage_name}:{car_name}"));
+        let progress = Arc::new(Mutex::new(LoadProgressShared {
+            progress_01: 0.02,
+            phase_label: "INITIALIZING STAGE LOADER...".to_string(),
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let tx_bg = tx.clone();
+        let prog_bg = Arc::clone(&progress);
+        let cancel_bg = Arc::clone(&cancel);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("rbr-async-loader".to_string())
+            .spawn(move || {
+                let res = worker(prog_bg, cancel_bg);
+                let _ = tx_bg.send(res);
+            });
+        if spawn_res.is_err() {
+            let _ = tx.send(Err(AsyncLoadError::Failed(
+                "failed to spawn background loader thread".to_string(),
+            )));
+        }
+
+        let load = ActiveAsyncLoad {
+            mode_label,
+            stage_name,
+            car_name,
+            condition_label,
+            tip_text,
+            started_at: Instant::now(),
+            cancellable,
+            from_menu_launch,
+            is_drive_launch,
+            failure_prefix,
+            progress,
+            cancel,
+            stage: AsyncLoadStage::Running { rx },
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_menu(None);
+            renderer.set_hud(None);
+            renderer.set_loading(Some(load.to_overlay_state()));
+        }
+        self.active_load = Some(load);
+    }
+
+    fn start_startup_cli_async_load(&mut self) {
+        let cli = self.cli.clone();
+        let stage_spec = cli.stage.as_deref().unwrap_or("CAR SHOWROOM");
+        let (stage_name, condition_label) = self.resolve_stage_loading_meta(stage_spec, &cli.condition);
+        let car_name = cli
+            .car
+            .as_deref()
+            .map(|c| self.resolve_car_loading_name(c))
+            .unwrap_or_else(|| "FREE CAMERA".to_string());
+        let voice_pack = self.menu.active_voice_pack_id();
+        let pn_style = self.menu.active_pacenote_style();
+        let pn_lead = self.menu.pacenote_lead_s;
+        let profile_name = self.menu.active_profile_name().to_string();
+        let ffb_settings = self.menu.ffb_settings;
+
+        self.spawn_async_load(
+            "LOADING STAGE".to_string(),
+            stage_name,
+            car_name,
+            condition_label,
+            true,
+            false,
+            true,
+            "LOAD FAILED",
+            move |prog, cancel| {
+                let mut report = |frac: f32, msg: &str| {
+                    if let Ok(mut g) = prog.lock() {
+                        g.update(frac, msg);
+                    }
+                };
+                let (scene, mut rig) = build_scene_and_rig_prepared(
+                    &cli,
+                    Some((&voice_pack, &pn_style, pn_lead)),
+                    &mut report,
+                    Some(cancel.as_ref()),
+                )?;
+                if let Some(r) = rig.as_mut() {
+                    r.launching_profile_name = profile_name;
+                    r.sim.ffb_settings = ffb_settings;
+                }
+                Ok(AsyncLoadPayload::Drive {
+                    scene: Box::new(scene),
+                    rig: rig.map(Box::new),
+                    from_menu_launch: false,
+                })
+            },
+        );
+    }
+
+    fn start_replay_path_async_load(&mut self, replay_path: PathBuf, from_menu_launch: bool) {
+        let mut rcli = if from_menu_launch {
+            sanitize_cli_for_menu_launch(&self.cli)
+        } else {
+            self.cli.clone()
+        };
+        if from_menu_launch {
+            rcli.tv_cam = true;
+        }
+        let stage_name = replay_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("REPLAY")
+            .replace('_', " ")
+            .to_ascii_uppercase();
+        let cond = rcli.condition.to_ascii_uppercase();
+
+        self.spawn_async_load(
+            "REPLAY THEATER".to_string(),
+            stage_name,
+            "REPLAY PLAYBACK".to_string(),
+            cond,
+            true,
+            from_menu_launch,
+            false,
+            "REPLAY FAILED",
+            move |prog, cancel| {
+                let mut report = |frac: f32, msg: &str| {
+                    if let Ok(mut g) = prog.lock() {
+                        g.update(frac, msg);
+                    }
+                };
+                let (scene, replay_rig) = build_replay_scene_and_rig_prepared(
+                    &rcli,
+                    &replay_path,
+                    &mut report,
+                    Some(cancel.as_ref()),
+                )?;
+                let initial_title = format_replay_window_title(
+                    &replay_rig,
+                    replay_rig.player.sample_at(0.0).as_ref(),
+                );
+                Ok(AsyncLoadPayload::Replay {
+                    scene: Box::new(scene),
+                    replay_rig: Box::new(replay_rig),
+                    initial_title,
+                })
+            },
+        );
+    }
+
+    fn cancel_active_load(&mut self) -> bool {
+        let Some(load) = self.active_load.as_ref() else {
+            return false;
+        };
+        if !load.cancellable {
+            return false;
+        }
+        let load = self.active_load.take().expect("checked Some");
+        load.cancel.store(true, Ordering::Relaxed);
+        if load.from_menu_launch && load.is_drive_launch {
+            self.menu.cancel_pending_launch();
+        }
+        self.menu.open = true;
+        self.menu.status_message = Some("LOAD CANCELLED".to_string());
+        self.reset_mouse_drag();
+        self.keys_down.clear();
+        self.restore_menu_audio_if_idle();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_loading(None);
+            renderer.set_hud(None);
+            renderer.set_menu(Some(self.menu.to_overlay_state()));
+        }
+        self.last_frame = Instant::now();
+        true
+    }
+
+    fn fail_active_load(
+        &mut self,
+        from_menu_launch: bool,
+        is_drive_launch: bool,
+        failure_prefix: &'static str,
+        err: AsyncLoadError,
+    ) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_loading(None);
+        }
+        match err {
+            AsyncLoadError::Cancelled => {
+                if from_menu_launch && is_drive_launch {
+                    self.menu.cancel_pending_launch();
+                }
+                self.menu.open = true;
+                self.menu.status_message = Some("LOAD CANCELLED".to_string());
+            }
+            AsyncLoadError::Failed(msg) => {
+                if from_menu_launch && is_drive_launch {
+                    let _ = apply_launch_drive_outcome(
+                        &mut self.menu,
+                        &mut self.stage_results_dismissed,
+                        Err::<(), _>(msg),
+                    );
+                } else {
+                    self.menu.open = true;
+                    self.menu.status_message = Some(format!("{failure_prefix}: {msg}"));
+                }
+            }
+        }
+        self.reset_mouse_drag();
+        self.keys_down.clear();
+        self.restore_menu_audio_if_idle();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_hud(None);
+            renderer.set_menu(Some(self.menu.to_overlay_state()));
+        }
+        self.last_frame = Instant::now();
+    }
+
+    fn commit_loaded_payload(&mut self, payload: AsyncLoadPayload) {
+        // Release frontend audio stream before opening the stage/replay AudioEngine stream.
+        self.menu_audio = None;
+        self.pause_menu_open = false;
+        self.input_mgr.stop_ffb();
+        self.prev_cam_eye = None;
+
+        match payload {
+            AsyncLoadPayload::Drive {
+                scene,
+                rig,
+                from_menu_launch,
+            } => {
+                let scene = *scene;
+                let mut new_rig = rig
+                    .map(|r| r.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate)));
+                if from_menu_launch {
+                    let committed_token = self.menu.commit_launched_drive();
+                    self.stage_results_dismissed = false;
+                    if let Some(r) = new_rig.as_mut() {
+                        r.run_attempt_token = committed_token;
+                        r.session
+                            .set_outside_assistance_rule(outside_assistance_rule_for_menu(&self.menu));
+                    }
+                } else {
+                    self.stage_results_dismissed = false;
+                }
+                let preset = if from_menu_launch {
+                    CameraPreset::Chase
+                } else {
+                    self.cli.camera
+                };
+                self.camera = Camera::from_preset(preset, scene.start_pose);
+                self.replay_rig = None;
+                self.rig = new_rig;
+                self.reset_school_tracker_if_active();
+                self.reload_gpu_scene(scene);
+                self.keys_down.clear();
+                self.input_mgr.reset_steering_state();
+                self.last_window_title.clear();
+                self.pause_menu_hovered = None;
+                self.menu_wheel_accum = 0.0;
+            }
+            AsyncLoadPayload::Replay {
+                scene,
+                replay_rig,
+                initial_title,
+            } => {
+                let scene = *scene;
+                let new_rrig =
+                    replay_rig.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+                if new_rrig.player.recording.frames.is_empty() {
+                    self.menu.status_message =
+                        Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
+                }
+                self.school_tracker = None;
+                self.menu.active_run_mode = ActiveRunMode::SingleStage;
+                self.menu.clear_active_run_attempt();
+                self.menu.clear_finish_outcome();
+                self.camera = Camera::from_preset(CameraPreset::Chase, scene.start_pose);
+                self.rig = None;
+                self.replay_rig = Some(new_rrig);
+                self.set_window_title(initial_title);
+                self.reload_gpu_scene(scene);
+                self.keys_down.clear();
+            }
+        }
+    }
+
+    /// Advances an active background load, updating the GPU loading overlay every frame and
+    /// performing 2-phase main-thread audio + GPU commit once the worker completes.
+    /// Returns `true` when normal menu/gameplay frame updates should be skipped this frame.
+    fn poll_active_load(&mut self) -> bool {
+        if self.active_load.is_none() {
+            return false;
+        }
+        self.reset_mouse_drag();
+        self.input_mgr.drain_events();
+        self.input_mgr.stop_ffb();
+
+        // Keep any retained background driving/replay audio paused while frontend music plays.
+        if let Some(rig) = self.rig.as_mut()
+            && let Some(audio) = rig.audio.as_mut()
+        {
+            audio.set_muted(rig.audio_muted);
+            audio.set_vehicle_paused(true);
+            audio.set_music_mode(MusicMode::Frontend);
+        }
+        if let Some(rrig) = self.replay_rig.as_mut()
+            && let Some(audio) = rrig.audio.as_mut()
+        {
+            audio.set_muted(rrig.audio_muted);
+            audio.set_vehicle_paused(true);
+            audio.set_music_mode(MusicMode::Frontend);
+        }
+        if let Some(audio) = self.menu_audio.as_mut() {
+            audio.set_vehicle_paused(true);
+            audio.set_music_mode(MusicMode::Frontend);
+        }
+
+        let mut load = self.active_load.take().expect("checked Some");
+        let from_menu_launch = load.from_menu_launch;
+        let is_drive_launch = load.is_drive_launch;
+        let failure_prefix = load.failure_prefix;
+        match load.stage {
+            AsyncLoadStage::Running { rx } => match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    load.stage = AsyncLoadStage::Running { rx };
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_menu(None);
+                        renderer.set_hud(None);
+                        renderer.set_loading(Some(load.to_overlay_state()));
+                    }
+                    self.active_load = Some(load);
+                }
+                Ok(Ok(payload)) => {
+                    if let Ok(mut g) = load.progress.lock() {
+                        g.update(0.95, "FINALIZING GPU SCENE & AUDIO...");
+                    }
+                    load.cancellable = false;
+                    load.stage = AsyncLoadStage::PendingFinalize {
+                        payload: Box::new(payload),
+                        painted_finalize_frame: false,
+                    };
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_menu(None);
+                        renderer.set_hud(None);
+                        renderer.set_loading(Some(load.to_overlay_state()));
+                    }
+                    self.active_load = Some(load);
+                }
+                Ok(Err(err)) => {
+                    self.fail_active_load(from_menu_launch, is_drive_launch, failure_prefix, err);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.fail_active_load(
+                        from_menu_launch,
+                        is_drive_launch,
+                        failure_prefix,
+                        AsyncLoadError::Failed(
+                            "background loader terminated unexpectedly".to_string(),
+                        ),
+                    );
+                }
+            },
+            AsyncLoadStage::PendingFinalize {
+                payload,
+                painted_finalize_frame,
+            } => {
+                if !painted_finalize_frame {
+                    load.stage = AsyncLoadStage::PendingFinalize {
+                        payload,
+                        painted_finalize_frame: true,
+                    };
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_loading(Some(load.to_overlay_state()));
+                    }
+                    self.active_load = Some(load);
+                } else {
+                    self.commit_loaded_payload(*payload);
+                }
+            }
+        }
+        true
+    }
+
     fn execute_menu_command(&mut self, cmd: MenuCommand, event_loop: &ActiveEventLoop) {
         if self.execute_menu_command_headless(cmd) {
             self.input_mgr.stop_ffb();
@@ -4043,18 +4964,15 @@ impl ViewerApp {
                 setup_override,
                 initial_damage,
             } => {
-                // Release frontend audio stream before opening the stage AudioEngine stream.
-                self.menu_audio = None;
-                self.pause_menu_open = false;
-                self.input_mgr.stop_ffb();
-                self.prev_cam_eye = None;
-
+                if self.active_load.is_some() {
+                    return false;
+                }
                 let sanitized_cli = sanitize_cli_for_menu_launch(&self.cli);
                 let next_cli = apply_launch_drive_to_cli(
                     &sanitized_cli,
-                    stage_spec,
+                    stage_spec.clone(),
                     car_sgc.clone(),
-                    condition,
+                    condition.clone(),
                     wet_water_override,
                     countdown,
                     ghost_replay,
@@ -4062,6 +4980,108 @@ impl ViewerApp {
                 let voice_pack = self.menu.active_voice_pack_id();
                 let pn_style = self.menu.active_pacenote_style();
                 let pn_lead = self.menu.pacenote_lead_s;
+
+                if self.async_loading {
+                    let mode_label = self.menu.loading_mode_label().to_string();
+                    let (stage_name, condition_label) =
+                        self.resolve_stage_loading_meta(&stage_spec, &condition);
+                    let car_name = self.resolve_car_loading_name(&car_sgc);
+                    let profile_name = self.menu.active_profile_name().to_string();
+                    let ffb_settings = self.menu.ffb_settings;
+                    let game_root = self.cli.game_root.clone();
+
+                    self.spawn_async_load(
+                        mode_label,
+                        stage_name,
+                        car_name,
+                        condition_label,
+                        true,
+                        true,
+                        true,
+                        "LOAD FAILED",
+                        move |prog, cancel| {
+                            let mut report = |frac: f32, msg: &str| {
+                                if let Ok(mut g) = prog.lock() {
+                                    g.update(frac, msg);
+                                }
+                            };
+                            let (mut new_scene, mut new_rig) = build_scene_and_rig_prepared(
+                                &next_cli,
+                                Some((&voice_pack, &pn_style, pn_lead)),
+                                &mut report,
+                                Some(cancel.as_ref()),
+                            )?;
+                            if let Some(rig) = new_rig.as_mut() {
+                                rig.launching_profile_name = profile_name;
+                                rig.sim.ffb_settings = ffb_settings;
+                                if let Some(setup_ov) = setup_override {
+                                    match setup_ov {
+                                        LaunchSetupOverride::Authored(setup) => {
+                                            rig.sim.apply_setup(&setup, None);
+                                        }
+                                        LaunchSetupOverride::Garage {
+                                            identity,
+                                            surface,
+                                            setup,
+                                        } => {
+                                            if rig.sim.config.identity.as_ref()
+                                                == Some(identity.as_ref())
+                                                && rig.sim.config.surface == surface
+                                            {
+                                                rig.sim.apply_setup(&setup, None);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(dmg) = initial_damage {
+                                    rig.sim.set_stage_start_damage(*dmg);
+                                    rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
+                                }
+                                if let Some(grec) = ghost_recording {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return Err(AsyncLoadError::Cancelled);
+                                    }
+                                    report(0.88, "LOADING GHOST VEHICLE");
+                                    let (gcar, gtyre) = resolve_ghost_car_and_tyre(
+                                        &game_root,
+                                        &grec.header.car_path,
+                                        &grec.header.physics_pack,
+                                        &rig.car_sgc,
+                                        next_cli.tyre,
+                                        rig.stage_collision.dominant_surface(),
+                                    );
+                                    rig.ghost = Some(ReplayPlayer::new(*grec, false));
+                                    let mut gopts = CarLoadOptions::new(gcar);
+                                    gopts.tyre = gtyre;
+                                    gopts.as_ghost = true;
+                                    if let Err(err) = load_car_into_scene_with_progress(
+                                        &game_root,
+                                        &gopts,
+                                        &mut new_scene,
+                                        &mut |_, _| {},
+                                        Some(cancel.as_ref()),
+                                    ) && matches!(err, RenderError::Cancelled)
+                                    {
+                                        return Err(AsyncLoadError::Cancelled);
+                                    }
+                                }
+                            }
+                            Ok(AsyncLoadPayload::Drive {
+                                scene: Box::new(new_scene),
+                                rig: new_rig.map(Box::new),
+                                from_menu_launch: true,
+                            })
+                        },
+                    );
+                    return false;
+                }
+
+                // Synchronous path (headless tests / non-windowed execution).
+                self.menu_audio = None;
+                self.pause_menu_open = false;
+                self.input_mgr.stop_ffb();
+                self.prev_cam_eye = None;
+
                 let build_res =
                     build_scene_and_rig(&next_cli, Some((&voice_pack, &pn_style, pn_lead)));
                 if let Some(((mut new_scene, mut new_rig), committed_token)) =
@@ -4131,6 +5151,13 @@ impl ViewerApp {
                 }
             }
             MenuCommand::LaunchReplay { replay_path } => {
+                if self.active_load.is_some() {
+                    return false;
+                }
+                if self.async_loading {
+                    self.start_replay_path_async_load(replay_path, true);
+                    return false;
+                }
                 self.menu_audio = None;
                 self.pause_menu_open = false;
                 self.input_mgr.stop_ffb();
@@ -4163,6 +5190,51 @@ impl ViewerApp {
                 }
             }
             MenuCommand::LaunchReplayRecording { recording, label } => {
+                if self.active_load.is_some() {
+                    return false;
+                }
+                if self.async_loading {
+                    let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
+                    rcli.tv_cam = true;
+                    let (stage_name, cond) =
+                        self.resolve_stage_loading_meta(&recording.header.stage_spec, "dry");
+                    let car_name = self.resolve_car_loading_name(&recording.header.car_path);
+                    self.spawn_async_load(
+                        "REPLAY THEATER".to_string(),
+                        stage_name,
+                        car_name,
+                        cond,
+                        true,
+                        true,
+                        false,
+                        "REPLAY FAILED",
+                        move |prog, cancel| {
+                            let mut report = |frac: f32, msg: &str| {
+                                if let Ok(mut g) = prog.lock() {
+                                    g.update(frac, msg);
+                                }
+                            };
+                            let (scene, replay_rig) = build_replay_scene_from_recording_prepared(
+                                &rcli,
+                                *recording,
+                                &label,
+                                "dry",
+                                &mut report,
+                                Some(cancel.as_ref()),
+                            )?;
+                            let initial_title = format_replay_window_title(
+                                &replay_rig,
+                                replay_rig.player.sample_at(0.0).as_ref(),
+                            );
+                            Ok(AsyncLoadPayload::Replay {
+                                scene: Box::new(scene),
+                                replay_rig: Box::new(replay_rig),
+                                initial_title,
+                            })
+                        },
+                    );
+                    return false;
+                }
                 self.menu_audio = None;
                 self.pause_menu_open = false;
                 self.input_mgr.stop_ffb();
@@ -4199,8 +5271,200 @@ impl ViewerApp {
                 label,
                 as_ghost,
             } => {
+                if self.active_load.is_some() {
+                    return false;
+                }
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                 let resolved_cond = resolve_rpl_condition(&rcli, &rpl).to_string();
+                if self.async_loading {
+                    let stage_spec_hint = if rpl.stage_id > 0 {
+                        resolve_stage_spec_for_id(&self.menu.catalog, rpl.stage_id)
+                    } else {
+                        label.clone()
+                    };
+                    let (stage_name, condition_label) =
+                        self.resolve_stage_loading_meta(&stage_spec_hint, &resolved_cond);
+                    if as_ghost {
+                        let selected_car_sgc = self.menu.current_car().map(|c| c.sgc_rel_path.clone());
+                        let car_name = selected_car_sgc
+                            .as_deref()
+                            .map(|c| self.resolve_car_loading_name(c))
+                            .unwrap_or_else(|| "GHOST RACE".to_string());
+                        let countdown_enabled = self.menu.countdown_enabled;
+                        let voice_pack = self.menu.active_voice_pack_id();
+                        let pn_style = self.menu.active_pacenote_style();
+                        let pn_lead = self.menu.pacenote_lead_s;
+                        let profile_name = self.menu.active_profile_name().to_string();
+                        let ffb_settings = self.menu.ffb_settings;
+                        let setup_override = selected_car_sgc.as_deref().and_then(|cs| {
+                            self.menu
+                                .garage_setup_override_for(cs, &stage_spec_hint, &resolved_cond)
+                        });
+                        let game_root = self.cli.game_root.clone();
+                        self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
+                        self.spawn_async_load(
+                            "GHOST RACE".to_string(),
+                            stage_name,
+                            car_name,
+                            condition_label,
+                            true,
+                            true,
+                            true,
+                            "RPL RESIM FAILED",
+                            move |prog, cancel| {
+                                let report = |frac: f32, msg: &str| {
+                                    if let Ok(mut g) = prog.lock() {
+                                        g.update(frac, msg);
+                                    }
+                                };
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(AsyncLoadError::Cancelled);
+                                }
+                                report(0.06, "SIMULATING 300 HZ DETERMINISTIC .RPL GHOST");
+                                let rec = resimulate_rpl_to_recording(&rcli, &rpl, &label)?;
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(AsyncLoadError::Cancelled);
+                                }
+                                let car_sgc = selected_car_sgc
+                                    .unwrap_or_else(|| rec.header.car_path.clone());
+                                let drive_cmd = build_rpl_ghost_drive_command(
+                                    &rcli,
+                                    &rpl,
+                                    rec,
+                                    car_sgc,
+                                    countdown_enabled,
+                                    setup_override,
+                                );
+                                let MenuCommand::LaunchDrive {
+                                    stage_spec,
+                                    car_sgc,
+                                    condition,
+                                    wet_water_override,
+                                    countdown,
+                                    ghost_replay,
+                                    ghost_recording,
+                                    setup_override,
+                                    ..
+                                } = drive_cmd
+                                else {
+                                    return Err(AsyncLoadError::Failed(
+                                        "invalid ghost drive command".to_string(),
+                                    ));
+                                };
+                                let next_cli = apply_launch_drive_to_cli(
+                                    &rcli,
+                                    stage_spec,
+                                    car_sgc,
+                                    condition,
+                                    wet_water_override,
+                                    countdown,
+                                    ghost_replay,
+                                );
+                                let (mut new_scene, mut new_rig) = build_scene_and_rig_prepared(
+                                    &next_cli,
+                                    Some((&voice_pack, &pn_style, pn_lead)),
+                                    &mut |p, msg| report(0.24 + p * 0.66, msg),
+                                    Some(cancel.as_ref()),
+                                )?;
+                                if let Some(rig) = new_rig.as_mut() {
+                                    rig.launching_profile_name = profile_name;
+                                    rig.sim.ffb_settings = ffb_settings;
+                                    if let Some(setup_ov) = setup_override {
+                                        match setup_ov {
+                                            LaunchSetupOverride::Authored(setup) => {
+                                                rig.sim.apply_setup(&setup, None);
+                                            }
+                                            LaunchSetupOverride::Garage {
+                                                identity,
+                                                surface,
+                                                setup,
+                                            } => {
+                                                if rig.sim.config.identity.as_ref()
+                                                    == Some(identity.as_ref())
+                                                    && rig.sim.config.surface == surface
+                                                {
+                                                    rig.sim.apply_setup(&setup, None);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(grec) = ghost_recording {
+                                        report(0.90, "LOADING GHOST VEHICLE");
+                                        let (gcar, gtyre) = resolve_ghost_car_and_tyre(
+                                            &game_root,
+                                            &grec.header.car_path,
+                                            &grec.header.physics_pack,
+                                            &rig.car_sgc,
+                                            next_cli.tyre,
+                                            rig.stage_collision.dominant_surface(),
+                                        );
+                                        rig.ghost = Some(ReplayPlayer::new(*grec, false));
+                                        let mut gopts = CarLoadOptions::new(gcar);
+                                        gopts.tyre = gtyre;
+                                        gopts.as_ghost = true;
+                                        let _ = load_car_into_scene_with_progress(
+                                            &game_root,
+                                            &gopts,
+                                            &mut new_scene,
+                                            &mut |_, _| {},
+                                            Some(cancel.as_ref()),
+                                        );
+                                    }
+                                }
+                                Ok(AsyncLoadPayload::Drive {
+                                    scene: Box::new(new_scene),
+                                    rig: new_rig.map(Box::new),
+                                    from_menu_launch: true,
+                                })
+                            },
+                        );
+                    } else {
+                        rcli.tv_cam = true;
+                        self.spawn_async_load(
+                            "REPLAY THEATER".to_string(),
+                            stage_name,
+                            "RETAIL .RPL REPLAY".to_string(),
+                            condition_label,
+                            true,
+                            true,
+                            false,
+                            "RPL PLAYBACK FAILED",
+                            move |prog, cancel| {
+                                let report = |frac: f32, msg: &str| {
+                                    if let Ok(mut g) = prog.lock() {
+                                        g.update(frac, msg);
+                                    }
+                                };
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(AsyncLoadError::Cancelled);
+                                }
+                                report(0.06, "SIMULATING 300 HZ DETERMINISTIC .RPL");
+                                let rec = resimulate_rpl_to_recording(&rcli, &rpl, &label)?;
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(AsyncLoadError::Cancelled);
+                                }
+                                let (scene, replay_rig) = build_replay_scene_from_recording_prepared(
+                                    &rcli,
+                                    rec,
+                                    &label,
+                                    &resolved_cond,
+                                    &mut |p, msg| report(0.24 + p * 0.70, msg),
+                                    Some(cancel.as_ref()),
+                                )?;
+                                let initial_title = format_replay_window_title(
+                                    &replay_rig,
+                                    replay_rig.player.sample_at(0.0).as_ref(),
+                                );
+                                Ok(AsyncLoadPayload::Replay {
+                                    scene: Box::new(scene),
+                                    replay_rig: Box::new(replay_rig),
+                                    initial_title,
+                                })
+                            },
+                        );
+                    }
+                    return false;
+                }
                 match resimulate_rpl_to_recording(&rcli, &rpl, &label) {
                     Ok(rec) => {
                         if as_ghost {
@@ -4375,6 +5639,9 @@ impl ViewerApp {
     }
 
     fn update_frame(&mut self, dt: f32) {
+        if self.poll_active_load() {
+            return;
+        }
         if self.menu.open {
             self.reset_mouse_drag();
             self.input_mgr.drain_events();
@@ -5242,6 +6509,13 @@ impl ViewerApp {
     ) -> bool {
         match state {
             ElementState::Pressed => {
+                if self.active_load.is_some() {
+                    if !repeat && code == KeyCode::Escape {
+                        self.play_ui_sfx(UiSfxKind::Back);
+                        self.cancel_active_load();
+                    }
+                    return false;
+                }
                 if self.menu.open {
                     if repeat
                         && (self.menu.awaiting_rebind.is_some()
@@ -5870,7 +7144,11 @@ impl ApplicationHandler for ViewerApp {
                 self.input_mgr.bindings(),
             );
         }
-        if self.menu.open {
+        if let Some(load) = &self.active_load {
+            renderer.set_hud(None);
+            renderer.set_menu(None);
+            renderer.set_loading(Some(load.to_overlay_state()));
+        } else if self.menu.open {
             renderer.set_hud(None);
             renderer.set_menu(Some(self.menu.to_overlay_state()));
         }
@@ -5893,6 +7171,9 @@ impl ApplicationHandler for ViewerApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                if let Some(load) = &self.active_load {
+                    load.cancel.store(true, Ordering::Relaxed);
+                }
                 self.input_mgr.stop_ffb();
                 event_loop.exit();
             }
@@ -5950,6 +7231,9 @@ impl ApplicationHandler for ViewerApp {
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.active_load.is_some() {
+                    return;
+                }
                 if state == ElementState::Pressed {
                     let (mx, my) = self.mouse_pos;
                     if self.menu.open {
@@ -5985,6 +7269,9 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.active_load.is_some() {
+                    return;
+                }
                 if self.menu.open {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_mouse_wheel_headless(delta, scale_factor);
@@ -5994,6 +7281,9 @@ impl ApplicationHandler for ViewerApp {
                 let mx = position.x as f32;
                 let my = position.y as f32;
                 self.mouse_pos = (mx, my);
+                if self.active_load.is_some() {
+                    return;
+                }
                 if self.menu.open {
                     self.menu.handle_mouse_move((self.width, self.height), mx, my);
                     return;
@@ -10794,6 +12084,8 @@ mod tests {
             stage_results_dismissed: false,
             school_tracker: None,
             prev_cam_eye: None,
+            async_loading: false,
+            active_load: None,
             last_frame: now,
             last_title_update: now,
             last_window_title: String::new(),
@@ -16318,5 +17610,232 @@ mod tests {
             super::parse_args_from(["out/rbr_game", "--msaa", "2"]).is_err(),
             "--msaa 2 must be rejected cleanly"
         );
+    }
+
+    #[test]
+    fn p6_async_loading_drive_progress_commit_cancel_and_error_rollback() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.lbs").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_p6_async_load_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("mkdir tmp saves");
+
+        let mut cli = super::parse_args_from([
+            root.to_str().unwrap(),
+            "--no-audio",
+            "--msaa",
+            "1",
+            "--no-bloom",
+        ])
+        .expect("parse args");
+        cli.saves_dir = tmp_saves.clone();
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+        app.async_loading = true;
+        app.renderer = Some(
+            rbr_render::Renderer::new_headless_with_config(
+                &rbr_render::SceneData::new(),
+                rbr_render::RendererConfig {
+                    msaa_samples: 1,
+                    bloom_enabled: false,
+                    ..rbr_render::RendererConfig::default()
+                },
+            )
+            .expect("headless renderer"),
+        );
+
+        let car_sgc = app
+            .menu
+            .catalog
+            .cars
+            .first()
+            .expect("at least one car")
+            .sgc_rel_path
+            .clone();
+
+        // 1. Async LaunchDrive returns immediately without blocking, reports progress, hits
+        //    95% PendingFinalize frame, then commits rig + GPU scene cleanly.
+        app.menu.prepare_launch_mode(super::ActiveRunMode::Hotseat);
+        app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/track-41_O".to_string(),
+            car_sgc: car_sgc.clone(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: true,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+        });
+        assert!(
+            app.active_load.is_some(),
+            "async LaunchDrive must spawn background load instead of blocking"
+        );
+        assert!(app.rig.is_none(), "rig must not be installed before worker finishes");
+
+        // Non-Escape keypresses during active load must be swallowed safely without exiting or
+        // mutating menu state.
+        let quit = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Tab,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(!quit && app.active_load.is_some() && !app.menu.open);
+
+        let mut saw_pending_finalize = false;
+        let mut max_progress = 0.0f32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.active_load.is_some() && std::time::Instant::now() < deadline {
+            if let Some(load) = app.active_load.as_ref() {
+                let ov = load.to_overlay_state();
+                assert!(
+                    ov.progress_01 >= max_progress - 1e-4,
+                    "progress must be monotonic ({} < {})",
+                    ov.progress_01,
+                    max_progress
+                );
+                max_progress = max_progress.max(ov.progress_01);
+                if matches!(load.stage, super::AsyncLoadStage::PendingFinalize { .. }) {
+                    saw_pending_finalize = true;
+                    assert!(!ov.cancellable, "finalizing frame must disable Esc cancel");
+                }
+            }
+            app.update_frame(0.016);
+            if app.active_load.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            app.active_load.is_none(),
+            "async stage+car load must complete within deadline"
+        );
+        assert!(saw_pending_finalize, "must show 95% PendingFinalize frame before GPU commit");
+        assert!(max_progress >= 0.94, "expected progress >= 0.94, got {max_progress}");
+        assert!(app.rig.is_some(), "driving rig must be installed after async commit");
+        assert!(!app.menu.open, "launcher menu must remain closed after successful launch");
+        let retained_stage = app.rig.as_ref().unwrap().stage_spec.clone();
+        let retained_token = app.rig.as_ref().unwrap().run_attempt_token;
+        assert!(retained_token.is_some(), "committed drive must allocate a run attempt token");
+
+        // 2. Async error rollback: launching a nonexistent stage must cancel the staged Campaign
+        //    mode, reopen the menu with `LOAD FAILED:`, and preserve the retained rig intact.
+        app.menu.prepare_launch_mode(super::ActiveRunMode::RallyCampaign);
+        app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/nonexistent_stage_9999".to_string(),
+            car_sgc: car_sgc.clone(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: true,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+        });
+        assert!(app.active_load.is_some());
+        let err_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.active_load.is_some() && std::time::Instant::now() < err_deadline {
+            app.update_frame(0.016);
+            if app.active_load.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(app.active_load.is_none());
+        assert!(app.menu.open, "failed async load must reopen launcher menu");
+        assert!(
+            app.menu
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.starts_with("LOAD FAILED:")),
+            "unexpected failure status: {:?}",
+            app.menu.status_message
+        );
+        assert_eq!(
+            app.menu.active_run_mode,
+            super::ActiveRunMode::Hotseat,
+            "staged RallyCampaign mode must roll back on failed async load"
+        );
+        assert_eq!(app.rig.as_ref().unwrap().stage_spec, retained_stage);
+        assert_eq!(app.rig.as_ref().unwrap().run_attempt_token, retained_token);
+
+        // 3. Cooperative Esc cancellation: pressing Escape while loading cancels immediately,
+        //    signals the worker AtomicBool, reopens menu with LOAD CANCELLED, and keeps prior rig.
+        app.menu.prepare_launch_mode(super::ActiveRunMode::RallyCampaign);
+        app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/track-41_O".to_string(),
+            car_sgc: car_sgc.clone(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: true,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+        });
+        let cancel_flag = std::sync::Arc::clone(&app.active_load.as_ref().unwrap().cancel);
+        let quit_esc = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Escape,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(!quit_esc, "Escape during async load must cancel load, not quit viewer");
+        assert!(app.active_load.is_none());
+        assert!(
+            cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
+            "Escape must set cooperative cancel AtomicBool for worker thread"
+        );
+        assert!(app.menu.open);
+        assert_eq!(app.menu.status_message.as_deref(), Some("LOAD CANCELLED"));
+        assert_eq!(app.menu.active_run_mode, super::ActiveRunMode::Hotseat);
+        assert_eq!(app.rig.as_ref().unwrap().run_attempt_token, retained_token);
+
+        // 4. Async ReplayRecording launch commits ReplayRig cleanly and clears DrivingRig.
+        let rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-41_O".to_string(),
+                car_path: car_sgc,
+                physics_pack: "default".to_string(),
+                stage_time_s: 1.0,
+                penalties_s: 0.0,
+                sample_hz: 60.0,
+            },
+            frames: vec![rbr_formats::replay::ReplayFrame {
+                time_s: 0.0,
+                car_origin_phys: [0.0, 0.0, 0.0],
+                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                wheel_steer: [0.0; 4],
+                wheel_spin: [0.0; 4],
+                wheel_jounce: [0.0; 4],
+                speed_kmh: 0.0,
+                engine_rpm: 1000.0,
+                gear_idx: 2,
+                throttle: 0.0,
+                brake: 0.0,
+                steer: 0.0,
+                handbrake: 0.0,
+                surface_id: 0,
+                flags: 0,
+            }],
+        };
+        app.execute_menu_command_headless(super::MenuCommand::LaunchReplayRecording {
+            recording: Box::new(rec),
+            label: "async_test".to_string(),
+        });
+        assert!(app.active_load.is_some());
+        let rpl_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.active_load.is_some() && std::time::Instant::now() < rpl_deadline {
+            app.update_frame(0.016);
+            if app.active_load.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(app.active_load.is_none());
+        assert!(app.replay_rig.is_some(), "async replay launch must install ReplayRig");
+        assert!(app.rig.is_none(), "async replay launch must clear DrivingRig");
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }

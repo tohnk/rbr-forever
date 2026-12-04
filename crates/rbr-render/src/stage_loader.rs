@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
@@ -45,23 +46,47 @@ impl StageLoadOptions {
 /// Loads a classic `.lbs` or BTB/RX (`RX_CONTENT/Tracks/...`) stage from `game_root` into a
 /// fresh [`SceneData`].
 pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData> {
+    load_stage_with_progress(game_root, opts, &mut |_, _| {}, None)
+}
+
+/// Loads a classic `.lbs` or BTB/RX stage while emitting monotonic `0.0..=1.0` progress callbacks
+/// and honoring optional cooperative cancellation via `cancel`.
+pub fn load_stage_with_progress(
+    game_root: &Path,
+    opts: &StageLoadOptions,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<SceneData> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(RenderError::Cancelled);
+    }
     if let Some(btb_dir) = rbr_formats::btb::resolve_btb_stage_dir(game_root, &opts.stage_stem) {
-        let mut scene = crate::btb_loader::load_btb_stage(&btb_dir)?;
+        let mut scene =
+            crate::btb_loader::load_btb_stage_with_progress(&btb_dir, progress, cancel)?;
         scene.game_root = Some(game_root.to_path_buf());
         return Ok(scene);
     }
 
+    progress(0.05, "READING STAGE GEOMETRY");
     let stem_path = resolve_stage_stem(game_root, &opts.stage_stem)?;
     let lbs_path = stem_path.with_extension("lbs");
     let lb2_path = stem_path.with_extension("lb2");
     let lbs_bytes = fs::read(&lbs_path)?;
+    if is_cancelled() {
+        return Err(RenderError::Cancelled);
+    }
 
+    progress(0.14, "PARSING STAGE MESHES");
     let stage = if lb2_path.is_file() {
         let lb2_bytes = fs::read(&lb2_path)?;
         LbsStageGeometry::parse_split(&lbs_bytes, &lb2_bytes)?
     } else {
         LbsStageGeometry::parse(&lbs_bytes)?
     };
+    if is_cancelled() {
+        return Err(RenderError::Cancelled);
+    }
 
     let mut scene = SceneData::new();
     scene.game_root = Some(game_root.to_path_buf());
@@ -95,12 +120,17 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
 
     // Build texture lookup index from stage `_textures.rbz`, sibling `*_textures.rbz`,
     // `TextureFilenameMap*.ini`, and loose textures, plus sibling `<stem>.ini` `OpacityMap` metadata.
+    progress(0.20, "INDEXING STAGE TEXTURES");
     let tex_index = StageTextureIndex::build(game_root, &stem_path, &opts.condition);
     let stage_opacity_map = load_stage_opacity_map(&stem_path);
-    let mut lbs_tex_map: Vec<(usize, bool)> = Vec::with_capacity(stage.header.textures.len());
-    scene.stage_textures_total = stage.header.textures.len();
+    let total_tex = stage.header.textures.len();
+    let mut lbs_tex_map: Vec<(usize, bool)> = Vec::with_capacity(total_tex);
+    scene.stage_textures_total = total_tex;
 
-    for tex_ref in &stage.header.textures {
+    for (tex_i, tex_ref) in stage.header.textures.iter().enumerate() {
+        if tex_i % 4 == 0 && is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
         let is_trans = is_texture_transparent(tex_ref, &stage_opacity_map);
         if let Some(asset) = tex_index.load_texture(&tex_ref.filename) {
             let idx = scene.push_texture(asset);
@@ -109,7 +139,16 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
         } else {
             lbs_tex_map.push((0, is_trans));
         }
+        if total_tex > 0 && (tex_i % 4 == 0 || tex_i + 1 == total_tex) {
+            let frac = 0.22 + 0.62 * ((tex_i + 1) as f32 / total_tex as f32);
+            let msg = format!("LOADING STAGE TEXTURES ({}/{})", tex_i + 1, total_tex);
+            progress(frac, &msg);
+        }
     }
+    if is_cancelled() {
+        return Err(RenderError::Cancelled);
+    }
+    progress(0.88, "BUILDING STAGE TERRAIN & OBJECTS");
 
     // 1. VisibleObjects (distant horizon / superbowl)
     if let Some(vo) = &stage.visible_objects {

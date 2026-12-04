@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
-use crate::hud::{HudRenderer, HudState, MenuOverlayState};
+use crate::hud::{HudRenderer, HudState, LoadingOverlayState, MenuOverlayState};
 use crate::live_world::LiveWorldRenderer;
 use crate::mirror::{
     MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
@@ -227,6 +227,7 @@ pub struct Renderer {
     hud_renderer: HudRenderer,
     hud_state: Option<HudState>,
     menu_state: Option<MenuOverlayState>,
+    loading_state: Option<LoadingOverlayState>,
 }
 
 impl Renderer {
@@ -1135,6 +1136,7 @@ impl Renderer {
             hud_renderer,
             hud_state: None,
             menu_state: None,
+            loading_state: None,
         })
     }
 
@@ -1334,6 +1336,11 @@ impl Renderer {
     /// Sets or clears the interactive native GPU Stage & Car Launcher menu overlay.
     pub fn set_menu(&mut self, menu: Option<MenuOverlayState>) {
         self.menu_state = menu;
+    }
+
+    /// Sets or clears the full-screen async loading progress overlay.
+    pub fn set_loading(&mut self, loading: Option<LoadingOverlayState>) {
+        self.loading_state = loading;
     }
 
     /// Updates dynamic vehicle body and 4-wheel (`[LF, RF, LB, RB]`) transforms for the next frame.
@@ -1979,6 +1986,50 @@ impl Renderer {
         height: u32,
         camera: &Camera,
     ) {
+        // Fast path during full-screen async loading: clear directly to dark slate and render the
+        // SDF loading progress card without burning shadow-map, 4× MSAA 3D, or bloom GPU passes.
+        if let Some(loading) = self.loading_state.as_ref() {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rbr_loading_encoder"),
+                });
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rbr_loading_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.006,
+                                g: 0.010,
+                                b: 0.018,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
+            self.hud_renderer.render(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                target_view,
+                (width, height),
+                None,
+                None,
+                Some(loading),
+            );
+            self.last_frame_stats = FrameRenderStats::default();
+            self.queue.submit(std::iter::once(encoder.finish()));
+            return;
+        }
+
         self.postprocess.ensure_targets(&self.device, width, height);
         let aspect = width as f32 / height.max(1) as f32;
         let vp = camera.view_projection(aspect);
@@ -2036,7 +2087,8 @@ impl Renderer {
             );
         }
 
-        let virtual_mirror_drawn = self.virtual_mirror_visible && self.menu_state.is_none();
+        let overlay_active = self.menu_state.is_some() || self.loading_state.is_some();
+        let virtual_mirror_drawn = self.virtual_mirror_visible && !overlay_active;
         let render_mirror_rtt = self.mirror_enabled
             && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
             && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
@@ -2553,19 +2605,19 @@ impl Renderer {
         );
 
         // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
-        // (`WS_Broken.dds`); suppressed while the full-screen launcher menu is active.
-        if self.menu_state.is_none() {
+        // (`WS_Broken.dds`); suppressed while the full-screen launcher menu or loading screen is active.
+        if !overlay_active {
             self.windscreen_renderer
                 .render(&self.queue, &mut encoder, target_view, width, height);
         }
 
         // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
-        if render_mirror_rtt && self.virtual_mirror_visible && self.menu_state.is_none() {
+        if render_mirror_rtt && self.virtual_mirror_visible && !overlay_active {
             self.mirror_renderer
                 .render_overlay(&self.queue, &mut encoder, target_view, width, height);
         }
 
-        if self.hud_state.is_some() || self.menu_state.is_some() {
+        if self.hud_state.is_some() || self.menu_state.is_some() || self.loading_state.is_some() {
             self.hud_renderer.render(
                 &self.device,
                 &self.queue,
@@ -2574,6 +2626,7 @@ impl Renderer {
                 (width, height),
                 self.hud_state.as_ref(),
                 self.menu_state.as_ref(),
+                self.loading_state.as_ref(),
             );
         } else {
             self.hud_renderer.clear_last_quad_count();

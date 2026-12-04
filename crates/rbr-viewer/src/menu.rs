@@ -1148,6 +1148,18 @@ impl LauncherMenu {
         self.pending_launch_campaign = None;
     }
 
+    /// Returns a human-readable headline badge for the loading progress overlay based on the
+    /// staged launch mode (falling back to the active run mode).
+    #[must_use]
+    pub fn loading_mode_label(&self) -> &'static str {
+        match self.pending_launch_mode.as_ref().unwrap_or(&self.active_run_mode) {
+            ActiveRunMode::SingleStage => "SINGLE STAGE",
+            ActiveRunMode::RallyCampaign => "RALLY CHAMPIONSHIP",
+            ActiveRunMode::RallySchool { .. } => "RALLY SCHOOL",
+            ActiveRunMode::Hotseat => "HOTSEAT RALLY",
+        }
+    }
+
     /// Returns the unconsumed attempt token for the currently loaded Campaign / Hotseat rig.
     #[cfg(test)]
     #[must_use]
