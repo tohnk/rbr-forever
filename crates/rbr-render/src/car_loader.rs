@@ -18,7 +18,7 @@ use crate::scene::{
 use crate::{RenderError, Result};
 
 /// Active tyre compound mesh set to display on the car.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TyreKind {
     Tarmac,
     Gravel,
@@ -40,6 +40,9 @@ pub struct CarLoadOptions {
     pub dynamic_car: bool,
     /// When `true`, loads the car as a translucent cyan ghost into dynamic slots `6..=10`.
     pub as_ghost: bool,
+    /// When `true`, skips interior crew `.sgs` rigging and CPU `deformable_car_meshes` cloning
+    /// for faster Launcher/Garage 3D turntable previews.
+    pub preview_only: bool,
 }
 
 impl CarLoadOptions {
@@ -51,6 +54,7 @@ impl CarLoadOptions {
             pose_override: None,
             dynamic_car: false,
             as_ghost: false,
+            preview_only: false,
         }
     }
 }
@@ -262,12 +266,18 @@ pub fn load_car_into_scene_with_progress(
     let mut has_embedded_crew = false;
 
     // Emit GPU draws for every visible exterior mesh & face block.
-    for ((mesh, node_arr), world_arr) in car_scene
+    for (mesh_idx, ((mesh, node_arr), world_arr)) in car_scene
         .meshes
         .iter()
         .zip(&mesh_nodes)
         .zip(&mesh_worlds)
+        .enumerate()
     {
+        if mesh_idx.is_multiple_of(8)
+            && cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(RenderError::Cancelled);
+        }
         if !should_draw_exterior_mesh(
             mesh,
             opts.tyre,
@@ -428,6 +438,7 @@ pub fn load_car_into_scene_with_progress(
         // (`HedgeHog3D.dll!0x1000acf0` + `0x10003b80`).
         if opts.dynamic_car
             && !opts.as_ghost
+            && !opts.preview_only
             && !is_steering_wheel
             && wiper_side.is_none()
             && wheel_slot.is_none()
@@ -762,7 +773,7 @@ pub fn load_car_into_scene_with_progress(
         // Attach authentic animated interior driver (`SGS/richard.sgs`) & co-driver (`SGS/robert.sgs`)
         // matching `RBR!0x00466710` (`scripts/richard.lua`, `scripts/robert.lua`), unless the car
         // already includes active embedded static crew meshes (e.g. `fiesta_rally2_23` `e_drivers`).
-        if !has_embedded_crew {
+        if !has_embedded_crew && !opts.preview_only {
             crate::live_world::load_interior_crew_into_scene(
                 game_root,
                 opts.dynamic_car,

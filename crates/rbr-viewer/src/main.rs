@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3};
 use rbr_audio::{
@@ -62,11 +62,12 @@ use rbr_render::{
     Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DriverAnimInput,
     DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudDashMode,
     HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink,
-    HudPacenoteModifiers, HudState, HudWarnings, LoadingOverlayState, MenuTab, PauseMenuOverlay,
-    PostStageResultsOverlay, RenderError, Renderer, RendererConfig, SceneData, StageLoadOptions,
-    StartClockDisplayState, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
-    adapter_supports_hdr_msaa_4x, load_car_into_scene, load_car_into_scene_with_progress,
-    load_stage_with_progress, pause_menu_hit_test, save_png, spawn_stage_start_marshals,
+    HudPacenoteModifiers, HudState, HudWarnings, LoadingOverlayState, MenuHit, MenuTab,
+    PauseMenuOverlay, PostStageResultsOverlay, RenderError, Renderer, RendererConfig, SceneData,
+    StageLoadOptions, StartClockDisplayState, TurntableCarKey, TurntablePose, TyreKind,
+    VehicleLightState, WheelEffectInput, WindscreenOverlayInput, adapter_supports_hdr_msaa_4x,
+    load_car_into_scene, load_car_into_scene_with_progress, load_stage_with_progress,
+    menu_hit_test, pause_menu_hit_test, save_png, spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -3348,6 +3349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if rrig.player.recording.frames.is_empty() {
                     menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
                 }
+                sync_menu_turntable_for_screenshot(&cli.game_root, &mut menu, &mut renderer);
                 renderer.set_hud(None);
                 renderer.set_menu(Some(menu.to_overlay_state()));
             }
@@ -3736,6 +3738,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sync_renderer_to_sim(&mut renderer, r, None, None, None, &menu.bindings);
         }
         if menu.open {
+            sync_menu_turntable_for_screenshot(&cli.game_root, &mut menu, &mut renderer);
             renderer.set_hud(None);
             renderer.set_menu(Some(menu.to_overlay_state()));
         }
@@ -3818,6 +3821,10 @@ fn run_window_app(
         keys_down: HashSet::new(),
         mouse_dragging: false,
         last_cursor: None,
+        turntable_dragging: false,
+        turntable_last_cursor: None,
+        turntable_orbit: TurntableOrbitState::default(),
+        turntable_loader: CarTurntableLoader::default(),
         mouse_pos: (0.0, 0.0),
         menu_wheel_accum: 0.0,
         window_focused: true,
@@ -3930,6 +3937,298 @@ impl SurfaceLifecycle {
     }
 }
 
+const TURNTABLE_DEBOUNCE_MS: u64 = 120;
+const TURNTABLE_IDLE_RESUME_S: f32 = 2.5;
+const TURNTABLE_AUTO_SPIN_RAD_S: f32 = 0.30;
+
+/// Loads a preview-only car `.sgc` into an isolated `SceneData` for the Launcher/Garage 3D
+/// turntable without touching any loaded stage scene.
+fn load_turntable_preview_scene_sync(
+    game_root: &Path,
+    key: &TurntableCarKey,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<SceneData, RenderError> {
+    let mut scene = SceneData::new();
+    scene.game_root = Some(game_root.to_path_buf());
+    let mut opts = CarLoadOptions::new(&key.sgc_path);
+    opts.tyre = key.tyre;
+    opts.dynamic_car = true;
+    opts.preview_only = true;
+    load_car_into_scene_with_progress(game_root, &opts, &mut scene, &mut |_, _| {}, cancel)?;
+    Ok(scene)
+}
+
+/// Synchronously populates the 3D car turntable for headless `--screenshot --menu` captures.
+fn sync_menu_turntable_for_screenshot(
+    game_root: &Path,
+    menu: &mut LauncherMenu,
+    renderer: &mut Renderer,
+) {
+    if let Some((key, _)) = menu.desired_turntable_car() {
+        match load_turntable_preview_scene_sync(game_root, &key, None) {
+            Ok(car_scene) => {
+                renderer.set_turntable_car(key, &car_scene, (Vec3::ZERO, Vec3::ZERO));
+                let (camber, front_ride, rear_ride) = menu.garage_turntable_stance();
+                renderer.set_turntable_pose(TurntablePose {
+                    headlights: menu.preview_headlights,
+                    front_camber_rad: camber,
+                    front_ride_delta_m: front_ride,
+                    rear_ride_delta_m: rear_ride,
+                    ..TurntablePose::default()
+                });
+                menu.preview_has_model = renderer.has_turntable_car();
+                menu.preview_loading = false;
+                menu.preview_error = None;
+            }
+            Err(err) => {
+                menu.preview_has_model = false;
+                menu.preview_loading = false;
+                menu.preview_error = Some(format!("3D PREVIEW UNAVAILABLE: {err}"));
+            }
+        }
+    }
+}
+
+/// Interactive camera orbit, zoom, and idle auto-spin controller for the 3D car turntable.
+#[derive(Debug, Clone, Copy)]
+struct TurntableOrbitState {
+    yaw_rad: f32,
+    pitch_rad: f32,
+    zoom_factor: f32,
+    idle_timer_s: f32,
+}
+
+impl Default for TurntableOrbitState {
+    fn default() -> Self {
+        let def = TurntablePose::default();
+        Self {
+            yaw_rad: def.yaw_rad,
+            pitch_rad: def.pitch_rad,
+            zoom_factor: def.zoom_factor,
+            idle_timer_s: TURNTABLE_IDLE_RESUME_S,
+        }
+    }
+}
+
+impl TurntableOrbitState {
+    fn reset(&mut self) {
+        let def = TurntablePose::default();
+        self.yaw_rad = def.yaw_rad;
+        self.pitch_rad = def.pitch_rad;
+        self.zoom_factor = def.zoom_factor;
+        self.idle_timer_s = 0.0;
+    }
+
+    fn apply_drag_delta(&mut self, dx_phys: f64, dy_phys: f64, scale_factor: f64) {
+        let inv_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            (1.0 / scale_factor) as f32
+        } else {
+            1.0
+        };
+        let dx = if dx_phys.is_finite() {
+            dx_phys as f32 * inv_scale
+        } else {
+            0.0
+        };
+        let dy = if dy_phys.is_finite() {
+            dy_phys as f32 * inv_scale
+        } else {
+            0.0
+        };
+        self.yaw_rad = (self.yaw_rad + dx * 0.0085).rem_euclid(std::f32::consts::TAU);
+        self.pitch_rad = (self.pitch_rad + dy * 0.0065).clamp(0.06, 0.78);
+        self.idle_timer_s = 0.0;
+    }
+
+    fn apply_zoom_units(&mut self, scroll_units: f32) {
+        if !scroll_units.is_finite() {
+            return;
+        }
+        self.zoom_factor = (self.zoom_factor * (1.0 - scroll_units * 0.10)).clamp(0.65, 1.85);
+    }
+
+    fn step(&mut self, dt: f32, dragging: bool) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        if dragging {
+            self.idle_timer_s = 0.0;
+            return;
+        }
+        self.idle_timer_s = (self.idle_timer_s + dt).min(TURNTABLE_IDLE_RESUME_S + 1.0);
+        if self.idle_timer_s >= TURNTABLE_IDLE_RESUME_S {
+            self.yaw_rad =
+                (self.yaw_rad + dt * TURNTABLE_AUTO_SPIN_RAD_S).rem_euclid(std::f32::consts::TAU);
+        }
+    }
+}
+
+struct TurntableLoadJob {
+    key: TurntableCarKey,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<(u64, std::result::Result<SceneData, RenderError>)>,
+}
+
+/// Debounced background loader for the Launcher/Garage 3D car turntable (`0 ms` initial load,
+/// `120 ms` scroll debounce, `AtomicBool` cancellation + `generation` filtering).
+#[derive(Default)]
+struct CarTurntableLoader {
+    desired_key: Option<TurntableCarKey>,
+    pending_since: Option<Instant>,
+    loaded_key: Option<TurntableCarKey>,
+    next_gen: u64,
+    active_job: Option<TurntableLoadJob>,
+    last_error: Option<String>,
+}
+
+impl CarTurntableLoader {
+    fn is_loading(&self) -> bool {
+        self.active_job.is_some()
+            || (self.desired_key.is_some()
+                && self.desired_key != self.loaded_key
+                && self.pending_since.is_some())
+    }
+
+    fn cancel_and_clear(&mut self) {
+        if let Some(job) = self.active_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.desired_key = None;
+        self.pending_since = None;
+        self.loaded_key = None;
+        self.last_error = None;
+    }
+
+    fn sync_and_poll_with_spawner<F>(
+        &mut self,
+        desired: Option<TurntableCarKey>,
+        now: Instant,
+        mut spawn_worker: F,
+    ) -> Option<(TurntableCarKey, SceneData)>
+    where
+        F: FnMut(
+            TurntableCarKey,
+            u64,
+            Arc<AtomicBool>,
+            mpsc::Sender<(u64, std::result::Result<SceneData, RenderError>)>,
+        ),
+    {
+        // Keep the current loaded car warm across tab switches (e.g. SingleStage -> Rally -> Garage)
+        // while cancelling any in-flight job whose target is no longer desired.
+        if let Some(ref want) = desired {
+            if self.desired_key.as_ref() != Some(want) {
+                self.desired_key = Some(want.clone());
+                self.last_error = None;
+                if let Some(job) = self.active_job.as_ref()
+                    && &job.key != want
+                {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    self.active_job = None;
+                }
+                if self.loaded_key.as_ref() != Some(want) {
+                    self.pending_since = Some(now);
+                } else {
+                    self.pending_since = None;
+                }
+            }
+        } else {
+            self.desired_key = None;
+            self.pending_since = None;
+            if let Some(job) = self.active_job.take() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+
+        // Poll active background worker (non-blocking).
+        let mut completed: Option<(TurntableCarKey, SceneData)> = None;
+        let mut job_done = false;
+        if let Some(job) = self.active_job.as_ref() {
+            match job.rx.try_recv() {
+                Ok((reply_gen, result)) => {
+                    job_done = true;
+                    if reply_gen == job.generation && self.desired_key.as_ref() == Some(&job.key) {
+                        match result {
+                            Ok(scene) => {
+                                self.loaded_key = Some(job.key.clone());
+                                self.last_error = None;
+                                completed = Some((job.key.clone(), scene));
+                            }
+                            Err(RenderError::Cancelled) => {}
+                            Err(err) => {
+                                self.last_error = Some(format!("3D PREVIEW UNAVAILABLE: {err}"));
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    job_done = true;
+                }
+            }
+        }
+        if job_done {
+            self.active_job = None;
+        }
+
+        // Launch a new background worker once debounce expires (0 ms initial, 120 ms when switching).
+        if self.active_job.is_none()
+            && let Some(key) = self.desired_key.clone()
+            && self.loaded_key.as_ref() != Some(&key)
+            && let Some(since) = self.pending_since
+        {
+            let debounce = if self.loaded_key.is_none() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(TURNTABLE_DEBOUNCE_MS)
+            };
+            if now.saturating_duration_since(since) >= debounce {
+                self.pending_since = None;
+                self.next_gen = self.next_gen.wrapping_add(1);
+                let generation = self.next_gen;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = mpsc::channel();
+                spawn_worker(key.clone(), generation, Arc::clone(&cancel), tx);
+                self.active_job = Some(TurntableLoadJob {
+                    key,
+                    generation,
+                    cancel,
+                    rx,
+                });
+            }
+        }
+
+        completed
+    }
+
+    fn sync_and_poll(
+        &mut self,
+        game_root: &Path,
+        desired: Option<TurntableCarKey>,
+        now: Instant,
+    ) -> Option<(TurntableCarKey, SceneData)> {
+        let root_owned = game_root.to_path_buf();
+        self.sync_and_poll_with_spawner(desired, now, |key, generation, cancel, tx| {
+            let root_bg = root_owned.clone();
+            let tx_bg = tx.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("rbr-turntable-loader".to_string())
+                .spawn(move || {
+                    let res = load_turntable_preview_scene_sync(&root_bg, &key, Some(&cancel));
+                    let _ = tx_bg.send((generation, res));
+                });
+            if spawn_res.is_err() {
+                let _ = tx.send((
+                    generation,
+                    Err(RenderError::Gpu(
+                        "failed to spawn turntable preview thread".to_string(),
+                    )),
+                ));
+            }
+        })
+    }
+}
+
 struct ViewerApp {
     cli: CliArgs,
     scene: SceneData,
@@ -3949,6 +4248,10 @@ struct ViewerApp {
     keys_down: HashSet<KeyCode>,
     mouse_dragging: bool,
     last_cursor: Option<(f64, f64)>,
+    turntable_dragging: bool,
+    turntable_last_cursor: Option<(f64, f64)>,
+    turntable_orbit: TurntableOrbitState,
+    turntable_loader: CarTurntableLoader,
     mouse_pos: (f32, f32),
     menu_wheel_accum: f32,
     window_focused: bool,
@@ -4166,6 +4469,59 @@ impl ViewerApp {
         self.last_cursor = None;
     }
 
+    fn reset_turntable_drag(&mut self) {
+        self.turntable_dragging = false;
+        self.turntable_last_cursor = None;
+    }
+
+    fn clear_turntable_preview(&mut self) {
+        self.reset_turntable_drag();
+        self.turntable_loader.cancel_and_clear();
+        if let Some(renderer) = self.renderer.as_mut()
+            && renderer.has_turntable_car()
+        {
+            renderer.clear_turntable_car();
+        }
+        self.menu.preview_loading = false;
+        self.menu.preview_has_model = false;
+        self.menu.preview_error = None;
+        self.menu.hovered_car_preview = false;
+    }
+
+    fn update_turntable_preview(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        // Keep loader's `loaded_key` synchronized if `Renderer` was rebuilt (e.g. after stage load).
+        if self.turntable_loader.loaded_key.as_ref() != renderer.turntable_car_key() {
+            self.turntable_loader.loaded_key = renderer.turntable_car_key().cloned();
+        }
+        let desired = self.menu.desired_turntable_car().map(|(k, _)| k);
+        let now = Instant::now();
+        if let Some((key, car_scene)) =
+            self.turntable_loader
+                .sync_and_poll(&self.cli.game_root, desired, now)
+        {
+            renderer.set_turntable_car(key, &car_scene, (Vec3::ZERO, Vec3::ZERO));
+        }
+
+        let (camber, front_ride, rear_ride) = self.menu.garage_turntable_stance();
+        renderer.set_turntable_pose(TurntablePose {
+            yaw_rad: self.turntable_orbit.yaw_rad,
+            pitch_rad: self.turntable_orbit.pitch_rad,
+            zoom_factor: self.turntable_orbit.zoom_factor,
+            headlights: self.menu.preview_headlights,
+            front_camber_rad: camber,
+            front_ride_delta_m: front_ride,
+            rear_ride_delta_m: rear_ride,
+            front_steer_rad: 0.14,
+        });
+
+        self.menu.preview_loading = self.turntable_loader.is_loading();
+        self.menu.preview_has_model = renderer.has_turntable_car();
+        self.menu.preview_error = self.turntable_loader.last_error.clone();
+    }
+
     fn set_window_title(&mut self, title: String) {
         if let Some(w) = &self.window {
             w.set_title(&title);
@@ -4191,9 +4547,38 @@ impl ViewerApp {
     }
 
     /// Handles a mouse-wheel scroll delta while the launcher menu is open; returns `true` if the
-    /// active menu list selection changed.
+    /// active menu list selection changed (zooms 3D car turntable when cursor is over `CarPreview`).
     fn handle_mouse_wheel_headless(&mut self, delta: MouseScrollDelta, scale_factor: f64) -> bool {
         if !self.menu.open {
+            self.menu_wheel_accum = 0.0;
+            return false;
+        }
+        let overlay = self.menu.to_overlay_state();
+        if menu_hit_test((self.width, self.height), self.mouse_pos, &overlay) == MenuHit::CarPreview
+        {
+            let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor as f32
+            } else {
+                1.0
+            };
+            let scroll_units = match delta {
+                MouseScrollDelta::LineDelta(_x, y) => {
+                    if y.is_finite() {
+                        y.clamp(-5.0, 5.0)
+                    } else {
+                        0.0
+                    }
+                }
+                MouseScrollDelta::PixelDelta(pos) => {
+                    let py = pos.y as f32;
+                    if py.is_finite() {
+                        (py / (240.0 * sf)).clamp(-2.5, 2.5)
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            self.turntable_orbit.apply_zoom_units(scroll_units);
             self.menu_wheel_accum = 0.0;
             return false;
         }
@@ -4480,6 +4865,7 @@ impl ViewerApp {
         self.pause_menu_open = false;
         self.pause_menu_hovered = None;
         self.menu.open = false;
+        self.clear_turntable_preview();
         self.reset_mouse_drag();
         self.keys_down.clear();
         self.input_mgr.stop_ffb();
@@ -5646,6 +6032,11 @@ impl ViewerApp {
             self.reset_mouse_drag();
             self.input_mgr.drain_events();
             self.input_mgr.stop_ffb();
+            self.turntable_orbit.step(dt, self.turntable_dragging);
+            if !matches!(self.menu.active_tab, MenuTab::SingleStage | MenuTab::Garage) {
+                self.reset_turntable_drag();
+            }
+            self.update_turntable_preview();
             let music_mode = if self.menu.in_service_park() {
                 MusicMode::ServicePark
             } else {
@@ -5675,6 +6066,7 @@ impl ViewerApp {
             }
             return;
         }
+        self.clear_turntable_preview();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_menu(None);
         }
@@ -7184,6 +7576,7 @@ impl ApplicationHandler for ViewerApp {
                     self.keys_down.clear();
                     self.mouse_dragging = false;
                     self.last_cursor = None;
+                    self.reset_turntable_drag();
                     self.input_mgr.stop_ffb();
                 }
             }
@@ -7232,11 +7625,24 @@ impl ApplicationHandler for ViewerApp {
                 ..
             } => {
                 if self.active_load.is_some() {
+                    self.reset_turntable_drag();
                     return;
+                }
+                if state == ElementState::Released {
+                    self.reset_turntable_drag();
                 }
                 if state == ElementState::Pressed {
                     let (mx, my) = self.mouse_pos;
                     if self.menu.open {
+                        let overlay = self.menu.to_overlay_state();
+                        if menu_hit_test((self.width, self.height), (mx, my), &overlay)
+                            == MenuHit::CarPreview
+                        {
+                            self.turntable_dragging = true;
+                            self.turntable_last_cursor = Some((f64::from(mx), f64::from(my)));
+                            self.menu.hovered_car_preview = true;
+                            return;
+                        }
                         let can_resume = self.rig.is_some() || self.replay_rig.is_some();
                         let (cmd, hit) = self.menu.handle_mouse_click(
                             (self.width, self.height),
@@ -7268,6 +7674,20 @@ impl ApplicationHandler for ViewerApp {
                     self.last_cursor = None;
                 }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.active_load.is_none() && self.menu.open {
+                    let overlay = self.menu.to_overlay_state();
+                    if menu_hit_test((self.width, self.height), self.mouse_pos, &overlay)
+                        == MenuHit::CarPreview
+                    {
+                        self.turntable_orbit.reset();
+                    }
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.active_load.is_some() {
                     return;
@@ -7285,6 +7705,20 @@ impl ApplicationHandler for ViewerApp {
                     return;
                 }
                 if self.menu.open {
+                    if self.turntable_dragging {
+                        if let Some((lx, ly)) = self.turntable_last_cursor {
+                            let scale_factor =
+                                self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                            self.turntable_orbit.apply_drag_delta(
+                                position.x - lx,
+                                position.y - ly,
+                                scale_factor,
+                            );
+                        }
+                        self.turntable_last_cursor = Some((position.x, position.y));
+                        self.menu.hovered_car_preview = true;
+                        return;
+                    }
                     self.menu.handle_mouse_move((self.width, self.height), mx, my);
                     return;
                 }
@@ -12075,6 +12509,10 @@ mod tests {
             keys_down: std::collections::HashSet::new(),
             mouse_dragging: false,
             last_cursor: None,
+            turntable_dragging: false,
+            turntable_last_cursor: None,
+            turntable_orbit: super::TurntableOrbitState::default(),
+            turntable_loader: super::CarTurntableLoader::default(),
             mouse_pos: (0.0, 0.0),
             menu_wheel_accum: 0.0,
             window_focused: true,
@@ -17835,6 +18273,186 @@ mod tests {
         assert!(app.active_load.is_none());
         assert!(app.replay_rig.is_some(), "async replay launch must install ReplayRig");
         assert!(app.rig.is_none(), "async replay launch must clear DrivingRig");
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn p6_turntable_async_debounce_cancel_and_drag_zoom() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        use rbr_render::{MenuTab, SceneData, TurntableCarKey, TyreKind, car_turntable_rects};
+        use winit::event::MouseScrollDelta;
+        use winit::keyboard::KeyCode;
+
+        use super::{CarTurntableLoader, TURNTABLE_DEBOUNCE_MS};
+
+        // 1. Deterministic debounce + AtomicBool cancellation + stale generation rejection + cache reuse
+        let mut loader = CarTurntableLoader::default();
+        let t0 = Instant::now();
+        let mut spawned: Vec<(TurntableCarKey, u64, std::sync::Arc<std::sync::atomic::AtomicBool>)> =
+            Vec::new();
+        let mut senders = Vec::new();
+
+        let key0 = TurntableCarKey {
+            sgc_path: "Cars/car0/car0.sgc".to_string(),
+            tyre: TyreKind::Tarmac,
+        };
+        // Initial load has 0 ms debounce -> spawns immediately!
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(Some(key0.clone()), t0, |k, g, c, tx| {
+                    spawned.push((k, g, c));
+                    senders.push((g, tx));
+                })
+                .is_none()
+        );
+        assert_eq!(spawned.len(), 1, "initial car load must trigger at 0 ms debounce");
+        let (gen0, tx0) = senders.pop().unwrap();
+        tx0.send((gen0, Ok(SceneData::new()))).unwrap();
+        let done0 = loader
+            .sync_and_poll_with_spawner(Some(key0.clone()), t0 + Duration::from_millis(5), |_, _, _, _| {
+                panic!("must not respawn while receiving")
+            })
+            .expect("car0 must complete");
+        assert_eq!(done0.0, key0);
+
+        // Rapidly step across 10 cars within < 120 ms -> debounce must collapse to 0 spawns until idle!
+        let mut cur_t = t0 + Duration::from_millis(10);
+        for i in 1..=10 {
+            let k = TurntableCarKey {
+                sgc_path: format!("Cars/car{i}/car{i}.sgc"),
+                tyre: TyreKind::Gravel,
+            };
+            let res = loader.sync_and_poll_with_spawner(Some(k), cur_t, |k, g, c, tx| {
+                spawned.push((k, g, c));
+                senders.push((g, tx));
+            });
+            assert!(res.is_none());
+            cur_t += Duration::from_millis(10);
+        }
+        assert_eq!(
+            spawned.len(),
+            1,
+            "rapid 10-car scroll within < 120 ms must not spawn intermediate workers"
+        );
+
+        // Once 120 ms passes after car10, exactly 1 worker spawns for car10!
+        let key10 = TurntableCarKey {
+            sgc_path: "Cars/car10/car10.sgc".to_string(),
+            tyre: TyreKind::Gravel,
+        };
+        cur_t += Duration::from_millis(TURNTABLE_DEBOUNCE_MS + 10);
+        let _ = loader.sync_and_poll_with_spawner(Some(key10.clone()), cur_t, |k, g, c, tx| {
+            spawned.push((k, g, c));
+            senders.push((g, tx));
+        });
+        assert_eq!(spawned.len(), 2);
+        assert_eq!(spawned[1].0, key10);
+        let cancel_10 = std::sync::Arc::clone(&spawned[1].2);
+        let (gen10, tx10) = senders.pop().unwrap();
+
+        // Switching to car11 while car10 is in flight MUST flip car10's AtomicBool cancel flag!
+        let key11 = TurntableCarKey {
+            sgc_path: "Cars/car11/car11.sgc".to_string(),
+            tyre: TyreKind::Snow,
+        };
+        cur_t += Duration::from_millis(5);
+        let _ = loader.sync_and_poll_with_spawner(Some(key11.clone()), cur_t, |k, g, c, tx| {
+            spawned.push((k, g, c));
+            senders.push((g, tx));
+        });
+        assert!(
+            cancel_10.load(Ordering::Relaxed),
+            "switching desired car must cancel in-flight worker AtomicBool"
+        );
+        // Even if the stale car10 worker still sends Ok, it must never overwrite car11!
+        let _ = tx10.send((gen10, Ok(SceneData::new())));
+        cur_t += Duration::from_millis(TURNTABLE_DEBOUNCE_MS + 5);
+        let _ = loader.sync_and_poll_with_spawner(Some(key11.clone()), cur_t, |k, g, c, tx| {
+            spawned.push((k, g, c));
+            senders.push((g, tx));
+        });
+        assert_eq!(spawned.len(), 3);
+        assert_eq!(spawned[2].0, key11);
+        let (gen11, tx11) = senders.pop().unwrap();
+        // Inject wrong generation first -> must be ignored cleanly!
+        tx11.send((gen11.wrapping_add(99), Ok(SceneData::new()))).unwrap();
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(Some(key11.clone()), cur_t + Duration::from_millis(5), |_, _, _, _| {})
+                .is_none(),
+            "stale generation reply must be ignored"
+        );
+
+        // Switching off turntable tab (None) and back to key0 keeps cached loaded_key without respawning!
+        let _ = loader.sync_and_poll_with_spawner(None, cur_t + Duration::from_millis(10), |_, _, _, _| {});
+        let before_back = spawned.len();
+        let _ = loader.sync_and_poll_with_spawner(Some(key0.clone()), cur_t + Duration::from_millis(200), |k, g, c, tx| {
+            spawned.push((k, g, c));
+            senders.push((g, tx));
+        });
+        assert_eq!(
+            spawned.len(),
+            before_back,
+            "returning to cached (car, tyre) across tab switch must reuse without respawning"
+        );
+
+        // 2. ViewerApp drag/zoom isolation, [H] headlight toggle, and mouse_dragging non-interference
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-10_O.lbs").is_file() {
+            return;
+        }
+        let tmp_saves = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_turntable_app_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("create test dir under out/");
+
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        cli.no_audio = true;
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+        app.menu.open = true;
+        app.menu.active_tab = MenuTab::SingleStage;
+        let overlay = app.menu.to_overlay_state();
+        let rects = car_turntable_rects((app.width, app.height), &overlay)
+            .expect("SingleStage turntable rects");
+
+        // Place cursor inside CarPreview viewport and wheel-scroll -> zooms turntable without scrolling cars!
+        let prev_car = app.menu.selected_car;
+        let prev_zoom = app.turntable_orbit.zoom_factor;
+        app.mouse_pos = (
+            rects.viewport[0] + rects.viewport[2] * 0.5,
+            rects.viewport[1] + rects.viewport[3] * 0.5,
+        );
+        let list_changed = app.handle_mouse_wheel_headless(MouseScrollDelta::LineDelta(0.0, 2.0), 1.0);
+        assert!(!list_changed, "wheel over CarPreview must zoom instead of scrolling list");
+        assert_eq!(app.menu.selected_car, prev_car);
+        assert!(
+            app.turntable_orbit.zoom_factor < prev_zoom,
+            "positive wheel scroll must zoom in"
+        );
+
+        // Dragging turntable orbits yaw/pitch independently of FreeFly `mouse_dragging` (which resets every frame)
+        app.turntable_dragging = true;
+        app.turntable_orbit.apply_drag_delta(80.0, 30.0, 2.0);
+        let yaw_after_drag = app.turntable_orbit.yaw_rad;
+        app.update_frame(0.016);
+        assert!(app.turntable_dragging, "update_frame must NOT reset turntable_dragging while menu.open");
+        assert!(!app.mouse_dragging);
+        assert!(
+            (app.turntable_orbit.yaw_rad - yaw_after_drag).abs() < 1e-5,
+            "auto-spin must stay paused while dragging"
+        );
+
+        // [H] toggles headlights on both SingleStage and Garage!
+        assert!(!app.menu.preview_headlights);
+        let _ = app.menu.handle_key(KeyCode::KeyH, false);
+        assert!(app.menu.preview_headlights);
+        app.menu.active_tab = MenuTab::Garage;
+        let _ = app.menu.handle_key(KeyCode::KeyH, false);
+        assert!(!app.menu.preview_headlights);
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

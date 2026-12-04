@@ -12,7 +12,9 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
-use crate::hud::{HudRenderer, HudState, LoadingOverlayState, MenuOverlayState};
+use crate::hud::{
+    HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, car_turntable_rects,
+};
 use crate::live_world::LiveWorldRenderer;
 use crate::mirror::{
     MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
@@ -28,6 +30,7 @@ use crate::scene::{
     STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState, TextureAsset, VehicleLightState,
     WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
+use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
 use crate::{RenderError, Result};
 
@@ -225,6 +228,7 @@ pub struct Renderer {
     windscreen_renderer: WindscreenRenderer,
     shipped_sprite_textures_loaded: usize,
     hud_renderer: HudRenderer,
+    turntable_renderer: CarTurntableRenderer,
     hud_state: Option<HudState>,
     menu_state: Option<MenuOverlayState>,
     loading_state: Option<LoadingOverlayState>,
@@ -1067,6 +1071,7 @@ impl Renderer {
             WindscreenRenderer::new(&device, &queue, config.color_format, &atlases);
         let hud_renderer =
             HudRenderer::new(&device, &queue, config.color_format, scene.game_root.as_deref());
+        let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         Ok(Self {
             device,
@@ -1134,6 +1139,7 @@ impl Renderer {
             windscreen_renderer,
             shipped_sprite_textures_loaded,
             hud_renderer,
+            turntable_renderer,
             hud_state: None,
             menu_state: None,
             loading_state: None,
@@ -1341,6 +1347,47 @@ impl Renderer {
     /// Sets or clears the full-screen async loading progress overlay.
     pub fn set_loading(&mut self, loading: Option<LoadingOverlayState>) {
         self.loading_state = loading;
+    }
+
+    /// Uploads an isolated preview car onto the Launcher/Garage 3D studio turntable without
+    /// modifying any loaded stage geometry, textures, or dynamic vehicle matrices.
+    pub fn set_turntable_car(
+        &mut self,
+        key: TurntableCarKey,
+        scene: &SceneData,
+        bounds: (glam::Vec3, glam::Vec3),
+    ) {
+        self.turntable_renderer.set_car(
+            &self.device,
+            &self.queue,
+            self.supports_bc,
+            key,
+            scene,
+            bounds,
+        );
+    }
+
+    /// Releases the turntable preview car's GPU buffers and offscreen RTT targets immediately
+    /// (called on menu close or stage launch for `0` driving VRAM / GPU overhead).
+    pub fn clear_turntable_car(&mut self) {
+        self.turntable_renderer.clear_car();
+    }
+
+    /// Updates live 3D turntable orbit yaw/pitch/zoom, headlights, and Garage camber/ride stance.
+    pub fn set_turntable_pose(&mut self, pose: TurntablePose) {
+        self.turntable_renderer.set_pose(pose);
+    }
+
+    /// Returns the `(sgc_path, tyre)` key currently loaded on the turntable, if any.
+    #[must_use]
+    pub fn turntable_car_key(&self) -> Option<&TurntableCarKey> {
+        self.turntable_renderer.car_key()
+    }
+
+    /// Returns `true` if a preview car is currently uploaded to the isolated turntable renderer.
+    #[must_use]
+    pub const fn has_turntable_car(&self) -> bool {
+        self.turntable_renderer.has_car()
     }
 
     /// Updates dynamic vehicle body and 4-wheel (`[LF, RF, LB, RB]`) transforms for the next frame.
@@ -2617,6 +2664,27 @@ impl Renderer {
                 .render_overlay(&self.queue, &mut encoder, target_view, width, height);
         }
 
+        let turntable_overlay = if self.loading_state.is_none()
+            && self.turntable_renderer.has_car()
+            && let Some(menu) = self.menu_state.as_ref()
+            && let Some(cp) = menu.car_preview.as_ref()
+            && cp.has_model
+            && let Some(rects) = car_turntable_rects((width, height), menu)
+        {
+            if self.turntable_renderer.render_offscreen(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                rects.viewport,
+            ) {
+                Some((rects.viewport, cp.hovered))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if self.hud_state.is_some() || self.menu_state.is_some() || self.loading_state.is_some() {
             self.hud_renderer.render(
                 &self.device,
@@ -2630,6 +2698,17 @@ impl Renderer {
             );
         } else {
             self.hud_renderer.clear_last_quad_count();
+        }
+
+        if let Some((viewport_rect, hovered)) = turntable_overlay {
+            self.turntable_renderer.render_overlay(
+                &self.queue,
+                &mut encoder,
+                target_view,
+                (width, height),
+                viewport_rect,
+                hovered,
+            );
         }
 
         self.last_frame_stats = stats;
@@ -2801,7 +2880,7 @@ pub fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Qu
     Ok((device, queue, supports_bc))
 }
 
-fn upload_texture(
+pub(crate) fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     asset: &TextureAsset,

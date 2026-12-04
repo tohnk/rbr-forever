@@ -34,9 +34,9 @@ use rbr_physics::{
     SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
-    MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
-    MenuPanelView, MenuStageItem, MenuTab, MenuTone, PostStageResultsOverlay, StageMinimapPreview,
-    menu_hit_test,
+    CarTurntableOverlay, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState,
+    MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone, PostStageResultsOverlay,
+    StageMinimapPreview, TurntableCarKey, TyreKind, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -252,6 +252,12 @@ pub struct LauncherMenu {
     /// Bounded 64-entry LRU cache of 2D stage minimap & elevation previews (caches misses too)
     /// so redraws and mouse hit-testing are O(1) `Arc::clone` with zero disk I/O.
     stage_preview_cache: RefCell<StagePreviewCache>,
+    /// Live 3D car turntable showroom state (synced from `ViewerApp`'s debounced async loader).
+    pub preview_headlights: bool,
+    pub hovered_car_preview: bool,
+    pub preview_loading: bool,
+    pub preview_has_model: bool,
+    pub preview_error: Option<String>,
 }
 
 impl LauncherMenu {
@@ -444,6 +450,11 @@ impl LauncherMenu {
             last_finish_note: None,
             last_school_outcome: None,
             stage_preview_cache: RefCell::new(StagePreviewCache::default()),
+            preview_headlights: false,
+            hovered_car_preview: false,
+            preview_loading: false,
+            preview_has_model: false,
+            preview_error: None,
         };
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
@@ -1592,6 +1603,10 @@ impl LauncherMenu {
                 self.ghost_enabled = !self.ghost_enabled;
                 MenuCommand::None
             }
+            KeyCode::KeyH => {
+                self.preview_headlights = !self.preview_headlights;
+                MenuCommand::None
+            }
             KeyCode::KeyT => {
                 self.countdown_enabled = !self.countdown_enabled;
                 MenuCommand::None
@@ -2159,6 +2174,9 @@ impl LauncherMenu {
                 }
                 self.status_message =
                     Some("RESET FAILED: COULD NOT LOAD CAR DEFAULT SETUP".to_string());
+            }
+            KeyCode::KeyH => {
+                self.preview_headlights = !self.preview_headlights;
             }
             KeyCode::Enter => {
                 if can_resume {
@@ -2752,6 +2770,7 @@ impl LauncherMenu {
         };
 
         let stage_minimap = self.stage_minimap_for_active_tab();
+        let car_preview = self.car_preview_for_active_tab();
 
         MenuOverlayState {
             active_tab: self.active_tab,
@@ -2769,7 +2788,99 @@ impl LauncherMenu {
             hovered_row: self.hovered_row,
             panel,
             stage_minimap,
+            car_preview,
         }
+    }
+
+    /// Resolves the desired `(TurntableCarKey, display_name)` for the active Launcher tab
+    /// (`SingleStage` or `Garage`), returning `None` on tabs without a 3D car showroom.
+    #[must_use]
+    pub fn desired_turntable_car(&self) -> Option<(TurntableCarKey, String)> {
+        if !matches!(self.active_tab, MenuTab::SingleStage | MenuTab::Garage) {
+            return None;
+        }
+        let car = self.current_car()?;
+        let surf_str = if self.setup_identity.is_some() {
+            self.setup_surface.as_str()
+        } else {
+            self.current_stage()
+                .map_or(self.setup_surface.as_str(), |s| s.surface_hint.as_str())
+        };
+        let tyre = if surf_str.eq_ignore_ascii_case("tarmac") {
+            TyreKind::Tarmac
+        } else if surf_str.eq_ignore_ascii_case("snow") {
+            TyreKind::Snow
+        } else {
+            TyreKind::Gravel
+        };
+        Some((
+            TurntableCarKey {
+                sgc_path: car.sgc_rel_path.clone(),
+                tyre,
+            },
+            car.display_name.to_ascii_uppercase(),
+        ))
+    }
+
+    /// Computes live Garage suspension stance `(front_camber_rad, front_ride_delta_m, rear_ride_delta_m)`
+    /// for the 3D turntable showroom at zero reload cost.
+    #[must_use]
+    pub fn garage_turntable_stance(&self) -> (f32, f32, f32) {
+        let base_surface_offset = if self.setup_surface.eq_ignore_ascii_case("tarmac") {
+            -0.010
+        } else {
+            0.0
+        };
+        if self.active_tab != MenuTab::Garage {
+            return (0.0, base_surface_offset, base_surface_offset);
+        }
+        let s = &self.setup_doc;
+        let r = &self.setup_ranges;
+        let camber = s.corners[0].wheel_axis_inclination;
+        let spring_delta = |k: f32, lo: f32, hi: f32| -> f32 {
+            let span = (hi - lo).abs();
+            if !k.is_finite() || span < 1.0 {
+                0.0
+            } else {
+                let mid = 0.5 * (lo + hi);
+                ((k - mid) / span).clamp(-0.5, 0.5) * 0.026
+            }
+        };
+        let front_ride = (base_surface_offset
+            + (s.corners[0].strut_platform_height - 0.025).clamp(-0.02, 0.02)
+            + spring_delta(
+                s.corners[0].spring_stiffness,
+                r.corners[0].spring_stiffness.min,
+                r.corners[0].spring_stiffness.max,
+            ))
+        .clamp(-0.035, 0.035);
+        let rear_ride = (base_surface_offset
+            + (s.corners[2].strut_platform_height - 0.025).clamp(-0.02, 0.02)
+            + spring_delta(
+                s.corners[2].spring_stiffness,
+                r.corners[2].spring_stiffness.min,
+                r.corners[2].spring_stiffness.max,
+            ))
+        .clamp(-0.035, 0.035);
+        (camber, front_ride, rear_ride)
+    }
+
+    fn car_preview_for_active_tab(&self) -> Option<CarTurntableOverlay> {
+        let (key, car_name) = self.desired_turntable_car()?;
+        let tyre_label = match key.tyre {
+            TyreKind::Tarmac => "TARMAC",
+            TyreKind::Gravel => "GRAVEL",
+            TyreKind::Snow => "SNOW",
+        };
+        Some(CarTurntableOverlay {
+            car_name,
+            tyre_label: tyre_label.to_string(),
+            headlights_on: self.preview_headlights,
+            loading: self.preview_loading,
+            has_model: self.preview_has_model,
+            error_text: self.preview_error.clone(),
+            hovered: self.hovered_car_preview,
+        })
     }
 
     fn catalog_stage_for_spec(&self, spec: &str) -> Option<&CatalogStage> {
@@ -2883,11 +2994,15 @@ impl LauncherMenu {
             MenuHit::StageRow(i) => (None, Some((MenuFocusPane::Stages, i))),
             MenuHit::CarRow(i) => (None, Some((MenuFocusPane::Cars, i))),
             MenuHit::PanelRow(i) => (None, Some((MenuFocusPane::Stages, i))),
-            MenuHit::None | MenuHit::FooterLaunch => (None, None),
+            MenuHit::CarPreview | MenuHit::None | MenuHit::FooterLaunch => (None, None),
         };
-        let changed = self.hovered_tab != next_tab || self.hovered_row != next_row;
+        let next_car_hover = hit == MenuHit::CarPreview;
+        let changed = self.hovered_tab != next_tab
+            || self.hovered_row != next_row
+            || self.hovered_car_preview != next_car_hover;
         self.hovered_tab = next_tab;
         self.hovered_row = next_row;
+        self.hovered_car_preview = next_car_hover;
         changed
     }
 
@@ -3083,7 +3198,7 @@ impl LauncherMenu {
                 (cmd, true)
             }
             MenuHit::FooterLaunch => (self.handle_key(KeyCode::Enter, can_resume), true),
-            MenuHit::None => (MenuCommand::None, false),
+            MenuHit::CarPreview | MenuHit::None => (MenuCommand::None, false),
         }
     }
 
