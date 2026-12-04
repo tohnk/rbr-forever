@@ -27,17 +27,18 @@ pub use car_loader::{
 };
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{
-    CarTurntableOverlay, HudBannerDisplay, HudBannerKind, HudDashMode, HudNoteDirection,
-    HudNoteSeverity, HudPacenoteDisplay, HudPracticeBadge, HudState, HudWarnings,
-    LoadingOverlayState, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState,
-    MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorHit,
-    PaceNoteEditorLabels, PaceNoteEditorModifier, PaceNoteEditorOverlay, PaceNoteEditorRow,
-    PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS,
-    ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
-    ReplayTheaterOverlay, StageMinimapPreview, TurntableCardRects, UiLocaleLabels,
-    car_turntable_rects, format_off_track_cfh_prompt, menu_hit_test, pacenote_editor_hit_test,
-    pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction,
-    stage_minimap_rect,
+    CarTurntableOverlay, HUD_SCALE_MAX, HUD_SCALE_MIN, HUD_SCALE_STEP, HudBannerDisplay,
+    HudBannerKind, HudCustomization, HudDashMode, HudNoteDirection, HudNoteSeverity,
+    HudPacenoteDisplay, HudPracticeBadge, HudPreset, HudState, HudWarnings, LoadingOverlayState,
+    MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
+    MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels,
+    PaceNoteEditorModifier, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
+    PostStageResultsOverlay, REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS, ReplayCameraPill,
+    ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels, ReplayTheaterOverlay,
+    StageMinimapPreview, TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay, TelemetryGraphSample,
+    TurntableCardRects, UiLocaleLabels, car_turntable_rects, format_off_track_cfh_prompt,
+    menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test, replay_theater_hit_test,
+    replay_theater_scrub_fraction, sanitize_hud_scale, stage_minimap_rect, telemetry_graph_rect,
 };
 pub use rbr_formats::fidelity::FidelityMode;
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
@@ -48,7 +49,7 @@ pub use live_world::{
     CharacterSpawnOptions, load_animated_character_into_scene, load_interior_crew_into_scene,
     spawn_stage_start_marshals,
 };
-pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera};
+pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
 pub use postprocess::{HDR_FORMAT, adapter_supports_hdr_msaa_4x};
 pub use renderer::{DriverAnimInput, Renderer, RendererConfig};

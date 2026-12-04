@@ -2152,8 +2152,14 @@ impl Renderer {
             .hud_state
             .as_ref()
             .is_some_and(|h| h.pacenote_editor.is_some());
-        let virtual_mirror_drawn =
-            self.virtual_mirror_visible && !overlay_active && !pacenote_editor_active;
+        let hud_allows_virtual_mirror = self
+            .hud_state
+            .as_ref()
+            .is_none_or(|h| h.hud_config.show_virtual_mirror);
+        let virtual_mirror_drawn = self.virtual_mirror_visible
+            && hud_allows_virtual_mirror
+            && !overlay_active
+            && !pacenote_editor_active;
         let render_mirror_rtt = self.mirror_enabled
             && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
             && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
@@ -2678,8 +2684,18 @@ impl Renderer {
 
         // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
         if render_mirror_rtt && virtual_mirror_drawn {
-            self.mirror_renderer
-                .render_overlay(&self.queue, &mut encoder, target_view, width, height);
+            let hud_scale = self
+                .hud_state
+                .as_ref()
+                .map_or(1.0, |h| h.hud_config.sanitized_scale());
+            self.mirror_renderer.render_overlay(
+                &self.queue,
+                &mut encoder,
+                target_view,
+                width,
+                height,
+                hud_scale,
+            );
         }
 
         let turntable_overlay = if self.loading_state.is_none()

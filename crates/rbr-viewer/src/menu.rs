@@ -35,10 +35,11 @@ use rbr_physics::{
     SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
-    CarTurntableOverlay, HudBannerDisplay, HudBannerKind, MenuCarItem, MenuDetailLine,
-    MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
-    MenuTone, PaceNoteEditorLabels, PostStageResultsOverlay, ReplayTheaterLabels,
-    StageMinimapPreview, TurntableCarKey, TyreKind, UiLocaleLabels, menu_hit_test,
+    CarTurntableOverlay, HUD_SCALE_MAX, HUD_SCALE_MIN, HudBannerDisplay, HudBannerKind,
+    HudCustomization, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState,
+    MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorLabels,
+    PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview, TurntableCarKey, TyreKind,
+    UiLocaleLabels, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -55,8 +56,19 @@ pub const DEFAULT_FFB_DEADZONE_THRESHOLD: f32 = 0.08;
 pub const CONTROL_ROW_LANGUAGE: usize = 14;
 /// Row index of the Stage A / Stage B rules fidelity mode toggle inside `[5] CONTROLS`.
 pub const CONTROL_ROW_FIDELITY_MODE: usize = 15;
+/// Row index of the HUD layout preset cycler inside `[5] CONTROLS`.
+pub const CONTROL_ROW_HUD_PRESET: usize = 16;
+/// Row index of the HUD uniform scale slider (`75%..135%`) inside `[5] CONTROLS`.
+pub const CONTROL_ROW_HUD_SCALE: usize = 17;
+/// Per-widget HUD visibility checkbox rows inside `[5] CONTROLS`.
+pub const CONTROL_ROW_HUD_TIMER: usize = 18;
+pub const CONTROL_ROW_HUD_PACENOTES: usize = 19;
+pub const CONTROL_ROW_HUD_DASH: usize = 20;
+pub const CONTROL_ROW_HUD_TELEMETRY: usize = 21;
+pub const CONTROL_ROW_HUD_STATUS: usize = 22;
+pub const CONTROL_ROW_HUD_MIRROR: usize = 23;
 /// First keybinding row index inside `[5] CONTROLS` (`BindAction::ALL` follows sequentially).
-pub const CONTROL_KEYBIND_ROW_START: usize = 16;
+pub const CONTROL_KEYBIND_ROW_START: usize = 24;
 /// Total interactive rows in `[5] CONTROLS`.
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
@@ -111,6 +123,7 @@ pub enum MenuCommand {
         pacenote_style: String,
         pacenote_lead_s: f32,
         fidelity_mode: FidelityMode,
+        hud_config: HudCustomization,
     },
     Quit,
 }
@@ -232,6 +245,7 @@ pub struct LauncherMenu {
     pub input_filter: InputFilterConfig,
     pub ffb_settings: FfbSettings,
     pub fidelity_mode: FidelityMode,
+    pub hud_config: HudCustomization,
     pub bindings: ControlBindings,
     pub awaiting_rebind: Option<BindAction>,
     pub voice_packs: Vec<VoicePackInfo>,
@@ -289,7 +303,7 @@ impl LauncherMenu {
         let catalog = GameCatalog::scan(game_root);
         let records = StageRecordBook::load(&saves_dir.join("records.ini"));
         let base_filter = load_rbr_input_filter_baseline(game_root);
-        let (input_filter, ffb_settings, locale_code, fidelity_mode) =
+        let (input_filter, ffb_settings, locale_code, fidelity_mode, hud_config) =
             load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
         let locale = LocaleStringTable::load_from_game_root(game_root, locale_code.ext()).ok();
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
@@ -449,6 +463,7 @@ impl LauncherMenu {
             input_filter,
             ffb_settings,
             fidelity_mode,
+            hud_config,
             bindings,
             awaiting_rebind: None,
             voice_packs,
@@ -573,6 +588,7 @@ impl LauncherMenu {
             &self.ffb_settings,
             self.locale_code,
             self.fidelity_mode,
+            &self.hud_config,
         );
     }
 
@@ -586,7 +602,21 @@ impl LauncherMenu {
             &self.ffb_settings,
             self.locale_code,
             self.fidelity_mode,
+            &self.hud_config,
         );
+    }
+
+    /// Persists the current `controls.ini` (including `[UI]`, `[FIDELITY]`, `[HUD]`, `[Filter]`,
+    /// `[FFB]`). Called automatically when editing HUD or Fidelity rows inside `[5] CONTROLS`.
+    fn persist_controls_ini(&self) -> std::io::Result<()> {
+        save_controls(
+            &self.saves_dir.join("controls.ini"),
+            &self.input_filter,
+            &self.ffb_settings,
+            self.locale_code,
+            self.fidelity_mode,
+            &self.hud_config,
+        )
     }
 
     /// Builds the live [`UiLocaleLabels`] chrome table consumed by `rbr_render::Renderer::set_ui_locale`.
@@ -1409,6 +1439,7 @@ impl LauncherMenu {
             pacenote_style: self.active_pacenote_style(),
             pacenote_lead_s: self.pacenote_lead_s,
             fidelity_mode: self.fidelity_mode,
+            hud_config: self.hud_config,
         }
     }
 
@@ -2841,19 +2872,58 @@ impl LauncherMenu {
                             next.menu_badge()
                         ));
                     }
+                    CONTROL_ROW_HUD_PRESET => {
+                        let next = if dir > 0.0 {
+                            self.hud_config.preset().next()
+                        } else {
+                            self.hud_config.preset().prev()
+                        };
+                        self.hud_config.apply_preset(next);
+                        let _ = self.persist_controls_ini();
+                        self.status_message = Some(format!(
+                            "HUD LAYOUT PRESET: {} ({:.0}%)",
+                            next.label(),
+                            self.hud_config.sanitized_scale() * 100.0
+                        ));
+                    }
+                    CONTROL_ROW_HUD_SCALE => {
+                        self.hud_config.step_scale(if dir > 0.0 { 1 } else { -1 });
+                        let _ = self.persist_controls_ini();
+                        self.status_message = Some(format!(
+                            "HUD SCALE: {:.0}%",
+                            self.hud_config.sanitized_scale() * 100.0
+                        ));
+                    }
+                    CONTROL_ROW_HUD_TIMER => {
+                        self.hud_config.show_timer = !self.hud_config.show_timer;
+                        let _ = self.persist_controls_ini();
+                    }
+                    CONTROL_ROW_HUD_PACENOTES => {
+                        self.hud_config.show_pacenotes = !self.hud_config.show_pacenotes;
+                        let _ = self.persist_controls_ini();
+                    }
+                    CONTROL_ROW_HUD_DASH => {
+                        self.hud_config.show_dash = !self.hud_config.show_dash;
+                        let _ = self.persist_controls_ini();
+                    }
+                    CONTROL_ROW_HUD_TELEMETRY => {
+                        self.hud_config.show_telemetry_graph = !self.hud_config.show_telemetry_graph;
+                        let _ = self.persist_controls_ini();
+                    }
+                    CONTROL_ROW_HUD_STATUS => {
+                        self.hud_config.show_status_bar = !self.hud_config.show_status_bar;
+                        let _ = self.persist_controls_ini();
+                    }
+                    CONTROL_ROW_HUD_MIRROR => {
+                        self.hud_config.show_virtual_mirror = !self.hud_config.show_virtual_mirror;
+                        let _ = self.persist_controls_ini();
+                    }
                     _ => return MenuCommand::None,
                 }
                 return self.apply_controls_cmd();
             }
             KeyCode::KeyF => {
-                let path = self.saves_dir.join("controls.ini");
-                let r1 = save_controls(
-                    &path,
-                    &self.input_filter,
-                    &self.ffb_settings,
-                    self.locale_code,
-                    self.fidelity_mode,
-                );
+                let r1 = self.persist_controls_ini();
                 let r2 = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
                 self.save_active_profile();
                 match (r1, r2) {
@@ -2870,20 +2940,15 @@ impl LauncherMenu {
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
                 self.ffb_settings = FfbSettings::default();
                 self.fidelity_mode = FidelityMode::AuthenticNgp75;
+                self.hud_config = HudCustomization::default();
                 self.bindings = ControlBindings::default();
                 self.pacenote_lead_s = 2.5;
-                // Preserve active UI language across controls/FFB/fidelity defaults reset.
-                let _ = save_controls(
-                    &self.saves_dir.join("controls.ini"),
-                    &self.input_filter,
-                    &self.ffb_settings,
-                    self.locale_code,
-                    self.fidelity_mode,
-                );
+                // Preserve active UI language across controls/FFB/HUD/fidelity defaults reset.
+                let _ = self.persist_controls_ini();
                 let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
                 self.save_active_profile();
                 self.status_message =
-                    Some("RESET CONTROLS, FFB, FIDELITY & KEYBINDINGS TO DEFAULTS".to_string());
+                    Some("RESET CONTROLS, FFB, HUD, FIDELITY & KEYBINDINGS TO DEFAULTS".to_string());
                 return self.apply_controls_cmd();
             }
             KeyCode::Enter | KeyCode::Space => {
@@ -2921,6 +2986,21 @@ impl LauncherMenu {
                         next.menu_badge()
                     ));
                     return self.apply_controls_cmd();
+                } else if self.selected_control_row == CONTROL_ROW_HUD_PRESET {
+                    let next = self.hud_config.preset().next();
+                    self.hud_config.apply_preset(next);
+                    let _ = self.persist_controls_ini();
+                    self.status_message = Some(format!(
+                        "HUD LAYOUT PRESET: {} ({:.0}%)",
+                        next.label(),
+                        self.hud_config.sanitized_scale() * 100.0
+                    ));
+                    return self.apply_controls_cmd();
+                } else if matches!(
+                    self.selected_control_row,
+                    CONTROL_ROW_HUD_TIMER..=CONTROL_ROW_HUD_MIRROR
+                ) {
+                    return self.handle_controls_key(KeyCode::ArrowRight, can_resume);
                 } else if self.selected_control_row == 9 {
                     self.ffb_settings.invert = !self.ffb_settings.invert;
                     self.status_message = Some(format!(
@@ -3582,7 +3662,11 @@ impl LauncherMenu {
                         if self.selected_control_row >= CONTROL_KEYBIND_ROW_START {
                             self.handle_controls_key(KeyCode::Enter, can_resume)
                         } else if already
-                            || matches!(self.selected_control_row, 9..=CONTROL_ROW_FIDELITY_MODE)
+                            || matches!(
+                                self.selected_control_row,
+                                9..=CONTROL_ROW_HUD_PRESET
+                                    | CONTROL_ROW_HUD_TIMER..=CONTROL_ROW_HUD_MIRROR
+                            )
                         {
                             self.handle_controls_key(KeyCode::ArrowRight, can_resume)
                         } else {
@@ -5046,6 +5130,84 @@ impl LauncherMenu {
                 bar_01: None,
                 checked: None,
             },
+            MenuPanelRow {
+                label: "HUD LAYOUT PRESET".to_string(),
+                value_text: self.hud_config.preset().label().to_string(),
+                badge: Some("HUD".to_string()),
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "HUD SCALE".to_string(),
+                value_text: format!("{:.0}%", self.hud_config.sanitized_scale() * 100.0),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(
+                    ((self.hud_config.sanitized_scale() - HUD_SCALE_MIN)
+                        / (HUD_SCALE_MAX - HUD_SCALE_MIN))
+                        .clamp(0.0, 1.0),
+                ),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "HUD: STAGE TIMER".to_string(),
+                value_text: if self.hud_config.show_timer { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(self.hud_config.show_timer),
+            },
+            MenuPanelRow {
+                label: "HUD: PACENOTE CARD".to_string(),
+                value_text: if self.hud_config.show_pacenotes { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(self.hud_config.show_pacenotes),
+            },
+            MenuPanelRow {
+                label: "HUD: DASH CLUSTER".to_string(),
+                value_text: if self.hud_config.show_dash { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(self.hud_config.show_dash),
+            },
+            MenuPanelRow {
+                label: "HUD: TELEMETRY GRAPH [G]".to_string(),
+                value_text: if self.hud_config.show_telemetry_graph {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .to_string(),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: Some(self.hud_config.show_telemetry_graph),
+            },
+            MenuPanelRow {
+                label: "HUD: STATUS BAR".to_string(),
+                value_text: if self.hud_config.show_status_bar { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(self.hud_config.show_status_bar),
+            },
+            MenuPanelRow {
+                label: "HUD: VIRTUAL MIRROR [I]".to_string(),
+                value_text: if self.hud_config.show_virtual_mirror {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(self.hud_config.show_virtual_mirror),
+            },
         ];
 
         for act in BindAction::ALL {
@@ -5108,8 +5270,17 @@ impl LauncherMenu {
                 tone: MenuTone::Normal,
             },
             MenuDetailLine {
-                left: format!("FIDELITY: {}", self.fidelity_mode.menu_label()),
-                right: self.fidelity_mode.menu_badge().to_string(),
+                left: format!(
+                    "HUD: {} ({:.0}%)  |  FIDELITY: {}",
+                    self.hud_config.preset().label(),
+                    self.hud_config.sanitized_scale() * 100.0,
+                    self.fidelity_mode.menu_badge()
+                ),
+                right: if self.hud_config.show_telemetry_graph {
+                    "TELEM ON".to_string()
+                } else {
+                    "TELEM OFF".to_string()
+                },
                 tone: match self.fidelity_mode {
                     FidelityMode::AuthenticNgp75 => MenuTone::Good,
                     FidelityMode::StageBEnhanced => MenuTone::Warning,
@@ -5314,13 +5485,20 @@ fn wrap_uppercase(text: &str, max_chars: usize) -> Vec<String> {
 fn load_saved_controls(
     path: &Path,
     base_filter: InputFilterConfig,
-) -> (InputFilterConfig, FfbSettings, LocaleCode, FidelityMode) {
+) -> (
+    InputFilterConfig,
+    FfbSettings,
+    LocaleCode,
+    FidelityMode,
+    HudCustomization,
+) {
     let mut filter = base_filter;
     let mut ffb = FfbSettings::default();
     let mut locale = LocaleCode::Eng;
     let mut fidelity = FidelityMode::AuthenticNgp75;
+    let mut hud = HudCustomization::default();
     let Ok(bytes) = fs::read(path) else {
-        return (filter, ffb, locale, fidelity);
+        return (filter, ffb, locale, fidelity, hud);
     };
     let doc = IniDoc::parse_bytes(&bytes);
     if let Some(sec) = doc.section("UI")
@@ -5334,6 +5512,9 @@ fn load_saved_controls(
         && let Some(parsed) = FidelityMode::from_ini_value(raw_mode)
     {
         fidelity = parsed;
+    }
+    if let Some(sec) = doc.section("HUD") {
+        hud = HudCustomization::from_ini_section(sec);
     }
     if let Some(sec) = doc.section("Filter") {
         if let Some(v) = sec.get_f32("kb_rise_rate")
@@ -5399,7 +5580,7 @@ fn load_saved_controls(
     if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
         ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
     }
-    (filter, ffb, locale, fidelity)
+    (filter, ffb, locale, fidelity, hud)
 }
 
 fn save_controls(
@@ -5408,6 +5589,7 @@ fn save_controls(
     ffb: &FfbSettings,
     locale: LocaleCode,
     fidelity: FidelityMode,
+    hud: &HudCustomization,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -5415,9 +5597,10 @@ fn save_controls(
         fs::create_dir_all(parent)?;
     }
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[FIDELITY]\nmode = {}\n\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n",
+        "[UI]\nlanguage = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n",
         locale.ext(),
         fidelity.ini_value(),
+        hud.format_ini_section(),
         f.steer_digital.rise_rate,
         f.steer_digital.fall_rate,
         f.steer_digital.max_speed_fade,

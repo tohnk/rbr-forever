@@ -378,7 +378,25 @@ impl RearviewMirrorRenderer {
             encode_srgb: !color_format.is_srgb(),
         }
     }
+}
 
+/// Computes the exact top-center virtual interior rearview mirror bezel rectangle `[x, y, w, h]`
+/// in screen pixels shared by both [`RearviewMirrorRenderer::render_overlay`] and the 2D HUD
+/// layout (`HudRenderer::render`) so the Pacenote Card and Center Banner always clear the mirror.
+#[must_use]
+pub fn virtual_mirror_rect(sw: f32, sh: f32, hud_scale: f32) -> [f32; 4] {
+    let base_s = crate::hud::hud_ui_scale(sw, sh);
+    let ms = base_s * crate::hud::sanitize_hud_scale(hud_scale);
+    // Preserve exact `384×112` (`3.43:1`) inner mirror glass aspect across all viewport widths,
+    // accounting for the shader bezel margins (`bx = 0.016`, `by = 0.055`).
+    let mw = (290.0 * ms).min(sw * 0.44);
+    let mh = mw * (0.968 / 0.890) * (MIRROR_RTT_HEIGHT as f32 / MIRROR_RTT_WIDTH as f32);
+    let mx = (sw - mw) * 0.5;
+    let my = 14.0 * base_s;
+    [mx, my, mw, mh]
+}
+
+impl RearviewMirrorRenderer {
     /// Draws the top-center virtual interior rearview mirror bezel over `target_view`.
     pub(crate) fn render_overlay(
         &self,
@@ -387,16 +405,11 @@ impl RearviewMirrorRenderer {
         target_view: &wgpu::TextureView,
         viewport_w: u32,
         viewport_h: u32,
+        hud_scale: f32,
     ) {
         let sw = viewport_w.max(1) as f32;
         let sh = viewport_h.max(1) as f32;
-        let s = crate::hud::hud_ui_scale(sw, sh);
-        // Preserve exact `384×112` (`3.43:1`) inner mirror glass aspect across all viewport widths,
-        // accounting for the shader bezel margins (`bx = 0.016`, `by = 0.055`).
-        let mw = (290.0 * s).min(sw * 0.44);
-        let mh = mw * (0.968 / 0.890) * (MIRROR_RTT_HEIGHT as f32 / MIRROR_RTT_WIDTH as f32);
-        let mx = (sw - mw) * 0.5;
-        let my = 14.0 * s;
+        let [mx, my, mw, mh] = virtual_mirror_rect(sw, sh, hud_scale);
 
         let x0 = (mx / sw) * 2.0 - 1.0;
         let x1 = ((mx + mw) / sw) * 2.0 - 1.0;

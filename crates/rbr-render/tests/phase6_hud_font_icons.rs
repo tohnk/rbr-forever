@@ -412,6 +412,8 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
         pacenote_editor: None,
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
     }
 }
 

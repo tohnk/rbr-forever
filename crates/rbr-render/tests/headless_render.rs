@@ -1534,6 +1534,8 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         pacenote_editor: None,
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
     };
 
     renderer.set_hide_driver_in_cockpit(true);
@@ -1783,6 +1785,8 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         pacenote_editor: None,
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
     };
 
     renderer.set_hud(Some(base_hud.clone()));
@@ -1956,6 +1960,8 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         pacenote_editor: None,
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
         pause_menu: None,
         stage_results: Some(PostStageResultsOverlay {
             title: "STAGE COMPLETE // CHAMPIONSHIP".to_string(),
@@ -2250,6 +2256,8 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         pacenote_editor: None,
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
     };
 
     let simple_menu = MenuOverlayState {
@@ -2445,6 +2453,8 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         pacenote_editor: None,
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
         pause_menu: Some(PauseMenuOverlay {
             stage_name: "HARWOOD".to_string(),
             subtitle: "PAUSED".to_string(),
@@ -2662,6 +2672,8 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         pacenote_editor: None,
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
     };
     renderer.set_hud(Some(clean_hud.clone()));
     let frame_clean = renderer.render_to_rgba8(1280, 720, &cam).expect("clean HUD");

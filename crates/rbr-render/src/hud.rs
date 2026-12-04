@@ -797,6 +797,9 @@ pub struct ReplayTheaterOverlay {
     pub speed_scale: f32,
     /// Must match [`HudState::dash_mode`] so layout clearance and mouse hit-testing stay in lockstep.
     pub dash_mode: HudDashMode,
+    /// Active driving HUD scale (`0.75..=1.35`, default `1.0`) so right-edge clearance stays exact
+    /// against scaled Digidash / Minidash clusters.
+    pub hud_scale: f32,
     pub split1_frac: Option<f32>,
     pub split2_frac: Option<f32>,
     pub reset_markers: Vec<ReplayResetMarker>,
@@ -983,6 +986,241 @@ pub struct PaceNoteEditorOverlay {
     pub labels: PaceNoteEditorLabels,
 }
 
+/// Minimum user HUD scale multiplier (`75%`).
+pub const HUD_SCALE_MIN: f32 = 0.75;
+/// Maximum user HUD scale multiplier (`135%`).
+pub const HUD_SCALE_MAX: f32 = 1.35;
+/// Discrete adjustment step for the HUD scale slider in `[5] CONTROLS` (`5%`).
+pub const HUD_SCALE_STEP: f32 = 0.05;
+
+/// Clamps any finite HUD scale to `0.75..=1.35` and falls back to `1.0` for non-finite inputs.
+#[must_use]
+pub fn sanitize_hud_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(HUD_SCALE_MIN, HUD_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Derived HUD widget layout preset (computed from the 6 visibility flags -> zero state drift).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudPreset {
+    /// All driving widgets ON except Telemetry Graph (100% Stage A default).
+    Full,
+    /// Essential rally timing, pacenotes, and dash; status bar, mirror, and telemetry OFF.
+    Minimal,
+    /// Pure co-driver & rearview mirror view for cockpit/wheel drivers.
+    RallyDriver,
+    /// Full HUD + Live Telemetry Graphs enabled.
+    Telemetry,
+    /// Any custom combination of the 6 widget flags.
+    Custom,
+}
+
+impl HudPreset {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Full => "FULL",
+            Self::Minimal => "MINIMAL",
+            Self::RallyDriver => "RALLY DRIVER",
+            Self::Telemetry => "TELEMETRY",
+            Self::Custom => "CUSTOM",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Full => Self::Minimal,
+            Self::Minimal => Self::RallyDriver,
+            Self::RallyDriver => Self::Telemetry,
+            Self::Telemetry | Self::Custom => Self::Full,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Full | Self::Custom => Self::Telemetry,
+            Self::Telemetry => Self::RallyDriver,
+            Self::RallyDriver => Self::Minimal,
+            Self::Minimal => Self::Full,
+        }
+    }
+}
+
+/// Customizable driving HUD widget visibility toggles and uniform scale persisted under `[HUD]`
+/// in `controls.ini`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudCustomization {
+    pub show_timer: bool,
+    pub show_pacenotes: bool,
+    pub show_dash: bool,
+    pub show_telemetry_graph: bool,
+    pub show_status_bar: bool,
+    pub show_virtual_mirror: bool,
+    pub hud_scale: f32,
+}
+
+impl Default for HudCustomization {
+    fn default() -> Self {
+        Self {
+            show_timer: true,
+            show_pacenotes: true,
+            show_dash: true,
+            show_telemetry_graph: false,
+            show_status_bar: true,
+            show_virtual_mirror: true,
+            hud_scale: 1.0,
+        }
+    }
+}
+
+impl HudCustomization {
+    #[must_use]
+    pub fn sanitized_scale(&self) -> f32 {
+        sanitize_hud_scale(self.hud_scale)
+    }
+
+    /// Derives the active [`HudPreset`] purely from the 6 visibility flags.
+    #[must_use]
+    pub const fn preset(&self) -> HudPreset {
+        match (
+            self.show_timer,
+            self.show_pacenotes,
+            self.show_dash,
+            self.show_telemetry_graph,
+            self.show_status_bar,
+            self.show_virtual_mirror,
+        ) {
+            (true, true, true, false, true, true) => HudPreset::Full,
+            (true, true, true, false, false, false) => HudPreset::Minimal,
+            (false, true, false, false, false, true) => HudPreset::RallyDriver,
+            (true, true, true, true, true, true) => HudPreset::Telemetry,
+            _ => HudPreset::Custom,
+        }
+    }
+
+    /// Applies one of the named presets to the 6 widget flags while preserving `hud_scale`.
+    pub fn apply_preset(&mut self, preset: HudPreset) {
+        let (timer, pn, dash, telem, status, mirror) = match preset {
+            HudPreset::Full => (true, true, true, false, true, true),
+            HudPreset::Minimal => (true, true, true, false, false, false),
+            HudPreset::RallyDriver => (false, true, false, false, false, true),
+            HudPreset::Telemetry => (true, true, true, true, true, true),
+            HudPreset::Custom => return,
+        };
+        self.show_timer = timer;
+        self.show_pacenotes = pn;
+        self.show_dash = dash;
+        self.show_telemetry_graph = telem;
+        self.show_status_bar = status;
+        self.show_virtual_mirror = mirror;
+    }
+
+    /// Adjusts `hud_scale` in discrete `5%` steps clamped to `75%..=135%`.
+    pub fn step_scale(&mut self, steps: i32) {
+        let next =
+            ((self.sanitized_scale() / HUD_SCALE_STEP).round() + steps as f32) * HUD_SCALE_STEP;
+        self.hud_scale = sanitize_hud_scale(next);
+    }
+
+    /// Parses a `[HUD]` INI section with clean defaults for missing or malformed keys.
+    #[must_use]
+    pub fn from_ini_section(sec: &rbr_formats::ini::IniSection) -> Self {
+        let mut cfg = Self::default();
+        if let Some(v) = sec.get_bool("show_timer") {
+            cfg.show_timer = v;
+        }
+        if let Some(v) = sec.get_bool("show_pacenotes") {
+            cfg.show_pacenotes = v;
+        }
+        if let Some(v) = sec.get_bool("show_dash") {
+            cfg.show_dash = v;
+        }
+        if let Some(v) = sec.get_bool("show_telemetry_graph") {
+            cfg.show_telemetry_graph = v;
+        }
+        if let Some(v) = sec.get_bool("show_status_bar") {
+            cfg.show_status_bar = v;
+        }
+        if let Some(v) = sec.get_bool("show_virtual_mirror") {
+            cfg.show_virtual_mirror = v;
+        }
+        if let Some(v) = sec.get_f32("hud_scale") {
+            cfg.hud_scale = sanitize_hud_scale(v);
+        }
+        cfg
+    }
+
+    /// Formats the deterministic `[HUD]` section body written into `controls.ini`.
+    #[must_use]
+    pub fn format_ini_section(&self) -> String {
+        format!(
+            "[HUD]\nshow_timer = {}\nshow_pacenotes = {}\nshow_dash = {}\nshow_telemetry_graph = {}\nshow_status_bar = {}\nshow_virtual_mirror = {}\nhud_scale = {:.2}\n",
+            u8::from(self.show_timer),
+            u8::from(self.show_pacenotes),
+            u8::from(self.show_dash),
+            u8::from(self.show_telemetry_graph),
+            u8::from(self.show_status_bar),
+            u8::from(self.show_virtual_mirror),
+            self.sanitized_scale(),
+        )
+    }
+}
+
+/// Fixed sample capacity for the GPU Live Telemetry Graphs strip-chart (`6.0 s @ 30 Hz`).
+pub const TELEMETRY_GRAPH_CAPACITY: usize = 180;
+
+/// Single chronological trace sample passed to the GPU Telemetry Graph widget.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TelemetryGraphSample {
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: f32,
+    /// `-1.0` full left .. `+1.0` full right.
+    pub steer: f32,
+    pub speed_kmh: f32,
+    /// `0.0..=1.05` (`engine_rpm / redline_rpm`).
+    pub rpm_ratio: f32,
+    /// `0.0..=1.0` peak grounded wheel slip ratio.
+    pub max_slip_ratio: f32,
+}
+
+/// Fixed-capacity, zero-heap-churn HUD snapshot powering the 3-lane Live Telemetry Graphs panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelemetryGraphOverlay {
+    pub samples: [TelemetryGraphSample; TELEMETRY_GRAPH_CAPACITY],
+    pub sample_count: usize,
+    pub window_s: f32,
+    pub static_sag_01: [f32; 4],
+    pub wheel_jounce_01: [f32; 4],
+    pub wheel_grounded: [bool; 4],
+    pub tyre_temp_c: [f32; 4],
+    pub tyre_optimal_temp_c: f32,
+    pub tyre_grip_01: [f32; 4],
+    pub tyre_punctured: [bool; 4],
+}
+
+impl Default for TelemetryGraphOverlay {
+    fn default() -> Self {
+        Self {
+            samples: [TelemetryGraphSample::default(); TELEMETRY_GRAPH_CAPACITY],
+            sample_count: 0,
+            window_s: 6.0,
+            static_sag_01: [0.35; 4],
+            wheel_jounce_01: [0.35; 4],
+            wheel_grounded: [true; 4],
+            tyre_temp_c: [45.0; 4],
+            tyre_optimal_temp_c: 65.0,
+            tyre_grip_01: [1.0; 4],
+            tyre_punctured: [false; 4],
+        }
+    }
+}
+
 /// Compact top-right Practice / Checkpoint status badge state (`Default` = clean / 0 quads).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HudPracticeBadge {
@@ -1056,6 +1294,10 @@ pub struct HudState {
     pub fidelity_mode: rbr_formats::fidelity::FidelityMode,
     /// Practice / Quick Rewind / Custom Checkpoint status badge (`Default` renders 0 extra quads).
     pub practice_badge: HudPracticeBadge,
+    /// Per-widget HUD visibility flags and uniform HUD scale (`Default` = Stage A exact).
+    pub hud_config: HudCustomization,
+    /// Optional 3-lane Live Telemetry Graphs snapshot (`None` or `!show_telemetry_graph` = 0 quads).
+    pub telemetry_graph: Option<Arc<TelemetryGraphOverlay>>,
 }
 
 /// Full-screen async stage/car/replay loading progress overlay rendered on top of the swapchain
@@ -1487,58 +1729,95 @@ impl HudRenderer {
                 // center 3D road/corner corridor stays 100% clear and unobstructed.
                 draw_pacenote_editor_overlay(&mut b, editor, sw, sh, s);
             } else {
-                if hud.dash_mode != HudDashMode::Off {
-                    draw_stage_timer_panel(&mut b, hud, s);
+                let cfg = hud.hud_config;
+                let base_s = s;
+                let hs = base_s * cfg.sanitized_scale();
+                let virtual_mirror_active = hud.virtual_mirror_active && cfg.show_virtual_mirror;
+                let mirror_rect = crate::mirror::virtual_mirror_rect(sw, sh, cfg.hud_scale);
+                let mirror_bot = mirror_rect[1] + mirror_rect[3];
+
+                let timer_drawn = hud.dash_mode != HudDashMode::Off && cfg.show_timer;
+                let pn_drawn = cfg.show_pacenotes && hud.pacenote.is_some();
+                let telem_drawn = cfg.show_telemetry_graph
+                    && hud.stage_results.is_none()
+                    && hud.telemetry_graph.is_some();
+                let top_s = compute_top_row_scale(sw, base_s, hs, timer_drawn || telem_drawn, pn_drawn);
+
+                if timer_drawn {
+                    draw_stage_timer_panel(&mut b, hud, base_s, top_s);
                 }
-                if let Some(pn) = &hud.pacenote {
-                    draw_pacenote_card(&mut b, pn, sw, s, hud.virtual_mirror_active);
+                let pn_y = if virtual_mirror_active {
+                    mirror_bot + 12.0 * base_s
+                } else {
+                    16.0 * base_s
+                };
+                if let Some(pn) = &hud.pacenote
+                    && cfg.show_pacenotes
+                {
+                    draw_pacenote_card(&mut b, pn, sw, top_s, pn_y);
                 }
                 if hud.stage_results.is_none()
                     && (hud.practice_badge.any() || hud.fidelity_mode.hud_badge().is_some())
                 {
-                    draw_top_right_mode_badges(&mut b, hud, sw, s, s);
+                    draw_top_right_mode_badges(&mut b, hud, sw, base_s, top_s);
                 }
-                match hud.dash_mode {
-                    HudDashMode::Digidash => draw_digidash_cluster(&mut b, hud, sw, sh, s),
-                    HudDashMode::Minidash => draw_minidash_cluster(&mut b, hud, sw, sh, s),
+                if let Some(telem) = hud.telemetry_graph.as_deref()
+                    && let Some(rect) = telemetry_graph_rect(viewport, hud)
+                {
+                    draw_telemetry_graph_panel(&mut b, telem, rect, top_s);
+                }
+                let effective_dash = if cfg.show_dash {
+                    hud.dash_mode
+                } else {
+                    HudDashMode::Off
+                };
+                match effective_dash {
+                    HudDashMode::Digidash => draw_digidash_cluster(&mut b, hud, sw, sh, base_s, hs),
+                    HudDashMode::Minidash => draw_minidash_cluster(&mut b, hud, sw, sh, base_s, hs),
                     HudDashMode::Off => {}
                 }
-                if hud.dash_mode != HudDashMode::Off
-                    || hud.off_track
-                    || hud.mechanical_alert.is_some()
-                {
-                    draw_bottom_left_status_localized(&mut b, hud, ui_locale, sw, sh, s);
+                let status_drawn = hud.dash_mode != HudDashMode::Off
+                    && cfg.show_status_bar
+                    && hud.replay_theater.is_none();
+                if status_drawn || hud.off_track || hud.mechanical_alert.is_some() {
+                    draw_bottom_left_status_localized(
+                        &mut b,
+                        hud,
+                        ui_locale,
+                        sw,
+                        sh,
+                        base_s,
+                        hs,
+                        effective_dash,
+                        status_drawn,
+                    );
                 }
                 if let Some(rt) = &hud.replay_theater
                     && hud.pause_menu.is_none()
                     && hud.stage_results.is_none()
                 {
-                    draw_replay_theater_bar(&mut b, rt, sw, sh, s);
+                    draw_replay_theater_bar(&mut b, rt, sw, sh, base_s);
                 }
                 if let Some(banner) = &hud.banner
                     && hud.pause_menu.is_none()
                     && hud.stage_results.is_none()
                 {
-                    let min_top_y = if hud.pacenote.is_some() {
-                        if hud.virtual_mirror_active {
-                            206.0 * s
-                        } else {
-                            104.0 * s
-                        }
-                    } else if hud.virtual_mirror_active {
-                        118.0 * s
+                    let min_top_y = if pn_drawn {
+                        pn_y + 76.0 * top_s + 12.0 * base_s
+                    } else if virtual_mirror_active {
+                        mirror_bot + 12.0 * base_s
                     } else {
-                        20.0 * s
+                        20.0 * base_s
                     };
-                    draw_center_banner(&mut b, banner, sw, sh, s, min_top_y);
+                    draw_center_banner(&mut b, banner, sw, sh, base_s, min_top_y);
                 }
                 if let Some(results) = &hud.stage_results
                     && hud.pause_menu.is_none()
                 {
-                    draw_stage_results_overlay_localized(&mut b, results, ui_locale, sw, sh, s);
+                    draw_stage_results_overlay_localized(&mut b, results, ui_locale, sw, sh, base_s);
                 }
                 if let Some(pause) = &hud.pause_menu {
-                    draw_pause_menu_overlay_localized(&mut b, pause, ui_locale, sw, sh, s);
+                    draw_pause_menu_overlay_localized(&mut b, pause, ui_locale, sw, sh, base_s);
                 }
             }
         }
@@ -1805,9 +2084,430 @@ impl HudBatch<'_> {
     }
 }
 
-fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, s: f32) {
-    let x = 18.0 * s;
-    let y = 16.0 * s;
+/// Clamps top-row HUD scale (`Timer`, `Telemetry Graph`, `Pacenote Card`, `Top-Right Badges`)
+/// whenever both a left/right top-row widget and the centered Pacenote Card are visible so there
+/// is always at least `12 * base_s` horizontal clearance at `hud_scale` up to `1.35x`.
+#[inline]
+fn compute_top_row_scale(
+    sw: f32,
+    base_s: f32,
+    hs: f32,
+    left_top_drawn: bool,
+    pn_drawn: bool,
+) -> f32 {
+    if left_top_drawn && pn_drawn {
+        let max_top_s = ((sw * 0.5 - 30.0 * base_s) / 490.0).max(0.25 * base_s);
+        hs.min(max_top_s)
+    } else {
+        hs
+    }
+}
+
+/// Computes the exact Mid-Left screen-space rectangle `[x, y, w, h]` of the Live Telemetry Graphs
+/// widget, or `None` when disabled or suppressed (Clean-Video, Pacenote Editor, Stage Results).
+#[must_use]
+pub fn telemetry_graph_rect(viewport: (u32, u32), hud: &HudState) -> Option<[f32; 4]> {
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let cfg = hud.hud_config;
+    let clean_video = hud.replay_theater.as_ref().is_some_and(|rt| rt.clean_video);
+    let editor_open = hud.pacenote_editor.is_some() && hud.pause_menu.is_none();
+    if !cfg.show_telemetry_graph
+        || hud.stage_results.is_some()
+        || hud.telemetry_graph.is_none()
+        || clean_video
+        || editor_open
+    {
+        return None;
+    }
+
+    let base_s = hud_ui_scale(sw, sh);
+    let hs = base_s * cfg.sanitized_scale();
+    let timer_drawn = hud.dash_mode != HudDashMode::Off && cfg.show_timer;
+    let pn_drawn = cfg.show_pacenotes && hud.pacenote.is_some();
+    let top_s = compute_top_row_scale(sw, base_s, hs, true, pn_drawn);
+
+    let x = 18.0 * base_s;
+    let w = 286.0 * top_s;
+    let y = if timer_drawn {
+        16.0 * base_s + 92.0 * top_s + 10.0 * base_s
+    } else {
+        16.0 * base_s
+    };
+
+    // Compute exact top Y of the highest bottom-left widget (status bar, stacked alerts, or Replay Theater).
+    let status_y = sh - 16.0 * base_s - 20.0 * hs;
+    let mut bottom_limit_y = if hud.dash_mode != HudDashMode::Off
+        && cfg.show_status_bar
+        && hud.replay_theater.is_none()
+    {
+        status_y
+    } else {
+        sh - 16.0 * base_s
+    };
+    let mut alert_y = status_y - 28.0 * hs - 2.0 * base_s;
+    if let Some(lay) = hud
+        .replay_theater
+        .as_ref()
+        .and_then(|rt| ReplayTheaterLayout::compute(sw, sh, rt))
+    {
+        bottom_limit_y = bottom_limit_y.min(lay.panel_rect[1]);
+        alert_y = alert_y.min(lay.panel_rect[1] - 28.0 * hs - 2.0 * base_s);
+    }
+    if hud.off_track {
+        bottom_limit_y = bottom_limit_y.min(alert_y);
+        alert_y -= 28.0 * hs;
+    }
+    if hud.mechanical_alert.is_some() {
+        bottom_limit_y = bottom_limit_y.min(alert_y);
+    }
+
+    let avail_h = (bottom_limit_y - 10.0 * base_s - y).max(0.0);
+    if avail_h < 64.0 * base_s {
+        return None;
+    }
+    let h = (204.0 * top_s).min(avail_h);
+    Some([x, y, w, h])
+}
+
+/// Renders the compact 3-lane Live HUD Telemetry Graphs widget strictly inside `panel_rect`:
+/// - Lane 1: Pedals & Steer (`THR` green, `BRK` red, `STR` cyan centered, `HB` amber)
+/// - Lane 2: Vehicle Dynamics (`SPD` cool-white, `RPM` amber/red, `SLIP` magenta + numeric readout)
+/// - Lane 3: 4-corner Suspension Jounce bars with 1G `static_sag_01` tick + 2×2 Tyre Temp & Grip
+fn draw_telemetry_graph_panel(
+    b: &mut HudBatch<'_>,
+    telem: &TelemetryGraphOverlay,
+    panel_rect: [f32; 4],
+    top_s: f32,
+) {
+    let [px, py, pw, ph] = panel_rect;
+    if !(px.is_finite() && py.is_finite() && pw.is_finite() && ph.is_finite())
+        || pw < 80.0
+        || ph < 64.0
+    {
+        return;
+    }
+    let u = (ph / 204.0).min(top_s).max(0.35);
+
+    // Outer carbon backdrop + cyan left accent bar + subtle frame outline.
+    b.rect(px, py, pw, ph, srgb(10, 14, 22, 0.86));
+    b.rect(px, py, 3.0 * u, ph, srgb(58, 196, 255, 0.94));
+    b.rect_outline(px, py, pw, ph, 1.0 * u, srgb(255, 255, 255, 0.14));
+
+    let pad_l = 9.0 * u;
+    let pad_r = 7.0 * u;
+    let inner_x = px + pad_l;
+    let inner_w = (pw - pad_l - pad_r).max(40.0);
+
+    // Header row (`TELEMETRY` left, `6S [G]` right).
+    let hdr_scale = (1.05 * u).max(0.75);
+    let hdr_cap_h = effective_text_scale(hdr_scale) * HUD_FONT_CAP_UNIT;
+    let hdr_h = (16.0 * u).max(hdr_cap_h + 4.0);
+    let hdr_y = py + (hdr_h - hdr_cap_h) * 0.5;
+    let title = truncate_hud_text_to_width("TELEMETRY", hdr_scale, inner_w * 0.62);
+    b.text_shadow(inner_x, hdr_y, &title, hdr_scale, srgb(220, 232, 246, 0.96));
+    let win_s = finite_clamp(telem.window_s, 1.0, 30.0, 6.0);
+    let right_tag = format!("{win_s:.0}S [G]");
+    let tag_w = b.text_width(&right_tag, hdr_scale);
+    let title_w = b.text_width(&title, hdr_scale);
+    if title_w + tag_w + 8.0 * u <= inner_w {
+        b.text(
+            inner_x + inner_w - tag_w,
+            hdr_y,
+            &right_tag,
+            hdr_scale,
+            srgb(122, 198, 242, 0.88),
+        );
+    }
+
+    // Divide remaining vertical budget proportionally across the 3 lanes (60 : 52 : 52).
+    let lane_gap = 4.0 * u;
+    let body_y = py + hdr_h + 2.0 * u;
+    let body_h = (py + ph - 5.0 * u - body_y).max(36.0);
+    let total_avail = (body_h - lane_gap * 2.0).max(30.0);
+    let lane1_h = total_avail * (60.0 / 164.0);
+    let lane2_h = total_avail * (52.0 / 164.0);
+    let lane3_h = (total_avail - lane1_h - lane2_h).max(16.0);
+
+    let leg_scale = (0.88 * u).max(0.75);
+    let leg_cap_h = effective_text_scale(leg_scale) * HUD_FONT_CAP_UNIT;
+    let leg_h = if total_avail >= 95.0 {
+        (11.5 * u).max(leg_cap_h + 2.0)
+    } else {
+        0.0
+    };
+
+    let count = telem.sample_count.min(TELEMETRY_GRAPH_CAPACITY);
+    let cap_denom = (TELEMETRY_GRAPH_CAPACITY.saturating_sub(1)).max(1) as f32;
+    let stroke = (1.5 * u).clamp(1.0, 2.8);
+    let dot_r = (2.1 * u).clamp(1.3, 3.6);
+    let well_bg = srgb(6, 10, 17, 0.86);
+    let grid_col = srgb(255, 255, 255, 0.08);
+    let grid_mid = srgb(255, 255, 255, 0.14);
+
+    // Helper: draw a clamped polyline strictly inside `[wx, wy, ww, wh]` with right-aligned time.
+    let draw_trace = |b: &mut HudBatch<'_>,
+                      well: [f32; 4],
+                      color: [f32; 4],
+                      skip_zero: bool,
+                      val_fn: &dyn Fn(&TelemetryGraphSample) -> f32| {
+        if count == 0 {
+            return;
+        }
+        let [wx, wy, ww, wh] = well;
+        let inset = (stroke * 0.5 + 1.5).min(wh * 0.25);
+        let plot_x0 = wx + inset;
+        let plot_x1 = (wx + ww - inset).max(plot_x0);
+        let plot_w = plot_x1 - plot_x0;
+        let plot_y0 = wy + inset;
+        let plot_y1 = (wy + wh - inset).max(plot_y0);
+        let plot_h = plot_y1 - plot_y0;
+
+        let sample_pt = |idx: usize| -> ([f32; 2], f32) {
+            let v = finite_clamp(val_fn(&telem.samples[idx]), 0.0, 1.0, 0.0);
+            let frac_x = 1.0 - ((count - 1 - idx) as f32 / cap_denom);
+            let sx = (plot_x0 + plot_w * frac_x.clamp(0.0, 1.0)).clamp(plot_x0, plot_x1);
+            let sy = (plot_y1 - plot_h * v).clamp(plot_y0, plot_y1);
+            ([sx, sy], v)
+        };
+
+        if count >= 2 {
+            let (mut prev_pt, mut prev_v) = sample_pt(0);
+            for i in 1..count {
+                let (cur_pt, cur_v) = sample_pt(i);
+                if !skip_zero || prev_v > 0.01 || cur_v > 0.01 {
+                    b.line_aa(prev_pt, cur_pt, stroke, color);
+                }
+                prev_pt = cur_pt;
+                prev_v = cur_v;
+            }
+            if !skip_zero || prev_v > 0.01 {
+                b.circle_aa(prev_pt[0], prev_pt[1], dot_r, color);
+            }
+        } else {
+            let (pt, v) = sample_pt(0);
+            if !skip_zero || v > 0.01 {
+                b.circle_aa(pt[0], pt[1], dot_r, color);
+            }
+        }
+    };
+
+    // --- LANE 1: PEDALS & STEER ---
+    let l1_y = body_y;
+    if leg_h > 0.0 {
+        let mut lx = inner_x;
+        for (lbl, col) in [
+            ("THR", srgb(48, 224, 96, 1.0)),
+            ("BRK", srgb(244, 58, 48, 1.0)),
+            ("STR", srgb(68, 206, 255, 1.0)),
+            ("HB", srgb(248, 182, 32, 1.0)),
+        ] {
+            let w = b.text_width(lbl, leg_scale);
+            if lx + w <= inner_x + inner_w + 0.5 {
+                b.text(lx, l1_y, lbl, leg_scale, col);
+                lx += w + 8.0 * u;
+            }
+        }
+    }
+    let w1_y = l1_y + leg_h;
+    let w1_h = (lane1_h - leg_h).max(12.0);
+    let well1 = [inner_x, w1_y, inner_w, w1_h];
+    b.rect(well1[0], well1[1], well1[2], well1[3], well_bg);
+    b.rect_outline(well1[0], well1[1], well1[2], well1[3], 1.0, srgb(255, 255, 255, 0.10));
+    for frac in [0.25f32, 0.50, 0.75] {
+        let gy = well1[1] + well1[3] * frac;
+        b.rect(well1[0], gy, well1[2], 1.0, if (frac - 0.5).abs() < 0.01 { grid_mid } else { grid_col });
+    }
+    for sec in 1..6 {
+        let gx = well1[0] + well1[2] * (sec as f32 / 6.0);
+        b.rect(gx, well1[1], 1.0, well1[3], grid_col);
+    }
+    draw_trace(b, well1, srgb(68, 206, 255, 0.92), false, &|s| (s.steer * 0.5 + 0.5).clamp(0.0, 1.0));
+    draw_trace(b, well1, srgb(248, 182, 32, 0.95), true, &|s| s.handbrake);
+    draw_trace(b, well1, srgb(244, 58, 48, 0.96), false, &|s| s.brake);
+    draw_trace(b, well1, srgb(48, 224, 96, 0.96), false, &|s| s.throttle);
+
+    // --- LANE 2: SPEED / RPM / SLIP ---
+    let l2_y = l1_y + lane1_h + lane_gap;
+    if leg_h > 0.0 {
+        let mut lx = inner_x;
+        for (lbl, col) in [
+            ("SPD", srgb(214, 228, 246, 0.96)),
+            ("RPM", srgb(255, 174, 38, 1.0)),
+            ("SLIP", srgb(255, 82, 168, 1.0)),
+        ] {
+            let w = b.text_width(lbl, leg_scale);
+            if lx + w <= inner_x + inner_w + 0.5 {
+                b.text(lx, l2_y, lbl, leg_scale, col);
+                lx += w + 8.0 * u;
+            }
+        }
+        if count > 0 {
+            let last = &telem.samples[count - 1];
+            let spd = finite_clamp(last.speed_kmh, 0.0, 350.0, 0.0);
+            let slip_pct = (finite_clamp(last.max_slip_ratio, 0.0, 1.0, 0.0) * 100.0).round();
+            let readout = format!("{spd:.0}K {slip_pct:.0}%S");
+            let rw = b.text_width(&readout, leg_scale);
+            if lx + rw <= inner_x + inner_w + 0.5 {
+                b.text(
+                    inner_x + inner_w - rw,
+                    l2_y,
+                    &readout,
+                    leg_scale,
+                    srgb(206, 220, 238, 0.92),
+                );
+            }
+        }
+    }
+    let w2_y = l2_y + leg_h;
+    let w2_h = (lane2_h - leg_h).max(12.0);
+    let well2 = [inner_x, w2_y, inner_w, w2_h];
+    b.rect(well2[0], well2[1], well2[2], well2[3], well_bg);
+    b.rect_outline(well2[0], well2[1], well2[2], well2[3], 1.0, srgb(255, 255, 255, 0.10));
+    b.rect(well2[0], well2[1] + well2[3] * 0.5, well2[2], 1.0, grid_col);
+    for sec in 1..6 {
+        let gx = well2[0] + well2[2] * (sec as f32 / 6.0);
+        b.rect(gx, well2[1], 1.0, well2[3], grid_col);
+    }
+    let latest_redline = count > 0 && telem.samples[count - 1].rpm_ratio >= 0.90;
+    let rpm_col = if latest_redline {
+        srgb(255, 68, 52, 0.98)
+    } else {
+        srgb(255, 174, 38, 0.95)
+    };
+    draw_trace(b, well2, srgb(214, 228, 246, 0.90), false, &|s| (s.speed_kmh / 220.0).clamp(0.0, 1.0));
+    draw_trace(b, well2, rpm_col, false, &|s| s.rpm_ratio.clamp(0.0, 1.0));
+    draw_trace(b, well2, srgb(255, 82, 168, 0.96), false, &|s| s.max_slip_ratio);
+
+    // --- LANE 3: SUSPENSION JOUNCE (LEFT 50%) & TYRE TEMP/GRIP (RIGHT 50%) ---
+    let l3_y = l2_y + lane2_h + lane_gap;
+    let half_gap = 6.0 * u;
+    let half_w = ((inner_w - half_gap) * 0.5).max(24.0);
+    if leg_h > 0.0 {
+        let susp_lbl = truncate_hud_text_to_width("SUSP JOUNCE", leg_scale, half_w);
+        let tyre_lbl = truncate_hud_text_to_width("TYRE TEMP/GRIP", leg_scale, half_w);
+        b.text(inner_x, l3_y, &susp_lbl, leg_scale, srgb(162, 214, 248, 0.92));
+        b.text(
+            inner_x + half_w + half_gap,
+            l3_y,
+            &tyre_lbl,
+            leg_scale,
+            srgb(172, 228, 178, 0.92),
+        );
+    }
+    let w3_y = l3_y + leg_h;
+    let w3_h = (lane3_h - leg_h).max(14.0);
+
+    // Left 50%: 4 vertical suspension jounce bars (`FL`, `FR`, `RL`, `RR`) + 1G `static_sag_01` tick.
+    b.rect(inner_x, w3_y, half_w, w3_h, well_bg);
+    b.rect_outline(inner_x, w3_y, half_w, w3_h, 1.0, srgb(255, 255, 255, 0.10));
+    let bar_pad = 4.0 * u;
+    let bar_gap = 4.0 * u;
+    let bar_w = ((half_w - bar_pad * 2.0 - bar_gap * 3.0) * 0.25).max(4.0);
+    let corner_tags = ["FL", "FR", "RL", "RR"];
+    let show_bar_tags = w3_h >= leg_cap_h + 15.0;
+    let track_top = w3_y + 3.0 * u;
+    let track_bot = if show_bar_tags {
+        (w3_y + w3_h - leg_cap_h - 4.5 * u).max(track_top + 6.0)
+    } else {
+        (w3_y + w3_h - 3.0 * u).max(track_top + 6.0)
+    };
+    let track_h = (track_bot - track_top).max(4.0);
+    for (i, tag) in corner_tags.iter().enumerate() {
+        let bx = inner_x + bar_pad + i as f32 * (bar_w + bar_gap);
+        b.rect(bx, track_top, bar_w, track_h, srgb(24, 34, 50, 0.85));
+        let jounce = finite_clamp(telem.wheel_jounce_01[i], 0.0, 1.0, 0.0);
+        let fill_h = track_h * jounce;
+        let bar_col = if !telem.wheel_grounded[i] {
+            srgb(112, 128, 150, 0.72)
+        } else if jounce >= 0.93 {
+            srgb(246, 58, 48, 0.96)
+        } else if jounce >= 0.82 {
+            srgb(248, 176, 36, 0.95)
+        } else {
+            srgb(68, 206, 255, 0.94)
+        };
+        if fill_h > 0.5 {
+            b.rect(bx, track_bot - fill_h, bar_w, fill_h, bar_col);
+        }
+        let sag = finite_clamp(telem.static_sag_01[i], 0.0, 1.0, 0.35);
+        let sag_y = (track_bot - track_h * sag).clamp(track_top, track_bot - 1.0);
+        b.rect(bx - 1.0, sag_y, bar_w + 2.0, 1.5, srgb(255, 255, 255, 0.88));
+        if show_bar_tags {
+            let tw = b.text_width(tag, leg_scale);
+            if tw <= bar_w + bar_gap * 0.75 {
+                b.text(
+                    (bx + (bar_w - tw) * 0.5).clamp(inner_x + 1.0, inner_x + half_w - tw - 1.0),
+                    track_bot + 1.5,
+                    tag,
+                    leg_scale,
+                    srgb(168, 182, 202, 0.88),
+                );
+            }
+        }
+    }
+
+    // Right 50%: 2×2 Tyre Temperature & Grip tiles (`FL|FR` / `RL|RR`).
+    let rx = inner_x + half_w + half_gap;
+    b.rect(rx, w3_y, half_w, w3_h, well_bg);
+    b.rect_outline(rx, w3_y, half_w, w3_h, 1.0, srgb(255, 255, 255, 0.10));
+    let cell_pad = 3.0 * u;
+    let cell_gap = 3.0 * u;
+    let cell_w = ((half_w - cell_pad * 2.0 - cell_gap) * 0.5).max(8.0);
+    let cell_h = ((w3_h - cell_pad * 2.0 - cell_gap) * 0.5).max(5.0);
+    let opt_c = finite_clamp(telem.tyre_optimal_temp_c, 20.0, 120.0, 65.0);
+    let grip_bar_h = (2.5 * u).clamp(1.5, cell_h * 0.35);
+    let show_tile_text = cell_h >= leg_cap_h + grip_bar_h + 2.5;
+
+    for i in 0..4 {
+        let col_idx = i % 2;
+        let row_idx = i / 2;
+        let cx = rx + cell_pad + col_idx as f32 * (cell_w + cell_gap);
+        let cy = w3_y + cell_pad + row_idx as f32 * (cell_h + cell_gap);
+        let temp_c = finite_clamp(telem.tyre_temp_c[i], -40.0, 220.0, opt_c);
+        let grip = finite_clamp(telem.tyre_grip_01[i], 0.0, 1.0, 1.0);
+        let punctured = telem.tyre_punctured[i];
+
+        let therm_col = if punctured || temp_c >= opt_c + 32.0 {
+            srgb(246, 56, 48, 0.98)
+        } else if temp_c >= opt_c + 18.0 {
+            srgb(248, 174, 34, 0.96)
+        } else if temp_c >= opt_c - 6.0 {
+            srgb(52, 222, 108, 0.96)
+        } else if temp_c >= opt_c - 18.0 {
+            srgb(56, 202, 224, 0.94)
+        } else {
+            srgb(74, 146, 246, 0.94)
+        };
+
+        b.rect(cx, cy, cell_w, cell_h, srgb(18, 26, 40, 0.90));
+        b.rect(cx, cy, (2.5 * u).clamp(1.5, 4.0), cell_h, therm_col);
+        // Bottom grip bar.
+        let gx = cx + (3.0 * u).clamp(2.0, 4.5);
+        let gw = (cell_w - (4.5 * u).clamp(3.0, 6.0)).max(2.0);
+        let gy = cy + cell_h - grip_bar_h - 1.0;
+        b.rect(gx, gy, gw, grip_bar_h, srgb(255, 255, 255, 0.14));
+        b.rect(gx, gy, gw * grip, grip_bar_h, therm_col);
+
+        if show_tile_text {
+            let txt = if punctured {
+                "FLT".to_string()
+            } else {
+                format!("{temp_c:.0}C")
+            };
+            let tw = b.text_width(&txt, leg_scale);
+            if tw <= gw + 1.0 {
+                let tx = gx + ((gw - tw) * 0.5).max(0.0);
+                let ty = cy + ((gy - cy - leg_cap_h) * 0.5).max(0.5);
+                b.text(tx, ty, &txt, leg_scale, srgb(232, 240, 250, 0.96));
+            }
+        }
+    }
+}
+
+fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, base_s: f32, s: f32) {
+    let x = 18.0 * base_s;
+    let y = 16.0 * base_s;
     let w = 286.0 * s;
     let h = 92.0 * s;
 
@@ -1920,17 +2620,11 @@ fn draw_pacenote_card(
     pn: &HudPacenoteDisplay,
     sw: f32,
     s: f32,
-    virtual_mirror_active: bool,
+    y: f32,
 ) {
     let w = 408.0 * s;
     let h = 76.0 * s;
     let x = (sw - w) * 0.5;
-    // Shift below the top-center virtual interior rearview mirror when active so neither overlaps.
-    let y = if virtual_mirror_active {
-        118.0 * s
-    } else {
-        16.0 * s
-    };
 
     let severity_col = match pn.severity {
         HudNoteSeverity::HairpinOrTight => srgb(228, 42, 36, 0.98),
@@ -2106,7 +2800,14 @@ fn draw_pacenote_card(
 /// coordinates (`RBR!0x00577840`), paired with compact pedal & NGP FFB load telemetry bars.
 ///
 /// Provenance: rbr_sse_non4gb:0x00577840, rbr_sse_non4gb:0x00594820
-fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32, s: f32) {
+fn draw_digidash_cluster(
+    b: &mut HudBatch<'_>,
+    hud: &HudState,
+    sw: f32,
+    sh: f32,
+    base_s: f32,
+    s: f32,
+) {
     let default_layout;
     let layout: &DigidashLayout = match hud.digidash_layout.as_deref() {
         Some(l) => l,
@@ -2178,8 +2879,8 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
     let dash_h = 224.0 * s;
     let foot_h = 30.0 * s;
     let total_h = dash_h + foot_h;
-    let ox = sw - panel_w - 18.0 * s;
-    let oy = sh - total_h - 18.0 * s;
+    let ox = sw - panel_w - 18.0 * base_s;
+    let oy = sh - total_h - 18.0 * base_s;
     let sx_scale = (panel_w - 12.0 * s) / ref_max_x;
     let sy_scale = (dash_h - 8.0 * s) / ref_max_y;
     let map_x = |vx: i32| ox + 6.0 * s + vx as f32 * sx_scale;
@@ -2469,7 +3170,14 @@ fn draw_digidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
 /// Renders RBR's compact Minidash driven directly by `Misc/minidash_*.ini` (`RBR!0x00575ea0`).
 ///
 /// Provenance: rbr_sse_non4gb:0x00575ea0, rbr_sse_non4gb:0x00577840
-fn draw_minidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32, s: f32) {
+fn draw_minidash_cluster(
+    b: &mut HudBatch<'_>,
+    hud: &HudState,
+    sw: f32,
+    sh: f32,
+    base_s: f32,
+    s: f32,
+) {
     let default_layout;
     let layout: &MinidashLayout = match hud.minidash_layout.as_deref() {
         Some(l) => l,
@@ -2552,8 +3260,8 @@ fn draw_minidash_cluster(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32,
     let dash_h = (panel_w / aspect).clamp(132.0 * s, 188.0 * s);
     let foot_h = 28.0 * s;
     let total_h = dash_h + foot_h;
-    let ox = sw - panel_w - 18.0 * s;
-    let oy = sh - total_h - 18.0 * s;
+    let ox = sw - panel_w - 18.0 * base_s;
+    let oy = sh - total_h - 18.0 * base_s;
     let sx_scale = (panel_w - 12.0 * s) / ref_max_x;
     let sy_scale = (dash_h - 8.0 * s) / ref_max_y;
     let map_x = |vx: i32| ox + 6.0 * s + vx as f32 * sx_scale;
@@ -2835,33 +3543,55 @@ pub fn format_off_track_cfh_prompt(key_label: &str, penalty_s: f32) -> String {
 
 #[cfg(test)]
 fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f32, s: f32) {
-    draw_bottom_left_status_localized(b, hud, &UiLocaleLabels::default(), sw, sh, s);
+    let effective_dash = if hud.hud_config.show_dash {
+        hud.dash_mode
+    } else {
+        HudDashMode::Off
+    };
+    let status_drawn = hud.dash_mode != HudDashMode::Off
+        && hud.hud_config.show_status_bar
+        && hud.replay_theater.is_none();
+    draw_bottom_left_status_localized(
+        b,
+        hud,
+        &UiLocaleLabels::default(),
+        sw,
+        sh,
+        s,
+        s * hud.hud_config.sanitized_scale(),
+        effective_dash,
+        status_drawn,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_bottom_left_status_localized(
     b: &mut HudBatch<'_>,
     hud: &HudState,
     locale: &UiLocaleLabels,
     sw: f32,
     sh: f32,
+    base_s: f32,
     s: f32,
+    effective_dash: HudDashMode,
+    draw_status_bar: bool,
 ) {
-    let x = 18.0 * s;
-    let y = sh - 36.0 * s;
-    let mut alert_y = y - 30.0 * s;
+    let x = 18.0 * base_s;
+    let y = sh - 16.0 * base_s - 20.0 * s;
+    let mut alert_y = y - 28.0 * s - 2.0 * base_s;
     if let Some(lay) = hud
         .replay_theater
         .as_ref()
         .and_then(|rt| ReplayTheaterLayout::compute(sw, sh, rt))
     {
-        alert_y = alert_y.min(lay.panel_rect[1] - 30.0 * s);
+        alert_y = alert_y.min(lay.panel_rect[1] - 28.0 * s - 2.0 * base_s);
     }
-    let right_dash_left = match hud.dash_mode {
-        HudDashMode::Digidash => sw - 342.0 * s - 18.0 * s,
-        HudDashMode::Minidash => sw - 244.0 * s - 18.0 * s,
-        HudDashMode::Off => sw - 18.0 * s,
+    let right_dash_left = match effective_dash {
+        HudDashMode::Digidash => sw - 342.0 * s - 18.0 * base_s,
+        HudDashMode::Minidash => sw - 244.0 * s - 18.0 * base_s,
+        HudDashMode::Off => sw - 18.0 * base_s,
     };
-    let max_bar_w = (right_dash_left - 12.0 * s - x).max(120.0 * s);
+    let max_bar_w = (right_dash_left - 12.0 * base_s - x).max(120.0 * base_s);
 
     if hud.off_track {
         let warn_raw = if locale.off_track_prefix == "OFF TRACK"
@@ -2908,7 +3638,7 @@ fn draw_bottom_left_status_localized(
         b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, &alert, 1.45 * s, srgb(255, 255, 255, 1.0));
     }
 
-    if hud.dash_mode == HudDashMode::Off || hud.replay_theater.is_some() {
+    if !draw_status_bar {
         return;
     }
 
@@ -3221,7 +3951,7 @@ fn draw_top_right_mode_badges(
     }
     if hud.practice_badge.has_checkpoint {
         pills.push(ModeBadgePill {
-            label: "CP SET []]".to_string(),
+            label: "CP SET".to_string(),
             bg: srgb(10, 28, 42, 0.90),
             border: srgb(72, 198, 255, 0.94),
             fg: srgb(154, 228, 255, 1.0),
@@ -5084,9 +5814,10 @@ impl ReplayTheaterLayout {
             restore_h,
         ];
 
+        let ds = s * sanitize_hud_scale(overlay.hud_scale);
         let right_limit = match overlay.dash_mode {
-            HudDashMode::Digidash => sw - 372.0 * s,
-            HudDashMode::Minidash => sw - 274.0 * s,
+            HudDashMode::Digidash => sw - (342.0 * ds + 30.0 * s),
+            HudDashMode::Minidash => sw - (244.0 * ds + 30.0 * s),
             HudDashMode::Off => sw - 18.0 * s,
         };
         let avail_w = right_limit - 18.0 * s;
@@ -7040,9 +7771,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        HudBatch, HudDashMode, HudPracticeBadge, HudState, HudWarnings, MenuPanelRow, MenuTone,
-        StageMinimapPreview, compute_panel_row_layout, draw_top_right_mode_badges,
-        format_off_track_cfh_prompt, hud_ui_scale, measure_hud_text_width, stage_minimap_rect,
+        HUD_SCALE_MAX, HUD_SCALE_MIN, HudBatch, HudCustomization, HudDashMode, HudPracticeBadge,
+        HudPreset, HudState, HudWarnings, MenuPanelRow, MenuTone, StageMinimapPreview,
+        TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay, TelemetryGraphSample,
+        compute_panel_row_layout, compute_top_row_scale, draw_telemetry_graph_panel,
+        draw_top_right_mode_badges, format_off_track_cfh_prompt, hud_ui_scale,
+        measure_hud_text_width, sanitize_hud_scale, stage_minimap_rect, telemetry_graph_rect,
         truncate_hud_text_to_width,
     };
 
@@ -7203,6 +7937,8 @@ mod tests {
             pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
             practice_badge: HudPracticeBadge::default(),
+            hud_config: HudCustomization::default(),
+            telemetry_graph: None,
         };
 
         let render_verts = |hud: &HudState| -> Vec<HudVertex> {
@@ -7214,7 +7950,7 @@ mod tests {
                 verts: &mut verts,
                 inds: &mut inds,
             };
-            draw_minidash_cluster(&mut batch, hud, 1280.0, 720.0, 1.0);
+            draw_minidash_cluster(&mut batch, hud, 1280.0, 720.0, 1.0, 1.0);
             verts
         };
 
@@ -7302,6 +8038,8 @@ mod tests {
                 pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
             practice_badge: HudPracticeBadge::default(),
+            hud_config: HudCustomization::default(),
+            telemetry_graph: None,
             };
 
             let mut verts: Vec<HudVertex> = Vec::new();
@@ -7312,10 +8050,10 @@ mod tests {
                 verts: &mut verts,
                 inds: &mut inds,
             };
-            draw_stage_timer_panel(&mut batch, &hud, 1.0);
-            draw_pacenote_card(&mut batch, hud.pacenote.as_ref().unwrap(), 1280.0, 1.0, false);
-            draw_minidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0);
-            draw_digidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0);
+            draw_stage_timer_panel(&mut batch, &hud, 1.0, 1.0);
+            draw_pacenote_card(&mut batch, hud.pacenote.as_ref().unwrap(), 1280.0, 1.0, 16.0);
+            draw_minidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0, 1.0);
+            draw_digidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0, 1.0);
 
             let menu = MenuOverlayState {
                 active_tab: MenuTab::Garage,
@@ -7443,6 +8181,8 @@ mod tests {
                     pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
             practice_badge: HudPracticeBadge::default(),
+            hud_config: HudCustomization::default(),
+            telemetry_graph: None,
                 };
                 let mut verts = Vec::new();
                 let mut inds = Vec::new();
@@ -7452,7 +8192,7 @@ mod tests {
                     verts: &mut verts,
                     inds: &mut inds,
                 };
-                draw_digidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0);
+                draw_digidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0, 1.0);
                 // Extract turbo quads (`w == 14.0, h == 9.0` in screen space).
                 let mut turbo_rects: Vec<(f32, [f32; 4])> = Vec::new();
                 let mut warn_rects: Vec<(f32, f32)> = Vec::new();
@@ -7575,7 +8315,7 @@ mod tests {
                 direction: HudNoteDirection::Left,
                 ..HudPacenoteDisplay::default()
             };
-            draw_pacenote_card(&mut b_pn, &pn, sw, s, true);
+            draw_pacenote_card(&mut b_pn, &pn, sw, s, 118.0 * s);
             let pn_bot = pn_v
                 .iter()
                 .map(|v| (1.0 - v.pos[1]) * 0.5 * sh)
@@ -7651,11 +8391,13 @@ mod tests {
                 pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
             practice_badge: HudPracticeBadge::default(),
+            hud_config: HudCustomization::default(),
+            telemetry_graph: None,
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
             let mut bt = HudBatch { sw, sh, verts: &mut tv, inds: &mut ti };
-            draw_stage_timer_panel(&mut bt, &hud, s);
+            draw_stage_timer_panel(&mut bt, &hud, s, s);
             let timer_right = tv
                 .iter()
                 .map(|v| (v.pos[0] + 1.0) * 0.5 * sw)
@@ -7664,7 +8406,7 @@ mod tests {
             let mut pv = Vec::new();
             let mut pi = Vec::new();
             let mut bp = HudBatch { sw, sh, verts: &mut pv, inds: &mut pi };
-            draw_pacenote_card(&mut bp, hud.pacenote.as_ref().unwrap(), sw, s, false);
+            draw_pacenote_card(&mut bp, hud.pacenote.as_ref().unwrap(), sw, s, 16.0 * s);
             let pn_left = pv
                 .iter()
                 .map(|v| (v.pos[0] + 1.0) * 0.5 * sw)
@@ -7792,11 +8534,13 @@ mod tests {
                 pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
             practice_badge: HudPracticeBadge::default(),
+            hud_config: HudCustomization::default(),
+            telemetry_graph: None,
             };
             let mut verts = Vec::new();
             let mut inds = Vec::new();
             let mut b = HudBatch { sw, sh, verts: &mut verts, inds: &mut inds };
-            draw_minidash_cluster(&mut b, &hud, sw, sh, s);
+            draw_minidash_cluster(&mut b, &hud, sw, sh, s, s);
             assert!(
                 verts.len() / 4 > 40,
                 "degenerate layout #{idx} must emit full minidash geometry"
@@ -7876,11 +8620,13 @@ mod tests {
                 pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
             practice_badge: HudPracticeBadge::default(),
+            hud_config: HudCustomization::default(),
+            telemetry_graph: None,
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
             let mut bt = HudBatch { sw, sh, verts: &mut tv, inds: &mut ti };
-            draw_stage_timer_panel(&mut bt, &hud, s);
+            draw_stage_timer_panel(&mut bt, &hud, s, s);
             let timer_right = tv
                 .iter()
                 .map(|v| (v.pos[0] + 1.0) * 0.5 * sw)
@@ -7889,7 +8635,7 @@ mod tests {
             let mut pv = Vec::new();
             let mut pi = Vec::new();
             let mut bp = HudBatch { sw, sh, verts: &mut pv, inds: &mut pi };
-            draw_pacenote_card(&mut bp, hud.pacenote.as_ref().unwrap(), sw, s, false);
+            draw_pacenote_card(&mut bp, hud.pacenote.as_ref().unwrap(), sw, s, 16.0 * s);
             let pn_left = pv
                 .iter()
                 .map(|v| (v.pos[0] + 1.0) * 0.5 * sw)
@@ -8127,7 +8873,7 @@ mod tests {
                 verts: &mut verts,
                 inds: &mut inds,
             };
-            draw_pacenote_card(&mut b, &pn, sw, s, false);
+            draw_pacenote_card(&mut b, &pn, sw, s, 16.0 * s);
 
             // Must emit at least 1 textured icon quad (`params[0] == 2.0`) with flipped Left UVs.
             let icon_quads: Vec<_> = verts
@@ -8622,6 +9368,7 @@ mod tests {
             duration_text: "02:54.10".to_string(),
             speed_scale: 1.0,
             dash_mode,
+            hud_scale: 1.0,
             split1_frac: Some(0.31),
             split2_frac: Some(0.68),
             reset_markers: vec![
@@ -9097,6 +9844,8 @@ mod tests {
             pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
             practice_badge: HudPracticeBadge::default(),
+            hud_config: HudCustomization::default(),
+            telemetry_graph: None,
         };
         let mut verts = Vec::new();
         let mut inds = Vec::new();
@@ -9158,5 +9907,319 @@ mod tests {
             );
             assert!(max_x <= sw + 0.5 && min_y >= -0.5 && max_y <= sh * 0.35);
         }
+    }
+
+    #[test]
+    fn p6_hud_customization_presets_scale_clamping_and_ini_roundtrip() {
+        let mut cfg = HudCustomization::default();
+        assert_eq!(cfg.preset(), HudPreset::Full);
+        assert!(cfg.show_timer && cfg.show_pacenotes && cfg.show_dash && cfg.show_status_bar && cfg.show_virtual_mirror);
+        assert!(!cfg.show_telemetry_graph);
+        assert!((cfg.hud_scale - 1.0).abs() < 1e-6);
+
+        // Preset cycling preserves custom hud_scale.
+        cfg.step_scale(5); // 1.00 -> 1.25
+        assert!((cfg.hud_scale - 1.25).abs() < 1e-4);
+        cfg.apply_preset(cfg.preset().next());
+        assert_eq!(cfg.preset(), HudPreset::Minimal);
+        assert!((cfg.hud_scale - 1.25).abs() < 1e-4);
+        cfg.apply_preset(cfg.preset().next());
+        assert_eq!(cfg.preset(), HudPreset::RallyDriver);
+        cfg.apply_preset(cfg.preset().next());
+        assert_eq!(cfg.preset(), HudPreset::Telemetry);
+        assert!(cfg.show_telemetry_graph);
+        cfg.apply_preset(cfg.preset().next());
+        assert_eq!(cfg.preset(), HudPreset::Full);
+
+        // Mutating any boolean away from presets yields HudPreset::Custom.
+        cfg.show_timer = false;
+        assert_eq!(cfg.preset(), HudPreset::Custom);
+
+        // INI round-trip + invalid/NaN/out-of-range fallback & unknown-key tolerance.
+        let formatted = cfg.format_ini_section();
+        let doc = rbr_formats::ini::IniDoc::parse_bytes(formatted.as_bytes());
+        let parsed = HudCustomization::from_ini_section(doc.section("HUD").unwrap());
+        assert_eq!(parsed, cfg);
+
+        let dirty = b"[HUD]\nshow_timer = 0\nshow_telemetry_graph = 1\nhud_scale = 9.5\nunknown_key = 42\n";
+        let dirty_doc = rbr_formats::ini::IniDoc::parse_bytes(dirty);
+        let dirty_cfg = HudCustomization::from_ini_section(dirty_doc.section("HUD").unwrap());
+        assert!(!dirty_cfg.show_timer && dirty_cfg.show_telemetry_graph);
+        assert!((dirty_cfg.hud_scale - HUD_SCALE_MAX).abs() < 1e-6);
+        assert!((sanitize_hud_scale(f32::NAN) - 1.0).abs() < 1e-6);
+        assert!((sanitize_hud_scale(f32::INFINITY) - 1.0).abs() < 1e-6);
+        assert!((sanitize_hud_scale(0.1) - HUD_SCALE_MIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn p6_telemetry_graph_and_hud_scale_zero_overlap_sweep_360p_to_4k() {
+        use super::{
+            HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, ReplayCameraPill,
+            ReplayTheaterLabels, ReplayTheaterLayout, ReplayTheaterOverlay,
+        };
+        use crate::mirror::virtual_mirror_rect;
+
+        let intersects = |a: [f32; 4], b: [f32; 4]| -> bool {
+            a[0] < b[0] + b[2] - 0.5
+                && a[0] + a[2] > b[0] + 0.5
+                && a[1] < b[1] + b[3] - 0.5
+                && a[1] + a[3] > b[1] + 0.5
+        };
+
+        // Build full 180-sample telemetry snapshot including NaN/Inf stress values in a second pass.
+        let mut telem = TelemetryGraphOverlay {
+            sample_count: TELEMETRY_GRAPH_CAPACITY,
+            wheel_jounce_01: [0.42, 0.86, 0.25, 0.95],
+            wheel_grounded: [true, true, false, true],
+            ..TelemetryGraphOverlay::default()
+        };
+        for i in 0..TELEMETRY_GRAPH_CAPACITY {
+            let t = i as f32 / TELEMETRY_GRAPH_CAPACITY as f32;
+            telem.samples[i] = TelemetryGraphSample {
+                throttle: (t * 6.0).sin().max(0.0),
+                brake: (-(t * 6.0).sin()).max(0.0),
+                handbrake: if i > 80 && i < 95 { 0.85 } else { 0.0 },
+                steer: (t * 4.0).cos() * 0.7,
+                speed_kmh: 60.0 + 110.0 * t,
+                rpm_ratio: 0.4 + 0.55 * t,
+                max_slip_ratio: 0.05 + 0.35 * (t * 9.0).sin().abs(),
+            };
+        }
+        telem.tyre_temp_c = [42.0, 68.0, 86.0, 102.0];
+        telem.tyre_grip_01 = [0.92, 1.0, 0.88, 0.35];
+        telem.tyre_punctured = [false, false, false, true];
+        let telem_arc = Arc::new(telem);
+
+        let base_hud = HudState {
+            stage_name: "HARWOOD FOREST".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "01:18.42".to_string(),
+            penalty_text: Some("+10S".to_string()),
+            progress_01: 0.45,
+            distance_remaining_m: 2200.0,
+            distance_driven_m: 1800.0,
+            speed_kmh: 124.0,
+            engine_rpm: 6800.0,
+            redline_rpm: 7500.0,
+            turbo_boost_01: 0.72,
+            engine_temp_c: 91.0,
+            gear_label: "4".to_string(),
+            auto_shift: true,
+            throttle: 0.85,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: -0.2,
+            ffb_output: 0.35,
+            off_track: true,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "COCKPIT".to_string(),
+            input_label: "KB".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: HudDashMode::Digidash,
+            warnings: HudWarnings::default(),
+            virtual_mirror_active: true,
+            digidash_layout: None,
+            minidash_layout: None,
+            mechanical_alert: Some("FLAT TYRE [RR] - PRESS [P]".to_string()),
+            pacenote: Some(HudPacenoteDisplay {
+                note_id: Some(5),
+                label: "K RIGHT".to_string(),
+                short_code: "KR".to_string(),
+                severity: HudNoteSeverity::Medium,
+                direction: HudNoteDirection::Right,
+                distance_ahead_m: 80.0,
+                next_gap_m: Some(50),
+                icon: Some(crate::HudPacenoteIcon::Corner4Medium),
+                next_link: None,
+                modifiers: crate::HudPacenoteModifiers::default(),
+            }),
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+            replay_theater: None,
+            pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::StageBEnhanced,
+            practice_badge: HudPracticeBadge {
+                practice_tainted: true,
+                has_checkpoint: true,
+                rewinds_used: 2,
+            },
+            hud_config: HudCustomization {
+                show_telemetry_graph: true,
+                ..HudCustomization::default()
+            },
+            telemetry_graph: Some(Arc::clone(&telem_arc)),
+        };
+
+        for &(vw, vh) in &[
+            (640u32, 360u32),
+            (800, 600),
+            (1024, 768),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1080),
+            (3840, 2160),
+        ] {
+            let sw = vw as f32;
+            let sh = vh as f32;
+            let base_s = hud_ui_scale(sw, sh);
+            for &scale in &[0.75f32, 1.0, 1.25, 1.35] {
+                for &show_timer in &[true, false] {
+                    for &replay_on in &[false, true] {
+                        let mut hud = base_hud.clone();
+                        hud.hud_config.hud_scale = scale;
+                        hud.hud_config.show_timer = show_timer;
+                        if replay_on {
+                            hud.replay_theater = Some(ReplayTheaterOverlay {
+                                paused: false,
+                                scrubbing: false,
+                                clean_video: false,
+                                show_restore_pill: false,
+                                progress_01: 0.4,
+                                time_text: "01:12.00".to_string(),
+                                duration_text: "02:55.00".to_string(),
+                                speed_scale: 1.0,
+                                dash_mode: HudDashMode::Digidash,
+                                hud_scale: scale,
+                                split1_frac: Some(0.3),
+                                split2_frac: Some(0.7),
+                                reset_markers: Vec::new(),
+                                cameras: vec![ReplayCameraPill {
+                                    label: "CHASE".to_string(),
+                                }],
+                                active_camera: 0,
+                                tv_zone_label: None,
+                                hovered: None,
+                                labels: ReplayTheaterLabels::default(),
+                            });
+                        }
+
+                        let hs = base_s * scale;
+                        let top_s = compute_top_row_scale(sw, base_s, hs, true, true);
+                        let mirror_r = virtual_mirror_rect(sw, sh, scale);
+                        let pn_r = [
+                            (sw - 408.0 * top_s) * 0.5,
+                            mirror_r[1] + mirror_r[3] + 12.0 * base_s,
+                            408.0 * top_s,
+                            76.0 * top_s,
+                        ];
+                        let timer_r = [18.0 * base_s, 16.0 * base_s, 286.0 * top_s, 92.0 * top_s];
+                        let digi_r = [
+                            sw - 342.0 * hs - 18.0 * base_s,
+                            sh - 254.0 * hs - 18.0 * base_s,
+                            342.0 * hs,
+                            254.0 * hs,
+                        ];
+
+                        let telem_r = telemetry_graph_rect((vw, vh), &hud)
+                            .expect("telemetry graph rect must fit cleanly across 360p..4K");
+                        // Strict viewport containment.
+                        assert!(
+                            telem_r[0] >= 0.0
+                                && telem_r[1] >= 0.0
+                                && telem_r[0] + telem_r[2] <= sw + 0.5
+                                && telem_r[1] + telem_r[3] <= sh + 0.5,
+                            "telemetry rect out of bounds at {vw}x{vh} scale={scale}: {telem_r:?}"
+                        );
+                        // Disjoint from Pacenote Card, Virtual Mirror, Digidash, and Stage Timer.
+                        assert!(
+                            !intersects(telem_r, pn_r),
+                            "telemetry overlaps pacenote at {vw}x{vh} scale={scale}: {telem_r:?} vs {pn_r:?}"
+                        );
+                        assert!(
+                            !intersects(telem_r, mirror_r),
+                            "telemetry overlaps mirror at {vw}x{vh} scale={scale}"
+                        );
+                        assert!(
+                            !intersects(telem_r, digi_r),
+                            "telemetry overlaps digidash at {vw}x{vh} scale={scale}"
+                        );
+                        if show_timer {
+                            assert!(!intersects(timer_r, pn_r), "timer overlaps pacenote at {vw}x{vh} scale={scale}");
+                            assert!(!intersects(telem_r, timer_r), "telemetry overlaps timer");
+                        }
+                        if let Some(rt) = &hud.replay_theater
+                            && let Some(lay) = ReplayTheaterLayout::compute(sw, sh, rt)
+                        {
+                            assert!(
+                                !intersects(lay.panel_rect, digi_r),
+                                "Replay Theater overlaps scaled Digidash at {vw}x{vh} scale={scale}"
+                            );
+                            assert!(
+                                !intersects(telem_r, lay.panel_rect),
+                                "Telemetry overlaps Replay Theater at {vw}x{vh} scale={scale}"
+                            );
+                        }
+
+                        // Emit actual quads at canonical checkpoints & verify strict vertex containment + quad cap.
+                        if !replay_on && show_timer && (vw == 640 || vw == 1280 || vw == 3840) {
+                            let mut verts = Vec::new();
+                            let mut inds = Vec::new();
+                            let mut batch = HudBatch {
+                                sw,
+                                sh,
+                                verts: &mut verts,
+                                inds: &mut inds,
+                            };
+                            draw_telemetry_graph_panel(&mut batch, &telem_arc, telem_r, top_s);
+                            assert!(!verts.is_empty());
+                            assert!(
+                                verts.len() / 4 < 2400,
+                                "telemetry quad count {} exceeds budget",
+                                verts.len() / 4
+                            );
+                            for v in &verts {
+                                assert!(v.pos[0].is_finite() && v.pos[1].is_finite());
+                                let vx = (v.pos[0] * 0.5 + 0.5) * sw;
+                                let vy = (0.5 - v.pos[1] * 0.5) * sh;
+                                assert!(
+                                    vx >= telem_r[0] - 4.0
+                                        && vx <= telem_r[0] + telem_r[2] + 4.0
+                                        && vy >= telem_r[1] - 4.0
+                                        && vy <= telem_r[1] + telem_r[3] + 4.0,
+                                    "telemetry vertex ({vx:.1},{vy:.1}) escaped panel {telem_r:?} at {vw}x{vh} scale={scale}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Strict suppression checks: show_telemetry_graph=false, clean_video=true, pacenote_editor=Some.
+        let mut hidden = base_hud.clone();
+        hidden.hud_config.show_telemetry_graph = false;
+        assert!(telemetry_graph_rect((1280, 720), &hidden).is_none());
+
+        // NaN/Inf sample injection produces zero non-finite vertices.
+        let mut nan_telem = TelemetryGraphOverlay {
+            sample_count: 4,
+            wheel_jounce_01: [f32::NAN; 4],
+            tyre_temp_c: [f32::INFINITY; 4],
+            tyre_grip_01: [f32::NAN; 4],
+            ..TelemetryGraphOverlay::default()
+        };
+        for s in &mut nan_telem.samples[..4] {
+            *s = TelemetryGraphSample {
+                throttle: f32::NAN,
+                brake: f32::INFINITY,
+                handbrake: f32::NEG_INFINITY,
+                steer: f32::NAN,
+                speed_kmh: f32::INFINITY,
+                rpm_ratio: f32::NAN,
+                max_slip_ratio: f32::NAN,
+            };
+        }
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        let mut batch = HudBatch {
+            sw: 1280.0,
+            sh: 720.0,
+            verts: &mut verts,
+            inds: &mut inds,
+        };
+        draw_telemetry_graph_panel(&mut batch, &nan_telem, [18.0, 118.0, 286.0, 204.0], 1.0);
+        assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
     }
 }

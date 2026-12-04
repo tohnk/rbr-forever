@@ -53,9 +53,10 @@ use rbr_gameplay::{
     DrivelineTrack, FidelityMode, OutsideAssistanceRule, PaceNoteLink, PracticeCheckpoint,
     PracticeRewindBuffer, PracticeSector, PracticeSnapshot, REWIND_STEP_S, ReplayDrivelineCursor,
     ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary,
-    SchoolTriggerSession, StageEvent, StagePhase, StageSession, TracksideTvCameraController,
-    TvCameraFrame, UdpTelemetryBroadcaster, analyze_replay_timeline, format_stage_time,
-    simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
+    SchoolTriggerSession, StageEvent, StagePhase, StageSession, TELEMETRY_SAMPLE_HZ,
+    TelemetryHistory, TracksideTvCameraController, TvCameraFrame, UdpTelemetryBroadcaster,
+    analyze_replay_timeline, format_stage_time, simulate_rpl_deterministically,
+    verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -65,14 +66,14 @@ use rbr_physics::{
 use rbr_render::renderer::request_device;
 use rbr_render::{
     Atmosphere, Camera, CameraPreset, CarLoadOptions, DetachedPanelPose, DriverAnimInput,
-    DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudDashMode,
-    HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink,
-    HudPacenoteModifiers, HudPracticeBadge, HudState, HudWarnings, LoadingOverlayState, MenuHit,
-    MenuTab, MenuTone,
-    PaceNoteEditorHit, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
-    PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError, Renderer, RendererConfig,
-    ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
-    ReplayTheaterOverlay, SceneData, StageLoadOptions, StartClockDisplayState, TurntableCarKey,
+    DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudCustomization,
+    HudDashMode, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon,
+    HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState, HudWarnings,
+    LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorOverlay,
+    PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError,
+    Renderer, RendererConfig, ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit,
+    ReplayTheaterLabels, ReplayTheaterOverlay, SceneData, StageLoadOptions, StartClockDisplayState,
+    TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay, TelemetryGraphSample, TurntableCarKey,
     TurntablePose, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
     adapter_supports_hdr_msaa_4x, load_car_into_scene, load_car_into_scene_with_progress,
     load_stage_with_progress, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
@@ -92,7 +93,10 @@ use crate::menu::{
 };
 #[cfg(test)]
 use crate::menu::{
-    CONTROL_KEYBIND_ROW_START, CONTROL_ROW_FIDELITY_MODE, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
+    CONTROL_KEYBIND_ROW_START, CONTROL_ROW_FIDELITY_MODE, CONTROL_ROW_HUD_DASH,
+    CONTROL_ROW_HUD_MIRROR, CONTROL_ROW_HUD_PACENOTES, CONTROL_ROW_HUD_PRESET,
+    CONTROL_ROW_HUD_SCALE, CONTROL_ROW_HUD_STATUS, CONTROL_ROW_HUD_TELEMETRY,
+    CONTROL_ROW_HUD_TIMER, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
 };
 
 const PAUSE_IDX_RESUME: usize = 0;
@@ -545,11 +549,69 @@ struct DrivingRig<A = Option<AudioEngine>> {
     pacenote_catalog_reloads: usize,
     practice_rewind: PracticeRewindBuffer,
     practice_checkpoint: Option<PracticeCheckpoint>,
+    telemetry_history: TelemetryHistory,
+    telemetry_hud_slots: [Arc<TelemetryGraphOverlay>; 2],
+    telemetry_hud_active: usize,
 }
 
 type PreparedDrivingRig = DrivingRig<Option<DeferredStageAudioSpec>>;
 
 impl<A> DrivingRig<A> {
+    /// Refreshes an unshared pre-allocated ping-pong `TelemetryGraphOverlay` slot in place
+    /// (zero heap allocations per frame) and publishes it as `telemetry_hud_active`.
+    fn refresh_telemetry_hud_snapshot(&mut self) {
+        let inactive = self.telemetry_hud_active ^ 1;
+        let target_idx = if Arc::strong_count(&self.telemetry_hud_slots[inactive]) == 1 {
+            inactive
+        } else if Arc::strong_count(&self.telemetry_hud_slots[self.telemetry_hud_active]) == 1 {
+            self.telemetry_hud_active
+        } else {
+            inactive
+        };
+        let ov = Arc::make_mut(&mut self.telemetry_hud_slots[target_idx]);
+        ov.window_s = TELEMETRY_GRAPH_CAPACITY as f32 / TELEMETRY_SAMPLE_HZ;
+        ov.static_sag_01 = self.telemetry_history.static_sag_01();
+        ov.tyre_optimal_temp_c = self.telemetry_history.tyre_optimal_temp_c();
+        let mut count = 0usize;
+        for s in self.telemetry_history.iter().take(TELEMETRY_GRAPH_CAPACITY) {
+            ov.samples[count] = TelemetryGraphSample {
+                throttle: s.throttle,
+                brake: s.brake,
+                handbrake: s.handbrake,
+                steer: s.steer,
+                speed_kmh: s.speed_kmh,
+                rpm_ratio: s.rpm_ratio,
+                max_slip_ratio: s.max_slip_ratio,
+            };
+            count += 1;
+        }
+        ov.sample_count = count;
+        if let Some(latest) = self.telemetry_history.latest() {
+            ov.wheel_jounce_01 = latest.wheel_jounce_01;
+            ov.wheel_grounded = [
+                (latest.wheel_grounded_mask & 1) != 0,
+                (latest.wheel_grounded_mask & 2) != 0,
+                (latest.wheel_grounded_mask & 4) != 0,
+                (latest.wheel_grounded_mask & 8) != 0,
+            ];
+            ov.tyre_temp_c = latest.tyre_temp_c;
+            ov.tyre_grip_01 = latest.tyre_grip_01;
+            ov.tyre_punctured = [
+                (latest.tyre_punctured_mask & 1) != 0,
+                (latest.tyre_punctured_mask & 2) != 0,
+                (latest.tyre_punctured_mask & 4) != 0,
+                (latest.tyre_punctured_mask & 8) != 0,
+            ];
+        } else {
+            ov.wheel_jounce_01 = ov.static_sag_01;
+            ov.wheel_grounded = [true; 4];
+            ov.tyre_temp_c = [45.0; 4];
+            ov.tyre_grip_01 = [1.0; 4];
+            ov.tyre_punctured = [false; 4];
+        }
+        self.telemetry_hud_active = target_idx;
+    }
+
     fn map_audio<B>(self, f: impl FnOnce(A) -> B) -> DrivingRig<B> {
         DrivingRig {
             stage_spec: self.stage_spec,
@@ -591,6 +653,9 @@ impl<A> DrivingRig<A> {
             pacenote_catalog_reloads: self.pacenote_catalog_reloads,
             practice_rewind: self.practice_rewind,
             practice_checkpoint: self.practice_checkpoint,
+            telemetry_history: self.telemetry_history,
+            telemetry_hud_slots: self.telemetry_hud_slots,
+            telemetry_hud_active: self.telemetry_hud_active,
         }
     }
 }
@@ -1297,6 +1362,12 @@ fn build_driving_rig_prepared(
             pacenote_catalog_reloads: 0,
             practice_rewind: PracticeRewindBuffer::new(),
             practice_checkpoint: None,
+            telemetry_history: TelemetryHistory::new(),
+            telemetry_hud_slots: [
+                Arc::new(TelemetryGraphOverlay::default()),
+                Arc::new(TelemetryGraphOverlay::default()),
+            ],
+            telemetry_hud_active: 0,
         },
         tyre_kind,
         ghost_car_spec,
@@ -2219,8 +2290,16 @@ fn build_hud_state_localized(
     } else {
         school_prompt
     };
-    let (_, virtual_mirror_active) =
-        resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled);
+    let hud_config = menu.map_or_else(HudCustomization::default, |m| m.hud_config);
+    let (_, virtual_mirror_active) = resolve_rearview_mirror_flags(
+        rig.cam_mode,
+        rig.virtual_mirror_enabled && hud_config.show_virtual_mirror,
+    );
+    let telemetry_graph = if hud_config.show_telemetry_graph {
+        Some(Arc::clone(&rig.telemetry_hud_slots[rig.telemetry_hud_active]))
+    } else {
+        None
+    };
 
     let base_surface = friendly_surface_label(st.current_surface_name());
     let surface_name = menu.map_or(base_surface.clone(), |m| m.tr_surface(&base_surface));
@@ -2271,6 +2350,8 @@ fn build_hud_state_localized(
             has_checkpoint: rig.practice_checkpoint.is_some(),
             rewinds_used: sess.practice_rewinds_used.min(u16::MAX as u32) as u16,
         },
+        hud_config,
+        telemetry_graph,
     }
 }
 
@@ -2294,7 +2375,8 @@ fn build_replay_theater_overlay_localized(
     } else {
         0.0
     };
-    let dash_mode = if rig.show_hud && !rig.clean_video {
+    let hud_cfg = menu.map_or_else(HudCustomization::default, |m| m.hud_config);
+    let dash_mode = if rig.show_hud && !rig.clean_video && hud_cfg.show_dash {
         rig.dash_mode
     } else {
         HudDashMode::Off
@@ -2333,6 +2415,7 @@ fn build_replay_theater_overlay_localized(
         duration_text: format_stage_time(dur),
         speed_scale: rig.player.speed_scale,
         dash_mode,
+        hud_scale: hud_cfg.sanitized_scale(),
         split1_frac: rig.timeline.split1_frac,
         split2_frac: rig.timeline.split2_frac,
         reset_markers,
@@ -2411,6 +2494,7 @@ fn build_replay_hud_state_localized(
         "OFF".to_string()
     };
 
+    let hud_config = menu.map_or_else(HudCustomization::default, |m| m.hud_config);
     HudState {
         stage_name: format!("REPLAY: {}", rig.stage_name),
         surface_name,
@@ -2449,7 +2533,7 @@ fn build_replay_hud_state_localized(
         },
         virtual_mirror_active: resolve_rearview_mirror_flags(
             rig.cam_mode,
-            rig.virtual_mirror_enabled && !rig.clean_video,
+            rig.virtual_mirror_enabled && !rig.clean_video && hud_config.show_virtual_mirror,
         )
         .1,
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
@@ -2463,6 +2547,8 @@ fn build_replay_hud_state_localized(
         pacenote_editor: None,
         fidelity_mode: FidelityMode::AuthenticNgp75,
         practice_badge: HudPracticeBadge::default(),
+        hud_config,
+        telemetry_graph: None,
     }
 }
 
@@ -2529,6 +2615,8 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         pacenote_editor: None,
         fidelity_mode: FidelityMode::AuthenticNgp75,
         practice_badge: HudPracticeBadge::default(),
+        hud_config: HudCustomization::default(),
+        telemetry_graph: None,
     }
 }
 
@@ -2704,8 +2792,9 @@ fn sync_renderer_to_sim_localized(
 
     // Sync interior crew visibility, LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
     renderer.set_hide_driver_in_cockpit(rig.cam_mode == DriveCameraMode::Cockpit);
+    let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let (mirror_rtt, mirror_virtual) =
-        resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled);
+        resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled && hud_show_mirror);
     renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
     let clock_state = match rig.session.phase {
         StagePhase::Countdown { remaining_s } => {
@@ -2812,8 +2901,11 @@ fn sync_renderer_to_replay_pose_localized(
         },
     );
     renderer.set_hide_driver_in_cockpit(rrig.cam_mode == DriveCameraMode::Cockpit);
-    let (mirror_rtt, mirror_virtual) =
-        resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled && !rrig.clean_video);
+    let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
+    let (mirror_rtt, mirror_virtual) = resolve_rearview_mirror_flags(
+        rrig.cam_mode,
+        rrig.virtual_mirror_enabled && !rrig.clean_video && hud_show_mirror,
+    );
     renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
     renderer.set_start_clock_state(StartClockDisplayState::from_seconds(
         rrig.player.time_s,
@@ -4030,7 +4122,7 @@ fn run_window_app(
     cli: CliArgs,
     scene: SceneData,
     mut rig: Option<DrivingRig>,
-    replay_rig: Option<ReplayRig>,
+    mut replay_rig: Option<ReplayRig>,
     mut menu: LauncherMenu,
     initial_cam: Camera,
     initial_async: Option<InitialAsyncRequest>,
@@ -4046,6 +4138,10 @@ fn run_window_app(
         r.sim.ffb_settings = menu.ffb_settings;
         r.launching_profile_name = menu.active_profile_name().to_string();
         r.session.set_fidelity_mode(menu.fidelity_mode);
+        r.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
+    }
+    if let Some(rr) = replay_rig.as_mut() {
+        rr.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
     }
     // Lightweight frontend AudioEngine when opening directly into `--menu` or async startup with no
     // stage AudioEngine active yet.
@@ -4061,6 +4157,7 @@ fn run_window_app(
     let event_loop = EventLoop::new()?;
     let width = cli.width;
     let height = cli.height;
+    let initial_hud_config = menu.hud_config;
     let mut app = ViewerApp {
         cli,
         scene,
@@ -4068,6 +4165,7 @@ fn run_window_app(
         replay_rig,
         menu_audio,
         menu,
+        prev_applied_hud_config: initial_hud_config,
         input_mgr,
         camera: initial_cam,
         width,
@@ -4560,6 +4658,7 @@ struct ViewerApp {
     replay_rig: Option<ReplayRig>,
     menu_audio: Option<AudioEngine>,
     menu: LauncherMenu,
+    prev_applied_hud_config: HudCustomization,
     input_mgr: InputManager,
     camera: Camera,
     width: u32,
@@ -6367,11 +6466,13 @@ impl ViewerApp {
                         r.session
                             .set_outside_assistance_rule(outside_assistance_rule_for_menu(&self.menu));
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
                 } else {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
                 }
                 let preset = if from_menu_launch {
@@ -6396,8 +6497,9 @@ impl ViewerApp {
                 initial_title,
             } => {
                 let scene = *scene;
-                let new_rrig =
+                let mut new_rrig =
                     replay_rig.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+                new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                 if new_rrig.player.recording.frames.is_empty() {
                     self.menu.status_message =
                         Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
@@ -6575,7 +6677,11 @@ impl ViewerApp {
                 pacenote_style,
                 pacenote_lead_s,
                 fidelity_mode,
+                hud_config,
             } => {
+                let prev_hud = self.prev_applied_hud_config;
+                self.menu.hud_config = hud_config;
+                self.prev_applied_hud_config = hud_config;
                 self.input_mgr.set_filter_config(filter);
                 self.input_mgr.set_bindings(*bindings);
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -6584,6 +6690,16 @@ impl ViewerApp {
                 if let Some(rig) = self.rig.as_mut() {
                     rig.sim.ffb_settings = ffb;
                     rig.session.set_fidelity_mode(fidelity_mode);
+                    rig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
+                    let widget_reenabled = (hud_config.show_dash && !prev_hud.show_dash)
+                        || (hud_config.show_timer && !prev_hud.show_timer)
+                        || (hud_config.show_status_bar && !prev_hud.show_status_bar);
+                    if !self.cli.no_hud && rig.dash_mode == HudDashMode::Off && widget_reenabled {
+                        rig.dash_mode = HudDashMode::Digidash;
+                    }
+                    if hud_config.show_telemetry_graph {
+                        rig.refresh_telemetry_hud_snapshot();
+                    }
                     let voice_changed = rig.active_pacenote_voice.as_ref().is_none_or(|(v, s)| {
                         !v.eq_ignore_ascii_case(&voice_pack)
                             || !s.eq_ignore_ascii_case(&pacenote_style)
@@ -6603,6 +6719,9 @@ impl ViewerApp {
                         rig.pacenote_catalog_reloads += 1;
                     }
                     rig.session.pacenotes.set_callout_lead_s(pacenote_lead_s);
+                }
+                if let Some(rrig) = self.replay_rig.as_mut() {
+                    rrig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
                 }
                 if !self.menu.open {
                     self.input_mgr.reset_steering_state();
@@ -6794,6 +6913,9 @@ impl ViewerApp {
                             let _ = load_car_into_scene(&self.cli.game_root, &gopts, &mut new_scene);
                         }
                     }
+                    if let Some(rig) = new_rig.as_mut() {
+                        rig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
+                    }
                     self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                     self.replay_rig = None;
                     self.rig = new_rig;
@@ -6824,7 +6946,8 @@ impl ViewerApp {
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                 rcli.tv_cam = true;
                 match build_replay_scene_and_rig(&rcli, &replay_path) {
-                    Ok((new_scene, new_rrig)) => {
+                    Ok((new_scene, mut new_rrig)) => {
+                        new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                         let initial_title = format_replay_window_title(
                             &new_rrig,
                             new_rrig.player.sample_at(0.0).as_ref(),
@@ -6902,7 +7025,8 @@ impl ViewerApp {
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                 rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
                 match build_replay_scene_from_recording(&rcli, *recording, &label, "dry") {
-                    Ok((new_scene, new_rrig)) => {
+                    Ok((new_scene, mut new_rrig)) => {
+                        new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                         let initial_title = format_replay_window_title(
                             &new_rrig,
                             new_rrig.player.sample_at(0.0).as_ref(),
@@ -7160,7 +7284,9 @@ impl ViewerApp {
                                 &label,
                                 &resolved_cond,
                             ) {
-                                Ok((new_scene, new_rrig)) => {
+                                Ok((new_scene, mut new_rrig)) => {
+                                    new_rrig.virtual_mirror_enabled =
+                                        self.menu.hud_config.show_virtual_mirror;
                                     let initial_title = format_replay_window_title(
                                         &new_rrig,
                                         new_rrig.player.sample_at(0.0).as_ref(),
@@ -7257,6 +7383,8 @@ impl ViewerApp {
             rig.recorder.reset();
             rig.practice_rewind.clear();
             rig.practice_checkpoint = None;
+            rig.telemetry_history.clear();
+            rig.refresh_telemetry_hud_snapshot();
             rig.pb_submitted = false;
             rig.prev_gear_idx = rig.sim.state.gear_idx;
             rig.gear_shift_timer_s = 0.0;
@@ -7368,6 +7496,8 @@ impl ViewerApp {
                 format!("REWOUND TO {} (PRACTICE - NO PB)", format_stage_time(snap.race_time_s)),
             );
             rig.recorder.truncate_to_time(rig.session.race_time_s);
+            rig.telemetry_history.truncate_after(rig.session.race_time_s);
+            rig.refresh_telemetry_hud_snapshot();
             snap.school
         };
         self.school_tracker = restored;
@@ -7452,6 +7582,8 @@ impl ViewerApp {
             rig.recorder.truncate_to_time(rig.session.race_time_s);
             rig.practice_rewind.clear();
             rig.practice_rewind.push_immediate(cp.snapshot.clone());
+            rig.telemetry_history.clear();
+            rig.refresh_telemetry_hud_snapshot();
             cp.snapshot.school
         };
         self.stage_results_dismissed = false;
@@ -7495,6 +7627,8 @@ impl ViewerApp {
                 rig.recorder.mark_reset_on_track();
             }
             rig.practice_rewind.clear();
+            rig.telemetry_history.clear();
+            rig.refresh_telemetry_hud_snapshot();
             true
         };
         if !jumped {
@@ -8003,6 +8137,14 @@ impl ViewerApp {
                 }
                 rig.session.update(&rig.sim.state, &inputs, drive_dt)
             };
+            if !restarted_this_frame {
+                let pushed = rig
+                    .telemetry_history
+                    .sample_live(&rig.session, &rig.sim, &inputs, drive_dt);
+                if pushed && self.menu.hud_config.show_telemetry_graph {
+                    rig.refresh_telemetry_hud_snapshot();
+                }
+            }
             rig.spectator_reset_cooldown_s = (rig.spectator_reset_cooldown_s - drive_dt).max(0.0);
             if !restarted_this_frame
                 && matches!(rig.session.phase, StagePhase::Running)
@@ -8683,17 +8825,24 @@ impl ViewerApp {
                         }
                         KeyCode::KeyH if !repeat => {
                             if let Some(rrig) = self.replay_rig.as_mut() {
-                                let cur = if rrig.show_hud {
-                                    rrig.dash_mode
+                                if !self.menu.hud_config.show_dash {
+                                    self.menu.hud_config.show_dash = true;
+                                    self.prev_applied_hud_config.show_dash = true;
+                                    rrig.dash_mode = HudDashMode::Digidash;
+                                    rrig.show_hud = true;
                                 } else {
-                                    HudDashMode::Off
-                                };
-                                rrig.dash_mode = match cur {
-                                    HudDashMode::Digidash => HudDashMode::Minidash,
-                                    HudDashMode::Minidash => HudDashMode::Off,
-                                    HudDashMode::Off => HudDashMode::Digidash,
-                                };
-                                rrig.show_hud = rrig.dash_mode != HudDashMode::Off;
+                                    let cur = if rrig.show_hud {
+                                        rrig.dash_mode
+                                    } else {
+                                        HudDashMode::Off
+                                    };
+                                    rrig.dash_mode = match cur {
+                                        HudDashMode::Digidash => HudDashMode::Minidash,
+                                        HudDashMode::Minidash => HudDashMode::Off,
+                                        HudDashMode::Off => HudDashMode::Digidash,
+                                    };
+                                    rrig.show_hud = rrig.dash_mode != HudDashMode::Off;
+                                }
                             }
                             return false;
                         }
@@ -8704,6 +8853,10 @@ impl ViewerApp {
                         KeyCode::KeyI if !repeat => {
                             if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.virtual_mirror_enabled = !rrig.virtual_mirror_enabled;
+                                self.menu.hud_config.show_virtual_mirror =
+                                    rrig.virtual_mirror_enabled;
+                                self.prev_applied_hud_config.show_virtual_mirror =
+                                    rrig.virtual_mirror_enabled;
                             }
                             return false;
                         }
@@ -8864,6 +9017,18 @@ impl ViewerApp {
                                 }
                                 return false;
                             }
+                            if code == KeyCode::KeyG {
+                                self.menu.hud_config.show_telemetry_graph =
+                                    !self.menu.hud_config.show_telemetry_graph;
+                                self.prev_applied_hud_config.show_telemetry_graph =
+                                    self.menu.hud_config.show_telemetry_graph;
+                                if self.menu.hud_config.show_telemetry_graph
+                                    && let Some(rig) = self.rig.as_mut()
+                                {
+                                    rig.refresh_telemetry_hud_snapshot();
+                                }
+                                return false;
+                            }
                         }
 
                         match code {
@@ -8879,13 +9044,23 @@ impl ViewerApp {
                             }
                             KeyCode::KeyH => {
                                 if let Some(rig) = self.rig.as_mut() {
-                                    rig.dash_mode = rig.dash_mode.next();
+                                    if !self.menu.hud_config.show_dash {
+                                        self.menu.hud_config.show_dash = true;
+                                        self.prev_applied_hud_config.show_dash = true;
+                                        rig.dash_mode = HudDashMode::Digidash;
+                                    } else {
+                                        rig.dash_mode = rig.dash_mode.next();
+                                    }
                                 }
                                 return false;
                             }
                             KeyCode::KeyI => {
                                 if let Some(rig) = self.rig.as_mut() {
                                     rig.virtual_mirror_enabled = !rig.virtual_mirror_enabled;
+                                    self.menu.hud_config.show_virtual_mirror =
+                                        rig.virtual_mirror_enabled;
+                                    self.prev_applied_hud_config.show_virtual_mirror =
+                                        rig.virtual_mirror_enabled;
                                 }
                                 return false;
                             }
@@ -14116,6 +14291,7 @@ mod tests {
     ) -> super::ViewerApp {
         let mut menu = super::LauncherMenu::new(root, saves_dir, None, None, "dry", false, true);
         menu.open = false;
+        let initial_hud_config = menu.hud_config;
         let now = std::time::Instant::now();
         super::ViewerApp {
             cli,
@@ -14124,6 +14300,7 @@ mod tests {
             replay_rig,
             menu_audio: None,
             menu,
+            prev_applied_hud_config: initial_hud_config,
             input_mgr: crate::input::InputManager::new(false),
             camera: rbr_render::Camera::look_at(
                 glam::Vec3::new(0.0, 2.0, -5.0),
@@ -18176,6 +18353,7 @@ mod tests {
                 pacenote_style: "Numeric".to_string(),
                 pacenote_lead_s: 3.0,
                 fidelity_mode: super::FidelityMode::AuthenticNgp75,
+                hud_config: app.menu.hud_config,
             });
             assert_eq!(
                 app.rig.as_ref().unwrap().pacenote_catalog_reloads,
@@ -18193,6 +18371,7 @@ mod tests {
                 pacenote_style: "Descriptive".to_string(),
                 pacenote_lead_s: 3.0,
                 fidelity_mode: super::FidelityMode::AuthenticNgp75,
+                hud_config: app.menu.hud_config,
             });
             assert_eq!(
                 app.rig.as_ref().unwrap().pacenote_catalog_reloads,
@@ -19623,6 +19802,7 @@ mod tests {
             pacenote_style: "Descriptive".to_string(),
             pacenote_lead_s: 4.5,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            hud_config: app.menu.hud_config,
         });
         assert!(
             app.rig
@@ -21308,6 +21488,353 @@ mod tests {
             !app.rig.as_ref().unwrap().session.practice_tainted,
             "rebound KeyZ action must win over Quick Rewind"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn p6_hud_customization_controls_persistence_live_propagation_and_hotkeys() {
+        use rbr_formats::locale::LocaleCode;
+        use rbr_render::{HudCustomization, HudPreset};
+        use winit::event::ElementState;
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_p6_hud_custom_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("mkdir tmp saves");
+
+        // 1. Legacy controls.ini without [HUD] loads cleanly into Full @ 1.00x defaults.
+        std::fs::write(
+            tmp_saves.join("controls.ini"),
+            "[INPUT]\nsteering_deadzone = 0.04\n[UI]\nlanguage = cze\n",
+        )
+        .expect("write legacy controls.ini");
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_O"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        assert_eq!(menu.locale_code, LocaleCode::Cze);
+        assert_eq!(menu.hud_config, HudCustomization::default());
+        assert_eq!(menu.hud_config.preset(), HudPreset::Full);
+        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 24);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 38);
+
+        // 2. Keyboard edit of [5] CONTROLS rows 16..=23 (Preset, Scale, 6 widget toggles) +
+        //    controls.ini auto-save & fresh LauncherMenu reload round-trip.
+        menu.active_tab = super::MenuTab::Controls;
+        menu.selected_control_row = super::CONTROL_ROW_HUD_PRESET;
+        let cmd_preset = menu.handle_key(KeyCode::ArrowRight, true);
+        assert!(menu.open, "editing HUD preset must not close controls menu");
+        assert_eq!(menu.hud_config.preset(), HudPreset::Minimal);
+        assert!(matches!(
+            cmd_preset,
+            super::MenuCommand::ApplyLiveControls { hud_config, .. }
+                if hud_config.preset() == HudPreset::Minimal
+        ));
+
+        // Step scale up 5x (1.00 -> 1.25) and toggle Telemetry Graph ON (-> Custom preset).
+        menu.selected_control_row = super::CONTROL_ROW_HUD_SCALE;
+        for _ in 0..5 {
+            let _ = menu.handle_key(KeyCode::ArrowRight, true);
+        }
+        assert!((menu.hud_config.hud_scale - 1.25).abs() < 1e-4);
+
+        menu.selected_control_row = super::CONTROL_ROW_HUD_TELEMETRY;
+        let _ = menu.handle_key(KeyCode::Enter, true);
+        assert!(menu.hud_config.show_telemetry_graph);
+        assert_eq!(menu.hud_config.preset(), HudPreset::Custom);
+
+        // Mouse click on currently-selected CONTROL_ROW_HUD_TIMER toggles show_timer live.
+        menu.selected_control_row = super::CONTROL_ROW_HUD_TIMER;
+        let before_timer = menu.hud_config.show_timer;
+        let overlay = menu.to_overlay_state();
+        let viewport = (1280u32, 720u32);
+        let mut clicked = false;
+        for py in (140..660).step_by(6) {
+            if matches!(
+                rbr_render::menu_hit_test(viewport, (260.0, py as f32), &overlay),
+                rbr_render::MenuHit::PanelRow(r) if r == super::CONTROL_ROW_HUD_TIMER
+            ) {
+                let (cmd, hit) = menu.handle_mouse_click(viewport, 260.0, py as f32, true);
+                assert!(hit);
+                assert!(matches!(cmd, super::MenuCommand::ApplyLiveControls { .. }));
+                clicked = true;
+                break;
+            }
+        }
+        assert!(clicked, "expected PanelRow hit for CONTROL_ROW_HUD_TIMER");
+        assert_eq!(menu.hud_config.show_timer, !before_timer);
+
+        // Verify persisted [HUD] round-trip in a fresh LauncherMenu::new.
+        let reloaded = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_O"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        assert_eq!(reloaded.hud_config, menu.hud_config);
+        assert_eq!(reloaded.locale_code, LocaleCode::Cze);
+
+        // 3. [R] Reset restores HudCustomization::default() while preserving LocaleCode::Cze.
+        let _ = menu.handle_key(KeyCode::KeyR, true);
+        assert_eq!(menu.hud_config, HudCustomization::default());
+        assert_eq!(menu.locale_code, LocaleCode::Cze);
+
+        // Verify remaining widget toggle rows exist and toggle cleanly via Enter.
+        for row in [
+            super::CONTROL_ROW_HUD_PACENOTES,
+            super::CONTROL_ROW_HUD_DASH,
+            super::CONTROL_ROW_HUD_STATUS,
+            super::CONTROL_ROW_HUD_MIRROR,
+        ] {
+            menu.selected_control_row = row;
+            let _ = menu.handle_key(KeyCode::Enter, true);
+        }
+        assert!(!menu.hud_config.show_pacenotes);
+        assert!(!menu.hud_config.show_dash);
+        assert!(!menu.hud_config.show_status_bar);
+        assert!(!menu.hud_config.show_virtual_mirror);
+        let _ = menu.handle_key(KeyCode::KeyR, true);
+        assert_eq!(menu.hud_config, HudCustomization::default());
+
+        // 4. Live propagation through ViewerApp Pause -> Controls -> edit HUD -> Resume without
+        //    restarting stage (`race_time_s` preserved) + [G]/[I]/[H] hotkey sync!
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        cli.stage = Some("Maps/track-41_O".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.drive = true;
+        cli.no_countdown = true;
+        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, rig, None);
+        app.update_frame(0.05);
+        app.update_frame(0.05);
+        let race_t_before = app.rig.as_ref().unwrap().session.race_time_s;
+        assert!(race_t_before > 0.0);
+
+        // Apply live HUD update (timer OFF, mirror OFF, scale 1.25x) via Controls command.
+        let mut live_cfg = app.menu.hud_config;
+        live_cfg.show_timer = false;
+        live_cfg.show_virtual_mirror = false;
+        live_cfg.hud_scale = 1.25;
+        app.execute_menu_command_headless(super::MenuCommand::ApplyLiveControls {
+            filter: app.menu.input_filter,
+            ffb: app.menu.ffb_settings,
+            bindings: Box::new(app.menu.bindings.clone()),
+            voice_pack: app.menu.active_voice_pack_id(),
+            pacenote_style: app.menu.active_pacenote_style(),
+            pacenote_lead_s: app.menu.pacenote_lead_s,
+            fidelity_mode: app.menu.fidelity_mode,
+            hud_config: live_cfg,
+        });
+        assert_eq!(
+            app.rig.as_ref().unwrap().session.race_time_s,
+            race_t_before,
+            "HUD customization live update must never restart active stage"
+        );
+        assert!(!app.rig.as_ref().unwrap().virtual_mirror_enabled);
+        let hud_live = super::build_hud_state_localized(
+            app.rig.as_ref().unwrap(),
+            None,
+            None,
+            None,
+            app.input_mgr.bindings(),
+            Some(&app.menu),
+        );
+        assert!(!hud_live.hud_config.show_timer);
+        assert!(!hud_live.virtual_mirror_active);
+        assert!((hud_live.hud_config.hud_scale - 1.25).abs() < 1e-4);
+        assert!(hud_live.telemetry_graph.is_none());
+
+        // [I] toggles virtual_mirror_enabled AND syncs menu.hud_config.show_virtual_mirror.
+        assert!(!app.handle_key_input_headless(KeyCode::KeyI, ElementState::Pressed, false));
+        assert!(app.rig.as_ref().unwrap().virtual_mirror_enabled);
+        assert!(app.menu.hud_config.show_virtual_mirror);
+
+        // [H] when show_dash is false restores show_dash = true + HudDashMode::Digidash.
+        app.menu.hud_config.show_dash = false;
+        app.rig.as_mut().unwrap().dash_mode = rbr_render::HudDashMode::Off;
+        assert!(!app.handle_key_input_headless(KeyCode::KeyH, ElementState::Pressed, false));
+        assert!(app.menu.hud_config.show_dash);
+        assert_eq!(
+            app.rig.as_ref().unwrap().dash_mode,
+            rbr_render::HudDashMode::Digidash
+        );
+
+        // [G] toggles telemetry graph live in-memory without touching controls.ini on disk.
+        let ini_before_g = std::fs::read_to_string(tmp_saves.join("controls.ini")).unwrap();
+        assert!(!app.menu.hud_config.show_telemetry_graph);
+        assert!(!app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false));
+        assert!(app.menu.hud_config.show_telemetry_graph);
+        let ini_after_g = std::fs::read_to_string(tmp_saves.join("controls.ini")).unwrap();
+        assert_eq!(ini_before_g, ini_after_g, "[G] hotkey must not write disk");
+        let hud_with_telem = super::build_hud_state_localized(
+            app.rig.as_ref().unwrap(),
+            None,
+            None,
+            None,
+            app.input_mgr.bindings(),
+            Some(&app.menu),
+        );
+        assert!(hud_with_telem.telemetry_graph.is_some());
+
+        // User-rebound KeyG takes precedence over telemetry graph toggle.
+        let mut custom_binds = app.menu.bindings.clone();
+        custom_binds.set(rbr_formats::profile::BindAction::Handbrake, "KeyG");
+        app.input_mgr.set_bindings(custom_binds);
+        assert!(!app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false));
+        assert!(
+            app.menu.hud_config.show_telemetry_graph,
+            "rebound KeyG driving action must win over telemetry graph toggle"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn p6_telemetry_graph_ping_pong_zero_alloc_and_rewind_truncation() {
+        use std::sync::Arc;
+        use winit::event::ElementState;
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_p6_telem_pingpong_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("mkdir tmp saves");
+
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        cli.stage = Some("Maps/track-41_O".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.drive = true;
+        cli.no_countdown = true;
+        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, rig, None);
+
+        // Capture the 2 pre-allocated ping-pong Arc slot identities BEFORE stepping.
+        let slot0_ptr = Arc::as_ptr(&app.rig.as_ref().unwrap().telemetry_hud_slots[0]);
+        let slot1_ptr = Arc::as_ptr(&app.rig.as_ref().unwrap().telemetry_hud_slots[1]);
+        assert_ne!(slot0_ptr, slot1_ptr);
+
+        // Toggle telemetry graph ON via [G], hold throttle, and step 15 frames @ 0.04 s (0.6 s).
+        assert!(!app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false));
+        assert!(app.menu.hud_config.show_telemetry_graph);
+        app.keys_down.insert(KeyCode::ArrowUp);
+        let mut saw_slot0 = false;
+        let mut saw_slot1 = false;
+        for _ in 0..15 {
+            app.update_frame(0.04);
+            let hud = super::build_hud_state_localized(
+                app.rig.as_ref().unwrap(),
+                None,
+                None,
+                None,
+                app.input_mgr.bindings(),
+                Some(&app.menu),
+            );
+            let tg = hud.telemetry_graph.as_ref().expect("telemetry_graph active");
+            let ptr = Arc::as_ptr(tg);
+            assert!(
+                ptr == slot0_ptr || ptr == slot1_ptr,
+                "ping-pong TelemetryGraphOverlay must reuse pre-allocated Arc slots without reallocation"
+            );
+            saw_slot0 |= ptr == slot0_ptr;
+            saw_slot1 |= ptr == slot1_ptr;
+        }
+        assert!(
+            saw_slot0 && saw_slot1,
+            "expected ping-pong swap to alternate across both pre-allocated slots"
+        );
+        let rig_ref = app.rig.as_ref().unwrap();
+        assert!(
+            rig_ref.telemetry_history.len() >= 12,
+            "expected >= 12 samples at 30 Hz over 0.6 s, got {}",
+            rig_ref.telemetry_history.len()
+        );
+        let latest = rig_ref.telemetry_history.latest().expect("latest sample");
+        assert!(latest.throttle > 0.5 && latest.speed_kmh.is_finite());
+
+        // Advance to > 5.0 s so Quick Rewind (`[Z]` -4.0 s) rewinds into mid-history.
+        for _ in 0..120 {
+            app.update_frame(0.04);
+        }
+        let pre_rewind_t = app.rig.as_ref().unwrap().session.race_time_s;
+        assert!(pre_rewind_t >= 5.0, "expected >= 5.0 s before rewind, got {pre_rewind_t}");
+        let pre_rewind_len = app.rig.as_ref().unwrap().telemetry_history.len();
+        assert!(pre_rewind_len >= 100);
+
+        assert!(!app.handle_key_input_headless(KeyCode::KeyZ, ElementState::Pressed, false));
+        let post_rewind_t = app.rig.as_ref().unwrap().session.race_time_s;
+        assert!(post_rewind_t < pre_rewind_t - 2.0);
+        let hist = &app.rig.as_ref().unwrap().telemetry_history;
+        assert!(
+            !hist.is_empty() && hist.len() < pre_rewind_len,
+            "Quick Rewind must truncate future samples while preserving pre-rewind lead-in (len={}, pre={pre_rewind_len})",
+            hist.len()
+        );
+        assert!(
+            hist.latest().unwrap().stage_time_s <= post_rewind_t + 1e-3,
+            "truncated telemetry must not retain samples beyond rewound stage time"
+        );
+
+        // Checkpoint Recall (`]` after `[`) clears telemetry history cleanly.
+        assert!(!app.handle_key_input_headless(KeyCode::BracketLeft, ElementState::Pressed, false));
+        for _ in 0..10 {
+            app.update_frame(0.04);
+        }
+        assert!(!app.rig.as_ref().unwrap().telemetry_history.is_empty());
+        assert!(!app.handle_key_input_headless(KeyCode::BracketRight, ElementState::Pressed, false));
+        assert!(app.rig.as_ref().unwrap().telemetry_history.is_empty());
+        assert_eq!(
+            super::build_hud_state_localized(
+                app.rig.as_ref().unwrap(),
+                None,
+                None,
+                None,
+                app.input_mgr.bindings(),
+                Some(&app.menu),
+            )
+            .telemetry_graph
+            .unwrap()
+            .sample_count,
+            0
+        );
+
+        // Instant Sector Jump (`8`) and Full Restart (`R`) clear telemetry history cleanly.
+        for _ in 0..10 {
+            app.update_frame(0.04);
+        }
+        assert!(!app.rig.as_ref().unwrap().telemetry_history.is_empty());
+        assert!(!app.handle_key_input_headless(KeyCode::Digit8, ElementState::Pressed, false));
+        assert!(app.rig.as_ref().unwrap().telemetry_history.is_empty());
+
+        for _ in 0..10 {
+            app.update_frame(0.04);
+        }
+        assert!(!app.rig.as_ref().unwrap().telemetry_history.is_empty());
+        app.trigger_full_restart();
+        assert!(app.rig.as_ref().unwrap().telemetry_history.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

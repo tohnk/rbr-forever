@@ -209,6 +209,8 @@ fn make_editor_hud() -> HudState {
         pacenote_editor: Some(editor),
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
     }
 }
 

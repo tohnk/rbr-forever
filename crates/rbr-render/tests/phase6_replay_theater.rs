@@ -38,6 +38,7 @@ fn make_replay_theater_hud(
         duration_text: "02:58.15".to_string(),
         speed_scale: REPLAY_SPEED_STEPS[2],
         dash_mode,
+        hud_scale: 1.0,
         split1_frac: Some(0.31),
         split2_frac: Some(0.69),
         reset_markers: vec![
@@ -112,6 +113,8 @@ fn make_replay_theater_hud(
         pacenote_editor: None,
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
         practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
     }
 }
 
