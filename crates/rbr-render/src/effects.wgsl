@@ -209,6 +209,7 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         smoothstep(0.15, 1.0, night),
     );
     let final_rgb = mix(rgb, fog_lin, fog_factor);
-    let mapped = final_rgb / (vec3<f32>(1.0) + final_rgb * 0.22) * 1.05;
-    return vec4<f32>(mapped, clamp(alpha, 0.0, 0.92));
+    // Output clamped linear HDR radiance (bloom + GT-Filmic tone mapping run in `postprocess.wgsl`).
+    let hdr_rgb = clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(32.0));
+    return vec4<f32>(hdr_rgb, clamp(alpha, 0.0, 0.92));
 }

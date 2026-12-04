@@ -18,6 +18,9 @@ use crate::mirror::{
     MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
 };
 use crate::particle_atlas::ShippedSpriteAtlases;
+use crate::postprocess::{
+    HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x, sanitize_msaa_samples,
+};
 use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CharacterBehaviorKind, CrewRole,
     DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DrawSurface,
@@ -45,12 +48,18 @@ const SHADOW_CASCADE_DEPTH_SPANS: [(f32, f32); SHADOW_CASCADE_COUNT] =
 pub struct RendererConfig {
     /// Target color texture format (e.g. `Rgba8UnormSrgb` for headless PNG, or surface format for window).
     pub color_format: wgpu::TextureFormat,
+    /// Multisample anti-aliasing sample count for the 3D HDR scene pass (`4` or `1`).
+    pub msaa_samples: u32,
+    /// Enables multipass Jimenez dual-filter bloom before GT-Filmic tone mapping.
+    pub bloom_enabled: bool,
 }
 
 impl Default for RendererConfig {
     fn default() -> Self {
         Self {
             color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            msaa_samples: 4,
+            bloom_enabled: true,
         }
     }
 }
@@ -145,6 +154,8 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     color_format: wgpu::TextureFormat,
+    msaa_samples: u32,
+    bloom_enabled: bool,
     supports_bc: bool,
     adapter_name: String,
 
@@ -154,6 +165,12 @@ pub struct Renderer {
     opaque_pipeline: wgpu::RenderPipeline,
     cutout_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
+    /// 1× `Rgba16Float` pipelines used for the 1× rearview mirror RTT pass when `msaa_samples > 1`.
+    mirror_pipelines_1x: Option<(
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+    )>,
 
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
@@ -202,8 +219,7 @@ pub struct Renderer {
     virtual_mirror_visible: bool,
     mirror_renderer: RearviewMirrorRenderer,
     ghost_wheel_pivots: [glam::Vec3; 4],
-    depth_size: (u32, u32),
-    depth_view: Option<wgpu::TextureView>,
+    postprocess: PostProcessRenderer,
     live_world_renderer: LiveWorldRenderer,
     effects_renderer: EffectsRenderer,
     windscreen_renderer: WindscreenRenderer,
@@ -216,6 +232,14 @@ pub struct Renderer {
 impl Renderer {
     /// Creates a headless GPU device + renderer and uploads `scene` to VRAM.
     pub fn new_headless(scene: &SceneData) -> Result<Self> {
+        Self::new_headless_with_config(scene, RendererConfig::default())
+    }
+
+    /// Creates a headless GPU device + renderer with an explicit [`RendererConfig`].
+    pub fn new_headless_with_config(
+        scene: &SceneData,
+        mut config: RendererConfig,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -226,14 +250,13 @@ impl Renderer {
 
         let (device, queue, supports_bc) = request_device(&adapter)?;
         let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
-        Self::from_device(
-            device,
-            queue,
-            supports_bc,
-            adapter_name,
-            RendererConfig::default(),
-            scene,
-        )
+        let requested_msaa = sanitize_msaa_samples(config.msaa_samples);
+        config.msaa_samples = if requested_msaa > 1 && adapter_supports_hdr_msaa_4x(&adapter) {
+            requested_msaa
+        } else {
+            1
+        };
+        Self::from_device(device, queue, supports_bc, adapter_name, config, scene)
     }
 
     /// Creates a renderer using an externally created device/queue (for interactive `winit` surfaces).
@@ -471,46 +494,54 @@ impl Renderer {
                 cache: None,
             });
 
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sky_pipeline"),
-            layout: Some(&sky_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_sky"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_sky"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.color_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Always,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let msaa_samples = sanitize_msaa_samples(config.msaa_samples);
+
+        let make_sky_pipeline = |label: &str, sample_count: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&sky_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_sky"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_sky"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..Default::default()
+                },
+                multiview: None,
+                cache: None,
+            })
+        };
 
         let make_geom_pipeline = |label: &str,
                                   cull_mode: Option<wgpu::Face>,
                                   depth_write: bool,
-                                  blend: Option<wgpu::BlendState>| {
+                                  blend: Option<wgpu::BlendState>,
+                                  sample_count: u32| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&geom_layout),
@@ -524,7 +555,7 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: config.color_format,
+                        format: HDR_FORMAT,
                         blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -543,20 +574,47 @@ impl Renderer {
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..Default::default()
+                },
                 multiview: None,
                 cache: None,
             })
         };
 
-        let opaque_pipeline = make_geom_pipeline("opaque_pipeline", Some(wgpu::Face::Back), true, None);
-        let cutout_pipeline = make_geom_pipeline("cutout_pipeline", None, true, None);
+        let sky_pipeline = make_sky_pipeline("sky_pipeline", msaa_samples);
+        let opaque_pipeline = make_geom_pipeline(
+            "opaque_pipeline",
+            Some(wgpu::Face::Back),
+            true,
+            None,
+            msaa_samples,
+        );
+        let cutout_pipeline =
+            make_geom_pipeline("cutout_pipeline", None, true, None, msaa_samples);
         let transparent_pipeline = make_geom_pipeline(
             "transparent_pipeline",
             None,
             false,
             Some(wgpu::BlendState::ALPHA_BLENDING),
+            msaa_samples,
         );
+        let mirror_pipelines_1x = if msaa_samples > 1 {
+            Some((
+                make_sky_pipeline("mirror_sky_pipeline_1x", 1),
+                make_geom_pipeline(
+                    "mirror_opaque_pipeline_1x",
+                    Some(wgpu::Face::Back),
+                    true,
+                    None,
+                    1,
+                ),
+                make_geom_pipeline("mirror_cutout_pipeline_1x", None, true, None, 1),
+            ))
+        } else {
+            None
+        };
 
         // 3-cascade directional CSM shadow map (`2048 × 2048 × 3` `Depth32Float` array).
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -933,7 +991,7 @@ impl Renderer {
             base_color: [1.0, 1.0, 1.0, 1.0],
             flags: [0.0, 0.0, 0.0, 0.0], // opaque unlit LED board (`HedgeHog3D.dll!0x100706c0`)
             extra: [0.0, 0.0, 0.0, 0.0],
-            spec_color: [1.0, 1.0, 1.0, 1.35], // emissive_boost = 1.35 (self-lit in unlit shader path)
+            spec_color: [1.0, 1.0, 1.0, 1.85], // HDR self-lit LEDs feeding subtle night bloom
         };
         let live_world_renderer = LiveWorldRenderer::new(
             &device,
@@ -943,7 +1001,8 @@ impl Renderer {
             &tex_bgl,
             &sampler,
             &tex_views[0],
-            config.color_format,
+            HDR_FORMAT,
+            msaa_samples,
             bytemuck::bytes_of(&prop_draw_uniform),
             bytemuck::bytes_of(&clock_draw_uniform),
             scene.game_root.as_deref(),
@@ -994,13 +1053,15 @@ impl Renderer {
             &device,
             &queue,
             &shadow_frame_bgl,
-            config.color_format,
+            HDR_FORMAT,
+            msaa_samples,
             &atlases,
         );
         effects_renderer.set_precipitation(
             scene.atmosphere.weather_kind.is_snow(),
             scene.atmosphere.precipitation_intensity,
         );
+        let postprocess = PostProcessRenderer::new(&device, &queue, config.color_format, msaa_samples);
         let windscreen_renderer =
             WindscreenRenderer::new(&device, &queue, config.color_format, &atlases);
         let hud_renderer = HudRenderer::new(&device, &queue, config.color_format);
@@ -1009,6 +1070,8 @@ impl Renderer {
             device,
             queue,
             color_format: config.color_format,
+            msaa_samples,
+            bloom_enabled: config.bloom_enabled,
             supports_bc,
             adapter_name,
             shadow_opaque_pipeline,
@@ -1017,6 +1080,7 @@ impl Renderer {
             opaque_pipeline,
             cutout_pipeline,
             transparent_pipeline,
+            mirror_pipelines_1x,
             frame_buffer,
             frame_bind_group,
             shadow_frame_bind_group,
@@ -1062,8 +1126,7 @@ impl Renderer {
             virtual_mirror_visible: false,
             mirror_renderer,
             ghost_wheel_pivots: scene.ghost_wheel_pivots,
-            depth_size: (0, 0),
-            depth_view: None,
+            postprocess,
             live_world_renderer,
             effects_renderer,
             windscreen_renderer,
@@ -1077,6 +1140,33 @@ impl Renderer {
     /// Enables or disables real-time 3-cascade directional sunlight shadow maps.
     pub fn set_shadows_enabled(&mut self, enabled: bool) {
         self.shadows_enabled = enabled;
+    }
+
+    /// Returns the active renderer configuration (color format, MSAA sample count, bloom toggle).
+    #[must_use]
+    pub const fn config(&self) -> RendererConfig {
+        RendererConfig {
+            color_format: self.color_format,
+            msaa_samples: self.msaa_samples,
+            bloom_enabled: self.bloom_enabled,
+        }
+    }
+
+    /// Returns the active 3D scene MSAA sample count (`4` or `1`).
+    #[must_use]
+    pub const fn msaa_samples(&self) -> u32 {
+        self.msaa_samples
+    }
+
+    /// Returns whether multipass HDR bloom is enabled.
+    #[must_use]
+    pub const fn bloom_enabled(&self) -> bool {
+        self.bloom_enabled
+    }
+
+    /// Enables or disables multipass HDR bloom before GT-Filmic tone mapping.
+    pub fn set_bloom_enabled(&mut self, enabled: bool) {
+        self.bloom_enabled = enabled;
     }
 
     /// Enables or disables 6-plane AABB frustum and distance-LOD culling (enabled by default).
@@ -1880,28 +1970,6 @@ impl Renderer {
         &self.adapter_name
     }
 
-    fn ensure_depth(&mut self, width: u32, height: u32) {
-        if self.depth_size == (width, height) && self.depth_view.is_some() {
-            return;
-        }
-        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("depth_tex"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        self.depth_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
-        self.depth_size = (width, height);
-    }
-
     /// Renders one frame into `target_view` of dimensions `width × height`.
     pub fn render_to_view(
         &mut self,
@@ -1910,7 +1978,7 @@ impl Renderer {
         height: u32,
         camera: &Camera,
     ) {
-        self.ensure_depth(width, height);
+        self.postprocess.ensure_targets(&self.device, width, height);
         let aspect = width as f32 / height.max(1) as f32;
         let vp = camera.view_projection(aspect);
         let inv_vp = vp.inverse();
@@ -2190,18 +2258,18 @@ impl Renderer {
                 bytemuck::bytes_of(&mirror_u),
             );
 
+            let (m_sky_pipe, m_opaque_pipe, m_cutout_pipe) = match self.mirror_pipelines_1x.as_ref()
+            {
+                Some((sky, opq, cut)) => (sky, opq, cut),
+                None => (&self.sky_pipeline, &self.opaque_pipeline, &self.cutout_pipeline),
+            };
             let mut mpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rbr_rearview_mirror_rtt_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.mirror_renderer.color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(atmo.sky_horizon[0]),
-                            g: f64::from(atmo.sky_horizon[1]),
-                            b: f64::from(atmo.sky_horizon[2]),
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2209,14 +2277,14 @@ impl Renderer {
                     view: &self.mirror_renderer.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            mpass.set_pipeline(&self.sky_pipeline);
+            mpass.set_pipeline(m_sky_pipe);
             mpass.set_bind_group(0, &self.mirror_renderer.frame_bind_group, &[]);
             mpass.draw(0..3, 0..1);
 
@@ -2268,9 +2336,9 @@ impl Renderer {
                 }
                 if m_layer != Some(d.layer) {
                     let pipe = match d.layer {
-                        RenderLayer::Sky | RenderLayer::Opaque => &self.opaque_pipeline,
-                        RenderLayer::Cutout => &self.cutout_pipeline,
-                        RenderLayer::Transparent => &self.transparent_pipeline,
+                        RenderLayer::Sky | RenderLayer::Opaque => m_opaque_pipe,
+                        RenderLayer::Cutout => m_cutout_pipe,
+                        RenderLayer::Transparent => unreachable!(),
                     };
                     mpass.set_pipeline(pipe);
                     mpass.set_bind_group(0, &self.mirror_renderer.frame_bind_group, &[]);
@@ -2290,27 +2358,23 @@ impl Renderer {
         }
 
         {
-            let depth_view = self.depth_view.as_ref().expect("depth view initialized");
+            let (hdr_view, hdr_resolve, hdr_store, depth_view) =
+                self.postprocess.main_pass_attachments();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rbr_main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
+                    view: hdr_view,
+                    resolve_target: hdr_resolve,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(atmo.sky_horizon[0]),
-                            g: f64::from(atmo.sky_horizon[1]),
-                            b: f64::from(atmo.sky_horizon[2]),
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: hdr_store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -2477,6 +2541,15 @@ impl Renderer {
             self.live_world_renderer
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
+
+        // 3b. Multipass dual-filter bloom + GT-Filmic tone mapping into final LDR `target_view`.
+        self.postprocess.execute_bloom_and_tonemap(
+            &self.queue,
+            &mut encoder,
+            target_view,
+            self.bloom_enabled,
+            atmo.night_dusk_factor,
+        );
 
         // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
         // (`WS_Broken.dds`); suppressed while the full-screen launcher menu is active.

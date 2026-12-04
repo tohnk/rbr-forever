@@ -63,7 +63,7 @@ use rbr_render::{
     HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudState, HudWarnings, MenuTab,
     PauseMenuOverlay, PostStageResultsOverlay, Renderer, RendererConfig, SceneData,
     StageLoadOptions, StartClockDisplayState, TyreKind, VehicleLightState, WheelEffectInput,
-    WindscreenOverlayInput, load_car_into_scene, load_stage, pause_menu_hit_test, save_png,
+    WindscreenOverlayInput, adapter_supports_hdr_msaa_4x, load_car_into_scene, load_stage, pause_menu_hit_test, save_png,
     spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
@@ -120,6 +120,8 @@ struct CliArgs {
     list_inputs: bool,
     width: u32,
     height: u32,
+    msaa_samples: u32,
+    bloom_enabled: bool,
     screenshot: Option<PathBuf>,
 }
 
@@ -171,6 +173,8 @@ where
             list_inputs: true,
             width: 1280,
             height: 720,
+            msaa_samples: 4,
+            bloom_enabled: true,
             screenshot: None,
         });
     }
@@ -210,6 +214,8 @@ where
     let mut list_inputs = false;
     let mut width = 1280u32;
     let mut height = 720u32;
+    let mut msaa_samples = 4u32;
+    let mut bloom_enabled = true;
     let mut screenshot = None;
 
     while let Some(flag) = args.next() {
@@ -328,6 +334,15 @@ where
                 let v = args.next().ok_or("--height requires a value")?;
                 height = v.parse().map_err(|_| format!("invalid --height '{v}'"))?;
             }
+            "--msaa" => {
+                let v = args.next().ok_or("--msaa requires 1 or 4")?;
+                msaa_samples = match v.as_str() {
+                    "1" => 1,
+                    "4" => 4,
+                    _ => return Err(format!("invalid --msaa '{v}' (expected 1 or 4)")),
+                };
+            }
+            "--no-bloom" => bloom_enabled = false,
             "--screenshot" | "--out" => {
                 screenshot = Some(PathBuf::from(
                     args.next().ok_or("--screenshot requires a path")?,
@@ -374,6 +389,8 @@ where
         list_inputs,
         width: width.clamp(64, 7680),
         height: height.clamp(64, 4320),
+        msaa_samples,
+        bloom_enabled,
         screenshot,
     };
     validate_cli_args(&cli)?;
@@ -406,7 +423,7 @@ fn usage() -> String {
      [--record-replay out/saves/run.rbrrpl (or run.rpl with --drive-test)] [--replay <run.rbrrpl|ghost.gho|demo1.rpl>] \
      [--verify-determinism] [--ghost <pb.rbrrpl|ghost.gho>] [--saves out/saves] \
      [--no-audio] [--no-hud] [--no-countdown] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
-     [--width 1280] [--height 720] [--screenshot out/renders/shot.png]"
+     [--width 1280] [--height 720] [--msaa 4|1] [--no-bloom] [--screenshot out/renders/shot.png]"
         .to_string()
 }
 
@@ -2798,7 +2815,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let (scene, mut rrig) = build_replay_scene_and_rig(&cli, &rpl_path)?;
         if let Some(out_path) = &cli.screenshot {
-            let mut renderer = Renderer::new_headless(&scene)?;
+            let mut renderer = Renderer::new_headless_with_config(
+                &scene,
+                RendererConfig {
+                    msaa_samples: cli.msaa_samples,
+                    bloom_enabled: cli.bloom_enabled,
+                    ..RendererConfig::default()
+                },
+            )?;
             let dur = rrig.player.duration_s().max(0.0);
             let mid_t = (dur * 0.25).clamp(1.0_f32.min(dur), dur);
             rrig.player.time_s = mid_t;
@@ -3140,7 +3164,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         if let Some(out_path) = &cli.screenshot {
-            let mut renderer = Renderer::new_headless(&scene)?;
+            let mut renderer = Renderer::new_headless_with_config(
+                &scene,
+                RendererConfig {
+                    msaa_samples: cli.msaa_samples,
+                    bloom_enabled: cli.bloom_enabled,
+                    ..RendererConfig::default()
+                },
+            )?;
             let cam_mode = if cli.tv_cam {
                 DriveCameraMode::TracksideTv
             } else {
@@ -3217,7 +3248,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(out_path) = &cli.screenshot {
         let t0 = Instant::now();
-        let mut renderer = Renderer::new_headless(&scene)?;
+        let mut renderer = Renderer::new_headless_with_config(
+            &scene,
+            RendererConfig {
+                msaa_samples: cli.msaa_samples,
+                bloom_enabled: cli.bloom_enabled,
+                ..RendererConfig::default()
+            },
+        )?;
         if let Some(r) = &rig {
             sync_renderer_to_sim(&mut renderer, r, None, None, None, &menu.bindings);
         }
@@ -3842,6 +3880,8 @@ impl ViewerApp {
                 .surface_config
                 .as_ref()
                 .map_or(wgpu::TextureFormat::Rgba8UnormSrgb, |cfg| cfg.format);
+            let mut cfg = old.config();
+            cfg.color_format = color_format;
             // Release old stage/car GPU textures & vertex buffers before allocating the new scene
             // so switching stages/cars does not double peak VRAM.
             self.renderer = None;
@@ -3850,7 +3890,7 @@ impl ViewerApp {
                 queue,
                 supports_bc,
                 adapter_name,
-                RendererConfig { color_format },
+                cfg,
                 &self.scene,
             ) {
                 Ok(mut new_r) => {
@@ -5780,6 +5820,11 @@ impl ApplicationHandler for ViewerApp {
             adapter.get_info().name,
             adapter.get_info().backend
         );
+        let msaa_samples = if self.cli.msaa_samples >= 4 && adapter_supports_hdr_msaa_4x(&adapter) {
+            4
+        } else {
+            1
+        };
         let mut renderer = Renderer::from_device(
             device,
             queue,
@@ -5787,6 +5832,8 @@ impl ApplicationHandler for ViewerApp {
             adapter_name,
             RendererConfig {
                 color_format: format,
+                msaa_samples,
+                bloom_enabled: self.cli.bloom_enabled,
             },
             &self.scene,
         )
@@ -6195,6 +6242,8 @@ mod tests {
             list_inputs: false,
             width: 1280,
             height: 720,
+            msaa_samples: 4,
+            bloom_enabled: true,
             screenshot: None,
         }
     }
@@ -16231,5 +16280,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn p6_cli_parses_msaa_and_no_bloom_flags_and_rejects_invalid_msaa() {
+        let def = super::parse_args_from(["out/rbr_game"]).expect("default args");
+        assert_eq!(def.msaa_samples, 4);
+        assert!(def.bloom_enabled);
+
+        let custom = super::parse_args_from(["out/rbr_game", "--msaa", "1", "--no-bloom"])
+            .expect("custom msaa/bloom args");
+        assert_eq!(custom.msaa_samples, 1);
+        assert!(!custom.bloom_enabled);
+
+        assert!(
+            super::parse_args_from(["out/rbr_game", "--msaa", "2"]).is_err(),
+            "--msaa 2 must be rejected cleanly"
+        );
     }
 }

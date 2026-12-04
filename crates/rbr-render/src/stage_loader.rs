@@ -332,10 +332,10 @@ pub fn load_stage(game_root: &Path, opts: &StageLoadOptions) -> Result<SceneData
                     // so both lamps never render simultaneously lit.
                     if tlow.contains("redlight_on") {
                         start_clock_lamp = Some(false);
-                        emissive_boost = 1.25;
+                        emissive_boost = 2.2;
                     } else if tlow.contains("greenlight_on") {
                         start_clock_lamp = Some(true);
-                        emissive_boost = 1.25;
+                        emissive_boost = 2.2;
                     }
                 }
                 let (tex0, t0_trans) = resolve_tex_slot(&lbs_tex_map, mesh.tex_idx0);

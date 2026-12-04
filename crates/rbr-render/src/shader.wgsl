@@ -159,7 +159,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let sun_vis = max(1.0 - frame.fog_params.z * 0.88, 0.06)
         * clamp(frame.fog_params.w, 0.25, 1.35)
         * (1.0 - smoothstep(0.15, 0.70, night));
-    col += vec3<f32>(1.0, 0.92, 0.78) * sun_vis * (pow(sun_dot, 24.0) * 0.25 + pow(sun_dot, 512.0) * 1.4);
+    col += vec3<f32>(1.0, 0.92, 0.78) * sun_vis * (pow(sun_dot, 24.0) * 0.25 + pow(sun_dot, 512.0) * 2.6);
 
     return vec4<f32>(col, 1.0);
 }
@@ -342,7 +342,7 @@ fn sample_env_reflection(
     // Crisp sun specular reflection disc attenuated by cloud cover, shadow, and night.
     let sun_dot = max(dot(refl_dir, sun_l), 0.0);
     let sun_vis = max(1.0 - frame.fog_params.z * 0.85, 0.08) * (1.0 - smoothstep(0.15, 0.70, night)) * shadow_vis;
-    env_col += vec3<f32>(1.0, 0.96, 0.88) * sun_vis * (pow(sun_dot, 36.0) * 0.32 + pow(sun_dot, 256.0) * 1.15);
+    env_col += vec3<f32>(1.0, 0.96, 0.88) * sun_vis * (pow(sun_dot, 36.0) * 0.32 + pow(sun_dot, 256.0) * 1.85);
     return env_col;
 }
 
@@ -386,7 +386,8 @@ fn eval_one_headlight(
     let atten = range_fade / (1.0 + 0.016 * dist + 0.0018 * dist_sq);
     // Wrap diffuse slightly so low-angle gravel road & roadside trees catch rich beam illumination.
     let ndl = clamp(dot(world_n, l_dir) * 0.85 + 0.15, 0.0, 1.0);
-    let beam_col = frame.headlight_color.rgb * (intensity * cone * atten);
+    let beam_col = pow(max(frame.headlight_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2))
+        * (intensity * cone * atten);
 
     // Forward specular glint on wet asphalt/gravel road ahead (`HedgeHog3D.dll!0x10018670`).
     let hl_h_raw = l_dir + v;
@@ -467,9 +468,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     }
 
     // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): when the live mirror RTT pass is
-    // active (`frame.headlight_params.w > 0.5`), output the already-shaded/tonemapped RTT directly
-    // with subtle cool anti-glare tint. When mirror RTT is disabled, output a night-adapted dark
-    // neutral glass surface rather than exposing an unshaded daylight interior-atlas texture.
+    // active (`frame.headlight_params.w > 0.5`), pass linear HDR RTT radiance directly into the
+    // main HDR buffer (tonemapped once by `rbr_tonemap_pass`) with subtle cool anti-glare tint.
+    // When mirror RTT is disabled, output a night-adapted dark neutral glass surface rather than
+    // exposing an unshaded daylight interior-atlas texture.
     if (draw.extra.x > 1.5) {
         if (frame.headlight_params.w > 0.5) {
             let tinted = s0.rgb * vec3<f32>(0.94, 0.97, 1.0);
@@ -541,10 +543,12 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
             night,
         );
         let spec_strength = mix(0.06, 0.36, gloss_t) + wetness * 0.10;
+        let clearcoat_glint = pow(max(dot(n_geom, h), 0.0), shininess * 2.5)
+            * shadow_vis * day_scale * (gloss_t * 1.25 + wetness * 0.35);
         let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
 
         lit_rgb = lit_surface * (ambient + diff)
-            + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength)
+            + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength + clearcoat_glint)
             + refl_col * fresnel
             + head_lit
             + lit_surface * max(draw.spec_color.w, 0.0);
@@ -590,7 +594,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
                 0.22,
             );
             let wet_spec = pow(max(dot(n_eff, h), 0.0), spec_gloss)
-                * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
+                * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.52;
             btb_rgb = mix(btb_rgb, wet_env_lin, fresnel_w) + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
         }
         if (draw.extra.x < 0.5) {
@@ -641,7 +645,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
                     0.22,
                 );
                 let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss)
-                    * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
+                    * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.52;
                 stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
                     + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
             }
@@ -663,7 +667,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
     let final_rgb = mix(lit_rgb, fog_lin, fog_factor);
 
-    // Gentle highlight compression without lifting shadows or midtones.
-    let mapped = final_rgb / (vec3<f32>(1.0) + final_rgb * 0.22) * 1.05;
-    return vec4<f32>(mapped, alpha);
+    // Output clamped linear HDR radiance (bloom + GT-Filmic tone mapping run in `postprocess.wgsl`).
+    let hdr_rgb = clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(32.0));
+    return vec4<f32>(hdr_rgb, alpha);
 }

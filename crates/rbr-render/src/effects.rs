@@ -157,6 +157,7 @@ impl EffectsRenderer {
         queue: &wgpu::Queue,
         frame_bgl: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
+        sample_count: u32,
         atlases: &ShippedSpriteAtlases,
     ) -> Self {
         let (atlas_tex, atlas_view) = ShippedSpriteAtlases::upload_rgba8_array(
@@ -253,7 +254,10 @@ impl EffectsRenderer {
                     stencil: wgpu::StencilState::default(),
                     bias,
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..Default::default()
+                },
                 multiview: None,
                 cache: None,
             })

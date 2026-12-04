@@ -9,6 +9,7 @@ pub mod hud;
 pub mod live_world;
 pub mod mirror;
 pub mod particle_atlas;
+pub mod postprocess;
 pub mod renderer;
 pub mod scene;
 pub mod stage_loader;
@@ -33,6 +34,7 @@ pub use live_world::{
 };
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera};
 pub use particle_atlas::ShippedSpriteAtlases;
+pub use postprocess::{HDR_FORMAT, adapter_supports_hdr_msaa_4x};
 pub use renderer::{DriverAnimInput, Renderer, RendererConfig};
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarCrewAnchors, CharacterBehaviorKind,
