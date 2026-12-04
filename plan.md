@@ -1,6 +1,6 @@
 # RSF RBR Reconstruction — Plan & Roadmap
 
-Updated: 2026-12-03  
+Updated: 2026-12-04  
 Engineering & RE Workflow: [workflow.md](workflow.md) · Swarm Workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-Audit Queue: [deferred-to-audit.md](deferred-to-audit.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md) · Stage B Retail-Bug Backlog: [stage-b-backlog.md](stage-b-backlog.md)
 
 ---
@@ -37,7 +37,7 @@ Verify and polish the remaining crates against the original game binaries (`Rich
 | **3. `rbr-audio`** | `decoder.rs`, `dsp.rs`, `engine_synth.rs`, `fmod_synth.rs`, `mixer.rs`, `lib.rs` (+ `rbr-formats`/`rbr-gameplay`/`rbr-viewer` audio wiring) | 57-bank / 342-discrete-graph census, `NgpFmodDaemon.exe` `0x14000a4f0` camera-pause parity, `rt_zero_alloc` (`7/7`), Kani (`6/6`), Miri (`6/6`), `section3_audit_invariants` (`32/32`) (`7aabc70`, merged `bfde04f`, `291/291` workspace tests, `0` Clippy warnings) | done |
 | **4. `rbr-gameplay`** | `stage_loop.rs`, `rally.rs`, `school.rs`, `pacenotes.rs`, `deterministic_replay.rs`, `replay_session.rs`, `telemetry.rs`, `driveline.rs`, `tv_camera.rs` (+ `rbr-formats`/`rbr-physics`/`rbr-viewer` wiring) | Outer Rounds 1 & 2 (`G1-1`–`G1-8`, `G2-1`–`G2-4`) + Outer Round 3 0-ticket sweep (`2d27326`, merged `b55cc3f`, `307/307` workspace release tests across 26 suites, `0` Clippy warnings, `build_map.py` `426` symbols / `0` unresolved) | done |
 | **5. `rbr-render` & `rbr-viewer`** | **5a (`rbr-viewer`):** `input.rs`, `menu.rs`, `main.rs` (+ seams in `rbr-formats`/`rbr-gameplay`/`rbr-render`). **5b (`rbr-render`):** `renderer.rs`, `scene.rs`, `car_loader.rs`, `stage_loader.rs`, `btb_loader.rs`, `effects.rs`, `particle_atlas.rs`, `windscreen.rs`, `mirror.rs`, `live_world.rs`, `hud.rs`, `camera.rs`, `.wgsl` shaders | **5a done** (merged `006b1fd` + cleanup `0a421ef`, `FAST-S5-1`/`FAST-S5V-1..3` closed, `344/344`); **5b done** (`s5/rbr-render`: `FAST-S5R-1` [`8d0aa46`], High `H1`–`H12` [`d526cfa`], Medium `M1`–`M20` [`e845ec1`], 3 verifier Mediums [`629881d`], Batch 3 Low sweep [`0da666c`]; `382/382` workspace release tests across 25 suites, `0` Clippy warnings, `rbr-viewer` release build) | done |
-| **6. Cross-Cutting Integration Pass** | Workspace-wide contracts & cleanup (including `rbr-inspect` CLI coverage) | Cross-crate units/handedness/telemetry/audio contract checks, multi-stage restart soak tests, Miri on `unsafe`/low-level byte paths, deferred item closure (`FAST-S6-1`) | in progress |
+| **6. Cross-Cutting Integration Pass** | Workspace-wide contracts, multi-stage lifecycle soak, `unsafe`/Miri audit, and `rbr-inspect` CLI coverage (`2,106/2,106` shipped corpus sweep) | `FAST-S6-1` 4-UV `TEXCOORD0..3` (`6a644a6`), 3 parallel read-only `/swarm` investigators → High/Medium contracts/telemetry/lifecycle fixes (`53a8863`), `rbr-inspect` CLI & tests (`c7c8d87`), Low sweep + 5 cross-crate soak tests (`c10b30e`); `395/395` workspace release tests, `0` Clippy warnings, Miri (`90/90` baseline + `18/18` post-edit, `0` UB/leaks), `build_map.py` (`426` symbols / `0` unresolved), `0` open items in `deferred-to-audit.md` | done |
 
 ---
 
